@@ -65,7 +65,7 @@ def _facts_block(facts: dict) -> str:
     """Solo enumerados y números, pero con la misma defensa que el resto: sin secretos y sin cerrar el bloque."""
     from arx import redact
     data = json.dumps(facts, ensure_ascii=False, sort_keys=True, indent=1)
-    return redact.scrub(data).replace("</telemetry", "<\\/telemetry")
+    return redact.neutralize_tags(redact.scrub(data))
 
 
 def judge(cfg: dict | None, role: str, facts: dict, eng=None) -> dict:
@@ -79,14 +79,16 @@ def judge(cfg: dict | None, role: str, facts: dict, eng=None) -> dict:
     if usage.over_soft_budget(cfg):
         return {"verdict": "none", "reasons": [], "why": tr("AI daily budget reached")}
     eng = eng or engine.Engine(cfg, role="peer", max_tokens=MAX_TOKENS,
-                               post=lambda u, h, p: engine._http_post(u, h, p, timeout=TIMEOUT_S),
-                               on_usage=lambda *a: usage.record(*a, cfg=cfg))
+                               post=lambda u, h, p: engine._http_post(u, h, p, timeout=TIMEOUT_S))
     if not eng.providers_in_order():
         return {"verdict": "none", "reasons": [], "why": tr("no AI provider configured (arx setup)")}
+    from arx import redact
+    fence = redact.nonce()   # verificación final: el bloque lleva un sufijo aleatorio que citan las instrucciones
     try:
-        obj, prov, _how = eng.ask_json([{"role": "user", "content": f"<telemetry>\n{_facts_block(facts)}\n</telemetry>"}],
-                                       SYSTEM.format(role=role, role_text=_ROLE_TEXT[role]), SCHEMA,
-                                       name="peer_review", max_tokens=MAX_TOKENS)
+        obj, prov, _how = eng.ask_json([{"role": "user", "content": f"<telemetry-{fence}>\n{_facts_block(facts)}\n"
+                                                                    f"</telemetry-{fence}>"}],
+                                       redact.fenced(SYSTEM.format(role=role, role_text=_ROLE_TEXT[role]), fence),
+                                       SCHEMA, name="peer_review", max_tokens=MAX_TOKENS)
     except engine.ProviderError as e:
         return {"verdict": "none", "reasons": [], "why": str(e)[:200]}
     if not isinstance(obj, dict) or obj.get("verdict") not in VERDICTS:

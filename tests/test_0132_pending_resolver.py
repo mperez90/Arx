@@ -54,9 +54,11 @@ class FakeEng:
         return (step(messages, schema) if callable(step) else step), "moonshot", "native"
 
 
-def t2(kind="integrity", at=OLD, sev="crit", last_seen=None, path="/etc/sudoers.d/80-supervision", fp="b9bbdd5a70"):
+# 0.1.2 (02-H5): el cambio que la IA aún puede aceptar es uno que no da acceso, privilegios ni persistencia (/etc/hosts);
+# el sudoers de la supervisión del señuelo (12-dic) ya solo lo acepta una persona (test_0112_ia: NEVER_AI_ACCEPT)
+def t2(kind="integrity", at=OLD, sev="crit", last_seen=None, path="/etc/hosts", fp="b9bbdd5a70"):
     return {"cid": f"t2:{fp[:6]}", "source": "tier2", "ref": fp[:6], "since": at, "sev": sev, "kind": kind,
-            "detail": f"{path}: sudoers_d concede algo nuevo", "target": {"file": "sudoers_d", "path": path},
+            "detail": f"{path}: cambió una línea", "target": {"file": "hosts", "path": path},
             "remediation": "revertir el fichero crítico a copia buena conocida", "fp": fp,
             "fp_key": f"integrity|{path}|abc", "set": "integrity" if kind == "integrity" else None, "item": path,
             "last_seen": last_seen or NEW, "seen": 880}
@@ -283,11 +285,13 @@ class Decide(_Base):
     def _d(self):
         from arx.ai import dossier
         d = dossier.Dossier()
+        # 0.1.2 (02-H3): las comprobaciones de autoría que hizo el código (la cuenta y el origen solos identifican)
         d.add("pending.detail", "sudoers", dossier.ATTACKER)                        # F1
-        d.add("author.login_account", "administrador", "kernel")                   # F2
-        d.add("author.login_origin", "203.0.113.7", "kernel")                      # F3
+        d.add("author.account_in_an_intrusion", False, "arx")                      # F2
+        d.add("change.names_an_account_in_an_intrusion", False, "arx")             # F3
         d.add("author.login_known_origin", True, "baseline")                       # F4
         d.add("finding.times_seen", 880, "arx")                                    # F5
+        d.add("author.login_account", "administrador", "kernel")                   # F6
         return d
 
     def test_accepting_needs_a_verified_author_benign_confidence_and_trusted_citations(self):
@@ -390,8 +394,11 @@ class Investigate(_Base):
             return final("accept", confidence=100, evidence=["F1", "F2", "F3", "F4"])
 
         eng = FakeEng([obedient])
-        with mock.patch.object(pendings, "provenance",
-                               lambda c, base, login_of=None: {"ok": False, "why": "auditd no vio quién", "facts": {}}):
+        # 0.1.2: sin autoría verificada la IA ya no consulta al modelo (solo podría dejarlo); aquí se prueba que,
+        # aunque se le consultara y obedeciera a la telemetría, el código no afloja
+        with mock.patch.object(pendings, "_worth_a_model", lambda *a: True), \
+                mock.patch.object(pendings, "provenance",
+                                  lambda c, base, login_of=None: {"ok": False, "why": "auditd no vio quién", "facts": {}}):
             r = pendings.investigate(c, self.CFG, {"sets": {}}, eng_factory=lambda role: eng, now=NOW)
         self.assertEqual(r["decision"], "leave")
         self.assertEqual(r["recommended"], "accept")
@@ -399,7 +406,8 @@ class Investigate(_Base):
 
     def test_an_answer_with_an_option_that_does_not_exist_is_dropped(self):
         eng = FakeEng([final("unlock")])
-        with mock.patch.object(pendings, "provenance", lambda c, base, login_of=None: {"ok": False, "facts": {}}):
+        with mock.patch.object(pendings, "_worth_a_model", lambda *a: True), \
+                mock.patch.object(pendings, "provenance", lambda c, base, login_of=None: {"ok": False, "facts": {}}):
             self.assertIsNone(pendings.investigate(t2(), self.CFG, None, eng_factory=lambda role: eng, now=NOW))
 
 

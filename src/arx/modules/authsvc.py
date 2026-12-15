@@ -367,7 +367,7 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                                  fails=e["fails"], service=service.upper(), ip=ip, user=top),
                     "why": tr("brute force against {service}: nobody legitimate fails this often from one place",
                               service=service.upper()),
-                    "target": {"ip": ip, "user": top, "service": service,
+                    "target": {"ip": ip, "user": top, "service": service, "fails": e["fails"],   # 02-H3
                                **({"unverified": True} if unverified else {})},
                     "fp_key": f"auth_bruteforce|{service}|{ip}"})
     for inj in injected:
@@ -414,7 +414,7 @@ def _success(service: str, ip: str, user: str, origins: dict, win: dict, now: fl
                 "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                              user=user, service=service.upper(), ip=ip, n=failed),
                 "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
-                "target": {"ip": ip, "user": user, "service": service, "origin": net},
+                "target": {"ip": ip, "user": user, "service": service, "origin": net, "fails": failed},
                 "fp_key": f"credential_guessed|{service}|{user}|{ip}"}, changed
     if net in seen or item in known:
         return None, changed

@@ -28,6 +28,11 @@ def final(verdict="threat", confidence=90, action="contain", evidence=(), summar
             "summary": summary, "reason": reason, "next_step": next_step}
 
 
+# 0.1.2 (02-H3): la reverse shell con la regla de Arx que la detectó (target.rule, F10): un hecho que PRUEBA; la IP
+# (F7) solo identifica y ya no sube la certeza
+SHELL = {"exe": "/usr/bin/python3", "ip": "203.0.113.5", "port": 4444, "pids": [4242], "rule": "pty"}
+
+
 def tool(name, **args):
     a = {k: None for k in tools.ARGS_SCHEMA["required"]}
     a.update(args)
@@ -79,11 +84,14 @@ class Investigation(_Op):
         def final_citing_tool(messages):
             # cita por su id el hecho de fiar que trajo la herramienta
             import re
-            ids = re.findall(r'"id": "(F\d+)",\s*"name": "process\[4242\]\.user"', messages[-1]["content"])
+            # 0.1.2 (02-H3): el usuario de un proceso identifica, no prueba; lo que prueba es de qué paquete es
+            ids = re.findall(r'"id": "(F\d+)",\s*"name": "process\[4242\]\.(?:user|package)"',
+                             messages[-1]["content"])
             return final(evidence=ids + ["F3"])
         with mock.patch.object(tools, "_IMPL", {**tools._IMPL, "process": lambda a, c: [
                 ("process[4242].user", "www-data", "kernel"), ("process[4242].exe", "/usr/bin/python3",
-                                                                dossier.ATTACKER)]}):
+                                                                dossier.ATTACKER),
+                ("process[4242].package", "none", "package_db")]}):
             with mock.patch.object(operator, "_evident", lambda lead: False):   # lo ambiguo: en sombra (P0-3)
                 j, eng = self.judge([tool("process", pid=4242), final_citing_tool])
         self.assertEqual(len(eng.calls), 2)
@@ -201,7 +209,7 @@ class Certainty(unittest.TestCase):
         d = dossier.Dossier()
         d.add("detail", "x", dossier.ATTACKER)     # F1
         d.add("target.pid", 1, "kernel")           # F2
-        d.add("package.verified", True, "repo")    # F3
+        d.add("login.origin_known", False, "baseline")   # F3 (0.1.2, 02-H3: prueba de amenaza por su valor)
         return d
 
     def test_the_model_cannot_lift_it_alone(self):
@@ -247,7 +255,8 @@ class Execute(_Op):
         with mock.patch.object(response, "_execute_tier1", lambda f, cfg: done.append(f) or ("contenido", {"t": 1})), \
                 mock.patch.object(response, "_active_block", lambda fp, now=None: None), \
                 mock.patch.object(response, "record", lambda e: rec.append(e)):
-            j, _ = self.judge([final(evidence=["F5", "F6", "F7"])], cfg={"ai": {"shadow": False}})
+            # 0.1.2 (02-H3): F7 (la IP) identifica; F10 (la regla de Arx que la detectó) prueba
+            j, _ = self.judge([final(evidence=["F5", "F6", "F7", "F10"])], cfg={"ai": {"shadow": False}}, **SHELL)
             inc = self.incident()
             executed, out = operator.execute(j, inc["lead"][0], inc["lead"][1], {})
         self.assertTrue(executed)
@@ -257,7 +266,7 @@ class Execute(_Op):
 
     def test_in_shadow_nothing_ambiguous_runs(self):
         with mock.patch.object(operator, "_evident", lambda lead: False):
-            j, _ = self.judge([final(evidence=["F5", "F6", "F7"])])
+            j, _ = self.judge([final(evidence=["F5", "F6", "F7", "F10"])], **SHELL)
         inc = self.incident()
         with mock.patch.object(response, "_execute_tier1", lambda f, cfg: self.fail("no debía actuar")):
             self.assertEqual(operator.execute(j, inc["lead"][0], inc["lead"][1], {}), (False, ""))
@@ -265,7 +274,7 @@ class Execute(_Op):
 
     def test_an_evident_harm_does_not_wait_for_the_shadow(self):
         # P0-3: una reverse shell crítica es daño evidente (retiene el proceso): el operador actúa aunque esté en sombra
-        j, _ = self.judge([final(evidence=["F5", "F6", "F7"])])
+        j, _ = self.judge([final(evidence=["F5", "F6", "F7", "F10"])], **SHELL)
         self.assertTrue(j["evident"])
         self.assertFalse(j["shadow"])
         self.assertTrue(j["execute"])
@@ -331,7 +340,7 @@ class ReviewPhase2(_Op):
         from arx.ai import decisions
         f, _o = self.incident()["lead"]
         decisions.record_reverted(fingerprint.of(dict(f)), "undo", sev="crit")
-        j, _ = self.judge([final(evidence=["F7"])], cfg={"ai": {"shadow": False}})
+        j, _ = self.judge([final(evidence=["F7", "F10"])], cfg={"ai": {"shadow": False}}, **SHELL)
         self.assertEqual(j["decided"], "escalate")
         self.assertIn("revertiste", j["why_not"])
 
@@ -417,7 +426,7 @@ class SecurityReviewPhase2(_Op):
 
     def test_citing_the_same_fact_twice_counts_once(self):
         d = dossier.Dossier()
-        fid = d.add("process.user", "www-data", "kernel")
+        fid = d.add("harm_signals", ["escribe en /etc"], "kernel")   # 02-H3: un hecho que prueba (no la identidad)
         one = ver.certainty({"verdict": "threat", "confidence": 50, "evidence_used": [fid]}, "processes", "med", d)
         many = ver.certainty({"verdict": "threat", "confidence": 50, "evidence_used": [fid] * 8}, "processes",
                                  "med", d)
@@ -444,7 +453,7 @@ class Flood(_Op):
         from arx.modules import guard
         judged = []
 
-        def judge(incident, base, cfg, eng_factory=None, now=None):
+        def judge(incident, base, cfg, eng_factory=None, now=None, model_ok=True):
             judged.append(incident["sev"])
             return None
         batch = [({"kind": "listen_ports", "sev": "low", "detail": f"tcp {i} all", "fp_key": f"lp|{i}",

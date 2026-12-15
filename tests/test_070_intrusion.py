@@ -159,7 +159,8 @@ class TheDecoyIntrusion(Base):
         self.assertEqual(len(self.step([login()], at=5)), 1)
 
     def test_pending_decisions_of_the_contained_account_are_settled(self):
-        response._save_pending([{"id": response.fingerprint(crontab())[:6], "kind": "integrity", "sev": "high",
+        response._save_pending([{"id": response.fingerprint(crontab())[:6], "fp": response.fingerprint(crontab()),
+                                 "kind": "integrity", "sev": "high",   # 0.1.2: el pendiente lleva su huella entera
                                  "detail": "x", "target": crontab()["target"], "at": self.now.isoformat()},
                                 {"id": "zzzzzz", "kind": "integrity", "sev": "high", "detail": "otro",
                                  "target": {"file": "sudoers", "path": "/etc/sudoers"}, "at": self.now.isoformat()}])
@@ -581,7 +582,10 @@ class TheStory(Base):
         self.assertIn("parte de la historia de un ataque", text)
         extra = operator._story_extra(bot())
         self.assertEqual(extra["attack_story.score"][1], "arx")
-        self.assertTrue(all(v[1] == "attacker_writable" for k, v in extra.items() if k != "attack_story.score"))
+        # 0.1.2 (02-H3): la puntuación y si las REGLAS la confirman las dice Arx; cada paso, texto que pudo escribir otro
+        self.assertEqual(extra["attack_story.confirmed"][1], "arx")
+        self.assertTrue(all(v[1] == "attacker_writable" for k, v in extra.items()
+                            if k not in ("attack_story.score", "attack_story.confirmed")))
 
 
 class DownloadAndRun(unittest.TestCase):

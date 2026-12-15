@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker, { purge } from "../src/index.js";
-import { NOW, bodies, keypair, makeEnv, post, seal, call, request, wrapFor } from "./lib/helpers.mjs";
+import { NOW, bodies, keypair, makeEnv, post, publishPanels, seal, call, request, wrapFor } from "./lib/helpers.mjs";
 
 const H = 3600;
 const D = 86400;
@@ -29,6 +29,7 @@ test("purga: muestras > 72 h, informes y votos > 30 días, nodos sin latido > 90
     fresh, NOW - 73 * H);
   await at(env, "/network/v1/samples", bodies.sample(fresh, newCase, "22".repeat(32), wrapFor(fresh.pub), NOW - 71 * H),
     fresh, NOW - 71 * H);
+  publishPanels(env, { [oldCase]: [fresh.pub], [newCase]: [fresh.pub] });   // 0.1.2: solo vota el panel
   await at(env, "/network/v1/vote", bodies.vote(fresh, oldCase, NOW - 31 * D), fresh, NOW - 31 * D);
   await at(env, "/network/v1/vote", bodies.vote(fresh, newCase, NOW - D), fresh, NOW - D);
 

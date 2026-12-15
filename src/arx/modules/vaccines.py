@@ -22,7 +22,11 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
+import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -67,6 +71,27 @@ DECOY_MAX_DELEGATION_DAYS = 30
 DECOY_MAX_TTL_S = 72 * 3600
 DECOY_MAX_IPS = 50
 DECOY_MAX_HASHES = 200
+# Revisión 0.1.2, 02-H6 (NIST SP 800-57: limitar lo que puede hacer una llave delegada mientras su revocación viaja):
+# con la llave del NAS en malas manos, 20 vacunas × 50 IP cada 15 min se acumulaban hasta que llegara la retirada (24 h
+# por el canal revisado). Ahora: como mucho DECOY_MAX_PER_PACKAGE vacunas por paquete y DECOY_MAX_LIVE_IPS IP vivas del
+# canal en este host; y las revocaciones de la maestra viajan DENTRO de los paquetes delegados (`revocations`), con su
+# cadencia (15 min los señuelos, 30 la red), además de en el paquete revisado.
+DECOY_MAX_PER_PACKAGE = 5
+DECOY_MAX_LIVE_IPS = 500
+# 02-H7 (CWE-284): una vacuna no cubre una red mayor que esto (antes /16 y /32: un error o un compromiso de la maestra
+# bloqueaba de golpe a la red del administrador o a clientes enteros)
+MAX_PREFIX_V4 = 24
+MAX_PREFIX_V6 = 48
+# 02-H10 (CWE-1333): coste máximo de una regla (producto de las repeticiones posibles y de las alternativas: el
+# retroceso por posición de arranque en el peor caso) y como mucho dos cuantificadores grandes por regla. Tercera ronda
+# (revisor de seguridad): con 65 536, `\w{0,15}` cuatro veces seguido de `Q` tardaba 6 s sobre 20 KB; con 1024, lo
+# peor que pasa (dos `\w{0,31}`, diez `(?:a|a)`) son décimas sobre 20 KB, y el presupuesto de CPU frena el resto
+RULE_COST_MAX = 1 << 10
+RULE_BIG_QUANT = 16
+RULE_MAX_BIG = 2
+RULES_CPU_S = 20          # la comprobación de las reglas, en un subproceso con este CPU como mucho
+RULES_HIT_CPU_S = 5       # y las de un análisis fuera del hilo principal (donde `_time_budget` no actúa)
+RULES_MEM_MB = 512
 HOST_SWEEP_BUDGET_S = 5.0
 HOST_SWEEP_FILES = 200
 HOST_SWEEP_READ = 128 * 1024
@@ -74,7 +99,6 @@ HOST_BIN_DIRS = ("/usr/bin", "/usr/sbin")
 
 _ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
-_QUANT_RE = re.compile(r"\{(\d{1,4})(,(\d{1,4})?)?\}")
 
 
 def _path():
@@ -98,10 +122,13 @@ def _iso(dt: datetime) -> str:
 
 
 def _parse(s) -> datetime | None:
+    """07-#10: una fecha sin zona es UTC. Antes, un `expires` sin zona hacía TypeError al compararlo con la hora de
+    ahora (con zona) en cada barrido, y TODAS las vacunas quedaban inertes en silencio."""
     try:
-        return datetime.fromisoformat(str(s))
+        dt = datetime.fromisoformat(str(s))
     except ValueError:
         return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 # ── abrir el paquete: primero la firma, después todo lo demás ─────────────────
@@ -110,51 +137,172 @@ def open_feed(raw: bytes, pubkey: str) -> dict | None:
     return consensus.unseal(raw, pubkey)
 
 
+try:   # el analizador de `re` (3.11+: re._parser; 3.10: sre_parse)
+    from re import _constants as _sre_c
+    from re import _parser as _sre_parse
+except ImportError:   # pragma: no cover - Python 3.10
+    import sre_constants as _sre_c  # noqa: F401
+    import sre_parse as _sre_parse
+
+# lo que se puede repetir: UN carácter (literal, clase, «.»); repetir un grupo, una alternativa o otra repetición es lo
+# que da retroceso exponencial (`(a|ab){,30}`, `(?:a|a){,1024}`)
+_UNIT = {_sre_c.LITERAL, _sre_c.NOT_LITERAL, _sre_c.ANY, _sre_c.IN}
+_REPEATS = {_sre_c.MAX_REPEAT, _sre_c.MIN_REPEAT} | ({getattr(_sre_c, "POSSESSIVE_REPEAT")}
+                                                    if hasattr(_sre_c, "POSSESSIVE_REPEAT") else set())
+_FORBIDDEN = {_sre_c.GROUPREF, _sre_c.GROUPREF_EXISTS, _sre_c.ASSERT, _sre_c.ASSERT_NOT} | \
+    ({getattr(_sre_c, "ATOMIC_GROUP")} if hasattr(_sre_c, "ATOMIC_GROUP") else set())
+
+
+class _Unsafe(Exception):
+    pass
+
+
+def _walk(seq) -> tuple[int, int]:
+    """(coste, cuantificadores grandes) de un trozo del árbol: el producto de las repeticiones posibles de cada
+    repetición (de un solo carácter) y de las alternativas de cada rama. _Unsafe si algo no se puede acotar."""
+    cost, big = 1, 0
+    for op, av in seq:
+        if op in _REPEATS:
+            lo, hi, sub = av
+            if hi == _sre_c.MAXREPEAT:
+                raise _Unsafe(tr("unbounded quantifier"))
+            if hi > 1024:
+                raise _Unsafe(tr("quantifier too large"))
+            if not (len(sub) == 1 and sub[0][0] in _UNIT):
+                raise _Unsafe(tr("quantifier over a group"))
+            cost *= max(1, hi - lo + 1)
+            big += hi >= RULE_BIG_QUANT
+        elif op == _sre_c.SUBPATTERN:
+            c, b = _walk(av[-1])
+            cost, big = cost * c, big + b
+        elif op == _sre_c.BRANCH:
+            parts = [_walk(branch) for branch in av[1]]
+            cost, big = cost * sum(c for c, _b in parts), big + sum(b for _c, b in parts)
+        elif op in _FORBIDDEN:
+            raise _Unsafe(tr("construct not allowed"))
+        cost = min(cost, 1 << 62)
+    return cost, big
+
+
+def rule_cost(pattern: str) -> tuple[int, int]:
+    """(coste, cuantificadores grandes) de una regex sobre su ÁRBOL (el de `re`), no sobre su texto: así `{,n}` y
+    `{,}` son lo que son (revisor de seguridad: el escáner de texto los tomaba por literales). El coste es la cota del
+    retroceso por posición de arranque: `.{0,1024}` dos veces seguidas son 1 050 625 caminos, el ReDoS polinómico de
+    02-H10. _Unsafe si no se puede acotar (repetición sin tope, repetición de un grupo, referencias, aserciones)."""
+    return _walk(_sre_parse.parse(pattern))
+
+
 def _unsafe_regex(pattern: str) -> str | None:
-    """Por qué esta regex podría colgar a Arx. Estas reglas corren en el bucle de guardia sobre
-    ficheros que controla el atacante: solo cuantificadores acotados y nunca sobre un grupo."""
+    """Por qué esta regex podría colgar a Arx. Estas reglas corren en el bucle de guardia sobre ficheros que controla el
+    atacante: solo repeticiones acotadas de un solo carácter, sin referencias ni aserciones ni construcciones `(?…)`
+    (salvo `(?:`), y con un coste de retroceso acotado (`rule_cost`, sobre el árbol de `re`; 0.1.2, 02-H10)."""
     if len(pattern) > 500:
         return tr("too long")
-    i, in_class, after_group = 0, False, False
+    i, in_class = 0, False
     while i < len(pattern):
         c = pattern[i]
         if c == "\\":
             if pattern[i + 1:i + 2].isdigit():
                 return tr("backreference")
-            i, after_group = i + 2, False
+            i += 2
             continue
         if in_class:
             in_class = c != "]"
             i += 1
             continue
         if c == "[":
-            in_class, after_group = True, False
+            in_class = True
             i += 2 if pattern[i + 1:i + 2] in ("]", "^") else 1
             continue
-        if c in "*+":
-            return tr("unbounded quantifier")
         if c == "(" and pattern[i + 1:i + 2] == "?" and pattern[i + 2:i + 3] != ":":
             return tr("construct not allowed")
-        if c == "{" and (m := _QUANT_RE.match(pattern, i)):
-            if m.group(2) and not m.group(3):
-                return tr("unbounded quantifier")
-            if int(m.group(3) or m.group(1)) > 1024:
-                return tr("quantifier too large")
-            if after_group:
-                return tr("quantifier over a group")
-            i, after_group = m.end(), False
-            continue
-        if c == "?" and after_group:
-            return tr("quantifier over a group")
-        after_group = c == ")"
         i += 1
-    if in_class:
-        return tr("unclosed class")
     try:
         re.compile(pattern)
+        cost, big = rule_cost(pattern)
     except re.error as e:
         return tr("does not compile: {e}", e=e)
+    except _Unsafe as e:
+        return str(e)
+    except (RecursionError, OverflowError):
+        return tr("too long")
+    if big > RULE_MAX_BIG:
+        return tr("more than {n} large quantifiers (polynomial backtracking)", n=RULE_MAX_BIG)
+    if cost > RULE_COST_MAX:
+        return tr("too much backtracking (cost {cost} > {max})", cost=cost, max=RULE_COST_MAX)
     return None
+
+
+# ── las reglas, con un presupuesto de verdad (02-H10) ────────────────────────
+# El motor `re` atiende señales, pero `sandbox._time_budget` (SIGALRM) solo actúa en el hilo principal: la validación
+# de las vacunas corre en su hilo y el análisis que pide el operador IA en el del modelo, y ahí una regla lenta sobre un
+# fichero del atacante no tenía freno. Las reglas se prueban en un subproceso mínimo (sin importar Arx: solo `re`) que se
+# pone sus límites ANTES de leer nada: CPU, memoria, ficheros y descriptores. Si se agota, no hay veredicto.
+_RULES_CHILD = """
+import json, re, resource, sys
+cpu, mem = int(sys.argv[1]), int(sys.argv[2])
+for lim, val in ((resource.RLIMIT_CPU, (cpu, cpu + 1)), (getattr(resource, "RLIMIT_AS", None), (mem, mem)),
+                 (resource.RLIMIT_FSIZE, (0, 0)), (resource.RLIMIT_NOFILE, (16, 16)), (resource.RLIMIT_CORE, (0, 0))):
+    if lim is None:
+        continue
+    try:
+        resource.setrlimit(lim, val)
+    except (ValueError, OSError):
+        pass
+data = sys.stdin.buffer.read()
+head, _, body = data.partition(b"\\n")
+h = json.loads(head)
+texts, off = [], 0
+for n in h["sizes"]:
+    texts.append(body[off:off + n].decode("latin-1"))
+    off += n
+out = []
+for rx in h["rules"]:
+    p = re.compile(rx)
+    out.append([i for i, t in enumerate(texts) if p.search(t)])
+sys.stdout.write(json.dumps(out))
+"""
+
+
+BUDGET = "budget"   # lo que devuelve `match_isolated` cuando el subproceso agotó su CPU
+
+
+class RulesUnchecked(Exception):
+    """Las reglas de las vacunas no se pudieron comprobar sobre este fichero (su presupuesto se agotó, o el subproceso
+    no terminó): el análisis queda sin veredicto. Tercera ronda (S-H10, C-7): una regla de la maestra mal hecha que se
+    come el presupuesto no puede marcar «posible fichero trampa» a un fichero legítimo; ni puede salir «limpio»."""
+
+
+def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_CPU_S):
+    """Para cada regla, los índices de los textos donde casa. BUDGET si el subproceso agotó SU límite de CPU (SIGXCPU:
+    el hijo no atiende esa señal, así que muere con ella al llegar al límite blando). None si no terminó por otra cosa
+    (no arrancó, memoria, un SIGKILL del OOM killer o de otro, una salida rara): «sin veredicto», nunca «no casa»."""
+    if not patterns:
+        return []
+    head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
+    try:
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", _RULES_CHILD, str(int(cpu_s)),
+                            str(RULES_MEM_MB * 1024 * 1024)], input=head + b"\n" + b"".join(texts),
+                           capture_output=True, timeout=cpu_s * 5 + 10, cwd="/", env={}, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode == -signal.SIGXCPU:
+        return BUDGET
+    if r.returncode != 0:
+        return None
+    try:
+        out = json.loads(r.stdout[:1 << 20] or b"null")
+    except ValueError:
+        return None
+    if not (isinstance(out, list) and len(out) == len(patterns)
+            and all(isinstance(x, list) and all(type(i) is int and 0 <= i < len(texts) for i in x) for x in out)):
+        return None
+    return out
+
+
+def _budgeted_here() -> bool:
+    """¿Aquí actúa el presupuesto de `sandbox._time_budget` (el hilo principal, con SIGALRM)?"""
+    return threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGALRM")
 
 
 _samples_cache: dict[str, tuple] = {}
@@ -205,6 +353,20 @@ def _already_detected(sample: str) -> bool:
     return bool(sandbox._rule_hits(data, sample, sandbox.file_type(data), 0.0))
 
 
+# Los prefijos IPv6 que llevan una dirección IPv4 dentro (NAT64 64:ff9b::/96 y su uso local 64:ff9b:1::/48, IPv4
+# mapeada ::ffff:0:0/96): una /96 de ellos es TODO IPv4 en un host solo-IPv6 (revisor de seguridad). Ahí el límite es el
+# de IPv4: /24 de la dirección de dentro, es decir /120.
+_EMBEDS_V4 = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "::ffff:0:0/96"))
+
+
+def _too_broad(net) -> bool:
+    if net.version == 4:
+        return net.prefixlen < MAX_PREFIX_V4
+    if any(net.overlaps(e) for e in _EMBEDS_V4):
+        return net.prefixlen < 96 + MAX_PREFIX_V4
+    return net.prefixlen < MAX_PREFIX_V6
+
+
 def validate(v: dict, samples: list | None = None) -> tuple[str, str]:
     """(válida|insuficiente|hostil, razón). Nada de lo que dice la vacuna se ejecuta ni se obedece."""
     if not isinstance(v, dict) or not _ID_RE.fullmatch(str(v.get("id", ""))):
@@ -231,10 +393,12 @@ def validate(v: dict, samples: list | None = None) -> tuple[str, str]:
             return "hostile", tr("invalid IP: {ip}", ip=printable(ip))
         if not net.is_global:
             return "hostile", tr("points to a non-public network: {net}", net=net)
-        if net.prefixlen < (16 if net.version == 4 else 32):
+        if _too_broad(net):
             return "hostile", tr("network too broad: {net}", net=net)
     if not all(isinstance(h, str) and _SHA_RE.fullmatch(h) for h in hashes):
         return "hostile", tr("invalid sha256")
+    if v.get("expires") is not None and (not isinstance(v["expires"], str) or _parse(v["expires"]) is None):
+        return "hostile", tr("invalid expiry date")   # 07-#10: nunca una fecha que no se pueda comparar
     seen_new = False
     for rule in rules:
         if not (isinstance(rule, dict) and _ID_RE.fullmatch(str(rule.get("id", "")))
@@ -248,25 +412,40 @@ def validate(v: dict, samples: list | None = None) -> tuple[str, str]:
                 and all(isinstance(s, str) and len(s) <= MAX_SAMPLE for s in good + bad)):
             return "insufficient", tr("rule {id}: no proof (samples and negatives are missing)",
                                       id=rule['id'])
-        pattern = re.compile(rule["regex"])
-        if not all(pattern.search(s) for s in good):
-            return "insufficient", tr("rule {id}: does not detect its own samples", id=rule['id'])
-        if any(pattern.search(s) for s in bad):
-            return "insufficient", tr("rule {id}: fires on its negatives", id=rule['id'])
-        seen_new = seen_new or not all(_already_detected(s) for s in good)
-    if rules and not seen_new and not (ips or hashes):
-        return "insufficient", tr("adds nothing: what it proves was already detected without it")
     if samples is None and (rules or hashes):
         samples = _host_samples()
     known = {sha for _, _, sha in samples or []}
+    if rules:
+        # 02-H10: las reglas se prueban contra sus muestras, sus negativos y los binarios del host en un subproceso
+        # con límites: aquí no hay `_time_budget` (hilo de las vacunas) y el host tiene 25 MB de binarios
+        texts = [x.encode("latin-1", "replace") for r in rules for x in r["must_match"] + r["must_not_match"]]
+        texts += [data for _p, data, _s in samples or []]
+        hits = match_isolated([r["regex"] for r in rules], texts)
+        if hits == BUDGET:
+            return "insufficient", tr("its rules ran out of their time budget on this host")
+        if hits is None:
+            return "insufficient", tr("its rules could not be checked on this host")
+        off = 0
+        for rule, got in zip(rules, hits):
+            got = set(got)
+            ng, nb = len(rule["must_match"]), len(rule["must_not_match"])
+            if not all(off + k in got for k in range(ng)):
+                return "insufficient", tr("rule {id}: does not detect its own samples", id=rule['id'])
+            if any(off + ng + k in got for k in range(nb)):
+                return "insufficient", tr("rule {id}: fires on its negatives", id=rule['id'])
+            off += ng + nb
+            seen_new = seen_new or not all(_already_detected(s) for s in rule["must_match"])
+        if not seen_new and not (ips or hashes):
+            return "insufficient", tr("adds nothing: what it proves was already detected without it")
     if known.intersection(hashes):
         return "hostile", tr("flags a binary on this host as malicious")
-    for rule in rules:
-        pattern = re.compile(rule["regex"])
-        for path, data, _ in samples or []:
-            if pattern.search(data.decode("latin-1")):
+    if rules:
+        base = sum(len(r["must_match"]) + len(r["must_not_match"]) for r in rules)
+        for rule, got in zip(rules, hits):
+            host = sorted(i - base for i in got if i >= base)
+            if host:
                 return "insufficient", tr("rule {id}: matches {path} on this host",
-                                          id=rule['id'], path=printable(path))
+                                          id=rule['id'], path=printable(samples[host[0]][0]))
     return "valid", tr("passed local validation")
 
 
@@ -335,6 +514,9 @@ def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: 
         applied, disabled = st.setdefault("applied", {}), st.setdefault("disabled", {})
         rejected = st.setdefault("rejected", {})
         out = {"ok": True, "serial": serial, "applied": [], "rejected": [], "revoked": [], "waiting": []}
+        out["revoked"] += apply_revocations(feed.get("revocations"), key, st, now)   # 02-H6: la misma lista firmada
+        listed = [v for v in feed.get("revoked") or [] if isinstance(v, str) and _ID_RE.fullmatch(v)]
+        st["revoked_ids"] = sorted(set(st.get("revoked_ids") or []) | set(listed))   # también para los delegados
         for vid in feed.get("revoked") or []:
             if isinstance(vid, str) and applied.pop(vid, None) is not None:
                 out["revoked"].append(vid)
@@ -360,7 +542,7 @@ def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: 
             vid = str(v.get("id", "")) if isinstance(v, dict) else ""
             known = applied.get(vid) or {}
             version = v.get("version") if isinstance(v, dict) and type(v.get("version")) is int else 0
-            if vid in disabled or (known and known.get("version", 0) >= version):
+            if vid in disabled or vid in (st.get("revoked_ids") or []) or (known and known.get("version", 0) >= version):
                 continue
             if isinstance(v, dict) and type(v.get("rollout", 100)) is int and _host_bucket(vid) >= v.get("rollout", 100):
                 out["waiting"].append(vid)
@@ -414,6 +596,60 @@ def _delegated(outer: dict, master: str, st: dict, now: datetime, kind: str, key
     return d, ""
 
 
+# 0.1.2, tercera ronda (02-H6): estos topes solo acotan la memoria. El productor compacta la lista (lo que ya no puede
+# volver a valer sale de ella, tools/vaccines/feed.py) y nunca firma más de 64 llaves o 2000 ids; aquí se admite mucho
+# más, para que una lista algo más larga nunca deje sin aplicar una revocación nueva (rechazarla entera falla abierto)
+REVOCATIONS_MAX_KEYS = 1024
+REVOCATIONS_MAX_IDS = 20000
+
+
+def apply_revocations(sealed, master: str, st: dict, now: datetime) -> list[str]:
+    """02-H6: las revocaciones vigentes que firmó la MAESTRA, vengan en el paquete que vengan (señuelos, red o el
+    revisado). {kind: "revocations", serial, issued, decoy_revoked: [llaves], network_revoked: [llaves], revoked:
+    [ids de vacuna]}: la lista entera de lo retirado (es acumulativa: una llave retirada no vuelve). Serial creciente
+    (repetir una vieja no hace nada) y nunca del futuro. Quita lo aplicado con esas llaves o ids y devuelve sus ids.
+    Sin cambios en el estado si no hay nada nuevo. La firma de la maestra es la única que vale aquí: una llave
+    delegada no puede retirar ni des-retirar nada."""
+    if not sealed or not master:
+        return []
+    r = consensus.unseal(sealed, master)
+    if r is None or r.get("kind") != "revocations" or type(r.get("serial")) is not int:
+        return []
+    issued = consensus._parse(r.get("issued"))
+    if issued is None or issued > now + timedelta(seconds=consensus.CLOCK_SKEW_S) \
+            or r["serial"] <= st.get("revocations_serial", 0):
+        return []
+
+    def items(field, rx, cap):
+        """La lista entera, o None si no tiene forma o pasa del tope: nunca se corta (revisor de seguridad: cortar
+        por orden alfabético dejaba fuera justo lo que el atacante ordenara al final)."""
+        v = r.get(field, [])
+        if not isinstance(v, list) or len(v) > cap or not all(isinstance(x, str) and rx.fullmatch(x) for x in v):
+            return None
+        return v
+    decoy, network = items("decoy_revoked", _SHA_RE, REVOCATIONS_MAX_KEYS), items("network_revoked", _SHA_RE,
+                                                                                  REVOCATIONS_MAX_KEYS)
+    ids = items("revoked", _ID_RE, REVOCATIONS_MAX_IDS)
+    if decoy is None or network is None or ids is None:
+        response.record({"kind": "vaccine_rejected", "sev": "high",
+                         "detail": tr("revocation list rejected: malformed or larger than allowed")})
+        return []
+    # lo retirado se guarda (llaves e ids): quien llama guarda el estado ANTES de cualquier otra comprobación, para que
+    # un paquete rechazado después no la deje sin efecto (revisor de corrección)
+    st["revocations_serial"] = r["serial"]
+    st["decoy_revoked"] = sorted(set(st.get("decoy_revoked") or []) | set(decoy))
+    st["network_revoked"] = sorted(set(st.get("network_revoked") or []) | set(network))
+    st["revoked_ids"] = sorted(set(st.get("revoked_ids") or []) | set(ids))
+    applied = st.setdefault("applied", {})
+    gone = [vid for vid, a in applied.items()
+            if vid in ids or (a.get("channel") == "decoy" and a.get("key") in decoy)
+            or (a.get("channel") == "network" and a.get("key") in network)]
+    for vid in gone:
+        del applied[vid]
+        response.record({"kind": "vaccine_revoked", "detail": tr("vaccine {vid} withdrawn by ASL", vid=printable(vid))})
+    return gone
+
+
 def network_settings(cfg: dict | None) -> dict:
     n = (cfg or {}).get("network") if isinstance((cfg or {}).get("network"), dict) else {}
     net = n.get("net") if n.get("net") in ("prod", "lab") else "prod"
@@ -463,7 +699,13 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
                                                                "same", name=type(e).__name__)}
     with config.locked("vaccines"):
         st = _load()
-        d, why = _delegated(outer if isinstance(outer, dict) else {}, master, st, now, "network-delegation",
+        outer = outer if isinstance(outer, dict) else {}
+        before = st.get("revocations_serial")
+        apply_revocations(outer.get("revocations"), master, st, now)   # 02-H6: antes que nada
+        if st.get("revocations_serial") != before:
+            _save(st)
+            _reset_index()
+        d, why = _delegated(outer, master, st, now, "network-delegation",
                             "network_key", "network_revoked", "network_delegation_serial",
                             NETWORK_MAX_DELEGATION_DAYS, tr("network key revoked by ASL"))
         if d and d.get("net") != s["net"]:   # una delegación de laboratorio nunca vale en prod (ni al revés)
@@ -517,7 +759,8 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
                     out["withdrawn"].append(vid)
                 keep.discard(vid)
                 continue
-            if vid in disabled or (vid in applied and applied[vid].get("expires") == v["expires"]):
+            if vid in disabled or vid in (st.get("revoked_ids") or []) or \
+                    (vid in applied and applied[vid].get("expires") == v["expires"]):
                 continue
             if consensus._parse(v["expires"]) <= now:
                 continue
@@ -576,6 +819,17 @@ def _legit_sources() -> tuple[set[str], list]:
     return ips, nets
 
 
+def _is_legit(ip: str, legit: tuple[set[str], list]) -> bool:
+    try:
+        addr = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return False
+    ips, nets = legit
+    if addr.version == 6 and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return str(addr) in ips or any(addr.version == n.version and addr in n for n in nets)
+
+
 def _decoy_problem(v: dict) -> str | None:
     if not isinstance(v, dict) or not str(v.get("id", "")).startswith("decoy."):
         return tr("unexpected structure")
@@ -620,7 +874,13 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
                                                                "same", name=type(e).__name__)}
     with config.locked("vaccines"):
         st = _load()
-        d, why = _decoy_delegation(outer if isinstance(outer, dict) else {}, master, st, now)
+        outer = outer if isinstance(outer, dict) else {}
+        before = st.get("revocations_serial")
+        apply_revocations(outer.get("revocations"), master, st, now)   # 02-H6: antes que nada
+        if st.get("revocations_serial") != before:   # se guarda YA: un rechazo después no la deshace
+            _save(st)
+            _reset_index()
+        d, why = _decoy_delegation(outer, master, st, now)
         feed = consensus.unseal(outer.get("feed") or {}, d["decoy_key"]) if d else None
         if d and (feed is None or feed.get("kind") != "decoy-feed"):
             why = tr("invalid signature: discarded unopened")
@@ -629,6 +889,11 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
                              "detail": tr("decoy channel package rejected: {why}", why=why)})
             return {"ok": False, "reason": why}
         serial, issued = feed.get("serial"), consensus._parse(feed.get("issued"))
+        if issued is not None and issued > now + timedelta(seconds=consensus.CLOCK_SKEW_S):
+            # 02-H6 (revisor de seguridad): un paquete «del futuro» alargaba la cota de 72 h tanto como quisiera la llave
+            response.record({"kind": "vaccine_rejected", "sev": "high",
+                             "detail": tr("decoy channel package issued in the future: rejected")})
+            return {"ok": False, "reason": tr("decoy channel package issued in the future: rejected")}
         if type(serial) is not int or serial < st.get("decoy_serial", 0) or issued is None:
             response.record({"kind": "vaccine_rejected", "sev": "high",
                              "detail": tr("old package (serial {serial} < {serial2}): possible "
@@ -639,20 +904,29 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
             return out   # el mismo de antes, o uno viejo que nadie renovó: nada nuevo
         applied, disabled = st.setdefault("applied", {}), st.setdefault("disabled", {})
         legit_ips, legit_nets = _legit_sources()
-        limit = issued + timedelta(seconds=DECOY_MAX_TTL_S)
+        limit = min(issued, now) + timedelta(seconds=DECOY_MAX_TTL_S)
         samples = None
-        for v in (feed.get("vaccines") if isinstance(feed.get("vaccines"), list) else [])[:MAX_NEW_PER_UPDATE]:
+        offered = feed.get("vaccines") if isinstance(feed.get("vaccines"), list) else []
+        if len(offered) > DECOY_MAX_PER_PACKAGE:   # 02-H6: un paquete trae como mucho 5; lo demás, ni se mira
+            response.record({"kind": "vaccine_rejected", "sev": "high",
+                             "detail": tr("decoy channel package with {n} vaccines: only the first {m} are read",
+                                          n=len(offered), m=DECOY_MAX_PER_PACKAGE)})
+        for v in offered[:DECOY_MAX_PER_PACKAGE]:
             problem = _decoy_problem(v)
             vid = printable(str((v or {}).get("id", "?")))[:64] if isinstance(v, dict) else "?"
-            if not problem and vid in disabled:
-                continue
+            if not problem and (vid in disabled or vid in (st.get("revoked_ids") or [])):
+                continue   # retirada por la maestra: el mismo paquete no la vuelve a aplicar
             if not problem:
                 iocs = dict(v.get("iocs") or {})
                 keep = []
+                room = DECOY_MAX_LIVE_IPS - _live_decoy_ips(applied, now, but=vid)
                 for ip in iocs.get("ips") or []:
                     addr = ipaddress.ip_address(str(ipaddress.ip_network(str(ip), strict=False).network_address))
                     if str(addr) in legit_ips or any(addr.version == n.version and addr in n for n in legit_nets):
                         out["skipped_ips"].append(str(addr))   # legítima AQUÍ: un señuelo no la bloquea en este host
+                        continue
+                    if len(keep) >= room:   # 02-H6: el canal no pasa de DECOY_MAX_LIVE_IPS IP vivas en este host
+                        out.setdefault("over_cap", []).append(str(addr))
                         continue
                     keep.append(str(addr))
                 v = {**v, "iocs": {**iocs, "ips": keep}}
@@ -674,6 +948,10 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
                             "iocs": v["iocs"], "rules": [], "expires": _iso(min(exp, limit) if exp else limit),
                             "applied_at": _iso(now), "channel": "decoy", "key": d["decoy_key"]}
             out["applied"].append(vid)
+        if out.get("over_cap"):
+            response.record({"kind": "vaccine_rejected", "sev": "high",
+                             "detail": tr("decoy channel: {n} address(es) left out, the channel already has {m} live "
+                                          "on this host", n=len(out["over_cap"]), m=DECOY_MAX_LIVE_IPS)})
         if out["applied"]:
             response.record({"kind": "vaccine_applied", "detail": tr("decoy channel: {n} vaccine(s) applied ({ids})",
                                                                      n=len(out["applied"]),
@@ -684,6 +962,19 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
     return out
 
 
+def _live_decoy_ips(applied: dict, now: datetime, but: str | None = None) -> int:
+    """IP vivas (sin caducar) del canal de los señuelos en este host, sin contar la vacuna `but` (la que se renueva)."""
+    n = 0
+    for vid, a in applied.items():
+        if vid == but or not isinstance(a, dict) or a.get("channel") != "decoy":
+            continue
+        exp = _parse(a.get("expires")) if a.get("expires") else None
+        if exp is not None and exp <= now:
+            continue
+        n += len((a.get("iocs") or {}).get("ips") or [])
+    return n
+
+
 def decoy_due(now: datetime | None = None) -> bool:
     if not ASL_PUBKEY:   # canal cerrado: ni un hilo por barrido para nada
         return False
@@ -691,19 +982,47 @@ def decoy_due(now: datetime | None = None) -> bool:
     return last is None or ((now or _now()) - last).total_seconds() >= DECOY_EVERY_S
 
 
+_running = threading.Event()
+_run_lock = threading.Lock()   # la guarda de verdad: tomar el cerrojo es atómico; comprobar y marcar el Event, no
+
+
 def update_safely() -> None:
-    """Para el hilo de guardia: nada de esto puede tumbar la defensa local."""
-    steps = [update] if due() else []
-    if network_due():
-        steps.append(update_network)
-    if decoy_due():
-        steps.append(update_decoy)
-    for step in steps:
-        try:
-            step()
-        except Exception as e:
-            response.record({"kind": "vaccine_error", "detail": tr("vaccine update failed ({name})",
-                                                                   name=type(e).__name__)})
+    """Para el hilo de guardia: nada de esto puede tumbar la defensa local. Revisión 0.1.2, 04-M10: nunca dos a la vez
+    (el guardián lanza un hilo por barrido mientras toque, y una red lenta los solapaba: descargas y escrituras
+    concurrentes del mismo estado), y lo que falla queda marcado como comprobado (si no, se reintentaba cada barrido)."""
+    if not _run_lock.acquire(blocking=False):
+        return
+    _running.set()
+    try:
+        steps = [(update, "last_check")] if due() else []
+        if network_due():
+            steps.append((update_network, "network_last_check"))
+        if decoy_due():
+            steps.append((update_decoy, "decoy_last_check"))
+        for step, key in steps:
+            try:
+                step()
+            except Exception as e:
+                _mark_checked(key)
+                response.record({"kind": "vaccine_error", "detail": tr("vaccine update failed ({name})",
+                                                                       name=type(e).__name__)})
+    finally:
+        _running.clear()
+        _run_lock.release()
+
+
+def _mark_checked(key: str) -> None:
+    try:
+        with config.locked("vaccines"):
+            st = _load()
+            st[key] = _iso(_now())
+            _save(st)
+    except Exception:  # noqa: BLE001 - sin poder anotarlo, se reintenta: nunca tumba el hilo
+        pass
+
+
+def running() -> bool:
+    return _running.is_set()
 
 
 def due(now: datetime | None = None) -> bool:
@@ -731,21 +1050,36 @@ def _active() -> dict:
         return _index["data"]
     ips, nets, sha, rules = {}, [], {}, []
     now = _now()
-    for vid, v in (_load().get("applied") or {}).items():
-        exp = _parse(v.get("expires")) if v.get("expires") else None
-        if exp and exp <= now:
+    st = _load()
+    retired = set(st.get("revoked_ids") or [])
+    for vid, v in (st.get("applied") or {}).items():
+        if vid in retired:
             continue
-        iocs = v.get("iocs") or {}
-        for raw in iocs.get("ips") or []:
-            net = ipaddress.ip_network(str(raw), strict=False)
-            if net.num_addresses == 1:
-                ips[str(net.network_address)] = vid
-            else:
-                nets.append((net, vid))
+        try:   # 07-#10: una vacuna dañada se salta; no deja inertes a las demás
+            exp = _parse(v.get("expires")) if v.get("expires") else None
+            if exp and exp <= now:
+                continue
+            iocs = v.get("iocs") or {}
+            v_ips, v_nets, v_rules = {}, [], []
+            for raw in iocs.get("ips") or []:
+                net = ipaddress.ip_network(str(raw), strict=False)
+                if _too_broad(net):
+                    continue   # aplicada con la versión de antes (/16, /32): al actualizar, ya no cuenta
+                if net.num_addresses == 1:
+                    v_ips[str(net.network_address)] = vid
+                else:
+                    v_nets.append((net, vid))
+            for r in v.get("rules") or []:
+                if _unsafe_regex(r["regex"]):
+                    continue   # aplicada con la cota de antes (65 536): al actualizar, esa regla ya no cuenta
+                v_rules.append((re.compile(r["regex"]), r, vid))
+        except (TypeError, ValueError, AttributeError, KeyError, re.error):
+            continue
+        ips.update(v_ips)
+        nets += v_nets
+        rules += v_rules
         for h in iocs.get("sha256") or []:
             sha[h] = vid
-        for r in v.get("rules") or []:
-            rules.append((re.compile(r["regex"]), r, vid))
     data = {"ips": ips, "nets": nets, "sha": sha, "rules": rules}
     _index.update(mtime=mtime, data=data)
     return data
@@ -769,10 +1103,26 @@ def static_hits(text: str, sha256: str) -> list[dict]:
         vid = active["sha"][sha256]
         hits.append({"rule": f"vaccine-{vid}", "sev": "malicious", "vaccine": vid,
                      "why": tr("its sha256 is that of a known sample (vaccine {vid})", vid=vid)})
-    for pattern, rule, vid in active["rules"]:
-        if pattern.search(text):
-            hits.append({"rule": f"vaccine-{vid}-{rule['id']}", "sev": rule["verdict"], "vaccine": vid,
-                         "why": tr("rule of vaccine {vid}: {v}", vid=vid, v=printable(rule['id']))})
+    if not active["rules"]:
+        return hits
+    if _budgeted_here():
+        from arx.modules import sandbox
+        try:
+            matched = [i for i, (pattern, _r, _v) in enumerate(active["rules"]) if pattern.search(text)]
+        except sandbox._BudgetExceeded:   # el presupuesto se agotó DENTRO de una regla de vacuna: sin veredicto
+            raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file")) from None
+    else:   # 02-H10: fuera del hilo principal, con presupuesto de verdad
+        got = match_isolated([r["regex"] for _p, r, _v in active["rules"]], [text.encode("latin-1", "replace")],
+                             cpu_s=RULES_HIT_CPU_S)
+        if got == BUDGET:
+            raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file"))
+        if got is None:
+            raise RulesUnchecked(tr("the vaccine rules could not be checked on this file"))
+        matched = [i for i, x in enumerate(got) if x]
+    for i in matched:
+        _pattern, rule, vid = active["rules"][i]
+        hits.append({"rule": f"vaccine-{vid}-{rule['id']}", "sev": rule["verdict"], "vaccine": vid,
+                     "why": tr("rule of vaccine {vid}: {v}", vid=vid, v=printable(rule['id']))})
     return hits
 
 
@@ -784,13 +1134,18 @@ def findings(known=()) -> list[dict]:
     seen = {c.get("remote_ip") for c in recon.collect_connections() if c.get("state") == "ESTABLISHED"}
     seen |= set(sensors._scan_from_nft() or {})
     own = recon.local_ips()
-    out = []
+    out, legit = [], None
     for ip in sorted(i for i in seen if i and i not in own and i not in known):
         vid = _vaccine_for_ip(ip, active)
+        if vid and legit is None:
+            legit = _legit_sources()
+        if vid and _is_legit(ip, legit):
+            continue   # 02-H7: nunca contra lo que este host tiene por legítimo, venga del canal que venga
         if vid:
             out.append({"sev": "high", "kind": "intel_ip", "detail": tr("IP flagged by vaccine {vid}: {ip}",
                                                                         vid=vid, ip=ip),
-                        "why": tr("another Arx saw it attack and ASL reviewed it"), "target": {"ip": ip},
+                        "why": tr("another Arx saw it attack and ASL reviewed it"),
+                        "target": {"ip": ip, "rule": "vaccine"},   # 02-H3: la prueba que el operador puede citar
                         "set": "intel_allow", "item": ip, "vaccine": vid, "fp_key": f"intel_ip|{ip}"})
     return out
 

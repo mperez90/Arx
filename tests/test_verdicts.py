@@ -351,7 +351,7 @@ class GuardFlowTests(_Base):
         """Motor real con la grabación inyectada, sin presupuesto ni red, y el análisis de la persona fijo."""
         cfg = self.cfg(*providers)
         real = self.engine.Engine
-        patches = [mock.patch.object(self.g.engine, "Engine", lambda c: real(c, post=wire)),
+        patches = [mock.patch.object(self.g.engine, "Engine", lambda c, **k: real(c, post=wire, **k)),
                    mock.patch.object(self.g, "build_dossier", lambda new, base: {"new_findings": [
                        {"id": o.get("fp"), "type": f.get("kind"), "detail": f.get("detail")} for f, o in new]})]
         for p in patches:
@@ -387,7 +387,7 @@ class GuardFlowTests(_Base):
         asked = payload["messages"][-1]["content"]
         self.assertIn(FP, asked)
         self.assertIn("manipulation", asked)
-        self.assertIn("<telemetry>", asked)
+        self.assertRegex(asked, r"<telemetry-[0-9a-f]{16}>")   # 0.1.2: con un sufijo aleatorio por petición
         self.assertIn("UNTRUSTED DATA", payload["messages"][0]["content"])
 
     def test_a_batch_without_logins_asks_the_model_for_no_verdict(self):

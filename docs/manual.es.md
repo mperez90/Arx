@@ -425,14 +425,19 @@ sin necesidad de ponerlo.
 4) Aprendizaje y motor
    Días mínimos de aprendizaje antes de que Arx selle la línea base por sí solo [3]:
    Tope blando diario del operador IA, en tokens (0 = sin tope; por encima solo lo alto y crítico va al modelo) [0]:
+   Tope DURO diario del operador IA, en USD (también se para en 2000000 tokens; el último 20 % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue) [2]:
    Modo sombra para lo ambiguo: el operador IA anota lo que haría hasta que su precisión medida le permita actuar (lo que es claramente daño lo decide desde el principio) (s/n) [y]:
 ```
 
 Los días mínimos son cuánto sigue aprendiendo `arx learn --auto` antes de poder sellar solo (además espera a que
 la línea base madure, sección 5.3); `--days` lo cambia para una vez. Al modelo solo se le pregunta cuando aparece
-algo nuevo. El tope de verdad del gasto es el límite que pongas en tu proveedor a una clave solo para Arx; el tope
-blando deja lo bajo y lo medio fuera del modelo cuando se alcanza, y lo crítico va siempre. El modo sombra se
-explica en la sección 7.9.
+algo nuevo. El tope blando deja lo bajo y lo medio fuera del modelo cuando se alcanza. El **tope duro** (2 USD al día
+por defecto, y también 2 millones de tokens y 400 consultas) es un techo para cada consulta al modelo: al alcanzarlo,
+ese día no sale nada más y la defensa determinista sigue igual. Su último 20 % se guarda para los incidentes
+críticos. No se puede quitar, solo subir (`arx config set ai.daily_usd 5`). La pregunta va en USD solo si Arx conoce
+el precio de tus modelos (Kimi, o los tuyos en `ai.prices`); si no, va en tokens, porque entonces el que manda es el de
+tokens. Una clave solo para Arx con límite de gasto en tu proveedor sigue siendo buena idea. El modo sombra se explica
+en la sección 7.9.
 
 **Paso 5: licencia.**
 
@@ -523,7 +528,7 @@ echo "$ARX_KEY" | sudo arx setup --answers respuestas.json --word-stdin   # o su
 
 Claves: `lang`, `admin_name`, `admin_display`, `admin_key`, `admin_enroll_file`, `openai_key`/`anthropic_key`/`kimi_key`
 y sus `*_model`, `scope`, `out_of_bounds`,
-`baseline_days`, `ai_soft_budget_tokens`, `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
+`baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (o `ai_daily_tokens` sin precio conocido), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = una clave nueva de 6 dígitos), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (unirse a la red de Arx), `vulns` (la revisión diaria de vulnerabilidades),
 `review_now` (la revisión de seguridad con tu modelo), `start_now` (el triaje y el servicio, ya). El tope diario de
@@ -946,11 +951,33 @@ añades sigue yendo primero; los demás son el respaldo, en el orden en que los 
 con un límite de gasto mensual en el proveedor. Sin ninguna clave Arx defiende exactamente igual: el modelo suma
 criterio por encima, nunca es lo que para un ataque.
 
+Un modelo tuyo (Ollama, LM Studio, llama.cpp: el proveedor `local`, con su dirección en `local_url`) se usa por http en
+claro solo en este mismo servidor (loopback, o una de las direcciones del propio servidor, como el puente de Docker).
+En otra máquina necesita https; por http en claro allí, solo con `ai.local_insecure_http: true`, porque quien esté en
+medio lee lo que ve el modelo y puede escribir sus veredictos. Desde 0.1.2, si no, Arx no lo usa, y lo dice (`arx
+doctor` y el aviso de «sin proveedor que conteste», con el arreglo). Las respuestas tienen un tope de 8 MiB y de tiempo
+total, y nunca se sigue una redirección.
+
 Con un modelo configurado, el operador investiga cada incidente nuevo con comprobaciones de solo lectura (árbol de
 procesos, conexiones, fichero y paquete, sesiones, accesos, historial) y da un veredicto. La **certeza la calcula el
 código** con lo que prueba la detección y los hechos de fiar que cita el modelo; la confianza del propio modelo pesa
-poco, y lo que un atacante puede escribir (nombres, rutas, líneas de registro) nunca la sube. Aflojar cualquier cosa
-exige evidencia de fiar.
+un 10 %, y lo que un atacante puede escribir (nombres, rutas, líneas de registro) nunca la sube. Un hecho solo cuenta
+si trata del propio proceso, programa, fichero, cuenta o dirección del incidente, y si su valor apunta en la dirección
+del veredicto: señales de daño, sin paquete o con el paquete alterado, un análisis estático sospechoso de ese mismo
+fichero, sus propias conexiones salientes a una dirección de vacuna o de mala reputación o fuera del perfil de salida
+aprendido de su servicio (solo en un proceso que no atiende peticiones: un webhook o un SSRF podrían abrirlas), una
+historia de ataque que confirmaron las reglas, la regla con que lo vio el sensor y, en un cambio de un fichero vigilado,
+quién lo hizo según auditd (o que nadie pudo verlo con auditd ciego). Saber quién es algo (su pid, su uid o su
+dirección) no prueba nada, ni tener conexiones o una cuenta que nunca entra. El incidente trata de su líder: lo que hizo otro de sus
+miembros no cuenta contra él. Cada clase de prueba cuenta una vez, y la que va en contra del veredicto baja la certeza
+aunque el modelo no la cite; un análisis estático que no encontró nada, o un paquete intacto detrás de una reverse
+shell, un minero o un ptrace (también usan programas empaquetados) o en un fichero de configuración, nunca la bajan.
+Aflojar cualquier cosa exige evidencia de fiar. Ante un acceso nuevo de gravedad alta, el operador puede como mucho
+bloquear el origen por su cuenta; bloquear la cuenta queda para un acceso crítico, o para la historia de ataque, que la
+contiene ella misma cuando las reglas la confirman.
+
+Cuando el operador no actúa por su cuenta, el aviso dice por qué, qué propone y cómo autorizarlo (`arx authorize ai…`,
+y un botón que pide tu código).
 
 Niveles, por gravedad: **0** explica · **1** consulta (propone y tú autorizas) · **2** reversible (contener,
 bloquear el origen, soltar lo que contuvo) · **3** operador (además cuarentena, restaurar y bloquear una cuenta en
@@ -992,8 +1019,25 @@ Los precios de Kimi vienen medidos contra el saldo de una cuenta real (USD por m
 `kimi-k3.1-pro` 2/10 y 0,20 la entrada de caché, `kimi-k3.1-pro-highspeed` 4/20, `kimi-k3` 3/15, medidos el
 2026-12-09; `arx ai spend` enseña la fecha); los tuyos en `ai.prices` mandan siempre (`{"kimi-*": [2, 10, 0.2]}`:
 entrada, salida y, si quieres, entrada de caché). Para otros modelos, ponlos en `ai.prices` para ver dinero. Un tope
-blando diario en `ai.soft_budget_usd` o `ai.soft_budget_tokens`: por encima, lo bajo y lo medio no va al modelo; lo
-alto y crítico, siempre. Usa una clave solo para Arx con límite de gasto en tu proveedor. Opcional: `ai.models.triage`
+blando diario en `ai.soft_budget_usd` o `ai.soft_budget_tokens`: por encima, lo bajo y lo medio no va al modelo.
+
+**Tope duro.** Cada consulta a un proveedor, venga de donde venga (incidentes, cazas, pendientes, el chat,
+revisiones), cuenta contra un único tope duro diario: `ai.daily_usd` (2 por defecto, para los modelos con precio
+conocido), `ai.daily_tokens` (2 millones) y `ai.daily_calls` (400). El último `ai.critical_reserve` (20 %) de cada uno
+queda para los incidentes críticos. Al alcanzarlo, la consulta no sale y la defensa sigue; Arx lo dice una vez al día
+(aviso e incidente `ai_budget_exhausted`), dice qué medida se agotó y qué ajuste la sube, y lo vuelve a decir cuando
+se gasta también la reserva de lo crítico; `arx ai spend`, `arx ai` y `arx doctor` enseñan lo gastado hoy frente al
+tope. Sin precio conocido de tus modelos, el tope que manda es el de tokens, y lo dicen. Lo que clasifica lo bajo y lo
+medio puede usar como mucho el 30 % del día; un pendiente, por antiguo y crítico que sea, nunca usa la reserva; la
+segunda opinión de un incidente crítico, sí. Además, como mucho `ai.serious_per_batch` (3) incidentes altos o críticos
+de un lote van al operador (los más graves primero; los veredictos que puede reutilizar no cuentan; el resto se avisan
+sin él, con la respuesta de siempre de Arx, y el aviso dice qué tope saltó), como mucho `ai.steps_per_hour` (60)
+consultas del operador por hora (el 30 % para lo bajo y lo medio) y tres juicios por tipo de incidente crítico y
+cuenta por hora (los siguientes te llegan a ti citando el incidente anterior, sin modelo; la defensa determinista actúa
+como siempre). Un veredicto solo se reutiliza para el mismo comportamiento, y el aviso lo dice. Con un tope alcanzado
+se sigue reutilizando un veredicto ya dado. Cuando se gasta el 30 % de lo bajo y lo medio, una entrada de gravedad baja
+lo dice: lo grave y lo crítico siguen yendo al modelo. Quien provoca alertas para gastar tu clave se topa con estos límites; el aviso de
+gasto inusual lo dice. Usa también una clave solo para Arx con límite de gasto en tu proveedor. Opcional: `ai.models.triage`
 y `ai.models.decision` (un modelo barato para clasificar y uno fuerte para decidir) y `ai.anonymize` (las cuentas, el
 nombre del servidor y las IP internas salen como fichas). Con `ai.deliberation: true`, lo alto y lo crítico pasa
 también por un segundo modelo (de otro proveedor si configuraste otro; `ai.models.second` elige su modelo), con el
@@ -1011,7 +1055,13 @@ código; el modelo solo elige. Las reglas las impone el código, diga lo que dig
 - **Legítimo** (aceptar un cambio como normal): solo para un cambio en un fichero vigilado cuyo autor verificó el
   código. auditd dice qué sesión lo escribió, esa sesión la abrió sshd (o la consola), la cuenta no está en ninguna
   intrusión y el origen ya está en tu línea base. Aun así pide un veredicto benigno, confianza del modelo ≥ 80 y tres
-  hechos de fiar citados (uno sobre el autor). Un acceso nuevo o un programa nuevo nunca los acepta la IA.
+  hechos de fiar citados (uno sobre el autor). Un acceso nuevo o un programa nuevo nunca los acepta la IA. **Tampoco un
+  fichero que da acceso, privilegios o persistencia**: la IA solo puede aceptar cambios en `/etc/hosts`; cualquier otro
+  grupo vigilado (sudoers, PAM, la configuración de SSH y cualquier `authorized_keys`, passwd/shadow/group, cron,
+  unidades de systemd, `ld.so.preload`, los ficheros de arranque de la shell de cualquier cuenta, fuentes, llaves y
+  plugins de paquetes, reglas de auditoría…) solo lo aceptas tú. El informe lo dice, y quién hizo el cambio tal como lo
+  verificó el código (cuenta, origen, sesión de auditoría); cuando la IA no podría hacer otra cosa que dejártelo, ni
+  se consulta al modelo.
 - **Endurecer** (ejecutar un bloqueo pendiente, hacer permanente un bloqueo): pide amenaza o sospecha, certeza ≥ 70 y
   que no sea nada protegido.
 - **Amputar** (ejecutar un pendiente que puede afectar al servidor: restaurar un fichero, cuarentena, bloquear una
@@ -1101,13 +1151,20 @@ Las claves:
 | Clave | Valores | Por defecto | Qué hace |
 |---|---|---|---|
 | `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor y las IP internas van al modelo como marcadores |
+| `ai.critical_reserve` | 0–0.9 | 0.2 | parte de cada tope diario que solo pueden usar los incidentes críticos |
+| `ai.daily_calls` | 10–1000000 | 400 | el mismo tope duro en consultas al modelo al día |
+| `ai.daily_tokens` | 10000–1000000000000 | 2000000 | el mismo tope duro en tokens al día (todos los modelos, también los que no tienen precio) |
+| `ai.daily_usd` | 0.01–100000 | 2 | tope duro diario del operador IA en USD (modelos con precio conocido); la última parte se guarda para lo crítico |
 | `ai.deliberation` | true / false | false | lo alto y crítico va también a un segundo modelo; si no coinciden, se te pregunta |
+| `ai.local_insecure_http` | true / false | false | permitir el modelo local en otra máquina por http en claro (quien esté en medio lee y escribe lo que el modelo ve y dice) |
 | `ai.max_actions_per_hour` | 0–100 | 10 | como mucho, cuántas acciones automáticas del operador IA por hora |
 | `ai.pending` | auto / shadow / off | auto | la IA decide lo que lleva horas esperándote (auto), solo informa (shadow) o nada (off) |
 | `ai.pending_after_h` | 1–168 | 6 | horas que algo te espera antes de que la IA lo mire |
+| `ai.serious_per_batch` | 1–100 | 3 | incidentes altos y críticos de un lote que van al operador IA; el resto se avisan sin él |
 | `ai.shadow_auto` | true / false | true | el operador IA puede salir de la sombra por su cuenta cuando su precisión medida lo justifica |
 | `ai.soft_budget_tokens` | 0–10000000000 | — | el mismo tope blando, en tokens al día |
 | `ai.soft_budget_usd` | 0–100000 | — | tope blando diario en USD: por encima, lo bajo y medio no va al modelo |
+| `ai.steps_per_hour` | 1–10000 | 60 | como mucho estas consultas del operador IA por hora |
 | `autonomy.decide_after_s` | 0–3600 | 60 | segundos que Arx te espera antes de decidir solo sobre un proceso retenido |
 | `autonomy.mode` | autonomous / assisted | autonomous | una intrusión confirmada: se contiene en el acto (autonomous) o después de preguntarte (assisted) |
 | `crowdsec.lapi` | texto | http://127.0.0.1:8080 | dirección de la API de CrowdSec cuyas decisiones aplica Arx |
@@ -2060,14 +2117,22 @@ servidor no sale nada), desde `https://telemetry.adsyslabs.com/vaccines/`:
 - **De los señuelos de ASL** (cada 15 minutos): lo que un servidor señuelo expuesto a internet acaba de confirmar (la
   dirección de un intruso, el hash de lo que dejó), para que proteja tu servidor en minutos. Lo firma una llave en la
   que la maestra delega como mucho 30 días, y tu host pone sus propios límites: solo direcciones sueltas y hashes
-  (ni redes ni reglas), como mucho 50 direcciones, caducan a las 72 horas y **nunca una dirección que tu servidor
-  tiene por legítima** (las suyas, una sesión SSH abierta, un origen desde el que iniciaste sesión). Una dirección
-  solo se toca si se conecta o escanea; bloquearla se puede deshacer.
+  (ni redes ni reglas), como mucho 5 vacunas de 50 direcciones por paquete y 500 direcciones vivas de este canal en
+  tu servidor, y caducan a las 72 horas. Una dirección solo se toca si se conecta o escanea; bloquearla se puede
+  deshacer.
 - **De la red de Arx** (cada 30 minutos): direcciones que un jurado sorteado de otros Arx confirmó con sus propias
   pruebas (11.4.1). Lo firma la autoridad de la red con una llave en la que la maestra delega como mucho 30 días;
   tu host vuelve a contar los votos firmados antes de aplicar nada y pone sus límites: solo direcciones sueltas,
   caducan a los 7 días como mucho y nunca una dirección que tu servidor tiene por legítima. Lo que la autoridad deja
   de publicar se retira.
+
+En todos los canales, **nunca se actúa contra una dirección que tu servidor tiene por legítima** (las suyas, sus
+pasarelas, una sesión SSH abierta, un origen desde el que iniciaste sesión), también si pasó a serlo después de
+llegar la vacuna. Una vacuna nunca cubre una red mayor que una /24 (IPv4) o una /48 (IPv6). Las reglas se comprueban
+en tu host en un proceso aparte con límite de CPU, y se rechaza la regla cuyo retroceso podría colgar a Arx (desde
+0.1.2, con un coste acotado a 1024). Una regla que agota su tiempo con un fichero deja ese fichero sin veredicto, nunca
+«posible fichero trampa». Si la maestra retira una llave delegada, la retirada viaja dentro de cada paquete de los
+canales delegados: llega a tu servidor en 15 a 30 minutos, no al día siguiente.
 
 `"vaccines_decoy": false` en `/etc/arx/config.json` apaga el segundo; `"network": {"feed": false}`, el tercero;
 `"vaccines_enabled": false`, todos. Los canales se abren con la versión que lleva la clave pública de ASL.

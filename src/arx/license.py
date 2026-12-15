@@ -85,6 +85,11 @@ def load() -> dict:
 
 def save(d: dict) -> None:
     config.write_json(_path(), d)
+    try:   # la llave y el activation_id nuevos se redactan ya (0.1.2, 02-H8)
+        from arx import redact
+        redact.invalidate_known()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ── firma de la caché (HMAC local) ───────────────────────────────────────────

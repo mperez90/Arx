@@ -24,7 +24,7 @@ _SENSITIVE = re.compile(r"(?:^/etc/(?:shadow|gshadow|sudoers)|/\.ssh/|/ssh_host_
 TOOLS = {
     "process": "one process: program and its hash, package, user, unit or container, parent, start; args: pid",
     "process_tree": "ancestors and children of a process; args: pid",
-    "connections": "network connections of a process (kernel); args: pid",
+    "connections": "network connections of a process (kernel), and, for a process that serves no requests, which established outbound ones go to a vaccine or bad-reputation IP or leave the service's learned egress profile; args: pid",
     "file": "metadata of a file: size, owner, mode, sha256, package and whether it is intact, Arx's static "
             "analysis verdict (never its content); args: path",
     "package": "trust checks of an installed package; args: package",
@@ -148,7 +148,73 @@ def connections(args: dict, ctx: dict) -> list[tuple]:
     rows = [c for c in _quiet(lambda: recon.connection_owners(all_netns=True), []) if c.get("pid") == pid]
     out = [f"{c.get('proto')} :{c.get('local_port')} → {c.get('remote_ip')}:{c.get('remote_port')} {c.get('state')}"
            + (" (container network)" if c.get("netns") else "") for c in rows[:MAX_CONNS]]
-    return [(f"process[{pid}].connections", out or "none", "kernel")]
+    return [(f"process[{pid}].connections", out or "none", "kernel"),
+            (f"process[{pid}].connections_flagged", _quiet(lambda: _flagged(pid, rows), []) or "none", "arx")]
+
+
+def _cgroup_of(pid: int) -> str | None:
+    """El cgroup (v2) del proceso, como lo nombra el perfil de salida («system.slice/x.service»)."""
+    from arx.modules import recon
+    try:
+        with open(f"{recon.PROC_ROOT}/{pid}/cgroup") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    return line[3:].strip().lstrip("/") or None
+    except OSError:
+        pass
+    return None
+
+
+def _flagged(pid: int, rows: list[dict]) -> list[str]:
+    """Revisión 0.1.2, tercera ronda (02-H3): que un proceso tenga conexiones no prueba nada (cualquier demonio las
+    tiene, y un atacante se las puede abrir). Prueba solo una conexión SALIENTE a una IP de vacuna, a una IP de mala
+    reputación (la caché de AbuseIPDB, sin preguntar ahora), o, en un servicio ya vigilado, a un destino fuera de lo
+    que aprendió su perfil de salida. Una conexión entrante a su puerto no dice nada del servicio."""
+    from arx.modules import intel, profile, recon, vaccines
+    active = vaccines._active()
+    listen: set[int] = set()
+    serves = False
+    for p in recon.collect_ports():
+        try:
+            listen.add(int(str(p.get("local", "")).rsplit(":", 1)[-1]))
+        except (ValueError, IndexError):
+            continue
+        serves = serves or bool(re.search(rf"\bpid={pid}\b", str(p.get("process") or "")))
+    # verificación final (v3_h3): un proceso que atiende peticiones (escucha, o tiene una conexión entrante) puede abrir
+    # una salida porque se lo pidió alguien de fuera (un webhook, un SSRF, la vista previa de una URL): el atacante la
+    # apuntaría a una IP de mala reputación o de vacuna y sumaría una prueba. Solo cuentan las salidas de un proceso que
+    # no atiende peticiones (una reverse shell, un minero, un implante); el perfil de salida corta y avisa por su cuenta
+    serves = serves or any(c.get("inbound") if c.get("netns") else c.get("local_port") in listen for c in rows)
+    if serves:
+        return []
+    own = recon.local_ips()
+    cg = _cgroup_of(pid)
+    svc = (profile.load().get(cg) if cg else None) or {}
+    watched = svc.get("status") == "watching" and isinstance(svc.get("dest"), dict)
+    out = []
+    for c in rows:
+        ip, port = str(c.get("remote_ip") or ""), c.get("remote_port")
+        boxed = bool(c.get("netns"))
+        if not ip or not isinstance(port, int) or c.get("state") != "ESTABLISHED" or \
+                (c.get("inbound") if boxed else c.get("local_port") in listen):
+            continue
+        try:
+            if ip in own or ipaddress.ip_address(ip.removeprefix("::ffff:")).is_loopback:
+                continue
+        except ValueError:
+            continue
+        rep = intel.cached(ip) or {}
+        vid = vaccines._vaccine_for_ip(ip, active)
+        if vid:
+            why = f"vaccine {vid}"
+        elif int(rep.get("score") or 0) >= intel.HIGH_SCORE or rep.get("tor"):
+            why = f"reputation {int(rep.get('score') or 0)}%" + (", tor" if rep.get("tor") else "")
+        elif watched and not boxed and not profile._covered(svc, "tcp", ip.removeprefix("::ffff:"), port):
+            why = "outside the service's learned egress profile"
+        else:
+            continue
+        out.append(f"{ip}:{port} ({why})")
+    return out[:MAX_CONNS]
 
 
 def file(args: dict, ctx: dict) -> list[tuple]:

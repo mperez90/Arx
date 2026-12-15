@@ -3476,8 +3476,6 @@ ES = {
         'el operador IA propone: {a}',
     'waiting for your word:  arx authorize {pid}':
         'espera tu palabra:  arx authorize {pid}',
-    'Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; details:  arx ai spend':
-        'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; detalle:  arx ai spend',
     '   Use a key only for Arx, with a monthly spending limit set at your provider: that limit is the real cap. Arx counts every token the provider charges (arx ai spend).':
         '   Usa una clave solo para Arx, con un límite de gasto mensual en tu proveedor: ese límite es el tope de verdad. Arx cuenta cada token que cobra el proveedor (arx ai spend).',
     '   Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical incidents go to the model)':
@@ -7115,4 +7113,137 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · ia
+    'local_url must not carry credentials':
+        'local_url no puede llevar credenciales',
+    'local_url over plain http only to this server (127.0.0.1); for another machine use https or set ai.local_insecure_http':
+        'local_url por http en claro solo a este servidor (127.0.0.1); para otra máquina usa https o pon ai.local_insecure_http',
+    "the provider's answer is larger than {n} MiB: discarded":
+        'la respuesta del proveedor pasa de {n} MiB: descartada',
+    '  daily cap      {u} of {cu} USD · {t} of {ct} tokens · {c} of {cc} queries · the last {r}% only for critical incidents':
+        '  tope diario    {u} de {cu} USD · {t} de {ct} tokens · {c} de {cc} consultas · el último {r} % solo para incidentes críticos',
+    '  today by role: {v}':
+        '  hoy por papel: {v}',
+    'program {prog} · {ses}':
+        'programa {prog} · {ses}',
+    'account {user} · via {via} · from {origin} · audit session {ses} · program {prog}':
+        'cuenta {user} · por {via} · desde {origin} · sesión de auditoría {ses} · programa {prog}',
+    'Who made the change (checked by Arx)':
+        'Quién hizo el cambio (comprobado por Arx)',
+    'a change to a file that grants access, privilege or persistence is only yours to accept':
+        'un cambio en un fichero que da acceso, privilegios o persistencia solo lo puedes aceptar tú',
+    '{n} tokens':
+        '{n} tokens',
+    '{n} queries':
+        '{n} consultas',
+    'more than {n} large quantifiers (polynomial backtracking)':
+        'más de {n} cuantificadores grandes (retroceso polinómico)',
+    'too much backtracking (cost {cost} > {max})':
+        'demasiado retroceso (coste {cost} > {max})',
+    'invalid expiry date':
+        'fecha de caducidad no válida',
+    'its rules ran out of their time budget on this host':
+        'sus reglas agotaron su tiempo en este host',
+    'decoy channel package with {n} vaccines: only the first {m} are read':
+        'paquete del canal de señuelos con {n} vacunas: solo se leen las {m} primeras',
+    'decoy channel: {n} address(es) left out, the channel already has {m} live on this host':
+        'canal de señuelos: {n} dirección(es) fuera, el canal ya tiene {m} vivas en este host',
+    '  AI operator    {mode} · soft budget {soft} · hard cap {hard} USD/day':
+        '  operador IA    {mode} · tope blando {soft} · tope duro {hard} USD/día',
+    'hard daily cap of the AI operator in USD (models with a known price); the last part is kept for critical incidents':
+        'tope duro diario del operador IA en USD (modelos con precio conocido); la última parte se guarda para lo crítico',
+    'the same hard cap in tokens a day (every model, also those without a price)':
+        'el mismo tope duro en tokens al día (todos los modelos, también los que no tienen precio)',
+    'the same hard cap in queries to the model a day':
+        'el mismo tope duro en consultas al modelo al día',
+    'share of each daily cap that only critical incidents can use':
+        'parte de cada tope diario que solo pueden usar los incidentes críticos',
+    'at most this many queries of the AI operator an hour':
+        'como mucho estas consultas del operador IA por hora',
+    'high and critical incidents of one batch that go to the AI operator; the rest are alerted without it':
+        'incidentes altos y críticos de un lote que van al operador IA; el resto se avisan sin él',
+    'allow the local model on another machine over plain http (whoever is in between reads and writes what the model sees and says)':
+        'permitir el modelo local en otra máquina por http en claro (quien esté en medio lee y escribe lo que el modelo ve y dice)',
+    'Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; the daily cap stops it at {usd} USD or {tok} tokens; details:  arx ai spend':
+        'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; el tope diario lo para en {usd} USD o {tok} tokens; detalle:  arx ai spend',
+    'daily cap: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} queries':
+        'tope diario: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} consultas',
+    'the local model is reached over plain http on the network (ai.local_insecure_http): whoever is in between reads the dossier and can write the verdicts':
+        'al modelo local se llega por http en claro por la red (ai.local_insecure_http): quien esté en medio lee el expediente y puede escribir los veredictos',
+    'serve the local model over https, or run it on this server (127.0.0.1)':
+        'sirve el modelo local por https, o ponlo en este servidor (127.0.0.1)',
+    '                 no price known for your models: the cap in force is the tokens one (ai.daily_tokens); set ai.prices to cap it in USD':
+        '                 no se conoce el precio de tus modelos: el tope que manda es el de tokens (ai.daily_tokens); pon ai.prices para limitarlo en USD',
+    'triage':
+        'clasificar',
+    'decision':
+        'decidir',
+    'critical':
+        'crítico',
+    'second opinion':
+        'segunda opinión',
+    'review':
+        'revisión',
+    'network jury':
+        'jurado de la red',
+    'only you can accept it: that file grants access, privilege or persistence ({group})':
+        'solo lo puedes aceptar tú: ese fichero da acceso, privilegios o persistencia ({group})',
+    'the AI cannot do anything here but leave it for you':
+        'aquí la IA no puede hacer otra cosa que dejártelo',
+    'Not sent to the model: {why}':
+        'No se consultó al modelo: {why}',
+    "the AI operator's daily cap is reached ({used} of {cap}), the reserve for critical incidents too: nothing more goes to the model today (to raise it: arx config set {key} …)":
+        'el operador IA llegó a su tope diario ({used} de {cap}), y también a la reserva de lo crítico: hoy ya no va nada más al modelo (para subirlo: arx config set {key} …)',
+    "the AI operator's daily cap is reached ({used} of {cap}); only critical incidents still go to the model, from the reserve (to raise it: arx config set {key} …)":
+        'el operador IA llegó a su tope diario ({used} de {cap}); solo lo crítico sigue yendo al modelo, con la reserva (para subirlo: arx config set {key} …)',
+    'The AI cannot answer now: {why}':
+        'La IA no puede contestar ahora: {why}',
+    '   Daily HARD cap for the AI operator, in USD (it also stops at {tok} tokens; the last {r}% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on)':
+        '   Tope DURO diario del operador IA, en USD (también se para en {tok} tokens; el último {r} % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue)',
+    '   Daily HARD cap for the AI operator, in tokens (no price is known for your models, so the cap in force is this one; the last {r}% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on)':
+        '   Tope DURO diario del operador IA, en tokens (no se conoce el precio de tus modelos, así que manda este; el último {r} % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue)',
+    'the cap of {n} per batch':
+        'el tope de {n} por lote',
+    'the hourly cap':
+        'el tope por hora',
+    'the daily cap':
+        'el tope diario',
+    "{n} serious incident(s) of this batch went without the AI operator ({why}); Arx's usual response applies to them":
+        '{n} incidente(s) grave(s) de este lote quedaron sin el operador IA ({why}); se les aplica la respuesta de siempre de Arx',
+    'Defense goes on as usual; details:  arx ai spend':
+        'La defensa sigue igual; detalle:  arx ai spend',
+    'no price known for your models: the cap in force is the tokens one (ai.daily_tokens)':
+        'no se conoce el precio de tus modelos: el tope que manda es el de tokens (ai.daily_tokens)',
+    'if nothing explains the spend, look at  arx ai spend ; to raise the cap:  arx config set {key} …':
+        'si nada explica el gasto, mira  arx ai spend ; para subir el tope:  arx config set {key} …',
+    'its rules could not be checked on this host':
+        'sus reglas no se pudieron comprobar en este host',
+    'revocation list rejected: malformed or larger than allowed':
+        'lista de revocaciones rechazada: mal formada o mayor de lo permitido',
+    'decoy channel package issued in the future: rejected':
+        'paquete del canal de señuelos emitido en el futuro: rechazado',
+    'the provider took longer than {s} s to answer: discarded':
+        'el proveedor tardó más de {s} s en contestar: descartado',
+    "the provider's answer is not JSON":
+        'la respuesta del proveedor no es JSON',
+    'its local_url is not used (plain http to another machine)':
+        'su local_url no se usa (http en claro a otra máquina)',
+    'serve the local model over https or on this server; or, knowing the risk:  arx config set ai.local_insecure_http true':
+        'sirve el modelo local por https o en este servidor; o, sabiendo el riesgo:  arx config set ai.local_insecure_http true',
+    'set local_url to https, or to http://127.0.0.1:<port> on this server; or, knowing the risk (whoever is in between reads and writes what the model sees and says):  arx config set ai.local_insecure_http true':
+        'pon local_url en https, o en http://127.0.0.1:<puerto> de este servidor; o, sabiendo el riesgo (quien esté en medio lee y escribe lo que el modelo ve y dice):  arx config set ai.local_insecure_http true',
+    "not sent to the model: {n} incidents of this kind from this account were judged in the last hour (the last one: {ref}); it is up to you, and Arx's usual response applies":
+        'no se consultó al modelo: en la última hora ya se juzgaron {n} incidentes de este tipo de esta cuenta (el último: {ref}); te toca a ti, y Arx aplica su respuesta de siempre',
+    'look at it:  arx explain {id}':
+        'míralo:  arx explain {id}',
+    'verdict reused from the same behavior judged before ({ref})':
+        'veredicto reutilizado del mismo comportamiento, ya juzgado ({ref})',
+    "the AI operator's share for minor incidents is used up today ({used} of {limit}, {pct}% of the daily cap); serious and critical incidents still go to the model (to raise it: arx config set {key} …)":
+        'el operador IA gastó hoy su parte para lo leve ({used} de {limit}, el {pct} % del tope diario); lo grave y lo crítico siguen yendo al modelo (para subirlo: arx config set {key} …)',
+    'the vaccine rules ran out of their time budget on this file':
+        'las reglas de las vacunas agotaron su presupuesto de tiempo con este fichero: sin veredicto',
+    'the vaccine rules could not be checked on this file':
+        'las reglas de las vacunas no se pudieron comprobar con este fichero: sin veredicto',
+    'I left it for you: {why}':
+        'Lo dejé para ti: {why}',
 }
