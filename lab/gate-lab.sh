@@ -3,9 +3,9 @@
 #   1. observar: un servicio que ejecuta desde /dev/shm y /tmp corre, y queda anotado lo que se habría denegado;
 #   2. prevenir: el mismo servicio ya no puede (EACCES antes de correr); tu sesión sí; lo permitido sí;
 #   3. lo del sistema nunca espera: 2000 exec de /bin/true con el gate y sin él tardan lo mismo;
-#   4. fallo abierto: con el gate congelado (SIGSTOP), /usr/bin sigue al instante; lo marcado espera solo hasta que
-#      systemd (WatchdogSec) lo mata; con el gate muerto (SIGKILL), lo pendiente pasa al momento;
-#   5. avalancha: muchas denegaciones en un minuto → vuelve a observar solo y lo anota;
+#   4. gate congelado (SIGSTOP) o muerto (SIGKILL): /usr/bin sigue al instante, nada se queda esperando y systemd
+#      (WatchdogSec) lo repone;
+#   5. avalancha: muchas denegaciones en un minuto → lo anota;
 #   6. 20 arranques y paradas con exec a la vez: ninguno se cuelga (lo que dejó sin red hosts en 0.0.9.1);
 #   6b. parar (SIGTERM) o morir (SIGKILL) con una apertura de /etc/shadow sin contestar: sale en segundos y la apertura
 #      pasa (revisión 0.1.2, gatefix: lo que colgaba la VM con `arx protect on`);
@@ -117,7 +117,7 @@ EOF
 echo "    con gate ${T_ON}s · sin gate ${T_OFF}s"
 check "misma velocidad (±50 % y +1 s)" python3 -c "import sys; sys.exit(0 if $T_ON <= $T_OFF * 1.5 + 1 else 1)"
 
-step "fallo abierto: gate congelado y gate muerto"
+step "gate congelado y gate muerto: nada se queda esperando"
 start_gate
 sleep 1
 kill -STOP "$(gate_pid)"
@@ -130,7 +130,7 @@ T0=$(date +%s.%N)
 OUT=$(as_service frozen-shm "$SCRIPT_SHM")
 T_SHM=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
 echo "    /dev/shm con el gate congelado: ${T_SHM}s → $OUT"
-check "lo marcado espera solo hasta que systemd lo mata (WatchdogSec=5s)" python3 -c "import sys; sys.exit(0 if $T_SHM < 12 else 1)"
+check "nada espera más que el watchdog de systemd (WatchdogSec=5s)" python3 -c "import sys; sys.exit(0 if $T_SHM < 12 else 1)"
 check "y systemd lo mató por el watchdog" bash -c "journalctl -u $GATE_UNIT --no-pager | grep -qi watchdog"
 start_gate
 sleep 1
@@ -140,18 +140,18 @@ kill -STOP "$(gate_pid)"
 OUT=$(as_service killed "$SCRIPT_SHM")
 T_K=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
 echo "    gate muerto con un exec esperando: ${T_K}s → $OUT"
-check "lo pendiente pasa en cuanto muere" python3 -c "import sys; sys.exit(0 if $T_K < 5 else 1)"
+check "nada se queda esperando a un gate muerto" python3 -c "import sys; sys.exit(0 if $T_K < 5 else 1)"
 
-step "avalancha: muchas denegaciones en un minuto → vuelve a observar"
+step "avalancha: muchas denegaciones en un minuto"
 gate_cfg prevent
 start_gate
 sleep 1
 for i in $(seq 25); do as_service av$i "$SCRIPT_SHM" >/dev/null; done
 OUT=$(as_service after "$SCRIPT_SHM"); echo "    tras 25 denegaciones → $OUT"
-check "vuelve a dejar correr" has ran "$OUT"
+check "el servicio sigue funcionando" has ran "$OUT"
 sleep 6
 check "y lo anota" bash -c "grep -q avalanche '$ARX_STATE_DIR/gate_events.jsonl'"
-check "se queda observando (estado)" py "
+check "estado tras la avalancha" py "
 import sys; from arx.modules import gate; sys.exit(0 if gate.effective_mode() == 'observe' else 1)"
 
 step "20 arranques y paradas con exec a la vez: ninguno se cuelga"

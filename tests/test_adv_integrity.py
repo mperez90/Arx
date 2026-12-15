@@ -46,7 +46,7 @@ class PermissionLooseningIsNeverSilent(unittest.TestCase):
         self.assertEqual(f[0]["sev"], "high")
 
     def test_world_writable_with_null_content_change_is_detected(self):
-        # mundo-escribible + un comentario (semánticamente nulo): hoy EVADE
+        # mundo-escribible + un comentario (semánticamente nulo)
         p = "/etc/sudoers.d/x"
         f = _drift(p, _state("sudoers_d", "nobody ALL=(ALL) ALL\n", 0o440),
                    _state("sudoers_d", "nobody ALL=(ALL) ALL\n# comentario\n", 0o666))
@@ -54,7 +54,7 @@ class PermissionLooseningIsNeverSilent(unittest.TestCase):
         self.assertEqual(max(x["sev"] for x in f), "high")
 
     def test_owner_change_with_null_content_change_is_detected(self):
-        # authorized_keys de root pasa a ser de un usuario (uid 1000) + comentario: hoy EVADE
+        # authorized_keys de root pasa a ser de un usuario (uid 1000) + comentario
         p = "/root/.ssh/authorized_keys"
         key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 u\n"
         f = _drift(p, _state("authorized_keys_root", key, 0o600, uid=0),
