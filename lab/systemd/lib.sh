@@ -30,14 +30,17 @@ check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 # wait_for <segundos> <comando...>
 wait_for() { local n="$1"; shift; local i; for i in $(seq "$n"); do "$@" && return 0; sleep 1; done; return 1; }
 # rc14: un código NUEVO de la cuenta del lab. Cada código vale una sola vez (también entre la terminal y el chat, que
-# es esa misma cuenta): si ya se usó el de esta ventana de 30 s, se espera a la siguiente.
+# es esa misma cuenta): si ya se usó el de esta ventana de 30 s, se espera a la siguiente. El código es el de la
+# ventana que se apunta, no el de la hora en que corre Python: antes, llamado en el borde de una ventana, salía el de la
+# siguiente sin apuntarla, el acode de después lo repetía y Arx lo rechazaba por usado («autorizado desde el chat, la
+# llave plantada ya no está», lab de feat/0.1.2-lim-varios, run 49523152445). Arx acepta el de la ventana anterior.
 acode() {
-  local w; w=$(( $(date +%s) / 30 ))
-  if [ "$w" = "$(cat "$LASTWIN" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
+  local w last; w=$(( $(date +%s) / 30 )); last=$(cat "$LASTWIN" 2>/dev/null); last=${last:-0}
+  if [ "$w" -le "$last" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
   echo "$w" > "$LASTWIN"
-  vpy "import base64, time
+  vpy "import base64
 from arx import config, totp
-print(totp._code(base64.b32decode(config.load_secrets()['accounts_totp']['$ACCT']), int(time.time() // 30)))"
+print(totp._code(base64.b32decode(config.load_secrets()['accounts_totp']['$ACCT']), $w))"
 }
 # Lo que pide una cuenta: su nombre (ARX_ACCOUNT), su clave y su código por stdin, como cualquier script sin terminal.
 acct() { local c; c=$(acode); printf '%s\n%s\n' "$KEY" "$c" | docker exec -i -e ARX_ACCOUNT="$ACCT" "$VIC" arx "$@" 2>/dev/null; }
