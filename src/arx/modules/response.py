@@ -6885,7 +6885,7 @@ class _NftView:
             self._sets[name] = self._read(name)
         got = self._sets[name]
         if got is None:
-            return _nft_state(name, element)
+            return _nft_has(name, element)
         return _nft_canon(element) in got
 
     def has(self, name: str, element: str) -> bool:
@@ -6894,7 +6894,8 @@ class _NftView:
         return True if got is None else got
 
 
-def _nft_state(name: str, element: str) -> bool | None:
+def _nft_has(name: str, element: str) -> bool | None:
+    """Si el elemento está, por `nft get`: True / False, o None si no se puede saber (revisión N7)."""
     try:
         r = subprocess.run(["nft", "get", "element", "inet", "arx", name, f"{{ {element} }}"],
                            capture_output=True, text=True, timeout=15)
@@ -6925,14 +6926,6 @@ def _json_set(name: str) -> set[str] | None:
         if isinstance(st, dict) and st.get("name") == name:
             return {c for e in st.get("elem") or [] if (c := _nft_canon(e)) is not None}
     return None
-
-
-def _nft_has(name: str, element: str) -> bool:
-    try:
-        return subprocess.run(["nft", "get", "element", "inet", "arx", name, f"{{ {element} }}"],
-                              capture_output=True, text=True, timeout=15).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return True  # sin saberlo, no se anuncia que desapareció
 
 
 _kernel_verified: dict = {"gen": None, "sig": None, "at": 0.0, "epoch": None}  # M5.3: la última vez que todo estaba
@@ -7065,7 +7058,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
         with config.locked():
             if not any(x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert") for x in _load_blocks()):
                 continue
-            if _nft_has(name, element):
+            if _nft_has(name, element) is not False:   # sin saberlo, no se anuncia que desapareció
                 continue
             # 03-H5: lo que espera una decisión lleva el plazo largo en el kernel; si se fue porque ese plazo venció
             # (Arx estuvo parado más de una semana), faltar es lo esperado: se repone sin anunciar un firewall vaciado
