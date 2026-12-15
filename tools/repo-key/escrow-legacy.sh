@@ -19,7 +19,7 @@ KEYRING=${ARX_REPO_KEYRING:-$HERE/../../packaging/arx-archive-keyring.asc}
 RECIPIENT_FPR=$(printf '%s' "$RECIPIENT_FPR" | tr -d ' ' | tr 'a-f' 'A-F')
 umask 077
 G=$(mktemp -d)
-trap 'gpgconf --homedir "$G" --kill gpg-agent >/dev/null 2>&1; rm -rf "$G"' EXIT
+trap 'gpgconf --homedir "$G" --kill all >/dev/null 2>&1; rm -rf "$G"' EXIT
 g() { gpg --homedir "$G" --batch --pinentry-mode loopback --passphrase '' "$@"; }
 
 printf '%s\n' "$RECIPIENT_KEY" > "$G/recipient.asc"

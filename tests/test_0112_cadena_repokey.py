@@ -42,7 +42,7 @@ class Ceremony(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         for h in (cls.primary,):
-            subprocess.run(["gpgconf", "--homedir", h, "--kill", "gpg-agent"], capture_output=True)
+            ck.kill_agents(h)
         cls.legacy.close()
         shutil.rmtree(cls.w, ignore_errors=True)
 
@@ -65,7 +65,7 @@ class Ceremony(unittest.TestCase):
         home = ck.short_tmp()
         os.chmod(home, 0o700)
         self.addCleanup(shutil.rmtree, home, True)
-        self.addCleanup(subprocess.run, ["gpgconf", "--homedir", home, "--kill", "gpg-agent"], capture_output=True)
+        self.addCleanup(ck.kill_agents, home)
         subprocess.run(["gpg", "--homedir", home, "--batch", "--import", secret], capture_output=True, check=True)
         return subprocess.run(["gpg", "--homedir", home, "--batch", "--with-colons", "--list-secret-keys"],
                               capture_output=True, text=True, check=True).stdout
@@ -178,7 +178,7 @@ class LegacyEscrow(unittest.TestCase):
         maint = ck.short_tmp()
         os.chmod(maint, 0o700)
         self.addCleanup(shutil.rmtree, maint, True)
-        self.addCleanup(subprocess.run, ["gpgconf", "--homedir", maint, "--kill", "gpg-agent"], capture_output=True)
+        self.addCleanup(ck.kill_agents, maint)
         mg = ["gpg", "--homedir", maint, "--batch", "--pinentry-mode", "loopback", "--passphrase", ""]
         subprocess.run(mg + ["--quick-gen-key", "Maintainer <m@arx.invalid>", "default", "default", "1y"],
                        capture_output=True, check=True)
@@ -211,8 +211,10 @@ class LegacyEscrow(unittest.TestCase):
         bad = subprocess.run(["bash", tool, os.path.join(out, "x")], capture_output=True, text=True,
                              env={**env, "RECIPIENT_FPR": "0" * 40})
         self.assertNotEqual(bad.returncode, 0)
+        someone = ck.GPG("Someone else", modern=False)
+        self.addCleanup(someone.close)
         with open(kr, "w") as f:
-            f.write(ck.GPG("Someone else", modern=False).armored())
+            f.write(someone.armored())
         bad = subprocess.run(["bash", tool, os.path.join(out, "y")], capture_output=True, text=True, env=env)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("not in the published keyring", bad.stdout)
@@ -228,7 +230,7 @@ class Throwaway(unittest.TestCase):
         ci, pub = os.path.join(w, "ci"), os.path.join(w, "pub.asc")
         env = {**os.environ, "ARX_REPO_KEY_ALGO": "rsa3072"}
         r = subprocess.run(["bash", TOOL, "throwaway", ci, pub], capture_output=True, text=True, env=env, timeout=600)
-        self.addCleanup(subprocess.run, ["gpgconf", "--homedir", ci, "--kill", "gpg-agent"], capture_output=True)
+        self.addCleanup(ck.kill_agents, ci)
         self.assertEqual(r.returncode, 0, r.stderr)
         keys = pgp.parse(pgp.read_keyring(pub))
         colons = subprocess.run(["gpg", "--homedir", ci, "--batch", "--with-colons", "--list-secret-keys"],
