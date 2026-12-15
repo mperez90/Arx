@@ -116,6 +116,19 @@ class UfwComment(Base):
         ufw.rules.append((("deny", "from", "203.0.113.9"), "arx"))
         self.assertTrue(response._ufw_has_rule({"tool": "ufw_ip", "ip": "203.0.113.9", "comment": "arx"}))
 
+    def test_an_intent_never_adopts_the_admins_rule(self):
+        """vm_ufw T7: una intención de ufw de un proceso muerto, con la regla igual del administrador (sin comentario)
+        presente: se adoptaba, y al vencer se borraba la del administrador."""
+        ufw = FakeUfw([(("deny", "from", "203.0.113.20"), None)])
+        self.patch(response.subprocess, "run", ufw)
+        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        applied, rv = response._intent_applied({"revert": {"tool": "ufw_ip", "ip": "203.0.113.20"}})
+        self.assertIs(applied, False)
+        ufw.rules.append((("deny", "from", "203.0.113.20"), "arx"))
+        applied, rv = response._intent_applied({"revert": {"tool": "ufw_ip", "ip": "203.0.113.20"}})
+        self.assertIs(applied, True)
+        self.assertEqual(rv["comment"], "arx")   # y se quitará solo con el comentario
+
     def test_new_blocks_record_the_comment(self):
         ufw = FakeUfw([])
         self.patch(response.subprocess, "run", ufw)

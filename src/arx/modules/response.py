@@ -6695,6 +6695,9 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
             return None, rv
         return (out not in ("", "infinity")), rv
     if tool in ("ufw", "ufw_ip"):
+        # una intención es siempre de 0.1.2 o posterior: su regla es la del comentario «arx», nunca una igual del
+        # administrador (revisión N1, vm_ufw T7: adoptarla haría que al vencer se borrara la del administrador)
+        rv = {**rv, "comment": UFW_COMMENT}
         return _ufw_has_rule(rv), rv
     if tool == "pkg_rollback":
         from arx.modules import vulns
