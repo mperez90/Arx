@@ -938,7 +938,8 @@ def _systemd_newborn(pid: int) -> bool:
 
 def _arx_marks(argv: list[str]) -> bool:
     """¿Esos argumentos corren el programa de Arx? (`arx`, `…/arx.pyz`, `-m arx.cli`: las marcas de _arx_argv)"""
-    return any(m == "arx" or m.startswith("arx.") for m in (os.path.basename(a) for a in argv[:4]))
+    # [:6]: «/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz …» (la orden de la unidad) lleva el programa en el quinto
+    return any(m == "arx" or m.startswith("arx.") for m in (os.path.basename(a) for a in argv[:6]))
 
 
 def _own_stop_post(value: str) -> bool:
@@ -1224,6 +1225,22 @@ def _totp_ident() -> tuple[int, int] | None:
         os.close(fd)
 
 
+def _drop_unlocked() -> None:
+    """Los ficheros dejados aparte (gate-totp.json.locked-<conjunto>) cuyo conjunto ya no existe (tras reiniciar): su
+    inodo ya no lo guarda nadie y se puede liberar."""
+    from arx.modules import bpflsm
+    live = {os.path.basename(p) for p in bpflsm.secret_sets()}
+    base = _totp_path()
+    try:
+        names = os.listdir(base.parent)
+    except OSError:
+        return
+    for n in names:
+        if n.startswith(f"{TOTP_FILE}.locked-") and n[len(f"{TOTP_FILE}.locked-"):] not in live:
+            with contextlib.suppress(OSError):
+                os.unlink(base.with_name(n))
+
+
 def _set_occupied(path: str) -> bool:
     """¿Alguien sigue registrado en ese conjunto? (su mapa `occupied`, leído: leer lo deja cualquiera)"""
     from arx.modules import bpflsm
@@ -1372,9 +1389,12 @@ class Keeper:
 
     def _write_totp(self, held: dict) -> bool:
         """El fichero, sin que exista un instante legible por otros: el temporal se crea vacío, su inodo entra en el
-        núcleo ANTES de escribir nada, y se renombra encima."""
+        núcleo ANTES de escribir nada, y se renombra encima. Verificación de e8f946b: el de antes no se libera hasta que
+        el núcleo deja de guardarlo (un enlace aparte; set_files con el nuevo; y entonces se borra): un inodo guardado
+        que el sistema de ficheros reutiliza deja a otro fichero cualquiera sin poder abrirse."""
         path = _totp_path()
         tmp = path.with_name(f".{TOTP_FILE}.{os.getpid()}.tmp")
+        old = path.with_name(f".{TOTP_FILE}.{os.getpid()}.old")
         try:
             doc = self._totp_doc(held)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1391,15 +1411,30 @@ class Keeper:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(old)
+            kept = False
+            try:
+                os.link(path, old)                   # el inodo de antes sigue ocupado mientras el núcleo lo liste
+                kept = True
+            except FileNotFoundError:
+                pass
             os.replace(tmp, path)
         except Exception:  # noqa: BLE001 - sin escribir, se intenta en el siguiente repaso
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             return False
         self.totp_inode = ino
+        dropped = self.sec is None
         if self.sec is not None:
-            with contextlib.suppress(Exception):
+            try:
                 self.sec.set_files({ino})
+                dropped = True
+            except Exception:  # noqa: BLE001 - si el núcleo aún lo lista, el de antes se queda aparte
+                pass
+        if kept and dropped:
+            with contextlib.suppress(OSError):
+                os.unlink(old)
         return True
 
     def _totp_doc(self, held: dict) -> dict:
@@ -1481,6 +1516,7 @@ class Keeper:
             if p != self.sec.path and not _set_occupied(p):
                 with contextlib.suppress(OSError):
                     bpflsm.discard_set(p)
+        _drop_unlocked()
         self._load_held()
 
     def _abandon_locked(self, by: str) -> None:
@@ -1491,6 +1527,15 @@ class Keeper:
         el suyo igual, o se reinicia el servidor antes, que los conserva)."""
         lost = sorted(n for n in (self.accts.get("accounts") or {}) if not (self.accts.get("secrets") or {}).get(n))
         why = self.totp_wait_why
+        # verificación de e8f946b: el conjunto que lo guarda ya no se puede actualizar y lista su inodo hasta reiniciar.
+        # Si se liberara (otro fichero encima), el sistema de ficheros lo daría a otro fichero cualquiera y nadie podría
+        # abrirlo: se deja aparte, con el nombre del conjunto, y se borra cuando ese conjunto ya no existe
+        from arx.modules import bpflsm
+        stuck = [os.path.basename(p) for p in bpflsm.secret_sets() if self.sec is None or p != self.sec.path]
+        path = _totp_path()
+        if stuck and path.exists():
+            with contextlib.suppress(OSError):
+                os.rename(path, path.with_name(f"{TOTP_FILE}.locked-{stuck[0]}"))
         self.totp_wait = False
         self.totp_wait_why = None
         self._totp_sig = None
@@ -1552,13 +1597,14 @@ class Keeper:
         sec, self.sec = self.sec, None
         reason = reason or self._exit_reason()
         try:
+            if reason in ("off", "remove"):
+                sec.unpin()
             if reason == "remove" and self._totp_handed_back():
-                # bajando a un Arx que los lee de secrets.json (ya están allí): ninguna copia más, sin guarda, en el disco
+                # bajando a un Arx que los lee de secrets.json (ya están allí): ninguna copia más, sin guarda, en el disco.
+                # Después de quitar la guarda: un inodo que se libera con el núcleo aún listándolo envenena otro fichero
                 for p in (_totp_path(), _totp_key_path()):
                     with contextlib.suppress(OSError):
                         os.unlink(p)
-            if reason in ("off", "remove"):
-                sec.unpin()
             elif reason in ("window", "package"):
                 me = self._me()
                 from arx.modules import bpflsm
@@ -2705,7 +2751,10 @@ class Keeper:
             # secrets.json. Con el permiso de esa bajada (la cuenta lo firmó), se devuelven a la CLI que lo pidió, por
             # este socket; ella los escribe en secrets.json justo antes de la bajada. Mientras dure el permiso, el
             # gate no los anuncia como suyos (el guardián no los vuelve a quitar de allí)
-            out["totp"] = self._held()
+            # verificación de e8f946b: solo el de quien firma (como su clave con el coste de antes). Antes iban los de
+            # todas las cuentas, y una admin con «configure» se llevaba el del superadmin
+            mine = self._held().get(g["account"])
+            out["totp"] = {g["account"]: mine} if mine else {}
             self.permits[what]["totp_back"] = True
             self._event("self_totp_handed_back", account=g["account"], to=self.permits[what]["to"],
                         n=len(out["totp"]))

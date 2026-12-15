@@ -567,13 +567,13 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         ok, msg = self.downgrade_to("0.1.1")
         self.assertTrue(ok, msg)
         self.assertIn("secrets.json", msg)
-        self.assertEqual(disk_secrets(), {n: self.secrets[n] for n in ("mperez", "ana", "luis")})
+        self.assertEqual(disk_secrets(), {"mperez": self.secrets["mperez"]})     # solo el de quien firma
         self.assertEqual(oct(os.stat(config.secrets_path()).st_mode & 0o777), "0o600")
         st = self.ask({"op": "status"})
         self.assertEqual(st["totp_held"], {})                # mientras dure el permiso, no son «suyos»
         with self.as_guardian():
             selfprotect.gate_restart_findings(st)
-        self.assertEqual(len(disk_secrets()), 3)              # el guardián no los vuelve a quitar
+        self.assertEqual(len(disk_secrets()), 1)              # el guardián no lo vuelve a quitar
         f = [x for x in selfprotect.findings(self.k.events) if x["fp_key"].startswith("self_permit|totp_back")]
         self.assertEqual(f[0]["sev"], "high")
 
@@ -591,6 +591,29 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertNotIn("self_state_tampered", self.events())
         self.assertEqual(self.login("mperez", KEY), "mperez")                     # sigue entrando…
         self.assertEqual(accounts.load()["accounts"]["mperez"]["pw"]["n"], accounts.LEGACY_SCRYPT_N)   # …sin subirla
+
+    def test_an_admin_gets_only_her_own(self):
+        """Sonda del revisor (r4): una admin con «configure» pedía el permiso (a una versión que ni existe) y se llevaba
+        el secreto del superadmin."""
+        from test_0112_cuentas_gate import AKEY
+        self.held_and_scrubbed()
+        creds = self.login("ana", AKEY, "configure", "authorize-upgrade --to 0.1.2rc1", creds=True)
+        self.assertIsNotNone(creds)
+        r = self.ask({"op": "permit", "grant": creds.gate["grant"], "what": "downgrade", "to": "0.1.2rc1"})
+        self.assertEqual(r.get("totp"), {"ana": self.secrets["ana"]})
+
+    def test_when_the_permit_ends_the_cost_goes_back_up(self):
+        """Sin bajada, al caducar el permiso el gate vuelve a proponer el coste de ahora para quien firmó. (Las pruebas
+        bajan el coste de ahora a 2^10: el «de antes», aquí, por debajo.)"""
+        self.held_and_scrubbed()
+        p = mock.patch.object(accounts, "LEGACY_SCRYPT_N", 2 ** 9)
+        p.start()
+        self.addCleanup(p.stop)
+        self.assertTrue(self.downgrade_to("0.1.1")[0])
+        self.assertEqual(accounts.load()["accounts"]["mperez"]["pw"]["n"], accounts.LEGACY_SCRYPT_N)
+        self.k.permits["downgrade"]["until"] = time.time() - 1
+        self.assertEqual(self.login("mperez", KEY), "mperez")
+        self.assertEqual(accounts.load()["accounts"]["mperez"]["pw"]["n"], accounts.SCRYPT_N)
 
     def test_when_the_permit_ends_the_guardian_takes_them_out_again(self):
         self.held_and_scrubbed()
@@ -818,7 +841,12 @@ class C0d_TheGateMustNotCarryForeignCode(unittest.TestCase):
                      service.unit_text("/usr/bin/python3 -I /usr/lib/arx/arx.pyz")):
             self.assertIn("UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GLIBC_TUNABLES PYTHONPATH", text)
         self.assertEqual(service.isolated("/usr/bin/env python3 /usr/lib/arx/arx.pyz"),
-                         "/usr/bin/env python3 -I /usr/lib/arx/arx.pyz")
+                         "/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz")
+        self.assertEqual(service.isolated("/usr/bin/python3 -I /usr/lib/arx/arx.pyz"),
+                         "/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz")
+        # y la orden de la unidad se sigue reconociendo como de Arx (el programa va el quinto)
+        self.assertTrue(selfprotect._own_stop_post(
+            "{ path=/usr/bin/env ; argv[]=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz service stopped ; }"))
 
 
 class C0d_Small(_Held):
@@ -836,3 +864,44 @@ class C0d_Small(_Held):
         with mock.patch.object(selfprotect, "unit_cache_stale", lambda: ["arx.service"]), \
                 mock.patch.object(selfprotect, "_main_pid", side_effect=AssertionError("no debía mirar")):
             k._sweep_foreign({})
+
+
+class E8_AGuardedInodeIsNeverFreedWhileListed(_Held):
+    """Verificación de e8f946b (media, sonda vm/inoreuse.py): un conjunto que ya no se puede actualizar lista el inodo
+    hasta reiniciar; si el fichero se sustituye, ext4 da ese número a otro fichero cualquiera y nadie puede abrirlo."""
+
+    def test_a_rewrite_keeps_the_old_inode_until_the_kernel_drops_it(self):
+        self.held_and_scrubbed()
+        path = config.state_dir() / selfprotect.TOTP_FILE
+        before = os.stat(path).st_ino
+        seen = []
+        g = FakeSet()
+
+        def set_files(files):
+            olds = [n for n in os.listdir(path.parent) if n.endswith(".old")]
+            seen.append((set(files), olds, [os.stat(path.parent / n).st_ino for n in olds]))
+            g.files = set(files)
+        g.set_files = set_files
+        self.k.sec = g
+        self.k.accts["secrets"]["mperez"] = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+        self.k._sync_totp()
+        # cuando el núcleo cambia al nuevo, el de antes sigue enlazado aparte (su número no está libre)
+        self.assertTrue(any(before in inos for _f, _n, inos in seen))
+        self.assertEqual([n for n in os.listdir(path.parent) if n.endswith(".old")], [])   # y después se borra
+
+    def test_leaving_behind_keeps_the_old_file_aside_until_its_set_is_gone(self):
+        self.held_and_scrubbed()
+        path = config.state_dir() / selfprotect.TOTP_FILE
+        before = os.stat(path).st_ino
+        sets = ["/sys/fs/bpf/arx-sec-77"]
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(sets)), \
+                mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: False):
+            self.k.totp_wait, self.k.totp_wait_why = True, "kernel"
+            self.k._abandon_locked("mperez")
+            aside = path.with_name(f"{selfprotect.TOTP_FILE}.locked-arx-sec-77")
+            self.assertEqual(os.stat(aside).st_ino, before)
+            selfprotect._drop_unlocked()
+            self.assertTrue(aside.exists())                  # su conjunto sigue ahí: no se libera
+            sets.clear()                                     # tras reiniciar
+            selfprotect._drop_unlocked()
+            self.assertFalse(aside.exists())

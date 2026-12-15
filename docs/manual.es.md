@@ -1463,18 +1463,20 @@ núcleo niega abrir ese fichero a cualquier otro proceso y cada intento es un av
 bpffs (`/sys/fs/bpf/arx-sec-…`): sigue aunque el gate se pare, y el propio núcleo niega quitarla, desmontar bpffs o
 escribir en sus mapas (tampoco un programa BPF). Un gate que vuelve no lee los secretos hasta que el guardián lo
 comprueba y se los pasa; antes, el guardián mira que el gate no lleve código ajeno (su entorno, lo que tiene cargado,
-`/etc/ld.so.preload`), y las dos unidades corren con `python3 -I` y sin `LD_PRELOAD` ni `PYTHON*` en su entorno. Cambiar
+`/etc/ld.so.preload`), y las dos unidades corren con `python3 -I -S` (sin los `.pth` ni `sitecustomize` del sistema: Arx solo usa la
+biblioteca estándar) y sin `LD_PRELOAD` ni `PYTHON*` en su entorno. Cambiar
 el código de Arx o el intérprete en el disco esquiva eso: lo ve la integridad, no el relevo. Si el gate vuelve sin el
 guardián allí para responder por él (parado con tu ventana, caído o muerto), espera y Arx lo avisa: reiniciar el
 servidor conserva todos los códigos; sin reiniciar, cada cuenta rehace el suyo con sus 12 palabras
 (`sudo arx account recover <nombre>`), y entonces el gate empieza un fichero nuevo y los de las demás se quedan atrás.
 Si el TPM no abre la llave del fichero, tampoco se sobrescribe nada: el gate espera igual. Al quitar Arx con
 permiso o apagar la autoprotección con tu cuenta, la guarda se va. Para volver a una versión anterior a 0.1.2
-(`arx authorize-upgrade --to …`), que solo los busca en `/etc/arx/secrets.json`, el permiso de tu cuenta los
-devuelve ahí justo antes de la bajada, y guarda la clave de esa cuenta con el coste de scrypt que esa versión sabe
+(`arx authorize-upgrade --to …`), que solo los busca en `/etc/arx/secrets.json`, el permiso de tu cuenta devuelve
+ahí justo antes de la bajada el secreto de esa cuenta (solo el suyo), y guarda su clave con el coste de scrypt que esa versión sabe
 comprobar (desde 0.1.2 se guarda con más): con ella entras en esa versión. Las claves de las demás cuentas y las 12
-palabras de todas siguen con el coste de ahora, que esa versión no comprueba: desde ella, la cuenta que bajó las
-vuelve a dar de alta. La memoria del gate está bloqueada: lo que guarda
+palabras de todas siguen con el coste de ahora, que esa versión no comprueba, y los secretos de los códigos de las
+demás se quedan con el gate (que se borra al bajar): desde esa versión, la cuenta que bajó las vuelve a dar de alta.
+Si `/etc` va en un repositorio (etckeeper), el secreto devuelto queda en su historial: excluye `arx/secrets.json`. La memoria del gate está bloqueada: lo que guarda
 nunca va al swap. Donde el servidor tiene TPM (con la pista que lo trae), el fichero va cifrado con una llave que el TPM
 sella; sin TPM va en claro, y quien lea el disco en crudo como root (o la memoria entera por `/proc/kcore`, que Arx no
 cierra porque la usa para buscar rootkits) puede leerlo: `arx protect` dice cuál es tu caso. Una clave nueva (un alta,

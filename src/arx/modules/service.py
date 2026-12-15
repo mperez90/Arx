@@ -68,8 +68,10 @@ def _default_exec() -> str:
     argv0 = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
     if argv0.endswith(".pyz"):
         # el mismo intérprete con el que corre ahora: en EL9 `python3` es 3.9 y Arx corre con python3.11 (W9). Con -I
-        # (verificación de c0dbcc0): ni PYTHON* del entorno ni el site del usuario meten código en el servicio
-        return f"{sys.executable or '/usr/bin/python3'} -I {argv0}"
+        # (verificación de c0dbcc0): ni PYTHON* del entorno ni el site del usuario; con -S (de e8f946b), tampoco los .pth
+        # ni sitecustomize del sistema. Arx solo usa la biblioteca estándar (el arsenal, si está, solo añade órdenes
+        # a la CLI, que no corre con -S)
+        return f"{sys.executable or '/usr/bin/python3'} -I -S {argv0}"
     return shutil.which("arx") or f"{sys.executable} -m arx.cli"
 
 
@@ -514,14 +516,15 @@ def refresh_maintenance() -> int:
 
 
 def isolated(exec_start: str) -> str:
-    """El ExecStart de un zipapp con el intérprete en modo aislado (-I): las instalaciones de antes lo reciben al
-    actualizar (verificación de c0dbcc0). `/usr/bin/env python3 /usr/lib/arx/arx.pyz` → `… python3 -I …`."""
+    """El ExecStart de un zipapp con el intérprete aislado y sin site (-I -S): las instalaciones de antes lo reciben al
+    actualizar (verificación de c0dbcc0 y de e8f946b). `/usr/bin/env python3 /usr/lib/arx/arx.pyz` → `… python3 -I -S …`."""
     parts = exec_start.split()
-    if "-I" in parts or not parts or not parts[-1].endswith(".pyz"):
+    if not parts or not parts[-1].endswith(".pyz"):
         return exec_start
     if not any(os.path.basename(p).startswith("python") for p in parts[:-1]):
         return exec_start
-    return " ".join(parts[:-1] + ["-I", parts[-1]])
+    flags = [f for f in ("-I", "-S") if f not in parts]
+    return " ".join(parts[:-1] + flags + [parts[-1]]) if flags else exec_start
 
 
 # B91: el ExecStart de una instalación por paquete es «/usr/bin/env python3 /usr/lib/arx/arx.pyz» (con espacios); con

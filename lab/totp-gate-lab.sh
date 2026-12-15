@@ -212,6 +212,21 @@ KEY=$NEWKEY
 check "el gate empieza de nuevo con lo que tiene, sin esperar" waitfor 30 on "arx protect | grep -q 'pinned in bpffs'"
 check "el código nuevo vale (protect unlock: «Open for»)" code_ok
 check "y root no abre el fichero nuevo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+# verificación de e8f946b: el conjunto viejo lista el inodo del fichero de antes hasta reiniciar; si se liberara, ext4 lo
+# daría a otro fichero y nadie podría abrirlo
+check "el fichero de antes, aparte (su inodo sigue ocupado)" on "ls /var/lib/arx/gate-totp.json.locked-arx-sec-* >/dev/null 2>&1"
+check "ningún fichero nuevo del mismo sistema de ficheros da EPERM (400)" on "python3 -c \"import os
+d = '/var/lib/arx/lab-ino'; os.makedirs(d, exist_ok=True); bad = []
+for i in range(400):
+    q = os.path.join(d, str(i))
+    try:
+        open(q, 'w').write('x'); open(q).read()
+    except PermissionError:
+        bad.append(q)
+for i in range(400):
+    os.unlink(os.path.join(d, str(i)))
+os.rmdir(d)
+print('EPERM:', bad[:3]); raise SystemExit(1 if bad else 0)\""
 on "systemctl start arx"
 check "el guardián vuelve" waitfor 60 on "systemctl is-active -q arx"
 
