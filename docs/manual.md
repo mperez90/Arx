@@ -159,13 +159,15 @@ in [3.2](#32-signed-repository)) and trusts nothing it downloads until that key 
 
 On a server where Arx is already installed without the repository, running it again updates Arx from the latest
 release instead, verified the same way, and tells you how to switch to the repository (`ARX_FROM=repo`): a new
-package source is something Arx itself reports.
+package source is something Arx itself reports. It never installs a version older than the one installed, and if
+nothing changed it says so instead of «installed». If Arx's repository is already configured in another file (one you
+wrote), it stops and names it: it never adds a second, conflicting source.
 
 Installer variables:
 
 | Variable | Use |
 |---|---|
-| `ARX_FROM` | `release`: the package of the latest release instead of the repository. It is installed only after its `SHA256SUMS.asc` verifies with the key (`gpgv`, or `sqv` on Debian 13) and, for the `.rpm`, its own signature (`rpmkeys`) |
+| `ARX_FROM` | `release`: the package of the latest release instead of the repository. It is installed only after its `SHA256SUMS.asc` verifies with the key (`sqv` where there is one, as on Debian 13; otherwise `gpgv`, refusing a revoked or expired signing key) and, for the `.rpm`, its own signature (`rpmkeys`) |
 | `ARX_REPO_URL` | a mirror of the repository (`https://`) |
 | `ARX_DEB_URL`, `ARX_RPM_URL` | download the package from another URL, verified the same way (`SHA256SUMS` and `SHA256SUMS.asc` next to it) |
 | `ARX_DEB_PATH`, `ARX_RPM_PATH` | install a local package (offline or testing) as given: **not verified** |
@@ -192,15 +194,17 @@ curl -fsSL https://mperez90.github.io/Arx/arx.pref | sudo tee /etc/apt/preferenc
 sudo apt update && sudo apt install arx
 ```
 
-`arx.sources` ties the repository to that keyring only (`Signed-By`), and `arx.pref` gives everything from it
-priority 100, so it can never replace a package of your distribution. Its `Release` file carries an expiry
+`arx.sources` ties the repository to that keyring only (`Signed-By`). `arx.pref` takes `arx` from Arx's repository
+(priority 990, above any other source that offered an `arx`, and never a downgrade) and gives everything else from it
+priority 100, so it can never replace a package of your distribution. For apt, its `Release` file carries an expiry
 (`Valid-Until`, 30 days) and is signed again before then, so nobody can keep serving you an old one. If `apt update`
-ever says it has expired, that is an alarm: tell us, do not switch the check off.
+ever says it has expired, that is an alarm: tell us, do not switch the check off. On Debian 13, where there is no
+`gpg`, `sq inspect arx-archive-keyring.gpg` shows the fingerprint.
 
 **RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux:**
 
 ```bash
-curl -fsSL https://mperez90.github.io/Arx/arx-archive-keyring.asc -o RPM-GPG-KEY-arx
+curl -fsSL https://mperez90.github.io/Arx/RPM-GPG-KEY-arx -o RPM-GPG-KEY-arx
 gpg --show-keys RPM-GPG-KEY-arx                  # its fingerprint must be the one above
 sudo install -m 0644 RPM-GPG-KEY-arx /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 sudo curl -fsSL https://mperez90.github.io/Arx/arx.repo -o /etc/yum.repos.d/arx.repo
@@ -208,13 +212,20 @@ sudo dnf install arx
 ```
 
 `arx.repo` checks the signature of the packages and of the repository metadata (`gpgcheck=1`, `repo_gpgcheck=1`)
-with that local key file: dnf never takes the key from where the packages come from. dnf shows the fingerprint the
-first time it imports the key: it must be the one above.
+with that local key file (dnf never takes the key from where the packages come from), and only for the `arx` package
+(`includepkgs=arx`). dnf shows a fingerprint the first time it imports the key: on EL9 and Amazon Linux 2023 it is the
+fingerprint of the signing subkey, which is listed above too. dnf has no expiry like apt's: it looks for news every 6
+hours (`metadata_expire`) and, if the repository does not answer, goes on with the others and warns.
 
-To see where Arx comes from: `apt-cache policy arx`, or `rpm -q --qf '%{SIGPGP:pgpsig}\n' arx` for the key that
-signed the installed package. When the signing key changes (a new signing subkey every year), the `arx` package
-brings it and updates the key file above, in an update signed by the key you already have. `apt purge arx` and
-`dnf remove arx` also remove these files when the installer wrote them.
+To see where Arx comes from: `apt-cache policy arx`, or `rpm -q --qf '%{RSAHEADER:pgpsig}\n' arx` for the key that
+signed the installed package. The signing key has one subkey per year, all published from the start. With apt, the
+`arx` package renews the keyring above in an update apt verified with the key you already have. With dnf, rpm on EL9,
+EL10 and Amazon Linux never learns a new subkey or a revocation of a key it imported, so the Arx service brings the
+key in the rpm database in line with the one the package carries, and empties dnf's key cache for Arx's repository,
+every 6 hours; `arx doctor` (the `repo_keys` line) says when the keyring or the key is not the one of your version.
+An `arx.repo` from before 0.1.2 that took the key from the site (`gpgkey=https://…`) is switched to the local file on
+the first upgrade. `apt purge arx` and `dnf remove arx` remove these files when they carry the installer's header
+(the same header as the ones on the site).
 
 ### 3.3 With the package
 
@@ -223,6 +234,7 @@ check the signature with Arx's key ([3.2](#32-signed-repository)), then:
 
 ```bash
 gpgv --keyring /usr/share/keyrings/arx-archive-keyring.gpg SHA256SUMS.asc SHA256SUMS   # Good signature
+# Debian 13 has no gpgv: sqv --keyring /usr/share/keyrings/arx-archive-keyring.gpg SHA256SUMS.asc SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing    # must say: arx_all.deb: OK
 sudo apt install ./arx_all.deb
 ```
@@ -272,8 +284,10 @@ gh attestation verify install.sh -R mperez90/Arx
 ```
 
 `SHA256SUMS` is signed with Arx's key (`SHA256SUMS.asc`), and the `.rpm` carries that signature too. The packages
-are reproducible: the same commit builds the same `arx.pyz`, `.deb` and `.rpm` byte for byte (their dates come from
-the commit), and every release is rebuilt from scratch and compared before it is published.
+are reproducible: the same commit builds the same `arx.pyz`, `.deb` and unsigned `.rpm` byte for byte in the same
+build container (pinned by digest; the dates come from the commit). Before each release they are rebuilt from a clean
+copy in another path, with another umask and time zone, and compared. That proves the build is deterministic; it does
+not prove the build machine is honest: for that, rebuild it yourself and compare the hashes.
 
 ### 3.6 What gets installed
 
@@ -2254,7 +2268,8 @@ It checks the version, the 24/7 service and the age of its last sweep, the proce
 sensitive-file watchers, auditd and its rules, the isolation of helpers, the baseline, that Arx itself
 was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
 mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
-the host (clock, disk, nftables, cgroup v2). Each problem comes with the one command that fixes it. Exit code: 0 everything
+the host (clock, disk, nftables, cgroup v2), and that the key of Arx's repository on this server is the one of this
+version (`repo_keys`). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
 It only reads, except what `--model` and `--send-test` do on purpose, and one thing: to check the

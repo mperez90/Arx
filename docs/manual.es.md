@@ -163,13 +163,15 @@ El instalador lleva dentro la llave de firma de Arx (su huella está al principi
 
 En un servidor donde Arx ya está instalado sin el repositorio, volver a ejecutarlo actualiza Arx desde la última
 versión publicada, verificada igual, y te dice cómo pasarte al repositorio (`ARX_FROM=repo`): una fuente de paquetes
-nueva es algo que el propio Arx avisa.
+nueva es algo que el propio Arx avisa. Nunca instala una versión anterior a la instalada, y si nada cambió lo dice en
+lugar de «instalado». Si el repositorio de Arx ya está configurado en otro fichero (uno tuyo), para y dice cuál: nunca
+añade una segunda fuente en conflicto.
 
 Variables del instalador:
 
 | Variable | Uso |
 |---|---|
-| `ARX_FROM` | `release`: el paquete de la última versión en lugar del repositorio. Solo se instala si su `SHA256SUMS.asc` verifica con la llave (`gpgv`, o `sqv` en Debian 13) y, el `.rpm`, también su propia firma (`rpmkeys`) |
+| `ARX_FROM` | `release`: el paquete de la última versión en lugar del repositorio. Solo se instala si su `SHA256SUMS.asc` verifica con la llave (`sqv` donde lo hay, como en Debian 13; si no, `gpgv`, rechazando una subclave revocada o caducada) y, el `.rpm`, también su propia firma (`rpmkeys`) |
 | `ARX_REPO_URL` | una réplica del repositorio (`https://`) |
 | `ARX_DEB_URL`, `ARX_RPM_URL` | descargar el paquete de otra URL, verificado igual (`SHA256SUMS` y `SHA256SUMS.asc` al lado) |
 | `ARX_DEB_PATH`, `ARX_RPM_PATH` | instalar un paquete local (sin conexión o pruebas) tal cual: **sin verificar** |
@@ -196,15 +198,17 @@ curl -fsSL https://mperez90.github.io/Arx/arx.pref | sudo tee /etc/apt/preferenc
 sudo apt update && sudo apt install arx
 ```
 
-`arx.sources` ata el repositorio solo a ese llavero (`Signed-By`), y `arx.pref` da a todo lo que venga de él
-prioridad 100, así que nunca puede sustituir un paquete de tu distribución. Su fichero `Release` caduca
-(`Valid-Until`, 30 días) y se vuelve a firmar antes, así que nadie puede seguir sirviéndote uno viejo. Si `apt update`
-dice alguna vez que ha caducado, es una alarma: avísanos, no apagues la comprobación.
+`arx.sources` ata el repositorio solo a ese llavero (`Signed-By`). `arx.pref` toma `arx` del repositorio de Arx
+(prioridad 990: por encima de cualquier otra fuente que ofreciera un `arx`, y nunca hacia atrás) y da a todo lo demás
+que venga de él prioridad 100, así que nunca puede sustituir un paquete de tu distribución. Para apt, su fichero
+`Release` caduca (`Valid-Until`, 30 días) y se vuelve a firmar antes, así que nadie puede seguir sirviéndote uno viejo.
+Si `apt update` dice alguna vez que ha caducado, es una alarma: avísanos, no apagues la comprobación. En Debian 13, sin
+`gpg`, `sq inspect arx-archive-keyring.gpg` enseña la huella.
 
 **RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux:**
 
 ```bash
-curl -fsSL https://mperez90.github.io/Arx/arx-archive-keyring.asc -o RPM-GPG-KEY-arx
+curl -fsSL https://mperez90.github.io/Arx/RPM-GPG-KEY-arx -o RPM-GPG-KEY-arx
 gpg --show-keys RPM-GPG-KEY-arx                  # su huella tiene que ser la de arriba
 sudo install -m 0644 RPM-GPG-KEY-arx /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 sudo curl -fsSL https://mperez90.github.io/Arx/arx.repo -o /etc/yum.repos.d/arx.repo
@@ -212,13 +216,20 @@ sudo dnf install arx
 ```
 
 `arx.repo` comprueba la firma de los paquetes y de los metadatos del repositorio (`gpgcheck=1`, `repo_gpgcheck=1`)
-con ese fichero local: dnf nunca toma la llave de donde vienen los paquetes. dnf enseña la huella la primera vez que
-importa la llave: tiene que ser la de arriba.
+con ese fichero local (dnf nunca toma la llave de donde vienen los paquetes), y solo para el paquete `arx`
+(`includepkgs=arx`). dnf enseña una huella la primera vez que importa la llave: en EL9 y Amazon Linux 2023 es la de la
+subclave de firma, que también está arriba. dnf no tiene una caducidad como la de apt: busca novedades cada 6 horas
+(`metadata_expire`) y, si el repositorio no contesta, sigue con los demás y avisa.
 
-Para ver de dónde viene Arx: `apt-cache policy arx`, o `rpm -q --qf '%{SIGPGP:pgpsig}\n' arx` para la llave que
-firmó el paquete instalado. Cuando cambia la llave de firma (una subclave de firma nueva cada año), el paquete `arx`
-la trae y actualiza el fichero de la llave de arriba, en una actualización firmada por la llave que ya tienes.
-`apt purge arx` y `dnf remove arx` también quitan estos ficheros si los escribió el instalador.
+Para ver de dónde viene Arx: `apt-cache policy arx`, o `rpm -q --qf '%{RSAHEADER:pgpsig}\n' arx` para la llave que
+firmó el paquete instalado. La llave de firma tiene una subclave por año, todas publicadas desde el principio. Con apt,
+el paquete `arx` renueva el llavero de arriba en una actualización que apt verificó con la llave que ya tienes. Con
+dnf, rpm en EL9, EL10 y Amazon Linux nunca aprende una subclave nueva ni una revocación de una llave importada, así
+que el servicio de Arx pone la llave de la base de rpm de acuerdo con la que trae el paquete, y vacía la caché de
+llaves de dnf del repositorio de Arx, cada 6 horas; `arx doctor` (la línea `repo_keys`) avisa si el llavero o la llave
+no son los de tu versión. Un `arx.repo` de antes de 0.1.2 que tomaba la llave del sitio (`gpgkey=https://…`) pasa al
+fichero local en la primera actualización. `apt purge arx` y `dnf remove arx` quitan estos ficheros si llevan la
+cabecera del instalador (la misma que los del sitio).
 
 ### 3.3 Con el paquete
 
@@ -227,6 +238,7 @@ comprueba la firma con la llave de Arx ([3.2](#32-repositorio-firmado)) y:
 
 ```bash
 gpgv --keyring /usr/share/keyrings/arx-archive-keyring.gpg SHA256SUMS.asc SHA256SUMS   # Good signature
+# Debian 13 no trae gpgv: sqv --keyring /usr/share/keyrings/arx-archive-keyring.gpg SHA256SUMS.asc SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing    # tiene que decir: arx_all.deb: OK
 sudo apt install ./arx_all.deb
 ```
@@ -277,8 +289,10 @@ gh attestation verify install.sh -R mperez90/Arx
 ```
 
 `SHA256SUMS` va firmado con la llave de Arx (`SHA256SUMS.asc`), y el `.rpm` lleva también esa firma. Los paquetes son
-reproducibles: el mismo commit construye el mismo `arx.pyz`, `.deb` y `.rpm` byte a byte (sus fechas salen del
-commit), y cada versión se reconstruye desde cero y se compara antes de publicarse.
+reproducibles: el mismo commit construye el mismo `arx.pyz`, `.deb` y `.rpm` sin firmar byte a byte en el mismo
+contenedor de construcción (fijado por digest; las fechas salen del commit). Antes de cada versión se reconstruyen
+desde una copia limpia, en otra ruta, con otra umask y otra zona horaria, y se comparan. Eso prueba que la construcción
+es determinista; no prueba que la máquina que construye sea honesta: para eso, reconstrúyelo tú y compara los hashes.
 
 ### 3.6 Qué se instala
 
@@ -2287,7 +2301,8 @@ Comprueba la versión, el servicio 24/7 y la antigüedad de su último barrido, 
 procesos y de ficheros sensibles, auditd y sus reglas, el aislamiento de los auxiliares, la línea base,
 que no se haya alterado Arx, el modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
 (`mac`: el modo, los dominios puestos en permissive, cuántos perfiles están en enforce y si la política le
-negó algo a Arx) y el host (reloj, disco, nftables, cgroup v2). Cada problema viene con el comando que lo
+negó algo a Arx), el host (reloj, disco, nftables, cgroup v2) y que la llave del repositorio de Arx en este servidor
+sea la de esta versión (`repo_keys`). Cada problema viene con el comando que lo
 arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
 
