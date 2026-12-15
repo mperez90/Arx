@@ -124,7 +124,24 @@ DOH_TELL_EVERY_S = 24 * 3600
 DOH_PORTS = frozenset({443, 853})
 DOH_EVERY_S = 300
 
+# 0.1.2 · lim-red (L2-2): la memoria larga. La ventana de 5 min exigía ≥ UNIQUE_MIN nombres distintos: un túnel que saca
+# 2 KiB a lo largo de horas (pocos nombres cada vez) no se veía nunca, ni uno que reparte sus nombres entre varios
+# dominios. La cota de lo que puede salir por DNS hacia un dominio la da la INFORMACIÓN de sus nombres nuevos (Paxson,
+# Christodorescu, Javed y otros, «Practical Comprehensive Bounds on Surreptitious Communication Over DNS», USENIX
+# Security 2013): sea cual sea la velocidad, lo que sale se acumula. Por (cuenta, dominio registrable), 24 h en cubos
+# de 1 h: nombres nuevos (un filtro de Bloom: una repetición no suma; un falso positivo del filtro solo hace contar de
+# menos) y sus bits (longitud × entropía de Shannon del subdominio: en cadenas cortas la subestima, que es lo prudente).
+# 2 KiB en base32 son ~63 nombres y ~15 Kbit estimados. Y por cuenta, los bits de las etiquetas aleatorias repartidos
+# entre dominios que por separado no llegan (la rotación). Persistida (acotada) y recargada al arrancar.
+LONG_HOURS = 24
+LONG_PAIRS_MAX = 256
+LONG_BLOOM_BITS = 8192
+LONG_MED_BITS, LONG_HIGH_BITS, LONG_MIN_NAMES = 12000, 48000, 40
+ROT_MED_BITS, ROT_HIGH_BITS, ROT_MED_DOMAINS, ROT_HIGH_DOMAINS, ROT_DOMAIN_MIN_BITS = 24000, 48000, 5, 3, 500
+LONG_EVERY_S, LONG_SAVE_EVERY_S, LONG_SAVE_MIN_BITS = 600, 600, 512
+
 _lock = threading.Lock()
+_long: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → memoria de 24 h
 _pairs: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → estadística de la ventana
 _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  # (id, nombre) → (uid, dominio, cuándo)
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
@@ -342,6 +359,8 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
                 ex.add(name)
                 return q
         p["n"] += 1
+        if sub:
+            _long_note(uid, domain, sub, now, quiet)
         if sub and len(p["names"]) < NAMES_MAX and sub not in p["names"]:
             p["names"].add(sub)
             p["len"] += len(name)
@@ -356,6 +375,186 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
         while len(_pending) > PENDING_MAX:
             _pending.popitem(last=False)
     return q
+
+
+def _bloom_idx(text: str) -> list[int]:
+    import hashlib
+    h = hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).digest()
+    return [int.from_bytes(h[i:i + 2], "big") % LONG_BLOOM_BITS for i in range(0, 8, 2)]
+
+
+def _long_entry(key: tuple, quiet: bool) -> dict:
+    e = _long.get(key)
+    if e is None:
+        if len(_long) >= LONG_PAIRS_MAX:   # fuera lo de menos bits (un atacante que llena pares no echa al túnel)
+            victim = min(_long, key=lambda k: sum(b[1] for b in _long[k]["h"].values()))
+            _long.pop(victim, None)
+        e = _long[key] = {"bloom": bytearray(LONG_BLOOM_BITS // 8), "h": {}, "quiet": bool(quiet), "sample": []}
+    return e
+
+
+def _long_note(uid, domain: str, sub: str, now: float, quiet: bool) -> None:
+    """Un nombre de (cuenta, dominio) en la memoria larga (con `_lock` tomado)."""
+    flat = sub.replace(".", "")
+    if not flat:
+        return
+    e = _long_entry((uid, domain), quiet)
+    idx = _bloom_idx(flat)
+    bloom = e["bloom"]
+    if all(bloom[i >> 3] & (1 << (i & 7)) for i in idx):
+        return
+    for i in idx:
+        bloom[i >> 3] |= 1 << (i & 7)
+    bits = len(flat) * entropy(flat)
+    rand = any(random_label(x) for x in sub.split("."))
+    hour = int(now // 3600)
+    b = e["h"].setdefault(hour, [0, 0.0, 0.0])
+    b[0] += 1
+    b[1] += bits
+    b[2] += bits if rand else 0.0
+    if len(e["sample"]) < 3:
+        e["sample"].append(f"{sub}.{domain}"[:80])
+    for h in [h for h in e["h"] if hour - h >= LONG_HOURS]:
+        e["h"].pop(h, None)
+
+
+def _long_totals(e: dict, now: float) -> tuple[int, float, float]:
+    hour = int(now // 3600)
+    names = bits = rbits = 0
+    for h, (n, b, r) in e["h"].items():
+        if hour - h < LONG_HOURS:
+            names, bits, rbits = names + n, bits + b, rbits + r
+    return names, bits, rbits
+
+
+def _judge_long(learning: bool, known: set, now: float, told: dict) -> tuple[list[dict], list[str]]:
+    from arx.i18n import tr
+    if now - _state.get("long_at", 0.0) < LONG_EVERY_S:
+        return [], []
+    _state["long_at"] = now
+    with _lock:
+        for k in [k for k, e in _long.items() if not _long_totals(e, now)[0]]:
+            _long.pop(k, None)   # nada en 24 h: fuera, filtro incluido
+        snap = [(k, _long_totals(e, now), bool(e["quiet"]), list(e["sample"])) for k, e in _long.items()]
+    out, learn = [], []
+    loud = {d for (u, d), (n, b, r), q, _s in snap if not q and b >= LONG_MED_BITS / 2}
+    per_uid: dict = {}
+    for (uid, domain), (names, bits, rbits), quiet, sample in snap:
+        user = _user(uid) or str(uid)
+        quiet = quiet or user in RESOLVER_USERS or user in MAIL_USERS
+        if quiet and domain in loud:
+            continue   # lo de un cliente que el resolutor repite ya lo dice la cuenta del cliente
+        measure = rbits if quiet else bits   # resolutores y correo: solo por la forma (etiquetas aleatorias)
+        if measure < LONG_MED_BITS or names < LONG_MIN_NAMES:
+            if not quiet and rbits >= ROT_DOMAIN_MIN_BITS:
+                per_uid.setdefault(uid, []).append((domain, rbits))
+            continue
+        item = f"{user}|{domain}"
+        if item in known or f"*|{domain}" in known:
+            continue
+        high = measure >= LONG_HIGH_BITS
+        if learning and not high:
+            learn.append(item)
+            continue
+        if f"long|{item}" in told:
+            continue
+        told[f"long|{item}"] = now
+        out.append({
+            "sev": "high" if high else "med", "kind": "dns_tunnel", "set": SET_KEY, "item": item,
+            "detail": tr("account {user} sent about {kb} KiB of information hidden in {n} new names under {domain} "
+                         "in the last {h} h", user=user, kb=round(measure / 8192, 1), n=names, domain=domain,
+                         h=LONG_HOURS),
+            "why": tr("a slow DNS tunnel asks few names at a time, but what it carries adds up: Arx keeps a day of "
+                      "memory per account and domain and counts the information in the names. Examples: {sample}. "
+                      "If it is yours: arx accept", sample=", ".join(sample)),
+            "target": {"user": user, "uid": uid, "domain": domain, "long": True, "names": names,
+                       "bits": int(measure), "random_bits": int(rbits)},
+            "fp_key": f"dns_tunnel|long|{item}"})
+    for uid, doms in per_uid.items():
+        total = sum(b for _d, b in doms)
+        nd = len(doms)
+        high = total >= ROT_HIGH_BITS and nd >= ROT_HIGH_DOMAINS
+        if not (high or (total >= ROT_MED_BITS and nd >= ROT_MED_DOMAINS)):
+            continue
+        user = _user(uid) or str(uid)
+        item = f"{user}|*"
+        if item in known:
+            continue
+        if learning and not high:
+            learn.append(item)
+            continue
+        if f"rot|{item}" in told:
+            continue
+        told[f"rot|{item}"] = now
+        top = [d for d, _b in sorted(doms, key=lambda x: -x[1])][:8]
+        out.append({
+            "sev": "high" if high else "med", "kind": "dns_tunnel", "set": SET_KEY, "item": item,
+            "detail": tr("account {user} spread about {kb} KiB of random-looking names over {n} domains in the last "
+                         "{h} h ({domains})", user=user, kb=round(total / 8192, 1), n=nd, h=LONG_HOURS,
+                         domains=", ".join(top)),
+            "why": tr("a DNS tunnel that rotates its domains stays below every per-domain limit; added up per account, "
+                      "the random-looking names are what it carries. If it is yours: arx accept"),
+            "target": {"user": user, "uid": uid, "rotating": True, "domains": top, "bits": int(total)},
+            "fp_key": f"dns_tunnel|rot|{item}"})
+    return out, learn
+
+
+def _long_path():
+    from arx import config
+    return config.state_dir() / "dnslong.json"
+
+
+def save_long(now: float | None = None) -> bool:
+    import base64
+
+    from arx import config
+    now = time.time() if now is None else now
+    with _lock:
+        rows = []
+        for (uid, domain), e in _long.items():
+            n, b, r = _long_totals(e, now)
+            if b >= LONG_SAVE_MIN_BITS and isinstance(uid, int):
+                rows.append((b, [uid, domain, base64.b64encode(bytes(e["bloom"])).decode(),
+                                 {str(h): [v[0], round(v[1], 1), round(v[2], 1)] for h, v in e["h"].items()},
+                                 bool(e["quiet"]), e["sample"][:3]]))
+    rows = [r for _b, r in sorted(rows, key=lambda x: -x[0])[:LONG_PAIRS_MAX]]
+    _state["long_saved"] = now
+    return config.write_json(_long_path(), {"v": 1, "at": now, "pairs": rows}, soft=True) is not False
+
+
+def load_long(now: float | None = None) -> int:
+    import base64
+
+    from arx import config
+    now = time.time() if now is None else now
+    data = config.read_json(_long_path(), {}) or {}
+    rows = data.get("pairs") if isinstance(data, dict) else None
+    n = 0
+    hour = int(now // 3600)
+    with _lock:
+        for row in rows[:LONG_PAIRS_MAX] if isinstance(rows, list) else []:
+            try:
+                uid, domain, bloom, hours, quiet, sample = row
+                bloom = base64.b64decode(str(bloom), validate=True)
+            except (TypeError, ValueError):
+                continue
+            if type(uid) is not int or not isinstance(domain, str) or len(domain) > 253 or \
+                    len(bloom) != LONG_BLOOM_BITS // 8 or not isinstance(hours, dict):
+                continue
+            h: dict = {}
+            for k, v in hours.items():
+                try:
+                    hh, cnt, bits, rbits = int(k), int(v[0]), float(v[1]), float(v[2])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if 0 <= hour - hh < LONG_HOURS and 0 < cnt < 10 ** 6 and 0 <= rbits <= bits < 10 ** 9:
+                    h[hh] = [cnt, bits, rbits]
+            if not h or (uid, domain) in _long:
+                continue
+            _long[(uid, domain)] = {"bloom": bytearray(bloom), "h": h, "quiet": bool(quiet),
+                                    "sample": [str(x)[:80] for x in sample[:3]] if isinstance(sample, list) else []}
+            n += 1
+    return n
 
 
 def note_response(packet: bytes, now: float | None = None) -> tuple | None:
@@ -465,6 +664,14 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
                        "txt_share": round(p["txt"] / max(1, p["n"]), 2),
                        "nx_share": round(p["nx"] / p["answered"], 2) if p["answered"] else None},
             "fp_key": f"dns_tunnel|{item}"})
+    more, more_learn = _judge_long(learning, known, now, told)   # 0.1.2 · lim-red (L2-2)
+    out += more
+    learn += more_learn
+    if now - _state.get("long_saved", 0.0) >= LONG_SAVE_EVERY_S and _long:
+        try:
+            save_long(now)
+        except Exception:  # noqa: BLE001 - guardar no impide juzgar
+            pass
     return out, sorted(set(learn))
 
 
@@ -599,4 +806,4 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
 
 def status() -> dict:
     return {"queries": _state["queries"], "responses": _state["responses"], "pairs": len(_pairs),
-            "resolved": len(_resolved)}
+            "resolved": len(_resolved), "long": len(_long)}

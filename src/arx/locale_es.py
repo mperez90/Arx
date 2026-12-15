@@ -8011,4 +8011,12 @@ ES = {
         "{p} no es un puerto (1-65535)",
     "a container or a host routed through this one also has a connection to it now: cutting it would cut it for them too":
         "un contenedor o un equipo enrutado a través de este también tiene ahora una conexión con él: cortarlo lo cortaría también para ellos",
+    "account {user} sent about {kb} KiB of information hidden in {n} new names under {domain} in the last {h} h":
+        "la cuenta {user} sacó unos {kb} KiB de información escondida en {n} nombres nuevos bajo {domain} en las últimas {h} h",
+    "a slow DNS tunnel asks few names at a time, but what it carries adds up: Arx keeps a day of memory per account and domain and counts the information in the names. Examples: {sample}. If it is yours: arx accept":
+        "un túnel DNS lento pregunta pocos nombres cada vez, pero lo que lleva se acumula: Arx guarda un día de memoria por cuenta y dominio y cuenta la información de los nombres. Ejemplos: {sample}. Si es tuyo: arx accept",
+    "account {user} spread about {kb} KiB of random-looking names over {n} domains in the last {h} h ({domains})":
+        "la cuenta {user} repartió unos {kb} KiB de nombres de aspecto aleatorio entre {n} dominios en las últimas {h} h ({domains})",
+    "a DNS tunnel that rotates its domains stays below every per-domain limit; added up per account, the random-looking names are what it carries. If it is yours: arx accept":
+        "un túnel DNS que rota de dominio se queda por debajo de cada límite por dominio; sumados por cuenta, los nombres de aspecto aleatorio son lo que lleva. Si es tuyo: arx accept",
 }

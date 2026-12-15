@@ -2806,6 +2806,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
         _quietly(response.load_net_memory, 0)
         _quietly(_netnew.load_memory, 0)
+        from arx.modules import dnstunnel as _dnstunnel   # L2-2: la memoria larga de DNS
+        _quietly(_dnstunnel.load_long, 0)
     if not once:  # el servicio ya corre: ninguna operación de paquete tiene que volver a arrancarlo
         # 04-A1: con el disco lleno, una escritura de estado devuelve False y se avisa una vez, en vez de matar al
         # servicio (desde el arranque: también lo que se escribe antes del bucle)
@@ -2945,7 +2947,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         import atexit
         atexit.register(lambda: _quietly(sensors.flush_windows, None))
         from arx.modules import netnew as _netnew   # 0.1.2 · lim-red (L2-8): y al parar
-        atexit.register(lambda: (_quietly(response.save_net_memory, False), _quietly(_netnew.save_memory, False)))
+        from arx.modules import dnstunnel as _dnstunnel
+        atexit.register(lambda: (_quietly(response.save_net_memory, False), _quietly(_netnew.save_memory, False),
+                                 _quietly(_dnstunnel.save_long, False)))
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
     while True:
