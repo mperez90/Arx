@@ -380,6 +380,12 @@ def forget_identity() -> None:
 
 
 ACTIVE_SLACK_S = 0.5           # entre que systemd lanza el proceso principal y apunta la unidad «active» (medido: 0,2 ms)
+# systemd apunta la salida de «inactive» DESPUÉS de lanzar el proceso principal (medido en systemd 257: ExecMainStart
+# 381,046202 s, InactiveExit 381,046402 s), y el comienzo de un proceso en /proc va en ticks truncados (10 ms). Sin
+# margen hacia atrás, el de verdad quedaba fuera según donde cayera el tick y cuánto tardara pid 1 (más con carga):
+# el gate se quedaba sin identidad y ningún cliente lo aceptaba («el gate no contesta», cuatro runs de la CI de feat).
+# Lo que entra por este margen solo puede crear duda (dos candidatos), nunca llevarse la identidad.
+LAUNCH_SLACK_S = 5.0
 
 
 def _candidates(unit: str) -> list[int]:
@@ -392,10 +398,11 @@ def _candidates(unit: str) -> list[int]:
     en «active» (ActiveEnterTimestamp; MAINPID= no la mueve), que es el límite de arriba siempre: nadie lanzado después
     puede ser el proceso principal de este arranque. El de abajo depende del tipo de la unidad (verificación de
     7db36d6): con Type=simple, «active» llega 0,2 ms después de lanzarlo, y se mira desde ACTIVE_SLACK_S antes; con
-    Type=notify (arx-gate), «active» es READY, segundos después de lanzarlo, y se mira desde la salida de «inactive»:
-    una copia nacida mientras el gate arranca solo crea duda (dos candidatos), nunca se lleva la identidad. Si así no
-    queda nadie (una unidad aún arrancando, o una suspensión después del lanzamiento), desde la salida de «inactive» y
-    sin tope: lo peor que deja es la duda, nunca dar por Arx a uno de antes.
+    Type=notify (arx-gate), «active» es READY, segundos después de lanzarlo, y se mira desde la salida de «inactive»
+    (con LAUNCH_SLACK_S: systemd la apunta después de lanzarlo): una copia nacida mientras el gate arranca solo crea
+    duda (dos candidatos), nunca se lleva la identidad. Si así no queda nadie (una unidad aún arrancando, o una
+    suspensión después del lanzamiento), desde la salida de «inactive» y sin tope: lo peor que deja es la duda, nunca
+    dar por Arx a uno de antes.
 
     Los comienzos de /proc van en el reloj que cuenta la suspensión (CLOCK_BOOTTIME, en ticks truncados: un tick de
     tolerancia) y los de systemd en el que no (CLOCK_MONOTONIC): la primera comparación suma toda la suspensión hasta
@@ -408,16 +415,16 @@ def _candidates(unit: str) -> list[int]:
         susp = _suspended()
         if active is not None and active >= began:
             hi = active + susp + tick
-            lo = active - ACTIVE_SLACK_S + susp if kind == "simple" else began + susp - tick
+            lo = active - ACTIVE_SLACK_S + susp if kind == "simple" else began - LAUNCH_SLACK_S + susp
         else:
-            lo = began + susp - tick
+            lo = began - LAUNCH_SLACK_S + susp
     strict, lenient = [], []
     for pid in _all_pids():
         st = _stat(pid)
         if not st or st[0] != 1:
             continue
         at = st[1] * tick
-        if began is not None and at < began - tick:
+        if began is not None and at < began - LAUNCH_SLACK_S:
             continue
         if not _looks_like_arx(pid, unit):
             continue

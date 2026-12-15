@@ -237,6 +237,26 @@ class N1_AForgedMainPid(_Base):
         selfprotect.forget_identity()
         self.assertEqual(selfprotect._main_pid("arx.service"), 500)
 
+    def test_launched_just_before_systemd_noted_the_unit_left_inactive(self):
+        """CI de feat (cuatro runs) y medida en systemd 257: systemd apunta InactiveExitTimestamp después de lanzar el
+        proceso, y su comienzo en /proc va en ticks truncados. El gate de verdad (40,00 s en ticks) con la unidad
+        saliendo de «inactive» a 40,0122 s quedaba fuera: sin identidad, ningún cliente lo aceptaba."""
+        self.f.started["arx-gate.service"] = 40.0122
+        self.f.active["arx-gate.service"] = 41.0
+        selfprotect.forget_identity()
+        self.assertEqual(selfprotect._main_pid("arx-gate.service"), 600)
+        self.f.started["arx.service"] = 50.0122
+        self.f.active["arx.service"] = 50.0124
+        selfprotect.forget_identity()
+        self.assertEqual(selfprotect._main_pid("arx.service"), 500)
+
+    def test_a_slow_pid_1_does_not_lose_a_simple_unit_either(self):
+        """Si pid 1 tarda más de ACTIVE_SLACK_S en apuntar «active», se mira desde la salida de «inactive»."""
+        self.f.started["arx.service"] = 50.01
+        self.f.active["arx.service"] = 51.5
+        selfprotect.forget_identity()
+        self.assertEqual(selfprotect._main_pid("arx.service"), 500)
+
     def test_a_suspend_after_the_guardian_started_does_not_lose_it(self):
         self.f.active["arx.service"] = 50.0
         selfprotect.forget_identity()

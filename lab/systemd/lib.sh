@@ -54,7 +54,10 @@ gate_diag() {
     g=$(systemctl show -p MainPID --value arx-gate); echo "hilos del gate: $(ls /proc/$g/task 2>/dev/null | wc -l) · tareas: $(cat /sys/fs/cgroup/system.slice/arx-gate.service/pids.current 2>/dev/null)/$(cat /sys/fs/cgroup/system.slice/arx-gate.service/pids.max 2>/dev/null)"
     for t in /proc/$g/task/*; do echo "  $(cat $t/comm 2>/dev/null) $(cut -d" " -f3 $t/stat 2>/dev/null) $(cat $t/wchan 2>/dev/null)"; done | sort | uniq -c | head -20
     python3 -c "import sys, time; sys.path.insert(0, \"/usr/lib/arx/arx.pyz\"); from arx.modules import selfprotect as s
-t = time.time(); r = s.ask_gate({\"op\": \"status\"}, timeout=10); print(\"status:\", bool(r), r and bool(r.get(\"accounts\")), round(time.time() - t, 2), \"s\")"
+t = time.time(); r = s.ask_gate({\"op\": \"status\"}, timeout=10); print(\"status:\", bool(r), r and bool(r.get(\"accounts\")), round(time.time() - t, 2), \"s\")
+s.forget_identity(); u = \"arx-gate.service\"; m = s._systemd_main(u)
+print(\"identidad del gate vista por un cliente: MainPID\", m, \"comienzo\", m and s._stat(m) and s._stat(m)[1] / s._clk_tck(), \"tiempos\", s._unit_times(u), \"candidatos\", s._candidates(u), \"main\", s._main_pid(u), \"forged\", s._forged.get(u), \"duda\", s._ambiguous.get(u))"
+    ls -la /run/arx/ 2>&1 | head -5
     journalctl -u arx-gate --no-pager -o short-monotonic -n 25' 2>&1 | sed 's/^/    /' | cut -c1-220
 }
 word() { acct "$@"; }   # los labs de antes de rc14 lo llamaban así
