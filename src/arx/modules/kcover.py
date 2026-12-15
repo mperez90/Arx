@@ -198,16 +198,22 @@ def _admins(now: float, proc: str = "/proc") -> set[int] | None:
     admins_, nonadmins, _changed = acc.refresh(extra=loginuids)
     uids = set(admins_) | {0}
     privwatch.set_admins(uids, nonadmins=nonadmins)
-    _state.update(admins=uids, admins_at=now)
+    _state.update(admins=uids, nonadmins=set(nonadmins), admins_at=now)
     return uids
 
 
 def _send_state(now: float) -> None:
-    """Al gate (por su socket, que solo atiende a arx.service): las sesiones de administración por su/sudo y lo que
-    escaló sin razón, cuando cambian o cada minuto."""
-    from arx.modules import privwatch, selfprotect
+    """Al gate (por su socket, que solo atiende a arx.service): las sesiones de administración por su/sudo, lo que
+    escaló sin razón y (gatefix) quién administra y quién no, cuando cambian o cada minuto. Quién administra lo calcula
+    aquí admins.account_is_admin con `sudo -n -l -U`: el gate no puede lanzar sudo (ver admins) y no debe lanzar nada."""
+    from arx.modules import kguard, privwatch, selfprotect
     st = privwatch.kernel_state()
-    sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()))
+    admins_ = _state.get("admins")
+    if admins_ is not None:   # sin calcular todavía, nada: el gate no confunde «aún no se sabe» con «nadie»
+        st["admins"] = sorted(u for u in admins_ if u != 0)[:kguard.MAX_ADMINS]
+        st["nonadmins"] = sorted(_state.get("nonadmins") or ())[:kguard.MAX_ADMINS]
+    sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
+           tuple(st.get("nonadmins") or ()))
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
