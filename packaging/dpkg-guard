@@ -18,7 +18,10 @@ T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 $GUARD_TIMEOUT"
 # Con cuentas (revisión 0.1.2, S-H3), un tope agotado es «negado»: la lentitud se puede provocar (un DNS lento, la
 # salida retenida) y «no estorba» solo vale para un Arx roto o ausente. Arx decide antes de avisar, así que el tope solo
 # se agota si Arx de verdad no contesta: se arregla Arx (systemctl status arx) y se repite.
-governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json \
+  || grep -qs '"governs": *true' /var/lib/arx/gate-auth.json; }   # L3-5: también la marca del gate (/etc/arx es de root)
+# L3-5: ¿trae este Arx una llave de mantenedor? Entonces una versión mayor tiene que venir firmada por él
+enforced() { grep -qsE '^(sk-|ssh-|ecdsa-)' /usr/lib/arx/keys/maintainers; }
 
 # la línea de órdenes del dpkg que nos llama (este script es hijo de un sh que es hijo de dpkg)
 pid=$PPID
@@ -66,11 +69,17 @@ check() {   # $1: un fichero regular; 3 si es un Arx anterior sin permiso
   # O-N1: a una versión mayor que la instalada no se pregunta (con cuentas, un Arx colgado impediría instalar justo la
   # que lo arregla). Si no se sabe la instalada, se pregunta.
   cur=$($T dpkg-query -W -f='${Version}' arx 2>/dev/null) || cur=""
-  if [ -n "$cur" ] && dpkg --compare-versions "$v" gt "$cur" 2>/dev/null; then return 0; fi
+  # 0.1.2 · lim-confianza (L3-5): una versión mayor ya no pasa por serlo cuando este Arx trae una llave de mantenedor:
+  # Arx comprueba en local (sin el gate ni el servicio) que es un paquete que firmó el mantenedor (relsig)
+  higher=0
+  if [ -n "$cur" ] && dpkg --compare-versions "$v" gt "$cur" 2>/dev/null; then
+    enforced || return 0
+    higher=1
+  fi
   rc=0
-  $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" || rc=$?
+  $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" --file "$1" || rc=$?
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-    if governed; then
+    if governed || [ "$higher" = 1 ]; then
       msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)"
       rc=3
     else
@@ -138,7 +147,7 @@ printf '%s\n' "$args" | while IFS= read -r f; do
 done
 st=$?
 if [ "$st" = 3 ]; then
-  echo "arx: not installing an older Arx without a permit: sudo arx authorize-upgrade --to <version>" >&2
+  echo "arx: not installing that Arx without a permit (an older one, or one the maintainer did not sign): sudo arx authorize-upgrade --to <version>" >&2
   exit 1
 fi
 exit 0

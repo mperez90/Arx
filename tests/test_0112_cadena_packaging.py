@@ -197,7 +197,7 @@ class DpkgGuardTimeout(unittest.TestCase):
     def test_a_denial_still_stops_dpkg(self):
         r, _ = self.run_dpkg("deny")
         self.assertIn("GUARD=1", r.stdout, r.stderr)
-        self.assertIn("not installing an older Arx without a permit", r.stderr)
+        self.assertIn("not installing that Arx without a permit", r.stderr)   # L3-5: o uno sin la firma del mantenedor
 
     def test_a_permit_lets_it_through(self):
         r, _ = self.run_dpkg("ok")

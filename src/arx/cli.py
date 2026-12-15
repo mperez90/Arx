@@ -213,7 +213,8 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
         return 1
     if args.check:
         import sys
-        ok, msg = up.check(args.check, args.to, background=True)   # S-H3: decide antes de avisar
+        ok, msg = up.check(args.check, args.to, background=True,   # S-H3: decide antes de avisar
+                           path=getattr(args, "file", None))       # L3-5: y si es el que firmó el mantenedor
         if msg:
             print(msg, file=sys.stderr)
         return 0 if ok else 3   # 3 = negado: lo único que hace abortar al paquete (un Arx roto no bloquea quitarlo)
@@ -1023,6 +1024,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
     p_aup.add_argument("--check", choices=["upgrade", "remove"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
+    p_aup.add_argument("--file", default=None, help=argparse.SUPPRESS)   # L3-5: el paquete que se va a instalar
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
     witness_cli.register(sub)
     from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo

@@ -2182,16 +2182,20 @@ class StopPolicy:
         ficheros de /etc/arx, `apt remove arx` paraba al guardián sin cuenta)."""
         try:
             from arx.modules import upgrade_permit as up
-            targets = up.transaction_targets(strict=True)
+            targets = up.transaction_packages(strict=True)
             if not targets:
                 ok, why = up.check("remove")
                 if not ok:
                     return why
-            for v in targets:
+            for path, v in targets:
                 if up.is_downgrade(v):
                     ok, why = up.check("downgrade", v)
-                    if not ok:
-                        return why
+                else:
+                    # 0.1.2 · lim-confianza (L3-5): una versión mayor solo aparta al guardián si es un paquete que
+                    # firmó el mantenedor (relsig); un paquete fabricado con una versión alta ya no basta
+                    ok, why = up.check("upgrade", v, path=path)
+                if not ok:
+                    return why
         except Exception as e:  # noqa: BLE001
             return tr("could not read the Arx package being installed ({name}): open the window first  arx protect "
                       "unlock", name=type(e).__name__)
