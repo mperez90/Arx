@@ -8743,4 +8743,13 @@ ES = {
         "ya no es el mismo fichero",
     "the mount failed":
         "el montaje falló",
+    # 0.1.2 · refactors
+    "HIGH":
+        "ALTO",
+    "MEDIUM":
+        "MEDIO",
+    "LOW":
+        "BAJO",
+    "INFO":
+        "INFO",
 }
