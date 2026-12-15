@@ -35,12 +35,32 @@ def system_binaries(test) -> None:
     test.addCleanup(p.stop)
 
 
-def plain_tmpdir(test, avoid=()) -> str:
+def _others_can_write_above(d: str) -> bool:
+    """¿Algún directorio por encima de `d` lo puede reescribir alguien que no es root ni quien corre la prueba (de otro
+    dueño, o escribible por el grupo u otros sin el bit pegajoso)? La misma regla que admins._others_can_write."""
+    import stat
+    trusted = {0, os.getuid()} if hasattr(os, "getuid") else {0}
+    p = os.path.dirname(d)
+    while True:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return True
+        if st.st_uid not in trusted or (st.st_mode & 0o022 and not (p != "/" and st.st_mode & stat.S_ISVTX)):
+            return True
+        if p == "/":
+            return False
+        p = os.path.dirname(p)
+
+
+def plain_tmpdir(test, avoid=(), trusted_chain=False) -> str:
     """Un temporal para un «host» de mentira, con su ruta real (sin enlaces) y sin tramos ocultos ni los prefijos de
     `avoid`; se borra al acabar la prueba. Lo que se juzga por su ruta no puede depender de dónde tiene el temporal
     quien corre la suite: procid no se fía de un binario con un tramo oculto (/usr/lib/.x/sshd), y con un TMPDIR como
     ~/.cache/tmp TODO el sistema de mentira lo tenía (27 pruebas de contención-identidad fallaban en macOS); integrity
-    deja /home/* para las cuentas de persona. Si el temporal no vale, /var/tmp o /tmp (los hay en Linux y en macOS)."""
+    deja /home/* para las cuentas de persona. `trusted_chain`: además, ningún directorio por encima escribible por otros
+    (un ~/tmp 0775 de una umask 0002: admins tomaba cualquier binario de debajo por reescribible y la concesión, por root).
+    Si el temporal no vale, /var/tmp o /tmp (los hay en Linux y en macOS)."""
     import shutil
     import tempfile
     for base in (None, "/var/tmp", "/tmp"):
@@ -48,12 +68,13 @@ def plain_tmpdir(test, avoid=()) -> str:
             d = os.path.realpath(tempfile.mkdtemp(dir=base))
         except OSError:
             continue
-        if any(part.startswith(".") for part in d.split("/") if part) or d.startswith(tuple(avoid)):
+        if any(part.startswith(".") for part in d.split("/") if part) or d.startswith(tuple(avoid)) \
+                or (trusted_chain and _others_can_write_above(d)):
             shutil.rmtree(d, True)
             continue
         test.addCleanup(shutil.rmtree, d, True)
         return d
-    raise RuntimeError("ni el temporal, ni /var/tmp ni /tmp dan una ruta sin tramos ocultos")
+    raise RuntimeError("ni el temporal, ni /var/tmp ni /tmp dan una ruta que valga")
 
 
 def host_network(test, own=("127.0.0.1", "::1"), gateways=(), resolvers=()) -> None:
