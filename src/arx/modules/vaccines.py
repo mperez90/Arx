@@ -319,7 +319,7 @@ def match_rules(patterns: list[str], texts: list[bytes], cpu_s: float = RULES_CP
     if dfa_s is None:   # el autómata pasa ~35 ns por byte; decidir que crece sin fin le lleva ~0,5 s: hasta RULE_DFA_S
         biggest = max((len(t) for t in texts), default=0)
         dfa_s = max(1.0, min(RULE_DFA_S, 1.5e-7 * biggest + 0.5))
-    if sys.version_info < (3, 11):
+    if WATCH_PARENT:
         return _match_watched(patterns, texts, cpu_s, re_s, dfa_s, run)
     head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
     try:
@@ -338,6 +338,7 @@ def match_rules(patterns: list[str], texts: list[bytes], cpu_s: float = RULES_CP
 
 
 _CHILD_PLAN: dict = {}   # solo pruebas: opciones para el subproceso (p. ej. {"nocount": True}, forzar el DFA)
+WATCH_PARENT = sys.version_info < (3, 11)   # revisión L4 (M2): en 3.10 el padre vigila cada regla
 
 
 def _child_argv(cpu_s: float, re_s: float, dfa_s: float, plan: str = "") -> list[str]:
@@ -432,8 +433,9 @@ def _match_watched(patterns, texts, cpu_s, re_s, dfa_s, run: RuleRun) -> RuleRun
             for line in lines:
                 if line.startswith(b"S "):
                     current = index[int(line[2:])]
-                    deadline = time.monotonic() + (dfa_s * 2 + 1 if current in force else re_s * len(texts) * 2
-                                                   + 0.25)
+                    # el plazo de `re` es el de su presupuesto de CPU, en reloj (el reloj nunca va por detrás de la
+                    # CPU: con la máquina ocupada, más reglas pasan al autómata, que da la misma respuesta)
+                    deadline = time.monotonic() + (dfa_s * 2 + 1 if current in force else re_s * len(texts) + 0.1)
                 elif line:
                     if not _parse_lines(line + b"\n", run, index, len(texts)):
                         proc.kill()
@@ -444,6 +446,11 @@ def _match_watched(patterns, texts, cpu_s, re_s, dfa_s, run: RuleRun) -> RuleRun
         proc.stdout.close()
         if run.budget_hit:
             return run
+        if not restart and rc == -signal.SIGXCPU and current is not None and current not in force \
+                and time.monotonic() < t_end:
+            force.add(current)   # el tope de CPU del hijo llegó antes que el plazo del padre: la misma regla lenta
+            start, restart = current, True
+            continue
         if not restart:
             if rc not in (0, -signal.SIGXCPU):
                 return None

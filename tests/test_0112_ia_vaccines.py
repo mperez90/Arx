@@ -325,7 +325,8 @@ class Regex(_Base):
                 out["hits"] = vaccines.static_hits("xx marker", "0" * 64)
             except vaccines.RulesUnchecked:   # tercera ronda: el análisis queda «unknown», nunca «limpio»
                 out["hits"] = []
-        with mock.patch.object(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", b"boom")):
+        with mock.patch.object(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", b"boom")), \
+                mock.patch.object(vaccines, "WATCH_PARENT", False):   # el camino de subprocess.run (3.11+)
             t = threading.Thread(target=worker)
             t.start()
             t.join(20)

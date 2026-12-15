@@ -587,7 +587,8 @@ class VaccineRules(_State):
         import subprocess
         for code, want in ((-signal.SIGKILL, None), (-signal.SIGXCPU, self.v.BUDGET)):
             done = subprocess.CompletedProcess([], code, b"", b"")
-            with mock.patch.object(self.v.subprocess, "run", lambda *a, d=done, **k: d):
+            with mock.patch.object(self.v.subprocess, "run", lambda *a, d=done, **k: d), \
+                    mock.patch.object(self.v, "WATCH_PARENT", False):   # el camino de subprocess.run (3.11+)
                 self.assertEqual(self.v.match_isolated(["x"], [b"x"]), want, code)
 
 
