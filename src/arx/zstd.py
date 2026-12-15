@@ -12,6 +12,7 @@ se devuelve (max_out) y nada de diccionarios ni de tramas con tamaños imposible
 from __future__ import annotations
 
 MAGIC = 0xFD2FB528
+BLOCK_MAX = 128 * 1024          # Block_Maximum_Size: la menor de la ventana y 128 KiB (RFC 8878 §3.1.1.2.4)
 LL_BASE = list(range(16)) + [16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
                              32768, 65536]
 LL_BITS = [0] * 16 + [1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
@@ -235,7 +236,7 @@ class _Frame:
         self.rep = [1, 4, 8]
 
 
-def _literals(data: bytes, pos: int, fr: _Frame) -> tuple[bytes, int]:
+def _literals(data: bytes, pos: int, fr: _Frame, block_max: int = BLOCK_MAX) -> tuple[bytes, int]:
     b0 = data[pos]
     kind, fmt = b0 & 3, (b0 >> 2) & 3
     if kind in (0, 1):
@@ -245,6 +246,8 @@ def _literals(data: bytes, pos: int, fr: _Frame) -> tuple[bytes, int]:
             size, pos = (b0 >> 4) + (data[pos + 1] << 4), pos + 2
         else:
             size, pos = (b0 >> 4) + (data[pos + 1] << 4) + (data[pos + 2] << 12), pos + 3
+        if size > block_max:     # T7: un bloque no regenera más que Block_Maximum_Size (RFC 8878 §3.1.1.2.4)
+            raise Error("literals larger than a block")
         if kind == 0:
             return bytes(data[pos:pos + size]), pos + size
         return bytes([data[pos]]) * size, pos + 1
@@ -253,6 +256,8 @@ def _literals(data: bytes, pos: int, fr: _Frame) -> tuple[bytes, int]:
     hdr = int.from_bytes(data[pos:pos + hlen], "little")
     regen = (hdr >> 4) & ((1 << nbits) - 1)
     comp = (hdr >> (4 + nbits)) & ((1 << nbits) - 1)
+    if regen > block_max:
+        raise Error("literals larger than a block")
     pos += hlen
     end = pos + comp
     if kind == 2:
@@ -297,8 +302,13 @@ def _table_for(data: bytes, pos: int, mode: int, kind: str, fr: _Frame):
     return t, pos
 
 
-def _block(data: bytes, pos: int, end: int, fr: _Frame, out: bytearray, max_out: int) -> None:
-    lits, pos = _literals(data, pos, fr)
+def _block(data: bytes, pos: int, end: int, fr: _Frame, out: bytearray, max_out: int,
+           block_max: int = BLOCK_MAX) -> None:
+    """Un bloque comprimido. Tercera revisión de L3 (T7): lo que regenera no pasa de Block_Maximum_Size (la menor de
+    la ventana y 128 KiB, RFC 8878 §3.1.1.2.4); antes, unas pocas secuencias largas sacaban cientos de KiB de un bloque
+    de bytes y se aceptaba (libzstd lo da por corrupto)."""
+    lits, pos = _literals(data, pos, fr, block_max)
+    limit = len(out) + block_max
     b0 = data[pos]
     if b0 == 0:
         out += lits
@@ -359,7 +369,11 @@ def _block(data: bytes, pos: int, end: int, fr: _Frame, out: bytearray, max_out:
             out += (out[start:] * (ml // off + 1))[:ml]
         if len(out) > max_out:
             raise Error("output too large")
+        if len(out) > limit:
+            raise Error("block regenerates more than its maximum size")
     out += lits[li:]
+    if len(out) > limit:
+        raise Error("block regenerates more than its maximum size")
 
 
 MAX_WINDOW = 1 << 31            # zstd --long=31: lo más que puede pedir una trama (y lo que se guarda en memoria)
@@ -416,20 +430,21 @@ def iter_decompress(fobj, max_out: int = 256 * 1024 * 1024, window_max: int = 1 
         if window > min(window_max, MAX_WINDOW):
             raise Error("window too large")
         keep = max(window, 1)
+        block_max = min(window, BLOCK_MAX)
         fr = _Frame()
         out = bytearray()
         produced = 0         # lo de esta trama ya entregado (fuera de `out`)
         while True:
             bh = int.from_bytes(_need(fobj, 3), "little")
             last, btype, bsize = bh & 1, (bh >> 1) & 3, bh >> 3
-            if bsize > 128 * 1024 + 64:
+            if bsize > block_max:      # T7: Block_Maximum_Size, para los tres tipos (en RLE, lo que regenera)
                 raise Error("block too large")
             if btype == 0:
                 out += _need(fobj, bsize)
             elif btype == 1:
                 out += _need(fobj, 1) * bsize
             elif btype == 2:
-                _block(_need(fobj, bsize), 0, bsize, fr, out, max_out - total - produced)
+                _block(_need(fobj, bsize), 0, bsize, fr, out, max_out - total - produced, block_max)
             else:
                 raise Error("reserved block type")
             if total + produced + len(out) > max_out:

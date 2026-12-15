@@ -78,6 +78,18 @@ def _dom4(ctx: bytes) -> bytes:
     return b"SigEd448" + bytes([0, len(ctx)]) + ctx
 
 
+def valid_public(public) -> bool:
+    """Tercera revisión de L3 (T8): una llave Ed448 que se puede FIJAR: 57 octetos, un punto de la curva con su
+    codificación canónica y que no es de orden pequeño ([4]A ≠ neutro; el cofactor es 4). Con una de orden pequeño, la
+    verificación (que multiplica por el cofactor) da por buena la misma firma para muchos mensajes."""
+    try:
+        if not isinstance(public, (bytes, bytearray)) or len(public) != 57:
+            return False
+        return not _eq(_mul(4, _decode(bytes(public))), _NEUTRAL)
+    except Error:
+        return False
+
+
 def verify(public: bytes, message: bytes, signature: bytes, ctx: bytes = b"") -> bool:
     """¿`signature` (114 octetos) es la firma Ed448 de `message` con la llave `public` (57)? Contexto vacío salvo que se
     diga otro (OpenPGP siempre usa el vacío)."""

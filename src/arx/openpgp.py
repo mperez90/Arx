@@ -179,9 +179,30 @@ class PubKey:
         return self.fpr[:16] if self.version == 6 else self.fpr[-16:]
 
 
-def _pubkey(body: bytes) -> PubKey:
+def _ed25519_ok(pk: bytes, strict: bool = True) -> bytes:
+    """Tercera revisión de L3 (T8): una llave Ed25519 de orden pequeño (o fuera de la curva, o sin codificación
+    canónica) no se puede fijar: la llave entera no vale."""
+    if strict and not ed25519.valid_public(pk):
+        raise Error("weak Ed25519 key")
+    return bytes(pk)
+
+
+def _pqc_ok(ml: str, ed: str, ed_pk: bytes, ml_pk: bytes, strict: bool = True) -> tuple[bytes, bytes]:
+    """T8: las dos mitades de una llave compuesta, antes de fijarla: la clásica no es de orden pequeño y la de ML-DSA
+    no tiene t1 nulo (con él, cualquiera firma)."""
+    from arx import ed448, mldsa
+    if not strict:
+        return bytes(ed_pk), bytes(ml_pk)
+    good_ed = ed448.valid_public(ed_pk) if ed == "ed448" else ed25519.valid_public(ed_pk)
+    if not good_ed or not mldsa.valid_public(ml, ml_pk):
+        raise Error("weak composite key")
+    return bytes(ed_pk), bytes(ml_pk)
+
+
+def _pubkey(body: bytes, strict: bool = True) -> PubKey:
     """Una llave pública v4 (RFC 4880) o v6 (RFC 9580: huella SHA2-256 sobre 0x9B ‖ longitud de 4 octetos ‖ cuerpo, y la
-    longitud del material de la llave delante de él)."""
+    longitud del material de la llave delante de él). `strict=False`: solo para la huella (una llave débil se ve, y se
+    avisa de ella, pero no se usa)."""
     if not body or body[0] not in (4, 6):
         raise Error("only v4 and v6 keys")
     created, algo = int.from_bytes(body[1:5], "big"), body[5]
@@ -198,10 +219,10 @@ def _pubkey(body: bytes) -> PubKey:
             e, _ = _mpi(mat, off)
             material = ("rsa", n, e)
         elif algo == 27 and mlen == 32:
-            material = ("ed25519", mat)
+            material = ("ed25519", _ed25519_ok(mat, strict))
         elif algo in PQC and mlen == PQC[algo][2] + PQC[algo][3]:
             ml, ed, ed_len, _ml_len, _es, _ms = PQC[algo]
-            material = ("pqc", ml, ed, mat[:ed_len], mat[ed_len:])
+            material = ("pqc", ml, ed, *_pqc_ok(ml, ed, mat[:ed_len], mat[ed_len:], strict))
         else:
             material = ("?",)    # Ed25519Legacy no existe en v6; ML-DSA (borrador PQC), aún no
         return PubKey(body, fpr, algo, created, material, 6)
@@ -215,9 +236,10 @@ def _pubkey(body: bytes) -> PubKey:
         oid = body[7:7 + olen]
         q, _ = _mpi(body, 7 + olen)
         raw = q.to_bytes((q.bit_length() + 7) // 8, "big")
-        material = ("ed25519", raw[1:]) if oid == ED25519_OID and len(raw) == 33 and raw[0] == 0x40 else ("?",)
+        ok = oid == ED25519_OID and len(raw) == 33 and raw[0] == 0x40
+        material = ("ed25519", _ed25519_ok(raw[1:], strict)) if ok else ("?",)
     elif algo == 27:
-        material = ("ed25519", body[6:38]) if len(body) >= 38 else ("?",)
+        material = ("ed25519", _ed25519_ok(body[6:38], strict)) if len(body) >= 38 else ("?",)
     else:
         material = ("?",)
     return PubKey(body, fpr, algo, created, material)
@@ -330,10 +352,19 @@ def _digest(sig: Signature, data: bytes):
     return h.digest()
 
 
+# Tercera revisión de L3 (T8): el resumen mínimo por algoritmo, en octetos. RFC 9580 §5.2.3.3-5: EdDSALegacy sobre
+# Ed25519 y Ed25519, 256 bits; Ed448, 512. draft-ietf-openpgp-pqc-17 §5.2.2 y §9.4: las compuestas ML-DSA + EdDSA, al
+# menos 256 bits, también la 31 (ML-DSA-87 + Ed448: el borrador NO exige 512; con la sal de v6 basta la resistencia a
+# segunda preimagen). RSA, lo que hay en HASHES (SHA-1 y MD5 ni se entienden).
+MIN_DIGEST = {22: 32, 27: 32, 28: 64, 30: 32, 31: 32}
+
+
 def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
     """La matemática de la firma (y nada más: ni tiempos ni capacidades)."""
     if sig.hash is None or sig.critical_unknown or not sig.mpis or sig.version != key.version:
         return False   # (RFC 9580: una llave v6 firma en v6 y una v4 en v4)
+    if hashlib.new(sig.hash).digest_size < MIN_DIGEST.get(sig.algo, 0):
+        return False
     digest = _digest(sig, data)
     if not hmac.compare_digest(digest[:2], sig.left16):
         return False
@@ -351,7 +382,7 @@ def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
     if kind == "pqc" and sig.algo == key.algo and sig.algo in PQC:
         # las dos mitades, sobre el mismo resumen (de al menos 256 bits); las dos tienen que verificar
         _k, ml, ed, ed_pk, ml_pk = key.material
-        if hashlib.new(sig.hash).digest_size < 32 or len(sig.mpis) != 2:
+        if len(sig.mpis) != 2:
             return False
         if ed == "ed448":
             from arx import ed448
@@ -433,7 +464,7 @@ def keyring_fprs(data: bytes | str) -> list[str]:
     for tag, body in packets(data):
         if tag == 6 and len(out) < MAX_CERTS:
             try:
-                out.append(_pubkey(body).fpr)
+                out.append(_pubkey(body, strict=False).fpr)
             except Error:
                 continue
     return out
@@ -466,7 +497,7 @@ def read_keyring(data: bytes | str, want: set | None = None) -> list[Cert]:
         keep = []
         for g in groups:
             try:
-                if _pubkey(g[0][1]).fpr in wanted:
+                if _pubkey(g[0][1], strict=False).fpr in wanted:
                     keep.append(g)
             except Error:
                 continue
@@ -481,7 +512,8 @@ def read_keyring(data: bytes | str, want: set | None = None) -> list[Cert]:
     return certs
 
 
-MAX_REVOCATIONS = 1024     # R5: revocaciones de la primaria que se comprueban (antes que nada, y aparte del tope)
+MAX_REVOCATIONS = 1024     # R5/T2: revocaciones de la primaria (se miran antes que nada y aparte del tope); más, y la
+#                            llave no vale (cerrado, como con las autofirmas)
 
 
 def _cert(group: list) -> Cert | None:
@@ -492,7 +524,10 @@ def _cert(group: list) -> Cert | None:
     # llave con más autofirmas que el tope no vale (se falla cerrado, no se miran «las primeras»)
     seen: set = set()
     group = [g for g in group if not (g in seen or seen.add(g))]
-    revs = claimed = 0
+    # tercera revisión (T2): con más revocaciones que el tope, la llave tampoco vale (antes se miraban las 1024
+    # primeras y una auténtica detrás de 1025 basura no contaba); se cuentan antes de hacer ninguna cuenta
+    revocations: list = []
+    claimed = 0
     for tag, body in group[1:]:
         if tag != 2:
             continue
@@ -503,13 +538,14 @@ def _cert(group: list) -> Cert | None:
         if not _by_primary(sig, primary):
             continue
         if sig.type == 0x20:
-            revs += 1
-            if revs <= MAX_REVOCATIONS and _check_math(sig, primary, _key_blob(primary)):
-                _revoke(cert, sig)
+            revocations.append(sig)
         else:
             claimed += 1
-    if claimed > MAX_SIGS_PER_CERT:
+    if claimed > MAX_SIGS_PER_CERT or len(revocations) > MAX_REVOCATIONS:
         return None
+    for sig in revocations:
+        if _check_math(sig, primary, _key_blob(primary)):
+            _revoke(cert, sig)
     checked = 0
     best_uid = None
     sub: Subkey | None = None
@@ -770,7 +806,7 @@ def merge_certs(blobs: list[bytes], want: set | None = None) -> list[Cert]:
             for tag, body in packets(data):
                 if tag == 6:
                     try:
-                        fpr = _pubkey(body).fpr
+                        fpr = _pubkey(body, strict=False).fpr
                     except Error:
                         cur = None
                         continue

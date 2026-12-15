@@ -203,6 +203,15 @@ def verify_internal(params: str, pk: bytes, message_prime: bytes, sig: bytes, mu
     return c_check == c_tilde
 
 
+def valid_public(params: str, pk) -> bool:
+    """Tercera revisión de L3 (T8): una llave ML-DSA que se puede FIJAR: el tamaño de su parametrización y t1 no nulo.
+    Con t1 = 0, w'₁ = HighBits(A·z) ya no depende de ningún secreto y cualquiera fabrica firmas que verifican."""
+    if params not in PARAMS or not isinstance(pk, (bytes, bytearray)):
+        return False
+    k = PARAMS[params][0]
+    return len(pk) == 32 + 320 * k and any(pk[32:])
+
+
 def verify(params: str, pk: bytes, message: bytes, sig: bytes, ctx: bytes = b"") -> bool:
     """ML-DSA.Verify (FIPS 204, Alg. 3): la interfaz pura, con contexto (OpenPGP usa el vacío)."""
     if params not in PARAMS or len(ctx) > 255:
