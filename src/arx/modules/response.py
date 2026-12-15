@@ -36,6 +36,7 @@ import errno
 import glob
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import secrets
@@ -5783,36 +5784,43 @@ def renew_native(now=None) -> int:
         until = _parse_dt(b.get("native_until"))
         return until is None or until - now <= timedelta(minutes=LONG_NATIVE_MIN - RENEW_AFTER_MIN)
 
-    if not any(due(b) for b in _load_blocks()):
+    todo = [b for b in _load_blocks() if due(b)]
+    if not todo:
         return 0
-    renewed, failed = 0, []
+    # 04-M1/M2: una lectura de la tabla y las renovaciones FUERA del cerrojo de estado (eran un `nft get` y un `nft -f`
+    # por bloqueo con el cerrojo tomado); después, dentro y releyendo, solo se anota lo renovado que siga ahí
+    failed, done = [], {}
     mono = time.monotonic()
-    with config.locked():
-        blocks = _load_blocks()
-        for b in blocks:
-            if not due(b):
-                continue
-            try:
-                name, element = _element_of(b["revert"])
-            except (KeyError, ValueError):
-                continue
-            key = f"{name} {element}"
-            st = _renew_fail.get(key)
-            if st and mono < st["next"]:
-                continue   # revisión O7: tras un fallo, se espera cada vez más antes de reintentar
-            if not _nft_has(name, element):
-                continue
-            if _nft_replace(name, element, _native_timeout(None)).returncode == 0:
-                b["native_until"] = _iso(now + timedelta(minutes=LONG_NATIVE_MIN))
-                renewed += 1
-                _renew_fail.pop(key, None)
-                continue
-            n = (st or {}).get("n", 0) + 1
-            _renew_fail[key] = {"n": n, "next": mono + min(RENEW_RETRY_MAX_S, RENEW_RETRY_S * 2 ** (n - 1))}
-            if n == RENEW_ALERT_AFTER:
-                failed.append(b)
-        if renewed:
-            _save_blocks(blocks)
+    view = _NftView()
+    for b in todo:
+        try:
+            name, element = _element_of(b["revert"])
+        except (KeyError, ValueError):
+            continue
+        key = f"{name} {element}"
+        st = _renew_fail.get(key)
+        if st and mono < st["next"]:
+            continue   # revisión O7: tras un fallo, se espera cada vez más antes de reintentar
+        if not view.has(name, element):
+            continue
+        if _nft_replace(name, element, _native_timeout(None)).returncode == 0:
+            done[(b.get("fp"), repr(b.get("revert")))] = True
+            _renew_fail.pop(key, None)
+            continue
+        n = (st or {}).get("n", 0) + 1
+        _renew_fail[key] = {"n": n, "next": mono + min(RENEW_RETRY_MAX_S, RENEW_RETRY_S * 2 ** (n - 1))}
+        if n == RENEW_ALERT_AFTER:
+            failed.append(b)
+    renewed = 0
+    if done:
+        with config.locked():
+            blocks = _load_blocks()
+            for b in blocks:
+                if (b.get("fp"), repr(b.get("revert"))) in done and due(b):
+                    b["native_until"] = _iso(now + timedelta(minutes=LONG_NATIVE_MIN))
+                    renewed += 1
+            if renewed:
+                _save_blocks(blocks)
     for b in failed:
         record({"kind": "renew_failed", "sev": "high", "detail": b.get("detail"), "reverted": b.get("revert"),
                 "result": tr("Arx could not renew this block in the firewall {n} times in a row: if it is not fixed "
@@ -5872,7 +5880,7 @@ def _intent_stale(b: dict, now) -> bool:
     return not _intent_writer_alive(b) or (at is not None and (now - at).total_seconds() > INTENT_STALE_S)
 
 
-def _intent_applied(b: dict) -> bool | None:
+def _intent_applied(b: dict, view=None) -> bool | None:
     """¿Se hizo lo que anunciaba esta intención? True (el kernel lo confirma), False (no está) o None (no se puede
     saber: se adopta, porque deshacer lo que no se hizo no hace nada)."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
@@ -5884,7 +5892,7 @@ def _intent_applied(b: dict) -> bool | None:
             return False   # un elemento que no valida nunca llegó al kernel
         if not (_is_linux_root() and _nft_available()):
             return None
-        return _nft_has(name, element)
+        return (view or _NftView()).has(name, element)
     if tool == "usermod":
         st = _shadow_state(str(rv.get("user") or ""))
         if st is None:
@@ -5908,7 +5916,8 @@ def reconcile_intents(now=None) -> list[dict]:
     stale = [b for b in _load_blocks() if isinstance(b, dict) and b.get("intent") and _intent_stale(b, now)]
     if not stale:
         return []
-    verdicts = {b["intent"]: _intent_applied(b) for b in stale}
+    view = _NftView()   # 04-M1: una lectura de la tabla para todas
+    verdicts = {b["intent"]: _intent_applied(b, view) for b in stale}
     out = []
     with config.locked():
         keep = []
@@ -5939,6 +5948,81 @@ def reconcile_intents(now=None) -> list[dict]:
                 "detail": b.get("detail"), "reverted": None, "result": text[e["what"]],
                 "target": {"revert": b.get("revert")}})
     return out
+
+
+# ── una lectura de la tabla de Arx por pasada (revisión 0.1.2, 04-M1) ────────────────────────────────────────────
+# restore_kernel_blocks y renew_native lanzaban un `nft get element` (un proceso) por bloqueo: con 200 bloqueos, ~1 s
+# de CPU cada vez que la generación de nf_tables cambia (cada transacción, la nuestra también) y cada 5 min; bajo un
+# ataque continuo, hasta un 3 %. Ahora una sola lectura (`nft -j list table inet arx`) por pasada y la comparación en
+# Python. Los elementos se comparan en su forma canónica (la que da `_element_of`): IPv6 comprimida, «ip . puerto»,
+# redes como prefijo y la red de un solo host como dirección (así la imprime nft en un set de intervalos). Sin JSON
+# (un nft sin libjansson) o si la lectura falla, se pregunta elemento a elemento como antes.
+def _nft_canon(v) -> str | None:
+    """La forma canónica de un elemento de la salida JSON de nft (o de un texto de `_element_of`); None si no se sabe."""
+    if isinstance(v, dict):
+        if "elem" in v:
+            e = v["elem"]
+            return _nft_canon(e.get("val") if isinstance(e, dict) and "val" in e else e)
+        if "val" in v:
+            return _nft_canon(v["val"])
+        if isinstance(v.get("concat"), list):
+            parts = [_nft_canon(x) for x in v["concat"]]
+            return None if any(p is None for p in parts) else " . ".join(parts)
+        if isinstance(v.get("prefix"), dict):
+            try:
+                return _nft_canon(str(ipaddress.ip_network(f"{v['prefix']['addr']}/{v['prefix']['len']}",
+                                                           strict=False)))
+            except (KeyError, ValueError):
+                return None
+        return None
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return str(v)
+    if not isinstance(v, str):
+        return None
+    if " . " in v:
+        parts = [_nft_canon(x.strip()) for x in v.split(" . ")]
+        return None if any(p is None for p in parts) else " . ".join(parts)
+    try:
+        if "/" in v:
+            net = ipaddress.ip_network(v, strict=False)
+            return str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+        return str(ipaddress.ip_address(v))
+    except ValueError:
+        return v.strip() or None
+
+
+class _NftView:
+    """Lo que hay en los sets de la tabla de Arx, leído UNA vez (04-M1) la primera vez que se pregunta."""
+
+    def __init__(self):
+        self._sets: dict[str, set[str]] | None = None
+        self._read = False
+
+    def _load(self) -> None:
+        self._read = True
+        try:
+            r = subprocess.run(["nft", "-j", "list", "table", "inet", "arx"], capture_output=True, text=True,
+                               timeout=15)
+            data = json.loads(r.stdout) if r.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get("nftables"), list):
+            return
+        sets: dict[str, set[str]] = {}
+        for item in data["nftables"]:
+            st = item.get("set") if isinstance(item, dict) else None
+            if isinstance(st, dict) and st.get("table") == "arx" and isinstance(st.get("name"), str):
+                sets[st["name"]] = {c for e in st.get("elem") or [] if (c := _nft_canon(e)) is not None}
+        self._sets = sets
+
+    def has(self, name: str, element: str) -> bool:
+        if not self._read:
+            self._load()
+        if self._sets is None:
+            return _nft_has(name, element)   # sin lectura de la tabla: como antes, elemento a elemento
+        return _nft_canon(element) in self._sets.get(name, ())
 
 
 def _nft_has(name: str, element: str) -> bool:
@@ -6058,12 +6142,13 @@ def restore_kernel_blocks(now=None) -> dict | None:
     if any(b["revert"].get("tool") == "nft_scan" for b, _exp in active):
         _nft_setup_scan()
     missing, restored = 0, 0
+    view = _NftView()   # 04-M1: una lectura de la tabla para todos, no un `nft get` por bloqueo
     for b, exp in active:
         try:
             name, element = _element_of(b["revert"])
         except ValueError:
             continue
-        if _nft_has(name, element):
+        if view.has(name, element):
             continue
         # Bajo el MISMO cerrojo que «deshacer» y releyendo el registro: si una persona lo levantó entre la lectura de
         # arriba y aquí (otro proceso: la CLI, Telegram, la consola), no se repone ni se anuncia un firewall vaciado
