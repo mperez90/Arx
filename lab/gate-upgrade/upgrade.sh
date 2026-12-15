@@ -25,6 +25,9 @@ clean_slate() {
         /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/*.service.d/9[01]-arx-*.conf \
         /etc/systemd/system/arx.service.d /run/arx /usr/lib/arx
     nft delete table inet arx 2>/dev/null; systemctl daemon-reload; systemctl reset-failed >/dev/null 2>&1
+    # 0.1.2: quitar Arx con cuentas pide un permiso; sin /etc/arx ya no hay cuentas y el purge pasa
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
+    rm -rf /usr/lib/arx
 }
 
 # las tareas que esperan un permiso de fanotify (para el diagnóstico y para deshacer un cuelgue)
