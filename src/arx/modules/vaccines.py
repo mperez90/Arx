@@ -306,7 +306,11 @@ def match_rules(patterns: list[str], texts: list[bytes], cpu_s: float = RULES_CP
     si el subproceso no pudo arrancar o terminó de una forma rara (memoria, un SIGKILL): «sin veredicto».
 
     Revisión L4 (M3): cada regla tiene su propio presupuesto (`RULE_RE_S`), no una parte del total: con muchas reglas,
-    repartir dejaba a todas sin tiempo, todas al autómata y el fichero pendiente para siempre."""
+    repartir dejaba a todas sin tiempo, todas al autómata y el fichero pendiente para siempre.
+
+    Coste (revisión L4, B9): un subproceso por análisis, ~25 ms de arranque de Python (medido), solo cuando hay reglas
+    de vacunas activas y el análisis no está en la caché (por inodo, tamaño y fechas): unas decenas por barrido como
+    mucho. Es el precio de que una regla del atacante no pueda colgar ni agotar la memoria de Arx."""
     run = RuleRun(len(patterns))
     if not patterns:
         return run
