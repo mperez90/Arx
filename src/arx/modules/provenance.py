@@ -650,9 +650,13 @@ def set_batch_logins(users) -> None:
     _batch_logins = frozenset(u for u in users or () if isinstance(u, str) and u)
 
 
-def harm_signals(exe: str, pids: list[int], finding: dict) -> list[str]:
-    """Lo que hace pensar en daño local, más allá de la red: con cualquiera de estas, se suspende."""
-    from arx.modules import response  # perezoso: response importa este módulo
+def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None = None) -> list[str]:
+    """Lo que hace pensar en daño local, más allá de la red: con cualquiera de estas, se suspende.
+
+    `births` ({pid: nacimiento}): los pids de un evento ya pasado (el exec que vio el vigilante). Solo cuenta lo que
+    sigue siendo ESE proceso: si el número ya es de otro, lo que diga /proc de él (otro programa, su padre, su cuenta)
+    no es del que se juzga (en el runner de la CI, un 4242 vivo de verdad daba «su fichero se borró mientras corre»)."""
+    from arx.modules import procsig, response  # perezoso: response importa este módulo
 
     signals = []
     if exe.startswith(_SUSPECT_DIRS):
@@ -661,7 +665,8 @@ def harm_signals(exe: str, pids: list[int], finding: dict) -> list[str]:
         signals.append(tr("hidden path"))
     if (finding.get("sandbox") or {}).get("verdict") in ("malicious", "suspicious"):
         signals.append(tr("static analysis flagged it"))
-    live = [p for p in pids if _exe(p)]
+    live = [p for p in pids if _exe(p) and (births is None or (births.get(p) is not None
+                                                               and procsig.birth_of(p) == births.get(p)))]
     if any((_exe(p) or "").endswith(" (deleted)") for p in live) or (live and not os.path.exists(exe)):
         signals.append(tr("its file was deleted while it runs"))
     for p in live:

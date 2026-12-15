@@ -7,6 +7,8 @@
 #      systemd (WatchdogSec) lo mata; con el gate muerto (SIGKILL), lo pendiente pasa al momento;
 #   5. avalancha: muchas denegaciones en un minuto → vuelve a observar solo y lo anota;
 #   6. 20 arranques y paradas con exec a la vez: ninguno se cuelga (lo que dejó sin red hosts en 0.0.9.1);
+#   6b. parar (SIGTERM) o morir (SIGKILL) con una apertura de /etc/shadow sin contestar: sale en segundos y la apertura
+#      pasa (revisión 0.1.2, gatefix: lo que colgaba la VM con `arx protect on`);
 #   7. el guardián convierte lo decidido en hallazgos;
 #   8. ficheros sensibles: el gate captura quién abre /etc/shadow (siempre permite); con el guardián CONGELADO, sudo y
 #      los inicios de sesión no esperan (el guardián ya no retiene aperturas: 2026-12-08, sudo colgado 15 min).
@@ -166,6 +168,45 @@ for i in $(seq 20); do
 done
 check "20/20 sin cuelgue" test "$BAD" -eq 0
 check "y en modo prevent de verdad" bash -c "journalctl -u $GATE_UNIT --no-pager -o cat | grep 'Arx gate ·' | tail -n 1 | grep -q 'exec prevention: prevent'"
+
+step "parar o morir con una apertura retenida sin contestar: el gate nunca se cuelga (gatefix)"
+# Revisión 0.1.2: `arx protect on` colgaba la VM. El gate moría con alguien esperando su respuesta a una apertura de
+# /etc/shadow y el núcleo soltaba antes su grupo de notificación con marca de sistema de ficheros (la de los datos):
+# un hilo en D en fsnotify_destroy_group para siempre. Aquí, con el gate congelado (no contesta), un `cat /etc/shadow`
+# queda esperando; después, SIGTERM (systemctl stop, que manda también SIGCONT) o SIGKILL. Sale en segundos y la
+# apertura pasa. Si se colgara, el `timeout 30` del cat (su espera sí se puede matar) lo deshace.
+gate_cfg observe
+gone() { python3 -c "
+import os, sys
+try:
+    tids = os.listdir('/proc/$1/task')
+except OSError:
+    sys.exit(0)
+sys.exit(0 if all(open(f'/proc/$1/task/{t}/stat').read().rsplit(')', 1)[1].split()[0] in 'ZX' for t in tids) else 1)
+" 2>/dev/null; }
+BAD=0
+for i in $(seq 10); do
+    start_gate
+    sleep 1
+    P=$(gate_pid)
+    kill -STOP "$P"
+    rm -f "$W/open.rc"
+    ( timeout 30 cat /etc/shadow >/dev/null; echo $? > "$W/open.rc" ) &
+    OPENER=$!
+    sleep 0.5
+    T0=$(date +%s.%N)
+    if [ $((i % 2)) = 1 ]; then HOW=SIGTERM; timeout 25 systemctl stop "$GATE_UNIT"
+    else HOW=SIGKILL; systemctl kill -s KILL "$GATE_UNIT"; fi
+    for _ in $(seq 250); do gone "$P" && break; sleep 0.1; done
+    D=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
+    wait "$OPENER"
+    RC=$(cat "$W/open.rc" 2>/dev/null)
+    if ! python3 -c "import sys; sys.exit(0 if $D < 5 else 1)" || [ "$RC" != 0 ]; then
+        BAD=$((BAD + 1)); echo "    vuelta $i ($HOW): salió en ${D}s, la apertura terminó con rc=${RC:-?}"
+    fi
+    systemctl stop "$GATE_UNIT" 2>/dev/null; systemctl reset-failed "$GATE_UNIT" 2>/dev/null
+done
+check "10/10 (SIGTERM y SIGKILL): sale en menos de 5 s y la apertura pendiente pasa" test "$BAD" -eq 0
 
 step "ficheros sensibles: el gate captura quién abre /etc/shadow; un guardián congelado no retiene nada"
 gate_cfg off

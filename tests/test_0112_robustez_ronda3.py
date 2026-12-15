@@ -584,8 +584,12 @@ class OverlayInRun(Base):
 
     def test_rn6_a_copy_older_than_the_disk_is_ignored_and_dropped(self):
         self.crash()
+        before = os.stat(self.p)
         with open(self.p, "w") as fh:   # alguien escribió después (ya había sitio): manda el disco
             json.dump([{"fp": "z"}], fh)
+        # «después» de verdad: mismo inodo y mismo tamaño, y dentro del mismo tic del reloj grueso del kernel (unos ms
+        # en una VM o un runner rápidos) la firma no cambiaba y se leía la copia de /run (intermitente)
+        os.utime(self.p, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
         self.assertEqual([b["fp"] for b in config.read_json(self.p)], ["z"])
         config.degrade_when_unwritable(True)
         self.assertFalse(config.has_overlay(self.p))
@@ -731,14 +735,16 @@ class AccountLockIntent(Base):
 
         def check_then_run(argv, **kw):
             if argv and argv[0] == "usermod":
-                with open(response._blocks_path()) as fh:
-                    seen.append([b.get("intent") for b in json.load(fh)])
+                # 0.1.2 · estado (revisión E/F): la intención es un fichero suelto; la de una cuenta, también en disco
+                disk = config.state_dir() / "intents"
+                seen.append([json.loads(f.read_text()).get("intent") for f in sorted(disk.glob("*.json"))])
             return real(argv, **kw)
         with mock.patch.object(response.subprocess, "run", check_then_run):
             ok, msg = response._lock_account("ana", {"kind": "login_users", "detail": "x"})
         self.assertTrue(ok, msg)
         self.assertEqual(len(seen), 1)
         self.assertTrue(seen[0][0])   # la intención ya estaba en disco
+        self.assertEqual(response._load_intents(), [])   # y se fue al quedar registrado
         blocks = response._load_blocks()
         self.assertEqual(len(blocks), 1)
         self.assertNotIn("intent", blocks[0])

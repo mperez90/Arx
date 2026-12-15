@@ -1351,6 +1351,42 @@ class Audit(unittest.TestCase):
         got = kcover.audit_events({0}, {"arx_procmem": [[line]], "arx_userns": []}, proc=p.root)
         self.assertEqual([f["sev"] for f in got], ["med"])
 
+    def test_the_pid_of_a_record_is_its_author_only_if_it_still_is(self):
+        """auditd se lee después: el número del registro pudo pasar a otro proceso, y la sesión de ese otro no dice nada
+        del autor (en la CI, un 4100 vivo de otra cuenta volvía crítico lo que era medio)."""
+        p = FakeProc()
+        self.addCleanup(p.close)
+        with open(os.path.join(p.root, "stat"), "w") as f:
+            f.write("cpu  1 2 3\nbtime 1700000000\n")
+        hz = os.sysconf("SC_CLK_TCK") or 100
+        p.add(4100, 1, 50 * hz, exe="/tmp/dump")          # arrancó 50 s después del arranque: antes del registro
+        p.add(4101, 1, 500 * hz, exe="/tmp/dump")         # arrancó 500 s después: después del registro, es otro
+        p.add(4102, 1, 50 * hz, exe="/usr/bin/sleep")     # otro programa con ese número
+        at = 1700000100.0
+        self.assertEqual(kcover._audit_actor(4100, "/tmp/dump", at, p.root), 4100)
+        self.assertIsNone(kcover._audit_actor(4101, "/tmp/dump", at, p.root))
+        self.assertIsNone(kcover._audit_actor(4102, "/tmp/dump", at, p.root))
+        self.assertIsNone(kcover._audit_actor(4103, "/tmp/dump", at, p.root))   # ya no existe
+        self.assertIsNone(kcover._audit_actor(None, "/tmp/dump", at, p.root))
+        self.assertIsNone(kcover._audit_actor(4100, None, at, p.root))
+
+    def test_a_reused_pid_does_not_lend_its_session_to_the_record(self):
+        p = FakeProc()
+        self.addCleanup(p.close)
+        p.add(722, 1, 7, exe="/usr/sbin/sshd", comm="sshd")
+        p.add(4100, 1, 8, exe="/usr/bin/sleep", cgroup="user.slice/user-501.slice/session-9.scope")   # otro, otra cuenta
+        line = ('type=SYSCALL msg=audit(1700000000.123:42): arch=c000003e syscall=310 success=yes exit=64 a0=2d2 '
+                'a1=7ffc a2=1 a3=7ffd items=0 ppid=1 pid=4100 auid=1001 uid=0 exe="/tmp/dump" key="arx_procmem"')
+        privwatch.reset()
+        self.addCleanup(privwatch.reset)
+        privwatch.set_admins({0}, nonadmins=set())
+        seen = []
+        real = privwatch.memory_sev
+        with mock.patch.object(privwatch, "memory_sev", lambda lu, exe, pid=None: seen.append(pid) or real(lu, exe, pid)):
+            got = kcover.audit_events({0}, {"arx_procmem": [[line]], "arx_userns": []}, proc=p.root)
+        self.assertEqual(seen, [None])                    # el 4100 de ahora no es el autor: se juzga por su cuenta
+        self.assertEqual([f["sev"] for f in got], ["med"])
+
     def test_the_rules_and_their_presence(self):
         rules = kcover.audit_rules("b64")
         self.assertEqual({r[-1] for r in rules}, {kcover.AUDIT_PROCMEM, kcover.AUDIT_USERNS})

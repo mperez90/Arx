@@ -15,7 +15,11 @@ comunicación. Por eso:
     posix_spawn con el GIL retenido esperando a su propio permiso fue el ciclo de 0.0.9.1);
   · tres maneras de quedar ABIERTO ante un fallo: cada decisión tiene un plazo y cualquier error permite; un vigía
     interno suelta el grupo si una respuesta tarda más de 2 s (el kernel contesta «permitir» por nosotros); y systemd
-    (WatchdogSec=10s) mata un gate congelado: al morir, el kernel libera todo lo pendiente.
+    (WatchdogSec=10s) mata un gate congelado: al morir, el kernel libera todo lo pendiente;
+  · al parar nunca deja un permiso sin respuesta ni se cuelga (revisión 0.1.2, gatefix): con SIGTERM contesta
+    «permitir» a lo pendiente y suelta primero el grupo de permiso; si muere de golpe, ese grupo tiene el número de
+    descriptor más alto y el núcleo lo suelta el primero (ver Gate.open). Y no lanza procesos: quién administra según
+    sudoers se lo dice el guardián.
 
 Qué se deniega (solo en modo «prevent»):
   · ejecutar desde una zona escribible un fichero lanzado por un SERVICIO (system.slice) o un CONTENEDOR, salvo lo que
@@ -69,6 +73,9 @@ FAN_CREATE, FAN_ONDIR, FAN_EVENT_ON_CHILD = 0x00000100, 0x40000000, 0x08000000
 FAN_ALLOW, FAN_DENY = 0x01, 0x02
 FAN_MARK_ADD, FAN_MARK_REMOVE, FAN_MARK_FILESYSTEM = 0x1, 0x2, 0x100
 FAN_MARK_ONLYDIR = 0x8
+FAN_MARK_FLUSH, FAN_MARK_MOUNT = 0x80, 0x10
+FAN_ACCESS_PERM = 0x00020000
+PERM_EVENTS = FAN_OPEN_PERM | FAN_ACCESS_PERM | FAN_OPEN_EXEC_PERM
 FAN_CLOSE_WRITE = 0x00000008
 BAIT_WATCH_S = 600.0       # lo que se vigila la carpeta de un cebo leído (= ransomware.BAIT_MEMORY_S)
 BAIT_READERS_MAX = 256
@@ -243,7 +250,22 @@ def _sigstop(pid: int, birth: int | None = None) -> bool:
     con su nacimiento (el que trae quien llama, o el de ahora). Sin nacimiento legible ya no existe: nada."""
     from arx.modules import procsig
     birth = _start_of(pid) if birth is None else birth
-    return birth is not None and procsig.send(pid, signal.SIGSTOP, birth=birth)
+    if birth is None:
+        return False
+    tok = None
+    try:   # 0.1.2 · estado (revisión): la intención antes de la señal (si el gate muere, el guardián la encuentra)
+        from arx.modules import response
+        tok = response.hot_stop_intent(pid, birth, None, "gate")
+    except Exception:  # noqa: BLE001 - anotar nunca impide parar
+        pass
+    if procsig.send(pid, signal.SIGSTOP, birth=birth):
+        return True
+    if tok:
+        try:
+            response._drop_intent(tok)
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def _sigcont(pid: int, birth: int | None = None) -> None:
@@ -251,6 +273,11 @@ def _sigcont(pid: int, birth: int | None = None) -> None:
     birth = _start_of(pid) if birth is None else birth
     if birth is not None:
         procsig.send(pid, signal.SIGCONT, birth=birth)
+        try:   # 0.1.2 · estado: soltado, fuera su intención
+            from arx.modules import response
+            response.drop_stop_intents({pid: birth})
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def who(pid: int) -> dict:
@@ -517,6 +544,53 @@ def _libc():
     return libc
 
 
+def _above(fd: int, others: list[int]) -> int:
+    """`fd` con un número mayor que todos `others` (ver Gate.open). Abiertos en orden ya lo es; un hueco dejado por un
+    descriptor que otro hilo cerró a la vez no lo estropea."""
+    if not others or fd > max(others):
+        return fd
+    import fcntl
+    try:
+        hi = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, max(others) + 1)
+    except OSError:
+        return fd
+    os.close(fd)
+    return hi
+
+
+def allow_pending(fd: int, limit: int = 100000, budget_s: float = 2.0) -> int:
+    """«Permitir» a cada permiso que espera en la cola del grupo `fd`, sin bloquearse (lo deja no bloqueante). Cuántos
+    contestó. Para soltar el grupo con todo contestado: lo que no se llegue a leer lo contesta el núcleo al soltarlo."""
+    import fcntl
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+    except OSError:
+        return 0
+    done, until = 0, time.monotonic() + budget_s
+    while done < limit and time.monotonic() < until:
+        try:
+            data = os.read(fd, 64 * 1024)
+        except OSError:
+            break   # EAGAIN: nada más en cola
+        if not data:
+            break
+        for mask, efd, _pid in parse(data):
+            if efd < 0:
+                continue
+            try:
+                if mask & PERM_EVENTS:
+                    os.write(fd, _RESPONSE.pack(efd, FAN_ALLOW))
+                    done += 1
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(efd)
+                except OSError:
+                    pass
+    return done
+
+
 def parse(data: bytes) -> list[tuple[int, int, int]]:
     out, off = [], 0
     while off + _EVENT.size <= len(data):
@@ -572,6 +646,8 @@ class Gate:
         self.brake = None                         # rc9 (3c): el freno en el núcleo (kbrake.Brake), si se puede
         self.brake_why: str | None = None
         self.brake_denied = 0
+        self.pid = os.getpid()
+        self.wake_fd = -1                         # gatefix: la señal de parar despierta al bucle (set_wakeup_fd)
 
     # backend bpf-lsm (experimental)
     def kernel_cgroups(self) -> set:
@@ -1224,18 +1300,58 @@ class Gate:
         return n
 
     def open(self) -> None:
+        """Los tres grupos: primero los dos de NOTIFICACIÓN y el de PERMISO el último, con el número más alto.
+
+        Revisión 0.1.2 (gatefix): `arx protect on` dejaba la VM colgada. Al morir un proceso, el núcleo suelta sus
+        descriptores del número más alto al más bajo (close_files los encola y task_work los corre al revés). Soltar un
+        grupo espera (fsnotify_destroy_group) a cada tarea que aguarda un permiso con una marca suya fijada: quien abre
+        /etc/shadow mientras el gate responde fija la marca de sistema de ficheros de los datos (mark_data, en el grupo
+        de notificación). Con el de permiso en el número más bajo, se soltaba el ÚLTIMO: nadie contestaba ya a esa
+        apertura, la de notificación no terminaba de soltarse y el gate quedaba en D para siempre, y con él sudo,
+        systemctl y todo lo que abriera un fichero marcado. Soltado el primero, el núcleo contesta «permitir» a todo
+        lo pendiente y los demás grupos ya no esperan a nadie. Vale también si systemd lo mata (SIGKILL, vigía): el
+        orden lo pone el número, no el código de salida (`release` lo hace igual a mano)."""
         _no_gil_holding_spawn()
-        fd = self.libc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC, os.O_RDONLY | getattr(os, "O_LARGEFILE", 0)
-                                     | getattr(os, "O_CLOEXEC", 0))
-        if fd < 0:
-            raise OSError(ctypes.get_errno(), "fanotify_init: " + os.strerror(ctypes.get_errno()))
-        self.fd = fd
         dfd = self.libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_DFID_NAME,
                                       os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
         self.dirwatch_fd = dfd if dfd >= 0 else -1  # sin FID (kernel < 5.9): los directorios nuevos, en cada repaso
         bfd = self.libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK,
                                       os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | getattr(os, "O_CLOEXEC", 0))
         self.bait_fd = bfd if bfd >= 0 else -1
+        fd = self.libc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC, os.O_RDONLY | getattr(os, "O_LARGEFILE", 0)
+                                     | getattr(os, "O_CLOEXEC", 0))
+        if fd < 0:
+            err = ctypes.get_errno()
+            self.release()
+            raise OSError(err, "fanotify_init: " + os.strerror(err))
+        self.fd = _above(fd, [f for f in (self.dirwatch_fd, self.bait_fd) if f >= 0])
+
+    def release(self) -> None:
+        """Soltar los grupos sin dejar a nadie esperando y sin poder colgarse (al parar, al reiniciarse, ante un error).
+        Primero el de permiso: sin marcas (no entra ningún permiso nuevo), «permitir» a lo que ya estaba en su cola y
+        soltarlo (el núcleo contesta «permitir» a lo que quedara). Después los de notificación, que ya no tienen a
+        nadie esperando un permiso nuestro con una marca suya fijada."""
+        fd, self.fd = self.fd, -1
+        if fd >= 0:
+            if self.libc is not None:
+                for how in (0, FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM):
+                    try:
+                        self.libc.fanotify_mark(fd, FAN_MARK_FLUSH | how, 0, AT_FDCWD, None)
+                    except Exception:  # noqa: BLE001 - soltarlo contesta igual
+                        pass
+            self.counts["released_pending"] += allow_pending(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for name in ("bait_fd", "dirwatch_fd"):
+            nfd = getattr(self, name, -1)
+            setattr(self, name, -1)
+            if nfd >= 0:
+                try:
+                    os.close(nfd)
+                except OSError:
+                    pass
 
     # decidir y contestar
     def _respond(self, efd: int, allow: bool) -> None:
@@ -1318,8 +1434,14 @@ class Gate:
         return True
 
     def loop_once(self) -> None:
-        fds = [self.fd] + [f for f in (self.dirwatch_fd, self.bait_fd) if f >= 0]
+        fds = [self.fd] + [f for f in (self.dirwatch_fd, self.bait_fd, self.wake_fd) if f >= 0]
         r, _, _ = select.select(fds, [], [], POLL_MS / 1000)
+        if self.wake_fd >= 0 and self.wake_fd in r:
+            try:
+                while os.read(self.wake_fd, 512):   # el número de la señal; lo que cuenta es g.stop
+                    pass
+            except OSError:
+                pass
         from arx.modules import selfprofile
         if r and selfprofile._sections_on[0]:   # rc12: qué despierta al gate (cuántas veces, cada fuente)
             for name, f in (("perm", self.fd), ("dirs", self.dirwatch_fd), ("data", self.bait_fd)):
@@ -1339,7 +1461,11 @@ class Gate:
                         self.counts["overflow"] += 1
                     continue
                 try:
-                    if mask & FAN_OPEN_EXEC_PERM:
+                    if pid == self.pid:
+                        # lo que abre o ejecuta el propio gate no espera a nada ni se juzga (nunca a sí mismo)
+                        if mask & PERM_EVENTS:
+                            self._respond(efd, True)
+                    elif mask & FAN_OPEN_EXEC_PERM:
                         self.handle(efd, pid)
                     elif mask & FAN_OPEN_PERM and self.canaries and self._is_canary(efd):
                         self.handle_canary(efd, pid)
@@ -1764,6 +1890,30 @@ def wake_watch_start(wake) -> bool:
 RESTART_EXIT = 75  # salir para volver a empezar sin las marcas de zonas (systemd reinicia: Restart=on-failure)
 
 
+def _stop_on_signals(g: Gate) -> None:
+    """SIGTERM (systemd al parar o reiniciar) y SIGINT: el bucle termina en su vuelta y suelta los grupos en orden
+    (Gate.release). Sin esto, la acción por defecto mataba el proceso a mitad y el núcleo soltaba los grupos al revés.
+    El aviso llega aunque el bucle esté en select: set_wakeup_fd escribe en una tubería que el bucle vigila."""
+    try:
+        r, w = os.pipe()
+        for fd in (r, w):
+            os.set_blocking(fd, False)
+            os.set_inheritable(fd, False)
+        signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+    except (OSError, ValueError):
+        r = -1
+    g.wake_fd = r
+
+    def stop(_signum, _frame) -> None:
+        g.stop.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, stop)
+        except (OSError, ValueError):
+            pass
+
+
 def _cfg_sig() -> tuple:
     """La firma de lo que cambia el comportamiento del gate: la configuración y su estado (avalancha, modo visto)."""
     out = []
@@ -1894,11 +2044,12 @@ def run_service(cfg: dict | None = None) -> int:
 
     threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
     threading.Thread(target=writer, name="arx-gate-writer", daemon=True).start()
+    _stop_on_signals(g)
     last_mark = last_ping = last_files = last_self = time.monotonic()
     cfg_sig = _cfg_sig()
     try:
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
-        while True:
+        while not g.stop.is_set():
             with sec("gate.loop_once"):
                 g.loop_once()
             with sec("gate.bpf_poll"):
@@ -1945,6 +2096,7 @@ def run_service(cfg: dict | None = None) -> int:
                 new_mode = effective_mode(g.cfg)
                 if new_mode == "off" and g.mode != "off":
                     # apagado el bloqueo previo: las marcas de zonas se quitan empezando de nuevo (solo ficheros)
+                    g.release()   # gatefix: el grupo de permiso primero, con lo pendiente contestado
                     _append_events(list(g.queue))
                     _save_status(g)
                     os._exit(RESTART_EXIT)
@@ -1963,6 +2115,9 @@ def run_service(cfg: dict | None = None) -> int:
         pass
     finally:
         g.stop.set()
+        # gatefix: lo primero, soltar fanotify en orden (el de permiso, con todo contestado; después los demás). Con
+        # SIGTERM sin atender, el núcleo los soltaba al revés y el gate podía quedar en D para siempre (ver Gate.open)
+        g.release()
         if g.bpf is not None:
             g.bpf.close()
         brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
@@ -1992,6 +2147,8 @@ RestartSec=2
 TimeoutStartSec=60
 # Frozen or hung, systemd kills it within 10 s and the kernel lets every pending exec through (fail open).
 WatchdogSec=10s
+# SIGTERM: it answers «allow» to everything pending and lets go of its groups in a safe order, in well under a second.
+TimeoutStopSec=15s
 # A pending exec waits for this process: no CPU cap, the highest weight, never the OOM killer's pick.
 CPUWeight=10000
 Nice=-10

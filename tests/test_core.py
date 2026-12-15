@@ -59,6 +59,21 @@ def _isolate():
     return d
 
 
+def _undo_service_switches(test):
+    """`guard.run(once=False)` arranca el servicio y cambia el proceso entero: escrituras que degradan en vez de lanzar,
+    ventanas de autenticación a disco cada minuto, el turno del intérprete a 1 ms. En la suite, eso pasaba a las
+    pruebas siguientes; se deshace al acabar la que lo llamó."""
+    from arx import config
+    from arx.modules import guard
+    saved = (config._degrade[0], _sensors._win_defer[0], sys.getswitchinterval(), guard._gate_admins_bg[0],
+             guard._protect_cfg[0])
+
+    def undo():
+        config._degrade[0], _sensors._win_defer[0], _, guard._gate_admins_bg[0], guard._protect_cfg[0] = saved
+        sys.setswitchinterval(saved[2])
+    test.addCleanup(undo)
+
+
 class LicenseTests(unittest.TestCase):
     def setUp(self):
         _isolate()
@@ -410,7 +425,7 @@ class ResponseSafetyTests(unittest.TestCase):
     def test_same_finding_blocks_once_and_records_once(self):
         f = self._port(4444)
         outs = [self.r.handle(f, enforce=True, cfg={}) for _ in range(3)]
-        self.assertEqual(self.calls, ["ufw prepend deny 4444/tcp"])
+        self.assertEqual(self.calls, ["ufw prepend deny 4444/tcp comment arx"])   # 0.1.2 · estado: «arx» (7d)
         self.assertEqual([o["new"] for o in outs], [True, False, False])
         self.assertIn("ya contenido", outs[-1]["status"])
         inc = (self.r.config.state_dir() / "incidents.jsonl").read_text().splitlines()
@@ -1569,10 +1584,14 @@ class ReverseShellSensorTests(unittest.TestCase):
 
     def setUp(self):
         _isolate()
-        from arx.modules import recon, sensors
+        from arx.modules import execwatch, recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips",
                               lambda: {"127.0.0.1", "::1", "10.0.0.9"})
+        p.start()
+        self.addCleanup(p.stop)
+        # el dueño (4242) es inventado: su nacimiento no se lee del /proc del host, donde ese número puede estar vivo
+        p = mock.patch.object(execwatch, "_stat", lambda pid: None)
         p.start()
         self.addCleanup(p.stop)
 
@@ -1853,6 +1872,12 @@ class RevShellActuatorTests(unittest.TestCase):
         self._patch(response.recon, "collect_connections", lambda: [])
         self._patch(response.os, "kill", lambda pid, sig: self.kills.append((pid, sig)))
         self._patch(response.os, "readlink", lambda p: "/bin/bash")  # exe estable (anti-reuso)
+        # el 4242 de estas pruebas es inventado, pero en el host que las corre puede estar vivo: su nacimiento y su cuenta
+        # reales se colaban en el revert (en la CI, «births: {4242: 14952}»). Sin /proc legible para él, salvo donde una
+        # prueba diga otra cosa
+        from arx.modules import procsig
+        self._patch(procsig, "birth_of", lambda pid: None)
+        self._patch(response, "_proc_uid", lambda pid: None)
         # 0.1.2: pasarelas y resolutores son intocables; los del runner de la CI (su DNS puede ser 10.0.0.2) no cuentan
         host_network(self, own=("127.0.0.1", "::1", "10.0.0.9"))
 
@@ -2325,7 +2350,7 @@ class FirewallOrderTests(unittest.TestCase):
     def test_only_ufw_goes_first_and_says_what_it_does_not_cut(self):
         self._tools("ufw")
         o = self.r.handle(self._ip(), enforce=True, cfg={})
-        self.assertIn("ufw prepend deny from 203.0.113.7", self.calls)
+        self.assertIn("ufw prepend deny from 203.0.113.7 comment arx", self.calls)   # 0.1.2 · estado: «arx» (7d)
         self.assertIn("solo para conexiones nuevas", o["status"])
 
     def test_only_ufw_never_overwrites_a_rule_of_the_admin(self):
@@ -2553,7 +2578,10 @@ class Tier2ExecutorGapTests(unittest.TestCase):
     def test_a_process_that_came_back_is_killed_and_its_file_kept_as_evidence(self):
         exe = self._file()
         killed = []
+        # el 4242 corre ESE fichero (lo que mira la evidencia), no lo que tenga ese número en el host de la prueba: un
+        # proceso real con otro programa dejaba el fichero en su sitio (la copia sale de /proc/<pid>/exe)
         with mock.patch.object(self.r, "_pids_for_exe", lambda e, births=None: [4242]), \
+             mock.patch.object(self.r, "_running_exe", lambda pid, birth: os.stat(exe) if pid == 4242 else None), \
              mock.patch.object(self.r.os, "kill", lambda pid, sig: killed.append((pid, sig))):
             out = self.r._execute_tier2(self._exe(exe))
         self.assertEqual(killed, [(4242, self.r.signal.SIGKILL)])
@@ -3703,17 +3731,28 @@ class AcceptFlowTests(unittest.TestCase):
             seen.append(dict(b["sets"]["login_users"]))
             if len(seen) == 1:
                 self.b.accept("login_users", "ana@1.2.3.4")
+            if len(seen) == 2:
+                raise KeyboardInterrupt   # el segundo barrido ya vio lo aceptado: fin del guardián
             return [], []
         self.r.config.save_config({"x": 1})
-        ticks = iter([None, KeyboardInterrupt()])
+        # `time.sleep` parcheado es el de todo el proceso: antes se contaban sus llamadas (la 2.ª paraba al guardián) y
+        # cualquier otro hilo vivo que durmiera se comía una (en la CI, StopIteration). Ahora el guardián no duerme y
+        # los demás hilos duermen de verdad
+        import threading
+        guard_thread, real_sleep = threading.get_ident(), time.sleep
 
-        def fake_sleep(_):
-            t = next(ticks)
-            if t:
-                raise t
+        def fake_sleep(s):
+            if threading.get_ident() != guard_thread:
+                real_sleep(s)
+        _undo_service_switches(self)
+        # el guardián, sin ser root: como root arrancaba de verdad los vigilantes del kernel (el conector de procesos
+        # admite a un usuario normal en los núcleos de ahora: 6.12, el del runner de la CI) y seguían vivos el resto de
+        # la suite. El de exec llamaba a los parse_all/_observe/handle_pid que parchea test_fp_ancestry (intermitencia
+        # de TheListenerFeedsTheRing). Lo que se prueba aquí, que `arx accept` vale sin reiniciar, no necesita root.
         with mock.patch.object(self.g, "sweep", fake_sweep), mock.patch.object(self.g.time, "sleep", fake_sleep), \
              mock.patch.object(self.g.lic, "validate", lambda: None), mock.patch("sys.stdout"), \
              mock.patch("arx.modules.vaccines.update_safely", lambda: None), \
+             mock.patch.object(self.r, "_is_linux_root", lambda: False), \
              self.assertRaises(KeyboardInterrupt):   # las vacunas: sin salir a internet desde una prueba
             self.g.run(interval=0)
         self.assertEqual(seen[1], {"ana@1.2.3.4": 1})
@@ -7748,6 +7787,7 @@ class UpgradeMarkTests(unittest.TestCase):
             with self.assertRaises(Stop):
                 guard.run(once=True)
             self.assertEqual(seen, [])  # un barrido suelto no es el servicio
+            _undo_service_switches(self)
             with self.assertRaises(Stop):
                 guard.run(once=False)
         self.assertEqual(seen, ["cleared"])
@@ -8373,6 +8413,23 @@ class ProvenanceTests(unittest.TestCase):
         self._patch(response, "load_findings", lambda: {"f": {"kind": "login_users", "item": "alice@203.0.113.9"}})
         self.assertTrue(self.p.harm_signals("/opt/app/server", [10], {}))  # de un acceso desconocido
 
+    def test_the_harm_of_an_exec_event_is_only_that_of_its_process(self):
+        """El pid de un exec ya visto pudo pasar a otro proceso: lo que /proc diga de ese otro (su programa, su cuenta)
+        no es daño del que se juzga. Con el nacimiento del evento, solo cuenta si sigue siendo ese (en la CI, un 4242
+        vivo de verdad daba «su fichero se borró mientras corre» y se suspendía lo que solo debía quedarse sin red)."""
+        from arx.modules import procsig, response
+        self._patch(self.p, "_exe", lambda pid: "/usr/bin/sleep")   # lo que tiene ese número ahora
+        self._patch(self.p, "_user_of", lambda pid: "www-data")
+        self._patch(self.p, "_ppid", lambda pid: None)
+        self._patch(self.p, "_login_user", lambda pid: None)
+        self._patch(response, "load_findings", lambda: {})
+        births = {10: 900}
+        self._patch(procsig, "birth_of", lambda pid: births.get(pid))
+        self.assertEqual(self.p.harm_signals("/opt/app/new", [10], {}, births={10: 777}), [])   # otro proceso
+        self.assertEqual(self.p.harm_signals("/opt/app/new", [10], {}, births={10: None}), [])  # no se sabe quién era
+        self.assertTrue(self.p.harm_signals("/opt/app/new", [10], {}, births={10: 900}))        # el mismo: cuenta
+        self.assertTrue(self.p.harm_signals("/opt/app/new", [10], {}))   # sin nacimientos (pids de ahora): como antes
+
     def test_enrich_needs_every_listener_to_prove_it(self):
         self._patch(self.p, "_listener_pids", lambda proto, port: [1, 2])
         self._patch(self.p, "verify_process", lambda pid: {"verified": pid == 1, "reason": f"r{pid}"})
@@ -8468,6 +8525,13 @@ class ConfinementTests(unittest.TestCase):
         self._patch(response.subprocess, "run", fake_run)
         self._patch(response.os, "kill", lambda pid, sig: self.kills.append((pid, sig)))
         self._patch(response.time, "sleep", lambda s: None)
+        # 0.1.2 · estado (revisión N2): el NFTSet= de Arx va en un drop-in propio; aquí, en un directorio de la prueba
+        self.sysd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.sysd, True)
+        self._patch(response, "_SYSTEMD_DIR", self.sysd)
+
+    def _nftset_dropin(self, unit):
+        return os.path.join(self.sysd, f"{unit}.d", self.r._NFTSET_DROPIN)
 
     def _patch(self, obj, name, value):
         p = mock.patch.object(obj, name, value)
@@ -8487,8 +8551,9 @@ class ConfinementTests(unittest.TestCase):
         self._live([300], {300: ("system.slice/app.service", "app.service")})
         o = self.r.handle(self._exe("/opt/app/server"), enforce=True, cfg={})
         self.assertIn(["nft", "add", "element", "inet", "arx", "confined2", '{ "system.slice/app.service" }'], self.calls)
-        self.assertIn(["systemctl", "set-property", "app.service",
-                       "NFTSet=cgroup:inet:arx:confined2"], self.calls)
+        with open(self._nftset_dropin("app.service")) as f:   # 0.1.2 · estado (N2): su propio drop-in
+            self.assertIn("NFTSet=cgroup:inet:arx:confined2", f.read())
+        self.assertFalse([c for c in self.calls if c[:2] == ["systemctl", "set-property"]])
         self.assertEqual(self.kills, [])  # sigue funcionando
         self.assertIn("app.service", o["status"])
         self.assertIsNone(self.r._load_blocks()[0]["expires_at"])  # no caduca: decides tú
@@ -8502,7 +8567,8 @@ class ConfinementTests(unittest.TestCase):
         self._live([1, 2, 3])  # todos los `sh` del host: no se tocan
         o = self.r.handle(self._update(), enforce=True, cfg={})
         self.assertIn(["nft", "add", "element", "inet", "arx", "confined2", '{ "system.slice/app.service" }'], self.calls)
-        self.assertIn(["systemctl", "set-property", "app.service", "NFTSet=cgroup:inet:arx:confined2"], self.calls)
+        with open(self._nftset_dropin("app.service")) as f:   # 0.1.2 · estado (N2): su propio drop-in
+            self.assertIn("NFTSet=cgroup:inet:arx:confined2", f.read())
         self.assertEqual(self.kills, [])
         self.assertIn("app.service", o["status"])
         blk = self.r._load_blocks()[0]
@@ -8627,14 +8693,15 @@ class ConfinementTests(unittest.TestCase):
         with open(os.path.join(control, "other.service.d", "50-NFTSet.conf"), "w") as f:
             f.write("[Service]\nNFTSet=cgroup:inet:mine:allowed\n")  # del admin: no se toca
         self._patch(self.r, "_SYSTEMD_CONTROL_DIR", control)
-        sysd = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, sysd, True)
-        self._patch(self.r, "_SYSTEMD_DIR", sysd)
         self.assertEqual(self.r.release_all_confinements(), 2)
         self.assertEqual(self.r._load_blocks(), [])
-        self.assertIn(["systemctl", "set-property", "app.service", "NFTSet="], self.calls)
-        self.assertIn(["systemctl", "set-property", "lost.service", "NFTSet="], self.calls)
-        self.assertNotIn(["systemctl", "set-property", "other.service", "NFTSet="], self.calls)
+        # 0.1.2 · estado (revisión N2): sin `set-property … NFTSet=` (vaciaba también lo del administrador): el
+        # drop-in de Arx fuera, la entrada de Arx fuera del control y lo del administrador intacto
+        self.assertFalse(os.path.exists(self._nftset_dropin("app.service")))
+        self.assertFalse(os.path.exists(os.path.join(control, "lost.service.d", "50-NFTSet.conf")))
+        with open(os.path.join(control, "other.service.d", "50-NFTSet.conf")) as f:
+            self.assertEqual(f.read(), "[Service]\nNFTSet=cgroup:inet:mine:allowed\n")
+        self.assertFalse([c for c in self.calls if c[:2] == ["systemctl", "set-property"]])
 
     def test_a_loose_process_is_adopted_into_its_own_scope(self):
         self._live([4242])
@@ -8698,7 +8765,8 @@ class ConfinementTests(unittest.TestCase):
         self.calls.clear()
         self.assertIn("lifted", self.r.accept(o["fp"]))
         self.assertIn(["nft", "delete", "element", "inet", "arx", "confined2", '{ "system.slice/app.service" }'], self.calls)
-        self.assertIn(["systemctl", "set-property", "app.service", "NFTSet="], self.calls)
+        self.assertFalse(os.path.exists(self._nftset_dropin("app.service")))   # 0.1.2 · estado (N2)
+        self.assertFalse([c for c in self.calls if c[:2] == ["systemctl", "set-property"]])
         self.assertEqual(self.r._load_blocks(), [])
 
     def test_a_new_process_of_the_same_program_is_contained_too(self):

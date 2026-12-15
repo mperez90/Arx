@@ -1788,7 +1788,10 @@ def _exec_finding(ev: dict, why: str) -> dict:
         if ev.get("script_alert_only"):
             sev, harm = "med", []
     else:
-        sev, harm = "high", provenance.harm_signals(exe, [ev["pid"]], {})
+        # del proceso del evento, por su nacimiento (si se leyó): el número pudo pasar ya a otro
+        start = ev.get("start")
+        sev, harm = "high", provenance.harm_signals(exe, [ev["pid"]], {},
+                                                    births={ev["pid"]: start} if isinstance(start, int) else None)
         detail = tr("{unit} started {exe}, which it never ran while Arx observed it", unit=unit, exe=exe)
         if why == "verified":  # de un paquete verificado y no es una herramienta de ataque: avisar, sin aislar
             sev = "med"

@@ -1226,8 +1226,9 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
             rep["done"].append(response._execute_tier2(fi))
     # lo que esperaba la palabra de alguien por este actor ya está decidido
     fps = [s["fp"] for s in actor["signals"] if s.get("fp")]   # 02-H9: por la huella completa, no por su prefijo
-    pend = [p for p in response._load_pending() if not any(response.pending_is(p, f) for f in fps)]
-    response._save_pending(pend)
+    with config.locked():   # 03-H7: leer y escribir dentro (un pendiente añadido a la vez por otro se perdía)
+        pend = [p for p in response._load_pending() if not any(response.pending_is(p, f) for f in fps)]
+        response._save_pending(pend)
     rep["summary"] = _summary(rep)
     response.record({"kind": "incident", "finding_kind": "intrusion", "sev": "crit", "tier": 2,
                      "detail": tr("intrusion confirmed on account {user}: {classes}", user=user,
