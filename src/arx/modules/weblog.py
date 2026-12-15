@@ -181,6 +181,50 @@ def _server_binary(pid: int, proc: str, exe_stat=None) -> bool:
     return st.st_uid == 0 and not st.st_mode & 0o022
 
 
+_UNIT_CG = re.compile(r"^/?(?:[^/]+\.slice/)*([A-Za-z0-9@_.:\\-]{1,200}\.service)$")
+UNIT_MAIN_TTL_S = 60
+
+
+def _unit_main(cgroup: str | None, show=None, now: float | None = None) -> int | None:
+    """El proceso principal (MainPID de systemd) de la unidad cuyo cgroup es `cgroup`, con caché de 60 s."""
+    m = _UNIT_CG.match(cgroup or "")
+    if not m:
+        return None
+    unit = m.group(1)
+    now = time.monotonic() if now is None else now
+    hit = _state.setdefault("mains", {}).get(unit)
+    if hit and now - hit[0] < UNIT_MAIN_TTL_S:
+        return hit[1]
+    pid = None
+    try:
+        if show is not None:
+            pid = show(unit)
+        else:
+            import subprocess
+            r = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", unit], capture_output=True,
+                               text=True, timeout=5)
+            pid = int(r.stdout.strip() or 0) or None if r.returncode == 0 else None
+    except Exception:  # noqa: BLE001 - sin systemd: no se sabe
+        pid = None
+    if len(_state["mains"]) > 64:
+        _state["mains"].clear()
+    _state["mains"][unit] = (now, pid)
+    return pid
+
+
+def _unit_family(pid: int, ppid: int | None, cgroup: str | None, proc: str, exe_stat=None, show=None) -> bool:
+    """Revisión (ronda 2): el servidor web que no es un maestro de root con workers (lighttpd baja de root a su cuenta
+    en el mismo proceso; Caddy corre con User=caddy desde el principio). Es de fiar si ES el proceso principal de su
+    unidad (el MainPID que lleva systemd, no un proceso con ese programa que alguien lanzó dentro del cgroup, aunque
+    haga doble fork) o hijo directo de él, con el programa de sistema del servidor."""
+    main = _unit_main(cgroup, show)
+    if not main:
+        return False
+    if pid == main:
+        return True
+    return ppid == main and _server_binary(main, proc, exe_stat) and _cgroup(main, proc) == cgroup
+
+
 def writer(pid: int, proc: str = "/proc", listeners=None, exe_stat=None) -> tuple[str, dict]:
     """(«trusted» | «foreign» | «unknown», datos del escritor). Revisión #4: el servidor web por su IDENTIDAD, no por
     los puertos en que escucha (otro puerto, un socket unix o un contenedor dejaban su propio registro «forjado»): su
@@ -207,6 +251,8 @@ def writer(pid: int, proc: str = "/proc", listeners=None, exe_stat=None) -> tupl
     elif _server_binary(pid, proc, exe_stat) and ppid and _server_binary(ppid, proc, exe_stat) and \
             _uid(ppid, proc) == 0 and _cgroup(ppid, proc) == info["cgroup"]:
         verdict = "trusted"
+    elif _server_binary(pid, proc, exe_stat) and _unit_family(pid, ppid, info["cgroup"], proc, exe_stat):
+        verdict = "trusted"   # revisión (ronda 2): lighttpd (root que baja a su cuenta) y Caddy (User=caddy)
     elif listeners is not None and _server_binary(pid, proc, exe_stat) and info["cgroup"] in set(listeners):
         verdict = "trusted"   # (pruebas y compatibilidad: el cgroup de quien escucha)
     if start is not None:

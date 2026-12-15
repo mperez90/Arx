@@ -52,7 +52,7 @@ def _reset():
     weblog._foreign.clear()
     weblog._pending.clear()
     weblog._state.update(mode="on", fd=-1, marked={LOG: 1.0}, dirs={"/var/log/nginx": {"since": 1.0}}, told={},
-                         inproc=(0.0, False, []), verdicts={})
+                         inproc=(0.0, False, []), verdicts={}, mains={})
 
 
 class Writers(unittest.TestCase):
@@ -121,6 +121,21 @@ class Writers(unittest.TestCase):
         p.add(43, 33, "/usr/sbin/nginx", PHP_CG, ppid=42)                                   # un nginx del webshell
         v = {pid: weblog.writer(pid, p.root, exe_stat=ROOT_STAT)[0] for pid in (41, 43)}
         self.assertEqual(v, {41: "trusted", 43: "foreign"})
+
+    def test_lighttpd_and_caddy_are_their_units_main_process(self):
+        # revisión (ronda 2): lighttpd baja de root a su cuenta en el mismo proceso; Caddy corre con User=caddy
+        p = FakeProc(self)
+        p.add(60, 33, "/usr/sbin/lighttpd", "/system.slice/lighttpd.service")
+        p.add(61, 33, "/usr/sbin/lighttpd", "/system.slice/lighttpd.service", ppid=60)
+        p.add(62, 33, "/usr/bin/php-cgi", "/system.slice/lighttpd.service", ppid=60)        # su CGI: no
+        p.add(70, 998, "/usr/bin/caddy", "/system.slice/caddy.service")
+        p.add(71, 998, "/usr/bin/caddy", "/system.slice/caddy.service")                      # otro caddy, doble fork
+        now = time.monotonic()
+        weblog._state["mains"] = {"lighttpd.service": (now, 60), "caddy.service": (now, 70)}
+        v = {pid: weblog.writer(pid, p.root, exe_stat=ROOT_STAT)[0] for pid in (60, 61, 62, 70, 71)}
+        self.assertEqual(v, {60: "trusted", 61: "trusted", 62: "foreign", 70: "trusted", 71: "foreign"})
+        self.assertIsNone(weblog._unit_main("/user.slice/user-1000.slice/session-3.scope"))
+        self.assertEqual(weblog._unit_main("/system.slice/x.service", show=lambda u: 9, now=now + 1000), 9)
 
     def test_opening_for_write_or_mapping_shared_is_seen_at_open(self):
         p = FakeProc(self)
