@@ -1068,6 +1068,46 @@ def runtime_hashes(paths) -> set[bytes]:
     return out
 
 
+ENGINES = ("dockerd", "containerd", "crio", "podman", "conmon")
+INNER_RUNTIMES = ("/usr/bin/runc", "/usr/local/bin/runc", "/usr/sbin/runc", "/usr/bin/crun", "/usr/local/bin/crun")
+INNER_MAX = 8
+INNER_MAX_BYTES = 64 << 20
+
+
+def inner_runtimes(proc: str = "/proc") -> list[str]:
+    """Docker-in-Docker: los runc/crun que hay en la raíz de un motor de contenedores que corre DENTRO de un contenedor
+    (su espacio de pids no es el inicial). Su runc se ejecutará desde un memfd sellado; su resumen entra en `hashes`. Es
+    un fichero en el disco de ese contenedor (lo ve la vigilancia de drift): no abre una vía «sin fichero»."""
+    out: list[str] = []
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        try:
+            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace") as f:
+                if f.read().strip() not in ENGINES:
+                    continue
+            with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace") as f:
+                nspid = next((ln.split()[1:] for ln in f if ln.startswith("NSpid:")), [])
+        except OSError:
+            continue
+        if len(nspid) < 2:
+            continue   # un motor del host: sus runtimes son los del host (exempt_paths)
+        for path in INNER_RUNTIMES:
+            full = f"{proc}/{pid}/root{path}"
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= INNER_MAX_BYTES and st.st_uid == 0 and \
+                    not st.st_mode & 0o022 and full not in out:
+                out.append(full)
+            if len(out) >= INNER_MAX:
+                return out
+    return out
+
+
 def swap_devices(swaps: str | None = None, dev_root: str = "") -> set[int]:
     """Los dispositivos de bloques en uso como swap (dev_t del núcleo, MKDEV): particiones, LVM, zram. Los ficheros de
     swap los reconoce el núcleo por S_SWAPFILE."""
@@ -1190,7 +1230,7 @@ class ShieldMaps:
             if k is not None:
                 keys[k] = keys.get(k, 0) | bits
         self.set_exempt(keys)
-        runtimes = [p for p, bits in paths.items() if bits & X_RUNTIME]
+        runtimes = [p for p, bits in paths.items() if bits & X_RUNTIME] + inner_runtimes()
         sig = tuple((p, exe_key_of(p, mountinfo)) for p in runtimes)
         if sig != getattr(self, "_rt_sig", None):
             self._rt_sig = sig

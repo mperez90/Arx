@@ -226,6 +226,29 @@ class Helpers(unittest.TestCase):
                         if str(p).startswith("/boot/config-") else real(p, *a, **k)):
             self.assertTrue(kshield.strict_devmem())
 
+    def test_docker_in_docker_runtimes(self):
+        """El runc de un motor que corre dentro de un contenedor (NSpid con dos niveles) entra en los resúmenes; el de
+        un motor del host, no (ese ya es el del host)."""
+        root = tempfile.mkdtemp(dir=_TMP)
+        for pid, nspid, comm in (("40", "40\t7", "dockerd"), ("41", "41", "dockerd"), ("42", "42\t9", "bash")):
+            d = os.path.join(root, pid)
+            os.makedirs(os.path.join(d, "root", "usr", "bin"))
+            with open(os.path.join(d, "comm"), "w") as f:
+                f.write(comm + "\n")
+            with open(os.path.join(d, "status"), "w") as f:
+                f.write(f"Name:\t{comm}\nNSpid:\t{nspid}\n")
+            with open(os.path.join(d, "root", "usr", "bin", "runc"), "wb") as f:
+                f.write(b"runc")
+        real = os.stat
+
+        def as_root(p, *a, **k):
+            st = real(p, *a, **k)
+            return os.stat_result((st.st_mode & ~0o022, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size,
+                                   st.st_atime, st.st_mtime, st.st_ctime))
+        with mock.patch.object(os, "stat", side_effect=as_root):
+            got = kshield.inner_runtimes(root)
+        self.assertEqual(got, [os.path.join(root, "40", "root", "usr", "bin", "runc")])
+
     def test_exemptions_only_for_root_files_in_system_dirs(self):
         fake = os.path.join(_TMP, "falco")
         with open(fake, "w") as f:
