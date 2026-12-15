@@ -40,10 +40,16 @@ class FakeSystemd:
 
     def __init__(self, path, drop_first=0):
         self.path, self.drop, self.calls = path, drop_first, []
+        self.threads = []
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(path)
         self.srv.listen(8)
-        threading.Thread(target=self.loop, daemon=True).start()
+        self.spawn(self.loop)
+
+    def spawn(self, fn, *a):
+        t = threading.Thread(target=fn, args=a, daemon=True)
+        self.threads.append(t)
+        t.start()
 
     def loop(self):
         while True:
@@ -51,7 +57,7 @@ class FakeSystemd:
                 c, _ = self.srv.accept()
             except OSError:
                 return
-            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+            self.spawn(self.serve, c)
 
     def serve(self, c):
         with c:
@@ -82,13 +88,18 @@ class FakeSystemd:
 
     @staticmethod
     def next_message(c, rest):
+        def more():
+            got = c.recv(4096)
+            if not got:                 # el cliente cerró: sin esto, un bucle sin fin que gastaba CPU en otras pruebas
+                raise OSError("closed")
+            return got
         while len(rest) < 16:
-            rest += c.recv(4096)
+            rest += more()
         import struct
         body_len, _serial, fields_len = struct.unpack_from("<III", rest, 4)
         total = 16 + fields_len + ((-(16 + fields_len)) % 8) + body_len
         while len(rest) < total:
-            rest += c.recv(4096)
+            rest += more()
         r = sdbus._Reader(rest, 12)
         fields = dict(r.read("a(yv)"))
         r.align(8)
@@ -110,6 +121,8 @@ class FakeSystemd:
 
     def close(self):
         self.srv.close()
+        for t in self.threads:
+            t.join(3)
 
 
 class _Fake(unittest.TestCase):
@@ -180,10 +193,16 @@ class BadPeer:
 
     def __init__(self, path, mode):
         self.mode, self.stop = mode, threading.Event()
+        self.threads, self.conns = [], []
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(path)
         self.srv.listen(4)
-        threading.Thread(target=self.loop, daemon=True).start()
+        self.spawn(self.loop)
+
+    def spawn(self, fn, *a):
+        t = threading.Thread(target=fn, args=a, daemon=True)
+        self.threads.append(t)
+        t.start()
 
     def loop(self):
         while not self.stop.is_set():
@@ -191,7 +210,8 @@ class BadPeer:
                 c, _ = self.srv.accept()
             except OSError:
                 return
-            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+            self.conns.append(c)
+            self.spawn(self.serve, c)
 
     def serve(self, c):
         import struct
@@ -233,7 +253,6 @@ class BadPeer:
                         time.sleep(0.1)
                 elif self.mode == "too_big":          # una cabecera que anuncia 2 MiB
                     c.sendall(b"l" + bytes([2, 0, 1]) + struct.pack("<III", 2 << 20, 7, 16) + b"\0" * 64)
-                    time.sleep(1.0)
                 elif self.mode == "deep":             # variantes dentro de variantes, más de 64
                     body = sdbus._Writer()
                     v = ("u", 1)
@@ -243,13 +262,21 @@ class BadPeer:
                     c.sendall(_header(2, 7, reply, bytes(body.b)))
                 elif self.mode == "overrun":          # un array que dice ocupar más que el mensaje
                     c.sendall(_header(2, 7, reply, struct.pack("<I", 4096) + b"\0" * 12))
-                time.sleep(1.0)
+                self.stop.wait(1.0)
             except OSError:
                 pass
 
     def close(self):
+        """Sin hilos que sobrevivan a la prueba (otras cuentan los hilos del proceso: test_0112_cuentas_ver_gate)."""
         self.stop.set()
         self.srv.close()
+        for c in self.conns:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for t in self.threads:
+            t.join(3)
 
 
 class AMisbehavingPeerNeverHangsTheCaller(unittest.TestCase):
