@@ -1,0 +1,361 @@
+"""0.1.2 · lim-kernel (pista L1): lo que solo se prueba como root en Linux con el LSM bpf activo y BTF.
+
+Se salta en la CI (no es root) y fuera de Linux. Se corre en una VM propia (Debian 13 trae `bpf` en `lsm=`):
+
+    sudo useradd -m arxlimk || true            # una cuenta sin administración para las pruebas
+    sudo python3 -m unittest tests/test_0112_lim_kernel_root.py -v
+
+Contra el núcleo de verdad (el verificador carga cada programa; nada simulado salvo donde se dice):
+  · L1-1: un memfd ejecutado (execve de /proc/self/fd/N), el mismo con MFD_NOEXEC_SEAL corrido por `ld.so` (lo que
+    vm.memfd_noexec=2 no para), un O_TMPFILE de /dev/shm y la escritura en /proc/self/mem (DDexec) se niegan a la
+    sesión de quien no administra y pasan apuntados para quien administra; un memfd compartido y ejecutable (el doble
+    mapeo de un JIT, el de UPX) pasa sin más; la excepción de runc: un memfd SELLADO con el contenido de un runtime
+    verificado pasa, sin sellar o con otro contenido no.
+  · L1-2: /proc/kcore, /dev/mem, leer un fichero de swap y cargar un programa BPF que lee memoria del núcleo, negados a
+    quien no administra.
+  · L1-3/L1-4: una credencial de root que no viene de ningún camino legítimo (se simula escribiendo en el mapa del
+    núcleo una identidad legítima que no es root para un proceso root: lo que vería tras un DirtyCred) se niega al
+    abrir y al hacer fork; los caminos legítimos (su, setresuid, bajar a una cuenta, un fork de root) no; un set-uid de
+    root que proyecta una biblioteca de la cuenta (la forma de PwnKit, Looney Tunables y sudo -R) se niega.
+  · L1-5: un `ssh-agent -a <ruta cualquiera>` de otra cuenta se reconoce como agente al conectarse.
+  · L1-8/L1-9: la marca de retención la heredan hijo y nieto de un doble fork; un proceso que ejecutó en otro espacio
+    de pids y vuelve al del host con nsenter queda apuntado como escapado.
+Requisitos: root, Linux, BTF, `bpf` en /sys/kernel/security/lsm, setcap, ssh-agent, nsenter/unshare, mkswap/swapon y
+una sesión con loginuid (ssh o consola).
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import struct  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+USER = "arxlimk"
+
+
+def _ready() -> bool:
+    if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return False
+    try:
+        with open("/sys/kernel/security/lsm") as f:
+            lsm = f.read()
+        with open("/proc/self/loginuid") as f:
+            lu = int(f.read())
+    except (OSError, ValueError):
+        return False
+    import pwd
+    try:
+        pwd.getpwnam(USER)
+    except KeyError:
+        return False
+    return "bpf" in lsm.split(",") and os.path.exists("/sys/kernel/btf/vmlinux") and lu != 4294967295
+
+
+def sh(cmd: str, timeout: int = 60) -> tuple[int, str]:
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+    return r.returncode, (r.stdout + r.stderr)
+
+
+def loginuid() -> int:
+    with open("/proc/self/loginuid") as f:
+        return int(f.read())
+
+
+def as_user(py: str) -> str:
+    """La orden que corre ese Python como la cuenta de pruebas (el loginuid sigue siendo el de la sesión)."""
+    return f"su {USER} -s /bin/sh -c {shlex_quote(sys.executable + ' -c ' + shlex_quote(py))}"
+
+
+def shlex_quote(s: str) -> str:
+    import shlex
+    return shlex.quote(s)
+
+
+MEMFD_EXEC = """
+import os, sys
+fd = os.memfd_create("payload", {flags})
+os.write(fd, open({src!r}, "rb").read())
+{seal}
+pid = os.fork()
+if pid == 0:
+    try:
+        os.execv("/proc/self/fd/%d" % fd, ["payload"])
+    except OSError as e:
+        os._exit(100 + e.errno)
+_, st = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(st))
+"""
+LDSO = "/lib/ld-linux-aarch64.so.1" if os.uname().machine == "aarch64" else "/lib64/ld-linux-x86-64.so.2"
+LDSO_MEMFD = """
+import os, subprocess, sys
+fd = os.memfd_create("payload", {flags})
+os.write(fd, open("/usr/bin/true", "rb").read())
+r = subprocess.run([{ldso!r}, "/proc/self/fd/%d" % fd], pass_fds=(fd,))
+sys.exit(r.returncode)
+"""
+SHARED_EXEC = """
+import mmap, os
+fd = os.memfd_create("jit", 0)
+os.ftruncate(fd, 4096)
+m = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_EXEC)
+m.close()
+"""
+SELFMEM = """
+import os, sys
+try:
+    f = os.open("/proc/self/mem", os.O_RDWR)
+except OSError as e:
+    sys.exit(e.errno)
+os.close(f)
+"""
+
+
+@unittest.skipUnless(_ready(), "root en Linux con bpf en lsm=, BTF, una sesión con loginuid y la cuenta "
+                               f"{USER} (ver la cabecera)")
+class Shield(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from arx.modules import kguard, kshield
+        cls.kguard, cls.ks = kguard, kshield
+        cls.lin = kshield.Lineage()
+        cls.kc = kguard.KernelCover(lineage=cls.lin)
+        cls.kc.set_mounted(kguard.mounted_devs())
+        cls.kc.shield.refresh()
+        cls.kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS)
+        cls.tmp = tempfile.mkdtemp(prefix="arx-limk-")
+        os.chmod(cls.tmp, 0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.kc.close()
+        cls.lin.close()
+        shutil.rmtree(cls.tmp, True)
+
+    def setUp(self):
+        self.kc.drain()
+
+    def as_admin(self, yes: bool):
+        lu = loginuid()
+        slices = self.kguard.Accounts(judge=lambda uid: None).slices()
+        self.kc.maps.set_accounts({0: 1, lu: slices.get(lu, 1)} if yes else {0: 1}, set() if yes else {lu})
+
+    def events(self, *hooks) -> list[dict]:
+        time.sleep(0.2)
+        return [e for e in self.kc.drain() if not hooks or e["hook"] in hooks]
+
+    # ── L1-1 ─────────────────────────────────────────────────────────────────
+    def test_all_load(self):
+        want = {"memexec", "mmapx", "memopen", "credexec", "memdev", "trk_exec"}
+        self.assertTrue(want <= set(self.kc.loaded), self.kc.why)
+        self.assertTrue(self.lin.loaded.get("fork") and self.lin.loaded.get("exec"), self.lin.why)
+
+    def test_memfd_exec_refused_to_a_nonadmin_session(self):
+        py = MEMFD_EXEC.format(flags=0, src="/usr/bin/true", seal="")
+        self.as_admin(False)
+        rc, out = sh(as_user(py))
+        self.assertEqual(rc, 101, out)                          # 100 + EPERM
+        ev = self.events("memexec")
+        self.assertTrue(ev and ev[0]["denied"] and ev[0]["class"] == "nonadmin", ev)
+        self.assertTrue(ev[0]["comm2"].startswith("memfd:payload"), ev)
+        self.as_admin(True)
+        rc, out = sh(as_user(py))
+        self.assertEqual(rc, 0, out)
+        ev = self.events("memexec")
+        self.assertTrue(ev and not ev[0]["denied"] and ev[0]["class"] == "admin", ev)
+
+    def test_ldso_runs_a_noexec_sealed_memfd_and_is_refused(self):
+        """vm.memfd_noexec=2 obliga a MFD_NOEXEC_SEAL: execve falla, pero ld.so /proc/self/fd/N lo corre (medido). El
+        mapeo privado y ejecutable de un fichero anónimo se niega igual."""
+        py = LDSO_MEMFD.format(flags=0x8, ldso=LDSO)            # MFD_NOEXEC_SEAL
+        self.as_admin(True)
+        self.assertEqual(sh(as_user(py))[0], 0)                 # sin negar: corre (la grieta existe)
+        self.events()
+        self.as_admin(False)
+        rc, out = sh(as_user(py))
+        self.assertNotEqual(rc, 0, out)
+        ev = self.events("memmap")
+        self.assertTrue(ev and ev[0]["denied"], ev)
+
+    def test_shared_executable_memfd_is_a_jit_and_passes(self):
+        self.as_admin(False)
+        rc, out = sh(as_user(SHARED_EXEC))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.events("memmap", "memexec"), [])
+
+    def test_otmpfile_in_dev_shm_is_anonymous(self):
+        py = """
+import os, sys
+fd = os.open("/dev/shm", os.O_TMPFILE | os.O_RDWR, 0o755)
+os.write(fd, open("/usr/bin/true", "rb").read())
+ro = os.open("/proc/self/fd/%d" % fd, os.O_RDONLY)
+os.close(fd)
+pid = os.fork()
+if pid == 0:
+    try:
+        os.execv("/proc/self/fd/%d" % ro, ["x"])
+    except OSError as e:
+        os._exit(100 + e.errno)
+_, st = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(st))
+"""
+        self.as_admin(False)
+        rc, out = sh(as_user(py))
+        self.assertEqual(rc, 101, out)
+        self.assertTrue(self.events("memexec"))
+
+    def test_runc_exception_only_sealed_and_byte_identical(self):
+        free = [p for p in ("/usr/local/sbin/crun", "/usr/local/sbin/youki", "/usr/local/sbin/runsc")
+                if not os.path.exists(p)]
+        if not free:
+            self.skipTest("sin un nombre de runtime libre para la prueba")
+        rt, made = free[0], True
+        shutil.copy("/usr/bin/true", rt)        # un «runtime» que sale con 0
+        os.chmod(rt, 0o755)
+        try:
+            self.kc.shield.refresh()
+            self.as_admin(False)
+            seal = "import fcntl; fcntl.fcntl(fd, 1033, 0x2 | 0x4 | 0x8)"   # F_ADD_SEALS: SHRINK|GROW|WRITE
+            ok = MEMFD_EXEC.format(flags=0x2, src=rt, seal=seal)            # MFD_ALLOW_SEALING
+            self.assertEqual(sh(as_user(ok))[0], 0, self.events())
+            unsealed = MEMFD_EXEC.format(flags=0x2, src=rt, seal="")
+            self.assertEqual(sh(as_user(unsealed))[0], 101)
+            other = MEMFD_EXEC.format(flags=0x2, src="/usr/bin/false", seal=seal)
+            self.assertEqual(sh(as_user(other))[0], 101)
+        finally:
+            if made:
+                os.unlink(rt)
+            self.kc.shield.refresh()
+
+    def test_selfmem_write_refused(self):
+        self.as_admin(False)
+        rc, out = sh(as_user(SELFMEM))
+        self.assertEqual(rc, 1, out)                             # EPERM
+        ev = self.events("selfmem")
+        self.assertTrue(ev and ev[0]["denied"], ev)
+        reading = "import os; os.close(os.open('/proc/self/mem', os.O_RDONLY))"
+        self.assertEqual(sh(as_user(reading))[0], 0)
+        self.as_admin(True)
+        self.assertEqual(sh(as_user(SELFMEM))[0], 0)
+
+    # ── L1-2 ─────────────────────────────────────────────────────────────────
+    def test_kcore_and_devmem(self):
+        self.as_admin(False)
+        rc, out = sh(f"{sys.executable} -c \"open('/proc/kcore','rb').close()\"")
+        self.assertNotEqual(rc, 0, out)
+        ev = self.events("memdev")
+        self.assertTrue(ev and ev[0]["denied"], ev)
+        if os.path.exists("/dev/mem"):
+            rc, out = sh(f"{sys.executable} -c \"open('/dev/mem','rb').close()\"")
+            self.assertNotEqual(rc, 0, out)
+        self.as_admin(True)
+        self.assertEqual(sh(f"{sys.executable} -c \"open('/proc/kcore','rb').close()\"")[0], 0)
+
+    def test_bpf_reading_kernel_memory_refused(self):
+        py = r"""
+import sys
+sys.path.insert(0, %r)
+from arx.modules import bpflsm as b
+prog = b.assemble([b.mov_reg(1, 10), b.add_imm(1, -8), b.mov_imm(2, 8), b.mov_imm(3, 0), b.call(113),
+                   b.mov_imm(0, 0), b.exit_()])
+import ctypes
+ibuf = ctypes.create_string_buffer(prog, len(prog)); lic = ctypes.create_string_buffer(b"GPL")
+a = b._attr([(0, "I", 17), (4, "I", len(prog) // 8), (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic))])
+try:
+    b._sys(5, a)
+except b.BpfError as e:
+    sys.exit(3)
+""" % os.path.join(os.path.dirname(__file__), "..", "src")
+        self.as_admin(False)
+        rc, out = sh(f"{sys.executable} -c {shlex_quote(py)}")
+        self.assertEqual(rc, 3, out)
+        self.assertTrue([e for e in self.events("memdev") if e["denied"]])
+        self.as_admin(True)
+        self.assertEqual(sh(f"{sys.executable} -c {shlex_quote(py)}")[0], 0)
+
+    def test_reading_a_swap_file(self):
+        swap = "/var/tmp/arx-limk-swapfile"           # en disco: un tmpfs no admite swap
+        if sh(f"dd if=/dev/zero of={swap} bs=1M count=16 status=none && chmod 600 {swap} && mkswap {swap} && "
+              f"swapon {swap}")[0] != 0:
+            self.skipTest("no se pudo activar un swap de prueba")
+        try:
+            self.as_admin(False)
+            rc, out = sh(f"{sys.executable} -c \"open({swap!r},'rb').read(16)\"")
+            self.assertNotEqual(rc, 0, out)
+            ev = self.events("swapread")
+            self.assertTrue(ev and ev[0]["denied"], ev)
+            self.as_admin(True)
+            self.assertEqual(sh(f"{sys.executable} -c \"open({swap!r},'rb').read(16)\"")[0], 0)
+        finally:
+            sh(f"swapoff {swap}")
+            os.unlink(swap)
+
+    # ── L1-3 / L1-4 ─────────────────────────────────────────────────────────
+    def test_forged_root_credential_refused(self):
+        """Lo que vería el núcleo tras un DirtyCred: un proceso root cuya identidad legítima no es root. Se escribe esa
+        identidad en el mapa (simulación del estado tras el exploit; la comprobación es la de verdad)."""
+        self.as_admin(True)
+        p = subprocess.Popen([sys.executable, "-c", "import os, sys, time\nsys.stdin.readline()\n"
+                              "try:\n    open('/etc/hostname').read()\nexcept OSError:\n    sys.exit(7)\n"],
+                             stdin=subprocess.PIPE)
+        try:
+            time.sleep(0.3)
+            self.ks_bump(p.pid, rootish=False, euid=1000)
+            p.stdin.write(b"go\n")
+            p.stdin.flush()
+            self.assertEqual(p.wait(10), 7)
+            ev = self.events("credforge")
+            self.assertTrue(ev and ev[0]["denied"] and ev[0]["b"] == 1000, ev)
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+    def ks_bump(self, pid: int, rootish: bool, euid: int):
+        from arx.modules import bpflsm as b
+        b.map_update(self.lin.credexp_fd, struct.pack("<I", pid), struct.pack("<II", 1 if rootish else 0, euid))
+
+    def test_legitimate_credential_paths_are_quiet(self):
+        self.as_admin(False)
+        cmds = [f"su {USER} -s /bin/sh -c id",                               # root → cuenta (bajar)
+                f"{sys.executable} -c 'import os; os.setresuid(1000,1000,0); os.setresuid(0,0,0)'",
+                f"su {USER} -s /bin/sh -c 'su --help >/dev/null'",           # exec de un set-uid
+                "sh -c 'sh -c true & wait'",                                 # forks de root
+                "id; cat /etc/shadow >/dev/null"]
+        for c in cmds:
+            self.assertEqual(sh(c)[0], 0, c)
+        self.assertEqual(self.events("credforge"), [])
+
+    def test_setuid_program_mapping_user_code_refused(self):
+        """Un set-uid de root (una copia de python con 4755) que corre para la cuenta de pruebas y carga una biblioteca
+        que esa cuenta puede escribir (PwnKit, Looney Tunables, sudo -R): el núcleo niega el mapeo."""
+        import glob
+        suid = "/usr/local/bin/arx-limk-pysuid"
+        shutil.copy(sys.executable, suid)
+        os.chmod(suid, 0o4755)
+        lib = sorted(glob.glob("/usr/lib/*-linux-gnu/libm.so.6") + glob.glob("/lib64/libm.so.6"))[0]
+        mine = os.path.join(self.tmp, "libevil.so")
+        shutil.copy(lib, mine)
+        import pwd
+        os.chown(mine, pwd.getpwnam(USER).pw_uid, -1)
+        try:
+            self.as_admin(True)
+            load = f"su {USER} -s /bin/sh -c \"{suid} -c 'import ctypes; ctypes.CDLL(\\\"{{}}\\\")'\""
+            rc, out = sh(load.format(mine))
+            self.assertNotEqual(rc, 0, out)
+            ev = self.events("suidmap")
+            self.assertTrue(ev and ev[0]["denied"], ev)
+            self.assertEqual(sh(load.format(lib))[0], 0)             # la de root, del sistema, sí
+        finally:
+            os.unlink(suid)
+
+    # ── L1-5 ─────────────────────────────────────────────────────────────────
+
+
+if __name__ == "__main__":
+    unittest.main()

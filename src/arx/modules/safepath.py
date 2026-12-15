@@ -561,8 +561,10 @@ def open_source(source: str) -> tuple[int, os.stat_result] | None:
     `/dev/fd/N`): el inodo exacto que ejecuta un proceso o que ya tiene abierto Arx, aunque su ruta ya no exista o sea
     otra cosa. Se sigue el enlace mágico, pero con O_PATH: si detrás no hay un fichero regular, no se abre."""
     import re
+    # 0.1.2 · lim-kernel: también /proc/<pid>/fd/N (el memfd que un proceso intentó ejecutar y el núcleo negó: la
+    # única copia del programa está en ese descriptor)
     if not isinstance(source, str) or not (re.fullmatch(r"/proc/\d+/exe", source)
-                                           or re.fullmatch(r"(?:/proc/self/fd|/dev/fd)/\d+", source)):
+                                           or re.fullmatch(r"(?:/proc/self/fd|/dev/fd|/proc/\d+/fd)/\d+", source)):
         return None
     if not O_PATH:   # fuera de Linux: /dev/fd/N de un descriptor propio, o nada
         if not source.startswith(_MAGIC):

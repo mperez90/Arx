@@ -8237,4 +8237,73 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · lim-kernel
+    "root and namespaces (the kernel tracked it from inside the container)":
+        "raíz y espacios de nombres (el núcleo lo siguió desde dentro del contenedor)",
+    "root filesystem (it mounted the host's disk from inside the container)":
+        "sistema de ficheros raíz (montó el disco del host desde dentro del contenedor)",
+    "loaded without the content check of runtimes (this kernel cannot hash a file from BPF): runc is recognised by its program":
+        "cargado sin la comprobación del contenido de los runtimes (este núcleo no puede resumir un fichero desde BPF): a runc se le reconoce por su programa",
+    "loaded without the login session on this kernel":
+        "cargado sin la sesión de inicio en este núcleo",
+    "its maps could not be created":
+        "no se pudieron crear sus mapas",
+    "needs the lineage tracepoints":
+        "necesita los tracepoints del linaje",
+    "needs root and BTF":
+        "necesita root y BTF",
+    "▸ gate: process lineage in the kernel: {parts}":
+        "▸ gate: linaje de procesos en el núcleo: {parts}",
+    "⚠ gate: the process lineage could not load ({e})":
+        "⚠ gate: el linaje de procesos no se pudo cargar ({e})",
+    "an operation that kernel lockdown would refuse ({reason})":
+        "una operación que el lockdown del núcleo negaría ({reason})",
+    "the swap file (inode {ino})":
+        "el fichero de swap (inodo {ino})",
+    "the swap device {major}:{minor}":
+        "el dispositivo de swap {major}:{minor}",
+    "this kernel's BTF lacks what the lineage needs":
+        "al BTF de este núcleo le falta lo que necesita el linaje",
+    "{who} tried to run a program that only exists in memory ({name}, no file on disk): {verdict}":
+        "{who} intentó ejecutar un programa que solo existe en memoria ({name}, sin fichero en disco): {verdict}",
+    "{who} tried to load a program that only exists in memory ({name}) through the loader, without execve (ld.so /proc/self/fd/N): {verdict}":
+        "{who} intentó cargar con el cargador un programa que solo existe en memoria ({name}), sin execve (ld.so /proc/self/fd/N): {verdict}",
+    "{who} opened its own memory for writing (/proc/self/mem): rewriting its own code to run something without a file (DDexec): {verdict}":
+        "{who} abrió su propia memoria para escribir (/proc/self/mem): reescribir su propio código para ejecutar algo sin fichero (DDexec): {verdict}",
+    "running code without a file on disk is how intruders dodge every check that reads files; on a server nothing legitimate does it (container runtimes run a sealed copy of themselves, which is let through)":
+        "ejecutar código sin fichero en disco es como un intruso esquiva todo lo que mira ficheros; en un servidor nada legítimo lo hace (los runtimes de contenedores ejecutan una copia sellada de sí mismos, y esa pasa)",
+    "{who}, a set-uid root program running for uid {uid}, tried to load code from a file that someone other than root can write ({name}, owner uid {owner}): {verdict}":
+        "{who}, un programa set-uid de root que corre para el uid {uid}, intentó cargar código de un fichero que puede escribir alguien que no es root ({name}, dueño uid {owner}): {verdict}",
+    "a set-uid program only loads root's libraries; loading one a user controls is how PwnKit, Looney Tunables and sudo --chroot (CVE-2025-32463) become root, and the kernel stopped it before that code ran":
+        "un programa set-uid solo carga bibliotecas de root; cargar una que controla un usuario es como PwnKit, Looney Tunables y sudo --chroot (CVE-2025-32463) se hacen root, y el núcleo lo paró antes de que ese código corriera",
+    "{who} holds a root credential it never obtained (it was uid {legit}: no setuid, no set-uid program, no root parent gave it root): {verdict}":
+        "{who} tiene una credencial de root que nunca obtuvo (era el uid {legit}: ningún setuid, ningún programa set-uid ni ningún padre root se la dio): {verdict}",
+    "a credential that changes in memory without any of the kernel's paths is a kernel exploit (DirtyCred, a commit_creds(prepare_kernel_cred(0)) or a direct write into the credential)":
+        "una credencial que cambia en memoria sin pasar por ningún camino del núcleo es un exploit del núcleo (DirtyCred, un commit_creds(prepare_kernel_cred(0)) o una escritura directa en la credencial)",
+    "{who} asked for {what}: {verdict}":
+        "{who} pidió {what}: {verdict}",
+    "with root, these are the ways around every file permission: they read the keys, passwords and sessions of every process, or let code into the kernel":
+        "con root, estas son las vías que saltan todos los permisos de ficheros: leen las llaves, contraseñas y sesiones de todos los procesos, o meten código en el núcleo",
+    "{who} opened {where} for reading: {verdict}":
+        "{who} abrió {where} para leer: {verdict}",
+    "the swap holds pages of every process's memory (keys, passwords, sessions)":
+        "en el swap hay páginas de la memoria de cualquier proceso (llaves, contraseñas, sesiones)",
+    "the lineage could not load: {why}":
+        "el linaje no se pudo cargar: {why}",
+    "it tried to run a program from memory":
+        "intentó ejecutar un programa desde memoria",
+    "it tried to become root by injecting code into a set-uid program":
+        "intentó hacerse root metiendo código en un programa set-uid",
+    "it became root through a kernel exploit":
+        "se hizo root con un exploit del núcleo",
+    "the kernel's memory through /proc/kcore":
+        "la memoria del núcleo por /proc/kcore",
+    "physical memory through /dev/mem or /dev/port":
+        "la memoria física por /dev/mem o /dev/port",
+    "kernel memory from a BPF program (bpf_probe_read_kernel)":
+        "memoria del núcleo desde un programa BPF (bpf_probe_read_kernel)",
+    "the memory of other processes from a BPF program (bpf_probe_write_user)":
+        "la memoria de otros procesos desde un programa BPF (bpf_probe_write_user)",
+    "{exe} (pid {pid}) deleted {n} files in {d} directories over the last hour, slowly, while writing little or nothing ({dirs})":
+        "{exe} (pid {pid}) borró {n} ficheros en {d} directorios en la última hora, despacio, sin escribir casi nada ({dirs})",
 }

@@ -213,6 +213,8 @@ def assemble(parts: list) -> bytes:
     labels, pos = {}, 0
     for part in parts:
         if isinstance(part, str):
+            if part in labels:   # 0.1.2 · lim-kernel: una etiqueta repetida dejaba código inalcanzable sin decir dónde
+                raise ValueError(f"duplicate BPF label: {part}")
             labels[part] = pos
         else:
             pos += 1 if isinstance(part, tuple) else len(part) // 8
@@ -222,14 +224,17 @@ def assemble(parts: list) -> bytes:
             continue
         if isinstance(part, tuple):
             rel = labels[part[-1]] - pos - 1
+            # 0.1.2 · lim-kernel: jeq32/jne32 (BPF_JMP32, Linux 5.1+) comparan los 32 bits de abajo: un s_magic con el
+            # bit alto puesto (ramfs, hugetlbfs) en un imm de 32 bits se extendería con signo y no casaría nunca
             code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D,
-                    "jne_reg": 0x5D, "jgt_imm": 0x25}[part[0]]
+                    "jne_reg": 0x5D, "jgt_imm": 0x25, "jeq32_imm": 0x16, "jne32_imm": 0x56, "jset_imm": 0x45}[part[0]]
             if part[0] == "ja":
                 out += insn(code, 0, 0, rel)
             elif part[0].endswith("_reg"):
                 out += insn(code, part[1], part[2], rel)
-            else:
-                out += insn(code, part[1], 0, rel, part[2])
+            else:   # un imm de 32 bits sin signo (0x858458f6) va con su patrón de bits
+                imm = part[2] - (1 << 32) if 0x7FFFFFFF < part[2] <= 0xFFFFFFFF else part[2]
+                out += insn(code, part[1], 0, rel, imm)
             pos += 1
             continue
         out += part
@@ -398,14 +403,15 @@ def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) 
     return out
 
 
-def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs") -> tuple[int, str]:
-    """(fd, registro del verificador)."""
+def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0) -> tuple[int, str]:
+    """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir)."""
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lic = ctypes.create_string_buffer(b"Dual BSD/GPL")
     log = ctypes.create_string_buffer(LOG_SIZE)
     a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM), (4, "I", len(insns) // 8), (8, "Q", ctypes.addressof(ibuf)),
                          (16, "Q", ctypes.addressof(lic)), (24, "I", 1), (28, "I", LOG_SIZE),
-                         (32, "Q", ctypes.addressof(log)), (68, "I", BPF_LSM_MAC), (108, "I", attach_btf_id)]))
+                         (32, "Q", ctypes.addressof(log)), (44, "I", flags), (68, "I", BPF_LSM_MAC),
+                         (108, "I", attach_btf_id)]))
     a[48:48 + 16] = name[:15].ljust(16, b"\0")
     try:
         fd = _sys(BPF_PROG_LOAD, bytes(a))

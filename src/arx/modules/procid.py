@@ -295,7 +295,14 @@ def _maps_check(pid: int, started: float | None, strict: bool) -> tuple[bool, se
         if path in _KERNEL_MAPS:
             continue
         if path.startswith("/memfd:") or "memfd:" in path:
-            return False, notes   # código cargado desde un memfd: inyectado, se mire como se mire
+            # 0.1.2 · lim-kernel (L1-1): un memfd COMPARTIDO y ejecutable («r-xs») es el doble mapeo W^X de un JIT
+            # (.NET 7+, libffi con SELinux) o el de UPX: legítimo y en un demonio de root no lo puede meter un usuario
+            # sin privilegios. Un memfd PRIVADO y ejecutable («r-xp») es un programa cargado desde memoria (ld.so
+            # /proc/self/fd/N), lo que kshield niega en el núcleo: inyectado, se mire como se mire.
+            if not strict and len(parts[1]) > 3 and parts[1][3] == "s":
+                notes.add("memfd_jit")
+                continue
+            return False, notes
         if not path.startswith("/"):
             if strict:
                 return False, notes

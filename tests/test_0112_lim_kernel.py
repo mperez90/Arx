@@ -1,0 +1,317 @@
+"""0.1.2 · lim-kernel (pista L1, los límites del núcleo, de los procesos y de la memoria): la lógica.
+
+Lo del núcleo (los programas eBPF con el verificador de verdad) se prueba como root en Linux en
+test_0112_lim_kernel_root.py; aquí, que todo se ensambla, el juicio de lo apuntado, las piezas de Python y el juicio con
+un /proc de mentira en un directorio temporal (no se simula lo que se prueba: el juicio lee ficheros como los de /proc).
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+import tempfile
+
+os.environ["ARX_LANG"] = "es"
+_TMP = tempfile.mkdtemp(prefix="arx-limk-")
+__import__("atexit").register(__import__("shutil").rmtree, _TMP, True)   # nada se queda en el disco
+os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
+os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+
+import struct  # noqa: E402
+import sys  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import bpflsm as b  # noqa: E402
+from arx.modules import kguard, kshield, procid, response, safepath, selfprotect  # noqa: E402
+
+# desplazamientos de mentira (el ensamblador no los mira; el verificador sí, en la prueba de root)
+OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000, "tgid": 1200, "comm": 1800,
+       "cred_uid": 4, "cred_euid": 20, "cred_suid": 12, "cred_fsuid": 32, "cred_gid": 12, "cred_egid": 28,
+       "cred_sgid": 20, "cred_fsgid": 36, "f_mode": 20, "f_inode": 32, "i_mode": 0, "i_rdev": 60, "i_ino": 64,
+       "d_inode": 48, "unix_path": 760, "path_dentry": 8, "group_leader": 1440, "start_boottime": 1728, "d_name": 32,
+       "d_parent": 24, "qstr_name": 8, "i_uid": 4, "mm": 2152, "exe_file": 952, "i_sb": 40, "s_dev": 16,
+       "cred_user_ns": 136, "ns_level": 200, "cred_group_info": 152, "gi_ngroups": 4, "gi_gid": 8, "sk_peer_cred": 600,
+       "ctime_sec": 120, "ctime_nsec": 128, "ctime_nsec_w": 4, "bprm_file": 64, "bprm_cred": 72, "f_path": 64,
+       "path_mnt": 0, "mnt_flags": 16, "i_nlink": 72, "i_flags": 12, "i_size": 80, "s_magic": 96, "seals": 4,
+       "shmem_vfs": 128, "proc_pid": 0, "proc_vfs": 72, "pid_numbers": 112, "upid_nr": 0, "task_cred": 1904,
+       "real_cred": 1896, "task_pid": 1376, "task_fs": 1900, "nsproxy": 2008, "thread_pid": 1480, "pid_level": 4,
+       "fs_root": 8, "mnt_ns": 32, "mntns_inum": 16, "vfs_sb": 8, "sock_sk": 24,
+       "lockdown": {"LOCKDOWN_KCORE": 22, "LOCKDOWN_DEV_MEM": 2, "LOCKDOWN_BPF_READ_KERNEL": 24,
+                    "LOCKDOWN_BPF_WRITE_USER": 17, "LOCKDOWN_MSR": 8, "LOCKDOWN_IOPORT": 7},
+       "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
+               "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0}, "blkpg": {"file": 0, "cmd": 1},
+               "agent": {"other": 1}, "userns": {}, "memexec": {"bprm": 0}, "mmapx": {"file": 0, "prot": 2, "flags": 3},
+               "memopen": {"file": 0}, "credexec": {"old": 1}, "memdev": {"what": 0}}}
+NAMES = ("state", "seq", "admins", "victims", "mounted", "log", "marked", "nonadmins", "sessions", "fcaps", "userns",
+         "slices", "sgids", "exempt", "hashes", "anon_ok", "swapdevs", "arxcg", "agents", "credexp", "shield_state",
+         "holds", "ctrs", "escapes", "esc_seq", "lineage_state")
+FDS = {k: n for n, k in enumerate(NAMES, 3)}
+
+
+def maps_loaded(code: bytes) -> set[int]:
+    return {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x18}
+
+
+def helpers(code: bytes) -> set[int]:
+    return {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x85}
+
+
+class Programs(unittest.TestCase):
+    """Todo se ensambla, sin etiquetas repetidas (una repetida dejaba código inalcanzable: lo encontró el verificador
+    de Debian 13 en mmapx), con y sin dormir, con y sin los mapas opcionales."""
+
+    def test_shield_hooks_assemble(self):
+        for hook in kguard.SHIELD_HOOKS:
+            for sleepable in (True, False):
+                code = kguard.program(hook, OFF, {**FDS, "_sleepable": sleepable})
+                self.assertEqual(len(code) % 8, 0, hook)
+                self.assertLess(len(code) // 8, 4096, hook)
+            bare = {k: v for k, v in FDS.items() if k not in ("exempt", "hashes", "anon_ok", "swapdevs", "arxcg",
+                                                              "agents")}
+            kguard.program(hook, OFF, bare)
+
+    def test_only_sleepable_programs_hash_the_file(self):
+        for hook in ("memexec", "mmapx"):
+            self.assertIn(kshield.HELPER_IMA_FILE_HASH, helpers(kguard.program(hook, OFF, {**FDS, "_sleepable": True})))
+            self.assertNotIn(kshield.HELPER_IMA_FILE_HASH, helpers(kguard.program(hook, OFF, FDS)))
+
+    def test_duplicate_labels_are_refused(self):
+        with self.assertRaises(ValueError):
+            b.assemble(["x", b.mov_imm(0, 0), "x", b.exit_()])
+
+    def test_unsigned_magic_in_a_32_bit_compare(self):
+        code = b.assemble([("jeq32_imm", 2, kshield.RAMFS_MAGIC, "y"), b.mov_imm(0, 0), "y", b.exit_()])
+        self.assertEqual(code[0], 0x16)
+        self.assertEqual(struct.unpack("<I", code[4:8])[0], kshield.RAMFS_MAGIC)
+
+    def test_lineage_and_trackers_assemble(self):
+        for build in (kshield.fork_program, kshield.exit_program, kshield.exec_program, kshield.track_exec_program,
+                      kshield.track_setuid_program):
+            code = build(OFF, FDS)
+            self.assertEqual(len(code) % 8, 0)
+
+    def test_setuid_carries_the_legitimate_identity(self):
+        """credforge: el programa de setuid de kguard escribe la nueva identidad legítima en su salida «allow»."""
+        self.assertIn(FDS["credexp"], maps_loaded(kguard.program("setuid", OFF, FDS)))
+        self.assertNotIn(FDS["credexp"], maps_loaded(kguard.program("setgid", OFF, FDS)))
+        bare = {k: v for k, v in FDS.items() if k != "credexp"}
+        self.assertNotIn(FDS["credexp"], maps_loaded(kguard.program("setuid", OFF, bare)))
+
+    def test_dynamic_kind_and_policy(self):
+        """El tipo de registro y la decisión por clase de kshield salen de la pila (DK y P), no de una constante."""
+        code = kguard.program("memopen", OFF, FDS)
+        loads = {struct.unpack("<h", code[i + 2:i + 4])[0] for i in range(0, len(code), 8)
+                 if code[i] == 0x79 and code[i + 1] >> 4 == 10}
+        self.assertTrue({kshield.DK, kshield.P} <= loads)
+
+
+class Decode(unittest.TestCase):
+    def ev(self, kind: int, dec: int = 1, cls: int = kguard.CLS_NONADMIN, a: int = 0, bb: int = 0) -> dict:
+        value = bytearray(104)
+        struct.pack_into("<QQQ", value, kguard.O_A, a, bb, dec | cls << 8)
+        value[kguard.O_COMM2:kguard.O_COMM2 + 13] = b"memfd:payload"
+        return {**kguard.decode(struct.pack("<Q", kind << 32 | 4242), bytes(value)), "action": "kcover"}
+
+    def test_names_of_the_dynamic_kinds(self):
+        for name, kind in kshield.KIND.items():
+            self.assertEqual(self.ev(kind)["hook"], name)
+            self.assertIn(kguard.SUB_HOOK[name], kshield.HOOKS)
+
+    def test_findings_by_rule_and_class(self):
+        with mock.patch.object(kshield, "_own", return_value=False), \
+                mock.patch.object(kguard, "_packaged", return_value=True):
+            f = kguard.findings([self.ev(kshield.KIND["memexec"])])[0]
+            self.assertEqual((f["kind"], f["sev"], f["target"]["how"]), ("fileless_exec", "crit", "memexec"))
+            self.assertEqual(f["target"]["memory_name"], "memfd:payload")
+            f = kguard.findings([self.ev(kshield.KIND["memmap"], cls=kguard.CLS_ADMIN, dec=0)])[0]
+            self.assertEqual(f["sev"], "info")
+            f = kguard.findings([self.ev(kshield.KIND["suidmap"], bb=1000 << 32 | 1000)])[0]
+            self.assertEqual((f["kind"], f["sev"], f["target"]["library_owner"]), ("uid_elevation", "crit", 1000))
+            f = kguard.findings([self.ev(kshield.KIND["credforge"], cls=kguard.CLS_ADMIN, bb=1000)])[0]
+            self.assertEqual((f["kind"], f["sev"], f["target"]["forged"]), ("uid_elevation", "crit", True))
+            e = {**self.ev(kshield.KIND["memdev"], a=22), "reason": "LOCKDOWN_KCORE"}
+            f = kguard.findings([e])[0]
+            self.assertEqual((f["kind"], f["sev"], f["target"]["reason"]), ("memory_access", "crit", "LOCKDOWN_KCORE"))
+            e = {**self.ev(kshield.KIND["memdev"], dec=0, cls=kguard.CLS_SERVICE, a=8), "reason": "LOCKDOWN_MSR"}
+            self.assertEqual(kguard.findings([e])[0]["sev"], "med")
+            f = kguard.findings([self.ev(kshield.KIND["swapread"], cls=kguard.CLS_SERVICE, dec=0, a=(8 << 20) | 3)])[0]
+            self.assertEqual((f["kind"], f["sev"]), ("memory_access", "high"))
+
+    def test_arx_itself_is_never_a_finding(self):
+        with mock.patch.object(kshield, "_own", return_value=True):
+            self.assertEqual(kguard.findings([self.ev(kshield.KIND["memdev"])]), [])
+
+    def test_a_forged_credential_on_sshd_is_refused_but_not_stopped(self):
+        ev = {**self.ev(kshield.KIND["credforge"], cls=kguard.CLS_SERVICE), "pid": 4242}
+        with mock.patch.object(kshield, "protected_daemon", return_value=True):
+            self.assertFalse(kguard.should_stop(ev))
+        with mock.patch.object(kshield, "protected_daemon", return_value=False):
+            self.assertTrue(kguard.should_stop(ev))
+        self.assertTrue(kguard.should_stop({**self.ev(kshield.KIND["memexec"]), "pid": 4242}))
+        self.assertFalse(kguard.should_stop({**self.ev(kshield.KIND["suidmap"], cls=kguard.CLS_ADMIN), "pid": 4242}))
+
+    def test_policy(self):
+        st = kguard.settings({})
+        self.assertTrue(set(kguard.SHIELD_HOOKS) <= set(st["enforce_hooks"]))
+        self.assertEqual(kguard.settings({"kernel": {"guard": "observe"}})["enforce_hooks"], ())
+
+
+class Helpers(unittest.TestCase):
+    def test_exe_key_is_what_the_kernel_computes(self):
+        p = os.path.join(_TMP, "prog")
+        with open(p, "wb") as f:
+            f.write(b"x")
+        st = os.stat(p)
+        key = kshield.exe_key_of(p, mountinfo="")
+        ino, dev, nsec, sec = struct.unpack("<QIIq", key)
+        self.assertEqual((ino, nsec, sec), (st.st_ino, st.st_ctime_ns % 10**9, st.st_ctime_ns // 10**9))
+        self.assertEqual(dev, kguard.kernel_dev(os.major(st.st_dev), os.minor(st.st_dev)))
+        os.chmod(p, 0o700)   # cualquier cambio de metadatos la invalida
+        if os.stat(p).st_ctime_ns != st.st_ctime_ns:
+            self.assertNotEqual(kshield.exe_key_of(p, mountinfo=""), key)
+        self.assertIsNone(kshield.exe_key_of(_TMP))
+
+    def test_btrfs_subvolumes_do_not_collide(self):
+        """Mismo número de inodo y mismo superbloque (dos subvolúmenes de btrfs), distinto ctime: claves distintas."""
+        a = os.path.join(_TMP, "a")
+        c = os.path.join(_TMP, "c")
+        for p in (a, c):
+            with open(p, "w") as f:
+                f.write("x")
+        sa, sc = os.stat(a), os.stat(c)
+
+        def fake(st, ino):
+            return os.stat_result((st.st_mode, ino, st.st_dev, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+                                   st.st_ctime_ns, st.st_ctime_ns, st.st_ctime_ns))
+        real = os.stat
+        with mock.patch.object(os, "stat", side_effect=lambda p, *x, **k: fake(real(p), 256)):
+            ka, kc = kshield.exe_key_of(a, mountinfo=""), kshield.exe_key_of(c, mountinfo="")
+        if sa.st_ctime_ns != sc.st_ctime_ns:
+            self.assertNotEqual(ka, kc)
+        self.assertEqual(ka[:12], kc[:12])   # mismo inodo y superbloque: solo el ctime los separa
+
+    def test_swap_devices(self):
+        swaps = ("Filename\tType\tSize\tUsed\tPriority\n/dev/zram0 partition 1000 0 100\n"
+                 "/swapfile file 1000 0 -2\n")
+        with mock.patch.object(kguard, "_rdev", return_value=(252, 0)):
+            self.assertEqual(kshield.swap_devices(swaps), {kguard.kernel_dev(252, 0)})
+
+    def test_runtime_hashes(self):
+        p = os.path.join(_TMP, "runc")
+        with open(p, "wb") as f:
+            f.write(b"runtime")
+        import hashlib
+        keys = kshield.runtime_hashes([p])
+        self.assertIn(hashlib.sha256(b"runtime").digest(), keys)
+        self.assertIn(hashlib.sha1(b"runtime").digest().ljust(32, b"\0"), keys)   # noqa: S324
+        self.assertIn(hashlib.sha512(b"runtime").digest()[:32], keys)
+
+    def test_strict_devmem(self):
+        cfg = os.path.join(_TMP, "config")
+        with open(cfg, "w") as f:
+            f.write("CONFIG_STRICT_DEVMEM=y\n")
+        real = open
+        with mock.patch("builtins.open", side_effect=lambda p, *a, **k: real(cfg, *a, **k)
+                        if str(p).startswith("/boot/config-") else real(p, *a, **k)):
+            self.assertTrue(kshield.strict_devmem())
+
+    def test_exemptions_only_for_root_files_in_system_dirs(self):
+        fake = os.path.join(_TMP, "falco")
+        with open(fake, "w") as f:
+            f.write("x")
+        paths = kshield.exempt_paths({fake: kshield.X_BPFREAD})
+        self.assertNotIn(fake, paths)           # una copia de un usuario no se exceptúa
+        for p, bits in paths.items():
+            self.assertTrue(p.startswith("/"))
+            self.assertTrue(bits)
+
+    def test_open_source_accepts_another_process_descriptor(self):
+        self.assertIsNone(safepath.open_source("/proc/1/root/etc/passwd"))
+        self.assertIsNone(safepath.open_source("/proc/1/fd/../exe"))
+        if sys.platform.startswith("linux"):
+            fd = os.memfd_create("evidence")
+            os.write(fd, b"payload")
+            try:
+                got = safepath.open_source(f"/proc/{os.getpid()}/fd/{fd}")
+                self.assertIsNotNone(got)
+                os.close(got[0])
+            finally:
+                os.close(fd)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "memfd")
+    def test_the_denied_payload_is_found_for_evidence(self):
+        fd = os.memfd_create("payload")
+        try:
+            self.assertEqual(response._memory_payload(os.getpid()), f"/proc/{os.getpid()}/fd/{fd}")
+        finally:
+            os.close(fd)
+
+
+class FakeProc:
+    def __init__(self, root: str):
+        self.root = root
+
+    def add(self, pid: int, uid=(0, 0), tracer: int = 0, ppid: int = 1, maps: str = "", comm: str = "x"):
+        d = os.path.join(self.root, str(pid))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "status"), "w") as f:
+            f.write(f"Name:\t{comm}\nPPid:\t{ppid}\nTracerPid:\t{tracer}\nUid:\t{uid[0]}\t{uid[1]}\t{uid[0]}\t{uid[0]}\n")
+        with open(os.path.join(d, "maps"), "w") as f:
+            f.write(maps)
+
+
+class ProcessIdentity(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(dir=_TMP)
+        self.proc = FakeProc(self.root)
+        p = mock.patch.object(procid, "PROC", self.root)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_shared_memfd_is_a_jit_private_is_injected(self):
+        """L1-1: «r-xs» de un memfd (doble mapeo de .NET o libffi) se tolera en un demonio; «r-xp» no."""
+        self.proc.add(10, maps="7f00-7f10 r-xs 00000000 00:01 5 /memfd:doublemapper (deleted)\n")
+        ok, notes = procid._maps_check(10, None, strict=False)
+        self.assertTrue(ok)
+        self.assertIn("memfd_jit", notes)
+        self.assertFalse(procid._maps_check(10, None, strict=True)[0])
+        self.proc.add(11, maps="7f00-7f10 r-xp 00000000 00:01 5 /memfd:payload (deleted)\n")
+        self.assertFalse(procid._maps_check(11, None, strict=False)[0])
+
+
+
+class GateOps(unittest.TestCase):
+    class Lin:
+        def __init__(self):
+            self.marks = {}
+            self.fds = []
+
+        def hold_mark(self, procs):
+            self.marks.update({p: 7 for p, _b in procs})
+            return 7
+
+        def hold_family(self, hid):
+            return [(p, 0) for p, h in self.marks.items() if h == hid]
+
+        def hold_clear(self, hid):
+            self.marks = {p: h for p, h in self.marks.items() if h != hid}
+
+        def escapes(self):
+            return [{"pid": 4242, "cgroup": 9, "full": True}]
+
+        def prune(self):
+            return 0
+
+    def test_learned_exemptions_reach_the_shield(self):
+        k = selfprotect.Keeper({})
+        k.maps = mock.Mock()
+        with mock.patch.object(k, "_shield_refresh") as refresh:
+            k.set_kernel_state([], [], None, {"/usr/bin/falco": kshield.X_BPFREAD}, True)
+            refresh.assert_called_once()
+        self.assertEqual(k.shield_learned, {"/usr/bin/falco": kshield.X_BPFREAD})
+        self.assertTrue(k.shield_strict)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

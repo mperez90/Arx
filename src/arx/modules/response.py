@@ -511,6 +511,14 @@ def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
         return tr("the process is no longer alive: nothing to suspend"), None
     q = None
     for pid in pids:
+        # 0.1.2 · lim-kernel (L1-1): si lo negó el núcleo antes de correr, el programa nunca llegó a /proc/<pid>/exe (ahí
+        # está el intérprete que lo intentó): la evidencia es el fichero anónimo que aún tiene abierto
+        payload = _memory_payload(pid) if target.get("via") == "kernel" and target.get("how") in ("memexec", "memmap") \
+            else None
+        if payload:
+            q = quarantine_file(f"/memfd:{target.get('memory_name') or 'payload'}", source=payload, remove=False)
+            if q:
+                break
         q = quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
         if q:
             break
@@ -528,6 +536,24 @@ def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
     held = _hold(finding, revert)   # 03-H10: retenido de verdad, en el congelador del cgroup
     register_block(finding, revert)
     return _suspended_text(finding, revert, len(stopped)) + held + f" · {evidence}", revert
+
+
+def _memory_payload(pid: int) -> str | None:
+    """El descriptor de un fichero anónimo (memfd, o un fichero ya borrado de un tmpfs) que ese proceso tiene abierto:
+    `/proc/<pid>/fd/N`, para guardarlo como evidencia (lo lee safepath por su inodo, sin seguir nada más)."""
+    try:
+        fds = sorted(int(n) for n in os.listdir(f"/proc/{pid}/fd") if n.isdigit())[:1024]
+    except OSError:
+        return None
+    for n in fds:
+        try:
+            link = os.readlink(f"/proc/{pid}/fd/{n}")
+        except OSError:
+            continue
+        if link.startswith("/memfd:") or (link.endswith(" (deleted)") and
+                                          link.startswith(("/dev/shm/", "/tmp/", "/run/", "/var/tmp/"))):
+            return f"/proc/{pid}/fd/{n}"
+    return None
 
 
 def _is_own_process(pid) -> bool:

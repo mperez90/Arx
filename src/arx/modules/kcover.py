@@ -202,12 +202,18 @@ def _admins(now: float, proc: str = "/proc") -> set[int] | None:
     return uids
 
 
+def set_shield_mode(strict_services: bool) -> None:
+    """0.1.2 · lim-kernel: lo pone el guardián en cada barrido (--enforce y la base madura)."""
+    _state["shield_strict"] = bool(strict_services)
+
+
 def _send_state(now: float) -> None:
     """Al gate (por su socket, que solo atiende a arx.service): las sesiones de administración por su/sudo y lo que
-    escaló sin razón, cuando cambian o cada minuto."""
+    escaló sin razón, cuando cambian o cada minuto. 0.1.2 · lim-kernel: y si kshield niega también a los servicios no
+    aprendidos (BPF que lee el núcleo, el swap)."""
     from arx.modules import privwatch, selfprotect
-    st = privwatch.kernel_state()
-    sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()))
+    st = {**privwatch.kernel_state(), "strict_services": bool(_state.get("shield_strict"))}
+    sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), st["strict_services"])
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:

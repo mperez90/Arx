@@ -48,6 +48,16 @@ HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_c
          "setgid": "bpf_lsm_task_fix_setgid", "setgroups": "bpf_lsm_task_fix_setgroups"}
 KIND = {"setuid": 1, "ptrace": 2, "blk": 3, "agent": 4, "userns": 5, "setgid": 6, "setgroups": 7, "blkpg": 8}
 KIND_NAME = {v: k for k, v in KIND.items()}
+# 0.1.2 · lim-kernel (L1-1 a L1-4): los programas de kshield (memoria anónima, set-uid inyectado, credenciales
+# falsificadas, lockdown propio, swap) usan esta misma maquinaria: su clase, su registro y su política. Su tipo de
+# registro lo decide cada filtro (mmapx y memopen tienen varias reglas) y su decisión por clase también (pila P).
+from arx.modules import kshield as _ks  # noqa: E402
+HOOKS.update(_ks.HOOKS)
+KIND.update({h: _ks.HOOK_KIND[h] for h in _ks.HOOKS})
+KIND_NAME.update({v: k for k, v in _ks.KIND.items()})
+SHIELD_HOOKS = tuple(_ks.HOOKS)
+SUB_HOOK = {"memexec": "memexec", "memmap": "mmapx", "suidmap": "mmapx", "swapread": "memopen", "selfmem": "memopen",
+            "credforge": "memopen", "memdev": "memdev"}   # el tipo de registro → el programa que lo apunta
 # Qué se niega en cada gancho (con la política en «enforce» y sabiendo quién administra): sesiones de quien no
 # administra siempre; servicios (sin loginuid) solo en setuid (un servicio no tiene por qué pasar a root con setuid)
 # Tercera ronda (punto 13): setgid/setgroups solo a sesiones COMPROBADAS que no administran (y solo hacia un grupo
@@ -56,7 +66,10 @@ DENY_SERVICES = {"setuid": True, "ptrace": False, "blk": False, "agent": False, 
                  "setgroups": False, "blkpg": False}
 DENY_SESSIONS = {"setuid": True, "ptrace": True, "blk": True, "agent": True, "userns": False, "setgid": True,
                  "setgroups": True, "blkpg": True}
-F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0, "setgid": 2, "setgroups": 2, "blkpg": 8}
+F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0, "setgid": 2, "setgroups": 2, "blkpg": 8,
+             **_ks.F_ENFORCE}
+DENY_SERVICES.update({h: True for h in SHIELD_HOOKS})   # la decisión fina la da el filtro (P)
+DENY_SESSIONS.update({h: True for h in SHIELD_HOOKS})
 PTRACE_MODE_ATTACH = 0x02
 FMODE_WRITE = 0x2
 S_IFMT, S_IFBLK = 0o170000, 0o060000
@@ -116,8 +129,11 @@ def settings(cfg: dict | None) -> dict:
     mode = str(k.get("guard", "enforce")).lower()
     mode = mode if mode in ("enforce", "observe", "off") else "enforce"
     strict = k.get("strict") is True
+    # 0.1.2 · lim-kernel: con «enforce», también lo inequívoco de kshield (ejecutar desde memoria, código escribible en
+    # un set-uid, una credencial falsificada, /proc/kcore, swap y BPF que lee el núcleo según la clase)
     return {"mode": mode, "strict": strict,
-            "enforce_hooks": CREDENTIAL_HOOKS + (STRICT_HOOKS if strict else ()) if mode == "enforce" else ()}
+            "enforce_hooks": CREDENTIAL_HOOKS + SHIELD_HOOKS + (STRICT_HOOKS if strict else ()) if mode == "enforce"
+            else ()}
 
 
 # ── BTF ──────────────────────────────────────────────────────────────────────
@@ -156,11 +172,14 @@ def offsets(btf: b.BTF) -> dict:
             "agent": (("other",), ("unix_path", "path_dentry", "d_inode", "i_ino", "d_name", "d_parent",
                                    "qstr_name", "sk_peer_cred", "cred_euid")),
             "userns": ((), ())}
+    out.update(_ks.offsets(btf))
+    out["func_ids"] = {f: btf.find(btf.KIND_FUNC, f) for f in _ks.TRACK_FUNCS}
+    need.update({h: (_ks.ARGS[h], _ks.needs(h)) for h in SHIELD_HOOKS})
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
         params = kbrake.func_params(btf, func) or []
         names, fields = need[hook]
-        if tid is None or not all(n in params for n in names) or any(out[f] is None for f in fields):
+        if tid is None or not all(n in params for n in names) or any(out.get(f) is None for f in fields):
             continue
         out["hooks"][hook] = tid
         out["arg"][hook] = {n: params.index(n) for n in names}
@@ -183,7 +202,7 @@ DEC_ALLOW, DEC_DENY, DEC_FCAP = 0, 1, 2
 # no interesa no se paga; revisión de operación O13)
 WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A, O_B),
           "ptrace": (O_A, O_COMM2, O_COMM2 + 8), "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A, O_B),
-          "blkpg": (O_A, O_B)}
+          "blkpg": (O_A, O_B), **{h: (O_A, O_B, O_COMM2, O_COMM2 + 8) for h in SHIELD_HOOKS}}
 # Los sockets de un agente de SSH, por su nombre y el de su directorio (lo reconoce el núcleo al conectar):
 #   ssh-*/agent.<pid>   (ssh-agent y el reenvío de sshd)   ·  S.gpg-agent.ssh  ·  ssh-agent.socket (systemd)
 #   agent/s.*           (OpenSSH ≥ 10.1, ~/.ssh/agent)     ·  keyring/ssh y gcr/ssh (GNOME)
@@ -295,6 +314,8 @@ def _agent_names() -> list:
 def _filter(hook: str, off: dict, fds: dict) -> list:
     """Lo propio de cada gancho: decide si interesa (si no, a «allow») y deja `a`, `b` y comm2 en la pila.
     r6 = ctx al entrar."""
+    if hook in _ks.FILTERS:
+        return _ks.FILTERS[hook](off, fds, sleepable=bool(fds.get("_sleepable")))
     arg = off["arg"][hook]
     if hook in ("setuid", "setgid", "setgroups"):
         # Revisión de seguridad 0.1.2 (S1): candidato si NINGUNO de los cuatro uid de antes (real, efectivo, guardado,
@@ -493,7 +514,9 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         [b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32)]
     out += [
         *who, b.mov_reg(8, 0),
-        b.mov_imm(1, kind), _lsh(1, 32), _or_reg(1, 8), b.stx_dw(10, 1, KEY),
+        # 0.1.2 · lim-kernel: el tipo de registro de kshield lo deja su filtro en la pila (DK)
+        b.ldx_dw(1, 10, _ks.DK) if hook in _ks.FILTERS else b.mov_imm(1, kind),
+        _lsh(1, 32), _or_reg(1, 8), b.stx_dw(10, 1, KEY),
         b.call(b.HELPER_KTIME), b.stx_dw(10, 0, V + O_KT),
         b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_UG),
         b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, V + O_CG),
@@ -502,7 +525,11 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
     ]
     if hook in CREDENTIAL_HOOKS and lu is not None:
         out += _fcap_exempt(off, fds)
-    if bit and lu is not None and (DENY_SESSIONS[hook] or DENY_SERVICES[hook]):
+    if hook in _ks.FILTERS:
+        # 0.1.2 · lim-kernel: la política por clase la calculó el filtro (P: bit 1 << clase, ya con la de `state`
+        # aplicada): negar = (P >> clase) & 1
+        out += ([b.ldx_dw(7, 10, _ks.P), b.insn(0x7F, 7, 9), b.and_imm(7, 1)] if lu is not None else [])
+    elif bit and lu is not None and (DENY_SESSIONS[hook] or DENY_SERVICES[hook]):
         out += [
             b.st_w(10, SCRATCH, 0),
             b.ld_map_fd(1, fds["state"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH),
@@ -533,6 +560,8 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         b.mov_imm(0, -b.EPERM),
         b.exit_(),
         "allow",
+        # 0.1.2 · lim-kernel (L1-3): lo que se deja pasar en setuid es la nueva identidad legítima del hilo (credforge)
+        *(_ks.setuid_track(off, fds) if hook == "setuid" else []),
         b.mov_imm(0, 0),
         b.exit_(),
     ]
@@ -920,10 +949,13 @@ class KernelCover:
     """Los programas y sus mapas. Construirlo puede lanzar BpfError (sin LSM bpf, sin BTF). Lo que un núcleo no tiene
     (userns_create antes de 6.1) se queda fuera, y `loaded`/`why`/`modes` lo dicen."""
 
-    def __init__(self, btf_path: str = b.BTF_PATH, hooks=None, maps: SessionMaps | None = None):
+    def __init__(self, btf_path: str = b.BTF_PATH, hooks=None, maps: SessionMaps | None = None, lineage=None):
         with open(btf_path, "rb") as f:
             self.off = offsets(b.BTF(f.read()))
         self.fds: list[int] = []
+        self.shield = None                       # 0.1.2 · lim-kernel: los mapas propios de kshield
+        self.lineage = lineage                   # y los del linaje (credexp, compartidos con sus tracepoints)
+        self.extra_flags = 0                     # F_STRICT_SVC / F_DEVMEM_SVC (set_shield_flags)
         self.loaded: dict[str, bool] = {}
         self.why: dict[str, str] = {}
         self.modes: dict[str, str] = {}          # gancho → «full» o «nolu» (sin loginuid: solo apunta)
@@ -945,11 +977,35 @@ class KernelCover:
             fds = {"state": self.state_fd, "seq": self.seq_fd, "victims": self.victims_fd,
                    "mounted": self.mounted_fd, "log": self.log_fd, "userns": self.userns_fd,
                    "sgids": self.sgids_fd, **self.maps.fds_dict()}
+            want_shield = [h for h in SHIELD_HOOKS if hooks is None or h in hooks]
+            if want_shield and self.task_btf:
+                try:
+                    self.shield = _ks.ShieldMaps()
+                    self.fds += self.shield.fds
+                    fds.update(self.shield.fds_dict())
+                except b.BpfError as e:
+                    self.shield = None
+                    for h in want_shield:
+                        self.why[h] = str(e)[:200]
+            if lineage is not None:
+                fds.update({k: v for k, v in lineage.fds_dict().items() if k in ("credexp", "shield_state")})
+            self.fds_all = fds
             for hook in HOOKS:
                 if hooks is not None and hook not in hooks:
                     continue
                 if hook not in self.off["hooks"]:
                     self.why[hook] = tr("this kernel has no {h} hook", h=HOOKS[hook].removeprefix("bpf_lsm_"))
+                    continue
+                if hook in SHIELD_HOOKS:
+                    # 0.1.2 · lim-kernel: necesitan la tarea actual con BTF (5.11+) y sus mapas; las de credforge,
+                    # además, el linaje (sus tracepoints llevan la identidad legítima de cada hilo)
+                    why = (tr("loaded without the login session on this kernel") if not self.task_btf else
+                           tr("its maps could not be created") if self.shield is None else
+                           tr("needs the lineage tracepoints") if hook == "credexec" and lineage is None else None)
+                    if why:
+                        self.why[hook] = why
+                        continue
+                    self._load_shield(hook, fds)
                     continue
                 try:
                     try:
@@ -984,6 +1040,7 @@ class KernelCover:
                     self.loaded[hook] = True
                 except b.BpfError as e:
                     self.why[hook] = str(e)[:300]
+            self._load_trackers(fds)
             if not self.loaded:
                 raise b.BpfError(0, tr("no kernel-cover program could load: {why}",
                                        why="; ".join(f"{k}: {v[:80]}" for k, v in self.why.items()) or "?"))
@@ -1001,6 +1058,64 @@ class KernelCover:
         fd = b.map_create(k, v, n, name, kind)
         self.fds.append(fd)
         return fd
+
+    def _load_shield(self, hook: str, fds: dict) -> None:
+        """Un programa de kshield: dormible primero donde sirve (bpf_ima_file_hash, 5.18+), y si el núcleo no lo admite
+        (sin programas dormibles, sin el ayudante, o un mapa LRU que un dormible no puede usar), sin dormir. «sleepable»
+        en `modes` dice cuál quedó."""
+        tries = ([(True, _ks.BPF_F_SLEEPABLE)] if hook in _ks.SLEEPABLE else []) + [(False, 0)]
+        last = None
+        for sleepable, flags in tries:
+            try:
+                fd, _log = b.prog_load(program(hook, self.off, {**fds, "_sleepable": sleepable}, True),
+                                       self.off["hooks"][hook], f"arx_kc_{hook}"[:15].encode(), flags)
+            except b.BpfError as e:
+                last = e
+                continue
+            self.fds.append(fd)
+            self.fds.append(b.attach(fd))
+            self.loaded[hook] = True
+            self.modes[hook] = "full"
+            if hook in _ks.SLEEPABLE:
+                self.sleepable = {**getattr(self, "sleepable", {}), hook: sleepable}
+                if not sleepable and len(tries) > 1:
+                    self.why[hook] = tr("loaded without the content check of runtimes (this kernel cannot hash a "
+                                        "file from BPF): runc is recognised by its program")
+            return
+        self.why[hook] = str(last)[:300] if last else "?"
+
+    def _load_trackers(self, fds: dict) -> None:
+        """Los programas de kshield que solo llevan cuentas: el exec (credforge) y el setuid si el de kguard no cargó.
+        Lo que no carga solo se dice."""
+        lin = self.lineage
+        tracks = []
+        if lin is not None and "credexec" in self.loaded:
+            tracks.append(("trk_exec", "bpf_lsm_bprm_committing_creds", lambda: _ks.track_exec_program(self.off, fds)))
+            if "setuid" not in self.loaded:
+                tracks.append(("trk_setuid", "bpf_lsm_task_fix_setuid",
+                               lambda: _ks.track_setuid_program(self.off, fds)))
+        for name, func, build in tracks:
+            tid = (self.off.get("func_ids") or {}).get(func)
+            if tid is None:
+                self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
+                continue
+            try:
+                fd, _log = b.prog_load(build(), tid, f"arx_ks_{name}"[:15].encode())
+                self.fds.append(fd)
+                self.fds.append(b.attach(fd))
+                self.loaded[name] = True
+            except b.BpfError as e:
+                self.why[name] = str(e)[:300]
+
+    def set_shield_flags(self, strict_services: bool, devmem_services: bool) -> None:
+        """Lo que kshield niega además a los servicios: con --enforce y la base madura, BPF que lee el núcleo y el swap
+        a lo no aprendido; sin CONFIG_STRICT_DEVMEM, /dev/mem."""
+        self.extra_flags = (_ks.F_STRICT_SVC if strict_services else 0) | (_ks.F_DEVMEM_SVC if devmem_services else 0)
+        if self.flags is not None:
+            want = (self.flags & ~(_ks.F_STRICT_SVC | _ks.F_DEVMEM_SVC)) | self.extra_flags
+            if want != self.flags:
+                b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", want))
+                self.flags = want
 
     def set_sensitive_gids(self, gids) -> None:
         """gid sensible → su bit (1 << posición). Se rehace entero si cambia (un grupo docker que aparece)."""
@@ -1025,6 +1140,7 @@ class KernelCover:
                 flags |= F_ENFORCE[hook]
                 enforcing.add(hook)
         self.enforcing = enforcing   # lo que de verdad niega ahora, para el estado (S20)
+        flags |= getattr(self, "extra_flags", 0) if enforcing & set(SHIELD_HOOKS) else 0
         if flags != self.flags:
             b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", flags))
             self.flags = flags
@@ -1053,7 +1169,10 @@ class KernelCover:
                 ev = decode(k, v)
                 if fd == self.userns_fd:
                     ev["pid"] = ev["b"]   # la clave es la cuenta; el último proceso va en b; n, cuántos
-                ev["mode"] = self.modes.get(ev["hook"], "full")
+                ev["mode"] = self.modes.get(SUB_HOOK.get(ev["hook"], ev["hook"]), "full")
+                if ev["hook"] == "memdev":   # la razón de lockdown por su nombre (el número cambia con el núcleo)
+                    names = {v: k for k, v in (self.off.get("lockdown") or {}).items()}
+                    ev["reason"] = names.get(ev["a"], str(ev["a"]))
                 out.append(ev)
         return out
 
@@ -1263,6 +1382,10 @@ def should_stop(ev: dict) -> bool:
         # aprendida (bloque 7, O7)
     if ev.get("mode") == "nolu" and hook in ("ptrace", "blk", "blkpg", "agent"):
         return False
+    if ev.get("denied") and hook == "credforge" and _ks.protected_daemon(ev.get("pid")):
+        # 0.1.2 · lim-kernel: el núcleo ya negó; a sshd, journald o systemd no se les para nunca (un falso positivo
+        # en la cuenta de credenciales no puede dejar a nadie sin entrar al servidor)
+        return False
     if ev.get("denied"):
         return True
     if cls == "service" and hook in ("blk", "blkpg", "agent") and (temp_exe(ev.get("exe")) or
@@ -1454,6 +1577,9 @@ def findings(events: list[dict]) -> list[dict]:
             continue
         if e.get("fcap"):
             continue   # bloque 7 (O7): un programa con la capacidad de fichero aprendida; lo cruza privwatch
+        if hook in _ks.KIND:   # 0.1.2 · lim-kernel: memoria anónima, set-uid inyectado, credenciales, lockdown, swap
+            out += _ks.findings_for(e, target, who, user, verdict, cls)
+            continue
         sev = _sev(e, hook)
         if hook == "setuid":
             out.append({"kind": "uid_elevation", "sev": sev,
