@@ -8567,4 +8567,8 @@ ES = {
         'arx: el guardián recogió la petición pero no respondió a tiempo',
     '{bait} planted on {when}':
         '{bait} plantado el {when}',
+    "{tree} is not taken as a valuable tree: it is a system directory":
+        "{tree} no se toma como árbol valioso: es un directorio del sistema",
+    "packages, logs and caches are deleted and renamed by their owners all the time; name the data folders instead":
+        "paquetes, registros y cachés los borran y renombran sus dueños a todas horas; nombra las carpetas de datos",
 }

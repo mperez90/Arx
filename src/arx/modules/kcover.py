@@ -289,9 +289,17 @@ def valuable_snapshots(cfg: dict | None, now: float) -> list[dict]:
     que no pueden (ext4, XFS) se dicen una vez."""
     from arx.modules import kshield
     v = kshield.valuable_settings(cfg)
-    if not v["snapshots"] or not v["trees"] or not _due("snap_at", SNAP_EVERY_S, now):
-        return []
     out, told = [], _state.setdefault("snap_told", set())
+    for tree in v.get("refused") or []:   # verificación de 5e578fe: un directorio del sistema no es un árbol valioso
+        if ("refused", tree) not in told:
+            told.add(("refused", tree))
+            out.append({"sev": "low", "kind": "valuable_refused", "set": "valuable_refused", "item": tree,
+                        "detail": tr("{tree} is not taken as a valuable tree: it is a system directory", tree=tree),
+                        "why": tr("packages, logs and caches are deleted and renamed by their owners all the time; "
+                                  "name the data folders instead"),
+                        "fp_key": f"valuable_refused|{tree}"})
+    if not v["snapshots"] or not v["trees"] or not _due("snap_at", SNAP_EVERY_S, now):
+        return out
     for tree in v["trees"]:
         r = kshield.snapshot_tree(tree)
         if not r.get("ok") and tree not in told:

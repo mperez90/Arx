@@ -896,6 +896,9 @@ class ValuableTrees(unittest.TestCase):
         def run(cmd):
             calls.append(cmd)
             return mock.Mock(returncode=0, stdout="pool/data@arx-1\npool/data@arx-2\n")
+        roomy = mock.patch.object(kshield.os, "statvfs", return_value=mock.Mock(f_blocks=100, f_bavail=50))
+        roomy.start()
+        self.addCleanup(roomy.stop)
         with open(mi, "w") as f:
             f.write(f"30 1 0:40 / {tree} rw - btrfs /dev/sdb rw\n")
         r = kshield.snapshot_tree(tree, run=run, stamp="S1", mountinfo=mi)
@@ -912,6 +915,40 @@ class ValuableTrees(unittest.TestCase):
         r = kshield.snapshot_tree(tree, run=run, stamp="S3", mountinfo=mi)
         self.assertFalse(r["ok"])
         self.assertIn("ext4", r["why"])
+
+    def test_snapshots_need_room_and_only_arx_names_are_pruned(self):
+        """Verificación de 5e578fe: sin un 10 % libre no hay instantánea; al podar, solo los nombres exactos de Arx."""
+        root = tempfile.mkdtemp(dir=_TMP)
+        mi, tree = os.path.join(root, "mountinfo"), os.path.join(root, "data")
+        os.makedirs(os.path.join(root, ".arx-snapshots"))
+        os.makedirs(tree)
+        for n in [f"data-202612{d:02d}T000000" for d in range(1, 31)] + ["data-mine", "data-20261201T000000-keep"]:
+            os.makedirs(os.path.join(root, ".arx-snapshots", n))
+        with open(mi, "w") as f:
+            f.write(f"30 1 0:40 / {tree} rw - btrfs /dev/sdb rw\n")
+        calls = []
+
+        def run(cmd):
+            calls.append(cmd)
+            return mock.Mock(returncode=0, stdout="")
+        with mock.patch.object(kshield.os, "statvfs", return_value=mock.Mock(f_blocks=100, f_bavail=5)):
+            self.assertEqual(kshield.snapshot_tree(tree, run=run, stamp="S", mountinfo=mi)["ok"], False)
+        self.assertEqual(calls, [])
+        with mock.patch.object(kshield.os, "statvfs", return_value=mock.Mock(f_blocks=100, f_bavail=50)):
+            kshield.snapshot_tree(tree, run=run, stamp="20261231T000000", mountinfo=mi)
+        deleted = [c[-1].rsplit("/", 1)[-1] for c in calls if c[:3] == ["btrfs", "subvolume", "delete"]]
+        self.assertEqual(len(deleted), 6)                                # 30 de Arx, se quedan 24
+        self.assertNotIn("data-mine", deleted)
+        self.assertNotIn("data-20261201T000000-keep", deleted)
+
+    def test_system_directories_are_not_valuable_trees(self):
+        v = kshield.valuable_settings({"kernel": {"valuable": {"trees": ["/", "/etc", "/var/log/x", "/usr/local",
+                                                                         "/srv/data", "/var/backups"]}}})
+        self.assertEqual(v["trees"], [os.path.realpath(t) for t in ("/srv/data", "/var/backups")
+                                      if kshield.valuable_tree_ok(os.path.realpath(t))])
+        self.assertEqual(v["refused"], ["/", "/etc", "/var/log/x", "/usr/local"])
+        self.assertFalse(kshield.valuable_tree_ok("/var/log/x"))
+        self.assertTrue(kshield.valuable_tree_ok("/srv/data"))
 
     def test_the_brake_becomes_a_high_alert(self):
         f = kshield.valuable_finding({"uid": 1000, "user": "ana", "tree": "/srv/data", "n": 7, "budget": 200,
@@ -942,6 +979,85 @@ class LineageReply(unittest.TestCase):
         self.assertFalse(k._lineage_reply()["ok"])
         k.lin = None
         self.assertFalse(k._lineage_reply()["ok"])
+
+
+class SecondVerification(unittest.TestCase):
+    """Verificación de 5e578fe (lo de root, en test_0112_lim_kernel_root)."""
+
+    def test_default_exemptions_only_for_verified_package_files(self):
+        self.assertNotIn("crash", kshield.KCORE_TOOLS)
+        with mock.patch.object(kshield, "find_tools", side_effect=lambda names: ["/usr/bin/bpftrace"]
+                               if "bpftrace" in names else ["/usr/local/bin/kexec"] if "kexec" in names else []), \
+                mock.patch.object(kshield, "engine_runtimes", return_value=[]), \
+                mock.patch.object(kshield, "verified_files", return_value=frozenset({"/usr/bin/bpftrace"})):
+            got = kshield.exempt_paths()
+        self.assertEqual(got, {"/usr/bin/bpftrace": kshield.X_BPFREAD})   # el kexec copiado, no
+
+    def test_verified_files_by_dpkg_lists_and_md5sums(self):
+        from arx.modules import pkgdb, provenance
+        info = tempfile.mkdtemp(dir=_TMP)
+        with open(os.path.join(info, "runc.list"), "w") as f:
+            f.write("/usr/sbin/runc\n/usr/share/doc/runc\n")
+        with open(os.path.join(info, "other.list"), "w") as f:
+            f.write("/usr/bin/other\n")
+        got = kshield._dpkg_owners(["/usr/sbin/runc", "/usr/local/bin/runc"], info=info)
+        self.assertEqual(got, {"/usr/sbin/runc": "runc"})
+        kshield._verified_cache.update(key=None)
+        with mock.patch.object(pkgdb, "backend", return_value="dpkg"), \
+                mock.patch.object(pkgdb, "generation", return_value="g1"), \
+                mock.patch.object(kshield, "_dpkg_owners", return_value={"/usr/sbin/runc": "runc",
+                                                                         "/usr/bin/x": "x"}), \
+                mock.patch.object(provenance, "_intact_uncached", side_effect=lambda p, pkg: p == "/usr/sbin/runc"):
+            self.assertEqual(kshield.verified_files(["/usr/sbin/runc", "/usr/bin/x", "/opt/y"]),
+                             frozenset({"/usr/sbin/runc"}))
+
+    def test_an_exemption_never_helps_a_session_that_does_not_administer(self):
+        """El filtro deja la política solo para C_NONADMIN y PX_EXEMPT; kguard, ya con la clase, deja pasar sin registro
+        a las demás."""
+        code = kguard.program("memdev", OFF, FDS)
+        px = b.and_imm(1, kshield.PX_EXEMPT)
+        self.assertIn(px, [code[i:i + 8] for i in range(0, len(code), 8)])
+        for build in (kshield.filter_memexec, kshield.filter_mmapx, kshield.filter_memdev, kshield.filter_memopen):
+            parts = b.assemble([*build(OFF, FDS), "allow", b.mov_imm(0, 0), b.exit_()])
+            self.assertIn(kshield._or_imm(1, kshield.PX_EXEMPT),
+                          [parts[i:i + 8] for i in range(0, len(parts), 8)], build.__name__)
+
+    def test_the_exec_of_a_thread_copies_only_when_the_new_pid_has_nothing(self):
+        """ALTA 2: en el exec de un hilo, la identidad vieja se copia con BPF_NOEXIST (no pisa la que puso el exec)."""
+        code = kshield.exec_program(OFF, {"credexp": 3, "holds": 4, "ctrs": 5, "escapes": 6, "esc_seq": 7,
+                                          "shield_state": 8, "lineage_state": 9})
+        insns = [code[i:i + 8] for i in range(0, len(code), 8)]
+        first_update = next(i for i, x in enumerate(insns) if x == b.call(b.HELPER_MAP_UPDATE))
+        self.assertEqual(insns[first_update - 1], b.mov_imm(4, 1))
+
+    def test_a_program_deleted_from_a_disk_is_not_in_memory(self):
+        code = b.assemble([*kshield._svc_policy(OFF, FDS, kshield.F_MEMDEV, "t"), "allow"])
+        insns = [code[i:i + 8] for i in range(0, len(code), 8)]
+        self.assertNotIn(b.ldx_w(2, 1, OFF["i_nlink"]), insns)
+
+    def test_self_clone_takes_the_memfd_of_the_record(self):
+        """Por el inodo (y el dispositivo) del registro, no por el primer memfd del mismo tamaño."""
+        root = tempfile.mkdtemp(dir=_TMP)
+        exe = os.path.join(root, "runc")
+        with open(exe, "wb") as f:
+            f.write(b"R" * 64)
+        other = os.path.join(root, "other")
+        with open(other, "wb") as f:
+            f.write(b"X" * 64)
+        twin = os.path.join(root, "twin")
+        with open(twin, "wb") as f:
+            f.write(b"R" * 64)
+        d = os.path.join(root, "proc", "9", "fd")
+        os.makedirs(d)
+        os.symlink(exe, os.path.join(root, "proc", "9", "exe"))
+        os.symlink(other, os.path.join(d, "3"))
+        os.symlink(twin, os.path.join(d, "4"))
+        real_readlink = os.readlink
+        with mock.patch.object(procid, "trusted_file", return_value=True), \
+                mock.patch.object(kshield.os, "readlink",
+                                  side_effect=lambda p: "/memfd:x (deleted)" if "/fd/" in p else real_readlink(p)):
+            self.assertIsNone(kshield.self_clone(9, os.path.join(root, "proc"), ino=os.stat(other).st_ino))
+            self.assertIsNotNone(kshield.self_clone(9, os.path.join(root, "proc"), ino=os.stat(twin).st_ino))
 
 
 class GateOps(unittest.TestCase):

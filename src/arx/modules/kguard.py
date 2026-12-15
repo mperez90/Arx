@@ -534,6 +534,12 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
                 b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow"),
                 "ag_session"]
     out += classify(fds, V + O_LU) if lu is not None else [b.mov_imm(9, CLS_UNKNOWN)]
+    if hook in _ks.FILTERS:
+        # verificación de 5e578fe: una excepción de kshield vale para un servicio o un administrador (sin registro),
+        # nunca para quien no administra (para él sigue la política); sin clase (< 5.11), como antes
+        out += [b.ldx_dw(1, 10, _ks.P), b.and_imm(1, _ks.PX_EXEMPT), ("jeq_imm", 1, 0, "px_no"),
+                *([("jne_imm", 9, CLS_NONADMIN, "allow")] if lu is not None else [("ja", "allow")]),
+                "px_no"]
     # revisión 0.1.2, S17: userns_create lo apunta todo (2100 unshare en 484 ms barrían el registro LRU antes de leerlo y
     # se llevaban lo apuntado de los demás ganchos): va a su propio mapa, por cuenta (uid) y no por proceso
     log = fds["userns"] if hook == "userns" and "userns" in fds else fds["log"]
@@ -1183,10 +1189,12 @@ class KernelCover:
         {ok, total, bad: [nombre…]}."""
         bad = []
         links = list(getattr(self, "links", []))
+        alive = kernel_link_ids()   # verificación de 5e578fe: los enlaces que el núcleo dice que existen
         for name, prog_fd, link_fd, tag, pid_ in links:
             pi, li = _fdinfo(prog_fd), _fdinfo(link_fd)
             if not pi or not li or pi.get("prog_tag") != tag or pi.get("prog_id") != pid_ or \
-                    (li.get("prog_id") is not None and li.get("prog_id") != pid_):
+                    (li.get("prog_id") is not None and li.get("prog_id") != pid_) or \
+                    (alive is not None and isinstance(li.get("link_id"), int) and li["link_id"] not in alive):
                 bad.append(name)
         return {"ok": len(links) - len(bad), "total": len(links), "bad": bad}
 
@@ -1343,7 +1351,8 @@ class KernelCover:
                 self.why["valuable"] = tr("its maps could not be created")
                 return {}
             try:
-                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxcg"])
+                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxcg"],
+                                                       self.shield.fds_dict().get("exempt"))
             except b.BpfError as e:
                 self.why["valuable"] = str(e)[:200]
                 self.valuable = None
@@ -1731,8 +1740,10 @@ def act(ev: dict, *_ignored) -> dict:
         ev["package_tx"] = package_transaction(pid)
     if ev.get("hook") == "memexec" and ev.get("denied"):
         # revisión de L1 (#3): ¿era la copia sellada de sí mismo de un runtime que Arx no conocía? No se para y se aprende
-        parent = ev.get("b") if isinstance(ev.get("b"), int) and ev.get("b", 0) > 1 else None
-        digest = _ks.self_clone(pid) or (_ks.self_clone(parent) if parent else None)
+        bb = ev.get("b") if isinstance(ev.get("b"), int) else 0
+        parent = (bb & 0xFFFFFFFF) if (bb & 0xFFFFFFFF) > 1 else None
+        ino, dev = (ev.get("a") or None), (bb >> 32) or None   # el memfd del registro (verificación de 5e578fe)
+        digest = _ks.self_clone(pid, ino=ino, dev=dev) or (_ks.self_clone(parent, ino=ino, dev=dev) if parent else None)
         if digest:
             ev["self_clone"] = digest.hex()
     if ev.get("birth_ns"):
@@ -1972,6 +1983,25 @@ def status() -> dict:
     st = selfprotect.ask_gate({"op": "status"}) or {}
     return {"loaded": st.get("kcover"), "why": st.get("kcover_why"), "modes": st.get("kcover_modes") or {},
             "enforcing": st.get("kcover_enforcing") or []}
+
+
+BPF_LINK_GET_NEXT_ID = 31
+
+
+def kernel_link_ids(limit: int = 4096) -> set[int] | None:
+    """Los id de todos los enlaces BPF del núcleo (BPF_LINK_GET_NEXT_ID, 5.8+); None si este núcleo no enumera."""
+    out: set[int] = set()
+    cur = 0
+    for _ in range(limit):
+        try:
+            nxt = b.next_id(BPF_LINK_GET_NEXT_ID, cur)
+        except b.BpfError:
+            return None
+        if nxt is None:
+            return out
+        out.add(nxt)
+        cur = nxt
+    return out
 
 
 def _fdinfo(fd: int) -> dict:

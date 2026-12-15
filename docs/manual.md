@@ -2314,7 +2314,9 @@ is byte for byte a verified runtime (the kernel hashes it) or, on kernels that c
 verified runtime runs it; a runtime in another place (k3s, rke2, a snap, /opt) is found next to the running container
 engine or in its configuration, and one nobody knew is learned the first time it runs its own sealed copy. JIT compilers
 (.NET, libffi) and UPX map memory files shared, and that is not touched. Falco, Tetragon, bpftrace and systemd installed
-as packages may load BPF that reads kernel memory, and so may Arx. Any other service that does it is learned while the
+as packages may load BPF that reads kernel memory, and so may Arx: an exemption by name holds only for a file of a
+package that is as the package installed it (a copy with the same name does not inherit it), and no exemption ever
+helps a session that does not administer. Any other service that does it is learned while the
 baseline matures (a program of the system's folders) or with `arx accept`; the same for a set-uid program and a library
 it must load. Inside a container a BPF loader is only recorded (its program changes with each start of the container). A script an interpreter reads from
 memory (`python3 /proc/self/fd/3`) is only refused when the interpreter asks the kernel (`AT_EXECVE_CHECK`, Linux 6.14+).
@@ -2347,7 +2349,9 @@ in the writable layer of its overlay); a changed one is not exempt and `arx stat
 
 **Valuable trees (optional).** For folders whose loss would hurt (shares, databases' dumps, documents), the kernel can
 brake whoever empties them: each account may delete, rename or truncate at most `budget` files per `window_s` seconds
-inside each tree; beyond that it gets EPERM until the window passes, and a high alert says who and where. With
+inside each tree; beyond that it gets EPERM until the window passes, and a high alert says who and where. Only what
+destroys counts: files with data not written in the last 10 minutes (temporary and new files do not), and a verified
+package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree. With
 `snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS
 dataset (it keeps its last 24; ext4 and XFS have none, and it says so once).
 

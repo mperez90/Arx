@@ -2350,7 +2350,8 @@ pasa solo si es, byte a byte, un runtime verificado (el núcleo la resume) o, en
 junto al motor de contenedores en marcha o en su configuración, y uno que nadie conocía se aprende la primera vez que
 ejecuta su propia copia sellada. Los compiladores JIT (.NET, libffi) y UPX proyectan ficheros de memoria compartidos, y
 eso no se toca. Falco, Tetragon, bpftrace y systemd instalados como paquetes pueden cargar BPF que lee la memoria del
-núcleo, y Arx también. Cualquier otro servicio que lo haga se aprende mientras madura la base (un programa de los
+núcleo, y Arx también: una excepción por nombre solo vale para un fichero de un paquete que está como lo instaló (una
+copia con el mismo nombre no la hereda), y ninguna excepción ayuda a una sesión que no administra. Cualquier otro servicio que lo haga se aprende mientras madura la base (un programa de los
 directorios del sistema) o con `arx accept`; lo mismo un programa set-uid y una biblioteca que deba cargar. Dentro de un
 contenedor, quien carga BPF solo se apunta (su programa cambia con cada arranque del contenedor). Un script que un intérprete lee de memoria (`python3 /proc/self/fd/3`) solo se niega si el
 intérprete se lo pregunta al núcleo (`AT_EXECVE_CHECK`, Linux 6.14+).
@@ -2384,7 +2385,9 @@ imagen (no está en la capa escribible de su overlay); uno cambiado no se exime 
 **Árboles valiosos (opcional).** Para carpetas cuya pérdida dolería (compartidas, volcados de bases de datos,
 documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar o truncar como mucho `budget`
 ficheros cada `window_s` segundos dentro de cada árbol; pasado eso recibe EPERM hasta que pase la ventana, y una alerta
-alta dice quién y dónde. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
+alta dice quién y dónde. Solo cuenta lo que destruye: ficheros con datos que no se escribieron en los últimos 10 minutos
+(los temporales y los nuevos no), y un gestor de paquetes verificado no cuenta. Un directorio del sistema (`/etc`,
+`/usr`, `/var/log`…) no se toma como árbol. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
 un subvolumen de btrfs o un dataset de ZFS (guarda las 24 últimas; ext4 y XFS no tienen, y lo dice una vez).
 
 ```json

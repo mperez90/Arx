@@ -246,11 +246,17 @@ sys.exit(os.waitstatus_to_exitcode(st))
         rt, made = free[0], True
         shutil.copy("/usr/bin/true", rt)        # un «runtime» que sale con 0
         os.chmod(rt, 0o755)
+        from unittest import mock
         try:
-            self.kc.shield.refresh()
             self.as_admin(False)
             seal = "import fcntl; fcntl.fcntl(fd, 1033, 0x2 | 0x4 | 0x8)"   # F_ADD_SEALS: SHRINK|GROW|WRITE
             ok = MEMFD_EXEC.format(flags=0x2, src=rt, seal=seal)            # MFD_ALLOW_SEALING
+            # verificación de 5e578fe: por su nombre solo, no (una copia cualquiera llamada crun)
+            self.kc.shield.refresh()
+            self.assertEqual(sh(as_user(ok))[0], 101)
+            # el de un paquete, verificado: su copia sellada pasa
+            with mock.patch.object(self.ks, "verified_files", side_effect=lambda paths: frozenset(paths)):
+                self.kc.shield.refresh()
             self.assertEqual(sh(as_user(ok))[0], 0, self.events())
             unsealed = MEMFD_EXEC.format(flags=0x2, src=rt, seal="")
             self.assertEqual(sh(as_user(unsealed))[0], 101)
@@ -271,8 +277,10 @@ sys.exit(os.waitstatus_to_exitcode(st))
         rt = os.path.join(d, "runc")
         shutil.copy("/usr/bin/true", rt)
         os.chmod(rt, 0o755)
+        from unittest import mock
         try:
-            self.kc.shield.refresh()
+            with mock.patch.object(self.ks, "verified_files", side_effect=lambda paths: frozenset(paths)):
+                self.kc.shield.refresh()   # el de rke2 de su paquete (RPM), verificado (verificación de 5e578fe)
             self.as_admin(False)
             seal = "import fcntl; fcntl.fcntl(fd, 1033, 0x2 | 0x4 | 0x8)"
             self.assertEqual(sh(as_user(MEMFD_EXEC.format(flags=0x2, src=rt, seal=seal)))[0], 0, self.events())
@@ -381,6 +389,11 @@ except b.BpfError as e:
             self.assertIn("REFUSED", as_service(sys.executable))
             self.kc.shield.refresh({os.path.realpath(sys.executable): self.ks.X_BPFREAD})
             self.assertIn("LOADED", as_service(sys.executable))          # aprendido o aceptado
+            # verificación de 5e578fe: la excepción no vale para una sesión que no administra
+            self.as_admin(False)
+            r = subprocess.run([sys.executable, "-c", loader], capture_output=True, text=True, timeout=60)
+            self.as_admin(True)
+            self.assertIn("REFUSED", r.stdout + r.stderr)
         finally:
             self.kc.set_shield_flags(False, False)
             self.kc.shield.refresh()
@@ -767,15 +780,25 @@ except b.BpfError as e:
         import pwd
         uid = pwd.getpwnam(USER).pw_uid
         tree, other = "/var/lib/arx-limk-valuable", "/var/lib/arx-limk-other"
+        old = time.time() - 3600
         for d in (tree, other):
             shutil.rmtree(d, True)
             os.makedirs(os.path.join(d, "sub"))
             for i in range(40):
-                open(os.path.join(d, "sub", f"f{i:02d}"), "w").close()
+                p = os.path.join(d, "sub", f"f{i:02d}")
+                with open(p, "w") as f:
+                    f.write("datos\n")
+                os.utime(p, (old, old))                                   # con datos y de hace una hora
             sh(f"chown -R {uid} {d}")
+        # lo vacío y lo recién escrito no cuentan (verificación de 5e578fe): un temporal, lo que se está creando
+        open(os.path.join(tree, "sub", "empty"), "w").close()
+        with open(os.path.join(tree, "sub", "fresh"), "w") as f:
+            f.write("nuevo\n")
+        sh(f"chown {uid} {tree}/sub/empty {tree}/sub/fresh")
         try:
             got = self.kc.set_valuable([tree], budget=10, window_s=4)
             self.assertEqual(list(got), [tree], self.kc.why.get("valuable"))
+            self.assertEqual(sh(f"su {USER} -s /bin/sh -c 'rm -f {tree}/sub/empty {tree}/sub/fresh'")[0], 0)
             sh(f"su {USER} -s /bin/sh -c 'rm -f {tree}/sub/f* {other}/sub/f*'")
             self.assertEqual(len(os.listdir(os.path.join(tree, "sub"))), 30)
             self.assertEqual(os.listdir(os.path.join(other, "sub")), [])
@@ -790,6 +813,23 @@ except b.BpfError as e:
             self.kc.set_valuable([], 0, 0)
             shutil.rmtree(tree, True)
             shutil.rmtree(other, True)
+
+    def test_a_setuid_run_from_a_thread_keeps_its_identity(self):
+        """Verificación de 5e578fe (ALTA 2, regresión del #14): un set-uid ejecutado desde un hilo que no es el principal
+        (Go y Rust con syscall.Exec) conserva la identidad que le dio el exec; antes la del hilo viejo la pisaba."""
+        prog, argv = (("/usr/bin/passwd", ["passwd", "-S", USER]) if os.path.exists("/etc/debian_version")
+                      else ("/usr/bin/chage", ["chage", "-l", USER]))
+        script = os.path.join(self.tmp, "thread_exec.py")
+        with open(script, "w") as f:
+            f.write("import os, threading\n"
+                    f"t = threading.Thread(target=lambda: os.execv({prog!r}, {argv!r}))\n"
+                    "t.start()\nt.join()\n")
+        os.chmod(script, 0o644)
+        self.as_admin(True)
+        self.kc.drain()
+        rc, out = sh(f"su {USER} -s /bin/sh -c '{sys.executable} {script}'")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([e for e in self.events("credforge")], [])
 
     def test_own_pid_namespace_on_the_hosts_root_is_not_a_container(self):
         """Revisión de L1 (#11): un espacio de pids propio sobre la raíz del host (PrivatePIDs= de systemd, unshare -p,
@@ -950,6 +990,66 @@ class Pins(unittest.TestCase):
         finally:
             p.kill()
             p.wait()
+
+    UNIT_PROBE = """
+import json, sys
+sys.path.insert(0, {src!r})
+from arx.modules import kguard, kshield
+st = kshield.PinStore(base={base!r})
+lin = kshield.Lineage(store=st)
+out = {{"ok": st.ok, "pinned": lin.pinned, "reused": lin.reused, "continuous": lin.continuous, "why": lin.why}}
+try:
+    kc = kguard.KernelCover(lineage=lin)
+    kc.shield.refresh()
+    kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS)
+    out.update(armed=bool(getattr(kc, "armed", False)), continued=bool(getattr(kc, "continued", False)),
+               trk=sorted(kc.pinned_trk), canary=kshield.canary(lin))
+    kc.close()
+except Exception as e:
+    out["kc"] = repr(e)
+lin.close()
+print(json.dumps(out))
+"""
+
+    def _as_gate_unit(self, base: str, unit_text: str | None = None) -> dict:
+        """El sondeo corre con el mismo aislamiento que la UNIDAD REAL del gate (sus directivas de [Service], de
+        gate.unit_text), como servicio transitorio de systemd."""
+        from arx.modules import gate
+        text = unit_text or gate.unit_text("/bin/true")
+        keep = ("ProtectSystem", "ReadOnlyPaths", "InaccessiblePaths", "ReadWritePaths", "ProtectHome",
+                "NoNewPrivileges", "ProtectKernelTunables", "ProtectKernelModules", "ProtectKernelLogs",
+                "ProtectControlGroups", "ProtectClock", "ProtectHostname", "RestrictAddressFamilies",
+                "RestrictNamespaces", "RestrictRealtime", "RestrictSUIDSGID", "LockPersonality",
+                "SystemCallArchitectures", "CapabilityBoundingSet", "TasksMax", "MemoryMax")
+        props = []
+        for line in text.split("[Service]", 1)[1].split("[Install]", 1)[0].splitlines():
+            k, _, v = line.partition("=")
+            if k in keep:
+                props += ["-p", f"{k}={v}"]
+        os.makedirs("/var/lib/arx", exist_ok=True)
+        probe = os.path.join(self.tmp, "unit_probe.py")
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+        with open(probe, "w") as f:
+            f.write(self.UNIT_PROBE.format(src=os.path.realpath(src), base=base))
+        os.chmod(probe, 0o644)
+        r = subprocess.run(["systemd-run", "--wait", "--pipe", "-q", *props, sys.executable, "-I", probe],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_the_real_gate_unit_pins_and_continues(self):
+        """Verificación de 5e578fe (ALTA 1): con el aislamiento de la unidad real del gate (antes, ProtectKernelTunables
+        dejaba /sys/fs/bpf de solo lectura aunque estuviera en ReadWritePaths: nada se clavaba, sin aviso), el linaje se
+        clava, credforge niega su canario y un segundo arranque sigue sin hueco."""
+        self.tmp = tempfile.mkdtemp(prefix="arx-limk-unit-")
+        os.chmod(self.tmp, 0o755)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        first = self._as_gate_unit(PIN_BASE)
+        self.assertTrue(first["ok"] and first["pinned"] and not first["reused"], first)
+        self.assertTrue(first.get("armed") and first.get("canary") is True, first)
+        second = self._as_gate_unit(PIN_BASE)
+        self.assertTrue(second["reused"] and second["continuous"] and second.get("continued"), second)
+        self.assertIs(second.get("canary"), True)
 
     def test_without_its_pinned_trackers_credforge_starts_afresh(self):
         st, lin1, kc1 = self.start()

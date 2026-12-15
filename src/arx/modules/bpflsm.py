@@ -342,6 +342,27 @@ def _sys(cmd: int, attr: bytes) -> int:
     return int(r)
 
 
+def next_id(cmd: int, start: int) -> int | None:
+    """BPF_*_GET_NEXT_ID: el id siguiente a `start` (lo escribe el núcleo en attr.next_id), o None si no hay más
+    (ENOENT). Otro error sube como BpfError."""
+    global _libc
+    nr = SYS_BPF.get(platform.machine())
+    if nr is None:
+        raise BpfError(0, f"bpf(2) number unknown for {platform.machine()}")
+    if _libc is None:
+        _libc = ctypes.CDLL(None, use_errno=True)
+        _libc.syscall.restype = ctypes.c_long
+    attr = _attr([(0, "I", start)])
+    buf = ctypes.create_string_buffer(attr, len(attr))
+    r = _libc.syscall(ctypes.c_long(nr), ctypes.c_int(cmd), buf, ctypes.c_uint(len(attr)))
+    if r < 0:
+        e = ctypes.get_errno()
+        if e == 2:
+            return None
+        raise BpfError(e, os.strerror(e))
+    return int.from_bytes(buf.raw[4:8], "little") or None
+
+
 def _attr(fields: list[tuple[int, str, int]], size: int = 128) -> bytes:
     """Un bpf_attr: (desplazamiento, formato struct, valor)."""
     b = bytearray(size)

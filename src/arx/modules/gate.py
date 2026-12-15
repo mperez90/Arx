@@ -2109,7 +2109,9 @@ NotifyAccess=main
 ExecStart={exec_start} gate run
 Restart=on-failure
 RestartSec=2
-TimeoutStartSec=60
+# It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
+# hung start never holds a login for more than half a minute.
+TimeoutStartSec=30
 # Frozen or hung, systemd kills it within 10 s and the kernel lets every pending exec through (fail open).
 WatchdogSec=10s
 # SIGTERM: it answers «allow» to everything pending and lets go of its groups in a safe order, in well under a second.
@@ -2124,12 +2126,15 @@ MemoryMin=32M
 MemoryMax=256M
 TasksMax=16
 # It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
-# that a restart or an update of the gate leaves no gap.
+# that a restart or an update of the gate leaves no gap. What ProtectKernelTunables=true does, written out: with it, /sys
+# stays read-only even under ReadWritePaths (measured, systemd 252 and 257), and nothing could be pinned.
 ProtectSystem=strict
+ReadOnlyPaths=/sys /proc/sys /proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs
+ReadOnlyPaths=-/proc/irq -/proc/apm -/proc/asound -/proc/bus -/proc/mtrr -/proc/scsi
+InaccessiblePaths=-/proc/kallsyms -/proc/kcore
 ReadWritePaths=/var/lib/arx -/sys/fs/bpf
 ProtectHome=read-only
 NoNewPrivileges=true
-ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
 ProtectControlGroups=true

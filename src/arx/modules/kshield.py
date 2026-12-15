@@ -85,6 +85,7 @@ C_ALL = C_UNKNOWN | C_SERVICE | C_NONADMIN | C_ADMIN
 
 # Las capacidades que se exceptúan por el ejecutable (mapa `exempt`: clave del ejecutable → bits)
 X_RUNTIME, X_BPFREAD, X_KCORE, X_SWAP, X_DEVMEM, X_SELFMEM, X_AGENT = 1, 2, 4, 8, 16, 32, 64
+X_PKGMGR = 128            # un gestor de paquetes de verdad: el freno de árboles valiosos no le cuenta
 EXEMPT_MAX = 1024
 HASHES_MAX = 256
 CREDEXP_MAX_CAP = 1 << 20
@@ -125,6 +126,10 @@ HB = -448                 # el resumen del fichero (64 bytes: SHA-512 como mucho
 CK = -456                 # una clave de 8 bytes
 CV = -464                 # un valor de 8 bytes
 PK = -512                 # la clave de un par (ejecutable, biblioteca) de suidmap: [-512, -464) (48 bytes)
+# verificación de 5e578fe: una excepción (X_KCORE, X_DEVMEM, X_BPFREAD, X_SWAP, el runtime por su inodo) vale para un
+# servicio o un administrador, nunca para una sesión que no administra. El filtro no sabe aún la clase: deja la política
+# solo para C_NONADMIN y este bit en [P]; kguard, ya con la clase, deja pasar sin registro a las demás
+PX_EXEMPT = 1 << 8
 PV = -480                 # (cred nueva, identidad) pendiente de un setuid: [-480, -464) (solo en setuid, sin suidmap)
 
 
@@ -192,7 +197,21 @@ def offsets(btf: b.BTF) -> dict:
            "mnt_idmap": m("vfsmount", "mnt_idmap") if m("vfsmount", "mnt_idmap") is not None else
            m("vfsmount", "mnt_userns")}
     out.update(_ctime(btf))
+    out.update(_mtime(btf))
     return out
+
+
+def _mtime(btf: b.BTF) -> dict:
+    """Los segundos del mtime del inodo, según la versión (i_mtime_sec 6.11+, __i_mtime 6.6-6.10, i_mtime antes)."""
+    m = btf.member
+    sec = m("inode", "i_mtime_sec")
+    if sec is not None:
+        return {"mtime_sec": sec}
+    ts = m("inode", "__i_mtime")
+    if ts is None:
+        ts = m("inode", "i_mtime")
+    tv_sec = m("timespec64", "tv_sec")
+    return {"mtime_sec": ts + tv_sec if ts is not None and tv_sec is not None else None}
 
 
 def _mntns_inum(btf: b.BTF) -> int | None:
@@ -295,6 +314,12 @@ def _zero_out() -> list:
             b.st_dw(10, k.V + k.O_COMM2 + 8, 0)]
 
 
+def _exempted(fds: dict, flag: int, tag: str, done: str) -> list:
+    """El camino de una excepción: la política solo para quien no administra, más PX_EXEMPT. Salta a `done`."""
+    return [*_policy(fds, flag, C_NONADMIN, tag), b.ldx_dw(1, 10, P), _or_imm(1, PX_EXEMPT), b.stx_dw(10, 1, P),
+            ("ja", done)]
+
+
 def _policy(fds: dict, flag: int, mask: int, tag: str, extra: tuple = ()) -> list:
     """[P] = `mask` si la política tiene `flag` en el mapa `state` de kguard (y, por cada (bit, clases) de `extra`, se
     suman esas clases si el bit está); si no, 0 (solo se apunta). Usa r0-r3."""
@@ -328,10 +353,12 @@ def _svc_policy(off: dict, fds: dict, flag: int, tag: str) -> list:
         b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
         b.ldx_w(2, 1, off["i_uid"]), ("jne_imm", 2, 0, f"{tag}_sv_deny"),
         _ldx_h(2, 1, off["i_mode"]), b.and_imm(2, 0o022), ("jne_imm", 2, 0, f"{tag}_sv_deny"),
-        b.ldx_w(2, 1, off["i_nlink"]), ("jeq_imm", 2, 0, f"{tag}_sv_deny"),
+        # «en memoria» es un tmpfs, un ramfs o un hugetlbfs (memfd, MFD_HUGETLB), borrado o no. Un programa borrado de un
+        # disco (nlink 0) es lo normal tras actualizar su paquete con el servicio en marcha: no es inequívoco
+        # (verificación de 5e578fe)
         b.ldx_dw(1, 1, off["i_sb"]), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
         b.ldx_dw(2, 1, off["s_magic"]), ("jeq32_imm", 2, TMPFS_MAGIC, f"{tag}_sv_deny"),
-        ("jeq32_imm", 2, RAMFS_MAGIC, f"{tag}_sv_deny"),
+        ("jeq32_imm", 2, RAMFS_MAGIC, f"{tag}_sv_deny"), ("jeq32_imm", 2, HUGETLBFS_MAGIC, f"{tag}_sv_deny"),
         b.ldx_dw(1, 10, CV), b.and_imm(1, F_STRICT_SVC), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
         b.ldx_dw(1, 3, off["thread_pid"]), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
         b.ldx_w(2, 1, off["pid_level"]), ("jne_imm", 2, 0, f"{tag}_sv_end"),   # en un contenedor: solo se apunta
@@ -369,7 +396,7 @@ def _sealed(off: dict, inode_reg: int, no: str, tag: str) -> list:
 
 
 def _runtime_ok(off: dict, fds: dict, file_reg: int, inode_reg: int, yes: str, tag: str,
-                sleepable: bool) -> list:
+                sleepable: bool, by_inode: str | None = None) -> list:
     """La excepción de runc (CVE-2019-5736): sellado y, o su contenido es el de un runtime verificado (resumen del
     propio núcleo, solo en un programa dormible con bpf_ima_file_hash), o lo ejecuta un runtime verificado (por su
     inodo). Guarda el inodo aceptado en `anon_ok` para que el mapeo del cargador del núcleo no lo vuelva a resumir.
@@ -384,7 +411,10 @@ def _runtime_ok(off: dict, fds: dict, file_reg: int, inode_reg: int, yes: str, t
                 b.ld_map_fd(1, fds["hashes"]), b.mov_reg(2, 10), b.add_imm(2, HB), b.call(b.HELPER_MAP_LOOKUP),
                 ("jne_imm", 0, 0, f"{tag}_rt_yes"), ("ja", f"{tag}_rt_no"),
                 f"{tag}_rt_err", ("jne_imm", 0, -95, f"{tag}_rt_no")]
-    out += [f"{tag}_rt_exe", *exempt(off, fds, X_RUNTIME, f"{tag}_rt_yes", f"{tag}_rx"), ("ja", f"{tag}_rt_no"),
+    # el runtime por su inodo (no por el contenido): a `by_inode` si se da (la excepción no vale para quien no
+    # administra: un runc suyo se puede manipular con ptrace); el contenido verificado vale para todos
+    out += [f"{tag}_rt_exe", *exempt(off, fds, X_RUNTIME, by_inode or f"{tag}_rt_yes", f"{tag}_rx"),
+            ("ja", f"{tag}_rt_no"),
             f"{tag}_rt_yes"]
     if "anon_ok" in fds:
         out += [b.stx_dw(10, inode_reg, CK), b.ldx_dw(2, inode_reg, off["i_ino"]), b.stx_dw(10, 2, CV),
@@ -464,14 +494,21 @@ def filter_memexec(off: dict, fds: dict, sleepable: bool = False) -> list:
         b.ldx_dw(8, 7, off["f_inode"]), ("jeq_imm", 8, 0, "allow"),            # r8 = su inodo
         *_anon_check(off, 8, "allow", "mx"),
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")),
-        *_runtime_ok(off, fds, 7, 8, "allow", "mx", sleepable),
+        *_runtime_ok(off, fds, 7, 8, "allow", "mx", sleepable, by_inode="mx_byino"),
         # b = el proceso padre (revisión de L1, #3): runc crea su copia sellada en el padre (`runc create`) y la
         # ejecuta en el hijo (`runc init`), que muere al fallar; el gate la reconoce por el padre, que sigue vivo
         b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "mx_np"), b.ldx_dw(2, 0, off["real_parent"]),
         ("jeq_imm", 2, 0, "mx_np"), b.ldx_w(2, 2, off["tgid"]), b.stx_dw(10, 2, _v("O_B")),
         "mx_np",
+        # verificación de 5e578fe: y en los 32 bits altos de b, el dispositivo del memfd (a = su inodo): el gate
+        # reconoce la copia sellada por los dos, no por el primer memfd del mismo tamaño
+        b.ldx_dw(1, 8, off["i_sb"]), ("jeq_imm", 1, 0, "mx_nd"), b.ldx_w(1, 1, off["s_dev"]), _lsh(1, 32),
+        b.ldx_dw(2, 10, _v("O_B")), b.insn(0x4F, 2, 1), b.stx_dw(10, 2, _v("O_B")),
+        "mx_nd",
         *_name_to_comm2(off, 7, "mx"),
-        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mx"),
+        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mx"), ("ja", "mx_done"),
+        "mx_byino", *_name_to_comm2(off, 7, "mxi"), *_exempted(fds, F_FILELESS, "mxi", "mx_done"),
+        "mx_done",
     ]
 
 
@@ -548,9 +585,10 @@ def filter_mmapx(off: dict, fds: dict, sleepable: bool = False) -> list:
         b.ldx_dw(4, 8, off["i_sb"]), ("jeq_imm", 4, 0, "allow"),            # (r4 no sobrevive a la consulta)
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")),
         b.ldx_w(2, 4, off["s_dev"]), b.stx_dw(10, 2, _v("O_B")),
-        *_runtime_ok(off, fds, 7, 8, "allow", "mm", sleepable),
+        *_runtime_ok(off, fds, 7, 8, "allow", "mm", sleepable, by_inode="mm_byino"),
         *_name_to_comm2(off, 7, "mm"),
-        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mm"),
+        *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mm"), ("ja", "mm_end"),
+        "mm_byino", *_name_to_comm2(off, 7, "mmi"), *_exempted(fds, F_FILELESS, "mmi", "mm_end"),
         "mm_end",
     ]
 
@@ -606,11 +644,12 @@ def filter_memopen(off: dict, fds: dict, sleepable: bool = False) -> list:
            b.ld_map_fd(1, fds["swapdevs"]), b.mov_reg(2, 10), b.add_imm(2, CK), b.call(b.HELPER_MAP_LOOKUP),
            ("jeq_imm", 0, 0, "allow")] if "swapdevs" in fds else [("ja", "allow")]),
         "mo_isswap",
-        *exempt(off, fds, X_SWAP, "allow", "mow"),
         *_kind(KIND["swapread"]),
         b.ldx_w(2, 8, off["i_rdev"]), b.stx_dw(10, 2, _v("O_A")),          # a = el dispositivo (0 si es un fichero)
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_B")),
-        *_policy(fds, F_SWAP, C_NONADMIN, "mow"), *_svc_policy(off, fds, F_SWAP, "mow"),
+        *exempt(off, fds, X_SWAP, "mow_x", "mow"),
+        *_policy(fds, F_SWAP, C_NONADMIN, "mow"), *_svc_policy(off, fds, F_SWAP, "mow"), ("ja", "mo_end"),
+        "mow_x", *_exempted(fds, F_SWAP, "mowx", "mo_end"),
         "mo_end",
     ]
 
@@ -635,16 +674,19 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
         out += [("jeq_imm", 7, val, "md_record")]
     out += [("ja", "allow")]
     if "LOCKDOWN_KCORE" in deny:
-        out += ["md_LOCKDOWN_KCORE", *exempt(off, fds, X_KCORE, "allow", "mdk"),
-                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN, "mdk"), ("ja", "md_end")]
+        out += ["md_LOCKDOWN_KCORE", *exempt(off, fds, X_KCORE, "mdk_x", "mdk"),
+                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN, "mdk"), ("ja", "md_end"),
+                "mdk_x", *_exempted(fds, F_MEMDEV, "mdkx", "md_end")]
     if "LOCKDOWN_DEV_MEM" in deny:
-        out += ["md_LOCKDOWN_DEV_MEM", *exempt(off, fds, X_DEVMEM, "allow", "mdm"),
-                *_policy(fds, F_MEMDEV, C_NONADMIN, "mdm", ((F_DEVMEM_SVC, C_SERVICE),)), ("ja", "md_end")]
+        out += ["md_LOCKDOWN_DEV_MEM", *exempt(off, fds, X_DEVMEM, "mdm_x", "mdm"),
+                *_policy(fds, F_MEMDEV, C_NONADMIN, "mdm", ((F_DEVMEM_SVC, C_SERVICE),)), ("ja", "md_end"),
+                "mdm_x", *_exempted(fds, F_MEMDEV, "mdmx", "md_end")]
     if "LOCKDOWN_BPF_READ_KERNEL" in deny:
         out += ["md_LOCKDOWN_BPF_READ_KERNEL", *_arx_itself(fds, "allow", "mdb"),
-                *exempt(off, fds, X_BPFREAD, "allow", "mdb"),
+                *exempt(off, fds, X_BPFREAD, "mdb_x", "mdb"),
                 *_policy(fds, F_MEMDEV, C_NONADMIN, "mdb"), *_svc_policy(off, fds, F_MEMDEV, "mdb"),
-                ("ja", "md_end")]
+                ("ja", "md_end"),
+                "mdb_x", *_exempted(fds, F_MEMDEV, "mdbx", "md_end")]
     if "LOCKDOWN_BPF_WRITE_USER" in deny:
         out += ["md_LOCKDOWN_BPF_WRITE_USER", *_arx_itself(fds, "allow", "mdw"),
                 *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN | C_UNKNOWN, "mdw"), ("ja", "md_end")]
@@ -782,21 +824,39 @@ VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename
                   "vt_ftruncate": ("bpf_lsm_file_truncate", "file", 0)}
 VT_DEPTH = 24                     # niveles de directorio que se suben buscando la raíz de un árbol
 VT_TREES_MAX = 32
+VT_RECENT_S = 600                 # lo escrito en los últimos 10 min no cuenta (temporales, lo que se está creando)
 VALUABLE_DEFAULTS = {"budget": 200, "window_s": 60, "snapshots": False}
+# verificación de 5e578fe: un árbol valioso es de datos; el sistema no (paquetes, registros, cachés: lo borran y lo
+# renombran sus dueños a todas horas)
+VT_SYSTEM = ("/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/run", "/sbin",
+             "/sys", "/tmp", "/usr", "/var", "/var/cache", "/var/lib", "/var/log", "/var/tmp", "/var/spool",
+             "/var/lib/dpkg", "/var/lib/rpm", "/var/lib/apt", "/var/lib/dnf", "/var/lib/docker",
+             "/var/lib/containerd", "/snap", "/opt")
+VT_SYSTEM_UNDER = ("/proc/", "/sys/", "/dev/", "/run/", "/boot/", "/usr/", "/etc/", "/bin/", "/sbin/", "/lib/",
+                   "/lib64/", "/var/lib/dpkg/", "/var/lib/rpm/", "/var/cache/", "/var/log/", "/tmp/", "/var/tmp/")
+PKG_TOOLS = ("dpkg", "apt", "apt-get", "aptitude", "unattended-upgrade", "rpm", "dnf", "dnf5", "yum", "microdnf",
+             "zypper", "pacman", "apk", "packagekitd")
+
+
+def valuable_tree_ok(path: str) -> bool:
+    return path not in VT_SYSTEM and not path.startswith(VT_SYSTEM_UNDER)
 
 
 def valuable_settings(cfg: dict | None) -> dict:
     """`kernel.valuable` en config.json: {"trees": [rutas], "budget": borrados/renombres/truncados por cuenta y árbol en
     la ventana, "window_s": la ventana, "snapshots": instantáneas btrfs/ZFS cada hora y al frenar}. Sin árboles, nada."""
     v = ((cfg or {}).get("kernel") or {}).get("valuable") or {}
-    trees = [os.path.realpath(str(t)) for t in (v.get("trees") or []) if str(t).startswith("/")][:VT_TREES_MAX]
+    given = [str(t) for t in (v.get("trees") or []) if str(t).startswith("/")][:VT_TREES_MAX]
+    # el nombre que se dio y el real (un enlace no cuela un directorio del sistema)
+    trees = [os.path.realpath(t) if valuable_tree_ok(os.path.normpath(t)) else os.path.normpath(t) for t in given]
     try:
         budget = max(10, int(v.get("budget", VALUABLE_DEFAULTS["budget"])))
         window = max(5, min(3600, int(v.get("window_s", VALUABLE_DEFAULTS["window_s"]))))
     except (TypeError, ValueError):
         budget, window = VALUABLE_DEFAULTS["budget"], VALUABLE_DEFAULTS["window_s"]
-    return {"trees": [t for t in trees if t != "/"], "budget": budget, "window_s": window,
-            "snapshots": bool(v.get("snapshots", False))}
+    return {"trees": [t for t in trees if valuable_tree_ok(t)], "budget": budget, "window_s": window,
+            "snapshots": bool(v.get("snapshots", False)),
+            "refused": [t for t in trees if not valuable_tree_ok(t)]}
 
 
 def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
@@ -811,6 +871,19 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
         out += [b.ldx_dw(7, 7, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, "allow")]
     out += [b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "allow")]
+    # verificación de 5e578fe: solo lo destructivo de verdad: un fichero con datos (un O_TRUNC de uno nuevo o vacío no
+    # cuenta) y que no se escribió en los últimos VT_RECENT_S (temporales, lo que se está creando y se renombra)
+    out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
+            b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, "allow")]
+    if off.get("mtime_sec") is not None:
+        out += [b.ldx_dw(8, 1, off["mtime_sec"]),                                         # r8 = mtime (s)
+                b.st_w(10, -4, 3), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+                b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "vt_old"), b.ldx_dw(9, 0, 0),   # r9 = real - monótono
+                ("jeq_imm", 9, 0, "vt_old"),
+                b.call(b.HELPER_KTIME), b.insn(0x0F, 0, 9), b.insn(0x37, 0, 0, 0, 1_000_000_000),
+                b.add_imm(0, -VT_RECENT_S),                                                   # r0 = ahora - reciente
+                ("jgt_reg", 8, 0, "allow"),
+                "vt_old"]
     for i in range(VT_DEPTH):
         out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, f"up{i}"),
                 b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -24),
@@ -826,6 +899,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.call(HELPER_CURRENT_CGROUP), b.stx_dw(10, 0, -32),
             b.ld_map_fd(1, fds["arxcg"]), b.mov_reg(2, 10), b.add_imm(2, -32), b.call(b.HELPER_MAP_LOOKUP),
             ("jne_imm", 0, 0, "allow"),
+            *exempt(off, fds, X_PKGMGR, "allow", "vp"),                         # un gestor de paquetes verificado
             b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),   # uid << 32 | árbol
             b.call(b.HELPER_KTIME), b.mov_reg(9, 0),                             # r9 = ahora
             b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
@@ -871,7 +945,7 @@ def valuable_finding(e: dict) -> dict:
 class ValuableBrake:
     """Los mapas y los programas del freno de árboles valiosos (los carga KernelCover si hay árboles)."""
 
-    def __init__(self, off: dict, arxcg_fd: int):
+    def __init__(self, off: dict, arxcg_fd: int, exempt_fd: int | None = None):
         from arx.modules import kguard
         self.fds: list[int] = []
         self.loaded: dict[str, bool] = {}
@@ -884,7 +958,7 @@ class ValuableBrake:
             self.vcount = self._map(8, 16, 4096, b"arx_vt_count", 9)
             self.vbraked = self._map(8, 8, 1024, b"arx_vt_braked", 9)
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
-                   "arxcg": arxcg_fd}
+                   "arxcg": arxcg_fd, **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
                 if tid is None:
@@ -928,6 +1002,9 @@ class ValuableBrake:
             b.map_update(self.vtrees, k, struct.pack("<I", i))
         b.map_update(self.vstate, struct.pack("<I", 1), struct.pack("<Q", int(budget)))
         b.map_update(self.vstate, struct.pack("<I", 2), struct.pack("<Q", int(window_s) * 1_000_000_000))
+        # el reloj de pared menos el monótono (el de bpf_ktime_get_ns): para comparar con el mtime de los ficheros
+        b.map_update(self.vstate, struct.pack("<I", 3),
+                     struct.pack("<Q", max(1, time.time_ns() - time.monotonic_ns())))
         b.map_update(self.vstate, struct.pack("<I", 0), struct.pack("<Q", len(want)))
         self.trees = {t: i for t, i in want.values()}
         self.budget, self.window_s = int(budget), int(window_s)
@@ -959,6 +1036,7 @@ class ValuableBrake:
 
 SNAP_KEEP = 24
 SNAP_DIR = ".arx-snapshots"
+SNAP_MIN_FREE = 0.10      # con menos del 10 % libre no se hace ninguna (una instantánea no puede llenar el disco)
 
 
 def _mount_of(path: str, mountinfo: str = "/proc/self/mountinfo") -> tuple[str, str, str] | None:
@@ -990,6 +1068,13 @@ def snapshot_tree(tree: str, run=None, stamp: str | None = None, mountinfo: str 
     if m is None:
         return {"ok": False, "why": "mount"}
     mnt, fstype, source = m
+    import re
+    try:
+        vfs = os.statvfs(tree)
+        if vfs.f_blocks and vfs.f_bavail / vfs.f_blocks < SNAP_MIN_FREE:
+            return {"ok": False, "why": "less than 10% free"}
+    except OSError:
+        return {"ok": False, "why": "statvfs"}
     try:
         if fstype == "btrfs":
             if run(["btrfs", "subvolume", "show", tree]).returncode != 0:
@@ -1000,7 +1085,8 @@ def snapshot_tree(tree: str, run=None, stamp: str | None = None, mountinfo: str 
             name = os.path.join(base, prefix + stamp)
             if run(["btrfs", "subvolume", "snapshot", "-r", tree, name]).returncode != 0:
                 return {"ok": False, "why": "btrfs snapshot failed"}
-            old = sorted(n for n in os.listdir(base) if n.startswith(prefix))[:-SNAP_KEEP]
+            mine = re.compile(re.escape(prefix) + r"\d{8}T\d{6}")   # solo las de Arx, por su nombre exacto
+            old = sorted(n for n in os.listdir(base) if mine.fullmatch(n))[:-SNAP_KEEP]
             for n in old:
                 run(["btrfs", "subvolume", "delete", os.path.join(base, n)])
             return {"ok": True, "how": "btrfs", "name": name}
@@ -1009,7 +1095,8 @@ def snapshot_tree(tree: str, run=None, stamp: str | None = None, mountinfo: str 
             if run(["zfs", "snapshot", name]).returncode != 0:
                 return {"ok": False, "why": "zfs snapshot failed"}
             r = run(["zfs", "list", "-H", "-t", "snapshot", "-o", "name", "-s", "creation", "-d", "1", source])
-            mine = [n for n in (r.stdout or "").split() if n.startswith(f"{source}@arx-")]
+            pat = re.compile(re.escape(f"{source}@arx-") + r"\d{8}T\d{6}")
+            mine = [n for n in (r.stdout or "").split() if pat.fullmatch(n)]
             for n in mine[:-SNAP_KEEP]:
                 run(["zfs", "destroy", n])
             return {"ok": True, "how": "zfs", "name": name}
@@ -1232,14 +1319,17 @@ def exec_program(off: dict, fds: dict) -> bytes:
     move = []
     if "credexp" in fds:
         # revisión de L1 (#14): exec desde un hilo que no lidera: de_thread le da el pid del líder (old_pid = el suyo de
-        # antes). Su identidad legítima pasa a la entrada de su pid nuevo y la vieja se quita (no queda huérfana)
+        # antes) ANTES de bprm_committing_creds, así que el rastreador del exec ya escribió la identidad nueva (la de un
+        # set-uid, root) en la entrada del pid nuevo. Aquí solo se quita la vieja (no queda huérfana) y se copia como
+        # mucho si el pid nuevo no tiene (BPF_NOEXIST): copiar encima dejaba un set-uid lanzado desde un hilo como
+        # credencial falsificada (verificación de 5e578fe, ALTA 2)
         move = [b.ldx_dw(2, 6, 8), _lsh(2, 32), b.rsh_imm(2, 32), b.stx_w(10, 2, L_PPID),
                 b.call(b.HELPER_PID_TGID), _lsh(0, 32), b.rsh_imm(0, 32), b.stx_w(10, 0, L_CPID),
                 b.ldx_w(1, 10, L_PPID), b.ldx_w(2, 10, L_CPID), ("jeq_reg", 1, 2, "x_moved"),
                 b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, L_PPID), b.call(b.HELPER_MAP_LOOKUP),
                 ("jeq_imm", 0, 0, "x_moved"), b.ldx_dw(1, 0, 0), b.stx_dw(10, 1, L_CRED),
                 b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, L_CPID), b.mov_reg(3, 10),
-                b.add_imm(3, L_CRED), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+                b.add_imm(3, L_CRED), b.mov_imm(4, 1), b.call(b.HELPER_MAP_UPDATE),       # BPF_NOEXIST
                 b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, L_PPID), b.call(3),
                 "x_moved"]
     out = [b.mov_reg(6, 1), *move, b.call(HELPER_CURRENT_TASK), b.mov_reg(7, 0),
@@ -1339,6 +1429,8 @@ class PinStore:
                 os.makedirs(base, mode=0o700, exist_ok=True)
             except OSError:
                 self.ok = False
+        if self.ok and create and not os.access(base, os.W_OK):
+            self.ok = False   # un bpffs de solo lectura en este espacio de montaje (la unidad del gate): nada se clavaría
 
     @staticmethod
     def _bpffs(mnt: str, mountinfo: str) -> bool:
@@ -1643,6 +1735,10 @@ class Lineage:
         # el del host
         self.nested = nested_pidns()
         self.store = store if store is not None and store.ok and not self.nested else None
+        if store is not None and not store.ok and not self.nested:
+            # verificación de 5e578fe (ALTA 1): sin poder clavar (bpffs sin montar o de solo lectura), se dice
+            self.why["pins"] = tr("could not pin the lineage in bpffs ({p}): a restart of the gate starts it afresh",
+                                  p=store.base)
         self.reused = False
         self.continuous = False
         self.pinned = False
@@ -1959,8 +2055,9 @@ SWAP_TOOLS = ("systemd-udevd", "udevadm", "blkid", "lvm", "swapon", "swapoff", "
               "grub2-probe", "os-prober", "fsck", "systemd-fsck", "e2fsck", "sfdisk", "fdisk", "parted", "dmsetup",
               "kpartx", "zramctl", "systemd-zram-generator", "smartctl", "smartd", "hdparm", "fwupd")
 # revisión de L1 (#8): kexec-tools lee /proc/kcore (cabeceras ELF) para preparar kdump en x86_64; kdump-tools corre como
-# servicio. makedumpfile y crash, también lectores legítimos de kcore
-KCORE_TOOLS = ("kexec", "makedumpfile", "crash", "kdump-config")
+# servicio; makedumpfile también. crash no (verificación de 5e578fe): es una herramienta interactiva que lee la memoria
+# del núcleo a voluntad de quien la usa; quien la necesite, la acepta
+KCORE_TOOLS = ("kexec", "makedumpfile", "kdump-config")
 BPF_TOOLS = ("falco", "tetragon", "cilium-agent", "bpftrace", "bpftool", "ebpf.plugin", "system-probe", "sysdig",
              "osqueryd", "tracee", "kubearmor", "pixie", "parca-agent", "pyroscope", "beyla", "systemd")
 TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd", "/lib/systemd", "/usr/libexec",
@@ -1990,24 +2087,96 @@ def find_tools(names) -> list[str]:
     return out
 
 
+_verified_cache: dict = {"key": None, "set": frozenset()}
+
+
+def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
+    """{ruta: paquete} de los .list de dpkg (sin lanzar dpkg-query: el gate no lanza procesos)."""
+    import glob
+    from arx.modules import pkgdb
+    want: dict[str, str] = {}
+    for p in paths:
+        for v in pkgdb.variants(p):
+            want.setdefault(v, p)
+    found: dict[str, str] = {}
+    for lst in sorted(glob.glob(os.path.join(info, "*.list"))):
+        try:
+            with open(lst, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    p = want.get(line.rstrip("\n"))
+                    if p is not None and p not in found:
+                        found[p] = os.path.basename(lst)[:-5]
+        except OSError:
+            continue
+        if len(found) == len(set(want.values())):
+            break
+    return found
+
+
+def verified_files(paths) -> frozenset:
+    """Verificación de 5e578fe: las rutas que son ficheros de un paquete y están como las instaló (el md5 de dpkg o los
+    resúmenes de rpm), sin lanzar procesos. En caché por la generación de la base de paquetes. Lo que no se puede
+    probar no cuenta."""
+    from arx.modules import pkgdb, provenance
+    paths = sorted({p for p in paths if isinstance(p, str) and p.startswith("/")})
+    if not paths:
+        return frozenset()
+    try:
+        backend, gen = pkgdb.backend(), pkgdb.generation()
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    key = (backend, gen, tuple(paths), tuple(_sig(p) for p in paths))
+    if gen is not None and key == _verified_cache["key"]:
+        return _verified_cache["set"]
+    out = set()
+    try:
+        owners = _dpkg_owners(paths) if backend == "dpkg" else \
+            {p: o for p, o in pkgdb.owners(paths).items() if o} if backend == "rpm" else {}
+    except Exception:  # noqa: BLE001 - sin respuesta: nada de serie
+        owners = {}
+    for p, pkg in owners.items():
+        try:
+            if provenance._intact_uncached(p, pkg) is True:
+                out.add(p)
+        except Exception:  # noqa: BLE001
+            continue
+    _verified_cache.update(key=key, set=frozenset(out))
+    return frozenset(out)
+
+
+def _sig(path: str):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_dev, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def exempt_paths(learned: dict | None = None) -> dict[str, int]:
     """{ruta: bits X_*} de lo que se exceptúa: los runtimes de contenedores, los agentes de claves, las herramientas
-    de disco para leer el swap y los agentes de eBPF de serie, más lo aprendido (ruta → bits) que pase el mismo filtro."""
+    de disco para leer el swap y los agentes de eBPF de serie, más lo aprendido (ruta → bits) que pase el mismo filtro.
+    Verificación de 5e578fe: de serie, por su nombre, SOLO ficheros de un paquete y como los instaló (python3 copiado
+    como /usr/local/bin/bpftrace ya no hereda la excepción); el resto, solo aprendido o aceptado."""
     from arx.modules import procid
     out: dict[str, int] = {}
+    named: dict[str, int] = {}
     for bit, names in ((X_RUNTIME, RUNTIMES), (X_AGENT, AGENTS), (X_SWAP, SWAP_TOOLS), (X_BPFREAD, BPF_TOOLS),
-                       (X_KCORE, KCORE_TOOLS)):
+                       (X_KCORE, KCORE_TOOLS), (X_PKGMGR, PKG_TOOLS)):
         for p in find_tools(names):
-            out[p] = out.get(p, 0) | bit
+            named[p] = named.get(p, 0) | bit
     for p in engine_runtimes():   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
-        out[p] = out.get(p, 0) | X_RUNTIME
+        named[p] = named.get(p, 0) | X_RUNTIME
+    ok = verified_files(named)
+    for p, bits in named.items():
+        if p in ok:
+            out[p] = bits
     for p, bits in (learned or {}).items():
         if isinstance(p, str) and isinstance(bits, int) and p.startswith("/") and procid.trusted_file(p):
             out[p] = out.get(p, 0) | (bits & (X_BPFREAD | X_KCORE | X_SWAP | X_DEVMEM | X_SELFMEM | X_RUNTIME))
     return dict(list(out.items())[:EXEMPT_MAX])
 
 
-def self_clone(pid: int, proc: str = "/proc") -> bytes | None:
+def self_clone(pid: int, proc: str = "/proc", ino: int | None = None, dev: int | None = None) -> bytes | None:
     """Revisión de L1 (#3): un memfd negado que es, byte a byte, el propio ejecutable de quien lo intentó (un runtime
     que se reejecuta desde una copia sellada, con un nombre o una ruta que Arx no conocía) → su SHA-256 para `hashes`,
     para la próxima vez. Solo si el ejecutable es de root, nadie más puede reescribirlo y está en disco (no es una vía
@@ -2027,11 +2196,19 @@ def self_clone(pid: int, proc: str = "/proc") -> bytes | None:
     target = None
     for fd in fds:
         try:
-            if os.readlink(fd).startswith("/memfd:") and os.stat(fd).st_size == st.st_size:
-                target = fd
-                break
+            if not os.readlink(fd).startswith("/memfd:"):
+                continue
+            fst = os.stat(fd)
         except OSError:
             continue
+        if ino is not None:
+            # el memfd que apuntó el núcleo (inodo y dispositivo del registro), no el primero del mismo tamaño
+            if fst.st_ino != ino or (dev and (os.major(fst.st_dev) << 20 | os.minor(fst.st_dev)) != dev):
+                continue
+        elif fst.st_size != st.st_size:
+            continue
+        target = fd
+        break
     if target is None:
         return None
     def digest(path):
