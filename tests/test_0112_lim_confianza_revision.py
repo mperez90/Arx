@@ -810,5 +810,66 @@ class G_MaintainersFileDeleted(unittest.TestCase):
         self.assertEqual(st["keys"], self.relsig.read_maintainers(self.K1))
 
 
+class E_ExpiredKeyAndMergedRevocation(unittest.TestCase):
+    """M1: una llave caducada HOY no verifica un InRelease antedatado (como gpgv); y la copia que guardó Arx con la
+    revocación no se pierde aunque el disco traiga una copia vieja sin ella."""
+
+    def _expiring(self, k):
+        import struct
+        blob = b"\x99" + struct.pack(">H", len(k.body)) + k.body
+        uidb = b"\xb4" + struct.pack(">I", len(k.uid)) + k.uid
+        selfsig = k._sig(0x13, blob + uidb, k.created, _pgptest._sub(27, b"\x03") +
+                         _pgptest._sub(9, struct.pack(">I", 365 * 86400)))
+        return _pgptest._pkt(6, k.body) + _pgptest._pkt(13, k.uid) + selfsig, blob
+
+    def test_expired_key_does_not_verify_a_backdated_index(self):
+        import time
+        from arx import openpgp
+        k = _pgptest.Key(b"\x11" * 32, created=1_600_000_000)
+        ring, _blob = self._expiring(k)
+        certs = openpgp.read_keyring(ring)
+        signed = k.clearsign("Origin: Debian\nSuite: stable\n", created=1_610_000_000)
+        self.assertIsNotNone(openpgp.verify_cleartext(signed, certs))              # a la fecha de la firma, sí
+        self.assertIsNone(openpgp.verify_cleartext(signed, certs, alive_at=time.time()))   # viva hoy: no
+
+    def test_revocation_in_the_sealed_copy_survives_an_old_disk_copy(self):
+        from arx import openpgp
+        k = _pgptest.Key(b"\x12" * 32)
+        old = k.keyring()
+        import struct
+        blob = b"\x99" + struct.pack(">H", len(k.body)) + k.body
+        rev = k._sig(0x20, blob, k.created + 100, _pgptest._sub(29, b"\x02compromised"))
+        sealed = old + rev
+        self.assertIsNone(openpgp.read_keyring(old)[0].revoked_at)
+        merged = openpgp.merge_certs([old, sealed], want={k.fpr if hasattr(k, "fpr") else
+                                                          openpgp.read_keyring(old)[0].fpr})
+        self.assertEqual(len(merged), 1)
+        self.assertIsNotNone(merged[0].revoked_at)
+
+    def test_hash_header_must_match_the_signature(self):
+        from arx import openpgp
+        k = _pgptest.Key(b"\x13" * 32)
+        certs = openpgp.read_keyring(k.keyring())
+        signed = k.clearsign("Origin: Debian\n")
+        self.assertIsNotNone(openpgp.verify_cleartext(signed, certs))
+        bad = signed.replace(b"Hash: SHA256\n", b"Hash: SHA512\n", 1)
+        self.assertIsNone(openpgp.verify_cleartext(bad, certs))     # la cabecera dice otro algoritmo
+        junk = signed.replace(b"-----BEGIN PGP SIGNED MESSAGE-----\n",
+                              b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: MD5\n", 1)
+        self.assertIsNone(openpgp.verify_cleartext(junk, certs))
+
+    def test_an_inflated_keyring_costs_bounded_work(self):
+        import time
+        from arx import openpgp
+        k = _pgptest.Key(b"\x14" * 32)
+        ring = k.keyring()
+        sig = [b for t, b in openpgp.packets(ring) if t == 2][0]
+        junk = ring + _pgptest._pkt(2, sig[:-8] + b"\x00" * 8) * 2000
+        t0 = time.process_time()
+        openpgp.read_keyring(junk)
+        self.assertLess(time.process_time() - t0, 5.0)
+        self.assertEqual(openpgp.keyring_fprs(junk), [openpgp.read_keyring(ring)[0].fpr])
+
+
 if __name__ == "__main__":
     unittest.main()

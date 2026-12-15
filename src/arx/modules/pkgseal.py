@@ -45,7 +45,9 @@ SPOOL = "pkgdebs"
 DOWNLOAD_BUDGET = 256 * 1024 * 1024     # bytes al día para bajar .deb que no están en ninguna caché
 VERIFY_PER_RUN = 64                     # paquetes verificados por pasada (el resto, en la siguiente)
 SPOOL_MAX_AGE_S = 86400
+SPOOL_MAX_BYTES = 512 * 1024 * 1024    # M3: lo que puede ocupar pkgdebs (lo más viejo sale primero)
 PENDING_MAX_S = 24 * 3600               # A1: más que esto sin poder verificar es un hallazgo
+KEYRING_FILES_MAX = 128                 # M4: llaveros que se miran por pasada
 EVERY_S = 6 * 3600                      # repaso aunque dpkg no haya cambiado (verificar lo pendiente)
 # lo más sensible se verifica primero (la puerta de entrada y lo que juzga a los demás)
 PRIORITY = ("openssh-server", "openssh-client", "sudo", "login", "passwd", "libpam-modules", "libpam-runtime",
@@ -56,6 +58,8 @@ _lock = threading.Lock()
 _run_lock = threading.Lock()
 _last = [0.0, None]          # (cuándo, generación)
 _mem: dict = {"sig": None, "store": None}
+_used_debs: set = set()
+_anchor_mem: dict = {"key": None, "certs": ()}
 
 
 def _path():
@@ -252,37 +256,41 @@ def current_anchors() -> dict:
     else:
         files = aptchain.keyring_files()
     out: dict[str, list[str]] = {}
-    for f in files:
-        for c in aptchain.keyring_certs(f):
-            out.setdefault(c.fpr, []).append(f)
+    for f in files[:KEYRING_FILES_MAX]:
+        for fpr in aptchain.keyring_fprs(f):   # M4: las huellas, sin criptografía (la firma se mira al verificar)
+            out.setdefault(fpr, []).append(f)
     return out
 
 
 def anchor_certs(store: dict, pinned: set[str] | None = None) -> list:
-    """Las llaves con que Arx comprueba los índices: solo las fijadas, leídas de los llaveros donde se fijaron (y de
-    la copia que guarda Arx, por si root borra el fichero). Un llavero que hoy trae OTRA llave con la misma huella no
-    existe (la huella es el sha1 de la llave)."""
+    """Las llaves con que Arx comprueba los índices: solo las fijadas, con lo que digan los llaveros donde se fijaron y
+    la copia que guarda Arx JUNTOS (revisión M1: root podía dejar en el disco una copia vieja de la llave sin la
+    revocación o con otra caducidad; así no se pierde ninguna revocación y manda la autofirma más nueva). Un llavero que
+    hoy trae OTRA llave con la misma huella no existe (la huella es el sha1 de la llave)."""
     from arx import openpgp
-    from arx.modules import aptchain
     pinned = pinned_fprs(store) if pinned is None else pinned
-    certs, seen = [], set()
-    for fpr, info in (store.get("anchors") or {}).items():
-        if fpr not in pinned:
-            continue
-        for f in info.get("files") or []:
-            for c in aptchain.keyring_certs(f):
-                if c.fpr in pinned and c.fpr not in seen:
-                    seen.add(c.fpr)
-                    certs.append(c)
-    keep = config.state_dir() / "pkgseal-keys.gpg"
-    if pinned - seen:
+    blobs = []
+    files = sorted({f for fpr, info in (store.get("anchors") or {}).items() if fpr in pinned
+                    for f in info.get("files") or []})
+    for f in files[:KEYRING_FILES_MAX]:
         try:
-            for c in openpgp.read_keyring(keep.read_bytes()):
-                if c.fpr in pinned and c.fpr not in seen:
-                    seen.add(c.fpr)
-                    certs.append(c)
-        except (OSError, openpgp.Error, ValueError):
-            pass
+            with open(f, "rb") as fh:
+                if os.fstat(fh.fileno()).st_size <= openpgp.MAX_KEYRING:
+                    blobs.append(fh.read(openpgp.MAX_KEYRING + 1))
+        except OSError:
+            continue
+    try:
+        with open(config.state_dir() / "pkgseal-keys.gpg", "rb") as fh:
+            blobs.append(fh.read(openpgp.MAX_KEYRING + 1))
+    except OSError:
+        pass
+    key = (tuple(sorted(pinned)), tuple(hashlib.sha256(b).hexdigest() for b in blobs))
+    with _lock:
+        if _anchor_mem.get("key") == key:
+            return list(_anchor_mem["certs"])
+    certs = openpgp.merge_certs(blobs, want=set(pinned))
+    with _lock:
+        _anchor_mem.update(key=key, certs=tuple(certs))
     return certs
 
 
@@ -521,12 +529,14 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     todo = todo[:VERIFY_PER_RUN]
     certs = anchor_certs(store, set(anchors))   # las de esta pasada (ya atadas: fijadas, selladas o aceptadas)
     wanted = {(inst[k]["name"], inst[k]["arch"], inst[k]["version"]) for k in todo}
-    records = aptchain.signed_records(certs, wanted) if todo and certs else {}
+    known: set = set()
+    records = aptchain.signed_records(certs, wanted, known) if todo and certs else {}
     budget = _budget(store, now)
     verified = mismatched = 0
     for key in todo:
         s = inst[key]
-        lvl, deb = _verify_one(s, records.get((s["name"], s["arch"], s["version"])), download, budget)
+        lvl, deb = _verify_one(s, records.get((s["name"], s["arch"], s["version"])), download, budget,
+                               s["name"] in known)
         rec = dict(pkgs[key])
         rec["tried"] = int(now)
         changed = rec.pop("changed", None)
@@ -556,7 +566,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         else:   # sin prueba posible ahora
             if changed:
                 rec["bad"] = {"kind": "tamper", "md5": changed["md5"], "at": int(now)}
-            elif rec.get("txn") and rec.get("lvl") == "pending":
+            elif lvl == "unavailable" and rec.get("txn") and rec.get("lvl") == "pending":
                 # A1: una versión nueva (o un paquete nuevo) sin el .deb que usó dpkg (el gancho lo enlaza antes de
                 # desempaquetar), sin él en la caché y sin poder bajarlo: nada prueba que el manifiesto sea el firmado
                 rec["bad"] = {"kind": "unverified", "md5": rec.get("md5"), "at": int(now)}
@@ -593,7 +603,8 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         _remember_seal(entry, saved=True)
     elif store != before:
         _save(store)
-    _clean_spool(now)
+    _clean_spool(now, set(_used_debs))
+    _used_debs.clear()
     return {"packages": len(pkgs), "verified": verified, "mismatch": mismatched, "anchors": len(anchors),
             "untrusted_keys": len(untrusted), "left": left}
 
@@ -631,25 +642,32 @@ def _budget(store: dict, now: float) -> list[int]:
     return b
 
 
-def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int]) -> tuple[str | None, str | None]:
-    """(nivel, sha256 del .deb) de un paquete instalado contra lo firmado."""
+def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
+                known: bool = True) -> tuple[str | None, str | None]:
+    """(nivel, sha256 del .deb) de un paquete instalado contra lo firmado: signed, mismatch, local (los índices firmados
+    traen el paquete, pero no esta versión), unavailable (esta versión está firmada pero su .deb no está a mano ni se
+    pudo bajar) o None (no se sabe: su repositorio no está entre los índices que se pueden comprobar)."""
     from arx.modules import aptchain
     if not recs:
-        return "local", None
+        # (lo vio el laboratorio de CI) sin índices comprobables para su repositorio, «local» lo dejaba todo suelto
+        # (openssh-server incluido, y sus sesiones confinadas): solo se dice si el paquete está en un índice firmado
+        return ("local" if known else None), None
     shas = {r["sha256"] for r in recs}
     data, _p = aptchain.installed_md5sums(s["name"], s["arch"])
     cands = aptchain.local_debs(s["name"], s["version"], s["arch"])
     for deb in cands:
         m = aptchain.deb_manifest(deb)
         if m and m["sha256"] in shas:
+            if str(deb).startswith(str(spool_dir())):
+                _used_debs.add(str(deb))   # M3: ya cumplió; sale del depósito en esta pasada
             return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
     if not download:
-        return None, None
+        return "unavailable", None
     tmpdir = config.state_dir() / "pkgdebs-dl"
     try:
         os.makedirs(tmpdir, mode=0o700, exist_ok=True)
     except OSError:
-        return None, None
+        return "unavailable", None
     left = [budget[1]]
     for r in recs:
         dest = str(tmpdir / f"{r['sha256']}.deb")
@@ -666,23 +684,37 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int]) -
                 os.unlink(got)
             except OSError:
                 pass
-    return None, None
+    return "unavailable", None
 
 
-def _clean_spool(now: float) -> None:
+def _clean_spool(now: float, used: set | None = None) -> None:
+    """Fuera de pkgdebs lo que ya se usó para verificar (revisión M3), lo de más de un día y, si aún pasa de
+    SPOOL_MAX_BYTES, lo más viejo."""
     d = spool_dir()
     try:
         names = os.listdir(d)
     except OSError:
         return
+    left = []
     for n in names:
         p = os.path.join(d, n)
         try:
             # la hora del enlace va en el nombre (un enlace duro conserva el mtime del .deb, de hace meses)
             born = int(n.split("_", 1)[0]) if n.split("_", 1)[0].isdigit() else os.lstat(p).st_ctime
-            if now - born > SPOOL_MAX_AGE_S:
+            if now - born > SPOOL_MAX_AGE_S or (used and p in used):
                 os.unlink(p)
+            else:
+                left.append((born, p, os.lstat(p).st_size))
         except (OSError, ValueError):
+            continue
+    total = sum(x[2] for x in left)
+    for _born, p, size in sorted(left):
+        if total <= SPOOL_MAX_BYTES:
+            break
+        try:
+            os.unlink(p)
+            total -= size
+        except OSError:
             continue
 
 

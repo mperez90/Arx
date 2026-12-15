@@ -376,8 +376,10 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
         return True, tr("verified against the distribution's signature")
     if sealed == "mismatch":
         return False, tr("what is installed is not what the distribution signed for that version")
-    if sealed == "local":
+    if sealed == "local" and installed_only:
         return False, tr("the installed version is not served by a signed repository")
+    # «local» sin installed_only: que el índice ya no liste la versión instalada (salió una más nueva) no la hace suelta
+    # (B43); lo decide la tabla de apt como siempre (lo vio el laboratorio de CI con un openssh-server sin actualizar)
 
     def look():
         out = _q(["apt-cache", "policy", pkg.partition(":")[0]], strict=True)

@@ -2019,6 +2019,8 @@ RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL
+# Revisión B3 (L3): sin volcados de memoria (el estado del gate y los secretos que maneja)
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target

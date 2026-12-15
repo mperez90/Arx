@@ -177,13 +177,41 @@ def keyring_files() -> list[str]:
     return uniq
 
 
-def keyring_certs(path: str) -> list[openpgp.Cert]:
+_keyring_cache: dict = {}
+KEYRING_CACHE_MAX = 64
+
+
+def keyring_fprs(path: str) -> list[str]:
+    """Las huellas de un llavero sin criptografía (revisión M4)."""
     try:
         with open(path, "rb") as fh:
-            data = fh.read(openpgp.MAX_INPUT + 1)
-        return openpgp.read_keyring(data)
+            if os.fstat(fh.fileno()).st_size > openpgp.MAX_KEYRING:
+                return []
+            return openpgp.keyring_fprs(fh.read(openpgp.MAX_KEYRING + 1))
     except (OSError, openpgp.Error, ValueError, IndexError):
         return []
+
+
+def keyring_certs(path: str, want: set | None = None) -> list[openpgp.Cert]:
+    """Las llaves de un llavero, con caché por (ruta, inodo, tamaño, mtime) (revisión M4: leerlo en cada pasada era
+    criptografía de más; uno inflado, media hora de CPU). `want`: solo esas huellas."""
+    try:
+        with open(path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            key = (path, st.st_ino, st.st_size, st.st_mtime_ns, tuple(sorted(want)) if want is not None else None)
+            hit = _keyring_cache.get(key)
+            if hit is not None:
+                return list(hit)
+            if st.st_size > openpgp.MAX_KEYRING:
+                return []
+            data = fh.read(openpgp.MAX_KEYRING + 1)
+        certs = openpgp.read_keyring(data, want=want)
+    except (OSError, openpgp.Error, ValueError, IndexError):
+        return []
+    if len(_keyring_cache) >= KEYRING_CACHE_MAX:
+        _keyring_cache.clear()
+    _keyring_cache[key] = tuple(certs)
+    return certs
 
 
 def mirror_uris(uri: str) -> list[str]:
@@ -231,8 +259,13 @@ def release_files() -> list[str]:
 def load_release(path: str, certs: list[openpgp.Cert]) -> Release | None:
     """El InRelease (o Release + Release.gpg) verificado con `certs`; None si no lo firmó ninguno. En caché por la
     firma del fichero y el conjunto de llaves."""
+    # revisión M1: la llave tiene que estar viva a la hora de confianza (como gpgv para apt), no solo a la fecha que dice
+    # la firma; revisión B4: Signed-By de la fuente restringe con qué llaves vale ese índice
+    alive = _trusted_now()
+    allowed = signed_by_fprs(os.path.basename(path).rsplit("_", 1)[0] + "_")
+    use = [c for c in certs if allowed is None or c.fpr in allowed or any(sk.key.fpr in allowed for sk in c.subkeys)]
     key = (path, _sig(path), _sig(path + ".gpg") if path.endswith("_Release") else None,
-           tuple(sorted(c.fpr for c in certs)))
+           tuple(sorted(c.fpr for c in use)), int(alive // 3600))
     with _lock:
         hit = _release_cache.get(path)
         if hit and hit[0] == key:
@@ -242,12 +275,12 @@ def load_release(path: str, certs: list[openpgp.Cert]) -> Release | None:
         with open(path, "rb") as fh:
             raw = fh.read(openpgp.MAX_INPUT + 1)
         if path.endswith("_InRelease"):
-            got = openpgp.verify_cleartext(raw, certs)
+            got = openpgp.verify_cleartext(raw, use, alive_at=alive)
             text, who = got if got else (None, None)
         else:
             with open(path + ".gpg", "rb") as fh:
                 sig = fh.read(1 << 20)
-            who = openpgp.verify_detached(sig, raw, certs)
+            who = openpgp.verify_detached(sig, raw, use, alive_at=alive)
             text = raw.decode("utf-8", "replace") if who else None
         if text is not None and who is not None:
             fields, sums = parse_release(text)
@@ -263,6 +296,46 @@ def load_release(path: str, certs: list[openpgp.Cert]) -> Release | None:
     with _lock:
         _release_cache[path] = (key, rel)
     return rel
+
+
+def _trusted_now() -> float:
+    try:
+        from arx.modules import trusttime
+        return trusttime.now()
+    except Exception:  # noqa: BLE001
+        import time
+        return time.time()
+
+
+def signed_by_fprs(prefix: str) -> set | None:
+    """Las huellas con que puede firmar el índice de ese prefijo de lists si su fuente dice Signed-By (llaveros o
+    huellas), o None si no lo dice (vale cualquiera de las fijadas, como en apt)."""
+    out: set = set()
+    restricted = False
+    for s in sources():
+        for uri in s.get("uris") or []:
+            for suite in s.get("suites") or []:
+                if uri_to_filename(uri.rstrip("/") + "/dists/" + suite + "/") != prefix:
+                    continue
+                if s.get("inline_key"):
+                    restricted = True
+                    try:
+                        out.update(openpgp.keyring_fprs(s["inline_key"]))
+                    except openpgp.Error:
+                        pass
+                for item in s.get("signed_by") or []:
+                    item = item.strip()
+                    if not item:
+                        continue
+                    restricted = True
+                    if item.startswith("/"):
+                        out.update(keyring_fprs(item))
+                    else:
+                        out.add(item.rstrip("!").upper())
+    if not restricted:
+        return None
+    # una huella de subclave en Signed-By también vale: se compara con la primaria que la lleva al verificar
+    return out
 
 
 def index_files(rel: Release) -> list[tuple[str, str]]:
@@ -302,8 +375,9 @@ def _open_index(path: str):
     return open(path, encoding="utf-8", errors="replace")
 
 
-def deb_records(index_path: str, wanted: set[tuple[str, str, str]]) -> dict:
-    """{(paquete, arq, versión): {sha256, size, filename}} de un índice Packages, solo de lo que se busca."""
+def deb_records(index_path: str, wanted: set[tuple[str, str, str]], known: set | None = None) -> dict:
+    """{(paquete, arq, versión): {sha256, size, filename}} de un índice Packages, solo de lo que se busca. `known`: se le
+    añaden los nombres buscados que el índice trae (en cualquier versión)."""
     names = {w[0] for w in wanted}
     out: dict = {}
     cur: dict = {}
@@ -326,6 +400,8 @@ def deb_records(index_path: str, wanted: set[tuple[str, str, str]]) -> dict:
                     close()
                     name = line[9:].strip()
                     cur, keep = {"package": name}, name in names
+                    if keep and known is not None:
+                        known.add(name)
                     continue
                 if not keep or line[:1] in (" ", "\t"):
                     continue
@@ -340,16 +416,17 @@ def deb_records(index_path: str, wanted: set[tuple[str, str, str]]) -> dict:
     return out
 
 
-def signed_records(certs: list[openpgp.Cert], wanted: set[tuple[str, str, str]]) -> dict:
+def signed_records(certs: list[openpgp.Cert], wanted: set[tuple[str, str, str]], known: set | None = None) -> dict:
     """{(paquete, arq, versión): [registro con «release» (el prefijo de lists) y «signer»]} de todos los índices
-    firmados por `certs`."""
+    firmados por `certs`. `known`: los nombres buscados que algún índice firmado trae, en cualquier versión (sin eso no
+    se puede decir «ningún repositorio firmado sirve esta versión»: puede que su repositorio no se pueda comprobar)."""
     out: dict = {}
     for rp in release_files():
         rel = load_release(rp, certs)
         if rel is None:
             continue
         for f, _relpath in index_files(rel):
-            for k, r in deb_records(f, wanted).items():
+            for k, r in deb_records(f, wanted, known).items():
                 out.setdefault(k, []).append({**r, "release": rel.prefix, "signer": rel.signer.primary})
     return out
 

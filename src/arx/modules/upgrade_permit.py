@@ -227,12 +227,46 @@ def check(what: str, to: str | None = None, now: float | None = None,
                 _record("upgrade_unsigned", "crit", detail, what="upgrade", to=to)
                 _say("🚨 Arx: " + detail + ".", background)
                 if not accounts.governed():
-                    return True, ""
+                    return _root_permit(to, now, background)
                 return _check("downgrade", to, now, background, unsigned=True)
             what = "downgrade"
         return _check(what, to, now, background)
     except Exception as e:  # noqa: BLE001 - un fallo de Arx aquí niega (3), no deja pasar
         return False, tr("arx: the permit could not be checked ({name}): refused", name=type(e).__name__)
+
+
+def _root_permit(to: str, now: float | None, background: bool) -> tuple[bool, str]:
+    """Revisión M5: sin cuentas, una versión mayor que el mantenedor no firmó ya no pasa con un aviso (unattended-upgrades
+    la instalaría sola desde un GitHub comprometido): hace falta que root la permita a mano, esa versión, 15 min."""
+    now = time.time() if now is None else now
+    p = _file_permit(now)
+    if p and p.get("what") == "upgrade_unsigned" and p.get("to") and same_version(p["to"], to):
+        if not p.get("used_at"):
+            used = tr("an Arx {to} that the maintainer did not sign is being installed with the permit root gave",
+                      to=to)
+            _record("upgrade_permit_used", "high", used, what="upgrade_unsigned", to=to, by=p.get("by"))
+            _say("⚠ Arx: " + used + ".", background)
+            try:
+                config.write_json(_path(), {**p, "used_at": now})
+            except OSError:
+                pass
+        return True, ""
+    detail = tr("someone tried to install an Arx {to} that the maintainer did not sign, without a permit", to=to)
+    _record("upgrade_refused", "high", detail, what="upgrade_unsigned", to=to)
+    return False, tr("arx: {d}. If you really want it, as root (15 min):  sudo arx authorize-upgrade --to {to}",
+                     d=detail, to=to)
+
+
+def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
+    """Sin cuentas: root permite instalar ESA versión no firmada (revisión M5)."""
+    now = time.time() if now is None else now
+    p = {"what": "upgrade_unsigned", "to": to, "until": now + TTL_S, "by": "root"}
+    p["mac"] = _mac(p)
+    config.write_json(_path(), p)
+    detail = tr("root allowed installing Arx {to}, which the maintainer did not sign, for 15 min", to=to)
+    _record("upgrade_permit", "high", detail, by="root", what="upgrade_unsigned", to=to)
+    _notify("⚠ Arx: " + detail + ".")
+    return True, detail
 
 
 def _check(what: str, to: str | None, now: float | None, background: bool = False,

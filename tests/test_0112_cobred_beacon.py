@@ -568,9 +568,13 @@ class AuthorityQuorum(unittest.TestCase):
         w.cycle()
         return out
 
-    def _beacon_case(self, commit_before=True):
+    def _beacon_case(self, commit_before=True, verified=True, same_asn=False, tweak=None):
         import test_0123_authority as ta
         w = ta.mature(self)
+        if verified:   # revisión (Sybil): solo cuenta el beacon_here de nodos atestados, con antigüedad, uno por ASN
+            w.authority._attest = lambda beat, node, at, asn, country: {"state": "verified", "provider": "test"}
+            w.authority.store.db.execute("UPDATE nodes SET att_state = 'verified', first_seen = first_seen - ?",
+                                         (40 * 86400,))
         w.ready_for_a_report()
         opening = self._commit_all(w, ta) if commit_before else None
         extra = {"kind": "beacon", "tactics": ["T1071", "TA0011"], "ai": {"verdict": "confirm", "confidence": 80},
@@ -591,8 +595,18 @@ class AuthorityQuorum(unittest.TestCase):
             w.vote(lead, member["node"], "confirm", panel=panel,
                    signals=["beacon_corroborated", "beacon_here"] if i < 2 else ["beacon_corroborated"],
                    **({"evidence": {**EV, "obs": opening[member["node"]]}} if i < 2 else {}))
+        if same_asn:   # los dos con beacon_here propio, en la misma red
+            for member in panel["panel"][:2]:
+                w.authority.store.db.execute("UPDATE nodes SET asn = 64999 WHERE node = ?", (member["node"],))
         w.cycle()
         return w, ta, lead
+
+    def test_sybil_unattested_or_same_network_jurors_do_not_count(self):
+        """Revisión (Sybil): dos jurados con beacon_here propio pero sin atestar, o en la misma red, no confirman."""
+        w, _ta, lead = self._beacon_case(verified=False)
+        self.assertEqual(w.case(lead)["status"], "rejected")
+        w, _ta, lead = self._beacon_case(same_asn=True)
+        self.assertEqual(w.case(lead)["status"], "rejected")
 
     def test_a_beacon_here_committed_only_after_the_case_does_not_count(self):
         """L3-3: un jurado Sybil que «ve» el latido solo después de conocer el caso (su compromiso llega tarde)."""

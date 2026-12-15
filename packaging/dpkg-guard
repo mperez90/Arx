@@ -57,6 +57,8 @@ keep_deb() {
   case "$pk$vr$ar" in *[!A-Za-z0-9.+~:_-]*|"") return 0 ;; esac
   name="$(date +%s)_${pk}_$(printf '%s' "$vr" | sed 's/:/%3a/g')_${ar}.deb"
   (umask 077; mkdir -p "$SPOOL") 2>/dev/null || return 0
+  # revisión M3: con el depósito lleno (512 MiB) no se enlaza más; Arx lo vacía al verificar
+  used=$(du -sm "$SPOOL" 2>/dev/null | cut -f1); [ "${used:-0}" -lt 512 ] || return 0
   ln -f -- "$1" "$SPOOL/$name" 2>/dev/null || {
     sz=$(stat -c %s -- "$1" 2>/dev/null || echo 0)
     [ "$sz" -le 67108864 ] && cp -- "$1" "$SPOOL/$name" 2>/dev/null

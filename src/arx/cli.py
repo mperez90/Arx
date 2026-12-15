@@ -71,7 +71,10 @@ def cmd_learn(args: argparse.Namespace) -> int:
 
 
 def cmd_guard(args: argparse.Namespace) -> int:
+    from arx import config
     from arx.modules import guard
+    if not args.once and sys.platform.startswith("linux"):
+        config.undumpable()   # revisión B3: sin volcados de memoria con las llaves dentro
     return guard.run(once=args.once, interval=args.interval, chat=args.chat, enforce=args.enforce,
                      verbose=args.verbose)
 
@@ -222,6 +225,11 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
         print(tr("Say what to allow:  --to <older version>  or  --remove"))
         return 1
     if not accounts.governed():
+        if args.to and up.valid_version(args.to) and not up.is_downgrade(args.to):
+            # revisión M5: una versión mayor que el mantenedor no firmó se niega por defecto también sin cuentas
+            ok, msg = up.issue_root_unsigned(args.to)
+            print(msg)
+            return 0 if ok else 1
         print(tr("Without Arx accounts no permit is needed (create the superadmin:  sudo arx account init <name>)."))
         return 0
     # verificación S5/C7: quien firma ve si permite quitar Arx o a qué versión volver, y el gate lo compara

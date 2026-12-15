@@ -125,6 +125,8 @@ ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux -/sys/module/module/parameters/si
 ReadWritePaths=-/proc/sys/net/ipv4/tcp_syncookies
 RestrictSUIDSGID=true
 LockPersonality=true
+# Revisión B3 (L3): sin volcados de memoria (las llaves del registro y del sello público viven en ella)
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target

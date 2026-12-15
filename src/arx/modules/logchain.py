@@ -264,6 +264,7 @@ def _write_key(ep: int, key: bytes) -> None:
     fd = os.open(_key_path(), os.O_RDWR | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
     try:
         os.fchmod(fd, 0o600)
+        _nocow(fd)
         os.pwrite(fd, KEY_MAGIC + ep.to_bytes(8, "big") + key, 0)
         os.ftruncate(fd, KEY_LEN)
         os.fsync(fd)
@@ -288,8 +289,34 @@ def _read_sign() -> tuple[int, bytes, bytes | None] | None:
         os.close(fd)
     if len(raw) != SIGN_LEN or raw[:4] != SIGN_MAGIC:
         return None
-    nxt = raw[44:76]
-    return int.from_bytes(raw[4:12], "big"), raw[12:44], (nxt if any(nxt) else None)
+    # revisión B3: las semillas en bytearray (se ponen a cero tras usarlas); lo leído, también
+    buf = bytearray(raw)
+    seed, nxt = bytearray(buf[12:44]), bytearray(buf[44:76])
+    _wipe(buf)
+    return int.from_bytes(raw[4:12], "big"), seed, (nxt if any(nxt) else None)
+
+
+def _wipe(b) -> None:
+    """Pone a cero un bytearray (lo que se puede en Python: los enteros intermedios de la firma no)."""
+    if isinstance(b, bytearray):
+        for i in range(len(b)):
+            b[i] = 0
+
+
+def _nocow(fd: int) -> None:
+    """Revisión B3: en btrfs (copia en escritura) sobrescribir una llave en su sitio deja el bloque viejo en el disco;
+    con FS_NOCOW_FL (puesto con el fichero aún vacío) se escribe de verdad encima. En otros sistemas, nada."""
+    try:
+        import array
+        import fcntl
+        if os.fstat(fd).st_size:
+            return
+        flags = array.array("l", [0])
+        fcntl.ioctl(fd, 0x80086601, flags, True)          # FS_IOC_GETFLAGS
+        flags[0] |= 0x00800000                            # FS_NOCOW_FL
+        fcntl.ioctl(fd, 0x40086602, flags, True)          # FS_IOC_SETFLAGS
+    except (OSError, ImportError, ValueError, OverflowError):
+        pass
 
 
 def _write_sign(ep: int, seed: bytes, nxt: bytes | None = None) -> None:
@@ -297,7 +324,10 @@ def _write_sign(ep: int, seed: bytes, nxt: bytes | None = None) -> None:
     fd = os.open(_sign_path(), os.O_RDWR | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        os.pwrite(fd, SIGN_MAGIC + ep.to_bytes(8, "big") + seed + (nxt or bytes(32)), 0)
+        _nocow(fd)
+        buf = bytearray(SIGN_MAGIC + ep.to_bytes(8, "big")) + bytearray(seed) + bytearray(nxt or bytes(32))
+        os.pwrite(fd, buf, 0)
+        _wipe(buf)
         os.ftruncate(fd, SIGN_LEN)
         os.fsync(fd)
     finally:
@@ -384,10 +414,13 @@ def _epoch_cert(st: dict, new_ep: int, now: float | None = None) -> dict | None:
         return None
     st.setdefault("keep", keep_genesis(st["id"]))
     _ep, seed, _nxt = s
-    new_seed = secrets.token_bytes(32)
+    new_seed = bytearray(secrets.token_bytes(32))
     nxt = public_of(new_seed)
     sig = ed25519.sign(seed, epoch_statement(st["id"], st["seq"], st["head"], new_ep, nxt, st["keep"])).hex()
     _write_sign(_ep, seed, new_seed)          # la siguiente, guardada antes de anunciarla (corte: _reconcile_sign)
+    _wipe(seed)
+    _wipe(new_seed)
+    _wipe(_nxt)
     st["cert_seq"] = st["seq"] + 1            # la propia línea del certificado cuenta como cubierta
     st["cert_at"] = now
     st["cert_last"] = {"seq": st["seq"], "head": st["head"], "keep": st["keep"], "ep": new_ep, "hot": hot}

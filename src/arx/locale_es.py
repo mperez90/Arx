@@ -8758,4 +8758,10 @@ ES = {
         "las llaves del mantenedor de Arx siguen fijadas ({n})",
     "the Arx maintainer keys were rotated with a signature from a pinned key":
         "las llaves del mantenedor de Arx se rotaron con la firma de una llave fijada",
+    "root allowed installing Arx {to}, which the maintainer did not sign, for 15 min":
+        "root permitió instalar Arx {to}, que el mantenedor no firmó, durante 15 min",
+    "arx: {d}. If you really want it, as root (15 min):  sudo arx authorize-upgrade --to {to}":
+        "arx: {d}. Si de verdad lo quieres, como root (15 min):  sudo arx authorize-upgrade --to {to}",
+    "an Arx {to} that the maintainer did not sign is being installed with the permit root gave":
+        "se está instalando un Arx {to} que el mantenedor no firmó, con el permiso que dio root",
 }

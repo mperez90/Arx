@@ -348,10 +348,33 @@ def _valid_at(created: int, expires: int | None, revoked_at: int | None, soft: b
     return True
 
 
-def read_keyring(data: bytes | str) -> list[Cert]:
+MAX_KEYRING = 8 * 1024 * 1024    # revisión M4: un llavero de verdad mide KiB; uno inflado era media hora de CPU
+MAX_CERTS = 64                     # por llavero
+MAX_SIGS_PER_CERT = 32             # autofirmas que se comprueban por llave (las de terceros ni se miran)
+
+
+def keyring_fprs(data: bytes | str) -> list[str]:
+    """Las huellas de las primarias de un llavero, sin ninguna cuenta criptográfica (para fijarlas y vigilarlas)."""
+    if isinstance(data, str) or data[:5] == b"-----":
+        text = data if isinstance(data, str) else data.decode("ascii", "replace")
+        data = b"".join(dearmor(m.group(0)) for m in re.finditer(
+            r"-----BEGIN PGP PUBLIC KEY BLOCK-----.*?-----END PGP PUBLIC KEY BLOCK-----", text, re.S))
+    if len(data) > MAX_KEYRING:
+        raise Error("keyring too large")
+    out = []
+    for tag, body in packets(data):
+        if tag == 6 and len(out) < MAX_CERTS:
+            try:
+                out.append(_pubkey(body).fpr)
+            except Error:
+                continue
+    return out
+
+
+def read_keyring(data: bytes | str, want: set | None = None) -> list[Cert]:
     """Las llaves de un llavero (binario o armado). Solo cuenta lo que firmó cada primaria: capacidades, caducidad,
     subclaves (con su firma cruzada si firman) y revocaciones. Lo que no se entiende se salta; una primaria sin ninguna
-    autofirma válida no sale."""
+    autofirma válida no sale. `want`: solo esas huellas (la huella se calcula antes de ninguna cuenta criptográfica)."""
     if isinstance(data, str) or data[:5] == b"-----":
         text = data if isinstance(data, str) else data.decode("ascii", "replace")
         raw = b"".join(dearmor(m.group(0)) for m in re.finditer(
@@ -359,15 +382,27 @@ def read_keyring(data: bytes | str) -> list[Cert]:
         if not raw:
             raise Error("no key block")
         data = raw
-    if len(data) > MAX_INPUT:
+    if len(data) > MAX_KEYRING:
         raise Error("keyring too large")
     certs: list[Cert] = []
     groups: list[list] = []
     for tag, body in packets(data):
         if tag == 6:
+            if len(groups) >= MAX_CERTS:
+                break
             groups.append([(tag, body)])
-        elif groups:
+        elif groups and len(groups[-1]) < 4096:
             groups[-1].append((tag, body))
+    if want is not None:
+        wanted = {w.upper() for w in want}
+        keep = []
+        for g in groups:
+            try:
+                if _pubkey(g[0][1]).fpr in wanted:
+                    keep.append(g)
+            except Error:
+                continue
+        groups = keep
     for g in groups:
         try:
             c = _cert(g)
@@ -381,6 +416,7 @@ def read_keyring(data: bytes | str) -> list[Cert]:
 def _cert(group: list) -> Cert | None:
     primary = _pubkey(group[0][1])
     cert = Cert(primary)
+    checked = 0
     best_uid = None
     sub: Subkey | None = None
     uid_blob = b""
@@ -407,6 +443,9 @@ def _cert(group: list) -> Cert | None:
             except Error:
                 continue
             if not _by_primary(sig, primary):
+                continue
+            checked += 1
+            if checked > MAX_SIGS_PER_CERT:   # revisión M4: un llavero inflado no compra CPU sin fin
                 continue
             if sig.type == 0x20:
                 if _check_math(sig, primary, _key_blob(primary)):
@@ -491,17 +530,24 @@ def _signers(certs: list[Cert], sig: Signature):
             yield c, k, flags, exp, rev, soft
 
 
+MAX_SIGNATURES = 16      # revisión B4: un Release.gpg con miles de firmas no compra CPU (los de verdad traen 1-3)
+
+
 def verify_bytes(sig_packets: bytes, data: bytes, certs: list[Cert], now: float | None = None,
-                 text: bool = False) -> Verified | None:
+                 text: bool = False, alive_at: float | None = None, hashes: set | None = None) -> Verified | None:
     """La primera firma de `sig_packets` que una llave de `certs` hizo sobre `data`, válida en el momento en que se
     firmó (llave viva, sin revocar, con capacidad de firma) y no del futuro; None si ninguna. `text`: firma en modo
-    texto (0x01) sobre el texto ya canónico."""
+    texto (0x01) sobre el texto ya canónico. `alive_at` (revisión M1, como gpgv para apt): la llave tiene que seguir
+    viva y sin revocar también en ese instante (la hora de confianza): una firma con fecha anterior hecha con una llave
+    ya caducada no vale. `hashes`: los algoritmos que anuncia la cabecera «Hash:» (otro no vale)."""
     now = time.time() if now is None else now
     try:
-        sigs = [parse_signature(b) for t, b in packets(sig_packets) if t == 2]
+        sigs = [parse_signature(b) for t, b in packets(sig_packets) if t == 2][:MAX_SIGNATURES]
     except Error:
         return None
     for sig in sigs:
+        if hashes is not None and str(sig.hash or "").upper() not in hashes:
+            continue
         if sig.type != (0x01 if text else 0x00) or not sig.created or sig.created > now + CLOCK_SKEW_S:
             continue
         if sig.expires_after and now > sig.created + sig.expires_after:
@@ -513,19 +559,23 @@ def verify_bytes(sig_packets: bytes, data: bytes, certs: list[Cert], now: float 
                 continue
             if not _valid_at(k.created, exp, rev, soft, sig.created):
                 continue
+            if alive_at is not None and not (_valid_at(c.key.created, c.expires, c.revoked_at, c.revoked_soft,
+                                                       alive_at) and _valid_at(k.created, exp, rev, soft, alive_at)):
+                continue
             if _check_math(sig, k, data):
                 return Verified(c.fpr, k.fpr, sig.created)
     return None
 
 
-def verify_detached(sig: bytes | str, data: bytes, certs: list[Cert], now: float | None = None) -> Verified | None:
+def verify_detached(sig: bytes | str, data: bytes, certs: list[Cert], now: float | None = None,
+                    alive_at: float | None = None) -> Verified | None:
     """Una firma separada (Release.gpg, una firma binaria) sobre `data`."""
     try:
         raw = dearmor(sig if isinstance(sig, str) else sig.decode("ascii"), "SIGNATURE") \
             if (isinstance(sig, str) or sig[:5] == b"-----") else sig
     except (Error, UnicodeDecodeError):
         return None
-    return verify_bytes(raw, data, certs, now)
+    return verify_bytes(raw, data, certs, now, alive_at=alive_at)
 
 
 def canonical_text(text: str) -> bytes:
@@ -576,11 +626,83 @@ def split_cleartext(raw: bytes) -> tuple[str, bytes]:
     return "\n".join(body), sig
 
 
-def verify_cleartext(raw: bytes, certs: list[Cert], now: float | None = None) -> tuple[str, Verified] | None:
+def verify_cleartext(raw: bytes, certs: list[Cert], now: float | None = None,
+                     alive_at: float | None = None) -> tuple[str, Verified] | None:
     """(texto firmado, quién) de un fichero firmado en claro (InRelease), o None si no lo firmó nadie de `certs`."""
     try:
         text, sig = split_cleartext(raw)
+        hashes = cleartext_hashes(raw)
     except Error:
         return None
-    v = verify_bytes(sig, canonical_text(text), certs, now, text=True)
+    v = verify_bytes(sig, canonical_text(text), certs, now, text=True, alive_at=alive_at, hashes=hashes)
     return (text, v) if v else None
+
+
+HASH_NAMES = {2: "SHA1", 8: "SHA256", 9: "SHA384", 10: "SHA512", 11: "SHA224"}
+
+
+def cleartext_hashes(raw: bytes) -> set | None:
+    """Revisión B4: los algoritmos que declara la cabecera «Hash:» del mensaje firmado en claro (None si no la hay). Uno
+    que no se conoce, error (gpg lo rechaza: «invalid armor header»)."""
+    out: set = set()
+    seen = False
+    for line in raw.decode("utf-8", "replace").split("\n")[1:]:
+        line = line.rstrip("\r")
+        if not line:
+            break
+        if line.startswith("Hash:"):
+            seen = True
+            for name in line[5:].split(","):
+                name = name.strip().upper()
+                if name not in HASH_NAMES.values():
+                    raise Error("unknown hash in armor header")
+                out.add(name)
+    return out if seen else None
+
+
+def merge_certs(blobs: list[bytes], want: set | None = None) -> list[Cert]:
+    """Revisión M1: la misma llave de varios sitios (el llavero del disco y la copia que guardó Arx) en una sola: todas
+    sus autofirmas (manda la más nueva) y TODAS sus revocaciones. Root puede dejar en el disco una copia vieja de la
+    llave sin la revocación que ya se vio; aquí no se pierde."""
+    groups: dict[str, list] = {}
+    order: list[str] = []
+    wanted = {w.upper() for w in want} if want is not None else None
+    for data in blobs:
+        try:
+            if isinstance(data, str) or data[:5] == b"-----":
+                text = data if isinstance(data, str) else data.decode("ascii", "replace")
+                data = b"".join(dearmor(m.group(0)) for m in re.finditer(
+                    r"-----BEGIN PGP PUBLIC KEY BLOCK-----.*?-----END PGP PUBLIC KEY BLOCK-----", text, re.S))
+            if len(data) > MAX_KEYRING:
+                continue
+            cur = None
+            for tag, body in packets(data):
+                if tag == 6:
+                    try:
+                        fpr = _pubkey(body).fpr
+                    except Error:
+                        cur = None
+                        continue
+                    if wanted is not None and fpr not in wanted:
+                        cur = None
+                        continue
+                    if fpr not in groups:
+                        if len(groups) >= MAX_CERTS:
+                            cur = None
+                            continue
+                        groups[fpr] = [(tag, body)]
+                        order.append(fpr)
+                    cur = fpr
+                elif cur is not None and len(groups[cur]) < 4096:
+                    groups[cur].append((tag, body))
+        except Error:
+            continue
+    out = []
+    for fpr in order:
+        try:
+            c = _cert(groups[fpr])
+        except Error:
+            c = None
+        if c is not None:
+            out.append(c)
+    return out

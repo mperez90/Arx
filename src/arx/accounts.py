@@ -313,6 +313,19 @@ def _run_spend(name: str, counter: int) -> bool:
         return False
 
 
+def _boot_counter(now: float | None = None) -> int:
+    """El paso de TOTP en que arrancó el sistema (btime de /proc/stat), o -1 si no se sabe (o si `now` es anterior al
+    arranque: un reloj que no es este, como el de las pruebas)."""
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return -1
+    if now is not None and now < btime:
+        return -1
+    return btime // totp.STEP_S
+
+
 def _mem_used(name: str) -> int:
     return max(int(_MEM["counters"].get(_ident(name), -1)), _run_used(name))
 
@@ -446,8 +459,10 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
         if block:
             return _blocked_text(name, channel, block)
         counter = totp.counter_for(str(code or "").strip(), _secret_of(name), now)
-        if counter is not None and counter <= max(int(a.get("totp_counter", -1)), _mem_used(name)):
-            return USED_TEXT()      # revisión O7: dos órdenes en la misma ventana de 30 s; no es un fallo
+        if counter is not None and counter <= max(int(a.get("totp_counter", -1)), _mem_used(name), _boot_counter(now)):
+            # revisión O7: dos órdenes en la misma ventana de 30 s; no es un fallo. Revisión B1: tampoco vale un código
+            # de antes del arranque (con el disco lleno su uso solo quedó en /run, que el reinicio borra)
+            return USED_TEXT()
         failed = counter is None
         if failed:
             notes = _note_failure(name, channel, e, now)

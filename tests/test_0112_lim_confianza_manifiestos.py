@@ -29,7 +29,7 @@ sys.path.insert(0, HERE)
 import _pgptest  # noqa: E402
 
 from arx import openpgp  # noqa: E402
-from arx.modules import aptchain, pkgseal, provenance, rpmdb, rpmtrust  # noqa: E402
+from arx.modules import aptchain, pkgdb, pkgseal, provenance, rpmdb, rpmtrust  # noqa: E402
 
 V = os.path.join(HERE, "vectors", "openpgp")
 
@@ -145,6 +145,7 @@ class Repo:
         for sub in ("lists", "cache", "info", "trusted.gpg.d", "sources.list.d", "state", "config", "keyrings"):
             os.makedirs(os.path.join(self.d, sub))
         self.status = os.path.join(self.d, "status")
+        open(self.status, "w").close()
         self.patches = {
             (aptchain, "LISTS"): os.path.join(self.d, "lists"), (aptchain, "CACHE"): os.path.join(self.d, "cache"),
             (aptchain, "DPKG_INFO"): os.path.join(self.d, "info"),
@@ -152,6 +153,8 @@ class Repo:
             (aptchain, "TRUSTED"): (), (aptchain, "SOURCES"): (),
             (aptchain, "SOURCES_DIR"): os.path.join(self.d, "sources.list.d"),
             (pkgseal, "STATUS"): self.status, (provenance, "DPKG_INFO"): os.path.join(self.d, "info"),
+            # en un host rpm (los contenedores EL de la CI) la base sería rpm: estas pruebas son de dpkg
+            (pkgdb, "STATUS"): self.status,
         }
         for (mod, name), val in self.patches.items():
             old = getattr(mod, name)

@@ -92,12 +92,13 @@ class Policy:
     seen_window: int          # …de los últimos tantos
     seen_within: int          # y visto hace como mucho esto
     admit_every: int          # el periodo del cupo de altas de jurados
+    beacon_obs_age: int = 30 * DAY   # revisión (Sybil): antigüedad para que un beacon_here propio cuente
 
 
 PROD = Policy(14 * DAY, 7 * DAY, 10, 14, DAY, DAY)
 # laboratorio: 10 minutos de antigüedad y, también en minutos, el cupo de altas (si no, un laboratorio no juntaría un
 # jurado en su sesión). Solo con --net lab
-LAB = Policy(10 * 60, 10 * 60, 1, 14, DAY, 60)
+LAB = Policy(10 * 60, 10 * 60, 1, 14, DAY, 60, 10 * 60)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -987,14 +988,26 @@ class Authority:
         except (ValueError, TypeError):
             return set()
         out = set()
-        for juror, v in votes.items():
+        by_asn: dict = {}
+        now = int(self.clock())
+        for juror, v in sorted(votes.items()):
             ev = v.get("evidence") if isinstance(v, dict) else None
             obs = ev.get("obs") if isinstance(ev, dict) else None
             if "beacon_here" not in (v.get("signals") or []) or not isinstance(obs, dict):
                 continue
             row = self.store.one("SELECT root, rx_at FROM obs WHERE node = ? AND at = ?", juror, obs.get("at"))
-            if row and row["rx_at"] <= case["seen_at"] and jury.obs_opens(ev, ip, port, row["root"]):
-                out.add(juror)
+            if not (row and row["rx_at"] <= case["seen_at"] and jury.obs_opens(ev, ip, port, row["root"])):
+                continue
+            # revisión (Sybil): una observación propia solo cuenta de un nodo con identidad que cuesta: atestado (su
+            # proveedor de nube lo firma), con antigüedad, y una por red (ASN): mil llaves en una red son una
+            node = self.store.one("SELECT asn, first_seen, att_state FROM nodes WHERE node = ?", juror)
+            if not node or node["att_state"] != "verified" or node["asn"] is None \
+                    or now - int(node["first_seen"] or now) < self.policy.beacon_obs_age:
+                continue
+            if node["asn"] in by_asn:
+                continue
+            by_asn[node["asn"]] = juror
+            out.add(juror)
         return out
 
     @staticmethod

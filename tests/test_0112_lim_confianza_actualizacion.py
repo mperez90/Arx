@@ -85,12 +85,19 @@ class Permit(_Base):
                                                                                     "by": "ana", "gate": True}):
             self.assertTrue(up.check("upgrade", "9.9", path=self.fake)[0])
 
-    def test_without_accounts_it_goes_with_a_critical_alert(self):
-        """Sin cuentas root es el administrador (doctrina): pasa, y se dice en crítico."""
+    def test_without_accounts_it_needs_roots_explicit_permit(self):
+        """Revisión M5: sin cuentas root es el administrador (doctrina), pero una versión no firmada ya no entra sola (la
+        instalaría unattended-upgrades desde un GitHub comprometido): se niega y se dice en crítico; root la permite a
+        mano, esa versión y 15 min."""
         self.enforce()
         self.governed(False)
-        self.assertEqual(up.check("upgrade", "9.9", path=self.fake), (True, ""))
+        ok, why = up.check("upgrade", "9.9", path=self.fake)
+        self.assertFalse(ok)
+        self.assertIn("authorize-upgrade --to 9.9", why)
         self.assertIn(("upgrade_unsigned", "crit"), self.records)
+        self.assertTrue(up.issue_root_unsigned("9.9")[0])
+        self.assertEqual(up.check("upgrade", "9.9", path=self.fake), (True, ""))
+        self.assertFalse(up.check("upgrade", "9.10", path=self.fake)[0])   # otra versión, no
 
     def test_a_package_the_maintainer_signed_goes_without_anything(self):
         self.enforce()
