@@ -21,6 +21,8 @@ umask 022
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 315532800)}"
+# ARX_KEYRING_ASC: solo para los labs (lab/chain-lab.sh: paquetes con la llave del lab, revisión O-H12)
+KEYRING_ASC="${ARX_KEYRING_ASC:-$ROOT/packaging/arx-archive-keyring.asc}"
 VERSION="${1:-$(python3 -c "import sys; sys.path.insert(0, '$ROOT/src'); import arx; print(arx.__version__)" 2>/dev/null || echo 0.0.1)}"
 # 0.0.9rc1 (Python) → 0.0.9~rc1 (Debian): una candidata se ordena antes que su versión final
 VERSION="$(printf '%s' "$VERSION" | sed -E 's/(a|b|rc)([0-9]+)$/~\1\2/')"
@@ -45,8 +47,8 @@ gzip -9n -c "$ROOT/packaging/arx.1" > "$PKG/usr/share/man/man1/arx.1.gz"  # `man
 # la de /usr/share/keyrings si install.sh configuró el repositorio, y así una rotación llega a los clientes con una
 # actualización firmada por la llave que ya tienen.
 mkdir -p "$PKG/usr/lib/arx/keys"
-python3 "$ROOT/packaging/pgp.py" dearmor "$ROOT/packaging/arx-archive-keyring.asc" "$PKG/usr/lib/arx/keys/arx-archive-keyring.gpg"
-install -m 0644 "$ROOT/packaging/arx-archive-keyring.asc" "$PKG/usr/lib/arx/keys/arx-archive-keyring.asc"
+python3 "$ROOT/packaging/pgp.py" dearmor "$KEYRING_ASC" "$PKG/usr/lib/arx/keys/arx-archive-keyring.gpg"
+install -m 0644 "$KEYRING_ASC" "$PKG/usr/lib/arx/keys/arx-archive-keyring.asc"
 install -m 0644 "$ROOT/packaging/retired-keys.txt" "$PKG/usr/lib/arx/keys/retired-fingerprints"
 
 cat > "$PKG/usr/bin/arx" <<'EOF'

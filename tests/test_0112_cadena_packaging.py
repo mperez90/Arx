@@ -277,14 +277,17 @@ class PackageKeyring(unittest.TestCase):
 
     def test_both_packages_carry_the_published_key_and_ask_with_a_time_limit(self):
         deb, rpm = read("packaging/build-deb.sh"), read("packaging/build-rpm.sh")
-        self.assertIn('pgp.py" dearmor "$ROOT/packaging/arx-archive-keyring.asc"', deb)
+        self.assertIn('pgp.py" dearmor "$KEYRING_ASC"', deb)
+        self.assertIn('KEYRING_ASC="${ARX_KEYRING_ASC:-$ROOT/packaging/arx-archive-keyring.asc}"', deb)
         self.assertIn("/usr/lib/arx/keys/RPM-GPG-KEY-arx", rpm)         # sin subclaves revocadas (S-H5)
         self.assertIn('pgp.py" rpm-key', rpm)
         for text in (deb, rpm):
             self.assertIn("retired-fingerprints", text)                  # S-H8: lo que el servicio quita de rpm
         # S-H6: el arx.repo de antes (gpgkey=https de Pages) pasa a la llave local y solo al paquete arx
-        self.assertIn("gpgkey=https://[^ ]*/arx-archive-keyring", rpm)
+        self.assertIn("gpgkey=https?://[^ ]*/arx-archive-keyring", rpm)
         self.assertIn("includepkgs=arx", rpm)
+        # O-H1: con la llave cambiada, el llavero de repo_gpgcheck de la caché de dnf se rehace
+        self.assertIn("/var/cache/dnf/arx-*/ /var/cache/libdnf5/arx-*/", rpm)
         self.assertIn("KR=/etc/pki/rpm-gpg/RPM-GPG-KEY-arx", rpm)
         self.assertIn("%postun", rpm)
         for text in (deb, rpm, read("packaging/dpkg-guard")):

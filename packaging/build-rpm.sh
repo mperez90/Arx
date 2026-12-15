@@ -19,6 +19,8 @@ set -euo pipefail
 umask 022
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 315532800)}"
+# ARX_KEYRING_ASC: solo para los labs (lab/chain-lab.sh: paquetes con la llave del lab, revisión O-H12)
+KEYRING_ASC="${ARX_KEYRING_ASC:-$ROOT/packaging/arx-archive-keyring.asc}"
 PY="${PYTHON:-$(command -v python3.12 || command -v python3.11 || command -v python3)}"
 VERSION="${1:-$("$PY" -c "import sys; sys.path.insert(0, '$ROOT/src'); import arx; print(arx.__version__)")}"
 # 0.1.0rc2 → Version 0.1.0, Release 0.rc2 (una candidata se ordena antes que su final); 0.1.0 → Release 1
@@ -36,7 +38,7 @@ else
   "$PY" "$ROOT/packaging/build-pyz.py" "$TOP/stage/arx.pyz"
 fi
 # la llave para rpm: sin subclaves revocadas (rpm 4.16 no importa una llave con una revocada, S-H5)
-"$PY" "$ROOT/packaging/pgp.py" rpm-key "$ROOT/packaging/arx-archive-keyring.asc" "$TOP/stage/RPM-GPG-KEY-arx"
+"$PY" "$ROOT/packaging/pgp.py" rpm-key "$KEYRING_ASC" "$TOP/stage/RPM-GPG-KEY-arx"
 install -m 0644 "$ROOT/packaging/retired-keys.txt" "$TOP/stage/retired-fingerprints"
 gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
 cat > "$TOP/stage/arx" <<'EOF'
@@ -139,20 +141,34 @@ exit 0
 %post
 KR=/etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 NEWKEY=/usr/lib/arx/keys/RPM-GPG-KEY-arx
+CHANGED=""
 # S-H6: un arx.repo de antes de 0.1.2 (el de Pages) tomaba la llave de https://…/arx-archive-keyring.asc: quien controle
 # ese sitio podría colar otra en la próxima importación. Pasa a la llave local de este paquete y solo al paquete arx.
 RF=/etc/yum.repos.d/arx.repo
-if [ -f "\$RF" ] && grep -q '^gpgkey=https://[^ ]*/arx-archive-keyring\.asc\$' "\$RF" && [ -f "\$NEWKEY" ]; then
+# (También http://: una llave remota en claro, peor todavía.)
+if [ -f "\$RF" ] && grep -qE '^gpgkey=https?://[^ ]*/arx-archive-keyring\.asc\$' "\$RF" && [ -f "\$NEWKEY" ]; then
   mkdir -p /etc/pki/rpm-gpg
   cp "\$NEWKEY" "\$KR.arx-new" && chmod 0644 "\$KR.arx-new" && mv -f "\$KR.arx-new" "\$KR"
-  sed -i -e 's#^gpgkey=https://[^ ]*/arx-archive-keyring\.asc\$#gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx#' "\$RF"
+  sed -E -i -e 's#^gpgkey=https?://[^ ]*/arx-archive-keyring\.asc\$#gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx#' "\$RF"
   grep -q '^includepkgs=' "\$RF" || sed -i -e '/^\[arx\]\$/a includepkgs=arx' "\$RF"
+  CHANGED=1
 fi
 # 05-A2: si el repositorio está configurado con /etc/pki/rpm-gpg/RPM-GPG-KEY-arx, se renueva con la llave que trae este
 # paquete. Solo si existe y es distinta (texto armado: sin cmp, que Rocky y Amazon Linux mínimos no traen). La base de
 # rpm no se toca aquí (está bloqueada): la pone al día el servicio de Arx (arx.modules.repokeys).
 if [ -f "\$KR" ] && [ -f "\$NEWKEY" ] && [ "\$(cat "\$NEWKEY")" != "\$(cat "\$KR")" ]; then
   cp "\$NEWKEY" "\$KR.arx-new" && chmod 0644 "\$KR.arx-new" && mv -f "\$KR.arx-new" "\$KR"
+  CHANGED=1
+fi
+# O-H1: repo_gpgcheck no mira el fichero de la llave cada vez: dnf guarda su propio llavero del repositorio en la caché
+# (…/arx-<hash>/) y, con la llave cambiada, seguía con el de antes: «Bad GPG signature» al migrar (comprobado en Rocky
+# 9; borrar solo pubring no basta, la caché entera del repositorio sí) y, tras una revocación, seguiría aceptando lo
+# firmado por la subclave revocada. Se vacía la caché del repositorio arx (ficheros, no la base de rpm: un paquete que
+# rpm aún tenga abierto sigue legible) y dnf la rehace desde el fichero local la próxima vez.
+if [ -n "\$CHANGED" ]; then
+  for d in /var/cache/dnf/arx-*/ /var/cache/libdnf5/arx-*/; do
+    [ -d "\$d" ] && rm -rf "\$d"
+  done
 fi
 MARK=/run/arx/package-upgrade-active
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
