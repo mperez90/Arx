@@ -87,6 +87,13 @@ EXEMPT_ZONES = ("spamhaus.org", "spamhaus.net", "spamcop.net", "sorbs.net", "bar
                 "realtimeblacklist.com", "dnsrbl.org", "trendmicro.com", "bitdefender.net")
 # zonas que no salen del sitio: el servidor que contesta es el propio clúster o la red interna, no el de un atacante
 LOCAL_ZONES = (".local", ".localdomain", ".internal", ".lan", ".home.arpa", ".svc", ".consul", ".cluster.local")
+# 0.1.2 · lim-red (revisión #9): zonas de proveedores que contesta SIEMPRE el proveedor (sin delegar subzonas a
+# clientes): una consulta bajo ellas nunca llega a un servidor de un atacante, así que no puede ser un túnel. Los sufijos
+# internos de nube que añade la búsqueda de resolv.conf (Azure: <26 aleatorios>.<región>.internal.cloudapp.net) y los
+# cubos y distribuciones con nombre aleatorio. Nunca DNS dinámico (algunos delegan subzonas con NS propios)
+PROVIDER_ZONES = ("internal.cloudapp.net", "reddog.microsoft.com", "oraclevcn.com", "cloudfront.net", "r2.dev",
+                  "r2.cloudflarestorage.com", "amazonaws.com", "core.windows.net", "storage.googleapis.com",
+                  "googleusercontent.com")
 # los resolutores públicos con DNS sobre HTTPS/TLS (redes: NextDNS, Control D y Mullvad contestan desde un /24)
 DOH_NETS = (
     # Cloudflare (1.1.1.1 y familia, cloudflare-dns.com, los de Firefox y Chrome)
@@ -142,6 +149,7 @@ LONG_EVERY_S, LONG_SAVE_EVERY_S, LONG_SAVE_MIN_BITS = 600, 600, 512
 
 _lock = threading.Lock()
 _long: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → memoria de 24 h
+_uidlong: "collections.OrderedDict[int, dict]" = collections.OrderedDict()   # uid → etiquetas aleatorias de 24 h
 _pairs: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → estadística de la ventana
 _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  # (id, nombre) → (uid, dominio, cuándo)
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
@@ -278,7 +286,51 @@ def exempt(name: str) -> bool:
         return True
     if name.endswith((".in-addr.arpa", ".ip6.arpa")):
         return _reverse_ok(name)
-    return any(name == z or name.endswith("." + z) for z in EXEMPT_ZONES)
+    return any(name == z or name.endswith("." + z) for z in EXEMPT_ZONES + PROVIDER_ZONES)
+
+
+# 0.1.2 · lim-red (revisión #9): los sufijos de búsqueda (`search`/`domain` de resolv.conf). glibc los añade a un nombre
+# que falla (ndots) y systemd-resolved a los de una etiqueta: lo que viaja es «nombre.sufijo», pero lo que pidió la
+# aplicación es «nombre». El sufijo lo pone root (o el DHCP del proveedor), no quien consulta: se quita antes de contar
+_search = {"at": 0.0, "sig": None, "list": ()}
+RESOLV_FILES = ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf")
+
+
+def search_suffixes(now: float | None = None) -> tuple:
+    now = time.time() if now is None else now
+    if now - _search["at"] < 60:
+        return _search["list"]
+    _search["at"] = now
+    sig, found = [], []
+    for path in RESOLV_FILES:
+        try:
+            st = os.stat(path)
+            sig.append((path, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    if tuple(sig) == _search["sig"]:
+        return _search["list"]
+    for path, _m, size in sig:
+        if size > 65536:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.split()
+                    if parts and parts[0] in ("search", "domain"):
+                        found += [x.strip(".").lower() for x in parts[1:7]]
+        except OSError:
+            continue
+    out = sorted({x for x in found if x.count(".") >= 1 and len(x) <= 253}, key=len, reverse=True)
+    _search.update(sig=tuple(sig), list=tuple(out))
+    return _search["list"]
+
+
+def strip_search(name: str, suffixes=None) -> str:
+    for suf in search_suffixes() if suffixes is None else suffixes:
+        if name.endswith("." + suf):
+            return name[:-len(suf) - 1]
+    return name
 
 
 _VOWELS = frozenset("aeiou")
@@ -338,12 +390,13 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
         return None
     now = time.time() if now is None else now
     qid, name, qtype = q
+    bare = strip_search(name)
     with _lock:
         _state["queries"] += 1
-        if exempt(name):
+        if exempt(bare):
             return q
-        domain = dnswatch.registrable(name)
-        sub = name[:-len(domain)].rstrip(".") if name != domain else ""
+        domain = dnswatch.registrable(bare)
+        sub = bare[:-len(domain)].rstrip(".") if bare != domain else ""
         key = (uid, domain)
         p = _pairs.get(key)
         if p is None or now - p["start"] > WINDOW_S:
@@ -353,22 +406,22 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
                  "sample": [], "ex": set(), "quiet": quiet}
             _pairs[key] = p
             _pairs.move_to_end(key)
-        if special(name):   # un reto ACME, DMARC o DKIM: no cuenta, hasta los que tendría un certificado de 100 nombres
+        if special(bare):   # un reto ACME, DMARC o DKIM: no cuenta, hasta los que tendría un certificado de 100 nombres
             ex = p.setdefault("ex", set())
-            if name in ex or len(ex) < EXEMPT_UNIQUE_MAX:
-                ex.add(name)
+            if bare in ex or len(ex) < EXEMPT_UNIQUE_MAX:
+                ex.add(bare)
                 return q
         p["n"] += 1
         if sub:
             _long_note(uid, domain, sub, now, quiet)
         if sub and len(p["names"]) < NAMES_MAX and sub not in p["names"]:
             p["names"].add(sub)
-            p["len"] += len(name)
+            p["len"] += len(bare)
             p["ent"] += entropy(sub.replace(".", ""))
             if any(random_label(x) for x in sub.split(".")):
                 p["rand"] = p.get("rand", 0) + 1
             if len(p["sample"]) < 3:
-                p["sample"].append(name[:80])
+                p["sample"].append(bare[:80])
         if qtype in (QTYPE_TXT, QTYPE_NULL):
             p["txt"] += 1
         _pending[(qid, name)] = (uid, domain, now)
@@ -377,45 +430,147 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
     return q
 
 
-def _bloom_idx(text: str) -> list[int]:
+def _bloom_idx(text: str, nbits: int = LONG_BLOOM_BITS) -> list[int]:
     import hashlib
     h = hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).digest()
-    return [int.from_bytes(h[i:i + 2], "big") % LONG_BLOOM_BITS for i in range(0, 8, 2)]
+    return [int.from_bytes(h[i:i + 2], "big") % nbits for i in range(0, 8, 2)]
 
 
-def _long_entry(key: tuple, quiet: bool) -> dict:
+# 0.1.2 · lim-red (revisión #9): cada filtro de Bloom tiene dos generaciones (la actual y la anterior) y se renueva cada
+# LONG_GEN_S o en cuanto la mitad de sus bits está puesta: un filtro saturado diría «ya visto» a todo (y un atacante
+# podría saturarlo con nombres baratos antes del túnel). Renovar antes de tiempo solo puede hacer contar DE MÁS.
+LONG_GEN_S = 12 * 3600
+UID_LONG_MAX, UID_BLOOM_BITS, UID_SAVE_MAX, UID_TOP_MAX = 64, 32768, 16, 16
+
+
+def _bloom_new(e: dict, nbits: int, gen: int) -> None:
+    e["bloom"], e["fill"], e["gen"] = bytearray(nbits // 8), 0, gen
+
+
+def _bloom_turn(e: dict, now: float, nbits: int) -> None:
+    gen = int(now // LONG_GEN_S)
+    if e.get("gen") == gen and e.get("fill", 0) < nbits // 2:
+        return
+    e["old"] = e["bloom"] if e.get("gen") in (gen, gen - 1) else None
+    _bloom_new(e, nbits, gen)
+
+
+def _bloom_seen(e: dict, key: str, nbits: int) -> bool:
+    """¿Visto en esta generación o en la anterior? Lo que solo estaba en la anterior pasa a la actual."""
+    idx = _bloom_idx(key, nbits)
+    if all(e["bloom"][i >> 3] & (1 << (i & 7)) for i in idx):
+        return True
+    old = e.get("old")
+    if old is not None and all(old[i >> 3] & (1 << (i & 7)) for i in idx):
+        _bloom_put(e, idx)
+        return True
+    return False
+
+
+def _bloom_put(e: dict, idx: list) -> None:
+    bloom = e["bloom"]
+    for i in idx:
+        bit = 1 << (i & 7)
+        if not bloom[i >> 3] & bit:
+            bloom[i >> 3] |= bit
+            e["fill"] = e.get("fill", 0) + 1
+
+
+def _long_entry(key: tuple, quiet: bool, now: float) -> dict:
     e = _long.get(key)
     if e is None:
-        if len(_long) >= LONG_PAIRS_MAX:   # fuera lo de menos bits (un atacante que llena pares no echa al túnel)
+        if len(_long) >= LONG_PAIRS_MAX:   # fuera lo de menos bits (y el total por cuenta no depende de esto)
             victim = min(_long, key=lambda k: sum(b[1] for b in _long[k]["h"].values()))
             _long.pop(victim, None)
-        e = _long[key] = {"bloom": bytearray(LONG_BLOOM_BITS // 8), "h": {}, "quiet": bool(quiet), "sample": []}
+        e = _long[key] = {"old": None, "nl": 0, "h": {}, "quiet": bool(quiet), "sample": []}
+        _bloom_new(e, LONG_BLOOM_BITS, int(now // LONG_GEN_S))
+    _bloom_turn(e, now, LONG_BLOOM_BITS)
     return e
 
 
+def _uid_entry(uid, now: float) -> dict:
+    e = _uidlong.get(uid)
+    if e is None:
+        if len(_uidlong) >= UID_LONG_MAX:
+            victim = min(_uidlong, key=lambda k: sum(b[1] for b in _uidlong[k]["h"].values()))
+            _uidlong.pop(victim, None)
+        e = _uidlong[uid] = {"old": None, "nl": 0, "h": {}, "top": {}}
+        _bloom_new(e, UID_BLOOM_BITS, int(now // LONG_GEN_S))
+    _bloom_turn(e, now, UID_BLOOM_BITS)
+    return e
+
+
+def _info(e: dict, labels: list[str], nbits: int, only_random: bool = False) -> tuple[float, float]:
+    """Los bits que añade un nombre nuevo frente a lo que ya se vio de ese dominio (o de esa cuenta): una compresión
+    con diccionario de etiquetas. Una etiqueta nueva cuenta lo que su texto (longitud × entropía); una ya vista, lo que
+    cuesta nombrarla entre las conocidas (log2 de cuántas hay), nunca más que deletrearla. Así el sufijo aleatorio que
+    se repite en cada nombre (el de una nube, el id de una cuenta) cuenta una vez, y un túnel que combina etiquetas ya
+    vistas sigue sumando. Devuelve (bits, bits de etiquetas aleatorias). `only_random`: las demás ni se miran (el total
+    por cuenta: nombres baratos no llenan su filtro)."""
+    joined = "".join(labels)
+    together = len(labels) > 1 and random_label(joined)   # etiquetas cortas que juntas son datos codificados
+    bits = rbits = 0.0
+    for x in labels:
+        rand = together or random_label(x)
+        if only_random and not rand:
+            continue
+        spelled = len(x) * entropy(x)
+        if _bloom_seen(e, "l:" + x, nbits):
+            b = min(spelled, math.log2(e["nl"] + 2))
+        else:
+            _bloom_put(e, _bloom_idx("l:" + x, nbits))
+            e["nl"] += 1
+            b = spelled
+        bits += b
+        rbits += b if rand else 0.0
+    return bits, rbits
+
+
 def _long_note(uid, domain: str, sub: str, now: float, quiet: bool) -> None:
-    """Un nombre de (cuenta, dominio) en la memoria larga (con `_lock` tomado)."""
-    flat = sub.replace(".", "")
-    if not flat:
+    """Un nombre de (cuenta, dominio) en la memoria larga, y sus etiquetas aleatorias en el total de la cuenta (con
+    `_lock` tomado)."""
+    labels = [x for x in sub.split(".") if x]
+    if not labels:
         return
-    e = _long_entry((uid, domain), quiet)
-    idx = _bloom_idx(flat)
-    bloom = e["bloom"]
-    if all(bloom[i >> 3] & (1 << (i & 7)) for i in idx):
+    e = _long_entry((uid, domain), quiet, now)
+    flat = "".join(labels)
+    if len(labels) > 1:   # una sola etiqueta: el nombre ES la etiqueta (no hace falta otra entrada en el filtro)
+        if _bloom_seen(e, "n:" + flat, LONG_BLOOM_BITS):
+            return
+        _bloom_put(e, _bloom_idx("n:" + flat, LONG_BLOOM_BITS))
+    elif _bloom_seen(e, "l:" + flat, LONG_BLOOM_BITS):
         return
-    for i in idx:
-        bloom[i >> 3] |= 1 << (i & 7)
-    bits = len(flat) * entropy(flat)
-    rand = any(random_label(x) for x in sub.split("."))
+    bits, rbits = _info(e, labels, LONG_BLOOM_BITS)
     hour = int(now // 3600)
     b = e["h"].setdefault(hour, [0, 0.0, 0.0])
     b[0] += 1
     b[1] += bits
-    b[2] += bits if rand else 0.0
+    b[2] += rbits
     if len(e["sample"]) < 3:
         e["sample"].append(f"{sub}.{domain}"[:80])
     for h in [h for h in e["h"] if hour - h >= LONG_HOURS]:
         e["h"].pop(h, None)
+    # revisión #9: el total por cuenta, con su propio filtro y sin mínimo por dominio. Un túnel que reparte 17 KiB en
+    # 400 dominios (3 nombres en cada uno) no llegaba a nada: ni por dominio ni, al exigir ≥ 500 bits a cada uno, por
+    # cuenta; y llenar la memoria de pares echaba lo suyo. Los resolutores y el correo se juzgan solo por dominio
+    if quiet:
+        return
+    u = _uid_entry(uid, now)
+    _bits, ur = _info(u, labels, UID_BLOOM_BITS, only_random=True)
+    if ur <= 0:
+        return
+    ub = u["h"].setdefault(hour, [0, 0.0, 0])
+    ub[0] += 1
+    ub[1] += ur
+    if not _bloom_seen(u, "d:" + domain, UID_BLOOM_BITS):
+        _bloom_put(u, _bloom_idx("d:" + domain, UID_BLOOM_BITS))
+        ub[2] += 1
+    top = u["top"]
+    top[domain] = top.get(domain, 0.0) + ur
+    if len(top) > UID_TOP_MAX:
+        top.pop(min(top, key=top.get), None)
+    for h in [h for h in u["h"] if hour - h >= LONG_HOURS]:
+        u["h"].pop(h, None)
 
 
 def _long_totals(e: dict, now: float) -> tuple[int, float, float]:
@@ -435,23 +590,26 @@ def _judge_long(learning: bool, known: set, now: float, told: dict) -> tuple[lis
     with _lock:
         for k in [k for k, e in _long.items() if not _long_totals(e, now)[0]]:
             _long.pop(k, None)   # nada en 24 h: fuera, filtro incluido
+        for k in [k for k, e in _uidlong.items() if not _long_totals(e, now)[0]]:
+            _uidlong.pop(k, None)
         snap = [(k, _long_totals(e, now), bool(e["quiet"]), list(e["sample"])) for k, e in _long.items()]
+        usnap = [(uid, _long_totals(e, now), dict(e["top"])) for uid, e in _uidlong.items()]
     out, learn = [], []
     loud = {d for (u, d), (n, b, r), q, _s in snap if not q and b >= LONG_MED_BITS / 2}
-    per_uid: dict = {}
+    said: dict = {}   # uid → {dominio: bits aleatorios} ya dichos (o aceptados) por dominio: no se repiten en el total
     for (uid, domain), (names, bits, rbits), quiet, sample in snap:
         user = _user(uid) or str(uid)
         quiet = quiet or user in RESOLVER_USERS or user in MAIL_USERS
         if quiet and domain in loud:
             continue   # lo de un cliente que el resolutor repite ya lo dice la cuenta del cliente
-        measure = rbits if quiet else bits   # resolutores y correo: solo por la forma (etiquetas aleatorias)
-        if measure < LONG_MED_BITS or names < LONG_MIN_NAMES:
-            if not quiet and rbits >= ROT_DOMAIN_MIN_BITS:
-                per_uid.setdefault(uid, []).append((domain, rbits))
-            continue
         item = f"{user}|{domain}"
         if item in known or f"*|{domain}" in known:
+            said.setdefault(uid, {})[domain] = rbits
             continue
+        measure = rbits if quiet else bits   # resolutores y correo: solo por la forma (etiquetas aleatorias)
+        if measure < LONG_MED_BITS or names < LONG_MIN_NAMES:
+            continue
+        said.setdefault(uid, {})[domain] = rbits
         high = measure >= LONG_HIGH_BITS
         if learning and not high:
             learn.append(item)
@@ -470,13 +628,17 @@ def _judge_long(learning: bool, known: set, now: float, told: dict) -> tuple[lis
             "target": {"user": user, "uid": uid, "domain": domain, "long": True, "names": names,
                        "bits": int(measure), "random_bits": int(rbits)},
             "fp_key": f"dns_tunnel|long|{item}"})
-    for uid, doms in per_uid.items():
-        total = sum(b for _d, b in doms)
-        nd = len(doms)
+    for uid, (_names, total, nd), top in usnap:
+        user = _user(uid) or str(uid)
+        if user in RESOLVER_USERS or user in MAIL_USERS:
+            continue   # el resolutor suma lo de todo el host, y el correo resuelve dominios de spam: solo por dominio
+        gone = {d: b for d, b in said.get(uid, {}).items() if b > 0}
+        total -= sum(gone.values())
+        nd -= len(gone)
+        top = {d: b for d, b in top.items() if d not in gone}
         high = total >= ROT_HIGH_BITS and nd >= ROT_HIGH_DOMAINS
         if not (high or (total >= ROT_MED_BITS and nd >= ROT_MED_DOMAINS)):
             continue
-        user = _user(uid) or str(uid)
         item = f"{user}|*"
         if item in known:
             continue
@@ -486,7 +648,7 @@ def _judge_long(learning: bool, known: set, now: float, told: dict) -> tuple[lis
         if f"rot|{item}" in told:
             continue
         told[f"rot|{item}"] = now
-        top = [d for d, _b in sorted(doms, key=lambda x: -x[1])][:8]
+        top = [d for d, _b in sorted(top.items(), key=lambda x: -x[1])][:8]
         out.append({
             "sev": "high" if high else "med", "kind": "dns_tunnel", "set": SET_KEY, "item": item,
             "detail": tr("account {user} spread about {kb} KiB of random-looking names over {n} domains in the last "
@@ -504,55 +666,102 @@ def _long_path():
     return config.state_dir() / "dnslong.json"
 
 
-def save_long(now: float | None = None) -> bool:
+def _b64(e: dict) -> str:
+    """Las dos generaciones de un filtro en una (OR): al recargar no se olvida nada de lo ya contado."""
     import base64
+    bloom = bytearray(e["bloom"])
+    old = e.get("old")
+    if old is not None and len(old) == len(bloom):
+        for i, v in enumerate(old):
+            bloom[i] |= v
+    return base64.b64encode(bytes(bloom)).decode()
 
+
+def save_long(now: float | None = None) -> bool:
     from arx import config
     now = time.time() if now is None else now
     with _lock:
-        rows = []
+        rows, urows = [], []
         for (uid, domain), e in _long.items():
             n, b, r = _long_totals(e, now)
             if b >= LONG_SAVE_MIN_BITS and isinstance(uid, int):
-                rows.append((b, [uid, domain, base64.b64encode(bytes(e["bloom"])).decode(),
+                rows.append((b, [uid, domain, _b64(e),
                                  {str(h): [v[0], round(v[1], 1), round(v[2], 1)] for h, v in e["h"].items()},
-                                 bool(e["quiet"]), e["sample"][:3]]))
+                                 bool(e["quiet"]), e["sample"][:3], int(e.get("gen") or 0), int(e.get("nl") or 0)]))
+        for uid, e in _uidlong.items():
+            n, r, nd = _long_totals(e, now)
+            if r >= LONG_SAVE_MIN_BITS and isinstance(uid, int):
+                urows.append((r, [uid, _b64(e), {str(h): [v[0], round(v[1], 1), v[2]] for h, v in e["h"].items()},
+                                  {d: round(x, 1) for d, x in e["top"].items()}, int(e.get("gen") or 0),
+                                  int(e.get("nl") or 0)]))
     rows = [r for _b, r in sorted(rows, key=lambda x: -x[0])[:LONG_PAIRS_MAX]]
+    urows = [r for _b, r in sorted(urows, key=lambda x: -x[0])[:UID_SAVE_MAX]]
     _state["long_saved"] = now
-    return config.write_json(_long_path(), {"v": 1, "at": now, "pairs": rows}, soft=True) is not False
+    return config.write_json(_long_path(), {"v": 2, "at": now, "pairs": rows, "uids": urows},
+                             soft=True) is not False
+
+
+def _hours(hours, now: float, third=float) -> dict:
+    hour = int(now // 3600)
+    out: dict = {}
+    for k, v in hours.items() if isinstance(hours, dict) else ():
+        try:
+            hh, cnt, bits, extra = int(k), int(v[0]), float(v[1]), third(v[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if 0 <= hour - hh < LONG_HOURS and 0 < cnt < 10 ** 6 and 0 <= bits < 10 ** 9 and 0 <= extra < 10 ** 9:
+            out[hh] = [cnt, bits, extra]
+    return out
+
+
+def _bloom_of(text, nbits: int):
+    import base64
+    try:
+        bloom = base64.b64decode(str(text), validate=True)
+    except (TypeError, ValueError):
+        return None
+    return bytearray(bloom) if len(bloom) == nbits // 8 else None
 
 
 def load_long(now: float | None = None) -> int:
-    import base64
-
     from arx import config
     now = time.time() if now is None else now
     data = config.read_json(_long_path(), {}) or {}
     rows = data.get("pairs") if isinstance(data, dict) else None
+    urows = data.get("uids") if isinstance(data, dict) else None
     n = 0
-    hour = int(now // 3600)
+    gen = int(now // LONG_GEN_S)
     with _lock:
         for row in rows[:LONG_PAIRS_MAX] if isinstance(rows, list) else []:
-            try:
-                uid, domain, bloom, hours, quiet, sample = row
-                bloom = base64.b64decode(str(bloom), validate=True)
-            except (TypeError, ValueError):
+            if not isinstance(row, list) or len(row) not in (6, 8):
                 continue
-            if type(uid) is not int or not isinstance(domain, str) or len(domain) > 253 or \
-                    len(bloom) != LONG_BLOOM_BITS // 8 or not isinstance(hours, dict):
+            uid, domain, bloom, hours, quiet, sample = row[:6]
+            nl = row[7] if len(row) == 8 and type(row[7]) is int and 0 <= row[7] < 10 ** 7 else 0
+            bloom = _bloom_of(bloom, LONG_BLOOM_BITS)
+            if type(uid) is not int or not isinstance(domain, str) or len(domain) > 253 or bloom is None:
                 continue
-            h: dict = {}
-            for k, v in hours.items():
-                try:
-                    hh, cnt, bits, rbits = int(k), int(v[0]), float(v[1]), float(v[2])
-                except (TypeError, ValueError, IndexError):
-                    continue
-                if 0 <= hour - hh < LONG_HOURS and 0 < cnt < 10 ** 6 and 0 <= rbits <= bits < 10 ** 9:
-                    h[hh] = [cnt, bits, rbits]
+            h = {k: v for k, v in _hours(hours, now).items() if v[2] <= v[1]}
             if not h or (uid, domain) in _long:
                 continue
-            _long[(uid, domain)] = {"bloom": bytearray(bloom), "h": h, "quiet": bool(quiet),
-                                    "sample": [str(x)[:80] for x in sample[:3]] if isinstance(sample, list) else []}
+            # lo cargado pasa a la generación anterior: se recuerda hasta la próxima renovación, nunca se cuenta dos veces
+            e = _long[(uid, domain)] = {"old": bloom, "nl": nl, "h": h, "quiet": bool(quiet),
+                                        "sample": [str(x)[:80] for x in sample[:3]] if isinstance(sample, list) else []}
+            _bloom_new(e, LONG_BLOOM_BITS, gen)
+            n += 1
+        for row in urows[:UID_SAVE_MAX] if isinstance(urows, list) else []:
+            if not isinstance(row, list) or len(row) != 6:
+                continue
+            uid, bloom, hours, top, _g, nl = row
+            bloom = _bloom_of(bloom, UID_BLOOM_BITS)
+            if type(uid) is not int or bloom is None or uid in _uidlong or not isinstance(top, dict):
+                continue
+            h = _hours(hours, now, third=int)
+            if not h:
+                continue
+            e = _uidlong[uid] = {"old": bloom, "nl": nl if type(nl) is int and 0 <= nl < 10 ** 7 else 0, "h": h,
+                                 "top": {str(d)[:253]: float(x) for d, x in list(top.items())[:UID_TOP_MAX]
+                                         if isinstance(x, (int, float)) and 0 <= x < 10 ** 9}}
+            _bloom_new(e, UID_BLOOM_BITS, gen)
             n += 1
     return n
 
@@ -667,7 +876,7 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
     more, more_learn = _judge_long(learning, known, now, told)   # 0.1.2 · lim-red (L2-2)
     out += more
     learn += more_learn
-    if now - _state.get("long_saved", 0.0) >= LONG_SAVE_EVERY_S and _long:
+    if now - _state.get("long_saved", 0.0) >= LONG_SAVE_EVERY_S and (_long or _uidlong):
         try:
             save_long(now)
         except Exception:  # noqa: BLE001 - guardar no impide juzgar

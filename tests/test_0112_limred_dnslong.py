@@ -56,8 +56,12 @@ def reset(test):
             else:
                 os.environ[k] = v
     test.addCleanup(restore)
-    for m in (dnstunnel._pairs, dnstunnel._pending, dnstunnel._long):
+    for m in (dnstunnel._pairs, dnstunnel._pending, dnstunnel._long, dnstunnel._uidlong):
         m.clear()
+    dnstunnel._search.update(at=0.0, sig=None, list=())
+    real = dnstunnel.RESOLV_FILES
+    dnstunnel.RESOLV_FILES = ()
+    test.addCleanup(setattr, dnstunnel, "RESOLV_FILES", real)
     dnstunnel._state.update(told={}, long_at=0.0)
 
 
@@ -148,6 +152,124 @@ class RotatingTunnel(unittest.TestCase):
         for i, label in enumerate(_chunks(12000, rng)):
             dnstunnel.note_query(UID, _query(f"{label[:20]}.spam{i}.biz"), NOW + i * 30, quiet=True)
         self.assertEqual([f for f in dnstunnel.judge(False, (), NOW + 50000)[0] if f["target"].get("rotating")], [])
+
+
+
+AZURE = "3l2jd0tiitjufgvk2r1dg4hqrd.bx.internal.cloudapp.net"
+
+
+class CompressedInformation(unittest.TestCase):
+    """Revisión #9: la información comprimida (una etiqueta repetida cuenta una vez; sin el sufijo de búsqueda) y el
+    total por cuenta con su propio filtro, sin mínimo por dominio."""
+
+    def setUp(self):
+        reset(self)
+
+    def _long_findings(self, now, learning=False):
+        return [f for f in dnstunnel.judge(learning, (), now)[0] if f["target"].get("long") or
+                f["target"].get("rotating")]
+
+    def test_cloud_storage_and_the_azure_suffix_are_not_a_tunnel(self):
+        # las pruebas del revisor (p_dns_long_fp): medios de cubos públicos, el sufijo de Azure en el resolutor y
+        # glibc añadiéndolo a 250 nombres que fallan en la cuenta de la web
+        import hashlib
+        h = lambda x, n: hashlib.sha1(x.encode()).hexdigest()[:n]   # noqa: E731
+        names = [f"pub-{h('r2' + str(i), 32)}.r2.dev" for i in range(60)]
+        names += [f"d{h('cf' + str(i), 13)}.cloudfront.net" for i in range(40)]
+        names += [f"media-{h('s3' + str(i), 8)}.s3.amazonaws.com" for i in range(40)]
+        for i, n in enumerate(names):
+            dnstunnel.note_query(990, _query(n, qid=i), NOW + i * 600)
+        for i in range(90):
+            dnstunnel.note_query(991, _query(f"host{i}.example{i % 7}.com.{AZURE}"), NOW + i * 900, quiet=True)
+        for i in range(250):
+            dnstunnel.note_query(33, _query(f"mx{i % 3}.spam-domain-{i}.com.{AZURE}"), NOW + i * 300)
+        self.assertEqual(self._long_findings(NOW + 23 * 3600, learning=True), [])
+        self.assertEqual(dnstunnel.judge(True, (), NOW + 23 * 3600 + 700)[1], [])
+
+    def test_the_search_suffix_of_resolv_conf_is_taken_off(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = os.path.join(d, "resolv.conf")
+        suffix = "q7k2m9x4v1z8w3j6.corp-example.net"
+        with open(conf, "w") as f:
+            f.write(f"nameserver 10.0.0.2\nsearch {suffix} example.org\noptions ndots:1\n")
+        dnstunnel.RESOLV_FILES = (conf,)
+        dnstunnel._search.update(at=0.0, sig=None)
+        self.assertEqual(dnstunnel.strip_search(f"mx0.spam-1.com.{suffix}"), "mx0.spam-1.com")
+        for i in range(400):
+            dnstunnel.note_query(33, _query(f"mx{i % 3}.spam-domain-{i}.com.{suffix}"), NOW + i * 200)
+        self.assertEqual(self._long_findings(NOW + 23 * 3600), [])
+        # lo que viaja bajo el sufijo sigue contando, bajo su propio dominio
+        rng = random.Random(11)
+        for i, label in enumerate(_chunks(4096, rng)):
+            dnstunnel.note_query(1003, _query(f"{label}.t.evil.example.com.{suffix}"), NOW + 24 * 3600 + i * 60)
+        found = self._long_findings(NOW + 24 * 3600 + 200 * 60)
+        self.assertEqual([f["target"].get("domain") for f in found], ["example.com"])
+
+    def test_a_random_label_repeated_in_every_name_counts_once(self):
+        # el id aleatorio de una cuenta en cada nombre (antes: 300 × ~80 bits = un aviso; ahora cuenta una vez)
+        for i in range(300):
+            dnstunnel.note_query(UID, _query(f"host{i}.q8z3k1v7x2m9w4.example.org"), NOW + i * 240)
+        self.assertEqual(self._long_findings(NOW + 23 * 3600), [])
+
+    def test_combining_known_labels_still_adds_up(self):
+        # un túnel que solo usa 64 etiquetas aleatorias ya vistas, combinadas de 4 en 4: cada nombre sigue sumando
+        rng = random.Random(12)
+        words = ["".join(rng.choice("bcdfghjklmnpqrstvwxz0123456789") for _ in range(12)) for _ in range(64)]
+        for i in range(1500):
+            name = ".".join(rng.choice(words) for _ in range(4))
+            dnstunnel.note_query(UID, _query(f"{name}.data.evil.example.net"), NOW + i * 50)
+        found = self._long_findings(NOW + 1500 * 50 + 60)
+        self.assertTrue([f for f in found if f["target"].get("long")], found)
+
+    def test_four_hundred_domains_with_three_names_each(self):
+        # la prueba del revisor (p_dns_rot_evade): ~17 KiB en 400 dominios; ninguno llega solo y la memoria de pares
+        # (256) se llena. El total por cuenta no depende de ella
+        import hashlib
+        n = 0
+        for d in range(400):
+            for k in range(3):
+                sub = hashlib.sha256(f"{d}-{k}".encode()).hexdigest()[:32]
+                dnstunnel.note_query(UID, _query(f"{sub}.c2-{d:03d}x.net", qtype=16, qid=n), NOW + n * 70)
+                n += 1
+        self.assertLessEqual(len(dnstunnel._long), dnstunnel.LONG_PAIRS_MAX)
+        found = [f for f in self._long_findings(NOW + 23 * 3600) if f["target"].get("rotating")]
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0]["sev"], "high")
+
+    def test_the_account_total_survives_a_restart(self):
+        import hashlib
+        n = 0
+        for d in range(200):
+            for k in range(3):
+                sub = hashlib.sha256(f"r{d}-{k}".encode()).hexdigest()[:32]
+                dnstunnel.note_query(UID, _query(f"{sub}.x{d:03d}.net"), NOW + n * 60)
+                n += 1
+        dnstunnel.save_long(NOW + n * 60)
+        dnstunnel._long.clear()
+        dnstunnel._uidlong.clear()
+        self.assertGreater(dnstunnel.load_long(NOW + n * 60 + 5), 0)
+        self.assertIn(UID, dnstunnel._uidlong)
+        found = [f for f in self._long_findings(NOW + n * 60 + 700) if f["target"].get("rotating")]
+        self.assertEqual(len(found), 1)
+
+    def test_cheap_names_do_not_saturate_the_filter(self):
+        # un resolutor (solo cuenta lo aleatorio): 30 000 nombres baratos que no suman llenaban el filtro y luego el
+        # túnel parecía «ya visto». El filtro se renueva al llegar a la mitad: lo aleatorio sigue contando
+        for i in range(30000):
+            dnstunnel.note_query(991, _query(f"word{i}.evil.example.com"), NOW + i, quiet=True)
+        for i, label in enumerate(_chunks(8192, random.Random(13))):
+            dnstunnel.note_query(991, _query(f"{label}.evil.example.com"), NOW + 30000 + i * 30, quiet=True)
+        found = [f for f in self._long_findings(NOW + 40000) if f["target"].get("long")]
+        self.assertEqual([f["sev"] for f in found], ["high"])
+        e = dnstunnel._long[(991, "example.com")]
+        self.assertLessEqual(e["fill"], dnstunnel.LONG_BLOOM_BITS // 2)
+
+    def test_memory_stays_bounded_with_many_accounts(self):
+        rng = random.Random(14)
+        for uid in range(dnstunnel.UID_LONG_MAX + 30):
+            dnstunnel.note_query(2000 + uid, _query(f"{_chunks(20, rng)[0]}.d{uid}.example.org"), NOW + uid)
+        self.assertLessEqual(len(dnstunnel._uidlong), dnstunnel.UID_LONG_MAX)
 
 
 if __name__ == "__main__":
