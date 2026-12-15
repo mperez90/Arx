@@ -60,7 +60,7 @@ class Events(unittest.TestCase):
     def test_the_owner_pid_is_found_by_its_socket(self):
         netcover.note_ssh_wire(1003, _tcp_packet("203.0.114.9", 40122, 2222), NOW)
         socks = [{"sport": 40122, "dst": "203.0.114.9", "dport": 2222, "inode": 555, "uid": 1003}]
-        with mock.patch("arx.modules.flowwatch.dump_tcp", lambda: socks), \
+        with mock.patch("arx.modules.flowwatch.dump_tcp", lambda **kw: socks), \
                 mock.patch("arx.modules.flowwatch._owner_pid", lambda inode, proc="/proc": 4242 if inode == 555 else None):
             self.assertEqual(netcover.ssh_wire_pids(NOW + 5), {4242})
 

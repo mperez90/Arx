@@ -115,6 +115,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "log_injection": ("T1685",),
     "web_log_forged": ("T1685",),   # 0.1.2 · lim-red (L2-3): líneas inventadas en el registro de acceso web
     "own_mark_foreign": ("T1685",),   # 0.1.2 · lim-red (revisión #1): pasar por los sockets de Arx
+    "flow_overflow": ("T1685",),   # 0.1.2 · lim-red (revisión #8): relleno para que el C2 no se siga
     "service_login_new": ("T1078",),
     "local_auth_failure": ("T1110",),
     "login_known": ("T1078",),

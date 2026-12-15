@@ -30,7 +30,10 @@ def reset(test):
     beacon._bytes_last.clear()
     beacon._state.update(analyzed=0.0, told={})
     flowwatch._flows.clear()
-    flowwatch._state.update(analyzed=0.0, told={})
+    for m in (flowwatch._per_uid, flowwatch._overflow, flowwatch._cg_of):
+        m.clear()
+    flowwatch._foreign_marks.clear()
+    flowwatch._state.update(analyzed=0.0, told={}, told_marks={}, told_over={})
     d = tempfile.mkdtemp()
     test.addCleanup(shutil.rmtree, d, True)
     env = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
@@ -249,6 +252,31 @@ class PersistentFlows(unittest.TestCase):
         got = flowwatch.netns_targets(root)
         self.assertEqual(sorted(got), ["net:[2]", "net:[3]"])
         self.assertEqual(len(flowwatch.netns_targets(root, limit=1)), 1)
+
+    def test_the_kernel_filter_rejects_only_listening_ports(self):
+        bc = flowwatch.bytecode_not([443, 20000])
+        ops = [struct.unpack_from("=BBH", bc, o) for o in range(0, len(bc), 4)]
+        self.assertEqual(ops[0], (flowwatch.INET_DIAG_BC_S_GE, 8, 16))
+        self.assertEqual(ops[1][2], 443)
+        self.assertEqual(ops[2], (flowwatch.INET_DIAG_BC_S_LE, 32 - 8 + 4, 8))   # ==443: más allá del final, rechazo
+        self.assertEqual(ops[6], (flowwatch.INET_DIAG_BC_S_LE, 16 - 8 + 4, 8))   # el último: «no» cae justo al final
+        self.assertEqual(len(bc), 32)
+
+    def test_filler_connections_do_not_evict_the_c2(self):
+        # la prueba del revisor (p_flow_evict): 2100 conexiones de relleno de la misma cuenta, el C2 al final
+        for churn in (False, True):
+            reset(self)
+            for minute in range(70):
+                fill = [{"cookie": (10_000 + minute * 3000 + i) if churn else 10_000 + i, "uid": 1001,
+                         "dst": "203.0.114.7", "dport": 443, "sport": 40000, "inode": 1, "mark": None,
+                         "data_segs_out": 1, "bytes_acked": 100} for i in range(2100)]
+                c2 = {"cookie": 1, "uid": 1001, "dst": C2, "dport": 443, "sport": 40000, "inode": 2, "mark": None,
+                      "data_segs_out": minute + 1, "bytes_acked": (minute + 1) * 100}
+                flowwatch.note(fill + [c2], NOW + minute * 60, listening=set())
+            f = flowwatch._flows.get(("tcp", 1, 1001))
+            self.assertIsNotNone(f, churn)
+            self.assertGreaterEqual(69 * 60 - (f["first"] - NOW), 60 * 60)
+        self.assertTrue(flowwatch._overflow)
 
     def test_quic_rules_and_flows(self):
         text = flowwatch.rules_text("")

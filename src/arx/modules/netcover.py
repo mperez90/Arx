@@ -132,16 +132,15 @@ def ssh_wire_pids(now: float | None = None) -> set[int]:
     for pid in [p for p in _ssh_pids if not os.path.exists(f"/proc/{p}")]:
         _ssh_pids.pop(pid, None)
     pending = [k for k in _ssh_wire if k not in set(_ssh_pids.values())]
-    if pending:
-        socks = flowwatch.dump_tcp() or []
-        by = {(x.get("sport"), x.get("dst"), x.get("dport")): x for x in socks}
-        for k in pending:
-            x = by.get(k)
-            if x is None:
-                continue
-            pid = flowwatch._owner_pid(x.get("inode"))
-            if pid:
-                _ssh_pids[pid] = k
+    for k in pending[:16]:   # revisión #13: el socket concreto (filtro por su puerto local), no todo el volcado
+        socks = flowwatch.dump_tcp(sport=k[0]) or []
+        x = next((s for s in socks if (s.get("sport"), s.get("dst"), s.get("dport")) == k), None)
+        if x is None:
+            _ssh_wire.pop(k, None)   # ya cerró: no se vuelve a buscar en cada barrido
+            continue
+        pid = flowwatch._owner_pid(x.get("inode"))
+        if pid:
+            _ssh_pids[pid] = k
     return set(_ssh_pids)
 
 

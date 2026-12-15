@@ -31,7 +31,7 @@ from array import array
 NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY = 4, 20
 NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
 NLMSG_ERROR, NLMSG_DONE = 2, 3
-INET_DIAG_INFO, INET_DIAG_MARK = 2, 15
+INET_DIAG_INFO, INET_DIAG_MARK, INET_DIAG_CGROUP_ID = 2, 15, 21
 TCP_ESTABLISHED = 1
 _MSG = struct.Struct("=BBBB2s2s16s16sI8sIIIII")   # inet_diag_msg (72 bytes)
 FLOWS_MAX = 2048
@@ -43,7 +43,11 @@ QUIC_SETS = ("quicp4", "quicp6")
 QUIC_TIMEOUT = "20m"
 QUIC_SIZE = 4096
 
+UID_FLOWS_MAX = 512
 _lock = threading.Lock()
+_per_uid: dict[int, int] = {}
+_overflow: dict[int, int] = {}
+_cg_of: dict[tuple, int] = {}
 _flows: dict[tuple, dict] = {}   # clave → {"uid","dst","port","inode","first","seen","segs","bytes","m","b"}
 _state = {"samples": 0, "analyzed": 0.0, "errors": 0, "told": {}}
 
@@ -71,11 +75,25 @@ def bytecode(lo: int, hi: int) -> bytes:
         struct.pack("=BBH", INET_DIAG_BC_S_LE, 8, 8 + 4) + struct.pack("=BBH", 0, 0, hi)
 
 
-def _request(family: int, ports: tuple[int, int] | None = None) -> bytes:
+def bytecode_not(ports) -> bytes:
+    """Revisión #8: el filtro por NEGACIÓN de los puertos en escucha (con el rango efímero, un implante que hace bind a
+    un puerto bajo, el 20000, no se volcaba): un socket cuyo puerto local es uno en escucha es de entrada y se rechaza;
+    todo lo demás, de salida, pasa. Por puerto, dos pruebas: ≥p (si no, al siguiente) y ≤p (si sí: es p, se rechaza)."""
+    ports = sorted({int(p) for p in ports if 0 < int(p) < 65536})[:256]
+    n = len(ports)
+    out = b""
+    for i, p in enumerate(ports):
+        remaining = 16 * (n - i)
+        out += struct.pack("=BBH", INET_DIAG_BC_S_GE, 8, 16) + struct.pack("=BBH", 0, 0, p)
+        out += struct.pack("=BBH", INET_DIAG_BC_S_LE, remaining - 8 + 4, 8) + struct.pack("=BBH", 0, 0, p)
+    return out
+
+
+def _request(family: int, ports: tuple[int, int] | None = None, not_ports=None) -> bytes:
     req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 1 << (INET_DIAG_INFO - 1), 0, 1 << TCP_ESTABLISHED) + \
         b"\0" * 48
-    if ports:
-        bc = bytecode(*ports)
+    bc = bytecode_not(not_ports) if not_ports else (bytecode(*ports) if ports else b"")
+    if bc:
         req += struct.pack("=HH", 4 + len(bc), INET_DIAG_REQ_BYTECODE) + bc
     return struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req
 
@@ -129,14 +147,33 @@ def parse_dump(data: bytes) -> tuple[list[dict], bool]:
                 sock.update(parse_tcp_info(val))
             elif atype == INET_DIAG_MARK and len(val) >= 4:
                 sock["mark"] = struct.unpack("=I", val[:4])[0]
+            elif atype == INET_DIAG_CGROUP_ID and len(val) >= 8:   # el cgroup del socket (5.7+): su dueño, sin /proc
+                sock["cgroup"] = struct.unpack("=Q", val[:8])[0]
             a += (alen + 3) & ~3
         out.append(sock)
     return out, done
 
 
-def dump_tcp(timeout: float = 3.0, outbound_only: bool = False) -> list[dict] | None:
-    """Los sockets TCP establecidos del espacio de red de este proceso, con su tcp_info. None si no se puede.
-    `outbound_only`: solo los de puerto local efímero (filtro en el núcleo)."""
+def listen_ports_here() -> set[int]:
+    """Los puertos TCP en escucha del espacio de red de ESTE hilo (en un contenedor, los suyos)."""
+    out: set[int] = set()
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(f"/proc/thread-self/net/{name}", encoding="ascii", errors="replace") as f:
+                next(f, None)
+                for line in f:
+                    p = line.split()
+                    if len(p) > 3 and p[3] == "0A":
+                        out.add(int(p[1].rsplit(":", 1)[1], 16))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def dump_tcp(timeout: float = 3.0, outbound_only: bool = False, sport: int | None = None) -> list[dict] | None:
+    """Los sockets TCP establecidos del espacio de red de este hilo, con su tcp_info. None si no se puede.
+    `outbound_only`: los que no tienen como puerto local uno en escucha (filtro en el núcleo); `sport`: solo ese puerto
+    local (la búsqueda de un socket concreto: revisión #13, sin volcarlo todo)."""
     try:
         s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
     except (OSError, AttributeError):
@@ -144,9 +181,9 @@ def dump_tcp(timeout: float = 3.0, outbound_only: bool = False) -> list[dict] | 
     out: list[dict] = []
     try:
         s.settimeout(timeout)
-        ports = _ephemeral() if outbound_only else None
+        listen = listen_ports_here() if outbound_only and sport is None else None
         for fam in (socket.AF_INET, socket.AF_INET6):
-            s.send(_request(fam, ports))
+            s.send(_request(fam, (sport, sport) if sport else None, not_ports=listen))
             while True:
                 data = s.recv(1 << 17)
                 if not data:
@@ -199,6 +236,8 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
             continue
         entries.append((("tcp", s["cookie"], s["uid"]), s["uid"], s["dst"], s["dport"], s.get("inode"),
                         s.get("data_segs_out"), s.get("bytes_acked"), s.get("netns"), s.get("ns_pid")))
+        if s.get("cgroup"):
+            _cg_of[("tcp", s["cookie"], s["uid"])] = s["cgroup"]
     for uid, dst, port, packets in quic or ():
         if not _skip(dst, port):
             entries.append((("udp", uid, dst, port), uid, dst, port, None, packets, None, None, None))
@@ -207,12 +246,25 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
             seen.add(key)
             f = _flows.get(key)
             if f is None:
-                if len(_flows) >= FLOWS_MAX:
-                    for k in sorted(_flows, key=lambda k: _flows[k]["seen"])[:FLOWS_MAX // 8]:
-                        _flows.pop(k, None)
+                # revisión #8: un atacante con miles de conexiones de relleno echaba al C2 (se desalojaba lo más viejo,
+                # y el C2 nunca cumplía su hora). Cupo por cuenta; lleno, solo sale relleno que no late, y si todo
+                # late no entra lo nuevo: lo que ya latía es lo valioso. El desborde mismo es un aviso
+                mine = _per_uid.get(uid, 0)
+                if mine >= UID_FLOWS_MAX or len(_flows) >= FLOWS_MAX:
+                    _overflow[uid] = _overflow.get(uid, 0) + 1
+                    pool = [k for k, f in _flows.items() if f["uid"] == uid] if mine >= UID_FLOWS_MAX else list(_flows)
+                    # sale lo que no late (sin datos salientes) y, de eso, lo más joven: el C2 que ya latía se queda
+                    victim = min(pool, key=lambda k: (len(_flows[k]["m"]) > 0, -_flows[k]["first"]), default=None)
+                    if victim is None or len(_flows[victim]["m"]) > 0:
+                        continue   # todo late: no entra lo nuevo (y queda el aviso flow_overflow)
+                    gone = _flows.pop(victim)
+                    _per_uid[gone["uid"]] = max(0, _per_uid.get(gone["uid"], 1) - 1)
+                    mine = _per_uid.get(uid, 0)
+                _per_uid[uid] = mine + 1
                 _flows[key] = {"uid": uid, "dst": dst, "port": port, "inode": inode, "first": now, "seen": now,
                                "segs": segs, "bytes": nbytes, "m": array("I"), "b": array("f"),
-                               **({"netns": netns, "ns_pid": ns_pid} if netns else {})}
+                               **({"netns": netns, "ns_pid": ns_pid} if netns else {}),
+                               **({"cgroup": _cg_of.pop(key)} if key in _cg_of else {})}
                 continue
             f["seen"] = now
             if segs is None or f["segs"] is None or segs < f["segs"]:
@@ -230,7 +282,9 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                         del f["m"][0]
             f["segs"], f["bytes"] = segs, nbytes
         for k in [k for k, f in _flows.items() if k not in seen and now - f["seen"] > 180]:
-            _flows.pop(k, None)   # cerrado (se le da un margen por si un muestreo falla)
+            f = _flows.pop(k, None)   # cerrado (se le da un margen por si un muestreo falla)
+            if f is not None and _per_uid.get(f["uid"]):
+                _per_uid[f["uid"]] -= 1
     _state["samples"] += 1
     return hits
 
@@ -250,6 +304,30 @@ def _own_socket_inodes() -> set[str]:
                 out.add(t[8:-1])
     except OSError:
         pass
+    return out
+
+
+def _overflow_findings(now: float) -> list[dict]:
+    """Una cuenta con más conexiones de salida vivas que su cupo: lo nuevo no se sigue (se dice, una vez al día)."""
+    from arx.i18n import tr
+    import pwd
+    out = []
+    told = _state.setdefault("told_over", {})
+    for uid, n in list(_overflow.items()):
+        _overflow.pop(uid, None)
+        if uid in told and now - told[uid] < 86400:
+            continue
+        told[uid] = now
+        try:
+            user = pwd.getpwuid(int(uid)).pw_name
+        except (KeyError, ValueError):
+            user = str(uid)
+        out.append({"sev": "med", "kind": "flow_overflow",
+                    "detail": tr("account {user} keeps more long outbound connections than Arx follows per account "
+                                 "({max}): new ones only take the place of silent ones", user=user, max=UID_FLOWS_MAX),
+                    "why": tr("thousands of live connections can be cover for one that calls home: look at what "
+                              "keeps them open"),
+                    "target": {"user": user, "uid": uid, "max": UID_FLOWS_MAX}, "fp_key": f"flow_overflow|{uid}"})
     return out
 
 
@@ -286,7 +364,11 @@ def _owner_pid(inode, proc: str = "/proc") -> int | None:
     if not inode:
         return None
     want = f"socket:[{inode}]"
-    for name in os.listdir(proc):
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return None
+    for name in names:
         if not name.isdigit():
             continue
         try:
@@ -303,9 +385,9 @@ def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple
     import pwd
 
     from arx.modules import imds
-    pid = _owner_pid(f.get("inode"), proc) if f.get("inode") else None
-    path = None
-    if pid:
+    path = _cgroup_path(f.get("cgroup")) if f.get("cgroup") else None   # revisión #8: por el cgroup del socket
+    pid = _owner_pid(f.get("inode"), proc) if f.get("inode") and path is None else None
+    if pid and path is None:
         try:
             with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace") as fh:
                 path = fh.read(4096).splitlines()[-1].split("::", 1)[-1].strip("/")
@@ -323,6 +405,38 @@ def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple
             path = None
     who, label = imds.principal({"uid": f["uid"], "via": "host"}, path, image_of)
     return who, label, user, pid
+
+
+_cg_paths: dict[int, str] = {}
+
+
+def _cgroup_path(cg_id, root: str = "/sys/fs/cgroup", depth: int = 7) -> str | None:
+    """La ruta de un cgroup v2 por su id (el inodo de su directorio), con caché. Solo para los candidatos."""
+    if not isinstance(cg_id, int) or cg_id <= 1:
+        return None
+    hit = _cg_paths.get(cg_id)
+    if hit and os.path.isdir(os.path.join(root, hit)):
+        return hit
+    todo, seen = [("", 0)], 0
+    while todo and seen < 20000:
+        rel, d = todo.pop()
+        try:
+            with os.scandir(os.path.join(root, rel) if rel else root) as it:
+                for e in it:
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                    seen += 1
+                    sub = f"{rel}/{e.name}" if rel else e.name
+                    if e.inode() == cg_id:
+                        if len(_cg_paths) > 512:
+                            _cg_paths.clear()
+                        _cg_paths[cg_id] = sub
+                        return sub
+                    if d + 1 < depth:
+                        todo.append((sub, d + 1))
+        except OSError:
+            continue
+    return None
 
 
 def _ssh_client(pid) -> bool:
@@ -363,7 +477,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         cand = [(k, dict(f, m=array("I", f["m"]), b=array("f", f["b"]))) for k, f in _flows.items()
                 if now - f["first"] >= LONG_MIN * 60 and len(f["m"]) >= beacon.MIN_BEATS]
     own = beacon._own_destinations()
-    out, learn = foreign_mark_findings(now), []
+    out, learn = foreign_mark_findings(now) + _overflow_findings(now), []
     for key, f in cand:
         if f["dst"] in own:
             continue
