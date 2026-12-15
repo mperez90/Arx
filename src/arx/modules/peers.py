@@ -230,6 +230,13 @@ def beat(cfg: dict | None, post=None, now: float | None = None, ai: bool | None 
     sealed = _attestation(s, ident, int(now), fetch_att)
     if sealed:
         obj["attest"] = sealed
+    try:   # 0.1.2 · canarios (R1): tickets ciegos para dar de alta cebos con eco sin prueba de trabajo
+        from arx.modules import canaryecho
+        tickets = canaryecho.ticket_requests(now)
+        if tickets:
+            obj["tickets"] = tickets
+    except Exception:  # noqa: BLE001 - el latido sale igual
+        pass
     status, out = _send(s, ident, "beat", obj, post)
     with _lock:
         st = _load()
@@ -756,6 +763,11 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
     st = _load()
     if force or now - float(st.get("last_beat_try") or 0) >= BEAT_EVERY_S:
         out["beat"] = beat(cfg, post, now, ai=has_ai)
+        try:   # 0.1.2 · canarios (R1): las firmas ciegas que la autoridad dejó para este nodo, en el relevo DEL ECO
+            from arx.modules import canaryecho   # (W2/X3: el del índice firmado; ahí da de alta sus cebos)
+            canaryecho.collect_tickets(ident, s["net"], canaryecho.relay_url(cfg), post, now)
+        except Exception:  # noqa: BLE001
+            pass
         fresh = _load()   # beat() apuntó su hora en el fichero: que el volcado final no la pise con la vieja
         for k in ("last_beat", "last_beat_try", "clock_skew_s", "attest_provider", "attest_probe_at"):
             if k in fresh:

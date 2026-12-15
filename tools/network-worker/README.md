@@ -50,6 +50,40 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 `case` and `export` requests also sign the path they are meant for: a request signed for one does not work on the
 other.
 
+### Canary echoes (0.1.2)
+
+**Deploy condition (must hold before `CANARY_ZONES` is set).** The echo is reachable by anyone, anonymously. On the
+Workers Free plan the request and D1 allowances belong to the whole account, so a flood of the echo zones would take
+the network relay down with it. The echo is therefore served only when `CANARY_ISOLATION` declares how it was isolated:
+`"paid"` (Workers Paid: the network and the echo may share this Worker) or `"own-account"` (a Worker of its own, in
+another account with its own D1: that Worker serves only the echo; network routes answer 404). Without it a request to
+an echo zone gets the same believable answer and nothing is stored, and `/canary/v1/*` answers `503 deploy condition`.
+The authority takes the echo relay's URL with `--canary-worker` (default: `--worker`; https, and outside the echo
+zones). It goes in the signed index, `canary.json`, which is published on the network relay; the pages go to the echo
+relay. Hosts read the index from the network relay and register, fetch the pages and collect their blind tickets at the
+relay the index names: `"own-account"` needs no change in Arx.
+
+An Arx canary with an echo carries an address that exists only for it (`https://<token>.<zone>`, `db-<token>.<zone>`,
+…). When someone tries the credential from their own machine, the request reaches this Worker through a proxied
+wildcard record of an echo zone (`CANARY_ZONES`, comma separated). The design is in the Arx repository's development
+notes (`0.1.2-canarios-diseno.md`); in short:
+
+| Endpoint | What it does |
+|---|---|
+| any request to `[prefix-]<32 hex>.<zone>` | Answers at once with a believable error (an S3 `403 InvalidAccessKeyId`, a Kubernetes `401 Status`, an npm, GitLab or Elasticsearch `401`), **the same whether or not the token exists**. Afterwards (`waitUntil`), if the token's `tid` is registered: the first 3 echoes of each canary in a day are always kept; from the 4th on, the `RL` binding first, then only a source prefix new for that canary, within 20 per canary, 200 per source prefix and `MAX_CANARY_HITS_DAY`. Nothing is written to D1 before an echo is known to be kept: counts are read (a canary's own rows, bounded) and written only with the echo; what is dropped is counted with its own cap (10 per canary and day, `cdrop:<day>:<pubid>`, exported page by page and published): 500 requests for one canary from one source are at most 13 writes. The echo (time, ASN, AS name, country, IP, client family, user agent, method) is sealed for that canary's X25519 box (`src/sealbox.js`, the format of Arx's `sealbox.seal_to`). D1 never holds an echo in clear. |
+| `POST /canary/v1/register` | `{"ctx": "arx-canary-reg-v2", "net", "items": [{"r", "box", "pow" \| "ticket"}]}` (1-8, no identity). From `r` (32 bytes only the host knows) the Worker derives the token (in the file), the `tid` (what a request gives) and the `pubid` (what is published): whoever holds the file cannot register, take over or recognise the canary. A new canary needs a proof of work (`CANARY_POW_BITS`, 20 by default) or a blind ticket (RFC 9474, `CANARY_TICKET_JWK`; its message carries its week and it is valid that week and the 3 after; spent once, remembered 5 weeks; the global ticket quota is checked before spending it; no per-prefix limit); renewing (same `r` and box) needs neither. Answers each item's status (`ok`, `conflict`, `quota`, `work`, `ticket`) and the caller's IP (`you`). |
+| `POST /canary/v1/export` | Only for `NAS_PUBKEY`: sealed echoes above a `cursor` (up to 500) and the drop counters of the last two days (1000 per page, `drops_after`). |
+| `POST /canary/v1/publish` | Only for `NAS_PUBKEY`: the pages `canary-<k>.json` (their index `canary.json` and the network files go through `/network/v1/publish`). |
+| `POST /canary/v1/dns` | Only for `NAS_PUBKEY` (`arx-canary-dns-v2`): a batch of up to 500 DNS echoes the authority saw in the zones' analytics; at most 3 sealed per call, `done` says how many items were handled. |
+| `POST /canary/v1/tickets`, `POST /canary/v1/mytickets` | The authority leaves blind signatures for the nodes that asked for them in their heartbeat (up to 4 per heartbeat, 32 per node and week, only nodes at least 7 days old); each node picks up its own with a signed request, and they are deleted. |
+| `GET /vaccines/canary.json`, `/vaccines/canary-<k>.json` | The echo channel (signed index, re-signed hourly; pages without a serial, by `pubid` bucket). `canary.json` carries `x-arx-you` (the caller's IP) and `cache-control: private, no-store`. |
+
+All limits use O(1) counters (`counters` table, `INSERT … ON CONFLICT … WHERE n < cap RETURNING n`): checking one no
+longer reads the day's rows. The network endpoints (`beat`, `report`, `samples`, `vote`) use them too, and fall back to
+their previous `COUNT(*)` queries while the database lacks migration `0005_canaries.sql`. The daily cron deletes echoes
+after 7 days, expired canaries (day granularity), expired counters and picked-up tickets after 7 days. Sealing costs
+~2-3 ms of CPU per echo.
+
 ## Limits
 
 Keys cost nothing to make, so per-key limits alone do not stop a flood. On top of them, by caller prefix (see below):
@@ -102,6 +136,12 @@ wrangler deploy --env staging                    # then check staging (a heartbe
 wrangler d1 migrations apply arx-network --remote
 wrangler deploy
 ```
+
+For the canary echoes (0.1.2) the migration is `0005_canaries.sql` (`0003` and `0004` are the anchors and genesis
+ones), plus the new routes, `CANARY_ZONES`, `CANARY_POW_BITS`, `CANARY_TICKET_JWK` and `CANARY_ISOLATION` (see
+`wrangler.toml`). Without the migration the network keeps working (its limits fall back to the previous queries, and
+the daily purge of the canary tables runs in its own batch) and a canary request is answered the same; nothing is
+stored until it is applied.
 
 From 0.1.1.1 to 0.1.2 the migrations are `0002_votes_prefix.sql` (the per-prefix vote limit) and `0003_anchors.sql`
 (the external anchor of the incident logs: until it is applied, `POST /network/v1/anchor` fails and Arx keeps retrying

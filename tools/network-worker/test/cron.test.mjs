@@ -67,5 +67,6 @@ test("purga sin nada que borrar no falla y deja los suelos a 0", async () => {
   const env = makeEnv();
   await purge(env, NOW);
   assert.deepEqual(env.DB.db.prepare("SELECT t, v FROM floors ORDER BY t").all().map((r) => [r.t, r.v]),
-    [["nodes", 0], ["reports", 0], ["samples", 0], ["votes", 0]]);
+    // 0.1.2 · canarios: también el suelo de los ecos (canary_hits), en su propio lote
+    [["canary_hits", 0], ["nodes", 0], ["reports", 0], ["samples", 0], ["votes", 0]]);
 });
