@@ -224,7 +224,9 @@ signed the installed package. The signing key has one subkey per year, all publi
 `arx` package renews the keyring above in an update apt verified with the key you already have. With dnf, rpm on EL9,
 EL10 and Amazon Linux never learns a new subkey or a revocation of a key it imported, so the Arx service (when it is
 installed and running: `sudo arx service install`) brings the key in the rpm database in line with the one the package
-carries, and empties dnf's key cache for Arx's repository, every 6 hours; `arx doctor` (the `repo_keys` line) says when the keyring or the key is not the one of your version.
+carries, and empties dnf's key cache for Arx's repository, every 6 hours; `arx doctor` (the `repo_keys` line) says
+when the keyring or the key is not the one of your version. `apt purge arx` and `dnf remove arx` remove these files
+when they carry the installer's header (the same header as the ones on the site).
 
 **Your system's packages, checked against what your distribution signed** (since 0.1.2). Arx no longer trusts dpkg's
 checksum lists or rpm's database on their own: it verifies each package against the
@@ -233,10 +235,8 @@ the repository keys it pinned when it was installed, and seals the result. A che
 transaction, or a package that is not what the distribution signed for its version, is a critical alert; a new key in
 apt's keyrings (or imported into rpm by hand) that no verified package brought, and sources that accept unsigned
 packages, are reported. To verify packages installed before Arx it may download their `.deb` from your mirror (up to
-256 MiB a day). `arx doctor` → `packages`. If the maintainer's release key is enrolled, Arx only installs over itself a
-version the maintainer signed with his hardware key (otherwise it needs an account's permit, like going back).
-`apt purge arx` and `dnf remove arx` remove these files when they carry the installer's header (the same header as
-the ones on the site).
+256 MiB a day). `arx doctor` → `packages`. If a maintainer release key is enrolled, Arx only installs over itself a
+version signed with that hardware key (otherwise it needs an account's permit, like going back).
 
 **An `arx.repo` from before 0.1.2** (the one from the site, which takes the key from the site: `gpgkey=https://…`)
 keeps trusting whatever key the site serves, and does not move to the new key reliably: in our tests dnf skipped
@@ -1307,6 +1307,7 @@ The keys:
 
 | Key | Values | Default | What it does |
 |---|---|---|---|
+| `accounts.require_key` | true / false | false (true in a new install) | what is critical asks every account for a key's signature; an account without a key does nothing critical until it enrolls one (7.12) |
 | `ai.anonymize` | true / false | false | account names, host name and internal IPs go to the model as tokens |
 | `ai.critical_reserve` | 0–0.9 | 0.2 | share of each daily cap that only critical incidents can use |
 | `ai.daily_calls` | 10–1000000 | 400 | the same hard cap in queries to the model a day |
@@ -1324,6 +1325,7 @@ The keys:
 | `ai.steps_per_hour` | 1–10000 | 60 | at most this many queries of the AI operator an hour |
 | `autonomy.decide_after_s` | 0–3600 | 60 | seconds Arx waits for you before deciding a held process on its own |
 | `autonomy.mode` | autonomous / assisted | autonomous | a confirmed intrusion: contained at once (autonomous) or after asking you (assisted) |
+| `channels.loosen` | confirm / code | confirm | what loosens, asked from Telegram or the console: confirmed from somewhere else (confirm) or done with the channel's code (code) |
 | `crowdsec.lapi` | text | http://127.0.0.1:8080 | address of the CrowdSec API whose decisions Arx applies |
 | `crowdsec.off` | true / false | false | stop applying CrowdSec decisions (the key stays saved) |
 | `crowdsec.poll_s` | 5–3600 | 10.0 | seconds between two reads of the CrowdSec decisions |
@@ -1334,14 +1336,23 @@ The keys:
 | `flood.http_rps` | 2–100000 | 20 | flood protection threshold: http_rps |
 | `flood.new_per_s` | 10–100000 | 100 | flood protection threshold: new_per_s |
 | `flood.throttle_per_s` | 1–1000 | 5 | flood protection threshold: throttle_per_s |
+| `kernel.guard` | enforce / observe / off | enforce | the kernel refuses becoming root or taking a group through an abused capability, to sessions that do not administer and to services (bpf LSM; 10.6) |
+| `kernel.strict` | true / false | false | with `kernel.guard` on enforce, also refuse reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent, to sessions that do not administer |
 | `llm_daily_budget` | 0–10000 | 48 | at most this many incident queries to the model a day |
 | `llm_lock_min_confidence` | 0–100 | 70 | confidence the model needs before Arx locks an account on its word |
 | `llm_min_interval_s` | 0–3600 | 300 | what is new within this many seconds goes to the model in one query |
+| `load_balancers` | CIDR, CIDR… | — | load balancer or proxy networks: a scan from them is only reported |
+| `log.public_anchor` | true / false | true | anchor the public key of the incident log's seal at the Arx network relay (only hashes leave; 11.10) |
+| `log_keep_compact_mb` | 0–65536 | 256 | MiB of compacted incident log files kept (their serious incidents); 0 removes old files whole |
+| `log_keep_files` | 1–240 | 12 | set-aside incident log files kept whole |
 | `network.attest` | auto / off | auto | send the cloud's signed proof of this instance (verified node) when there is one |
 | `network.max_reviews_day` | 0–100 | 10 | at most this many reviews a day for the Arx network (as a juror) |
 | `network.share_samples` | off / elf / all | elf | which quarantined samples a report shares, encrypted, with its jurors |
 | `observe_only` | true / false | false | test mode: nothing automatic at all, not even what is unequivocal |
+| `pkgseal.snapshot` | true / false | false | check package versions no signed index keeps any more against the distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), which then see which versions this server runs |
 | `ports.bind_trace` | on / off | on | see in the kernel which program opens each listening port |
+| `protect.tpm_strict` | true / false | false | the kernel denies the TPM to whatever is neither Arx nor a known TPM user; off, it is alerted (11.16) |
+| `public_ports` | port, port… | — | public ports: a scan never cuts new connections to them (the ones many networks reach are found by themselves) |
 | `ransomware.canaries` | true / false | true | bait files an encryptor finds first |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | at most this many directories get a bait file |
 | `canaries.echo` | true / false | true | canaries with an external echo (11.1.1) |
@@ -1455,12 +1466,12 @@ hand, `sudo arx protect adopt` shows what changed and, with your account, makes 
 asks, in addition, for an account with the `accounts` permission).
 
 **Where the codes' secrets live.** The key each account's authenticator app uses lives with the gate, in
-`/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM, the
-kernel refuses to open that file to every other process, and each attempt is a critical alert. That guard is pinned in
-bpffs (`/sys/fs/bpf/arx-sec-…`) and stays when the gate stops. A gate that comes back gets the secrets from the
-guardian, which checks it first. Both units run with `python3 -I -S` and without `LD_PRELOAD` or `PYTHON*` in their
-environment. Where the server has a TPM2, the file is encrypted with a key the TPM seals, and the gate's memory is
-locked (it never goes to swap). `arx protect` shows the state of all this.
+`/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM,
+the kernel refuses to open that file to every other process, and each attempt is a critical alert. That guard is
+pinned in bpffs (`/sys/fs/bpf/arx-sec-…`) and stays when the gate stops. A gate that comes back gets the secrets from
+the guardian, which checks it first. Both units run with `python3 -I -S` and without `LD_PRELOAD` or `PYTHON*` in
+their environment. The gate's memory is locked (it never goes to swap), and where the server has a TPM2 the file is
+encrypted with a key the TPM seals. `arx protect` shows the state of all this.
 
 If the gate comes back with no guardian there to vouch for it (stopped with your window, failed or killed), it waits
 and Arx alerts. Way out: restarting the server keeps every code; without a restart, each account makes its code again
@@ -2693,17 +2704,19 @@ server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
   addresses only, gone after 7 days at most, never an address your server knows as legitimate. What the authority
   stops publishing is withdrawn.
 
-In every channel, **an address your server knows as legitimate is never acted on** (its own, its gateways, an open
-SSH session, an origin you logged in from), also when it became legitimate after the vaccine arrived. A vaccine never
-covers a network wider than a /24 (IPv4) or a /48 (IPv6). Rules are checked on your host in a separate process with
-a CPU limit, and a rule whose backtracking could hang Arx is refused (since 0.1.2, a bounded cost of 1024). Each
-rule has its own time: one that makes Python's regular expressions backtrack is answered by a linear-time automaton
-Arx carries (one pass, no backtracking), so a slow rule never hides the others and the file gets its real verdict. A
-file that defeats both, against a rule that runs fast on your server's own programs, is «suspicious» (crafted to
-evade it); a rule that is slow on your ordinary files too stops applying on your server (medium alert). What the time
-of one sweep did not reach is continued in the next ones. If the master key
-withdraws a delegated key, the withdrawal travels inside every package of the delegated channels: it reaches your
-server within 15 to 30 minutes, not the next day.
+In every channel, **an address your server knows as legitimate is never acted on** (its own, its gateways, an open SSH
+session, an origin you logged in from), also when it became legitimate after the vaccine arrived. A vaccine never
+covers a network wider than a /24 (IPv4) or a /48 (IPv6). Rules are checked on your host in a separate process with a
+CPU limit, and a rule whose backtracking could hang Arx is refused (since 0.1.2, a bounded cost of 1024). Each rule
+has its own time: one that makes Python's regular expressions backtrack is answered by a linear-time automaton Arx
+carries (one pass, no backtracking), so a slow rule never hides the others and the file gets its real verdict. A file
+that defeats both, against a rule that runs fast on your server's own programs, is «suspicious» (crafted to evade it);
+a rule that is slow on your ordinary files too stops applying on your server (medium alert). What the time of one
+sweep did not reach is continued in the next ones. If the master key withdraws a delegated key or a vaccine, the
+withdrawal travels by two independent paths: inside every package of the delegated channels, and in a list the master
+key signs and publishes on the Arx network relay, which your host fetches before the channels. It reaches your server
+within 15 to 30 minutes, not the next day. That list carries an expiry: once your host has seen one that does, the
+delegated channels wait for a current list before applying anything (Arx tells you once).
 
 `"vaccines_decoy": false` in `/etc/arx/config.json` turns off the second; `"network": {"feed": false}`, the third;
 `"vaccines_enabled": false`, all of them. The channels open with the version that carries ASL's public key.
@@ -2749,10 +2762,11 @@ AI can only hold back. A juror for which that exact address is a login origin it
 7 days before the case, and never flagged, vetoes it: the case goes to a person.
 
 **Publication.** The network authority (run by ASL) checks everything again (signatures, the draw, the count, a
-never-block list) and signs the network channel; your host counts the signed votes again before applying. While the
-network is small (fewer than 200 eligible hosts or 15 providers), a person at ASL reviews what a jury approved before
-it is published. The network publishes what peers confirm with their own evidence; from an address only your server
-has seen, your host protects you as always.
+never-block list) and signs the network channel; the relay takes votes only on panels the authority signed with a key
+the master key delegates, and your host counts the signed votes again before applying. While the network is small
+(fewer than 200 eligible hosts or 15 providers), a person at ASL reviews what a jury approved before it is published.
+The network publishes what peers confirm with their own evidence; from an address only your server has seen, your host
+protects you as always.
 
 **Samples.** `share_samples`: `"elf"` (default: only ELF binaries from the quarantine of that intrusion that your
 sandbox finds malicious), `"all"` (scripts too; a script can carry your credentials) or `"off"`. At most 1 MiB and
@@ -2792,8 +2806,10 @@ report of kind `beacon` carrying only the IP, port, period, beats and tests; nev
 address (the authority, the jurors and the vaccine receiver check that too). The authority opens the case only when
 hosts old enough to be jurors report the same IP and port with a compatible period within 72 h, from three different
 autonomous systems. Those reporters and their networks are never jurors of that case. Each juror re-checks the signed
-reports and looks at its own host: at least two jurors must see the same beacon themselves, and their vote carries the
-statistics of their own series (period, beats, regularity), which must make sense and match the case's period. A
+reports and looks at its own host: at least two jurors must see the same beacon themselves, and their vote carries
+their own series, from which every receiver recomputes the statistics (period, beats, regularity); they must make
+sense and match the case's period. The series is committed in advance: every heartbeat of a host to the network
+carries a salted hash of the series it sees, and a vote counts only with a series committed before the case existed. A
 juror that learned or accepted that destination, or one of whose services uses it, vetoes; so does an established
 login from it. Approved beacons expire after 72 h.
 

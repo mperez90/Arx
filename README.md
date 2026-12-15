@@ -163,8 +163,8 @@ most; `arx --help` lists them all:
 
 If you want to hear from it, or decide from your phone, give it your own Telegram bot in `arx setup`: each alert
 says what happened, what Arx did and what it needs, with buttons. Anything that loosens protection takes a one-time
-code from an authenticator app: your security key never travels through a chat. It only makes outbound
-connections and opens no port. A signed webhook and the terminal can do everything the chat does.
+code from an authenticator app and is confirmed from somewhere else (the server, the console or `arx remote`): your
+security key never travels through a chat. It only makes outbound connections and opens no port. A signed webhook and the terminal can do everything the chat does.
 
 Output is in English; Arx also speaks Spanish. Pick it in `arx setup` or with `ARX_LANG=es`. On a
 terminal, user names are blue, commands yellow and paths green; `NO_COLOR=1` turns that off.

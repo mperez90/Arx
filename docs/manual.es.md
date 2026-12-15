@@ -223,23 +223,23 @@ subclave de firma, que también está arriba. dnf no tiene una caducidad como la
 (`skip_if_unavailable=1`): no se instala nada sin verificar, pero tampoco se para nada, así que ese aviso importa.
 
 Para ver de dónde viene Arx: `apt-cache policy arx`, o `rpm -q --qf '%{RSAHEADER:pgpsig}\n' arx` para la llave que
-firmó el paquete instalado. La llave de firma tiene una subclave por año, todas publicadas desde el principio. Con apt,
-el paquete `arx` renueva el llavero de arriba en una actualización que apt verificó con la llave que ya tienes. Con
-dnf, rpm en EL9, EL10 y Amazon Linux nunca aprende una subclave nueva ni una revocación de una llave importada, así
-que el servicio de Arx (si está instalado y en marcha: `sudo arx service install`) pone la llave de la base de rpm de
-acuerdo con la que trae el paquete, y vacía la caché de llaves de dnf del repositorio de Arx, cada 6 horas; `arx doctor` (la línea `repo_keys`) avisa si el llavero o la llave
-no son los de tu versión. `apt purge arx` y `dnf remove arx` quitan estos ficheros si llevan la cabecera del instalador
-(la misma que los del sitio).
+firmó el paquete instalado. La llave de firma tiene una subclave por año, todas publicadas desde el principio. Con
+apt, el paquete `arx` renueva el llavero de arriba en una actualización que apt verificó con la llave que ya tienes.
+Con dnf, rpm en EL9, EL10 y Amazon Linux nunca aprende una subclave nueva ni una revocación de una llave importada,
+así que el servicio de Arx (si está instalado y en marcha: `sudo arx service install`) pone la llave de la base de rpm
+de acuerdo con la que trae el paquete, y vacía la caché de llaves de dnf del repositorio de Arx, cada 6 horas; `arx
+doctor` (la línea `repo_keys`) avisa si el llavero o la llave no son los de tu versión. `apt purge arx` y `dnf remove
+arx` quitan estos ficheros si llevan la cabecera del instalador (la misma que los del sitio).
 
-**Los paquetes de tu sistema, comprobados contra lo que firmó tu distribución** (desde 0.1.2). Arx ya no se fía solo de
-las listas de sumas de dpkg ni de la base de rpm: comprueba cada paquete contra la cadena firmada
-de la distribución (InRelease → Packages → el `.deb`; en rpm, la firma de la cabecera instalada) con las llaves de los
+**Los paquetes de tu sistema, comprobados contra lo que firmó tu distribución** (desde 0.1.2). Arx ya no se fía solo
+de las listas de sumas de dpkg ni de la base de rpm: comprueba cada paquete contra la cadena firmada de la
+distribución (InRelease → Packages → el `.deb`; en rpm, la firma de la cabecera instalada) con las llaves de los
 repositorios que fijó al instalarse, y sella el resultado. Una lista de sumas cambiada sin transacción de paquetes, o un
 paquete que no es lo que la distribución firmó para su versión, es un aviso crítico; una llave nueva en los llaveros de
 apt (o importada a mano en rpm) que no trajo ningún paquete verificado, y las fuentes que aceptan paquetes sin firma, se
 avisan. Para verificar lo instalado antes de Arx puede bajar sus `.deb` de tu espejo (hasta 256 MiB al día).
-`arx doctor` → `packages`. Si está dada de alta la llave del mantenedor, Arx solo instala sobre sí una versión que él
-firmó con su llave de hardware (si no, hace falta el permiso de una cuenta, como para volver atrás).
+`arx doctor` → `packages`. Si está dada de alta una llave de publicación del mantenedor, Arx solo instala sobre sí una
+versión firmada con esa llave de hardware (si no, hace falta el permiso de una cuenta, como para volver atrás).
 
 **Un `arx.repo` de antes de 0.1.2** (el del sitio, que toma la llave del sitio: `gpgkey=https://…`)
 sigue fiándose de la llave que sirva el sitio, y no pasa a la llave nueva de forma fiable: en nuestras pruebas dnf se
@@ -1318,6 +1318,7 @@ Las claves:
 
 | Clave | Valores | Por defecto | Qué hace |
 |---|---|---|---|
+| `accounts.require_key` | true / false | false (true en una instalación nueva) | lo crítico pide a todas las cuentas la firma de una llave; una cuenta sin llave no hace nada crítico hasta que da de alta una (7.12) |
 | `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor y las IP internas van al modelo como marcadores |
 | `ai.critical_reserve` | 0–0.9 | 0.2 | parte de cada tope diario que solo pueden usar los incidentes críticos |
 | `ai.daily_calls` | 10–1000000 | 400 | el mismo tope duro en consultas al modelo al día |
@@ -1335,6 +1336,7 @@ Las claves:
 | `ai.steps_per_hour` | 1–10000 | 60 | como mucho estas consultas del operador IA por hora |
 | `autonomy.decide_after_s` | 0–3600 | 60 | segundos que Arx te espera antes de decidir solo sobre un proceso retenido |
 | `autonomy.mode` | autonomous / assisted | autonomous | una intrusión confirmada: se contiene en el acto (autonomous) o después de preguntarte (assisted) |
+| `channels.loosen` | confirm / code | confirm | lo que afloja, pedido desde Telegram o la consola: se confirma desde otro sitio (confirm) o basta el código del canal (code) |
 | `crowdsec.lapi` | texto | http://127.0.0.1:8080 | dirección de la API de CrowdSec cuyas decisiones aplica Arx |
 | `crowdsec.off` | true / false | false | dejar de aplicar las decisiones de CrowdSec (la clave sigue guardada) |
 | `crowdsec.poll_s` | 5–3600 | 10.0 | segundos entre dos lecturas de las decisiones de CrowdSec |
@@ -1345,14 +1347,23 @@ Las claves:
 | `flood.http_rps` | 2–100000 | 20 | umbral de la protección contra avalanchas: http_rps |
 | `flood.new_per_s` | 10–100000 | 100 | umbral de la protección contra avalanchas: new_per_s |
 | `flood.throttle_per_s` | 1–1000 | 5 | umbral de la protección contra avalanchas: throttle_per_s |
+| `kernel.guard` | enforce / observe / off | enforce | el núcleo niega hacerse root o tomar un grupo con una capacidad abusada a las sesiones de quien no administra y a los servicios (LSM bpf; 10.6) |
+| `kernel.strict` | true / false | false | con `kernel.guard` en enforce, negar también leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona a las sesiones de quien no administra |
 | `llm_daily_budget` | 0–10000 | 48 | como mucho, cuántas consultas de incidentes al modelo al día |
 | `llm_lock_min_confidence` | 0–100 | 70 | confianza que necesita el modelo para que Arx bloquee una cuenta por su juicio |
 | `llm_min_interval_s` | 0–3600 | 300 | lo nuevo dentro de estos segundos va al modelo en una sola consulta |
+| `load_balancers` | CIDR, CIDR… | — | redes de balanceadores o proxies: un escaneo que llega de ellas solo se avisa |
+| `log.public_anchor` | true / false | true | anclar la llave pública del sello del registro de incidentes en el relevo de la red de Arx (solo salen resúmenes; 11.10) |
+| `log_keep_compact_mb` | 0–65536 | 256 | MiB de ficheros compactados del registro de incidentes que se guardan (sus incidentes graves); 0 borra enteros los ficheros viejos |
+| `log_keep_files` | 1–240 | 12 | ficheros apartados del registro de incidentes que se guardan enteros |
 | `network.attest` | auto / off | auto | enviar la prueba firmada por la nube de esta instancia (nodo verificado) cuando la haya |
 | `network.max_reviews_day` | 0–100 | 10 | como mucho, cuántas revisiones al día para la red de Arx (como jurado) |
 | `network.share_samples` | off / elf / all | elf | qué muestras en cuarentena comparte un informe, cifradas, con sus jurados |
 | `observe_only` | true / false | false | modo de prueba: nada automático, ni siquiera lo inequívoco |
+| `pkgseal.snapshot` | true / false | false | comprobar las versiones de paquete que ya no guarda ningún índice firmado contra los archivos de la distribución (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), que ven entonces qué versiones tiene este servidor |
 | `ports.bind_trace` | on / off | on | ver en el núcleo qué programa abre cada puerto en escucha |
+| `protect.tpm_strict` | true / false | false | el núcleo niega el TPM a lo que no es Arx ni un usuario conocido del TPM; apagado, se avisa (11.16) |
+| `public_ports` | puerto, puerto… | — | puertos públicos: un escaneo nunca corta las conexiones nuevas hacia ellos (los que alcanzan muchas redes se descubren solos) |
 | `ransomware.canaries` | true / false | true | ficheros cebo que un cifrador encuentra primero |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | como mucho, cuántos directorios reciben un cebo |
 | `canaries.echo` | true / false | true | canarios con eco externo (11.1.1) |
@@ -1472,8 +1483,8 @@ en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotec
 núcleo niega abrir ese fichero a cualquier otro proceso y cada intento es un aviso crítico. Esa guarda está fijada en
 bpffs (`/sys/fs/bpf/arx-sec-…`) y sigue aunque el gate se pare. Un gate que vuelve recibe los secretos del guardián,
 que antes lo comprueba. Las dos unidades corren con `python3 -I -S` y sin `LD_PRELOAD` ni `PYTHON*` en su entorno.
-Donde el servidor tiene TPM2, el fichero va cifrado con una llave que sella el TPM, y la memoria del gate está
-bloqueada (nunca va al swap). `arx protect` dice el estado de todo esto.
+La memoria del gate está bloqueada (nunca va al swap), y donde el servidor tiene TPM2 el fichero va cifrado con una
+llave que sella el TPM. `arx protect` dice el estado de todo esto.
 
 Si el gate vuelve sin el guardián allí para responder por él (parado con tu ventana, caído o muerto), espera y Arx lo
 avisa. Para salir: reiniciar el servidor conserva todos los códigos; sin reiniciar, cada cuenta rehace el suyo con sus
@@ -2729,16 +2740,19 @@ servidor no sale nada), desde `https://telemetry.adsyslabs.com/vaccines/`:
   de publicar se retira.
 
 En todos los canales, **nunca se actúa contra una dirección que tu servidor tiene por legítima** (las suyas, sus
-pasarelas, una sesión SSH abierta, un origen desde el que iniciaste sesión), también si pasó a serlo después de
-llegar la vacuna. Una vacuna nunca cubre una red mayor que una /24 (IPv4) o una /48 (IPv6). Las reglas se comprueban
-en tu host en un proceso aparte con límite de CPU, y se rechaza la regla cuyo retroceso podría colgar a Arx (desde
-0.1.2, con un coste acotado a 1024). Cada regla tiene su tiempo: la que hace retroceder a las expresiones regulares
-de Python la responde un autómata de tiempo lineal que trae Arx (una pasada, sin retroceso), así que una regla lenta
-nunca tapa a las demás y el fichero recibe su veredicto de verdad. Un fichero que derrota a los dos, frente a una regla
-que va rápida con los programas de tu servidor, es «sospechoso» (está hecho para evadirla); una regla que también es
-lenta con tus ficheros normales deja de aplicarse en tu servidor (aviso medio). Lo que no alcanzó el tiempo de un
-barrido sigue en los siguientes. Si la maestra retira una llave delegada, la retirada viaja dentro de cada paquete de los
-canales delegados: llega a tu servidor en 15 a 30 minutos, no al día siguiente.
+pasarelas, una sesión SSH abierta, un origen desde el que iniciaste sesión), también si pasó a serlo después de llegar
+la vacuna. Una vacuna nunca cubre una red mayor que una /24 (IPv4) o una /48 (IPv6). Las reglas se comprueban en tu
+host en un proceso aparte con límite de CPU, y se rechaza la regla cuyo retroceso podría colgar a Arx (desde 0.1.2,
+con un coste acotado a 1024). Cada regla tiene su tiempo: la que hace retroceder a las expresiones regulares de Python
+la responde un autómata de tiempo lineal que trae Arx (una pasada, sin retroceso), así que una regla lenta nunca tapa
+a las demás y el fichero recibe su veredicto de verdad. Un fichero que derrota a los dos, frente a una regla que va
+rápida con los programas de tu servidor, es «sospechoso» (está hecho para evadirla); una regla que también es lenta
+con tus ficheros normales deja de aplicarse en tu servidor (aviso medio). Lo que no alcanzó el tiempo de un barrido
+sigue en los siguientes. Si la maestra retira una llave delegada o una vacuna, la retirada viaja por dos caminos
+independientes: dentro de cada paquete de los canales delegados, y en una lista que la maestra firma y publica en el
+relevo de la red de Arx, que tu host baja antes que los canales. Llega a tu servidor en 15 a 30 minutos, no al día
+siguiente. Esa lista caduca: desde que tu host ha visto una con caducidad, los canales delegados esperan a una lista
+vigente antes de aplicar nada (Arx te lo dice una vez).
 
 `"vaccines_decoy": false` en `/etc/arx/config.json` apaga el segundo; `"network": {"feed": false}`, el tercero;
 `"vaccines_enabled": false`, todos. Los canales se abren con la versión que lleva la clave pública de ASL.
@@ -2783,10 +2797,11 @@ acuerdo; la IA solo puede frenar. Un jurado para el que esa dirección exacta es
 antes de sellar su línea base, al menos 7 días antes del caso, y nunca marcado, la veta: el caso pasa a una persona.
 
 **Publicación.** La autoridad de la red (la lleva ASL) lo vuelve a comprobar todo (firmas, sorteo, recuento, una lista
-de «nunca bloquear») y firma el canal de la red; tu host vuelve a contar los votos firmados antes de aplicar. Mientras
-la red sea pequeña (menos de 200 elegibles o de 15 proveedores), una persona de ASL revisa lo que aprobó un jurado
-antes de publicarlo. La red publica lo que los pares confirman con sus propias pruebas; de una dirección que solo ha
-visto tu servidor, tu host te protege como siempre.
+de «nunca bloquear») y firma el canal de la red; el relevo solo acepta votos sobre paneles que la autoridad firmó con
+una llave que delega la maestra, y tu host vuelve a contar los votos firmados antes de aplicar. Mientras la red sea
+pequeña (menos de 200 elegibles o de 15 proveedores), una persona de ASL revisa lo que aprobó un jurado antes de
+publicarlo. La red publica lo que los pares confirman con sus propias pruebas; de una dirección que solo ha visto tu
+servidor, tu host te protege como siempre.
 
 **Muestras.** `share_samples`: `"elf"` (por defecto: solo binarios ELF de la cuarentena de esa intrusión que tu
 sandbox da por maliciosos), `"all"` (también scripts; un script puede llevar tus credenciales) u `"off"`. Como mucho
@@ -2826,11 +2841,14 @@ otro sitio se rechaza).
 pruebas) puede volverse un informe de tipo `beacon` que solo lleva la IP, el puerto, el periodo, los latidos y las
 pruebas; nunca de un contenedor ni hacia una dirección de CDN (lo comprueban también la autoridad, los jurados y el
 receptor de vacunas). La autoridad solo abre el caso cuando hosts con la antigüedad de un jurado informan del mismo IP
-y puerto con un periodo compatible en 72 h, desde tres sistemas autónomos distintos. Esos informantes y sus redes nunca
-son jurados de ese caso. Cada jurado vuelve a comprobar los informes firmados y mira su propio host: hace falta que al
-menos dos jurados vean ellos mismos el latido, y su voto lleva las estadísticas de su propia serie (periodo, latidos,
-regularidad), que tienen que tener sentido y casar con el periodo del caso. Un jurado que aprendió o aceptó ese destino,
-o que lo usa un servicio suyo, veta; también si de él llega un acceso establecido. Lo aprobado caduca a las 72 h.
+y puerto con un periodo compatible en 72 h, desde tres sistemas autónomos distintos. Esos informantes y sus redes
+nunca son jurados de ese caso. Cada jurado vuelve a comprobar los informes firmados y mira su propio host: hace falta
+que al menos dos jurados vean ellos mismos el latido, y su voto lleva su propia serie, de la que cada receptor
+recalcula las estadísticas (periodo, latidos, regularidad); tienen que tener sentido y casar con el periodo del caso.
+La serie va comprometida de antemano: cada latido de un host a la red lleva un resumen con sal de las series que ve, y
+un voto solo cuenta con una serie comprometida antes de que existiera el caso. Un jurado que aprendió o aceptó ese
+destino, o que lo usa un servicio suyo, veta; también si de él llega un acceso establecido. Lo aprobado caduca a las
+72 h.
 
 ### 11.5 `arx proposals`
 
