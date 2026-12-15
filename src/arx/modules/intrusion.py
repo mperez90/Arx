@@ -882,12 +882,21 @@ def _cut_c2(user: str, actor: dict, extra: list | None = None) -> list[str]:
     window = min(since, time.time() - netnew.KEEP_S)   # revisión S5: lo que otra cuenta usó en todo lo que se recuerda
     service = privilege(user) == "service"
     usual = []
-    out, seen = [], set()
+    out, seen, pairs = [], set(), []
     for ip, port in seen_by_kernel:
         ip = selfnet.canon(ip)
-        if ip is None or (ip, port) in seen or port in C2_SKIP_PORTS or len(seen) >= C2_MAX:
+        if ip is None or (ip, port) in seen or port in C2_SKIP_PORTS:
             continue
         seen.add((ip, port))
+        pairs.append((ip, port, (ip, port) in evidence or _vaccinated(ip)))
+    # verificación final A: primero lo que tiene prueba de C2 (la reverse shell, el pool, lo vacunado), y el tope cuenta
+    # solo los intentos de corte: dieciséis pares cualesquiera (o privados, o compartidos) ya no dejan el C2 probado sin
+    # procesar
+    pairs.sort(key=lambda p: not p[2])
+    attempts = 0
+    for ip, port, proven in pairs:
+        if attempts >= C2_MAX:
+            break
         if not ipaddress.ip_address(ip).is_global or netnew.shared(ip, port, uid, window):
             continue   # lo que también usa otra cuenta (un espejo, un DNS) ni se intenta; cut_c2 mira además los sockets
         # sin plazo solo un C2 con pruebas: el canal de una reverse shell, el pool de un minero, un C2 conocido o una
@@ -895,12 +904,12 @@ def _cut_c2(user: str, actor: dict, extra: list | None = None) -> list[str]:
         # (verificación S-S5). Lo demás que vio el kernel se corta con plazo, y nunca lo que la cuenta ya usaba antes
         # de la primera señal (su SMTP, su pasarela de pago, su S3); en una cuenta de servicio, solo si lo tiene un
         # proceso del propio actor (verificación O-N2)
-        proven = (ip, port) in evidence or _vaccinated(ip)
         if not proven:
             first = netnew.first_seen(uid, ip, port)
             if (first is not None and first < since) or (service and not response.flow_of_actor(ip, port, actor_pids)):
                 usual.append((ip, port))
                 continue
+        attempts += 1
         done = response.cut_c2(ip, port, user, ttl_min=None if proven else C2_OBSERVED_TTL_MIN, uid=uid,
                                since=since, pids=actor_pids, proven=proven)
         if done:

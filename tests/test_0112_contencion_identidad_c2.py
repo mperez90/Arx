@@ -245,6 +245,21 @@ class OnlyProvenC2HasNoTimeLimit(Kernel):
             intrusion._cut_c2(ME.pw_name, actor)                                # un proceso suyo sí: un día
         self.assertIn(("c2_out4", "45.9.148.26 . 443"), self.kernel)
 
+    def test_the_proven_c2_goes_first_and_only_real_cut_attempts_count(self):
+        """Verificación final A: los destinos de las señales iban al final y el tope (C2_MAX) contaba también lo
+        privado o compartido. Con dieciséis pares cualesquiera, el pool del minero ni se procesaba."""
+        now = time.time()
+        for i in range(20):
+            netnew.remember(ME.pw_uid, f"10.9.0.{i + 1}", 443, now)              # privadas: ni se intentan
+        for i in range(20):
+            netnew.remember(ME.pw_uid, f"45.9.149.{i + 1}", 443, now)            # públicas, nuevas con el ataque
+        pool = {"at": response._now().isoformat(), "finding": {"kind": "cryptominer",
+                                                                "target": {"ip": "91.92.93.95", "port": 3333}}}
+        intrusion._cut_c2(ME.pw_name, self.actor([pool]))
+        blocks = response._load_blocks()
+        self.assertEqual([b.get("decision") for b in blocks if b["revert"]["ip"] == "91.92.93.95"], ["pending"])
+        self.assertEqual(len(blocks), intrusion.C2_MAX)                           # el tope cuenta cortes, no pares
+
     def test_shared_looks_at_everything_remembered_not_only_since_the_first_signal(self):
         now = time.time()
         netnew.remember(ME.pw_uid, MIRROR, 443, now)
