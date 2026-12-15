@@ -781,6 +781,7 @@ class KernelPrograms(unittest.TestCase):
            "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8, "group_leader": 1440,
            "start_boottime": 1728, "d_name": 32, "d_parent": 24, "qstr_name": 8, "i_uid": 4,
            "mm": 2152, "exe_file": 952, "i_sb": 40, "s_dev": 16,
+           "ctime_sec": 120, "ctime_nsec": 128, "ctime_nsec_w": 4,   # 0.1.2 · lim-kernel (L1-7): clave con ctime
            "cred_user_ns": 136, "ns_level": 200, "cred_group_info": 152, "gi_ngroups": 4, "gi_gid": 8,
            "sk_peer_cred": 600,
            "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
@@ -943,7 +944,8 @@ class KernelPrograms(unittest.TestCase):
         caps = {true: v2}
         keys = kguard.fcap_keys([true, "relative", os.path.realpath(__file__)],
                                 getxattr=lambda p, name: caps.get(p, dac), mountinfo="")
-        self.assertEqual({k[0] for k in keys}, {st.st_ino})               # el de la prueba no es de root: fuera
+        # 0.1.2 · lim-kernel (L1-7): la clave es kshield.exe_key (inodo, s_dev, ctime)
+        self.assertEqual({struct.unpack_from("<Q", k)[0] for k in keys}, {st.st_ino})   # el de la prueba: fuera
         self.assertEqual(kguard.fcap_keys([true], getxattr=lambda p, name: dac), set())
 
     def test_disk_tools_and_package_transactions(self):

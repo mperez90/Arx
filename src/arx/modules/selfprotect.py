@@ -323,8 +323,14 @@ class Keeper:
             self.maps = None
             return None
         try:   # O7: las fcaps de la vez anterior, desde el minuto 0 (cada fichero se comprueba otra vez aquí)
-            self.fcap_paths = [p for p in (config.read_json(config.state_dir() / FCAPS_STATE, {}) or {}).get("paths")
-                               or [] if isinstance(p, str)][:kguard.FCAPS_MAX]
+            saved = config.read_json(config.state_dir() / FCAPS_STATE, None)
+            self.fcap_paths = [p for p in (saved or {}).get("paths") or [] if isinstance(p, str)][:kguard.FCAPS_MAX]
+            if saved is None:
+                # 0.1.2 · lim-kernel (L1-7): el primer arranque (aún sin barrido del guardián) ya no deja el mapa vacío:
+                # las capacidades que root dejó en los directorios del sistema antes de instalar Arx, las mismas que la
+                # base aprendería. El guardián las sustituye por las comprobadas contra su paquete en cuanto barre
+                from arx.modules import kcover, procid
+                self.fcap_paths = [p for p in kcover._walk_caps() if procid.trusted_file(p) is not None]
             self.maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
         except (OSError, ValueError, AttributeError):
             self.fcap_paths = []
@@ -535,9 +541,10 @@ class Keeper:
                     at["accounts"] = now
                     from arx.modules import kcover
                     sig = kcover.pkgdb_signature()
-                    if sig != at.get("pkgdb") and getattr(self, "fcap_paths", None):
+                    if getattr(self, "fcap_paths", None):
                         # O7: al terminar una transacción de dpkg/rpm, el inodo nuevo de cada fcap entra ya, no a los
-                        # 60-90 s del barrido del guardián
+                        # 60-90 s del barrido del guardián. L1-7: cada segundo (la clave lleva el ctime: un chmod o un
+                        # enlace de root la cambia y, comprobada otra vez la capacidad, vuelve a valer al momento)
                         maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
                     at["pkgdb"] = sig
                     admins_, nonadmins, changed = self.accounts.refresh()

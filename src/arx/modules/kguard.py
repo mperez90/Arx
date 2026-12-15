@@ -196,7 +196,7 @@ AG_TMP, AG_NAME, AG_PARENT = -144, -168, -176      # punteros y nombres del agen
 FK = -192                                          # la clave (inodo, dispositivo) del ejecutable (bloque 7)
 GB, MN, MO = -320, -328, -336                      # grupos leídos (32 × 4 bytes) y las máscaras nueva y vieja
 GROUPS_MAX = 32
-FCAP_FIELDS = ("mm", "exe_file", "f_inode", "i_ino", "i_sb", "s_dev")
+FCAP_FIELDS = ("mm", "exe_file", "f_inode", "i_ino", "i_sb", "s_dev", "ctime_sec", "ctime_nsec")
 DEC_ALLOW, DEC_DENY, DEC_FCAP = 0, 1, 2
 # lo que escribe el filtro de cada gancho (el resto se pone a cero DESPUÉS del filtro: en cada file_open del sistema que
 # no interesa no se paga; revisión de operación O13)
@@ -580,18 +580,17 @@ def _fcap_exempt(off: dict, fds: dict) -> list:
     apunta como DEC_FCAP y lo juzga privwatch (que ya lo da por justificado). Se reconoce por el inodo y el dispositivo
     de su ejecutable (current->mm->exe_file->f_inode), que el gate pone en el mapa `fcaps` tras comprobar él mismo la
     capacidad en el fichero; reescribirlo le quita la capacidad, y otro fichero es otro inodo. Sin los campos o sin el
-    mapa, nada (se niega como hasta ahora)."""
+    mapa, nada (se niega como hasta ahora).
+
+    0.1.2 · lim-kernel (L1-7): la clave es la de kshield.exe_key, (inodo, s_dev, ctime): en btrfs los subvolúmenes
+    comparten s_dev y cada uno numera sus inodos desde 256, así que otro fichero con el mismo número en otro subvolumen
+    heredaba la exención; el ctime (nanosegundos del último cambio de metadatos: el propio setcap lo pone) los separa, y
+    cualquier retoque de root (chmod, un enlace, otro setcap) la invalida hasta que el gate la vuelva a comprobar."""
     if "fcaps" not in fds or any(off.get(f) is None for f in FCAP_FIELDS):
         return []
     return [
-        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "nofcap"),
-        b.ldx_dw(1, 0, off["mm"]), ("jeq_imm", 1, 0, "nofcap"),
-        b.ldx_dw(1, 1, off["exe_file"]), ("jeq_imm", 1, 0, "nofcap"),
-        b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, "nofcap"),
-        b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, FK),
-        b.ldx_dw(1, 1, off["i_sb"]), ("jeq_imm", 1, 0, "nofcap"),
-        b.ldx_w(2, 1, off["s_dev"]), b.stx_dw(10, 2, FK + 8),
-        b.ld_map_fd(1, fds["fcaps"]), b.mov_reg(2, 10), b.add_imm(2, FK), b.call(b.HELPER_MAP_LOOKUP),
+        *_ks.exe_key(off, _ks.EK, "nofcap"),
+        b.ld_map_fd(1, fds["fcaps"]), b.mov_reg(2, 10), b.add_imm(2, _ks.EK), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "nofcap"),
         b.mov_imm(7, DEC_FCAP), ("ja", "record"),
         "nofcap",
@@ -685,7 +684,7 @@ def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
     return dev
 
 
-def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[tuple[int, int]]:
+def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
     """Las claves del mapa `fcaps`, comprobadas aquí (en el gate) y no creídas: ruta absoluta, fichero regular de root
     que ni el grupo ni otros pueden escribir, y con cap_setuid o cap_setgid en su atributo ahora mismo."""
     getxattr = getxattr or getattr(os, "getxattr", None)
@@ -703,9 +702,9 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[tuple[i
                 continue
         except OSError:
             continue
-        dev = sb_dev(os.path.realpath(p), mountinfo)
-        if dev is not None:
-            out.add((st.st_ino, dev))
+        key = _ks.exe_key_of(p, mountinfo)   # L1-7: (inodo, s_dev, ctime), la misma que calcula el núcleo
+        if key is not None:
+            out.add(key)
     return out
 
 
@@ -722,7 +721,7 @@ class SessionMaps:
             self.admins_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_admins")
             self.sessions_fd = self._map(8, 4, 1024, b"arx_kc_sess")
             self.slices_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_slices")
-            self.fcaps_fd = self._map(16, 4, FCAPS_MAX, b"arx_kc_fcaps")
+            self.fcaps_fd = self._map(24, 4, FCAPS_MAX, b"arx_kc_fcaps")   # L1-7: kshield.exe_key
         except BaseException:
             self.close()
             raise
@@ -743,12 +742,13 @@ class SessionMaps:
                 "sessions": self.sessions_fd, "fcaps": self.fcaps_fd, "slices": self.slices_fd}
 
     def set_fcaps(self, keys) -> None:
-        """(inodo, dispositivo del núcleo) de los programas con capacidades de fichero aprendidas (bloque 7)."""
-        want = {(int(i), int(d)) for i, d in list(keys)[:FCAPS_MAX]}
+        """Las claves (kshield.exe_key: inodo, s_dev y ctime) de los programas con capacidades de fichero aprendidas
+        (bloque 7, L1-7)."""
+        want = {bytes(k) for k in list(keys)[:FCAPS_MAX] if isinstance(k, (bytes, bytearray)) and len(k) == 24}
         for k in self.fcaps - want:
-            b.map_delete(self.fcaps_fd, struct.pack("<QQ", *k))
+            b.map_delete(self.fcaps_fd, k)
         for k in want - self.fcaps:
-            b.map_update(self.fcaps_fd, struct.pack("<QQ", *k), struct.pack("<I", 1))
+            b.map_update(self.fcaps_fd, k, struct.pack("<I", 1))
         self.fcaps = want
 
     def set_slices(self, slices: dict[int, int]) -> None:

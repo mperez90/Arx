@@ -101,6 +101,13 @@ class Programs(unittest.TestCase):
     def test_agent_recognised_by_its_listener(self):
         self.assertIn(FDS["agents"], maps_loaded(kguard.program("agent", OFF, FDS)))
 
+    def test_fcap_key_carries_the_ctime(self):
+        """L1-7: la exención de fcaps usa la clave de 24 bytes (inodo, s_dev, ctime)."""
+        code = kguard.program("setuid", OFF, FDS)
+        self.assertIn(FDS["fcaps"], maps_loaded(code))
+        off = {k: v for k, v in OFF.items() if k != "ctime_sec"}
+        self.assertNotIn(FDS["fcaps"], maps_loaded(kguard.program("setuid", off, FDS)))
+
     def test_dynamic_kind_and_policy(self):
         """El tipo de registro y la decisión por clase de kshield salen de la pila (DK y P), no de una constante."""
         code = kguard.program("memopen", OFF, FDS)
@@ -319,3 +326,24 @@ class GateOps(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+class FileCapabilities(unittest.TestCase):
+    """L1-7: el primer arranque, sin barrido aún, ya no deja vacío el mapa de fcaps."""
+
+    def test_minute_zero_without_saved_state(self):
+        from arx.modules import kcover
+        k = selfprotect.Keeper({})
+        maps = mock.Mock()
+        with mock.patch.object(selfprotect, "config") as cfg, \
+                mock.patch("arx.modules.bpflsm.available", return_value=(True, "")), \
+                mock.patch.object(kguard, "SessionMaps", return_value=maps), \
+                mock.patch.object(kguard, "Accounts"), \
+                mock.patch.object(kcover, "_walk_caps", return_value=["/usr/libexec/sssd/selinux_child"]), \
+                mock.patch.object(procid, "trusted_file", return_value=object()), \
+                mock.patch.object(kguard, "fcap_keys", return_value={b"k" * 24}) as keys, \
+                mock.patch.object(k, "_start_fast"):
+            cfg.read_json.return_value = None
+            cfg.state_dir.return_value = __import__("pathlib").Path(_TMP)
+            self.assertIs(k._session_maps(), maps)
+        keys.assert_called_with(["/usr/libexec/sssd/selinux_child"])
+        maps.set_fcaps.assert_called_with({b"k" * 24})
