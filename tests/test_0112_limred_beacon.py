@@ -225,6 +225,31 @@ class PersistentFlows(unittest.TestCase):
         self.assertEqual(struct.unpack_from("=I", req, 0)[0], len(req))
         self.assertTrue(req.endswith(bc))
 
+    def test_a_persistent_c2_inside_a_container_network_namespace(self):
+        start = NOW - 8 * 3600
+        segs = 0
+        beats = set(jittered(4, 0.6, 8, random.Random(45)))
+        for minute in range(8 * 60 + 1):
+            segs += 2 if minute in beats else 0
+            s = {"cookie": 77, "uid": 0, "dst": C2, "dport": 443, "sport": 41000, "inode": 9, "mark": 0,
+                 "data_segs_out": segs, "bytes_acked": segs * 200, "netns": "net:[4026532700]", "ns_pid": 3100}
+            flowwatch.note([s], start + minute * 60, listening={80})
+        found, _l = flowwatch.analyze(False, now=NOW, force=True,
+                                      owner=lambda f: ("image:docker.io/evil", "container image evil", None, None))
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0]["sev"], "med")        # su DNS no se ve: nunca «IP sin DNS» por eso
+        self.assertIn("container", found[0]["detail"])
+
+    def test_the_container_namespaces_to_sample(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        for pid, ns in ((1, "net:[1]"), (10, "net:[1]"), (20, "net:[2]"), (21, "net:[2]"), (30, "net:[3]")):
+            os.makedirs(os.path.join(root, str(pid), "ns"))
+            os.symlink(ns, os.path.join(root, str(pid), "ns", "net"))
+        got = flowwatch.netns_targets(root)
+        self.assertEqual(sorted(got), ["net:[2]", "net:[3]"])
+        self.assertEqual(len(flowwatch.netns_targets(root, limit=1)), 1)
+
     def test_quic_rules_and_flows(self):
         text = flowwatch.rules_text("")
         self.assertIn("udp dport 443 ct direction original", text)

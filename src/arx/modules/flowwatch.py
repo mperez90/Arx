@@ -190,12 +190,12 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
         if s.get("mark") == selfnet.OWN_MARK or s.get("sport") in listening or _skip(s["dst"], s["dport"]):
             continue
         entries.append((("tcp", s["cookie"], s["uid"]), s["uid"], s["dst"], s["dport"], s.get("inode"),
-                        s.get("data_segs_out"), s.get("bytes_acked")))
+                        s.get("data_segs_out"), s.get("bytes_acked"), s.get("netns"), s.get("ns_pid")))
     for uid, dst, port, packets in quic or ():
         if not _skip(dst, port):
-            entries.append((("udp", uid, dst, port), uid, dst, port, None, packets, None))
+            entries.append((("udp", uid, dst, port), uid, dst, port, None, packets, None, None, None))
     with _lock:
-        for key, uid, dst, port, inode, segs, nbytes in entries:
+        for key, uid, dst, port, inode, segs, nbytes, netns, ns_pid in entries:
             seen.add(key)
             f = _flows.get(key)
             if f is None:
@@ -203,7 +203,8 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                     for k in sorted(_flows, key=lambda k: _flows[k]["seen"])[:FLOWS_MAX // 8]:
                         _flows.pop(k, None)
                 _flows[key] = {"uid": uid, "dst": dst, "port": port, "inode": inode, "first": now, "seen": now,
-                               "segs": segs, "bytes": nbytes, "m": array("I"), "b": array("f")}
+                               "segs": segs, "bytes": nbytes, "m": array("I"), "b": array("f"),
+                               **({"netns": netns, "ns_pid": ns_pid} if netns else {})}
                 continue
             f["seen"] = now
             if segs is None or f["segs"] is None or segs < f["segs"]:
@@ -259,6 +260,12 @@ def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple
         user = pwd.getpwuid(int(f["uid"])).pw_name
     except (KeyError, ValueError):
         user = str(f["uid"])
+    if path is None and f.get("ns_pid"):   # el dueño no se encontró: el cgroup del proceso del contenedor
+        try:
+            with open(f"{proc}/{int(f['ns_pid'])}/cgroup", encoding="utf-8", errors="replace") as fh:
+                path = fh.read(4096).splitlines()[-1].split("::", 1)[-1].strip("/")
+        except (OSError, IndexError, ValueError):
+            path = None
     who, label = imds.principal({"uid": f["uid"], "via": "host"}, path, image_of)
     return who, label, user, pid
 
@@ -311,9 +318,11 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         who, label, user, pid = (owner or (lambda fl: _who(fl, cgroup_path, image_of)))(f)
         if who.startswith("unit:") or _ssh_client(pid):
             continue
-        r = {**r, "group": "flow", "ip": f["dst"], "literal": beacon._resolved(f["dst"]) is False,
+        # en un contenedor con su red, su DNS no se ve (sale por FORWARD): «nadie la resolvió» no vale ahí
+        literal = not f.get("netns") and beacon._resolved(f["dst"]) is False
+        r = {**r, "group": "flow", "ip": f["dst"], "literal": literal,
              "shown": f"{f['dst']} ({'QUIC' if key[0] == 'udp' else 'TCP'}, "
-                      f"{int((now - f['first']) // 60)} min)"}
+                      f"{int((now - f['first']) // 60)} min{', container' if f.get('netns') else ''})"}
         res = beacon._finding(learning, known, told, now, ("out", f["uid"], None, f["dst"], f["port"]), who, label,
                               user, f["dst"], f["port"], r)
         if res == "learn":
@@ -357,9 +366,67 @@ def read_quic() -> list[tuple[int, str, int, int]]:
     return out
 
 
+# 0.1.2 · lim-red (L2-1): los contenedores con su propia red. Sus sockets no están en el espacio de red del host: un C2
+# por una conexión persistente desde dentro de uno no dejaba serie. sock_diag responde por el espacio de red del socket
+# netlink que pregunta, y ese espacio es el del HILO que lo crea: un hilo propio entra en el espacio de red del
+# contenedor (setns, CLONE_NEWNET: solo afecta a ese hilo), abre ahí el socket, vuelca (con el mismo filtro de puerto
+# efímero, que en ese hilo lee el rango del contenedor) y termina. Acotado: NETNS_MAX espacios por muestreo.
+CLONE_NEWNET = 0x40000000
+NETNS_MAX = 64
+
+
+def netns_targets(proc: str = "/proc", limit: int = NETNS_MAX) -> dict[str, int]:
+    """{espacio de red: un pid que vive en él} de los que no son el del host."""
+    try:
+        host = os.readlink(f"{proc}/1/ns/net")
+        names = [n for n in os.listdir(proc) if n.isdigit()]
+    except OSError:
+        return {}
+    out: dict[str, int] = {}
+    for name in names:
+        try:
+            ns = os.readlink(f"{proc}/{name}/ns/net")
+        except OSError:
+            continue
+        if ns != host and ns not in out:
+            out[ns] = int(name)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def dump_tcp_in(pid: int, timeout: float = 5.0) -> list[dict] | None:
+    """El volcado de salida dentro del espacio de red de `pid`, desde un hilo que entra en él."""
+    import ctypes
+    got: dict = {}
+
+    def worker() -> None:
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fd = os.open(f"/proc/{int(pid)}/ns/net", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                if libc.setns(fd, CLONE_NEWNET) != 0:
+                    got["v"] = None
+                    return
+            finally:
+                os.close(fd)
+            got["v"] = dump_tcp(outbound_only=True)
+        except Exception:  # noqa: BLE001 - un espacio que desaparece a mitad no para el muestreo
+            got["v"] = None
+    t = threading.Thread(target=worker, name="arx-flow-netns", daemon=True)
+    t.start()
+    t.join(timeout)
+    return got.get("v")
+
+
 def sample(now: float | None = None) -> int:
     """Un muestreo completo (lo llama el hilo de la cobertura de red cada minuto)."""
     socks = dump_tcp(outbound_only=True)   # lo de entrada (los clientes de la web) ni se vuelca
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        for ns, pid in netns_targets().items():
+            for x in dump_tcp_in(pid) or []:
+                x.update(netns=ns, ns_pid=pid)
+                socks = (socks or []) + [x]
     quic = []
     try:
         quic = read_quic()
