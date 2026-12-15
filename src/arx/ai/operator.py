@@ -196,11 +196,14 @@ def _request(d: dossier.Dossier, left: int, anon: priv.Anonymizer, fence: str | 
 def _trusted_key(bfp: str, d: dossier.Dossier) -> str:
     """Lo que tiene que seguir igual para reutilizar un veredicto: la huella y los hechos de fiar (sin los de Arx,
     que cambian solos)."""
+    # verificación final: también lo de Arx que PRUEBA algo (que auditd esté ciego, una historia confirmada): si cambia,
+    # cambia la certeza, y lo juzgado sin ello no se reutiliza
     parts = sorted(f"{f['name']}={json.dumps(f['value'], sort_keys=True, default=str)}"
-                   for f in d.facts if f["trust"] not in (dossier.ATTACKER, "arx"))
-    # «v2» (0.1.2): la certeza guardada con el veredicto se calcula de otra forma (02-H3); al actualizar, lo juzgado
+                   for f in d.facts if f["trust"] != dossier.ATTACKER and not f.get("meta")
+                   and (f["trust"] != "arx" or ver.judge_fact(f["name"], f["value"])[1] != 0))
+    # «v3» (0.1.2): la certeza guardada con el veredicto se calcula de otra forma (02-H3); al actualizar, lo juzgado
     # con la certeza de antes no se reutiliza (revisor de operación: 24 h con la certeza vieja)
-    return hashlib.sha256(("v2\n" + bfp + "\n" + "\n".join(parts)).encode()).hexdigest()[:20]
+    return hashlib.sha256(("v3\n" + bfp + "\n" + "\n".join(parts)).encode()).hexdigest()[:20]
 
 
 def _cache_path():
@@ -318,6 +321,31 @@ def _login_extra(lead: dict, base: dict | None) -> dict:
     return out
 
 
+BLIND_KINDS = ("audit_blind", "sensor_loss")
+BLIND_LIVE_S = 3600   # «vivo»: visto en la última hora (esos hallazgos salen en cada barrido mientras dura)
+
+
+def _blinded(now: float | None = None) -> str | None:
+    """El audit_blind o sensor_loss vivo, si lo hay (verificación final): entonces la falta de autoría es prueba."""
+    from datetime import datetime
+    from arx.modules import response
+    now = time.time() if now is None else now
+    try:
+        found = response.load_findings() or {}
+    except Exception:  # noqa: BLE001
+        return None
+    for e in found.values():
+        if not isinstance(e, dict) or e.get("kind") not in BLIND_KINDS or e.get("gone_at"):
+            continue
+        try:
+            last = datetime.fromisoformat(str(e.get("last_seen"))).timestamp()
+        except ValueError:
+            continue
+        if 0 <= now - last <= BLIND_LIVE_S:
+            return str(e["kind"])
+    return None
+
+
 def _author_extra(lead: dict, base: dict | None) -> dict:
     """Tercera ronda (C-4): en un cambio de integridad, quién lo escribió (auditd, sshd y la base), lo mismo que ya
     calcula `pendings.provenance` para aceptar un cambio: el programa, la cuenta y la sesión, si la cuenta está en una
@@ -327,9 +355,14 @@ def _author_extra(lead: dict, base: dict | None) -> dict:
     if str(lead.get("kind") or "") not in pendings.ACCEPTABLE:
         return {}
     try:
-        return dict(pendings.provenance(lead, base, login_of=pendings.session_login).get("facts") or {})
+        facts = dict(pendings.provenance(lead, base, login_of=pendings.session_login).get("facts") or {})
     except Exception:  # noqa: BLE001 - sin autoría, el expediente sigue sin ella
-        return {}
+        facts = {}
+    # verificación final: sin autoría, el cambio crítico escala; pero si auditd está ciego (o se perdió un sensor), al
+    # atacante le bastaría con cegarlo primero para que nunca se restaurase solo. Entonces la falta de autoría es prueba
+    if "author.program" not in facts and (blind := _blinded()):
+        facts["author.unknown_while_blind"] = (blind, "arx")
+    return facts
 
 
 # Lo que la capa determinista ya resolvió del todo: una fuerza bruta, un escaneo o una IP de mala reputación con su

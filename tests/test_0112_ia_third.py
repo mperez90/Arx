@@ -864,5 +864,49 @@ class FinalFencedTags(_State):
         _closed_once(self, content, "guard", system=redact.fenced(guard.SYSTEM_PROMPT, fence))
 
 
+
+class FinalBlindAuthorship(_State):
+    """Verificación final: sin autoría, un cambio crítico de integridad escala; si el atacante ciega auditd primero, no
+    se restauraría nunca solo. Con un audit_blind o un sensor_loss vivo, la falta de autoría es prueba (author)."""
+
+    SD = {"kind": "integrity", "sev": "crit", "detail": "/etc/sudoers.d/x: nueva línea NOPASSWD", "set": "integrity",
+          "target": {"file": "sudoers_d", "path": "/etc/sudoers.d/x"}, "item": "/etc/sudoers.d/x"}
+
+    def judged(self):
+        from arx.modules import sensors
+        eng = FakeEng([lambda msgs: final("threat", 90, "restore", evidence=[
+            f["id"] for f in __import__("json").loads(
+                msgs[-1]["content"].split(">\n", 1)[1].rsplit("\n</telemetry", 1)[0])["facts"]])])
+        with mock.patch.object(sensors, "authors_of", lambda path, since=None: []):
+            return operator.judge({"lead": (self.SD, {"fp": "ce" * 5}), "members": [(self.SD, {"fp": "ce" * 5})],
+                                   "title": "t", "sev": "crit"}, {"sets": {"integrity": {}}}, {"ai": {"shadow": False}},
+                                  eng_factory=lambda r: eng), eng
+
+    def blind(self, kind, minutes_ago):
+        from datetime import datetime, timedelta, timezone
+        seen = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+        config.write_json(response._findings_path(), {"b" * 64: {"kind": kind, "first_seen": seen,
+                                                                 "last_seen": seen, "seen": 3}})
+
+    def test_without_authorship_and_without_blinding_it_escalates(self):
+        j, _eng = self.judged()
+        self.assertEqual(j["decided"], "escalate", j)
+
+    def test_with_auditd_blinded_the_missing_authorship_is_proof(self):
+        for kind in ("audit_blind", "sensor_loss"):
+            self.blind(kind, 5)
+            operator._cache.clear() if hasattr(operator, "_cache") else None
+            j, eng = self.judged()
+            self.assertIn("author.unknown_while_blind", eng.calls[0][-1]["content"], kind)
+            self.assertIn("author", j["certainty_parts"]["families"], kind)
+            self.assertEqual(j["decided"], "restore", (kind, j["certainty"]))
+
+    def test_an_old_blinding_does_not_count(self):
+        self.blind("audit_blind", 24 * 60)
+        j, eng = self.judged()
+        self.assertNotIn("author.unknown_while_blind", eng.calls[0][-1]["content"])
+        self.assertEqual(j["decided"], "escalate")
+
+
 if __name__ == "__main__":
     unittest.main()

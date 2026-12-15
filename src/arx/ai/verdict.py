@@ -133,6 +133,8 @@ _RULES: tuple = tuple((re.compile(rx), fam, fn) for rx, fam, fn in (
     (r"^author\.login_known_origin$", "author", lambda v: -1 if v is True or v == "console" else 1 if v is False
      else 0),
     (r"^(?:author\.account_in_an_intrusion|change\.names_an_account_in_an_intrusion)$", "author", _bool_dir(1)),
+    # verificación final: nadie vio quién lo escribió MIENTRAS auditd estaba ciego (audit_blind, sensor_loss vivos)
+    (r"^author\.unknown_while_blind$", "author", lambda v: 1 if _flag(v) else 0),
 ))
 _PROC_EVIDENCE = ("harm", "sensor", "provenance", "content", "network", "baseline", "history", "story")
 _NET_EVIDENCE = ("harm", "sensor", "baseline", "history", "story")
