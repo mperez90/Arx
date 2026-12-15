@@ -1433,12 +1433,15 @@ class Authority:
         last = self.store.meta("canary_dns") or {}
         if now - int(last.get("polled") or 0) < CANARY_DNS_EVERY_S:
             return 0
-        since = last.get("since") or _iso(now - HOUR)
+        # el cursor, en segundos; a GraphQL va en RFC 3339 con «Z», y lo que vuelve se lee también en Python 3.10
+        # (fromisoformat no admite la «Z» hasta la 3.11: en la CI de 3.10 ningún eco DNS pasaba)
+        since = int(last["since"]) if _int(last.get("since"), 0, 2**40) else now - HOUR
         query = ("query($zone: String!, $since: Time!, $suffix: String!) { viewer { zones(filter: {zoneTag: $zone}) { "
                  "dnsAnalyticsAdaptive(limit: 1000, filter: {datetime_gt: $since, queryName_like: $suffix}, "
                  "orderBy: [datetime_ASC]) { datetime queryName queryType coloName } } } }")
         answer = json.loads(self.cf_post(CF_GRAPHQL, json.dumps({"query": query, "variables": {
-            "zone": self.cf_dns["zone_tag"], "since": since, "suffix": f"%.{self.canary_zone}"}}).encode(),
+            "zone": self.cf_dns["zone_tag"], "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)),
+            "suffix": f"%.{self.canary_zone}"}}).encode(),
             self.cf_dns["token"]))
         zones = (((answer or {}).get("data") or {}).get("viewer") or {}).get("zones") or []
         rows = (zones[0] or {}).get("dnsAnalyticsAdaptive") if zones and isinstance(zones[0], dict) else None
@@ -1446,14 +1449,16 @@ class Authority:
             raise ValueError("dns analytics: unexpected answer")
         sent, recent, newest = 0, {}, since
         for r in rows:
-            when = consensus._parse(r.get("datetime")) if isinstance(r, dict) else None
-            token = canaryecho.parse_label(str(r.get("queryName") or ""), self.canary_zone) if when else None
+            raw = r.get("datetime") if isinstance(r, dict) else None
+            when = consensus._parse(raw[:-1] + "+00:00" if isinstance(raw, str) and raw.endswith("Z") else raw)
             if when is None:
                 continue
-            newest = max(newest, r["datetime"])
+            seen = int(when.timestamp())
+            newest = max(newest, seen)
+            token = canaryecho.parse_label(str(r.get("queryName") or ""), self.canary_zone)
             if token is None:
                 continue
-            tid, seen = canaryecho.tid_for(token), int(when.timestamp())
+            tid = canaryecho.tid_for(token)
             if seen - recent.get(tid, -10**12) < CANARY_DNS_GAP_S:
                 continue
             recent[tid] = seen

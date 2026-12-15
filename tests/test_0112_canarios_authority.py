@@ -209,6 +209,9 @@ class World(unittest.TestCase):
         self.assertEqual(self.relay.dns[0]["qtype"], "A")
         self.assertEqual(asked[0][1]["variables"]["suffix"], f"%.{ZONE}")
         self.assertEqual(a.poll_dns(), 0)                     # cada 5 min como mucho
+        self.t += authority.CANARY_DNS_EVERY_S
+        a.poll_dns()                                          # la siguiente pide desde lo último visto, en RFC 3339
+        self.assertEqual(asked[-1][1]["variables"]["since"], when)
         db = open(os.path.join(self.tmp, "auth", "authority.db"), "rb").read()
         self.assertNotIn(token.encode(), db)
 
