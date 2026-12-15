@@ -425,7 +425,7 @@ class ResponseSafetyTests(unittest.TestCase):
     def test_same_finding_blocks_once_and_records_once(self):
         f = self._port(4444)
         outs = [self.r.handle(f, enforce=True, cfg={}) for _ in range(3)]
-        self.assertEqual(self.calls, ["ufw prepend deny 4444/tcp"])
+        self.assertEqual(self.calls, ["ufw prepend deny 4444/tcp comment arx"])   # 0.1.2 · estado: «arx» (7d)
         self.assertEqual([o["new"] for o in outs], [True, False, False])
         self.assertIn("ya contenido", outs[-1]["status"])
         inc = (self.r.config.state_dir() / "incidents.jsonl").read_text().splitlines()
@@ -2350,7 +2350,7 @@ class FirewallOrderTests(unittest.TestCase):
     def test_only_ufw_goes_first_and_says_what_it_does_not_cut(self):
         self._tools("ufw")
         o = self.r.handle(self._ip(), enforce=True, cfg={})
-        self.assertIn("ufw prepend deny from 203.0.113.7", self.calls)
+        self.assertIn("ufw prepend deny from 203.0.113.7 comment arx", self.calls)   # 0.1.2 · estado: «arx» (7d)
         self.assertIn("solo para conexiones nuevas", o["status"])
 
     def test_only_ufw_never_overwrites_a_rule_of_the_admin(self):
