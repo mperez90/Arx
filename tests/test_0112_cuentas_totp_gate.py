@@ -917,3 +917,14 @@ class E8_AGuardedInodeIsNeverFreedWhileListed(_Held):
             sets.clear()                                     # tras reiniciar
             selfprotect._drop_unlocked()
             self.assertFalse(aside.exists())
+
+
+class Merge466_TheGateNeverStartsTheFileWorker(unittest.TestCase):
+    """Fusión con release 466460d (gate-restart-lab en cobr-d13, con containerd): al arrancar con un contenedor vivo, el
+    gate intentaba lanzar el trabajador de ficheros de L4 (y la red de gatefix lo negaba y lo decía)."""
+
+    def test_in_the_gate_the_proc_path_as_is(self):
+        from arx.modules import gate, pkgdb
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True), \
+                mock.patch("arx.modules.fsworker.realpath", side_effect=AssertionError("lanzaría un proceso")):
+            self.assertEqual(gate._real_safe("/proc/4242/root"), "/proc/4242/root")

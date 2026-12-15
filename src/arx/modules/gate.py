@@ -539,7 +539,12 @@ def container_zones(immutable: set[str]) -> list[dict]:
 
 
 def _real_safe(path: str) -> str:
-    """La ruta real, resuelta por el trabajador con plazo (un fuse-overlayfs de usuario no retiene a Arx: ronda 2, N8)."""
+    """La ruta real, resuelta por el trabajador con plazo (un fuse-overlayfs de usuario no retiene a Arx: ronda 2, N8).
+    En el gate no hay trabajador: no lanza procesos (gatefix3/4); ahí se marca por la ruta de /proc tal cual (fusión
+    de cuentas con release: el gate intentaba lanzar el trabajador al arrancar con un contenedor vivo)."""
+    from arx.modules import pkgdb
+    if getattr(pkgdb, "NO_PROCESSES", False):
+        return path
     from arx.modules import fsworker
     return fsworker.realpath(path) or path
 
