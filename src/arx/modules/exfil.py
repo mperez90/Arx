@@ -244,10 +244,43 @@ def sweep(now: float | None = None) -> list[dict]:
 
 
 # ── la respuesta: limitar la salida de ese servicio (en response) ─────────────
+def tag_of(path: str) -> str:
+    """El comentario de la regla de límite de ese servicio: por él se encuentra su handle (03-H8, reconcile)."""
+    return "arx-exfil-" + counter_name(path)[3:]
+
+
+def limit_rules() -> dict[str, int] | None:
+    """{comentario: handle} de las reglas de límite de Arx en la cadena de exfiltración; {} si la cadena (o la tabla)
+    no existe; None si no se pudo leer (revisión N6: «no está» y «no se sabe» son cosas distintas)."""
+    try:
+        r = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", CHAIN], capture_output=True, text=True,
+                           timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return {} if re.search(r"No such file|does not exist", r.stderr or "") else None
+    return {m.group(1): int(m.group(2))
+            for m in re.finditer(r'comment "(arx-exfil-[A-Za-z0-9_]+)" # handle (\d+)', r.stdout or "")}
+
+
+def find_handle(tag: str) -> int | bool | None:
+    """El handle de la regla con ese comentario; False si no está; None si no se sabe."""
+    rules = limit_rules()
+    if rules is None:
+        return None
+    return rules.get(tag, False)
+
+
+def handle_of(tag: str) -> int | None:
+    """El handle de la regla con ese comentario, o None (no está o no se sabe: ver find_handle)."""
+    h = find_handle(tag)
+    return h if isinstance(h, int) and not isinstance(h, bool) else None
+
+
 def limit(path: str) -> tuple[str, dict | None]:
     if not _PATH_RE.match(path):
         return tr("invalid service: nothing limited"), None
-    tag = "arx-exfil-" + counter_name(path)[3:]
+    tag = tag_of(path)
     # al PRINCIPIO de la cadena, antes del contador: lo que se descarta no se cuenta como enviado (lab de red: con el
     # límite detrás, el contador sumaba lo descartado y las retransmisiones, y un servicio ya limitado seguía
     # pareciendo una fuga activa)

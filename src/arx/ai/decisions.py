@@ -151,6 +151,7 @@ def learn(bfp: str | None, parts: dict, by: str, detail: str | None = None, sev:
     with _lock:
         data = _load()
         data["learned"][bfp] = {"at": _iso(now), "expires": _iso(now + timedelta(days=LEARNED_TTL_DAYS)),
+                                **({"at_o": m} if (m := _obs_at(now)) else {}),
                                 "by": str(by)[:40], "detail": str(detail or "")[:300], "kind": parts.get("kind"),
                                 "sev": sev, "anchors": sorted(a for a in ANCHORS if parts.get(a))}
         if len(data["learned"]) > MAX_ENTRIES:
@@ -161,6 +162,25 @@ def learn(bfp: str | None, parts: dict, by: str, detail: str | None = None, sev:
     return True, None
 
 
+def _obs_at(now: datetime) -> dict | None:
+    from arx import obstime
+    try:
+        return obstime.mark_at(now.timestamp())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _expired(e: dict, now: datetime) -> bool:
+    """0.1.2 · estado (revisión R): una excepción aprendida AFLOJA la vigilancia; caduca en cuanto la pared O el tiempo
+    observado dicen que pasaron LEARNED_TTL_DAYS (un salto del reloj hacia atrás ya no la alarga)."""
+    from arx import obstime
+    at = datetime.fromisoformat(e["at"]) if e.get("at") else None
+    if at is None:
+        return now >= datetime.fromisoformat(e["expires"])
+    ttl = (datetime.fromisoformat(e["expires"]) - at).total_seconds()
+    return obstime.elapsed_for(e.get("at_o"), (now - at).total_seconds(), ends_loosening=True) >= ttl
+
+
 def learned(bfp: str | None, sev: str | None = None, now: datetime | None = None) -> dict | None:
     """La excepción vigente de esa huella, si la gravedad de ahora no es mayor que la de entonces."""
     if not isinstance(bfp, str) or not bfp:
@@ -169,7 +189,7 @@ def learned(bfp: str | None, sev: str | None = None, now: datetime | None = None
     if not e:
         return None
     try:
-        if (now or _now()) >= datetime.fromisoformat(e["expires"]):
+        if _expired(e, now or _now()):
             return None
     except (KeyError, ValueError):
         return None
@@ -193,7 +213,7 @@ def learned_list(now: datetime | None = None) -> list[dict]:
     out = []
     for bfp, e in sorted(_load()["learned"].items(), key=lambda kv: kv[1].get("at", ""), reverse=True):
         try:
-            alive = (now or _now()) < datetime.fromisoformat(e["expires"])
+            alive = not _expired(e, now or _now())
         except (KeyError, ValueError):
             alive = False
         if alive:

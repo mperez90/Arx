@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Lab (como root, en un Linux con fanotify de permiso): por qué el gate abre su grupo de PERMISO el último.
+
+Revisión 0.1.2, gatefix. Un proceso con un grupo de permiso y otro de notificación con marca de sistema de ficheros
+muere con un permiso sin contestar (alguien abrió un fichero marcado y espera). El núcleo suelta los descriptores del
+proceso del número más alto al más bajo, y soltar un grupo espera (fsnotify_destroy_group) a cada tarea que aguarda un
+permiso con una marca suya fijada. Si el de permiso se suelta el último, esa espera no termina nunca: el proceso queda en
+D y quien abrió el fichero también (así se colgaba arx-gate con `arx protect on`).
+
+  1. el núcleo: permiso con el número más bajo → bloqueo (se deshace matando a quien espera, que sí se puede matar);
+     permiso con el más alto → sale al momento y la apertura pasa;
+  2. Arx: los grupos los abre `gate.Gate.open()` de este árbol y se marcan como los marca el gate (datos con marca de
+     sistema de ficheros en el de notificación, el fichero en el de permiso). Muere con SIGKILL, y con SIGTERM pasando
+     por su manejador (Gate.release): siempre sale limpio y la apertura pendiente pasa.
+
+Todo en un tmpfs propio (/mnt/arx-fanotify-order) que se desmonta al acabar.
+  sudo python3 lab/fanotify-order.py
+"""
+import ctypes
+import os
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+os.environ.setdefault("ARX_LANG", "es")
+
+MNT = "/mnt/arx-fanotify-order"
+FAN_CLASS_CONTENT, FAN_CLASS_NOTIF, FAN_CLOEXEC = 0x4, 0x0, 0x1
+FAN_OPEN_PERM, FAN_CLOSE_WRITE = 0x00010000, 0x8
+FAN_MARK_ADD, FAN_MARK_FILESYSTEM = 0x1, 0x100
+AT_FDCWD = -100
+PASS = FAIL = 0
+
+
+def check(name: str, ok: bool) -> None:
+    global PASS, FAIL
+    print(f"  {'✓' if ok else '✗'} {name}", flush=True)
+    if ok:
+        PASS += 1
+    else:
+        FAIL += 1
+
+
+def libc():
+    lc = ctypes.CDLL(None, use_errno=True)
+    lc.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+    lc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+    return lc
+
+
+def raw_listener(order: str, ready: int) -> None:
+    lc = libc()
+    groups = []
+    for kind in (("perm", "notif") if order == "low" else ("notif", "perm")):
+        groups.append((kind, lc.fanotify_init((FAN_CLASS_CONTENT if kind == "perm" else FAN_CLASS_NOTIF) | FAN_CLOEXEC,
+                                              os.O_RDONLY)))
+    g = dict(groups)
+    assert min(g.values()) >= 0, ctypes.get_errno()
+    assert lc.fanotify_mark(g["notif"], FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_CLOSE_WRITE, AT_FDCWD,
+                            MNT.encode()) == 0
+    assert lc.fanotify_mark(g["perm"], FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, (MNT + "/secret").encode()) == 0
+    os.write(ready, f"{g['perm']} {g['notif']}\n".encode())
+    while True:          # no contesta nunca: así muere un gate con un permiso pendiente
+        time.sleep(3600)
+
+
+def arx_listener(handler: bool, ready: int) -> None:
+    from arx.modules import gate
+    g = gate.Gate({}, mode="observe")
+    g.open()
+    assert g.libc.fanotify_mark(g.bait_fd, gate.FAN_MARK_FILESYSTEM_ADD, gate.FAN_CLOSE_WRITE, AT_FDCWD,
+                                MNT.encode()) == 0
+    assert g.libc.fanotify_mark(g.fd, gate.FAN_MARK_ADD, gate.FAN_OPEN_PERM, AT_FDCWD, (MNT + "/secret").encode()) == 0
+    if handler:
+        gate._stop_on_signals(g)
+    os.write(ready, f"{g.fd} {g.bait_fd}\n".encode())
+    if handler:     # como run_service: el bucle no contesta (está «ocupado») hasta que le piden parar
+        while not g.stop.wait(0.2):
+            pass
+        g.release()
+        os._exit(0)
+    while True:
+        time.sleep(3600)
+
+
+def state(pid: int) -> str:
+    """El de la última tarea viva: un líder zombi con otro hilo aún saliendo no ha terminado."""
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return "gone"
+    out = "Z"
+    for t in tids:
+        try:
+            with open(f"/proc/{pid}/task/{t}/stat") as f:
+                s = f.read().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            continue
+        if s not in ("Z", "X"):
+            out = s
+    return out
+
+
+def stack(pid: int) -> str:
+    lines = []
+    for t in os.listdir(f"/proc/{pid}/task") if os.path.isdir(f"/proc/{pid}/task") else []:
+        try:
+            with open(f"/proc/{pid}/task/{t}/stack") as f:
+                top = [x.split()[1] for x in f.read().splitlines()[:2] if len(x.split()) > 1]
+            lines.append(f"{t}: {' ← '.join(top)}")
+        except OSError:
+            continue
+    return "; ".join(lines)
+
+
+def run(name: str, listener, sig: int) -> tuple[bool, bool]:
+    """(¿salió solo?, ¿pasó la apertura?)."""
+    r, w = os.pipe()
+    lp = os.fork()
+    if lp == 0:
+        os.close(r)
+        try:
+            listener(w)
+        finally:
+            os._exit(1)
+    os.close(w)
+    fds = os.read(r, 64).decode().split()
+    os.close(r)
+    op = os.fork()
+    if op == 0:
+        try:
+            os.close(os.open(MNT + "/secret", os.O_RDONLY))
+            os._exit(0)
+        except OSError:
+            os._exit(2)
+    time.sleep(0.5)
+    waiting = state(op) == "D"
+    os.kill(lp, sig)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 5 and state(lp) not in ("Z", "gone"):
+        time.sleep(0.05)
+    clean = state(lp) in ("Z", "gone")
+    took = time.monotonic() - t0
+    detail = ""
+    if not clean:
+        detail = f" · colgado: {stack(lp)}"
+        os.kill(op, signal.SIGKILL)   # la espera del que abre se puede matar: eso suelta al proceso colgado
+        t1 = time.monotonic()
+        while time.monotonic() - t1 < 10 and state(lp) not in ("Z", "gone"):
+            time.sleep(0.05)
+        detail += " · liberado al matar al que esperaba" if state(lp) in ("Z", "gone") else " · SIGUE COLGADO"
+    _, st = os.waitpid(op, 0)
+    os.waitpid(lp, 0)
+    passed = os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0
+    print(f"    {name}: grupos (permiso, notificación) = ({fds[0]}, {fds[1]}); esperaba: {waiting}; "
+          f"{signal.Signals(sig).name} → {'sale' if clean else 'NO sale'} en {took:.2f} s; apertura "
+          f"{'pasa' if passed else 'no pasa'}{detail}", flush=True)
+    return clean, passed
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("como root")
+        return 2
+    os.makedirs(MNT, exist_ok=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=4m,mode=0700", "arx-fanotify-order", MNT], check=True)
+    try:
+        with open(MNT + "/secret", "w") as f:
+            f.write("x")
+        print("\n▸ el núcleo suelta del descriptor más alto al más bajo")
+        clean, _ = run("permiso abajo", lambda w: raw_listener("low", w), signal.SIGKILL)
+        check("con el permiso en el número más bajo, la salida se bloquea (lo que le pasaba al gate)", not clean)
+        clean, passed = run("permiso arriba", lambda w: raw_listener("high", w), signal.SIGKILL)
+        check("con el permiso en el número más alto, sale al momento y la apertura pasa", clean and passed)
+        print("\n▸ los grupos del gate de este árbol (gate.Gate.open)")
+        for sig in (signal.SIGKILL, signal.SIGTERM):
+            clean, passed = run(f"Gate, sin manejador, {signal.Signals(sig).name}",
+                                lambda w: arx_listener(False, w), sig)
+            check(f"muere con {signal.Signals(sig).name} y un permiso pendiente: sale limpio, la apertura pasa",
+                  clean and passed)
+        clean, passed = run("Gate con su manejador de SIGTERM (Gate.release)", lambda w: arx_listener(True, w),
+                            signal.SIGTERM)
+        check("SIGTERM: contesta lo pendiente y suelta los grupos en orden", clean and passed)
+    finally:
+        subprocess.run(["umount", "-l", MNT])
+        try:
+            os.rmdir(MNT)
+        except OSError:
+            pass
+    print(f"\nfanotify-order: {PASS} ok, {FAIL} fallos")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
