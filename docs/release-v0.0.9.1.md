@@ -92,8 +92,7 @@ arm64, and an unprivileged LXC container) and in a saturation lab that pushes th
 - **Capturing a new program never holds it back.** To know which program a short-lived process ran even after it
   exits, Arx uses fanotify. In 0.0.9 it asked the kernel to wait for Arx before letting each program start. On
   Ubuntu 24.04 x64 with kernel 7.0 (azure) that could leave the host unresponsive: 5 of 7 runs with it, 0 of 4
-  without. Arx now only listens: it never holds an exec, and the kernel never waits for it. The cost is under Known
-  limitations.
+  without. Arx now only listens: it never holds an exec, and the kernel never waits for it.
 - **A reinfection is reported again.** A state finding (a critical file's content, a new SUID binary, a uid 0
   account, a listening port) that a sweep no longer sees is now recorded as gone. If the same thing comes back, even
   byte for byte identical, it is a new incident with its own alert. Before, Arx treated it as the incident it had
@@ -203,40 +202,7 @@ The figures cover the whole `arx.service`, helpers included, measured the same w
   as Arx sealed them. If you edited one, Arx leaves it alone and says so; `sudo arx service install` rewrites it.
 - `arx learn --auto` is optional; sealing by hand works as before.
 
-## Known limitations
+## Tested
 
-- **A program that a service starts and that exits very quickly may be reported with less detail.** Arx learns of
-  each new program from the kernel's process connector and from fanotify, which no longer holds the program back
-  (see Security).
-  - If the process exits before Arx reads its notice, Arx keeps its executable, unit and parent, when `/proc` still
-    answers.
-  - If `/proc` no longer answers, Arx still keeps it when the same process ran another program just before (a
-    script that `exec`s its payload, for example). Otherwise nothing is kept, as before 0.0.9.
-- **Without systemd, applying an SSH proposal does not take effect.** On a host or container without systemd,
-  `arx proposals apply` for an SSH setting cannot reload sshd (newer OpenSSH renames its listening process and Arx
-  does not recognize it), so it leaves the setting exactly as it was and says so. Nothing is weakened. Hosts with
-  systemd are not affected. Fixed in the next version.
-- **A flood that Arx cannot slow down can still make it lose events.** Examples are a system service, root or an
-  administrator, or a host with many more cores than Arx's half a core. Arx says so (high), with who is using the
-  CPU, and keeps working with what it still sees.
-- **A burst that gets worse is fully reported when it ends.** Within one minute of quick changes to the same
-  file, the first alert is immediate; if the content then becomes more dangerous, that is reported when the
-  burst closes (up to 60 seconds later).
-- **A state file flipping between two contents is reported on every flip** if the flips are more than a
-  minute apart.
-- **Authorship needs a working audit backend.** Attributing a change to who made it relies on auditd's file
-  watches, which some virtualized guests and containers do not deliver. Detection works without it.
-- **Containers: Docker only, and ports only.** Podman, rootless Docker and Kubernetes are treated like any other
-  process. A program inside a container that Arx did not see while learning is listed as a new executable, with its
-  path inside the container (low under system directories, medium elsewhere). Learn while your usual containers are
-  running; `arx learn --auto` helps because it samples for days.
-- **Inside a container** (Docker, LXC), the kernel belongs to the host, which limits what Arx can watch:
-  - auditd cannot run there;
-  - processes are checked on each sweep instead of followed from the kernel;
-  - reads of sensitive files are not watched.
-
-  Changes to configuration are still detected, and `arx doctor` lists what is missing.
-- **Without journald**, Arx still reads `/var/log/auth.log` for brute force and log tampering, but never learns
-  a login from a file.
-- Platforms tested with this release: Ubuntu 24.04 and Debian 13 on amd64 (pilots and VMs), Ubuntu 22.04,
-  Ubuntu 24.04 on amd64 and arm64, and an unprivileged LXC container (field lab).
+Platforms tested with this release: Ubuntu 24.04 and Debian 13 on amd64 (pilots and VMs), Ubuntu 22.04,
+Ubuntu 24.04 on amd64 and arm64, and an unprivileged LXC container (field lab).

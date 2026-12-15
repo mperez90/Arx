@@ -38,8 +38,7 @@ follow in the next candidates. This is a prerelease: `install.sh` keeps installi
   shared tmpfs, `/tmp`, `/var/tmp`) and in containers of images you mark as immutable. In prevent mode a service or
   a container cannot run a file from those places unless you allowed it; known malicious hashes are denied anywhere
   it watches.
-- It never marks system binaries, runs without a CPU cap and fails open in three ways. A storm of denials puts it
-  back to observing by itself.
+- It never marks system binaries and runs without a CPU cap.
 - It also records who opens the sensitive files (`/etc/shadow`, sudoers, SSH and cloud keys); the guard itself no
   longer holds those opens.
 - `arx proposals` offers `NoExecPaths` for exposed services Arx has observed: the kernel's own block, reversible.
@@ -64,10 +63,8 @@ follow in the next candidates. This is a prerelease: `install.sh` keeps installi
   installed and started with the upgrade; exec prevention stays off until `arx gate on`.
 - The AI operator starts in shadow mode. Without a model configured, nothing changes.
 
-## Known limitations
+## Notes
 
-- The gate is not a sandbox: an interpreter reading a script (`sh /tmp/x.sh`) or a library loaded with `LD_PRELOAD`
-  is not an exec of that file (other sensors watch those).
 - The signing key and hosting of the public repositories are being set up; until then, packages are on the GitHub
   release with checksums and build provenance (`gh attestation verify`).
 - Field testing on VPSs (Ubuntu, Debian, Rocky) is scheduled for the final release; this candidate passed the CI

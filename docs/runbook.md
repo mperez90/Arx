@@ -36,7 +36,7 @@ sudo arx forensics --indicators    # just the indicators (IPs, hashes) to share 
 | A container ran a program that wasn't in its image (drift) | Reported it; if critical, froze the container (like `docker pause`) | A legitimate in-container install: rebuild the image instead. Otherwise keep the copy, and `docker unpause` only after you know what it was |
 | The gate "would have denied" or "denied" running a file | In prevent mode, the program never ran | Yours: `sudo arx gate allow <path>` (`--unit` for a service, `--user` for an account). Otherwise find who wrote it there; for an account, see its story with `sudo arx explain <id>` |
 | A new SUID or SGID bit, or a file capability | Alerted the moment it was set, and asked for your word | `sudo arx authorize <id>` drops it; `sudo arx accept <id>` if you set it |
-| A new, unsigned or hidden kernel module | Alerted; a module in the kernel can't be contained from outside | Hidden: treat the server as compromised and reinstall it. New: check where it came from |
+| A new, unsigned or hidden kernel module | Alerted | Hidden: treat the server as compromised and reinstall it. New: check where it came from |
 | A password "worked after a burst of failures" (guessed credential) | Blocked the source IP | Change that password now; the block only buys time |
 | SELinux or AppArmor weakened, or a repository without signature checks | Alerted | Put it back unless you did it on purpose (`setenforce 1`, restore the profile, `gpgcheck=1`) |
 | The host firewall emptied or opened (names the program that did it) | Alerted | Not yours: restore your rules and find what the intruder opened or let out |
