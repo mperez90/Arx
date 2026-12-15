@@ -45,6 +45,8 @@ KIND_ACTIONS: dict[str, tuple[str, ...]] = {
     "log_tamper": (), "self_tamper": (), "firewall_reset": (), "audit_blind": (), "sensor_loss": (),
     "firewall_weakened": (), "sysctl_weakened": (),
     "falco": (), "auditd": (),
+    # 0.1.2 · canarios: el eco de un cebo usado fuera; la IA no bloquea a nadie por él (puede ser el administrador)
+    "canary_echo": (), "canary_echo_hijack": (),
 }
 ALWAYS = ("none", "keep", "escalate", "release")
 
@@ -59,6 +61,7 @@ KIND_PRIOR = {
     "egress_profile": 70, "dns_new": 50, "sensitive_denied": 65, "canary": 90, "log_tamper": 80,
     "self_tamper": 85, "firewall_reset": 60, "firewall_weakened": 60, "sysctl_weakened": 65, "audit_blind": 60, "sensor_loss": 55, "falco": 65, "auditd": 55,
     "suid_scope_added": 30, "posture": 20, "saturation": 25, "privileged_files": 10,
+    "canary_echo": 90, "canary_echo_hijack": 70,   # 0.1.2 · canarios
 }
 SEV_ADJ = {"crit": 10, "high": 0, "med": -10, "low": -20, "info": -35}
 

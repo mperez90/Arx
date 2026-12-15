@@ -476,5 +476,16 @@ class Lifecycle(Base):
         self.assertFalse(os.path.exists(ce._key_path()))
 
 
+class Policy(unittest.TestCase):
+    def test_nobody_acts_alone_on_an_echo(self):
+        from arx.ai import decisions, verdict
+        from arx.modules import guard, response
+        for kind in ("canary_echo", "canary_echo_hijack"):
+            self.assertEqual(response.classify({"kind": kind, "sev": "crit"})["tier"], 0)
+            self.assertIn(kind, decisions.NEVER_LEARN)                 # nunca se aprende como «normal»
+            self.assertNotIn("block_origin", verdict.allowed_actions(kind))   # la IA tampoco bloquea por él
+            self.assertIn(kind, guard.LEARNING_KINDS)                  # avisa también mientras Arx aprende
+
+
 if __name__ == "__main__":
     unittest.main()
