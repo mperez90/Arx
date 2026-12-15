@@ -2690,7 +2690,8 @@ the action. A stolen or compromised console can ask, but cannot make anything th
 an IP hardens and needs no code. With `channels.loosen code`, Undo, Authorize, Lift and Mute carry the code of the
 console's account instead and act at once. On a server without accounts they carry that server's 6-digit code
 (`actions on` creates it if the server has none), checked by the server with its own secret, once. A request nobody
-picked up in 10 minutes expires.
+picked up in 10 minutes expires. A code typed in the console reaches the server with its next beat: while the screen
+is open, the servers it watches beat every 10 seconds instead of every minute, so the code arrives before it expires.
 
 **Editions.** Core: up to 5 servers per console. More: an Arx Business license on the console host. (`arx fleet`,
 section 13, is something else: the managed central console of the Business edition.)

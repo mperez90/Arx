@@ -148,6 +148,10 @@ def _take_code(base: Path, code: str, now: float) -> bool:
 
 
 # ── el testigo ───────────────────────────────────────────────────────────────
+SOON_S = 10                 # con la pantalla abierta, cada cuánto vuelve el servidor (soon_hint)
+SCREEN_ACTIVE_S = 120       # la pantalla refresca cada 15 s: dos minutos sin nada es que nadie mira
+
+
 def _auth_went_back(old, new) -> bool:
     """¿El resumen del verificador del gate bajó de un arranque al siguiente?"""
     if not (isinstance(old, dict) and isinstance(new, dict)):
@@ -177,6 +181,7 @@ class Witness:
         self.quiet = quiet
         self.agents = self._load()
         self._fails: dict[str, list[float]] = {}
+        self._screen_at = 0.0          # la última petición con sesión en la pantalla (soon_hint)
         c = config.read_json(self.base / "console.json", {})
         self.console = c if isinstance(c, dict) and c.get("enabled") else None
 
@@ -338,6 +343,8 @@ class Witness:
                 acts = self._console_out(a, now)
                 if acts:
                     out["actions"] = acts
+                if (soon := self.soon_hint()):
+                    out["soon"] = soon
             self._save()
             out["notes"] = notes
             return status, out
@@ -363,6 +370,16 @@ class Witness:
         queue = [q for q in a.get("console_queue") or [] if now - float(q.get("t") or 0) < CONSOLE_ACTION_TTL_S]
         a["console_queue"] = []
         return [{k: q[k] for k in ("id", "action", "ref", "code")} for q in queue]
+
+    def screen_seen(self) -> None:
+        """La pantalla de la consola se está usando (una petición con sesión)."""
+        self._screen_at = self.now()
+
+    def soon_hint(self) -> int | None:
+        """Lab de la consola (0.1.2): un código tecleado en la pantalla («Confirmar», o deshacer sin cuentas) lo
+        comprueba el servidor al recoger la acción, en su latido siguiente; con 60 s por defecto (a veces dos latidos)
+        ya había caducado. Mientras alguien mira la pantalla, se le pide al servidor que vuelva a los SOON_S."""
+        return SOON_S if self.now() - self._screen_at < SCREEN_ACTIVE_S else None
 
     def queue_action(self, aid: str, action: str, ref: str, code: str) -> tuple[bool, str]:
         """Desde la pantalla: una acción para un host. La consola no la valida más que en forma: quien decide es el

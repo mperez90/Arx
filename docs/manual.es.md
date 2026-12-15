@@ -2730,7 +2730,9 @@ de esa cuenta para la acción. Una consola robada o comprometida puede pedir, pe
 nada que afloje. Bloquear una IP endurece y no pide código. Con `channels.loosen code`, Deshacer, Autorizar, Levantar y
 Silenciar llevan en su lugar el código de la cuenta de la consola y actúan en el acto. En un servidor sin cuentas
 llevan el código de 6 dígitos de ese servidor (`actions on` lo crea si no tiene), que el servidor comprueba con su
-propio secreto, una vez. Una petición que nadie recoge en 10 minutos caduca.
+propio secreto, una vez. Una petición que nadie recoge en 10 minutos caduca. Un código tecleado en la consola llega
+al servidor con su latido siguiente: mientras la pantalla está abierta, los servidores que vigila laten cada 10
+segundos en vez de cada minuto, y el código llega antes de caducar.
 
 **Ediciones.** Core: hasta 5 servidores por consola. Más: una licencia Arx Business en el host de la consola.
 (`arx fleet`, sección 13, es otra cosa: la consola central gestionada de la edición Business.)

@@ -24,6 +24,7 @@ from arx.console import auth as cauth  # noqa: E402
 from arx.console import cli as ccli  # noqa: E402
 from test_0112_cuentas_consola import CPW, ORIGIN, RP, TheScreen, code_for  # noqa: E402
 from test_0112_cuentas_passkeys import FakeAuthenticator  # noqa: E402
+from test_060_console import Base as ConsoleBase  # noqa: E402
 
 T0 = 1_800_000_000.0
 
@@ -161,7 +162,9 @@ class C5_WebauthnRaisesOnlyBad(unittest.TestCase):
                                           webauthn.unb64u(got["signature"]), b"d" * 32, {ORIGIN}, RP)
 
     def test_csrf_with_odd_input(self):
-        a = cauth.Auth(Path(tempfile.mkdtemp()))
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        a = cauth.Auth(Path(d))
         self.assertFalse(a.csrf_ok({"csrf": "abc"}, "ñ"))
         self.assertFalse(a.csrf_ok({"csrf": "abc"}, 7))
 
@@ -235,6 +238,68 @@ class SN7_BehindTlsNothingIsLocal(TheScreen):
         with mock.patch.object(self.a, "login_password", spy):
             self.req("POST", "/api/login", {"password": CPW, "code": "000000"})
         self.assertEqual(seen, [False])
+
+
+class LabConsole_ACodeFromTheScreenArrivesInTime(TheScreen):
+    """Lab de la consola (0.1.2, VM Debian 13): «Confirmar» en la consola con el código de su cuenta llegaba al servidor
+    en el latido siguiente (60 s por defecto, a veces dos) y el código ya había caducado: «wrong or already used code».
+    Mientras alguien tiene la pantalla abierta, la consola le dice al servidor que vuelva pronto (10 s)."""
+
+    def test_an_open_screen_is_noticed(self):
+        from arx.modules import witness_server as ws
+        self.assertIsNone(self.w.soon_hint())
+        self.a.set_password(CPW)
+        r, raw = self.req("POST", "/api/login", {"password": CPW, "code": code_for(self.secret, time.time())})
+        self.assertEqual(r.status, 200, raw)
+        token = r.getheader("Set-Cookie").split(";")[0].split("=", 1)[1]
+        self.req("GET", "/api/fleet", headers={"Cookie": "arx_console=" + token})
+        self.assertEqual(self.w.soon_hint(), ws.SOON_S)
+        self.w.now = lambda: time.time() + ws.SCREEN_ACTIVE_S + 1      # nadie mira ya
+        self.assertIsNone(self.w.soon_hint())
+
+    def test_the_server_beats_sooner_while_the_console_asks(self):
+        from arx.modules import witness
+        witness._soon[0] = 0.0
+        self.addCleanup(witness._soon.__setitem__, 0, 0.0)
+        self.assertEqual(witness.next_interval(60, now=1000.0), 60)
+        witness.heard_soon({"soon": 10}, now=1000.0)
+        self.assertEqual(witness.next_interval(60, now=1005.0), 10)
+        self.assertEqual(witness.next_interval(60, now=1000.0 + witness.SOON_WINDOW_S + 1), 60)
+        witness.heard_soon({}, now=2000.0)
+        self.assertEqual(witness.next_interval(60, now=2001.0), 60)
+        witness.heard_soon({"soon": True}, now=3000.0)           # un booleano no es un número de segundos
+        self.assertEqual(witness.next_interval(60, now=3001.0), 60)
+
+
+class LabConsole_TheBeatHearsTheScreen(ConsoleBase):
+    """De punta a punta, con el testigo de verdad (el transporte, sin red): la pantalla abierta llega al servidor en la
+    respuesta a su latido, y solo de un testigo que es una consola."""
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import witness
+        self.witness = witness
+        witness._soon[0] = 0.0
+        self.addCleanup(witness._soon.__setitem__, 0, 0.0)
+
+    def test_an_open_screen_makes_the_server_come_back_soon(self):
+        self.pair()
+        self.witness.beat_once()
+        self.assertEqual(self.witness.next_interval(60), 60)          # nadie mira
+        self.w.screen_seen()
+        self.witness.beat_once()
+        self.assertEqual(self.witness.next_interval(60), self.witness.SOON_EVERY_S)
+
+    def test_a_witness_that_is_not_a_console_does_not_speed_the_beat(self):
+        from arx import config
+        self.pair()
+        cfg = config.load_config()
+        for t in cfg["witness"]["targets"]:
+            t["console"] = False
+        config.save_config(cfg)
+        self.w.screen_seen()
+        self.witness.beat_once()
+        self.assertEqual(self.witness.next_interval(60), 60)
 
 
 class ON6_TheHostErrorSaysWhy(TheScreen):

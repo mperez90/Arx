@@ -333,7 +333,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return None
 
     def _session(self) -> dict | None:
-        return self.server.console.auth.session(self._token())
+        s = self.server.console.auth.session(self._token())
+        if s is not None:
+            try:
+                self.server.console.w.screen_seen()   # alguien mira: los servidores vuelven pronto
+            except Exception:  # noqa: BLE001
+                pass
+        return s
 
     def _ip(self) -> str:
         """La dirección de quien entra, para contar SUS fallos. Detrás del proxy con TLS, la que el proxy apunta (la
