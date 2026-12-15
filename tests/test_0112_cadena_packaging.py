@@ -145,22 +145,39 @@ class DpkgGuardTimeout(unittest.TestCase):
         self.guard = os.path.join(self.d, "dpkg-guard")
         self.etc = os.path.join(self.d, "etc-arx")
         os.makedirs(self.etc)
+        guard = read("packaging/dpkg-guard")
+        self.assertIn("dpkg-query -W -f='${Version}' arx", guard)
         with open(self.guard, "w") as f:
-            f.write(read("packaging/dpkg-guard").replace("/usr/bin/arx", arx).replace("/etc/arx", self.etc)
-                    .replace("GUARD_TIMEOUT=20", "GUARD_TIMEOUT=1"))
-        pkg = os.path.join(self.d, "pkg")
+            f.write(guard.replace("/usr/bin/arx", arx).replace("/etc/arx", self.etc)
+                    .replace("GUARD_TIMEOUT=20", "GUARD_TIMEOUT=1")
+                    .replace("dpkg-query -W -f='${Version}' arx", "echo 0.0.5"))     # el Arx instalado: 0.0.5
+        self.deb = self.build("old", "0.0.1")
+
+    def build(self, name, version):
+        pkg = os.path.join(self.d, "pkg-" + name)
         os.makedirs(os.path.join(pkg, "DEBIAN"))
         with open(os.path.join(pkg, "DEBIAN", "control"), "w") as f:
-            f.write("Package: arx\nVersion: 0.0.1\nArchitecture: all\nMaintainer: t <t@t>\nDescription: t\n")
-        self.deb = os.path.join(self.d, "old.deb")
-        subprocess.run(["dpkg-deb", "--root-owner-group", "--build", pkg, self.deb], check=True, capture_output=True)
+            f.write(f"Package: arx\nVersion: {version}\nArchitecture: all\nMaintainer: t <t@t>\nDescription: t\n")
+        deb = os.path.join(self.d, name + ".deb")
+        subprocess.run(["dpkg-deb", "--root-owner-group", "--build", pkg, deb], check=True, capture_output=True)
+        return deb
 
-    def run_dpkg(self, mode):
+    def run_dpkg(self, mode, deb=None):
         env = {**os.environ, "FAKE_ARX": mode, "DPKG_HOOK_ACTION": "install"}
         start = time.monotonic()
-        r = subprocess.run(["/usr/bin/dpkg", "-c", f"sh {self.guard}; echo GUARD=$?", "-i", self.deb],
+        r = subprocess.run(["/usr/bin/dpkg", "-c", f"sh {self.guard}; echo GUARD=$?", "-i", deb or self.deb],
                            executable="/bin/bash", capture_output=True, text=True, env=env, timeout=60)
         return r, time.monotonic() - start
+
+    def test_a_newer_arx_goes_through_without_asking_even_if_arx_hangs(self):
+        """O-N1: el permiso solo cuenta para bajar de versión. Con cuentas y un Arx colgado, una versión MAYOR (la que
+        lo arregla) se instala igual, sin consultar a Arx."""
+        with open(os.path.join(self.etc, "config.json"), "w") as f:
+            f.write('{"accounts_since": 1797000000}')
+        r, took = self.run_dpkg("slow", self.build("new", "0.1.0"))
+        self.assertIn("GUARD=0", r.stdout, r.stderr)
+        self.assertNotIn("did not answer", r.stderr)
+        self.assertLess(took, 5)
 
     def test_an_arx_that_does_not_answer_does_not_hang_dpkg(self):
         r, took = self.run_dpkg("slow")
@@ -185,6 +202,104 @@ class DpkgGuardTimeout(unittest.TestCase):
     def test_a_permit_lets_it_through(self):
         r, _ = self.run_dpkg("ok")
         self.assertIn("GUARD=0", r.stdout, r.stderr)
+
+
+CALLS_STUB = """#!/bin/sh
+echo "arx $*" >> "$FAKE_CALLS"
+case "$FAKE_ARX" in
+  hang) sleep 30 ;;                                        # no contesta a nada, ni a la sonda (--help)
+  slow) case "$*" in *--check*) sleep 30 ;; esac ;;        # contesta a la sonda y se cuelga en la consulta
+  deny) exit 3 ;;
+esac
+exit 0
+"""
+
+RPM_VERCMP_STUB = r"""#!/bin/sh
+# rpm -q da la versión instalada (FAKE_OLD); rpm --eval con rpm.vercmp('A', 'B') compara con sort -V
+case "$1" in
+  -q) [ -n "${FAKE_OLD:-}" ] && { echo "$FAKE_OLD"; exit 0; }; exit 1 ;;
+  --eval) a=$(printf '%s' "$2" | sed -n "s/.*vercmp('\([^']*\)', '\([^']*\)').*/\1/p")
+          b=$(printf '%s' "$2" | sed -n "s/.*vercmp('\([^']*\)', '\([^']*\)').*/\2/p")
+          if [ "$a" = "$b" ]; then echo 0
+          elif [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1)" = "$a" ]; then echo -1; else echo 1; fi ;;
+esac
+"""
+
+
+@unittest.skipUnless(shutil.which("timeout") and shutil.which("sort"), "hace falta timeout (Linux)")
+class PermitOnlyToGoBack(unittest.TestCase):
+    """O-N1: el permiso de una cuenta solo cuenta para bajar de versión o quitar Arx. A una versión mayor se actualiza
+    sin consultar a Arx: con cuentas, un Arx colgado (124/137 = «negado») no puede impedir instalar la que lo arregla.
+    Los scripts de verdad (preinst, prerm, %pre) con la parte del permiso, sobre un arx falso que cuelga."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.bin = os.path.join(self.d, "bin")
+        self.etc = os.path.join(self.d, "etc-arx")
+        os.makedirs(self.bin)
+        os.makedirs(self.etc)
+        self.arx = os.path.join(self.bin, "arx")
+        self.calls = os.path.join(self.d, "calls")
+        for name, body in (("arx", CALLS_STUB), ("rpm", RPM_VERCMP_STUB)):
+            with open(os.path.join(self.bin, name), "w") as f:
+                f.write(body)
+            os.chmod(os.path.join(self.bin, name), 0o755)
+        with open(os.path.join(self.etc, "config.json"), "w") as f:
+            f.write('{"accounts_since": 1797000000}')
+
+    def script(self, text, name):
+        path = os.path.join(self.d, name)
+        with open(path, "w") as f:
+            f.write(text.replace("/usr/bin/arx", self.arx).replace("/etc/arx", self.etc)
+                    .replace("timeout -k 5 20", "timeout -k 1 1"))
+        return path
+
+    def run_script(self, path, *args, **env):
+        open(self.calls, "w").close()
+        full = {**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_ARX": "slow",
+                "FAKE_CALLS": self.calls, **env}
+        r = subprocess.run(["sh", path, *args], capture_output=True, text=True, env=full, timeout=60)
+        with open(self.calls) as f:
+            return r, f.read()
+
+    @unittest.skipUnless(shutil.which("dpkg"), "dpkg --compare-versions")
+    def test_deb_preinst_and_prerm(self):
+        pre = deb_script("preinst").split("MARK=/run/arx/package-upgrade-active", 1)[0] + "exit 0\n"
+        pre = self.script(pre.replace("@ARX_DEB_VERSION@", "1.0.0"), "preinst")
+        r, calls = self.run_script(pre, "upgrade", "0.9.0", FAKE_ARX="hang")     # 0.9.0 → 1.0.0: sin preguntar
+        self.assertEqual((r.returncode, calls), (0, ""), r.stderr)
+        r, calls = self.run_script(pre, "upgrade", "2.0.0")              # 2.0.0 → 1.0.0: hace falta permiso
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("governed by Arx accounts", r.stderr)
+        self.assertIn("authorize-upgrade --check upgrade --to 1.0.0", calls)
+        r, calls = self.run_script(pre, "upgrade", "2.0.0", FAKE_ARX="hang")     # ni la sonda contesta: igual
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("governed by Arx accounts", r.stderr)
+        prerm = self.script(deb_script("prerm").replace("@ARX_DEB_VERSION@", "1.0.0"), "prerm")
+        r, calls = self.run_script(prerm, "upgrade", "1.1.0", FAKE_ARX="hang")   # el instalado (1.0.0) → 1.1.0
+        self.assertEqual((r.returncode, calls), (0, ""), r.stderr)
+        r, calls = self.run_script(prerm, "upgrade", "0.9.0")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("authorize-upgrade --check upgrade --to 0.9.0", calls)
+        self.assertIn('s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm"', read("packaging/build-deb.sh"))
+
+    def test_rpm_pre(self):
+        build = read("packaging/build-rpm.sh")
+        pre = build.split("\n%pre\n", 1)[1].split("MARK=/run/arx/package-upgrade-active", 1)[0] + "exit 0\n"
+        pre = (pre.replace("\\$", "$").replace("%%", "%").replace('"$VERSION"', '"1.0.0"')
+               .replace("$RPMVER-$RELEASE", "1.0.0-1"))
+        pre = self.script(pre, "pre")
+        r, calls = self.run_script(pre, "2", FAKE_OLD="0.9.0-1", FAKE_ARX="hang")
+        self.assertEqual((r.returncode, calls), (0, ""), r.stderr)
+        r, calls = self.run_script(pre, "2", FAKE_OLD="2.0.0-1")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("authorize-upgrade --check upgrade --to 1.0.0", calls)
+        r, calls = self.run_script(pre, "2", FAKE_OLD="2.0.0-1", FAKE_ARX="hang")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("governed by Arx accounts", r.stderr)
+        r, calls = self.run_script(pre, "2")                              # sin saber la instalada: se pregunta
+        self.assertEqual(r.returncode, 1, r.stderr)
 
 
 def deb_script(name):

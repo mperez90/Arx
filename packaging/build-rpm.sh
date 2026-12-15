@@ -99,10 +99,25 @@ install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
 # 05-A10: con un tope de 20 s; si no contesta (124/137), no estorba, salvo con cuentas (S-H3): entonces es «negado»
+# O-N1: el permiso solo cuenta para bajar de versión: a una mayor que la instalada no se pregunta (con cuentas, un Arx
+# colgado impediría instalar la que lo arregla). Si no se sabe la instalada, se pregunta. La sonda (--help) que no
+# contesta cuenta como la consulta.
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
-if [ "\$1" -ge 2 ] && [ -x /usr/bin/arx ] && \$T /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
-  rc=0; \$T /usr/bin/arx authorize-upgrade --check upgrade --to "$VERSION" || rc=\$?
+NEWER=""
+if [ "\$1" -ge 2 ]; then
+  OLD=\$(\$T rpm -q --qf '%%{VERSION}-%%{RELEASE}\\n' arx 2>/dev/null | tail -n 1) || OLD=""
+  # (a una variable primero: dentro de "\$(…)" el sh de bash 3.2 partía las llaves por la coma)
+  CMP=\$(rpm --eval "%%{lua: print(rpm.vercmp('$RPMVER-$RELEASE', '\$OLD'))}" 2>/dev/null) || CMP=""
+  if [ -n "\$OLD" ] && [ "\$CMP" = "1" ]; then NEWER=1; fi
+fi
+if [ "\$1" -ge 2 ] && [ -z "\$NEWER" ] && [ -x /usr/bin/arx ]; then
+  rc=0; \$T /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1 || rc=\$?
+  if [ "\$rc" = 0 ]; then
+    \$T /usr/bin/arx authorize-upgrade --check upgrade --to "$VERSION" || rc=\$?
+  elif [ "\$rc" != 124 ] && [ "\$rc" != 137 ]; then
+    rc=0      # un Arx anterior a 0.1.0 (no sabe de permisos) o roto: no estorba
+  fi
   if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
     echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
   fi

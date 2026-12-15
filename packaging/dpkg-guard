@@ -43,6 +43,10 @@ done
 check() {   # $1: un fichero regular; 3 si es un Arx anterior sin permiso
   [ "$($T dpkg-deb -f "$1" Package 2>/dev/null)" = arx ] || return 0
   v=$($T dpkg-deb -f "$1" Version 2>/dev/null) || return 0
+  # O-N1: a una versión mayor que la instalada no se pregunta (con cuentas, un Arx colgado impediría instalar justo la
+  # que lo arregla). Si no se sabe la instalada, se pregunta.
+  cur=$($T dpkg-query -W -f='${Version}' arx 2>/dev/null) || cur=""
+  if [ -n "$cur" ] && dpkg --compare-versions "$v" gt "$cur" 2>/dev/null; then return 0; fi
   rc=0
   $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" || rc=$?
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then

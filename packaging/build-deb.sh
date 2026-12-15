@@ -88,10 +88,17 @@ set -e
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
 # 05-A10: con un tope de 20 s; si no contesta (124/137), no estorba, salvo con cuentas (S-H3): entonces es «negado».
+# O-N1: el permiso solo cuenta para bajar de versión. A una versión mayor no se pregunta: con cuentas, un Arx colgado
+# impediría instalar justo la que lo arregla. Si la sonda (--help) tampoco contesta, cuenta como la consulta.
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
-if [ "$1" = "upgrade" ] && [ -x /usr/bin/arx ] && $T /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
-  rc=0; $T /usr/bin/arx authorize-upgrade --check upgrade --to "@ARX_DEB_VERSION@" || rc=$?
+if [ "$1" = "upgrade" ] && [ -x /usr/bin/arx ] && ! { [ -n "$2" ] && dpkg --compare-versions "@ARX_DEB_VERSION@" gt "$2" 2>/dev/null; }; then
+  rc=0; $T /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1 || rc=$?
+  if [ "$rc" = 0 ]; then
+    $T /usr/bin/arx authorize-upgrade --check upgrade --to "@ARX_DEB_VERSION@" || rc=$?
+  elif [ "$rc" != 124 ] && [ "$rc" != 137 ]; then
+    rc=0      # un Arx anterior a 0.1.0 (no sabe de permisos) o roto: no estorba
+  fi
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
     if governed; then echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
     else echo "arx: the upgrade permit check did not answer in 20 s; not blocking" >&2; fi
@@ -200,7 +207,8 @@ late() {   # 124/137: el tope; con cuentas, «negado»
   if governed; then echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; return 0; fi
   return 1
 }
-if [ "$1" = "upgrade" ] && [ -n "$2" ]; then
+# O-N1: a una versión mayor que esta (@ARX_DEB_VERSION@) no se pregunta
+if [ "$1" = "upgrade" ] && [ -n "$2" ] && ! dpkg --compare-versions "$2" gt "@ARX_DEB_VERSION@" 2>/dev/null; then
   rc=0; $T arx authorize-upgrade --check upgrade --to "$2" || rc=$?
   { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
   [ "$rc" = 3 ] && exit 1
@@ -229,6 +237,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
 fi
 exit 0
 EOF
+sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm" && rm -f "$PKG/DEBIAN/prerm.bak"
 chmod 0755 "$PKG/DEBIAN/prerm"
 
 cat > "$PKG/DEBIAN/postrm" <<'EOF'

@@ -194,7 +194,7 @@ package_version() {  # package_version FICHERO
 }
 older() {  # older A B: A es una versión anterior a B
   if [ "$KIND" = deb ]; then dpkg --compare-versions "$1" lt "$2"
-  else [ "$(rpm --eval "%{lua: print(rpm.vercmp('$1', '$2'))}" 2>/dev/null)" = "-1" ]; fi
+  else c=$(rpm --eval "%{lua: print(rpm.vercmp('$1', '$2'))}" 2>/dev/null) || c=""; [ "$c" = "-1" ]; fi
 }
 
 # Ficheros de apt o dnf que ya apuntan al repositorio de Arx y que no son los de este instalador (con su marca): uno a
