@@ -13,8 +13,8 @@
 #     nuevo que atraviesa el host desde esa IP y deja pasar las respuestas a lo que se inicia desde dentro.
 #
 # Como root, en una VM, un contenedor `--privileged` o un servidor de pruebas DESECHABLE (crea tres espacios de red,
-# activa el reenvío y rehace la tabla inet arx). Se niega a correr si arx.service está activo o si la tabla inet arx
-# tiene elementos (bloqueos de verdad).
+# activa el reenvío y rehace la tabla inet arx). Se niega a correr si Arx está en marcha (arx.service, un cgroup
+# arx*.service o un `arx guard` a mano) o si la tabla inet arx tiene elementos (bloqueos de verdad).
 #   sudo bash lab/contencion-nft-lab.sh /ruta/al/repo
 # Necesita: nftables, iproute2, conntrack (conntrack-tools), procps (sysctl), python3 y timeout.
 set -u
@@ -26,11 +26,19 @@ ok() { echo "[PASS] $*"; PASS=$((PASS + 1)); }
 ko() { echo "[FAIL] $*"; FAIL=$((FAIL + 1)); }
 check() { local what="$1"; shift; if "$@"; then ok "$what"; else ko "$what"; fi; }
 
-[ "$(id -u)" = 0 ] || { echo "hace falta root"; exit 2; }
-# SEGURIDAD: este lab borra y rehace la tabla inet arx. Nunca en un servidor con Arx funcionando de verdad.
+# SEGURIDAD: este lab borra y rehace la tabla inet arx. Nunca en un servidor con Arx funcionando de verdad: ni como
+# arx.service, ni con otro nombre de unidad (cualquier proceso en un cgroup arx*.service), ni lanzado a mano
+# (`arx guard`; verificación final I), ni si la tabla tiene bloqueos.
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet arx.service 2>/dev/null; then
   echo "ABORTO: arx.service está activo en esta máquina y este lab borra su tabla de nftables"; exit 3
 fi
+if pgrep -f "arx guard" >/dev/null 2>&1; then
+  echo "ABORTO: hay un «arx guard» corriendo (a mano o con otro nombre de unidad) y este lab borra su tabla"; exit 3
+fi
+if grep -qs '/arx[^/]*\.service' /proc/[0-9]*/cgroup 2>/dev/null; then
+  echo "ABORTO: hay procesos en un cgroup arx*.service (Arx con otro nombre de unidad) y este lab borra su tabla"; exit 3
+fi
+[ "$(id -u)" = 0 ] || { echo "hace falta root"; exit 2; }
 if nft list table inet arx 2>/dev/null | grep -q "elements = {"; then
   echo "ABORTO: la tabla inet arx tiene elementos (bloqueos de verdad) y este lab la borra"; exit 3
 fi
