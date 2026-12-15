@@ -244,6 +244,31 @@ class KernelCover(unittest.TestCase):
         ev = [e for e in self.events() if e["hook"] in ("setgid", "setgroups")]
         self.assertEqual([(e["hook"], e["denied"]) for e in ev], [("setgroups", True)], ev)
 
+    def test_memory_of_a_victim_through_another_thread(self):
+        """S19: la víctima por el nombre del proceso: el /proc/<pid>/task/<tid>/mem de un hilo con otro nombre (los
+        «gdbus»/«gmain» de polkitd) también se niega. La víctima es una copia de python llamada vault con un hilo
+        renombrado."""
+        d = tempfile.mkdtemp(prefix="arx-s19-")
+        self.addCleanup(shutil.rmtree, d, True)
+        vault = os.path.join(d, "vault")
+        shutil.copy("/usr/bin/python3", vault)
+        code = ("import ctypes, threading, time\n"
+                "def w():\n    ctypes.CDLL(None).prctl(15, b'gdbus', 0, 0, 0); time.sleep(60)\n"
+                "threading.Thread(target=w, daemon=True).start(); time.sleep(60)\n")
+        p = subprocess.Popen([vault, "-c", code])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        time.sleep(0.5)
+        tids = [t for t in os.listdir(f"/proc/{p.pid}/task") if t != str(p.pid)]
+        self.assertTrue(tids)
+        with open(f"/proc/{p.pid}/task/{tids[0]}/comm") as f:
+            self.assertEqual(f.read().strip(), "gdbus")
+        self.as_admin(False)
+        rc, out = sh(f"python3 -c \"open('/proc/{p.pid}/task/{tids[0]}/mem','rb')\"")
+        self.assertNotEqual(rc, 0, out)
+        ev = [e for e in self.events() if e["hook"] == "ptrace"]
+        self.assertTrue(ev and ev[0]["denied"] and ev[0]["comm2"] == "vault", ev)
+
     def test_memory_of_sshd(self):
         rc, pid = sh("pgrep -o -x sshd || pgrep -o sshd")
         if rc != 0:
@@ -287,6 +312,14 @@ class KernelCover(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         ev = [e for e in self.events() if e["hook"] == "agent"]
         self.assertTrue(ev and ev[0]["denied"])
+        # S-N2: un chown del socket (a root, o a quien conecta) no cambia de quién es el agente (sk_peer_cred)
+        os.chown(path, 0, 0)
+        s = socket.socket(socket.AF_UNIX)
+        with self.assertRaises(OSError):
+            s.connect(path)
+        s.close()
+        ev = [e for e in self.events() if e["hook"] == "agent"]
+        self.assertTrue(ev and ev[0]["denied"], ev)
         # O2: otro socket de esa cuenta, con un nombre que no es de agente (aunque su inodo coincida), no se toca
         other = f"{d}/bus"
         srv = socket.socket(socket.AF_UNIX)

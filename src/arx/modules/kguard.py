@@ -77,7 +77,7 @@ CLASS_NAME = {CLS_UNKNOWN: "unknown", CLS_SERVICE: "service", CLS_NONADMIN: "non
 POLL_S = 0.2
 # las víctimas de H5 (su comm del núcleo: 15 caracteres)
 VICTIMS = ("sshd", "sshd-session", "sshd-auth", "sudo", "su", "ssh-agent", "gpg-agent", "systemd-logind", "polkitd",
-           "login", "passwd", "unix_chkpwd", "sssd", "sssd_be", "gnome-keyring-d", "keepassxc", "krb5kdc")
+           "login", "passwd", "unix_chkpwd", "sssd", "sssd_be", "gnome-keyring-d", "keepassxc", "vault", "krb5kdc")
 # los sockets de un agente de SSH: el de ssh-agent y el que reenvía sshd (/tmp/ssh-XXXX/agent.<pid>), el de systemd,
 # el de gpg-agent, el del llavero de GNOME y el de OpenSSH ≥ 10.1 (~/.ssh/agent/s.*)
 AGENT_RE = re.compile(r"^(?:/tmp/ssh-[A-Za-z0-9_.-]+/agent\.\d+|/run/user/\d+/(?:ssh-agent\.socket|gnupg/S\.gpg-agent"
@@ -135,7 +135,7 @@ def offsets(btf: b.BTF) -> dict:
                  "i_rdev": m("inode", "i_rdev"), "i_ino": m("inode", "i_ino"), "d_inode": m("dentry", "d_inode"),
                  "unix_path": m("unix_sock", "path"), "path_dentry": m("path", "dentry"),
                  "d_name": m("dentry", "d_name"), "d_parent": m("dentry", "d_parent"), "qstr_name": m("qstr", "name"),
-                 "i_uid": m("inode", "i_uid"),
+                 "i_uid": m("inode", "i_uid"), "sk_peer_cred": m("sock", "sk_peer_cred"),
                  # bloque 7 (O7): el ejecutable de quien pide el cambio, por su inodo y su dispositivo
                  "mm": m("task_struct", "mm"), "exe_file": m("mm_struct", "exe_file"), "i_sb": m("inode", "i_sb"),
                  "s_dev": m("super_block", "s_dev"),
@@ -149,11 +149,11 @@ def offsets(btf: b.BTF) -> dict:
                                                "ns_level")),
             "setgroups": (("new", "old"), uids + ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid", "cred_user_ns",
                                                   "ns_level", "cred_group_info", "gi_ngroups", "gi_gid")),
-            "ptrace": (("child", "mode"), ("tgid", "comm")),
+            "ptrace": (("child", "mode"), ("tgid", "comm", "group_leader")),
             "blk": (("file",), ("f_mode", "f_inode", "i_mode", "i_rdev")),
             "blkpg": (("file", "cmd"), ("f_inode", "i_mode", "i_rdev")),
             "agent": (("other",), ("unix_path", "path_dentry", "d_inode", "i_ino", "d_name", "d_parent",
-                                   "qstr_name", "i_uid")),
+                                   "qstr_name", "sk_peer_cred", "cred_euid")),
             "userns": ((), ())}
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
@@ -340,7 +340,9 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32),
             ("jeq_reg", 0, 8, "allow"),                                     # a sí mismo
             ("jeq_imm", 0, 1, "allow"),                                     # systemd
-            b.mov_reg(3, 7), b.add_imm(3, off["comm"]),
+            # tercera ronda (S19): por el nombre del PROCESO (group_leader->comm), no del hilo: engancharse al hilo
+            # «gdbus» de polkitd o usar /proc/<pid>/task/<tid>/mem ya no pasa
+            b.ldx_dw(3, 7, off["group_leader"]), ("jeq_imm", 3, 0, "allow"), b.add_imm(3, off["comm"]),
             b.mov_reg(1, 10), b.add_imm(1, V + O_COMM2), b.mov_imm(2, 16), b.call(HELPER_PROBE_READ_KERNEL),
             ("jne_imm", 0, 0, "allow"),
             b.ld_map_fd(1, fds["victims"]), b.mov_reg(2, 10), b.add_imm(2, V + O_COMM2),
@@ -371,7 +373,7 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
         # Revisión de operación 0.1.2 (O2, S13): ya no por el número de inodo (cada tmpfs numera desde 1: chocaba con el
         # socket del journal, de D-Bus o de php-fpm) ni por una lista que tarda 10 s en ver un socket nuevo. El propio
         # programa reconoce un agente de SSH por su nombre, en el momento de conectar: unix_sock(other)->path.dentry, su
-        # nombre y el de su directorio; y su dueño es el del fichero del socket (d_inode->i_uid). `other` es un
+        # nombre y el de su directorio; y su dueño, quien hizo listen() (sk_peer_cred). `other` es un
         # struct sock* y path vive después de él (en unix_sock): fuera del tipo, por eso con bpf_probe_read_kernel.
         return [
             b.ldx_dw(7, 6, 8 * arg["other"]), ("jeq_imm", 7, 0, "allow"),
@@ -390,14 +392,16 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             *_probe(AG_PARENT, 8, 7), ("jne_imm", 0, 0, "allow"),                # el de su directorio (8 bytes)
             *_agent_names(),
             "is_agent",
+            # tercera ronda (S-N2): el dueño es quien hizo listen() (sk_peer_cred del socket que escucha, fijado en
+            # listen()), no el dueño del fichero: un chown del socket ya no deja conectarse sin rastro
+            b.ldx_dw(7, 6, 8 * arg["other"]), ("jeq_imm", 7, 0, "allow"),
+            b.ldx_dw(2, 7, off["sk_peer_cred"]), ("jeq_imm", 2, 0, "allow"),
+            b.ldx_w(3, 2, off["cred_euid"]), b.stx_dw(10, 3, V + O_A),          # a = el dueño del agente
+            b.st_dw(10, V + O_B, 0),
             b.mov_reg(7, 8), b.add_imm(7, off["d_inode"]),
             *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
-            b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"),
-            b.st_dw(10, V + O_A, 0), b.st_dw(10, V + O_B, 0),
-            b.mov_reg(8, 7), b.add_imm(7, off["i_uid"]),
-            *_probe(V + O_A, 4, 7), ("jne_imm", 0, 0, "allow"),                  # a = el dueño del agente
-            b.add_imm(8, off["i_ino"]),
-            *_probe(V + O_B, 8, 8),                                               # b = el inodo (para el aviso)
+            b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"), b.add_imm(7, off["i_ino"]),
+            *_probe(V + O_B, 8, 7),                                               # b = el inodo (para el aviso)
         ]
     if hook == "userns":
         return [b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_A),

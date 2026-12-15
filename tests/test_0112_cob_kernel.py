@@ -730,6 +730,7 @@ class KernelPrograms(unittest.TestCase):
            "start_boottime": 1728, "d_name": 32, "d_parent": 24, "qstr_name": 8, "i_uid": 4,
            "mm": 2152, "exe_file": 952, "i_sb": 40, "s_dev": 16,
            "cred_user_ns": 136, "ns_level": 200, "cred_group_info": 152, "gi_ngroups": 4, "gi_gid": 8,
+           "sk_peer_cred": 600,
            "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
                    "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0}, "blkpg": {"file": 0, "cmd": 1},
                    "agent": {"other": 1}, "userns": {}}}

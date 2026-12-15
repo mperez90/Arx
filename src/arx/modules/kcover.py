@@ -319,7 +319,8 @@ def audit_events(admins, events=None, proc: str = "/proc") -> list[dict]:
             victim = int(f.get("a0", ""), 16)
         except ValueError:
             continue
-        comm = _read(f"{proc}/{victim}/comm", 64).strip()
+        tg = re.search(r"^Tgid:\s+(\d+)", _read(f"{proc}/{victim}/status", 4096), re.M)   # S19: el proceso, no el hilo
+        comm = _read(f"{proc}/{tg.group(1) if tg else victim}/comm", 64).strip()
         if comm not in privwatch.SENSITIVE_VICTIMS:
             continue
         auid = _auid(f)
