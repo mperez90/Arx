@@ -160,20 +160,14 @@ def _plant_local(locations: list[str]) -> list[dict]:
     known = {c["path"] for c in planted}
     for i, loc in enumerate(locations):
         d = Path(loc)
-        if not d.is_dir():
-            continue
         name = DECOY_NAMES[(len(planted) + i) % len(DECOY_NAMES)]
         p = d / name
-        if str(p) in known or p.exists():
+        if str(p) in known:
             continue
         token = secrets.token_hex(20)
         content = _decoy_content(name, token)
-        try:
-            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(content)
-            rec = _stat_record(p)
-        except OSError:
+        rec = _write_local(str(d), name, content)
+        if rec is None:
             continue
         planted.append({"path": str(p), "token": token,
                         "sha256": hashlib.sha256(content.encode()).hexdigest(),
@@ -188,6 +182,32 @@ def _plant_local(locations: list[str]) -> list[dict]:
     except Exception:  # noqa: BLE001
         pass
     return planted
+
+
+def _write_local(home: str, name: str, content: str) -> dict | None:
+    """Comprobación de ffd96fb (Y3): el señuelo local, como el de eco (canaryecho.write_decoy): el hogar abierto sin
+    seguir el enlace de nadie (safepath) y el fichero creado sobre ese descriptor, sin seguir enlaces ni pisar nada. Un
+    hogar que es un enlace de su dueño a /etc no deja a root escribir allí. El registro de stat, o None."""
+    from arx.modules import safepath
+    hfd = safepath.open_dir(os.path.abspath(home))
+    if hfd is None:
+        return None
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | safepath.NOFOLLOW, 0o600,
+                     dir_fd=hfd)
+        try:
+            view = memoryview(content.encode())
+            while view:
+                view = view[os.write(fd, view):]
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(hfd)
+    return {"inode": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "atime_ns": st.st_atime_ns, "ctime_ns": st.st_ctime_ns}
 
 
 def _plan_echo(locations: list[str]) -> None:

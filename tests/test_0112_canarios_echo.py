@@ -919,6 +919,69 @@ class Final(Base):
         self.assertEqual(len(w), 1)
         self.assertLessEqual(w[0]["to"], time.time())                      # cerrada al acabar
 
+    # ── Y1-Y3 (comprobación de ffd96fb) ──
+    def test_y1_a_busy_guardian_still_answers_and_the_cli_never_acts_beside_it(self):
+        """PoC Y1: con el guardián ocupado en un `plant` largo, un `arx status` (count) se atiende igual (cada petición
+        en su hilo); y con el guardián vivo y latiendo, la CLI espera: nunca lo hace ella (su lectura de la llave sería
+        un lector nuevo: aviso alto y rotación)."""
+        import threading
+        ops = self.ops
+        slow = threading.Event()
+
+        def execute(op, args):
+            if op == "plant":
+                slow.wait(8)
+            return 0, [op]
+        stop = ops.serve(execute, _stop_for_tests=True)
+        self.addCleanup(stop)
+        self.addCleanup(slow.set)
+        t = threading.Thread(target=lambda: ops.request("plant", {}), daemon=True)
+        t.start()
+        time.sleep(1.0)                                   # el guardián ya está con el «plant»
+        t0 = time.time()
+        self.assertEqual(ops.request("count", {}), (0, ["count"]))
+        self.assertLess(time.time() - t0, 3.0)
+        slow.set()
+        t.join(10)
+
+    def test_y1_with_a_live_guardian_the_cli_waits_and_never_goes_local(self):
+        ops = self.ops
+        ops._add_window(os.getppid(), time.time() - 5, None, guard=True)   # un guardián vivo que late, que no atiende
+        ops._beat_window(os.getppid(), time.time())
+        ops.mark_cli()
+        ran = []
+        with mock.patch.object(ops, "RESULT_S", 1.0):
+            rc, lines = ops.run("count", {}, lambda: ran.append(1) or (0, ["local"]))
+        self.assertEqual((rc, ran), (1, []))
+        # y si deja de latir (el guardián no corre), la CLI sí lo hace ella, en su ventana
+        ops._beat_window(os.getppid(), time.time() - 10 * ops.BEAT_S)
+        rc, lines = ops.run("count", {}, lambda: ran.append(1) or (0, ["local"]))
+        self.assertEqual((rc, ran), (0, [1]))
+
+    def test_y2_the_guardian_beats_and_its_window_closes_at_its_last_beat(self):
+        ops, t = self.ops, time.time()
+        ops._add_window(4242, t - 100, None, guard=True)   # el guardián anterior: latió por última vez a t - 60 y murió
+        ops._beat_window(4242, t - 60)
+        with mock.patch.object(ops, "BEAT_S", 0.2):
+            stop = ops.serve(lambda op, a: (0, []), _stop_for_tests=True)
+            self.addCleanup(stop)
+            w = [x for x in ops._read()["windows"] if x["pid"] == 4242][0]
+            self.assertEqual(w["to"], t - 60)
+            self.assertTrue(ops.own(4242, t - 70))
+            self.assertFalse(ops.own(4242, t - 30))          # su pid, ya muerto, en manos de otro: no es de Arx
+            time.sleep(1.0)
+            me = [x for x in ops._read()["windows"] if x["pid"] == os.getpid() and x.get("guard")][0]
+            self.assertGreater(me["beat"], me["from"])       # el de ahora late
+
+    def test_y3_local_decoys_never_follow_a_link_in_the_home(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        link = os.path.join(self.tmp, "home", "mallory")
+        os.symlink(outside, link)
+        canaries._plant_local([link])
+        self.assertEqual(os.listdir(outside), [])
+        self.assertNotIn(link, " ".join(c["path"] for c in canaries._load()["canaries"]))
+
     # ── X2 ──
     def test_x2_the_canary_is_serious_only_with_the_same_origin_as_an_access(self):
         from arx.modules import intrusion

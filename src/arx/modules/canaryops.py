@@ -6,10 +6,13 @@ leyera la llave de los cebos o los cebos mismos. Ahora:
   · Lo propio es solo el pid del guardián. Lo que la CLI hace con los cebos y su llave (plantar, listar, comprobar, el
     eco, rotar) lo hace el guardián: la CLI deja la petición en canary-ops.json con una llave X25519 efímera y espera el
     resultado, sellado para ella (en disco no queda nada en claro).
-  · Si el guardián no corre (nadie la recoge en CLAIM_S), la CLI lo hace ella y apunta su pid y una ventana corta. El
-    guardián, al volver, descarta solo los eventos de ese pid dentro de esa ventana, y solo los de ANTES de su arranque
-    (los que lee con retraso): con él en marcha, una ventana escrita a mano no esconde nada.
-  · El guardián apunta su pid y su arranque: lo que hizo el anterior (antes de un reinicio) también es de Arx.
+  · El guardián atiende cada petición en su propio hilo y late en su ventana (Y1/Y2). Mientras late, la CLI espera, por
+    ocupado que esté: nunca actúa a su lado. Solo si no corre (sin ventana abierta, su proceso muerto o sin latir), la
+    CLI lo hace ella y apunta su pid y una ventana corta. El guardián, al volver, descarta solo los eventos de ese pid
+    dentro de esa ventana, y solo los de ANTES de su arranque (los que lee con retraso): con él en marcha, una ventana
+    escrita a mano no esconde nada.
+  · El guardián apunta su pid, su arranque y su latido: lo que hizo el anterior hasta su último latido también es de
+    Arx (no hasta el arranque siguiente: muerto, su pid pudo quedar en manos de otro).
   · Fuera de su ventana, un proceso de la CLI nunca abre la llave (`may_open`): `arx status` o `arx doctor` cuentan
     los cebos de eco sin saber dónde están.
 
@@ -31,8 +34,9 @@ from arx.i18n import tr
 OPS_NAME = "canary-ops.json"
 LOCK = "canary_ops"
 OPS = ("plant", "list", "check", "count", "echo", "rotate")
-CLAIM_S = 3.0          # el guardián mira cada POLL_S: una petición sin recoger en 3 s es que no corre
-POLL_S = 0.5
+POLL_S = 0.5           # el guardián mira las peticiones cada medio segundo; cada una, en su propio hilo (Y1)
+BEAT_S = 20.0          # y apunta que sigue vivo (Y2): su ventana se cierra con su último latido, no con el arranque
+BEAT_STALE_S = 3 * BEAT_S   # sin latir esto, no corre: la CLI lo hace ella
 RESULT_S = 900.0       # plantar en muchos hogares con el eco puede tardar
 WINDOW_MAX_S = 600.0   # la ventana de una CLI que se hizo cargo ella (si muere a medias, se cierra sola)
 KEEP_S = 8 * 86400     # el guardián puede leer eventos atrasados de días (un apagón largo)
@@ -99,14 +103,33 @@ def own(pid, ts) -> bool:
     since = _role["since"] if is_guardian() else None
     if since is not None and ts >= since:
         return False
-    now = time.time()
-    return any(w["pid"] == pid and float(w["from"]) <= ts <= float(w.get("to") or now) for w in _windows())
+    return any(w["pid"] == pid and float(w["from"]) <= ts <= _end(w) for w in _windows())
+
+
+def _end(w: dict) -> float:
+    """Hasta cuándo cubre una ventana. La de un guardián que no se cerró, hasta su último latido (Y2): pasado eso su pid
+    pudo morir y quedar en manos de otro."""
+    if w.get("to") is not None:
+        return float(w["to"])
+    if w.get("guard"):
+        return float(w.get("beat") or w["from"])
+    return time.time()
 
 
 def _prune(ws, now: float) -> list[dict]:
     keep = [w for w in ws or [] if isinstance(w, dict) and type(w.get("pid")) is int
-            and now - float(w.get("to") or now) < KEEP_S]
+            and isinstance(w.get("from"), (int, float)) and now - float(w.get("to") or now) < KEEP_S]
     return keep[-MAX_WINDOWS:]
+
+
+def _beat_window(pid: int, at: float) -> None:
+    """Y2: el latido del guardián `pid`, en su ventana."""
+    with config.locked(LOCK):
+        st = _read()
+        for w in st.get("windows") or []:
+            if isinstance(w, dict) and w.get("guard") and w.get("pid") == pid and w.get("to") is None:
+                w["beat"] = at
+        _write(st)
 
 
 def _add_window(pid: int, start: float, end: float | None, guard: bool = False) -> None:
@@ -136,9 +159,12 @@ def window():
 
 
 def _guardian_alive() -> bool:
-    """¿Hay un guardián apuntado y vivo? Si no, ni se espera: la CLI lo hace ella en su ventana."""
+    """¿Corre un guardián? Apuntado, con su proceso vivo y latiendo (Y1/Y2). Si no, la CLI lo hace ella en su ventana;
+    si sí, espera: nunca actúa a su lado (su lectura de la llave sería la de un lector nuevo)."""
     for w in reversed(_read().get("windows") or []):
         if isinstance(w, dict) and w.get("guard") and w.get("to") is None and type(w.get("pid")) is int:
+            if time.time() - float(w.get("beat") or w.get("from") or 0) > BEAT_STALE_S:
+                return False
             try:
                 os.kill(w["pid"], 0)
                 return True
@@ -149,8 +175,9 @@ def _guardian_alive() -> bool:
     return False
 
 
-def request(op: str, args: dict, claim_s: float | None = None, result_s: float = RESULT_S) -> tuple | None:
-    """La CLI pide al guardián una operación. (código, líneas), o None si nadie la recogió (no corre)."""
+def request(op: str, args: dict, result_s: float | None = None) -> tuple | None:
+    """La CLI pide al guardián una operación. (código, líneas), o None si nadie la recogió porque el guardián dejó de
+    correr (Y1: mientras late, se espera, aunque esté ocupado: cada petición va en su hilo)."""
     secret, public = sealbox.x25519_keypair()
     rid = os.urandom(8).hex()
     now = time.time()
@@ -159,8 +186,8 @@ def request(op: str, args: dict, claim_s: float | None = None, result_s: float =
         reqs = [r for r in st.get("requests") or [] if isinstance(r, dict) and now - float(r.get("at") or 0) < RESULT_S]
         st["requests"] = reqs[-31:] + [{"id": rid, "op": op, "args": args, "pk": public.hex(), "at": now}]
         _write(st)
-    claim_by = time.monotonic() + (CLAIM_S if claim_s is None else claim_s)
-    give_up = claim_by + result_s
+    give_up = time.monotonic() + (RESULT_S if result_s is None else result_s)
+    next_look = time.monotonic() + 1.0
     while True:
         time.sleep(0.05)
         st = _read()
@@ -177,7 +204,11 @@ def request(op: str, args: dict, claim_s: float | None = None, result_s: float =
             except (ValueError, TypeError, KeyError):
                 return 1, [tr("arx: the guard's answer could not be opened")]
         req = next((r for r in st.get("requests") or [] if isinstance(r, dict) and r.get("id") == rid), None)
-        if (req is None or not req.get("claimed")) and time.monotonic() > claim_by:
+        gone = False
+        if (req is None or not req.get("claimed")) and time.monotonic() > next_look:
+            next_look = time.monotonic() + 1.0
+            gone = not _guardian_alive()
+        if gone:
             with config.locked(LOCK):
                 st = _read()
                 if isinstance(st.get("results"), dict) and rid in st["results"]:
@@ -190,6 +221,11 @@ def request(op: str, args: dict, claim_s: float | None = None, result_s: float =
                     _write(st)
                     return None
         if time.monotonic() > give_up:
+            with config.locked(LOCK):   # no queda una petición que el guardián haría cuando ya nadie espera
+                st = _read()
+                st["requests"] = [r for r in st.get("requests") or []
+                                  if not (isinstance(r, dict) and r.get("id") == rid and not r.get("claimed"))]
+                _write(st)
             return 1, [tr("arx: the guard took the request but did not answer in time")]
 
 
@@ -201,7 +237,7 @@ def run(op: str, args: dict, local) -> tuple:
             r = request(op, args)
             if r is not None:
                 return r
-        with window():
+        with window():   # el guardián no corre (o dejó de correr mientras esperaba)
             return local()
     return local()
 
@@ -221,37 +257,45 @@ def serve(execute, _stop_for_tests: bool = False):
         ws = _prune(st.get("windows"), now)
         for w in ws:
             if w.get("guard") and w.get("to") is None:
-                w["to"] = now
-        st["windows"] = (ws + [{"pid": os.getpid(), "from": now, "to": None, "guard": True}])[-MAX_WINDOWS:]
+                w["to"] = float(w.get("beat") or w["from"])   # Y2: hasta su último latido, no hasta ahora
+        st["windows"] = (ws + [{"pid": os.getpid(), "from": now, "to": None, "guard": True, "beat": now}])[-MAX_WINDOWS:]
         _write(st)
     stop = threading.Event()
 
     def loop():
-        seen = None
+        seen, beat = None, time.monotonic()
         while not stop.wait(POLL_S):
-            stamp = _stamp()
-            if stamp == seen:
-                continue
             try:
-                while _serve_one(execute):
-                    pass
+                if time.monotonic() - beat >= BEAT_S:
+                    beat = time.monotonic()
+                    _beat_window(os.getpid(), time.time())
+                stamp = _stamp()
+                if stamp == seen:
+                    continue
+                for req in _claim_all():   # Y1: cada una en su hilo: un `plant` largo no hace esperar a un `count`
+                    threading.Thread(target=_serve_one, args=(execute, req), name="arx-canary-op", daemon=True).start()
+                seen = _stamp()
             except Exception:  # noqa: BLE001 - un disco lleno o un fichero roto no tumban al guardián
                 pass
-            seen = _stamp()
     threading.Thread(target=loop, name="arx-canary-ops", daemon=True).start()
     if _stop_for_tests:
         return stop.set
     return None
 
 
-def _serve_one(execute) -> bool:
+def _claim_all() -> list[dict]:
     with config.locked(LOCK):
         st = _read()
-        req = next((r for r in st.get("requests") or [] if isinstance(r, dict) and not r.get("claimed")), None)
-        if req is None:
-            return False
-        req["claimed"] = time.time()
+        reqs = [r for r in st.get("requests") or [] if isinstance(r, dict) and not r.get("claimed")]
+        if not reqs:
+            return []
+        for r in reqs:
+            r["claimed"] = time.time()
         _write(st)
+    return [dict(r) for r in reqs]
+
+
+def _serve_one(execute, req: dict) -> bool:
     try:
         pk = bytes.fromhex(str(req.get("pk")))
         ok = req.get("op") in OPS and len(pk) == 32 and isinstance(req.get("args") or {}, dict)
