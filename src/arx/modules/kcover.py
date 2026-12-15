@@ -5,13 +5,15 @@ ocurrió en su sitio: privwatch (cambios de credenciales y ptrace, en el hilo de
 gate), modguard (cargas de BPF), ransomware (borrados masivos y ficheros del sistema destruidos), kexec (`touch` y
 `systemctl`, apuntados en el exec). Aquí, en el barrido y con coste acotado:
 
-  · quién administra (para el gate y para privwatch): las cuentas de administración y las sesiones abiertas de quien
-    administra, en kguard-admins.json;
+  · quién administra, para privwatch: cada cuenta con sesión o con un loginuid vivo, comprobada por cuenta
+    (admins.account_is_admin; None es desconocido). El gate hace lo mismo por su cuenta para el núcleo, y recibe de
+    aquí, por su socket, las sesiones de su/sudo autenticados, lo marcado y las fcaps aprendidas o de paquete;
   · lo que dejaron privwatch y auditd (procesos que leen la memoria de sshd/sudo sin el LSM, espacios de nombres de
     usuario creados), y la vista cruzada de privwatch para credenciales escritas en memoria (cada minuto);
   · H8: montajes sobre /proc/<pid> (T1564.013) y un `hidepid=` que aparece; `touch -r/-d/-t` desde un servicio, cron
     o una sesión que no administra; y la marca «fechas falsificadas» (statx: modificado ANTES de existir) en los
-    hallazgos de fichero nuevo, que sube un nivel (hasta alto) y nunca decide sola;
+    hallazgos de fichero nuevo: una línea de texto, y sube un nivel (hasta alto) solo si se vio un touch sobre esa
+    ruta;
   · H7: `systemctl stop|disable|mask|kill` de cinco o más unidades en un minuto fuera de un paquete o de una sesión de
     administración (T1489);
   · H11: cada carga de BPF que el gate anota se mira al momento (helpers de rootkit) y, cada 5 minutos, ventanas de ids
@@ -20,7 +22,7 @@ gate), modguard (cargas de BPF), ransomware (borrados masivos y ficheros del sis
   · T1554: cada hora, ~50 binarios y bibliotecas críticos (sshd, sudo, su, login, bash, ps, ls, ss, find, cron,
     systemd, PAM, libc, libssl, liblzma, libkeyutils…) contra el resumen de su paquete, sin caché;
   · lo observado para proponer (con tu palabra) `kernel.io_uring_disabled`, cerrar los espacios de nombres de usuario a
-    quien no es root y `AllowAgentForwarding no`, solo si nada lo usó en días.
+    quien no es root y `AllowAgentForwarding no`, solo si nada lo usó en 14 días (30 para cerrarlos del todo).
 """
 from __future__ import annotations
 

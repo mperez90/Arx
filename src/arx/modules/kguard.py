@@ -1,33 +1,32 @@
 """Arx · kguard — lo que el núcleo decide antes de que pase (0.1.2 · cobertura-kernel: H1, H5, H7 e idea B).
 
-Revisión 0.1.2, anexo 06. Cinco programas eBPF en ganchos LSM, ensamblados aquí como los de bpflsm/kbrake/modguard
-(sin libbpf ni clang; desplazamientos del BTF de ESTE núcleo; el verificador del núcleo comprueba cada carga), que
-carga y mantiene arx-gate. Todos apuntan en un mismo mapa (LRU por clase y proceso, con un contador que el gate mira
-cada 200 ms: en reposo, una consulta a un array) y niegan solo lo inequívoco:
+Revisión 0.1.2, anexo 06, y sus tres rondas de revisión. Programas eBPF en ganchos LSM, ensamblados aquí como los de
+bpflsm/kbrake/modguard (sin libbpf ni clang; desplazamientos del BTF de ESTE núcleo; el verificador del núcleo
+comprueba cada carga), que carga y mantiene arx-gate. Todos apuntan en un mismo mapa (LRU por clase y proceso; los
+espacios de nombres de usuario, en otro, por cuenta) con un contador que el gate mira cada 200 ms.
 
-  1. `task_fix_setuid` (H1): un proceso SIN ningún uid 0 (real, efectivo ni guardado) que pide pasar a uid 0 con
-     setuid()/setresuid(): solo puede con CAP_SETUID, es decir, una capacidad mal dada (un intérprete con
-     cap_setuid+ep: GTFOBins) o robada. Se niega a los servicios y a las sesiones de quien no administra.
-     Lo que no pasa por aquí (el commit_creds de un exploit de kernel, un exec set-uid) lo ve privwatch por el conector.
-  2. `ptrace_access_check` con PTRACE_MODE_ATTACH (H5): un mismo gancho para PTRACE_ATTACH/SEIZE, abrir
-     /proc/<pid>/mem y process_vm_readv/writev, solo sobre víctimas que guardan contraseñas o llaves (por su comm:
-     sshd, sudo, ssh-agent, gpg-agent, logind, polkitd…). Se niega a las sesiones de quien no administra; un servicio
-     se apunta (y el gate lo para); una sesión de administración se apunta (un depurador).
-  3. `file_open` con FMODE_WRITE sobre un dispositivo de bloques MONTADO (H7, T1561): `dd`/`shred`/`cat > /dev/sda`
-     de un borrador. El mapa de dispositivos montados (las particiones, su disco entero, lo que hay debajo de LVM/RAID
-     y el swap) lo llena el gate. Se niega a las sesiones de quien no administra antes del primer byte; la de
-     administración, aviso; un servicio, aviso (o parada si no es una herramienta de discos del sistema).
-  4. `unix_stream_connect` a un agente de SSH de OTRA persona (H5, T1563.001): conectarse al socket del agente de un
-     usuario (/tmp/ssh-*/agent.*, el que reenvía sshd) es usar sus llaves. Se permite al propio usuario (su loginuid,
-     también a través de sudo); se niega a las sesiones de quien no administra; lo demás se apunta.
-  5. `userns_create` (6.1+, H1): solo se apunta. Un espacio de nombres de usuario seguido de root en 30 s es la
-     antesala de casi todos los exploits locales recientes (privwatch lo cruza).
+Qué se niega con `kernel.guard: enforce` (lo de fábrica en 0.1.2) y qué solo se apunta:
+  · `task_fix_setuid` (H1): un proceso SIN ningún uid 0 que pasa a uid 0 solo puede con CAP_SETUID (una capacidad mal
+    dada o robada). Se niega a los servicios y a las sesiones comprobadas que no administran, salvo un programa con la
+    capacidad de fichero aprendida o de un paquete verificado (el selinux_child de SSSD), reconocido por su inodo.
+  · `task_fix_setgid`/`task_fix_setgroups` (S18): solo desde el espacio de nombres de usuario inicial y solo hacia un
+    grupo sensible que no tenía (0, disk, docker, shadow, sudo, wheel, adm, admin); se niega a las sesiones comprobadas
+    que no administran.
+  · `ptrace_access_check` (H5: PTRACE_ATTACH/SEIZE, /proc/<pid>/mem, process_vm_readv/writev) sobre víctimas que
+    guardan contraseñas o llaves (por el nombre de su PROCESO), `file_open`/`file_ioctl` sobre un disco montado (H7:
+    escritura, BLKPG, el dispositivo de paso directo) y `unix_stream_connect` al agente de SSH de otra persona (H5;
+    su dueño es quien hizo listen()): solo se apuntan; con `kernel.strict: true` también se niegan a las sesiones
+    comprobadas que no administran.
+  · `userns_create` (6.1+): solo se apunta (privwatch lo cruza con una escalada que le siga).
 
-«Quien administra» son los uid que el guardián escribe en kguard-admins.json (las cuentas de sudo/wheel/admin o con
-algo en sudoers, y root); mientras no se sepa, nada se niega. Una sesión es quien tiene loginuid (lo pone PAM al
-entrar y lo heredan sudo, cron y lo que se lance; no se puede cambiar sin CAP_AUDIT_CONTROL). Sin el LSM `bpf` (Ubuntu
-sin `lsm=…,bpf`) o sin BTF no carga: queda el conector (privwatch) y auditd. Sin bpf_get_current_task_btf (núcleos
-< 5.11) se carga sin loginuid y solo apunta.
+La clase de quien llama la decide el propio programa (classify): lo marcado por una escalada sin razón, «no
+administra»; sin loginuid, servicio; una sesión que se hizo root con un su/sudo autenticado, de administración (antes
+que la lista de «no administra»); una cuenta comprobada que no administra; una que administra, dentro de su
+user-<uid>.slice; un loginuid que no se sabe clasificar solo es «desconocido» dentro de su propia slice (fuera, un
+servicio que escribió un loginuid). Quién administra lo comprueba el propio gate por cuenta (admins.account_is_admin)
+y lo pone en mapas del núcleo: no hay fichero que root pueda editar. Lo desconocido nunca se niega. Sin el LSM `bpf`
+(Ubuntu sin `lsm=…,bpf`) o sin BTF no carga: quedan el conector (privwatch) y auditd. Sin bpf_get_current_task_btf
+(< 5.11) se carga sin loginuid y solo apunta; si el verificador rechaza la exención de fcaps, carga sin ella.
 """
 from __future__ import annotations
 
