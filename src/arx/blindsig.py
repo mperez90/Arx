@@ -120,22 +120,25 @@ def _mod_len(n: int) -> int:
 
 
 # ── el protocolo ─────────────────────────────────────────────────────────────
-def prepare(msg: bytes) -> bytes:
-    """PrepareRandomize: 32 bytes aleatorios delante del mensaje (input_msg)."""
-    return os.urandom(PREFIX_LEN) + msg
+def prepare(msg: bytes, _prefix: bytes | None = None) -> bytes:
+    """PrepareRandomize: 32 bytes aleatorios delante del mensaje (input_msg). `_prefix`: solo para el KAT del RFC."""
+    return (_prefix if _prefix is not None else os.urandom(PREFIX_LEN)) + msg
 
 
-def blind(pk: dict, input_msg: bytes) -> tuple[bytes, int]:
-    """(blinded_msg, inv): lo que va a la autoridad y lo que el cliente guarda para quitar el cegado."""
+def blind(pk: dict, input_msg: bytes, _salt: bytes | None = None, _r: int | None = None) -> tuple[bytes, int]:
+    """(blinded_msg, inv): lo que va a la autoridad y lo que el cliente guarda para quitar el cegado. `_salt` y `_r`:
+    solo para el KAT del RFC 9474 (Apéndice A); en uso, siempre aleatorios."""
     n, e = pk["n"], pk["e"]
-    em = _emsa_pss_encode(input_msg, n.bit_length() - 1, os.urandom(SLEN))
+    em = _emsa_pss_encode(input_msg, n.bit_length() - 1, _salt if _salt is not None else os.urandom(SLEN))
     m = _os2ip(em)
     if math.gcd(m, n) != 1:
         raise ValueError("invalid input")
     while True:
-        r = secrets.randbelow(n - 1) + 1
+        r = _r if _r is not None else secrets.randbelow(n - 1) + 1
         if math.gcd(r, n) == 1:
             break
+        if _r is not None:
+            raise ValueError("blinding error")
     inv = pow(r, -1, n)
     return _i2osp(m * pow(r, e, n) % n, _mod_len(n)), inv
 

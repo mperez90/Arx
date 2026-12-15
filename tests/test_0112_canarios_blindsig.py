@@ -31,6 +31,17 @@ class Blind(unittest.TestCase):
                 blinded, inv = bs.blind(bs.public(key), msg)
                 sig = bs.finalize(bs.public(key), msg, bs.blind_sign(key, blinded), inv)
                 out["sigs"].append({"msg": _b64(msg), "sig": _b64(sig)})
+            # W3: tickets con su semana dentro, para la semana de las pruebas del Worker (py-fixtures «at»), una vieja
+            # (fuera de las 4 que valen) y una futura
+            at = json.loads((Path(__file__).parent.parent / "tools" / "network-worker" / "test" / "fixtures" /
+                             "py-fixtures.json").read_text())["at"]
+            week = at // (7 * 86400)
+            out["tickets"] = {}
+            for name, w in (("now", week), ("now2", week), ("now3", week - 3), ("old", week - 4), ("future", week + 1)):
+                msg = bs.prepare(f"arx-ticket-v1|{w}|{os.urandom(16).hex()}".encode())
+                blinded, inv = bs.blind(bs.public(key), msg)
+                out["tickets"][name] = {"msg": _b64(msg), "sig": _b64(bs.finalize(bs.public(key), msg,
+                                                                                bs.blind_sign(key, blinded), inv))}
             bad = bytearray(base64.b64decode(out["sigs"][0]["sig"]))
             bad[10] ^= 1
             out["bad"] = {"msg": out["sigs"][0]["msg"], "sig": _b64(bytes(bad))}
@@ -56,6 +67,21 @@ class Blind(unittest.TestCase):
         for s in self.v["sigs"]:
             self.assertTrue(bs.verify(pk, base64.b64decode(s["msg"]), base64.b64decode(s["sig"])))
         self.assertFalse(bs.verify(pk, base64.b64decode(self.v["bad"]["msg"]), base64.b64decode(self.v["bad"]["sig"])))
+
+    def test_rfc9474_appendix_a_known_answer(self):
+        """B1: el vector del RFC 9474 (Apéndice A.1, RSABSSA-SHA384-PSS-Randomized, 4096 bits) bit a bit: cegado,
+        firma ciega y firma final, con su sal, su prefijo y su r."""
+        k = json.loads((VECTORS.parent / "rfc9474.json").read_text())
+        p, q, d, e = (int(k[x], 16) for x in ("p", "q", "d", "e"))
+        n = p * q
+        sk, pk = {"n": n, "e": e, "d": d, "p": p, "q": q}, {"n": n, "e": e}
+        msg = bs.prepare(bytes.fromhex(k["msg"]), _prefix=bytes.fromhex(k["msg_prefix"]))
+        blinded, inv = bs.blind(pk, msg, _salt=bytes.fromhex(k["salt"]), _r=pow(int(k["inv"], 16), -1, n))
+        self.assertEqual(blinded.hex(), k["blinded_msg"])
+        self.assertEqual(inv, int(k["inv"], 16))
+        blind_sig = bs.blind_sign(sk, blinded)
+        self.assertEqual(blind_sig.hex(), k["blind_sig"])
+        self.assertEqual(bs.finalize(pk, msg, blind_sig, inv).hex(), k["sig"])
 
     def test_bad_inputs(self):
         pk = bs.public(self.key)
