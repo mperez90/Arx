@@ -75,7 +75,9 @@ test("ciclo completo con Python: latido, informe, muestra, caso, voto y export p
   assert.deepEqual(JSON.parse(got.samples[0].wraps), sent.wraps);
   assert.ok(!("blob" in got.samples[0]));
   assert.deepEqual(cursor, { nodes: 2, reports: 1, votes: 1, samples: 1 });
-  assert.ok(maxQueries <= 6, `consultas por invocación: ${maxQueries} (el plan gratuito permite 50)`);
+  // 0.1.2 · canarios (H4): los topes con contadores son 2-3 consultas de UNA fila cada una en vez de COUNT(*) que leían
+  // todas las del día: alguna consulta más por invocación y órdenes de magnitud menos filas leídas
+  assert.ok(maxQueries <= 12, `consultas por invocación: ${maxQueries} (el plan gratuito permite 50)`);
 
   // un latido nuevo del informante vuelve a salir en el export (su seq sube)
   await post(env, "/network/v1/beat", bodies.beat(juror, NOW + 700, { x25519: PY.juror_x25519 }), juror,

@@ -183,6 +183,13 @@ Explain an incident: evidence (diff, author), the model's analysis, the actions 
 .BR "canaries plant " [ "\-\-in \fIdir\fP" "]... | " list " | " check
 Plant, list or check decoy files. Default locations: each user's home and /root.
 .TP
+.BR "canaries echo | rotate " [ \-\-new\-key "] | trust " \fIAS|CIDR\fP " | known\-reader " \fIpath\fP
+Canaries with an external echo: one bait per place carries an address that exists only for it, and a use of it from
+another machine comes back sealed for this server through the Arx network. echo checks now and shows what arrived;
+rotate replaces the echo baits with new tokens (the old ones keep listening; with \-\-new\-key, also a new key);
+trust marks a source of yours (a secret scanner) so its echoes are medium, not critical; known\-reader marks a program
+of yours (a backup) whose reads of the canary key do not alert (both ask for an account).
+.TP
 .BR "canaries baits " [ list " | " place " | " remove ]
 The ransomware baits: hidden documents in each data folder, named to be listed first, that the kernel will not let
 anyone open for writing until Arx decides (the process is stopped before it touches a byte). Arx plants them on its

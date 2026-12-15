@@ -33,6 +33,7 @@ import glob
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -105,13 +106,230 @@ def pam_wheel_groups(paths=None) -> set[str]:
 SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "busybox", "su",
                     "sudo", "sudoedit", "env"})
 
+# ── ¿equivale a root? (0.1.2 · límites, L4-5; revisión L4) ──────────────────────────────────────────────────────────
+# Antes solo contaban ALL y una shell: quien administraba con `sudo vim`, `sudo less` o `sudo find` no contaba como
+# operador, y su sesión no protegía su IP, aunque esas concesiones SON root. Se decide por lo que la concesión permite
+# de verdad, sin ninguna lista de terceros: lo que el host dice del programa (execcaps: sus importaciones ELF y su página
+# de manual, sin ejecutarlo nunca; más la lista curada en sala limpia si está) y las reglas de sudoers(5):
+#   · sin argumentos en la regla (o con comodines, que casan con cualquier cosa, espacios incluidos), un programa que
+#     ejecuta otros, carga bibliotecas o escribe ficheros donde se le diga, o un intérprete;
+#   · con los argumentos fijados (o `""`), solo lo que escapa sin elegirlos: un escape a shell documentado («!orden»),
+#     un editor o un paginador (salvo el paginador seguro de systemd ≥ 247 bajo sudo, LESSSECURE: revisión L4, M4), en
+#     los verbos de systemd que paginan;
+#   · NOEXEC (en Linux, un filtro seccomp) cierra lo que necesita ejecutar otro programa; escribir ficheros (un editor,
+#     un programa con salida a fichero) sigue siendo root;
+#   · el entorno: SETENV, `!env_reset`, `setenv` de doas o un `env_keep` de LD_PRELOAD, LD_LIBRARY_PATH, PYTHONPATH y
+#     compañía hacen root a cualquier programa dinámico (revisión L4, M5); PAGER/EDITOR, a los que los usan;
+#   · un programa o un script que alguien que no es root puede reescribir (él o CUALQUIER antecesor) es root;
+#   · un comodín en la RUTA del programa (`/usr/bin/*`, `vi*`, `/bin/*sh`) cuenta lo que pueda casar (revisión L4, M5);
+#   · sudoedit edita como el usuario: solo es root sobre un fichero que da root (sudoers, passwd, cron, unidades…).
+# Dirección de los errores: lo dudoso (expresiones regulares en los argumentos) cuenta como root; un comando acotado y
+# sin capacidad de escape (reiniciar un servicio, una copia con argumentos fijos) no.
+INTERPRETERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "lua", "luajit", "tclsh", "wish", "Rscript",
+                          "julia", "pwsh", "deno", "bun", "guile", "gawk", "awk", "mawk", "nawk", "expect", "java"})
+# systemd: los verbos que muestran una lista (y por eso abren el paginador); los demás (start, restart…) no paginan
+SYSTEMD_PAGING_VERBS = {"", "status", "show", "cat", "help", "list-units", "list-unit-files", "list-sockets",
+                        "list-timers", "list-jobs", "list-dependencies", "list-machines", "list-automounts",
+                        "list-paths", "show-environment", "edit", "user-status", "session-status", "seat-status",
+                        "list-sessions", "list-users", "list-seats", "list-timezones", "list-locales"}
+_NO_PAGER = {"--no-pager", "-P", "--nopager", "-f", "--follow"}
+# las variables que, si llegan al programa, lo hacen ejecutar lo que quiera quien las pone
+DANGEROUS_ENV = frozenset({"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
+                           "PERL5LIB", "PERL5OPT", "PERLLIB", "RUBYLIB", "RUBYOPT", "NODE_OPTIONS", "NODE_PATH",
+                           "BASH_ENV", "ENV", "SHELLOPTS", "PS4", "GCONV_PATH", "GIT_EXEC_PATH", "*"})
+PAGER_ENV = frozenset({"PAGER", "SYSTEMD_PAGER", "SYSTEMD_PAGERSECURE", "MANPAGER", "LESSOPEN", "LESSSECURE", "EDITOR",
+                       "VISUAL", "SYSTEMD_EDITOR", "GIT_PAGER"})
+# lo que, editado como root, da root (sudoedit)
+ROOT_FILES = ("/etc/sudoers", "/etc/sudoers.d/*", "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow",
+              "/etc/crontab", "/etc/cron.*/*", "/var/spool/cron/*", "/var/spool/cron/crontabs/*", "/etc/anacrontab",
+              "/etc/systemd/*", "/etc/systemd/*/*", "/lib/systemd/*/*", "/usr/lib/systemd/*/*", "/etc/ld.so.preload",
+              "/etc/ld.so.conf", "/etc/ld.so.conf.d/*", "/etc/profile", "/etc/profile.d/*", "/etc/bash.bashrc",
+              "/etc/environment", "/etc/pam.d/*", "/etc/security/*", "/etc/ssh/*", "/root/*", "/root/.*",
+              "/root/.ssh/*", "/etc/rc.local", "/etc/init.d/*", "/etc/update-motd.d/*", "/etc/apt/apt.conf.d/*",
+              "/etc/doas.conf", "/etc/polkit-1/*", "/etc/polkit-1/*/*", "/etc/modprobe.d/*", "/etc/udev/rules.d/*",
+              "/etc/logrotate.d/*", "/usr/local/bin/*", "/usr/local/sbin/*", "/usr/bin/*", "/usr/sbin/*", "/bin/*",
+              "/sbin/*", "/etc/fstab", "/etc/exports", "/etc/hosts.equiv")
+_WILDCARD = re.compile(r"(?<!\\)[*?\[]")
 
-def _root_command(cmd: str) -> bool:
-    cmd = cmd.strip()
-    if not cmd:
+
+def _words(cmd: str) -> list[str]:
+    """Los argumentos de un comando tal como los escribe sudoers (y `sudo -l`): separados por blancos sin escapar, con
+    `\\,` `\\:` `\\=` `\\\\` y `\\ ` como caracteres."""
+    out, cur, esc, any_ = [], [], False, False
+    for ch in cmd:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc, any_ = True, True
+        elif ch.isspace():
+            if cur or any_:
+                out.append("".join(cur))
+            cur, any_ = [], False
+        else:
+            cur.append(ch)
+            any_ = True
+    if cur or any_:
+        out.append("".join(cur))
+    return out
+
+
+def _program_name(path: str) -> str:
+    """El nombre genérico: python3.11 → python, vim.basic → vim, perl5.36 → perl."""
+    base = os.path.basename(path)
+    for cand in (base, base.split(".")[0], re.sub(r"[0-9.]+$", "", base), re.sub(r"[0-9.]+$", "", base.split(".")[0])):
+        if cand in SHELLS or cand in INTERPRETERS:
+            return cand
+    return base
+
+
+def _others_can_write(path: str) -> bool:
+    """¿Puede reescribir este fichero, o cualquier directorio por encima, alguien que no es root? Entonces la concesión
+    es de lo que esa persona quiera poner ahí. Por el trabajador desechable (sin llegar al demonio de un FUSE de usuario:
+    uno de esos lo controla su usuario, así que también cuenta)."""
+    from arx.modules import fsworker, fusefence
+    if fusefence.risky(path) is not None:
+        return True
+    chain = fsworker.chain(path)
+    if not chain:
+        return _unsure()   # ronda 2 (N4): no poder mirar no es «lo reescribe otro»; se vuelve a mirar pronto
+    for i, entry in enumerate(chain):
+        _p, st = entry[0], entry[1]
+        why = entry[2] if len(entry) > 2 else None
+        if st is None:
+            if why == "risky":
+                return True    # pasa por un FUSE de un usuario: lo que hay ahí lo decide él
+            continue           # no existe: crearlo depende de los directorios de encima, que se miran igual
+        sticky = bool(st["mode"] & stat.S_ISVTX)
+        if st["uid"] not in TRUSTED_OWNERS or (st["mode"] & 0o022 and not (i > 0 and sticky)):
+            return True
+    return False
+
+
+_doubt = threading.local()   # revisión L4 ronda 2 (N4): algo no se pudo mirar a tiempo (el trabajador no contestó)
+DOUBT_RETRY_S = 30.0
+
+
+def _unsure() -> bool:
+    _doubt.v = True
+    return False
+
+
+TRUSTED_OWNERS = frozenset({0})   # quién, además de root, no cuenta como «otro» (las pruebas añaden la suya)
+
+
+_DPKG_PROMPT_VERBS = frozenset({"upgrade", "dist-upgrade", "full-upgrade", "install", "reinstall", "safe-upgrade",
+                                "-i", "--install", "--configure", "-a"})
+VERB_PAGERS = {"apt": frozenset({"changelog"}), "apt-get": frozenset({"changelog"})}
+_CWD_FIXED = frozenset({"-C", "--directory", "-f", "--file", "--makefile", "--git-dir", "--prefix"})
+
+
+def _verb(args: list[str]) -> str:
+    return next((a for a in args if not a.startswith("-")), "")
+
+
+def _sudoedit_root(args: list[str]) -> bool:
+    """sudoedit edita como el usuario y root escribe el resultado: solo da root sobre un fichero que da root."""
+    import fnmatch
+    from arx.modules import fsworker
+    if not args:
+        return True
+    for a in args:
+        hits = fsworker.glob(a, 256) if _WILDCARD.search(a) and a.startswith("/") else []
+        if hits is None:
+            return _unsure()
+        cands = [a] + hits
+        for c in cands:
+            if any(fnmatch.fnmatchcase(c, pat) or fnmatch.fnmatchcase(pat, c) for pat in ROOT_FILES):
+                return True
+    return False
+
+
+def grant_is_root(cmd: str, *, noexec: bool = False, setenv: bool = False, env_keep: frozenset = frozenset(),
+                  _depth: int = 0) -> bool:
+    """¿La concesión `cmd` (ruta y argumentos, como en sudoers o en `sudo -l`) equivale a root? Ver arriba."""
+    from arx.modules import execcaps
+    words = _words(cmd.strip())
+    if not words:
         return False
-    first = cmd.split()[0]
-    return first == "ALL" or os.path.basename(first) in SHELLS
+    first, args = words[0], words[1:]
+    if first == "ALL":
+        return True
+    if env_keep & DANGEROUS_ENV:
+        return True   # LD_PRELOAD y compañía: cualquier programa dinámico ejecuta lo que diga quien las pone
+    if first.endswith("/") or (_WILDCARD.search(first) and _depth == 0):
+        import fnmatch
+        pat = first + "*" if first.endswith("/") else first
+        if any(fnmatch.fnmatchcase(sh, os.path.basename(pat)) for sh in SHELLS | {"sudoedit"}):
+            return True   # `/bin/*sh` casa con bash
+        from arx.modules import fsworker
+        hits = fsworker.glob(pat, 256)   # revisión L4 (A1): la carpeta puede ser de un usuario (o su FUSE)
+        if hits is None:
+            return _unsure()
+        return any(grant_is_root(" ".join([h, *args]), noexec=noexec, setenv=setenv, env_keep=env_keep,
+                                 _depth=_depth + 1) for h in hits) or (not hits and _others_can_write(os.path.dirname(pat)))
+    name = _program_name(first)
+    if name == "sudoedit":
+        return _sudoedit_root(args)
+    if name in SHELLS:
+        return True
+    if first.startswith("/") and _others_can_write(first):
+        return True
+    free = not args or any(_WILDCARD.search(a) for a in args) or any(a.startswith("^") and a.endswith("$")
+                                                                     for a in args)
+    if args == ['""']:
+        args, free = [], False
+    caps = execcaps.caps(first, name) if first.startswith("/") else set()
+    if "interpreter" in caps and name not in INTERPRETERS:
+        return free   # un guion con «#!»: manda su código (ya se miró que nadie más lo reescriba); con argumentos libres,
+        #               no se puede saber qué hace con ellos y cuenta como root
+    if name in INTERPRETERS:
+        inline = bool(set(args) & {"-c", "-e", "-E", "--eval", "-r", "--command"}) or (
+            name in ("awk", "gawk", "mawk", "nawk") and bool(args))
+        script = None if inline else next((a for a in args if not a.startswith("-")), None)
+        if script is not None and not re.fullmatch(r"[\w./+@-]+", script):
+            script = None   # no es una ruta: código fijado en la regla («{print}», «print(1)»)
+        if free or "-m" in args or (script and (not script.startswith("/") or _others_can_write(script))):
+            return True   # un intérprete libre es una shell; un módulo o un script que elige (o reescribe) la cuenta
+        if inline or script:
+            return False   # código o script de root fijados en la regla: lo que diga ese código
+    if setenv and caps & {"env", "pager", "editor"}:
+        return True   # PAGER, EDITOR, LESSOPEN… los pone quien ejecuta
+    secure_pager = "pagersecure" in caps and (execcaps.systemd_version() or 0) >= 247 and not setenv \
+        and not (env_keep & PAGER_ENV)
+    if free:
+        if noexec:
+            return bool(caps & {"write", "editor", "load"}) or name in INTERPRETERS
+        # ronda 2 (N5): el paginador seguro de systemd tampoco escapa con argumentos libres (journalctl)
+        return bool(caps & ({"exec", "load", "write", "interactive", "editor"} | (set() if secure_pager else {"pager"})))
+    # argumentos fijos: solo lo que escapa sin elegirlos
+    if "editor" in caps and "pager" not in caps:
+        return True   # `:w /etc/sudoers.d/x` no ejecuta nada: tampoco NOEXEC lo frena
+    if noexec:
+        return False
+    if "interactive" in caps:
+        return True
+    if name in ("apt", "apt-get", "aptitude", "dpkg") and set(args) & _DPKG_PROMPT_VERBS \
+            and not any(("confdef" in a or "confold" in a or "confnew" in a) for a in args):
+        return True   # ronda 3: la pregunta de dpkg por un conffile ofrece «Z: start a shell» (como root)
+    if "cwd" in caps and not set(args) & _CWD_FIXED:
+        return True   # make, git, npm…: lo que hacen lo dice un fichero del directorio actual, que elige quien ejecuta
+    if "pager" in caps:
+        if set(args) & _NO_PAGER:
+            return False
+        if name in VERB_PAGERS:   # ronda 2 (N5): apt-get pagina solo en changelog
+            return _verb(args) in VERB_PAGERS[name]
+        secure = secure_pager
+        if secure:
+            return False   # systemd ≥ 247 bajo sudo abre less con LESSSECURE=1: sin escape (revisión L4, M4)
+        if "pagersecure" in caps:   # una herramienta de systemd: solo en los verbos que paginan
+            return _verb(args) in SYSTEMD_PAGING_VERBS
+        return True
+    return False
+
+
+def _root_command(cmd: str, noexec: bool = False, setenv: bool = False) -> bool:
+    return grant_is_root(cmd, noexec=noexec, setenv=setenv)
 
 
 def _doas_rules(paths=None) -> list[tuple[str, str, bool]]:
@@ -128,21 +346,28 @@ def _doas_rules(paths=None) -> list[tuple[str, str, bool]]:
             words = line.split("#", 1)[0].split()
             if not words or words[0] not in ("permit", "deny"):
                 continue
-            i = 1
-            while i < len(words) and words[i] in ("nopass", "nolog", "persist", "keepenv"):
-                i += 1
-            if i < len(words) and words[i] == "setenv":
-                while i < len(words) and words[i] != "}":
-                    i += 1
+            i, setvars = 1, set()
+            while i < len(words) and words[i] in ("nopass", "nolog", "persist", "keepenv", "setenv"):
+                if words[i] == "setenv":   # revisión L4 (M5): lo que doas deja pasar o pone
+                    j = i + 1
+                    while j < len(words) and words[j] != "}":
+                        if words[j] != "{":
+                            setvars.add(words[j].lstrip("-").split("=", 1)[0])
+                        j += 1
+                    i = j
                 i += 1
             if i >= len(words):
                 continue
+            opts = set(words[1:i])
             ident, rest = words[i], words[i + 1:]
             target = rest[rest.index("as") + 1] if "as" in rest and rest.index("as") + 1 < len(rest) else "root"
             cmd = " ".join(rest[rest.index("cmd") + 1:]) if "cmd" in rest else "ALL"
-            if "args" in cmd.split():
-                cmd = cmd.split(" args")[0]
-            out.append((words[0], ident, target == "root" and _root_command(cmd)))
+            if "args" in cmd.split():   # L4-5: «args» fija los argumentos (sin nada detrás: ninguno), no los quita
+                prog, _sep, fixed = cmd.partition(" args")
+                cmd = f"{prog} {fixed.strip() or chr(34) * 2}"
+            out.append((words[0], ident, target == "root" and grant_is_root(
+                cmd, setenv="keepenv" in opts or bool(setvars & PAGER_ENV),
+                env_keep=frozenset(setvars) | (frozenset({"*"}) if "keepenv" in opts else frozenset()))))
     return out
 
 
@@ -186,20 +411,81 @@ def _by_groups(name: str, gid: int | None) -> bool | None:
     return bool(groups & wanted)
 
 
+_SUDO_TAGS = re.compile(r"^(NO)?(PASSWD|EXEC|SETENV|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT|NOINTERCEPT|CWD|CHROOT"
+                        r"|ROLE|TYPE|APPARMOR_PROFILE|PRIVS|LIMITPRIVS|TIMEOUT|NOTBEFORE|NOTAFTER)(?:=\S*)?:\s*")
+
+
+def _split_cmds(text: str) -> list[str]:
+    """Los comandos de una lista de sudoers separados por comas sin escapar (`\\,` es parte del argumento)."""
+    out, cur, esc = [], [], False
+    for ch in text:
+        if esc:
+            cur += ["\\", ch]
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ",":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+def _sudo_defaults(output: str) -> tuple[bool, bool, dict, frozenset]:
+    """(noexec global, entorno controlable global, {comando: (noexec, entorno)}, variables de env_keep) de lo que
+    `sudo -l` cuenta de los Defaults: `noexec`, `!env_reset` o `setenv`, `env_keep`/`env_keep+=` (revisión L4, M5) y
+    los `Defaults!<comando> …` por comando."""
+    noexec = env = False
+    per: dict = {}
+    keep: set[str] = set()
+    head = output.split("may run the following commands", 1)[0]
+    for line in head.splitlines():
+        line = line.strip()
+        for m in re.finditer(r"env_keep\s*\+?=\s*(\"[^\"]*\"|[^,]+)", line):
+            keep |= set(m.group(1).strip('"').split())
+        if line.startswith("Defaults!"):
+            cmd, _sp, opts = line[len("Defaults!"):].partition(" ")
+            words = {w.strip() for w in opts.split(",")}
+            per[cmd.strip()] = ("noexec" in words, "!env_reset" in words or "setenv" in words)
+            continue
+        words = {w.strip() for w in line.split(",")}
+        noexec = noexec or "noexec" in words
+        env = env or "!env_reset" in words or "setenv" in words
+    return noexec, env, per, frozenset(keep)
+
+
 def _sudo_root(output: str) -> bool:
-    """¿Le concede `sudo -l` algo equivalente a root? Una entrada «(ALL…|root) [ETIQUETAS:] ALL» o una shell."""
+    """¿Le concede `sudo -l` algo equivalente a root (`grant_is_root`)? Las etiquetas (NOEXEC, SETENV) pasan a los
+    comandos que siguen en la misma lista hasta que otra las cambia, como en sudoers. `(ALL, !root)` no es root."""
     body = output.split("may run the following commands", 1)[-1] if "may run the following" in output else ""
+    g_noexec, g_env, per, keep = _sudo_defaults(output)
     for line in body.splitlines()[1:]:
         m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
         if not m:
             continue
         runas = m.group(1).split(":")[0].replace(" ", "").split(",")
-        if not ({"ALL", "root"} & set(runas)):
+        if not ({"ALL", "root"} & set(runas)) or "!root" in runas or "!#0" in runas:
             continue
-        cmds = re.sub(r"\b(?:NO)?(?:PASSWD|EXEC|SETENV|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT|NOINTERCEPT):\s*",
-                      "", m.group(2))
-        if any(_root_command(c.lstrip("!").strip()) for c in cmds.split(",") if not c.strip().startswith("!")):
-            return True
+        noexec, setenv = g_noexec, g_env
+        for raw in _split_cmds(m.group(2)):
+            c = raw.strip()
+            while True:
+                t = _SUDO_TAGS.match(c)
+                if not t:
+                    break
+                if t.group(2) == "EXEC":
+                    noexec = bool(t.group(1))
+                elif t.group(2) == "SETENV":
+                    setenv = not t.group(1)
+                c = c[t.end():]
+            if not c or c.startswith("!"):
+                continue
+            prog = _words(c)[0] if _words(c) else ""
+            p_noexec, p_env = per.get(prog, (False, False))
+            if grant_is_root(c, noexec=noexec or p_noexec, setenv=(setenv or p_env or prog == "ALL"), env_keep=keep):
+                return True
     return False
 
 
@@ -265,7 +551,17 @@ def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, s
     if not block:
         _ask_later(name, uid, sig, use_sudo)
         return None
+    _doubt.v = False
     value = _decide(name, uid) if use_sudo else _decide(name, uid, use_sudo=False)
+    if _doubt.v:
+        # revisión L4 ronda 2 (N4): el trabajador no contestó a tiempo para algo de esta cuenta. No poder mirar no es
+        # una concesión dudosa: se mantiene lo que se sabía (o «no administra») y se vuelve a mirar pronto
+        with _lock:
+            hit = _cache.get(name)
+            prev = hit[2] if hit and hit[0] == sig else None
+            value = prev if prev is not None else (bool(value) and value)
+            _cache[name] = (sig, time.monotonic() - ADMIN_TTL_S + DOUBT_RETRY_S, value)
+        return value
     with _lock:
         if value is not None:
             _cache[name] = (sig, time.monotonic(), value)

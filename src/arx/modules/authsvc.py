@@ -308,6 +308,11 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
     fired, touched = [], False
     for service, patterns in sources.items():
         paths = sorted({p for pat in patterns for p in glob.glob(pat)})[:LOGS_MAX]
+        if service == "http":   # 0.1.2 · lim-red (L2-3): el núcleo dirá quién escribió este tramo de cada registro
+            from arx.modules import weblog
+            weblog.watch(paths)
+            for p in paths:
+                weblog.note_read(p, now)
         lines, changed = _new_lines(paths, cursors)
         touched = touched or changed
         if service == "http":   # B1: la capa 7 del freno de inundaciones cuenta las mismas líneas, sin releerlas
@@ -369,9 +374,9 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 web_log = False
                 if service == "http":   # 0.1.2 · cobertura-red (S3): el registro web, con las mismas condiciones
                     from arx.modules import webrce
-                    not_blocked = webrce.block_reason(ip, e.get("log"), status=None)
+                    not_blocked = webrce.block_reason(ip, e.get("log"), status=None, claimed=e["fails"])
                     unverified = unverified or not_blocked is not None
-                    web_log = webrce.log_writable_by_web(e.get("log"))
+                    web_log = webrce.forgeable_log(e.get("log"))   # L2-3
                 fired.append({
                     "sev": "high", "kind": "auth_bruteforce",
                     "detail": tr("{fails} failed logins to {service} from {ip} (most tried user: {user})",

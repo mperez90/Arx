@@ -66,10 +66,16 @@ _PERSIST_GROUPS |= {"sshrc", "python_startup", "logrotate", "net_hooks", "pam_en
 _PRIVESC_GROUPS |= {"polkit"}
 # tipo → (clase, fuerza máxima, táctica)
 _COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"), "dns_tunnel": ("c2", 3, "TA0011"),
-            "dns_over_https": ("c2", 2, "TA0011"), "ssh_lateral": ("discovery", 3, "TA0008"),
+            "c2_command": ("c2", 3, "TA0011"), "dns_over_https": ("c2", 2, "TA0011"), "ssh_lateral": ("discovery", 3, "TA0008"),
             "webshell_invoked": ("exec", 4, "TA0002"), "web_script_modified": ("exec", 4, "TA0003")}
+# 0.1.2 · canarios (decisión 5 de la revisión de la pista): el eco externo de un cebo que una cuenta LEYÓ aquí según
+# auditd (canaries.note_audit; nunca un barrido de ≥ 3 cebos ni un programa de respaldo) es una clase propia, fuerza 3,
+# credenciales robadas usadas fuera. Sola no confirma (no es inequívoca: puede ser el administrador probando su cebo);
+# con otra clase de la misma cuenta (un acceso desde un sitio nuevo, algo ejecutado desde /tmp), es una intrusión.
+CANARY = "canary"
+_CANARY_KINDS = {"canary_echo": (CANARY, 3, "TA0006")}
 _EVASION_KINDS = {"log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "self_tamper", "self_stopped",
-                  "log_injection", "firewall_weakened", "sysctl_weakened"}
+                  "log_injection", "web_log_forged", "own_mark_foreign", "firewall_weakened", "sysctl_weakened"}
 _SEV = {"info": 0, "low": 1, "med": 2, "high": 3, "crit": 4}
 _lock = threading.Lock()                 # el barrido y el vigía de exec escriben el mismo estado
 _priv_cache: dict[str, tuple[float, str]] = {}
@@ -137,10 +143,12 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         user, _, ip = str(t.get("user") or "").partition("@")
         ips = [ip or str(t.get("ip") or "")]
         return (user or None), [i for i in ips if i]
-    if kind in ("local_auth_failure", "outbound_sweep", "ai_hunt"):
+    if kind in ("local_auth_failure", "outbound_sweep", "ai_hunt", "web_log_forged"):   # L2-3: la cuenta que forjó
         return (str(t.get("user") or "") or None), []
     if kind in _COB_RED and t.get("user"):   # 0.1.2 · cobertura-red: la cuenta que hizo la petición o la conexión
         return str(t["user"]), ([str(t["ip"])] if kind == "webshell_invoked" and t.get("ip") else [])
+    if kind in _CANARY_KINDS and t.get("user"):   # 0.1.2 · canarios: la cuenta que leyó el cebo (auditd) y su origen
+        return str(t["user"]), ([str(t["session_origin"])] if t.get("session_origin") else [])
     if kind in ("kernel_code_denied", "kernel_code_load") and t.get("user"):   # rc10: la cuenta de la sesión
         return str(t["user"]), []
     if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
@@ -291,6 +299,12 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return _KERNEL_COVER_CLASS[kind], sev
     if kind == "kernel_code_load" and sev >= 3:
         return EVASION, 3
+    if kind in _CANARY_KINDS:   # 0.1.2 · canarios: solo con la cuenta que lo leyó aquí desde una sesión de entrada
+        cls, cap, _tac = _CANARY_KINDS[kind]
+        if not t.get("user"):
+            return None
+        # verificación de la pista (T3): grave solo si la sesión que lo leyó se ligó a su origen SSH; si no, evidencia
+        return cls, (min(sev, cap) if t.get("session_origin") else min(sev, 2))
     if kind in _COB_RED:   # 0.1.2 · cobertura-red
         cls, cap, _tac = _COB_RED[kind]
         if kind == "imds_access" and (str(t.get("principal") or "").startswith("unit:") or
@@ -397,6 +411,8 @@ def tactic_of(sig: dict) -> str:
         return _TOOL_TACTIC.get(str(sig.get("category") or ""), TA_EXEC)
     if kind in _COB_RED:   # 0.1.2 · cobertura-red
         return _COB_RED[kind][2]
+    if kind in _CANARY_KINDS:   # 0.1.2 · canarios
+        return _CANARY_KINDS[kind][2]
     if kind in ("reverse_shell",):
         return TA_C2
     if kind in ("sensitive_denied", "memory_access", "agent_hijack"):   # 0.1.2: memoria y agentes, credenciales
@@ -454,12 +470,22 @@ def _by_classes(signals: list[dict], priv: str) -> bool:
     return any(_unambiguous(s) for s in signals) or (len(classes) >= 2 and bool(serious))
 
 
+def _canary_linked(signals: list[dict]) -> list[dict]:
+    """0.1.2 · canarios (verificación final, X2): la señal de un cebo leído aquí y usado fuera es grave solo si la sesión
+    que lo leyó vino del MISMO origen que un acceso sospechoso de esa cuenta en la ventana. Si no (alice lee su cebo
+    desde casa; el fichero sale por otro lado; alice entra desde un hotel), es evidencia: no confirma con ese acceso."""
+    access = {s.get("origin") for s in signals if s.get("cls") == ACCESS and s.get("origin")}
+    return [{**s, "sev": 2} if s.get("cls") == CANARY and int(s.get("sev") or 0) >= 3
+            and not (s.get("origin") and s["origin"] in access) else s for s in signals]
+
+
 def confirmed(signals: list[dict], priv: str) -> bool:
     """¿Esto es una intrusión? La regla de las clases, y además la puntuación por tácticas de su historia (solo
     señales del propio actor, en la ventana). La puntuación nunca confirma con UNA sola clase de actividad (dos
     escáneres, o un sudo fallido y una lectura denegada, no son una historia): para eso hace falta algo inequívoco."""
     if priv in ("root", "unknown") or not signals:
         return False
+    signals = _canary_linked(signals)
     det = _deterministic(signals)
     if not det:
         return False   # 02-H4: el cazador solo nunca confirma
@@ -731,7 +757,12 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
             a["signals"] = [x for x in a["signals"] if x.get("cls") != AI and x.get("kind") != "ai_hunt"]
         chain = _proc_chain(_recorded_pids(t)) if sig[0] in (EXEC, IMPACT) or f.get("kind") in (
             "attack_tool", "reverse_shell", "fileless_exec", "sensitive_denied") else []
+        # X2: de dónde vino (el origen de un acceso; el de la sesión que leyó un cebo): la señal del cebo solo es grave
+        # con un acceso del mismo origen
+        origin = t.get("session_origin") if f.get("kind") in _CANARY_KINDS else (ips[0] if sig[0] == ACCESS and ips
+                                                                                  else None)
         a["signals"].append({"cls": sig[0], "sev": sig[1], "kind": f.get("kind"), "fp": fp, "at": at.isoformat(),
+                             **({"origin": str(origin)} if origin else {}),
                              **({"u": True} if f.get("kind") == "attack_tool" and t.get("unambiguous") else {}),
                              **({"internal": True} if t.get("internal") else {}),
                              **({"category": t.get("category")} if f.get("kind") == "attack_tool" else {}),

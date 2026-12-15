@@ -59,6 +59,9 @@ def trusted_file(path: str) -> os.stat_result | None:
     que ser la real (sin enlaces): quien llama pasa la de `/proc/<pid>/exe` o la de `realpath`."""
     if not _clean(path) or path.endswith(" (deleted)") or path.startswith(UNTRUSTED_DIRS):
         return None
+    from arx.modules import fusefence
+    if fusefence.risky(path) is not None:
+        return None   # 0.1.2 · límites (L4-7): ni el lstat, que en un FUSE de usuario ya es preguntarle (y esperar)
     try:
         st = os.lstat(path)
     except OSError:
@@ -66,7 +69,8 @@ def trusted_file(path: str) -> os.stat_result | None:
     if not stat.S_ISREG(st.st_mode) or st.st_uid not in TRUSTED_UIDS or st.st_mode & 0o022:
         return None
     if st.st_dev in _fuse_devs():
-        return None   # revisión (S, FUSE): un FUSE de un usuario (user_allow_other) puede declarar uid 0
+        return None   # revisión (S, FUSE): un FUSE de un usuario (user_allow_other) puede declarar uid 0 (y por si
+        #               apareció entre la tabla de fusefence y el lstat)
     # y el directorio que lo contiene, tampoco escribible por otros (un fichero de root en un directorio ajeno se cambia)
     try:
         dst = os.stat(os.path.dirname(path))
@@ -158,11 +162,18 @@ def started_at(pid) -> float | None:
 def _same_inode(pid: int, st: os.stat_result) -> bool:
     """¿Lo que corre ese proceso es ESE fichero? `stat` de /proc/<pid>/exe sigue el enlace mágico al inodo real, que
     no depende del espacio de montajes del proceso (un contenedor) ni de lo que diga la ruta."""
-    try:
-        run = os.stat(f"{PROC}/{pid}/exe")
-    except OSError:
-        return False
+    from arx.modules import fusefence
+    run = fusefence.stat_proc_exe(pid) if PROC == "/proc" else _stat_or_none(f"{PROC}/{pid}/exe")
+    if run is None:
+        return False   # L4-7: lo que corre desde un FUSE de usuario no se mira (ni se da por ese fichero)
     return (run.st_dev, run.st_ino) == (st.st_dev, st.st_ino)
+
+
+def _stat_or_none(path: str) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
 
 
 def package_state(path: str) -> str | None:

@@ -192,6 +192,22 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "canary": (1, tr("raise the alert level and capture the context of the canary access"), True,
                tr("a touched canary is a strong sign of an intruder; raising and capturing is "
                   "reversible")),
+    # 0.1.2 · canarios (idea A): el eco externo de un cebo. Nada se bloquea solo: la IP de quien lo usó pudo ser la del
+    # administrador probando el cebo desde su portátil (doctrina: nunca dejarlo fuera); la historia propone el bloqueo
+    "canary_echo": (0, tr("log and alert outside the host, with the bait's story"), True,
+                    tr("credentials taken from this server were used elsewhere: change the real ones of that account; "
+                       "blocking the address is your call (it may be yours testing the bait)")),
+    "canary_echo_hijack": (0, tr("log and alert"), True,
+                           tr("only this server's state knows the bait's secret: the state left this server")),
+    # revisión de la pista: los avisos de que el eco no puede funcionar, y la lectura ajena de su llave o su registro
+    "canary_echo_stale": (0, tr("log and alert"), True,
+                          tr("without a fresh signed channel, a use of a bait would not reach this server")),
+    "canary_echo_key": (0, tr("log and alert"), True,
+                        tr("without its key, a bait's echo cannot be opened: plant new ones with a new key")),
+    "canary_echo_flooded": (0, tr("log and alert outside the host, with the bait's story"), True,
+                            tr("the bait is in use: someone flooded the relay after its first uses")),
+    "canary_key_read": (0, tr("log and alert; with the key on disk, rotate the echo baits with a new key"), True,
+                        tr("whoever read it knows which files are baits")),
     "intel_ip": (1, tr("block the IP in the firewall (temporary, auto-expires)"), True,
                  tr("it comes from a vaccine validated on this host: blocking it is reversible")),
     # B1: con --enforce el núcleo ya la frena en el instante; aquí se registra (arx unblock) y se asegura
@@ -305,6 +321,11 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "profile_doc": (0, tr("log and alert"), True, tr("the model compared what it did with its documentation")),
     "log_injection": (0, tr("log and alert: nothing in those lines is acted upon"), True,
                       tr("fake log lines are an attempt to steer the defense: you decide")),
+    "own_mark_foreign": (0, tr("log and alert"), True,
+                         tr("a process outside Arx sets Arx's own socket mark: it gains nothing, but it tried")),
+    # 0.1.2 · lim-red (L2-3): alguien que no es el servidor web escribió en su registro de acceso
+    "web_log_forged": (0, tr("log and alert: nothing in those lines is acted upon"), True,
+                       tr("fake log lines are an attempt to steer the defense: you decide")),
     "firewall_reset": (0, tr("log and alert: active containment was already put back"), True,
                        tr("it may be a legitimate reboot: your call")),
     "protected_modified": (0, tr("log and alert: it stays protected"), True,
@@ -323,6 +344,9 @@ _PLAN.update({
     "imds_v1": (0, tr("log and alert"), True, tr("a setting of the cloud instance: only its owner can change it")),
     "beacon": (0, tr("log and alert; the account's story decides the containment"), True,
                tr("a regular call home is a weak signal on its own (agents do it too): never contained alone")),
+    "c2_command": (0, tr("log and alert; the account's story decides the containment"), True,
+                   tr("a command that arrives and a shell right after: a remote management agent does it too, so the "
+                      "account's story decides")),
     "dns_tunnel": (0, tr("log and alert; the account's story decides the containment"), True,
                    tr("a DNS tunnel cannot be cut without cutting DNS: the account's story decides")),
     "dns_over_https": (0, tr("log and alert"), True, tr("hidden DNS is a weak signal on its own")),
@@ -352,6 +376,13 @@ _PLAN.update({
                           tr("the confinement was removed so the service runs: propose it again later")),
 })
 BRAKE_CLASS.update({"container_escape": "proc", "webshell_invoked": "svc"})
+# 0.1.2 · límites (L4-7, L4-8): lo que Arx deja de leer, y por qué
+_PLAN.update({
+    "fuse_user_mount": (0, tr("log and alert: Arx does not read or trust what that filesystem serves"), True,
+                        tr("an account's FUSE filesystem that root can enter may answer anything, or never answer")),
+    "sensor_hung": (0, tr("log and alert; the filesystem that left Arx waiting is no longer read"), True,
+                    tr("Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again")),
+})
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego). Revisión 0.1.2, 03-H1:
 # estos NOMBRES solo dicen qué se protegería; que un proceso lo sea lo dice su identidad (procid.protected: el PID 1, o
@@ -484,7 +515,7 @@ def _keep_script(path: str, pid=None, root_hint: str | None = None) -> str:
     hasta el / del HOST (se copiaba su /etc al vault). Ahora se resuelve con openat2 y RESOLVE_IN_ROOT sobre la raíz del
     proceso (como la ve él); sin openat2, no se sigue ningún enlace."""
     from arx.modules import safepath
-    root = f"/proc/{pid}/root" if isinstance(pid, int) and pid > 1 and os.path.isdir(f"/proc/{pid}/root") else None
+    root = f"/proc/{pid}/root" if isinstance(pid, int) and pid > 1 and _is_dir_safe(f"/proc/{pid}/root") else None
     if root is None and isinstance(pid, int) and root_hint != "host":
         # Tercera ronda (S-7): el proceso ya terminó y, al detectarlo, no veía el mismo sistema de ficheros que el host
         # (o no se supo): su ruta en el host puede ser otro fichero. Se dice, no se copia lo del host
@@ -662,16 +693,51 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
     if kind == "container_drift" and finding.get("sev") in ("info", "low"):
         return {"tier": 0, "action": tr("log and alert (started from outside the container)"), "reversible": True,
                 "why": tr("docker exec / kubectl exec from the host: an administrator, not the application")}
+    unproven = ""
     if kind == "login_users":
         # root, cuentas de sistema y la última de administración no se bloquean: no se ofrece lo que no se ejecutaría
-        user = str((finding.get("target") or {}).get("user") or "").partition("@")[0]
+        user, _, origin = str((finding.get("target") or {}).get("user") or "").partition("@")
+        # 0.1.2 · lim-red (L2-11): quien autoriza ve si el origen está probado; si no, al ejecutar no se bloqueará
+        if origin and not _vouched_origin(origin, finding):
+            unproven = " · " + tr("its origin {ip} comes from utmp, which any local user can write: it is blocked only "
+                                  "if sshd or the kernel confirm it when this runs", ip=origin)
         reason = _session_only_reason(user) if user else None
         if reason:
-            return _session_plan(reason)
+            p = _session_plan(reason)
+            return {**p, "why": p["why"] + unproven}
     tier, action, reversible, why = _PLAN.get(
         finding.get("kind", ""), (0, tr("log and watch"), True, tr("weak signal; observe first"))
     )
-    return {"tier": tier, "action": action, "reversible": reversible, "why": why}
+    return {"tier": tier, "action": action, "reversible": reversible, "why": why + unproven}
+
+
+def _vouched_origin(origin: str, finding: dict) -> bool:
+    """¿Lo escribió el sshd de root en su unidad (el acceso `vouched` del hallazgo)? Lo que se sabe sin preguntar al
+    núcleo; `_origin_proven` añade la sesión viva al ejecutar."""
+    c = selfnet.canon(origin)
+    for access in (finding.get("access"), (finding.get("target") or {}).get("access")):
+        if c and isinstance(access, dict) and access.get("vouched") and selfnet.canon(access.get("origin")) == c:
+            return True
+    return False
+
+
+def _origin_proven(user: str, origin: str, finding: dict) -> bool:
+    """0.1.2 · lim-red (L2-11): el origen de un `login_users` solo se bloquea si está probado AL EJECUTAR (la misma regla
+    que la intrusión, 03-H3: el sshd de root en su unidad o una sesión viva de esa cuenta desde esa IP según el núcleo o
+    logind). El origen del aviso puede venir de utmp, que cualquiera con un pty escribe (utempter): una persona que
+    autorizaba el Tier 2 bloqueaba así, sin saberlo, la IP del administrador."""
+    if _vouched_origin(origin, finding):
+        return True
+    try:
+        c = selfnet.canon(origin)
+        return bool(c) and has_live_session(user, c)
+    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se bloquea (la cuenta se contiene igual)
+        return False
+
+
+def _unproven_text(origin: str) -> str:
+    return tr("its IP {origin} is not blocked: that origin is not proven (utmp can be written by any local user; "
+              "neither sshd nor the kernel confirm a session from it)", origin=origin)
 
 
 def fingerprint(finding: dict) -> str:
@@ -899,6 +965,11 @@ def _save_findings(st: dict) -> None:
         config.write_json(_findings_path(), st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
+    if _unknown_pending["v"]:   # solo si se cargó alguno sin huella probada (sin candado de más en lo normal)
+        try:
+            link_unknown_pendings(st)   # revisión L4 (punto 9 de L4-4): al reaparecer el hallazgo, se enlaza
+        except Exception:  # noqa: BLE001 - enlazar nunca impide guardar
+            pass
 
 
 # Revisión 0.1.2, 04-M3: cada hallazgo nuevo reescribía findings.json entero con fsync (con 10.000 entradas, 25 ms por
@@ -2001,6 +2072,129 @@ def _long_peer(e: dict) -> bool:
     return int(e.get("sweeps") or 0) >= 2 and float(e.get("last") or 0) - float(e.get("first") or 0) >= HANDSHAKE_BEFORE_S
 
 
+# 0.1.2 · lim-red (L2-9): los puertos PÚBLICOS del host, los que reciben conexiones completadas (un SYN falsificado no
+# completa ninguna) desde redes distintas de Internet. Un escaneo, que solo tiene SYN, no corta lo nuevo hacia ellos: si
+# alguien falsifica la IP de un visitante de la web, el visitante sigue entrando; el escáner no puede seguir mapeando lo
+# que no es público. Por redes (/24, /48) y no por direcciones: mil IP de una misma red no lo hacen público.
+PUBLIC_MIN_NETS, PUBLIC_KEEP_S, PUBLIC_PORTS_MAX, PUBLIC_NETS_MAX = 3, 7 * 24 * 3600, 128, 64
+_public: dict[int, dict[str, float]] = {}   # puerto → {red: última vez}
+# revisión #11: los puertos UDP públicos (un DNS, WireGuard, QUIC), aparte: un SYN falsificado con la IP de un par de
+# WireGuard cortaba su UDP. Y los puertos que publica Docker llegan con DNAT: en FORWARD `tcp dport` es ya el del
+# contenedor; las reglas miran `ct original proto-dst` y lo público se aprende también de conntrack (flujos asegurados
+# con DNAT o hacia un puerto UDP en escucha), cada PUBLIC_CT_EVERY_S y acotado
+_public_udp: dict[int, dict[str, float]] = {}
+PUBLIC_CT_EVERY_S, PUBLIC_CT_MAX = 600, 50000
+_public_ct = {"at": 0.0}
+
+
+def _public_net(ip) -> str | None:
+    c = selfnet.canon(ip)
+    if c is None:
+        return None
+    a = ipaddress.ip_address(c)
+    if not a.is_global:
+        return None   # lo interno no hace público un puerto (una base de datos de la red privada)
+    return str(ipaddress.ip_network(f"{c}/{24 if a.version == 4 else 48}", strict=False))
+
+
+def _note_public(port: int, ip, now: float, udp: bool = False) -> None:
+    net = _public_net(ip)
+    if net is None or not isinstance(port, int) or not 0 < port < 65536:
+        return
+    memory = _public_udp if udp else _public
+    nets = memory.get(port)
+    if nets is None:
+        if len(memory) >= PUBLIC_PORTS_MAX:
+            return
+        nets = memory[port] = {}
+    if net in nets or len(nets) < PUBLIC_NETS_MAX:
+        nets[net] = now
+
+
+def note_public_conntrack(now: float | None = None, flows=None, udp_listening=None) -> int:
+    """Lo público que solo conntrack ve: un puerto publicado por Docker (DNAT: la respuesta sale de otra dirección
+    que el destino original) con flujos ASEGURADOS (un SYN o un UDP falsificados no aseguran nada: hace falta la
+    respuesta y otro paquete de vuelta), y los puertos UDP en escucha que contestan a Internet."""
+    from arx.modules import ctdump
+    now = time.time() if now is None else now
+    if flows is None:
+        if now - _public_ct["at"] < PUBLIC_CT_EVERY_S:
+            return 0
+        _public_ct["at"] = now
+        flows = ctdump.flows(limit=PUBLIC_CT_MAX)
+    if udp_listening is None:
+        try:
+            udp_listening = {int(str(p.get("local") or "").rsplit(":", 1)[-1]) for p in recon.collect_ports()
+                             if str(p.get("proto") or "").startswith("udp")
+                             and str(p.get("local") or "").rsplit(":", 1)[-1].isdigit()}
+        except Exception:  # noqa: BLE001
+            udp_listening = set()
+    n = 0
+    for f in flows or ():
+        if not f.get("assured") or f.get("proto") not in ("tcp", "udp"):
+            continue
+        dnat = f.get("rsrc") and f.get("rsrc") != f.get("dst")
+        udp = f["proto"] == "udp"
+        if dnat or (udp and f.get("dport") in udp_listening):
+            _note_public(f.get("dport"), f.get("src"), now, udp=udp)
+            n += 1
+    return n
+
+
+def _configured_ports(cfg: dict | None) -> set:
+    out = set()
+    for p in ((cfg or {}).get("public_ports") or [])[:256] if isinstance((cfg or {}).get("public_ports"), list) else []:
+        try:
+            p = int(p)
+        except (TypeError, ValueError):
+            continue
+        if 0 < p < 65536:
+            out.add(p)
+    return out
+
+
+def public_ports(cfg: dict | None = None, now: float | None = None, udp: bool = False) -> list[int]:
+    """Los puertos públicos (TCP o, `udp`, UDP): los configurados (`public_ports`, valen para los dos) y los que
+    recibieron conexiones completadas (o flujos asegurados) desde al menos PUBLIC_MIN_NETS redes de Internet en la
+    última semana."""
+    now = time.time() if now is None else now
+    out = _configured_ports(cfg)
+    for port, nets in list((_public_udp if udp else _public).items()):
+        if sum(1 for t in nets.values() if now - float(t) <= PUBLIC_KEEP_S) >= PUBLIC_MIN_NETS:
+            out.add(port)
+    return sorted(out)
+
+
+_public_synced = {"ports": None, "epoch": None}
+
+
+def sync_public_ports(cfg: dict | None = None) -> bool:
+    """Lleva `public_ports` a los sets del núcleo (pub_ports, pub_udp; solo si cambió o la tabla se recreó). Solo
+    donde ya existe el set de escaneo: no crea nada en un host que nunca frenó un escaneo."""
+    ports = (public_ports(cfg), public_ports(cfg, udp=True))
+    if _public_synced["ports"] == ports and _public_synced["epoch"] == _tracking["epoch"]:
+        return _public_synced.get("ok", True)
+    listing = _table_listing()
+    if not listing or "set pub_ports " not in listing:
+        # sin el set no hay nada que llevar: no se vuelve a listar la tabla hasta que cambie algo (los puertos, la tabla
+        # o el set de escaneo, que pone `ports` a None al crearse); en reposo, ningún proceso de más por barrido
+        _public_synced.update(ports=ports, epoch=_tracking["epoch"], ok=False)
+        return False
+    script = ""
+    for name, got in zip(("pub_ports", "pub_udp"), ports):
+        if f"set {name} " not in listing:
+            continue
+        script += f"flush set inet arx {name}\n" + \
+            (f"add element inet arx {name} {{ {', '.join(str(p) for p in got)} }}\n" if got else "")
+    try:
+        r = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if r.returncode == 0:
+        _public_synced.update(ports=ports, epoch=_tracking["epoch"], ok=True)
+    return r.returncode == 0
+
+
 def note_inbound_peers(now: float | None = None) -> int:
     """Anota las IP con conexiones entrantes ya completadas a un puerto en escucha (la primera vez que se ven). Con el
     reloj monotónico (04-M7): es memoria de este proceso, y con la pared un salto entre dos vistas de segundos hacía
@@ -2017,6 +2211,7 @@ def note_inbound_peers(now: float | None = None) -> int:
     seen = set()
     for c in conns:
         if c.get("state") in _COMPLETED and c.get("local_port") in listening:
+            _note_public(c.get("local_port"), c.get("remote_ip"), now)   # L2-9
             key = _inbound_key(c.get("remote_ip"))
             if not key or key in seen:
                 continue
@@ -2025,6 +2220,10 @@ def note_inbound_peers(now: float | None = None) -> int:
             e["last"], e["sweeps"] = now, int(e.get("sweeps") or 0) + 1   # una vista por barrido
             _inbound[key] = e
             n += 1
+    try:
+        note_public_conntrack(now)   # revisión #11: lo publicado por Docker y lo UDP
+    except Exception:  # noqa: BLE001
+        pass
     for key in [k for k, e in _inbound.items() if now - float(e.get("last") or 0) > INBOUND_KEEP_S]:
         _inbound.pop(key, None)
     if len(_inbound) > INBOUND_MAX:
@@ -2035,6 +2234,75 @@ def note_inbound_peers(now: float | None = None) -> int:
                                                          float(kv[1].get("last") or 0)))
         for key, _e in order[:len(_inbound) - INBOUND_MAX]:
             _inbound.pop(key, None)
+    return n
+
+
+# 0.1.2 · lim-red (L2-8): la memoria de pares entrantes y la de puertos públicos vivían solo en RAM; tras reiniciar
+# Arx (una actualización, un reinicio del servidor) un balanceador que hablaba con él desde hacía semanas volvía a ser
+# un desconocido diez minutos, y los puertos públicos se perdían. Se guardan en disco (escritura atómica, 0600, con las
+# mismas cotas que en RAM) cada pocos minutos y al parar, y al arrancar se recargan validando cada campo: lo que viene
+# con forma rara o caducado no se carga. Solo exime lo mismo que en RAM (trato largo: barridos y tiempo).
+NET_MEMORY_EVERY_S = 300
+_net_memory = {"saved": 0.0}
+
+
+def _net_memory_path():
+    return config.state_dir() / "netmemory.json"
+
+
+def save_net_memory(now: float | None = None, force: bool = True) -> bool:
+    now = time.time() if now is None else now
+    if not force and now - _net_memory["saved"] < NET_MEMORY_EVERY_S:
+        return False
+    inbound = sorted(_inbound.items(), key=lambda kv: (_long_peer(kv[1]), float(kv[1].get("last") or 0)),
+                     reverse=True)[:INBOUND_MAX]
+    public = {str(p): dict(sorted(nets.items(), key=lambda kv: -float(kv[1]))[:PUBLIC_NETS_MAX])
+              for p, nets in list(_public.items())[:PUBLIC_PORTS_MAX]}
+    ok = config.write_json(_net_memory_path(), {"v": 1, "at": now, "inbound": dict(inbound), "public": public},
+                           soft=True)
+    _net_memory["saved"] = now
+    return bool(ok) if ok is not None else True
+
+
+def load_net_memory(now: float | None = None) -> int:
+    """Recarga lo guardado (validado). Devuelve cuántas entradas se cargaron."""
+    now = time.time() if now is None else now
+    data = config.read_json(_net_memory_path(), {}) or {}
+    if not isinstance(data, dict):
+        return 0
+    n = 0
+    for key, e in list((data.get("inbound") or {}).items())[:INBOUND_MAX] if isinstance(data.get("inbound"), dict) \
+            else []:
+        if not isinstance(e, dict) or _inbound_key(str(key).split("/")[0]) != key:
+            continue
+        try:
+            first, last, sweeps = float(e["first"]), float(e["last"]), int(e["sweeps"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (0 < first <= last <= now + 60) or now - last > INBOUND_KEEP_S or not 0 < sweeps < 10 ** 7:
+            continue
+        cur = _inbound.get(key)
+        _inbound[key] = {"first": min(first, float(cur["first"])) if cur else first,
+                         "last": max(last, float(cur["last"])) if cur else last,
+                         "sweeps": max(sweeps, int(cur["sweeps"])) if cur else sweeps}
+        n += 1
+    for port, nets in list((data.get("public") or {}).items())[:PUBLIC_PORTS_MAX] \
+            if isinstance(data.get("public"), dict) else []:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            continue
+        if not 0 < port < 65536 or not isinstance(nets, dict):
+            continue
+        for net, t in list(nets.items())[:PUBLIC_NETS_MAX]:
+            try:
+                ok_net = str(ipaddress.ip_network(str(net), strict=True)) == net and "/" in net
+                t = float(t)
+            except (TypeError, ValueError):
+                continue
+            if ok_net and 0 < t <= now + 60 and now - t <= PUBLIC_KEEP_S:
+                _public.setdefault(port, {})[net] = max(t, float(_public.get(port, {}).get(net, 0)))
+                n += 1
     return n
 
 
@@ -3820,6 +4088,10 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
             os.unlink(q)
             raise
     if why is not None:
+        if remove:   # 0.1.2 · límites (L4-6): lo que no cabe se MUEVE sin copiar (mismo montaje), antes que dejarlo
+            moved = _move_without_copy(fd, st, path, meta, why, stamp, hash_budget)
+            if moved is not None:
+                return moved
         return _keep_without_copy(fd, st, path, meta, remove, cap, why, stamp, persistence, hash_budget)
     meta.update(**digest.result(), size=size)
     manifest = config.read_json(_vault_manifest_path(), {})
@@ -3855,6 +4127,346 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
     return Kept(str(q), how)
 
 
+# ── mover sin copiar lo que no cabe en el vault (0.1.2 · límites, L4-6) ─────────────────────────────────────────────
+# Lo que pasaba de 64 MiB reales (o no cabía en la cuota) se neutralizaba en su sitio: sin permisos y de root, pero ahí.
+# Copiarlo cuesta lo que ocupa y la cuota existe para que la evidencia no llene el disco; pero MOVERLO dentro del mismo
+# sistema de ficheros no cuesta nada: un `rename` cambia un nombre de sitio y los bloques son los mismos (ni un byte más
+# de disco, ni lectura, ni tiempo). Por orden:
+#   1. `rename` al vault, si está en el mismo montaje (un servidor de una sola partición: lo normal);
+#   2. FICLONE (reflink) al vault y quitar el nombre: mismo sistema de ficheros por otro montaje (un bind mount, un
+#      subvolumen), en Btrfs, XFS con reflink, bcachefs u OCFS2; los bloques se comparten (copy-on-write) y, al quitar
+#      el original, son solo de la copia: tampoco ocupa más (ioctl_ficlone(2); entre montajes del mismo superbloque desde
+#      Linux 5.18);
+#   3. `rename` a una carpeta de cuarentena de root (0700) en la raíz de SU montaje (`<montaje>/.arx-quarantine`), si
+#      esa raíz es de root y nadie más puede escribirla (o tiene el bit pegajoso, como /tmp): mismo montaje, sin copiar.
+# Además el inodo queda de root y sin permisos (sus otros nombres, si los tiene, ya no sirven). Lo movido no cuenta en
+# la cuota (ocupa lo que ya ocupaba) ni se rota nunca. `arx restore` lo devuelve con su dueño y su modo.
+# Lo único que no se puede mover sin copiar es lo que vive en un sistema de ficheros de solo lectura, en un fichero
+# montado por bind, o bajo una raíz de montaje que escribe otro: ahí sigue la neutralización en su sitio (copiarlo
+# exigiría tanto sitio libre como ocupa, que es justo lo que no hay).
+FICLONE = 0x40049409
+QUARANTINE_DIR = ".arx-quarantine"
+
+
+def _mount_point_of(fd: int) -> str | None:
+    """El punto de montaje del montaje de `fd` (por su mnt_id en fdinfo: sin tocar el sistema de ficheros)."""
+    from arx.modules import fusefence
+    m = fusefence.mount_of_fd(fd)
+    return m["point"] if m and not m.get("foreign_ns") else None
+
+
+def _mount_quarantine_dir(point: str) -> int | None:
+    """La carpeta de cuarentena de root (0700) en la raíz del montaje `point`, abierta; None si esa raíz no es de fiar
+    (no es de root, o la puede escribir otro sin bit pegajoso) o la carpeta no es la de Arx."""
+    from arx.modules import safepath
+    rfd = safepath.open_dir(point) if point != "/" else os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    if rfd is None:
+        return None
+    try:
+        rst = os.fstat(rfd)
+        if rst.st_uid != 0 or (rst.st_mode & 0o022 and not rst.st_mode & stat.S_ISVTX):
+            return None
+        try:
+            os.mkdir(QUARANTINE_DIR, 0o700, dir_fd=rfd)
+        except FileExistsError:
+            pass
+        qfd = os.open(QUARANTINE_DIR, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=rfd)
+        qst = os.fstat(qfd)
+        if qst.st_uid != 0 or stat.S_IMODE(qst.st_mode) != 0o700 or qst.st_dev != rst.st_dev:
+            os.close(qfd)
+            return None
+        return qfd
+    except OSError:
+        return None
+    finally:
+        os.close(rfd)
+
+
+MOVED_MAX = 512   # revisión L4 (B2): lo apartado sin copiar, como mucho (después, neutralizado en su sitio)
+VOLATILE_FS = ("tmpfs", "ramfs", "devtmpfs")
+
+
+def _copy_xattrs(src_fd: int, dst_fd: int) -> int:
+    """Revisión L4 (B2): FICLONE copia los datos, no los atributos: ACL (system.posix_acl_*), capacidades
+    (security.capability), etiquetas y user.*. Se copian todos los que se puedan leer. Devuelve cuántos."""
+    if not hasattr(os, "listxattr"):
+        return 0
+    n = 0
+    try:
+        names = os.listxattr(src_fd)
+    except OSError:
+        return 0
+    for name in names:
+        try:
+            os.setxattr(dst_fd, name, os.getxattr(src_fd, name))
+            n += 1
+        except OSError:
+            continue
+    return n
+
+
+def _ficlone_into(src_fd: int, vdir: int, name: str) -> tuple[int, int] | None:
+    """La copia por reflink en `vdir/name`, con sus atributos: su (dev, ino), o None si no se pudo."""
+    import fcntl
+    try:
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=vdir)
+    except OSError:
+        return None
+    try:
+        fcntl.ioctl(out, FICLONE, src_fd)
+        _copy_xattrs(src_fd, out)
+        os.fsync(out)
+        st = os.fstat(out)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=vdir)
+        return None
+    finally:
+        os.close(out)
+
+
+def _handle_of(dirfd: int, name: str) -> dict | None:
+    """Revisión L4 (punto 9 de L4-6): el file handle del inodo apartado (name_to_handle_at): con él, `arx restore` lo
+    encuentra aunque su nombre en la carpeta de root haya desaparecido. None fuera de Linux o si el sistema de ficheros
+    no los da."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = ctypes.create_string_buffer(8 + 128)
+        ctypes.memmove(buf, (128).to_bytes(4, sys.byteorder), 4)
+        mnt = ctypes.c_int()
+        if libc.name_to_handle_at(dirfd, os.fsencode(name), buf, ctypes.byref(mnt), 0) != 0:
+            return None
+        size = int.from_bytes(buf.raw[:4], sys.byteorder)
+        htype = int.from_bytes(buf.raw[4:8], sys.byteorder, signed=True)
+        return {"type": htype, "bytes": buf.raw[8:8 + size].hex()}
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _open_by_handle(mount_fd: int, handle: dict) -> int | None:
+    """El inodo de un file handle (open_by_handle_at, O_PATH), o None."""
+    if not (sys.platform.startswith("linux") and isinstance(handle, dict)):
+        return None
+    import ctypes
+    try:
+        raw = bytes.fromhex(str(handle.get("bytes")))
+        buf = ctypes.create_string_buffer(len(raw).to_bytes(4, sys.byteorder)
+                                          + int(handle.get("type")).to_bytes(4, sys.byteorder, signed=True) + raw)
+        fd = ctypes.CDLL(None, use_errno=True).open_by_handle_at(mount_fd, buf, getattr(os, "O_PATH", 0))
+        return fd if fd >= 0 else None
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _relink_by_handle(dirfd: int, name: str, handle: dict, expect: tuple[int, int]) -> bool:
+    """Le vuelve a dar `name` (en `dirfd`) al inodo del handle, si es `expect` (linkat con AT_EMPTY_PATH)."""
+    fd = _open_by_handle(dirfd, handle)
+    if fd is None:
+        return False
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        import ctypes
+        at_empty_path = 0x1000
+        return ctypes.CDLL(None, use_errno=True).linkat(fd, b"", dirfd, os.fsencode(name), at_empty_path) == 0
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+_EMPTY = "vault-empty"
+
+
+_HOST_NS = r"""
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+op, src, target, other = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+dev, ino = int(sys.argv[5]), int(sys.argv[6])
+if other:   # el espacio de montajes de PID 1: lo que se monta ahí lo ve todo el sistema (y llega al del servicio)
+    fd = os.open("/proc/1/ns/mnt", os.O_RDONLY)
+    if libc.setns(fd, 0x20000) != 0:
+        sys.exit(3)
+    os.chdir("/")
+t = os.fsencode(target)
+if op == "mount":
+    # por el inodo, no por el texto: O_PATH sin seguir enlaces, se comprueba que es ESE fichero y se monta encima de
+    # su descriptor (/proc/self/fd/N); un enlace o un cambio de nombre en medio no lleva el tapado a otro sitio
+    fd = os.open(target, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    st = os.fstat(fd)
+    if (st.st_dev, st.st_ino) != (dev, ino):
+        sys.exit(7)
+    if libc.mount(os.fsencode(src), os.fsencode(f"/proc/self/fd/{fd}"), None, 4096, None) != 0:
+        sys.exit(4)
+    if libc.mount(None, t, None, 4096 | 32 | 1, None) != 0:
+        libc.umount2(t, 2 | 8)
+        sys.exit(5)
+elif libc.umount2(t, 8) != 0:   # UMOUNT_NOFOLLOW
+    sys.exit(6)
+"""
+
+
+def _host_mount(op: str, target: str, src: str = "", expect: tuple[int, int] = (0, 0)) -> bool:
+    """Revisión L4 ronda 2 (N3): montar (o desmontar) en el espacio de montajes de PID 1, no en el del servicio. Con
+    ReadOnlyPaths=, systemd da al servicio su propio espacio en propagación «slave»: lo montado ahí no lo veía nadie
+    más, y fuera el fichero seguía ejecutándose. Un proceso auxiliar de un solo hilo entra (setns) y lo hace; lo que se
+    monta en el de PID 1 llega también al del servicio."""
+    try:
+        other = os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt")
+    except OSError:
+        other = False
+    try:
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", _HOST_NS, op, src, target, "1" if other else "0",
+                            str(int(expect[0])), str(int(expect[1]))],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def _is_dir_safe(path: str) -> bool:
+    """¿Es un directorio? Por el trabajador con plazo (la raíz de otro proceso puede estar en su FUSE: ronda 2, N8)."""
+    from arx.modules import fsworker
+    st = fsworker.stat(path)
+    return bool(st) and stat.S_ISDIR(st["mode"])
+
+
+def _overmount(path: str, st: os.stat_result) -> bool:
+    """Revisión L4 (punto 9 de L4-6): lo que no se puede mover ni cambiar (un sistema de ficheros de solo lectura) se
+    tapa sin copiar: se monta encima, en solo lectura, un fichero vacío de root sin permisos. Quien abra esa ruta ve
+    eso; el original sigue intacto debajo (evidencia) y `arx restore` lo destapa (umount). Solo root y en Linux; en el
+    espacio de montajes de todo el sistema (ronda 2, N3)."""
+    if not (sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0):
+        return False
+    run = config.run_dir()
+    if run is None:
+        return False
+    try:
+        os.makedirs(run, mode=0o700, exist_ok=True)
+        empty = os.path.join(run, _EMPTY)
+        fd = os.open(empty, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0)
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0)
+        os.close(fd)
+    except OSError:
+        return False
+    return _host_mount("mount", path, empty, (st.st_dev, st.st_ino))
+
+
+def reapply_overmounts() -> int:
+    """Al arrancar el servicio (revisión L4 ronda 3): lo que el vault dice «tapado» y ya no lo está (un reinicio del
+    equipo deshace los montajes) se vuelve a tapar si sigue siendo ESE fichero (dev e inodo); si no, se avisa."""
+    from arx.modules import fsworker, fusefence
+    n = 0
+    fusefence.invalidate()
+    for _q, meta in (config.read_json(_vault_manifest_path(), {}) or {}).items():
+        if not (isinstance(meta, dict) and meta.get("overmounted") and meta.get("quarantined_from")):
+            continue
+        dest = str(meta["quarantined_from"])
+        m = fusefence.mount_for(dest)
+        if m and m.get("point") == os.path.normpath(dest) and str(m.get("root", "")).endswith(_EMPTY):
+            continue
+        st = fsworker.stat(dest, follow=False)
+        same = st is not None and (st["dev"], st["ino"]) == (meta.get("dev"), meta.get("ino"))
+        if same and _overmount(dest, os.stat_result((st["mode"], st["ino"], st["dev"], st["nlink"], st["uid"],
+                                                     st["gid"], st["size"], 0, 0, 0))):
+            n += 1
+            continue
+        record({"kind": "evidence_overmount_lost", "sev": "high", "detail": dest,
+                "result": tr("what Arx had covered on a read-only filesystem is no longer covered and could not be "
+                             "covered again ({why}): review it", why=tr("it is no longer the same file") if not same
+                             else tr("the mount failed"))})
+    return n
+
+
+def _unovermount(path: str) -> bool:
+    """Quita lo que `_overmount` puso encima de `path` (solo si lo que hay montado ahí es el fichero vacío de Arx)."""
+    from arx.modules import fusefence
+    fusefence.invalidate()
+    m = fusefence.mount_for(path)
+    if not m or m.get("point") != os.path.normpath(path) or not str(m.get("root", "")).endswith(_EMPTY):
+        return False
+    return _host_mount("umount", path)
+
+
+def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: str, stamp: str,
+                       hash_budget: float | None = HASH_CPU_S) -> Kept | None:
+    """Lo que no cabe en el vault, fuera de su sitio sin copiar (ver arriba). None si no se pudo (el que llama lo
+    neutraliza en su sitio)."""
+    from arx.modules import fusefence, safepath
+    if not isinstance(path, str) or not path.startswith("/") or _MAGIC_SOURCE.fullmatch(path) \
+            or fusefence.risky(path) is not None:
+        return None
+    if st.st_nlink > 1 and st.st_uid == 0:
+        return None   # de root con otros nombres: puede ser de otro (la regla de `_keep_without_copy`)
+    if sum(1 for e in (config.read_json(_vault_manifest_path(), {}) or {}).values()
+           if isinstance(e, dict) and e.get("moved")) >= MOVED_MAX:
+        return None   # revisión L4 (B2): con tope; lo que pase, neutralizado en su sitio
+    expect = (st.st_dev, st.st_ino)
+    entry = {**meta, **_hash_only(fd, st.st_size, hash_budget), "moved": True, "why": why, "dev": st.st_dev,
+             "ino": st.st_ino}
+    if st.st_nlink > 1:
+        entry["other_names"] = _other_names(path, st)
+    name = f"m-{stamp}"
+    vdir = os.open(_vault_dir(), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        how = safepath.move_out(path, expect, vdir, name)
+        where = str(_vault_dir() / name)
+        clone = _ficlone_into(fd, vdir, name) if how == "xdev" else None
+        if how == "ok":
+            entry["move"] = "rename"
+            entry["handle"] = _handle_of(vdir, name)
+        elif clone:
+            entry["move"] = "reflink"
+            entry["copy_dev"], entry["copy_ino"] = clone
+            if not safepath.unlink(path, expect=expect):
+                entry["copy"] = True   # la copia (sin coste) queda; el original no se pudo quitar
+        elif how == "xdev":
+            from arx.modules import fusefence
+            m = fusefence.mount_of_fd(fd)
+            if m is None or m.get("fstype") in VOLATILE_FS:
+                return None   # revisión L4 (B2): en un tmpfs se perdería con el arranque (y ocupa memoria)
+            point = _mount_point_of(fd)
+            qfd = _mount_quarantine_dir(point) if point else None
+            if qfd is None:
+                return None
+            try:
+                if safepath.move_out(path, expect, qfd, name) != "ok":
+                    return None
+                entry["handle"] = _handle_of(qfd, name)
+            finally:
+                os.close(qfd)
+            entry["move"] = "mount"
+            where = os.path.join(point, QUARANTINE_DIR, name)
+        else:
+            return None
+    finally:
+        os.close(vdir)
+    entry["moved_to"] = where
+    try:   # el inodo, de root y sin permisos (también para sus otros nombres); su modo y dueño quedan anotados
+        try:
+            os.fchown(fd, 0, 0)
+        except PermissionError:
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                raise
+        os.fchmod(fd, 0)
+    except OSError:
+        pass
+    q = _vault_dir() / name
+    _manifest_put(q, entry)
+    record({"kind": "evidence_moved", "sev": "med", "detail": path,
+            "result": tr("it did not fit in the vault ({why}): moved without copying to {where} (same filesystem, no "
+                         "extra disk), with no permissions and owned by root; arx restore {q} puts it back", why=why,
+                         where=printable(where), q=os.path.basename(str(q)))})
+    return Kept(str(q), "copy" if entry.get("copy") else "moved")
+
+
 def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remove: bool, cap: int, why: str,
                        stamp: str, persistence: bool = False, hash_budget: float | None = HASH_CPU_S) -> Kept | None:
     """Lo que no cabe: su hash (acotado) y sus metadatos. Si había que retirarlo, se neutraliza por su descriptor:
@@ -3880,11 +4492,17 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
                     raise
             os.fchmod(fd, 0)
             neutralized = True
-        except OSError:
+        except OSError as e:
             neutralized = False
-        if neutralized and st.st_nlink > 1 and safepath.unlink(path, expect=(st.st_dev, st.st_ino)):
+            # revisión L4 (punto 9 de L4-6): en un sistema de ficheros de solo lectura ni se mueve ni se cambia: se
+            # tapa montando encima un fichero vacío de root, en solo lectura; el original queda intacto debajo
+            if e.errno == errno.EROFS and _overmount(path, st):
+                neutralized = True
+                entry["overmounted"] = True
+        if neutralized and not entry.get("overmounted") and st.st_nlink > 1 \
+                and safepath.unlink(path, expect=(st.st_dev, st.st_ino)):
             entry["unlinked"] = True
-        elif neutralized and (persistence or st.st_uid == 0):
+        elif neutralized and not entry.get("overmounted") and (persistence or st.st_uid == 0):
             # Tercera ronda (O-N1): el modo 0 no detiene a root, y root es quien lee cron, systemd, sudoers.d o
             # profile.d. Se aparta en su mismo directorio a un nombre que esos lectores ignoran (empieza por «.»,
             # lleva «.» y acaba en «~»: cron, sudo, *.sh y los sufijos de systemd lo descartan) y se comprueba
@@ -4007,6 +4625,8 @@ def list_quarantine() -> list[dict]:
                 item["unlinked"] = True
         elif m.get("hash_only"):
             item.update(hash_only=True, size=m.get("size"))
+        if m.get("moved"):   # L4-6: movido sin copiar
+            item.update(moved_to=m.get("moved_to"), size=m.get("size"))
         out.append(item)
     return out
 
@@ -4022,7 +4642,7 @@ def forget_quarantined(qid: str) -> str | None:
             return None
         meta = manifest.pop(q)
         try:
-            os.unlink(q)
+            os.unlink(str(meta.get("moved_to") or q) if meta.get("moved") else q)   # L4-6: donde se movió
         except OSError:
             pass
         config.write_json(_vault_manifest_path(), manifest)
@@ -4045,8 +4665,15 @@ def restore_quarantined(qid: str) -> str | None:
             return None
         meta = manifest[q]
         dest = meta["quarantined_from"]
-        if meta.get("neutralized"):   # se quedó en su sitio sin permisos: se le devuelven su modo y su dueño
+        if meta.get("overmounted"):   # tapado con un montaje encima (solo lectura): se destapa
+            if not _unovermount(dest):
+                return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+        elif meta.get("neutralized"):   # se quedó en su sitio sin permisos: se le devuelven su modo y su dueño
             done = _unneutralize(dest, meta)
+            if done is not None:
+                return done
+        elif meta.get("moved") and not meta.get("copy"):   # L4-6: se movió sin copiar: vuelve con un rename
+            done = _move_back(dest, meta)
             if done is not None:
                 return done
         elif meta.get("hash_only"):   # 03-H11: no cupo; nada se movió y no hay copia que devolver
@@ -4085,6 +4712,90 @@ def restore_quarantined(qid: str) -> str | None:
         decisions.record_reverted(meta["bfp"], "restore", detail=dest)
     record({"kind": "quarantine_restored", "detail": dest, "result": done})
     return done
+
+
+def _move_back(dest: str, meta: dict) -> str | None:
+    """Devuelve a su sitio lo que `_move_without_copy` apartó (un rename si es del mismo montaje; si no, lo que hay en el
+    vault se escribe en su sitio, con sus atributos, y se quita). None si se hizo; si no, el porqué.
+
+    Revisión L4 (B1): lo apartado se comprueba ANTES de moverlo (su dev e inodo, los anotados al apartarlo, no los que
+    tenga hoy), por descriptores y sin pisar nunca el destino; si su nombre en la carpeta de root ya no está, se le
+    vuelve a dar por su file handle. Al vaciarse, la carpeta de cuarentena de su montaje se quita."""
+    from arx.modules import safepath
+    src = str(meta.get("moved_to") or "")
+    gone = tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
+    try:
+        expect = (int(meta["dev"]), int(meta["ino"]))
+        owner, mode = (int(meta.get("uid", 0)), int(meta.get("gid", 0))), int(meta.get("mode", 0o600))
+    except (KeyError, TypeError, ValueError):
+        return gone
+    if os.path.lexists(dest):
+        return tr("{dest} already exists: not overwritten. Move it first if you want this one back",
+                  dest=printable(dest))
+    sdir = safepath.open_dir(os.path.dirname(src)) if src.startswith("/") else None
+    if sdir is None:
+        return gone
+    sname = os.path.basename(src)
+    try:
+        if meta.get("move") == "reflink":   # la copia es otro inodo: se escribe en su sitio (con sus atributos)
+            try:
+                cfd = os.open(sname, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=sdir)
+            except OSError:
+                return gone
+            try:
+                cst = os.fstat(cfd)
+                if meta.get("copy_ino") is not None and (cst.st_dev, cst.st_ino) != (int(meta.get("copy_dev")),
+                                                                                    int(meta["copy_ino"])):
+                    return gone
+                with os.fdopen(os.dup(cfd), "rb") as fh:
+                    ok = safepath.write_file(dest, fh, mode, exclusive=True, owner=_restore_owner(dest, meta),
+                                             label=_restore_label(dest, meta, mode), caps=_caps_bytes(meta))
+                if not ok:
+                    return tr("could not restore {dest} ({strerror})", dest=printable(dest),
+                              strerror=tr("the path goes through a link someone else controls"))
+                hit = safepath.open_parent(dest)
+                if hit is not None:
+                    dfd, dname = hit
+                    try:
+                        out = os.open(dname, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+                        try:
+                            _copy_xattrs(cfd, out)   # ACL, etiquetas, user.* (las capacidades, también)
+                        finally:
+                            os.close(out)
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(dfd)
+            finally:
+                os.close(cfd)
+            os.unlink(sname, dir_fd=sdir)
+            _drop_empty_quarantine(src)
+            return None
+        try:
+            cur = os.stat(sname, dir_fd=sdir, follow_symlinks=False)
+            here = (cur.st_dev, cur.st_ino) == expect
+        except FileNotFoundError:
+            here = False
+        if not here and not (meta.get("handle") and _relink_by_handle(sdir, sname, meta["handle"], expect)):
+            return gone
+        if not safepath.move_back(sdir, sname, dest, expect):
+            return gone
+    except OSError as e:
+        return tr("could not restore {dest} ({strerror})", dest=printable(dest), strerror=e.strerror)
+    finally:
+        os.close(sdir)
+    _drop_empty_quarantine(src)
+    if not safepath.chmod_inode(dest, expect, mode, owner=owner, caps=_caps_bytes(meta)):
+        return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+    return None
+
+
+def _drop_empty_quarantine(src: str) -> None:
+    """Revisión L4 (B2): la carpeta de cuarentena de un montaje, cuando ya no guarda nada, no se queda huérfana."""
+    d = os.path.dirname(src)
+    if os.path.basename(d) == QUARANTINE_DIR:
+        with contextlib.suppress(OSError):
+            os.rmdir(d)
 
 
 def _unneutralize(dest: str, meta: dict) -> str | None:
@@ -4171,12 +4882,12 @@ def _kill_and_quarantine(finding: dict) -> str:
 def _running_exe(pid: int, birth: int | None) -> os.stat_result | None:
     """El inodo que ejecuta ESE proceso (stat de /proc/<pid>/exe), leído entre dos lecturas de su nacimiento: si el
     número cambió de dueño entre medias, nada."""
+    from arx.modules import fusefence
     b0 = procsig.birth_of(pid)
     if b0 is None or (birth is not None and b0 != birth):
         return None
-    try:
-        st = os.stat(f"/proc/{pid}/exe")
-    except OSError:
+    st = fusefence.stat_proc_exe(pid)   # L4-7: sin preguntar a un FUSE de usuario (ni quedarse esperándolo)
+    if st is None:
         return None
     return st if procsig.birth_of(pid) == b0 and stat.S_ISREG(st.st_mode) else None
 
@@ -4954,6 +5665,10 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True,
 # el C2 de una intrusión confirmada: SIN plazo (decisión de Mauricio, 2026-12-10: a los 7 días volverían, y con algo
 # peor). Queda hasta que una persona lo mantenga, lo haga permanente o lo levante; se le recuerda cada semana.
 C2_TTL_MIN = None
+# 0.1.2 · lim-red (L2-6): la marca de conntrack de una conexión que se corta solo para la cuenta del actor. Valor exacto
+# (no por bits) y en bits que no usan kube-proxy, Cilium, Calico ni Tailscale (como selfnet.OWN_MARK): solo la llevan
+# los flujos que se están cortando.
+C2U_CTMARK = 0x000030A6
 
 
 def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: float | None = None,
@@ -4970,11 +5685,20 @@ def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: f
       nunca; un flujo de servicio de esa cuenta anterior a la primera señal sí se respeta. Root nunca es del actor salvo
       por sus procesos.
     · Que otra cuenta lo haya usado según la memoria de conexiones nuevas del kernel (netnew)."""
+    return _c2_keep(ip, port, uid, pids, since, proven)[0]
+
+
+def _c2_keep(ip: str, port: int, uid: int | None = None, pids=(), since: float | None = None,
+             proven: bool = True) -> tuple[str | None, bool]:
+    """(por qué no se corta para todo el host, ¿se puede cortar solo para la cuenta del actor?). 0.1.2 · lim-red (L2-6):
+    un destino de Arx (con sus sockets marcados, cortarlo no le quita el canal) o un destino que comparten OTRAS cuentas
+    (nunca la misma) se corta solo para la cuenta del actor (`c2u_out`); lo del host (sus IP, pasarelas, resolvers, el
+    operador) y lo que la misma cuenta usaba antes, nunca."""
     c = selfnet.canon(ip)
     if c is None:
-        return tr("not an IP address")
+        return tr("not an IP address"), False
     if (why := _untouchable_peer(c)):
-        return why
+        return why, selfnet.arx_destination(c) and (selfnet.canon(c) or c) not in _never_block_ips()
     mine, inodes, units = _actor_tree(pids)
     try:
         flows = recon.connection_owners()
@@ -4988,15 +5712,57 @@ def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: f
         if (isinstance(pid, int) and pid in mine) or (f.get("inode") and str(f.get("inode")) in inodes):
             continue
         if not _actors_flow(pid, uid, units, since, c, port, proven):
+            owner = _proc_uid(pid) if isinstance(pid, int) else None
             return tr("another account or a system service also has a connection to it now: cutting it would cut "
-                      "it for them too")
+                      "it for them too"), owner is not None and owner != uid
+    # 0.1.2 · lim-red (L2-8): lo que conntrack ve y los sockets del host no: un contenedor con su red (FORWARD) que usa
+    # ese destino. Cortarlo para todo el host (c2_out también corta en FORWARD) lo cortaría a él; por cuenta, no
+    # revisión #2 (regresión de W2): el flujo del PROPIO actor, si es un contenedor con su red, también va por FORWARD; no
+    # es «otro» que comparta el destino (antes, la reverse shell de un contenedor bridge dejó de cortarse)
+    if _forwarded_flow(c, port, exclude=_actor_sources(pids)):
+        return tr("a container or a host routed through this one also has a connection to it now: cutting it would "
+                  "cut it for them too"), True
     if uid is not None:
         from arx.modules import netnew
         window = time.time() - netnew.KEEP_S   # revisión S5: todo lo que se recuerda, no solo desde la primera señal
         if netnew.shared(c, port, uid, min(since, window) if since is not None else window):
             return tr("another account or a system service talked to it recently: cutting it would cut it for them "
-                      "too")
-    return None
+                      "too"), True   # netnew.shared solo mira OTRAS cuentas
+    return None, False
+
+
+def _actor_sources(pids) -> set[str]:
+    """Las IP propias de los contenedores (con su red) de los procesos del actor: su tráfico sale por FORWARD con ellas."""
+    from arx.modules import containers
+    out: set[str] = set()
+    for p in list(pids or ())[:16]:
+        if isinstance(p, int) and not isinstance(p, bool) and p > 1:
+            try:
+                out |= {selfnet.canon(a) or a for a in containers.addresses(p)}
+            except Exception:  # noqa: BLE001
+                continue
+    return out
+
+
+def _forwarded_flow(ip: str, port: int, exclude=()) -> bool:
+    """¿Tiene conntrack un flujo vivo hacia ese destino cuyo origen NO es este host (un contenedor con su red, una VM, un
+    equipo enrutado a través de este) ni el propio actor (`exclude`: sus IP de contenedor)? Lo de este host ya lo dicen
+    sus sockets."""
+    exclude = {selfnet.canon(x) or x for x in exclude or ()}
+    from arx.modules import ctdump
+    try:
+        own = {selfnet.canon(x) for x in recon.local_ips()}
+    except Exception:  # noqa: BLE001
+        own = set()
+    for f in ctdump.flows():
+        if f.get("dport") != port or selfnet.canon(f.get("dst")) != ip:
+            continue
+        if f.get("state") not in (None, "ESTABLISHED", "SYN_SENT", "SYN_RECV") and not f.get("assured"):
+            continue
+        src = selfnet.canon(f.get("src"))
+        if src and src not in own and src not in exclude and not ipaddress.ip_address(src).is_loopback:
+            return True
+    return False
 
 
 def _actor_tree(pids) -> tuple[set[int], set[str], set[str]]:
@@ -5101,21 +5867,42 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid:
     if not addr.is_global or not (isinstance(port, int) and 0 < port < 65536):
         return None
     proven = ttl_min is None if proven is None else proven
-    if (why := c2_keep_reason(c, port, uid, pids, since=since, proven=proven)):
+    why, scopable = _c2_keep(c, port, uid, pids, since=since, proven=proven)
+    # 0.1.2 · lim-red (L2-6): compartido con otra cuenta o con Arx → solo para la cuenta del actor (nunca root: con ella
+    # corren el sistema y sus servicios)
+    srcs = sorted(_actor_sources(pids)) if why and scopable else []
+    # un contenedor con su red: lo compartido se corta solo para SUS direcciones, en FORWARD (c2s_out); un proceso del
+    # host, para su cuenta (c2u_out; nunca root)
+    scoped = bool(why) and scopable and (bool(srcs) or (isinstance(uid, int) and not isinstance(uid, bool) and uid > 0))
+    if why and not scoped:
         record({"kind": "c2_not_cut", "sev": "info", "detail": tr("C2 of the intrusion on {user}: {ip}:{port}",
                                                                    user=user, ip=c, port=port), "why": why})
         return tr("the channel to {ip}:{port} is not cut: {why}", ip=c, port=port, why=why)
     if not (_nft_available() and _nft_setup()):
         return tr("the channel to {ip}:{port} is STILL OPEN (no usable nftables)", ip=ip, port=port)
+    srcs = [x for x in srcs if ipaddress.ip_address(x).version == addr.version]
+    if scoped and srcs:
+        reverts = [{"tool": "nft_c2s", "ip": str(addr), "port": port, "src": src} for src in srcs[:8]]
+    else:
+        reverts = [{"tool": "nft_c2u", "ip": str(addr), "port": port, "uid": uid} if scoped else
+                   {"tool": "nft_c2", "ip": str(addr), "port": port}]
     f = {"kind": "c2_contact", "sev": "crit", "target": {"ip": str(addr), "port": port, "user": user},
          "detail": tr("C2 of the intrusion on {user}: {ip}:{port}", user=user, ip=addr, port=port),
          "fp_key": f"c2_contact|{user}|{addr}|{port}"}
-    with _write_ahead(f, {"tool": "nft_c2", "ip": str(addr), "port": port}, ttl_min,
-                      decision=None if ttl_min else "pending", group=f"intrusion:{user}") as w:   # 03-H8
-        r = _nft_put_rv({"tool": "nft_c2", "ip": str(addr), "port": port}, w.ttl_min)
-        if r.returncode != 0:
-            return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
-        w.commit()
+    note = ""
+    for revert in reverts:   # cada corte con su intención anotada antes (03-H8), como el de siempre
+        with _write_ahead(f, revert, ttl_min, decision=None if ttl_min else "pending",
+                          group=f"intrusion:{user}") as w:
+            r = _nft_put_rv(revert, w.ttl_min)
+            if r.returncode != 0:
+                return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
+            w.commit()
+        note = note or w.note
+    if scoped and not srcs:   # y el par, para tirar lo que entra por esa conexión (sync_c2u_peers lo mantiene)
+        _nft_put_rv({"tool": "nft_c2u_peer", "ip": str(addr), "port": port}, w.ttl_min)
+    if scoped:
+        return tr("channel to {ip}:{port} cut only for the account {user} ({why}; the rest of the host and Arx keep "
+                  "it)", ip=addr, port=port, user=user, why=why) + note
     if w.degraded:
         return tr("channel to {ip}:{port} cut", ip=addr, port=port) + w.note
     if ttl_min:
@@ -5294,7 +6081,9 @@ def contain_session(finding: dict, decided_by: str, reason: str, cfg: dict | Non
     cierra esa sesión. La cuenta no se toca. Solo lo ejecuta una persona con su palabra (Tier 2): el modelo nunca
     llega aquí, ni con --enforce (ver `apply_verdicts`)."""
     user, _, origin = str((finding.get("target") or {}).get("user") or "").partition("@")
-    block = _block_origin(origin, user, cfg, locked=False)  # primero el origen: que no vuelva a entrar mientras se cierra
+    # primero el origen: que no vuelva a entrar mientras se cierra (solo si está probado: L2-11)
+    block = _block_origin(origin, user, cfg, locked=False) if not origin or _origin_proven(user, origin, finding) \
+        else _unproven_text(origin)
     closed, survivors = _close_ssh_session(user, origin)
     rep = {"user": user, "origin": origin, "reason": reason, "decided_by": decided_by,
            "detail": finding.get("detail"), "origin_block": block, "closed": closed, "survivors": survivors}
@@ -5306,7 +6095,7 @@ def contain_session(finding: dict, decided_by: str, reason: str, cfg: dict | Non
 
 
 def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None,
-                     cfg: dict | None = None, indefinite_origin: bool = False) -> dict:
+                     cfg: dict | None = None, indefinite_origin: bool = False, origin_proven: bool = False) -> dict:
     """Cierra todo acceso de una cuenta: contraseña, llave SSH, sesiones abiertas e IP de origen.
 
     Si no se puede bloquear (root, última cuenta admin…) no se cierra nada: cortarle la sesión a
@@ -5322,7 +6111,11 @@ def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None
            "closed": [], "survivors": [], "origin_block": None}
     if locked:
         rep["closed"], rep["survivors"] = _close_sessions(pwd.getpwnam(user).pw_uid)
-        rep["origin_block"] = _block_origin(origin, user, cfg, indefinite=indefinite_origin)
+        # 0.1.2 · lim-red (L2-11): solo la intrusión confirmada pide el origen sin plazo (`indefinite_origin`), y sus IP
+        # ya salen de _verified_origins; lo autorizado (una persona o el modelo) se comprueba ahora
+        rep["origin_block"] = _block_origin(origin, user, cfg, indefinite=indefinite_origin) \
+            if not origin or origin_proven or indefinite_origin or _origin_proven(user, origin, finding) \
+            else _unproven_text(origin)
     rep["summary"] = _identity_summary(rep)
     record({"kind": "identity_contained" if locked else "identity_refused", "sev": finding.get("sev"),
             "detail": finding.get("detail"), "result": rep["summary"], "decided_by": decided_by,
@@ -5792,9 +6585,15 @@ def _pending_path():
 _migrated: dict = {"sig": None, "data": None}   # lo migrado, por la firma del fichero de pendientes
 
 
+_unknown_pending = {"v": False}   # ¿hay pendientes antiguos sin huella probada? (los enlaza `link_unknown_pendings`)
+
+
 def _load_pending() -> list[dict]:
     pend = config.read_json(_pending_path(), [])
-    if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp") and not p.get("fp_unknown")
+    if isinstance(pend, list) and any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
+        _unknown_pending["v"] = True
+    if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp")
+                                      and (not p.get("fp_unknown") or p.get("fp_checked") != FP_CHECK)
                                       for p in pend):
         # tercera ronda (C-10): cargar no escribe (lo hace sin el candado de estado); lo migrado se guarda con el
         # siguiente `_save_pending`, que va bajo el candado. Mientras el fichero no cambie, no se migra otra vez (ni se
@@ -5814,30 +6613,185 @@ def _load_pending() -> list[dict]:
 def _migrate_pending(pend: list[dict]) -> list[dict]:
     """0.1.2 (02-H9, revisor de corrección): los pendientes de antes no llevan la huella completa. Se les pone (la
     propuesta de la IA la tenía en `ai_incident`; uno determinista, por su prefijo si solo casa con UN hallazgo) y un
-    id repetido (las propuestas «a» + 5 hex podían duplicarse) se cambia por uno único. Con un prefijo ambiguo (o sin
-    hallazgo), `fp_unknown`: ese pendiente ya nunca casa con una huella por su id; sigue ahí para ti (`arx authorize`
-    con su id). No escribe: lo devuelve (tercera ronda, C-10)."""
+    id repetido (las propuestas «a» + 5 hex podían duplicarse) se cambia por uno único. No escribe: lo devuelve
+    (tercera ronda, C-10).
+
+    0.1.2 · límites (L4-4): con un prefijo ambiguo ya no se rinde. La huella se recalcula de lo que guarda el propio
+    pendiente (`_legacy_fp_by_content`) o se toma del registro de incidentes (`_legacy_fp_from_log`). Solo lo que de
+    verdad no se puede probar (sin fp_key, con el detalle cambiado, el hallazgo olvidado y el registro rotado, o dos
+    huellas que casan igual) queda en `fp_unknown`: nunca casa con una huella por su id y sigue ahí para ti
+    (`arx authorize` con su id)."""
     keys = None
+    log: list | None = None
     out, used = [], set()
     for p in pend:
         if not isinstance(p, dict):
             continue
         p = dict(p)
-        if not p.get("fp") and not p.get("fp_unknown"):
+        if not p.get("fp"):
             if p.get("ai_action") and isinstance(p.get("ai_incident"), str) and p["ai_incident"]:
                 p["fp"] = p["ai_incident"]
-            elif isinstance(p.get("id"), str) and len(p["id"]) >= 6:
-                keys = list(load_findings()) if keys is None else keys
-                hits = [k for k in keys if k.startswith(p["id"])]
-                if len(hits) == 1:
-                    p["fp"] = hits[0]
-            if not p.get("fp"):
-                p["fp_unknown"] = True
+            else:
+                # 0.1.2 · límites (L4-4): primero por su contenido, que no se adivina (la huella es el sha1 de lo que
+                # el pendiente guarda y el id tiene que ser su prefijo); después, por el prefijo si es de UN hallazgo;
+                # y si no, por el registro de incidentes, que llevó la huella entera desde el principio
+                p["fp"] = _legacy_fp_by_content(p)
+                if not p["fp"] and isinstance(p.get("id"), str) and len(p["id"]) >= 6 and not p.get("ai_action"):
+                    # revisión L4 (M8): 24 bits de prefijo se fuerzan; además, el MISMO tipo y el mismo objetivo
+                    # estable (ruta, IP, cuenta, unidad, puerto: nunca un pid, que se reutiliza)
+                    keys = load_findings() if keys is None else keys
+                    hits = [k for k, f in keys.items() if k.startswith(p["id"]) and _same_finding(p, f)]
+                    p["fp"] = hits[0] if len(hits) == 1 else None
+                if not p["fp"]:
+                    log = _legacy_incidents() if log is None else log
+                    p["fp"] = _legacy_fp_from_log(p, log)
+            if p.get("fp"):
+                p.pop("fp_unknown", None)
+                p.pop("fp_checked", None)
+            else:
+                p.pop("fp", None)
+                p.update(fp_unknown=True, fp_checked=FP_CHECK)   # lo que no se pudo probar no se vuelve a buscar
+                _unknown_pending["v"] = True
         if str(p.get("id")) in used and p.get("fp"):
             p["id"] = pending_id_for(p["fp"], out, prefix="ai" if p.get("ai_action") else "")
         used.add(str(p.get("id")))
         out.append(p)
     return out
+
+
+# 0.1.2 · límites (L4-4): la versión de la reconciliación por contenido; un `fp_unknown` de la tercera ronda (sin esta
+# marca) se vuelve a intentar una vez, y lo que tampoco así se prueba ya no se busca más
+FP_CHECK = "content-1"
+LEGACY_LOG_MAX = 64 << 20   # lo más que se lee del registro de incidentes para reconciliar (una vez por migración)
+_HEX = frozenset("0123456789abcdef")
+
+
+def _legacy_prefix(p: dict) -> str | None:
+    """El trozo de huella que lleva el id de un pendiente de antes de 0.1.2: `fp[:6]`, o «a» + `fp[:5]` en una propuesta
+    de la IA. None si el id no tiene esa forma (un id nuevo, más largo, ya lleva su huella)."""
+    pid = p.get("id")
+    if not isinstance(pid, str):
+        return None
+    if p.get("ai_action"):
+        return pid[1:] if len(pid) == 6 and pid[0] == "a" and set(pid[1:]) <= _HEX else None
+    return pid if len(pid) == 6 and set(pid) <= _HEX else None
+
+
+def _legacy_fp_by_content(p: dict) -> str | None:
+    """La huella de un pendiente antiguo recalculada de lo que él mismo guarda: `fingerprint` es el sha1 de su `fp_key` o
+    de «kind|detail», y su id es el prefijo de esa huella. Si el prefijo cuadra, es ESA (24 o 20 bits de comprobación
+    sobre un contenido que escribió Arx, no una búsqueda por parecido); si no cuadra (el detalle cambió con una ráfaga,
+    o el fp_key no es el de entonces), None."""
+    prefix = _legacy_prefix(p)
+    if prefix is None:
+        return None
+    basis = {"kind": p.get("kind"), "detail": p.get("detail", ""), "fp_key": p.get("fp_key")}
+    cand = fingerprint(basis)
+    return cand if cand.startswith(prefix) else None
+
+
+def _legacy_incidents() -> list[dict]:
+    """Lo que el registro de incidentes dice de cada huella con un pendiente (tier 2): huella, tipo, detalle y objetivo.
+    Del fichero actual y de sus apartados, hasta LEGACY_LOG_MAX; solo se analizan las líneas que llevan una huella."""
+    from arx.modules import logchain
+    path = _incidents_path()
+    try:
+        files = [path, *reversed(logchain.rotated_files(path))]
+    except Exception:  # noqa: BLE001 - sin apartados legibles, el actual
+        files = [path]
+    out, budget = [], LEGACY_LOG_MAX
+    for f in files:
+        try:
+            with open(f, "rb") as fh:
+                raw = fh.read(budget)
+        except OSError:
+            continue
+        budget -= len(raw)
+        for line in raw.splitlines():
+            if b'"fp"' not in line or b'"finding_kind"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and isinstance(e.get("fp"), str):
+                out.append({"fp": e["fp"], "kind": e.get("finding_kind"), "detail": e.get("detail"),
+                            "target": e.get("target") if isinstance(e.get("target"), dict) else {}})
+        if budget <= 0:
+            break
+    return out
+
+
+_TARGET_KEYS = ("path", "file", "exe", "ip", "user", "unit", "port")   # revisión L4 (M8): sin pid (se reutiliza)
+
+
+def _same_finding(p: dict, f) -> bool:
+    """¿Es este hallazgo el de ese pendiente? El mismo tipo y el mismo objetivo estable (todas las claves que el
+    pendiente tiene), o el mismo detalle exacto. Sin objetivo ni detalle, no se puede decir: no."""
+    if not isinstance(f, dict):
+        return False
+    if (f.get("kind") if f.get("kind") is not None else f.get("set")) != p.get("kind"):
+        return False
+    target = p.get("target") if isinstance(p.get("target"), dict) else {}
+    wanted = {k: target.get(k) for k in _TARGET_KEYS if target.get(k) not in (None, "", [])}
+    if wanted:
+        ft = f.get("target") if isinstance(f.get("target"), dict) else {}
+        if ft and all(ft.get(k) == v for k, v in wanted.items()):
+            return True
+        # en findings.json el objetivo de un hallazgo es su «item» (ruta, cuenta, unidad…) o su IP
+        ids = {str(f.get(k)) for k in ("item", "ip") if f.get(k) not in (None, "")}
+        if ids & {str(v) for v in wanted.values()}:
+            return True
+    return bool(p.get("detail")) and f.get("detail") == p.get("detail")
+
+
+def link_unknown_pendings(st: dict) -> int:
+    """Punto 9 de la revisión (L4-4): un pendiente antiguo sin huella probada se enlaza SOLO cuando su hallazgo vuelve:
+    uno (y solo uno) con el prefijo de su id, el mismo tipo y el mismo objetivo estable. Lo llama quien guarda los
+    hallazgos; no hace nada si no hay pendientes así. Devuelve cuántos enlazó. Leer y escribir, bajo el candado de
+    estado (reentrante: quien guarda los hallazgos suele tenerlo ya)."""
+    linked = 0
+    with config.locked():
+        pend = config.read_json(_pending_path(), [])
+        if not isinstance(pend, list) or not any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
+            _unknown_pending["v"] = False
+            return 0
+        for p in pend:
+            if not (isinstance(p, dict) and p.get("fp_unknown") and not p.get("fp")):
+                continue
+            prefix = _legacy_prefix(p)
+            if prefix is None:
+                continue
+            hits = [k for k, f in st.items() if isinstance(k, str) and k.startswith(prefix) and _same_finding(p, f)]
+            if len(hits) == 1:
+                p["fp"] = hits[0]
+                p.pop("fp_unknown", None)
+                p.pop("fp_checked", None)
+                linked += 1
+        if linked:
+            _save_pending(pend)
+    if linked:
+        record({"kind": "pending_linked", "detail": tr("{n} pending action(s) from before 0.1.2 found their finding "
+                                                      "again and were linked to it", n=linked)})
+    return linked
+
+
+def _legacy_fp_from_log(p: dict, log: list[dict]) -> str | None:
+    """La huella de un pendiente antiguo por el registro de incidentes: la de un incidente con el prefijo de su id, el
+    mismo tipo y el mismo objetivo (o el mismo detalle). Solo si es UNA: con dos que casan igual de bien no se elige."""
+    prefix = _legacy_prefix(p)
+    if prefix is None:
+        return None
+    target = p.get("target") if isinstance(p.get("target"), dict) else {}
+    wanted = {k: target.get(k) for k in _TARGET_KEYS if target.get(k) not in (None, "", [])}
+    found = set()
+    for e in log:
+        if not e["fp"].startswith(prefix) or e.get("kind") != p.get("kind"):
+            continue
+        same_target = bool(wanted) and all(e["target"].get(k) == v for k, v in wanted.items())
+        if same_target or (e.get("detail") and e.get("detail") == p.get("detail")):
+            found.add(e["fp"])
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def _save_pending(pend: list[dict]) -> None:
@@ -6290,6 +7244,20 @@ def _port_of(r: dict) -> int:
     return port
 
 
+def _src_of(r: dict):
+    src = ipaddress.ip_address(str(r.get("src") or ""))
+    if src.version != _ip_of(r).version:
+        raise ValueError("family")
+    return src
+
+
+def _uid_of(r: dict) -> int:
+    uid = r.get("uid")
+    if not isinstance(uid, int) or isinstance(uid, bool) or not 0 < uid < 2 ** 32 - 1:
+        raise ValueError("uid")
+    return uid
+
+
 def _proto_of(r: dict) -> str:
     if r.get("proto") not in ("tcp", "udp"):
         raise ValueError("proto")
@@ -6299,6 +7267,10 @@ def _proto_of(r: dict) -> str:
 _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
                 "nft_ip": lambda r: (f"block_ipv{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_c2": lambda r: (f"c2_out{_ip_of(r).version}", f"{_ip_of(r)} . {_port_of(r)}"),
+                "nft_c2u": lambda r: (f"c2u_out{_ip_of(r).version}", f"{_uid_of(r)} . {_ip_of(r)} . {_port_of(r)}"),
+                "nft_c2s": lambda r: (f"c2s_out{_ip_of(r).version}", f"{_src_of(r)} . {_ip_of(r)} . {_port_of(r)}"),
+                # el par de un corte por cuenta (no es un bloqueo propio: lo mantiene sync_c2u_peers)
+                "nft_c2u_peer": lambda r: (f"c2u_peer{_ip_of(r).version}", f"{_ip_of(r)} . {_port_of(r)}"),
                 "nft_tarpit": lambda r: (f"tarpit{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_flood": lambda r: (f"{_flood_set(r)}{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_ctr_iso": lambda r: (f"ctr_iso{_ip_of(r).version}", str(_ip_of(r))),
@@ -6415,7 +7387,7 @@ def _never_lift(b: dict) -> bool:
     suspenso solo, y quien controlara la resolución de un nombre configurado (un repositorio de terceros, un webhook)
     sacaba del kernel su propio bloqueo permanente. Se avisa y decide una persona."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-    return rv.get("tool") == "nft_c2" or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:") \
+    return rv.get("tool") in ("nft_c2", "nft_c2u", "nft_c2s") or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:") \
         or b.get("decision") == "permanent"
 
 
@@ -7214,6 +8186,26 @@ def _nft_setup() -> bool:
                   "{", "type", "ipv4_addr", ".", "inet_service;", "flags", "timeout;", "}"],
                  ["nft", "add", "set", "inet", "arx", "c2_out6",
                   "{", "type", "ipv6_addr", ".", "inet_service;", "flags", "timeout;", "}"]]
+    # 0.1.2 · lim-red (L2-6): el corte de un C2 SOLO para la cuenta del actor (cuenta . destino . puerto), cuando ese
+    # destino lo comparte otra cuenta o es un destino de Arx. Solo en salida (`meta skuid` no existe en entrada): el
+    # paquete que se corta marca su conexión en conntrack con un valor exacto y la entrada tira lo de esa conexión.
+    if "c2u_out4" not in ruleset:
+        cmds += [["nft", "add", "set", "inet", "arx", "c2u_out4",
+                  "{", "typeof", "meta", "skuid", ".", "ip", "daddr", ".", "tcp", "dport;", "flags", "timeout;", "}"],
+                 ["nft", "add", "set", "inet", "arx", "c2u_out6",
+                  "{", "typeof", "meta", "skuid", ".", "ip6", "daddr", ".", "tcp", "dport;", "flags", "timeout;", "}"]]
+    if "c2s_out4" not in ruleset:   # revisión #2: el corte de un contenedor con su red, por su dirección, en FORWARD
+        cmds += [["nft", "add", "set", "inet", "arx", "c2s_out4", "{", "type", "ipv4_addr", ".", "ipv4_addr", ".",
+                  "inet_service;", "flags", "timeout;", "}"],
+                 ["nft", "add", "set", "inet", "arx", "c2s_out6", "{", "type", "ipv6_addr", ".", "ipv6_addr", ".",
+                  "inet_service;", "flags", "timeout;", "}"]]
+    # revisión #13: la entrada se tira solo si el par sigue cortado (al levantar el corte, una conexión que ya llevaba la
+    # marca de conntrack vuelve a recibir); c2u_peer = los pares (dirección . puerto) de los cortes por cuenta vigentes
+    if "c2u_peer4" not in ruleset:
+        cmds += [["nft", "add", "set", "inet", "arx", "c2u_peer4",
+                  "{", "type", "ipv4_addr", ".", "inet_service;", "flags", "timeout;", "}"],
+                 ["nft", "add", "set", "inet", "arx", "c2u_peer6",
+                  "{", "type", "ipv6_addr", ".", "inet_service;", "flags", "timeout;", "}"]]
     # W2 (0.1.0): un contenedor aislado de la red (sus IP propias, en las dos direcciones, por FORWARD)
     if "ctr_iso4" not in ruleset:
         cmds += [["nft", "add", "set", "inet", "arx", "ctr_iso4",
@@ -7243,6 +8235,22 @@ def _nft_setup() -> bool:
                   "sport", "@c2_out4", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "input", "ip6", "saddr", ".", "tcp",
                   "sport", "@c2_out6", "drop"]]
+    if "@c2s_out4" not in _nft_chain(ruleset, "forward"):
+        for fam, n in (("ip", "4"), ("ip6", "6")):
+            cmds += [["nft", "add", "rule", "inet", "arx", "forward", fam, "saddr", ".", fam, "daddr", ".", "tcp",
+                      "dport", f"@c2s_out{n}", "drop"],
+                     ["nft", "add", "rule", "inet", "arx", "forward", fam, "daddr", ".", fam, "saddr", ".", "tcp",
+                      "sport", f"@c2s_out{n}", "drop"]]
+    if "@c2u_out4" not in ruleset:
+        cut = f"0x{C2U_CTMARK:08x}"
+        cmds += [["nft", "add", "rule", "inet", "arx", "output", "meta", "skuid", ".", "ip", "daddr", ".", "tcp",
+                  "dport", "@c2u_out4", "ct", "mark", "set", cut, "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "output", "meta", "skuid", ".", "ip6", "daddr", ".", "tcp",
+                  "dport", "@c2u_out6", "ct", "mark", "set", cut, "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "input", "ip", "saddr", ".", "tcp", "sport", "@c2u_peer4", "ct",
+                  "mark", cut, "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "input", "ip6", "saddr", ".", "tcp", "sport", "@c2u_peer6", "ct",
+                  "mark", cut, "drop"]]
     # W2 (0.1.0): la reverse shell de un contenedor con red bridge sale por FORWARD, no por OUTPUT: sin esto, el canal
     # «cortado» seguía abierto. Comprobado aparte para que una instalación que ya tenía las de input/output las reciba.
     if "@c2_out4" not in _nft_chain(ruleset, "forward"):
@@ -7310,7 +8318,63 @@ def _nft_setup() -> bool:
                   "meter", "arx_tpq6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second", "}", "drop"]]
     if "arx_tpp4" in ruleset or "arx_tpp6" in ruleset:
         cmds += _old_tarpit_rules()
-    return _run_nft_cmds(cmds)
+    ok = _run_nft_cmds(cmds)
+    # 0.1.2 · lim-red (L2-6, L2-7; revisión #1 y #13): lo del propio Arx (marca Y cgroup de su servicio) en cabeza, en
+    # su propio lote (si este núcleo no lo admite, lo demás ya está puesto)
+    ensure_own_exemption(ruleset)
+    return ok
+
+
+def sync_c2u_peers() -> bool:
+    """Revisión #13: c2u_peer4/6 = los pares de los cortes por cuenta vigentes (al levantar uno, su par sale si ningún
+    otro lo usa). En una transacción."""
+    if not (_is_linux_root() and _nft_available()):
+        return False
+    listing = _table_listing()
+    if not listing or "set c2u_peer4 " not in listing:
+        return False
+    peers = {4: set(), 6: set()}
+    for b in blocks_in_force():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        if rv.get("tool") == "nft_c2u":
+            try:
+                a = _ip_of(rv)
+                peers[a.version].add(f"{a} . {_port_of(rv)}")
+            except ValueError:
+                continue
+    script = "".join(f"flush set inet arx c2u_peer{v}\n" + (f"add element inet arx c2u_peer{v} {{ {', '.join(sorted(p))} }}\n"
+                                                            if p else "") for v, p in peers.items())
+    try:
+        return subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True,
+                              timeout=15).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def ensure_own_exemption(ruleset: str | None = None, fresh: bool = False) -> bool:
+    """La exención de los sockets de Arx en cabeza de input y output. `fresh`: un arranque del servicio (el id de su
+    cgroup cambió), se repone aunque esté."""
+    if not (_is_linux_root() and _nft_available()):
+        return False
+    ruleset = _table_listing() if ruleset is None else ruleset
+    if ruleset is None:
+        return False
+    cgroup = selfnet.own_cgroup()
+    present = f"mark 0x{selfnet.OWN_MARK:08x}" in ruleset
+    current = bool(cgroup) and present and f'cgroupv2 level 2 "{cgroup}"' in ruleset
+    if not fresh and (current or (not cgroup and not present)):
+        # ya está (o no puede estar y no queda nada de antes): sin listar nada. Lo que se inserta en cabeza son
+        # aceptaciones o cortes de otros cgroups; CrowdSec va detrás de la exención (revisión #13)
+        return True
+    try:   # con handles: lo de antes se quita por su handle y se pone en cabeza
+        handled = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True,
+                                 text=True, timeout=15).stdout + \
+            subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "output"], capture_output=True,
+                           text=True, timeout=15).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        handled = None
+    cmds = selfnet.mark_rules(ruleset, cgroup, handled, fresh)
+    return _run_nft_cmds(cmds) if cmds else True
 
 
 def _old_tarpit_rules() -> list[list[str]]:
@@ -7936,14 +9000,42 @@ def _nft_setup_scan() -> bool:
                   "}"],
                  ["nft", "add", "set", "inet", "arx", "scan_block6", "{", "type", "ipv6_addr;", "flags", "timeout;",
                   "}"]]
+    for name in ("pub_ports", "pub_udp"):   # 0.1.2 · lim-red (L2-9, revisión #11): lo nuevo hacia lo público pasa
+        if f"set {name} " not in listing:
+            cmds.append(["nft", "add", "set", "inet", "arx", name, "{", "type", "inet_service;", "}"])
+            _public_synced.update(ports=None)
     for chain in ("input", "forward"):
-        if "@scan_block4" not in _nft_chain(listing, chain):
+        text = _nft_chain(listing, chain)
+        if "@scan_block4" in text and "@pub_udp" not in text:
+            # las reglas de antes (sin el paso a lo público, o con `tcp dport`, que tras el DNAT de Docker ya es el
+            # puerto del contenedor), fuera por su handle
+            try:
+                handled = subprocess.run(["nft", "-a", "-t", "list", "chain", "inet", "arx", chain],
+                                         capture_output=True, text=True, timeout=15).stdout or ""
+            except (OSError, subprocess.TimeoutExpired):
+                handled = ""
+            for line in (handled or listing).splitlines():
+                m = re.search(r"# handle (\d+)\s*$", line)
+                if m and "@scan_block" in line:
+                    cmds.append(["nft", "delete", "rule", "inet", "arx", chain, "handle", m.group(1)])
+            text = ""
+        if "@scan_block4" not in text:
             for fam, sset in (("ip", "scan_block4"), ("ip6", "scan_block6")):
-                cmds += [["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "tcp", "flags", "&",
-                          "(", "syn", "|", "ack", ")", "==", "syn", "ct", "state", "new", "drop"],
+                cmds += [["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta", "l4proto",
+                          "tcp", "ct", "original", "proto-dst", "!=", "@pub_ports", "tcp", "flags", "&", "(", "syn", "|",
+                          "ack", ")", "==", "syn", "ct", "state", "new", "drop"],
                          ["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta", "l4proto",
-                          "!=", "tcp", "ct", "state", "new", "drop"]]
-    return _run_nft_cmds(cmds)
+                          "udp", "ct", "original", "proto-dst", "!=", "@pub_udp", "ct", "state", "new", "drop"],
+                         ["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta", "l4proto",
+                          "!=", "{", "tcp,", "udp", "}", "ct", "state", "new", "drop"]]
+    if not _run_nft_cmds(cmds):
+        return False
+    if cmds:   # revisión #11: los puertos públicos en el set ya, no en el barrido siguiente (el set nace vacío)
+        try:
+            sync_public_ports(config.load_config())
+        except Exception:  # noqa: BLE001 - sin los puertos, el corte sigue siendo solo de lo nuevo
+            pass
+    return True
 
 
 def _scan_block(finding: dict, ip: str, fam: int, ttl_min: int) -> tuple[str, dict | None]:
@@ -7964,9 +9056,9 @@ def _scan_block(finding: dict, ip: str, fam: int, ttl_min: int) -> tuple[str, di
         if r.returncode != 0:
             return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
         w.commit()
-    return tr("IP {ip}: new connections from it dropped in nftables for {n} min (a scan is made of SYNs anyone can "
-              "forge: replies to this server's own traffic and connections already open are never cut)",
-              ip=ip, n=ttl_min) + w.note, revert
+    return tr("IP {ip}: new connections from it to ports that are not public dropped in nftables for {n} min (a scan "
+              "is made of SYNs anyone can forge: its public services, replies to this server's own traffic and "
+              "connections already open are never cut)", ip=ip, n=ttl_min) + w.note, revert
 
 
 def _nft_setup_confine() -> bool:
@@ -9217,7 +10309,10 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         # contraseñas en 20 s), así que esa se sigue bloqueando.
         # Necesita nftables (ufw no limita por IP de origen); sin nft, se informa y se
         # cae a bloqueo honesto en vez de fingir un estrangulamiento que no existe.
-        if kind == "port_scan" and (cfg or {}).get("ip_response") == "tarpit":
+        # 0.1.2 · lim-red (L2-9): un escaneo solo tiene SYN; el tarpit también frenaba (2 conexiones/s) a un visitante
+        # real cuya IP alguien falsificó. Va al set de escaneo, que deja pasar lo nuevo hacia los puertos públicos: más
+        # suave que el tarpit para quien es de verdad y más duro para el escáner en lo que no es público.
+        if kind == "port_scan" and (cfg or {}).get("ip_response") == "tarpit" and not syn_only(finding):
             if _nft_available():
                 if not _nft_setup():
                     return tr("nftables present but the arx table could not be prepared"), None

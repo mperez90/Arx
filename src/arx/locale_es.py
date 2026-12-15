@@ -3946,6 +3946,10 @@ ES = {
         'contenedor {c}',
     'not part of the image of an immutable container ({image})':
         'no venía en la imagen de un contenedor inmutable ({image})',
+    '⚠ gate: stopping took too long; letting go of the permission group and leaving':
+        '⚠ gate: parar tardaba demasiado; suelta el grupo de permiso y sale',
+    '⚠ gate: the permission group could not take its high descriptor ({why})':
+        '⚠ gate: el grupo de permiso no pudo quedarse en su descriptor alto ({why})',
     '⚠ gate: a decision got stuck; releasing every pending exec and restarting':
         '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
     ' (decided too late: allowed)':
@@ -8635,6 +8639,154 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · lim-varios
+    "too many AI queries are in flight at once ({n}); this one did not go out":
+        "hay demasiadas consultas a la IA en vuelo a la vez ({n}); esta no salió",
+    "the AI spending account is locked by another Arx process; this query did not go out":
+        "la cuenta de gasto de la IA la tiene otro proceso de Arx; esta consulta no salió",
+    "this AI query could not be written to the spending account (is the disk full?), so it did not go out: every query is counted before it leaves":
+        "esta consulta a la IA no se pudo apuntar en la cuenta de gasto (¿disco lleno?), así que no salió: toda consulta se cuenta antes de salir",
+    "the file makes rule {v} of vaccine {vid} work pathologically, far beyond what it takes on ordinary files: crafted to evade it":
+        "el fichero hace trabajar a la regla {v} de la vacuna {vid} de forma patológica, muy por encima de lo que tarda con ficheros normales: está hecho para evadirla",
+    "rule {id} of vaccine {vid} is also slow on this server's ordinary files: it stopped applying here ({why})":
+        "la regla {id} de la vacuna {vid} también es lenta con los ficheros normales de este servidor: deja de aplicarse aquí ({why})",
+    "it did not finish on ordinary files either":
+        "tampoco terminó con ficheros normales",
+    "the account with uid {uid} mounted a FUSE filesystem ({fstype}) at {point} that root can enter (allow_other): Arx does not read or trust what it serves":
+        "la cuenta con uid {uid} montó un sistema de ficheros FUSE ({fstype}) en {point} en el que root puede entrar (allow_other): Arx no lee ni se fía de lo que sirve",
+    "whoever serves a FUSE filesystem chooses what root sees there (owners, contents) and can leave a reader waiting forever":
+        "quien sirve un sistema de ficheros FUSE elige lo que root ve ahí (dueños, contenidos) y puede dejar esperando para siempre a quien lee",
+    "the FUSE filesystem at {point} (served by uid {uid}) left Arx's {name} thread waiting for {s} s: Arx aborted its connection, the thread came back, and Arx will not read it again (its owner can mount it again: fusermount -u {point})":
+        "el sistema de ficheros FUSE de {point} (lo sirve el uid {uid}) dejó esperando {s} s al hilo {name} de Arx: Arx abortó su conexión, el hilo volvió y Arx no lo volverá a leer (su dueño puede volver a montarlo: fusermount -u {point})",
+    "Arx's {name} thread has been stuck for {s} s waiting for the FUSE filesystem {mount} ({where}{at}): Arx will not read it again; it is not an account's filesystem Arx may abort, so the thread stays there until it answers or someone unmounts it":
+        "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros FUSE {mount} ({where}{at}): Arx no lo volverá a leer; no es de una cuenta que Arx pueda abortar, así que el hilo sigue ahí hasta que conteste o alguien lo desmonte",
+    "Arx's {name} thread has been stuck for {s} s in a {kind} wait ({where}{at}): Arx will not read {mount} again until it answers; if the thread does not come back, the guard restarts itself":
+        "el hilo {name} de Arx lleva {s} s atascado en una espera de {kind} ({where}{at}): Arx no volverá a leer {mount} hasta que conteste; si el hilo no vuelve, el guardián se reinicia",
+    "a thread stuck in the kernel cannot be killed from Python; whoever serves that filesystem can leave a part of Arx blind":
+        "un hilo atascado en el núcleo no se puede matar desde Python; quien sirve ese sistema de ficheros puede dejar ciega una parte de Arx",
+    "that filesystem":
+        "ese sistema de ficheros",
+    "{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now); Arx does not read or trust what they serve":
+        "{conf} deja a cualquier usuario montar un sistema de ficheros FUSE en el que root puede entrar ({n} montaje(s) así ahora); Arx no lee ni se fía de lo que sirven",
+    "unless a user needs it, remove the line user_allow_other from {conf}":
+        "salvo que un usuario lo necesite, quita la línea user_allow_other de {conf}",
+    "no user may mount a FUSE filesystem that root can read":
+        "ningún usuario puede montar un sistema de ficheros FUSE que root pueda leer",
+    "a FUSE mount option":
+        "una opción de montaje de FUSE",
+    "log and alert: Arx does not read or trust what that filesystem serves":
+        "registrar y avisar: Arx no lee ni se fía de lo que sirve ese sistema de ficheros",
+    "an account's FUSE filesystem that root can enter may answer anything, or never answer":
+        "el sistema de ficheros FUSE de una cuenta en el que root puede entrar puede contestar cualquier cosa, o no contestar nunca",
+    "log and alert; the filesystem that left Arx waiting is no longer read":
+        "registrar y avisar; el sistema de ficheros que dejó esperando a Arx ya no se lee",
+    "Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again":
+        "Arx libera su propio hilo (o se reinicia); el dueño del sistema de ficheros puede volver a montarlo",
+    "served by a user's FUSE filesystem: not read":
+        "lo sirve el sistema de ficheros FUSE de un usuario: no se lee",
+    "it did not fit in the vault ({why}): moved without copying to {where} (same filesystem, no extra disk), with no permissions and owned by root; arx restore {q} puts it back":
+        "no cabía en el vault ({why}): movido sin copiar a {where} (mismo sistema de ficheros, sin ocupar más disco), sin permisos y de root; arx restore {q} lo devuelve",
+    "{dest}: what Arx moved is no longer there: nothing to give back":
+        "{dest}: lo que Arx movió ya no está: no hay nada que devolver",
+    "Arx's {name} thread has been waiting for {s} s on the local filesystem at {mount} ({where}{at}): a slow or saturated disk; Arx keeps reading it and the thread goes on when the disk answers":
+        "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros local de {mount} ({where}{at}): un disco lento o saturado; Arx lo sigue leyendo y el hilo continúa cuando el disco conteste",
+    # 0.1.2 · lim-varios · revisión
+    "reading {path} as root did not finish in time ({mount}, {fstype}): the helper process was discarded and Arx will not read that filesystem again{aborted}":
+        "leer {path} como root no terminó a tiempo ({mount}, {fstype}): el proceso auxiliar se tiró y Arx no volverá a leer ese sistema de ficheros{aborted}",
+    "; its FUSE connection was aborted":
+        "; su conexión FUSE se abortó",
+    "Arx's {name} thread has been stuck for {s} s waiting for the FUSE filesystem {mount} ({where}{at}): if it does not answer within {n} min, Arx aborts its connection":
+        "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros FUSE {mount} ({where}{at}): si no contesta en {n} min, Arx aborta su conexión",
+    "it could not be read in time (its filesystem did not answer)":
+        "no se pudo leer a tiempo (su sistema de ficheros no contestó)",
+    "{n} pending action(s) from before 0.1.2 found their finding again and were linked to it":
+        "{n} acción(es) pendiente(s) de antes de 0.1.2 volvieron a encontrar su hallazgo y quedaron enlazadas a él",
+    # 0.1.2 · lim-red
+    "its origin {ip} comes from utmp, which any local user can write: it is blocked only if sshd or the kernel confirm it when this runs":
+        "su origen {ip} sale de utmp, que puede escribir cualquier usuario local: solo se bloquea si sshd o el núcleo lo confirman al ejecutarlo",
+    "its IP {origin} is not blocked: that origin is not proven (utmp can be written by any local user; neither sshd nor the kernel confirm a session from it)":
+        "su IP {origin} no se bloquea: ese origen no está probado (utmp lo puede escribir cualquier usuario local; ni sshd ni el núcleo confirman una sesión desde ahí)",
+    "channel to {ip}:{port} cut only for the account {user} ({why}; the rest of the host and Arx keep it)":
+        "canal hacia {ip}:{port} cortado solo para la cuenta {user} ({why}; el resto del host y Arx lo conservan)",
+    "IP {ip}: new connections from it to ports that are not public dropped in nftables for {n} min (a scan is made of SYNs anyone can forge: its public services, replies to this server's own traffic and connections already open are never cut)":
+        "IP {ip}: sus conexiones nuevas a puertos que no son públicos, cortadas en nftables durante {n} min (un escaneo son SYN que cualquiera puede falsificar: sus servicios públicos, las respuestas al tráfico de este servidor y las conexiones ya abiertas nunca se cortan)",
+    "public ports: a scan (forgeable SYNs) never cuts new connections to them (comma-separated; the ones many networks reach are found by themselves)":
+        "puertos públicos: un escaneo (SYN falsificables) nunca corta las conexiones nuevas hacia ellos (separados por comas; los que alcanzan muchas redes se descubren solos)",
+    "{p} is not a port (1-65535)":
+        "{p} no es un puerto (1-65535)",
+    "a container or a host routed through this one also has a connection to it now: cutting it would cut it for them too":
+        "un contenedor o un equipo enrutado a través de este también tiene ahora una conexión con él: cortarlo lo cortaría también para ellos",
+    "account {user} sent about {kb} KiB of information hidden in {n} new names under {domain} in the last {h} h":
+        "la cuenta {user} sacó unos {kb} KiB de información escondida en {n} nombres nuevos bajo {domain} en las últimas {h} h",
+    "a slow DNS tunnel asks few names at a time, but what it carries adds up: Arx keeps a day of memory per account and domain and counts the information in the names. Examples: {sample}. If it is yours: arx accept":
+        "un túnel DNS lento pregunta pocos nombres cada vez, pero lo que lleva se acumula: Arx guarda un día de memoria por cuenta y dominio y cuenta la información de los nombres. Ejemplos: {sample}. Si es tuyo: arx accept",
+    "account {user} spread about {kb} KiB of random-looking names over {n} domains in the last {h} h ({domains})":
+        "la cuenta {user} repartió unos {kb} KiB de nombres de aspecto aleatorio entre {n} dominios en las últimas {h} h ({domains})",
+    "a DNS tunnel that rotates its domains stays below every per-domain limit; added up per account, the random-looking names are what it carries. If it is yours: arx accept":
+        "un túnel DNS que rota de dominio se queda por debajo de cada límite por dominio; sumados por cuenta, los nombres de aspecto aleatorio son lo que lleva. Si es tuyo: arx accept",
+    "a call home with a fixed rhythm that keeps changing its port on the same address: legitimate clients keep theirs":
+        "llamar a casa con un ritmo fijo cambiando de puerto en la misma dirección: los clientes legítimos mantienen el suyo",
+    "a call home with a fixed rhythm towards one logical destination (a domain or a network) whose addresses rotate: each address alone looks irregular, together they beat":
+        "llamar a casa con un ritmo fijo hacia un mismo destino lógico (un dominio o una red) cuyas direcciones rotan: cada dirección sola parece irregular, juntas laten",
+    "it listens on {n} local port(s) of its own (a -L/-D forward)":
+        "escucha en {n} puerto(s) local(es) suyo(s) (un reenvío -L/-D)",
+    "it talks to {n} destinations besides its SSH server (it forwards)":
+        "habla con {n} destinos además de su servidor SSH (reenvía)",
+    "an SSH client (by its protocol on the wire) that tunnels: {what}":
+        "un cliente SSH (por su protocolo en el cable) que hace de túnel: {what}",
+    "a short-lived process (pid {pid}) wrote into the web server's access log {path} and exited before it could be identified":
+        "un proceso efímero (pid {pid}) escribió en el registro de acceso del servidor web {path} y salió antes de poder identificarlo",
+    "only the web server writes its access log; nothing from that part of the log is acted upon":
+        "solo el servidor web escribe su registro de acceso; nada de ese tramo del registro se usa para actuar",
+    "{exe} (pid {pid}, account {user}) wrote into the web server's access log {path}":
+        "{exe} (pid {pid}, cuenta {user}) escribió en el registro de acceso del servidor web {path}",
+    "only the web server writes its access log; someone else writing in it is making up lines (to get a visitor blocked or to hide its own requests). Nothing from that part of the log is acted upon":
+        "solo el servidor web escribe su registro de acceso; que otro escriba en él es inventar líneas (para que se bloquee a un visitante o para esconder sus propias peticiones). Nada de ese tramo del registro se usa para actuar",
+    "Reads: everything except the homes of people (/home, /root), other than the ones it uses.":
+        "Lecturas: todo menos las casas de las personas (/home, /root), salvo las que usa.",
+    "Reads are not limited.":
+        "Las lecturas no se limitan.",
+    "UDP and IP addresses are limited by Arx's outbound profile of this service, already cutting.":
+        "UDP y las direcciones IP las limita el perfil de salida de Arx de este servicio, que ya corta.",
+    "UDP (before Linux with Landlock ABI 10) and IP addresses are limited by Arx's outbound profile of this service once it finishes learning; Landlock only knows ports.":
+        "UDP (antes de un Linux con Landlock ABI 10) y las direcciones IP las limita el perfil de salida de Arx de este servicio cuando acabe de aprender; Landlock solo sabe de puertos.",
+    "It takes effect the next time it restarts. If it then fails to start, Arx never removes it on a hunch: with the kernel's Landlock audit (Linux 6.15+) it removes it once; otherwise it runs a trial start under the kernel's audit and only widens it with what the package or root's configuration declares":
+        "Se aplica en su próximo reinicio. Si entonces no arranca, Arx nunca lo quita por intuición: con la auditoría de Landlock del núcleo (Linux 6.15+) lo quita una vez; si no, hace un arranque de prueba bajo la auditoría del núcleo y solo lo amplía con lo que declaran el paquete o la configuración de root",
+    "{unit} did not start confined: a trial start under the kernel's audit showed Landlock denied {what}, which its package or root's configuration declares. Arx widened the confinement with exactly that (it stays confined) and started it again ({state})":
+        "{unit} no arrancaba confinado: un arranque de prueba bajo la auditoría del núcleo mostró que Landlock negaba {what}, que declaran su paquete o la configuración de root. Arx amplió el confinamiento con eso exactamente (sigue confinado) y lo arrancó otra vez ({state})",
+    "an update needed something new; nothing was removed from the confinement":
+        "una actualización necesitaba algo nuevo; no se quitó nada del confinamiento",
+    "{unit} does not start confined. A trial start under the kernel's audit shows Landlock denied: {what}; neither its package nor root's configuration declares it, so the confinement stays":
+        "{unit} no arranca confinado. Un arranque de prueba bajo la auditoría del núcleo muestra que Landlock negó: {what}; ni su paquete ni la configuración de root lo declaran, así que el confinamiento se queda",
+    "an intruder with the service's account can make it fail and ask for anything, but not make a package or root's configuration declare it. If it is legitimate:  arx proposals revert landlock:{unit}":
+        "un intruso con la cuenta del servicio puede hacer que falle y pedir cualquier cosa, pero no que un paquete o la configuración de root lo declaren. Si es legítimo:  arx proposals revert landlock:{unit}",
+    "process and mount namespaces; it was born in the container (its parent's fork, as the kernel reported it), whatever it did afterwards":
+        "espacios de procesos y de montaje; nació en el contenedor (el fork de su padre, como lo avisó el núcleo), haga lo que haya hecho después",
+    "{exe} (pid {pid}, uid {uid}) marks its connection to {ip}:{port} with Arx's own mark":
+        "{exe} (pid {pid}, uid {uid}) marca su conexión con {ip}:{port} con la marca propia de Arx",
+    "only Arx's service marks its sockets so its channels survive its own blocks; anyone else doing it is trying to slip past them (it does not work: the exemption also requires Arx's cgroup)":
+        "solo el servicio de Arx marca sus sockets para que sus canales sobrevivan a sus propios bloqueos; que otro lo haga es intentar colarse (no sirve: la exención exige además el cgroup de Arx)",
+    "a process outside Arx sets Arx's own socket mark: it gains nothing, but it tried":
+        "un proceso fuera de Arx pone la marca de sockets de Arx: no gana nada, pero lo intentó",
+    "account {user} keeps more long outbound connections than Arx follows per account ({max}): new ones only take the place of silent ones":
+        "la cuenta {user} mantiene más conexiones largas de salida de las que Arx sigue por cuenta ({max}): las nuevas solo ocupan el sitio de las que callan",
+    "thousands of live connections can be cover for one that calls home: look at what keeps them open":
+        "miles de conexiones vivas pueden tapar una que llama a casa: mira qué las mantiene abiertas",
+    "an address nobody looked up by DNS": "una dirección que nadie resolvió por DNS",
+    "a connection that stays open": "una conexión que sigue abierta",
+    "a destination new for this account": "un destino nuevo para esta cuenta",
+    "an address with a bad reputation": "una dirección de mala reputación",
+    "a program (or script) that no package installed": "un programa (o script) que no instaló ningún paquete",
+    "{exe} (account {user}) received data from {ip}:{port} and, within {s} s, started {shells} ({n} times): {why}":
+        "{exe} (cuenta {user}) recibió datos de {ip}:{port} y, en menos de {s} s, arrancó {shells} ({n} veces): {why}",
+    "a command that arrives and a shell right after is how an implant works, whatever its rhythm. A remote management agent does the same: if it is yours, arx accept":
+        "una orden que llega y una shell al momento es como trabaja un implante, tenga el ritmo que tenga. Un agente de gestión remota hace lo mismo: si es tuyo, arx accept",
+    "a command that arrives and a shell right after: a remote management agent does it too, so the account's story decides":
+        "una orden que llega y una shell al momento: un agente de gestión remota también lo hace, así que decide la historia de la cuenta",
+    "the web server runs code inside its own process ({what}): that code can write lines in its access log as the server does":
+        "el servidor web ejecuta código dentro de su propio proceso ({what}): ese código puede escribir líneas en su registro de acceso como el servidor",
+    "blocks that come from that log are limited (60 min, never a known login origin, never more requests than the kernel saw from the address). With PHP-FPM (Apache: proxy_fcgi) the code runs in its own process and Arx knows who writes each line. If it stays like this: arx accept":
+        "los bloqueos que salen de ese registro van limitados (60 min, nunca un origen de inicio de sesión conocido, nunca más peticiones de las que el núcleo vio de esa dirección). Con PHP-FPM (Apache: proxy_fcgi) el código corre en su propio proceso y Arx sabe quién escribe cada línea. Si se queda así: arx accept",
     # 0.1.2 · estado
     "Arx could not write down what it was about to do (disk full, and /run too): it does not act without a record, "
     "because nothing would undo it":
@@ -8713,4 +8865,181 @@ ES = {
         "esa versión solo los lee de ahí, donde root también puede leerlos. Si nadie vuelve a esa versión, el guardián los vuelve a quitar cuando acaba el permiso",
     " The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that version.":
         " Los secretos de los códigos de las cuentas ({n}) vuelven a estar en /etc/arx/secrets.json para esa versión.",
+    # 0.1.2 · canarios
+    'canary echo key on disk in clear although this machine has a TPM':
+        'llave del eco de los canarios en claro en disco aunque esta máquina tiene TPM',
+    'a copy of /var/lib/arx would carry it: seal it with the TPM by rotating with a new key:  sudo arx canaries rotate --new-key':
+        'una copia de /var/lib/arx se la llevaría: séllala con el TPM rotando con llave nueva:  sudo arx canaries rotate --new-key',
+    'no rotation: this reader was seen before ({when} UTC); if it is your backup, exclude canary.keys from it, or mark it:  sudo arx canaries known-reader {exe}':
+        'sin rotar: este lector ya se vio antes ({when} UTC); si es tu respaldo, excluye de él canary.keys, o márcalo:  sudo arx canaries known-reader {exe}',
+    '✓ reads of the canary key by {v} will not alert (exclude canary.keys from its backups anyway)':
+        '✓ las lecturas de la llave de los canarios por {v} no avisarán (excluye igualmente canary.keys de sus respaldos)',
+    'a program of yours (a backup) that reads the canary key: no alert (account)':
+        'un programa tuyo (un respaldo) que lee la llave de los canarios: sin aviso (cuenta)',
+    "Give the program's full path:  sudo arx canaries known-reader /usr/bin/restic":
+        'Da la ruta completa del programa:  sudo arx canaries known-reader /usr/bin/restic',
+    "Arx's canary registry was read by {who}":
+        'el registro de los canarios de Arx lo leyó {who}',
+    '  key            {m}':
+        '  llave          {m}',
+    'the echo baits were rotated with a new key on their own':
+        'los cebos con eco se rotaron solos con llave nueva',
+    'canary checked from a source you trust: {path} · {where}':
+        'canario comprobado desde un origen de tu confianza: {path} · {where}',
+    "no rotation: the key is sealed with this machine's TPM":
+        'sin rotar: la llave está sellada con el TPM de esta máquina',
+    'the canary key was read by {who}':
+        'la llave de los canarios la leyó {who}',
+    'whoever reads it knows which files are baits and can compute their tokens; a backup of /var/lib/arx copies it too (exclude canary.keys from backups). {action}':
+        'quien la lee sabe qué ficheros son cebos y puede calcular sus tokens; un respaldo de /var/lib/arx también la copia (excluye canary.keys de los respaldos). {action}',
+    'it came from this server itself, right after a read seen here: the local alert says who':
+        'vino de este mismo servidor, justo después de una lectura vista aquí: el aviso local dice quién',
+    'it came from this server itself and no read was seen here: an intruder already inside with Arx blinded, or a tool of yours that copied the file; check who runs secret scanners or backups here':
+        'vino de este mismo servidor y aquí no se vio ninguna lectura: un intruso ya dentro con Arx cegado, o una herramienta tuya que copió el fichero; mira quién ejecuta escáneres de secretos o respaldos aquí',
+    'it came from a source you marked as yours (arx canaries trust): a scanner of your backups or repositories':
+        'vino de un origen que marcaste como tuyo (arx canaries trust): un escáner de tus respaldos o repositorios',
+    'no rotation: it was already rotated less than a week ago':
+        'sin rotar: ya se rotó hace menos de una semana',
+    'the read was denied':
+        'la lectura se denegó',
+    'canary echo channel stale for {h} h':
+        'canal de los ecos de canarios parado desde hace {h} h',
+    'no fresh signed echo channel since {when} UTC: a use of a bait would not reach this server (relay or authority down, a network filter, or someone holding the channel back). Check:  sudo arx canaries echo':
+        'sin un canal de ecos firmado y fresco desde el {when} UTC: el uso de un cebo no llegaría a este servidor (relevo o autoridad caídos, un filtro de red, o alguien reteniendo el canal). Míralo:  sudo arx canaries echo',
+    'canary echo key missing or changed: {n} bait(s) cannot open their echo':
+        'falta o cambió la llave del eco de los canarios: {n} cebo(s) no pueden abrir su eco',
+    "canary.keys was deleted, replaced or no longer opens on this machine, or echoes arrive that it cannot open: a use of those baits would go unseen. If you did not do it, someone with root touched Arx's state. Plant new ones:  sudo arx canaries rotate --new-key":
+        'canary.keys se borró, se cambió o ya no abre en esta máquina, o llegan ecos que no puede abrir: el uso de esos cebos pasaría sin verse. Si no fuiste tú, alguien con root tocó el estado de Arx. Planta otros:  sudo arx canaries rotate --new-key',
+    'relay flooded: {n} use(s) of {path} were not recorded':
+        'relevo inundado: {n} uso(s) de {path} no se guardaron',
+    "the first uses of a bait always arrive; these came after them, while someone was flooding the relay's limits. The bait is in use: treat it as an intrusion":
+        'los primeros usos de un cebo llegan siempre; estos vinieron después, mientras alguien inundaba los topes del relevo. El cebo está en uso: trátalo como una intrusión',
+    "someone registered this bait with another key: that needs the bait's secret, which only this server's state holds, so the state left this server. Rotate with a new key:  sudo arx canaries rotate --new-key":
+        'alguien registró este cebo con otra llave: eso exige el secreto del cebo, que solo está en el estado de este servidor, así que el estado salió de aquí. Rota con llave nueva:  sudo arx canaries rotate --new-key',
+    'a secret scanner checked a copy of the file from outside: an intruder validating stolen credentials (it is how most are caught). If it is a scanner of yours, mark its source:  sudo arx canaries trust <AS number or network>':
+        'un escáner de secretos comprobó desde fuera una copia del fichero: un intruso validando credenciales robadas (así se caza a la mayoría). Si es un escáner tuyo, marca su origen:  sudo arx canaries trust <número de AS o red>',
+    "sealed with this machine's TPM":
+        'sellada con el TPM de esta máquina',
+    'on disk (root only); no TPM here':
+        'en disco (solo root); aquí no hay TPM',
+    '✓ echoes from {v} will be medium, not critical (a scanner of yours)':
+        '✓ los ecos desde {v} serán medios, no críticos (un escáner tuyo)',
+    'also a new key (if the state may have been read); the old baits keep listening':
+        'también llave nueva (si pudieron leer el estado); los cebos viejos siguen escuchando',
+    'a source of yours (a secret scanner): its echoes are medium (account)':
+        'un origen tuyo (un escáner de secretos): sus ecos son medios (cuenta)',
+    'Not an AS number (AS123) or a network (203.0.113.0/24): {v}':
+        'No es un número de AS (AS123) ni una red (203.0.113.0/24): {v}',
+    'a DNS resolver (via Cloudflare {colo})':
+        'un resolver DNS (por Cloudflare {colo})',
+    'an unknown network':
+        'una red desconocida',
+    'read on {when} UTC':
+        'leído el {when} UTC',
+    'times or permissions changed on {when} UTC':
+        'fechas o permisos cambiados el {when} UTC',
+    'modified on {when} UTC':
+        'modificado el {when} UTC',
+    'deleted on {when} UTC':
+        'borrado el {when} UTC',
+    'used {n} time(s) from {where} between {first} and {last} UTC, with {client}{ua}':
+        'usado {n} vez/veces desde {where} entre el {first} y el {last} UTC, con {client}{ua}',
+    'canary used from this server: {path}':
+        'canario usado desde este mismo servidor: {path}',
+    '▸ canary echo  {v}':
+        '▸ eco de los canarios  {v}',
+    '  zone           {z}':
+        '  zona           {z}',
+    '  echo baits     {n} live · {p} waiting for registration · {r} rotated still listening':
+        '  cebos con eco  {n} vivos · {p} esperando registro · {r} rotados que siguen escuchando',
+    '  echoes (30 d)  {n}':
+        '  ecos (30 d)    {n}',
+    'seen here before: {events}':
+        'visto aquí antes: {events}',
+    'no access to it was seen here: Arx may have been blinded, or the file left in a copy of the disk or a backup':
+        'aquí no se vio ningún acceso: Arx pudo estar cegado, o el fichero salió en una copia del disco o un respaldo',
+    'canary checked by a secret scanner: {path} · {where}':
+        'canario comprobado por un escáner de secretos: {path} · {where}',
+    'that address has a connection open to this server right now ({links}): if it is not yours, cut it:  sudo arx block {ip}':
+        'esa dirección tiene ahora mismo una conexión abierta con este servidor ({links}): si no es tuya, córtala:  sudo arx block {ip}',
+    'it is a bait already rotated: it was copied before the rotation':
+        'es un cebo ya rotado: se copió antes de rotarlo',
+    'change the real credentials of that account and find how the file left; then:  sudo arx canaries rotate':
+        'cambia las credenciales reales de esa cuenta y averigua cómo salió el fichero; después:  sudo arx canaries rotate',
+    '  last check     {when} UTC · channel serial {serial}':
+        '  última vuelta  {when} UTC · serial del canal {serial}',
+    'canary echo taken over: {path}':
+        'eco de canario tomado por otro: {path}',
+    'canary name resolved: {path}':
+        'nombre del canario resuelto: {path}',
+    'canary used from outside: {path} · {where}':
+        'canario usado desde fuera: {path} · {where}',
+    'canary echo channel rejected: {why}':
+        'canal de los ecos de canarios rechazado: {why}',
+    'only its name was resolved (a scanner checking it, or someone about to connect)':
+        'solo se resolvió su nombre (un escáner que lo comprueba, o alguien a punto de conectar)',
+    'someone used credentials taken from this server, from their own machine':
+        'alguien usó credenciales sacadas de este servidor, desde su propia máquina',
+    'off (canaries.echo)':
+        'apagado (canaries.echo)',
+    'not published yet: echo baits wait for it':
+        'aún sin publicar: los cebos con eco la esperan',
+    'canary echo: {n} new use(s) of bait credentials':
+        'eco de canarios: {n} uso(s) nuevo(s) de credenciales cebo',
+    '✓ {n} echo bait(s) rotated ({k} left as they were: changed or missing)':
+        '✓ {n} cebo(s) con eco rotado(s) ({k} se quedan como estaban: cambiados o desaparecidos)',
+    '  {n} bait(s) with external echo wait for the echo channel; the guard plants them when it confirms their registration':
+        '  {n} cebo(s) con eco externo esperan al canal de los ecos; el guardián los planta cuando confirme su registro',
+    '  · external echo':
+        '  · eco externo',
+    'This needs root:  sudo arx canaries {a}':
+        'Esto necesita root:  sudo arx canaries {a}',
+    'external echo: check now and show what arrived':
+        'eco externo: mirar ahora y mostrar lo que llegó',
+    'replace the echo baits with new tokens (the old ones keep listening)':
+        'cambiar los cebos con eco por otros con token nuevo (los viejos siguen escuchando)',
+    "log and alert outside the host, with the bait's story":
+        'registrar y avisar fuera del host, con la historia del cebo',
+    'credentials taken from this server were used elsewhere: change the real ones of that account; blocking the address is your call (it may be yours testing the bait)':
+        'se usaron en otro sitio credenciales sacadas de este servidor: cambia las reales de esa cuenta; bloquear la dirección lo decides tú (puede ser la tuya probando el cebo)',
+    ' by {who}':
+        ' por {who}',
+    "only this server's state knows the bait's secret: the state left this server":
+        'solo el estado de este servidor conoce el secreto del cebo: el estado salió de este servidor',
+    'without a fresh signed channel, a use of a bait would not reach this server':
+        'sin un canal firmado y fresco, el uso de un cebo no llegaría a este servidor',
+    "without its key, a bait's echo cannot be opened: plant new ones with a new key":
+        'sin su llave, el eco de un cebo no se puede abrir: planta otros con llave nueva',
+    'the bait is in use: someone flooded the relay after its first uses':
+        'el cebo está en uso: alguien inundó el relevo después de sus primeros usos',
+    'log and alert; with the key on disk, rotate the echo baits with a new key':
+        'registrar y avisar; con la llave en disco, rotar los cebos con eco con llave nueva',
+    'whoever read it knows which files are baits':
+        'quien lo leyó sabe qué ficheros son cebos',
+    # verificación final (X1-X5)
+    'echo bait {id} ({kind})':
+        'cebo con eco {id} ({kind})',
+    'could not rotate the canary echo key: no new key could be sealed':
+        'no se pudo rotar la llave del eco de los canarios: no se pudo sellar una llave nueva',
+    'the baits keep the key they had (if it was read, whoever read it can still compute their tokens). Check the TPM and try again:  sudo arx canaries rotate --new-key':
+        'los cebos siguen con la llave que tenían (si se leyó, quien la leyó aún puede calcular sus tokens). Revisa el TPM y vuelve a probar:  sudo arx canaries rotate --new-key',
+    'no new key could be sealed: the baits were rotated with the key that was read':
+        'no se pudo sellar una llave nueva: los cebos se rotaron con la llave que se leyó',
+    '  ⚠ no new key could be sealed: the baits were rotated with the key they had':
+        '  ⚠ no se pudo sellar una llave nueva: los cebos se rotaron con la llave que tenían',
+    "arx: the guard's answer could not be opened":
+        'arx: la respuesta del guardián no se pudo abrir',
+    'arx: the request to the guard was lost':
+        'arx: la petición al guardián se perdió',
+    'arx: the guard took the request but did not answer in time':
+        'arx: el guardián recogió la petición pero no respondió a tiempo',
+    '{bait} planted on {when}':
+        '{bait} plantado el {when}',
+    # 0.1.2 · lim-varios · ronda 3
+    "what Arx had covered on a read-only filesystem is no longer covered and could not be covered again ({why}): review it":
+        "lo que Arx había tapado en un sistema de ficheros de solo lectura ya no está tapado y no se pudo volver a tapar ({why}): revísalo",
+    "it is no longer the same file":
+        "ya no es el mismo fichero",
+    "the mount failed":
+        "el montaje falló",
 }

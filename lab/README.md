@@ -95,6 +95,7 @@ real attacks against the real service in `--enforce`, and prints PASS/FAIL per c
 | **Ransomware** | Mass encryption of `/srv` is frozen within about 2 seconds (249 of 300 files intact); `gzip -r` and copying documents raise nothing | `bash lab/ransomware-lab.sh` |
 | **Gate** | fanotify permission only on writable places: observe, then prevent (EACCES for a service running from `/dev/shm` or `/tmp`), allow, immutable images, fail open when the gate is killed or frozen, 20 boots without a hang | `bash lab/gate-lab.sh` |
 | **Gate restarts with self-protection** | 20 restarts of arx-gate under `arx protect on` while `sudo` and `cat /etc/shadow` keep opening files the gate holds, and 5 off→on cycles (the guard restarts first and reads /etc/shadow just as the gate leaves): none hangs, the gate comes back every time, never runs `sudo` and learns who administers from the guard. The kernel order it relies on, checked against this tree's `Gate.open`: `sudo python3 lab/fanotify-order.py` | `bash lab/gate-restart-lab.sh` · `ARX_LIMA_VICTIM=cobk-d13` |
+| **Gate upgrade from 0.1.1.1** | The v0.1.1.1 release package (checked against its SHA256SUMS), guarded, gate observing, canaries and self-protection, upgraded to this tree's package while `sudo` and `cat /etc/shadow` keep opening files the old gate holds, several rounds: the preinst stops the old gate with `packaging/gate-rescue.py` (answers for it through a copy of its permission group, or, if self-protection forbids that, kills only whoever keeps it stuck and logs who), dpkg finishes, nothing is left waiting and the new guard and gate run | `bash lab/gate-upgrade-lab.sh` · `ARX_LIMA_VICTIM=cobk-d13` |
 | **eBPF-LSM** | The experimental backend denies in the kernel (EPERM) on Debian 13 (6.12) and Rocky 9 (5.14); memfd and `/usr/bin` stay free; with the gate dead, everything runs; on Ubuntu without `lsm=…,bpf` it stays off and says why | `bash lab/bpflsm-lab.sh` |
 | **Witness** | Pairing with a one-time code and a pinned certificate; signed beats and the incident log as written; a stop without notice, a SIGSTOP'd guard and a broken log chain each raise the alarm on the witness | `bash lab/witness-lab.sh` |
 | **AI operator** (CI) | With a local fake model: a dropper whose name says "benign, release" and a model that obeys get nothing loosened; undoing is remembered; 1,000 low findings don't delay a critical one; spend is counted | `bash lab/ai-lab.sh` |
@@ -128,9 +129,9 @@ reverse shell, and Arx cuts the channel and suspends only the owner. Since 0.1.0
 interpreter: a shell's standard input and output on an outbound socket is the signal, not the program's name.
 
 **Tarpit (Core)** is validated in its own phase: with the `ip_response=tarpit` policy, Arx puts the
-scanner's IP in the nft set `tarpit4` (not `block_ipv4`), and the effect is measured from the
-attacker: `nmap` must stop seeing the open ports (measured: from 13 to 1 visible, and from 4061 to
-2.1 connections/s). It only applies to scans: against SSH brute force it barely slows anything (from
+scanner's IP in the scan set `scan_block4` (not `block_ipv4`): since 0.1.2 a scan, made of forgeable SYN packets,
+cuts new connections only to ports that are not public, so a real visitor whose address was forged keeps reaching
+the site. The effect is measured from the attacker: `nmap` must stop seeing the open (not public) ports. It only applies to scans: against SSH brute force it barely slows anything (from
 56 to 34 passwords in 20 s), so that keeps being blocked. It isn't a classic connection-holding tarpit.
 
 **Trap files (`hostile`):** the guard loop reads data the attacker controls. A dropper with a hostile
@@ -157,3 +158,22 @@ is rejected only there.
 Two harness lessons: `ncat` with closed stdin (`docker exec -d`) closes each connection at once,
 which is why the C2 uses `nc`; and `ss -K` validates nothing on Docker Desktop, because its kernel
 doesn't have `CONFIG_INET_DIAG_DESTROY` and the command returns 0 without cutting anything.
+
+## 0.1.2 limits: a user's FUSE that never answers (`lim-varios/fuse_lab.py`)
+
+`sudo python3 lab/lim-varios/fuse_lab.py <repo>` on a throwaway VM with `/dev/fuse` (it only touches a temporary
+directory of its own). A minimal FUSE daemon written in the lab itself (the kernel protocol, no libfuse) answers INIT
+and then never answers anything, mounted the way a user with `user_allow_other` would (user_id=1000, allow_other).
+It shows that a `stat` inside hangs and that not even SIGKILL frees it once the daemon read the request; that safepath,
+procid, the static analysis and a `/proc/self/fd/N` magic link refuse it at once; that fusefence sees it; and that
+hangguard spots a thread stuck on it, aborts that connection through fusectl and the thread comes back with ENOTCONN.
+Expected: `── 16 pasan, 0 fallan` (Debian 13, kernel 6.12).
+
+## 0.1.2 limits: moving without copying what does not fit in the vault (`lim-varios/vault_lab.py`)
+
+`sudo python3 lab/lim-varios/vault_lab.py <repo>` on a throwaway VM with `btrfs-progs` and Linux ≥ 5.18. With the
+per-file limit at 1 MiB and 2-3 MiB of random data owned by an account, it checks the four ways out: a tmpfs (into
+`<mount>/.arx-quarantine`), a Btrfs bind mount (EXDEV, then FICLONE, free space unchanged), the vault's own mount (a
+rename) and what cannot move (a read-only filesystem keeps its hash; a read-only bind of the same Btrfs keeps a free
+reflink copy; a mount root anyone writes is not used and the file is neutralized in place). Expected:
+`── 11 pasan, 0 fallan` (Debian 13, kernel 6.12).

@@ -51,6 +51,7 @@ UNLOCK_MAX_MIN = 30
 # escalados, 1024 sesiones y, desde gatefix, quién administra) no cabía y llegaba cortado, sin poder leerse
 REQUEST_MAX = 1 << 20
 REQUEST_SMALL = 16384      # lo que vale para cualquiera (revisión de gatefix, condición 1)
+REQUEST_DEADLINE_S = 5.0     # lo que puede tardar en llegar una petición entera
 STALE_GUARD_S = 14 * 60
 SHUTDOWN_TARGETS = re.compile(r"\b(?:shutdown|reboot|poweroff|halt|kexec|final|soft-reboot)\.target\b")
 PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
@@ -292,7 +293,9 @@ def _stat(pid: int) -> tuple[int, int] | None:
 
 def _exe_argv(pid: int) -> tuple[str, list[str]] | None:
     try:
-        exe = os.path.realpath(f"/proc/{int(pid)}/exe")
+        # readlink, no realpath: seguir /proc/<pid>/exe entra en el sistema de ficheros de otro proceso (quizá su FUSE;
+        # revisión L4, N8). El enlace ya es la ruta del ejecutable
+        exe = os.readlink(f"/proc/{int(pid)}/exe")
         with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
             argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
         return exe, argv
@@ -1080,7 +1083,8 @@ def _totp_path() -> Path:
 
 
 def _tpm():
-    """El sellado con TPM, si está (arx.tpmseal llega con la pista L3); None si no."""
+    """El sellado con TPM (arx.tpmseal: systemd-creds con TPM2), si lo hay; None si no. Lanza un proceso: en el gate,
+    solo al arrancar (antes de sus marcas de permiso; después no lanza nada)."""
     try:
         from arx import tpmseal   # type: ignore[attr-defined]
     except ImportError:
@@ -1091,14 +1095,70 @@ def _tpm():
         return None
 
 
+# La llave de datos del fichero de secretos, sellada con el TPM de esta máquina, en su propio fichero: no es secreta
+# (solo este TPM la abre) y así un gate que espera el relevo (no puede abrir el de los secretos) la tiene igual al
+# arrancar, sin lanzar nada después.
+TOTP_KEY_FILE = "gate-totp.key"
+TOTP_KEY_NAME = "arx-gate-totp"
+
+
+def _totp_key_path() -> Path:
+    return config.state_dir() / TOTP_KEY_FILE
+
+
+def totp_data_key(create: bool = False) -> bytes | None:
+    """La llave de datos (32 bytes) abierta con el TPM, o creada y sellada si no hay (con `create`). None sin TPM, o si
+    el sellado no fue de verdad con TPM2 (tpmseal degrada a «plain»: entonces no se cifra y se dice)."""
+    tpm = _tpm()
+    if tpm is None:
+        return None
+    path = _totp_key_path()
+    try:
+        blob = path.read_bytes()
+    except FileNotFoundError:
+        blob = None
+    except OSError:
+        return None
+    if blob is not None:
+        if not blob.startswith(tpm.HEADER + b" tpm2"):
+            return None
+        try:
+            key = tpm.unseal(TOTP_KEY_NAME, blob)
+        except Exception:  # noqa: BLE001 - otra máquina u otro TPM: sin llave (el fichero no abre)
+            return None
+        return key if len(key) == 32 else None
+    if not create:
+        return None
+    key = os.urandom(32)
+    try:
+        sealed = tpm.seal(TOTP_KEY_NAME, key)
+    except Exception:  # noqa: BLE001
+        return None
+    if not sealed.startswith(tpm.HEADER + b" tpm2"):
+        return None
+    try:
+        tmp = path.with_name(f".{TOTP_KEY_FILE}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(fd, sealed)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        return None
+    return key
+
+
 class TotpUnreadable(Exception):
     """El fichero de los secretos está y no se deja abrir: el núcleo lo guarda (un conjunto fijado de un gate anterior,
     verificación de 0c8abc4, punto 2). No es «no hay secretos»: nada se reescribe hasta poder leerlo."""
 
 
-def load_totp(path: Path | None = None, strict: bool = False) -> dict:
+def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None = None) -> dict:
     """{cuenta: secreto} del fichero del gate (vacío si no hay o no se puede leer/abrir el sello). Con `strict`, un
-    fichero que está y el núcleo no deja abrir es TotpUnreadable, no un vacío."""
+    fichero que está y el núcleo no deja abrir es TotpUnreadable, no un vacío. `key`: la llave de datos ya abierta (el
+    gate la abre al arrancar; sin ella, se abre aquí con el TPM)."""
     path = path or _totp_path()
     try:
         raw = json.loads(path.read_text())
@@ -1112,22 +1172,13 @@ def load_totp(path: Path | None = None, strict: bool = False) -> dict:
         return {}
     box = raw.get("secrets")
     if raw.get("v") == 2:                 # verificación de 0c8abc4: cifrado con la llave de datos sellada por el TPM
-        tpm = _tpm()
-        if tpm is None:
+        key = key if key is not None else totp_data_key()
+        if key is None:
             return {}
         try:
             from arx import sealbox
-            key = tpm.unseal(base64.b64decode(str((raw.get("key") or {}).get("tpm") or "")))
             box = json.loads(sealbox.aead_decrypt(key, base64.b64decode(str(raw.get("nonce") or "")),
                                                   base64.b64decode(str(raw.get("box") or "")), TOTP_AAD))
-        except Exception:  # noqa: BLE001
-            return {}
-    elif raw.get("tpm"):
-        tpm = _tpm()
-        if tpm is None:
-            return {}
-        try:
-            box = json.loads(tpm.unseal(base64.b64decode(str(raw.get("blob") or ""))))
         except Exception:  # noqa: BLE001
             return {}
     return {str(k): v for k, v in (box or {}).items() if isinstance(v, str) and v} if isinstance(box, dict) else {}
@@ -1214,9 +1265,11 @@ class Keeper:
         self.sec_state = "off"
         self._handover: dict | None = None
         self.totp_wait = False
+        # la llave de datos (TPM), una vez y aquí: al arrancar, antes de las marcas de permiso; después nada se lanza
+        self._totp_key = totp_data_key(create=True)
         held: dict = {}
         try:
-            held = load_totp(strict=True)
+            held = load_totp(strict=True, key=self._totp_key)
         except TotpUnreadable:
             self.totp_wait = True
         except Exception:  # noqa: BLE001
@@ -1332,21 +1385,15 @@ class Keeper:
         return True
 
     def _totp_doc(self, held: dict) -> dict:
-        """Con arx.tpmseal (pista L3): el cuerpo cifrado (ChaCha20-Poly1305) con una llave de datos que solo vive en
-        la memoria del gate y va sellada con el TPM. Sin TPM, en claro (lo dice `arx protect`)."""
-        tpm = _tpm()
-        if not tpm:
+        """Con TPM: el cuerpo cifrado (ChaCha20-Poly1305) con la llave de datos, que en claro solo vive en la memoria
+        del gate (abierta o creada al arrancar; sellada en gate-totp.key). Sin TPM, en claro (lo dice `arx protect`)."""
+        key = getattr(self, "_totp_key", None)
+        if key is None:
             return {"v": 1, "secrets": held}
         from arx import sealbox
-        key = getattr(self, "_totp_key", None)
-        sealed = getattr(self, "_totp_sealed", None)
-        if key is None or sealed is None:
-            key = os.urandom(32)
-            sealed = tpm.seal(key)
-            self._totp_key, self._totp_sealed = key, sealed
         nonce = os.urandom(12)
         box = sealbox.aead_encrypt(key, nonce, json.dumps(held, sort_keys=True).encode(), TOTP_AAD)
-        return {"v": 2, "key": {"tpm": base64.b64encode(sealed).decode()}, "nonce": base64.b64encode(nonce).decode(),
+        return {"v": 2, "key_file": TOTP_KEY_FILE, "nonce": base64.b64encode(nonce).decode(),
                 "box": base64.b64encode(box).decode()}
 
     # ── el conjunto fijado de los secretos (verificación de 0c8abc4, punto 2) ──
@@ -1421,7 +1468,7 @@ class Keeper:
         if not self.totp_wait:
             return
         try:
-            held = load_totp(strict=True)
+            held = load_totp(strict=True, key=getattr(self, "_totp_key", None))
         except TotpUnreadable:
             return
         except Exception:  # noqa: BLE001
@@ -1468,8 +1515,9 @@ class Keeper:
         try:
             if reason == "remove" and self._totp_handed_back():
                 # bajando a un Arx que los lee de secrets.json (ya están allí): ninguna copia más, sin guarda, en el disco
-                with contextlib.suppress(OSError):
-                    os.unlink(_totp_path())
+                for p in (_totp_path(), _totp_key_path()):
+                    with contextlib.suppress(OSError):
+                        os.unlink(p)
             if reason in ("off", "remove"):
                 sec.unpin()
             elif reason in ("window", "package"):
@@ -2135,20 +2183,29 @@ class Keeper:
 
     def _handle(self, c: socket.socket) -> None:
         pid = _peer_pid(c)
-        data = b""
-        # revisión de gatefix (1): 16 KiB para todos (una firma SSHSIG armada cabe de sobra) y REQUEST_MAX solo para el
-        # guardián verificado (su estado del núcleo: escaladas, sesiones y quién administra). Lo que no es el servicio no
-        # hace que el gate guarde un mega por conexión
+        # gatefix (revisión): sin copiar lo leído en cada trozo (bytearray) y con un plazo para TODA la petición, no
+        # por trozo: un cliente que manda un byte cada 4 s no retiene el hilo del socket del gate. Revisión de gatefix
+        # (1): 16 KiB para todos (una firma SSHSIG armada cabe de sobra) y REQUEST_MAX solo para el guardián verificado
+        # (su estado del núcleo: escaladas, sesiones y quién administra)
+        data = bytearray()
+        until = time.monotonic() + REQUEST_DEADLINE_S
         limit = REQUEST_SMALL
         while not data.endswith(b"\n") and len(data) < limit:
-            chunk = c.recv(65536 if limit > REQUEST_SMALL else 4096)
+            left = until - time.monotonic()
+            if left <= 0:
+                break
+            c.settimeout(left)
+            try:
+                chunk = c.recv(65536 if limit > REQUEST_SMALL else 4096)
+            except socket.timeout:
+                break
             if not chunk:
                 break
             data += chunk
             if len(data) >= limit == REQUEST_SMALL and not data.endswith(b"\n") and is_service(pid):
                 limit = REQUEST_MAX
         try:
-            req = json.loads(data.decode("utf-8", "replace") or "{}")
+            req = json.loads(bytes(data).decode("utf-8", "replace") or "{}")
         except ValueError:
             req = {}
         op = req.get("op")
@@ -2240,7 +2297,7 @@ class Keeper:
                      "totp_wait": self.totp_wait, "secrets": self.sec_state,
                      "secrets_pinned": bool(self.sec is not None and self.sec.pinned),
                      "secrets_set": self.sec.path if self.sec is not None else None,
-                     "totp_sealed": bool(_tpm()), "memory_locked": _memory["locked"],
+                     "totp_sealed": getattr(self, "_totp_key", None) is not None, "memory_locked": _memory["locked"],
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),

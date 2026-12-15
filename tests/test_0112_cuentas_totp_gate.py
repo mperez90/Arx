@@ -15,7 +15,6 @@ import json  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
-import types  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -115,28 +114,55 @@ class ANewAccountAfterward(_Held):
 
 
 class WithATpm(_Held):
-    def setUp(self):
-        super().setUp()
-        fake = types.ModuleType("arx.tpmseal")
-        fake.available = lambda: True
-        fake.seal = lambda b: b"SEALED" + bytes(reversed(b))
-        fake.unseal = lambda b: bytes(reversed(b[len(b"SEALED"):]))
-        p = mock.patch.dict(sys.modules, {"arx.tpmseal": fake})
-        p.start()
-        self.addCleanup(p.stop)
+    """Con arx.tpmseal (la API de la pista: available(), seal(nombre, datos), unseal(nombre, sobre)) y un TPM de
+    mentira: lo que haría systemd-creds, sin él."""
 
-    def test_the_file_is_sealed_and_unsealed(self):
-        """Verificación de 0c8abc4: el TPM sella solo la llave de datos (32 bytes: cabe en un objeto sellado); el
-        cuerpo va cifrado con ella (ChaCha20-Poly1305) y la llave en claro solo vive en la memoria del gate."""
+    def setUp(self):
+        from arx import tpmseal
+        self.tpmseal = tpmseal
+        self.calls = []
+
+        def seal(name, data):
+            self.calls.append(("seal", name))
+            return tpmseal.HEADER + b" tpm2\n" + bytes(reversed(data))
+
+        def unseal(name, blob):
+            self.calls.append(("unseal", name))
+            head, _, body = blob.partition(b"\n")
+            if head != tpmseal.HEADER + b" tpm2" or name != selfprotect.TOTP_KEY_NAME:
+                raise ValueError("no abre")
+            return bytes(reversed(body))
+        for p in (mock.patch.object(tpmseal, "available", lambda: True), mock.patch.object(tpmseal, "seal", seal),
+                  mock.patch.object(tpmseal, "unseal", unseal)):
+            p.start()
+            self.addCleanup(p.stop)
+        super().setUp()
+
+    def test_the_file_is_encrypted_with_a_key_the_tpm_seals(self):
+        """Verificación de 0c8abc4: el TPM sella solo la llave de datos (32 bytes, en gate-totp.key: no es secreta,
+        solo este TPM la abre); el cuerpo va cifrado con ella (ChaCha20-Poly1305) y la llave en claro solo vive en la
+        memoria del gate, abierta al arrancar."""
         self.held_and_scrubbed()
         raw = json.loads((config.state_dir() / selfprotect.TOTP_FILE).read_text())
         self.assertEqual(raw["v"], 2)
         self.assertNotIn("secrets", raw)
         self.assertNotIn(self.secrets["mperez"], json.dumps(raw))
-        sealed = base64.b64decode(raw["key"]["tpm"])
-        self.assertTrue(sealed.startswith(b"SEALED"))
-        self.assertEqual(len(sealed), len(b"SEALED") + 32)
+        sealed = (config.state_dir() / selfprotect.TOTP_KEY_FILE).read_bytes()
+        self.assertTrue(sealed.startswith(self.tpmseal.HEADER + b" tpm2"))
+        self.assertEqual(oct(os.stat(config.state_dir() / selfprotect.TOTP_KEY_FILE).st_mode & 0o777), "0o600")
         self.assertEqual(selfprotect.load_totp()["mperez"], self.secrets["mperez"])
+        self.assertTrue(self.ask({"op": "status"})["totp_sealed"])
+
+    def test_a_restarted_gate_opens_the_key_once_and_codes_still_work(self):
+        self.held_and_scrubbed()
+        self.calls.clear()
+        self.start()
+        self.assertEqual(self.calls, [("unseal", selfprotect.TOTP_KEY_NAME)])
+        self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
+        self.calls.clear()
+        self.k._sync_totp()
+        self.ask({"op": "status"})
+        self.assertEqual(self.calls, [])                      # después de arrancar, el TPM no se toca (ni se lanza nada)
 
     def test_a_box_changed_on_disk_does_not_open(self):
         self.held_and_scrubbed()
@@ -147,6 +173,12 @@ class WithATpm(_Held):
         raw["box"] = base64.b64encode(bytes(box)).decode()
         path.write_text(json.dumps(raw))
         self.assertEqual(selfprotect.load_totp(), {})
+
+    def test_a_plain_envelope_is_not_sealing(self):
+        """tpmseal degrada a «plain» si systemd-creds falla: eso no es cifrar con TPM, y no se dice que lo sea."""
+        with mock.patch.object(self.tpmseal, "seal", lambda name, data: self.tpmseal.HEADER + b" plain\n" + data.hex().encode()):
+            self.assertIsNone(selfprotect.totp_data_key(create=True))
+        self.assertFalse((config.state_dir() / selfprotect.TOTP_KEY_FILE).exists())
 
 
 class TheKernelRefusesEveryoneButTheGate(unittest.TestCase):
@@ -347,10 +379,10 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.sets, self.occupied = ["/sys/fs/bpf/arx-sec-1"], {"/sys/fs/bpf/arx-sec-1"}
         real = selfprotect.load_totp
 
-        def guarded(p=None, strict=False):
+        def guarded(p=None, strict=False, key=None):
             if strict and not self.adopted:
                 raise selfprotect.TotpUnreadable("EPERM")
-            return real(p, strict)
+            return real(p, strict, key)
         with mock.patch.object(selfprotect, "load_totp", guarded):
             self.start()
             self.assertTrue(self.k.totp_wait)
@@ -578,3 +610,4 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertEqual(self.up.restore_totp({"mperez": "not base32!", "x": 5, "ana": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"}),
                          1)
         self.assertEqual(disk_secrets().get("ana"), "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+

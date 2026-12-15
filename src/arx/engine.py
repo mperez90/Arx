@@ -155,6 +155,18 @@ _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _No
 READ_CHUNK = 64 * 1024
 
 
+def _sent_unanswered(e: BaseException) -> bool:
+    """Revisión L4 (M6): ¿la petición llegó entera al proveedor y no hubo respuesta útil (así que pudo cobrarla)? urllib
+    envuelve en URLError lo que falla al conectar o al enviar (no llegó); lo que falla esperando o leyendo la respuesta
+    (plazo vencido, conexión cortada, respuesta rota o enorme) sale tal cual: llegó. Un error HTTP es una respuesta: los
+    4xx no se cobran (salvo 408), un 5xx puede haberse procesado."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500 or e.code == 408
+    if isinstance(e, urllib.error.URLError):
+        return False
+    return not isinstance(e, (BudgetExhausted, LocalURLRefused))
+
+
 def _http_post(url: str, headers: dict, payload: dict, timeout: int = 180) -> dict:
     """POST con un plazo TOTAL (reloj monotónico: un servidor que gotea un byte cada pocos segundos no retiene al hilo
     del modelo horas), lectura acotada, sin redirecciones y sin proxy hacia el propio servidor."""
@@ -527,25 +539,29 @@ class Engine:
                 return hit
         return self.cfg.get("providers", {}).get(prov)
 
-    def _budget_check(self) -> None:
-        """02-H1: reserva (atómicamente) una llamada del tope duro de hoy; si no cabe, BudgetExhausted (y se dice una
-        vez al día por tramo)."""
+    def _budget_check(self, model: str | None = None, payload: dict | None = None) -> None:
+        """02-H1: reserva (atómicamente, entre hilos y entre procesos: L4-2) una llamada del tope duro de hoy, con lo
+        más que puede costar; si no cabe, BudgetExhausted (y se dice una vez al día por tramo)."""
         from arx.ai import usage
-        st = usage.reserve(self.cfg, self.budget_role)
+        tokens, usd = usage.estimate(payload or {}, model or "", self.cfg, self.max_tokens)
+        st = usage.reserve(self.cfg, self.budget_role, est_tokens=tokens, est_usd=usd, model=model)
         if not st["allowed"]:
-            _note_exhausted(st, self.budget_role)
+            if st.get("dim") not in usage.TRANSIENT_DIMS:   # lo pasajero no es «tope agotado»: no se registra como tal
+                _note_exhausted(st, self.budget_role)
             raise BudgetExhausted(usage.hard_text(st))
 
     def _post_counted(self, prov: str, model: str, url: str, headers: dict, payload: dict) -> dict:
         """La ÚNICA salida hacia un proveedor (02-H1): antes, el tope duro; después, la cuenta compartida (`ai.usage`),
         la cuente o no quien llama. `on_usage` es solo un observador más."""
         from arx.ai import health, usage   # B106: lo que el proveedor contestó de verdad, para el doctor y el estado
-        self._budget_check()
+        self._budget_check(model, payload)
+        sent = False
         try:
             try:
                 resp = self._post(url, headers, payload)
             except Exception as e:
                 health.note_error(prov, model, e)
+                sent = _sent_unanswered(e)   # revisión L4 (M6): salió y no contestó: pudo cobrarse, se cuenta
                 raise
             health.note_ok(prov, model)
             inp, out = usage_of(prov, resp)
@@ -556,7 +572,7 @@ class Engine:
             except Exception:  # noqa: BLE001 - la cuenta en memoria del proceso sigue valiendo para el tope
                 pass
         finally:
-            usage.release()
+            usage.release(sent=sent)
         if self.on_usage:
             try:
                 self.on_usage(prov, model, inp, out, self.role, cached)

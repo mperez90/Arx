@@ -304,12 +304,14 @@ class ScanOnlyCutsNewConnections(Isolated):
     def test_its_rules_drop_only_new_connections(self):
         response._execute_tier1(self.scan(), {}, ttl_min=60)
         rules = [" ".join(c[4:]) for c in self.nft if c[:3] == ["nft", "add", "rule"]]
-        for chain in ("input", "forward"):
-            self.assertIn(f"arx {chain} ip saddr @scan_block4 tcp flags & ( syn | ack ) == syn ct state new drop",
-                          rules)
-            self.assertIn(f"arx {chain} ip saddr @scan_block4 meta l4proto != tcp ct state new drop", rules)
-            self.assertIn(f"arx {chain} ip6 saddr @scan_block6 tcp flags & ( syn | ack ) == syn ct state new drop",
-                          rules)
+        for chain in ("input", "forward"):   # 0.1.2 · lim-red (L2-9): lo nuevo hacia lo público pasa
+            self.assertIn(f"arx {chain} ip saddr @scan_block4 meta l4proto tcp ct original proto-dst != @pub_ports "
+                          "tcp flags & ( syn | ack ) == syn ct state new drop", rules)
+            self.assertIn(f"arx {chain} ip saddr @scan_block4 meta l4proto udp ct original proto-dst != @pub_udp "
+                          "ct state new drop", rules)   # revisión #11
+            self.assertIn(f"arx {chain} ip saddr @scan_block4 meta l4proto != {{ tcp, udp }} ct state new drop", rules)
+            self.assertIn(f"arx {chain} ip6 saddr @scan_block6 meta l4proto tcp ct original proto-dst != @pub_ports "
+                          "tcp flags & ( syn | ack ) == syn ct state new drop", rules)
         self.assertFalse([r for r in rules if "@scan_block" in r and "ct state new" not in r])   # nunca un corte pleno
 
     def test_without_its_set_a_scan_is_not_blocked_at_all(self):

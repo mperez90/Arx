@@ -225,42 +225,69 @@ def _time_budget(seconds: float):
         signal.signal(signal.SIGALRM, previous)
 
 
+class _Hex:
+    """Un resumen ya calculado (por el trabajador) con la forma de hashlib: `hexdigest()`."""
+
+    def __init__(self, value: str):
+        self.value = value
+
+    def hexdigest(self) -> str:
+        return self.value
+
+
 def _unknown(path: str, reason: str) -> dict:
     return {"path": path, "ok": False, "verdict": "unknown", "reasons": [reason],
             "rules_version": RULES_VERSION}
 
 
 def _analyze(path: str, with_yara: bool = False) -> dict:
-    # O_NONBLOCK + fstat sobre el MISMO descriptor: un FIFO no bloquea y no hay carrera
-    # entre comprobar el tipo y leerlo.
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            return _unknown(path, tr("not a regular file: not read"))
-        head = f.read(MAX_READ)
-        digest = hashlib.sha256(head)
-        tail, total = b"", len(head)
-        while chunk := f.read(1024 * 1024):  # el hash es del fichero ENTERO, no de la muestra
-            digest.update(chunk)
-            total += len(chunk)
-            tail = (tail + chunk)[-TAIL_READ:]
+    from arx.modules import fusefence
+    if fusefence.risky(path) is not None:
+        # 0.1.2 · límites (L4-7): lo sirve el FUSE de un usuario: abrirlo es preguntarle (puede no contestar nunca) y lo
+        # que conteste lo elige él. Ni se lee ni se declara limpio
+        return _unknown(path, tr("served by a user's FUSE filesystem: not read"))
+    # Revisión L4 (A1): el fichero lo elige el atacante (también por un enlace hacia su FUSE): se lee en el trabajador
+    # desechable con plazo, nunca en un hilo de Arx, y dentro sin llegar al demonio de un FUSE de usuario. Solo un
+    # fichero regular (un FIFO o un dispositivo no se abren); cabeza, cola y el sha256 del fichero ENTERO
+    from arx.modules import fsworker
+    st = fsworker.stat(path, follow=True)
+    if st is None:
+        raise OSError(2, "not readable")
+    if not stat.S_ISREG(st["mode"]):
+        return _unknown(path, tr("not a regular file: not read"))
+    got = fsworker.sample(path, MAX_READ, TAIL_READ)
+    if got is None:
+        return _unknown(path, tr("it could not be read in time (its filesystem did not answer)"))
+    meta, raw = got
+    head, tail, total = raw[:meta["head"]], raw[meta["head"]:], int(meta["size"])
+    digest = _Hex(meta.get("sha256") or "")   # sin huella entera (más de HASH_CAP): parcial, nunca «limpio»
     data = head + b"\n" + tail if tail else head
     ftype = file_type(head)
     entropy = shannon_entropy(head)
     text = data.decode("latin-1")  # 1 byte ↔ 1 char: regex/substr sobre binario también
     hits = _rule_hits(data, text, ftype, entropy)
-    unchecked = None
+    unchecked, pending = None, False
     try:
         from arx.modules import vaccines  # perezoso: vaccines importa este módulo
-        hits += vaccines.static_hits(text, digest.hexdigest())
+        # sin huella entera, las reglas se recuerdan por la de lo leído (y nunca casa con la de una muestra conocida)
+        vkey = digest.hexdigest() or "partial-" + hashlib.sha256(raw + str(total).encode()).hexdigest()
+        vh = vaccines.static_hits(text, vkey)
+        hits += vh
+        if getattr(vh, "incomplete", False):   # revisión L4 (A2): hay coincidencias, pero no se miraron todas
+            unchecked = tr("the vaccine rules ran out of their time budget on this file")
+            pending = bool(getattr(vh, "pending", False))
     except (_BudgetExceeded, _TooBusy):
         raise
     except Exception as e:  # una vacuna rota no puede dejar a Arx sin análisis
         # 0.1.2 (tercera ronda, S-H10, C-7): las reglas de las vacunas no se pudieron comprobar (su presupuesto se agotó
-        # en ellas, o su subproceso no terminó): sin veredicto, ni «trampa» ni «limpio»
+        # en ellas, o su subproceso no terminó): sin veredicto, ni «trampa» ni «limpio». Revisión L4 (A3): CUALQUIER
+        # fallo al comprobarlas (un disco lleno, un error inesperado) es «sin veredicto» y se reintenta; nunca «limpio»
         if type(e).__name__ == "RulesUnchecked":
             unchecked = str(e)
+            pending = bool(getattr(e, "pending", True))
+        else:
+            unchecked = tr("the vaccine rules could not be checked on this file")
+            pending = True
     if with_yara:   # W11: tus reglas YARA (solo en `arx scan`: el guardián no espera a un yara externo)
         from arx.modules import yara
         try:
@@ -277,11 +304,15 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         reasons = [tr("no indicators, but only {v} of {total} B were analyzed",
                       v=len(head) + len(tail), total=total)]
     return {
-        "path": path, "ok": True, "sha256": digest.hexdigest(),
+        "path": path, "ok": True, "sha256": digest.hexdigest() or None,
         "size": total, "truncated": partial,
         "type": ftype, "shebang": _shebang(head), "entropy": entropy,
         "strings": extract_strings(data),
         "hits": hits, "reasons": reasons, "verdict": verdict, "rules_version": RULES_VERSION,
+        # L4-3: quedan reglas de vacunas por comprobar; el barrido siguiente sigue por donde se quedó (no se guarda).
+        # Revisión L4 (A2): también cuando ya hay coincidencias; `rules_incomplete`: alguna no se pudo comprobar aquí
+        **({"rules_pending": True} if unchecked and pending else {}),
+        **({"rules_incomplete": True} if unchecked else {}),
     }
 
 
@@ -326,18 +357,21 @@ def analyze_bytes(data: bytes) -> dict:
     text = sample.decode("latin-1")
     sha = hashlib.sha256(data).hexdigest()
     hits = _rule_hits(sample, text, ftype, entropy)
+    unchecked = False
     try:
         from arx.modules import vaccines
-        hits += vaccines.static_hits(text, sha)
-    except Exception:  # noqa: BLE001 - una vacuna rota no deja sin análisis
-        pass
+        vh = vaccines.static_hits(text, sha)
+        hits += vh
+        unchecked = bool(getattr(vh, "incomplete", False))
+    except Exception:  # noqa: BLE001 - una vacuna rota no deja sin análisis, pero tampoco lo da por limpio (A3)
+        unchecked = True
     try:
         from arx.modules import yara
         hits += yara.hits(sample, len(data))      # sin ruta: el motor propio, nunca el programa del sistema
     except Exception:  # noqa: BLE001
         pass
     verdict = _verdict(hits)
-    if verdict == "clean" and len(data) > len(head) + len(tail):
+    if verdict == "clean" and (unchecked or len(data) > len(head) + len(tail)):
         verdict = "unknown"
     return {"ok": True, "sha256": sha, "size": len(data), "type": ftype, "entropy": round(entropy, 3),
             "verdict": verdict, "rules": sorted({str(h.get("rule")) for h in hits})[:20],
@@ -405,13 +439,25 @@ _CACHE: dict[tuple, dict] = {}  # el hallazgo se repite cada barrido: no re-anal
 
 
 def _analyze_cached(exe: str) -> dict:
-    key = (exe, statsig.sig(os.stat(exe)), RULES_VERSION)  # con ctime: el mtime devuelto no hereda el análisis
+    from arx.modules import fusefence
+    if fusefence.risky(exe) is not None:   # L4-7: ni el stat de la clave de la caché
+        return _unknown(exe, tr("served by a user's FUSE filesystem: not read"))
+    from arx.modules import fsworker
+    st = fsworker.stat(exe)   # revisión L4 (A1): tampoco el stat de la clave en un hilo de Arx
+    if st is None:
+        raise OSError(2, "not readable")
+    racy = st["ctime_ns"] >= statsig._clock() - statsig.RACY_NS
+    key = (exe, statsig._Racy() if racy else (st["dev"], st["ino"], st["size"], st["mtime_ns"], st["ctime_ns"]),
+           RULES_VERSION)  # con ctime: el mtime devuelto no hereda el análisis
     if statsig.racy(key):
         return analyze(exe, budget=ENRICH_BUDGET_S)
     if key not in _CACHE:
+        rep = analyze(exe, budget=ENRICH_BUDGET_S)
+        if rep.get("rules_pending"):
+            return rep   # L4-3: a medias; el próximo barrido lo completa (vaccines._progress)
         if len(_CACHE) >= 256:
             _CACHE.clear()
-        _CACHE[key] = analyze(exe, budget=ENRICH_BUDGET_S)
+        _CACHE[key] = rep
     return _CACHE[key]
 
 

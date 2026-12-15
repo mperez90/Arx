@@ -308,6 +308,11 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
     watches = [(p, "wa", "arx_ident") for p in IDENT_WATCH if os.path.exists(p)]
     watches += [(p, "wa", CFG_KEY) for p in CFG_WATCH + glob.glob("/home/*/.ssh") if os.path.exists(p)]
     watches += [(p, "rwa", "arx_canary") for p in (canary_paths or []) if os.path.exists(p)]
+    try:   # 0.1.2 · canarios (R5): la llave de los cebos con eco; su lectura por otro que Arx avisa (y la rota)
+        from arx.modules import canaryecho
+        watches += [(p, "rwa", CANARYKEY_KEY) for p in canaryecho.key_paths() if os.path.exists(p)]
+    except Exception:  # noqa: BLE001
+        pass
     rules += [["-w", path, "-p", perm, "-k", key] for path, perm, key in watches]
     for arch in sorted({_audit_arch(), "b32"}):  # una llamada de 32 bits en un host de 64 no pasa por la regla b64
         rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", "ptrace", "-F", f"a0={req}", "-k", PTRACE_KEY]
@@ -422,6 +427,12 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
     if not create and not os.path.exists(ARX_AUDIT_RULES):
         return False
     rules = _wanted_rules(canary_paths) if wanted is None else wanted
+    try:   # 0.1.2 · canarios (B4): las rutas de los cebos con eco van al núcleo, nunca al fichero de reglas de /etc
+        from arx.modules import canaries
+        private = canaries.private_paths()
+        rules = [r for r in rules if not (len(r) > 1 and r[0] == "-w" and r[1] in private)]
+    except Exception:  # noqa: BLE001
+        pass
     if current is None:
         current = recon._run(["auditctl", "-l"]) or ""
     loaded = [r for r in rules if _rule_present(r, current)]
@@ -628,6 +639,7 @@ AUDIT_LOG = "/var/log/audit/audit.log"
 AUDIT_TAIL_STATE = "audit-tail.json"
 AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBIT_KEY,
               "arx_procmem", "arx_userns")   # 0.1.2 · cobertura-kernel (kcover)
+CANARYKEY_KEY = "arx_canarykey"   # 0.1.2 · canarios (R5): quién lee la llave de los cebos con eco (no la exige doctor)
 _WRITER_KEYS = ("arx_ident", CFG_KEY)  # las que dicen quién escribió un fichero vigilado
 AUDIT_READ_MAX = 8 << 20   # por barrido: un atasco se drena en varios barridos, no se salta
 AUDIT_QUEUE_MAX = 200      # eventos pendientes por clave
@@ -728,7 +740,7 @@ def _audit_poll(now: float | None = None) -> None:
     for text in lines:
         if text.startswith("type=SYSCALL") and ' key="arx_' in text:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
-            if k and e and k.group(1) in AUDIT_KEYS:
+            if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) == CANARYKEY_KEY):
                 keyed[e.group(0)] = k.group(1)
         elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
             queue = _audit_pending.setdefault("arx_login", [])
@@ -1227,7 +1239,29 @@ def read_auditd_events() -> list[dict]:
                        "target": {"package": u["package"], "version": u["version"], "files": u["files"],
                                   "writers": u["writers"], "events": u["n"]},
                        "fp_key": f"auditd|package|{u['key']}"})
-    for line in _audit_text(_audit_new("arx_canary")[-MAX_EVENTS:]):
+    canary_events = _audit_new("arx_canary")[-MAX_EVENTS:]
+    if canary_events:   # 0.1.2 · canarios: quién abrió un cebo con eco, para la historia de su eco externo
+        try:
+            from arx.modules import canaries
+            canaries.note_audit(canary_events)
+            # H13: lo que hace el propio Arx (el guardián comprueba sus cebos) no es un acceso de nadie
+            canary_events = [ev for ev in canary_events
+                             if not ((a := canaries.audit_fields(ev)) is not None and canaries.own_event(a))]
+        except Exception:  # noqa: BLE001 - la historia suma; el aviso de abajo sale igual
+            pass
+    key_events = _audit_new(CANARYKEY_KEY)[-MAX_EVENTS:]
+    if key_events:   # 0.1.2 · canarios (R5): una lectura ajena de la llave de los cebos con eco
+        try:
+            from arx.modules import canaryecho
+            events += canaryecho.note_key_read(key_events)
+        except Exception:  # noqa: BLE001
+            pass
+    for line in _audit_text(canary_events):
+        try:   # 0.1.2 · canarios (X4): la ruta de un cebo de eco, por su id
+            from arx.modules import canaries
+            line = canaries.redact(line)
+        except Exception:  # noqa: BLE001
+            pass
         events.append({"sev": "high", "kind": "canary", "detail": tr("canary accessed · {line}",
                                                                      line=line)[:400],
                        "fp_key": "canary|" + f"señuelo accedido · {line}"[:400],
@@ -3262,13 +3296,20 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     _miner_sweeps[0] += 1
     full = not live or _miner_sweeps[0] % FULL_EVERY == 1
     rates: dict = {}
+    wire: set = set()
+    if live:   # 0.1.2 · lim-red (L2-5): los clientes SSH que dijo el cable (se miran otra vez, una vez cada uno)
+        try:
+            from arx.modules import netcover
+            wire = netcover.ssh_wire_pids() if netcover._ssh_wire else set()
+        except Exception:  # noqa: BLE001
+            wire = set()
     for name in entries:
         if not name.isdigit():
             continue
         pid = int(name)
         old = _pid_key.get(pid)
         prev = _cpu_seen.get(old) if old else None
-        if prev is not None and not full and prev.get("cg") is not None:
+        if prev is not None and not full and prev.get("cg") is not None and pid not in wire:
             r = _cgroup_rate(prev["cg"], now, rates)
             if r is not None and r < MINER_CPU and not prev.get("marked") and not prev.get("tool"):
                 alive.add(old)          # vivo y en un cgroup tranquilo: ni CPU ni nada nuevo que mirar
@@ -3326,6 +3367,16 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
         exe = seen.get("exe") or ""
         if not exe or response._is_own_process(pid):
             continue
+        if pid in wire and not seen.get("tool") and not seen.get("wired"):
+            seen["wired"] = True   # L2-5: el cable dijo SSH después de su primera lectura
+            try:
+                with open(f"{proc_root}/{name}/cmdline", "rb") as fh:
+                    raw = fh.read(4096)
+                argv = [a.decode("utf-8", "replace") for a in raw.rstrip(b"\0").split(b"\0")] if raw else []
+                if (tool := _classify_tool(pid, exe, argv, proc_root, wire=True)):
+                    seen["tool"] = _tool_context(pid, tool, services, proc_root)
+            except OSError:
+                pass
         if seen.get("tool"):   # mientras viva, cada barrido (como un minero reconocido)
             tools.setdefault(exe, {**seen["tool"], "pids": []})["pids"].append(pid)
         if seen["marked"]:
@@ -3394,7 +3445,38 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     return out
 
 
-def _classify_tool(pid: int, exe: str, argv: list, proc_root: str = "/proc") -> dict | None:
+def _ssh_behavior(pid: int, proc_root: str = "/proc") -> list[str]:
+    """0.1.2 · lim-red (L2-5): lo que HACE un cliente SSH (que el cable dijo que lo es), sin mirar sus opciones: sockets
+    en escucha suyos (-L, -D) y conexiones a más destinos que su servidor (-D, o -R entregando a servicios locales)."""
+    try:
+        mine = {link[8:-1] for fd in os.listdir(f"{proc_root}/{pid}/fd")
+                if (link := os.readlink(f"{proc_root}/{pid}/fd/{fd}")).startswith("socket:[")}
+    except OSError:
+        return []
+    listen, peers = 0, set()
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(f"{proc_root}/{pid}/net/{name}", encoding="ascii", errors="replace") as fh:
+                next(fh, None)
+                for line in fh:
+                    f = line.split()
+                    if len(f) < 10 or f[9] not in mine:
+                        continue
+                    if f[3] == "0A":
+                        listen += 1
+                    elif f[3] == "01":
+                        peers.add(f[2])
+        except OSError:
+            continue
+    out = []
+    if listen:
+        out.append(tr("it listens on {n} local port(s) of its own (a -L/-D forward)", n=listen))
+    if len(peers) > 1:
+        out.append(tr("it talks to {n} destinations besides its SSH server (it forwards)", n=len(peers) - 1))
+    return out
+
+
+def _classify_tool(pid: int, exe: str, argv: list, proc_root: str = "/proc", wire: bool = False) -> dict | None:
     """ttp.classify con lo que solo sabe el host (ronda 3, S13): el programa de verdad tras el cargador ELF, la identidad
     del fichero de ssh, una copia retocada que se sigue llamando «ssh» (argv[0] o comm) con -N y un reenvío, y el
     ~/.ssh/config de esa cuenta (RemoteForward, SessionType none) para el destino al que va."""
@@ -3406,12 +3488,24 @@ def _classify_tool(pid: int, exe: str, argv: list, proc_root: str = "/proc") -> 
         flags, valued = ttp._ssh_options([str(a) for a in args])
         if (os.path.basename(str(args[0] if args else "")) == "ssh" or comm == "ssh") and "N" in flags and \
                 any(v[0] in "RLDw" for v in valued):
-            ident = "ssh"   # el límite: una copia retocada que además cambia de nombre y de comm no se reconoce
+            ident = "ssh"
+    if ident is None and wire:
+        # 0.1.2 · lim-red (L2-5): una copia retocada que además cambia de nombre y de comm: el cable dice que es SSH
+        ident = "ssh"
     if ident in ("ssh", "autossh"):
         extra = _ssh_config_opts(pid, args, proc_root)
         if extra:
             args = [args[0], *[x for o in extra for x in ("-o", o)], *args[1:]]
-    return ttp.classify(real, args, ssh_as=ident)
+    hit = ttp.classify(real, args, ssh_as=ident)
+    if hit is None and wire:
+        acts = _ssh_behavior(pid, proc_root)   # sus opciones pueden estar renombradas: lo que hace, no
+        if acts:
+            hit = {**ttp._hit("tunnel", os.path.basename(real or exe or "?"), False,
+                              tr("an SSH client (by its protocol on the wire) that tunnels: {what}", what="; ".join(acts))),
+                   "ssh": ttp.ssh_target([str(a) for a in args])[0] or "?", "reverse": False, "wire": True}
+    elif hit is not None and wire:
+        hit = {**hit, "wire": True}
+    return hit
 
 
 _FWD_KEYS = re.compile(r"^\s*(RemoteForward|DynamicForward|LocalForward|Tunnel|SessionType|RequestTTY)\s*[= ]\s*(.+?)\s*$",

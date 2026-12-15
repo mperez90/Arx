@@ -354,6 +354,15 @@ class WatchedFingerprint(Isolated):
 
 # ── 03-H11 · el vault no llena el disco ──────────────────────────────────────────────────────────────────────────
 class VaultLimits(Isolated):
+    # 0.1.2 · límites (L4-6): donde se puede, lo que no cabe en el vault ahora se MUEVE sin copiar (mismo sistema de
+    # ficheros); estas pruebas son de lo que queda cuando no se puede (otro sistema de ficheros sin reflink, una raíz
+    # de montaje que escribe otro): la neutralización en su sitio. Lo movido: test_0112_lim_varios_vault.
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(response, "_move_without_copy", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+
 
     def set_cfg(self, **vault):
         config.write_json(config.config_path(), {"vault": vault})
@@ -766,7 +775,9 @@ class MinorIncoherences(Isolated):
     def test_syn_cookies_are_writable_by_the_unit_and_a_failure_is_a_proposal(self):
         text = service.unit_text("/usr/bin/arx")
         self.assertIn("ReadOnlyPaths=-/proc/scsi /proc/sys", text)
-        self.assertIn("ReadWritePaths=-/proc/sys/net/ipv4/tcp_syncookies", text)
+        # 0.1.2 · lim-red (revisión, ronda 2): el directorio, no el fichero (SELinux en Fedora 44: 226/NAMESPACE)
+        self.assertIn("ReadWritePaths=-/proc/sys/net/ipv4\n", text)
+        self.assertNotIn("ReadWritePaths=-/proc/sys/net/ipv4/tcp_syncookies", text)
         ro = os.path.join(self.d, "ro")
         os.makedirs(ro)
         os.chmod(ro, 0o500)

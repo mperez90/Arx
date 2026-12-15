@@ -19,6 +19,10 @@ mysql, `sshpass -p`, `curl -u user:clave`, `-U user%clave`, `-pass pass:`). El n
 `scrub_free` añade, para el texto libre que pudo escribir un atacante (líneas de órdenes, detalles, sesiones: lo que el
 expediente marca `attacker_writable`), los blobs largos de alta entropía que no son rutas; los hex de un hash (entropía
 ≤ 4 bits por carácter) se quedan, porque son evidencia.
+
+0.1.2 · límites (L4-1): además de la forma, el CONTEXTO (`_contextual`, `_stdin_secrets`, `_MORE_PREFIXES`): un valor
+que parece una llave tras un nombre o una opción con raíz de secreto, lo que se pasa por la entrada a quien lee de ahí
+una clave, un UUID usado como token y más prefijos de llaves. Nunca una IP, una ruta, una huella, un id o una palabra.
 """
 from __future__ import annotations
 
@@ -139,7 +143,9 @@ _LDAP_TOOLS = {"ldapsearch", "ldapmodify", "ldapadd", "ldapdelete", "ldapwhoami"
                "ldapmodrdn", "ldapexop"}
 _LOGIN_TOOLS = {"docker", "podman", "buildah", "skopeo", "nerdctl", "helm", "oras", "crane"}
 _ALL_TOOLS = _MYSQL_TOOLS | _MONGO_TOOLS | _LDAP_TOOLS | _LOGIN_TOOLS | {"sshpass", "curl", "wget", "redis-cli",
-                                                                         "openssl", "htpasswd"}
+                                                                         "openssl", "htpasswd", "ssh-keygen", "zip",
+                                                                         "unzip", "7z", "7za", "7zr", "lftp", "az",
+                                                                         "net", "vault", "heroku", "expect"}
 # un programa nombrado como ARGUMENTO de otro no es la orden: `find /var/lib/mysql -perm -4000` (revisor de operación)
 _PATH_UTILS = {"find", "ls", "cd", "cat", "grep", "egrep", "rm", "cp", "mv", "chown", "chmod", "du", "stat", "tar",
                "rsync", "scp", "less", "more", "tail", "head", "vi", "vim", "nano", "test", "file", "which", "whereis",
@@ -197,7 +203,10 @@ def known_secrets() -> list[str]:
     return out
 
 
-def _value_ok(value: str, colon: bool, quoted: bool = False) -> bool:
+_ADDR_NAME = re.compile(r"(?i)host|addr|(?:^|[_.-])ip(?:$|[_.-]|v[46])|server|endpoint|url|uri|proxy|bind|listen|peer")
+
+
+def _value_ok(value: str, colon: bool, quoted: bool = False, name: str = "") -> bool:
     """¿Este valor de una asignación es (o puede ser) un secreto? Sin variables, sin marcadores, sin rutas. Entre
     comillas, o como valor entero de una línea (YAML), cualquier texto: una frase de letras también es una clave."""
     quoted = quoted or value[:1] in "\"'"
@@ -206,9 +215,30 @@ def _value_ok(value: str, colon: bool, quoted: bool = False) -> bool:
         return False
     if _PATHISH.match(v):
         return False
+    # L4-1 y revisión L4 (M9): una dirección es evidencia, pero bajo un nombre de secreto solo se deja si el nombre
+    # habla de una dirección (`auth_server_ip=…`): `password=10.0.0.1` o `password=dead::beef` SÍ son la clave
+    if _is_address(v) and (not name or _ADDR_NAME.search(name)):
+        return False
     if colon and not quoted and (_WORDISH.match(v) or len(v) < 6):
         return False
     return True
+
+
+def _is_address(v: str) -> bool:
+    """¿Es una dirección IP (con su puerto, o entre corchetes)? Una IPv6 cuenta solo con al menos 4 grupos o con una
+    IPv4 dentro (revisión L4, M9): `dead::beef` o `face:b00c::1` también son claves posibles."""
+    import ipaddress
+    core = v.strip("[]")
+    for cand in (core, core.rsplit(":", 1)[0] if core.count(":") == 1 else core, v.split("]")[0].strip("[")):
+        try:
+            ip = ipaddress.ip_address(cand)
+        except ValueError:
+            continue
+        if ip.version == 6 and ip.ipv4_mapped is None and "." not in cand \
+                and len([g for g in cand.split(":") if g]) < 4:
+            continue
+        return True
+    return False
 
 
 def _auth(m: re.Match) -> str:
@@ -227,10 +257,16 @@ def _assign(m: re.Match) -> str:
     # entre comillas (también las que ya se comió el separador, en un JSON) o el valor entero hasta el final de la
     # línea (YAML): «password: correcthorse…» sí; «passwd: password updated successfully» (un registro) no
     whole = sep.rstrip()[-1:] in ("\"", "'") or after in ("", "\n", "\r", "\"", "'", ",", "}", "]")
-    if not _value_ok(value, colon, quoted=whole):
+    if _NOT_SECRET_NAME.search(name):   # revisión L4 (B8): la clave de una caché o de idempotencia es evidencia
+        return m.group(0)
+    if not _value_ok(value, colon, quoted=whole, name=name):
         return m.group(0)
     q = value[0] if value[:1] in "\"'" else ""
     return f"{name}{sep}{q}{redacted()}{q}"
+
+
+_NOT_SECRET_NAME = re.compile(r"(?i)(?:^|[_.-])(?:cache|idempotency|object|partition|sort|primary|foreign|routing)"
+                              r"[_.-]?key$")
 
 
 def _keep_first(m: re.Match) -> str:
@@ -252,8 +288,8 @@ def _segment(seg: str) -> str:
     allt = [(t.start(), t.end(), t.group(0)) for t in _TOKEN.finditer(seg)]
     start = None
     for k, (_a, _b, t) in enumerate(allt):
-        base = t.strip("\"'`(").rsplit("/", 1)[-1]
-        prev = allt[k - 1][2].strip("\"'`(").rsplit("/", 1)[-1] if k else ""
+        base = t.strip("\"'`($").rsplit("/", 1)[-1]
+        prev = allt[k - 1][2].strip("\"'`($").rsplit("/", 1)[-1] if k else ""
         if base in _ALL_TOOLS and prev not in _PATH_UTILS:
             start, cmd = k, base
             break
@@ -261,6 +297,9 @@ def _segment(seg: str) -> str:
         return seg
     toks = allt[start + 1:]
     out = {}   # índice del token (en toks) → texto nuevo
+    if cmd == "expect":   # revisión L4 (M10): lo que un guion de expect «envía» (send clave\r) es la clave
+        at = allt[start][1]
+        return seg[:at] + re.sub(r"(\bsend\s+)(?![\$\[])([^\s\\\"']+)", lambda mm: mm.group(1) + redacted(), seg[at:])
 
     def nxt(k):
         if k + 1 < len(toks) and not toks[k + 1][2].startswith("-"):
@@ -303,6 +342,44 @@ def _segment(seg: str) -> str:
             src, sep, pw = toks[k + 1][2].partition(":")
             if src == "pass" and sep and pw:
                 out[k + 1] = f"pass:{redacted()}"
+        # revisión L4 (M10): más herramientas que llevan la clave en la línea de órdenes
+        elif cmd == "ssh-keygen" and t in ("-N", "-P"):
+            nxt(k)
+        elif cmd == "ssh-keygen" and t[:2] in ("-N", "-P") and len(t) > 2:
+            attached(k, t[:2])
+        elif cmd in ("zip", "unzip") and t in ("-P", "--password"):
+            nxt(k)
+        elif cmd in ("7z", "7za", "7zr") and t.startswith("-p") and len(t) > 2:
+            attached(k, "-p")
+        elif cmd == "lftp" and t == "-u" and k + 1 < len(toks):
+            user, sep, pw = toks[k + 1][2].strip("\"'").partition(",")
+            if sep and pw:
+                out[k + 1] = f"{user},{redacted()}"
+        elif cmd == "az" and t in ("-p", "--password") and any(x[2] == "login" for x in toks[:k]):
+            nxt(k)
+        elif cmd == "vault" and "=" in t and any(x[2] in ("put", "write", "patch") for x in toks[:k]):
+            key, _e, val = t.partition("=")
+            if val and not val.startswith("@") and _value_ok(val, False):
+                out[k] = f"{key}={_redact_value(val)}"
+        elif cmd == "heroku" and "=" in t and any(x[2].startswith("config:set") for x in toks[:k]):
+            key, _e, val = t.partition("=")
+            if val:
+                out[k] = f"{key}={_redact_value(val)}"
+    if cmd == "net" and len(toks) >= 3 and toks[0][2].lower() == "user":   # net user NOMBRE CLAVE [/add]
+        if not toks[2][2].startswith("/") and toks[2][2] != "*":
+            out[2] = _redact_value(toks[2][2])
+    if cmd == "openssl" and toks and toks[0][2] == "passwd":   # openssl passwd [-1|-5|-6] [-salt S] CLAVE
+        skip, pos = False, []
+        for k, (_a, _b, t) in enumerate(toks[1:], 1):
+            if skip:
+                skip = False
+            elif t in ("-salt", "-in"):
+                skip = True
+            elif not t.startswith("-"):
+                pos.append(k)
+        for k in pos:
+            tok = toks[k][2].rstrip(")\"'`")
+            out[k] = _redact_value(tok) + toks[k][2][len(tok):]
     if cmd == "htpasswd":   # htpasswd -b[c|n…] [fichero] usuario clave
         flags = "".join(t[1:] for _a, _b, t in toks if t.startswith("-"))
         pos = [k for k, (_a, _b, t) in enumerate(toks) if not t.startswith("-")]
@@ -338,7 +415,8 @@ def _private_keys(text: str) -> str:
 
 def _triggered(text: str) -> bool:
     low = text.lower()
-    return any(t in low for t in _TRIGGERS) or ("s." in text and bool(_VAULT_OLD.search(text)))
+    return any(t in low for t in _TRIGGERS) or ("s." in text and bool(_VAULT_OLD.search(text))) or \
+        any(t in low for t in _CTX_TRIGGERS) or any(m in text for m in _MORE_MARKERS)
 
 
 def _assign_all(text: str) -> str:
@@ -366,7 +444,242 @@ def _assign_all(text: str) -> str:
 
 
 _TOOLS_HINT = ("mysql", "mariadb", "sshpass", "curl", "wget", "redis-cli", "docker", "podman", "buildah", "skopeo",
-               "nerdctl", "helm", "oras", "crane", "mongo", "ldap", "openssl", "htpasswd")
+               "nerdctl", "helm", "oras", "crane", "mongo", "ldap", "openssl", "htpasswd", "ssh-keygen", "zip", "7z",
+               "lftp", "az ", "net ", "vault", "heroku", "expect")
+
+
+# ── secretos sin forma conocida: contexto + entropía (0.1.2 · límites, L4-1) ──────────────────────────────────────────
+# El filtro de 02-H8 iba por FORMA: un nombre que dice «contraseña», la opción de clave de una herramienta conocida o un
+# prefijo de llave. Se le escapaba lo que no tiene ninguna de las tres: `MAILGUN_KEY=…`, `?sig=…` de una URL firmada,
+# `--auth Xy7#pQ2!mn`, `aws configure set aws_secret_access_key …`, `echo 'Hunter2024!' | sudo -S …`, o un UUID que es
+# un token (la llave de la API de Heroku es un UUID). El estado del arte junta tres cosas y aquí se juntan igual:
+#   · gitleaks (regla generic-api-key): un nombre con «key|token|secret|auth…» y un valor con entropía ≥ 3,5;
+#   · detect-secrets (filtros heurísticos): fuera lo que es un id («_id», `is_likely_id_string`), una plantilla
+#     (`${x}`, `<x>`, `{{x}}`), una referencia a variable, lo que no tiene letras, una secuencia, un UUID SIN contexto;
+#     entropía 4,5 (base64) y 3,0 (hex) para lo que no tiene nombre;
+#   · trufflehog: palabras clave baratas antes que nada caro, y prefijos de llaves conocidas.
+# Lo nuevo: el CONTEXTO decide qué entropía basta y si un UUID o un hex son un token. Un nombre o una opción con una
+# raíz débil («key», «auth», «sig», «session», «cred», «salt», «hmac», «license», «bearer», «pw») pide un valor que
+# parezca aleatorio (`_looks_random`); una raíz fuerte (password, secret, token…) en posición de argumento, también; y lo
+# que se pasa por la entrada estándar a una herramienta que lee de ahí una clave (`sudo -S`, `--password-stdin`,
+# `passwd --stdin`, `kinit`…) se tapa siempre. Lo que nunca se tapa, porque es evidencia: una dirección IP (aunque vaya
+# pegada), una ruta, una huella de llave pública o un id con nombre de id (key_id, keyid, fingerprint, keyserver,
+# recv-keys), un número y lo que tiene pinta de palabra. La medida sobre la evidencia real de los pilotos y los labs
+# (DevelopDocs/coord/0.1.2-lim-varios-diseno.md, L4-1) está en el diseño.
+_MORE_PREFIXES = [(m, re.compile(rx)) for m, rx in (
+    ("glptt-", r"\bglptt-[0-9a-f]{40}\b"),                                       # GitLab (disparador)
+    ("gldt-", r"\bgldt-[\w-]{20,}"),                                             # GitLab (despliegue)
+    ("glrt-", r"\bglrt-[\w-]{20,}"),                                             # GitLab (runner)
+    ("GR1348941", r"\bGR1348941[\w-]{20,}"),                                     # GitLab (registro de runner)
+    ("pypi-", r"\bpypi-AgEIcHlwaS5vcmc[\w-]{50,}"),                              # PyPI
+    ("dckr_pat_", r"\bdckr_pat_[\w-]{27,}"),                                     # Docker Hub
+    ("shp", r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b"),                          # Shopify
+    ("xkeysib-", r"\bxkeysib-[a-f0-9]{64}-[A-Za-z0-9]{16}\b"),                   # Brevo
+    ("sq0", r"\bsq0(?:atp|csp)-[\w-]{22,43}"),                                   # Square
+    ("EAA", r"\bEAA[MC][A-Za-z0-9]{100,}"),                                      # Meta
+    ("lin_api_", r"\blin_api_[A-Za-z0-9]{40}\b"),                                # Linear
+    ("ntn_", r"\bntn_[A-Za-z0-9]{40,}"),                                         # Notion
+    ("figd_", r"\bfigd_[\w-]{40}\b"),                                            # Figma
+    ("glc_", r"\bglc_[A-Za-z0-9+/]{32,}={0,2}"),                                 # Grafana Cloud
+    ("glsa_", r"\bglsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}\b"),                       # Grafana (cuenta de servicio)
+    ("r8_", r"\br8_[A-Za-z0-9]{37}\b"),                                          # Replicate
+    ("ya29.", r"\bya29\.[\w-]{30,}"),                                            # Google OAuth (acceso)
+    ("1//0", r"(?<![\w/])1//0[\w-]{40,}"),                                       # Google OAuth (refresco)
+    ("_v1_", r"\bdo[or]_v1_[a-f0-9]{64}\b"),                                     # DigitalOcean OAuth
+    ("atlasv1", r"\b[a-zA-Z0-9]{14}\.atlasv1\.[\w=-]{60,70}"),                   # Terraform Cloud
+    ("pscale_", r"\bpscale_(?:tkn|pw|oauth)_[\w.=-]{32,64}"),                    # PlanetScale
+    ("pul-", r"\bpul-[a-f0-9]{40}\b"),                                           # Pulumi
+    ("CFPAT-", r"\bCFPAT-[\w-]{43}\b"),                                          # Contentful
+    ("sntrys_", r"\bsntrys_[A-Za-z0-9+/=_-]{60,}"),                              # Sentry
+    ("AGE-SECRET-KEY-1", r"\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}\b"),   # age
+    ("ATATT", r"\bATATT[\w=-]{100,}"),                                           # Atlassian
+    ("oy2", r"\boy2[a-z0-9]{43}\b"),                                             # NuGet
+    ("rubygems_", r"\brubygems_[a-f0-9]{48}\b"),                                 # RubyGems
+    ("dapi", r"\bdapi[a-f0-9]{32}(?:-\d)?\b"),                                   # Databricks
+    ("xai-", r"\bxai-[A-Za-z0-9]{80}\b"),                                        # xAI
+    ("gsk_", r"\bgsk_[A-Za-z0-9]{52}\b"),                                        # Groq
+    ("AstraCS:", r"\bAstraCS:[A-Za-z]{24}:[a-f0-9]{64}\b"),                      # DataStax
+    ("nvapi-", r"\bnvapi-[\w-]{64}\b"),                                          # NVIDIA
+    ("SK", r"\bSK[0-9a-fA-F]{32}\b"),                                            # Twilio (llave de API)
+    ("key-", r"\bkey-[0-9a-zA-Z]{32}\b"),                                        # Mailgun
+    ("shippo_", r"\bshippo_(?:live|test)_[a-f0-9]{40}\b"),                       # Shippo
+    ("FLWSECK", r"\bFLWSECK(?:_TEST)?-[a-h0-9]{32}-X\b"),                        # Flutterwave
+)]
+_MORE_MARKERS = tuple(m for m, _p in _MORE_PREFIXES)
+_CTX_TRIGGERS = ("sig", "salt", "hmac", "licen", "bearer", "pw", "sudo -", "<<<", "kinit", "cryptsetup", "stdin",
+                 "ssh-keygen", "zip ", "7z", "lftp", "az login", "net user", "openssl", "vault", "heroku", "expect",
+                 "wg ")
+# dónde puede haber un nombre con raíz de secreto (se busca y se mira alrededor, como `_assign_all`)
+_CTX_KW = re.compile(r"(?i)key|auth|sig|sess|cred|salt|hmac|licen[cs]e|bearer|pw|token|secret|pass")
+_CTX_NAMECH = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+_STRONG_PARTS = frozenset({"password", "passwd", "passphrase", "secret", "secrets", "token", "tokens", "apikey",
+                           "accesskey", "secretkey", "privatekey", "authtoken", "clientsecret", "pass", "pwd"})
+_STRONG_PAIRS = frozenset({("api", "key"), ("access", "key"), ("secret", "key"), ("private", "key"), ("auth", "token"),
+                           ("client", "secret"), ("access", "token"), ("refresh", "token"), ("session", "token")})
+_WEAK_PARTS = frozenset({"key", "keys", "auth", "authkey", "sig", "signature", "session", "sessionid", "sessid",
+                         "cred", "creds", "credential", "credentials", "salt", "hmac", "license", "licence",
+                         "licensekey", "bearer", "pw", "csrf", "xsrf"})
+# lo que, en el nombre, dice que el valor es un id, una ruta, un tipo o un número: no un secreto
+_ID_PARTS = frozenset({"id", "ids", "file", "files", "path", "paths", "dir", "url", "uri", "name", "names", "type",
+                       "size", "len", "length", "bits", "alg", "algo", "algorithm", "server", "servers", "ring",
+                       "keyring", "keyserver", "keyid", "fingerprint", "fpr", "format", "mode", "version", "count",
+                       "timeout", "expires", "expiry", "ttl", "method", "scheme", "user", "username", "public", "pub",
+                       "pubkey", "publickey", "host", "hostkey", "port", "index", "idx", "column", "field", "map",
+                       "event", "events", "recv", "send", "hash", "digest", "checksum", "sha", "sha1", "sha256", "md5",
+                       "fp", "bfp", "label", "prefix", "suffix", "hint", "policy", "min", "max", "header", "kind",
+                       "class", "slot", "env", "location", "store", "provider", "authorized", "authentication",
+                       "required", "opened", "closed", "new", "removed", "status", "state", "level", "agent",
+                       "forwarding", "exchange", "check", "group", "block", "lookup", "pair", "board", "stroke",
+                       "storage", "store", "list", "set", "table", "spec", "gpg", "pgp", "gnupg"})
+_HOST_KEY_EVIDENCE = ("ssh-", "ecdsa-", "sk-ssh-", "sk-ecdsa-", "AAAA", "SHA256:", "MD5:")
+_CTX_VALUE = re.compile(r"\"[^\"\n]{1,300}\"|'[^'\n]{1,300}'|[^\s\"'\\&;,<>()\[\]{}|]{1,300}")
+_CTX_SEP = re.compile(r"(\\?[\"']?\s*(?::=|=>|=|:)\s*\\?[\"']?)|([ \t]+)")
+_HAS_IP = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])|(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}")
+_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_VERSIONISH = re.compile(r"^v?\d+(?:[.:_~+-]\d+)*(?:[.~+-][A-Za-z0-9]+)*$")
+_CAMEL = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+
+
+def _name_parts(name: str) -> list[str]:
+    """`MAILGUN_KEY` → mailgun, key · `xApiKey` → x, api, key · `aws_secret_access_key` → aws, secret, access, key."""
+    out = []
+    for chunk in re.split(r"[_.\-]+", name):
+        out += [p.lower() for p in _CAMEL.findall(chunk)] or ([chunk.lower()] if chunk else [])
+    return out
+
+
+def _strength(parts: list[str]) -> int:
+    """0: no es nombre de secreto (o es nombre de un id, una ruta, un tipo…); 1: raíz débil; 2: raíz fuerte."""
+    if not parts:
+        return 0
+    pset = set(parts)
+    if pset & _ID_PARTS and not pset & {"session", "sess", "csrf", "xsrf"}:
+        return 0
+    if pset & _STRONG_PARTS or any(p in _STRONG_PAIRS for p in zip(parts, parts[1:])):
+        return 2
+    if pset & _WEAK_PARTS or any(p.endswith(("key", "token", "secret")) and len(p) > 3 for p in parts):
+        return 1
+    return 0
+
+
+_FQDN = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\.?$")
+
+
+def _looks_random(value: str) -> bool:
+    """¿Este valor parece una llave aleatoria y no evidencia ni una palabra? Para cuando el contexto ya apunta a un
+    secreto: un UUID o un hex largo SÍ lo son ahí. Nunca: una IP (también dentro), una ruta o URL, una huella o llave
+    pública, una plantilla o variable, un número, una versión, lo que no tiene letras o es una palabra."""
+    v = value.strip("\"'")
+    if not 8 <= len(v) <= 300 or any(c.isspace() for c in v):
+        return False
+    low = v.lower()
+    if low in _NOT_SECRET or v == redacted() or redacted() in v or v.startswith(("$", "%", "<", "{{", "«", "@")) \
+            or v.startswith(_HOST_KEY_EVIDENCE) or _PATHISH.match(v) or "://" in v or _HAS_IP.search(v):
+        return False
+    if _FQDN.match(v):
+        return False   # revisión L4 (B8): un nombre de dominio (`--key x7k2p9q4z.duckdns.org`) es evidencia
+    if _UUID.match(v):
+        return True
+    if _VERSIONISH.match(v) or v.isdigit():
+        return False
+    if all(p.isdigit() or (p.isalpha() and (p.islower() or p.istitle() or p.isupper()) and len(p) >= 2)
+           for p in re.split(r"[:._\-/=,]+", v) if p):
+        return False   # palabras y números con separadores: `user:42:profile`, `en_US.UTF-8`, `prod-eu-west-1`
+    lower, upper, digit = (any(c.islower() for c in v), any(c.isupper() for c in v), any(c.isdigit() for c in v))
+    other = any(not c.isalnum() for c in v)
+    if "/" in v and not (len(v) >= 20 and re.fullmatch(r"[A-Za-z0-9+/=]+", v) and entropy(v) >= 4.0):
+        return False   # una ruta relativa, una fracción, una fecha: solo un base64 largo de verdad lleva «/»
+    if re.fullmatch(r"[0-9a-fA-F]+", v):
+        return len(v) >= 16 and (digit and (lower or upper))
+    if not digit and not other:   # solo letras: una palabra, salvo que sea larga, mezclada y muy dispersa
+        return len(v) >= 20 and lower and upper and entropy(v) >= 4.0
+    if not (lower or upper):
+        return False   # sin letras (detect-secrets: `is_not_alphanumeric_string`)
+    if len(v) < 12:
+        return (lower + upper + digit + other) >= 3 and entropy(v) >= 2.8
+    return entropy(v) >= 3.0
+
+
+def _contextual(text: str) -> str:
+    """Un valor tras un nombre o una opción de secreto, si el contexto y su forma lo dicen (ver arriba)."""
+    out, pos, n = [], 0, len(text)
+    for k in _CTX_KW.finditer(text):
+        if k.start() < pos:
+            continue
+        st, en = k.start(), k.end()
+        while st > 0 and text[st - 1] in _CTX_NAMECH and k.start() - st < 60:
+            st -= 1
+        while en < n and text[en] in _CTX_NAMECH and en - st < 90:
+            en += 1
+        if st > 0 and text[st - 1] in "/\\@:":
+            continue   # parte de una ruta, de un correo o de algo ya separado por «:»
+        name = text[st:en]
+        bare = name.lstrip("-")
+        option = len(bare) < len(name)
+        if _NOT_SECRET_NAME.search(bare.rstrip(".-")):
+            continue   # revisión L4 (B8): la clave de una caché o de idempotencia es evidencia
+        strength = _strength(_name_parts(bare.rstrip(".-")))
+        if not strength:
+            continue
+        sep = _CTX_SEP.match(text, en)
+        if not sep:
+            continue
+        if sep.group(2) is not None and not option and strength < 2:
+            continue   # «session opened», «key 7EA0…» de gpg: una raíz débil suelta no es una asignación
+        vm = _CTX_VALUE.match(text, sep.end())
+        if not vm:
+            continue
+        value = vm.group(0)
+        if sep.group(2) is not None and value.startswith("-"):
+            continue   # la opción siguiente, no un valor
+        if not _looks_random(value):
+            continue
+        q = value[0] if value[:1] in "\"'" and value[-1:] == value[:1] and len(value) > 1 else ""
+        out += [text[pos:vm.start()], f"{q}{redacted()}{q}"]
+        pos = vm.end()
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+# lo que una orden pasa por la entrada estándar a una herramienta que lee de ahí una clave
+# Revisión L4: los argumentos van SEPARADOS por blancos (antes, «a{n}x» se podía repartir entre las 8 repeticiones de
+# todas las formas: retroceso exponencial); y más herramientas que leen una clave de la entrada (M10)
+_STDIN_ARG = r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[^\s|;&\"']{1,200})"
+_STDIN_READERS = (r"\bsudo\s+(?:-[A-Za-z]+\s+)*(?:-[A-Za-z]*S|--stdin)\b|--password-stdin|--passin\s+stdin|"
+                  r"-passin\s+stdin|--with-token|\bc?h?passwd\b|\bchpasswd\b|\bkinit\b|\bhtpasswd\s+-[A-Za-z]*i|"
+                  r"\bcryptsetup\b|\bsmbpasswd\s+-s\b|\bvault\s+login\s+-(?:\s|$)|\bldappasswd\b[^;&|\n]*-S\b|"
+                  r"\bwg\s+pubkey\b|\bopenssl\s+passwd\b[^;&|\n]*-stdin")
+_STDIN_SECRET = re.compile(
+    r"\b(echo|printf)\s+(?:-[enE]+\s+)?(" + _STDIN_ARG + r"(?:[ \t]+" + _STDIN_ARG + r"){0,7})[ \t]*\|\s*"
+    r"(?=[^;&|\n]{0,200}?(?:" + _STDIN_READERS + r"))")
+_HERESTR_SECRET = re.compile(
+    r"((?:" + _STDIN_READERS + r")[^;&|\n<]{0,200}<<<\s*)"
+    r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|[^\s|;&\"']{1,200})")
+
+
+_ARG = re.compile(r"\"[^\"\n]*\"|'[^'\n]*'|[^\s\"']+")
+
+
+def _stdin_secrets(text: str) -> str:
+    def one(m: re.Match) -> str:
+        args = list(_ARG.finditer(m.group(2)))
+        if m.group(1) == "printf" and len(args) > 1:
+            args = args[1:]   # el formato (`'%s\n'`) no es la clave; lo que sigue, sí
+        base, parts, last = m.start(2) - m.start(0), [], 0
+        whole = m.group(0)
+        for a in args:
+            v = a.group(0)
+            core = v.strip("\"'")
+            if not core or core.startswith("$") or core == redacted():
+                continue
+            parts += [whole[last:base + a.start()], _redact_value(v)]
+            last = base + a.end()
+        return "".join(parts) + whole[last:] if parts else whole
+    text = _STDIN_SECRET.sub(one, text)
+    return _HERESTR_SECRET.sub(lambda m: m.group(1) + (m.group(2) if m.group(2).strip("\"'").startswith("$")
+                                                       else _redact_value(m.group(2))), text)
 
 
 def _structural(text: str, decode_urls: bool = True) -> str:
@@ -376,6 +689,9 @@ def _structural(text: str, decode_urls: bool = True) -> str:
     low = text.lower()
     for marker, pat in _PREFIX_PATTERNS:   # cada patrón, solo si su marca aparece (en C, sin regex)
         if marker in text or (not marker and any(a in text for a in _AWS)):
+            text = pat.sub(red, text)
+    for marker, pat in _MORE_PREFIXES:     # L4-1: más prefijos con forma propia (gitleaks, trufflehog)
+        if marker in text:
             text = pat.sub(red, text)
     if "PRIVATE KEY" in text:
         text = _private_keys(text)
@@ -395,6 +711,12 @@ def _structural(text: str, decode_urls: bool = True) -> str:
     if "-" in text:
         text = _FLAG.sub(_keep_first, text)
     text = _assign_all(text)
+    if ("echo" in low or "printf" in low or "<<<" in text) and ("stdin" in low or "sudo" in low or "kinit" in low
+                                                                or "token" in low or "cryptsetup" in low
+                                                                or "passwd" in low or "wg " in low
+                                                                or "ldappasswd" in low or "vault" in low):
+        text = _stdin_secrets(text)   # L4-1: lo que se le pasa por la entrada a quien lee de ahí una clave
+    text = _contextual(text)          # L4-1: un nombre o una opción de secreto con un valor que parece una llave
     if decode_urls and "%" in text:   # una cabecera o un parámetro URL-codificados: se mira lo decodificado
         text = _URLENC.sub(_urlenc, text)
     return text

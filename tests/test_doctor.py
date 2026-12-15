@@ -25,7 +25,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
        "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
-       "blocks"]   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
+       "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
+       "fuse"]     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
 
 
 def _isolate():
@@ -45,7 +46,8 @@ class Host(unittest.TestCase):
     def setUp(self):
         self.d = _isolate()
         from arx import config, i18n
-        from arx.modules import baseline, canaries, doctor, guard, hardening, mac, response, selinux, sensors, service
+        from arx.modules import (baseline, canaries, doctor, fusefence, guard, hardening, mac, response, selinux,
+                                 sensors, service)
         self.doc, self.config, self.guard, self.service = doctor, config, guard, service
         self.selinux_mode, self.aa = ["disabled"], [None]  # ni el SELinux ni el AppArmor del host que corre las pruebas
         i18n.set_lang("en")  # los textos se comprueban en inglés; la traducción la cubre la prueba del catálogo
@@ -120,7 +122,9 @@ class Host(unittest.TestCase):
                 (selinux, "mode", lambda: self.selinux_mode[0]), (mac, "apparmor_profiles", lambda path=None: self.aa[0]),
                 (mac, "selinux_config", lambda path=None: (None, "targeted")),
                 (mac, "permissive_domains", lambda ptype="targeted": set()),
-                (hardening, "score", lambda items=None: dict(self.hardening))]:
+                (hardening, "score", lambda items=None: dict(self.hardening)),
+                # L4-7: ni la configuración de FUSE ni los montajes del host que corre las pruebas
+                (fusefence, "conf_allows_other", lambda paths=None: None), (fusefence, "untrusted_mounts", lambda: ())]:
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
