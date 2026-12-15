@@ -155,6 +155,10 @@ class Permissions(unittest.TestCase):
         self.assertIn("workflow_dispatch:", escrow)
         self.assertNotIn("push:", escrow)
         self.assertIn("retention-days: 1", escrow)
+        # S-N5: quien aprueba el environment ve a quién se cifra P1 (la huella está en el nombre del job), y el
+        # script comprueba que la llave pública dada es de esa huella
+        self.assertIn('name: "escrow the legacy key to ${{ inputs.recipient_fpr }}"', escrow)
+        self.assertIn("GITHUB_STEP_SUMMARY", escrow)
 
 
 class Pinning(unittest.TestCase):

@@ -22,6 +22,9 @@ permissions:
 
 jobs:
   escrow:
+    # S-N5: la aprobación del environment no enseña los inputs; el nombre del job sí: quien aprueba ve a qué huella se
+    # cifra P1 (escrow-legacy.sh comprueba que la llave dada es de esa huella)
+    name: "escrow the legacy key to ${{ inputs.recipient_fpr }}"
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -34,7 +37,9 @@ jobs:
           LEGACY_SECRET: ${{ secrets.ARX_REPO_SIGNING_KEY }}
           RECIPIENT_FPR: ${{ inputs.recipient_fpr }}
           RECIPIENT_KEY: ${{ inputs.recipient_key }}
-        run: tools/repo-key/escrow-legacy.sh "$RUNNER_TEMP/escrow"
+        run: |
+          echo "Legacy key escrowed to: \`$RECIPIENT_FPR\`" >> "$GITHUB_STEP_SUMMARY"
+          tools/repo-key/escrow-legacy.sh "$RUNNER_TEMP/escrow"
       - name: Keep it for one day (download it and store it offline)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
