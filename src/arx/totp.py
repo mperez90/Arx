@@ -31,7 +31,9 @@ def _code(key: bytes, counter: int, digits: int = DIGITS) -> str:
 def counter_for(code: str, secret: str, now: float | None = None) -> int | None:
     """El contador con el que casa el código (±1 paso de reloj), o None. Quien lo llama recuerda el
     último usado: un código visto en el historial del chat no debe servir dos veces."""
-    if not (isinstance(code, str) and code.isdigit() and len(code) == DIGITS):
+    # revisión 0.1.2 (C1): solo dígitos ASCII. `isdigit()` daba por buenos «１２３４５６» o «١٢٣٤٥٦», y después
+    # `compare_digest` lanzaba TypeError: el fallo no se contaba en ninguna parte
+    if not (isinstance(code, str) and len(code) == DIGITS and code.isascii() and code.isdigit()):
         return None
     try:
         key = base64.b32decode(secret)

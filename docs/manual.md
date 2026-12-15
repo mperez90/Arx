@@ -574,7 +574,7 @@ by step for someone who has never used Telegram.
   balancer, a proxy, a health check; one handshake is not enough), or from a network you list with
   `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, is only reported. What only has SYN
   evidence is never sent out: not to AbuseIPDB, not to CrowdSec, not in `arx forensics --indicators`.
-- **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-one-older-exception).
+- **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-accounts).
 
 **Step 8: improvement program** (optional, default no). Section 12.
 
@@ -856,6 +856,7 @@ sudo arx status --json     # the same, for scripts
   process watch  netlink · exec identity: full
   capture stats  1520 captured · 0 dropped · 0 overflow(s)
   sensitive files full
+  guard health   ok · 5 live sensor(s) watched · 12.4 GB free for its state
   alerts         telegram
   vaccines       0 applied
   improvement    not joined (arx telemetry)
@@ -878,6 +879,7 @@ sudo arx status --json     # the same, for scripts
 | `mode` | `observe (the unequivocal is still contained)`, `protect (--enforce)`, `observe only` (nothing automatic, from `"observe_only": true`) or `has not run yet` |
 | `process watch`, `capture stats` | the kernel process watcher and short-lived process capture. `dropped` or `overflow` above 0 mean events were lost |
 | `sensitive files` | the fanotify watch on shadow, keys and credentials: `full`, `partial`, `degraded` or `unavailable` |
+| `guard health` | the guard's own health: the live sensors it watches, detectors or sweeps that fail, and the room left for its state (see [11.8](#118-arx-doctor-is-arx-really-protecting-this-server)) |
 | `alerts` | configured channels |
 | `improvement` | whether this server joined the improvement program |
 | `observation` | services whose behavior is being learned, and services already watched |
@@ -1349,7 +1351,30 @@ right permission, its security key and a fresh code from its authenticator app.
   any app that follows RFC 6238.
   - When the account is created, Arx shows a QR code (with `qrencode` installed) or the key in groups of four to type
     by hand. The account only becomes active after you type one valid code.
-  - Each code works once. After 5 wrong codes, that account accepts none for 15 minutes, and Arx sends an alert.
+  - Each code works once. Wrong codes (and wrong security keys) count **per channel**: the terminal, Telegram, the
+    console and each `arx remote` device have their own count, so wrong tries on one never lock the others. Three
+    free tries, then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15). A remote channel that reaches 100
+    failures in 30 days closes for that account until `sudo arx account reopen <name> <channel>`; the terminal never
+    closes. Arx tells you when a wait starts and when a channel closes.
+- **Keys (recommended).** The authenticator's secret is on the server, so root can compute the codes. A **key** is
+  better: an SSH key or, best, a FIDO2 hardware key, whose secret never reaches the server.
+  `sudo arx account key add` asks for the public half (the line of your `.pub` file) and for a signature that proves
+  you hold it. From then on, what is critical for that account (opening self-protection, the configuration,
+  managing accounts, removing or downgrading Arx) asks for the security key and a **signature over a one-time
+  challenge** instead of the code: Arx prints the command (`printf %s '…' | ssh-keygen -Y sign -n arx -f …`) to run on
+  your own computer, and you paste the signature. If your SSH agent holds a FIDO2 hardware key of that account, it
+  signs by itself after a touch (through `sudo`, keep the agent: `sudo --preserve-env=SSH_AUTH_SOCK arx …`). Arx never
+  asks an agent to sign with a software key: an agent forwarded to the server would let its root sign too, so with a
+  software key you always paste the signature. `--pin` with a key made with `-O verify-required` makes every
+  signature carry its PIN. Enroll a second key as a spare; `arx account key` lists them. Recovering an account with
+  its words removes its keys.
+- **A key for everyone (optional).** `sudo arx config set accounts.require_key true` makes what is critical ask for a
+  key's signature from every account: one without a key can do nothing critical until it enrolls one. It hardens, so
+  turning it on asks nothing, but it is refused while an account that can do something critical has no key. While
+  it is on, `arx status` warns about any account with no key, or with a single key and only its words to get back
+  in. An account with no key (for example, one created later) can still enroll its first key with its 6-digit code
+  (`sudo arx account key add`); with that key it can do the rest, including turning `require_key` off (an account
+  with configure).
 - **12 recovery words.** They come from the BIP-39 list, as in a bitcoin wallet, in English or Spanish, and include a
   checksum that catches most copying mistakes.
   - They are shown **once**. Write them on paper and keep them off the server.
@@ -1389,10 +1414,38 @@ The permission groups:
   on a baseline that is already sealed (learning again absorbs whatever changed, so it counts as accepting it).
 
 **Where the key is asked, and where only the code.** At the terminal and over `arx remote`, a critical action asks for the
-account's key and a fresh code. In Telegram and the web console it asks for the account's code only, together with
-that chat or console session, because the security key never travels through a chat. What only hardens asks
-nothing at the terminal; over `arx remote` and Telegram it asks for the account's code. The protection process applies
-the same lock as the terminal: five wrong attempts and that account cannot try again for 15 minutes.
+account's key and a fresh code (or, for an account with a key, the security key and a signature). In Telegram and
+the web console the security key never travels: what loosens is only **asked** there, and done when someone confirms
+it from somewhere else (below). What only hardens asks nothing at the terminal; over `arx remote` and Telegram it asks
+for the account's code.
+
+**Who checks.** Where Arx's protection process (`arx-gate`) runs, it is the one that checks every key, code and
+signature, against the accounts it holds in memory. What is written by hand into `/etc/arx` authorizes nothing and
+revokes nothing: an account added there does not open anything, and one deleted there keeps working. Each change made
+with an account (`arx account …`) is passed on to it by the command, and it takes only what that account may change.
+A change to the accounts, the configuration, the mode or the maintenance pause with no account behind it is a
+**critical** alert, and Arx ignores a pause or an "observe" mode nobody with an account set. If you did edit a file by
+hand, `sudo arx protect adopt` shows what changed and, with your account, makes it yours (a change to the accounts
+asks, in addition, for an account with the `accounts` permission).
+
+What the gate gives back for a good credential is a one-time pass, held only in its memory: good for 120 seconds, for
+that one process and for that one action (with a key, the action that was signed). The gate does not leave while
+accounts govern this server, even if its other duties are switched off. If it stops answering after having been in
+charge, every command that loosens refuses ("Arx's gate is not answering…") instead of falling back to the files, a
+new pause or "observe" mode is ignored until it is back, and Arx raises an alert. If it is restarted and comes back
+with different accounts than it held, that is a **critical** alert, and the witnesses see it too (section 11.9);
+from then on Arx does not stop for that gate's windows (`arx protect unlock` says so) until the guardian restarts or
+an account with the `accounts` permission vouches for the gate: `sudo arx protect trust` (its key, and its signature
+if it has one; every channel is told). That is the step after recreating lost accounts and restarting the gate. A
+restart of the gate while the guardian keeps running, even with the same accounts, is a high alert. On the first
+start after upgrading to this version, Arx lists the accounts the gate took from `/etc/arx`: if one is not yours,
+remove it.
+
+**Memory.** Every key is checked with scrypt at 128 MiB per try (the OWASP minimum), in the gate, which systemd keeps
+out of the OOM killer's way (`OOMScoreAdjust=-1000`). Give a server with accounts at least **1 GB of RAM**: on a
+512 MB VPS each check pushes the OOM killer towards other processes, `sshd` included. A gate unit you customised by
+hand keeps its own `MemoryMax` and `TasksMax`; the gate checks as many keys at a time as its `MemoryMax` allows
+(one with 256M, two with the default 512M) and serves as many clients as its `TasksMax` allows.
 
 **Commands**
 
@@ -1406,19 +1459,42 @@ sudo arx account perms luis read,maintain,decide   # change a subadmin's permiss
 sudo arx account remove luis                       # remove an account below yours
 sudo arx account passwd                            # change your key
 sudo arx account recover <name>                    # with the 12 words and root on the server
-sudo arx account channel telegram ana              # the Telegram chat acts as Ana (by default, the superadmin)
+sudo arx account channel telegram tg-ops           # the Telegram chat acts as tg-ops (a dedicated subadmin)
 sudo arx account channel console                   # which account the web console acts as
+sudo arx account reopen ana telegram               # reopen a channel closed for Ana after too many failed attempts
+sudo arx account key add --label laptop            # enroll a key (SSH or FIDO2): what is critical then asks for its signature
+sudo arx account key                               # the keys of every account (only their public halves)
+sudo arx account key remove <id>                   # remove one of your keys
 ```
 
 Whoever invites never chooses the other person's key: the person chooses it with `enroll`. The one who invites does
 see the enrollment code, so hand it over privately. Every channel is told when an account completes its enrollment;
 if that person did not do it, remove the account and invite again.
 
-**Telegram and the web console act as one account.** Each channel speaks as one account, by default the
-superadmin; `arx account channel telegram|console <name>` (with `configure`) changes it. The 6-digit codes
-the chat asks for are that account's codes, and the chat can only do what that account may: a subadmin with
-`read` can ask how things are, but `/unlock` answers "the account luis has no «decide» permission" and
-nothing is spent. If the account is removed, the channel goes back to the superadmin.
+**Telegram and the web console act as one account of their own.** A channel with no account linked to it only reads
+and hardens. To decide from it, give it a **dedicated subadmin** with just the permissions it needs, and link it:
+
+```bash
+sudo arx account invite telegram-ops --role subadmin --perms read,operate,decide
+sudo arx account channel telegram telegram-ops         # with configure
+```
+
+The superadmin and the admins cannot be linked to a channel: their codes are never typed into a chat. The 6-digit
+codes the chat asks for are that account's codes, and the chat can only do what that account may: `/unlock` from an
+account without `decide` answers "the account … has no «decide» permission" and nothing is spent. If the account is
+removed, the channel goes back to reading and hardening.
+
+**What loosens from a channel is a request.** `/unlock`, `/accept`, `/mode observe`, `/pause`, `/mute`, `/authorize`
+(unless all the pending action does is block an IP or a new port, or remove SUID/SGID/capabilities from a new file),
+the buttons that undo, accept, lift or authorize, and the console's Undo, Authorize, Lift and Mute are not done right
+away: Arx notes the request, tells every channel, and does it when someone with that permission **confirms it from
+somewhere else** within 10 minutes: on the server with `sudo arx confirm <id>` (or `sudo arx confirm` to see what is
+waiting), over `arx remote`, or from the other channel (the button on the alert, `/confirm <id> <code>` in Telegram,
+Confirm in the console, each with the code of the account linked to that channel). The channel that asked cannot
+confirm itself. What is shown and done when confirming is the action this server noted, never a text a console sends.
+Whoever takes over the chat and sees one code can ask, but needs a second way in for it to happen. What hardens is
+still one tap. To go back to "the channel's code is enough": `sudo arx config set channels.loosen code` (an account
+with configure; it is a step down, and it only counts once the gate has seen an account set it).
 
 **What the AI may do for you: exactly what you may, never more.** When you write to the AI in the chat,
 it knows which account is asking, with what role and permissions. The chat itself never acts: when
@@ -1497,6 +1573,8 @@ freezing what you do:
 sudo arx pause 2h --reason "nginx upgrade"   # 5 minutes to 4 hours
 sudo arx pause                               # is Arx paused, until when, and by whom?
 sudo arx resume                              # end it now
+sudo arx confirm                             # what was asked from Telegram or the console and waits for you
+sudo arx confirm <id>                        # confirm it with your account (or  --discard)
 ```
 
 During the pause, Arx:
@@ -1557,7 +1635,21 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "/var/log/… was deleted / emptied (no rotation)" (high) | Alerted | Someone is wiping traces: keep the evidence (`arx forensics`) before anything else |
 | "The system journal … was deleted" or "N of M archived journal files … were deleted at once" (high) | Alerted. journald's own rotation and pruning of the oldest files are not | The same: keep the evidence first |
 | "journald no longer keeps the logs on disk (Storage=none)" (high) | Alerted: a reboot would erase the journal | Put `Storage=` back (or remove the drop-in that set it); if it was you, `sudo arx accept <id>` |
-| "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a web shell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
+| "… went from account X to root with no reason the system gives" (critical) (since 0.1.2) | Froze that process at the instant the kernel reported the change (under a millisecond), what it launched and its scope, also without `--enforce`; the account's story counts it as X's (it does not become "root's"), so with one more sign X is contained | A local exploit: treat the server as compromised (`arx explain <id>`). `sudo arx undo <id>` releases it |
+| "… asked to become root with setuid()…" or "… took group shadow/disk/docker…" (critical) (since 0.1.2) | The kernel refused it (from a service or a session that does not administer) and Arx stopped the process. A program whose file capability was learned in the baseline (SSSD's `selinux_child`) is let through and only recorded | A program with a capability it should not have (`getcap -r /`): remove it with `setcap -r` |
+| "… ran sudo with --chroot (-R) without being an administrator" (critical) (since 0.1.2) | Froze that sudo and what it launched | The CVE-2025-32463 exploit: update sudo to 1.9.17p1 or later |
+| "… gave root to an account and it is a set-uid program that no package installed …" (high) (since 0.1.2) | Alerted, nothing stopped: a set-uid root program outside the system folders (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) that only root can change is let through and checked against its package | Yours: `sudo arx accept <id>`. If you did not install it, someone with root planted a backdoor |
+| "… opened the memory of sshd/sudo/ssh-agent…" or "… attached to …" (critical from a service whose program is in no package or runs from a temp path; high from a packaged service or a session that does not administer; info from an administrator's session; medium from an account not yet checked) (since 0.1.2) | Critical: suspended the reader (ended it instead if it left its victim stopped, so sshd keeps serving). High (an EDR, KernelCare, CRIU): alert only. The kernel refuses it only with `kernel.strict: true` | Someone stealing passwords or keys from memory: find how they got root. A tool of yours: `sudo arx accept <id>` |
+| "… connected to the SSH agent of …" (high; critical from a service whose program is in no package or runs from a temp path; info from an administrator's session) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from /tmp or /dev/shm. With `kernel.strict: true` the kernel refuses it to a session that does not administer | Someone used a forwarded agent to reach your other servers: check where those keys are trusted |
+| "… opened a mounted disk for writing", "… changed the partitions of a mounted disk with BLKPG" or "… opened the pass-through device of a mounted disk" (high; critical from a service whose program is in no package or runs from a temp path; low for disk tools and package transactions) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from a temp path. With `kernel.strict: true` the kernel refuses it before the first byte to a session that does not administer | A wiper: keep the evidence and rebuild. grub-install from an update or an administrator resizing a disk: nothing stopped |
+| "… deleted N files in M directories in 20 s while writing little or nothing" or "… overwrote system files with random data or zeros, or emptied them" (critical; high from root or a service; medium from an account not yet checked; info from an administrator's session) (since 0.1.2) | Critical: froze it, what it launched and its scope, also without `--enforce`. That is a session that does not administer, or root or a service when something else backs it up: a bait touched, a program from /tmp, /dev/shm or one anyone can change, or system files destroyed at the same time (a program of no package only counts for a normal account's session: restic or rclone run by root do not). Root or a service alone (rsnapshot, `doveadm expunge`, Puppet purge): alert only. Counted per process and also per session, person and account (`xargs -n39 rm` does not escape). Deleting your own project with `rm -rf` does not count, nor shared folders (Samba, NFS, group-writable), git objects under /etc (etckeeper), LUKS keys or systemd credentials | A wiper: restore from backup. A backup tool pruning its repository: `sudo arx accept <id>` (it accepts that program on that folder, never `rm` or `find` in general) |
+| "… stopped or disabled N services in a minute" (high) (since 0.1.2) | Alerted, with the script that did it (a glob such as `'*.service'` counts what it reaches; `isolate rescue.target` or `emergency` counts as stopping everything; going through `service`, `xargs` or `bash -c` does not excuse it) | Not yours: malware prepares to destroy or encrypt this way |
+| "… set the dates of … by hand (touch -r/-d)" (medium), or "its dates were forged" added to another alert (one level up, at most high) when touch was seen on that same file (since 0.1.2) | Alerted. A new file merely modified before it was created (copied with `tar`, `rsync -a`, `cp -p`) gets one line of text, nothing more | A planted file hiding among its neighbours: look at what else that account did |
+| "something is mounted over /proc/N" (critical) or "/proc now hides the processes of other accounts" (high) (since 0.1.2) | Alerted | Keep the evidence, then `umount` it: someone with root is hiding a process |
+| "a BPF program … from a session of X, who does not administer" (critical if refused) (since 0.1.2) | The kernel refused it; what the program calls is checked at once | An eBPF rootkit being installed: treat the server as compromised |
+| "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
+| "… uses io_uring and is not from a package" (medium) (since 0.1.2) | Alerted | Yours (a database, an agent): `sudo arx accept <id>` |
+| "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a webshell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
 | "This instance answers metadata requests without a session token (IMDSv1)" (medium) | Nothing: it is a setting of the cloud instance. Only said when the answer comes from AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack or Linode answer without a token by design | Require IMDSv2 with the `aws ec2 modify-instance-metadata-options` command in the alert |
 | "… connects to IP:port every N s or so" (medium; high if nobody resolved that IP by DNS, it has a bad reputation, or the calls rotate among several bare IPs) | Nothing on its own: a regular call home is a command-and-control step in that account's story. A container's DNS is not seen (it goes through FORWARD), so its beacons are never "a bare IP" (medium) and never rotate; CDN addresses never rotate either. A beacon to a bare IP is never learned in silence, not even while learning. If the server takes part in the Arx network, a beacon to a bare IP can become a report that other hosts corroborate (never from a container or to a CDN). Not seen: a jitter of 70-90 %, a beacon that also rotates its port or its DNS names, and a single persistent connection | An agent of yours: `sudo arx accept <id>` (it accepts that account, that destination, by its domain when it has one, and that port; not every destination on that port). Otherwise find the process (`arx explain <id>`) |
 | "Account … asked for N different names under domain in 5 min" (high: encoded names or TXT/NULL; medium: mostly NXDOMAIN) | Recorded it in that account's story (a DNS tunnel cannot be cut without cutting DNS). The local resolver and the mail server are watched too, only for encoded names (mail to x@<data>.evil.com makes the mail server resolve that domain); an encoded or TXT tunnel is never learned in silence | Find what runs as that account; a legitimate tool: `sudo arx accept <id>` |
@@ -1724,10 +1816,9 @@ Enter keeps the current key. Answer **n** only if you lost your phone or the app
 shows a new key, and the old one stops working.
 
 **With Arx accounts (every install from 0.1.0 on), there is no separate key for the chat.** The chat acts as
-one account, by default the superadmin, and the `<code>` is the code that account's authenticator already
-shows (the one you added in step 2 of `arx setup`). The chat can do only what that account may. To make the
-chat act as someone else: `sudo arx account channel telegram <account>` (section 7.12). The key described
-above is only for servers that still use the authorization word.
+the dedicated subadmin account you link to it (`sudo arx account channel telegram <account>`, section 7.12), and
+the `<code>` is the code that account's authenticator shows. Until you link one, the chat only reads and hardens.
+The key described above is only for servers that still use the authorization word.
 
 Then come the webhook and the severity questions (section 5.1). Finish `arx setup`.
 
@@ -1775,6 +1866,8 @@ Secrets (tokens, keys, passwords) are redacted from every message.
   new port, or remove SUID/SGID/capabilities from a new file: restoring a file from the vault, locking an account,
   killing or freezing a process can undo a change you just made (a key you removed, a sudo rule you tightened) or
   lock you out, so whoever steals your chat cannot do it with one tap.
+- With Arx accounts, a button that loosens becomes, once your code is checked, a **request** that someone confirms
+  from somewhere else (section 7.12, "What loosens from a channel is a request").
 - **⛔ Block the source** IP (with expiry, never your management IP) · **👍 Well done** (it was right to act: it
   counts for the precision of the AI operator). These **harden**: they run at once.
 
@@ -1838,7 +1931,9 @@ Silenced alerts are not sent later. To hold them and get them together instead, 
 (section 9.9).
 
 **`/authorize <id> <code>`** (`/autorizar`): carry out a Tier 2 action from `/pending`, exactly as
-`sudo arx authorize <id>` on the server, but with your account's one-time code instead of its key.
+`sudo arx authorize <id>` on the server, but with your account's one-time code instead of its key. With Arx accounts
+it is a request (below), unless all the action does is block an IP or a new port, or remove SUID/SGID/capabilities
+from a new file.
 
 ```
 /authorize a904ad 492817
@@ -1868,22 +1963,38 @@ containing what is unequivocal, does not act on what is only new, and resumes on
 
 **`/resume`** (`/reanudar`): end the pause now. It only hardens, so it needs no code.
 
+**`/confirm <id> <code>`** (`/confirmar`): confirm here what was asked from the web console (section 11.15), with
+the code of the chat's account and its permission for that action. What it does is what this server noted for that
+request.
+
 **`/help`** (`/ayuda`, also `/start`): the list of commands.
 
 **Which account acts.** With Arx accounts, everything the chat does is done as the account it is bound to
-(by default the superadmin; section 7.12): its codes, its permissions, and its name in the sealed log
+(a dedicated subadmin; with none, the chat only reads and hardens; section 7.12): its codes, its permissions, and its
+name in the sealed log
 (`telegram:<account>`). Reading (`/status`, `/findings`, questions to the AI) needs `read`; hardening
 (`/mode protect`, the buttons that keep or block) needs `operate`; loosening (`/authorize`, `/accept`,
 `/unlock`, `/mode observe`) needs `decide`; `/pause` needs `maintain`. The permission is checked before
 the code, so a refused command never spends your code.
 
+**With Arx accounts, what loosens is a request.** `/unlock`, `/accept`, `/mode observe`, `/pause`, `/mute` and
+`/authorize` (except an action that only blocks or removes privileges, above) do not act at once: the bot answers
+with the request's id, every channel is told, and it is done when someone with that permission confirms it from
+somewhere else within 10 minutes (`sudo arx confirm <id>` on the server, over `arx remote`, or Confirm in the
+console). The chat that asked cannot confirm itself. Section 7.12 explains why and how to go back to "the code is
+enough".
+
 **About the codes:**
 
 - A code is valid for its 30 seconds (and one step either side, for small clock differences).
 - **Each code works only once.** If you need to do two things, wait for the next code.
-- After **5 wrong codes**, the bot accepts none for **15 minutes**.
+- Wrong codes count per account and per channel: the chat's count never locks the terminal, the console or
+  `arx remote`. The first 3 in a row cost nothing; after that each one doubles the wait (30 s, 1, 2, 4 min… up to
+  15). After 100 wrong codes in 30 days the chat closes for that account until
+  `sudo arx account reopen <account> telegram`.
 - A wrong code does nothing: "Wrong or already used code. Nothing was done." (with accounts: "Nothing was
-  done: wrong or already used code.").
+  done: wrong or already used code."). With accounts, a code that was right but already used says so ("that code was
+  already used: wait for the next one…") and does not count as a failure.
 - If every code fails, check that your phone's clock is set automatically.
 
 Every command that changes something is recorded on the server (`telegram_command` in the incident
@@ -1999,7 +2110,7 @@ sends its persistence to quarantine or back from the vault, **cuts its command-a
 addresses the account spoke to, and the IP addresses its own scripts name, blocked on the way out for 7 days; never one
 another account also uses, DNS or NTP), sends **everything it left** in `/tmp`, `/var/tmp` and `/dev/shm` to quarantine
 (even what never ran), with its crontab and `at` jobs, and turns off its linger. If something of the account runs again
-afterwards (you unlocked it and the attacker came back, a web shell exploited again), it is contained again. Then it
+afterwards (you unlocked it and the attacker came back, a webshell exploited again), it is contained again. Then it
 records one critical incident with the undo commands:
 `sudo arx unlock <account>`, `sudo arx restore`, `sudo arx undo`. A service account (`www-data`) isn't locked, since
 that would stop the service: its processes involved are ended. Root is never the account contained; an administrator's
@@ -2199,6 +2310,70 @@ be undone without a reboot:
   next boot: no kernel rootkit, and no new driver either. Put it in a unit that runs after `systemd-modules-load`.
 - **The bpf LSM (`bpf` in the kernel's `lsm=` list):** what lets Arx brake in the kernel what it stopped for
   ransomware and refuse to be killed without your account. Debian 13 and Rocky 9 ship with it on; Ubuntu does not.
+
+### 10.6 The kernel cover: escalation, memory, wipers (since 0.1.2)
+
+Arx already listened to the kernel's process connector for every program started; now it also listens to every change
+of account (`setuid`, a set-uid program, or the kernel bug an exploit uses) and knows **why** each process is root: a
+set-uid program of a package (sudo, su, pkexec, passwd…) or one learned in the baseline, a parent that was root, a
+service that goes back to the root it already had, or started before Arx. A change to root with none of those reasons
+is a local exploit: the process is stopped in under a millisecond and frozen with what it launched, and the intrusion
+story keeps it as the account it came from. A root process in the session of someone who does not administer that the
+kernel never reported (credentials written in memory) is found every minute. A set-uid root program outside the system
+folders (Oracle, SAP, PBS in /opt) that only root can change is a reason too, checked against its package afterwards:
+if no package installed it, you get a high alert and nothing is stopped.
+
+**What the kernel refuses and what it only records.** With the bpf LSM (section 10.5) and `kernel.guard: enforce` (the
+default):
+
+| | Session of someone who does not administer | Service (no login session) | Administrator's session |
+|---|---|---|---|
+| Becoming root with an abused capability (`setuid`) | **Refused** and stopped | **Refused** and stopped | Recorded (info) |
+| Taking a sensitive group (0, disk, docker, shadow, sudo, wheel, adm) with `setgid`/`setgroups`, from the host's user namespace | **Refused** and stopped | Recorded | Recorded (info) |
+| Loading a BPF program (modguard) | **Refused** | Recorded | Recorded |
+| Opening the memory of sshd, sudo or a key agent | Recorded (high) | Recorded (high if its program is from a package; critical, and the reader is suspended, if not) | Recorded (info) |
+| Writing a mounted disk, BLKPG, its pass-through device | Recorded (high) | Recorded; stopped only from a temp path or a program in no package | Recorded (info) |
+| Connecting to another person's SSH agent | Recorded (high) | Recorded; stopped only from a temp path or a program in no package | Recorded (info) |
+| Creating a user namespace | Recorded per account (it explains an escalation that follows) | Recorded | Recorded |
+
+Groups inside a container with its own user namespace (LXC, Incus, Proxmox CTs, Podman or Docker rootless) are never
+looked at, and changing to an ordinary group (mpm-itk switching vhosts, SSSD's `krb5_child`) is not either. A package
+transaction (the real dpkg/rpm/apt/dnf binaries, by inode) is low whoever runs it and is never stopped.
+`sudo arx config set kernel.strict true` also refuses the memory, disk and agent rows to sessions that do not
+administer. A program with `cap_setuid`/`cap_setgid` learned in the baseline, or installed by a package and still the
+file it installed (SSSD's `selinux_child` since 2.10, also when installed later), is let through: the gate checks the
+capability on the file itself, the kernel recognises the file by its inode, and after each package transaction the new
+inode is in within a second. On a kernel without `bpf_get_current_task_btf` (before 5.11) the hooks load without the
+login session and only record; if the verifier refuses the exemption, the credential hooks load without it and still
+refuse. `arx protect modules status` says per hook what refuses and what only records.
+
+**Who counts as administering.** Each account is checked by itself (uid 0, the admin groups, sudo rights; with the
+identity track also pam_wheel, doas and LDAP groups); "does not administer" means the check said no, and an account
+that cannot be checked is unknown. A session that became root with an authenticated `su`, `doas`, `pkexec` (with a
+program to run) or the command a `sudo` was asked for counts as an administrator's session, before anything else:
+Debian without sudo is administered with `su -`. A copy of su, a process that escalated without reason or a PAM helper
+that sudo launches before authorising never promotes a session. An unknown account is unknown only inside its own
+session (its user-<uid>.slice); a service that writes a login uid is still a service. Unknown accounts are never
+refused anything by the kernel, and their alerts are medium unless something else backs them up.
+
+**Emergency exit.** If the kernel refuses something legitimate, open the window with an Arx account and loosen it:
+`sudo arx protect modules unlock`, then `sudo arx config set kernel.guard observe` (it records everything and refuses
+nothing) or `off`. Editing config.json as root does not loosen it: the gate keeps the stricter mode and reports the
+attempt. `sudo arx config set kernel.strict false` goes the same way.
+
+Every hour, ~50 programs and libraries an intruder trojanizes (sshd, sudo, su, login, bash, ps, ls, ss, cron, systemd,
+PAM, libc, libssl, liblzma, libkeyutils…) are checked again against their package's digest, without cache.
+
+`arx proposals` adds, only after 14 days of watching (30 to close user namespaces altogether) and only if nothing used
+them: `kernel.io_uring_disabled` (never with PostgreSQL 18 set to `io_method = io_uring`), closing user namespaces to
+normal accounts (never while a unit, also a user unit, has `PrivateUsers=` or `DynamicUser=`), and
+`AllowAgentForwarding no` in sshd.
+
+**What it does not cover.** Someone who is already root has other ways into memory (`/proc/kcore`, the swap, a BPF
+program from a service) and can stop Arx's view of a process with its own kernel code; that is what lockdown and
+`kernel.modules_disabled` (section 10.5) close. A wiper that deletes slowly (fewer than 40 files in 20 s) or only its
+own account's data is not this rule's: the backups are. Programs with a capability learned in the baseline are trusted
+as they are.
 
 ## 11. Tools
 
@@ -2437,7 +2612,7 @@ SSH change is never offered if it could lock you out.
 
 **Landlock (0.1.2).** For each service that listens on the network and that Arx has observed long enough, Arx
 proposes `landlock:<unit>`: the kernel confines that service to what it was seen doing (run only its own programs,
-write only in its own directories, listen and connect only on its learned ports from Linux 6.7). A web shell or an
+write only in its own directories, listen and connect only on its learned ports from Linux 6.7). A webshell or an
 exploit inside it can no longer run a dropped binary, write outside its data or open a reverse shell, nor start a
 shell unless the service itself uses one (PHP's `mail()` always runs `/bin/sh`: the proposal then says so). Too broad
 places are never granted (`access_log /dev/stdout` does not give all of `/dev`). Reads are not limited. It applies
@@ -2525,7 +2700,7 @@ version (`repo_keys`). Each problem comes with the one command that fixes it. Ex
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
 **The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung, a detector that
-failed three sweeps in a row (`detector_failed`, high; closed after a few good sweeps, not at the first one), whole
+failed in three of the last six sweeps (`detector_failed`, high; closed after a few good sweeps, not at the first one), whole
 sweeps failing, and the room left where Arx keeps its state. `arx status` shows the same in its `guard health` line.
 Five live sensors have a heartbeat and are restarted by the guard when they die, hang or lose their kernel
 subscription: the exec watch, the DNS watch, the new-listener watch, the new-connection watch and the SSH log
@@ -2670,9 +2845,13 @@ the full disk): if the service restarts it picks it up again, and the `arx` comm
 memory-only state files go there; anything else found there is discarded and reported). Filling the disk does not
 switch off containment: an account is still locked, with its record written first to `/run/arx` and to disk as soon as
 there is room. Because that lock outlives a reboot and the copy in `/run` does not, at start Arx reports any account
-locked the way it locks accounts but without a record, with the command to open it. A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as
-`<file>.corrupt-<date>`, goes back to the previous copy (`.bak`, kept for the baseline, the active blocks, the
-findings, the accounts and the configuration) and tells you (`state_corrupt`, high).
+locked the way it locks accounts but without a record, with the command to open it.
+
+A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as `<file>.corrupt-<date>`, goes
+back to the previous copy (`.bak`, kept for the baseline, the active blocks, the findings and the configuration) and
+tells you (`state_corrupt`, high). The accounts file is the exception: its copy could bring back a removed account or a
+revoked key, so Arx sets it aside, authorizes nothing and tells you (critical) the date of the copy, what restoring it
+would change and how to put it back if it is right.
 
 ### 11.11 `arx gate`: stop it before it runs
 
@@ -2898,21 +3077,50 @@ sudo arx console init                        # service on port 8445 (beats) + th
 sudo arx console pair                        # a one-time code (15 min) and the command for the server
 sudo arx console sessions [--revoke ID | --revoke-all]
 sudo arx console code --reset                # a new login code (closes every session)
+sudo arx console passkey                     # a one-time code to add a passkey from your browser (--list, --remove N)
+sudo arx console password                    # the console key: with the 6-digit code, the other way in
 ```
 
 On each server: `sudo arx witness add https://console:8445 --pin <sha256> --code <code>` (it is recognised as a
 console by itself). Then open the screen from your computer through an SSH tunnel:
 
 ```bash
-ssh -L 8446:127.0.0.1:8446 console-host      # and open http://127.0.0.1:8446
+ssh -L 8446:127.0.0.1:8446 console-host      # and open http://localhost:8446 (by name: passkeys need it)
 ```
 
 The screen **only listens on 127.0.0.1**. Behind a reverse proxy with TLS: `arx console init --host
-console.example.com --behind-tls` (the cookie becomes `Secure`, that name is allowed).
+console.example.com --behind-tls` (the cookie becomes `Secure`, that name is allowed). The proxy, on the same host,
+must pass three headers: the real name in `Host` (passkeys are tied to it), `X-Forwarded-Proto: https` (a request by
+that name without it is refused) and `X-Forwarded-For` (failed tries count per visitor, not for everyone at once):
 
-**Getting in.** The screen's own TOTP code (each code works once; 5 wrong codes lock everyone out for 15 minutes
-and Arx alerts if this host has channels), then a device cookie (HttpOnly, SameSite=Strict; on disk only its
-hash; 12 h without use, 7 days at most). Every change needs the session's CSRF token, JSON and an allowed Origin
+```
+# Caddy (it passes all three by itself)
+console.example.com {
+    reverse_proxy 127.0.0.1:8446
+}
+
+# nginx, inside the server { listen 443 ssl; server_name console.example.com; … } block
+location / {
+    proxy_pass http://127.0.0.1:8446;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+}
+```
+
+A proxy that sends `Host: 127.0.0.1` breaks passkeys (the login screen says so); with `--behind-tls` nothing counts
+as the SSH tunnel, so such a proxy does not get anyone past the limits. A refused name answers 421 with a hint.
+
+**Getting in.** Never with the 6-digit code alone. Either a **passkey** (your phone, your computer's keychain or a
+FIDO2 key, with its PIN, fingerprint or face): on the console host run `sudo arx console passkey`, open the screen
+by name and choose «Add a passkey» with the one-time code it prints; or the **console key** together with the
+screen's 6-digit code (`sudo arx console password` sets it). The screen stores only the passkey's public half.
+Failed tries count per client address (per /64 for IPv6), with a wait that doubles each time, so one visitor's wrong
+tries do not lock you out; past a global limit, logins from outside pause for a while, never through the SSH tunnel.
+The key-and-code way in closes after 100 failures in 30 days (a passkey still works, and a new key reopens it) and
+Arx alerts if this host has channels. Every key is checked with scrypt at 128 MiB, one at a time. A console from before this version has only the code: it shows how
+to add one of the two. Then a device cookie (HttpOnly, SameSite=Strict; on disk only its hash; 12 h without use,
+7 days at most, 24 hours behind a TLS proxy). Every change needs the session's CSRF token, JSON and an allowed Origin
 and Host (DNS rebinding). The page is static, with a strict Content-Security-Policy and no inline code, and paints
 everything a server sends **as text**: a process name or a file name with HTML in it is shown, never run.
 
@@ -2923,11 +3131,18 @@ sudo arx console actions on                  # on that server, with your account
 sudo arx console status                      # its consoles and whether they may act
 ```
 
-Undo, authorize a pending action and mute alerts need the **6-digit code of that server** (the same one as in
-Telegram; `actions on` creates it if the server has none). The console only relays it with the request; the server
-checks it with its own secret, once (a used code is refused and recorded). A stolen or compromised console cannot
-act without a fresh code from each server. Blocking an IP hardens and needs no code. A request nobody picked up in
-10 minutes expires.
+With Arx accounts, the console acts as the account linked to it on each server (`sudo arx account channel console
+<account>`, a dedicated subadmin; with none, it only reads and hardens). Undo, Authorize, Lift and Mute **send no
+code**: on the server they become a request (section 7.12) that someone confirms from somewhere else (`sudo arx
+confirm <id>`, `arx remote`, `/confirm` in Telegram). What the server noted is what is confirmed, not what the console
+says. The other way round, **Confirm** in the console confirms a request made from Telegram and does carry a 6-digit
+code: that of the console's account on that server, which the server checks once, with that account's permission for
+the action. A stolen or compromised console can ask, but cannot make anything that loosens happen on its own. Blocking
+an IP hardens and needs no code. With `channels.loosen code`, Undo, Authorize, Lift and Mute carry the code of the
+console's account instead and act at once. On a server without accounts they carry that server's 6-digit code
+(`actions on` creates it if the server has none), checked by the server with its own secret, once. A request nobody
+picked up in 10 minutes expires. A code typed in the console reaches the server with its next beat: while the screen
+is open, the servers it watches beat every 10 seconds instead of every minute, so the code arrives before it expires.
 
 **Editions.** Core: up to 5 servers per console. More: an Arx Business license on the console host. (`arx fleet`,
 section 13, is something else: the managed central console of the Business edition.)
@@ -2939,6 +3154,8 @@ sudo arx protect                 # what protects Arx now
 sudo arx protect on              # turn it on (hardening: asks nothing)
 sudo arx protect unlock [--minutes N]   # open it for a while to stop or restart Arx (account with maintain; 5 min, at most 30)
 sudo arx protect lock            # close the window now
+sudo arx protect adopt           # make yours what was changed by hand in Arx's files (an account with configure)
+sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts)
 sudo arx protect off             # turn it off (account)
 ```
 
@@ -2947,8 +3164,9 @@ An intruder with root stops the guard first. With self-protection on, three wall
 - **systemd** refuses `systemctl stop arx` and `systemctl restart arx` for everyone (a drop-in with
   `RefuseManualStop=yes`). If someone removes the drop-in without an account, the next sweep puts it back and tells you.
 - **The guard decides its own SIGTERM.** It leaves only on a shutdown, an update of the Arx package, or a window opened
-  with an account (`arx protect unlock`), checked by the gate against the accounts it saw when it started: an account
-  added or changed behind its back opens nothing until a valid account has opened a window. Otherwise it records the attempt, tells you and keeps guarding.
+  with an account (`arx protect unlock`), checked by the gate against the accounts it holds: an account added or
+  changed behind its back opens nothing, ever (section 7.12, "Who checks"). Otherwise it records the attempt, tells
+  you and keeps guarding.
 - **The kernel**, where the `bpf` LSM is active (Debian 13 and RHEL 9 have it; on Ubuntu add it at boot, `lsm=…,bpf`):
   nobody outside Arx can send it a signal, attach to it (`ptrace`, `/proc/<pid>/mem`) or freeze or kill it through its
   cgroup (`cgroup.kill`, `cgroup.freeze`). systemd keeps what it needs: its polite SIGTERM (the guard decides), all of
@@ -2957,7 +3175,8 @@ An intruder with root stops the guard first. With self-protection on, three wall
 
 Every attempt is a critical alert naming who tried (its name and account, taken by the kernel at that moment).
 Removing the package also needs an account: without a removal permit (`sudo arx authorize-upgrade --remove`, section
-7.12), `apt remove arx` or `dnf remove arx` stops with a message and Arx stays. Updates go through: the package lifts the drop-in, the guard sees the update of `arx` and
+7.12), `apt remove arx` or `dnf remove arx` stops with a message and Arx stays. The permit lives in the gate's memory,
+and deleting the accounts file does not make Arx forget it is governed by accounts. Updates go through: the package lifts the drop-in, the guard sees the update of `arx` and
 stops, and the new version puts the drop-in back.
 
 Measured on Hetzner (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` against the guard and the gate,
@@ -3158,9 +3377,11 @@ model keys, and anything not on the list.
 
 **Records and limits.** Every request, allowed or refused, goes to the sealed log with the device, where it came from,
 the level and the result (`arx remote log`). What operates or is sensitive is also announced on your alert channels.
-Five wrong codes and that account accepts no code for 15 minutes. Every wrong security key is announced at once, and
-three in an hour disable that device until you enable it again on the server (`arx remote enable <id>`, with your
-account).
+Wrong codes and security keys count per account and per device: three free tries, then a wait that doubles each time
+(30 s, 1, 2, 4 min… up to 15), and after 100 failures in 30 days that device closes for that account until
+`sudo arx account reopen <name> remote:<id>`. Every failed authentication for something sensitive is announced at
+once. On a server still without accounts, three wrong authorization words in an hour disable that device until you
+enable it again on the server (`arx remote enable <id>`).
 
 **Setting it up, on the server:**
 
@@ -3345,7 +3566,8 @@ journal says "Another program is reading this bot's messages", another program u
 token: create a bot only for Arx (section 9.2).
 
 **Every code is rejected.** Set your phone's clock to automatic, and the server's clock too
-(`timedatectl`). Each code works once: wait for the next one. After 5 wrong codes, wait 15 minutes.
+(`timedatectl`). Each code works once: wait for the next one. After 3 wrong codes in a row, Arx makes you wait (30 s,
+then twice as long each time, up to 15 minutes); the message says how long. Each channel has its own count.
 
 **I lost my phone or my authenticator.** Section 9.11.
 
@@ -3400,6 +3622,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx accept` | `[<id>] [--dir \| --children]` | accept a legitimate change (an account with `decide`) |
 | `arx pause` | `[<30m-4h>] [--reason …]` | a maintenance pause with an end (section 7.13) |
 | `arx resume` | | end the maintenance pause now |
+| `arx confirm` | `[<id>] [--discard]` | confirm, with an account, what was asked from Telegram or the console and loosens |
 | `arx authorize-upgrade` | `--to <older version>`, `--remove`, `--check upgrade\|remove [--to V]` | allow going back to an older Arx or removing it, for 15 min; `--check` is for the package scripts (section 7.12) |
 | `arx authorize` | `[<id>]` | approve a Tier 2 action (an account: section 7.12) |
 | `arx undo` | `[<id\|ip\|account>]` | list or undo anything Arx did on its own (an account: section 7.12) |
@@ -3411,7 +3634,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | what an intrusion left blocked with no time limit: keep, make permanent, share with the network, lift (an account: section 7.12) |
 | `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
-| `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `channel telegram\|console [<name>]` | the Arx accounts: superadmin, admins and subadmins (section 7.12) |
+| `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]` | the Arx accounts: superadmin, admins and subadmins (section 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `--json` | every setting from the console (section 7.11) |
 | `arx remote` | `status`, `init`, `add <name> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | manage Arx from another terminal over SSH (section 11.19) |
 | `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--json]` | check the disk from outside the server (section 11.18) |
@@ -3447,7 +3670,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 the forced command of `arx remote`. `service stopped`, `service down` and `service refresh-maintenance` are run by the
 systemd units and the package upgrade. Not for manual use.
 
-**Telegram commands** (section 9.7; `<code>` = 6-digit one-time code):
+**Telegram commands** (section 9.7; `<code>` = 6-digit one-time code; with Arx accounts, what loosens is a request confirmed from somewhere else):
 
 | Command | Spanish | What |
 |---|---|---|
@@ -3462,6 +3685,7 @@ systemd units and the package upgrade. Not for manual use.
 | `/mode observe\|protect <code>` | `/modo observar\|proteger` | switch mode |
 | `/pause <30m-4h> <code>` | `/pausa` | a maintenance pause (section 7.13) |
 | `/resume` | `/reanudar` | end the pause now |
+| `/confirm <id> <code>` | `/confirmar` | confirm what was asked from the console |
 | `/help` | `/ayuda` | the list |
 
 **Exit codes.** 0 when the command did what was asked; 1 when it could not, or the answer is

@@ -42,6 +42,7 @@ DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refu
 SOCK_DIR = "/run/arx"
 SOCK = "/run/arx/gate.sock"
 CGROUP = "/sys/fs/cgroup/system.slice"
+CGROUP_ROOT = "/sys/fs/cgroup"
 UNLOCK_MAX_MIN = 30
 STALE_GUARD_S = 14 * 60
 SHUTDOWN_TARGETS = re.compile(r"\b(?:shutdown|reboot|poweroff|halt|kexec|final|soft-reboot)\.target\b")
@@ -49,9 +50,143 @@ PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "a
              "unattended-upgrade", "packagekitd")
 
 
+GRANT_TTL_S = 120          # un pase del gate: lo justo para la orden que lo pidió (revisión 0.1.2, S5)
+# A qué operación se puede aplicar un pase (S5, C7): el pase lleva la acción que la persona pidió (o FIRMÓ, con una
+# llave) y cada uso que la consume tiene que ser de su clase. Un pase para «config set lang» no abre la ventana ni da
+# el permiso de quitar Arx. Se gasta en el primer uso de estos; lo que la orden escribe después (`wrote`) se acepta
+# mientras el pase viva.
+USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect-modules",),
+        "permit": ("authorize-upgrade",), "diff": ("protect-adopt",), "reopen": ("account-reopen",),
+        "trust": ("protect-trust",)}
+GRANTS_MAX = 64
+PERMIT_TTL_S = 15 * 60
+WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
+WATCHED = ("accounts", "config", "mode", "pause")
+
+
 def settings(cfg: dict | None) -> dict:
     p = (cfg or {}).get("protect") or {}
     return {"enabled": p.get("enabled") is True}
+
+
+# ── los ficheros que deciden cuánto afloja Arx (revisión 0.1.2, 01-H2) ───────
+# Hasta la 0.1.1 nadie miraba /etc/arx: root escribía una cuenta en accounts.json, «observe» en mode.json o una pausa
+# en pause.json y Arx obedecía sin un aviso. El gate guarda lo último que alguien CON CUENTA dejó en cada uno; lo que
+# cambie sin que quien lo cambió se lo anuncie con su pase es un aviso crítico, y el guardián no obedece un modo o una
+# pausa que el gate no reconoce.
+def _watched_path(key: str):
+    if key == "config":
+        return config.config_path()
+    return config.state_dir() / f"{key}.json"
+
+
+def _watch_sig(key: str) -> tuple:
+    """Una firma barata (stat) de lo que hay en disco: solo si cambia se vuelve a leer."""
+    paths = [config.config_dir() / "accounts.json", config.secrets_path()] if key == "accounts" else [_watched_path(key)]
+    out = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            out.append((st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def read_watched(key: str) -> dict | None:
+    """Lo que decide de ese fichero, o None si no está (o está vacío): el modo, la pausa o la configuración entera."""
+    d = config.read_json(_watched_path(key), {})
+    if not isinstance(d, dict) or not d:
+        return None
+    if key == "mode":
+        return {"mode": d.get("mode")}
+    if key == "pause":
+        return {k: d.get(k) for k in ("at", "until", "by", "reason")}
+    return d
+
+
+def _hardens_state(key: str, cur: dict | None) -> bool:
+    """¿Lo que hay ahora solo endurece? Sin fichero no hay pausa ni modo «observar»; «proteger» endurece."""
+    if cur is None:
+        return True
+    return key == "mode" and cur.get("mode") in ("protect", "proteger")
+
+
+def _flat(d, prefix: str = "", depth: int = 0) -> dict:
+    out = {}
+    for k, v in (d or {}).items():
+        key = f"{prefix}{k}"
+        if isinstance(v, dict) and depth < 3 and v:
+            out.update(_flat(v, key + ".", depth + 1))
+        else:
+            out[key] = v
+    return out
+
+
+_GUARD_RANK = {"off": 0, "observe": 1, "enforce": 2}
+
+
+def _free_change(key: str, old, new, present: bool, schema: dict) -> bool:
+    """¿Ese cambio de configuración no necesita cuenta? Lo que solo endurece y la contabilidad de Arx. Lo que no se
+    conoce, no: ante la duda se avisa."""
+    if key == "lang" or key.startswith(("telemetry", "license")):
+        return True
+    if key == "accounts_since":
+        return present
+    if key.startswith("auth_word"):
+        return not present                      # la palabra desaparece al crear el superadmin; cambiarla, no
+    if key == "protect.enabled":
+        return new is True
+    if key == "modules.guard":
+        return _GUARD_RANK.get(str(new), -1) >= _GUARD_RANK.get(str(old or "off"), 0)
+    if key == "modules.signed_only":
+        return new == "on"
+    if key in ("ai.shadow", "ransomware.canaries", "vulns.enabled", "accounts.require_key"):
+        return new is True
+    if key.startswith("ai.level."):
+        try:
+            return present and int(new) <= int(old)
+        except (TypeError, ValueError):
+            return False
+    spec = schema.get(key)
+    if spec is not None:
+        value = new if present else spec.get("default")
+        return value in (spec.get("harden") or [])
+    return False
+
+
+# Lo que el gate hace cumplir desde la configuración que da por buena: cambiarlo hace falta un pase que lo nombre
+# (`config set <clave> …`), o setup, o protect adopt (verificación S5/C7)
+GATE_ENFORCED = ("channels.loosen", "accounts.require_key", "protect.", "modules.")
+WHOLE_CONFIG_OPS = ("setup", "protect-adopt")
+OP_KEYS = {"protect-off": ("protect.",), "protect-modules": ("modules.",)}   # su propia orden, con su ventana
+
+
+def config_outside_op(op: str, old: dict | None, new: dict | None) -> list[str]:
+    """Las claves que cambiaron pidiendo cuenta y que el pase (su acción, `op`) no cubre."""
+    from arx import accounts
+    sus = config_suspicious(old, new)
+    op = str(op or "")
+    if op in WHOLE_CONFIG_OPS or op.startswith(tuple(o + "-" for o in WHOLE_CONFIG_OPS)):
+        return []
+    if op.startswith("config-set-"):
+        return [k for k in sus if not (op == accounts._slug("config set " + k)
+                                       or op.startswith(accounts._slug("config set " + k) + "-"))]
+    own = next((keys for o, keys in OP_KEYS.items() if op == o or op.startswith(o + "-")), ())
+    return [k for k in sus if (k in GATE_ENFORCED[:2] or k.startswith(GATE_ENFORCED[2:]))
+            and not (own and k.startswith(own))]
+
+
+def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
+    """Las claves de config.json que cambiaron de una forma que pide cuenta (vacío: todo endurece o es contabilidad)."""
+    try:
+        from arx.modules import config_cli
+        schema = config_cli._schema()
+    except Exception:  # noqa: BLE001 - sin el esquema, nada se da por inofensivo
+        schema = {}
+    a, b = _flat(old), _flat(new)
+    return [k for k in sorted(set(a) | set(b))
+            if a.get(k) != b.get(k) and not _free_change(k, a.get(k), b.get(k), k in b, schema)]
 
 
 def _accounts_print(snap: dict | None) -> str | None:
@@ -79,9 +214,10 @@ def _descendants(d: str) -> int | None:
     return None
 
 
-def _procs_of(unit: str, root: str = CGROUP) -> list[int]:
-    """Los procesos de la unidad y de sus cgroups de dentro. rc12: el gate lo pide cada 2 s y os.walk listaba los ~35
-    ficheros de control de cada cgroup (0,7-0,9 ms); cgroup.stat dice si hay cgroups dentro, y casi nunca los hay."""
+def _cgroup_members(unit: str, root: str = CGROUP) -> list[int]:
+    """Los procesos del cgroup de la unidad y de sus cgroups de dentro. rc12: el gate lo pide cada 2 s y os.walk listaba
+    los ~35 ficheros de control de cada cgroup (0,7-0,9 ms); cgroup.stat dice si hay cgroups dentro, y casi nunca los
+    hay. Estar aquí NO es ser Arx (revisión S2): ver `_procs_of`."""
     out: list[int] = []
     stack = [os.path.join(root, unit)]
     while stack:
@@ -98,6 +234,286 @@ def _procs_of(unit: str, root: str = CGROUP) -> list[int]:
                 stack += [e.path for e in it if e.is_dir(follow_symlinks=False)]
         except OSError:
             continue
+    return out
+
+
+# ── quién es Arx: el MainPID de systemd y su descendencia (revisión 0.1.2, S2; verificación S-N1, S-N2, S-N4) ──
+# La pertenencia al cgroup la escribe cualquiera con root (cgroup.procs, un subgrupo, un ExecReload). La identidad es:
+#   · el MainPID que systemd da para la unidad, con el ejecutable (un intérprete de Python) y los argumentos de Arx
+#     (`… arx … guard` o `… gate run`): un drop-in que cambie ExecStart no hace «Arx» a su programa;
+#   · que ese proceso arrancara con la unidad (InactiveExitTimestampMonotonic, el arranque de la UNIDAD). Verificación N1:
+#     root manda `MAINPID=<suyo>` a systemd con las credenciales del guardián y systemd lo acepta (a root le acepta un pid
+#     de fuera de la unidad) y mueve con ello ExecMainStartTimestamp (v249: a la hora del aviso; v257: al arranque del
+#     pid nuevo); el arranque de la unidad no lo mueve nadie sin reiniciarla;
+#   · que no siga vivo otro proceso de esa unidad de Arx, hijo de pid 1, más antiguo (el guardián de verdad, aunque lo
+#     hayan sacado de su cgroup);
+#   · y, en un gate que ya lo aceptó, que es el mismo de antes: si systemd pasa a decir otro mientras el aceptado vive,
+#     el aceptado sigue siendo Arx y el otro se apunta como falsificado (`_forged`), con su aviso.
+# Lo que desciende de él por ppid (nft, journalctl…) se sigue por /proc, no por el cgroup (N2: sacar al guardián de su
+# cgroup lo dejaba fuera del mapa del núcleo). Esos hijos se protegen, pero NO son el servicio (N4): un nft cambiado o un
+# ld.so.preload no da permisos de servicio en el socket ni deja trazar al gate (rol propio en el núcleo, ROLE_CHILD).
+_main_cache: dict = {}         # unidad → (pid, comienzo en ticks, cuándo se preguntó a systemd)
+_forged: dict = {}             # unidad → el pid que systemd da y no es Arx (N1)
+_ROLE_ARGS = {"arx.service": ("guard",), "arx-gate.service": ("gate", "run")}
+MAIN_RECHECK_S = 10.0          # cada cuánto, con el MainPID ya aceptado, se mira si systemd dice otro
+START_SLACK_S = 30.0           # margen entre el arranque de la unidad y el de su proceso principal
+LINEAGE_DEPTH = 16
+
+
+def _stat(pid: int) -> tuple[int, int] | None:
+    """(ppid, comienzo en ticks) de /proc/<pid>/stat, o None si ya no existe."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as f:
+            raw = f.read().decode("utf-8", "replace")
+        rest = raw.rsplit(")", 1)[1].split()
+        return int(rest[1]), int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _exe_argv(pid: int) -> tuple[str, list[str]] | None:
+    try:
+        exe = os.path.realpath(f"/proc/{int(pid)}/exe")
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        return exe, argv
+    except (OSError, ValueError):
+        return None
+
+
+def _clk_tck() -> int:
+    try:
+        return int(os.sysconf("SC_CLK_TCK")) or 100
+    except (OSError, ValueError, AttributeError):
+        return 100
+
+
+def _suspended() -> float:
+    """Segundos que el sistema ha pasado suspendido (CLOCK_BOOTTIME − CLOCK_MONOTONIC): el comienzo de un proceso en
+    /proc cuenta la suspensión y el reloj de systemd no."""
+    try:
+        return max(0.0, time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC))
+    except (AttributeError, OSError):
+        return 0.0
+
+
+def _quiet_env() -> dict:
+    """El entorno para preguntar a systemd: sin NOTIFY_SOCKET (verificación O-N7: `systemctl show` lo heredaba y el
+    journal se llenaba de «Got notification message from PID …»)."""
+    return {k: v for k, v in os.environ.items() if k not in ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")}
+
+
+def _systemd_show(unit: str, props: tuple[str, ...]) -> dict:
+    try:
+        r = subprocess.run(["systemctl", "show", "-p", ",".join(props), unit], capture_output=True, text=True,
+                           timeout=5, env=_quiet_env())
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out = {}
+    for line in (r.stdout or "").splitlines():
+        k, _, v = line.partition("=")
+        if k in props:
+            out[k] = v.strip()
+    return out
+
+
+def _systemd_main(unit: str) -> int | None:
+    try:
+        pid = int(_systemd_show(unit, ("MainPID",)).get("MainPID") or 0)
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def _unit_started(unit: str) -> float | None:
+    """Cuándo arrancó la unidad (InactiveExitTimestampMonotonic, en segundos del reloj monotónico); None si no se sabe."""
+    try:
+        us = int(_systemd_show(unit, ("InactiveExitTimestampMonotonic",)).get("InactiveExitTimestampMonotonic") or 0)
+    except ValueError:
+        return None
+    return us / 1e6 if us > 0 else None
+
+
+def _looks_like_arx(pid: int, unit: str) -> bool:
+    got = _exe_argv(pid)
+    if not got:
+        return False
+    exe, argv = got
+    if not os.path.basename(exe).startswith("python"):
+        return False
+    marks = [os.path.basename(a) for a in argv[:4]]
+    if not any(m == "arx" or m.startswith("arx.") or m == "arx.cli" for m in marks):
+        return False
+    want = _ROLE_ARGS.get(unit, ())
+    return all(w in argv for w in want)
+
+
+def _all_pids() -> list[int]:
+    try:
+        return [int(d) for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return []
+
+
+def _start_fits(start_ticks: int, unit: str) -> bool:
+    """¿Ese proceso arrancó con la unidad? Sin el dato de systemd no se niega nada."""
+    began = _unit_started(unit)
+    if began is None:
+        return True
+    at = start_ticks / _clk_tck()
+    return began - 2.0 <= at <= began + START_SLACK_S + _suspended()
+
+
+def _older_twin(pid: int, start_ticks: int, unit: str) -> bool:
+    """¿Vive otro proceso de esa unidad de Arx, hijo de pid 1, que arrancó antes? (el de verdad, aunque esté fuera de su
+    cgroup). Un `arx guard` lanzado a mano desde una shell no cuenta: su padre no es pid 1."""
+    for other in _all_pids():
+        if other == pid:
+            continue
+        st = _stat(other)
+        if st and st[0] == 1 and st[1] < start_ticks and _looks_like_arx(other, unit):
+            return True
+    return False
+
+
+def _main_pid(unit: str, now: float | None = None) -> int | None:
+    """El MainPID de la unidad, comprobado (Arx de verdad, arrancado con la unidad, y el mismo que la última vez)."""
+    now = time.monotonic() if now is None else now
+    hit = _main_cache.get(unit)
+    if hit:
+        pid, start, asked = hit
+        st = _stat(pid)
+        if st and st[1] == start:
+            if now - asked >= MAIN_RECHECK_S:
+                claimed = _systemd_main(unit)
+                _main_cache[unit] = (pid, start, now)
+                if claimed and claimed != pid:
+                    _forged[unit] = claimed        # N1: systemd dice otro mientras el aceptado vive
+                else:
+                    _forged.pop(unit, None)
+            return pid
+        _main_cache.pop(unit, None)
+    pid = _systemd_main(unit)
+    st = _stat(pid) if pid else None
+    if not st or not _looks_like_arx(pid, unit):
+        return None
+    if not _start_fits(st[1], unit) or _older_twin(pid, st[1], unit):
+        _forged[unit] = pid
+        return None
+    _forged.pop(unit, None)
+    _main_cache[unit] = (pid, st[1], now)
+    return pid
+
+
+def _children(pid: int) -> list[int]:
+    """Los hijos de un proceso: /proc/<pid>/task/*/children (cada hilo los suyos); sin ese fichero (CONFIG_PROC_CHILDREN
+    apagado), recorriendo los ppid de /proc."""
+    try:
+        tids = os.listdir(f"/proc/{int(pid)}/task")
+    except OSError:
+        return []
+    out: list[int] = []
+    supported = False
+    for t in tids:
+        try:
+            with open(f"/proc/{int(pid)}/task/{t}/children") as f:
+                out += [int(x) for x in f.read().split() if x.isdigit()]
+            supported = True
+        except OSError:
+            continue
+    if supported:
+        return out
+    return [p for p in _all_pids() if (st := _stat(p)) and st[0] == pid and p != pid]
+
+
+def _lineage(main: int) -> list[int]:
+    seen = [main]
+    frontier = [main]
+    for _ in range(LINEAGE_DEPTH):
+        nxt = []
+        for p in frontier:
+            for c in _children(p):
+                if c not in seen and len(seen) < 512:
+                    seen.append(c)
+                    nxt.append(c)
+        if not nxt:
+            break
+        frontier = nxt
+    return seen
+
+
+def _proc_cgroup(pid: int) -> str | None:
+    """El cgroup (v2) de un proceso, p. ej. «/system.slice/arx.service»; None si no se sabe."""
+    try:
+        with open(f"/proc/{int(pid)}/cgroup") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    return line[3:].strip()
+    except OSError:
+        return None
+    return None
+
+
+def _unit_cgroup(unit: str, root: str = CGROUP) -> str:
+    return "/" + os.path.relpath(os.path.join(root, unit), "/sys/fs/cgroup")
+
+
+def _procs_of(unit: str, root: str = CGROUP, now: float | None = None) -> list[int]:
+    """Los procesos que SON esa unidad de Arx: su MainPID (de systemd, comprobado) y lo que desciende de él, estén o no
+    en su cgroup."""
+    main = _main_pid(unit, now)
+    if main is None:
+        return []
+    return _lineage(main)
+
+
+def is_service(pid) -> bool:
+    """¿Ese pid es el guardián? Solo su proceso principal (verificación N4: sus hijos se protegen, pero no hablan por él)."""
+    procs = _procs_of("arx.service") if pid is not None else []
+    return bool(procs) and pid == procs[0]          # el primero del linaje es el MainPID comprobado
+
+
+_identity_seen: dict = {}
+
+
+def self_identity_findings(env=None) -> list[dict]:
+    """En cada barrido del guardián que corre como servicio (N1, N2): ¿systemd dice que el proceso principal de
+    arx.service es él? ¿sigue en su cgroup? Si no, crítico (una vez por valor)."""
+    env = os.environ if env is None else env
+    inv = env.get("INVOCATION_ID")
+    # solo el guardián de arx.service: cualquier proceso lanzado desde otra unidad hereda su INVOCATION_ID (el runner
+    # de CI, un `arx guard` desde un timer), y movido o con el MainPID falsificado el InvocationID de la unidad no cambia
+    if not inv or _systemd_show("arx.service", ("InvocationID",)).get("InvocationID") != inv:
+        return []
+    me = os.getpid()
+    out: list[dict] = []
+    main = _systemd_main("arx.service")
+    if main is not None and main != me:
+        if _identity_seen.get("main") != main:
+            _identity_seen["main"] = main
+            got = _exe_argv(main)
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("systemd says Arx's main process is {pid} ({what}), not the guardian ({me})",
+                                     pid=main, what=" ".join((got or ("", ["?"]))[1][:3])[:120], me=me),
+                        "why": tr("someone told systemd another main process (MAINPID=) to pass for Arx before its "
+                                  "gate. The gate does not take it; find and stop that process"),
+                        "target": {"pid": main},
+                        "fp_key": f"self_tamper|mainpid|{main}"})
+    else:
+        _identity_seen.pop("main", None)
+    cg, want = _proc_cgroup(me), _unit_cgroup("arx.service")
+    if cg is not None and cg != want:
+        if _identity_seen.get("cgroup") != cg:
+            _identity_seen["cgroup"] = cg
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's guardian was moved out of its cgroup (it is in {cg}, not {want})", cg=cg,
+                                     want=want),
+                        "why": tr("moving it is how someone with root would get it out of systemd's reach and its limits. "
+                                  "Arx still guards; put it back with a restart:  sudo arx protect unlock, then  sudo "
+                                  "systemctl restart arx"),
+                        "fp_key": f"self_tamper|cgroup|{cg}"})
+    else:
+        _identity_seen.pop("cgroup", None)
     return out
 
 
@@ -155,14 +571,140 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
 
 
 def arx_procs(root: str = CGROUP) -> dict[int, int]:
-    """{tgid: rol} de los procesos de Arx (el guardián y lo que lanza, rol 1; el gate, rol 2)."""
+    """{tgid: rol} de los procesos de Arx: el guardián (rol 1), el gate (rol 2) y lo que lanzan (ROLE_CHILD: protegidos
+    como objetivo, sin poder actuar sobre el guardián ni el gate; verificación N4)."""
     from arx.modules import bpflsm
-    out = {p: bpflsm.ROLE_GUARD for p in _procs_of("arx.service", root)}
-    out.update({p: bpflsm.ROLE_GATE for p in _procs_of("arx-gate.service", root)})
+    out: dict[int, int] = {}
+    for unit, role in (("arx.service", bpflsm.ROLE_GUARD), ("arx-gate.service", bpflsm.ROLE_GATE)):
+        for i, p in enumerate(_procs_of(unit, root)):
+            out.setdefault(p, role if i == 0 else bpflsm.ROLE_CHILD)
     return out
 
 
+# ── lo ajeno en los cgroups de Arx (verificación 0.1.2, S-N3) ─────────────────
+# Estar en el cgroup no hace a nadie Arx, pero sí gasta su techo: root crea `arx.service/x` (o escribe en cgroup.procs,
+# que el núcleo ya no niega: N6) y desde dentro una bomba de fork llena TasksMax=256; el guardián no puede lanzar nft y
+# la contención falla. El gate mata lo que no es de Arx, salvo lo que systemd está colocando: el MainPID que dice
+# systemd y su linaje (aunque el gate no lo dé por Arx), el ControlPID (ExecStartPre, ExecStopPost, ExecReload) y su
+# linaje, un hijo de pid 1 recién nacido (aún no hizo exec) y todo mientras la unidad arranca, recarga o para. Un cgroup
+# dentro de una unidad sin Delegate= no lo crea systemd: se mata entero (cgroup.kill) y se quita.
+NEWBORN_S = 10.0
+TRANSIENT_STATES = ("activating", "reloading", "deactivating")
+FOREIGN_PASSES = 5
+
+
+def _cgroup_tree(unit: str, root: str = CGROUP) -> dict[str, list[int]]:
+    """{directorio: pids} del cgroup de la unidad y de los de dentro."""
+    out: dict[str, list[int]] = {}
+    stack = [os.path.join(root, unit)]
+    while stack:
+        d = stack.pop()
+        try:
+            with open(os.path.join(d, "cgroup.procs")) as f:
+                out[d] = [int(x) for x in f.read().split() if x.isdigit()]
+        except OSError:
+            continue
+        if _descendants(d) == 0:
+            continue
+        try:
+            with os.scandir(d) as it:
+                stack += [e.path for e in it if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+    return out
+
+
+def _age(pid: int) -> float:
+    """Segundos de vida de un proceso (los dos relojes cuentan desde el arranque, con la suspensión)."""
+    st = _stat(pid)
+    try:
+        with open("/proc/uptime") as f:
+            up = float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+    return max(0.0, up - st[1] / _clk_tck()) if st else 0.0
+
+
+def _kill(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _cgroup_kill(d: str) -> bool:
+    """Mata de golpe todo lo de un cgroup (cgroup.kill, núcleo ≥ 5.14; una bomba de fork no se escapa)."""
+    try:
+        with open(os.path.join(d, "cgroup.kill"), "w") as f:
+            f.write("1")
+        return True
+    except OSError:
+        return False
+
+
+def _int(v) -> int:
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 # ── en el gate ───────────────────────────────────────────────────────────────
+SCRYPT_MIB = 144      # una comprobación con scrypt 2^17 (128 MiB) y lo que la rodea
+BASE_MIB = 96         # el gate sin comprobar nada
+
+
+def _own_limit(name: str) -> int | None:
+    """Un límite del cgroup de este proceso (pids.max, memory.max); None si no hay («max») o no se sabe."""
+    cg = _proc_cgroup(os.getpid())
+    if cg is None:
+        return None
+    try:
+        with open(os.path.join("/sys/fs/cgroup", cg.lstrip("/"), name)) as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    return int(raw) if raw.isdigit() else None
+
+
+def heavy_max() -> int:
+    """Cuántas comprobaciones con scrypt a la vez caben en el MemoryMax de la unidad (verificación O-N4: tres a la vez
+    llegaron a 432 MiB; con 256M solo cabe una). Entre 1 y Keeper.HEAVY_MAX."""
+    limit = _own_limit("memory.max")
+    if limit is None:
+        return Keeper.HEAVY_MAX
+    return max(1, min(Keeper.HEAVY_MAX, (limit // (1024 * 1024) - BASE_MIB) // SCRYPT_MIB))
+
+
+class _nolock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+FCAPS_STATE = "kcover-fcaps.json"
+class Backoff:
+    """Reintentar una carga con espera creciente (revisión 0.1.2, S25: kguard, modguard y bindtrace se reintentaban cada
+    2 s con un parseo de BTF de 0,13 s de CPU): 2 s, 4 s, 8 s… hasta una hora; un acierto lo deja a cero."""
+
+    def __init__(self, first: float = 2.0, cap: float = 3600.0, now=time.monotonic):
+        self.first, self.cap, self.now = first, cap, now
+        self.delay, self.next_at, self.failures = 0.0, 0.0, 0
+
+    def ready(self) -> bool:
+        return self.now() >= self.next_at
+
+    def failed(self) -> None:
+        self.failures += 1
+        self.delay = min(self.cap, max(self.first, self.delay * 2))
+        self.next_at = self.now() + self.delay
+
+    def ok(self) -> None:
+        self.delay, self.next_at, self.failures = 0.0, 0.0, 0
+
+
 class Keeper:
     """Lo que hace el gate: los programas del núcleo, la lista de procesos de Arx, la ventana y el socket."""
 
@@ -173,9 +715,24 @@ class Keeper:
         try:
             self.accts = accounts.snapshot()
         except Exception:  # noqa: BLE001
-            self.accts = {"accounts": {}, "secrets": {}}
-        self.acct_counters: dict = {}
-        self.acct_fails: dict = {}   # rc14: 5 fallos, 15 min sin probar esa cuenta (como en la terminal)
+            self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
+        # 0.1.2 (01-H2): el gate es el único que comprueba credenciales. Su estado (contadores de códigos, fallos por
+        # canal, desafíos vivos), los pases que dio y los permisos de retirada viven solo en su memoria
+        self.auth: dict = accounts.new_state()
+        self._load_auth()
+        self.state_lock = threading.RLock()    # el estado del verificador (varios clientes a la vez: revisión O5)
+        self.heavy = threading.BoundedSemaphore(heavy_max())
+        self.grants: dict = {}
+        self.permits: dict = {}
+        self.confirms: dict = {}    # revisión S9: las peticiones de los canales, aquí y no en un fichero de root
+        self.started = time.time()
+        self.files: dict = {}        # lo último autenticado de config.json, mode.json y pause.json
+        for key in ("config", "mode", "pause"):
+            try:
+                self.files[key] = read_watched(key)
+            except Exception:  # noqa: BLE001
+                self.files[key] = None
+        self.watch: dict = {}
         self.sg = None
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
@@ -191,6 +748,89 @@ class Keeper:
         self.extra_fds = None                   # lo que el gate añade: los descriptores BPF del freno y del backend
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
+        self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
+        self.kc_why: str | None = None
+        self.kc_thread = None
+        self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff()}   # S25
+        self.kc_sync_lock = threading.Lock()
+
+    def _identity_events(self, procs: dict[int, int]) -> None:
+        """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
+        una vez por valor; el guardián lo convierte en un aviso crítico."""
+        from arx.modules import bpflsm
+        told = self.__dict__.setdefault("_told", set())
+        for unit, pid in list(_forged.items()):
+            key = ("forged", unit, pid)
+            if key not in told:
+                told.add(key)
+                got = _exe_argv(pid)
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_mainpid_forged", "unit": unit, "pid": pid,
+                                        "what": " ".join((got or ("", ["?"]))[1][:3])[:120]})
+        for pid, role in procs.items():
+            if role == bpflsm.ROLE_CHILD:
+                continue
+            unit = "arx.service" if role == bpflsm.ROLE_GUARD else "arx-gate.service"
+            cg, want = _proc_cgroup(pid), _unit_cgroup(unit)
+            key = ("moved", pid, cg)
+            if cg is not None and cg != want and key not in told:
+                told.add(key)
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_moved_cgroup", "unit": unit, "pid": pid,
+                                        "cgroup": cg})
+
+    def _sweep_foreign(self, procs: dict[int, int]) -> None:
+        """Verificación S-N3: mata lo que no es de Arx en sus cgroups (ver arriba). Solo con la autoprotección puesta."""
+        if not settings(self.cfg)["enabled"]:
+            return
+        for unit in ("arx.service", "arx-gate.service"):
+            done: list[int] = []
+            gone_dirs: set[str] = set()
+            for _ in range(FOREIGN_PASSES):
+                tree = _cgroup_tree(unit)
+                if not tree:
+                    break
+                top = min(tree, key=len)            # el de la unidad; los demás cuelgan de él
+                foreign = {d: [p for p in pids if p not in procs and p not in done] for d, pids in tree.items()
+                           if d not in gone_dirs}
+                if not any(foreign.values()):
+                    break
+                state = _systemd_show(unit, ("ActiveState", "ControlPID", "MainPID"))
+                if state.get("ActiveState") in TRANSIENT_STATES:
+                    break
+                keep: set[int] = set()
+                for anchor in (_int(state.get("MainPID")), _int(state.get("ControlPID"))):
+                    if anchor > 0:
+                        keep.update(_lineage(anchor))
+                acted = False
+                for d, pids in foreign.items():
+                    mixed = any(x in procs or x in keep for x in tree.get(d, []))
+                    if d != top and not mixed:     # un cgroup que systemd no crea: entero
+                        if pids and (_cgroup_kill(d) or [_kill(p) for p in pids]):
+                            done += [p for p in pids if p not in done]
+                            acted = True
+                        gone_dirs.add(d)
+                        try:
+                            os.rmdir(d)
+                        except OSError:
+                            pass
+                        continue
+                    for pid in pids:
+                        if pid in keep:
+                            continue
+                        st = _stat(pid)
+                        if st and st[0] == 1 and _age(pid) < NEWBORN_S:
+                            continue                # systemd lo está colocando (aún no hizo exec)
+                        _kill(pid)
+                        if pid not in done:
+                            done.append(pid)
+                        acted = True
+                if not acted:
+                    break
+            if done:
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_foreign_killed", "unit": unit,
+                                        "pids": done[:20], "n": len(done)})
 
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
@@ -200,10 +840,26 @@ class Keeper:
             self.cfg = cfg
         with section("keeper.arx_procs"):
             procs = arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
+        with section("keeper.identity"):
+            try:
+                self._identity_events(procs)
+                self._sweep_foreign(procs)
+            except Exception:  # noqa: BLE001 - mirar la identidad nunca tumba al gate
+                pass
         with section("keeper.binds"):
             self._sync_binds()
         with section("keeper.modules"):
             self._sync_modules(procs)
+        with section("keeper.watch"), self.state_lock:
+            try:
+                self.watch_files()
+                self.watch_auth_file()
+            except Exception:  # noqa: BLE001 - vigilar ficheros nunca tumba al gate
+                pass
+        with section("keeper.kcover"):
+            from arx.modules import kguard
+            if (kguard.settings(self.cfg)["mode"] == "off" and self.kc is None) or self._session_maps() is None:
+                self._sync_kcover()   # barato: dice por qué no; con el hilo arx-kcover, lo hace él (O13)
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
@@ -257,14 +913,195 @@ class Keeper:
         if not ok:
             self.bt_why = why
             return
+        if not self.retry["bindtrace"].ready():
+            return
         try:
             self.bt = bindtrace.BindTrace()
+            self.retry["bindtrace"].ok()
             self.bt_why = None
             print(tr("▸ gate: port binds traced in the kernel (bpf-lsm): a listener that closes at once still has an "
                      "owner"), flush=True)
         except (OSError, ValueError) as e:
+            self.retry["bindtrace"].failed()
             self.bt_why = f"{type(e).__name__}: {str(e)[:300]}"
             print(tr("⚠ gate: the bind trace could not load ({e})", e=self.bt_why), flush=True)
+
+    def _session_maps(self):
+        """Los mapas de quién administra (kguard.SessionMaps), compartidos por kguard y por la carga de BPF de modguard;
+        los mantiene el hilo arx-kcover. None si no hay LSM bpf."""
+        if getattr(self, "maps", None) is not None:
+            return self.maps
+        from arx.modules import bpflsm, kguard
+        ok, _why = bpflsm.available()
+        if not ok:
+            return None
+        try:
+            self.maps = kguard.SessionMaps()
+            self.accounts = kguard.Accounts()
+        except (OSError, ValueError):
+            self.maps = None
+            return None
+        try:   # O7: las fcaps de la vez anterior, desde el minuto 0 (cada fichero se comprueba otra vez aquí)
+            self.fcap_paths = [p for p in (config.read_json(config.state_dir() / FCAPS_STATE, {}) or {}).get("paths")
+                               or [] if isinstance(p, str)][:kguard.FCAPS_MAX]
+            self.maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
+        except (OSError, ValueError, AttributeError):
+            self.fcap_paths = []
+        self._start_fast()
+        return self.maps
+
+    def _start_fast(self) -> None:
+        if getattr(self, "kc_thread", None) is None:
+            self._kc_at = {"accounts": 0.0, "mounted": 0.0}
+            self.kc_thread = threading.Thread(target=self._kc_loop, name="arx-kcover", daemon=True)
+            self.kc_thread.start()
+
+    def _sync_kcover(self) -> None:
+        """0.1.2 · cobertura-kernel (kguard): los ganchos y la política. Corre en el hilo arx-kcover cada 2 s (revisión
+        0.1.2, O13: el parseo de BTF y el verificador no van en el hilo del gate que contesta a fanotify), y en el
+        principal solo si no hay ese hilo (sin LSM bpf, o apagado). Quién administra y los discos montados los pone al
+        día ese mismo hilo; lo que apuntan lo lee cada 200 ms (en reposo, una consulta a un array) y para al momento lo
+        que toca; sus descriptores los protege el guardián de módulos."""
+        with self.kc_sync_lock:
+            self._sync_kcover_locked()
+
+    def _sync_kcover_locked(self) -> None:
+        from arx.modules import bpflsm, kguard
+        st = kguard.settings(self.cfg)
+        mode = "strict" if st["mode"] == "enforce" and st["strict"] else st["mode"]
+        rank = {"off": 0, "observe": 1, "enforce": 2, "strict": 3}   # bloque 11: kernel.strict también es más duro
+        prev = getattr(self, "kc_mode", None)
+        if prev is not None and rank[mode] < rank[prev] and self.mod_unlocked_until <= time.time():
+            # como el guardián de módulos: aflojarlo es abrir antes la ventana con una cuenta de Arx
+            # (`arx protect modules unlock`); editar config.json como root no lo quita
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_kcover_config_refused", "want": mode})
+            mode = prev
+        self.kc_mode = mode
+        if mode == "off":
+            if self.kc is not None:
+                kc, self.kc = self.kc, None
+                kc.close()
+            self.kc_why = tr("off in the configuration (kernel.guard)")
+            return
+        if self.kc is None:
+            ok, why = bpflsm.available()
+            if not ok:
+                self.kc_why = why
+                return
+            maps = self._session_maps()
+            if maps is None or not self.retry["kcover"].ready():
+                return
+            try:
+                self.kc = kguard.KernelCover(maps=maps)
+                self.retry["kcover"].ok()
+                self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
+                print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
+                      flush=True)
+                nolu = sorted(h for h, m in self.kc.modes.items() if m == "nolu")
+                if nolu:   # bloque 10: sin loginuid, esos ganchos solo apuntan; que se sepa
+                    print(tr("⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it "
+                             "only records, it refuses nothing", hooks=", ".join(nolu)), flush=True)
+            except (OSError, ValueError) as e:
+                self.retry["kcover"].failed()
+                self.kc_why = f"{type(e).__name__}: {str(e)[:300]}"
+                print(tr("⚠ gate: the kernel cover could not load ({e})", e=self.kc_why), flush=True)
+                return
+        try:
+            self.kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.STRICT_HOOKS if mode == "strict" else
+                               kguard.CREDENTIAL_HOOKS if mode == "enforce" else ())
+        except OSError as e:
+            self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def set_kernel_state(self, sessions, marked, fcaps=None) -> None:
+        """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
+        autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón y los programas con
+        cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno)."""
+        maps = self._session_maps()
+        if maps is None:
+            return
+        ids = set()
+        for path in list(sessions or [])[:1024]:
+            if isinstance(path, str) and re.fullmatch(r"user\.slice/user-\d+\.slice/[A-Za-z0-9@_.:-]+\.scope", path):
+                try:
+                    ids.add(os.stat(os.path.join(CGROUP_ROOT, path)).st_ino)
+                except OSError:
+                    continue
+        try:
+            maps.set_sessions(ids)
+            maps.set_marked(int(p) for p in list(marked or [])[:4096] if isinstance(p, int))
+            if fcaps is not None:
+                from arx.modules import kguard
+                paths = [p for p in list(fcaps)[:kguard.FCAPS_MAX] if isinstance(p, str)]
+                maps.set_fcaps(kguard.fcap_keys(paths))
+                if paths != getattr(self, "fcap_paths", None):
+                    self.fcap_paths = paths
+                    try:   # para el minuto 0 del próximo arranque: el gate vuelve a comprobar cada fichero al leerlo
+                        config.write_json(config.state_dir() / FCAPS_STATE, {"paths": paths})
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    def _kc_loop(self) -> None:
+        """Cada 200 ms, los contadores del núcleo; si cambiaron, lo apuntado (parado si toca) como eventos del gate. Cada
+        segundo, quién administra (y AL MOMENTO cada sesión nueva: inotify en user.slice y /run/systemd/users, y cada
+        loginuid desconocido que sale en un registro); cada 2 s, cargar o poner al día la cobertura del núcleo (O13); los
+        discos montados cada 30 s."""
+        from arx.modules import kguard
+        watch = kguard.SliceWatch()
+        while True:
+            fresh = watch.wait(kguard.POLL_S)   # O1: una sesión nueva, al momento (inotify), no en la vuelta siguiente
+            got, loads = [], []
+            try:
+                now = time.monotonic()
+                if fresh and getattr(self, "accounts", None) is not None:
+                    self.accounts.seen |= fresh
+                    self._kc_at["accounts"] = -1e9
+                if now - self._kc_at.get("sync", -1e9) >= 2.0:
+                    self._kc_at["sync"] = now
+                    self._sync_kcover()
+                at, maps, kc = self._kc_at, self.maps, self.kc
+                if maps is not None and now - at["accounts"] >= 1.0:
+                    at["accounts"] = now
+                    from arx.modules import kcover
+                    sig = kcover.pkgdb_signature()
+                    if sig != at.get("pkgdb") and getattr(self, "fcap_paths", None):
+                        # O7: al terminar una transacción de dpkg/rpm, el inodo nuevo de cada fcap entra ya, no a los
+                        # 60-90 s del barrido del guardián
+                        maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
+                    at["pkgdb"] = sig
+                    admins_, nonadmins, changed = self.accounts.refresh()
+                    if changed or not getattr(self, "_accounts_set", False):
+                        maps.set_accounts(admins_, nonadmins, getattr(self.accounts, "last_slices", None))
+                        self._accounts_set = True
+                if kc is not None:
+                    if now - at["mounted"] >= 30.0:
+                        at["mounted"] = now
+                        kc.set_mounted(kguard.mounted_devs())
+                        kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
+                    seq = kc.seq()
+                    if seq != kc.last_seq:
+                        kc.last_seq = seq
+                        got = [kguard.act(ev) for ev in kc.drain()]
+                mg = self.mg
+                if mg is not None and mg.bpf_loads:   # H11: una carga de BPF no espera a los 2 s del repaso
+                    mseq = mg.seq()
+                    if mseq != mg.last_seq:
+                        mg.last_seq = mseq
+                        loads = mg.loads()
+            except Exception:  # noqa: BLE001 - este hilo nunca tumba el gate
+                continue
+            unknown = {e.get("loginuid") for e in got + loads if e.get("class") == "unknown"} - {None}
+            if unknown and getattr(self, "accounts", None) is not None:
+                self.accounts.seen |= unknown   # se comprueban en la vuelta siguiente: lo que venga después ya se sabe
+            if got or loads:
+                with self.lock:
+                    self.events += [{"at": time.time(), "action": "kcover", **ev} for ev in got]
+                    for a in loads:
+                        who = a.get("loginuid") if a.get("loginuid") is not None else a.get("uid")
+                        self.events.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
+                                            "user": _user(who)})
 
     def _bind_owner(self, proto, port, any_age: bool = False) -> dict:
         from arx.modules import bindtrace
@@ -306,12 +1143,16 @@ class Keeper:
             if not ok:
                 self.mg_why = why
                 return
+            if not self.retry["modguard"].ready():
+                return
             try:
-                self.mg = modguard.ModGuard()
+                self.mg = modguard.ModGuard(maps=self._session_maps())
+                self.retry["modguard"].ok()
                 self.mg_why = None
                 print(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your "
                          "word, nobody takes Arx's programs"), flush=True)
             except (OSError, ValueError) as e:
+                self.retry["modguard"].failed()
                 self.mg_why = f"{type(e).__name__}: {str(e)[:300]}"
                 print(tr("⚠ gate: the module guard could not load ({e})", e=self.mg_why), flush=True)
                 return
@@ -325,7 +1166,9 @@ class Keeper:
                 self.mg.protect(arx_procs() if procs is None else procs)
             with section("modules.fds"):
                 fds = self.mg.own_fds() + (list(self.sg.fds) if self.sg is not None else []) + \
-                    (self.bt.own_fds() if self.bt is not None else [])
+                    (self.bt.own_fds() if self.bt is not None else []) + \
+                    (self.kc.own_fds() if self.kc is not None else []) + \
+                    (list(self.maps.fds) if getattr(self, "maps", None) is not None else [])
                 if self.extra_fds is not None:
                     try:
                         fds += list(self.extra_fds() or [])
@@ -386,33 +1229,82 @@ class Keeper:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.bind(SOCK)
             os.chmod(SOCK, 0o600)
-            s.listen(4)
+            s.listen(64)   # revisión 0.1.2 (O5): con 4, la quinta orden a la vez recibía «conexión rechazada»
         except OSError as e:
             self.why = self.why or f"socket: {type(e).__name__}"
             return False
         self._server = s
-        threading.Thread(target=self._accept, name="arx-gate-protect", daemon=True).start()
+        return self.start_accepting()
+
+    CLIENTS_MAX = 32
+    HEAVY_MAX = 3
+
+    def clients_max(self) -> int:
+        """Cuántos clientes a la vez caben en las tareas que systemd deja a la unidad (verificación O-N1: con
+        TasksMax=16 y 32 clientes, el hilo 13 no podía nacer y se llevaba por delante al que acepta)."""
+        pids = _own_limit("pids.max")
+        if pids is None:
+            return self.CLIENTS_MAX
+        return max(2, min(self.CLIENTS_MAX, pids - threading.active_count() - 4))
+
+    def start_accepting(self) -> bool:
+        """Arranca el hilo que acepta conexiones (o lo vuelve a arrancar si murió)."""
+        if self._server is None:
+            return False
+        if not hasattr(self, "_slots"):
+            self._slots = threading.BoundedSemaphore(self.clients_max())
+        t = threading.Thread(target=self._accept, name="arx-gate-protect", daemon=True)
+        try:
+            t.start()
+        except RuntimeError:
+            return False
+        self._accept_thread = t
         return True
 
+    def accept_ok(self) -> bool:
+        """Para el vigía de systemd: ¿sigue vivo el hilo que acepta? Si murió se vuelve a arrancar; si ni así, el gate
+        deja de latir y systemd lo reinicia (vivo pero sordo, nadie podía autorizar nada)."""
+        if self._server is None:
+            return True
+        t = getattr(self, "_accept_thread", None)
+        if t is not None and t.is_alive():
+            return True
+        return bool(self.start_accepting())
+
     def _accept(self) -> None:
+        """Un hilo por cliente (revisión 0.1.2, O5): antes se atendía de uno en uno, y cada comprobación con scrypt 2^17
+        tarda 0,2-0,5 s; nueve órdenes a la vez dejaban sin respuesta a la consulta de estado más de 2 s y a varias
+        con «conexión rechazada». scrypt va además con un semáforo de heavy_max() (128 MiB cada uno)."""
+        slots = self._slots
         while True:
             try:
                 c, _ = self._server.accept()
             except OSError:
                 return
-            try:
-                c.settimeout(5)
-                self._handle(c)
-            except Exception:  # noqa: BLE001 - un cliente roto no tumba al gate
-                pass
-            finally:
+            if not slots.acquire(blocking=False):
                 c.close()
+                continue
+            try:
+                threading.Thread(target=self._serve_one, args=(c, slots), name="arx-gate-client", daemon=True).start()
+            except RuntimeError:          # verificación O-N1: sin tareas libres, esa conexión se cierra y nada más
+                c.close()
+                slots.release()
+
+    def _serve_one(self, c: socket.socket, slots) -> None:
+        try:
+            c.settimeout(20)
+            self._handle(c)
+        except Exception:  # noqa: BLE001 - un cliente roto no tumba al gate
+            pass
+        finally:
+            c.close()
+            slots.release()
 
     def _handle(self, c: socket.socket) -> None:
         pid = _peer_pid(c)
         data = b""
-        while not data.endswith(b"\n") and len(data) < 4096:
-            chunk = c.recv(1024)
+        while not data.endswith(b"\n") and len(data) < 16384:   # 0.1.2: una firma SSHSIG armada cabe de sobra
+            chunk = c.recv(4096)
             if not chunk:
                 break
             data += chunk
@@ -421,7 +1313,41 @@ class Keeper:
         except ValueError:
             req = {}
         op = req.get("op")
-        if op == "unlock" and self.accts.get("accounts"):   # rc14: con cuentas, solo una cuenta abre (la palabra no)
+        if op in ("authorize", "code") and self.accts.get("accounts"):
+            with self.heavy:                      # scrypt, fuera del cerrojo del estado y de pocos en pocos
+                reply = self._authorize(req, pid, code_only=op == "code")
+        else:
+            with self.state_lock:
+                reply = self._dispatch(op, req, pid)
+        c.sendall((json.dumps(reply) + "\n").encode())
+
+    def _dispatch(self, op, req: dict, pid) -> dict:
+        has_accounts = bool(self.accts.get("accounts"))
+        if op == "auth_begin" and has_accounts:
+            from arx import accounts
+            reply = accounts.begin(self.accts, self.auth, str(req.get("account") or "")[:32],
+                                   str(req.get("perm") or "")[:16], str(req.get("action") or "")[:120])
+        elif op == "grant_check":
+            reply = self._grant_check(req, pid)
+        elif op == "wrote":
+            reply = self._wrote(req, pid)
+        elif op == "attest":
+            reply = self._attest(str(req.get("file") or ""))
+        elif op == "permit" and has_accounts:
+            reply = self._permit(req, pid)
+        elif op == "permit_check":
+            reply = self._permit_check(str(req.get("what") or ""), req.get("to"))
+        elif op == "trust" and has_accounts:
+            reply = self._trust(req, pid)
+        elif op == "reopen" and has_accounts:
+            reply = self._reopen(req, pid)
+        elif op == "names":
+            reply = {"ok": True, "names": sorted(self.accts.get("accounts") or {})}
+        elif op in ("confirm_put", "confirm_list", "confirm_take", "confirm_drop") and has_accounts:
+            reply = self._confirm(op, req, pid)
+        elif op == "diff" and has_accounts:
+            reply = self._diff(req, pid)
+        elif op == "unlock" and has_accounts:   # rc14: con cuentas, solo una cuenta abre (la palabra no)
             reply = self._unlock_account(req, pid)
         elif op == "unlock" and req.get("scope") == "modules":
             reply = self._unlock_modules(str(req.get("word") or ""), req.get("minutes"), pid)
@@ -429,17 +1355,20 @@ class Keeper:
             self.mod_unlocked_until = 0.0
             self._sync_modules()
             reply = {"ok": True}
-        elif op == "refresh" and self.accts.get("accounts"):   # rc14: adoptar un cambio de cuentas
+        elif op == "refresh" and has_accounts:   # rc14: adoptar un cambio de cuentas
             reply = self._refresh_accounts(req, pid)
         elif op == "adopt_accounts":   # rc14: migrar de la palabra a cuentas con el gate en marcha
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
+        elif op == "kcover_state" and pid in _procs_of("arx.service"):   # 0.1.2: sesiones de su/sudo, escaladas
+            self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"))
+            reply = {"ok": True}
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
             reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
         elif op == "lock":
             reply = self._unlock_until(0.0, pid, "lock")
-        elif op == "shutdown" and pid in _procs_of("arx.service"):
+        elif op == "shutdown" and is_service(pid):
             self.shutdown = True
             if self.sg is not None:
                 self.sg.allow_systemd(True)
@@ -448,19 +1377,442 @@ class Keeper:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
                      "last_window": self.last_window, "word": word_print(self.word),
-                     "accounts": _accounts_print(self.accts),
+                     "accounts": _accounts_print(self.accts), "started": self.started,
+                     "trusted": getattr(self, "trusted", None),
+                     "files": _files_print(self.files), "auth": self._auth_summary(),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
+                     "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
+                     "kcover_modes": dict(self.kc.modes) if self.kc is not None else {},
+                     "kcover_enforcing": sorted(getattr(self.kc, "enforcing", ()) or ()) if self.kc is not None
+                     else [],
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
-        c.sendall((json.dumps(reply) + "\n").encode())
+        return reply
+
+    # ── 0.1.2 (01-H2): el gate comprueba, da pases y adopta solo cambios autenticados ──
+    def _event(self, action: str, **extra) -> None:
+        with self.lock:
+            self.events.append({"at": time.time(), "action": action, **extra})
+
+    def _issue(self, account: str, perm: str, action: str, channel: str, info: dict, pid) -> tuple[str, float]:
+        """Un pase: 256 bits al azar que solo existen aquí y en la memoria de quien lo pidió. Vale para ESE proceso
+        (su pid), ese permiso, esa operación y 120 s. Es «completo» solo si llevaba la clave de la cuenta (revisión
+        S10: el código de alta o la semilla cambian la entrada propia, nada más)."""
+        import secrets as _secrets
+        now = time.time()
+        for tok in [t for t, g in self.grants.items() if g["exp"] <= now]:
+            self.grants.pop(tok, None)
+        while len(self.grants) >= GRANTS_MAX:
+            self.grants.pop(min(self.grants, key=lambda t: self.grants[t]["exp"]))
+        token = _secrets.token_urlsafe(32)
+        self.grants[token] = {"account": account, "perm": perm, "op": str(info.get("action") or action)[:120],
+                              "channel": channel, "factor": info.get("factor"),
+                              "full": bool(info.get("pw")) and info.get("factor") in ("totp", "key"),
+                              "first_key": bool(info.get("first_key")),
+                              "pid": pid, "exp": now + GRANT_TTL_S, "spent": False}
+        return token, now + GRANT_TTL_S
+
+    def _grant(self, token, pid, use: str | None = None) -> dict | None:
+        """El pase vivo de ESE proceso. Con `use`: tiene que ser de esa clase de operación y no estar gastado (se gasta
+        aquí)."""
+        g = self.grants.get(token) if isinstance(token, str) else None
+        if not g or g["exp"] <= time.time() or g["pid"] != pid or pid is None:
+            return None
+        if use is not None:
+            if g.get("spent") or not any(g["op"].startswith(p) for p in USES[use]):
+                return None
+            g["spent"] = True
+        return g
+
+    def _authorize(self, req: dict, pid, code_only: bool = False) -> dict:
+        from arx import accounts
+        name = str(req.get("account") or "")[:32]
+        perm = str(req.get("perm") or "")[:16]
+        channel = str(req.get("channel") or accounts.LOCAL)[:40]
+        why, info = accounts.verify_request(self.accts, self.auth, {**req, "account": name, "perm": perm,
+                                                                    "channel": channel,
+                                                                    "mode": "code" if code_only else None},
+                                            lock=self.state_lock, require_key=self._require_key())
+        if why:
+            if why not in ("used", "challenge"):
+                self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
+                            channel=channel, why=why, perm=perm)
+            if info.get("closed_now"):
+                self._event("self_channel_closed", account=name, channel=channel)
+            self._persist_auth()
+            return {"ok": False, "why": why, "wait": info.get("wait") or 0}
+        with self.state_lock:
+            token, until = self._issue(name, perm, str(req.get("action") or ""), channel, info, pid)
+        self._persist_auth()
+        self._event("self_authorized", peer=pid, account=name, channel=channel, perm=perm, factor=info.get("factor"),
+                    what=str(info.get("action") or "")[:120])
+        return {"ok": True, "grant": token, "until": until, "factor": info.get("factor"),
+                **({"rehash": info["rehash"]} if info.get("rehash") else {})}
+
+    def _require_key(self) -> bool:
+        """accounts.require_key, de la configuración que el gate tiene por buena (no de la del disco)."""
+        return ((self.files.get("config") or {}).get("accounts") or {}).get("require_key") is True
+
+    def _load_auth(self) -> None:
+        """Los contadores de códigos usados, las esperas y los contadores de las llaves sk- de antes de reiniciarse
+        (revisión 0.1.2: un reinicio no deja reutilizar un código ni borra una espera)."""
+        from arx import accounts
+        d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
+        if not isinstance(d, dict):
+            return
+        known = set(self.accts.get("accounts") or {})
+        for k in ("counters", "fails", "sk_counters"):
+            v = d.get(k)
+            if isinstance(v, dict):
+                self.auth[k] = {n: x for n, x in v.items() if k == "sk_counters" or n in known}
+        if known:
+            self._persist_auth()
+
+    def _auth_summary(self) -> dict:
+        """Para el testigo (verificación S-N9): lo que no debe bajar entre un arranque del gate y el siguiente, sin
+        nombres (un hash corto de cada cuenta y llave): la marca «governs», los contadores de códigos usados y los de
+        las llaves sk-. Solo de las cuentas que tiene: una cuenta quitada con su pase deja de contar antes."""
+        known = set(self.accts.get("accounts") or {})
+
+        def h(x) -> str:
+            return hashlib.sha256(str(x).encode()).hexdigest()[:8]
+        return {"governs": bool(known),
+                "counters": {h(n): int(v) for n, v in (self.auth.get("counters") or {}).items()
+                             if n in known and isinstance(v, int)},
+                "sk": {h(k): int(v) for k, v in (self.auth.get("sk_counters") or {}).items() if isinstance(v, int)}}
+
+    def watch_auth_file(self) -> None:
+        """Verificación S-N9: gate-auth.json lo escribe solo el gate. Si cambia por otra mano (contadores a cero, la
+        marca «governs» quitada para que el prerm pase), se avisa y se vuelve a escribir con lo que tiene en memoria."""
+        from arx import accounts
+        if not self.accts.get("accounts"):
+            return
+        path = config.state_dir() / accounts.GATE_STATE
+        try:
+            now = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            now = None
+        if now != getattr(self, "_auth_sig", None):
+            self._event("self_state_tampered", file="gate-auth.json", what=["gate-auth.json"], by=None)
+            self._persist_auth()
+
+    def _persist_auth(self) -> None:
+        """Lo que hay que conservar del verificador, en /var/lib/arx (el gate puede escribir ahí). También la marca de
+        que este servidor se gobierna con cuentas: el prerm, otro proceso, la mira si el gate no contesta (S4)."""
+        from arx import accounts
+        try:
+            with self.state_lock if hasattr(self, "state_lock") else _nolock():
+                d = {"governs": bool(self.accts.get("accounts")),
+                     **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")}}
+            path = config.state_dir() / accounts.GATE_STATE
+            config.write_json(path, d)
+            self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
+        except (OSError, TypeError, ValueError):
+            pass   # en memoria sigue valiendo: guardarlo es para después de un reinicio
+
+    def _grant_check(self, req: dict, pid) -> dict:
+        """¿Ese pase vale para ese permiso? Lo usa una sesión de `arx remote` (no lo gasta). Revisión 0.1.2:
+          · la cuenta tiene que estar ACTIVA en la foto, y un pase de alta o de semilla no vale aquí (S10);
+          · lo crítico, solo con un pase completo de ESE permiso (con la firma si la cuenta tiene llaves);
+          · lo demás que la cuenta tenga, solo con un pase completo, salvo leer y endurecer."""
+        from arx import accounts
+        g = self._grant(req.get("grant"), pid)
+        if not g or g["perm"] in ("self", "activate"):
+            return {"ok": False, "why": "grant"}
+        perm = str(req.get("perm") or g["perm"])
+        a = (self.accts.get("accounts") or {}).get(g["account"])
+        if not a or a.get("status") != "active" or perm not in accounts.perms_of(a):
+            return {"ok": False, "why": "account"}
+        if perm in accounts.CRITICAL:
+            ok = g["full"] and perm == g["perm"] and (g["factor"] == "key" or not accounts.needs_key(a, perm))
+        else:
+            ok = perm == g["perm"] or perm in ("read", "operate") or g["full"]
+        if not ok:
+            return {"ok": False, "why": "account"}
+        return {"ok": True, "account": g["account"], "perm": perm, "channel": g["channel"], "factor": g["factor"],
+                "full": g["full"]}
+
+    def _wrote(self, req: dict, pid) -> dict:
+        """Quien cambió un fichero lo anuncia con su pase (o es el guardián). Se adopta lo que esa cuenta puede cambiar;
+        lo demás se queda como estaba y se avisa."""
+        from arx import accounts
+        key = str(req.get("file") or "")
+        if key not in WATCHED:
+            return {"ok": False, "why": "file"}
+        g = self._grant(req.get("grant"), pid)
+        service = is_service(pid)
+        w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
+        if key == "accounts":
+            try:
+                disk = accounts.snapshot()
+            except Exception:  # noqa: BLE001
+                return {"ok": False, "why": "snapshot"}
+            if not self.accts.get("accounts"):
+                return self._first_accounts(disk, pid)
+            if not g and not service:
+                return {"ok": False, "why": "grant"}
+            if g and g.get("first_key") and not service:
+                return self._first_key_only(g, disk, w, key)
+            targets = req.get("targets") if isinstance(req.get("targets"), list) else []
+            new, refused = accounts.adopt(self.accts, disk, g["account"] if g else None, g["perm"] if g else None,
+                                          self.auth, service=service, targets=targets,
+                                          full=bool(g and g["full"]))
+            changed = new != self.accts
+            # O13: una cuenta con secreto nuevo (recuperada) empieza de cero: ni sus códigos de antes ni su espera
+            for n in [n for n in new.get("secrets") or {} if (self.accts.get("secrets") or {}).get(n) !=
+                      (new.get("secrets") or {}).get(n)]:
+                with self.state_lock:
+                    (self.auth.get("counters") or {}).pop(n, None)
+                    (self.auth.get("fails") or {}).pop(n, None)
+            self.accts = new
+            self._persist_auth()
+            w.update(sig=_watch_sig(key), since=0.0)
+            if refused:
+                self._event("self_state_tampered", file="accounts", what=refused[:12], by=g["account"] if g else None)
+            if changed:
+                self._event("self_accounts_adopted", peer=pid, accounts=sorted(new.get("accounts") or {}),
+                            by=g["account"] if g else "arx")
+            return {"ok": True, "adopted": changed, "refused": refused}
+        cur = read_watched(key)
+        # revisión 0.1.2 (S1): solo un pase COMPLETO (con la clave, y la firma si la cuenta tiene llaves) de su
+        # permiso. Un pase de solo código (un canal) no da por buena una pausa, un «observar» ni una configuración:
+        # lo que afloja un canal lo hace el guardián tras la confirmación
+        need = {"config": ("configure", "maintain"), "mode": ("decide",), "pause": ("maintain",)}[key]
+        ok = service or bool(g and g["full"] and g["perm"] in need)
+        if ok and not service and key == "config":
+            # verificación S5/C7: el pase vale para lo que nombra su acción. La firma de «config set lang» no atestigua
+            # channels.loosen = code
+            ok = not config_outside_op(g["op"], self.files.get("config"), cur)
+        if ok:
+            self.files[key] = cur
+            w.update(sig=_watch_sig(key), since=0.0, told=None)
+        return {"ok": ok, **({} if ok else {"why": "grant"})}
+
+    def _first_key_only(self, g: dict, disk: dict, w: dict, key: str) -> dict:
+        """Verificación O-N2: el pase de la primera llave (con el código, por accounts.require_key) solo adopta llaves
+        nuevas en la propia cuenta; cualquier otro cambio, nada."""
+        name = g["account"]
+        mine = (self.accts.get("accounts") or {}).get(name)
+        theirs = (disk.get("accounts") or {}).get(name)
+        others_same = {n: a for n, a in (disk.get("accounts") or {}).items() if n != name} == \
+            {n: a for n, a in (self.accts.get("accounts") or {}).items() if n != name}
+        if not mine or not theirs or not others_same or disk.get("secrets") != self.accts.get("secrets") \
+                or {k: v for k, v in theirs.items() if k != "keys"} != {k: v for k, v in mine.items() if k != "keys"} \
+                or not theirs.get("keys") or mine.get("keys"):
+            self._event("self_state_tampered", file="accounts", what=[name], by=name)
+            return {"ok": False, "why": "grant", "refused": [name]}
+        new = {**self.accts, "accounts": {**self.accts["accounts"], name: {**mine, "keys": theirs["keys"]}}}
+        self.accts = new
+        self._persist_auth()
+        w.update(sig=_watch_sig(key), since=0.0)
+        self._event("self_accounts_adopted", peer=g.get("pid"), accounts=sorted(new.get("accounts") or {}), by=name)
+        return {"ok": True, "adopted": True, "refused": []}
+
+    def _diff(self, req: dict, pid) -> dict:
+        """Lo que hay en disco y el gate no reconoce, para `arx protect adopt` (con un pase «configure»)."""
+        from arx import accounts
+        g = self._grant(req.get("grant"), pid)
+        if not g or not g["full"] or g["perm"] != "configure" or not g["op"].startswith(USES["diff"]):
+            return {"ok": False, "why": "grant"}
+        disk, mine = accounts.snapshot(), self.accts
+        names = sorted(n for n in set(disk["accounts"]) | set(mine.get("accounts") or {})
+                       if disk["accounts"].get(n) != (mine.get("accounts") or {}).get(n)
+                       or disk["secrets"].get(n) != (mine.get("secrets") or {}).get(n))
+        out = {"ok": True, "accounts": names,
+               "doc": [k for k in accounts.DOC_FIELDS if disk["doc"].get(k) != (mine.get("doc") or {}).get(k)],
+               "config": config_suspicious(self.files.get("config"), read_watched("config"))}
+        for key in ("mode", "pause"):
+            cur = read_watched(key)
+            out[key] = cur if cur != self.files.get(key) and not _hardens_state(key, cur) else None
+        return out
+
+    def _confirm(self, op: str, req: dict, pid) -> dict:
+        """Las peticiones de los canales (arx.modules.confirm). Las crea solo el guardián; se entregan una vez, a quien
+        confirma desde OTRO sitio: el guardián (el otro canal, que ya comprobó el código de su cuenta) o un pase
+        completo del permiso de la petición, pedido para ESA petición («confirm <id>»)."""
+        import secrets as _secrets
+
+        from arx import accounts
+        from arx.modules import confirm
+        now = time.time()
+        for k in [k for k, e in self.confirms.items() if e["until"] <= now or e["state"] != "waiting"]:
+            if self.confirms[k]["until"] <= now - 3600 or self.confirms[k]["state"] != "waiting":
+                self.confirms.pop(k, None)
+        if op == "confirm_list":
+            return {"ok": True, "entries": [dict(e) for e in self.confirms.values()
+                                            if e["state"] == "waiting" and e["until"] > now]}
+        if op == "confirm_put":
+            cmd = req.get("cmd")
+            if not is_service(pid) or req.get("via") not in confirm.VIAS or req.get("perm") not in accounts.PERMS \
+                    or not isinstance(cmd, list) or not cmd or len(cmd) > 5 or cmd[0] not in confirm.OPS \
+                    or not all(isinstance(x, str) and len(x) <= 200 for x in cmd):
+                return {"ok": False, "why": "refused"}
+            if sum(1 for e in self.confirms.values() if e["state"] == "waiting") >= confirm.MAX_PENDING:
+                return {"ok": False, "why": "full"}
+            cid = _secrets.token_hex(3)
+            while cid in self.confirms:
+                cid = _secrets.token_hex(3)
+            e = {"id": cid, "at": now, "until": now + confirm.TTL_S, "via": req["via"],
+                 "account": str(req.get("account") or "")[:32] or None, "perm": req["perm"], "op": list(cmd),
+                 "state": "waiting"}
+            self.confirms[cid] = e
+            return {"ok": True, "entry": dict(e)}
+        e = self.confirms.get(str(req.get("id") or "").lower())
+        if not e or e["state"] != "waiting" or e["until"] <= now:
+            return {"ok": False, "why": "none"}
+        if op == "confirm_drop":
+            e["state"] = "cancelled"
+            return {"ok": True, "entry": dict(e)}
+        via = str(req.get("via") or "")
+        if via == e["via"]:
+            return {"ok": False, "why": "same", "via": e["via"]}
+        if is_service(pid) and via in confirm.VIAS:
+            ok = True
+        else:
+            g = self._grant(req.get("grant"), pid)
+            a = (self.accts.get("accounts") or {}).get(g["account"]) if g else None
+            ok = bool(g and g["full"] and g["perm"] == e["perm"] and a and a.get("status") == "active"
+                      and g["op"] == accounts._slug(f"confirm {e['id']}") and via in ("local", "remote"))
+        if not ok:
+            return {"ok": False, "why": "grant"}
+        e["state"] = "confirmed"
+        self._event("self_confirmed", peer=pid, id=e["id"], via=via, asked=e["via"])
+        return {"ok": True, "entry": dict(e)}
+
+    def _first_accounts(self, disk: dict, pid) -> dict:
+        """El gate arrancó sin cuentas. Si tampoco tenía palabra (una instalación nueva: aún no había nada que
+        proteger), toma las primeras que aparecen; si la tenía, solo con ella (`adopt_accounts`)."""
+        if self.word or not disk.get("accounts"):
+            return {"ok": False, "why": "word" if self.word else "no_accounts"}
+        self.accts = disk
+        self._persist_auth()
+        self._event("self_accounts_adopted", peer=pid, accounts=sorted(disk["accounts"]))
+        return {"ok": True, "adopted": True, "refused": []}
+
+    def _attest(self, key: str) -> dict:
+        """¿Lo que hay en disco es lo que alguien con cuenta dejó? Lo pregunta el guardián antes de obedecer una
+        pausa o el modo «observar»."""
+        if key not in ("config", "mode", "pause"):
+            return {"ok": False, "why": "file"}
+        cur = read_watched(key)
+        return {"ok": True, "same": cur == self.files.get(key) or (key != "config" and _hardens_state(key, cur)),
+                "accounts": bool(self.accts.get("accounts"))}
+
+    def _permit(self, req: dict, pid) -> dict:
+        """01-H3: el permiso de quitar Arx o bajarlo de versión lo guarda el gate, 15 min, para eso y nada más. Antes
+        era un fichero firmado con un HMAC cuya llave estaba en secrets.json: root lo falsificaba."""
+        from arx import accounts
+        g = self._grant(req.get("grant"), pid, use="permit")
+        what = str(req.get("what") or "")
+        if not g or not g["full"] or g["perm"] != "configure" or what not in ("remove", "downgrade"):
+            return {"ok": False, "why": "grant"}
+        # verificación S5/C7: la acción que se firmó dice qué se permite (quitar, o a qué versión volver)
+        want = "authorize-upgrade --remove" if what == "remove" else f"authorize-upgrade --to {req.get('to') or ''}"
+        if g["op"] != accounts._slug(want):
+            return {"ok": False, "why": "grant"}
+        until = time.time() + PERMIT_TTL_S
+        self.permits[what] = {"what": what, "to": str(req.get("to") or "")[:48] or None, "by": g["account"],
+                              "until": until, "used_at": None, "gate": True}
+        self._event("self_permit", account=g["account"], what=what, to=self.permits[what]["to"], until=until)
+        out = {"ok": True, "until": until}
+        if what == "remove":   # quitarlo pasa por parar el servicio: la misma cuenta abre también la ventana
+            out["window"] = self._unlock_until(until, pid, "unlock", account=g["account"]).get("until")
+        return out
+
+    def _permit_check(self, what: str, to) -> dict:
+        from arx.modules import upgrade_permit as up
+        p = self.permits.get(what)
+        now = time.time()
+        if p and p["until"] <= now:
+            self.permits.pop(what, None)
+            p = None
+        if p and what == "downgrade" and not (to and p.get("to") and up.same_version(p["to"], str(to))):
+            p = None
+        out = {"ok": True, "accounts": bool(self.accts.get("accounts")), "permit": dict(p) if p else None}
+        if p and not p.get("used_at"):
+            p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
+        return out
+
+    def _trust(self, req: dict, pid) -> dict:
+        """Verificación O-N3: una cuenta con el permiso «accounts» (su clave, y su firma si tiene llave) responde de este
+        gate tras un reinicio con otras cuentas; el guardián vuelve a aceptar sus ventanas y lo avisa por los canales."""
+        g = self._grant(req.get("grant"), pid, use="trust")
+        if not g or not g["full"] or g["perm"] != "accounts":
+            return {"ok": False, "why": "grant"}
+        self.trusted = {"account": g["account"], "at": time.time(), "started": self.started,
+                        "accounts": _accounts_print(self.accts)}
+        self._event("self_gate_trusted", account=g["account"])
+        return {"ok": True}
+
+    def _reopen(self, req: dict, pid) -> dict:
+        from arx import accounts
+        g = self._grant(req.get("grant"), pid, use="reopen")
+        name = str(req.get("account") or "")[:32]
+        accts = self.accts.get("accounts") or {}
+        me, target = accts.get(g["account"]) if g else None, accts.get(name)
+        if not g or not g["full"] or not me or not target or not (
+                g["account"] == name or accounts.can_manage({**me, "name": g["account"]}, {**target, "name": name})):
+            return {"ok": False, "why": "grant"}
+        box = (self.auth.get("fails") or {}).get(name) or {}
+        chan = req.get("channel")
+        for c in [c for c in box if chan is None or c == chan or str(c).split(":", 1)[0] == chan]:
+            box.pop(c, None)
+        return {"ok": True}
+
+    def watch_files(self, now: float | None = None) -> None:
+        """En cada repaso (2 s): ¿cambió algo de lo vigilado sin que nadie con cuenta lo anunciara? Un `stat` por
+        fichero; solo si cambió se lee. Lo que solo endurece (o es contabilidad de Arx) se da por bueno; lo demás espera
+        WATCH_GRACE_S al anuncio de quien lo cambió y, si no llega, es un aviso crítico (una vez por contenido)."""
+        from arx import accounts
+        if not self.accts.get("accounts"):
+            return   # sin cuentas en la foto no hay «cambio autenticado» posible: lo vigila la palabra, como siempre
+        now = time.time() if now is None else now
+        for key in WATCHED:
+            sig = _watch_sig(key)
+            w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
+            if sig == w["sig"] and not w["since"]:
+                continue
+            w["sig"] = sig
+            if key == "accounts":
+                cur = accounts.snapshot()
+                same = cur == self.accts
+                what = sorted(n for n in set(cur["accounts"]) | set(self.accts.get("accounts") or {})
+                              if cur["accounts"].get(n) != (self.accts.get("accounts") or {}).get(n)
+                              or cur["secrets"].get(n) != (self.accts.get("secrets") or {}).get(n)) + \
+                    [k for k in accounts.DOC_FIELDS if cur["doc"].get(k) != (self.accts.get("doc") or {}).get(k)]
+            else:
+                cur = read_watched(key)
+                same = cur == self.files.get(key)
+                what = []
+                if not same and key == "config":
+                    what = config_suspicious(self.files.get(key), cur)
+                    if not what:                      # solo endurece, o es contabilidad: se adopta sin más
+                        self.files[key], same = cur, True
+                elif not same and _hardens_state(key, cur):
+                    self.files[key], same = cur, True
+            if same:
+                w.update(since=0.0, told=None)
+                continue
+            if not w["since"]:
+                w["since"] = now
+                continue
+            if now - w["since"] < WATCH_GRACE_S:
+                continue
+            digest = hashlib.sha256(json.dumps(cur, sort_keys=True, default=str).encode()).hexdigest()
+            if w["told"] != digest:
+                w["told"] = digest
+                self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]])
 
     def _adopt_accounts(self, word: str, pid) -> dict:
         """rc14: el gate arrancó sin cuentas (protegía la palabra) y ya existe el superadmin. Solo la palabra de SU
-        arranque hace que adopte las cuentas de ahora: quien escribe accounts.json como root no abre nada con eso."""
+        arranque hace que adopte las cuentas de ahora: quien escribe accounts.json como root no abre nada con eso.
+        0.1.2: si arrancó sin palabra ni cuentas (una instalación nueva), toma las primeras que aparecen."""
         from arx import accounts
         if self.accts.get("accounts"):
             return {"ok": False, "why": "has_accounts"}
+        if not self.word:
+            return self._first_accounts(accounts.snapshot(), pid)
         if not word or not config.verify_word(word, self.word or {}):
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
@@ -475,45 +1827,53 @@ class Keeper:
                                 "accounts": sorted(snap["accounts"])})
         return {"ok": True}
 
-    def _refresh_accounts(self, req: dict, pid) -> dict:
-        """rc14 (B1): tras cambiar cuentas (una clave nueva, un permiso, una cuenta borrada), quien lo hizo, con las
-        credenciales de la foto de antes, hace que el gate adopte la de ahora. Sin eso, una clave cambiada no abriría
-        hasta la siguiente apertura válida de otra cuenta. No abre ninguna ventana."""
+    def _inline(self, req: dict, pid, perm: str) -> tuple[str | None, str]:
+        """Las credenciales escritas dentro de la propia petición (el camino de antes de los pases): se comprueban
+        igual, contra la foto. Devuelve (por qué no, cuenta)."""
         from arx import accounts
         name = str(req.get("account") or "")[:32]
-        problem = accounts.check_against(self.accts, name, str(req.get("key") or ""), str(req.get("code") or ""),
-                                         "maintain", self.acct_counters, fails=self.acct_fails)
-        if problem:
-            return {"ok": False, "why": problem}
+        why, _info = accounts.verify_request(self.accts, self.auth, {**req, "account": name, "perm": perm,
+                                                                     "channel": accounts.LOCAL, "mode": None},
+                                             lock=self.state_lock, require_key=self._require_key())
+        if why:
+            self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
+                        channel=accounts.LOCAL, why=why, perm=perm)
+        return why, name
+
+    def _refresh_accounts(self, req: dict, pid) -> dict:
+        """rc14 (B1): tras cambiar SU clave, quien lo hizo, con las credenciales de la foto de antes, hace que el gate
+        adopte la de ahora. Solo lo suyo: nunca añade ni cambia otra cuenta (revisión de pista D, HZ#3). Desde la
+        0.1.2 cada operación de cuentas lo anuncia con su pase (`wrote`); esto queda para quien llegue con lo escrito."""
+        from arx import accounts
+        why, name = self._inline(req, pid, "accounts")
+        if why:
+            return {"ok": False, "why": why}
         try:
             disk = accounts.snapshot()
         except Exception:  # noqa: BLE001
             return {"ok": False, "why": "snapshot"}
-        # revisión de pista D (HZ#3): el refresh solo adopta cuentas que la foto ya tenía (claves, TOTP, permisos o
-        # papeles nuevos de esas); nunca añade una. Una cuenta nueva entra con la siguiente apertura válida.
-        known = set(self.accts.get("accounts") or {})
-        self.accts = {"accounts": {n: a for n, a in (disk.get("accounts") or {}).items() if n in known},
-                      "secrets": {n: v for n, v in (disk.get("secrets") or {}).items() if n in known}}
-        with self.lock:
-            self.events.append({"at": time.time(), "action": "self_accounts_adopted", "peer": pid,
-                                "accounts": sorted(self.accts.get("accounts") or {}), "by": name})
+        new, _refused = accounts.adopt(self.accts, disk, name, "accounts", self.auth, targets=[name])
+        self.accts = new
+        self._event("self_accounts_adopted", peer=pid, accounts=sorted(new.get("accounts") or {}), by=name)
         return {"ok": True}
 
     def _unlock_account(self, req: dict, pid) -> dict:
-        """rc14: la ventana (o la de módulos) con una cuenta: el gate comprueba su clave y su código contra la foto de
-        su arranque, con su propio contador; y solo entonces adopta las cuentas de ahora (las cambiaste con una de
-        antes). Con cuentas, la palabra ya no abre nada."""
-        from arx import accounts
-        name = str(req.get("account") or "")[:32]
-        disk = accounts.snapshot()   # revisión de pista D (HZ#4): se comprueba y se adopta la MISMA lectura
-        problem = accounts.check_against(self.accts, name, str(req.get("key") or ""), str(req.get("code") or ""),
-                                         "maintain", self.acct_counters, disk=disk, fails=self.acct_fails)
-        if problem:
-            with self.lock:
-                self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
-                                    "comm": _comm(pid) if pid else None, "account": name, "why": problem})
-            return {"ok": False, "why": problem}
-        self.accts = disk
+        """rc14: la ventana (o la de módulos) con una cuenta. 0.1.2: con el pase que el gate ya le dio («maintain» o
+        «configure», con su clave; y con la firma de su llave si la cuenta tiene alguna) o con lo escrito en la propia
+        petición, comprobado aquí contra la foto. Abrir ya no adopta lo que haya en disco: eso lo hace cada cambio
+        autenticado, y solo lo que su cuenta puede cambiar."""
+        if req.get("grant") is not None:
+            g = self._grant(req.get("grant"), pid,
+                            use="unlock_modules" if req.get("scope") == "modules" else "unlock")
+            if not g or not g["full"] or g["perm"] not in ("maintain", "configure"):
+                self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None,
+                            account=(g or {}).get("account"), channel="local", why="grant", perm="maintain")
+                return {"ok": False, "why": "grant"}
+            name = g["account"]
+        else:
+            why, name = self._inline(req, pid, "maintain")
+            if why:
+                return {"ok": False, "why": why}
         if req.get("scope") == "modules":
             from arx.modules import modguard
             try:
@@ -585,6 +1945,12 @@ class Keeper:
         return {"ok": True, "until": until}
 
     def close(self) -> None:
+        if self.kc is not None:
+            kc, self.kc = self.kc, None
+            kc.close()
+        if getattr(self, "maps", None) is not None:
+            maps, self.maps = self.maps, None
+            maps.close()
         if self.bt is not None:
             self.bt.close()
             self.bt = None
@@ -669,7 +2035,7 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK) -> dict | None:
             s.settimeout(timeout)
             s.connect(path)
             peer = _peer_pid(s)
-            if peer is None or peer not in _procs_of("arx-gate.service"):
+            if peer is None or peer != _main_pid("arx-gate.service"):
                 return None
             s.sendall((json.dumps(req) + "\n").encode())
             data = b""
@@ -687,9 +2053,11 @@ def adopt_accounts(word: str | None, cfg: dict | None = None) -> str | None:
     """rc14: tras crear el superadmin con la palabra, el gate en marcha las adopta con esa misma palabra. Devuelve un
     aviso si no pudo (el gate parado: las adopta al arrancar; o lo pedirá `arx protect unlock`)."""
     cfg = cfg if cfg is not None else config.load_config()
+    # 0.1.2: también sin palabra (una instalación nueva: el gate arrancó sin nada que proteger y toma las primeras
+    # cuentas) y aunque la autoprotección esté apagada: el gate comprueba las credenciales igual
+    r = ask_gate({"op": "adopt_accounts", "word": word or ""})
     if not settings(cfg)["enabled"] or not word:
         return None
-    r = ask_gate({"op": "adopt_accounts", "word": word})
     if r is None or r.get("ok") or r.get("why") == "has_accounts":
         return None
     return tr("⚠ Self-protection did not take the accounts yet ({why}): the first  arx protect unlock  will ask for the "
@@ -738,7 +2106,7 @@ def _holds_arx_package(proc: str, pid: str) -> bool:
             target = os.readlink(f"{proc}/{pid}/fd/{fd}")
         except OSError:
             continue
-        if target.startswith("/") and _PKG_FILE.match(os.path.basename(target)):
+        if target.startswith("/") and _PKG_FILE.fullmatch(os.path.basename(target)):
             return True
     return False
 
@@ -775,11 +2143,6 @@ class StopPolicy:
     def __init__(self, cfg: dict | None, record=None):
         self.cfg = cfg or {}
         self.word = word_print((self.cfg or {}).get("auth_word"))
-        try:
-            from arx import accounts
-            self.accts = accounts.snapshot_print(accounts.snapshot())
-        except Exception:  # noqa: BLE001
-            self.accts = None
         self.record = record
         self.refused = 0
         self.why_refused: str | None = None
@@ -796,22 +2159,34 @@ class StopPolicy:
             # el preinst de una actualización de Arx (deja la marca justo antes de parar). rc14: bajar de versión es
             # librarse de Arx sin pararlo a mano: solo con el permiso de una cuenta para ESA versión, también si el
             # paquete viejo no sabe nada de permisos (la versión se lee del paquete, no de su nombre)
-            self.why_refused = self._downgrade_without_permit()
+            self.why_refused = self._package_without_permit()
             if self.why_refused is None:
                 return "package"
             # sin permiso: solo la ventana de una cuenta (arx protect unlock), que ya deja parar Arx, la deja pasar
         st = ask_gate({"op": "status"})
-        if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time() \
-                and (st.get("word") in self._words() or (st.get("accounts") and st.get("accounts") in self._accts())):
-            return "unlocked"
+        if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
+            if st.get("accounts"):
+                # revisión 0.1.2 (S3): la ventana vale si la abrió el gate que el guardián ha seguido, no si coincide
+                # con lo que hay ahora en disco (root lo escribe, reinicia el gate y abre con su propia cuenta)
+                if gate_trusted(st):
+                    return "unlocked"
+            elif st.get("word") and st.get("word") in {w for w in self._words() if w}:
+                return "unlocked"   # antes: `None in {None}` daba por buena cualquier ventana de un gate con cuentas
         return None
 
-    def _downgrade_without_permit(self) -> str | None:
-        """Por qué no se deja parar para esta transacción (una versión menor sin permiso), o None. Revisión rc14 (pista
-        D, B4): lo que no se puede leer falla CERRADO; la salida es la ventana de una cuenta (arx protect unlock)."""
+    def _package_without_permit(self) -> str | None:
+        """Por qué no se deja parar para esta transacción (una versión menor, o quitar Arx, sin permiso), o None.
+        Revisión rc14 (pista D, B4): lo que no se puede leer falla CERRADO; la salida es la ventana de una cuenta (arx
+        protect unlock). Revisión 0.1.2 (01-H3): una transacción de paquetes que no instala ninguna versión de Arx lo
+        está QUITANDO, y eso pide el permiso «remove» (antes solo se miraba el de bajar de versión: borrando dos
+        ficheros de /etc/arx, `apt remove arx` paraba al guardián sin cuenta)."""
         try:
             from arx.modules import upgrade_permit as up
             targets = up.transaction_targets(strict=True)
+            if not targets:
+                ok, why = up.check("remove")
+                if not ok:
+                    return why
             for v in targets:
                 if up.is_downgrade(v):
                     ok, why = up.check("downgrade", v)
@@ -821,16 +2196,6 @@ class StopPolicy:
             return tr("could not read the Arx package being installed ({name}): open the window first  arx protect "
                       "unlock", name=type(e).__name__)
         return None
-
-    def _accts(self) -> set:
-        """La huella de las cuentas de su arranque y la de ahora (como con la palabra)."""
-        out = {self.accts}
-        try:
-            from arx import accounts
-            out.add(accounts.snapshot_print(accounts.snapshot()))
-        except Exception:  # noqa: BLE001
-            pass
-        return {x for x in out if x}
 
     def _words(self) -> set:
         """La huella de la palabra de su arranque y la de la configuración de ahora: tras cambiarla, el gate abre con
@@ -924,12 +2289,79 @@ def findings(events: list[dict]) -> list[dict]:
                                      comm=e.get("comm") or "?"),
                         "why": tr("someone is trying to stop Arx"), "target": {"pid": e.get("peer")},
                         "fp_key": f"self_tamper|word|{int(float(e.get('at') or 0)) // 600}"})
+        elif a == "self_state_tampered":   # 0.1.2 (01-H2)
+            names = {"accounts": tr("the Arx accounts (accounts.json, secrets.json)"),
+                     "config": tr("Arx's configuration (config.json)"), "mode": tr("Arx's mode (mode.json)"),
+                     "pause": tr("the maintenance pause (pause.json)")}
+            what = ", ".join(str(x) for x in e.get("what") or []) or "—"
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("{file} changed without an Arx account behind the change ({what}): "
+                                     "self-protection does not take it", file=names.get(e.get("file"), "?"), what=what)
+                        if not e.get("by") else
+                        tr("{file}: the account {by} made a change, and with it came others that account cannot make "
+                           "({what}): self-protection does not take those", file=names.get(e.get("file"), "?"),
+                           by=e.get("by"), what=what),
+                        "why": tr("writing Arx's files by hand is how someone with root would loosen it or give "
+                                  "themselves an account. If it was you, make it yours:  sudo arx protect adopt"),
+                        "fp_key": f"self_tamper|state|{e.get('file')}|{what}|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_auth_refused":
+            if e.get("why") in ("locked", "closed"):
+                continue                              # ya se avisó al empezar la espera
+            out.append({"sev": "med", "kind": "self_tamper",
+                        "detail": tr("Arx's gate refused the credentials of {a} through {c} (from {comm})",
+                                     a=e.get("account") or "?", c=e.get("channel") or "?", comm=e.get("comm") or "?"),
+                        "why": tr("a typo, or someone trying an Arx account"), "target": {"pid": e.get("peer")},
+                        "fp_key": f"self_tamper|auth|{e.get('account')}|{e.get('channel')}|"
+                                  f"{int(float(e.get('at') or 0)) // 600}"})
+        elif a == "self_channel_closed":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("account {a}: too many failed attempts through {c} in 30 days; that channel is "
+                                     "closed for it", a=e.get("account") or "?", c=e.get("channel") or "?"),
+                        "why": tr("someone is guessing its codes. Reopen it on the server:  sudo arx account reopen "
+                                  "{a} {c}", a=e.get("account") or "?", c=str(e.get("channel") or "").split(":")[0]),
+                        "fp_key": f"self_tamper|closed|{e.get('account')}|{e.get('channel')}"})
+        elif a == "self_authorized":
+            out.append({"sev": "info", "kind": "self_authorized",
+                        "detail": tr("Arx's gate checked {a} for «{p}» through {c} ({f}): {what}", a=e.get("account"),
+                                     p=e.get("perm"), c=e.get("channel"), f=e.get("factor") or "?",
+                                     what=e.get("what") or "—"),
+                        "fp_key": f"self_authorized|{e.get('account')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_permit":
+            out.append({"sev": "high", "kind": "self_permit",
+                        "detail": tr("Arx's gate holds a 15-minute permit from {a} to {what}", a=e.get("account"),
+                                     what=tr("remove Arx") if e.get("what") == "remove" else
+                                     tr("go back to Arx {to}", to=e.get("to") or "?")),
+                        "fp_key": f"self_permit|{e.get('what')}|{int(float(e.get('at') or 0))}"})
         elif a == "self_unlock_stale":
             out.append({"sev": "low", "kind": "self_tamper",
                         "detail": tr("the new authorization word was used to unlock Arx's self-protection, which still "
                                      "holds the word from when it started"),
                         "why": tr("use the previous word once: Arx then takes the new one"),
                         "fp_key": f"self_tamper|stale|{int(float(e.get('at') or 0)) // 600}"})
+        elif a == "self_mainpid_forged":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("systemd names {pid} ({what}) as the main process of {unit}, and it is not Arx: the "
+                                     "gate does not take it", pid=e.get("pid"), what=e.get("what") or "?",
+                                     unit=e.get("unit") or "?"),
+                        "why": tr("telling systemd another main process (MAINPID=) is how someone with root would pass "
+                                  "for Arx before its gate. Find and stop that process"),
+                        "target": {"pid": e.get("pid")},
+                        "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_foreign_killed":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} "
+                                     "(pids {pids})", n=e.get("n") or len(e.get("pids") or []), unit=e.get("unit") or "?",
+                                     pids=", ".join(str(x) for x in (e.get("pids") or [])[:8])),
+                        "why": tr("putting processes in Arx's cgroup is how someone with root would use up its tasks and "
+                                  "CPU (a fork bomb) so that it cannot contain anything"),
+                        "fp_key": f"self_tamper|foreign|{e.get('unit')}|{int(float(e.get('at') or 0)) // 600}"})
+        elif a == "self_moved_cgroup":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("a process of Arx ({unit}, pid {pid}) was moved out of its cgroup, to {cg}",
+                                     unit=e.get("unit") or "?", pid=e.get("pid"), cg=e.get("cgroup") or "?"),
+                        "why": tr("moving it is how someone with root would get it out of systemd's reach and its "
+                                  "limits. Arx still protects it; a restart puts it back"),
+                        "fp_key": f"self_tamper|moved|{e.get('pid')}|{e.get('cgroup')}"})
         elif a == "self_config_off_refused":
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's configuration says self-protection off, without the word: it stays on"),
@@ -943,6 +2375,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("editing the configuration is how an intruder would open the kernel; on purpose: "
                                   "arx protect modules guard … (with your word)"),
                         "fp_key": f"self_tamper|modules_config|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_kcover_config_refused":   # 0.1.2 · cobertura-kernel
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's configuration says the kernel cover «{m}», without an Arx account: it stays "
+                                     "as it was", m=e.get("want")),
+                        "why": tr("editing the configuration is how an intruder would stop the kernel from refusing "
+                                  "escalations; on purpose: open the window first (arx protect modules unlock)"),
+                        "fp_key": f"self_tamper|kcover_config|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_modules_unlock":
             out.append({"sev": "info", "kind": "self_unlocked",
                         "detail": tr("kernel modules can be loaded from a session with your word until {t} UTC",
@@ -982,6 +2421,9 @@ def register(sub) -> None:
     pu = s.add_parser("unlock", help=tr("open it for a while, to stop or restart Arx (asks for your word)"))
     pu.add_argument("--minutes", type=int, default=5)
     s.add_parser("lock", help=tr("close the window now"))
+    s.add_parser("adopt", help=tr("make yours what was changed by hand in Arx's files (an account with configure)"))
+    s.add_parser("trust", help=tr("vouch for the gate after a restart with other accounts, so that Arx accepts its "
+                                  "windows again (an account with the accounts permission)"))
 
 
 def modules_cmd(cfg: dict, args) -> int:
@@ -1003,6 +2445,14 @@ def modules_cmd(cfg: dict, args) -> int:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["window"]))))
         print(tr("  port binds     {v}", v=tr("traced: a listener that closes at once still has an owner") if st["binds"]
                  else tr("not traced: {why}", why=st["binds_why"] or tr("the gate is not running"))))
+        from arx.modules import kguard   # 0.1.2 · cobertura-kernel
+        kc = st.get("kcover")
+        enf = st.get("kcover_enforcing") or []
+        want = kguard.settings(cfg)["mode"]
+        mode = want if want != "enforce" or enf else tr("enforce configured, observe in effect")
+        print(tr("  kernel cover   {v}", v=tr("{m}: {hooks}", m=mode,
+                                              hooks=kguard.describe(kc, st.get("kcover_modes"), enf))
+                 if kc else tr("not active: {why}", why=st.get("kcover_why") or tr("the gate is not running"))))
         return 0
     if act == "lock":
         r = ask_gate({"op": "lock", "scope": "modules"})
@@ -1028,7 +2478,7 @@ def modules_cmd(cfg: dict, args) -> int:
         return 1
     minutes = max(1, min(modguard.UNLOCK_MAX_MIN, getattr(args, "minutes", 10) or 10))
     req = {"op": "unlock", "scope": "modules", "minutes": minutes if act == "unlock" else 2}
-    req.update({"word": creds[1]} if creds[0] == "word" else {"account": creds[0], "key": creds[1], "code": creds[2]})
+    req.update(creds.gate)   # 0.1.2: el pase del gate, la palabra (sin cuentas) o lo escrito
     r = ask_gate(req)
     if r is not None and not r.get("ok"):
         print(tr("Wrong word. Nothing changed."))
@@ -1048,6 +2498,84 @@ def modules_cmd(cfg: dict, args) -> int:
     return 0
 
 
+def trust_cmd() -> int:
+    """`arx protect trust` (verificación O-N3)."""
+    from arx import accounts
+    if not gate_tainted():
+        print(tr("Arx's guardian trusts the gate: nothing to do."))
+        return 0
+    creds = accounts.authorize_creds("accounts", "protect trust")
+    if creds is None:
+        return 1
+    r = ask_gate({"op": "trust", **creds.gate}) or {}
+    if not r.get("ok"):
+        print(tr("The gate did not take it ({why}): nothing changed.", why=r.get("why") or "?"))
+        return 1
+    print(tr("✓ Done: within a sweep (30 s) the guardian trusts the gate again, and every channel is told."))
+    return 0
+
+
+def adopt_cmd(ask=None) -> int:
+    """`arx protect adopt` (0.1.2, 01-H2): alguien cambió a mano un fichero de Arx y el gate lo dio por manipulado. Si
+    fuiste tú, con tu cuenta lo haces tuyo: se enseña qué cambia, se pregunta, y el gate adopta lo que tu cuenta puede
+    cambiar (nunca una cuenta por encima de la tuya)."""
+    from arx import accounts
+    if not accounts.gate_rules():
+        print(tr("Nothing to adopt: the gate is not checking the Arx accounts here."))
+        return 0
+    creds = accounts.authorize_creds("configure", "protect adopt")
+    if creds is None:
+        return 1
+    d = ask_gate({"op": "diff", "grant": creds.gate.get("grant")}) or {}
+    if not d.get("ok"):
+        print(tr("The gate did not answer."))
+        return 1
+    lines = []
+    if d.get("accounts") or d.get("doc"):
+        lines.append(tr("  accounts: {v}", v=", ".join([*d.get("accounts", []), *d.get("doc", [])])))
+    if d.get("config"):
+        lines.append(tr("  configuration: {v}", v=", ".join(d["config"])))
+    if d.get("mode"):
+        lines.append(tr("  mode: {v}", v=str(d["mode"].get("mode"))))
+    if d.get("pause"):
+        lines.append(tr("  a maintenance pause by {v}", v=str(d["pause"].get("by") or "?")[:40]))
+    if not lines:
+        print(tr("✓ Nothing was changed by hand: what is on disk is what self-protection holds."))
+        return 0
+    print(tr("Changed by hand, without an Arx account:"))
+    print("\n".join(lines))
+    try:
+        answer = (ask or input)(tr("Make these changes yours? [y/N] ")).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer not in ("y", "yes", "s", "si", "sí"):
+        print(tr("Nothing was adopted. Put the files back, or run this again."))
+        return 1
+    refused = []
+    for key in ("config", "mode", "pause"):     # con el pase «configure» de arriba
+        if d.get(key):
+            r = accounts.announce(key) or {}
+            if not r.get("ok"):
+                refused.append(key)
+    if d.get("accounts") or d.get("doc"):
+        # revisión O2: los cambios de cuentas los adopta el gate con un pase «accounts» (quien puede gestionar esas
+        # cuentas); con «configure» no se adoptaba ninguna
+        print(tr("Changes to the accounts: your account again, for managing accounts."))
+        if accounts.authorize_creds("accounts", "protect adopt accounts", ask=ask) is None:
+            return 1
+        r = accounts.announce("accounts", d.get("accounts") or []) or {}
+        refused += r.get("refused") or []
+    from arx.modules import response
+    response.record({"kind": "self_adopted", "sev": "high", "by": creds[0],
+                     "detail": tr("{by} made theirs what was changed by hand in Arx's files ({what})", by=creds[0],
+                                  what="; ".join(x.strip() for x in lines)[:300])})
+    if refused:
+        print(tr("⚠ Not adopted (your account cannot make that change): {v}", v=", ".join(refused)))
+        return 1
+    print(tr("✓ Adopted: self-protection now holds what is on disk."))
+    return 0
+
+
 def run(args) -> int:
     cfg = config.load_config()
     cmd = getattr(args, "protect_cmd", None) or "status"
@@ -1062,6 +2590,15 @@ def run(args) -> int:
                  tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
         if st["unlocked_until"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["unlocked_until"]))))
+        from arx import accounts   # 0.1.2: quién comprueba las cuentas, y las que aún no tienen llave
+        names = (ask_gate({"op": "names"}) or {}).get("names") or []
+        if names:
+            print(tr("  accounts       checked by the gate against what it holds ({n}): what is written by hand in "
+                     "/etc/arx authorizes nothing", n=len(names)))
+        elif accounts.exist():
+            print(tr("  accounts       checked on this side, against the files (the gate is not running or holds none)"))
+        if (kw := accounts.key_warning()):
+            print("  " + kw)
         return 0
     if cmd == "on":
         cfg.setdefault("protect", {})["enabled"] = True
@@ -1074,6 +2611,10 @@ def run(args) -> int:
                  "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.")
               if ok else tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
         return 0 if ok else 1
+    if cmd == "adopt":
+        return adopt_cmd()
+    if cmd == "trust":
+        return trust_cmd()
     if cmd == "lock":
         r = ask_gate({"op": "lock"})
         print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
@@ -1092,7 +2633,7 @@ def run(args) -> int:
         return 1
     minutes = max(1, min(UNLOCK_MAX_MIN, getattr(args, "minutes", 5) or 5))
     req = {"op": "unlock", "minutes": minutes if cmd == "unlock" else 10}
-    req.update({"word": creds[1]} if creds[0] == "word" else {"account": creds[0], "key": creds[1], "code": creds[2]})
+    req.update(creds.gate)   # 0.1.2: el pase del gate, la palabra (sin cuentas) o lo escrito
     r = ask_gate(req)
     if r is not None and not r.get("ok"):   # el gate decide con la palabra de su arranque
         print(tr("Arx's self-protection still holds the word from when it started: use the previous word once and it "
@@ -1104,6 +2645,9 @@ def run(args) -> int:
             print(tr("The gate did not open the window (is arx-gate running?)."))
             return 1
         remove_dropin()   # la ventana deja parar con systemctl; al cerrarla, se vuelve a poner
+        if gate_tainted():   # verificación O-N3: el guardián no acepta las ventanas de este gate
+            print(tainted_text())
+            return 1
         print(tr("✓ Open for {m} min: you can stop or restart Arx now (systemctl stop|restart arx). It closes by "
                  "itself; to close it now:  arx protect lock", m=minutes))
         return 0
@@ -1114,9 +2658,166 @@ def run(args) -> int:
     return 0
 
 
+# Lo que el guardián sabe del gate (revisión 0.1.2, S3). El gate solo cambia sus cuentas con cambios autenticados…
+# salvo que alguien lo reinicie: root puede (pid 1 puede con el gate, que falla abierto) y entonces arranca con lo que
+# haya en disco. El guardián sigue su arranque (`started`) y la huella de su foto ENTERA: si vuelve con otras cuentas,
+# aviso crítico, y hasta que el guardián se reinicie no se deja parar por una ventana de ese gate (`tainted`). La
+# última huella queda en /var/lib/arx (para comparar al arrancar) y va en cada latido al testigo, que root no borra.
+_gate_seen: dict = {"started": None, "accounts": None, "tainted": False, "down": False}
+GATE_SEEN = "gate-seen.json"
+
+
+def _load_seen() -> dict | None:
+    d = config.read_json(config.state_dir() / GATE_SEEN, {})
+    return d if isinstance(d, dict) and d.get("started") else None
+
+
+def _save_seen() -> None:
+    try:
+        config.write_json(config.state_dir() / GATE_SEEN,
+                          {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts"),
+                           "tainted": bool(_gate_seen.get("tainted"))})
+    except OSError:
+        pass
+
+
+def gate_tainted() -> bool:
+    """Para la CLI (verificación O-N3): ¿el guardián dejó de fiarse de este gate? (lo guarda en gate-seen.json)"""
+    d = config.read_json(config.state_dir() / GATE_SEEN, {})
+    return isinstance(d, dict) and d.get("tainted") is True
+
+
+def tainted_text() -> str:
+    return tr("⚠ The gate opened the window, but Arx's guardian does not trust this gate since it was restarted with "
+              "other Arx accounts: Arx will not stop. If that restart was yours (for example, after recreating lost "
+              "accounts), vouch for the gate with an account with the «accounts» permission:  sudo arx protect trust")
+
+
+def _files_print(files: dict | None) -> str | None:
+    """Una huella de lo que el gate da por bueno de config.json, mode.json y pause.json."""
+    try:
+        return hashlib.sha256(json.dumps(files or {}, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    except (TypeError, ValueError):
+        return None
+
+
+def gate_beat(ask: bool = False) -> dict:
+    """Lo que va en el latido al testigo: cuándo arrancó el gate, la huella de sus cuentas, la de lo que da por bueno
+    de la configuración, el modo y la pausa, y el resumen de su verificador. Verificación S-N5: al arrancar (el
+    guardián aún no ha barrido) se le pregunta al gate; antes el latido «starting» iba sin nada."""
+    if ask or not _gate_seen.get("started"):
+        st = ask_gate({"op": "status"}) or {}
+        if st.get("started"):
+            return {k: st.get(k) for k in ("started", "accounts", "files", "auth")}
+    return {k: _gate_seen.get(k) for k in ("started", "accounts", "files", "auth")}
+
+
+def gate_restart_findings(st: dict | None) -> list[dict]:
+    """En cada barrido del guardián: el gate que contesta, ¿es el que seguía? Avisa (una vez) si:
+      · vuelve de un reinicio con OTRAS cuentas (crítico; desde entonces no se deja parar por sus ventanas);
+      · al arrancar el guardián, las cuentas no son las de la última vez (crítico) o es la primera vez que el gate
+        las comprueba (alto, con la lista: lo que se escribió antes de esta versión entra así);
+      · el gate deja de contestar después de haber mandado (alto)."""
+    from arx import accounts
+    if not st or not st.get("started"):
+        if (_gate_seen.get("started") is not None or accounts.governs_mark()) and not _gate_seen.get("down"):
+            _gate_seen["down"] = True
+            return [{"sev": "high", "kind": "self_tamper",
+                     "detail": tr("Arx's gate is not answering: the account checks and self-protection are down until "
+                                  "it is back"),
+                     "why": tr("someone may have stopped it, or it stopped answering. Fix:  {cmd}  (meanwhile, what "
+                               "loosens is refused)", cmd=accounts.gate_fix()),
+                     "fp_key": f"self_tamper|gate_down|{int(time.time()) // 3600}"}]
+        return []
+    if st.get("accounts"):
+        accounts._see_gate()
+    _gate_seen["down"] = False
+    _gate_seen.update(files=st.get("files"), auth=st.get("auth"))
+    t = st.get("trusted") if isinstance(st.get("trusted"), dict) else None
+    if _gate_seen.get("tainted") and t and t.get("started") == st.get("started") \
+            and t.get("accounts") == st.get("accounts"):
+        # verificación O-N3: alguien con el permiso «accounts» respondió de este gate
+        _gate_seen.update(tainted=False, started=st.get("started"), accounts=st.get("accounts"))
+        _save_seen()
+        return [{"sev": "high", "kind": "self_accounts",
+                 "detail": tr("Arx's guardian trusts the gate again: {a} vouched for it after its restart with other "
+                              "accounts", a=t.get("account") or "?"),
+                 "why": tr("its windows can stop Arx again. If {a} did not do it, the accounts in the gate are not "
+                           "yours", a=t.get("account") or "?"),
+                 "fp_key": f"self_accounts|trusted|{st.get('started')}"}]
+    prev_started, prev_accounts = _gate_seen.get("started"), _gate_seen.get("accounts")
+    out: list[dict] = []
+    if prev_started is None:      # el guardián acaba de arrancar
+        saved = _load_seen()
+        if saved is None:
+            if st.get("accounts"):
+                names = ", ".join((ask_gate({"op": "names"}) or {}).get("names") or []) or "?"
+                out.append({"sev": "high", "kind": "self_accounts",
+                            "detail": tr("Arx's gate now checks the Arx accounts itself; it took these from /etc/arx: "
+                                         "{names}", names=names),
+                            "why": tr("anything written by hand before this version came in with them. If one of them "
+                                      "is not yours, remove it:  sudo arx account remove <name>"),
+                            "fp_key": f"self_accounts|migrated|{st.get('accounts')}"})
+        elif saved.get("started") != st.get("started") and saved.get("accounts") != st.get("accounts"):
+            out.append(_restart_finding(st))
+    elif prev_started != st.get("started") and prev_accounts != st.get("accounts"):
+        _gate_seen["tainted"] = True
+        out.append(_restart_finding(st))
+    elif prev_started != st.get("started"):
+        # verificación S-N1: con el guardián corriendo, nada explica un reinicio del gate (ni el arranque del servidor ni
+        # una actualización: ahí se reinician los dos). Es el primer paso para hacerse pasar por Arx: sin gate no hay bpf
+        out.append({"sev": "high", "kind": "self_tamper",
+                    "detail": tr("Arx's gate was restarted while the guardian kept running (the Arx accounts are the "
+                                 "same)"),
+                    "why": tr("a gate that hung and systemd restarted, or someone with root restarting it: while it is "
+                              "down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u "
+                              "arx-gate"),
+                    "fp_key": f"self_tamper|gate_restart|{st.get('started')}"})
+    if (prev_started, prev_accounts) != (st.get("started"), st.get("accounts")):
+        _gate_seen.update(started=st.get("started"), accounts=st.get("accounts"))
+        _save_seen()
+    return out
+
+
+def _restart_finding(st: dict) -> dict:
+    return {"sev": "crit", "kind": "self_tamper",
+            "detail": tr("Arx's gate was restarted and came back with different Arx accounts than it held (it takes "
+                         "them from /etc/arx when it starts)"),
+            "why": tr("restarting the gate after writing the accounts file by hand is how someone with root would "
+                      "give themselves an account. If you restarted it after recreating the accounts, this is that."),
+            "fp_key": f"self_tamper|gate_accounts|{st.get('accounts')}"}
+
+
+def gate_trusted(st: dict) -> bool:
+    """¿Vale una ventana abierta por este gate? Solo si es el que el guardián ha ido siguiendo (mismo arranque), o uno
+    reiniciado con las mismas cuentas. Revisión 0.1.2 (S3): antes se aceptaba la huella del disco de ahora."""
+    if _gate_seen.get("tainted"):
+        return False
+    started, acc = _gate_seen.get("started"), _gate_seen.get("accounts")
+    if started is None:
+        saved = _load_seen()
+        if saved is None:
+            return True            # nunca lo vio: el primer barrido avisa de qué cuentas tomó
+        started, acc = saved.get("started"), saved.get("accounts")
+    return st.get("started") == started or st.get("accounts") == acc
+
+
 def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     """En cada barrido del guardián: con la protección puesta (según la configuración con la que ARRANCÓ: cambiarla en
-    disco no la quita) y sin ventana abierta, el drop-in está; si alguien lo quitó, vuelve y se avisa."""
+    disco no la quita) y sin ventana abierta, el drop-in está; si alguien lo quitó, vuelve y se avisa. 0.1.2: y si el
+    gate se reinició con otras cuentas, también se avisa."""
+    try:     # con o sin autoprotección: el gate es quien comprueba las cuentas
+        extra = gate_restart_findings(ask_gate({"op": "status"}))
+    except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
+        extra = []
+    try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?
+        extra += self_identity_findings()
+    except Exception:  # noqa: BLE001
+        pass
+    return extra + _keep_dropin(cfg_at_start)
+
+
+def _keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     if not settings(cfg_at_start)["enabled"] or os.path.exists(DROPIN):
         return []
     st = ask_gate({"op": "status"}) or {}

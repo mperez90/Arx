@@ -274,6 +274,12 @@ def build(state: str = "running", why: str | None = None, entries: list[str] | N
         "chain": logchain.head(), "pause": pause_info(now), "interval": settings()["interval_s"],
         "entries": entries or [], "source": _SOURCE[0],
     }
+    try:   # 0.1.2 (S3): el gate que el guardián sigue: un reinicio con otras cuentas lo ve también el testigo
+        from arx.modules import selfprotect
+        if _SOURCE[0] == "service" and (g := selfprotect.gate_beat()).get("started"):
+            beat["gate"] = g
+    except Exception:  # noqa: BLE001 - el latido sale igual
+        pass
     if _SOURCE[0] == "service":
         from arx.modules import outscan
         try:
@@ -459,6 +465,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         now = time.time()
         if console is not None and resp.get("ok"):
             console = None   # entregado
+        if target.get("console"):
+            heard_soon(resp)   # solo una consola tiene pantalla: otro testigo no acelera el latido
         if target.get("console") and resp.get("actions"):
             # en cualquier lote que las traiga (la consola vacía su cola al entregarlas); TLS fijado: es esa consola
             from arx.console import relay
@@ -706,7 +714,7 @@ class Heartbeater(threading.Thread):
         self.tick("starting")
         last = time.monotonic()
         while not self.stop.is_set():
-            interval = settings(config.load_config() or self.cfg)["interval_s"]
+            interval = next_interval(settings(config.load_config() or self.cfg)["interval_s"])
             logchain.written.wait(max(0.0, interval - (time.monotonic() - last)))
             if self.stop.is_set():
                 break
@@ -720,6 +728,26 @@ class Heartbeater(threading.Thread):
 
 
 _started_thread: list = [None]
+
+# Lab de la consola (0.1.2): «Confirmar» en la pantalla lleva el código de la cuenta de la consola, y el servidor lo
+# comprueba al recoger la acción en su latido siguiente. Con 60 s por defecto (a veces dos latidos) el código, que vale
+# su ventana de 30 s y la siguiente, ya había caducado. Mientras alguien mira la pantalla, la consola pide «soon» en su
+# respuesta y el latido vuelve cada SOON_EVERY_S durante SOON_WINDOW_S desde la última vez que lo pidió. Lo que diga la
+# consola no baja de SOON_EVERY_S: una consola hostil solo consigue un latido cada 10 s mientras siga pidiéndolo.
+SOON_EVERY_S = 10
+SOON_WINDOW_S = 30
+_soon: list = [0.0]
+
+
+def heard_soon(resp: dict | None, now: float | None = None) -> None:
+    if isinstance(resp, dict) and isinstance(resp.get("soon"), int) and not isinstance(resp["soon"], bool) \
+            and resp["soon"] > 0:
+        _soon[0] = (time.time() if now is None else now) + SOON_WINDOW_S
+
+
+def next_interval(base: int, now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    return min(base, SOON_EVERY_S) if now < _soon[0] else base
 
 
 def start(cfg: dict) -> Heartbeater:

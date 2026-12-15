@@ -1775,6 +1775,39 @@ def _cfg_sig() -> tuple:
     return tuple(out)
 
 
+def keeps_verifier() -> bool:
+    """¿Este servidor se gobierna con cuentas? Entonces el gate es quien las comprueba y no puede irse aunque lo demás
+    esté apagado: la CLI no vuelve al disco si el gate mandaba (revisión 0.1.2, O5)."""
+    from arx import accounts
+    return accounts.exist() or accounts.governs_mark()
+
+
+def _verifier_only(cfg: dict | None) -> int:
+    """Lo mínimo del gate cuando lo demás está apagado o no puede arrancar aquí: el socket de las cuentas y la
+    autoprotección (si el núcleo la admite), con su vigía de systemd."""
+    from arx.modules import selfprotect
+    keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+    keeper.serve()
+    keeper.sync()
+    _sd_notify("READY=1")
+    print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
+          flush=True)
+    try:
+        while True:
+            time.sleep(2.0)
+            keeper.sync()
+            got = keeper.poll()
+            if got:
+                _append_events(_kernel_paths(got))
+            if keeper.accept_ok():        # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+                _sd_notify("WATCHDOG=1")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        keeper.close()
+    return 0
+
+
 def run_service(cfg: dict | None = None) -> int:
     """`arx gate run` (lo lanza arx-gate.service): siempre la identidad de quien abre ficheros sensibles; el bloqueo
     previo de exec, solo si lo activaste."""
@@ -1786,6 +1819,8 @@ def run_service(cfg: dict | None = None) -> int:
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
             and not ransomcanary.load():   # rc8: con cebos que vigilar, el gate corre aunque lo demás esté apagado
+        if keeps_verifier():
+            return _verifier_only(cfg)
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
         _sd_notify("READY=1")
         return 0
@@ -1801,6 +1836,8 @@ def run_service(cfg: dict | None = None) -> int:
         st = config.read_json(_state_path(), {}) or {}
         st.update(unavailable={"at": time.time(), "why": str(e)[:200]}, files={"mode": "unavailable"})
         config.write_json(_state_path(), st)
+        if keeps_verifier():
+            return _verifier_only(cfg)
         _sd_notify("READY=1")
         return 0
     g.root = provenance.system_root()
@@ -1887,7 +1924,8 @@ def run_service(cfg: dict | None = None) -> int:
             if time.monotonic() - last_ping >= WATCHDOG_PING_S:
                 last_ping = time.monotonic()
                 with sec("gate.2s.watchdog_ping"):
-                    _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
+                    if keeper.accept_ok():     # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+                        _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
             if time.monotonic() - last_mark > REMARK_EVERY_S:
                 last_mark = time.monotonic()
                 if g.bpf is not None:
@@ -1961,8 +1999,8 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=0
 OOMScoreAdjust=-1000
 MemoryMin=32M
-MemoryMax=256M
-TasksMax=16
+MemoryMax=512M
+TasksMax=64
 # It reads /proc and the marked places and writes its state; nothing else.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/arx
@@ -2204,6 +2242,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action == "kernel_code":   # rc10: el guardián de módulos (quién metió o intentó meter código en el kernel)
             from arx.modules import modguard
             for f in modguard.findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
+        if action == "kcover":   # 0.1.2 · cobertura-kernel: setuid, memoria, discos montados, agentes (kguard)
+            from arx.modules import kguard
+            for f in kguard.findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra

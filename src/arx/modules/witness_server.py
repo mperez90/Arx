@@ -148,6 +148,29 @@ def _take_code(base: Path, code: str, now: float) -> bool:
 
 
 # ── el testigo ───────────────────────────────────────────────────────────────
+SOON_S = 10                 # con la pantalla abierta, cada cuánto vuelve el servidor (soon_hint)
+SCREEN_ACTIVE_S = 120       # la pantalla refresca cada 15 s: dos minutos sin nada es que nadie mira
+
+
+def _auth_went_back(old, new) -> bool:
+    """¿El resumen del verificador del gate bajó de un arranque al siguiente?"""
+    if not (isinstance(old, dict) and isinstance(new, dict)):
+        return False
+    if old.get("governs") and not new.get("governs"):
+        return True
+    for k in ("counters", "sk"):
+        a, b = old.get(k) or {}, new.get(k) or {}
+        if not (isinstance(a, dict) and isinstance(b, dict)):
+            continue
+        for name, v in a.items():
+            try:
+                if int(b.get(name, -1)) < int(v):
+                    return True
+            except (TypeError, ValueError):
+                continue
+    return False
+
+
 def _lines_from(path, start: int = 0):
     """(línea sin salto, offset tras ella) desde `start`, sin cargar el fichero."""
     with open(path, "rb") as f:
@@ -170,6 +193,7 @@ class Witness:
         self.quiet = quiet
         self.agents = self._load()
         self._fails: dict[str, list[float]] = {}
+        self._screen_at = 0.0          # la última petición con sesión en la pantalla (soon_hint)
         c = config.read_json(self.base / "console.json", {})
         self.console = c if isinstance(c, dict) and c.get("enabled") else None
 
@@ -341,9 +365,10 @@ class Witness:
                 return status, out
             notes = self._transitions(a, p, now, was_silent, gone_for)
             status, out = self._entries(a, p, now)
-            a["last"] = {k: p.get(k) for k in ("boot_id", "pid", "started", "state", "why", "version", "enforce",
-                                               "sensors", "watch", "guard", "pause", "at", "chain", "uptime_s",
-                                               "unsealed_waiting")}
+            self._gate_transition(a, p)
+            a["last"] = self._keep_gate(a, p, {k: p.get(k) for k in (
+                "boot_id", "pid", "started", "state", "why", "version", "enforce", "sensors", "watch", "guard", "pause",
+                "at", "chain", "uptime_s", "unsealed_waiting", "gate")})
             if isinstance(p.get("interval"), int):
                 a["interval"] = max(15, min(600, p["interval"]))
             if (decl := outscan.clean_declared(p.get("ports"))) is not None:
@@ -357,6 +382,8 @@ class Witness:
                 acts = self._console_out(a, now)
                 if acts:
                     out["actions"] = acts
+                if (soon := self.soon_hint()):
+                    out["soon"] = soon
             self._save()
             out["notes"] = notes
             return status, out
@@ -383,6 +410,16 @@ class Witness:
         a["console_queue"] = []
         return [{k: q[k] for k in ("id", "action", "ref", "code")} for q in queue]
 
+    def screen_seen(self) -> None:
+        """La pantalla de la consola se está usando (una petición con sesión)."""
+        self._screen_at = self.now()
+
+    def soon_hint(self) -> int | None:
+        """Lab de la consola (0.1.2): un código tecleado en la pantalla («Confirmar», o deshacer sin cuentas) lo
+        comprueba el servidor al recoger la acción, en su latido siguiente; con 60 s por defecto (a veces dos latidos)
+        ya había caducado. Mientras alguien mira la pantalla, se le pide al servidor que vuelva a los SOON_S."""
+        return SOON_S if self.now() - self._screen_at < SCREEN_ACTIVE_S else None
+
     def queue_action(self, aid: str, action: str, ref: str, code: str) -> tuple[bool, str]:
         """Desde la pantalla: una acción para un host. La consola no la valida más que en forma: quien decide es el
         host, con su propio código TOTP."""
@@ -399,6 +436,36 @@ class Witness:
             q.append({"id": qid, "action": action, "ref": ref, "code": code, "t": self.now()})
             self._save()
             return True, qid
+
+    @staticmethod
+    def _keep_gate(a: dict, p: dict, last: dict) -> dict:
+        """Verificación S-N5: un latido sin gate (el de arranque, antes de la 0.1.2) no borra el último que se vio."""
+        if not isinstance(last.get("gate"), dict) and isinstance((a.get("last") or {}).get("gate"), dict):
+            last["gate"] = a["last"]["gate"]
+        return last
+
+    def _gate_transition(self, a: dict, p: dict) -> None:
+        """0.1.2 (S3): el gate de ese servidor volvió de un reinicio con OTRAS cuentas. En el servidor lo avisa el
+        guardián, pero root puede reiniciar los dos; aquí queda lo que se vio antes, y eso no lo borra nadie.
+        Verificación S-N9/O-N8: también si vuelve dando por buena otra configuración, otro modo u otra pausa (escritos
+        con él parado), o con su verificador hacia atrás (contadores de códigos o de llaves que bajan, la marca de
+        que el servidor se gobierna con cuentas quitada)."""
+        old, new = (a.get("last") or {}).get("gate"), p.get("gate")
+        if not (isinstance(old, dict) and isinstance(new, dict)):
+            return
+        if not (old.get("started") and new.get("started") and old.get("started") != new.get("started")):
+            return
+        if old.get("accounts") != new.get("accounts"):
+            self.alert(a, "crit", None, tr("its gate was restarted and came back with different Arx accounts: someone "
+                                           "with root may have given themselves an account"))
+            return
+        if _auth_went_back(old.get("auth"), new.get("auth")):
+            self.alert(a, "crit", None, tr("its gate was restarted and came back with its record of used codes set back "
+                                           "(or without the mark that the server is governed by Arx accounts): someone "
+                                           "with root edited it while the gate was stopped"))
+        if old.get("files") and new.get("files") and old.get("files") != new.get("files"):
+            self.alert(a, "high", None, tr("its gate was restarted and now trusts a different configuration, mode or "
+                                           "pause than before: they may have been written while it was stopped"))
 
     def _transitions(self, a: dict, p: dict, now: float, was_silent: bool, gone_for: float) -> list[str]:
         last = a.get("last") or {}

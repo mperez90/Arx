@@ -223,7 +223,7 @@ def assemble(parts: list) -> bytes:
         if isinstance(part, tuple):
             rel = labels[part[-1]] - pos - 1
             code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D,
-                    "jne_reg": 0x5D}[part[0]]
+                    "jne_reg": 0x5D, "jgt_imm": 0x25}[part[0]]
             if part[0] == "ja":
                 out += insn(code, 0, 0, rel)
             elif part[0].endswith("_reg"):
@@ -554,12 +554,19 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 CGROUP2_MAGIC = 0x63677270
 FMODE_WRITE = 0x2
 CG_FILES = ("cgroup.kill", "cgroup.freeze")
+# Verificación 0.1.2 (S-N6): `cgroup.procs` y `cgroup.threads` NO. En systemd 249-257 el hijo de pid 1 se mete él mismo
+# en el cgroup antes del exec (cg_attach_everywhere con pid 0; si falla, 219/CGROUP), y también lo hacen ExecStartPre,
+# ExecStopPost y ExecReload: negarlo a quien no es pid 1 dejaba a Arx sin volver tras un fallo. Estar en el cgroup ya no
+# hace a nadie Arx (la identidad es el MainPID comprobado y su linaje), y lo ajeno que aparezca dentro lo mata el gate.
 HARMLESS_SIGNALS = (0, 17, 18, 23, 28)
 SIGTERM = 15
 PTRACE_MODE_ATTACH = 0x02
 PTRACE_MARK = 255          # en `tries`, «señal» 255 = un ptrace
 CG_MARK = 254              # 254 = escribir en cgroup.kill/freeze/procs de Arx
 ROLE_GUARD, ROLE_GATE = 1, 2
+# Verificación N4: lo que lanzan el guardián y el gate se protege igual (nadie de fuera lo mata ni lo traza), pero
+# como actor solo puede con otros hijos: un nft cambiado o un ld.so.preload no traza al gate ni le manda señales.
+ROLE_CHILD = 4
 MAX_SELF = 512
 TRIES_VALUE = 48           # veces, señal, destino, uid/gid, comm[16]
 
@@ -584,7 +591,12 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
         ld_map_fd(1, protect_fd),
         mov_reg(2, 10), add_imm(2, -12),
         call(HELPER_MAP_LOOKUP),
-        ("jne_imm", 0, 0, "allow"),             # otro proceso de Arx
+        ("jeq_imm", 0, 0, "outsider"),
+        ldx_w(5, 0, 0),
+        ("jne_imm", 5, ROLE_CHILD, "allow"),    # el guardián o el gate
+        ldx_w(4, 10, -8),
+        ("jeq_imm", 4, ROLE_CHILD, "allow"),    # un hijo, sobre otro hijo (timeout, una tubería)
+        "outsider",
         call(HELPER_KTIME),
         stx_dw(10, 0, -24),
         st_w(10, -28, 0),

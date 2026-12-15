@@ -860,6 +860,20 @@ def _own_dropin(path: str) -> bool:
 UNINSTALL_PROTECTED = 3
 
 
+def _in_package_script() -> bool:
+    """¿Lo lanza el script del paquete? dpkg exporta DPKG_MAINTSCRIPT_NAME; el scriptlet rpm pone ARX_PKG_SCRIPT."""
+    return bool(os.environ.get("DPKG_MAINTSCRIPT_NAME") or os.environ.get("ARX_PKG_SCRIPT"))
+
+
+def _gate_holds_removal() -> bool:
+    try:
+        from arx.modules import upgrade_permit
+        ruled, p = upgrade_permit._gate_permit("remove", None)
+        return bool(ruled and p)
+    except Exception:  # noqa: BLE001 - sin poder preguntarlo, se para como siempre
+        return False
+
+
 def uninstall() -> int:
     if not (_systemd_available() and _is_root()):
         print(tr("Requires Linux + root with systemd. On the server:"))
@@ -879,8 +893,16 @@ def uninstall() -> int:
     except OSError:
         pass
     systemctl("disable", "--now", "arx-revive.timer", "arx", "arx-firewall", check=False)
-    # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta
-    systemctl("disable", "--now", "arx-gate", check=False)
+    # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta. Salvo
+    # que lo lance una persona con un permiso de retirada en el gate (lab de systemd, 0.1.2): el permiso vive en su
+    # memoria, y sin él el `apt remove` que viene después se negaba (fallo cerrado). Sigue hasta el paquete, cuyo
+    # prerm comprueba el permiso y lo para
+    keep_gate = _gate_holds_removal() and not _in_package_script()
+    if keep_gate:
+        print(tr("arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo "
+                 "apt remove arx  (or dnf remove arx)"))
+    else:
+        systemctl("disable", "--now", "arx-gate", check=False)
     maintenance.stop_all()
     try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
         from arx.modules import ransomcanary
@@ -901,7 +923,7 @@ def uninstall() -> int:
     if shutil.which("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
         subprocess.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False)
     from arx.modules import gate
-    for unit in (*_units(), gate.UNIT_PATH):
+    for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,))):
         try:
             Path(unit).unlink()
         except OSError:

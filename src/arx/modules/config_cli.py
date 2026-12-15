@@ -49,6 +49,15 @@ def _schema() -> dict[str, dict]:
     s: dict[str, dict] = {
         "observe_only": {"type": "bool", "default": False, "harden": [False],
                          "doc": tr("test mode: nothing automatic at all, not even what is unequivocal")},
+        # 0.1.2 (01-M2): lo que afloja pedido desde Telegram o la consola, ¿se confirma por otro camino (confirm) o
+        # basta el código del canal (code, lo de antes)? Volver a «code» afloja: pide una cuenta
+        "accounts.require_key": {"type": "bool", "default": False, "harden": [True],
+                                 "doc": tr("what is critical needs the signature of a key for every account (an account "
+                                           "without a key then does nothing critical)")},
+        "channels.loosen": {"type": "choice", "choices": ["confirm", "code"], "default": "confirm",
+                            "harden": ["confirm"],
+                            "doc": tr("what loosens, asked from Telegram or the console: confirmed from somewhere else "
+                                      "(confirm) or done with the channel's code alone (code)")},
         "autonomy.mode": {"type": "choice", "choices": ["autonomous", "assisted"], "default": "autonomous",
                           "harden": ["autonomous"],
                           "doc": tr("a confirmed intrusion: contained at once (autonomous) or after asking you (assisted)")},
@@ -80,6 +89,18 @@ def _schema() -> dict[str, dict]:
                                    "doc": tr("disk budget for those copies, in GB (never more than 10 % of the disk)")},
         "ports.bind_trace": {"type": "choice", "choices": ["on", "off"], "default": "on", "harden": ["on"],
                              "doc": tr("see in the kernel which program opens each listening port")},
+        # 0.1.2 · cobertura-kernel: aflojarlo, además, pide la ventana de una cuenta (arx protect modules unlock)
+        "kernel.guard": {"type": "choice", "choices": ["enforce", "observe", "off"], "default": "enforce",
+                         "harden": ["enforce"],
+                         "doc": tr("the kernel refuses becoming root or taking a group with an abused capability, from "
+                                   "sessions that do not administer and from services (bpf-lsm); reading the memory "
+                                   "of sshd or sudo, writing a mounted disk and using another person's SSH agent are "
+                                   "recorded")},
+        # 0.1.2 (bloque 11): también negar memoria, discos montados y agentes a quien no administra; por defecto no
+        "kernel.strict": {"type": "bool", "default": False,
+                          "doc": tr("with kernel.guard enforce, also refuse reading the memory of sshd or sudo, writing "
+                                    "a mounted disk and using another person's SSH agent to sessions that do not "
+                                    "administer")},
         "crowdsec.lapi": {"type": "str", "default": _d("crowdsec", "DEFAULT_LAPI", "http://127.0.0.1:8080"),
                           "doc": tr("address of the CrowdSec API whose decisions Arx applies")},
         "crowdsec.poll_s": {"type": "float", "min": 5, "max": 3600, "default": _d("crowdsec", "POLL_S", 10.0),
@@ -285,10 +306,11 @@ def _hardens(spec: dict, new) -> bool:
     return new in (spec.get("harden") or [])
 
 
-def _word_ok(cfg: dict) -> bool:
-    """rc14: una cuenta con «configure», su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+def _word_ok(cfg: dict, key: str = "", value=None) -> bool:
+    """rc14: una cuenta con «configure», su clave y su código (sin cuentas todavía, la palabra de siempre). Verificación
+    S5/C7: la acción nombra la clave y el valor; el gate solo da por buena la configuración que cambia eso."""
     from arx import accounts
-    return accounts.authorize("configure", "config") is not None
+    return accounts.authorize("configure", f"config set {key} {_show(value)}" if key else "config") is not None
 
 
 def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bool, str]:
@@ -309,7 +331,13 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
     old, present = _get(cfg, key)
     if present and old == new and raw is not None:
         return True, tr("{key} was already {v}", key=key, v=_show(new))
-    if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg)))():
+    if key == "accounts.require_key" and new is True:
+        from arx import accounts
+        if (names := accounts.keyless()):
+            # verificación O-N2: activarlo con cuentas críticas sin llave las dejaba fuera de lo crítico
+            return False, tr("accounts.require_key cannot be turned on while {names} have no key: each of them first:  "
+                             "sudo arx account key add", names=", ".join(names))
+    if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
     cfg = config.load_config()   # tras la palabra: otro pudo cambiarla mientras tanto
     if raw is None:

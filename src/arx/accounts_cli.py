@@ -10,6 +10,8 @@
     arx account transfer <admin>        ofrecer el puesto de superadmin; quien lo recibe: arx account accept
     arx account claim | veto            sucesión de emergencia (dos admins, 72 h) y su veto
     arx account recover <nombre>        con la semilla y root en el servidor: clave, autenticador y semilla nuevos
+    arx account reopen <nombre> [canal] reabrir un canal cerrado para esa cuenta por intentos fallidos (0.1.2)
+    arx account key [list|add|remove]   las llaves de tu cuenta: el factor cuyo secreto no está en el servidor (0.1.2)
 """
 from __future__ import annotations
 
@@ -51,7 +53,20 @@ def register(sub) -> None:
     s.add_parser("veto", help=tr("the superadmin vetoes an emergency claim"))
     rc = s.add_parser("recover", help=tr("with your 12 recovery words and root on this server: a new key, code and words"))
     rc.add_argument("name")
-    ch = s.add_parser("channel", help=tr("which account Telegram or the web console act as (by default, the superadmin)"))
+    k = s.add_parser("key", help=tr("your account's keys (an SSH or FIDO2 key): the factor whose secret is not on the "
+                                    "server"))
+    k.add_argument("action", nargs="?", default="list", choices=["list", "add", "remove"])
+    k.add_argument("id", nargs="?", help=tr("remove: the id of the key"))
+    k.add_argument("--key", help=tr("the public key line (ssh-ed25519 AAAA… or sk-ssh-ed25519@openssh.com AAAA…)"))
+    k.add_argument("--key-file", help=tr("a .pub file"))
+    k.add_argument("--label", default="", help=tr("a name for it (laptop, yubikey…)"))
+    k.add_argument("--pin", action="store_true",
+                   help=tr("a FIDO2 key made with -O verify-required: every signature must carry its PIN"))
+    ro = s.add_parser("reopen", help=tr("reopen a channel closed for an account after too many failed attempts"))
+    ro.add_argument("name")
+    ro.add_argument("channel", nargs="?", help=tr("telegram, console or remote; without it, every channel"))
+    ch = s.add_parser("channel", help=tr("which account Telegram or the web console act as (a dedicated subadmin; "
+                                         "with none, the channel only reads and hardens)"))
     ch.add_argument("channel", choices=list(accounts.CHANNELS))
     ch.add_argument("name", nargs="?", help=tr("the account; without it, shows the current one"))
 
@@ -82,27 +97,67 @@ _LAST: list = []   # las credenciales de quien actúa, para que la autoprotecci�
 
 
 def _actor(prompt_name: str | None = None) -> str | None:
-    """Quién actúa: su cuenta, su clave y su código (no se mira ningún permiso: eso lo decide cada operación)."""
+    """Quién actúa: su cuenta, su clave y su segundo factor (no se mira ningún permiso: eso lo decide cada operación).
+    0.1.2 (01-H1): gestionar cuentas es de lo crítico: una cuenta con llaves firma con una; las demás, su código."""
     name = prompt_name or os.environ.get("ARX_ACCOUNT") or _ask(tr("Arx account: "))
-    key, code = config.read_word(tr("Security key: ")), _ask(tr("Authenticator code: "))
-    problem = accounts.authenticate(name, key, code)
+    a = accounts.load()["accounts"].get(name)
+    key = config.read_word(tr("Security key: "))
+    problem, typed = accounts.second_factor(name, a, key, "accounts", f"account {_CMD[0]}", _ask)
     if problem:
         print("⛔ " + problem)
         return None
-    _LAST[:] = [name, key, code]
+    _LAST[:] = [name, key, typed.get("code")]
     return name
+
+
+_CMD = ["manage"]
+
+
+def _key_cmd(args, actor: str) -> tuple[bool, str]:
+    """`arx account key add|remove` para la cuenta que ya se autenticó."""
+    if args.action == "remove":
+        if not args.id:
+            return False, tr("say which key:  arx account key remove <id>  (arx account key lists them)")
+        return accounts.key_remove(actor, args.id)
+    line = args.key
+    if args.key_file:
+        try:
+            with open(args.key_file, encoding="utf-8") as f:
+                line = f.readline()
+        except OSError as e:
+            return False, tr("cannot read {f}: {e}", f=args.key_file, e=type(e).__name__)
+    if not line:
+        print(tr("Paste the PUBLIC key (the line of your .pub file: ssh-ed25519 AAAA… or sk-ssh-ed25519@openssh.com "
+                 "AAAA…). To make one:  ssh-keygen -t ed25519-sk -O verify-required  (a FIDO2 key)  ·  ssh-keygen -t "
+                 "ed25519  (a key file, with a passphrase)"))
+        line = _ask(tr("Public key: "))
+    k, why = accounts.parse_key(line)
+    if k is None:
+        return False, why
+    # la prueba: una firma hecha AHORA con esa llave. Quien no sabe firmar con ella no la da de alta (y no se queda
+    # fuera después), y quien pega la llave pública de otro tampoco
+    ch = accounts.challenge(actor, "accounts", "key add")
+    print(tr("Prove you hold that key: sign this with it on your computer."))
+    probe = {"keys": [{"id": "new", "blob": k["blob"], "pin": bool(args.pin)}]}
+    sig = accounts.sign_flow(probe, ch["text"], _ask)
+    ok, why, _kid = accounts.check_signature(probe, ch["text"], sig)
+    if not ok:
+        return False, tr("that signature is not from that key for this challenge ({why}): nothing was enrolled", why=why)
+    ok, res = accounts.key_add(actor, line, args.label, args.pin)
+    if not ok:
+        return False, res
+    return True, tr("key {id} enrolled ({type}). From now on, what is critical for {name} (opening self-protection, the "
+                    "configuration, the accounts, removing or downgrading Arx) asks for your security key and a "
+                    "signature from one of your keys instead of the 6-digit code. Enroll a second key as a spare.",
+                    id=res, type=k["type"], name=actor)
 
 
 def _refresh_gate() -> None:
     """Tras cambiar cuentas: la autoprotección en marcha adopta el cambio con las credenciales de quien lo hizo (las de
     su foto). Lo que se quita ya lo respeta en el acto; esto es para lo que se añade o cambia de clave."""
-    from arx.modules import selfprotect
-    if len(_LAST) != 3 or not selfprotect.settings(config.load_config())["enabled"]:
-        return
-    r = selfprotect.ask_gate({"op": "refresh", "account": _LAST[0], "key": _LAST[1], "code": _LAST[2]})
-    if r is not None and not r.get("ok") and r.get("why") not in ("account",):
-        print(tr("  ⚠ self-protection did not take the change yet ({why}): the next valid  arx protect unlock  will.",
-                 why=r.get("why")))
+    # 0.1.2 (01-H2): cada operación de cuentas se lo anuncia al gate con el pase de quien la hizo (accounts.announce)
+    # y el gate adopta lo que esa cuenta puede cambiar. Aquí ya no queda nada que hacer.
+    return
 
 
 def show_totp(name: str, secret: str) -> None:
@@ -118,7 +173,7 @@ def show_totp(name: str, secret: str) -> None:
 
 def verify_totp(name: str) -> bool:
     for _ in range(3):
-        problem = accounts.check_code(name, _ask(tr("Code your app shows now (6 digits): ")))
+        problem = accounts.check_code(name, _ask(tr("Code your app shows now (6 digits): ")), perm="activate")
         if problem is None:
             print(tr("✓ Authenticator verified."))
             return True
@@ -158,6 +213,18 @@ def _finish_enrollment(name: str, secret: str, seed: list[str]) -> int:
 def run(args: argparse.Namespace) -> int:
     from arx.modules import response
     cmd = getattr(args, "account_cmd", None) or "list"
+    _CMD[0] = "key add" if cmd == "key" and getattr(args, "action", None) == "add" else cmd
+    if cmd == "key" and args.action == "list":
+        any_key = False
+        for n, a in sorted(accounts.load()["accounts"].items()):
+            for k in accounts.keys_of(a):
+                any_key = True
+                print(f"  {n:<20} {k.get('id')}  {k.get('type'):<34} {k.get('fp')}  {k.get('label') or ''}"
+                      + (f"  [{tr('PIN required')}]" if k.get("pin") else ""))
+        if not any_key:
+            print(tr("No account has a key yet. Its second factor is the 6-digit code, whose secret is on this server "
+                     "(root can read it). Add one:  sudo arx account key add"))
+        return 0
     if cmd != "list" and not response._is_linux_root():
         print(tr("This needs root:  sudo arx account …"))
         return 1
@@ -175,14 +242,17 @@ def run(args: argparse.Namespace) -> int:
             print("\n" + w)
         if d.get("claims"):
             print(tr("\n🚨 Emergency claim for the superadmin role by {who}.", who=", ".join(d["claims"].get("by") or [])))
-        print("\n" + "  ".join(tr("{c} acts as {a}", c=c, a=accounts.channel_account(c)) for c in accounts.CHANNELS))
+        print("\n" + "  ".join(tr("{c} acts as {a}", c=c, a=accounts.channel_account(c) or tr("nobody (reads and "
+                                                                                                 "hardens only)"))
+                                 for c in accounts.CHANNELS))
         return 0
     if cmd == "channel":
         if not accounts.exist():
             print(tr("No Arx accounts yet: create the superadmin first (sudo arx account init <name>)."))
             return 1
         if not args.name:
-            print(tr("{c} acts as {a}", c=args.channel, a=accounts.channel_account(args.channel)))
+            print(tr("{c} acts as {a}", c=args.channel,
+                     a=accounts.channel_account(args.channel) or tr("nobody (reads and hardens only)")))
             return 0
         if accounts.authorize("configure", f"account channel {args.channel}") is None:
             return 1
@@ -217,6 +287,12 @@ def run(args: argparse.Namespace) -> int:
         from arx.modules import selfprotect
         if (warn := selfprotect.adopt_accounts(word)):   # el gate en marcha las adopta con esa misma palabra
             print(warn)
+        if accounts.gate_rules() and args.name not in (selfprotect.ask_gate({"op": "names"}) or {}).get("names", []):
+            # 0.1.2 (01-H3): el gate conoce OTRAS cuentas (las de antes de que accounts.json se perdiera): no toma la
+            # nueva por las buenas. Quien de verdad las perdió reinicia el gate, y eso se ve y se avisa
+            print(tr("⚠ Self-protection still holds the accounts from before and does not take this one: nothing can be "
+                     "authorized with it yet. If those accounts are really gone, restart the gate (every channel is "
+                     "told):  sudo systemctl restart arx-gate"))
         return _finish_enrollment(args.name, secret, seed)
     if cmd == "enroll":
         code = _ask(tr("Enrollment code you were given: "))
@@ -276,9 +352,18 @@ def run(args: argparse.Namespace) -> int:
         ok, msg = accounts.claim(actor)
     elif cmd == "veto":
         ok, msg = accounts.veto(actor)
+    elif cmd == "key":      # 0.1.2 (01-H1)
+        ok, msg = _key_cmd(args, actor)
+    elif cmd == "reopen":   # 0.1.2 (01-M1): quien se autentica en la terminal reabre lo suyo o lo de quien gestiona
+        accts = accounts.load()["accounts"]
+        if args.name != actor and not (accts.get(args.name) and accounts.can_manage(accts.get(actor) or {},
+                                                                                  accts[args.name])):
+            ok, msg = False, tr("you can only reopen your own account or the accounts below yours")
+        else:
+            ok, msg = accounts.reopen(args.name, args.channel)
     else:
         return 1
     print(("✓ " if ok else "⚠ ") + msg)
-    if ok and cmd in ("remove", "perms", "passwd", "transfer"):
+    if ok and cmd in ("remove", "perms", "passwd", "transfer", "key"):
         _refresh_gate()
     return 0 if ok else 1
