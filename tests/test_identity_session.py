@@ -102,8 +102,10 @@ class SessionOnly(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def login(self, user="root", origin=ORIGIN):
+        # 0.1.2 · lim-red (L2-11): el origen lo escribió el sshd de root en su unidad (vouched)
+        access = {"access": {"method": "password", "origin": origin, "vouched": True}} if origin else {}
         return {"kind": "login_users", "sev": "high", "set": "login_users", "item": f"{user}@{origin}",
-                "detail": f"nuevo en login_users: {user}@{origin}", "target": {"user": f"{user}@{origin}"}}
+                "detail": f"nuevo en login_users: {user}@{origin}", "target": {"user": f"{user}@{origin}", **access}}
 
     def killed(self, sig=signal.SIGKILL):
         return sorted(pid for pid, s in self.kills if s == sig)

@@ -1607,9 +1607,12 @@ def sync_public_ports(cfg: dict | None = None) -> bool:
     escaneo: no crea nada en un host que nunca frenó un escaneo."""
     ports = public_ports(cfg)
     if _public_synced["ports"] == ports and _public_synced["epoch"] == _tracking["epoch"]:
-        return True
+        return _public_synced.get("ok", True)
     listing = _table_listing()
     if not listing or "set pub_ports " not in listing:
+        # sin el set no hay nada que llevar: no se vuelve a listar la tabla hasta que cambie algo (los puertos, la tabla
+        # o el set de escaneo, que pone `ports` a None al crearse); en reposo, ningún proceso de más por barrido
+        _public_synced.update(ports=ports, epoch=_tracking["epoch"], ok=False)
         return False
     script = "flush set inet arx pub_ports\n" + \
         (f"add element inet arx pub_ports {{ {', '.join(str(p) for p in ports)} }}\n" if ports else "")
@@ -1618,7 +1621,7 @@ def sync_public_ports(cfg: dict | None = None) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     if r.returncode == 0:
-        _public_synced.update(ports=ports, epoch=_tracking["epoch"])
+        _public_synced.update(ports=ports, epoch=_tracking["epoch"], ok=True)
     return r.returncode == 0
 
 
@@ -4775,9 +4778,11 @@ def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None
            "closed": [], "survivors": [], "origin_block": None}
     if locked:
         rep["closed"], rep["survivors"] = _close_sessions(pwd.getpwnam(user).pw_uid)
-        # 0.1.2 · lim-red (L2-11): `origin_proven` solo lo pasa la intrusión, cuyas IP ya salen de _verified_origins
+        # 0.1.2 · lim-red (L2-11): solo la intrusión confirmada pide el origen sin plazo (`indefinite_origin`), y sus IP
+        # ya salen de _verified_origins; lo autorizado (una persona o el modelo) se comprueba ahora
         rep["origin_block"] = _block_origin(origin, user, cfg, indefinite=indefinite_origin) \
-            if not origin or origin_proven or _origin_proven(user, origin, finding) else _unproven_text(origin)
+            if not origin or origin_proven or indefinite_origin or _origin_proven(user, origin, finding) \
+            else _unproven_text(origin)
     rep["summary"] = _identity_summary(rep)
     record({"kind": "identity_contained" if locked else "identity_refused", "sev": finding.get("sev"),
             "detail": finding.get("detail"), "result": rep["summary"], "decided_by": decided_by,

@@ -113,6 +113,8 @@ class FakeNft:
             self.chains.setdefault(args[4], [])
         elif args[0] == "add" and args[1] == "rule":
             self.chains.setdefault(args[4], []).append(" ".join(args[5:]))
+        elif args[0] == "insert" and args[1] == "rule":   # 0.1.2 · lim-red: la marca de Arx, en cabeza
+            self.chains.setdefault(args[4], []).insert(0, " ".join(args[5:]))
         if args[:2] == ["-f", "-"]:  # un guion por la entrada (las reglas de aviso de salida, rc7): reglas, como nft
             for line in (kw.get("input") or "").splitlines():
                 parts = line.split()

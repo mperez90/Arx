@@ -1309,14 +1309,14 @@ class TarpitActuatorTests(unittest.TestCase):
         self.assertEqual(self.r._load_blocks(), [])
 
     def test_tarpit_mode_throttles_not_blocks(self):
-        o = self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg=self.tarpit)
-        self.assertTrue(any("add element inet arx tarpit4 { 203.0.113.7 timeout 61m }"
-                            in c for c in self._flat()))
+        """0.1.2 · lim-red (L2-9): un escaneo solo tiene SYN (falsificables); en modo tarpit va al set de escaneo, que deja
+        pasar lo nuevo hacia los puertos públicos (el tarpit también frenaba a un visitante real cuya IP se falsificó)."""
+        self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg=self.tarpit)
+        self.assertTrue(any("add element inet arx scan_block4 { 203.0.113.7" in c for c in self._flat()))
+        self.assertFalse(any("add element inet arx tarpit4" in c for c in self._flat()))
         # el set block_ipv4 lo crea _nft_setup, pero NO debe añadirse el elemento (bloqueo)
         self.assertFalse(any("add element inet arx block_ipv4" in c for c in self._flat()))
-        self.assertIn("ESTRANGULADA", o["status"])
-        self.assertEqual(self.r._load_blocks()[0]["revert"],
-                         {"tool": "nft_tarpit", "ip": "203.0.113.7"})
+        self.assertEqual(self.r._load_blocks()[0]["revert"], {"tool": "nft_scan", "ip": "203.0.113.7"})
 
     def test_default_mode_still_blocks(self):
         """Regresión del lab: sin política (o 'block') se bloquea como siempre (0.1.2, 03-H2: sus conexiones nuevas)."""
@@ -1327,8 +1327,8 @@ class TarpitActuatorTests(unittest.TestCase):
         self.assertFalse(any("add element inet arx tarpit4" in c for c in self._flat()))
 
     def test_v6_goes_to_tarpit6(self):
-        self.r.handle(self._scan("2001:db8::dead"), enforce=True, cfg=self.tarpit)
-        self.assertTrue(any("tarpit6 { 2001:db8::dead" in c for c in self._flat()))
+        self.r.handle(self._scan("2001:db8::dead"), enforce=True, cfg=self.tarpit)   # L2-9: al set de escaneo
+        self.assertTrue(any("scan_block6 { 2001:db8::dead" in c for c in self._flat()))
 
     def test_expiry_deletes_tarpit_element(self):
         self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg=self.tarpit)
@@ -1336,7 +1336,7 @@ class TarpitActuatorTests(unittest.TestCase):
         later = datetime.now(timezone.utc) + timedelta(minutes=61)
         self.r.expire_blocks(now=later)
         self.assertEqual(self._flat(),
-                         ["nft delete element inet arx tarpit4 { 203.0.113.7 }"])
+                         ["nft delete element inet arx scan_block4 { 203.0.113.7 }"])
 
     def test_own_ip_never_tarpitted(self):
         o = self.r.handle(self._scan("10.0.0.9"), enforce=True, cfg=self.tarpit)
@@ -2072,8 +2072,12 @@ class IdentityActuatorTests(unittest.TestCase):
         return [" ".join(c) for c in self.calls]
 
     def _login(self, user):
+        # 0.1.2 · lim-red (L2-11): el origen lo escribió el sshd de root en su unidad (vouched); uno que solo dice utmp ya
+        # no se bloquea al autorizar (test_0112_limred_origin)
+        ip = user.partition("@")[2]
+        access = {"access": {"method": "password", "origin": ip, "vouched": True}} if ip else {}
         return {"kind": "login_users", "sev": "high", "set": "login_users", "item": user,
-                "detail": f"nuevo en login_users: {user}", "target": {"user": user}}
+                "detail": f"nuevo en login_users: {user}", "target": {"user": user, **access}}
 
     def _later(self):
         return datetime.now(timezone.utc) + timedelta(days=30)

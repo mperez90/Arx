@@ -84,7 +84,7 @@ class OriginMustBeProven(unittest.TestCase):
         saved = pwd.getpwnam
         pwd.getpwnam = lambda name: type("P", (), {"pw_uid": 4242})()
         try:
-            response.contain_identity(self._finding(), "Arx", indefinite_origin=True, origin_proven=True)
+            response.contain_identity(self._finding(), "Arx", indefinite_origin=True)
         finally:
             pwd.getpwnam = saved
         self.assertEqual(self.blocked, [ADMIN])
