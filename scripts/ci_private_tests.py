@@ -4,7 +4,7 @@
 El paso anterior de cada job descarga el repositorio privado de pruebas en ./arx-pruebas, solo en push y
 workflow_dispatch de este repositorio y con el secreto ARX_PRIVATE_TESTS_KEY (una llave de despliegue de solo
 lectura); nunca en pull_request. Aquí:
-  · si está: ARX_PRIVATE_TESTS=<ruta> para los pasos siguientes (scripts/run_tests.py las incluye) y, con --overlay,
+  · si está: ARX_PRIVATE_TESTS=<ruta> para los pasos siguientes (scripts/run_tests.py las incluye) o, con --overlay,
     sus ficheros se copian encima de este checkout desechable (los labs y las pruebas del Worker se lanzan por su
     ruta de siempre). Nunca pisa un fichero de aquí: la misma ruta en los dos sitios es un error;
   · si no está: la suite pública sola, y se dice. En una etiqueta vX.Y.Z, cuando el repositorio ya está partido
@@ -55,9 +55,12 @@ def main(argv: list[str]) -> int:
     tag = os.environ.get("GITHUB_REF", "").startswith("refs/tags/v")
     split = os.path.exists(os.path.join(ROOT, MARKER))
     if os.path.isdir(priv) and os.listdir(priv):
-        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-            f.write(f"ARX_PRIVATE_TESTS={priv}\n")
-        extra = f"; {overlay(priv)} ficheros privados encima del checkout" if "--overlay" in argv else ""
+        if "--overlay" in argv:                       # ya están en su sitio: nadie más tiene que montarlas
+            extra = f"; {overlay(priv)} ficheros privados encima del checkout"
+        else:
+            with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+                f.write(f"ARX_PRIVATE_TESTS={priv}\n")
+            extra = ""
         print(f"::notice::pruebas privadas: sí ({DIR}{extra})")
         return 0
     if tag and split:

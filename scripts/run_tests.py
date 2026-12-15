@@ -15,10 +15,11 @@ ejecución, que también se borra.
 
 Pruebas privadas. Parte de la suite vive en un repositorio privado con la misma forma que este (tests/, lab/,
 tools/…). Si está (ARX_PRIVATE_TESTS, o si no un directorio hermano ../arx-pruebas), la ejecución las incluye: se
-monta en el temporal de la ejecución un árbol con este repositorio (enlaces) y lo privado encima (copias), y la suite
-corre desde ahí. Cada prueba ve las rutas de siempre (`dirname(__file__)/../src`, las fijaciones de tests/, los
-datos), el mismo sys.path y las mismas fijaciones; nada se escribe en este repositorio y el árbol se borra con el
-temporal. Si no está, corre la suite pública sola y lo dice.
+monta en el temporal de la ejecución un árbol con este repositorio (enlaces) y lo privado encima (copias), y las
+pruebas se cargan desde ahí; el directorio de trabajo sigue siendo este repositorio. Cada prueba ve las rutas de
+siempre (`dirname(__file__)/../src`, las fijaciones de tests/, los datos), el mismo sys.path y las mismas fijaciones;
+nada se escribe en este repositorio y el árbol se borra con el temporal. Si no está, corre la suite pública sola y lo
+dice.
 
 Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v]
       ARX_TESTS_KEEP_TMP=1 deja el directorio para mirar qué quedó.
@@ -63,8 +64,11 @@ class _EnvResult(unittest.TextTestResult):
 
 
 def _inner(argv: list[str]) -> int:
+    start = "tests"
+    if argv[:1] == ["--start"]:
+        start, argv = argv[1], argv[2:]
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if "-v" in argv else 1)
-    prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", "tests", *[a for a in argv if a != "-v"]],
+    prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *[a for a in argv if a != "-v"]],
                          testRunner=runner, exit=False)
     return 0 if prog.result.wasSuccessful() else 1
 
@@ -135,11 +139,13 @@ def main(argv: list[str]) -> int:
            "ARX_STATE_DIR": os.path.join(default, "state"), "ARX_CONFIG_DIR": os.path.join(default, "config")}
     keep = bool(os.environ.get("ARX_TESTS_KEEP_TMP"))
     try:
-        cwd = ROOT
+        start = []
         if has_priv:
-            cwd = os.path.join(base, TREE)
+            # las pruebas, desde el árbol; el directorio de trabajo, el de siempre (el repositorio)
+            tree = os.path.join(base, TREE)
+            start = ["--start", os.path.join(tree, "tests")]
             try:
-                n = build_tree(cwd, priv)
+                n = build_tree(tree, priv)
             except Conflict as e:
                 print(f"✗ la misma ruta es pública y privada: {e}", file=sys.stderr)
                 return 2
@@ -147,7 +153,7 @@ def main(argv: list[str]) -> int:
         else:
             why = "apagadas" if explicit else f"no hay {priv}"
             print(f"▸ suite pública sola (pruebas privadas: {why})", file=sys.stderr, flush=True)
-        r = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner", *argv], cwd=cwd, env=env)
+        r = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner", *start, *argv], cwd=ROOT, env=env)
         left = sorted(n for n in os.listdir(base) if n not in (DEFAULT, TREE))
         if left:
             print(f"\n✗ la suite dejó {len(left)} entrada(s) en el temporal ({base}); cada prueba debe borrar lo "
