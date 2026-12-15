@@ -1841,8 +1841,10 @@ and closes that session. The account itself stays open.
   anything as root (the last rule that names it decides, so a later `deny` wins), or a sudoers grant equivalent to
   root (`ALL`, or a shell), also for system accounts. A single command, even with `NOPASSWD` (restarting a service,
   a backup), does not make an account an administrator.
-- The main sshd is the one started by PID 1, by the init of a container or by a known supervisor (supervisord, s6,
-  runit, tini, dumb-init); a listener of an SSH session (`ssh -R`, X11) never says which port is SSH.
+- The main sshd is the one started by PID 1, by the init of a child PID namespace or by a known supervisor
+  (supervisord, s6, runit, tini, dumb-init), and that sees the same files as PID 1 (the same mount namespace: a
+  container's root with the host's sshd mounted is not it); a listener of an SSH session (`ssh -R`, X11) never says
+  which port is SSH.
 - Your SSH port is read from sshd's effective configuration (`sshd -T`, including `sshd_config.d`), plus what the main
   sshd actually listens on and what systemd listens on for `ssh.socket`. If the configuration cannot be read, Arx says
   it does not know instead of assuming the defaults.

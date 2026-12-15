@@ -1864,8 +1864,10 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
   ejecutar cualquier cosa como root (manda la última regla que la nombra, así que un `deny` posterior gana), o una
   concesión de sudoers que equivale a root (`ALL`, o una shell), también en cuentas de sistema. Un solo comando,
   aunque sea con `NOPASSWD` (reiniciar un servicio, una copia de seguridad), no hace administradora a una cuenta.
-- El sshd principal es el que arranca el PID 1, el init de un contenedor o un supervisor conocido (supervisord, s6,
-  runit, tini, dumb-init); lo que escucha una sesión SSH (`ssh -R`, X11) nunca dice cuál es el puerto de SSH.
+- El sshd principal es el que arranca el PID 1, el init de un espacio de pids hijo o un supervisor conocido
+  (supervisord, s6, runit, tini, dumb-init), y que ve los mismos ficheros que el PID 1 (el mismo espacio de montaje: el
+  root de un contenedor con el sshd del host montado no lo es); lo que escucha una sesión SSH (`ssh -R`, X11) nunca dice
+  cuál es el puerto de SSH.
 - Tu puerto SSH sale de la configuración efectiva de sshd (`sshd -T`, con `sshd_config.d`), más lo que escucha de
   verdad el sshd principal y lo que systemd escucha para `ssh.socket`. Si la configuración no se puede leer, Arx dice
   que no lo sabe en lugar de suponer los valores por defecto.

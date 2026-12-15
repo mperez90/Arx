@@ -163,6 +163,7 @@ class MainSshdListener(unittest.TestCase):
         with mock.patch.object(response.recon, "collect_ports", lambda: listening), \
                 mock.patch.object(response, "_proc_uid", lambda pid: 0), \
                 mock.patch.object(procid, "_status", lambda pid: {"ppid": parents.get(pid, 1), "uid": [0, 0], "tracerpid": 0}), \
+                mock.patch.object(procid, "same_mount_ns", lambda pid: True), \
                 mock.patch.object(procid, "protected", lambda exe, pid=None, **k: "sshd"):
             self.assertEqual(response._sshd_listen_ports_now(), {22})
 
@@ -180,12 +181,13 @@ class MainSshdListener(unittest.TestCase):
         for name in ("sshd", "sshd-session", "s6-supervise", "python3.12", "bash", "runsv", "tini"):
             exes[name] = os.path.join(b, name)
             open(exes[name], "w").close()
+        fp.process(1, exes["tini"], ppid=0)                                # el init del host
         fp.process(799, exes["s6-supervise"], ppid=1)
         fp.process(800, exes["sshd"], ppid=799)                            # s6-overlay
         fp.process(889, exes["python3.12"], ppid=1)
         fp.process(890, exes["sshd"], ppid=889)                            # supervisord
         fp.process(939, exes["tini"], ppid=938, nspid=(939, 1))
-        fp.process(940, exes["sshd"], ppid=939)                            # el init de un contenedor
+        fp.process(940, exes["sshd"], ppid=939)                            # init de un espacio de pids (unshare -p)
         fp.process(4099, exes["sshd"], ppid=1)
         fp.process(4100, exes["sshd-session"], ppid=4099)                  # sesión de root con ssh -R
         fp.process(959, exes["bash"], ppid=4100)
@@ -194,10 +196,14 @@ class MainSshdListener(unittest.TestCase):
         fp.process(970, exes["sshd"], ppid=969)                            # python que no es supervisord
         fp.process(979, exes["runsv"], uid=1000, ppid=1)
         fp.process(980, exes["sshd"], ppid=979)                            # un «supervisor» de un usuario
+        # verificación final E: el root de un contenedor sin userns con el sshd del host montado (mismo inodo) bajo su
+        # tini: otro espacio de montaje que el pid 1, no es el sshd principal del host
+        fp.process(989, exes["tini"], ppid=988, nspid=(989, 1), mntns="mnt:[4026532999]")
+        fp.process(990, exes["sshd"], ppid=989, mntns="mnt:[4026532999]")
         titles = {889: "/usr/bin/python3 /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf",
                   969: "python3 -m http.server"}
         uids = {979: 1000}
-        ports = {800: 2201, 890: 2202, 940: 2203, 4100: 2204, 960: 2205, 970: 2206, 980: 2207}
+        ports = {800: 2201, 890: 2202, 940: 2203, 4100: 2204, 960: 2205, 970: 2206, 980: 2207, 990: 2208}
         listening = [{"proto": "tcp", "local": f"0.0.0.0:{port}",
                       "process": f'users:(("{"sshd-session" if pid == 4100 else "sshd"}",pid={pid},fd=3))'}
                      for pid, port in ports.items()]

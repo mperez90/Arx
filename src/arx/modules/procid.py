@@ -128,6 +128,17 @@ def namespace_init(pid) -> bool:
     return len(ns) > 1 and ns[-1] == 1
 
 
+def same_mount_ns(pid) -> bool:
+    """¿Ve el proceso los mismos ficheros que el pid 1 (el mismo espacio de montaje)? Verificación final E: el root de un
+    contenedor sin userns con el sshd del host montado (el mismo inodo) tiene otro; si no se puede leer, no."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        return os.readlink(f"{PROC}/{pid}/ns/mnt") == os.readlink(f"{PROC}/1/ns/mnt")
+    except OSError:
+        return False
+
+
 def started_at(pid) -> float | None:
     """Cuándo arrancó el proceso (segundos de época): el arranque del sistema (`btime` de /proc/stat) más su campo
     22 de /proc/<pid>/stat en tics de reloj. None si no se puede leer."""

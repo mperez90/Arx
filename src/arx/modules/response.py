@@ -839,7 +839,9 @@ def _sshd_listen_ports_now() -> set[int]:
             pid = int(pid)
             # revisión O11: solo el sshd PRINCIPAL (el que arrancó el init o un supervisor), no el X11 ni un `ssh -R`
             # de una sesión de root
-            if _proc_uid(pid) == 0 and _main_sshd_parent(_ppid_of(pid)) \
+            # verificación final E: y en el mismo espacio de montaje que el pid 1 (un root de contenedor con el sshd
+            # del host montado no es el sshd principal del host)
+            if _proc_uid(pid) == 0 and procid.same_mount_ns(pid) and _main_sshd_parent(_ppid_of(pid)) \
                     and procid.protected(None, pid, verify_package=False):
                 out.add(port)
                 break
