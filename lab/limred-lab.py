@@ -929,12 +929,13 @@ def part_cmdarrival() -> None:
 def part_webservers() -> None:
     from arx.modules import weblog
     print("── webservers (revisión, ronda 2)")
-    servers = []
+    servers, lighttpd_user = [], "root"
     if shutil.which("lighttpd") and os.path.isdir("/etc/lighttpd"):
         conf = "/etc/lighttpd/lr-lab.conf"
         os.makedirs("/var/log/lighttpd", exist_ok=True)
         user = "lighttpd" if sh("id -u lighttpd").returncode == 0 else "www-data"
         sh(f"chown {user} /var/log/lighttpd")
+        lighttpd_user = user
         with open(conf, "w") as f:
             f.write(f'server.document-root = "/var/www"\nserver.port = 8009\nserver.username = "{user}"\n'
                     f'server.groupname = "{user}"\nserver.modules += ( "mod_accesslog" )\nserver.use-ipv6 = "disable"\n'
@@ -950,14 +951,14 @@ def part_webservers() -> None:
                     "\t}\n}\n")
             cf = f.name
         servers.append(("caddy", "lr-caddy", f"{shutil.which('caddy')} run --config {cf} --adapter caddyfile", 8008,
-                        "/var/log/caddy/lr-access.log", "-p User=caddy -p Group=caddy"))
+                        "/var/log/caddy/lr-access.log", "-p User=caddy -p Group=caddy -E HOME=/var/lib/caddy -E XDG_DATA_HOME=/var/lib/caddy -E XDG_CONFIG_HOME=/var/lib/caddy"))
     if not servers:
         print("(ni lighttpd ni caddy instalados: se salta)")
         return
     try:
         check("el grupo fanotify arranca", weblog.start())
         for name, unit, cmd, port, log, extra in servers:
-            sh(f"touch {log}; chown {'caddy' if name == 'caddy' else 'root'} {log}")
+            sh(f"touch {log}; chown {'caddy' if name == 'caddy' else lighttpd_user} {log}")
             sh(f"systemctl stop {unit}; systemctl reset-failed {unit}")
             r = sh(f"systemd-run --quiet --unit={unit} {extra} {cmd}")
             time.sleep(2.0)
@@ -1000,8 +1001,7 @@ def tryw(path):
 out.append("syncookies=" + tryw("/proc/sys/net/ipv4/tcp_syncookies"))
 out.append("kernel=" + tryw("/proc/sys/kernel/sysrq"))
 out.append("cgroup=" + open("/proc/self/cgroup").read().strip().split("::")[-1])
-open("/run/arx-labunit.out", "w").write(" ".join(out) + "
-")
+open("/run/arx-labunit.out", "w").write(" ".join(out) + "\n")
 import time
 time.sleep(600)
 """
@@ -1029,7 +1029,8 @@ def part_unit() -> None:
         st = sh(f"systemctl show -p ActiveState,Result,ExecMainStatus {unit}").stdout.split()
         got = open("/run/arx-labunit.out").read().split() if os.path.exists("/run/arx-labunit.out") else []
         selinux = sh("getenforce").stdout.strip() or "sin SELinux"
-        check(f"la unidad real arranca ({selinux}; sin 226/NAMESPACE)", "ActiveState=active" in st, f"{st} {r.stderr}")
+        check(f"la unidad real arranca ({selinux}; sin 226/NAMESPACE) y su programa corre", "ActiveState=active" in st
+              and bool(got), f"{st} {r.stderr} {sh(f'journalctl -u {unit} -n 5 --no-pager').stdout[-400:]}")
         check("escribe tcp_syncookies (activar SYN cookies ante una inundación)", "syncookies=rw" in got, str(got))
         check("el resto de /proc/sys sigue de solo lectura (kernel.sysrq)", "kernel=ro" in got, str(got))
     finally:
@@ -1099,9 +1100,10 @@ def part_trialkill() -> None:
         for d in added:
             auditnl.rule(False, d)
         auditnl.release(h)
-        keyed = [x for x in rd.records if landlock.TRIAL_KEY in x[2]]
+        keyed = [x for x in rd.records if landlock.TRIAL_KEY in x[2] and "op=add_rule" not in x[2] and
+                 "op=remove_rule" not in x[2]]   # los CONFIG_CHANGE de poner y quitar las reglas no cuentan
         check("-F ppid=1: miles de EPERM de otro proceso de la cuenta, ningún registro de la prueba",
-              len(added) == len(datas) and not keyed, f"{len(keyed)} registros")
+              len(added) == len(datas) and not keyed, f"{len(keyed)} registros: {[k[2][:300] for k in keyed[:2]]}")
     finally:
         sh("systemctl stop lr-arxk.service lr-trialsvc.service")
         sh("rm -f /etc/systemd/system/lr-trialsvc.service")
