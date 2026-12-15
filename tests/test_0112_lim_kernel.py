@@ -289,6 +289,24 @@ class ProcessIdentity(unittest.TestCase):
         self.proc.add(11, maps="7f00-7f10 r-xp 00000000 00:01 5 /memfd:payload (deleted)\n")
         self.assertFalse(procid._maps_check(11, None, strict=False)[0])
 
+    def test_trusted_tracer(self):
+        """L1-10: el strace de root del administrador no quita la protección; el de un usuario, o el de un root salido
+        de una escalada sin razón, sí."""
+        self.proc.add(20, uid=(1000, 1000), tracer=30)
+        self.proc.add(30, uid=(0, 0))
+        self.proc.add(31, uid=(1000, 1000))
+        st = procid._status(20)
+        from arx.modules import privwatch
+        with mock.patch.object(privwatch, "_marked", {}), \
+                mock.patch.object(privwatch, "session_class", return_value="admin"):
+            self.assertTrue(procid.trusted_tracer(st))
+        with mock.patch.object(privwatch, "_marked", {30: {}}):
+            self.assertFalse(procid.trusted_tracer(st))
+        with mock.patch.object(privwatch, "_marked", {}), \
+                mock.patch.object(privwatch, "session_class", return_value="nonadmin"):
+            self.assertFalse(procid.trusted_tracer(st))
+        self.assertFalse(procid.trusted_tracer({**st, "tracerpid": 31}))
+        self.assertTrue(procid.trusted_tracer({**st, "tracerpid": 0}))
 
 
 class ContainerLineage(unittest.TestCase):

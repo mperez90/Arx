@@ -346,6 +346,29 @@ def _tracer_uid(st: dict) -> int | None:
     return t["uid"][1] if t else -1
 
 
+def trusted_tracer(st: dict) -> bool:
+    """0.1.2 · lim-kernel (L1-10): ¿el depurador es de fiar? Root de verdad (uid real y efectivo 0) que no viene de una
+    escalada sin razón (privwatch) y que no corre desde la sesión de quien no administra. Un `strace` del administrador
+    sobre la sesión SSH de un usuario no se la quita mientras dura; el de un root que salió de un exploit, sí (podría
+    meter código en ella y Arx la protegería)."""
+    tracer = st.get("tracerpid") or 0
+    if not tracer:
+        return True
+    t = _status(tracer)
+    if t is None or t["uid"][0] != 0 or t["uid"][1] != 0:
+        return False
+    try:
+        from arx.modules import privwatch
+        if tracer in getattr(privwatch, "_marked", {}):
+            return False
+        cls = privwatch.session_class(tracer) if hasattr(privwatch, "session_class") else None
+        if cls == "nonadmin":
+            return False
+    except Exception:  # noqa: BLE001 - sin privwatch (el gate): basta con que sea root de verdad
+        pass
+    return True
+
+
 def _process_ok(pid: int, base: str, started: float | None, depth: int, path: str = "") -> bool:
     """Revisión S2 y S-N3/O-N1: el PROCESO, no solo su binario.
 
@@ -361,7 +384,7 @@ def _process_ok(pid: int, base: str, started: float | None, depth: int, path: st
     allowed = _allowed_uids(base)
     if st["uid"][0] in allowed and st["uid"][1] in allowed:
         tracer = _tracer_uid(st)
-        if tracer is not None and tracer != 0:
+        if tracer is not None and (tracer != 0 or not trusted_tracer(st)):
             return False
         ok, notes = _maps_check(pid, started, strict=False)
         if not ok:
@@ -369,7 +392,9 @@ def _process_ok(pid: int, base: str, started: float | None, depth: int, path: st
         for what in sorted(notes | ({"root_tracer"} if tracer == 0 else set())):
             _note(path or base, base, what)
         return True
-    if base in SSHD_FAMILY and depth == 0 and st["ppid"] > 1 and st["tracerpid"] == 0:
+    # 0.1.2 · lim-kernel (L1-10): un depurador de fiar (el strace de root del administrador) no le quita la protección
+    # a la sesión SSH de un usuario mientras dura; uno que no es root, o un root salido de una escalada, sí
+    if base in SSHD_FAMILY and depth == 0 and st["ppid"] > 1 and trusted_tracer(st):
         parent = _status(st["ppid"])
         if parent is None or parent["uid"][0] != 0 or parent["uid"][1] != 0:
             return False
