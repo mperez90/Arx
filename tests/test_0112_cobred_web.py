@@ -63,7 +63,7 @@ class Web(unittest.TestCase):
         webrce.http_line(line("203.0.113.66", "/wp-content/uploads/x.php?c=id"), NOW + 30, roots=[self.root],
                          log=self.trusted_log)
         webrce.http_line(line("203.0.113.66", "/index.php"), NOW + 31, roots=[self.root], log=self.trusted_log)
-        with mock.patch.object(webrce, "kernel_saw", lambda ip: True), \
+        with mock.patch.object(webrce, "kernel_saw", lambda ip, need=1: True), \
                 mock.patch.object(webrce, "log_writable_by_web", lambda path: False):
             found = webrce.sweep(False, {}, now=NOW + 40)
         (f,) = [f for f in found if f["kind"] == "webshell_invoked"]
@@ -109,7 +109,7 @@ class Web(unittest.TestCase):
         fresh = self._write("new.php", SHELL)
         webrce.note_fresh(fresh, None, NOW, risky=True)
         webrce.http_line(line("203.0.113.66", "/new.php", status=404), NOW, roots=[self.root], log=self.trusted_log)
-        with mock.patch.object(webrce, "kernel_saw", lambda ip: True), \
+        with mock.patch.object(webrce, "kernel_saw", lambda ip, need=1: True), \
                 mock.patch.object(webrce, "log_writable_by_web", lambda path: False):
             (f,) = [f for f in webrce.sweep(False, {}, now=NOW + 1) if f["kind"] == "webshell_invoked"]
         self.assertEqual((f["sev"], f["target"]["not_blocked"]), ("crit", "not 2xx"))

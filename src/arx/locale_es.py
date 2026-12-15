@@ -7420,4 +7420,8 @@ ES = {
         'Arx quita el confinamiento por su cuenta solo con la auditoría de Landlock del núcleo para ese mismo proceso (Linux 6.15+), nunca por lo que imprime el servicio: un intruso puede imprimir «Permission denied» y salir. Si es Landlock:  arx proposals revert landlock:{unit}',
     "this kernel cannot prove that Landlock caused it (its Landlock audit needs Linux 6.15+), and what the service prints proves nothing (an intruder can print 'Permission denied' and exit), so Arx never removes it by itself here. Look at journalctl -u {unit}; if it is Landlock:  arx proposals revert landlock:{unit}":
         'este núcleo no puede probar que lo causó Landlock (su auditoría de Landlock necesita Linux 6.15+), y lo que imprime el servicio no prueba nada (un intruso puede imprimir «Permission denied» y salir), así que aquí Arx nunca lo quita por su cuenta. Mira journalctl -u {unit}; si es Landlock:  arx proposals revert landlock:{unit}',
+    'that address brings a large share of the traffic: if it is a proxy of yours, add it to web.trusted_proxies':
+        'esa dirección trae una parte grande del tráfico: si es un proxy tuyo, añádelo a web.trusted_proxies',
+    'the caller is not blocked ({why}): only a 2xx answer from an address that really connected to the web (conntrack), never a CDN or a configured proxy, is trusted for that':
+        'quien lo llama no se bloquea ({why}): para eso solo vale una respuesta 2xx a una dirección que se conectó de verdad a la web (conntrack), nunca una CDN ni un proxy configurado',
 }

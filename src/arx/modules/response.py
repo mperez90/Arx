@@ -842,10 +842,14 @@ def _is_ssh_session(pid: int) -> bool:
 
 
 def _link_local(ip: str) -> bool:
+    """169.254/16 y fe80::/10, y las direcciones de metadatos de otras nubes (ronda 3: 100.100.100.200 de Alibaba,
+    fd00:ec2::254 de AWS por IPv6, 192.0.0.192 de Oracle Cloud@Customer): nunca se bloquean."""
     try:
-        return ipaddress.ip_address(str(ip).removeprefix("::ffff:")).is_link_local
+        a = ipaddress.ip_address(str(ip).removeprefix("::ffff:"))
     except ValueError:
         return False
+    from arx.modules import imds
+    return a.is_link_local or str(a) in imds.ADDRS4 or str(a) in imds.ADDRS6
 
 
 def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:

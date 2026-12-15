@@ -55,7 +55,10 @@ IPS_MAX = 4096
 TELL_EVERY_S = 3600
 
 PROXY_MIN_LINES = 50          # con tantas líneas en el minuto, una IP que trae…
-PROXY_SHARE = 0.3             # …esta parte del tráfico es un proxy, un balanceador o una CDN: nunca se bloquea
+PROXY_SHARE = 0.3             # …esta parte del tráfico parece un proxy: se dice (ronda 3: ya no exime, un atacante
+                              # se ganaba la exención con 60 peticiones propias en un sitio con poco tráfico)
+CONNTRACK = "/proc/net/nf_conntrack"
+SEEN_TRUSTED_LOG, SEEN_WEB_LOG = 1, 2   # conexiones TCP establecidas que se exigen según quién puede escribir el log
 _traffic = {"t0": 0.0, "n": 0}
 _events: collections.deque = collections.deque(maxlen=EVENTS_MAX)
 _fresh: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()  # ruta → (cuándo, cuenta, ¿sospechoso?)
@@ -165,7 +168,7 @@ def http_line(line: str, now: float | None = None, roots: list[str] | None = Non
             if w is None and len(_ips) >= IPS_MAX:
                 _ips.popitem(last=False)
             keep = (w or {}).get("attacks") or {}
-            w = _ips[ip] = {"t0": now, "n404": 0, "n": 0, "attacks": keep, "share": (w or {}).get("share", 0.0)}
+            w = _ips[ip] = {"t0": now, "n404": 0, "n": 0, "attacks": keep, "share": 0.0}   # la cuota, por minuto
             _ips.move_to_end(ip)
         w["n"] = w.get("n", 0) + 1
         if _traffic["n"] >= PROXY_MIN_LINES:
@@ -362,6 +365,9 @@ def _internal_ip(ip: str) -> bool:
         a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
         if a.is_link_local:   # 169.254/16 (los metadatos de la nube) y fe80::/10: nunca se bloquean (S4)
             return True
+        from arx.modules import imds   # ronda 3: los metadatos de Alibaba, de AWS por IPv6 y de Oracle C@C
+        if str(a) in imds.ADDRS4 or str(a) in imds.ADDRS6:
+            return True
     except ValueError:
         return True
     return authsvc._internal(ip, set(own))
@@ -398,30 +404,95 @@ def log_writable_by_web(path: str | None, uids=None) -> bool:
 WEB_PORTS = (80, 443, 8080, 8443)
 
 
-def kernel_saw(ip: str, sets=None, conns=None) -> bool:
-    """¿Vio el núcleo a esa IP hablar con la web de este servidor? El set de SYN entrantes de Arx (`scan4`/`scan6`,
-    10 min) con 80/443, o una conexión TCP (TIME_WAIT incluido). Lo que no, lo puso alguien en el registro (S3)."""
-    import ipaddress
+_CT_LINE = re.compile(r"\btcp\s+6\s+\d+\s+([A-Z_]+)\s+src=(\S+)\s+dst=\S+\s+sport=\d+\s+dport=(\d+)")
+_DONE_STATES = frozenset({"ESTABLISHED", "FIN_WAIT", "CLOSE_WAIT", "LAST_ACK", "TIME_WAIT"})   # CLOSE no: un SYN falso al que la víctima responde con RST
 
-    from arx.modules import nftnl
-    try:
-        fam = ipaddress.ip_address(ip.removeprefix("::ffff:")).version
-    except ValueError:
-        return False
+
+def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
+    """Conexiones TCP de esa IP a los puertos web que completaron el saludo (conntrack: estado tras ESTABLISHED, o
+    [ASSURED]; con un SYN falsificado se queda en SYN_RECV). Ronda 3 (S-N6): un SYN ya no basta. Sin conntrack, las del
+    propio núcleo en /proc/net/tcp (ESTABLISHED o después)."""
     want = ip.removeprefix("::ffff:")
-    if sets is None:
-        elems = nftnl.set_elements(f"scan{fam}")
-        sets = [nftnl.scan_key(e["key"], fam == 6) for e in elems] if isinstance(elems, list) else []
-    if any(k and k[0] == want and k[1] in WEB_PORTS for k in sets):
-        return True
+    n = 0
+    try:
+        with open(conntrack, encoding="ascii", errors="replace") as f:
+            for line in f:
+                if want not in line:
+                    continue
+                m = _CT_LINE.search(line)
+                if m and m.group(2).removeprefix("::ffff:") == want and int(m.group(3)) in WEB_PORTS and \
+                        (m.group(1) in _DONE_STATES or "[ASSURED]" in line):
+                    n += 1
+        return n
+    except OSError:
+        pass
     if conns is None:
         from arx.modules import recon
         try:
             conns = recon.collect_connections()
         except Exception:  # noqa: BLE001
             conns = []
-    return any(str(c.get("remote_ip") or "").removeprefix("::ffff:") == want and c.get("local_port") in WEB_PORTS
-               for c in conns)
+    return sum(1 for c in conns if str(c.get("remote_ip") or "").removeprefix("::ffff:") == want
+               and c.get("local_port") in WEB_PORTS and str(c.get("state")) in _DONE_STATES)
+
+
+def kernel_saw(ip: str, need: int = SEEN_TRUSTED_LOG, conntrack: str = CONNTRACK, conns=None) -> bool:
+    """¿Vio el núcleo a esa IP hablar de verdad con la web (≥ `need` conexiones establecidas)? Lo que no, lo puso
+    alguien en el registro (S3)."""
+    return established(ip, conntrack, conns) >= need
+
+
+_proxies: dict = {"at": 0.0, "nets": []}
+_REAL_IP = re.compile(r"^\s*(?:set_real_ip_from|RemoteIPTrustedProxy|RemoteIPInternalProxy|RemoteIPTrustedProxyList)"
+                      r"\s+([^;#\n]+)", re.I | re.M)
+
+
+def trusted_proxies(now: float | None = None, files=None) -> list:
+    """Los proxies que el servidor web tiene configurados como de confianza (nginx `set_real_ip_from`, Apache
+    `RemoteIPTrustedProxy`/`RemoteIPInternalProxy`) y los de `web.trusted_proxies` en la configuración de Arx. Ronda 3:
+    la exención de proxy solo vale para estos y para los rangos de CDN conocidos. Cada 10 min."""
+    import glob
+    import ipaddress
+    now = time.time() if now is None else now
+    if files is None and now - _proxies["at"] < 600 and _proxies["at"]:
+        return _proxies["nets"]
+    nets = []
+    if files is None:
+        files = []
+        for pat in ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*",
+                    "/etc/apache2/apache2.conf", "/etc/apache2/conf-enabled/*", "/etc/apache2/sites-enabled/*",
+                    "/etc/apache2/mods-enabled/*.conf", "/etc/httpd/conf/httpd.conf", "/etc/httpd/conf.d/*.conf"):
+            files += glob.glob(pat)[:200]
+        try:
+            from arx import config
+            nets += [str(x) for x in ((config.load_config().get("web") or {}).get("trusted_proxies") or [])]
+        except Exception:  # noqa: BLE001
+            pass
+    for path in files[:400]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read(1 << 20)
+        except OSError:
+            continue
+        for m in _REAL_IP.finditer(text):
+            nets += m.group(1).split()
+    out = []
+    for n in nets:
+        try:
+            out.append(ipaddress.ip_network(n.strip(), strict=False))
+        except ValueError:
+            continue
+    _proxies.update(at=now, nets=out)
+    return out
+
+
+def trusted_proxy(ip: str) -> bool:
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
+    except ValueError:
+        return False
+    return any(a.version == n.version and a in n for n in trusted_proxies())
 
 
 def block_reason(ip: str, log: str | None, status: int | None = 200, share: float = 0.0, saw=None) -> str | None:
@@ -434,13 +505,19 @@ def block_reason(ip: str, log: str | None, status: int | None = 200, share: floa
         return "not 2xx"
     if cdn.is_cdn(ip):
         return "cdn"
-    if share >= PROXY_SHARE:
+    if trusted_proxy(ip):
         return "proxy"
-    if log_writable_by_web(log):
-        return "log writable by the web server"
-    if not (saw or kernel_saw)(ip):
+    # ronda 3 (S-N2): con el log escribible por la cuenta web (nginx en Debian, Ubuntu y RHEL tras logrotate) ya no se
+    # renuncia a bloquear: se exige más al núcleo (conexiones TCP establecidas de esa IP a la web)
+    need = SEEN_WEB_LOG if log_writable_by_web(log) else SEEN_TRUSTED_LOG
+    if not (saw(ip) if saw else kernel_saw(ip, need)):
         return "not seen by the kernel"
     return None
+
+
+def proxy_like(ip: str) -> bool:
+    """Una IP que trae una parte grande del tráfico de este minuto: se dice en el aviso, no exime (ronda 3)."""
+    return (_ips.get(ip) or {}).get("share", 0.0) >= PROXY_SHARE
 
 
 def _user_of(uid) -> str | None:
@@ -529,9 +606,9 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
             continue
         told[key] = now
         risky = h.get("risky", True)
-        why_not = block_reason(h["ip"], h.get("log"), h.get("status"),
-                               (_ips.get(h["ip"]) or {}).get("share", 0.0)) if risky else "no signature"
+        why_not = block_reason(h["ip"], h.get("log"), h.get("status")) if risky else "no signature"
         internal = why_not is not None
+        busy = proxy_like(h["ip"])
         out.append({
             # sin firma y fuera de las subidas puede ser un plugin recién instalado desde el panel: alto, sin actuar
             "sev": "crit" if risky else "high", "kind": "webshell_invoked",
@@ -541,9 +618,12 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
                        "the caller runs inside the server") if risky else
                     tr("a script the web server wrote and someone then calls: a web shell in use, or a plugin just "
                        "installed from the panel (it carries no webshell signature): look at it")) +
-            (" · " + tr("the caller is not blocked ({why}): only a 2xx answer, an address the kernel saw talking to "
-                        "the web, and a log the web server cannot write are trusted for that", why=why_not)
-             if internal and risky else ""),
+            (" · " + tr("the caller is not blocked ({why}): only a 2xx answer from an address that really "
+                        "connected to the web (conntrack), never a CDN or a configured proxy, is trusted for that",
+                        why=why_not)
+             if internal and risky else "") +
+            (" · " + tr("that address brings a large share of the traffic: if it is a proxy of yours, add it to "
+                        "web.trusted_proxies") if busy and not internal else ""),
             "target": {"path": h["path"], "root": h["root"], "url": h["url"], "user": h.get("user"),
                        "status": h.get("status"),
                        **({"ip": h["ip"]} if not internal else {"via": h["ip"], "not_blocked": why_not})},
@@ -556,8 +636,10 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
             w["attacks"] = {}
             w.pop("example", None)
             w.pop("ua", None)
+    from arx.modules import cdn
     for ip, w in snap:
-        if w.get("peak404", 0) >= BURST_404 and f"scan|{ip}" not in told:
+        if w.get("peak404", 0) >= BURST_404 and f"scan|{ip}" not in told and not cdn.is_cdn(ip) and \
+                not trusted_proxy(ip):   # ronda 3 (O9): ni una CDN ni un proxy configurado
             told[f"scan|{ip}"] = now
             out.append({
                 "sev": "med", "kind": "web_scan",

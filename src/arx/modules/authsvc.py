@@ -368,8 +368,7 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 not_blocked = None
                 if service == "http":   # 0.1.2 · cobertura-red (S3): el registro web, con las mismas condiciones
                     from arx.modules import webrce
-                    not_blocked = webrce.block_reason(ip, e.get("log"), status=None,
-                                                      share=(webrce._ips.get(ip) or {}).get("share", 0.0))
+                    not_blocked = webrce.block_reason(ip, e.get("log"), status=None)
                     unverified = unverified or not_blocked is not None
                 fired.append({
                     "sev": "high", "kind": "auth_bruteforce",
