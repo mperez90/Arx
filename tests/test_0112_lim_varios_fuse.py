@@ -13,12 +13,14 @@ os.environ["ARX_LANG"] = "es"
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import doctor, fusefence, procid, safepath, sandbox  # noqa: E402
+from arx.modules import doctor, fusefence, hangguard, procid, safepath, sandbox  # noqa: E402
 
 ROOT_LINE = "22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw"
 USER_FUSE = ("101 22 0:63 / {p} rw,nosuid,nodev,relatime shared:60 - fuse.hangfs hangfs "
@@ -122,6 +124,96 @@ class Fence(_Host):
         with mock.patch.object(fusefence, "FUSE_CONF", (os.path.join(self.d, "none"),)):
             self.mountinfo(ROOT_LINE)
             self.assertEqual(doctor.check_fuse({})["status"], doctor.OK)
+
+
+class HangGuard(_Host):
+    def setUp(self):
+        super().setUp()
+        self.task = os.path.join(self.proc, "task")
+        os.makedirs(self.task)
+        conn = os.path.join(self.d, "fusectl", "63")
+        os.makedirs(conn)
+        with open(os.path.join(conn, "waiting"), "w") as f:
+            f.write("2\n")
+        open(os.path.join(conn, "abort"), "w").close()
+        self.abort_file = os.path.join(conn, "abort")
+        for obj, name, value in ((hangguard, "PROC_TASK", self.task), (hangguard, "HANG_S", 0.2),
+                                 (hangguard, "LEDGER", os.path.join(self.d, "run", "hung.json"))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        hangguard._seen.clear()
+        hangguard._events.clear()
+
+    def fake_task(self, tid: int, wchan: str, cpu: int = 7):
+        d = os.path.join(self.task, str(tid))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write(f"{tid} (python3) S 1 1 1 0 -1 4194560 100 0 0 0 {cpu} 0 0 0 20 0 9 0 100 0 0\n")
+        with open(os.path.join(d, "wchan"), "w") as f:
+            f.write(wchan)
+        with open(os.path.join(d, "syscall"), "w") as f:
+            f.write("running\n")
+
+    def test_waits_are_told_apart(self):
+        self.assertEqual(hangguard.fs_wait({"wchan": "request_wait_answer"}), "fuse")
+        self.assertEqual(hangguard.fs_wait({"wchan": "rpc_wait_bit_killable"}), "nfs")
+        self.assertIsNone(hangguard.fs_wait({"wchan": "fuse_dev_do_read"}), "el demonio esperando peticiones")
+        self.assertIsNone(hangguard.fs_wait({"wchan": "futex_wait_queue"}), "un hilo ocioso")
+        self.assertIsNone(hangguard.fs_wait({"wchan": "do_select"}))
+
+    def test_a_thread_stuck_on_a_users_fuse_is_freed_by_aborting_the_connection(self):
+        release, started = threading.Event(), threading.Event()
+        target = os.path.join(self.point, "secret")
+
+        def victim(path=target):   # su pila de Python dice qué tocaba
+            started.set()
+            release.wait(30)
+        t = threading.Thread(target=victim, name="arx-exec", daemon=True)
+        t.start()
+        self.addCleanup(release.set)
+        started.wait(5)
+        self.fake_task(t.native_id, "request_wait_answer")
+        self.assertEqual(hangguard.scan(), [], "la primera vez solo se apunta")
+        time.sleep(0.3)
+        found = hangguard.scan()
+        self.assertEqual(len(found), 1)
+        f = found[0]
+        self.assertEqual((f["kind"], f["sev"]), ("sensor_hung", "high"))
+        self.assertEqual(f["target"]["mount"], self.point)
+        self.assertTrue(f["target"]["aborted"])
+        with open(self.abort_file) as fh:
+            self.assertEqual(fh.read(), "1", "fusectl abort")
+        self.assertIsNotNone(fusefence.risky(target), "y queda fuera")
+        self.assertEqual(hangguard.scan(), [], "una vez por episodio")
+        self.assertIn(self.point, open(hangguard.LEDGER).read())
+
+    def test_a_roots_fuse_is_not_aborted_and_the_guard_does_not_exit_for_it(self):
+        release, started = threading.Event(), threading.Event()
+
+        def victim(path="/var/lib/lxcfs/proc/meminfo"):
+            started.set()
+            release.wait(30)
+        t = threading.Thread(target=victim, name="arx-ports", daemon=True)
+        t.start()
+        self.addCleanup(release.set)
+        started.wait(5)
+        self.fake_task(t.native_id, "request_wait_answer")
+        hangguard.scan()
+        time.sleep(0.3)
+        with mock.patch.object(hangguard, "RESTART_S", 0.0), mock.patch.object(os, "_exit") as exit_:
+            found = hangguard.scan()
+        self.assertEqual(len(found), 1)
+        self.assertFalse(found[0]["target"]["aborted"], "lxcfs es de root: no se aborta")
+        exit_.assert_not_called()   # una espera FUSE no la corta ni el reinicio: no se sale
+        self.assertIsNotNone(fusefence.risky("/var/lib/lxcfs/proc/meminfo"))
+
+    def test_after_a_restart_what_hung_arx_stays_out(self):
+        hangguard._ledger("/srv/nfs", "nfs", "/srv/nfs/x")
+        fusefence._hung.clear()
+        self.assertIsNone(fusefence.risky("/srv/nfs/x"))
+        hangguard.load_ledger()
+        self.assertIsNotNone(fusefence.risky("/srv/nfs/x"))
 
 
 if __name__ == "__main__":

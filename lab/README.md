@@ -154,3 +154,13 @@ is rejected only there.
 Two harness lessons: `ncat` with closed stdin (`docker exec -d`) closes each connection at once,
 which is why the C2 uses `nc`; and `ss -K` validates nothing on Docker Desktop, because its kernel
 doesn't have `CONFIG_INET_DIAG_DESTROY` and the command returns 0 without cutting anything.
+
+## 0.1.2 limits: a user's FUSE that never answers (`lim-varios/fuse_lab.py`)
+
+`sudo python3 lab/lim-varios/fuse_lab.py <repo>` on a throwaway VM with `/dev/fuse` (it only touches a temporary
+directory of its own). A minimal FUSE daemon written in the lab itself (the kernel protocol, no libfuse) answers INIT
+and then never answers anything, mounted the way a user with `user_allow_other` would (user_id=1000, allow_other).
+It shows that a `stat` inside hangs and that not even SIGKILL frees it once the daemon read the request; that safepath,
+procid, the static analysis and a `/proc/self/fd/N` magic link refuse it at once; that fusefence sees it; and that
+hangguard spots a thread stuck on it, aborts that connection through fusectl and the thread comes back with ENOTCONN.
+Expected: `── 16 pasan, 0 fallan` (Debian 13, kernel 6.12).

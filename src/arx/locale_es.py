@@ -8013,6 +8013,16 @@ ES = {
         "la cuenta con uid {uid} montó un sistema de ficheros FUSE ({fstype}) en {point} en el que root puede entrar (allow_other): Arx no lee ni se fía de lo que sirve",
     "whoever serves a FUSE filesystem chooses what root sees there (owners, contents) and can leave a reader waiting forever":
         "quien sirve un sistema de ficheros FUSE elige lo que root ve ahí (dueños, contenidos) y puede dejar esperando para siempre a quien lee",
+    "the FUSE filesystem at {point} (served by uid {uid}) left Arx's {name} thread waiting for {s} s: Arx aborted its connection, the thread came back, and Arx will not read it again (its owner can mount it again: fusermount -u {point})":
+        "el sistema de ficheros FUSE de {point} (lo sirve el uid {uid}) dejó esperando {s} s al hilo {name} de Arx: Arx abortó su conexión, el hilo volvió y Arx no lo volverá a leer (su dueño puede volver a montarlo: fusermount -u {point})",
+    "Arx's {name} thread has been stuck for {s} s waiting for the FUSE filesystem {mount} ({where}{at}): Arx will not read it again; it is not an account's filesystem Arx may abort, so the thread stays there until it answers or someone unmounts it":
+        "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros FUSE {mount} ({where}{at}): Arx no lo volverá a leer; no es de una cuenta que Arx pueda abortar, así que el hilo sigue ahí hasta que conteste o alguien lo desmonte",
+    "Arx's {name} thread has been stuck for {s} s in a {kind} wait ({where}{at}): Arx will not read {mount} again until it answers; if the thread does not come back, the guard restarts itself":
+        "el hilo {name} de Arx lleva {s} s atascado en una espera de {kind} ({where}{at}): Arx no volverá a leer {mount} hasta que conteste; si el hilo no vuelve, el guardián se reinicia",
+    "a thread stuck in the kernel cannot be killed from Python; whoever serves that filesystem can leave a part of Arx blind":
+        "un hilo atascado en el núcleo no se puede matar desde Python; quien sirve ese sistema de ficheros puede dejar ciega una parte de Arx",
+    "that filesystem":
+        "ese sistema de ficheros",
     "{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now); Arx does not read or trust what they serve":
         "{conf} deja a cualquier usuario montar un sistema de ficheros FUSE en el que root puede entrar ({n} montaje(s) así ahora); Arx no lee ni se fía de lo que sirven",
     "unless a user needs it, remove the line user_allow_other from {conf}":
@@ -8025,6 +8035,10 @@ ES = {
         "registrar y avisar: Arx no lee ni se fía de lo que sirve ese sistema de ficheros",
     "an account's FUSE filesystem that root can enter may answer anything, or never answer":
         "el sistema de ficheros FUSE de una cuenta en el que root puede entrar puede contestar cualquier cosa, o no contestar nunca",
+    "log and alert; the filesystem that left Arx waiting is no longer read":
+        "registrar y avisar; el sistema de ficheros que dejó esperando a Arx ya no se lee",
+    "Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again":
+        "Arx libera su propio hilo (o se reinicia); el dueño del sistema de ficheros puede volver a montarlo",
     "served by a user's FUSE filesystem: not read":
         "lo sirve el sistema de ficheros FUSE de un usuario: no se lee",
 }

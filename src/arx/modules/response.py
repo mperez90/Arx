@@ -321,10 +321,12 @@ _PLAN.update({
                           tr("the confinement was removed so the service runs: propose it again later")),
 })
 BRAKE_CLASS.update({"container_escape": "proc", "webshell_invoked": "svc"})
-# 0.1.2 · límites (L4-7): lo que Arx deja de leer, y por qué
+# 0.1.2 · límites (L4-7, L4-8): lo que Arx deja de leer, y por qué
 _PLAN.update({
     "fuse_user_mount": (0, tr("log and alert: Arx does not read or trust what that filesystem serves"), True,
                         tr("an account's FUSE filesystem that root can enter may answer anything, or never answer")),
+    "sensor_hung": (0, tr("log and alert; the filesystem that left Arx waiting is no longer read"), True,
+                    tr("Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again")),
 })
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego). Revisión 0.1.2, 03-H1:
