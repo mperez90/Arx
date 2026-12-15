@@ -8746,4 +8746,16 @@ ES = {
         "comprobando la historia del registro de incidentes de antes de este emparejamiento: {n} de {t} certificados",
     "the incident log history before this pairing checks out: {n} certificates":
         "la historia del registro de incidentes de antes de este emparejamiento cuadra: {n} certificados",
+    "signed with key {k} ({repos}); signature not checked yet (the key is not pinned)":
+        "firmado con la llave {k} ({repos}); firma aún sin comprobar (la llave no está fijada)",
+    "the Arx maintainer keys were changed or removed without a rotation signed by a pinned key ({why}): Arx keeps requiring the pinned ones":
+        "las llaves del mantenedor de Arx se cambiaron o se borraron sin una rotación firmada por una llave fijada ({why}): Arx sigue exigiendo las fijadas",
+    "without them, a forged Arx package would install over this one as if the maintainer had signed it":
+        "sin ellas, un paquete de Arx fabricado se instalaría encima de este como si lo hubiera firmado el mantenedor",
+    "the Arx maintainer keys were pinned ({n}): from now on only a rotation signed by one of them changes them":
+        "las llaves del mantenedor de Arx quedaron fijadas ({n}): desde ahora solo las cambia una rotación firmada por una de ellas",
+    "the Arx maintainer keys stay pinned ({n})":
+        "las llaves del mantenedor de Arx siguen fijadas ({n})",
+    "the Arx maintainer keys were rotated with a signature from a pinned key":
+        "las llaves del mantenedor de Arx se rotaron con la firma de una llave fijada",
 }

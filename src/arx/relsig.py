@@ -52,17 +52,144 @@ def read_maintainers(text: str) -> list[str]:
     return out
 
 
-def load_maintainers(path: str | None = None) -> list[str]:
+def _read_text(path) -> str | None:
     try:
-        with open(path or MAINTAINERS, encoding="ascii", errors="replace") as f:
-            return read_maintainers(f.read(64 * 1024))
+        with open(path, encoding="ascii", errors="replace") as f:
+            return f.read(64 * 1024)
     except OSError:
-        return []
+        return None
+
+
+def load_maintainers(path: str | None = None) -> list[str]:
+    """Las llaves que valen. Con `path`, las de ese fichero; sin él, las FIJADAS (revisión A5): el fichero del paquete
+    lo puede borrar o cambiar root, y entonces cualquier .deb fabricado pasaba por firmado."""
+    if path is not None:
+        return read_maintainers(_read_text(path) or "")
+    return pinned()["keys"]
 
 
 def enforced(path: str | None = None) -> bool:
-    """Las declaraciones se exigen en cuanto el paquete instalado trae al menos una llave del mantenedor."""
+    """Las declaraciones se exigen en cuanto hay una llave del mantenedor fijada (o el paquete trae una)."""
     return bool(load_maintainers(path))
+
+
+# ── las llaves fijadas al primer uso (revisión A5) ────────────────────────────
+# Como el sello de los paquetes: la primera vez que un Arx instalado ve llaves en /usr/lib/arx/keys/maintainers las
+# copia a su estado (maintainers.pinned) y las anota en el registro encadenado (`maintainers_pinned`, con su texto). Desde
+# ahí manda lo anotado: si el fichero del paquete desaparece o cambia sin una rotación firmada por una de las fijadas
+# (maintainers.sig, que trae el paquete), es un aviso crítico y se siguen exigiendo las fijadas. El anclaje se repite cada
+# semana (la retención no se lo lleva).
+PINNED = "maintainers.pinned"
+ROTATION_SIG = MAINTAINERS + ".sig"
+PIN_RESEAL_S = 7 * 86400
+_pin_mem: dict = {}
+
+
+def _pinned_path():
+    from arx import config
+    return config.state_dir() / PINNED
+
+
+def _logged_pin() -> dict | None:
+    from arx.modules import logchain, response
+    log = str(response._incidents_path())
+    if log in _pin_mem:
+        return _pin_mem[log]
+    best = None
+    for kind in ("maintainers_pinned", "maintainers_rotated"):
+        obj = logchain.last_record(response._incidents_path(), kind, 32 * 1024 * 1024)
+        seq = ((obj or {}).get(logchain.FIELD) or {}).get("seq", -1)
+        if obj and isinstance(obj.get("text"), str) and (best is None or seq > best[0]):
+            best = (seq, {"text": obj["text"], "at": obj.get("at")})
+    _pin_mem[log] = best[1] if best else None
+    return _pin_mem[log]
+
+
+def _record_pin(kind: str, text: str, detail: str, sev: str = "info") -> None:
+    from arx.modules import response
+    entry = {"kind": kind, "sev": sev, "text": text, "sha256": hashlib.sha256(text.encode()).hexdigest(),
+             "keys": len(read_maintainers(text)), "fp_key": kind, "detail": detail}
+    try:
+        response.record(entry)
+    except Exception:  # noqa: BLE001 - sin registro, sigue en memoria y en el fichero
+        pass
+    from arx.modules import response as _r
+    _pin_mem[str(_r._incidents_path())] = {"text": text, "at": None, "mem": True}
+    p = _pinned_path()
+    try:
+        tmp = p.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(text)
+        os.replace(tmp, p)
+        from arx import accounts
+        accounts.announce("maintainers")
+    except Exception:  # noqa: BLE001 - el registro manda; el fichero es una copia
+        pass
+
+
+def pinned(record: bool = True) -> dict:
+    """{keys, state, why}: las llaves que se exigen. state: none (ni fijadas ni en el paquete), fresh (fijadas ahora),
+    ok, rotated (cambio firmado por una fijada) o tampered (el fichero del paquete o la copia no son lo anotado)."""
+    from arx.i18n import tr
+    disk = _read_text(MAINTAINERS)
+    disk_keys = read_maintainers(disk or "")
+    try:
+        logged = _logged_pin()
+    except Exception:  # noqa: BLE001 - sin registro legible: la copia, si la hay
+        logged = None
+    copy = _read_text(_pinned_path())
+    anchor = (logged or {}).get("text") or None
+    if anchor is None and copy and read_maintainers(copy):
+        anchor = copy          # anotado, pero el registro ya no lo tiene a mano (lo dice la verificación del registro)
+    if anchor is None:
+        if not disk_keys:
+            return {"keys": [], "state": "none", "why": None}
+        if record:
+            _record_pin("maintainers_pinned", disk, tr("the Arx maintainer keys were pinned ({n}): from now on only "
+                                                       "a rotation signed by one of them changes them",
+                                                       n=len(disk_keys)))
+        return {"keys": disk_keys, "state": "fresh", "why": None}
+    keys = read_maintainers(anchor)
+    why = None
+    state = "ok"
+    if copy is not None and logged and copy != logged.get("text"):
+        state, why = "tampered", "the pinned copy is not the one in the chained log"
+    if disk != anchor:
+        sig = _read_text(ROTATION_SIG) or ""
+        if disk and disk_keys and rotate_ok(disk, sig, keys):
+            if record:
+                _record_pin("maintainers_rotated", disk, tr("the Arx maintainer keys were rotated with a signature "
+                                                            "from a pinned key"))
+            return {"keys": disk_keys, "state": "rotated", "why": None}
+        state, why = "tampered", ("the maintainer keys file disappeared" if not disk_keys else
+                                  "the maintainer keys file changed without a rotation signed by a pinned key")
+    elif record and logged and not logged.get("mem") and _older_than(logged.get("at"), PIN_RESEAL_S):
+        _record_pin("maintainers_pinned", anchor, tr("the Arx maintainer keys stay pinned ({n})", n=len(keys)))
+    return {"keys": keys, "state": state, "why": why}
+
+
+def _older_than(at, seconds: float) -> bool:
+    import time
+    from datetime import datetime
+    try:
+        return time.time() - datetime.fromisoformat(str(at)).timestamp() > seconds
+    except (TypeError, ValueError):
+        return True
+
+
+def findings() -> list[dict]:
+    """Para el guardián: las llaves del mantenedor cambiadas o borradas sin rotación firmada (crítico, cada barrido)."""
+    from arx.i18n import tr
+    st = pinned()
+    if st["state"] != "tampered":
+        return []
+    return [{"sev": "crit", "kind": "maintainers_tampered", "item": "maintainers",
+             "detail": tr("the Arx maintainer keys were changed or removed without a rotation signed by a pinned key "
+                          "({why}): Arx keeps requiring the pinned ones", why=st["why"]),
+             "why": tr("without them, a forged Arx package would install over this one as if the maintainer had "
+                       "signed it"),
+             "target": {"file": MAINTAINERS}, "fp_key": "maintainers_tampered"}]
 
 
 def verify_signature(message: bytes, signature: str, keys: list[str], namespace: str = NAMESPACE,

@@ -51,6 +51,10 @@ python3 "$ROOT/packaging/pgp.py" dearmor "$KEYRING_ASC" "$PKG/usr/lib/arx/keys/a
 install -m 0644 "$KEYRING_ASC" "$PKG/usr/lib/arx/keys/arx-archive-keyring.asc"
 install -m 0644 "$ROOT/packaging/retired-keys.txt" "$PKG/usr/lib/arx/keys/retired-fingerprints"
 install -m 0644 "$ROOT/packaging/maintainers.allowed" "$PKG/usr/lib/arx/keys/maintainers"   # L3-4 (relsig)
+# revisión A5: si las llaves cambian, la rotación firmada por una de las anteriores viaja con ellas (sin ella, el Arx
+# instalado sigue exigiendo las que fijó y avisa en crítico)
+[ -f "$ROOT/packaging/maintainers.allowed.sig" ] && \
+  install -m 0644 "$ROOT/packaging/maintainers.allowed.sig" "$PKG/usr/lib/arx/keys/maintainers.sig"
 
 cat > "$PKG/usr/bin/arx" <<'EOF'
 #!/bin/sh

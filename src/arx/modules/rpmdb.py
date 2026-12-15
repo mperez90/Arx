@@ -406,6 +406,19 @@ class Db:
             return out
         return self._query(run)
 
+    def headers_listing(self, path: str, limit: int = 16) -> list[Header]:
+        """Las cabeceras de los paquetes instalados que listan esa ruta (por `Basenames`)."""
+        def run(con):
+            out, base = [], os.path.basename(path)
+            for hnum, _idx in con.execute("SELECT hnum, idx FROM Basenames WHERE key = ?", (base,)).fetchall():
+                h = self._header(con, hnum)
+                if h is not None and any(f.path == path for f in h.files() if os.path.basename(f.path) == base):
+                    out.append(h)
+                    if len(out) >= limit:
+                        break
+            return out
+        return self._query(run) or []
+
     def header_of(self, name: str) -> Header | None:
         found = self.headers_of(name, limit=1)
         return found[0] if found else None
@@ -502,29 +515,59 @@ def _digest(path: str, algo: str) -> str | None:
     return h.hexdigest()
 
 
-def verify(h: Header, root: str = "") -> tuple[list[str], list[str]]:
+def verify(h: Header, root: str = "", alt=None) -> tuple[list[str], list[str]]:
     """(cambiados, que faltan) de un paquete, como `rpm -V` pero en proceso. No cuentan %config (los cambia su
     dueño), %ghost (los crea el programa), directorios ni dispositivos; un enlace se compara por su destino; lo que el
     paquete marca `%verify(not md5 size)` (ficheros que se rehacen al usarse) no se compara. Lo que no se puede leer o
-    resumir (un algoritmo que el sistema no da, como md5 en FIPS) no se puede probar: no cuenta como cambiado."""
+    resumir (un algoritmo que el sistema no da, como md5 en FIPS) no se puede probar: no cuenta como cambiado.
+
+    Revisión A3: FILESTATES va FUERA de la región firmada (lo escribe root). Solo excusa que un fichero FALTE (no
+    instalado: --nodocs, netshared); uno que está se compara siempre, y si difiere solo vale si otra cabecera FIRMADA que
+    lista la misma ruta (`alt(ruta)`: multilib, un fichero sustituido por otro paquete) describe lo que hay."""
     algo = h.digest_algo()
     changed, missing = [], []
+
+    def excused(f, p) -> bool:
+        if f.state == 0 or alt is None:
+            return False
+        try:
+            others = alt(f.path) or []
+        except Exception:  # noqa: BLE001 - sin respuesta, no se excusa nada
+            return False
+        for o in others:
+            if o is h:
+                continue
+            try:
+                oalgo = o.digest_algo()
+                for g in o.files():
+                    if g.path != f.path or g.state != 0:
+                        continue
+                    if stat.S_ISLNK(g.mode):
+                        if os.readlink(p) == g.link:
+                            return True
+                    elif g.digest and _digest(p, oalgo) == g.digest:
+                        return True
+            except (HeaderError, OSError):
+                continue
+        return False
+
     for f in h.files():
-        if f.flags & (FILE_CONFIG | FILE_GHOST) or f.state != 0:
-            continue   # %config y %ghost son de su dueño; lo no instalado (--nodocs) o sustituido no se espera aquí
+        if f.flags & (FILE_CONFIG | FILE_GHOST):
+            continue   # %config y %ghost son de su dueño
         p = root + f.path
         try:
             st = os.lstat(p)
         except FileNotFoundError:
-            missing.append(f.path)
-            continue
+            if f.state == 0:
+                missing.append(f.path)
+            continue    # lo no instalado (--nodocs, netshared) o sustituido puede faltar
         except OSError:
             continue
         if stat.S_ISLNK(f.mode):
             if not f.vflags & VERIFY_LINKTO:
                 continue
             try:
-                if os.readlink(p) != f.link:
+                if os.readlink(p) != f.link and not excused(f, p):
                     changed.append(f.path)
             except OSError:
                 changed.append(f.path)
@@ -532,14 +575,16 @@ def verify(h: Header, root: str = "") -> tuple[list[str], list[str]]:
         if not stat.S_ISREG(f.mode) or not f.digest:
             continue
         if not stat.S_ISREG(st.st_mode):
-            changed.append(f.path)
+            if not excused(f, p):
+                changed.append(f.path)
             continue
         if f.vflags & VERIFY_SIZE and st.st_size != f.size:
-            changed.append(f.path)
+            if not excused(f, p):
+                changed.append(f.path)
             continue
         if f.vflags & VERIFY_DIGEST:
             got = _digest(p, algo)
-            if got is not None and got != f.digest:
+            if got is not None and got != f.digest and not excused(f, p):
                 changed.append(f.path)
     return changed, missing
 

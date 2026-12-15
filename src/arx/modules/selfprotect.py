@@ -64,10 +64,10 @@ WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se 
 # 0.1.2 · lim-confianza (L3-6): también los equipos de `arx remote` (remote.json): root añadía un equipo «de confianza»
 # a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
 # por ese canal solo vale con la lista que el gate reconoce.
-WATCHED = ("accounts", "config", "mode", "pause", "remote", "pkgseal", "pkgseal-keys", "trusttime")
+WATCHED = ("accounts", "config", "mode", "pause", "remote", "pkgseal", "pkgseal-keys", "trusttime", "maintainers")
 # Revisión C2 de L3: el sello de los manifiestos de paquete, la copia de las llaves fijadas y la hora de confianza solo
 # los escribe el guardián (que lo anuncia); cualquier otro cambio es un aviso crítico. Nadie con cuenta los cambia.
-SERVICE_ONLY = ("pkgseal", "pkgseal-keys", "trusttime")
+SERVICE_ONLY = ("pkgseal", "pkgseal-keys", "trusttime", "maintainers")
 
 
 def settings(cfg: dict | None) -> dict:
@@ -87,6 +87,8 @@ def _watched_path(key: str):
         return config.config_dir() / "remote.json"
     if key == "pkgseal-keys":
         return config.state_dir() / "pkgseal-keys.gpg"
+    if key == "maintainers":   # revisión A5: las llaves del mantenedor fijadas
+        return config.state_dir() / "maintainers.pinned"
     return config.state_dir() / f"{key}.json"
 
 
@@ -1625,7 +1627,8 @@ class Keeper:
         # permiso. Un pase de solo código (un canal) no da por buena una pausa, un «observar» ni una configuración:
         # lo que afloja un canal lo hace el guardián tras la confirmación
         need = {"config": ("configure", "maintain"), "mode": ("decide",), "pause": ("maintain",),
-                "remote": ("configure", "accounts"), "pkgseal": (), "pkgseal-keys": (), "trusttime": ()}[key]
+                "remote": ("configure", "accounts"), "pkgseal": (), "pkgseal-keys": (), "trusttime": (),
+                "maintainers": ()}[key]
         ok = service or bool(g and g["full"] and g["perm"] in need)
         if ok and not service and key == "config":
             # verificación S5/C7: el pase vale para lo que nombra su acción. La firma de «config set lang» no atestigua

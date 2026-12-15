@@ -454,9 +454,13 @@ jobs:
           git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents)' > "$RUNNER_TEMP/stmt/tag.txt"
           python3 packaging/release-statement.py from-tag "$RUNNER_TEMP/stmt/tag.txt" "$RUNNER_TEMP/stmt" || {
             echo "::error::the tag carries no release statement signed by the maintainer"; exit 1; }
+          # revisión A5: la rotación va también en el paquete (packaging/maintainers.allowed.sig, en el commit): cada Arx
+          # instalado solo cambia las llaves que fijó si la trae firmada por una de ellas
+          rot="$RUNNER_TEMP/stmt/maintainers.allowed.sig"
+          [ -f packaging/maintainers.allowed.sig ] && rot=packaging/maintainers.allowed.sig
           python3 packaging/release-statement.py verify --statement "$RUNNER_TEMP/stmt/release.json" \
             --sig "$RUNNER_TEMP/stmt/release.json.sig" --maintainers "$RUNNER_TEMP/maintainers.prev" \
-            --current-maintainers packaging/maintainers.allowed --rotation-sig "$RUNNER_TEMP/stmt/maintainers.allowed.sig" \
+            --current-maintainers packaging/maintainers.allowed --rotation-sig "$rot" \
             --version "${GITHUB_REF_NAME#v}" dist/arx_all.deb dist/arx.noarch.rpm dist/arx.pyz packaging/install.sh
           python3 packaging/release-statement.py embed --statement "$RUNNER_TEMP/stmt/release.json" \
             --sig "$RUNNER_TEMP/stmt/release.json.sig" dist/arx_all.deb

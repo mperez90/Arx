@@ -332,14 +332,29 @@ def header_verified(h, certs: list | None = None):
     return v
 
 
+def _pinned_ids(certs: list) -> set[str]:
+    out = set()
+    for c in certs:
+        out.add(c.key.keyid.lower())
+        out.update(sk.key.keyid.lower() for sk in c.subkeys)
+    return out
+
+
 def _signed_header(h, repos: dict, imported: set) -> tuple[bool, str]:
     signer = h.signer()
     if not signer:
         return False, tr("the installed package carries no signature (a local build, or installed with --nosignature)")
-    if signer in repos and header_verified(h) is None:
+    certs = repo_certs()
+    pinned = signer.lower() in _pinned_ids(certs)
+    if signer in repos and pinned and header_verified(h, certs) is None:
         return False, tr("its signature claims key {k} but does not verify: the installed header was forged or "
                          "changed", k=signer)
     if signer in repos and signer[-8:] in imported:
+        if not pinned:
+            # revisión A4: sin la llave fijada todavía (antes de la primera pasada de pkgseal) no se puede comprobar:
+            # «sin comprobar», nunca «falsificada»; se sigue como antes por el id de la llave
+            return True, tr("signed with key {k} ({repos}); signature not checked yet (the key is not pinned)",
+                            k=signer, repos=", ".join(sorted(set(repos[signer]))[:3]))
         return True, tr("signed with key {k} ({repos})", k=signer, repos=", ".join(sorted(set(repos[signer]))[:3]))
     if signer[-8:] in imported:
         return False, tr("signed with key {k}, imported by hand: no enabled repository with gpgcheck uses it", k=signer)
@@ -352,9 +367,13 @@ def verify_package(pkg: str, root: str = "") -> tuple[list[str], list[str]] | No
     if not headers or any(header_verified(h) is None for h in headers):
         return None   # una cabecera sin firma comprobada no prueba nada (sus digests los escribe root)
     changed, missing = [], []
+
+    def alt(path):   # revisión A3: solo cabeceras con firma comprobada pueden excusar un fichero que difiere
+        d = rpmdb.db()
+        return [o for o in (d.headers_listing(path) if d else []) if header_verified(o) is not None]
     try:
         for h in headers:
-            c, m = rpmdb.verify(h, root=root)
+            c, m = rpmdb.verify(h, root=root, alt=alt)
             changed += [p for p in c if p not in changed]
             missing += [p for p in m if p not in missing]
     except (rpmdb.HeaderError, OSError):
@@ -376,7 +395,18 @@ def intact(path: str, pkg: str, variants=None) -> bool | None:
                     if not f.vflags & rpmdb.VERIFY_DIGEST:
                         return None  # %verify(not md5): el paquete no promete su contenido
                     current = rpmdb._digest(path, algo)
-                    return None if current is None else current == f.digest
+                    if current is None:
+                        return None
+                    if current != f.digest and f.state != 0:
+                        # revisión A3: FILESTATES no se cree; vale si otra cabecera firmada describe lo que hay
+                        d = rpmdb.db()
+                        for o in (d.headers_listing(f.path) if d else []):
+                            if o is h or header_verified(o) is None:
+                                continue
+                            if any(g.path == f.path and g.state == 0 and g.digest
+                                   and rpmdb._digest(path, o.digest_algo()) == g.digest for g in o.files()):
+                                return True
+                    return current == f.digest
     except (rpmdb.HeaderError, OSError):
         return None
     return None

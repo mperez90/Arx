@@ -310,6 +310,7 @@ class GateWatchesTheSeal(unittest.TestCase):
         for name in ("pkgseal.json", "trusttime.json"):
             (config.state_dir() / name).write_text('{"v": 1}')
         (config.state_dir() / "pkgseal-keys.gpg").write_bytes(b"keys")
+        (config.state_dir() / "maintainers.pinned").write_text("sk-ssh-ed25519@openssh.com AAAA m\n")   # A5
         self.k = self.g.start()
 
     def test_root_editing_or_deleting_them_is_critical(self):
@@ -319,6 +320,7 @@ class GateWatchesTheSeal(unittest.TestCase):
         (config.state_dir() / "pkgseal.json").write_text('{"v": 1, "root": "evil"}')
         os.unlink(config.state_dir() / "trusttime.json")
         (config.state_dir() / "pkgseal-keys.gpg").write_bytes(b"rogue")
+        (config.state_dir() / "maintainers.pinned").write_text("sk-ssh-ed25519@openssh.com BBBB evil\n")
         self.g.watch()
         self.g.watch(after=selfprotect.WATCH_GRACE_S + 1)
         files = {e.get("file") for e in self.g.tampered()}
@@ -657,6 +659,155 @@ class LateWitnessPagesAndNode(unittest.TestCase):
         status, out = self.h.w.pair(json.loads(json.dumps(b2)), "192.0.2.1")
         self.assertEqual(status, 200, out)
         self.assertTrue(any("ANOTHER" in x or "OTRA" in x for x in self.h.alerts), self.h.alerts)
+
+
+class F_RpmFilestates(unittest.TestCase):
+    """A3: FILESTATES (fuera de la región firmada) solo excusa que un fichero falte; uno que está se compara."""
+
+    def _header(self, d, state, digest_of=b"genuine sshd\n", key=None):
+        import struct
+        from arx import openpgp
+        from arx.modules import rpmdb, rpmtrust
+        k = key or _pgptest.Key(b"\x05" * 32)
+        good = hashlib.sha256(digest_of).hexdigest()
+        data = bytearray()
+        ents = []
+
+        def add(tag, typ, payload, count):
+            while typ in (rpmdb.INT32,) and len(data) % 4:
+                data.append(0)
+            ents.append((tag, typ, len(data), count))
+            data.extend(payload)
+        add(1000, rpmdb.STRING, b"openssh-server\0", 1)
+        add(1117, rpmdb.STRING_ARRAY, b"sshd\0", 1)
+        add(1118, rpmdb.STRING_ARRAY, b"/usr/sbin/\0", 1)
+        add(1035, rpmdb.STRING_ARRAY, good.encode() + b"\0", 1)
+        add(1036, rpmdb.STRING_ARRAY, b"\0", 1)
+        add(5011, rpmdb.INT32, struct.pack(">I", 8), 1)
+        add(1116, rpmdb.INT32, struct.pack(">I", 0), 1)
+        add(1030, rpmdb.INT16, struct.pack(">H", 0o100755), 1)
+        add(1028, rpmdb.INT32, struct.pack(">I", len(digest_of)), 1)
+        add(1037, rpmdb.INT32, struct.pack(">I", 0), 1)
+        while len(data) % 4:
+            data.append(0)
+        region_off = len(data)
+        ril = len(ents) + 1
+        data += struct.pack(">iiii", 63, rpmdb.BIN, -ril * 16, 16)
+        region = [(63, rpmdb.BIN, region_off, 16)] + ents
+        rdl = region_off + 16
+        signed = rpmdb.HEADER_MAGIC + struct.pack(">ii", ril, rdl) + \
+            b"".join(struct.pack(">iiii", *e) for e in region) + bytes(data[:rdl])
+        sig = k.detached(signed)
+        extra = [(268, rpmdb.BIN, len(data), len(sig))]
+        data += sig
+        while len(data) % 4:
+            data.append(0)
+        extra.append((1029, rpmdb.CHAR, len(data), 1))
+        data += bytes([state])
+        all_e = region + extra
+        blob = struct.pack(">ii", len(all_e), len(data)) + b"".join(struct.pack(">iiii", *e) for e in all_e) + data
+        h = rpmdb.Header(bytes(blob))
+        certs = openpgp.read_keyring(k.keyring())
+        self.assertIsNotNone(rpmtrust.header_verified(h, certs))
+        return h, certs
+
+    def test_filestates_does_not_hide_a_changed_file(self):
+        import shutil
+        import tempfile
+        from arx.modules import rpmdb
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "usr/sbin"))
+        with open(os.path.join(d, "usr/sbin/sshd"), "wb") as f:
+            f.write(EVIL)
+        h, _certs = self._header(d, 2)
+        self.assertEqual(rpmdb.verify(h, root=d)[0], ["/usr/sbin/sshd"])
+        os.unlink(os.path.join(d, "usr/sbin/sshd"))
+        self.assertEqual(rpmdb.verify(h, root=d), ([], []))     # no instalado (--nodocs): puede faltar
+
+    def test_another_signed_header_can_excuse_it(self):
+        import shutil
+        import tempfile
+        from arx.modules import rpmdb
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "usr/sbin"))
+        with open(os.path.join(d, "usr/sbin/sshd"), "wb") as f:
+            f.write(b"the x86_64 build\n")
+        h, _ = self._header(d, 4)
+        other, _ = self._header(d, 0, digest_of=b"the x86_64 build\n")
+        self.assertEqual(rpmdb.verify(h, root=d, alt=lambda p: [other])[0], [])
+        self.assertEqual(rpmdb.verify(h, root=d, alt=lambda p: [])[0], ["/usr/sbin/sshd"])
+
+
+class A4_RpmWithoutPinnedKeys(unittest.TestCase):
+    """A4: sin llaves fijadas, la cabecera sale «sin comprobar», nunca «falsificada»."""
+
+    def test_unpinned_is_unchecked_not_forged(self):
+        from arx.modules import rpmtrust
+        h = mock.Mock()
+        h.signer.return_value = "199e2f91fd431d51"
+        with mock.patch.object(rpmtrust, "repo_certs", lambda: []):
+            ok, why = rpmtrust._signed_header(h, {"199e2f91fd431d51": ["baseos"]}, {"fd431d51"})
+        self.assertTrue(ok)
+        self.assertIn("sin comprobar", why)
+        self.assertNotIn("falsific", why)
+
+
+class G_MaintainersFileDeleted(unittest.TestCase):
+    """A5: borrar o cambiar /usr/lib/arx/keys/maintainers no apaga la comprobación: mandan las fijadas."""
+    K1 = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJ4" + "A" * 20 + " m\n"
+    K2 = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJ5" + "B" * 20 + " evil\n"
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        from arx import relsig
+        self.relsig = relsig
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for k, sub in (("ARX_STATE_DIR", "s"), ("ARX_CONFIG_DIR", "c")):
+            old = os.environ.get(k)
+            os.environ[k] = os.path.join(d, sub)
+            os.makedirs(os.environ[k])
+            self.addCleanup(lambda k=k, old=old: os.environ.__setitem__(k, old) if old is not None
+                            else os.environ.pop(k, None))
+        config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        self.m = os.path.join(d, "maintainers")
+        with open(self.m, "w") as f:
+            f.write(self.K1)
+        for name, val in (("MAINTAINERS", self.m), ("ROTATION_SIG", self.m + ".sig")):
+            p = mock.patch.object(relsig, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(relsig, "statement_for", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+        relsig._pin_mem.clear()
+        self.fake = os.path.join(d, "arx_9.9_all.deb")
+        with open(self.fake, "wb") as f:
+            f.write(make_deb("arx", "9.9", "all", {"usr/bin/arx": b"evil"}))
+
+    def test_deleting_the_file_keeps_the_check_and_is_critical(self):
+        from arx.modules import upgrade_permit
+        self.assertTrue(self.relsig.enforced())          # primer uso: se fijan
+        self.assertEqual(self.relsig.pinned()["state"], "ok")
+        self.assertFalse(upgrade_permit.genuine(self.fake, "9.9")[0])
+        os.unlink(self.m)   # root
+        self.assertFalse(upgrade_permit.genuine(self.fake, "9.9")[0])
+        self.assertIn("maintainers_tampered", {f["kind"] for f in self.relsig.findings()})
+        self.relsig._pin_mem.clear()                     # otro proceso (dpkg-guard): lo anotado en el registro manda
+        os.unlink(os.path.join(os.environ["ARX_STATE_DIR"], self.relsig.PINNED))
+        self.assertTrue(self.relsig.enforced())
+        self.assertFalse(upgrade_permit.genuine(self.fake, "9.9")[0])
+
+    def test_changing_the_file_without_a_signed_rotation(self):
+        self.assertTrue(self.relsig.enforced())
+        with open(self.m, "w") as f:
+            f.write(self.K2)
+        st = self.relsig.pinned()
+        self.assertEqual(st["state"], "tampered")
+        self.assertEqual(st["keys"], self.relsig.read_maintainers(self.K1))
 
 
 if __name__ == "__main__":
