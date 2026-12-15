@@ -107,9 +107,16 @@ class NamesAreNotIdentity(FakeHost):
     def test_the_system_interpreter_is_still_protected_for_whole_program_actions(self):
         py = self.binary(self.sys_dirs[1], "python3.12")
         self.run_as(5004, py)
-        self.assertIn("python3.12", response.protected_reason(
-            {"kind": "executables", "target": {"exe": py, "pids": [5004]}}, {}))
-        # …pero no para una reverse shell: allí lo que cuenta es su pid (W3)
+        # sin procesos concretos, la acción iría sobre TODOS los de ese programa: el intérprete del sistema, nunca
+        self.assertIn("python3.12", response.protected_reason({"kind": "executables", "target": {"exe": py}}, {}))
+        # fusión con contención-acciones: con los procesos concretos del hallazgo, cada uno por su identidad; un
+        # proceso de Python suelto no queda protegido por ser un intérprete (S4)
+        from arx.modules import procsig
+        with mock.patch.object(procsig, "birth_of", lambda pid: 100 if pid == 5004 else None), \
+                mock.patch.object(procsig, "exe_of", lambda pid: py if pid == 5004 else None):
+            self.assertIsNone(response.protected_reason(
+                {"kind": "executables", "target": {"exe": py, "pids": [5004]}}, {}))
+        # …ni para una reverse shell: allí lo que cuenta es su pid (W3)
         self.assertIsNone(procid.protected(py, 5004))
 
     def test_sshd_session_and_sshd_auth_are_sshd(self):

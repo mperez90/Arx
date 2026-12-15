@@ -237,19 +237,20 @@ _SESSION_CG = re.compile(r"/(?:session-\d+|run-[A-Za-z0-9_.-]+)\.scope$")
 _CONFINE_CG = re.compile(r"/arxconfine-\d+\.scope$")   # el scope propio al que la contención mueve a un proceso
 
 
-def _sigstop(pid: int) -> bool:
-    try:
-        os.kill(pid, signal.SIGSTOP)
-        return True
-    except OSError:
-        return False
+def _sigstop(pid: int, birth: int | None = None) -> bool:
+    """SIGSTOP a ESE proceso (revisión 0.1.2, 03-H15). Con `os.kill(pid)`, entre ver quién escribía y mandar la señal
+    el proceso pudo terminar y su número pasar a otro, que quedaba parado sin culpa: ahora va por pidfd (procsig) y
+    con su nacimiento (el que trae quien llama, o el de ahora). Sin nacimiento legible ya no existe: nada."""
+    from arx.modules import procsig
+    birth = _start_of(pid) if birth is None else birth
+    return birth is not None and procsig.send(pid, signal.SIGSTOP, birth=birth)
 
 
-def _sigcont(pid: int) -> None:
-    try:
-        os.kill(pid, signal.SIGCONT)
-    except OSError:
-        pass
+def _sigcont(pid: int, birth: int | None = None) -> None:
+    from arx.modules import procsig
+    birth = _start_of(pid) if birth is None else birth
+    if birth is not None:
+        procsig.send(pid, signal.SIGCONT, birth=birth)
 
 
 def who(pid: int) -> dict:
@@ -714,14 +715,14 @@ class Gate:
         """`observe_only` (solo para probar): nada automático, ni siquiera lo inequívoco."""
         return bool((getattr(self, "cfg", None) or {}).get("observe_only"))
 
-    def _halt(self, pid: int) -> bool:
+    def _halt(self, pid: int, birth: int | None = None) -> bool:
         """SIGSTOP, salvo en solo observación: ahí se anota y nadie se para. Con el freno del núcleo, en el mismo
         instante el núcleo le niega escribir, truncar, borrar y renombrar (y a su sesión, si es una), aunque alguien lo
-        reanude."""
+        reanude. `birth`: el nacimiento que se vio con el evento (03-H15: a ESE proceso, no a quien herede el número)."""
         if self.observing():
             self.counts["observed_only"] += 1
             return False
-        stopped = _sigstop(pid)
+        stopped = _sigstop(pid, birth)
         brake = getattr(self, "brake", None)
         if stopped and brake is not None:
             try:
@@ -998,7 +999,7 @@ class Gate:
             return
         if not ransomware.scrambled(path, data):
             return
-        stopped = self._halt(pid)
+        stopped = self._halt(pid, r.get("start"))
         self.readers.pop(pid, None)
         w = who(pid)
         rec = {"at": time.time(), "action": "bait", "intent": "encrypt", "pid": pid, "path": path,
@@ -1074,6 +1075,7 @@ class Gate:
         if not hit_q:
             return
         q = hit_q
+        start = _start_of(pid)   # antes que su programa: lo que se para después es este proceso (03-H15)
         try:
             exe_link = os.readlink(f"/proc/{pid}/exe")
             exe = exe_link.removesuffix(" (deleted)")
@@ -1081,9 +1083,11 @@ class Gate:
                                                               errors="replace") if line.startswith("Uid:")), [])
         except OSError:
             return
-        if _protected(exe_link, pid) or str(owner) not in uids:
+        # fusión con contención-acciones: la identidad del proceso (procid, con el readlink sin quitar « (deleted)»),
+        # no su nombre; y de acciones, el arranque leído antes (start is None: se fue o se reutilizó el pid)
+        if _protected(exe_link, pid) or str(owner) not in uids or start is None:
             return
-        stopped = self._halt(pid)
+        stopped = self._halt(pid, start)
         if stopped:
             self.stopped_pids.add(pid)
         parent = self._stop_spawner(pid, uids, cg) if len({k for _t, _p, k in q}) > 1 else None
@@ -2308,7 +2312,7 @@ def _release_if_known(e: dict) -> bool:
         return True   # ya no es el mismo proceso: nada que soltar
     from arx.modules import kbrake
     kbrake.request_thaw([pid])   # primero fuera del freno (lo confirma el gate), después SIGCONT
-    _sigcont(pid)
+    _sigcont(pid, e.get("start") if isinstance(e.get("start"), int) else None)
     return True
 
 

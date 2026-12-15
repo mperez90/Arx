@@ -12,6 +12,9 @@
 #   NETWORK_PUB=<pública de la llave «red» (64 hex)>
 #   NETWORK_PATH=/volume2/docker/volumes/arx-red/delegation/network-delegation.json
 #   NETWORK_SSH=…            solo si la autoridad no está en el NAS (por defecto, NAS_SSH)
+# Y, opcional, la lista de revocaciones firmada vigente (REVOCATIONS=<ruta>). Con ella o sin ella, una llave retirada
+# nunca se renueva: feed.py lee además el historial de llaves retiradas de esta carpeta (revoked-keys.json, lo apunta
+# `feed.py revocations`) y falla sin escribir nada (0.1.2, verificación final).
 set -euo pipefail
 DIR="$HOME/Library/Application Support/arx-vaccines"
 CONF="$DIR/renew.conf"
@@ -47,8 +50,12 @@ if [[ -n "$NETWORK_PUB" ]]; then
   NETWORK_ARGS=(--network-pub "$NETWORK_PUB" --network-serial "$NETWORK_SERIAL" --network-out "$NETWORK_TMP")
 fi
 # ${A[@]+…}: con set -u, el bash 3.2 de macOS da un array vacío por variable sin definir
+REV_ARGS=()
+if [[ -n "${REVOCATIONS:-}" ]]; then
+  REV_ARGS=(--revocations "$REVOCATIONS")
+fi
 "$PY" "$HERE/feed.py" renew --keychain --days 30 --decoy-pub "$NAS_PUB" --decoy-serial "$SERIAL" --decoy-out "$TMP" \
-    ${NETWORK_ARGS[@]+"${NETWORK_ARGS[@]}"}
+    --ledger "$DIR/revoked-keys.json" ${NETWORK_ARGS[@]+"${NETWORK_ARGS[@]}"} ${REV_ARGS[@]+"${REV_ARGS[@]}"}
 # shellcheck disable=SC2086
 ssh $NAS_SSH "cat > '$NAS_PATH.part' && mv '$NAS_PATH.part' '$NAS_PATH'" < "$TMP"
 echo "$SERIAL" > "$DIR/serial"

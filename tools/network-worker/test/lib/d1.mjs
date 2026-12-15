@@ -56,11 +56,13 @@ class Statement {
 }
 
 export class D1 {
-  constructor() {
+  // `upTo`: aplica solo las migraciones hasta esa (incluida), como una base que aún no se ha actualizado
+  constructor({ upTo = null } = {}) {
     this.db = new DatabaseSync(":memory:");
     this.queries = 0;
     const dir = MIGRATIONS.pathname;
     for (const f of readdirSync(dir).filter((x) => x.endsWith(".sql")).sort()) {
+      if (upTo && f > upTo) break;
       this.db.exec(readFileSync(join(dir, f), "utf8"));
     }
   }

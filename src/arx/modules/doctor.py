@@ -367,6 +367,7 @@ def check_baseline(c: dict) -> dict:
     if watched and backed < watched // 2:
         parts.append(tr("only {n} have a known-good copy in the vault", n=backed))
         status, fix = WARN, tr("sudo arx learn --seal  (it backs the files up again)")
+
     pending = meta.get("integrity_pending") or []
     waiting = [f for f in response.load_findings().values() if f.get("set")]
     if pending:
@@ -419,12 +420,39 @@ def check_model(c: dict) -> dict:
                                         "on new logins)"), tr("optional:  sudo arx setup"))
     keyless = [p for p in providers if p != "local" and not config.get_api_key(p)]
     total = int(cfg.get("llm_daily_budget", guard.LLM_DAILY_BUDGET))
+    from arx import engine
+    from arx.ai import usage
+    hard = usage.hard_state(cfg, None)
     parts = [tr("providers: {names}", names=", ".join(providers)),
-             tr("budget used today: {used}/{total}", used=total - guard._budget_left(cfg), total=total)]
+             tr("budget used today: {used}/{total}", used=total - guard._budget_left(cfg), total=total),
+             tr("daily cap: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} queries", u=usage.money(hard["spent"]["usd"]),
+                cu=usage.money(hard["caps"]["usd"]), t=hard["spent"]["tokens"], ct=hard["caps"]["tokens"],
+                c=hard["spent"]["calls"], cc=hard["caps"]["calls"])]
+    if not usage.priced(cfg):
+        parts.append(tr("no price known for your models: the cap in force is the tokens one (ai.daily_tokens)"))
     status, fix = OK, ""
     if keyless:
         parts.append(tr("no key for {names}", names=", ".join(keyless)))
         status, fix = WARN, tr("sudo arx setup  (step: model keys)")
+    if not hard["allowed"]:   # 02-H1: el tope duro de hoy, agotado (la defensa sigue; el modelo, no)
+        parts.append(usage.hard_text(hard))
+        status = _worst(status, WARN)
+        fix = fix or tr("if nothing explains the spend, look at  arx ai spend ; to raise the cap:  arx config set "
+                        "{key} …", key={"usd": "ai.daily_usd", "tokens": "ai.daily_tokens",
+                                        "calls": "ai.daily_calls"}.get(hard["dim"], "ai.daily_usd"))
+    if "local" in providers:   # 02-H2: el modelo local, por http en claro solo al propio servidor
+        problem = engine.local_url_problem(cfg)
+        if problem:
+            parts.append(problem)
+            status = _worst(status, FAIL)
+            fix = fix or tr("set local_url to https, or to http://127.0.0.1:<port> on this server; or, knowing the risk "
+                            "(whoever is in between reads and writes what the model sees and says):  arx config set "
+                            "ai.local_insecure_http true")
+        elif engine.local_url_insecure(cfg):
+            parts.append(tr("the local model is reached over plain http on the network (ai.local_insecure_http): "
+                            "whoever is in between reads the dossier and can write the verdicts"))
+            status = _worst(status, WARN)
+            fix = fix or tr("serve the local model over https, or run it on this server (127.0.0.1)")
     # B106: lo que el proveedor contestó de verdad en la última llamada (señuelo: Kimi suspendida por saldo 36 h con
     # el doctor en verde). El saldo y la clave son un fallo a la primera; lo transitorio, a partir de dos seguidos
     from arx.ai import health
@@ -667,6 +695,21 @@ def check_host(c: dict) -> dict:
         statuses.append(WARN)
         fixes.append(tr("boot with systemd.unified_cgroup_hierarchy=1"))
     parts.append(tr("kernel {k}", k=platform.release()))
+    # 0.1.2 (contención-acciones): un vault lleno ya no copia evidencia (lo que hay que retirar se neutraliza o se
+    # aparta en su sitio). Aquí y no con la base: también sin la base sellada (tercera ronda, O-11)
+    from arx.modules import response
+    if (config.state_dir() / "vault" / "manifest.json").exists():
+        quota, _cap = response._vault_limits()
+        used = response.vault_usage(fresh=True)
+        if used >= quota * 0.8:
+            parts.append(tr("the vault uses {used} of its {quota} MiB", used=used >> 20, quota=quota >> 20))
+            statuses.append(WARN)
+            fixes.append(tr("see what is in it:  sudo arx restore  ·  free evidence you no longer need:  sudo arx "
+                            "restore --forget <id>  ·  or raise it:  sudo arx config set vault.quota_mb <MB>"))
+    from arx.modules import safepath   # 0.1.2 (contención-acciones): cómo abre Arx lo que puede tocar otro
+    o2 = safepath.openat2_status()
+    parts.append(tr("paths opened with openat2") if o2["mode"] == "openat2"
+                 else tr("paths opened by walking them (no openat2: {why})", why=o2["reason"] or "?"))
     status = _worst(*statuses)
     return _check("host", status, " · ".join(parts), fixes[0] if fixes else "")
 

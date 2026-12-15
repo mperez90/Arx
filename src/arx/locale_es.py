@@ -3476,8 +3476,6 @@ ES = {
         'el operador IA propone: {a}',
     'waiting for your word:  arx authorize {pid}':
         'espera tu palabra:  arx authorize {pid}',
-    'Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; details:  arx ai spend':
-        'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; detalle:  arx ai spend',
     '   Use a key only for Arx, with a monthly spending limit set at your provider: that limit is the real cap. Arx counts every token the provider charges (arx ai spend).':
         '   Usa una clave solo para Arx, con un límite de gasto mensual en tu proveedor: ese límite es el tope de verdad. Arx cuenta cada token que cobra el proveedor (arx ai spend).',
     '   Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical incidents go to the model)':
@@ -7188,4 +7186,236 @@ ES = {
         "redes de balanceadores o proxies: un escaneo que llega de ellas solo se avisa (CIDR separados por comas)",
     "a load balancer or proxy network you configured (load_balancers), and a scan can be forged: alert only":
         "una red de balanceadores o proxies que configuraste (load_balancers), y un escaneo se puede falsificar: solo se avisa",
+    # 0.1.2 · ia
+    'local_url must not carry credentials':
+        'local_url no puede llevar credenciales',
+    'local_url over plain http only to this server (127.0.0.1); for another machine use https or set ai.local_insecure_http':
+        'local_url por http en claro solo a este servidor (127.0.0.1); para otra máquina usa https o pon ai.local_insecure_http',
+    "the provider's answer is larger than {n} MiB: discarded":
+        'la respuesta del proveedor pasa de {n} MiB: descartada',
+    '  daily cap      {u} of {cu} USD · {t} of {ct} tokens · {c} of {cc} queries · the last {r}% only for critical incidents':
+        '  tope diario    {u} de {cu} USD · {t} de {ct} tokens · {c} de {cc} consultas · el último {r} % solo para incidentes críticos',
+    '  today by role: {v}':
+        '  hoy por papel: {v}',
+    'program {prog} · {ses}':
+        'programa {prog} · {ses}',
+    'account {user} · via {via} · from {origin} · audit session {ses} · program {prog}':
+        'cuenta {user} · por {via} · desde {origin} · sesión de auditoría {ses} · programa {prog}',
+    'Who made the change (checked by Arx)':
+        'Quién hizo el cambio (comprobado por Arx)',
+    'a change to a file that grants access, privilege or persistence is only yours to accept':
+        'un cambio en un fichero que da acceso, privilegios o persistencia solo lo puedes aceptar tú',
+    '{n} tokens':
+        '{n} tokens',
+    '{n} queries':
+        '{n} consultas',
+    'more than {n} large quantifiers (polynomial backtracking)':
+        'más de {n} cuantificadores grandes (retroceso polinómico)',
+    'too much backtracking (cost {cost} > {max})':
+        'demasiado retroceso (coste {cost} > {max})',
+    'invalid expiry date':
+        'fecha de caducidad no válida',
+    'its rules ran out of their time budget on this host':
+        'sus reglas agotaron su tiempo en este host',
+    'decoy channel package with {n} vaccines: only the first {m} are read':
+        'paquete del canal de señuelos con {n} vacunas: solo se leen las {m} primeras',
+    'decoy channel: {n} address(es) left out, the channel already has {m} live on this host':
+        'canal de señuelos: {n} dirección(es) fuera, el canal ya tiene {m} vivas en este host',
+    '  AI operator    {mode} · soft budget {soft} · hard cap {hard} USD/day':
+        '  operador IA    {mode} · tope blando {soft} · tope duro {hard} USD/día',
+    'hard daily cap of the AI operator in USD (models with a known price); the last part is kept for critical incidents':
+        'tope duro diario del operador IA en USD (modelos con precio conocido); la última parte se guarda para lo crítico',
+    'the same hard cap in tokens a day (every model, also those without a price)':
+        'el mismo tope duro en tokens al día (todos los modelos, también los que no tienen precio)',
+    'the same hard cap in queries to the model a day':
+        'el mismo tope duro en consultas al modelo al día',
+    'share of each daily cap that only critical incidents can use':
+        'parte de cada tope diario que solo pueden usar los incidentes críticos',
+    'at most this many queries of the AI operator an hour':
+        'como mucho estas consultas del operador IA por hora',
+    'high and critical incidents of one batch that go to the AI operator; the rest are alerted without it':
+        'incidentes altos y críticos de un lote que van al operador IA; el resto se avisan sin él',
+    'allow the local model on another machine over plain http (whoever is in between reads and writes what the model sees and says)':
+        'permitir el modelo local en otra máquina por http en claro (quien esté en medio lee y escribe lo que el modelo ve y dice)',
+    'Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; the daily cap stops it at {usd} USD or {tok} tokens; details:  arx ai spend':
+        'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; el tope diario lo para en {usd} USD o {tok} tokens; detalle:  arx ai spend',
+    'daily cap: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} queries':
+        'tope diario: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} consultas',
+    'the local model is reached over plain http on the network (ai.local_insecure_http): whoever is in between reads the dossier and can write the verdicts':
+        'al modelo local se llega por http en claro por la red (ai.local_insecure_http): quien esté en medio lee el expediente y puede escribir los veredictos',
+    'serve the local model over https, or run it on this server (127.0.0.1)':
+        'sirve el modelo local por https, o ponlo en este servidor (127.0.0.1)',
+    '                 no price known for your models: the cap in force is the tokens one (ai.daily_tokens); set ai.prices to cap it in USD':
+        '                 no se conoce el precio de tus modelos: el tope que manda es el de tokens (ai.daily_tokens); pon ai.prices para limitarlo en USD',
+    'triage':
+        'clasificar',
+    'decision':
+        'decidir',
+    'critical':
+        'crítico',
+    'second opinion':
+        'segunda opinión',
+    'review':
+        'revisión',
+    'network jury':
+        'jurado de la red',
+    'only you can accept it: that file grants access, privilege or persistence ({group})':
+        'solo lo puedes aceptar tú: ese fichero da acceso, privilegios o persistencia ({group})',
+    'the AI cannot do anything here but leave it for you':
+        'aquí la IA no puede hacer otra cosa que dejártelo',
+    'Not sent to the model: {why}':
+        'No se consultó al modelo: {why}',
+    "the AI operator's daily cap is reached ({used} of {cap}), the reserve for critical incidents too: nothing more goes to the model today (to raise it: arx config set {key} …)":
+        'el operador IA llegó a su tope diario ({used} de {cap}), y también a la reserva de lo crítico: hoy ya no va nada más al modelo (para subirlo: arx config set {key} …)',
+    "the AI operator's daily cap is reached ({used} of {cap}); only critical incidents still go to the model, from the reserve (to raise it: arx config set {key} …)":
+        'el operador IA llegó a su tope diario ({used} de {cap}); solo lo crítico sigue yendo al modelo, con la reserva (para subirlo: arx config set {key} …)',
+    'The AI cannot answer now: {why}':
+        'La IA no puede contestar ahora: {why}',
+    '   Daily HARD cap for the AI operator, in USD (it also stops at {tok} tokens; the last {r}% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on)':
+        '   Tope DURO diario del operador IA, en USD (también se para en {tok} tokens; el último {r} % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue)',
+    '   Daily HARD cap for the AI operator, in tokens (no price is known for your models, so the cap in force is this one; the last {r}% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on)':
+        '   Tope DURO diario del operador IA, en tokens (no se conoce el precio de tus modelos, así que manda este; el último {r} % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue)',
+    'the cap of {n} per batch':
+        'el tope de {n} por lote',
+    'the hourly cap':
+        'el tope por hora',
+    'the daily cap':
+        'el tope diario',
+    "{n} serious incident(s) of this batch went without the AI operator ({why}); Arx's usual response applies to them":
+        '{n} incidente(s) grave(s) de este lote quedaron sin el operador IA ({why}); se les aplica la respuesta de siempre de Arx',
+    'Defense goes on as usual; details:  arx ai spend':
+        'La defensa sigue igual; detalle:  arx ai spend',
+    'no price known for your models: the cap in force is the tokens one (ai.daily_tokens)':
+        'no se conoce el precio de tus modelos: el tope que manda es el de tokens (ai.daily_tokens)',
+    'if nothing explains the spend, look at  arx ai spend ; to raise the cap:  arx config set {key} …':
+        'si nada explica el gasto, mira  arx ai spend ; para subir el tope:  arx config set {key} …',
+    'its rules could not be checked on this host':
+        'sus reglas no se pudieron comprobar en este host',
+    'revocation list rejected: malformed or larger than allowed':
+        'lista de revocaciones rechazada: mal formada o mayor de lo permitido',
+    'decoy channel package issued in the future: rejected':
+        'paquete del canal de señuelos emitido en el futuro: rechazado',
+    'the provider took longer than {s} s to answer: discarded':
+        'el proveedor tardó más de {s} s en contestar: descartado',
+    "the provider's answer is not JSON":
+        'la respuesta del proveedor no es JSON',
+    'its local_url is not used (plain http to another machine)':
+        'su local_url no se usa (http en claro a otra máquina)',
+    'serve the local model over https or on this server; or, knowing the risk:  arx config set ai.local_insecure_http true':
+        'sirve el modelo local por https o en este servidor; o, sabiendo el riesgo:  arx config set ai.local_insecure_http true',
+    'set local_url to https, or to http://127.0.0.1:<port> on this server; or, knowing the risk (whoever is in between reads and writes what the model sees and says):  arx config set ai.local_insecure_http true':
+        'pon local_url en https, o en http://127.0.0.1:<puerto> de este servidor; o, sabiendo el riesgo (quien esté en medio lee y escribe lo que el modelo ve y dice):  arx config set ai.local_insecure_http true',
+    "not sent to the model: {n} incidents of this kind from this account were judged in the last hour (the last one: {ref}); it is up to you, and Arx's usual response applies":
+        'no se consultó al modelo: en la última hora ya se juzgaron {n} incidentes de este tipo de esta cuenta (el último: {ref}); te toca a ti, y Arx aplica su respuesta de siempre',
+    'look at it:  arx explain {id}':
+        'míralo:  arx explain {id}',
+    'verdict reused from the same behavior judged before ({ref})':
+        'veredicto reutilizado del mismo comportamiento, ya juzgado ({ref})',
+    "the AI operator's share for minor incidents is used up today ({used} of {limit}, {pct}% of the daily cap); serious and critical incidents still go to the model (to raise it: arx config set {key} …)":
+        'el operador IA gastó hoy su parte para lo leve ({used} de {limit}, el {pct} % del tope diario); lo grave y lo crítico siguen yendo al modelo (para subirlo: arx config set {key} …)',
+    'the vaccine rules ran out of their time budget on this file':
+        'las reglas de las vacunas agotaron su presupuesto de tiempo con este fichero: sin veredicto',
+    'the vaccine rules could not be checked on this file':
+        'las reglas de las vacunas no se pudieron comprobar con este fichero: sin veredicto',
+    'I left it for you: {why}':
+        'Lo dejé para ti: {why}',
+    # 0.1.2 · contención-acciones
+    "its root is unknown (the process already ended outside the host's view): no copy":
+        'su raíz es desconocida (el proceso ya terminó y no veía lo mismo que el host): sin copia',
+    'released, but its service or session ({origin}) no longer exists: ended instead of resuming it outside any unit':
+        'soltado, pero su servicio o su sesión ({origin}) ya no existe: terminado en vez de reanudarlo fuera de toda unidad',
+    '{n} ended: their service or session no longer exists':
+        '{n} terminado(s): su servicio o su sesión ya no existe',
+    '{path} could not be kept in the vault: that name was removed, and the file (it has other names) was left with no permissions and owned by root (arx restore {q} puts it back)':
+        '{path} no cabía en el vault: ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root (arx restore {q} lo devuelve)',
+    'it did not fit in the vault ({why}): that name was removed, and the file (it has other names) was left with no permissions and owned by root; arx restore {q} puts it back':
+        'no cabía en el vault ({why}): ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root; arx restore {q} lo devuelve',
+    '      did not fit in the vault: that name was removed, and the file (it has other names) was left with no permissions and owned by root (restore puts it back)':
+        '      no cabía en el vault: ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root (restore lo devuelve)',
+    '      did not fit in the vault: renamed in place to {v}, with no permissions and owned by root (restore puts it back)':
+        '      no cabía en el vault: apartado en su sitio como {v}, sin permisos y de root (restore lo devuelve)',
+    '{path} could not be kept in the vault: left where it is with no permissions and owned by root, so its account can neither run nor read it (arx restore {q} gives them back)':
+        '{path} no cabía en el vault: se quedó en su sitio sin permisos y de root, así que su cuenta ya no lo puede ejecutar ni leer (arx restore {q} se los devuelve)',
+    '{path} could not be kept in the vault: renamed in place to a name its reader ignores, with no permissions and owned by root (arx restore {q} puts it back)':
+        '{path} no cabía en el vault: apartado en su sitio con un nombre que su lector ignora, sin permisos y de root (arx restore {q} lo devuelve)',
+    'it did not fit in the vault ({why}): left where it is with no permissions and owned by root, so its account can neither run nor read it; arx restore {q} gives them back':
+        'no cabía en el vault ({why}): se quedó en su sitio sin permisos y de root, así que su cuenta ya no lo puede ejecutar ni leer; arx restore {q} se los devuelve',
+    'it did not fit in the vault ({why}): renamed in place to {name}, a name its reader ignores, with no permissions and owned by root; arx restore {q} puts it back':
+        'no cabía en el vault ({why}): apartado en su sitio como {name}, un nombre que su lector ignora, sin permisos y de root; arx restore {q} lo devuelve',
+    ' · CHECK IT: its reader still has it loaded ({effect})':
+        ' · REVÍSALO: su lector todavía lo tiene cargado ({effect})',
+    '{dest}: its other names are gone, so it cannot be given back':
+        '{dest}: sus otros nombres ya no están, así que no se puede devolver',
+    'it did not fit in the vault ({why}) and it is owned by root with other names (hard links): not touched, review it':
+        'no cabía en el vault ({why}) y es de root con otros nombres (enlaces duros): no se toca, revísalo',
+    '\nPut one back with:  arx restore <id>   ·   free its space:  arx restore <id> --forget':
+        '\nDevuelve uno con:  arx restore <id>   ·   libera su sitio:  arx restore <id> --forget',
+    'remove that entry and its copy from the vault (frees space; it can no longer be put back)':
+        'quitar esa entrada y su copia del vault (libera sitio; ya no se podrá devolver)',
+    'link to {v}':
+        'enlace a {v}',
+    '  {v}\n      from {v2}  ·  {v3} UTC  ·  {what}':
+        '  {v}\n      de {v2}  ·  {v3} UTC  ·  {what}',
+    'sha256 {v}…':
+        'sha256 {v}…',
+    'no full hash (too large)':
+        'sin hash completo (demasiado grande)',
+    '      did not fit in the vault: left where it is with no permissions and owned by root (restore gives them back)':
+        '      no cabía en el vault: se quedó en su sitio sin permisos y de root (restore se los devuelve)',
+    "{n} file(s) it left did not fit in the vault and were neutralized (no permissions and owned by root; renamed or with that name removed where needed; their hash is kept and arx restore gives them back): {paths}":
+        '{n} fichero(s) que dejó no cabían en el vault y se neutralizaron (sin permisos y de root; apartados o sin ese nombre donde hacía falta; su hash queda guardado y arx restore se los devuelve): {paths}',
+    "{n} file(s) it left could NOT be removed nor neutralized (they changed, or are root's with other names): {paths}":
+        '{n} fichero(s) que dejó NO se pudieron quitar ni neutralizar (cambiaron, o son de root con otros nombres): {paths}',
+    '{path} moved to quarantine (arx restore {q} puts it back)':
+        '{path} en cuarentena (arx restore {q} lo devuelve)',
+    '{q} forgotten: it is no longer in the vault':
+        '{q} olvidado: ya no está en el vault',
+    'copy kept in quarantine: {q}; the file could not be removed from {path}':
+        'copia guardada en cuarentena: {q}; el fichero no se pudo quitar de {path}',
+    'the copy limit of this containment was reached':
+        'se llegó al cupo de copias de esta contención',
+    '{dest} is no longer the file Arx neutralized: nothing to give back':
+        '{dest} ya no es el fichero que Arx neutralizó: no hay nada que devolver',
+    'rotated out of the vault to make room for something that had to be removed':
+        'sacado del vault para hacer sitio a algo que había que retirar',
+    '{n} evidence-only copies rotated out of the vault':
+        '{n} copias de solo evidencia sacadas del vault',
+    'a copy was kept, but the file could not be removed from its place (it changed, or the path is not safe)':
+        'se guardó una copia, pero el fichero no se pudo quitar de su sitio (cambió, o la ruta no es segura)',
+    ' (no confinement possible: the processes seen were suspended one by one, by pid and birth)':
+        ' (sin confinamiento posible: los procesos vistos se suspendieron uno a uno, por pid y nacimiento)',
+    'the vault uses {used} of its {quota} MiB':
+        'el vault usa {used} de sus {quota} MiB',
+    'see what is in it:  sudo arx restore  ·  free evidence you no longer need:  sudo arx restore --forget <id>  ·  or raise it:  sudo arx config set vault.quota_mb <MB>':
+        'mira qué hay:  sudo arx restore  ·  libera evidencia que ya no necesites:  sudo arx restore --forget <id>  ·  o súbela:  sudo arx config set vault.quota_mb <MB>',
+    'paths opened with openat2':
+        'rutas abiertas con openat2',
+    'paths opened by walking them (no openat2: {why})':
+        'rutas abiertas recorriéndolas (sin openat2: {why})',
+    'larger than the per-file limit of the vault ({n} MiB)':
+        'mayor que el tope por fichero del vault ({n} MiB)',
+    'the vault is at its quota ({n} MiB)':
+        'el vault está en su cuota ({n} MiB)',
+    'only its hash and metadata were kept ({why}); the file was not moved':
+        'solo se guardaron su hash y sus metadatos ({why}); el fichero no se movió',
+    '{dest}: only its hash was kept ({why}); the file was never moved, so nothing goes back':
+        '{dest}: solo se guardó su hash ({why}); el fichero nunca se movió, así que no hay nada que devolver',
+    ' · frozen in its cgroup: a kill -CONT does not resume it':
+        ' · congelado en su cgroup: un kill -CONT no lo reanuda',
+    '{base} is a shared program (a shell, an interpreter, a system service): nothing is contained by its name, only a concrete process':
+        '{base} es un programa compartido (una shell, un intérprete, un servicio del sistema): no se contiene nada por su nombre, solo un proceso concreto',
+    '{exe} lives in a system directory: its processes are not all suspended at once (other services may use it); review it':
+        '{exe} está en un directorio del sistema: no se suspenden todos sus procesos a la vez (pueden usarlo otros servicios); revísalo',
+    '{base} is a shared or system program: nothing is ended by its name, only the concrete processes Arx held':
+        '{base} es un programa compartido o del sistema: no se termina nada por su nombre, solo los procesos concretos que Arx retuvo',
+    'could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)':
+        'no se pudieron encender las SYN cookies ({e}): hazlo con  sysctl -w net.ipv4.tcp_syncookies=1  (y net.ipv4.tcp_syncookies = 1 en /etc/sysctl.d/ para que dure)',
+    'files left by {user}':
+        'ficheros que dejó {user}',
+    '      only its hash and metadata: too large or the vault was full; the file was not moved':
+        '      solo su hash y sus metadatos: demasiado grande o el vault estaba lleno; el fichero no se movió',
+    "space Arx's vault may use for evidence, in MB (the backups of watched files do not count)":
+        'espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan)',
+    'largest file (by the space it really takes) Arx copies to the vault, in MB; above it, only its hash, and what had to be removed is neutralized in place':
+        'fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, solo su hash, y lo que había que retirar se neutraliza en su sitio',
 }

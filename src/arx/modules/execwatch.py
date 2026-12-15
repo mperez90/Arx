@@ -822,6 +822,18 @@ def _piped(ev: dict) -> str | None:
     return "| " + " ".join(title.split())[:200]
 
 
+def script_root(pid) -> str:
+    """«host» si el proceso ve el mismo sistema de ficheros que Arx (mismo espacio de montajes y misma raíz), «own» si
+    no (un contenedor, un chroot, un servicio con PrivateTmp), «unknown» si ya no se puede saber. Se mira al detectarlo,
+    mientras vive: después, la ruta de su script en el host puede ser OTRO fichero (tercera ronda, S-7)."""
+    try:
+        same_ns = os.readlink(f"/proc/{pid}/ns/mnt") == os.readlink("/proc/self/ns/mnt")
+        a, b = os.stat(f"/proc/{pid}/root"), os.stat("/")
+    except (OSError, TypeError):
+        return "unknown"
+    return "host" if same_ns and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else "own"
+
+
 def writable_script(ev: dict) -> str | None:
     """La ruta del script que este intérprete lee de un sitio escribible; «| <orden>» si lo que lee le llega por una
     tubería (o una sustitución de procesos) desde una descarga o una decodificación; si no, None."""
@@ -854,9 +866,11 @@ def writable_script(ev: dict) -> str | None:
             if age is None:
                 return None
             ev["script_fresh"] = age   # B101: bajado y ejecutado, aunque no sea en /tmp
+            ev["script_root"] = script_root(ev.get("pid"))
             return path
     if ppid and procring.package_manager(ppid):
         return None
+    ev["script_root"] = script_root(ev.get("pid"))
     return path
 
 

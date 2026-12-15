@@ -179,22 +179,18 @@ def drifted(path: str, upper: str | None) -> bool | None:
 
 def open_in_layer(upper: str | None, path: str) -> int | None:
     """Un fd de solo lectura del ejecutable soltado, leído de la capa escribible sin seguir enlaces (evidencia de un
-    proceso que ya terminó). None si no está o no es un fichero normal. El que llama lo cierra."""
-    hit = _beneath(upper or "", path)
-    if hit is None:
+    proceso que ya terminó). None si no está o no es un fichero normal. El que llama lo cierra.
+
+    Revisión 0.1.2, 03-H4: un proceso del contenedor con CAP_MKNOD (Docker la da por defecto) puede dejar en su capa,
+    con el nombre de lo que ejecutó, un nodo de dispositivo: el `open()` de Arx (root en el host, fuera del cgroup de
+    dispositivos del contenedor) abría el dispositivo del HOST (un /dev/watchdog lo arma y reinicia la máquina). Ahora
+    O_PATH + fstat antes de abrir de verdad, y la ruta no sale de la capa (openat2 con RESOLVE_BENEATH donde existe)."""
+    if not upper or not upper.startswith("/") or not path.startswith("/") or ".." in path.split("/"):
         return None
-    dfd, name = hit
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
-    except OSError:
-        return None
-    finally:
-        os.close(dfd)
-    import stat
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        return None
-    return fd
+    from arx.modules import safepath
+    root = upper.rstrip("/")
+    got = safepath.open_regular(root + path, beneath=root)
+    return got[0] if got else None
 
 
 def addresses(pid: int) -> list[str]:

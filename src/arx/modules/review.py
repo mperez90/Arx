@@ -343,21 +343,21 @@ def facts_sha(text: str) -> str:
 def run(cfg: dict | None = None, eng=None, now: tuple | None = None) -> dict:
     """La revisión: {ok, summary, risks, catalog, model} o {ok: False, why}. Se guarda para `arx vulns review`."""
     from arx import engine, redact
-    from arx.ai import privacy, usage
+    from arx.ai import privacy
     from arx.i18n import lang
     cfg = config.load_config() if cfg is None else cfg
     eng = eng or engine.Engine(cfg, role="review", max_tokens=REVIEW_TOKENS,
-                               post=lambda u, h, p: engine._http_post(u, h, p, timeout=REVIEW_TIMEOUT_S),
-                               on_usage=lambda *a: usage.record(*a, cfg=cfg))
+                               post=lambda u, h, p: engine._http_post(u, h, p, timeout=REVIEW_TIMEOUT_S))
     if not eng.providers_in_order():
         return {"ok": False, "why": tr("no AI provider configured (arx setup)")}
     text, ids, cat = now or current()
     anon = privacy.Anonymizer(bool(((cfg.get("ai") or {}).get("anonymize"))))
-    data = redact.scrub(anon.text(text))
+    fence = redact.nonce()   # 0.1.2 (ia, verificación final): el sufijo aleatorio que citan las instrucciones
+    data = redact.untrusted("telemetry", anon.text(text), fence)   # sin secretos y sin cerrar el bloque (S-N1)
     try:
-        obj, prov, _how = eng.ask_json([{"role": "user", "content": f"<telemetry>\n{data}\n</telemetry>"}],
-                                       SYSTEM.format(lang="Spanish" if lang() == "es" else "English"), SCHEMA,
-                                       name="review", max_tokens=REVIEW_TOKENS)
+        obj, prov, _how = eng.ask_json([{"role": "user", "content": data}],
+                                       redact.fenced(SYSTEM.format(lang="Spanish" if lang() == "es" else "English"),
+                                                     fence), SCHEMA, name="review", max_tokens=REVIEW_TOKENS)
     except engine.ProviderError as e:
         return {"ok": False, "why": tr("the model did not answer ({e})", e=str(e)[:200])}
     obj = anon.restore(obj) if isinstance(obj, dict) else {}

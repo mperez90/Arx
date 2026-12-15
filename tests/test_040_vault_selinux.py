@@ -249,7 +249,7 @@ class VaultRestore(unittest.TestCase):
         got = {}
         real = safepath.write_file
 
-        def write(dest, src, mode, exclusive=False, owner=None, label=None):
+        def write(dest, src, mode, exclusive=False, owner=None, label=None, caps=None):
             got.update(owner=owner, label=label)
             return real(dest, src, mode, exclusive=exclusive)
         with mock.patch.object(selinux, "enabled", lambda: True), mock.patch.object(safepath, "write_file", write):

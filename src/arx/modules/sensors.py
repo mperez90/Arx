@@ -994,7 +994,9 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             "why": tr("attaching to another process reads or changes its memory: it is how passwords are stolen "
                       "from sshd or sudo and how code is injected into a service"),
             "target": {"pid": int(tracer) if str(tracer).isdigit() else None, "exe": exe, "victim_pid": victim,
-                       "victim_exe": target_exe, "uid": f.get("uid")},
+                       "victim_exe": target_exe, "uid": f.get("uid"),
+                       # 02-H3: contra sshd, sudo, un agente de claves…: la prueba que el operador puede citar
+                       **({"rule": "sensitive_victim"} if _PTRACE_SENSITIVE.match(vname) else {})},
             "fp_key": f"ptrace_attach|{exe}|{target_exe or victim}"})
     return out[-MAX_EVENTS:]
 
@@ -2208,7 +2210,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                 "fp_key": f"auth_bruteforce|{e['fails']} fallos de autenticación desde {ip} "
                           f"(usuario más probado: {user})",
                 "why": tr("brute force against the remote access service"),
-                "target": {"ip": ip, "user": user},
+                "target": {"ip": ip, "user": user, "fails": e["fails"]},   # 02-H3: lo contado es la prueba
             })
     # B105: lo lento. Solo las IP de las que llegó algo en este lote, y como mucho una vez por hora cada una; la
     # ráfaga de arriba, si la hubo, ya se avisó y se bloqueó (el mismo origen con la huella de la ráfaga)
@@ -2252,7 +2254,8 @@ def _ssh_guessed(user: str, ip: str, w: dict) -> dict:
             "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                          user=user, service="SSH", ip=ip, n=w.get("fails", 0)),
             "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
-            "target": {"ip": ip, "user": user, "service": "ssh", **({"internal": True} if internal else {})},
+            "target": {"ip": ip, "user": user, "service": "ssh", "fails": w.get("fails", 0),
+                       **({"internal": True} if internal else {})},
             "fp_key": f"credential_guessed|ssh|{user}|{ip}"}
 
 
@@ -2389,7 +2392,7 @@ def internal_bruteforce(ip: str, e: dict, user: str) -> list[dict]:
                           "user: {user}): a program here is guessing passwords", fails=e["fails"], ip=ip, user=user),
              "why": tr("no service and no normal account tries passwords against its own server; the program had "
                        "already closed its connections when Arx looked"),
-             "target": {"ip": ip, "user": user, "internal": True},
+             "target": {"ip": ip, "user": user, "internal": True, "fails": e["fails"]},
              "fp_key": f"auth_bruteforce|interna|{ip}|{user}"}]
 
 
@@ -2529,7 +2532,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 "fp_key": f"port_scan|escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos en 10 min, pista kernel)",
                 "why": tr("reconnaissance ahead of an attack: nobody legitimate touches this many "
                           "ports"),
-                "target": {"ip": ip},
+                "target": {"ip": ip, "ports": len(ports)},   # 02-H3: cuántos puertos tocó, según el núcleo
             })
         return events
     # ── fallback procfs: solo conexiones aceptadas a puertos en escucha ──
@@ -2562,7 +2565,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 "fp_key": f"port_scan|escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos aceptados en 10 min)",
                 "why": tr("reconnaissance ahead of an attack: nobody legitimate touches this many "
                           "ports"),
-                "target": {"ip": ip},
+                "target": {"ip": ip, "ports": len(e["ports"])},
             })
     config.write_json(_window_path("scan"), win)
     return events
@@ -2864,7 +2867,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                          v=", ".join(map(str, pids)), cpu=round(100 * h["rate"]), why=h["why"]),
             "why": tr("mining on a server that is not yours burns its CPU and is the first thing intruders install"),
             "target": {"exe": exe, "pids": pids, **({"births": births} if births else {}),
-                       **({"heuristic": True} if h.get("heuristic") else {})},
+                       **({"heuristic": True} if h.get("heuristic") else {"rule": "miner"})},   # 02-H3: su prueba
             "fp_key": f"cryptominer|{exe}",
             **({"set": "cpu_heavy", "item": exe} if h.get("heuristic") else {})})
     for exe, t in sorted(tools.items()):
@@ -3063,7 +3066,10 @@ def detect_reverse_shell(owners: list[dict] | None = None,
                          exe=exe, ip=ip, port=port, v=', '.join(map(str, pids)) or '?'),
             "why": tr("a shell owning an outbound network socket is the C2 signature of a reverse "
                       "shell: nobody legitimate does this"),
-            "target": {"ip": ip, "port": port, "exe": exe, "pids": pids, **({"births": births} if births else {})},
+            # 0.1.2 (02-H3): la regla con la que el sensor lo vio, como en la rama por comportamiento: es la prueba que
+            # el operador IA puede citar (sin ella, el techo de su certeza era 60 hasta pedir una herramienta)
+            "target": {"ip": ip, "port": port, "exe": exe, "pids": pids, "rule": "shell",
+                       **({"births": births} if births else {})},
             # la huella no incluye el pid (cambia entre barridos); el canal C2 sí es estable
             "fp_key": f"reverse_shell|{exe}|{ip}:{port}",
         })

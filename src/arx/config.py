@@ -188,6 +188,11 @@ def load_secrets() -> dict:
 
 def save_secrets(d: dict) -> None:
     write_json(secrets_path(), d)
+    try:   # el redactor relee los secretos ya, no al cabo de un segundo (0.1.2, 02-H8)
+        from arx import redact
+        redact.invalidate_known()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ── palabra de autorización (solo hash) ──────────────────────────────────────

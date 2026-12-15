@@ -1274,7 +1274,11 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings = novel + _quietly(lambda: _closed_listeners(portwatch.take(),
                                                           set((snap.get("sets") or {}).get("listen_ports") or ())), [])
     with sec("sweep.integrity"):
-        findings += _integrity_drift(base, include_suid) if full else []
+        # 0.1.2 (contención-acciones): una lectura de integridad que falla no tumba el barrido entero, y el aviso de
+        # fallo la nombra («integridad», no «<lambda>»: tercera ronda, O-N4)
+        def integridad():
+            return _integrity_drift(base, include_suid)
+        findings += _quietly(integridad, []) if full else []
     with sec("sweep.canaries"):
         findings += canaries.check()
     with sec("sweep.collect_events"):
@@ -1720,23 +1724,39 @@ def build_dossier(new: list[tuple[dict, dict]], base: dict) -> dict:
     }
 
 
-def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str) -> str:
+def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, fence: str | None = None) -> str:
     """El expediente (datos NO fiables, con el bloque sin poder cerrarse desde dentro) y la petición. El redactor de
     secretos va SIEMPRE antes de mandar nada al LLM."""
-    data = json.dumps(build_dossier(new, base), ensure_ascii=False, indent=1)
+    # 02-H8: las líneas de órdenes y los detalles (texto que escribe cualquiera) sin contraseñas ni blobs de llave; lo
+    # que comprobó el código (`facts`: la huella de la llave con que se entró) no se toca (revisor de corrección)
+    dossier = build_dossier(new, base)
+    for item in dossier.get("new_findings") or []:
+        for k in [k for k in item if k not in ("facts", "id", "sev", "type", "arx_response")]:
+            item[k] = redact.scrub_free(item[k])
+    for k in ("host", "groups", "active_blocks", "pending_tier2", "recent_history"):
+        dossier[k] = redact.scrub_free(dossier.get(k))
+    data = json.dumps(dossier, ensure_ascii=False, indent=1)
     data = data.encode("utf-8", "backslashreplace").decode("utf-8")  # rutas no UTF-8
-    data = data.replace("</telemetry", "<\\/telemetry")  # que nadie cierre el bloque desde dentro
-    return redact.scrub(f"<telemetry>\n{data}\n</telemetry>\n\n{request}")
+    # que nadie cierre el bloque desde dentro: se escapa DESPUÉS del filtro de secretos (tercera ronda, S-N1)
+    # y con el sufijo aleatorio de esta petición, que citan las instrucciones del sistema (0.1.2, ia, verificación final)
+    return redact.untrusted("telemetry", data, fence) + f"\n\n{request}"
+
+
+def _text_budget_role(new: list[tuple[dict, dict]]) -> str | None:
+    """De qué tramo del tope duro gasta el análisis de texto (0.1.2, ia, C-3): un lote sin nada grave, del de lo leve;
+    si no, con el tramo leve agotado, lo leve caía aquí y gastaba del general."""
+    return None if any(f.get("sev") in ("crit", "high") for f, _o in new) else "triage"
 
 
 def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> str | None:
     try:
-        eng = engine.Engine(cfg)
+        eng = engine.Engine(cfg, budget_role=_text_budget_role(new))
         if not eng.providers_in_order():
             return None
-        content = _request_for_model(new, base, ANALYSIS_REQUEST)
+        fence = redact.nonce()
+        content = _request_for_model(new, base, ANALYSIS_REQUEST, fence)
         _spend_budget()
-        ans, _ = eng.ask([{"role": "user", "content": content}], system=SYSTEM_PROMPT)
+        ans, _ = eng.ask([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence))
         return ans
     except engine.ProviderError:
         return None
@@ -1752,16 +1772,17 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
     ids = [o["fp"] for f, o in new if f.get("kind") == "login_users" and isinstance(o.get("fp"), str) and o["fp"]]
     if not ids:
         return []
-    eng = engine.Engine(cfg)
+    eng = engine.Engine(cfg, budget_role=_text_budget_role(new))
     if not eng.providers_in_order():
         return []
     if _budget_left(cfg) <= 0:  # la segunda llamada también cuesta una consulta del presupuesto diario
         _count_verdicts(None, len(ids), 0, None)
         return []
     try:
-        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)))
+        fence = redact.nonce()
+        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)), fence)
         _spend_budget()
-        obj, prov, how = eng.ask_json([{"role": "user", "content": content}], system=SYSTEM_PROMPT,
+        obj, prov, how = eng.ask_json([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence),
                                       schema=VERDICT_SCHEMA, name="verdicts")
     except engine.ProviderError:
         _count_verdicts(None, len(ids), 0, None)
@@ -1928,10 +1949,23 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     today = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
     sent = []
     if seen.get("anomaly_day") != today and (a := usage.anomaly(now)):
+        hard = usage.hard_caps(cfg)
         sent.append(tr("Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing "
                        "explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; "
-                       "details:  arx ai spend", t=a["today"], m=a["mean"]))
+                       "the daily cap stops it at {usd} USD or {tok} tokens; details:  arx ai spend",
+                       t=usage.number(a["today"]), m=usage.number(a["mean"]), usd=usage.money(hard["usd"]),
+                       tok=usage.number(hard["tokens"])))
         seen["anomaly_day"] = today
+    # 02-H1: el tope duro agotado, una vez al día (el registro ya lo tiene: `ai_budget_exhausted`), y otra cuando se
+    # vacía también la reserva de lo crítico (revisor de operación)
+    hard_now = usage.hard_state(cfg, None, now)
+    if seen.get("hard_day") != today and not hard_now["allowed"]:
+        sent.append("⚠ " + usage.hard_text(hard_now) + ". " + tr("Defense goes on as usual; details:  arx ai spend"))
+        seen["hard_day"] = today
+    crit_now = usage.hard_state(cfg, "critical", now)
+    if seen.get("reserve_day") != today and not crit_now["allowed"]:
+        sent.append("⚠ " + usage.hard_text(crit_now) + ". " + tr("Defense goes on as usual; details:  arx ai spend"))
+        seen["reserve_day"] = today
     if not seen.get("offer_sent") and (o := ai_cli.offer(cfg)):
         sent.append(o)
         seen["offer_sent"] = today
@@ -1957,7 +1991,7 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
         prov, st = d["providers"][0]
         # lo transitorio (límite, caída, red) tiene que durar: dos 429 de una caza que roza el límite por minuto no son
         # un proveedor caído, y avisar y desavisar a cada llamada llenaría los canales (revisión de 0.1.1.1)
-        if st.get("class") not in ("billing", "key") and t - float(d.get("since_t") or t) < AI_DOWN_MIN_S:
+        if st.get("class") not in ("billing", "key", "config") and t - float(d.get("since_t") or t) < AI_DOWN_MIN_S:
             return None
         why = health.describe(prov, st)
         fix = health.fix_for(prov, st)
@@ -2034,35 +2068,64 @@ class SlowLayer:
     # ── el hilo del modelo ───────────────────────────────────────────────────
     LOW_INCIDENTS_PER_BATCH = 5   # lo leve que se juzga por lote; el resto se queda con la capa determinista
     LOW_BUDGET_S = 90             # y como mucho este tiempo: uno crítico nunca espera detrás de mil leves (E10)
+    # Revisión 0.1.2, 02-H1: lo grave tampoco va todo al modelo. Cientos de ejecutables distintos en /tmp (huella
+    # distinta, sin veredicto que reutilizar) eran cientos de juicios de hasta 8 pasos con el modelo más caro, y el
+    # hilo del modelo ocupado horas. Por lote, los SERIOUS_PER_BATCH más graves (los críticos primero); el resto se
+    # avisa igual, sin modelo, y la capa determinista ya actuó sobre todos.
+    SERIOUS_PER_BATCH = 3
 
     def _ask_model(self, batch: list[tuple[dict, dict]]) -> tuple[str | None, list[dict], list[tuple]]:
         """Lo que se le pregunta al modelo por un lote: (análisis, veredictos de cuentas, juicios del operador). Es lo
         único que tarda. 0.1.0 (fase 2): el operador juzga cada incidente (grupo) por orden de gravedad; si no da
-        ningún juicio (sin salida estructurada, sin clave), se cae al análisis de texto de siempre."""
-        from arx.ai import operator
+        ningún juicio (sin salida estructurada, sin clave), se cae al análisis de texto de siempre. 0.1.2 (02-H1): con
+        topes de incidentes graves por lote, de pasos por hora y diario duro; lo que queda fuera se dice en el aviso."""
+        from arx.ai import operator, usage
         judgements: list[tuple] = []
         _quietly(lambda: intel.annotate([f for f, _o in batch], wait_s=3.0), None)  # el expediente, con su reputación
         groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
         groups = [g for g in groups if not operator.settled({"members": g["members"]})]   # ya resuelto: sin modelo
         if not groups:
             return None, [], []
-        started, low = time.monotonic(), 0
+        started, low, serious_n, skipped, why = time.monotonic(), 0, 0, 0, set()
+        per_batch = (self.cfg.get("ai") or {}).get("serious_per_batch")
+        per_batch = per_batch if isinstance(per_batch, int) and not isinstance(per_batch, bool) and per_batch > 0 \
+            else self.SERIOUS_PER_BATCH
         for g in groups:
             serious = g["sev"] in ("crit", "high")
+            model_ok = True
             if not serious:
                 if low >= self.LOW_INCIDENTS_PER_BATCH or time.monotonic() - started > self.LOW_BUDGET_S \
                         or self._urgent.is_set():
                     continue
                 low += 1
+            else:
+                role = "critical" if g["sev"] == "crit" else "decision"
+                cap = ("batch" if serious_n >= per_batch else "hour" if operator.steps_left(self.cfg, g["sev"]) <= 0
+                       else "day" if usage.over_hard_budget(self.cfg, role) else None)
+                if cap:   # con el tope, solo un veredicto que ya hubiera (02-H1: reutilizar no gasta nada)
+                    model_ok = False
             lead = min(g["members"], key=lambda m: explain._SEV_ORDER.get(m[0].get("sev"), 9))
+            asked = operator.queries()
             try:
                 j = operator.judge({"lead": lead, "members": g["members"], "title": g.get("title"),
-                                    "sev": g["sev"]}, self.base, self.cfg)
+                                    "sev": g["sev"]}, self.base, self.cfg, model_ok=model_ok)
             except Exception:  # noqa: BLE001 - un incidente que falla no tumba los demás
                 j = None
+            if serious and not model_ok and not j:
+                skipped += 1
+                why.add(cap)
+            elif serious and operator.queries() > asked:
+                serious_n += 1   # solo cuentan las consultas de verdad, no lo reutilizado (revisor de corrección)
             if j:
                 judgements.append((j, lead))
+        reasons = {"batch": tr("the cap of {n} per batch", n=per_batch), "hour": tr("the hourly cap"),
+                   "day": tr("the daily cap")}
+        note = tr("{n} serious incident(s) of this batch went without the AI operator ({why}); Arx's usual response "
+                  "applies to them", n=skipped, why=", ".join(reasons[w] for w in ("batch", "hour", "day")
+                                                              if w in why)) if skipped else ""
         if not judgements:
+            if skipped:   # los topes: tampoco el análisis de texto (sería otra consulta)
+                return note, [], []
             assessment = _assess_with_engine(batch, self.base, self.cfg)
             if not assessment:
                 return None, [], []
@@ -2074,7 +2137,7 @@ class SlowLayer:
         # tras entrar, intrusion.py) y con sus niveles, su sombra, su memoria y sus botones. El camino aparte de
         # 0.0.9.2 (el modelo cerraba una cuenta al 70 % por el acceso solo, fuera de niveles y de la sombra) ya no se
         # alimenta; lo evidente lo contiene antes la historia, sin modelo.
-        return "", [], judgements
+        return note, [], judgements
 
     def _work(self) -> None:
         while True:
@@ -2157,7 +2220,7 @@ class SlowLayer:
     def _dispatch(self, batch: list[tuple[dict, dict]], no_model: bool, fresh: list[dict]) -> str | None:
         """Un lote que ya toca: al hilo del modelo (y se avisa cuando conteste) o, sin modelo, sin presupuesto, o si el hilo
         no admite más, ahora mismo."""
-        if _budget_left(self.cfg) <= 0:
+        if _budget_left(self.cfg) <= 0:   # el tope duro lo mira `_ask_model`: con él agotado aún se reutiliza (02-H1)
             return self._deliver(batch, None, [], fresh)
         if self.threaded and not no_model:
             self.last_llm = time.monotonic()  # desde ya: mientras contesta no sale otro lote por la ventana
@@ -2194,7 +2257,7 @@ class SlowLayer:
                                                               "analysis": j.get("summary", "")[:explain.MAX_ANALYSIS],
                                                               "action": j["decided"], "shadow": j["shadow"],
                                                               "executed": executed}})
-            assessment = "\n\n".join(lines)
+            assessment = "\n\n".join(lines + ([assessment] if assessment else []))   # 02-H1: lo que quedó fuera
         if assessment is not None and (assessment or verdicts):
             reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)
             self.reports += reports

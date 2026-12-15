@@ -109,7 +109,7 @@ class Base(unittest.TestCase):
             # lo que recorre el sistema de verdad, aparte (el runner de la CI es el uid 1001, el «test» de aquí)
             mock.patch.object(intrusion, "_cut_c2", lambda user, actor, extra=None: []),
             mock.patch.object(intrusion, "_artifact_c2", lambda user: []),
-            mock.patch.object(intrusion, "_sweep_drops", lambda user: []),
+            mock.patch.object(intrusion, "_sweep_drops", lambda user, ran=(): []),
             mock.patch.object(intrusion, "_drop_jobs", lambda user: []),
         ]
         for p in patches:
@@ -167,7 +167,8 @@ class TheDecoyIntrusion(Base):
         self.assertEqual(len(self.step([login()], at=5)), 1)
 
     def test_pending_decisions_of_the_contained_account_are_settled(self):
-        response._save_pending([{"id": response.fingerprint(crontab())[:6], "kind": "integrity", "sev": "high",
+        response._save_pending([{"id": response.fingerprint(crontab())[:6], "fp": response.fingerprint(crontab()),
+                                 "kind": "integrity", "sev": "high",   # 0.1.2: el pendiente lleva su huella entera
                                  "detail": "x", "target": crontab()["target"], "at": self.now.isoformat()},
                                 {"id": "zzzzzz", "kind": "integrity", "sev": "high", "detail": "otro",
                                  "target": {"file": "sudoers", "path": "/etc/sudoers"}, "at": self.now.isoformat()}])
@@ -593,7 +594,10 @@ class TheStory(Base):
         self.assertIn("parte de la historia de un ataque", text)
         extra = operator._story_extra(bot())
         self.assertEqual(extra["attack_story.score"][1], "arx")
-        self.assertTrue(all(v[1] == "attacker_writable" for k, v in extra.items() if k != "attack_story.score"))
+        # 0.1.2 (02-H3): la puntuación y si las REGLAS la confirman las dice Arx; cada paso, texto que pudo escribir otro
+        self.assertEqual(extra["attack_story.confirmed"][1], "arx")
+        self.assertTrue(all(v[1] == "attacker_writable" for k, v in extra.items()
+                            if k not in ("attack_story.score", "attack_story.confirmed")))
 
 
 class DownloadAndRun(unittest.TestCase):
@@ -705,7 +709,7 @@ class Eradication(unittest.TestCase):
         calls = []
         with mock.patch.object(intrusion, "_cut_c2", lambda u, a, extra=None: calls.append(("c2", extra)) or ["c2"]), \
                 mock.patch.object(intrusion, "_artifact_c2", lambda u: [("195.24.237.240", 80)]), \
-                mock.patch.object(intrusion, "_sweep_drops", lambda u: calls.append("drops") or []), \
+                mock.patch.object(intrusion, "_sweep_drops", lambda u, ran=(): calls.append("drops") or []), \
                 mock.patch.object(intrusion, "_drop_jobs", lambda u: calls.append("jobs") or []), \
                 mock.patch.object(intrusion, "_evidence", lambda s, u=None: []), \
                 mock.patch.object(intrusion, "_can_log_in", lambda u: False), \

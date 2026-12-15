@@ -16,10 +16,15 @@ por la salida estructurada nativa de cada proveedor y, si falla, una segunda lla
 """
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import re
+import socket
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from arx import __version__, config, redact
@@ -51,21 +56,243 @@ class ModelDeclined(ProviderError):
     """El modelo se negó a contestar: repetir la pregunta con otro formato no lo cambia."""
 
 
+class BudgetExhausted(ProviderError):
+    """02-H1: el tope duro de hoy está agotado para este papel. La petición no sale (ni a este proveedor ni a otro)."""
+
+
+# Revisión 0.1.2, 02-H2: la respuesta del proveedor se leía entera (`r.read()` sin cota: un proveedor comprometido, o un
+# MITM sobre un `local_url` http, respondía gigas y el OOM tumbaba a `arx guard` entero, en bucle de reinicios) y
+# `urlopen` seguía las redirecciones 301/302/303 conservando las cabeceras de la petición: `Authorization`/`x-api-key`
+# viajaban al host de la redirección (urllib solo quita las de contenido; comprobado con un servidor de prueba). Como
+# `peers._http_post`: sin redirecciones y con la lectura acotada. 8 MiB sobra: la respuesta más larga de un modelo
+# (16 000 tokens de salida y su razonamiento) no llega a 1 MiB.
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """La clave va al proveedor configurado y a nadie más: una redirección es un error (HTTPError 30x), no un salto."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
+class _Watch:
+    """El plazo TOTAL de una petición, también para conectar, el TLS y las cabeceras (tercera ronda, 02-H2: el plazo de
+    cada operación del socket se reiniciaba con cada byte, y un servidor que goteaba las cabeceras retenía el hilo del
+    modelo). Al vencer, cierra el socket desde otro hilo: lo que esté esperando en él falla en el acto."""
+
+    def __init__(self, seconds: float):
+        self.expired, self.sock = False, None
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(max(0.1, seconds), self._fire)
+        self._timer.daemon = True
+
+    def start(self) -> None:
+        self._timer.start()
+
+    def cancel(self) -> None:
+        self._timer.cancel()
+
+    def _fire(self) -> None:
+        with self._lock:
+            self.expired = True
+            sock = self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def attach(self, sock) -> None:
+        with self._lock:
+            self.sock = sock
+            late = self.expired
+        if late:
+            self._fire()
+
+
+_watch = threading.local()
+
+
+def _watched_create(*a, **k):
+    sock = socket.create_connection(*a, **k)
+    w = getattr(_watch, "current", None)
+    if w is not None:
+        w.attach(sock)
+    return sock
+
+
+class _WatchedHTTP(http.client.HTTPConnection):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._create_connection = _watched_create
+
+
+class _WatchedHTTPS(http.client.HTTPSConnection):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._create_connection = _watched_create   # el socket crudo: el TLS también queda dentro del plazo
+
+
+class _WatchedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_WatchedHTTP, req)
+
+
+class _WatchedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        kw = {"context": self._context}
+        if hasattr(self, "_check_hostname"):   # Python < 3.12
+            kw["check_hostname"] = self._check_hostname
+        return self.do_open(_WatchedHTTPS, req, **kw)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect, _WatchedHTTPHandler, _WatchedHTTPSHandler)
+# al modelo de este mismo servidor, nunca por el proxy del entorno (revisor de seguridad: `http_proxy` se llevaba
+# también lo de loopback, con el expediente y la clave)
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _WatchedHTTPHandler,
+                                            _WatchedHTTPSHandler)
+READ_CHUNK = 64 * 1024
+
+
 def _http_post(url: str, headers: dict, payload: dict, timeout: int = 180) -> dict:
+    """POST con un plazo TOTAL (reloj monotónico: un servidor que gotea un byte cada pocos segundos no retiene al hilo
+    del modelo horas), lectura acotada, sin redirecciones y sin proxy hacia el propio servidor."""
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
         url, data=data, method="POST",
         headers={**headers, "Content-Type": "application/json", "User-Agent": f"arx/{__version__}"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 (URL fija, no input externo)
-        return json.loads(r.read().decode())
+    deadline = time.monotonic() + timeout
+    try:
+        local = _is_local(urllib.parse.urlsplit(url).hostname)
+    except ValueError:
+        local = False
+    opener = _LOCAL_OPENER if local else _OPENER
+    chunks, size = [], 0
+    watch = _Watch(timeout)
+    _watch.current = watch
+    watch.start()
+    try:
+        with opener.open(req, timeout=timeout) as r:  # noqa: S310 (URL fija o local_url validada; sin redirecciones)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or watch.expired:
+                    raise ProviderError(tr("the provider took longer than {s} s to answer: discarded", s=timeout))
+                try:   # el plazo de cada lectura, lo que quede del total
+                    r.fp.raw._sock.settimeout(max(0.5, left))
+                except AttributeError:
+                    pass
+                # read1: lo que haya, con UNA lectura del socket (read(n) esperaría a reunir n bytes, goteo incluido)
+                want = min(READ_CHUNK, MAX_RESPONSE_BYTES + 1 - size)
+                chunk = r.read1(want) if hasattr(r, "read1") else r.read(want)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > MAX_RESPONSE_BYTES:
+                    raise ProviderError(tr("the provider's answer is larger than {n} MiB: discarded",
+                                           n=MAX_RESPONSE_BYTES // (1024 * 1024)))
+    except (OSError, http.client.HTTPException):
+        if watch.expired:   # el socket lo cerró el plazo total: conectar, TLS, cabeceras o cuerpo
+            raise ProviderError(tr("the provider took longer than {s} s to answer: discarded", s=timeout)) from None
+        raise
+    finally:
+        watch.cancel()
+        _watch.current = None
+    try:
+        return json.loads(b"".join(chunks).decode())
+    except (ValueError, UnicodeDecodeError):
+        raise ProviderError(tr("the provider's answer is not JSON")) from None
+
+
+def _loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_local(host: str | None) -> bool:
+    """Loopback, o una dirección de ESTE servidor (el puente de Docker 172.17.0.1, su IP de la LAN): lo que va ahí no
+    sale de la máquina (revisor de operación)."""
+    if _loopback(host):
+        return True
+    try:
+        addr = str(ipaddress.ip_address(str(host).strip("[]")))
+    except ValueError:
+        return False
+    try:
+        from arx.ai import privacy
+        return addr in privacy._own_ips()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class LocalURLRefused(ProviderError):
+    """02-H2: el `local_url` configurado no se usa (http en claro a otra máquina, credenciales en la URL…)."""
+
+
+def local_url_problem(cfg: dict) -> str | None:
+    """Por qué el `local_url` configurado no se usa (02-H2), o None. https a cualquier sitio; http solo al propio
+    servidor (loopback): por http en la red, quien esté en medio lee el expediente, la clave si la hay, y escribe los
+    veredictos del modelo. Un servidor de la LAN por http solo con `ai.local_insecure_http: true` (doctor lo avisa).
+    Nunca credenciales en la URL (`http://user:clave@…`)."""
+    url = str(cfg.get("local_url") or LOCAL_DEFAULT_URL)
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname
+    except ValueError:
+        return tr("local_url must be http(s)")
+    if u.scheme not in ("http", "https") or not host:
+        return tr("local_url must be http(s)")
+    if u.username is not None or u.password is not None:
+        return tr("local_url must not carry credentials")
+    if u.scheme == "http" and not _is_local(host) and ((cfg.get("ai") or {}).get("local_insecure_http") is not True):
+        return tr("local_url over plain http only to this server (127.0.0.1); for another machine use https or set "
+                  "ai.local_insecure_http")
+    return None
+
+
+def local_url_insecure(cfg: dict) -> bool:
+    """¿El modelo local va por http en claro a otra máquina (permitido a propósito)? Para el aviso del doctor."""
+    try:
+        u = urllib.parse.urlsplit(str(cfg.get("local_url") or LOCAL_DEFAULT_URL))
+        return u.scheme == "http" and not _is_local(u.hostname)
+    except ValueError:
+        return False
 
 
 def _local_url(cfg: dict) -> str:
-    url = str(cfg.get("local_url") or LOCAL_DEFAULT_URL)
-    if not url.startswith(("http://", "https://")):
-        raise ProviderError(tr("local_url must be http(s)"))
-    return url
+    problem = local_url_problem(cfg)
+    if problem:
+        raise LocalURLRefused(problem)
+    return str(cfg.get("local_url") or LOCAL_DEFAULT_URL)
+
+
+def _refused(prov: str, model: str | None, e: LocalURLRefused) -> None:
+    """02-H2 (revisor de operación): el rechazo del `local_url` falla cerrado pero no en silencio: va a la salud del
+    proveedor (salta el aviso de «sin proveedor» del guardián, con su arreglo) y a un incidente, una vez al día."""
+    from arx.ai import health
+    health.note_error(prov, model, e)
+    try:
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        path = config.state_dir() / "ai_budget_notice.json"
+        with config.locked("ai_budget_notice"):
+            seen = config.read_json(path, {}) or {}
+            if seen.get("local_url") == today:
+                return
+            seen["local_url"] = today
+            config.write_json(path, seen)
+        from arx.modules import response
+        response.record({"kind": "ai_local_url_refused", "sev": "high", "detail": str(e)})
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # Cuánto razona el modelo según lo que está en juego (0.1.0): clasificar lo leve no necesita pensar mucho; lo crítico,
@@ -246,6 +473,29 @@ def cached_of(prov: str, resp: dict) -> int:
     return int(details.get("cached_tokens") or u.get("cached_tokens") or 0)
 
 
+def _note_exhausted(st: dict, role: str | None) -> None:
+    """El tope duro agotado se registra una vez al día y por tramo (el de todos, y el de la reserva de lo crítico): un
+    incidente alto en el registro, que el guardián avisa por los canales (`guard._ai_notices`)."""
+    from arx.ai import usage
+    try:
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        tier = "reserve" if role in usage.RESERVED_ROLES else "triage" if role in usage.TRIAGE_ROLES else "general"
+        path = config.state_dir() / "ai_budget_notice.json"
+        with config.locked("ai_budget_notice"):
+            seen = config.read_json(path, {}) or {}
+            if seen.get(tier) == today:
+                return
+            seen[tier] = today
+            config.write_json(path, seen)
+        from arx.modules import response
+        # el tramo de lo leve agotado no deja sin modelo a nada grave: gravedad baja (tercera ronda, O-C)
+        response.record({"kind": "ai_budget_exhausted", "sev": "low" if tier == "triage" else "high",
+                         "dim": st.get("dim"), "tier": tier, "detail": usage.hard_text(st)})
+    except Exception:  # noqa: BLE001 - avisar nunca cambia que la petición no sale
+        pass
+
+
 class Engine:
     """`role` (0.1.0, E8): «triage» (barato, para clasificar) o «decision» (fuerte, para alto/crítico o duda). Cada
     proveedor puede tener un modelo por papel en `ai.models.<papel>.<proveedor>`; si no, el de `providers`.
@@ -253,11 +503,14 @@ class Engine:
     real)."""
 
     def __init__(self, cfg: dict | None = None, post=_http_post, max_tokens: int = 16000, role: str | None = None,
-                 on_usage=None):
+                 on_usage=None, budget_role: str | None = None):
         self.cfg = cfg if cfg is not None else config.load_config()
         self._post = post
         self.max_tokens = max_tokens
         self.role = role
+        # 02-H1: de qué tramo del tope duro gasta (por defecto, el de su papel). Un pendiente crítico usa el modelo de
+        # lo crítico, pero no su reserva; la segunda opinión de un incidente crítico, sí
+        self.budget_role = budget_role or role
         self.on_usage = on_usage
         self.last: dict = {}   # la última respuesta: proveedor, modelo, tokens
 
@@ -274,17 +527,36 @@ class Engine:
                 return hit
         return self.cfg.get("providers", {}).get(prov)
 
+    def _budget_check(self) -> None:
+        """02-H1: reserva (atómicamente) una llamada del tope duro de hoy; si no cabe, BudgetExhausted (y se dice una
+        vez al día por tramo)."""
+        from arx.ai import usage
+        st = usage.reserve(self.cfg, self.budget_role)
+        if not st["allowed"]:
+            _note_exhausted(st, self.budget_role)
+            raise BudgetExhausted(usage.hard_text(st))
+
     def _post_counted(self, prov: str, model: str, url: str, headers: dict, payload: dict) -> dict:
-        from arx.ai import health   # B106: lo que el proveedor contestó de verdad, para el doctor y el estado
+        """La ÚNICA salida hacia un proveedor (02-H1): antes, el tope duro; después, la cuenta compartida (`ai.usage`),
+        la cuente o no quien llama. `on_usage` es solo un observador más."""
+        from arx.ai import health, usage   # B106: lo que el proveedor contestó de verdad, para el doctor y el estado
+        self._budget_check()
         try:
-            resp = self._post(url, headers, payload)
-        except Exception as e:
-            health.note_error(prov, model, e)
-            raise
-        health.note_ok(prov, model)
-        inp, out = usage_of(prov, resp)
-        cached = min(cached_of(prov, resp), inp)
-        self.last = {"provider": prov, "model": model, "input": inp, "output": out, "cached": cached}
+            try:
+                resp = self._post(url, headers, payload)
+            except Exception as e:
+                health.note_error(prov, model, e)
+                raise
+            health.note_ok(prov, model)
+            inp, out = usage_of(prov, resp)
+            cached = min(cached_of(prov, resp), inp)
+            self.last = {"provider": prov, "model": model, "input": inp, "output": out, "cached": cached}
+            try:
+                usage.record(prov, model, inp, out, self.role, cached, cfg=self.cfg)
+            except Exception:  # noqa: BLE001 - la cuenta en memoria del proceso sigue valiendo para el tope
+                pass
+        finally:
+            usage.release()
         if self.on_usage:
             try:
                 self.on_usage(prov, model, inp, out, self.role, cached)
@@ -304,6 +576,12 @@ class Engine:
             try:
                 url, headers, payload = _build(prov, key, model, system, messages, self.max_tokens, self.cfg, self.role)
                 return _parse(prov, self._post_counted(prov, model, url, headers, payload)), prov
+            except BudgetExhausted:
+                raise   # otro proveedor no cambia el tope de hoy
+            except LocalURLRefused as e:
+                _refused(prov, model, e)
+                errors.append(f"{prov}: {e}")
+                continue
             except (urllib.error.URLError, KeyError, IndexError, ProviderError, TimeoutError, OSError) as e:
                 errors.append(f"{prov}: {redact.scrub(str(e))}")  # una URL con credenciales no sale en el error
                 continue
@@ -329,6 +607,12 @@ class Engine:
             try:
                 obj, how = self._json_from(prov, key, model, system, messages, schema, name, tokens)
                 return obj, prov, how
+            except BudgetExhausted:
+                raise
+            except LocalURLRefused as e:
+                _refused(prov, model, e)
+                errors.append(f"{prov}: {e}")
+                continue
             except (urllib.error.URLError, KeyError, IndexError, TypeError, ProviderError, TimeoutError,
                     OSError) as e:
                 errors.append(f"{prov}: {redact.scrub(str(e))}")
@@ -342,8 +626,8 @@ class Engine:
                 url, headers, payload = _build_json(prov, key, model, system, messages, tokens, self.cfg, schema, name,
                                                     self.role)
                 return _parse_json(prov, self._post_counted(prov, model, url, headers, payload), name), "native"
-            except ModelDeclined:
-                raise  # otro formato no cambia una negativa
+            except (ModelDeclined, BudgetExhausted):
+                raise  # otro formato no cambia una negativa ni el tope
             except urllib.error.HTTPError as e:
                 if e.code not in _REJECTING_STATUS:
                     raise  # clave, límite de uso o caída: un fallo del proveedor, no del formato

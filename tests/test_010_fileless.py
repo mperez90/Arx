@@ -86,6 +86,10 @@ class Contain(unittest.TestCase):
             p = mock.patch.object(response, name, value)
             p.start()
             self.addCleanup(p.stop)
+        # 0.1.2: sin el nacimiento del sensor se suspende con el de ahora (un pid inventado no tiene /proc)
+        p = mock.patch.object(response.procsig, "birth_of", lambda pid: 7)
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_evidence_first_then_suspend_and_never_arx(self):
         f = {"kind": "fileless_exec", "sev": "crit", "detail": "x",

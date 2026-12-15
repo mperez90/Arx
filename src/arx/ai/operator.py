@@ -15,9 +15,11 @@ sigue igual. Nunca se inventa uno.
 """
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import signal
+import threading
 import time
 
 from arx import config, redact
@@ -28,6 +30,75 @@ from arx.i18n import lang, tr
 
 STEPS = {"crit": 8, "high": 8, "med": 6, "low": 4, "info": 2}
 REUSE_S = 24 * 3600
+# Revisión 0.1.2, 02-H1: pasos del operador (consultas al modelo) por hora en este proceso. Sin tope, cientos de
+# incidentes graves distintos tenían el hilo del modelo horas ocupado y la clave gastando; el tope diario de
+# `ai.usage` frena el dinero, este frena la ráfaga. Lo crítico tiene su reserva (el último 20 %), como en el diario.
+STEPS_PER_HOUR = 60
+_steps_lock = threading.Lock()
+_steps: collections.deque = collections.deque()
+
+
+def _steps_cap(cfg: dict | None) -> int:
+    v = ((cfg or {}).get("ai") or {}).get("steps_per_hour")
+    return int(v) if isinstance(v, int) and not isinstance(v, bool) and v > 0 else STEPS_PER_HOUR
+
+
+def steps_left(cfg: dict | None, sev: str | None = None, now: float | None = None) -> int:
+    """Cuántos pasos quedan en la hora para un incidente de esta gravedad, por tramos como el tope diario: lo crítico,
+    todos; lo alto, hasta la reserva (`ai.critical_reserve`); lo leve, como mucho el 30 %."""
+    now = time.monotonic() if now is None else now
+    cap = _steps_cap(cfg)
+    caps = usage.hard_caps(cfg)
+    role = "critical" if sev == "crit" else "decision" if sev == "high" else "triage"
+    limit = int(cap * usage.share_of(role, caps))
+    with _steps_lock:
+        while _steps and now - _steps[0] >= 3600:
+            _steps.popleft()
+        return max(0, limit - len(_steps))
+
+
+_queries = [0]   # consultas de verdad al modelo en este proceso (para que el guardián cuente solo esas)
+
+
+def _take_step(now: float | None = None) -> None:
+    with _steps_lock:
+        _steps.append(time.monotonic() if now is None else now)
+        _queries[0] += 1
+
+
+def queries() -> int:
+    return _queries[0]
+
+
+# 02-H1 (segunda vuelta, revisor de seguridad): lo crítico lo puede provocar un usuario sin privilegios a voluntad (una
+# herramienta de ataque contra el sshd propio, un minero con su nombre) y gastar con ello la reserva. Dentro de lo
+# crítico, como mucho CRIT_PER_KEY_HOUR juicios por (tipo, cuenta) y hora. Tercera ronda (los tres revisores): el que
+# pasa del cupo NO hereda el veredicto ni la certeza de otro incidente (terminaba otro proceso, bloqueaba otro origen; y
+# un «unknown» señuelo dejaba sin juicio al ataque de verdad): se escala a la persona citando el último juzgado, y la
+# capa determinista actúa como siempre. Solo se reutiliza un veredicto del MISMO comportamiento (`_cached`).
+CRIT_REJUDGE_S = 3600
+CRIT_PER_KEY_HOUR = 3
+_crit_lock = threading.Lock()
+_crit_seen: dict = {}   # (estado, tipo, cuenta) → [(monotónico, id del incidente juzgado)]
+
+
+def _who(lead: dict) -> str:
+    """La cuenta a la que se atribuye un hallazgo (su uid, su usuario o el dueño de su proceso), o su programa."""
+    t = lead.get("target") if isinstance(lead.get("target"), dict) else {}
+    if t.get("uid") not in (None, ""):
+        return f"uid:{t['uid']}"
+    if isinstance(t.get("user"), str) and t["user"]:
+        return "user:" + t["user"].partition("@")[0]
+    pids = [p for p in [t.get("pid"), *(t.get("pids") or [])] if isinstance(p, int)]
+    if pids:
+        try:
+            with open(f"/proc/{pids[0]}/status", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("Uid:"):
+                        return "uid:" + line.split()[1]
+        except OSError:
+            pass
+    return "exe:" + str(t.get("exe") or t.get("path") or "?")
 _STEP_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["next", "tool", "args", *ver.VERDICT_SCHEMA["required"]],
@@ -65,7 +136,7 @@ DELIBERATE_SEV = ("crit", "high")
 
 
 def _second_opinion(d: dossier.Dossier, cfg: dict, first_prov: str | None, anon: priv.Anonymizer,
-                    eng_factory=None) -> dict | None:
+                    eng_factory=None, sev: str | None = None) -> dict | None:
     """E9: el mismo expediente (con lo que ya investigó el primero) a un segundo modelo, de otro proveedor si lo hay.
     Una sola respuesta, sin herramientas. None si no hay segundo o no contestó como se pide."""
     from arx import engine
@@ -73,15 +144,21 @@ def _second_opinion(d: dossier.Dossier, cfg: dict, first_prov: str | None, anon:
     if first_prov in order and len(order) > 1:
         order = [p for p in order if p != first_prov] + [first_prov]
     cfg2 = {**cfg, "fallback_order": order}
-    make = eng_factory or (lambda r: engine.Engine(cfg2, role=r, on_usage=lambda *a: usage.record(*a, cfg=cfg)))
+    # 02-H1: la segunda opinión de un incidente crítico sí puede usar la reserva de lo crítico
+    make = eng_factory or (lambda r: engine.Engine(cfg2, role=r, budget_role="critical" if sev == "crit" else r))
     eng = make("second")
-    if not eng.providers_in_order():
+    if not eng.providers_in_order() or steps_left(cfg, sev) <= 0:
         return None
-    messages = [{"role": "user", "content": _request(d, 1, anon)}]
+    fence = redact.nonce()
+    messages = [{"role": "user", "content": _request(d, 1, anon, fence)}]
     try:
-        obj, prov, _how = eng.ask_json(messages, system_prompt(), _STEP_SCHEMA, name="step")
-    except engine.ProviderError:
+        obj, prov, _how = eng.ask_json(messages, redact.fenced(system_prompt(), fence), _STEP_SCHEMA, name="step")
+    except engine.BudgetExhausted:
         return None
+    except engine.ProviderError:
+        _take_step()
+        return None
+    _take_step()
     v = ver.clean({k: anon.restore(obj.get(k)) if isinstance(obj.get(k), str) else obj.get(k)
                    for k in ver.VERDICT_SCHEMA["required"]}) if isinstance(obj, dict) else None
     if v is None:
@@ -108,21 +185,25 @@ def deliberate(dec: dict, first: dict, second: dict | None) -> tuple[dict, dict 
                           a=second["action"])}, info
 
 
-def _request(d: dossier.Dossier, steps_left: int, anon: priv.Anonymizer) -> str:
+def _request(d: dossier.Dossier, left: int, anon: priv.Anonymizer, fence: str | None = None) -> str:
     tool_list = "; ".join(f"{k}: {v}" for k, v in tools.TOOLS.items())
-    data = anon.text(dossier.render(d))
-    return redact.scrub(
-        f"<telemetry>\n{data}\n</telemetry>\n\nTools: {tool_list}.\n"
-        + (f"Steps left: {steps_left}. " if steps_left > 1 else
-           "This is your last step: give your final verdict now (next=final). "))
+    # tercera ronda (S-N1): el bloque se escapa DESPUÉS del filtro de secretos (`redact.untrusted`); verificación final:
+    # con el sufijo aleatorio de esta conversación (`fence`), que citan las instrucciones del sistema
+    return redact.untrusted("telemetry", anon.text(dossier.render(d)), fence) + f"\n\nTools: {tool_list}.\n" + (
+        f"Steps left: {left}. " if left > 1 else "This is your last step: give your final verdict now (next=final). ")
 
 
 def _trusted_key(bfp: str, d: dossier.Dossier) -> str:
     """Lo que tiene que seguir igual para reutilizar un veredicto: la huella y los hechos de fiar (sin los de Arx,
     que cambian solos)."""
+    # verificación final: también lo de Arx que PRUEBA algo (que auditd esté ciego, una historia confirmada): si cambia,
+    # cambia la certeza, y lo juzgado sin ello no se reutiliza
     parts = sorted(f"{f['name']}={json.dumps(f['value'], sort_keys=True, default=str)}"
-                   for f in d.facts if f["trust"] not in (dossier.ATTACKER, "arx"))
-    return hashlib.sha256((bfp + "\n" + "\n".join(parts)).encode()).hexdigest()[:20]
+                   for f in d.facts if f["trust"] != dossier.ATTACKER and not f.get("meta")
+                   and (f["trust"] != "arx" or ver.judge_fact(f["name"], f["value"])[1] != 0))
+    # «v3» (0.1.2): la certeza guardada con el veredicto se calcula de otra forma (02-H3); al actualizar, lo juzgado
+    # con la certeza de antes no se reutiliza (revisor de operación: 24 h con la certeza vieja)
+    return hashlib.sha256(("v3\n" + bfp + "\n" + "\n".join(parts)).encode()).hexdigest()[:20]
 
 
 def _cache_path():
@@ -130,15 +211,16 @@ def _cache_path():
 
 
 def _cached(bfp: str, key: str, now: float):
+    """La entrada guardada del MISMO comportamiento con los mismos hechos de fiar ({verdict, t, id}), o None."""
     hit = (config.read_json(_cache_path(), {}) or {}).get(bfp)
     if hit and hit.get("key") == key and now - float(hit.get("t", 0)) < REUSE_S:
-        return hit.get("verdict")
+        return hit
     return None
 
 
-def _remember(bfp: str, key: str, v: dict, now: float) -> None:
+def _remember(bfp: str, key: str, v: dict, now: float, incident: str | None = None) -> None:
     data = config.read_json(_cache_path(), {}) or {}
-    data[bfp] = {"key": key, "t": now, "verdict": v}
+    data[bfp] = {"key": key, "t": now, "verdict": v, **({"id": incident} if incident else {})}
     if len(data) > 2000:
         for old in sorted(data, key=lambda k: data[k].get("t", 0))[:len(data) - 2000]:
             data.pop(old, None)
@@ -202,9 +284,85 @@ def _story_extra(lead: dict) -> dict:
     # la puntuación y las tácticas las calcula Arx; cada paso lleva texto del hallazgo (rutas, órdenes), que pudo
     # escribir el atacante: no cuenta como evidencia de confianza
     out = {"attack_story.score": (lines[0], "arx")}
+    user, actor = hit
+    try:   # 02-H3: lo que prueba es que las reglas (no el modelo) la confirmen
+        out["attack_story.confirmed"] = (bool(intrusion.confirmed(actor.get("signals") or [], actor.get("privilege")
+                                                                  or intrusion.privilege(user))), "arx")
+    except Exception:  # noqa: BLE001
+        pass
     for i, line in enumerate(lines[1:13], 1):
         out[f"attack_story.step_{i}"] = (line.strip(), dossier.ATTACKER)
     return out
+
+
+LOGIN_KINDS = ("login_users", "credential_guessed", "service_login_new")
+
+
+def _login_extra(lead: dict, base: dict | None) -> dict:
+    """02-H3: lo que el código sabe de un acceso y prueba algo: si la base ya conocía ESA cuenta desde ESE origen, y si
+    desde ese origen hubo fuerza bruta (lo vio Arx). Con eso, un acceso alto con evidencia fuerte puede llegar al
+    umbral de bloquear la cuenta; el nombre, la IP o el puerto solos no."""
+    from arx.modules import response
+    if str(lead.get("kind") or "") not in LOGIN_KINDS:
+        return {}
+    t = lead.get("target") if isinstance(lead.get("target"), dict) else {}
+    user, _, origin = str(t.get("user") or "").partition("@")
+    origin = origin or str(t.get("ip") or "")
+    if not user or not origin:
+        return {}
+    known = ((base or {}).get("sets") or {}).get("login_users") or {}
+    out = {"login.origin_known": (f"{user}@{origin}" in known, "baseline")}
+    try:
+        out["login.origin_bruteforced"] = (any(
+            e.get("kind") == "auth_bruteforce" and e.get("ip") == origin for e in response.load_findings().values()),
+            "arx")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+BLIND_KINDS = ("audit_blind", "sensor_loss")
+BLIND_LIVE_S = 3600   # «vivo»: visto en la última hora (esos hallazgos salen en cada barrido mientras dura)
+
+
+def _blinded(now: float | None = None) -> str | None:
+    """El audit_blind o sensor_loss vivo, si lo hay (verificación final): entonces la falta de autoría es prueba."""
+    from datetime import datetime
+    from arx.modules import response
+    now = time.time() if now is None else now
+    try:
+        found = response.load_findings() or {}
+    except Exception:  # noqa: BLE001
+        return None
+    for e in found.values():
+        if not isinstance(e, dict) or e.get("kind") not in BLIND_KINDS or e.get("gone_at"):
+            continue
+        try:
+            last = datetime.fromisoformat(str(e.get("last_seen"))).timestamp()
+        except ValueError:
+            continue
+        if 0 <= now - last <= BLIND_LIVE_S:
+            return str(e["kind"])
+    return None
+
+
+def _author_extra(lead: dict, base: dict | None) -> dict:
+    """Tercera ronda (C-4): en un cambio de integridad, quién lo escribió (auditd, sshd y la base), lo mismo que ya
+    calcula `pendings.provenance` para aceptar un cambio: el programa, la cuenta y la sesión, si la cuenta está en una
+    intrusión y si el origen de esa sesión es conocido. Un cambio desde un origen desconocido es prueba (familia
+    «author»); uno desde un origen conocido va en contra de «amenaza»."""
+    from arx.ai import pendings
+    if str(lead.get("kind") or "") not in pendings.ACCEPTABLE:
+        return {}
+    try:
+        facts = dict(pendings.provenance(lead, base, login_of=pendings.session_login).get("facts") or {})
+    except Exception:  # noqa: BLE001 - sin autoría, el expediente sigue sin ella
+        facts = {}
+    # verificación final: sin autoría, el cambio crítico escala; pero si auditd está ciego (o se perdió un sensor), al
+    # atacante le bastaría con cegarlo primero para que nunca se restaurase solo. Entonces la falta de autoría es prueba
+    if "author.program" not in facts and (blind := _blinded()):
+        facts["author.unknown_while_blind"] = (blind, "arx")
+    return facts
 
 
 # Lo que la capa determinista ya resolvió del todo: una fuerza bruta, un escaneo o una IP de mala reputación con su
@@ -221,9 +379,11 @@ def settled(incident: dict) -> bool:
         for m in members)
 
 
-def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: float | None = None) -> dict | None:
+def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: float | None = None,
+          model_ok: bool = True) -> dict | None:
     """El juicio de un incidente {"lead": (f, o), "members": [...], "title", "sev"}; None si no hay modelo o no
-    contestó como se le pidió. No ejecuta nada."""
+    contestó como se le pidió. No ejecuta nada. Con `model_ok=False` (un tope agotado) solo se reutiliza un veredicto
+    que ya hubiera; no se pregunta nada."""
     from arx import engine
     if settled(incident):
         return None
@@ -231,33 +391,52 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
     lead, outcome = incident["lead"]
     sev, kind = lead.get("sev"), str(lead.get("kind") or "")
     bfp = fingerprint.of(lead)
-    d = dossier.build(incident, base, extra=_story_extra(lead))
+    d = dossier.build(incident, base, extra={**_story_extra(lead), **_login_extra(lead, base),
+                                             **_author_extra(lead, base)})
     key = _trusted_key(bfp, d)
-    hit, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
+    entry, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
+    hit = (entry or {}).get("verdict")
     second = None   # E9: la segunda opinión, solo si se consultó al modelo ahora (no al reutilizar un veredicto)
     v, cert = (hit.get("verdict"), hit.get("cert")) if isinstance(hit, dict) and "cert" in hit else (None, None)
+    crit_key = (str(config.state_dir()), kind, _who(lead)) if sev == "crit" else None
     if v is not None:
         usage.note_reuse()
         reused = True
     else:
+        if not model_ok:
+            return None
+        if crit_key:
+            with _crit_lock:
+                seen = [x for x in _crit_seen.get(crit_key, []) if time.monotonic() - x[0] < CRIT_REJUDGE_S]
+                _crit_seen[crit_key] = seen
+            if len(seen) >= CRIT_PER_KEY_HOUR:
+                return _skipped(lead, outcome, bfp, kind, sev, seen[-1][1])
         if sev in ("low", "med", "info") and usage.over_soft_budget(cfg):
             return None
         # lo crítico, con el modelo y el razonamiento más fuertes; lo alto, para decidir; lo demás, para clasificar
         role = "critical" if sev == "crit" else "decision" if sev == "high" else "triage"
-        make = eng_factory or (lambda r: engine.Engine(cfg, role=r, on_usage=lambda *a: usage.record(*a, cfg=cfg)))
+        make = eng_factory or (lambda r: engine.Engine(cfg, role=r))
         eng = make(role)
         if not eng.providers_in_order():
             return None
         anon = priv.Anonymizer(bool((cfg.get("ai") or {}).get("anonymize")))
         ctx = {"bfp": bfp}
-        steps = STEPS.get(sev or "", 4)
-        messages = [{"role": "user", "content": _request(d, steps, anon)}]
+        steps = min(STEPS.get(sev or "", 4), steps_left(cfg, sev))   # 02-H1: lo que queda de la hora
+        if steps <= 0:
+            return None
+        fence = redact.nonce()
+        messages = [{"role": "user", "content": _request(d, steps, anon, fence)}]
         obj = None
         for i in range(steps):
             try:
-                obj, prov, _how = eng.ask_json(messages, system_prompt(), _STEP_SCHEMA, name="step")
+                obj, prov, _how = eng.ask_json(messages, redact.fenced(system_prompt(), fence), _STEP_SCHEMA,
+                                               name="step")
+            except engine.BudgetExhausted:
+                return None   # no salió: no gasta un paso de la hora
             except engine.ProviderError:
+                _take_step()
                 return None
+            _take_step()
             steps_used = i + 1
             model = (eng.last or {}).get("model")
             if obj.get("next") == "tool" and obj.get("tool") in tools.TOOL_NAMES and i < steps - 1:
@@ -265,11 +444,10 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
                 ids = [fid for n, val, tr_ in facts if (fid := d.add(n, val, tr_))]
                 shown = [d.by_id[i_] for i_ in ids]
                 messages += [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:4000]},
-                             {"role": "user", "content": redact.scrub(
-                                 "<telemetry>\n" + anon.text(json.dumps({"facts": shown}, ensure_ascii=False))
-                                 .replace("</telemetry", "<\\/telemetry") + "\n</telemetry>\n"
+                             {"role": "user", "content": redact.untrusted(
+                                 "telemetry", anon.text(json.dumps({"facts": shown}, ensure_ascii=False)), fence) + "\n"
                                  + (f"Steps left: {steps - i - 1}." if steps - i - 1 > 1 else
-                                    "This is your last step: give your final verdict now (next=final)."))}]
+                                    "This is your last step: give your final verdict now (next=final).")}]
                 continue
             break
         v = ver.clean({k: anon.restore(obj.get(k)) if isinstance(obj.get(k), str) else obj.get(k)
@@ -278,11 +456,17 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
             return None
         v["model"] = f"{prov}/{model}" if prov else None
         if (cfg.get("ai") or {}).get("deliberation") and sev in DELIBERATE_SEV:
-            second = _second_opinion(d, cfg, prov, anon, eng_factory)
+            second = _second_opinion(d, cfg, prov, anon, eng_factory, sev)
         # la certeza se calcula con ESTE expediente (sus ids F…) y se guarda con el veredicto: al reutilizarlo no se
         # vuelven a resolver ids de otro expediente (revisión de la fase 2)
         cert = ver.certainty(v, kind, sev, d)
-        _remember(bfp, key, {"verdict": v, "cert": cert}, now)
+        _remember(bfp, key, {"verdict": v, "cert": cert}, now, outcome.get("fp"))
+        if crit_key:
+            with _crit_lock:
+                _crit_seen.setdefault(crit_key, []).append((time.monotonic(), outcome.get("fp")))
+                for k in [k for k, xs in _crit_seen.items() if all(time.monotonic() - x[0] >= CRIT_REJUDGE_S
+                                                                    for x in xs)]:
+                    _crit_seen.pop(k, None)
     ctx = _context(lead, outcome, base, cfg)
     dec = autonomy.decide(v, cert, kind, sev, ctx, cfg)
     dec, deliberation = deliberate(dec, v, second)
@@ -292,11 +476,26 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
          "would_execute": dec["would_execute"], "shadow": dec["shadow"], "why_not": dec["why_not"],
          "evident": bool(dec.get("evident")), "impact": autonomy.impact(dec["action"], lead), "summary": v["summary"], "reason": v["reason"],
          "next_step": v["next_step"], "evidence_used": v["evidence_used"], "model": v.get("model"),
-         "steps": steps_used, "reused": reused, **({"deliberation": deliberation} if deliberation else {})}
+         "steps": steps_used, "reused": reused, **({"deliberation": deliberation} if deliberation else {}),
+         **({"reused_from": entry.get("id"), "reused_at": entry.get("t")} if reused and entry else {})}
     corpus.record({**{k: j[k] for k in ("id", "bfp", "kind", "sev", "verdict", "certainty", "proposed", "decided",
                                         "would_execute", "shadow", "evident", "model", "steps", "reused")},
                    "dossier": d.to_dict()})
     return j
+
+
+def _skipped(lead: dict, outcome: dict, bfp: str, kind: str, sev: str | None, related: str | None) -> dict:
+    """El juicio de un incidente crítico que pasó del cupo de su (tipo, cuenta): no hay veredicto ni certeza (nunca los
+    de otro incidente); se escala a la persona citando el último que sí se juzgó."""
+    ref = str(related or "?")[:10]
+    why = tr("not sent to the model: {n} incidents of this kind from this account were judged in the last hour (the "
+             "last one: {ref}); it is up to you, and Arx's usual response applies", n=CRIT_PER_KEY_HOUR, ref=ref)
+    return {"id": outcome.get("fp"), "bfp": bfp, "kind": kind, "sev": sev, "verdict": "unknown",
+            "model_confidence": 0, "certainty": 0, "certainty_parts": {}, "proposed": "escalate", "decided": "escalate",
+            "tier": 0, "execute": False, "would_execute": False, "shadow": False, "why_not": why, "evident": False,
+            "impact": "", "summary": redact.printable(str(lead.get("detail") or ""))[:300],
+            "reason": "", "next_step": tr("look at it:  arx explain {id}", id=str(outcome.get("fp") or "?")[:10]),
+            "evidence_used": [], "model": None, "steps": 0, "reused": False, "related": related, "skipped": True}
 
 
 # ── ejecutar (en el hilo del guardián) ───────────────────────────────────────
@@ -311,7 +510,10 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool =
     mismos el candado (no es reentrante)."""
     from arx.modules import response
     if j.get("decided") == "escalate":
-        return False, _ask_you(j, finding, cfg)
+        asked = _ask_you(j, finding, cfg)
+        if j.get("ai_pending"):   # tercera ronda (O-B): el aviso lleva el botón de autorizar esa propuesta
+            outcome["ai_pending_id"] = j["ai_pending"]
+        return False, asked
     if not j.get("execute") or not (enforce or authorized):
         return False, ""
     a = j["decided"]
@@ -323,7 +525,7 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool =
                          "model": j.get("model")})
         return False, tr("not executed: {why}", why=refused)
     if a == "release":
-        ok, done = response.unblock(fp[:10], by="ai")
+        ok, done = response.unblock(fp, by="ai", exact=True)   # 02-H9: la huella entera, nunca un prefijo
         executed = ok
     elif a == "lock_account":
         executed, done = _lock_account(j, finding, outcome, cfg)
@@ -406,17 +608,23 @@ def _ask_you(j: dict, finding: dict, cfg: dict | None = None) -> str:
         return ""
     if refusal(prop, finding, cfg):
         return ""
-    pid = "a" + response.fingerprint(finding)[:5]
+    fp = response.fingerprint(finding)
     text = tr("the AI operator proposes: {a} ({impact})", a=tr(prop), impact=autonomy.impact(prop, finding))
     with config.locked():
-        pend = [p for p in response._load_pending() if p["id"] != pid]
-        pend.append({"id": pid, "sev": finding.get("sev"), "kind": finding.get("kind"),
+        pend = response._load_pending()
+        # 02-H9: su propio id («ai» + huella: nunca hex, nunca el de un pendiente de la capa determinista) y, si ya
+        # hay una propuesta de la IA para ESTA huella, se pone al día; nunca se pisa otro pendiente
+        mine = next((p for p in pend if p.get("ai_action") and p.get("fp") == fp), None)
+        pid = mine["id"] if mine else response.pending_id_for(fp, pend, prefix="ai")
+        pend = [p for p in pend if p is not mine]
+        pend.append({"id": pid, "fp": fp, "sev": finding.get("sev"), "kind": finding.get("kind"),
                      "detail": finding.get("detail", ""), "target": finding.get("target"),
                      "fp_key": finding.get("fp_key"), "remediation": text, "at": response._iso(response._now()),
                      "ai_action": prop, "ai_verdict": j.get("verdict"), "ai_certainty": j.get("certainty"),
                      "ai_reason": str(j.get("reason") or "")[:300], "ai_model": j.get("model"),
                      "ai_incident": j.get("id"), "bfp": j.get("bfp")})
         response._save_pending(pend)
+    j["ai_pending"], j["proposal"] = pid, text
     return tr("waiting for your word:  arx authorize {pid}", pid=pid)
 
 
@@ -474,8 +682,13 @@ def lines(j: dict, done: str, arx_status: str | None) -> str:
                  a=tr(j["decided"]), impact=j.get("impact") or "", s=arx_status or tr("none"))
     elif j.get("why_not"):
         did = tr("I did not act on my own: {why}", why=j["why_not"])
+        if j.get("proposal") and done:   # tercera ronda (O-B): qué propone y cómo autorizarlo, no solo por qué no
+            did += "\n→ " + j["proposal"] + " · " + done
     else:
         did = arx_status or tr("nothing more than Arx's usual response")
+    if j.get("reused"):   # tercera ronda: si la alerta usa un veredicto reutilizado, lo dice
+        did += " · " + tr("verdict reused from the same behavior judged before ({ref})",
+                          ref=str(j.get("reused_from") or "?")[:10])
     need = j.get("next_step") or tr("nothing")
     return tr("{what}\n→ {did}\n→ {need} · certainty {c}%", what=what, did=did, need=need, c=j.get("certainty"))
 

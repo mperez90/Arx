@@ -425,7 +425,8 @@ class Authority:
     def __init__(self, state: str, net: str | None = None, *, worker: str = "", secret: bytes | None = None,
                  delegation: str = "", out: str = "", master: str = MASTER_PUBKEY,
                  never_block: str = NEVER_BLOCK_FILE, relay_publish: bool = True, clock=time.time, post=None, get=None,
-                 resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None):
+                 resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None,
+                 revocations: str = ""):
         self.worker = worker.rstrip("/")
         self.store = Store(state)
         try:
@@ -446,6 +447,7 @@ class Authority:
         self.secret = secret
         self.pub = ed25519.public_key(secret).hex() if secret else ""
         self.delegation_path, self.out, self.master = delegation, out, master
+        self.revocations_path = revocations   # 0.1.2, 02-H6: la lista de la maestra, tal cual, dentro de network.json
         self.never_block_file, self.resolve, self.relay_publish = never_block, resolve, relay_publish
         self.clock, self.log = clock, log
         self.post = post or (lambda url, body: http(url, body))
@@ -1107,7 +1109,8 @@ class Authority:
                 self.store.set_meta("out", self.out)
         feed = self._sealed("feed", {"ctx": "arx-network-feed-v1", "kind": "network-feed", "net": self.net,
                                      "items": self.items()})
-        data = self._json({"delegation": delegation, "feed": feed})
+        rev = self.revocations()
+        data = self._json({"delegation": delegation, "feed": feed, **({"revocations": rev} if rev else {})})
         self._write("network.json", data)
         self._relay("network.json", data)
         sealed, pages, held = self._panels()
@@ -1127,6 +1130,23 @@ class Authority:
                                            "asns": pool["asns"], "pages": [hashlib.sha256(r).hexdigest() for r in raws]})
             self._family("pool", {POOL_PAGE.format(k): raw for k, raw in enumerate(raws, 1)}, "network-pool.json",
                          {"delegation": delegation, "pool": sealed})
+
+    def revocations(self) -> dict | None:
+        """La lista de revocaciones firmada por la maestra (02-H6), si hay una y la firma vale; si no, nada (el
+        paquete sale igual: cada host guarda lo que ya retiró)."""
+        if not self.revocations_path:
+            return None
+        try:
+            with open(self.revocations_path, encoding="utf-8") as f:
+                sealed = json.load(f)
+        except (OSError, ValueError) as e:
+            self.log(f"revocations unreadable ({type(e).__name__}): published without them")
+            return None
+        body = consensus.unseal(sealed, self.master)
+        if not body or body.get("kind") != "revocations":
+            self.log("revocations not signed by the master key: published without them")
+            return None
+        return sealed
 
     @staticmethod
     def _json(obj: dict) -> bytes:
@@ -1253,6 +1273,7 @@ def main(argv: list[str] | None = None, **deps) -> int:
                      help="also upload the signed files to the relay (default: yes)")
     run.add_argument("--master", default=MASTER_PUBKEY, help="master public key (lab only)")
     run.add_argument("--never-block", default=NEVER_BLOCK_FILE)
+    run.add_argument("--revocations", default="", help="the master's signed revocations file, carried in network.json")
     for name in ("status", "pool", "approve", "reject", "rewind"):
         s = sub.add_parser(name)
         if name in ("approve", "reject"):
@@ -1279,7 +1300,7 @@ def _dispatch(a: argparse.Namespace, deps: dict) -> int:
             raise SystemExit("--master is for the lab: production uses the master key that every Arx carries")
         authority = Authority(a.state, a.net, worker=a.worker, secret=load_key(a.key), delegation=a.delegation,
                               out=a.out, master=a.master, never_block=a.never_block, relay_publish=a.publish,
-                              **deps)
+                              revocations=a.revocations, **deps)
         with contextlib.closing(authority):
             return _serve(authority, a.once)
     if not os.path.exists(os.path.join(a.state, "authority.db")):
