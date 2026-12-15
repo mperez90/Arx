@@ -73,16 +73,39 @@ class OpenOrder(unittest.TestCase):
         self.assertEqual(classes, [gate.FAN_CLASS_NOTIF, gate.FAN_CLASS_NOTIF, gate.FAN_CLASS_CONTENT])
         self.assertGreater(self.g.fd, max(self.g.dirwatch_fd, self.g.bait_fd))
 
-    def test_a_lower_hole_does_not_put_it_below(self):
+    def test_it_takes_the_fixed_high_slot(self):
+        """Segunda pasada: en el número más alto que deja RLIMIT_NOFILE (≤ 1023, por select), por encima de todo lo
+        que el gate abra después, no solo de los dos de notificación."""
+        self.g.open()
+        self.assertEqual(self.g.fd, gate.high_fd_slot())
+        self.assertLessEqual(gate.high_fd_slot(), 1023)
+        self.assertEqual(self.g.failed, [])
+        later = _devnull()   # lo que se abre después queda por debajo
+        self.addCleanup(os.close, later)
+        self.assertLess(later, self.g.fd)
+
+    def test_a_taken_slot_is_never_stolen_and_it_is_said(self):
+        hi = _devnull()
+        self.addCleanup(os.close, hi)
+        taken = _devnull()
+        self.addCleanup(os.close, taken)
+        fd, why = gate._place_high(_devnull(), [hi], slot=taken)
+        self.addCleanup(os.close, fd)
+        self.assertGreater(fd, hi)          # por encima de los de notificación igualmente
+        self.assertIn("taken", why)
+        os.fstat(taken)                     # y el que estaba ahí sigue abierto
+
+    def test_a_slot_beyond_the_limit_is_said_and_the_order_kept(self):
+        import resource
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
         lo = _devnull()
         hi = _devnull()
-        try:
-            os.close(lo)   # un hueco por debajo: lo recibiría el siguiente descriptor
-            moved = gate._above(_devnull(), [hi])
-            self.addCleanup(os.close, moved)
-            self.assertGreater(moved, hi)
-        finally:
-            os.close(hi)
+        self.addCleanup(os.close, hi)
+        os.close(lo)                        # un hueco por debajo: lo recibiría el siguiente descriptor
+        fd, why = gate._place_high(_devnull(), [hi], slot=soft + 10)
+        self.addCleanup(os.close, fd)
+        self.assertGreater(fd, hi)
+        self.assertIn("F_DUPFD", why)
 
     def test_without_a_permission_group_nothing_is_left_open(self):
         self.g.libc = FakeLibc(fail_perm=True)
@@ -186,12 +209,130 @@ class StopSignal(unittest.TestCase):
 
     def test_the_unit_waits_little_for_a_clean_stop(self):
         u = gate.unit_text("/usr/bin/arx")
-        self.assertIn("TimeoutStopSec=15s", u)
+        self.assertIn("TimeoutStopSec=5s", u)
+        self.assertIn("WatchdogSignal=SIGKILL", u)   # congelado, sin volcado de memoria: el núcleo lo suelta ya
         # lo que impide a sudo leer sudoers dentro del gate sigue así: el arreglo no lo afloja
         self.assertIn("NoNewPrivileges=true", u)
         caps = next(line for line in u.splitlines() if line.startswith("CapabilityBoundingSet="))
         self.assertNotIn("CAP_SETUID", caps)
         self.assertNotIn("CAP_SETGID", caps)
+
+
+class StopWatch(unittest.TestCase):
+    """El vigía, ya pedido parar: si el bucle no empieza a soltar los grupos, o soltarlos no acaba, suelta él el de
+    permiso (retire: el núcleo contesta todo) y sale."""
+
+    def setUp(self):
+        with mock.patch.object(gate, "_libc", lambda: None):
+            self.g = gate.Gate({}, mode="observe")
+        self.g.fd = _devnull()
+        self.addCleanup(lambda: os.close(self.g.fd) if self.g.fd >= 0 else None)
+        for name, v in (("STOP_BUDGET_S", 0.2), ("RELEASE_BUDGET_S", 0.2)):
+            p = mock.patch.object(gate, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        from arx.modules import fanfd
+        self.retired = []
+        p = mock.patch.object(fanfd, "retire", self.retired.append)
+        p.start()
+        self.addCleanup(p.stop)
+        self.exits = []
+
+    def test_a_release_that_finishes_is_left_alone(self):
+        self.g.release_begun.set()
+        self.g.released.set()
+        self.assertTrue(gate._watch_stop(self.g, exit_=self.exits.append))
+        self.assertEqual((self.retired, self.exits), ([], []))
+
+    def test_a_loop_that_never_gets_to_release(self):
+        self.assertFalse(gate._watch_stop(self.g, exit_=self.exits.append))
+        self.assertEqual((self.retired, self.exits), ([self.g.fd], [4]))
+
+    def test_a_release_that_hangs(self):
+        self.g.release_begun.set()
+        self.g.releasing, fd = self.g.fd, self.g.fd
+        self.g.fd = -1                      # release ya lo quitó de g.fd
+        self.assertFalse(gate._watch_stop(self.g, exit_=self.exits.append))
+        self.assertEqual((self.retired, self.exits), ([fd], [4]))
+        self.g.fd = fd
+
+    def test_release_marks_both_moments(self):
+        self.g.release()
+        self.assertTrue(self.g.release_begun.is_set() and self.g.released.is_set())
+        self.assertEqual(self.g.releasing, -1)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "run_service solo arranca en Linux")
+class ServiceOrder(unittest.TestCase):
+    """Segunda pasada: el try/finally empieza justo tras open() (un error al arrancar también suelta los grupos en
+    orden) y las marcas de PERMISO van lo último antes del bucle (nadie espera al gate mientras arranca lo demás)."""
+
+    def run_service(self, keeper_fails=False):
+        calls = []
+
+        def rec(name, ret=None):
+            def f(*a, **k):
+                calls.append(name)
+                return ret
+            return f
+
+        class Keeper:
+            def __init__(self, *a, **k):
+                if keeper_fails:
+                    raise RuntimeError("boom")
+                calls.append("keeper")
+                self.extra_fds = None
+
+            serve = rec("keeper.serve")
+            sync = rec("keeper.sync")
+            poll = rec("keeper.poll", [])
+            close = rec("keeper.close")
+
+        def loop_once(g):
+            calls.append("loop_once")
+            g.stop.set()
+        from arx.modules import provenance
+        patches = [mock.patch.object(gate, "_libc", lambda: None),
+                   mock.patch.object(gate.Gate, "open", rec("open")),
+                   mock.patch.object(gate.Gate, "release", rec("release")),
+                   mock.patch.object(gate.Gate, "mark_files", rec("mark_files", 0)),
+                   mock.patch.object(gate.Gate, "mark_canaries", rec("mark_canaries", 0)),
+                   mock.patch.object(gate.Gate, "mark_zones", rec("mark_zones", 0)),
+                   mock.patch.object(gate.Gate, "mark_data", rec("mark_data", 0)),
+                   mock.patch.object(gate.Gate, "bpf_sync", rec("bpf_sync")),
+                   mock.patch.object(gate.Gate, "brake_sync", rec("brake_sync")),
+                   mock.patch.object(gate.Gate, "bpf_poll", rec("bpf_poll")),
+                   mock.patch.object(gate.Gate, "loop_once", loop_once),
+                   mock.patch.object(selfprotect, "Keeper", Keeper),
+                   mock.patch.object(provenance, "system_root", lambda: ""),
+                   mock.patch.object(gate, "_sd_notify", lambda m: calls.append(m)),
+                   mock.patch.object(gate, "_stop_on_signals", rec("signals")),
+                   mock.patch.object(gate, "_no_core_dumps", rec("no_core")),
+                   mock.patch.object(gate, "_save_status", lambda g: None),
+                   mock.patch.object(gate, "_append_events", lambda *a, **k: None),
+                   mock.patch.object(gate, "effective_mode", lambda cfg=None: "observe"),
+                   mock.patch.object(gate.sys, "setswitchinterval", lambda v: None)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        try:
+            gate.run_service({"gate": {"mode": "observe"}})
+        except RuntimeError:
+            pass
+        return calls
+
+    def test_permission_marks_go_last_before_the_loop(self):
+        calls = self.run_service()
+        for early in ("mark_data", "keeper.sync", "signals"):
+            self.assertLess(calls.index(early), calls.index("mark_files"), (early, calls))
+        self.assertLess(calls.index("mark_zones"), calls.index("READY=1"))
+        self.assertLess(calls.index("READY=1"), calls.index("loop_once"))
+        self.assertEqual(calls[calls.index("loop_once") + 2], "release")   # tras la vuelta (bpf_poll), lo primero
+
+    def test_a_failure_while_starting_still_releases(self):
+        calls = self.run_service(keeper_fails=True)
+        self.assertIn("release", calls)
+        self.assertNotIn("mark_files", calls)       # ninguna apertura retenida sin quien la conteste
 
 
 class NoSudoInTheGate(unittest.TestCase):
@@ -242,6 +383,29 @@ class NoSudoInTheGate(unittest.TestCase):
         self.assertFalse(acc.refresh()[2])
         acc.tell([1000, 1001], [])                     # el guardián cambia de opinión (una regla nueva en sudoers)
         self.assertEqual((set(acc.refresh()[0]), acc.refresh()[1]), ({1000, 1001}, set()))
+
+    def test_what_is_certain_here_beats_a_no_from_the_guard(self):
+        """Segunda pasada: un «no administra» del guardián puede ser de antes de un cambio de grupos; lo inmediato de
+        aquí que dice «administra» manda (nunca se niega a quien quizá administra)."""
+        acc = kguard.Accounts(cgroup_root=self.root, judge=lambda uid: True if uid == 1000 else None, local_only=True)
+        acc.tell([], [1000, 1001])
+        admins_, nonadmins, _ = acc.refresh()
+        self.assertEqual((set(admins_), nonadmins), ({1000}, {1001}))
+
+    def test_the_guard_verdicts_expire_without_news(self):
+        now = [1000.0]
+        with mock.patch.object(kguard.time, "monotonic", lambda: now[0]):
+            acc = kguard.Accounts(cgroup_root=self.root, judge=lambda uid: None, local_only=True)
+            acc.tell([1000], [1001])
+            self.assertEqual(acc.refresh()[1], {1001})
+            now[0] += kguard.TOLD_TTL_S - 10
+            acc.tell([1000], [1001])                   # lo mismo otra vez: sigue vivo
+            now[0] += kguard.TOLD_TTL_S - 10
+            self.assertEqual(acc.refresh()[1], {1001})
+            now[0] += 20                               # ya sin noticias más de TOLD_TTL_S
+            admins_, nonadmins, changed = acc.refresh()
+        self.assertTrue(changed)
+        self.assertEqual((admins_, nonadmins, acc.told), ({}, set(), {}))
 
     def test_a_verdict_in_both_lists_is_admin(self):
         acc = kguard.Accounts(cgroup_root=self.root, judge=lambda uid: None, local_only=True)
@@ -334,6 +498,32 @@ class GuardToGate(unittest.TestCase):
         reply = json.loads(self._ask(k, req, peer=999))   # otro proceso de root: no; recibe solo el estado
         self.assertEqual(len(told), 1)
         self.assertEqual(reply["kcover_accounts"], {"admins": 1, "nonadmins": 1, "unknown": 1, "from_guard": 2})
+
+    def test_a_trickling_client_gets_a_total_deadline(self):
+        """Segunda pasada: el plazo es de la petición entera, no de cada trozo."""
+        import time as _t
+        k, told = self._keeper()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        stop = threading.Event()
+
+        def trickle():
+            while not stop.is_set():
+                try:
+                    b.send(b" ")
+                except OSError:
+                    return
+                stop.wait(0.1)
+        t = threading.Thread(target=trickle)
+        t.start()
+        self.addCleanup(lambda: (stop.set(), t.join(2)))
+        t0 = _t.monotonic()
+        with mock.patch.object(selfprotect, "REQUEST_DEADLINE_S", 0.5), \
+                mock.patch.object(selfprotect, "_peer_pid", lambda c: 999):
+            k._handle(a)
+        self.assertLess(_t.monotonic() - t0, 2.0)
+        self.assertEqual(told, [])
 
     def test_the_guard_state_fits_even_when_large(self):
         """Antes se leían 4 KiB: con cientos de pids escalados o de cuentas, la petición llegaba cortada."""
