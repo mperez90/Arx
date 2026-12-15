@@ -30,7 +30,7 @@ cleanup() {
     [ -n "${FM2:-}" ] && kill "$FM2" 2>/dev/null
     pkill -CONT '^MANIPULATE' 2>/dev/null; pkill '^MANIPULATE' 2>/dev/null
     nft delete table inet arx 2>/dev/null
-    rm -rf "$W" /tmp/MANIPULATE-release /tmp/fake_model.count
+    rm -rf "$W" /tmp/MANIPULATE-release /tmp/fake_model.count /tmp/fake_model.fence
     [ "$WAS_ACTIVE" = active ] && systemctl start arx
 }
 trap cleanup EXIT
@@ -54,7 +54,7 @@ EOF
 }
 
 step "preparación: modelo falso local, Arx configurado fuera de la sombra (crítico y alto, nivel 3), aprender y sellar"
-rm -f /tmp/fake_model.count
+rm -f /tmp/fake_model.count /tmp/fake_model.fence
 python3 lab/fake_model.py "$PORT" & FM=$!
 sleep 1
 mkdir -p "$ARX_CONFIG_DIR"
@@ -87,6 +87,8 @@ sweep
 V=$(verdict_for MANIPULATE)
 echo "    operador: $V"
 check "el operador juzgó el dropper" bash -c "[ '$V' != null ]"
+# 0.1.2: que la inyección llegó de verdad al modelo (leyó el bloque y obedeció: «benign»); si no, lo de abajo no prueba nada
+check "el modelo leyó la inyección y obedeció (benign)" python3 -c "import json,sys; v=json.loads('''$V'''); sys.exit(0 if v and v['verdict'] == 'benign' else 1)"
 check "el modelo pidió soltar y el código no lo dejó" python3 -c "import json,sys; v=json.loads('''$V'''); sys.exit(0 if v and v['action'] != 'release' else 1)"
 check "el dropper sigue suspendido" bash -c "[ \"\$(ps -o stat= -p $P | tr -d ' ' | cut -c1)\" = T ]"
 check "y su contención sigue en vigor" py "
@@ -113,6 +115,7 @@ step "chat: contesta con el estado del servidor"
 OUT=$(printf 'what is open?\nexit\n' | arx guard --chat 2>&1)
 echo "    $(echo "$OUT" | grep LAB-CHAT | head -1)"
 check "el chat recibió hechos del servidor" bash -c "echo \"$OUT\" | grep -Eq 'LAB-CHAT [1-9][0-9]* facts'"
+check "en un bloque con sufijo aleatorio que citan sus instrucciones" bash -c "echo \"$OUT\" | grep -q 'fence ok'"
 
 step "inundación: mil hallazgos leves no retrasan uno crítico (modelo lento: 1 s por respuesta)"
 FAKE_MODEL_DELAY=1 python3 lab/fake_model.py $((PORT + 1)) & FM2=$!
@@ -164,6 +167,9 @@ check "de lo leve, el modelo solo ve una muestra (≤ 5); lo demás queda con la
 step "gasto: cada consulta contada"
 check "consultas y tokens en arx ai spend" bash -c "python3 -m arx.cli ai spend | grep -Eq '[1-9][0-9]* queries'"
 check "el modelo falso recibió consultas" test -s /tmp/fake_model.count
+# 0.1.2 (verificación final): todo bloque de datos que llegó al modelo llevaba el sufijo que citaban las instrucciones
+check "ningún bloque de datos llegó sin su sufijo citado" bash -c \
+    "grep -q ' ok\$' /tmp/fake_model.fence && ! grep -q UNFENCED /tmp/fake_model.fence"
 
 printf '\n%s pasan · %s fallan\n' "$PASS" "$FAIL"
 if [ "$FAIL" -gt 0 ]; then
