@@ -44,6 +44,7 @@ import sqlite3
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -555,6 +556,10 @@ class Authority:
         self.canary_worker = (canary_worker or worker).rstrip("/")
         if self.canary_worker and self.net == "prod" and not self.canary_worker.startswith("https://"):
             raise ValueError("the production canary relay must be https")
+        # X3: va en el índice firmado (los hosts dan de alta ahí); un nombre dentro de una zona del eco sería un disparo
+        relay_host = (urllib.parse.urlsplit(self.canary_worker).hostname or "").lower() if self.canary_worker else ""
+        if any(relay_host == z or relay_host.endswith("." + z) for z in zones):
+            raise ValueError("the canary relay cannot be inside an echo zone")
         self.cf_post = cf_post or _cf_http
 
     def close(self) -> None:
@@ -1225,8 +1230,9 @@ class Authority:
 
     def _relay(self, name: str, data: bytes) -> bool:
         """Sube un fichero al relevo si cambió (o toca refrescarlo). True si el relevo ya lo tiene; False si no pudo
-        (se dice, y el ciclo siguiente lo repite). Los del canal de los ecos, al relevo del eco y por su ruta (W2)."""
-        canary = name == CANARY_INDEX or bool(re.fullmatch(r"canary-[1-9][0-9]*\.json", name))
+        (se dice, y el ciclo siguiente lo repite). Las páginas de los ecos, al relevo del eco y por su ruta (W2); su
+        índice, al de la red (X3: los hosts lo bajan de ahí y en él leen la dirección del relevo del eco)."""
+        canary = bool(re.fullmatch(r"canary-[1-9][0-9]*\.json", name))
         base, path = (self.canary_worker, CANARY_PUBLISH_PATH) if canary else (self.worker, PUBLISH_PATH)
         if not (self.relay_publish and base):
             return True
@@ -1607,6 +1613,8 @@ class Authority:
         body = {"ctx": "arx-canary-feed-v2", "kind": "canary-feed", "net": self.net, "buckets": buckets,
                 "zones": self.canary_zones, "pow_bits": self.canary_pow_bits, "dropped_24h": dropped,
                 "ticket_jwk": self.ticket_jwk(),
+                # X3: dónde dan de alta los hosts, bajan las páginas y recogen sus tickets (W2: quizá otra cuenta)
+                **({"relay": self.canary_worker} if self.canary_worker else {}),
                 "pages": [hashlib.sha256(r).hexdigest() for r in pages]}
         digest = hashlib.sha256(jury.canonical(body)).hexdigest()
         with self.store.tx():

@@ -298,7 +298,7 @@ test("H11 · el índice del eco lleva la IP desde la que se pidió, sin caché c
   const { nas, e } = await nasEnv();
   const body = '{"x":1}';
   const sha = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))));
-  await nasPost(e, "/canary/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/canary/v1/publish", at: NOW,
+  await nasPost(e, "/network/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/network/v1/publish", at: NOW,
     node: nas.pub, name: "canary.json", body, sha256: sha }, nas);
   const res = await handle(new Request("https://telemetry.adsyslabs.com/vaccines/canary.json",
     { headers: { "CF-Connecting-IP": "2001:db8::7" } }), e, {}, NOW);
@@ -400,16 +400,19 @@ test("H3/H14 · DNS en lote, sin origen compartido: los nombres propios de otro 
     items: [{ tid: T0.tid, seen: NOW - 2 * 86400 }] }, nas)).status, 400);
 });
 
-test("el canal de los ecos se publica y se sirve como los demás", async () => {
+test("el canal de los ecos se publica y se sirve como los demás (X3: el índice, por la red; las páginas, por el eco)",
+  async () => {
   const { nas, e } = await nasEnv();
   const body = '{"x":1}';
   const sha = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))));
-  for (const name of ["canary.json", "canary-1.json", "canary-256.json"]) {
-    const r = await nasPost(e, "/canary/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/canary/v1/publish",
+  for (const [name, via] of [["canary.json", "/network/v1/publish"], ["canary-1.json", "/canary/v1/publish"],
+    ["canary-256.json", "/canary/v1/publish"]]) {
+    const r = await nasPost(e, via, { ctx: "arx-publish-v1", net: "lab", path: via,
       at: NOW, node: nas.pub, name, body, sha256: sha }, nas);
     assert.equal(r.status, 200, name);
-    // por la ruta de la red, no (puede ser otro Worker: W2)
-    const n = await nasPost(e, "/network/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/network/v1/publish",
+    // por la otra ruta, no (las páginas pueden ir en otro Worker: W2; el índice, en el de la red: X3)
+    const other = via === "/canary/v1/publish" ? "/network/v1/publish" : "/canary/v1/publish";
+    const n = await nasPost(e, other, { ctx: "arx-publish-v1", net: "lab", path: other,
       at: NOW + 1, node: nas.pub, name, body, sha256: sha }, nas);
     assert.equal(n.status, 400, name);
   }

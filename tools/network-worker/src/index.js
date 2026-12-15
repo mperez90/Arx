@@ -410,10 +410,10 @@ const publishedMemo = new WeakMap();
 
 async function publish({ env, now, e }) {
   const o = e.obj;
-  // los ficheros del canal de los ecos van por /canary/v1/publish (puede ser otro Worker: condición W2); los de la red,
-  // por aquí
-  const canaryFile = typeof o.name === "string" && /^canary(?:-[0-9]+)?\.json$/.test(o.name);
-  if (!isPublished(o.name) || canaryFile !== (e.obj.path === "/canary/v1/publish")) throw bad("name");
+  // las páginas del canal de los ecos van por /canary/v1/publish (puede ser otro Worker: condición W2); su índice y lo
+  // de la red, por aquí (X3: los hosts bajan el índice del relevo de la red y en él leen el del eco)
+  const canaryPage = typeof o.name === "string" && /^canary-[0-9]+\.json$/.test(o.name);
+  if (!isPublished(o.name) || canaryPage !== (e.obj.path === "/canary/v1/publish")) throw bad("name");
   if (typeof o.body !== "string" || !HEX64.test(o.sha256 || "")) throw bad("payload");
   const bytes = new TextEncoder().encode(o.body);
   if (bytes.length > MAX_PUBLISHED) throw new HttpError(413, { error: "too large" });

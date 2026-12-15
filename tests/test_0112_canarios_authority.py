@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -54,7 +55,8 @@ class Relay:
                                "more": False, "drops": self.drops}).encode()
         if path in ("/network/v1/publish", "/canary/v1/publish"):
             assert payload["path"] == path
-            assert payload["name"].startswith("canary") == (path == "/canary/v1/publish")
+            # X3: el índice de los ecos, por la red; sus páginas, por el relevo del eco (W2)
+            assert bool(re.fullmatch(r"canary-[0-9]+\.json", payload["name"])) == (path == "/canary/v1/publish")
             self.published[payload["name"]] = payload["body"].encode()
             return json.dumps({"ok": True}).encode()
         if path == "/canary/v1/tickets":
@@ -209,6 +211,15 @@ class World(unittest.TestCase):
         page = json.loads(self.relay.published["canary-1.json"])
         self.assertEqual(page["drops"], [{"pubid": "c" * 64, "day": int(self.t // 86400), "n": 5},
                                          {"pubid": "d" * 64, "day": int(self.t // 86400), "n": 4}])
+
+    def test_x3_the_relay_goes_in_the_signed_index(self):
+        """X3: el índice firmado dice dónde está el relevo del eco (quizá otro Worker, en otra cuenta: W2); el índice va
+        por el relevo de la red y las páginas por el del eco. Un relevo dentro de una zona del eco no se acepta."""
+        self.auth.cycle()
+        idx = consensus.unseal(json.loads(self.relay.published["canary.json"])["canary"], NAS_PUB)
+        self.assertEqual(idx["relay"], "https://relay.test")
+        with self.assertRaises(ValueError):
+            self.make(canary_worker="https://relay." + ZONE)
 
     def test_no_zone_no_canary_channel(self):
         a = self.make(canary_zone=[])
