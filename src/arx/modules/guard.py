@@ -1527,6 +1527,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings.append(remind)
     findings += _quietly(response.protected_notices, []) or []   # 0.1.2 (O3): un demonio protegido modificado
     _quietly(response.note_inbound_peers, 0)   # 0.1.2 (S6): quién ya completó conexiones con el servidor
+    _quietly(lambda: response.sync_public_ports(cfg), False)   # 0.1.2 · lim-red (L2-9): lo público pasa un escaneo
     # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
     scopes = {"files", *(["suid"] if include_suid else [])} if full and drift is not None else set()
     if any(str(f.get("fp_key", "")).startswith("integrity|overflow|") for f in findings):

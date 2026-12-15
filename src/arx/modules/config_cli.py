@@ -62,6 +62,11 @@ def _schema() -> dict[str, dict]:
         # llega de ellas solo se avisa. Añadir afloja: pide tu cuenta
         "load_balancers": {"type": "cidrs", "default": [], "harden": [],
                            "doc": tr("load balancer or proxy networks: a scan from them is only reported (comma-separated CIDRs)")},
+        # 0.1.2 · lim-red (L2-9): puertos públicos; lo nuevo hacia ellos pasa aunque su origen esté en el set de un
+        # escaneo (solo SYN, falsificable). Añadir afloja: pide tu cuenta
+        "public_ports": {"type": "ports", "default": [], "harden": [],
+                         "doc": tr("public ports: a scan (forgeable SYNs) never cuts new connections to them "
+                                   "(comma-separated; the ones many networks reach are found by themselves)")},
         "ransomware.kernel_brake": {"type": "choice", "choices": ["auto", "off"], "default": "auto", "harden": ["auto"],
                                     "doc": tr("the kernel brake that denies an encryptor any write (bpf-lsm)")},
         "ransomware.canaries": {"type": "bool", "default": True, "harden": [True],
@@ -256,6 +261,13 @@ def parse(spec: dict, raw: str):
             except ValueError:
                 raise ValueError(tr("{p} is not a network (CIDR)", p=part)) from None
         return out
+    if t == "ports":
+        out = []
+        for part in [p.strip() for p in v.split(",") if p.strip()]:
+            if not part.isdigit() or not 0 < int(part) < 65536:
+                raise ValueError(tr("{p} is not a port (1-65535)", p=part))
+            out.append(int(part))
+        return sorted(set(out))
     if t == "paths":
         out = [p.strip() for p in v.split(",") if p.strip()]
         bad = [p for p in out if not p.startswith("/")]

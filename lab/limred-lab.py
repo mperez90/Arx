@@ -181,7 +181,68 @@ def _first_rule(listing: str, chain: str) -> str:
     return ""
 
 
-PARTS_ALL = {"ownmark": part_ownmark}
+# ── L2-9: un escaneo (solo SYN) no deja sin la web a quien es de verdad ─────────────────────────────────────────
+def _host_server(port: int) -> subprocess.Popen:
+    code = ("import socket\n"
+            f"s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('10.77.0.1',{port}));"
+            "s.listen(64)\n"
+            "while True:\n c,_=s.accept();c.sendall(b'hola\\n');c.close()\n")
+    p = subprocess.Popen([sys.executable, "-c", code])
+    time.sleep(0.4)
+    return p
+
+
+def _peer_connects(port: int) -> bool:
+    code = (f"import socket\ns=socket.create_connection(('10.77.0.1',{port}),timeout=2)\n"
+            "print('OK' if s.recv(8).startswith(b'hola') else 'NO')\n")
+    r = subprocess.run(["ip", "netns", "exec", "lrpeer", sys.executable, "-c", code], capture_output=True, text=True,
+                       timeout=15)
+    return r.stdout.strip() == "OK"
+
+
+def part_scanpass() -> None:
+    from arx.modules import response
+    print("── scanpass (L2-9)")
+    sh("nft delete table inet arx")
+    netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
+    servers = [_host_server(8080), _host_server(2222)]
+    peer_srv = serve_in("lrpeer", "10.77.0.2", 8443)
+    try:
+        check("el set de escaneo se monta (con pub_ports)", response._nft_setup_scan())
+        check("los puertos públicos llegan al núcleo", response.sync_public_ports({"public_ports": [8080]}))
+        r = response._nft_put("scan_block4", "10.77.0.2", 60)
+        check("la IP del «escáner» entra en el set", r.returncode == 0, r.stderr)
+        check("desde esa IP, lo nuevo hacia un puerto público (8080) pasa: el visitante real sigue entrando",
+              _peer_connects(8080))
+        check("desde esa IP, lo nuevo hacia un puerto no público (2222) se corta", not _peer_connects(2222))
+        check("las respuestas a lo que inicia el host hacia esa IP pasan", try_connect("10.77.0.2", 8443))
+        # migración: las reglas de antes (sin pub_ports) se cambian por las nuevas, por su handle
+        sh("nft delete table inet arx")
+        response._nft_setup()
+        sh("nft add set inet arx scan_block4 '{ type ipv4_addr; flags timeout; }'")
+        sh("nft add set inet arx scan_block6 '{ type ipv6_addr; flags timeout; }'")
+        for chain in ("input", "forward"):   # las reglas de la 0.1.2 antes de lim-red
+            for fam, sset in (("ip", "scan_block4"), ("ip6", "scan_block6")):
+                subprocess.run(["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "tcp", "flags",
+                                "&", "(", "syn", "|", "ack", ")", "==", "syn", "ct", "state", "new", "drop"])
+                subprocess.run(["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta",
+                                "l4proto", "!=", "tcp", "ct", "state", "new", "drop"])
+        response._struct_cache.clear() if hasattr(response, "_struct_cache") and \
+            isinstance(response._struct_cache, dict) else None
+        response._nft_setup_scan()
+        listing = sh("nft list table inet arx").stdout
+        old = [ln for ln in listing.splitlines() if "@scan_block" in ln and "tcp flags" in ln]
+        check("las reglas de escaneo de antes se cambian (4, todas con pub_ports, sin duplicados)",
+              len(old) == 4 and all("@pub_ports" in ln for ln in old), "\n".join(old))
+    finally:
+        for p in servers + [peer_srv]:
+            p.kill()
+        sh("ip netns del lrpeer")
+        sh("ip link del lrv0")
+        sh("nft delete table inet arx")
+
+
+PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass}
 
 
 def main() -> int:

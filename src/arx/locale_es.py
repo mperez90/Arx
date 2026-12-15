@@ -8003,4 +8003,10 @@ ES = {
         "su IP {origin} no se bloquea: ese origen no está probado (utmp lo puede escribir cualquier usuario local; ni sshd ni el núcleo confirman una sesión desde ahí)",
     "channel to {ip}:{port} cut only for the account {user} ({why}; the rest of the host and Arx keep it)":
         "canal hacia {ip}:{port} cortado solo para la cuenta {user} ({why}; el resto del host y Arx lo conservan)",
+    "IP {ip}: new connections from it to ports that are not public dropped in nftables for {n} min (a scan is made of SYNs anyone can forge: its public services, replies to this server's own traffic and connections already open are never cut)":
+        "IP {ip}: sus conexiones nuevas a puertos que no son públicos, cortadas en nftables durante {n} min (un escaneo son SYN que cualquiera puede falsificar: sus servicios públicos, las respuestas al tráfico de este servidor y las conexiones ya abiertas nunca se cortan)",
+    "public ports: a scan (forgeable SYNs) never cuts new connections to them (comma-separated; the ones many networks reach are found by themselves)":
+        "puertos públicos: un escaneo (SYN falsificables) nunca corta las conexiones nuevas hacia ellos (separados por comas; los que alcanzan muchas redes se descubren solos)",
+    "{p} is not a port (1-65535)":
+        "{p} no es un puerto (1-65535)",
 }

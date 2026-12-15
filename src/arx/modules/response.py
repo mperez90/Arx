@@ -1550,6 +1550,78 @@ def _long_peer(e: dict) -> bool:
     return int(e.get("sweeps") or 0) >= 2 and float(e.get("last") or 0) - float(e.get("first") or 0) >= HANDSHAKE_BEFORE_S
 
 
+# 0.1.2 · lim-red (L2-9): los puertos PÚBLICOS del host, los que reciben conexiones completadas (un SYN falsificado no
+# completa ninguna) desde redes distintas de Internet. Un escaneo, que solo tiene SYN, no corta lo nuevo hacia ellos: si
+# alguien falsifica la IP de un visitante de la web, el visitante sigue entrando; el escáner no puede seguir mapeando lo
+# que no es público. Por redes (/24, /48) y no por direcciones: mil IP de una misma red no lo hacen público.
+PUBLIC_MIN_NETS, PUBLIC_KEEP_S, PUBLIC_PORTS_MAX, PUBLIC_NETS_MAX = 3, 7 * 24 * 3600, 128, 64
+_public: dict[int, dict[str, float]] = {}   # puerto → {red: última vez}
+
+
+def _public_net(ip) -> str | None:
+    c = selfnet.canon(ip)
+    if c is None:
+        return None
+    a = ipaddress.ip_address(c)
+    if not a.is_global:
+        return None   # lo interno no hace público un puerto (una base de datos de la red privada)
+    return str(ipaddress.ip_network(f"{c}/{24 if a.version == 4 else 48}", strict=False))
+
+
+def _note_public(port: int, ip, now: float) -> None:
+    net = _public_net(ip)
+    if net is None or not isinstance(port, int) or not 0 < port < 65536:
+        return
+    nets = _public.get(port)
+    if nets is None:
+        if len(_public) >= PUBLIC_PORTS_MAX:
+            return
+        nets = _public[port] = {}
+    if net in nets or len(nets) < PUBLIC_NETS_MAX:
+        nets[net] = now
+
+
+def public_ports(cfg: dict | None = None, now: float | None = None) -> list[int]:
+    """Los puertos públicos: los configurados (`public_ports`) y los que recibieron conexiones completadas desde al
+    menos PUBLIC_MIN_NETS redes de Internet en la última semana."""
+    now = time.time() if now is None else now
+    out = set()
+    for p in ((cfg or {}).get("public_ports") or [])[:256] if isinstance((cfg or {}).get("public_ports"), list) else []:
+        try:
+            p = int(p)
+        except (TypeError, ValueError):
+            continue
+        if 0 < p < 65536:
+            out.add(p)
+    for port, nets in list(_public.items()):
+        if sum(1 for t in nets.values() if now - float(t) <= PUBLIC_KEEP_S) >= PUBLIC_MIN_NETS:
+            out.add(port)
+    return sorted(out)
+
+
+_public_synced = {"ports": None, "epoch": None}
+
+
+def sync_public_ports(cfg: dict | None = None) -> bool:
+    """Lleva `public_ports` al set del núcleo (solo si cambió o la tabla se recreó). Solo donde ya existe el set de
+    escaneo: no crea nada en un host que nunca frenó un escaneo."""
+    ports = public_ports(cfg)
+    if _public_synced["ports"] == ports and _public_synced["epoch"] == _tracking["epoch"]:
+        return True
+    listing = _table_listing()
+    if not listing or "set pub_ports " not in listing:
+        return False
+    script = "flush set inet arx pub_ports\n" + \
+        (f"add element inet arx pub_ports {{ {', '.join(str(p) for p in ports)} }}\n" if ports else "")
+    try:
+        r = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if r.returncode == 0:
+        _public_synced.update(ports=ports, epoch=_tracking["epoch"])
+    return r.returncode == 0
+
+
 def note_inbound_peers(now: float | None = None) -> int:
     """Anota las IP con conexiones entrantes ya completadas a un puerto en escucha (la primera vez que se ven)."""
     now = time.time() if now is None else now
@@ -1564,6 +1636,7 @@ def note_inbound_peers(now: float | None = None) -> int:
     seen = set()
     for c in conns:
         if c.get("state") in _COMPLETED and c.get("local_port") in listening:
+            _note_public(c.get("local_port"), c.get("remote_ip"), now)   # L2-9
             key = _inbound_key(c.get("remote_ip"))
             if not key or key in seen:
                 continue
@@ -6747,11 +6820,28 @@ def _nft_setup_scan() -> bool:
                   "}"],
                  ["nft", "add", "set", "inet", "arx", "scan_block6", "{", "type", "ipv6_addr;", "flags", "timeout;",
                   "}"]]
+    if "set pub_ports " not in listing:   # 0.1.2 · lim-red (L2-9): lo nuevo hacia lo público pasa
+        cmds.append(["nft", "add", "set", "inet", "arx", "pub_ports", "{", "type", "inet_service;", "}"])
+        _public_synced.update(ports=None)
     for chain in ("input", "forward"):
-        if "@scan_block4" not in _nft_chain(listing, chain):
+        text = _nft_chain(listing, chain)
+        if "@scan_block4" in text and "@pub_ports" not in text:
+            # las reglas de antes (sin el paso a lo público), fuera por su handle
+            try:
+                handled = subprocess.run(["nft", "-a", "-t", "list", "chain", "inet", "arx", chain],
+                                         capture_output=True, text=True, timeout=15).stdout or ""
+            except (OSError, subprocess.TimeoutExpired):
+                handled = ""
+            for line in (handled or listing).splitlines():
+                m = re.search(r"# handle (\d+)\s*$", line)
+                if m and "@scan_block" in line:
+                    cmds.append(["nft", "delete", "rule", "inet", "arx", chain, "handle", m.group(1)])
+            text = ""
+        if "@scan_block4" not in text:
             for fam, sset in (("ip", "scan_block4"), ("ip6", "scan_block6")):
-                cmds += [["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "tcp", "flags", "&",
-                          "(", "syn", "|", "ack", ")", "==", "syn", "ct", "state", "new", "drop"],
+                cmds += [["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "tcp", "dport", "!=",
+                          "@pub_ports", "tcp", "flags", "&", "(", "syn", "|", "ack", ")", "==", "syn", "ct", "state",
+                          "new", "drop"],
                          ["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta", "l4proto",
                           "!=", "tcp", "ct", "state", "new", "drop"]]
     return _run_nft_cmds(cmds)
@@ -6773,9 +6863,9 @@ def _scan_block(finding: dict, ip: str, fam: int, ttl_min: int) -> tuple[str, di
         return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
     revert = {"tool": "nft_scan", "ip": ip}
     register_block(finding, revert, ttl_min=ttl_min)
-    return tr("IP {ip}: new connections from it dropped in nftables for {n} min (a scan is made of SYNs anyone can "
-              "forge: replies to this server's own traffic and connections already open are never cut)",
-              ip=ip, n=ttl_min), revert
+    return tr("IP {ip}: new connections from it to ports that are not public dropped in nftables for {n} min (a scan "
+              "is made of SYNs anyone can forge: its public services, replies to this server's own traffic and "
+              "connections already open are never cut)", ip=ip, n=ttl_min), revert
 
 
 def _nft_setup_confine() -> bool:
@@ -7939,7 +8029,10 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         # contraseñas en 20 s), así que esa se sigue bloqueando.
         # Necesita nftables (ufw no limita por IP de origen); sin nft, se informa y se
         # cae a bloqueo honesto en vez de fingir un estrangulamiento que no existe.
-        if kind == "port_scan" and (cfg or {}).get("ip_response") == "tarpit":
+        # 0.1.2 · lim-red (L2-9): un escaneo solo tiene SYN; el tarpit también frenaba (2 conexiones/s) a un visitante
+        # real cuya IP alguien falsificó. Va al set de escaneo, que deja pasar lo nuevo hacia los puertos públicos: más
+        # suave que el tarpit para quien es de verdad y más duro para el escáner en lo que no es público.
+        if kind == "port_scan" and (cfg or {}).get("ip_response") == "tarpit" and not syn_only(finding):
             if _nft_available():
                 if not _nft_setup():
                     return tr("nftables present but the arx table could not be prepared"), None
