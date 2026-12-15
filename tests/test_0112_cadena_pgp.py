@@ -237,6 +237,7 @@ class AgainstGnuPG(unittest.TestCase):
         with self.assertRaises(pgp.PGPError):
             pgp.strip_revoked(pgp.dearmor(old.armored()))
 
+    @unittest.skipUnless(ck.have("git"), "hace falta git (las imágenes EL de test-el no lo traen)")
     def test_retired_keys_must_be_fingerprints_that_were_once_published(self):
         """S-N3: retired-keys.txt lo lee el servicio como root para quitar llaves de la base de rpm. La CI exige que cada
         línea sea una huella de 40 hex que estuvo alguna vez en packaging/arx-archive-keyring.asc (historia de git)."""
