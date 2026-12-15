@@ -467,6 +467,63 @@ class OverlayInRun(Base):
         self.assertEqual(list((self.d / "run" / "overlay").iterdir()), [])
 
 
+class RunOverlayWhitelist(Base):
+    """Verificación final N2 (poc24): una copia plantada en /run/arx/overlay para un fichero estricto (accounts.json)
+    la leía la CLI, la adoptaba el servicio y el propio Arx la escribía en el disco."""
+    def setUp(self):
+        super().setUp()
+        os.environ["ARX_RUN_DIR"] = str(self.d / "run")
+        self.addCleanup(os.environ.pop, "ARX_RUN_DIR", None)
+        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        config._run_seen.clear()
+        config.take_run_rejected()
+        self.addCleanup(config.take_run_rejected)   # lo descartado aquí no es de otras pruebas
+
+    def plant(self, path, data):
+        f = config._run_file(str(path))
+        f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sig = config._file_sig(path)
+        f.write_bytes(json.dumps({"path": str(path), "sig": list(sig) if sig else None}).encode() + b"\n"
+                      + json.dumps(data).encode())
+        config._run_seen.clear()
+        return f
+
+    def test_n2_a_planted_copy_of_a_strict_file_is_never_read_adopted_nor_written(self):
+        p = config.config_dir() / "accounts.json"
+        config.write_json(p, {"accounts": {"ana": {"role": "superadmin", "pw": "h", "status": "active"}}})
+        f = self.plant(p, {"accounts": {"ana": {"role": "superadmin"}, "mallory": {"role": "superadmin"}}})
+        self.assertEqual(sorted(config.read_json(p)["accounts"]), ["ana"])      # la CLI no la lee
+        config.degrade_when_unwritable(True)                                      # arranca el servicio
+        self.assertEqual(sorted(config.read_json(p)["accounts"]), ["ana"])
+        config.flush_overlays()
+        with open(p) as fh:
+            self.assertEqual(sorted(json.load(fh)["accounts"]), ["ana"])        # ni la escribe
+        self.assertFalse(f.exists())                                              # se descarta
+        got = [e for e in config.take_run_rejected() if e["path"] == str(p)]
+        self.assertEqual(len(got), 1)                                             # y se avisa
+        vitals.reset()
+        config._run_rejected.append(got[0])
+        vitals.check_state()
+        kinds = [x["kind"] for x in vitals.take_findings()]
+        self.assertIn("run_overlay_refused", kinds)
+
+    def test_n2_logchain_state_or_an_unknown_state_file_is_refused_too(self):
+        for name in ("logchain-state.json", "baseline.json", "upgrade-permit.json"):
+            p = config.state_dir() / name
+            config.write_json(p, {"x": 1})
+            self.plant(p, {"x": 2})
+        config.degrade_when_unwritable(True)
+        for name in ("logchain-state.json", "baseline.json", "upgrade-permit.json"):
+            self.assertEqual(config.read_json(config.state_dir() / name), {"x": 1})
+
+    def test_n2_a_soft_state_file_still_comes_back(self):
+        p = config.state_dir() / "findings.json"
+        config.write_json(p, {"a": 1})
+        self.plant(p, {"a": 2})
+        config.degrade_when_unwritable(True)
+        self.assertEqual(config.read_json(p), {"a": 2})
+
+
 class AccountLockIntent(Base):
     def setUp(self):
         super().setUp()

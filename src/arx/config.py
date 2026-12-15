@@ -516,6 +516,48 @@ def _overlaid(path: Path):
 # root): el servicio la recupera al volver a arrancar y la CLI la lee. Lo que la capa protege y sobrevive a un reinicio
 # (el bloqueo de una cuenta) no depende de esto: se escribe en disco antes de actuar (response.lock_account).
 RUN_OVERLAY_MAX_BYTES = 16 << 20   # /run es pequeño (un 10 % de la RAM): lo que no quepa se queda solo en memoria
+# Verificación final N2: solo estos ficheros (`soft`, del directorio de estado) tienen copia en /run, y solo de ellos se
+# lee o se adopta una. Una copia de otro (accounts.json, config, secretos, la cadena del registro, un permiso, la línea
+# base…) no la escribió Arx: se descarta y se avisa. Un `soft` nuevo del directorio de estado que no esté aquí sigue
+# en memoria, sin copia en /run (se degrada, no se abre nada).
+RUN_OVERLAY_NAMES = frozenset({
+    "findings.json", "active_blocks.json", "net_strikes.json", "pending_tier2.json", "tier1_actions.json",
+    "own-identity-writes.json", "block-decisions.json", "ssh-peers.json", "watch.json", "guard_mode.json",
+    "ai_notices.json", "ai_health_notice.json", "daily_report.json", "llm_usage.json", "learn-auto.json",
+    "maturation-hwm.json", "export.json", "export_prom.json", "authsvc-cursors.json", "authsvc-origins.json",
+    "authsvc-pg.json", "integrity_bursts.json", "canaries.json", "crowdsec.json", "exfil.json",
+    "gate_files_cursor.json", "intel.json", "verdict_stats.json", "audit-deferred.json", "rpm-ops.json",
+    "profiles.json", "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
+    "audit-tail.json", "cfg-writers.json", "sensor_cursors.json", "tamper-journald.json", "trust.json",
+    "webroots.json", "witness_state.json", "deferred-alerts.json", "notify_status.json", "telemetry.json",
+})
+RUN_OVERLAY_PREFIXES = ("sensor-window-", "tier1_actions-")
+_run_rejected: list[dict] = []   # copias de /run descartadas (las recoge vitals y las avisa)
+
+
+def _run_allowed(key: str) -> bool:
+    p = Path(key)
+    name = p.name
+    if not (name in RUN_OVERLAY_NAMES or (name.startswith(RUN_OVERLAY_PREFIXES) and name.endswith(".json"))):
+        return False
+    try:
+        return p.parent.resolve() == state_dir().resolve()
+    except (OSError, SystemExit):
+        return False
+
+
+def _run_reject(f: Path, key: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(f)
+    with _events_lock:
+        if len(_run_rejected) < 32:
+            _run_rejected.append({"path": key, "at": time.time()})
+
+
+def take_run_rejected() -> list[dict]:
+    with _events_lock:
+        out, _run_rejected[:] = list(_run_rejected), []
+    return out
 
 
 def run_dir() -> Path | None:
@@ -544,7 +586,7 @@ def _run_file(key: str) -> Path | None:
 
 def _run_mirror(key: str, raw: bytes, sig: tuple | None) -> None:
     f = _run_file(key)
-    if f is None or len(raw) > RUN_OVERLAY_MAX_BYTES:
+    if f is None or len(raw) > RUN_OVERLAY_MAX_BYTES or not _run_allowed(key):
         return
     try:
         f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -608,6 +650,8 @@ def _run_has_overlays() -> bool:
 
 def _run_overlaid(path: Path) -> bytes | None:
     """La copia en /run de lo que el servicio no pudo escribir en `path`, si el fichero sigue siendo el de entonces."""
+    if not _run_allowed(str(path)):
+        return None   # N2: de un fichero que no está en la lista no se lee nunca una copia de /run
     f = _run_file(str(path))
     got = _run_read(f) if f is not None else None
     if got is None or got[0] != str(path):
@@ -633,6 +677,9 @@ def adopt_run_overlays() -> int:
         if got is None:
             continue
         key, sig, raw = got
+        if not _run_allowed(key) or f.name != _run_file(key).name:
+            _run_reject(f, key)   # N2: no la dejó Arx (otra ruta, o un nombre que no corresponde): fuera, y se avisa
+            continue
         if sig != _file_sig(Path(key)) or key in _overlay:
             if key not in _overlay:
                 with contextlib.suppress(OSError):

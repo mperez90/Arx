@@ -477,6 +477,12 @@ def check_state() -> None:
             dirs[str(d)] = d
         except (OSError, SystemExit):
             continue
+    for ev in config.take_run_rejected():   # N2: una copia en /run/arx/overlay que Arx no dejó
+        _queue({"sev": "high", "kind": "run_overlay_refused", "item": ev.get("path"),
+                "detail": tr("a copy of {path} in /run/arx/overlay was not left there by Arx (only its memory-only "
+                             "state files go there): discarded without reading it", path=ev.get("path")),
+                "why": tr("only root can write there: someone with root tried to slip a file past Arx"),
+                "target": {"path": ev.get("path")}, "fp_key": f"run_overlay_refused|{ev.get('path')}|{ev.get('at')}"})
     events = config.take_corrupt_events() + config.take_corrupt_markers()
     for d in dirs.values():   # lo que nadie avisó (un proceso que murió antes, un marcador que no se pudo escribir)
         try:

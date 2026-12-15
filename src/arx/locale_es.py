@@ -7311,4 +7311,8 @@ ES = {
         'no se pudieron cargar las reglas de audit de Arx ({error}): las escrituras en ficheros de identidad, los cebos, las lecturas negadas y la autoría no se ven hasta que carguen; Arx lo reintenta cada {m} min',
     "auditctl hanging or failing leaves auditd without Arx's rules while everything else looks fine":
         'un auditctl colgado o que falla deja auditd sin las reglas de Arx mientras todo lo demás parece en orden',
+    'a copy of {path} in /run/arx/overlay was not left there by Arx (only its memory-only state files go there): discarded without reading it':
+        'una copia de {path} en /run/arx/overlay no la dejó Arx (ahí solo van sus ficheros de estado que esperan en memoria): descartada sin leerla',
+    'only root can write there: someone with root tried to slip a file past Arx':
+        'ahí solo escribe root: alguien con root intentó colar un fichero a Arx',
 }
