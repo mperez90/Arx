@@ -7996,4 +7996,11 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · lim-varios
+    "too many AI queries are in flight at once ({n}); this one did not go out":
+        "hay demasiadas consultas a la IA en vuelo a la vez ({n}); esta no salió",
+    "the AI spending account is locked by another Arx process; this query did not go out":
+        "la cuenta de gasto de la IA la tiene otro proceso de Arx; esta consulta no salió",
+    "this AI query could not be written to the spending account (is the disk full?), so it did not go out: every query is counted before it leaves":
+        "esta consulta a la IA no se pudo apuntar en la cuenta de gasto (¿disco lleno?), así que no salió: toda consulta se cuenta antes de salir",
 }

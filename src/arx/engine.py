@@ -527,20 +527,22 @@ class Engine:
                 return hit
         return self.cfg.get("providers", {}).get(prov)
 
-    def _budget_check(self) -> None:
-        """02-H1: reserva (atómicamente) una llamada del tope duro de hoy; si no cabe, BudgetExhausted (y se dice una
-        vez al día por tramo)."""
+    def _budget_check(self, model: str | None = None, payload: dict | None = None) -> None:
+        """02-H1: reserva (atómicamente, entre hilos y entre procesos: L4-2) una llamada del tope duro de hoy, con lo
+        más que puede costar; si no cabe, BudgetExhausted (y se dice una vez al día por tramo)."""
         from arx.ai import usage
-        st = usage.reserve(self.cfg, self.budget_role)
+        tokens, usd = usage.estimate(payload or {}, model or "", self.cfg, self.max_tokens)
+        st = usage.reserve(self.cfg, self.budget_role, est_tokens=tokens, est_usd=usd, model=model)
         if not st["allowed"]:
-            _note_exhausted(st, self.budget_role)
+            if st.get("dim") not in usage.TRANSIENT_DIMS:   # lo pasajero no es «tope agotado»: no se registra como tal
+                _note_exhausted(st, self.budget_role)
             raise BudgetExhausted(usage.hard_text(st))
 
     def _post_counted(self, prov: str, model: str, url: str, headers: dict, payload: dict) -> dict:
         """La ÚNICA salida hacia un proveedor (02-H1): antes, el tope duro; después, la cuenta compartida (`ai.usage`),
         la cuente o no quien llama. `on_usage` es solo un observador más."""
         from arx.ai import health, usage   # B106: lo que el proveedor contestó de verdad, para el doctor y el estado
-        self._budget_check()
+        self._budget_check(model, payload)
         try:
             try:
                 resp = self._post(url, headers, payload)
