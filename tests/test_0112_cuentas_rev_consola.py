@@ -192,5 +192,58 @@ class S12_ANameFromOutsideMeansTls(TheScreen):
         self.assertTrue(raw.get("proxy_host"))
 
 
+class SN8_AFullTableSaysWait(_Auth):
+    """Verificación S-N8: la tabla global de desafíos desalojaba a los demás; con muchas /64 (una /48 es gratis) se
+    tumbaba la entrada con passkey. Y el código de alta moría tras 5 fallos desde cualquier dirección."""
+
+    def test_with_the_table_full_a_new_one_waits_and_nobody_is_evicted(self):
+        with mock.patch.object(cauth, "MAX_CHALLENGES", 3):
+            for i in range(3):
+                self.assertIsNotNone(self.a._challenge("get", f"2001:db8:{i}::/64"))
+            before = dict(self.a._challenges)
+            self.assertIsNone(self.a._challenge("get", "2001:db8:99::/64"))
+            self.assertEqual(self.a._challenges, before)
+
+    def test_begin_says_wait(self):
+        key = FakeAuthenticator()
+        code = self.a.enroll_code()
+        made = key.create(self.a.enroll_begin(code, "192.0.2.1", RP)["challenge"])
+        self.assertIsInstance(self.a.enroll_finish(code, made, "192.0.2.1", "", {ORIGIN}, RP), tuple)
+        with mock.patch.object(self.a, "_challenge", lambda *a, **k: None):
+            self.assertEqual(self.a.begin("192.0.2.7", RP), "wait")
+
+    def test_wrong_enrollment_codes_count_per_address(self):
+        code = self.a.enroll_code()
+        for _ in range(6):
+            self.a.enroll_begin("AAAA-BBBB-CCCC-DDDD", "198.51.100.9", RP)
+            self.now += 120                                   # pasada la espera de esa dirección
+        self.assertIsInstance(self.a.enroll_begin(code, "192.0.2.1", RP), dict, "el código sigue valiendo para otra")
+
+
+class SN7_BehindTlsNothingIsLocal(TheScreen):
+    """Verificación S-N7: un proxy que reescribe Host a 127.0.0.1 y no añade X-Forwarded-For (nginx por defecto) pasaba
+    por «túnel local»: todos compartían «127.0.0.1», fuera del freno global, cookie sin Secure y sesión de 7 días."""
+
+    def test_behind_tls_a_loopback_request_is_not_the_tunnel(self):
+        self.srv.console.behind_tls = True
+        seen = []
+        real = self.a.login_password
+
+        def spy(*a, **k):
+            seen.append(a[4] if len(a) > 4 else k.get("local"))
+            return real(*a, **k)
+        with mock.patch.object(self.a, "login_password", spy):
+            self.req("POST", "/api/login", {"password": CPW, "code": "000000"})
+        self.assertEqual(seen, [False])
+
+
+class ON6_TheHostErrorSaysWhy(TheScreen):
+    def test_421_comes_with_a_hint(self):
+        self.srv.console.hosts.add("consola.example")
+        r, raw = self.req("GET", "/api/session", headers={"Host": "consola.example"})
+        self.assertEqual(r.status, 421)
+        self.assertIn("X-Forwarded-Proto", raw.get("hint", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

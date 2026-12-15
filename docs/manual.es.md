@@ -2693,8 +2693,9 @@ location / {
 }
 ```
 
-Un proxy que manda `Host: 127.0.0.1` hace que cada visitante parezca tú por el túnel SSH y estropea las passkeys; la
-pantalla de entrada lo dice.
+Un proxy que manda `Host: 127.0.0.1` estropea las passkeys (la pantalla de entrada lo dice); con `--behind-tls` nada
+cuenta como el túnel SSH, así que ese proxy no salta los límites a nadie. Un nombre rechazado contesta 421 con una
+pista.
 
 **Entrar.** Nunca con el código de 6 dígitos solo. O una **passkey** (tu teléfono, el llavero de tu ordenador o una
 llave FIDO2, con su PIN, tu huella o tu cara): en el host de la consola ejecuta `sudo arx console passkey`, abre la

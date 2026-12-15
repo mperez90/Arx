@@ -52,6 +52,8 @@ MAX_CHALLENGES = 1024          # 0.1.2 (C2): con un tope por dirección, una sol
 CHALLENGES_PER_IP = 3
 BEGINS_PER_MINUTE = 10
 ENROLL_TTL_S = 15 * 60
+ENROLL_FAILS_PER_IP = 5
+ENROLL_FAILS_MAX = 200
 MAX_PASSKEYS = 8
 MAX_IPS = 512
 PW_MIN, PW_MAX = 12, 128
@@ -304,7 +306,7 @@ class Auth:
             return self._open(d, ip, agent, now, "password", tls)
 
     # ── entrar con una passkey ──
-    def _challenge(self, kind: str, ip: str, extra: dict | None = None) -> bytes:
+    def _challenge(self, kind: str, ip: str, extra: dict | None = None) -> bytes | None:
         """Un desafío de un solo uso para esa dirección. Revisión 0.1.2 (C2): cada dirección tiene como mucho
         CHALLENGES_PER_IP vivos y, al pedir uno más, se desaloja el más viejo DE ELLA (antes, 64 en total: una sola
         dirección vaciaba la tabla en 25 ms y el fallo de la persona legítima se le apuntaba a ella)."""
@@ -314,8 +316,8 @@ class Auth:
         mine = sorted((v["exp"], k) for k, v in self._challenges.items() if v["ip"] == ip)
         for _exp, k in mine[:max(0, len(mine) - CHALLENGES_PER_IP + 1)]:
             self._challenges.pop(k, None)
-        while len(self._challenges) >= MAX_CHALLENGES:
-            self._challenges.pop(min(self._challenges, key=lambda k: self._challenges[k]["exp"]))
+        if len(self._challenges) >= MAX_CHALLENGES:
+            return None     # verificación S-N8: llena, se espera; desalojar a otros dejaba sin passkeys a la consola
         raw = secrets.token_bytes(32)
         self._challenges[webauthn.b64u(raw)] = {"kind": kind, "ip": ip, "exp": now + CHALLENGE_TTL_S, **(extra or {})}
         return raw
@@ -359,7 +361,10 @@ class Auth:
                 return "other_name" if self.passkeys() else "setup"
             if not self._begin_allowed(ip, now):
                 return "wait"
-            return {"challenge": webauthn.b64u(self._challenge("get", ip)), "rpId": rp_id, "timeout": CHALLENGE_TTL_S * 1000,
+            raw = self._challenge("get", ip)
+            if raw is None:
+                return "wait"
+            return {"challenge": webauthn.b64u(raw), "rpId": rp_id, "timeout": CHALLENGE_TTL_S * 1000,
                     "userVerification": "required", "allow": [k["id"] for k in mine]}
 
     def passkey_names(self) -> list[str]:
@@ -422,15 +427,27 @@ class Auth:
             self._save_conf(c)
         return code
 
-    def _enroll_ok(self, c: dict, code) -> bool:
+    def _enroll_ok(self, c: dict, code, ip: str = "") -> bool:
         e = c.get("enroll")
         typed = str(code or "").replace("-", "").replace(" ", "").upper()
-        return bool(isinstance(e, dict) and self.now() < float(e.get("until") or 0) and int(e.get("fails") or 0) < 5
+        if not isinstance(e, dict):
+            return False
+        by = e.get("fails_by") if isinstance(e.get("fails_by"), dict) else {}
+        return bool(self.now() < float(e.get("until") or 0) and int(e.get("fails") or 0) < ENROLL_FAILS_MAX
+                    and int(by.get(ip) or 0) < ENROLL_FAILS_PER_IP
                     and hmac.compare_digest(str(e.get("hash") or ""), _hash(typed)))
 
     def _enroll_fail(self, c: dict, d: dict, ip: str, now: float) -> str:
         if isinstance(c.get("enroll"), dict):
-            c["enroll"]["fails"] = int(c["enroll"].get("fails") or 0) + 1      # cinco intentos y el código muere
+            # verificación S-N8: cinco por dirección (antes, cinco desde cualquiera y el código moría para todos); el
+            # código tiene 64 bits, así que el tope total solo acota
+            e = c["enroll"]
+            e["fails"] = int(e.get("fails") or 0) + 1
+            by = e.get("fails_by") if isinstance(e.get("fails_by"), dict) else {}
+            by[ip] = int(by.get(ip) or 0) + 1
+            if len(by) > MAX_IPS:
+                by.pop(next(iter(by)))
+            e["fails_by"] = by
             self._save_conf(c)
         self._fail(d, ip, now, False)
         return "bad"
@@ -443,11 +460,14 @@ class Auth:
             gate = self._gate(d, ip, now, False)
             if gate:
                 return gate
-            if not self._enroll_ok(c, code):
+            if not self._enroll_ok(c, code, ip):
                 return self._enroll_fail(c, d, ip, now)
             if len(self.passkeys()) >= MAX_PASSKEYS:
                 return "full"
-            return {"challenge": webauthn.b64u(self._challenge("create", ip)), "rp": {"id": rp_id, "name": "Arx console"},
+            raw = self._challenge("create", ip)
+            if raw is None:
+                return "wait"
+            return {"challenge": webauthn.b64u(raw), "rp": {"id": rp_id, "name": "Arx console"},
                     "user": {"id": webauthn.b64u(hashlib.sha256(b"arx-console|" + rp_id.encode()).digest()[:16]),
                              "name": "arx-console", "displayName": "Arx console"},
                     "pubKeyCredParams": [{"type": "public-key", "alg": -8}, {"type": "public-key", "alg": -7}],
@@ -464,7 +484,7 @@ class Auth:
             gate = self._gate(d, ip, now, False)
             if gate:
                 return gate
-            if not self._enroll_ok(c, code):
+            if not self._enroll_ok(c, code, ip):
                 return self._enroll_fail(c, d, ip, now)
             got = self._take(body.get("clientDataJSON"), "create", ip)
             if got is None:

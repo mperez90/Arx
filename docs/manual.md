@@ -2657,8 +2657,8 @@ location / {
 }
 ```
 
-A proxy that sends `Host: 127.0.0.1` makes every visitor look like you through the SSH tunnel and breaks passkeys;
-the login screen says so.
+A proxy that sends `Host: 127.0.0.1` breaks passkeys (the login screen says so); with `--behind-tls` nothing counts
+as the SSH tunnel, so such a proxy does not get anyone past the limits. A refused name answers 421 with a hint.
 
 **Getting in.** Never with the 6-digit code alone. Either a **passkey** (your phone, your computer's keychain or a
 FIDO2 key, with its PIN, fingerprint or face): on the console host run `sudo arx console passkey`, open the screen

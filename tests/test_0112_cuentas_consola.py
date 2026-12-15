@@ -132,10 +132,12 @@ class Passkeys(_Console):
         self.assertEqual(self.a.enroll_begin(code, IP, RP), "bad", "un código de alta, una passkey")
 
     def test_the_enrollment_code_is_needed_and_dies_after_five_wrong_tries_or_15_minutes(self):
+        """Verificación S-N8: cinco intentos POR DIRECCIÓN (antes, cinco desde cualquiera y moría para todos)."""
         code = self.a.enroll_code()
-        for i in range(5):
-            self.assertEqual(self.a.enroll_begin("0000-0000-0000-0000", f"198.51.100.{i}", RP), "bad")
-        self.assertEqual(self.a.enroll_begin(code, "192.0.2.9", RP), "bad", "cinco intentos y el código muere")
+        for _ in range(5):
+            self.assertEqual(self.a.enroll_begin("0000-0000-0000-0000", "198.51.100.1", RP), "bad")
+            self.clock.t += 1000                              # pasada la espera de esa dirección
+        self.assertEqual(self.a.enroll_begin(code, "198.51.100.1", RP), "bad", "cinco intentos y muere para ella")
         code = self.a.enroll_code()
         self.clock.t += cauth.ENROLL_TTL_S + 1
         self.assertEqual(self.a.enroll_begin(code, "192.0.2.10", RP), "bad")

@@ -119,6 +119,11 @@ def _tail_lines(path: Path, before: int | None, want: int, keep) -> tuple[list[d
     return out, None
 
 
+# verificación O-N6: el 421 sin más no decía qué falta
+HOST_HINT = ("this name is not allowed, or it came without X-Forwarded-Proto: https. Behind a TLS proxy, run arx console "
+             "init --host <name> --behind-tls, and make the proxy pass Host, X-Forwarded-Proto and X-Forwarded-For "
+             "(manual, section 11.15)")
+
 class Console:
     """Lo que la pantalla pregunta al testigo."""
 
@@ -308,7 +313,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return (self.headers.get("Host") or "") not in self.server.console.loopback
 
     def _local(self) -> bool:
-        """Por el túnel SSH: desde este host, con un Host de este host y sin proxy delante."""
+        """Por el túnel SSH: desde este host, con un Host de este host y sin proxy delante. Verificación S-N7: detrás
+        de un proxy con TLS, nunca (nginx por defecto reescribe Host a 127.0.0.1 y no añade X-Forwarded-For)."""
+        if self.server.console.behind_tls:
+            return False
         return str(self.client_address[0]) in ("127.0.0.1", "::1") and not self._outside() \
             and not self.headers.get("X-Forwarded-For")
 
@@ -372,7 +380,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     # métodos
     def do_GET(self):  # noqa: N802
         if not self._host_ok():
-            return self._json(421, {"error": "host"})
+            return self._json(421, {"error": "host", "hint": HOST_HINT})
         u = urllib.parse.urlsplit(self.path)
         if u.path in STATIC:
             name, ctype = STATIC[u.path]
@@ -409,7 +417,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         if not self._host_ok():
-            return self._json(421, {"error": "host"})
+            return self._json(421, {"error": "host", "hint": HOST_HINT})
         if not self._origin_ok():
             return self._json(403, {"error": "origin"})
         body = self._body()
