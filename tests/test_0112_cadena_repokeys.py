@@ -151,7 +151,17 @@ class DoctorStatus(unittest.TestCase):
 
     def status(self):
         return repokeys.status(apt_keyring=self.apt, apt_pkg=self.pkg, dnf_keyfile=os.path.join(self.d, "none"),
-                               rpm_key=os.path.join(self.d, "none"))
+                               rpm_key=os.path.join(self.d, "none"), dnf_repofile=os.path.join(self.d, "arx.repo"))
+
+    def test_an_arx_repo_that_takes_the_key_from_the_network_warns(self):
+        """S-H6: el arx.repo de Pages de antes de 0.1.2 (gpgkey=https) se avisa; no se migra solo."""
+        with open(os.path.join(self.d, "arx.repo"), "w") as f:
+            f.write("[arx]\nbaseurl=https://mperez90.github.io/Arx/rpm\ngpgkey=https://mperez90.github.io/Arx/"
+                    "arx-archive-keyring.asc\n")
+        state, detail, fix = self.status()
+        self.assertEqual(state, "warn")
+        self.assertIn("de la red", detail)
+        self.assertIn("ARX_FROM=repo sh install.sh", fix)
 
     def test_no_repository_is_fine(self):
         self.assertEqual(self.status()[0], "ok")

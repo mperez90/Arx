@@ -9,7 +9,7 @@
 #     nueva (P2: primaria fuera, todas sus subclaves publicadas, solo la de turno en la «CI»);
 #   · repositorio bueno, con la firma rota, de otra llave y caducado; release buena, de otra llave, con el .rpm sin
 #     firmar y sin gpgv/sqv;
-#   · transición: un cliente de antes (APT con solo P1; dnf con el arx.repo de Pages, gpgkey=https) se actualiza;
+#   · transición: un cliente APT de antes (solo P1) se actualiza; un arx.repo de Pages (gpgkey remoto) se avisa;
 #   · revocación (S-H2, S-H5): se revoca la subclave de la CI como «comprometida»; el cliente se actualiza con la
 #     siguiente (publicada desde init); en dnf, el servicio (repokeys) pone al día la base de rpm; después, lo firmado con
 #     la subclave revocada (la copia del atacante) se rechaza;
@@ -280,24 +280,35 @@ else
       [ -e /etc/yum.repos.d/arx.repo ] && rc=22
       echo RESULT=\$rc"
   done
-  # Transición dnf (S-H6, O-H1): el arx.repo de Pages de antes (gpgkey=https, aquí http del lab) y la 9.0.0 de P1.
-  serve old
-  C=$(start rpm-pages)
-  cx "$C" "transición: un cliente con el arx.repo antiguo (gpgkey remoto) instala 9.0.0" 0 "
-    printf '[arx]\nname=Arx\nbaseurl=%s/cur/rpm\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=%s/cur/arx-archive-keyring.asc\n' \$BASE \$BASE > /etc/yum.repos.d/arx.repo
-    dnf -y -q install arx >/dev/null 2>&1; rpm -q arx | grep -q 9.0.0 && echo RESULT=0"
-  serve good
-  cx "$C" "… actualiza a 9.0.1 (llave nueva, como haría Pages) y el %post pasa a la llave local y solo arx" 0 "
-    rc=0; dnf -y -q --refresh upgrade arx > /u 2>&1 || { cat /u; rc=60; }
-    rpm -q arx | grep -q 9.0.1 || rc=61
-    grep -q '^gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx' /etc/yum.repos.d/arx.repo || { cat /etc/yum.repos.d/arx.repo; rc=62; }
-    grep -q '^includepkgs=arx' /etc/yum.repos.d/arx.repo || rc=63
-    dnf -y -q --refresh makecache --repo arx > /u 2>&1 || { cat /u; rc=64; }
+  # El arx.repo de Pages de antes (gpgkey remoto): la actualización avisa y no lo toca (S-H6: migrarlo solo dejaba dnf
+  # sin repositorio en EL9/EL10; el arreglo es a mano, manual 3.2).
+  run "un arx.repo antiguo (gpgkey remoto): la actualización avisa y no lo toca; el arreglo del manual funciona" 0 "$GET
+    printf '[arx]\nname=Arx\nbaseurl=%s/old/rpm\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=%s/old/arx-archive-keyring.asc\n' \$BASE \$BASE > /etc/yum.repos.d/arx.repo
+    cp /etc/yum.repos.d/arx.repo /before.repo
+    rc=0; dnf -y -q install arx >/dev/null 2>&1 || rc=90
+    # la versión nueva llega por otro camino (rpm 6 no instala un paquete de una llave que no conoce: se importa antes)
+    curl -fsS \$BASE/good/rpm/arx.noarch.rpm -o /tmp/new.rpm && curl -fsS \$BASE/good/RPM-GPG-KEY-arx -o /tmp/k.asc
+    rpm --import /tmp/k.asc || rc=97
+    dnf -y install /tmp/new.rpm > /u 2>&1 || { cat /u; rc=91; }
+    grep -q \"takes Arx's key from the network\" /u || { cat /u; rc=92; }
+    cmp -s /etc/yum.repos.d/arx.repo /before.repo 2>/dev/null || [ \"\$(cat /etc/yum.repos.d/arx.repo)\" = \"\$(cat /before.repo)\" ] || rc=93
+    # el arreglo de 3.2: fuera el arx.repo antiguo, dnf clean all e install.sh
+    rm /etc/yum.repos.d/arx.repo && dnf -q clean all >/dev/null 2>&1
+    ARX_FROM=repo ARX_REPO_URL=\$BASE/good ARX_REPO_INSECURE_URL=1 sh /i.sh > /out 2>&1 || { cat /out; rc=94; }
+    grep -q '^gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx' /etc/yum.repos.d/arx.repo || rc=95
+    dnf -y -q --refresh makecache --repo arx > /u 2>&1 || { cat /u; rc=96; }
     echo RESULT=\$rc"
+  # Lo que importa desde 0.1.2: un cliente de install.sh (llave local) pasa por una revocación.
+  serve good
+  C=$(start rpm-installsh)
+  cx "$C" "un cliente de install.sh (llave local) en 9.0.1" 0 "$GET
+    ARX_REPO_URL=\$BASE/cur ARX_REPO_INSECURE_URL=1 sh /i.sh > /out 2>&1 || cat /out
+    rpm -q arx | grep -q 9.0.1 && echo RESULT=0"
   serve rev
-  cx "$C" "revocación: actualiza a 9.0.2 con la siguiente; el servicio quita la subclave revocada de la base de rpm" 0 "
+  cx "$C" "revocación: actualiza a 9.0.2 con la siguiente; el %post renueva la llave y el servicio la base de rpm" 0 "
     rc=0; dnf -y -q --refresh upgrade arx > /u 2>&1 || { cat /u; rc=70; }
     rpm -q arx | grep -q 9.0.2 || rc=71
+    [ \"\$(cat /usr/lib/arx/keys/RPM-GPG-KEY-arx)\" = \"\$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-arx)\" ] || rc=74
     $UPKEEP > /k 2>&1; cat /k; grep -q 'imported' /k || rc=72
     dnf -y -q --refresh makecache --repo arx > /u 2>&1 || { cat /u; rc=73; }
     echo RESULT=\$rc"

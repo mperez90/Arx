@@ -223,9 +223,19 @@ signed the installed package. The signing key has one subkey per year, all publi
 EL10 and Amazon Linux never learns a new subkey or a revocation of a key it imported, so the Arx service brings the
 key in the rpm database in line with the one the package carries, and empties dnf's key cache for Arx's repository,
 every 6 hours; `arx doctor` (the `repo_keys` line) says when the keyring or the key is not the one of your version.
-An `arx.repo` from before 0.1.2 that took the key from the site (`gpgkey=https://…`) is switched to the local file on
-the first upgrade. `apt purge arx` and `dnf remove arx` remove these files when they carry the installer's header
-(the same header as the ones on the site).
+`apt purge arx` and `dnf remove arx` remove these files when they carry the installer's header (the same header as
+the ones on the site).
+
+**An `arx.repo` from before 0.1.2** (the one from the site, which takes the key from the site: `gpgkey=https://…`)
+keeps trusting whatever key the site serves, and does not move to the new key reliably: in our tests dnf skipped
+Arx's repository without a word on Fedora and Amazon Linux, and rewriting the file during an update left dnf without
+the repository on EL9 and EL10. Switch it once, by hand; the installer then writes the `arx.repo` above with the local
+key file (`arx doctor` warns while the old one is there):
+
+```bash
+sudo rm /etc/yum.repos.d/arx.repo && sudo dnf clean all
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh && sudo ARX_FROM=repo sh install.sh
+```
 
 ### 3.3 With the package
 

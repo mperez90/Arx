@@ -30,6 +30,7 @@ APT_PKG_KEYRING = PKG_KEYS + "/arx-archive-keyring.gpg"
 RETIRED = PKG_KEYS + "/retired-fingerprints"
 APT_KEYRING = "/usr/share/keyrings/arx-archive-keyring.gpg"
 DNF_KEYFILE = "/etc/pki/rpm-gpg/RPM-GPG-KEY-arx"
+DNF_REPOFILE = "/etc/yum.repos.d/arx.repo"
 DNF_CACHES = ("/var/cache/dnf", "/var/cache/libdnf5")
 EVERY_S = 6 * 3600
 _END = "@@ARX-KEY-END@@"
@@ -169,10 +170,26 @@ def _same(a: str, b: str) -> bool:
         return False
 
 
+def _remote_gpgkey(repofile: str) -> bool:
+    """El arx.repo de Pages de antes de 0.1.2 tomaba la llave de la red (gpgkey=https://…, S-H6)."""
+    try:
+        with open(repofile, encoding="utf-8", errors="replace") as f:
+            return any(ln.strip().lower().startswith(("gpgkey=http://", "gpgkey=https://")) for ln in f)
+    except OSError:
+        return False
+
+
 def status(run=subprocess.run, apt_keyring: str = APT_KEYRING, apt_pkg: str = APT_PKG_KEYRING,
-           dnf_keyfile: str = DNF_KEYFILE, rpm_key: str = RPM_KEY) -> tuple[str, str, str]:
+           dnf_keyfile: str = DNF_KEYFILE, rpm_key: str = RPM_KEY,
+           dnf_repofile: str = DNF_REPOFILE) -> tuple[str, str, str]:
     """(«ok»|«warn», detalle, arreglo). Sin repositorio configurado, ok."""
     problems, fixes, seen = [], [], []
+    if _remote_gpgkey(dnf_repofile):
+        seen.append("dnf")
+        problems.append(tr("{path} takes Arx's key from the network: whoever controls that site could slip in "
+                           "another one", path=dnf_repofile))
+        fixes.append(tr("switch it to the local key file (manual, 3.2): remove it, sudo dnf clean all, and run "
+                        "sudo ARX_FROM=repo sh install.sh"))
     if os.path.isfile(apt_keyring):
         seen.append("apt")
         if os.path.isfile(apt_pkg) and not _same(apt_keyring, apt_pkg):

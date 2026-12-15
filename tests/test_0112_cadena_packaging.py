@@ -283,9 +283,10 @@ class PackageKeyring(unittest.TestCase):
         self.assertIn('pgp.py" rpm-key', rpm)
         for text in (deb, rpm):
             self.assertIn("retired-fingerprints", text)                  # S-H8: lo que el servicio quita de rpm
-        # S-H6: el arx.repo de antes (gpgkey=https de Pages) pasa a la llave local y solo al paquete arx
-        self.assertIn("gpgkey=https?://[^ ]*/arx-archive-keyring", rpm)
-        self.assertIn("includepkgs=arx", rpm)
+        # S-H6: el arx.repo de antes (gpgkey remoto de Pages) se avisa, no se migra solo (en el lab, migrarlo dejaba
+        # dnf sin repositorio en EL9/EL10)
+        self.assertIn("takes Arx's key from the network", rpm)
+        self.assertNotIn("sed -E -i -e 's#^gpgkey=", rpm)
         # O-H1: con la llave cambiada, el llavero de repo_gpgcheck de la caché de dnf se rehace
         self.assertIn("/var/cache/dnf/arx-*/ /var/cache/libdnf5/arx-*/", rpm)
         self.assertIn("KR=/etc/pki/rpm-gpg/RPM-GPG-KEY-arx", rpm)

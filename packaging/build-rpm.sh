@@ -142,16 +142,15 @@ exit 0
 KR=/etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 NEWKEY=/usr/lib/arx/keys/RPM-GPG-KEY-arx
 CHANGED=""
-# S-H6: un arx.repo de antes de 0.1.2 (el de Pages) tomaba la llave de https://…/arx-archive-keyring.asc: quien controle
-# ese sitio podría colar otra en la próxima importación. Pasa a la llave local de este paquete y solo al paquete arx.
+# S-H6: un arx.repo de antes de 0.1.2 (el de Pages) toma la llave de https://…/arx-archive-keyring.asc: quien controle
+# ese sitio podría colar otra en la próxima importación. NO se migra solo: cambiar el gpgkey de remoto a local dejó dnf
+# sin repositorio en el lab (EL9/EL10: tras el cambio solo importaba la llave heredada, «Bad GPG signature»), y una
+# actualización no puede dejar al servidor sin su repositorio. Se avisa, con el arreglo (manual, 3.2), y arx doctor
+# lo repite.
 RF=/etc/yum.repos.d/arx.repo
-# (También http://: una llave remota en claro, peor todavía.)
-if [ -f "\$RF" ] && grep -qE '^gpgkey=https?://[^ ]*/arx-archive-keyring\.asc\$' "\$RF" && [ -f "\$NEWKEY" ]; then
-  mkdir -p /etc/pki/rpm-gpg
-  cp "\$NEWKEY" "\$KR.arx-new" && chmod 0644 "\$KR.arx-new" && mv -f "\$KR.arx-new" "\$KR"
-  sed -E -i -e 's#^gpgkey=https?://[^ ]*/arx-archive-keyring\.asc\$#gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx#' "\$RF"
-  grep -q '^includepkgs=' "\$RF" || sed -i -e '/^\[arx\]\$/a includepkgs=arx' "\$RF"
-  CHANGED=1
+if [ -f "\$RF" ] && grep -qE '^gpgkey=https?://' "\$RF"; then
+  echo "arx: /etc/yum.repos.d/arx.repo takes Arx's key from the network; switch it to the local key file (manual, 3.2):" >&2
+  echo "     sudo rm /etc/yum.repos.d/arx.repo && sudo dnf clean all && curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh && sudo ARX_FROM=repo sh install.sh" >&2
 fi
 # 05-A2: si el repositorio está configurado con /etc/pki/rpm-gpg/RPM-GPG-KEY-arx, se renueva con la llave que trae este
 # paquete. Solo si existe y es distinta (texto armado: sin cmp, que Rocky y Amazon Linux mínimos no traen). La base de
