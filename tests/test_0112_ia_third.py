@@ -713,11 +713,13 @@ class Minor(_State):
         self.assertNotIn("Tr0ub4dor", redact.scrub("DB_PASSWORD=Tr0ub4dor&3"))
 
     def test_scrub_has_an_input_cap(self):
-        import time as _t
         big = "password" * 40000 + " password=hunter2secret"   # 320 KB adversarios
-        started = _t.process_time()
-        out = redact.scrub(big)
-        self.assertLess(_t.process_time() - started, 0.25)
+        # el trabajo del filtro se hace sobre el tope, nunca sobre la entrada entera (se mide lo que recibe, no el
+        # tiempo de CPU: con la máquina cargada, un umbral de tiempo fallaba sin que nada cambiara)
+        seen, real = [], redact.structural
+        with mock.patch.object(redact, "structural", lambda text: seen.append(len(text)) or real(text)):
+            out = redact.scrub(big)
+        self.assertEqual(seen, [redact.SCRUB_MAX_CHARS])
         self.assertLessEqual(len(out), redact.SCRUB_MAX_CHARS + 200)
         self.assertNotIn("hunter2secret", out, "lo que pasa del tope no sale sin mirar: no sale")
         # y el bloque de datos del prompt se filtra entero, por trozos (lo construye Arx)
