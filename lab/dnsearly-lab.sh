@@ -261,6 +261,8 @@ print('   vigía', [(round(a % 1000, 1), round(b % 1000, 1)) for a, b in e['span
 assert dnstunnel.covers(spans, $T0 - 5, time.time() - 12)"
 
 step "E · un apagado: se va sin hacer esperar"
+reboot_vm   # un arranque con la protección puesta desde el principio
+echo "  primer reinicio tras C y D: $STOP_S s"
 B0=$(boot_id); reboot_vm
 check "apagado en $STOP_S s con la protección puesta" test "$STOP_S" -lt 60
 check "el vigía del arranque anterior se fue por el apagado, sin agotar el plazo de parada" vsh \
