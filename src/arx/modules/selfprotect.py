@@ -347,16 +347,26 @@ class Keeper:
             return
         from arx.modules import bpflsm, kshield
         try:
-            self.lin = kshield.Lineage()
+            # revisión de L1 (#11): clavado en bpffs, un reinicio o una actualización del gate no deja hueco
+            self.lin = kshield.Lineage(store=kshield.PinStore())
             self.retry["lineage"].ok()
             self.lin_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.lin.why.items()) or None
             self._lin_at = {"prune": time.monotonic()}
             print(tr("▸ gate: process lineage in the kernel: {parts}", parts=", ".join(sorted(self.lin.loaded))),
                   flush=True)
+            if self.lin.reused:
+                print(tr("▸ gate: the lineage continues from the previous gate (pinned in bpffs){gap}",
+                         gap="" if self.lin.continuous else tr(": its tracepoints had been released, credforge "
+                                                               "starts afresh")), flush=True)
+            elif self.lin.seeded:
+                print(tr("▸ gate: {n} process(es) already running in containers or chroots were marked from /proc",
+                         n=self.lin.seeded), flush=True)
         except (OSError, ValueError, bpflsm.BpfError) as e:
             self.retry["lineage"].failed()
             self.lin_why = f"{type(e).__name__}: {str(e)[:300]}"
             print(tr("⚠ gate: the process lineage could not load ({e})", e=self.lin_why), flush=True)
+            if not kshield.nested_pidns():   # lo clavado por un gate anterior no se queda huérfano
+                kshield.PinStore(create=False).clear()
 
     def _lineage_tick(self) -> None:
         """Lo que escapó de un contenedor (al momento, con su contador) y, cada 30 s, las marcas de procesos muertos."""
@@ -410,6 +420,22 @@ class Keeper:
                 continue
             if len(digest) == 32:
                 shield.add_hash(digest)   # el hallazgo (bajo) sale del propio registro (kshield.findings_for)
+
+    def _classify_root(self, kc) -> None:
+        """Revisión de L1 (punto 5b): una vez por armado sin continuidad, el root que ya corría y no se explica."""
+        if getattr(self, "_root_checked", None) is kc or not getattr(kc, "armed", False):
+            return
+        self._root_checked = kc
+        if getattr(kc, "continued", False):
+            return   # la identidad legítima viene del gate anterior: no hubo TOFU
+        from arx.modules import kshield
+        try:
+            found = kshield.unexplained_root()
+        except Exception:  # noqa: BLE001
+            return
+        if found:
+            with self.lock:
+                self.events += [{"at": time.time(), "action": "root_unexplained", **f} for f in found]
 
     def _lin_counters(self) -> dict:
         lin = self.lin
@@ -620,6 +646,7 @@ class Keeper:
                         kc.last_seq = seq
                         got = [kguard.act(ev) for ev in kc.drain()]
                         self._learn_self_clones(kc, got)
+                    self._classify_root(kc)
                 mg = self.mg
                 if mg is not None and mg.bpf_loads:   # H11: una carga de BPF no espera a los 2 s del repaso
                     mseq = mg.seq()
@@ -739,11 +766,15 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"]})
-        if self.mg is not None:
+        if self.mg is not None or self.kc is not None:
             try:
-                got = self.mg.attempts()
+                got = self.mg.attempts() if self.mg is not None else []
             except OSError:
                 got = []
+            try:   # revisión de L1 (#11): lo clavado del linaje, igual que los objetos BPF de Arx
+                got += self.kc.pin_attempts() if self.kc is not None else []
+            except (OSError, AttributeError):
+                pass
             for a in got:
                 who = a.get("session_uid") if a.get("session_uid") is not None else a.get("uid")
                 out.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
@@ -846,6 +877,10 @@ class Keeper:
                      else [],
                      "lineage": sorted(self.lin.loaded) if self.lin is not None else None, "lineage_why": self.lin_why,
                      "lineage_partial": dict(self.lin.why) if self.lin is not None else {},
+                     "lineage_pinned": bool(getattr(self.lin, "pinned", False)),
+                     "inner_runtimes": [{k: v for k, v in r.items() if k != "key"}
+                                        for r in (getattr(getattr(self.kc, "shield", None), "inner", None) or [])][:16],
+                     "lineage_continued": bool(getattr(self.kc, "continued", False)) if self.kc is not None else False,
                      "lineage_counters": self._lin_counters(),
                      "kcover_missing": self.kc.missing() if self.kc is not None else {},
                      "shield_verified": getattr(self, "shield_verified", None),

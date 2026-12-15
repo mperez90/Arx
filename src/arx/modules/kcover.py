@@ -230,6 +230,12 @@ def shield_health(now: float) -> list[dict]:
         for part, why in sorted((st.get("lineage_partial") or {}).items()):
             missing[f"lineage.{part}"] = str(why)
     full = {k: int(v) for k, v in (st.get("lineage_counters") or {}).items() if isinstance(v, int) and v > 0}
+    # revisión de L1 (punto 5d): un runc dentro de un contenedor que no es el de su imagen no se exime: se dice
+    for r in st.get("inner_runtimes") or []:
+        if isinstance(r, dict) and not r.get("verified"):
+            missing[f"inner_runtime:{r.get('path')}"] = tr("Docker inside a container runs a runc that is not the one "
+                                                          "its image shipped ({why}): it may not start containers "
+                                                          "from memory", why=r.get("why") or "?")
     ver = st.get("shield_verified") or {}
     bad = list(ver.get("bad") or [])
     canary = ver.get("canary")

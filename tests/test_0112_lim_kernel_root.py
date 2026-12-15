@@ -365,10 +365,13 @@ except b.BpfError as e:
             r = subprocess.run(["systemd-run", "--wait", "--pipe", "-q", exe, "-c", loader], capture_output=True,
                                text=True, timeout=60)
             return r.stdout + r.stderr
-        tmp_py = "/tmp/arx-limk-loader"
+        # una copia que no es de root (en /usr/local/bin: con SELinux, un servicio no ejecuta nada de /tmp)
+        import pwd
+        tmp_py = "/usr/local/bin/arx-limk-loader"
         shutil.copy(sys.executable, tmp_py)
+        os.chown(tmp_py, pwd.getpwnam(USER).pw_uid, -1)
         try:
-            self.assertIn("REFUSED", as_service(tmp_py))                 # copia en /tmp (tmpfs): inequívoco
+            self.assertIn("REFUSED", as_service(tmp_py))                 # un programa que no es de root: inequívoco
             self.assertIn("LOADED", as_service(sys.executable))          # programa del sistema: se apunta
             self.kc.set_shield_flags(True, False)                        # --enforce y la base madura
             self.assertIn("REFUSED", as_service(sys.executable))
@@ -402,6 +405,41 @@ except b.BpfError as e:
         finally:
             self.kc.shield.set_suid_pairs([])
             os.unlink(suid)
+
+    def test_a_setuid_mapping_code_through_an_idmapped_mount(self):
+        """Revisión de L1 (#16): una biblioteca de root en el disco que un montaje idmapped enseña como del usuario (y que
+        él puede escribir por ahí) es código escribible por alguien que no es root para un set-uid."""
+        import glob
+        import pwd
+        if sh("mount --help | grep -q -- --map-users")[0] != 0:
+            self.skipTest("util-linux sin --map-users (< 2.39)")
+        uid = pwd.getpwnam(USER).pw_uid
+        base = "/var/lib/arx-limk-id"                      # en el disco raíz: /tmp va con nosuid (ya cuenta como del usuario)
+        src, mnt = os.path.join(base, "src"), os.path.join(base, "mnt")
+        os.makedirs(src, exist_ok=True)
+        os.makedirs(mnt, exist_ok=True)
+        lib = sorted(glob.glob("/usr/lib/*-linux-gnu/libm.so.6") + glob.glob("/lib64/libm.so.6"))[0]
+        shutil.copy(lib, os.path.join(src, "libid.so"))
+        os.chmod(os.path.join(src, "libid.so"), 0o644)
+        if sh(f"mount --bind --map-users 0:{uid}:1 --map-groups 0:{uid}:1 {src} {mnt}")[0] != 0:
+            self.skipTest("este sistema de ficheros no admite montajes idmapped")
+        suid = "/usr/local/bin/arx-limk-idsuid"
+        shutil.copy(sys.executable, suid)
+        os.chmod(suid, 0o4755)
+        try:
+            self.assertEqual(os.stat(os.path.join(mnt, "libid.so")).st_uid, uid)
+            self.assertEqual(os.stat(os.path.join(src, "libid.so")).st_uid, 0)
+            self.as_admin(True)
+            self.kc.drain()
+            load = f"su {USER} -s /bin/sh -c \"{suid} -c 'import ctypes; ctypes.CDLL(\\\"{{}}\\\")'\""
+            self.assertEqual(sh(load.format(os.path.join(src, "libid.so")))[0], 0)   # el mismo, sin idmap: de root
+            self.assertNotEqual(sh(load.format(os.path.join(mnt, "libid.so")))[0], 0)
+            ev = [e for e in self.kc.drain() if e["hook"] == "suidmap"]
+            self.assertTrue(ev and ev[0]["denied"], ev)
+        finally:
+            sh(f"umount {mnt}")
+            os.unlink(suid)
+            shutil.rmtree(base, True)
 
     def test_reading_a_swap_file(self):
         swap = "/var/tmp/arx-limk-swapfile"           # en disco: un tmpfs no admite swap
@@ -529,7 +567,10 @@ except b.BpfError as e:
             self.assertNotIn("trk_exec", kc.loaded)
             self.assertIn("trk_exec", kc.why.get("credforge", ""))
             self.assertEqual(lin.load_ns, 0)
-            self.assertEqual(sh(f"su {USER} -s /bin/sh -c 'passwd -S {USER}'")[0], 0)
+            # un set-uid de root que lee /etc/shadow como el usuario: passwd -S en Debian; en la familia RHEL solo root
+            # puede pedir passwd -S, y chage es set-uid de root (en Debian es set-gid shadow)
+            cmd = f"passwd -S {USER}" if os.path.exists("/etc/debian_version") else f"chage -l {USER}"
+            self.assertEqual(sh(f"su {USER} -s /bin/sh -c '{cmd}'")[0], 0)
             time.sleep(0.2)
             self.assertEqual([e for e in kc.drain() if e["hook"] == "credforge"], [])
         finally:
@@ -605,6 +646,80 @@ except b.BpfError as e:
             p.kill()
             sh("pkill -f 'sleep 30'")
 
+    SETUID_CHILD = ("import os, sys\nprint('r', flush=True)\nsys.stdin.readline()\n"
+                    "try:\n    os.setuid(65534); print('set', flush=True)\n"
+                    "except PermissionError:\n    print('eperm', flush=True)\n"
+                    "try:\n    os.close(os.open('/etc/hostname', os.O_RDONLY)); print('open', flush=True)\n"
+                    "except PermissionError:\n    print('denied', flush=True)\n"
+                    "sys.stdin.readline()\n")
+
+    def _setuid_child(self, deny: bool):
+        """(lo que dice el hijo, su identidad legítima en el linaje). Con `deny`, otro programa LSM en task_fix_setuid
+        niega el setuid DESPUÉS de los de Arx (la cola de programas de un gancho corre del último enganchado al primero:
+        se engancha antes un linaje y una cobertura nuevos), como set_cred_ucounts o un LSM detrás."""
+        b = self.ks.b
+        p = subprocess.Popen([sys.executable, "-I", "-c", self.SETUID_CHILD], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+        fds, lin, kc = [], self.lin, None
+        try:
+            self.assertEqual(p.stdout.readline().strip(), "r")
+            if deny:
+                m = b.map_create(4, 4, 8, b"arx_t_sfail")
+                fds.append(m)
+                b.map_update(m, struct.pack("<I", p.pid), struct.pack("<I", 1))
+                prog = b.assemble([b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -4),
+                                   b.ld_map_fd(1, m), b.mov_reg(2, 10), b.add_imm(2, -4),
+                                   b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
+                                   b.mov_imm(0, -b.EPERM), b.exit_(), "allow", b.mov_imm(0, 0), b.exit_()])
+                fd, _log = b.prog_load(prog, self.kc.off["func_ids"]["bpf_lsm_task_fix_setuid"], b"arx_t_sfail")
+                fds += [fd, b.attach(fd)]
+                self.as_admin(True)
+                lin = self.ks.Lineage()
+                kc = self.kguard.KernelCover(lineage=lin)
+                kc.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.SHIELD_HOOKS)
+            p.stdin.write("go\n")
+            p.stdin.flush()
+            got = [p.stdout.readline().strip(), p.stdout.readline().strip()]
+            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, lin.credexp_fd, struct.pack("<I", p.pid), b"\0" * 8)
+            forged = [e for e in (kc.drain() if kc is not None else []) if e["hook"] == "credforge"]
+            return got, (struct.unpack("<II", raw) if raw else None), forged
+        finally:
+            if kc is not None:
+                kc.close()
+                lin.close()
+            for fd in reversed(fds):
+                os.close(fd)
+            p.kill()
+            p.wait()
+            p.stdin.close()
+            p.stdout.close()
+
+    def test_a_setuid_that_fails_after_the_hook_keeps_its_identity(self):
+        """Revisión de L1 (#15): el gancho deja pasar setuid(65534) y luego falla; el proceso sigue siendo root y su
+        identidad legítima también (antes quedaba «65534» y credforge le negaba todo)."""
+        self.assertIn("trk_commit", self.kc.loaded, self.kc.why)
+        got, legit, forged = self._setuid_child(deny=True)
+        self.assertEqual(got, ["eperm", "open"])
+        self.assertEqual(forged, [])
+        self.assertTrue(legit is None or legit[0] & 1, legit)        # rootish (o sin entrada: TOFU)
+
+    def test_a_setuid_that_applies_moves_the_identity_at_commit(self):
+        """Revisión de L1 (#15): el setuid que sí se aplica pasa a la identidad legítima al aplicarse (commit_creds)."""
+        got, legit, _forged = self._setuid_child(deny=False)
+        self.assertEqual(got, ["set", "open"])                       # /etc/hostname es legible para nobody
+        self.assertEqual(legit, (0, 65534))
+
+    def test_own_pid_namespace_on_the_hosts_root_is_not_a_container(self):
+        """Revisión de L1 (#11): un espacio de pids propio sobre la raíz del host (PrivatePIDs= de systemd, unshare -p,
+        bwrap) no recibe la marca de contenedor ni su segundo exec es un escape."""
+        self.lin.escapes()
+        before = {c["pid"] for c in self.lin.contained()}
+        rc, out = sh("unshare --pid --fork --mount-proc sh -c '/bin/true; /bin/true; /bin/true'")
+        self.assertEqual(rc, 0, out)
+        time.sleep(0.2)
+        self.assertEqual(self.lin.escapes(), [])
+        self.assertEqual({c["pid"] for c in self.lin.contained()} - before, set())
+
     def test_escape_back_to_the_host_is_recorded(self):
         """Un «contenedor» con el espacio de pids del host (hostPID) y su propia raíz (un overlay sobre /, como una
         imagen): lo que ejecuta dentro recibe la marca; `nsenter -t 1 -m` hacia una orden del host es el escape."""
@@ -646,6 +761,140 @@ except b.BpfError as e:
         self.assertEqual(rc, 0, out)
         got = json.loads(out.strip().splitlines()[-1])
         self.assertEqual(got, {"nested": True, "esc": [], "marks": 0, "hold": 0, "why": ["containers"]})
+
+
+PIN_BASE = "/sys/fs/bpf/arx-limk-test"
+SEEDED = """
+import os, sys
+print("r", flush=True)
+sys.stdin.readline()
+fd = os.open("/proc/1/ns/mnt", os.O_RDONLY)
+os.setns(fd, os.CLONE_NEWNS)
+os.execv("/bin/true", ["true"])
+"""
+
+
+@unittest.skipUnless(_ready() and os.path.isdir("/sys/fs/bpf"), "root en Linux con bpf en lsm=, BTF y bpffs")
+class Pins(unittest.TestCase):
+    """Revisión de L1 (#11): el linaje clavado en bpffs sobrevive al reinicio del gate sin hueco, protegido mientras el
+    gate vive; con mapas nuevos, lo que ya corría en un contenedor se marca desde /proc."""
+
+    @classmethod
+    def setUpClass(cls):
+        from arx.modules import kguard, kshield
+        cls.kguard, cls.ks = kguard, kshield
+        cls.tmp = tempfile.mkdtemp(prefix="arx-limk-pins-")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def setUp(self):
+        self.ks.PinStore(base=PIN_BASE, create=False).clear()
+        self.addCleanup(lambda: self.ks.PinStore(base=PIN_BASE, create=False).clear())
+
+    def start(self):
+        st = self.ks.PinStore(base=PIN_BASE)
+        self.assertTrue(st.ok)
+        lin = self.ks.Lineage(store=st)
+        kc = self.kguard.KernelCover(lineage=lin)
+        kc.shield.refresh()
+        return st, lin, kc
+
+    def credexp_has(self, lin, pid: int) -> bool:
+        return self.ks.b._elem(self.ks.b.BPF_MAP_LOOKUP_ELEM, lin.credexp_fd, struct.pack("<I", pid),
+                               b"\0" * 8) is not None
+
+    def test_a_restart_of_the_gate_leaves_no_gap(self):
+        st, lin1, kc1 = self.start()
+        self.assertTrue(lin1.pinned and not lin1.reused, lin1.why)
+        self.assertTrue(kc1.armed and not getattr(kc1, "continued", False))
+        self.assertEqual(kc1.pinned_trk, set(self.ks.TRACKER_LINKS))
+        armed_at = lin1.load_ns
+        kc1.close()
+        lin1.close()                                           # el gate se para: lo clavado sigue
+        p = subprocess.Popen(["sleep", "30"])                  # nace mientras no hay gate
+        try:
+            time.sleep(0.2)
+            lin2 = self.ks.Lineage(store=st)
+            kc2 = self.kguard.KernelCover(lineage=lin2)
+            try:
+                self.assertTrue(lin2.reused and lin2.continuous, (lin2.reused, lin2.prev_links))
+                self.assertTrue(self.credexp_has(lin2, p.pid))  # el fork clavado lo apuntó sin gate
+                self.assertTrue(kc2.armed and kc2.continued)
+                self.assertEqual(lin2.load_ns, armed_at)        # armado desde la primera vez, sin TOFU nuevo
+                kc2.shield.refresh()
+                kc2.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.SHIELD_HOOKS)
+                self.assertIs(self.ks.canary(lin2), True)       # y credforge sigue negando
+                # mientras el gate vive, quien no es Arx no lo quita ni toma sus mapas
+                with self.assertRaises(PermissionError):
+                    os.unlink(os.path.join(PIN_BASE, "credexp"))
+                with self.assertRaises(PermissionError):
+                    os.rename(os.path.join(PIN_BASE, "trk_exec"), os.path.join(PIN_BASE, "x"))
+                self.assertIsNone(st.get("credexp"))
+                self.assertIn(os.getpid(), [a["pid"] for a in kc2.pin_attempts()])
+            finally:
+                kc2.close()
+                lin2.close()
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_without_its_pinned_trackers_credforge_starts_afresh(self):
+        st, lin1, kc1 = self.start()
+        armed_at = lin1.load_ns
+        kc1.close()
+        lin1.close()
+        st.drop("trk_setuid")                                  # un rastreador se soltó mientras no estaba
+        time.sleep(0.05)
+        lin2 = self.ks.Lineage(store=st)
+        kc2 = self.kguard.KernelCover(lineage=lin2)
+        try:
+            self.assertTrue(lin2.reused)
+            self.assertTrue(kc2.armed and not getattr(kc2, "continued", False))
+            self.assertGreater(lin2.load_ns, armed_at)
+        finally:
+            kc2.close()
+            lin2.close()
+
+    def test_a_fresh_lineage_marks_what_already_runs_in_a_container(self):
+        """Un proceso de un «contenedor» (raíz overlay) que ya corría al cargar y no ejecuta nada dentro después: se
+        siembra desde /proc y su salida al host (setns al montaje de pid 1 y exec) es un escape."""
+        base = tempfile.mkdtemp(dir=self.tmp)
+        root, up, work = (os.path.join(base, n) for n in ("root", "up", "work"))
+        for d in (root, up, work):
+            os.mkdir(d)
+        script = os.path.join(up, "seeded.py")
+        with open(script, "w") as f:
+            f.write(SEEDED)
+        p = subprocess.Popen(["unshare", "-m", "sh", "-c",
+                              f"mount -t overlay ov -o lowerdir=/,upperdir={up},workdir={work} {root} && "
+                              f"mount -t proc proc {root}/proc && exec chroot {root} {sys.executable} -I /seeded.py"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(p.stdout.readline().strip(), b"r")
+            st = self.ks.PinStore(base=PIN_BASE)
+            lin = self.ks.Lineage(store=st)
+            try:
+                self.assertGreaterEqual(lin.seeded, 1)
+                marked = {c["pid"] for c in lin.contained()}
+                self.assertIn(p.pid, marked)
+                p.stdin.write(b"go\n")
+                p.stdin.flush()
+                p.wait(10)
+                time.sleep(0.2)
+                esc = lin.escapes()
+                self.assertTrue(any(e["pid"] == p.pid and e["full"] for e in esc), esc)
+            finally:
+                lin.close()
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            p.stdin.close()
+            p.stdout.close()
+            sh(f"umount -l {root}/proc {root} 2>/dev/null")
+            shutil.rmtree(base, True)
 
 
 if __name__ == "__main__":

@@ -595,6 +595,15 @@ def findings(events: list[dict]) -> list[dict]:
             continue
         what = tr("a kernel for kexec") if e.get("kind") == "kexec" else tr("a kernel module")
         d = e.get("decision")
+        if e.get("kind") == "arx_pin":   # 0.1.2 · lim-kernel (revisión de L1, #11)
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("the kernel stopped {who} when it tried to remove Arx's pinned process lineage or "
+                                     "take one of its maps ({n} time(s))", who=who, n=e.get("n")),
+                        "why": tr("without it, a restart of Arx would start blind: whoever does this prepares to "
+                                  "escalate without being seen"),
+                        "target": {"pid": e.get("pid"), "exe": e.get("exe")},
+                        "fp_key": f"self_tamper|pin|{e.get('exe')}"})
+            continue
         if e.get("kind") == "arx_bpf":
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {who} when it asked for one of Arx's own BPF programs or maps "

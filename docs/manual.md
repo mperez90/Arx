@@ -2317,9 +2317,20 @@ memory (`python3 /proc/self/fd/3`) is only refused when the interpreter asks the
 **Lineage.** Two marks the kernel passes to every child before it runs, without the bpf LSM (BTF is enough): a process
 Arx is about to hold, so what it launches in the microsecond before its frozen cell (a double fork included) goes into
 the cell too; and a process that ran something inside a container or a chroot, which keeps the mark after leaving its
-cgroup, double forking or entering every host namespace. Running with the host's root while carrying it is a proven
-escape: a shell, an interpreter or a network tool there is critical and the container is frozen with `--enforce`, even
-without anything dropped in it; a storage driver's `mount` is high and can be learned with `arx accept`.
+cgroup, double forking or entering every host namespace (a namespace of its own over the host's root, like
+systemd's `PrivatePIDs=` or `unshare -p`, is not a container). Running with the host's root while carrying it is a
+proven escape: a shell, an interpreter or a network tool there is always critical, and the container is frozen with
+`--enforce` if something was dropped in it or its image is new (it was not running while the baseline matured and its
+escape was never accepted); from an image already known it is critical without freezing (some storage drivers enter
+the host with `sh`), and that shell is accepted on its own (`arx accept` on that alert). A storage driver's `mount` is
+high and can be learned with `arx accept`.
+
+The lineage and its trackers are pinned in bpffs (`/sys/fs/bpf/arx`): a restart or an update of Arx's gate leaves no
+gap (while it is away the kernel keeps noting each thread's legitimate identity, and the next gate takes it over with
+credforge still armed), and processes already running in a container when the maps are created anew are marked from
+/proc. While the gate runs, only Arx may remove those pins or take their maps (an attempt is a critical alert). If Arx
+itself runs inside a container with its own pid namespace, the kernel's pids are not the ones it sees: escapes and
+holds are left to the sweep, and `arx status` says so. Uninstalling Arx removes the pins.
 
 An SSH agent is recognised by who listens on its socket (a verified ssh-agent, gpg-agent or sshd), whatever its path.
 An administrator's root `strace` on a user's SSH session no longer removes its protection while it lasts.

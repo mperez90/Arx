@@ -36,7 +36,7 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
        "shmem_vfs": 128, "proc_pid": 0, "proc_vfs": 72, "pid_numbers": 112, "upid_nr": 0, "pid_tasks": 16,
        "task_pid_links": 1500, "task_cred": 1904,
        "real_cred": 1896, "task_pid": 1376, "real_parent": 1392, "task_fs": 1900, "nsproxy": 2008, "thread_pid": 1480, "pid_level": 4,
-       "fs_root": 8, "mnt_ns": 32, "mntns_inum": 16, "vfs_sb": 8, "sock_sk": 24,
+       "fs_root": 8, "mnt_ns": 32, "mntns_inum": 16, "vfs_sb": 8, "sock_sk": 24, "map_id": 48, "mnt_idmap": 24,
        "lockdown": {"LOCKDOWN_KCORE": 22, "LOCKDOWN_DEV_MEM": 2, "LOCKDOWN_BPF_READ_KERNEL": 24,
                     "LOCKDOWN_BPF_WRITE_USER": 17, "LOCKDOWN_MSR": 8, "LOCKDOWN_IOPORT": 7},
        "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
@@ -291,6 +291,53 @@ class Helpers(unittest.TestCase):
         with mock.patch.object(os, "stat", side_effect=as_root):
             got = kshield.inner_runtimes(root)
         self.assertEqual(got, [os.path.join(root, "40", "root", "usr", "bin", "runc")])
+
+    def test_an_inner_runtime_counts_only_as_its_image_shipped_it(self):
+        """Revisión de L1 (punto 5d): el runc de un Docker dentro de un contenedor vale (por su inodo) si no está en la
+        capa escribible del overlay que es su raíz; tocado, o sin overlay, no. Y nunca va a `hashes` (vale en todo el
+        host)."""
+        root = tempfile.mkdtemp(dir=_TMP)
+        uppers = {}
+        for pid, fstype in (("40", "overlay"), ("41", "overlay"), ("42", "ext4")):
+            d = os.path.join(root, pid)
+            os.makedirs(os.path.join(d, "root", "usr", "bin"))
+            with open(os.path.join(d, "comm"), "w") as f:
+                f.write("dockerd\n")
+            with open(os.path.join(d, "status"), "w") as f:
+                f.write(f"Name:\tdockerd\nNSpid:\t{pid}\t7\n")
+            with open(os.path.join(d, "root", "usr", "bin", "runc"), "wb") as f:
+                f.write(b"runc" + pid.encode())
+            upper = os.path.join(root, "layers", pid, "diff")
+            os.makedirs(upper)
+            uppers[pid] = upper
+            with open(os.path.join(d, "mountinfo"), "w") as f:
+                f.write(f"500 400 0:50 / / rw - {fstype} overlay rw,lowerdir=/l,upperdir={upper},workdir=/w\n")
+        os.makedirs(os.path.join(uppers["41"], "usr", "bin"))
+        open(os.path.join(uppers["41"], "usr", "bin", "runc"), "w").close()   # copiado arriba: lo cambiaron
+        real = os.stat
+
+        def as_root(p, *a, **k):
+            st = real(p, *a, **k)
+            return os.stat_result((st.st_mode & ~0o022, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size,
+                                   st.st_atime, st.st_mtime, st.st_ctime))
+        with mock.patch.object(os, "stat", side_effect=as_root):
+            got = {v["pid"]: (v["verified"], len(v["key"])) for v in kshield.inner_runtime_verdicts(root)}
+        self.assertEqual(got, {40: (True, 24), 41: (False, 24), 42: (False, 24)})
+        sm = kshield.ShieldMaps.__new__(kshield.ShieldMaps)
+        put = {}
+        sm.set_exempt = put.update
+        sm.set_hashes = lambda h: put.__setitem__("hashes", h)
+        sm.set_swapdevs = sm.set_arxcg = lambda *a: None
+        with mock.patch.object(kshield, "exempt_paths", return_value={}), \
+                mock.patch.object(kshield, "inner_runtime_verdicts",
+                                  return_value=[{"key": b"k" * 24, "verified": True, "path": "/x", "pid": 40},
+                                                {"key": b"n" * 24, "verified": False, "path": "/y", "pid": 41}]), \
+                mock.patch.object(kshield, "swap_devices", return_value=set()), \
+                mock.patch.object(kshield, "arx_cgroups", return_value=set()):
+            sm.refresh()
+        self.assertEqual(put.get(b"k" * 24), kshield.X_RUNTIME)
+        self.assertNotIn(b"n" * 24, put)
+        self.assertEqual(put.get("hashes"), set())                            # nada de su contenido, en todo el host
 
     def test_runtimes_found_next_to_engines_and_in_their_config(self):
         """Revisión de L1 (#3): runc junto al binario de un motor en marcha y el que nombra la config de containerd."""
@@ -637,6 +684,187 @@ class NestedAndFull(unittest.TestCase):
         self.assertIn("lineage.containers", f["target"]["missing"])
         self.assertEqual(f["target"]["full"], {"ctrs_full": 3})
         self.assertIn("contenedores 3", f["detail"])
+
+
+class Pinned(unittest.TestCase):
+    """Revisión de L1 (#11): el linaje clavado en bpffs (lo de root, en test_0112_lim_kernel_root.Pins)."""
+
+    def test_bpffs_is_found_in_mountinfo(self):
+        root = tempfile.mkdtemp(dir=_TMP)
+        mi = os.path.join(root, "mountinfo")
+        with open(mi, "w") as f:
+            f.write("25 22 0:21 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+                    "26 22 0:22 / /sys/fs/bpf rw,nosuid - bpf bpf rw,mode=700\n")
+        self.assertTrue(kshield.PinStore._bpffs("/sys/fs/bpf", mi))
+        self.assertFalse(kshield.PinStore._bpffs("/sys/fs/cgroup/x", mi))
+        with open(mi, "w") as f:
+            f.write("26 22 0:22 / /sys/fs/bpf rw - tmpfs tmpfs rw\n")
+        self.assertFalse(kshield.PinStore._bpffs("/sys/fs/bpf", mi))
+        st = kshield.PinStore(base=os.path.join(root, "nobpf", "arx"), mountinfo=mi)
+        self.assertFalse(st.ok)
+        self.assertFalse(os.path.exists(os.path.join(root, "nobpf")))
+
+    def test_the_guard_and_the_tick_births_assemble(self):
+        fds = {"pindir": 3, "pinids": 4, "pindeny": 5, "arxcg": 6}
+        for dirs in ((0,), (0, 2), None):
+            self.assertGreater(len(kshield.pin_guard_program(OFF, fds, dirs)), 40)
+        code = kshield._birth_ne(-48, "ne", "t")
+        self.assertIn(("jne_reg", 1, 2, "ne"), code)
+        self.assertEqual(code[-1], "t_ok")
+
+    def test_a_mark_seeded_with_ticks_is_alive_only_for_the_same_process(self):
+        with mock.patch.object(kguard, "_birth", return_value=777):
+            self.assertTrue(kshield._alive_with_birth(50, kshield.TICKS | 777))
+            self.assertFalse(kshield._alive_with_birth(50, kshield.TICKS | 778))   # pid reutilizado
+
+    def test_what_runs_with_a_foreign_root_is_seeded_with_its_ticks(self):
+        root = tempfile.mkdtemp(dir=_TMP)
+        other = tempfile.mkdtemp(dir=_TMP)
+        for pid, r in ((60, other), (61, "/")):
+            os.makedirs(os.path.join(root, str(pid)))
+            os.symlink(r, os.path.join(root, str(pid), "root"))
+            with open(os.path.join(root, str(pid), "stat"), "w") as f:
+                f.write(f"{pid} (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {900 + pid} 0 0\n")
+            with open(os.path.join(root, str(pid), "cgroup"), "w") as f:
+                f.write("0::/system.slice/docker-abc.scope\n")
+        lin = kshield.Lineage.__new__(kshield.Lineage)
+        lin.ctrs_fd = 9
+        put = []
+        with mock.patch.object(kshield.b, "_elem", side_effect=lambda *a: put.append(a)), \
+                mock.patch.object(kshield.b, "cgroup_id", return_value=4242):
+            self.assertEqual(kshield.seed_containers(lin, proc=root), 1)
+        (cmd, fd, key, value, flags), = put
+        self.assertEqual((struct.unpack("<I", key)[0], struct.unpack("<QQ", value), flags),
+                         (60, (4242, kshield.TICKS | 960), 1))
+
+    def _kc(self, lin, prev, pinned):
+        kc = kguard.KernelCover.__new__(kguard.KernelCover)
+        kc.lineage, kc.loaded, kc.why = lin, {"credexec": True, "trk_exec": True, "trk_setuid": True}, {}
+        kc.prev_trk, kc.pinned_trk = set(prev), set(pinned)
+        return kc
+
+    def test_credforge_continues_only_with_everything_pinned(self):
+        trk = set(kshield.TRACKER_LINKS)
+        lin = mock.Mock(continuous=True, pinned=True, load_ns=0)
+        lin.armed_ns.return_value = 5_000
+        kc = self._kc(lin, trk, trk)
+        kc._arm_credforge()
+        self.assertTrue(kc.armed and kc.continued)
+        self.assertEqual(lin.load_ns, 5_000)
+        lin.arm.assert_not_called()
+        lin.disarm.assert_not_called()
+        # cerrar el gate con los rastreadores clavados no borra las identidades
+        kc.fds = []
+        kc.close()
+        lin.disarm.assert_not_called()
+        # falta un rastreador clavado de antes: se borra lo apuntado y se arma de nuevo
+        lin2 = mock.Mock(continuous=True, pinned=True, load_ns=0)
+        lin2.armed_ns.return_value = 5_000
+        kc2 = self._kc(lin2, {"trk_exec"}, trk)
+        kc2._arm_credforge()
+        self.assertTrue(kc2.armed and not getattr(kc2, "continued", False))
+        lin2.disarm.assert_called_once()
+        lin2.arm.assert_called_once()
+        # sin clavar, cerrar desarma (como antes)
+        lin3 = mock.Mock(continuous=False, pinned=False, load_ns=0)
+        lin3.armed_ns.return_value = 0
+        kc3 = self._kc(lin3, set(), set())
+        kc3._arm_credforge()
+        lin3.disarm.assert_not_called()
+        kc3.fds = []
+        kc3.close()
+        lin3.disarm.assert_called_once()
+
+    def test_who_touched_the_pins_becomes_self_tamper(self):
+        from arx.modules import modguard
+        kc = kguard.KernelCover.__new__(kguard.KernelCover)
+        kc.pindeny_fd, kc.pin_seen = 7, {}
+        with mock.patch.object(kguard.b, "map_items", return_value={struct.pack("<I", 4321): struct.pack("<Q", 2)}):
+            got = kc.pin_attempts()
+            self.assertEqual(kc.pin_attempts(), [])                     # lo ya contado no se repite
+        self.assertEqual([(a["pid"], a["n"], a["kind"]) for a in got], [(4321, 2, "arx_pin")])
+        (f,) = modguard.findings([{"action": "kernel_code", **got[0], "exe": "/usr/bin/rm"}])
+        self.assertEqual((f["kind"], f["sev"]), ("self_tamper", "crit"))
+        self.assertIn("clavado", f["detail"])
+
+    def test_the_gate_may_write_in_bpffs(self):
+        from arx.modules import gate
+        self.assertIn("ReadWritePaths=/var/lib/arx -/sys/fs/bpf", gate.unit_text("/usr/bin/arx"))
+
+
+class PendingSetuid(unittest.TestCase):
+    def test_with_the_commit_tracker_the_setuid_identity_waits_for_its_cred(self):
+        """Revisión de L1 (#15): con `pending`, el gancho de setuid escribe en pending (con la cred nueva), no en
+        credexp; commit_creds la pasa si es la misma cred; al salir el hilo, fuera."""
+        off = {**OFF, "arg": {**OFF["arg"], "setuid": {"new": 0, "old": 1}}}
+        direct = kshield.setuid_track(off, {"credexp": 3})
+        waits = kshield.setuid_track(off, {"credexp": 3, "pending": 4})
+        self.assertIn(b.ld_map_fd(1, 3), direct)
+        self.assertNotIn(b.ld_map_fd(1, 3), waits)
+        self.assertIn(b.ld_map_fd(1, 4), waits)
+        self.assertIn(b.stx_dw(10, 4, kshield.PV), waits)          # la dirección de la cred nueva
+        code = kshield.track_commit_program({"credexp": 3, "pending": 4})
+        self.assertIn(b.ld_map_fd(1, 3), [code[i:i + 16] for i in range(0, len(code), 8)])
+        ex = kshield.exit_program(OFF, {"credexp": 3, "pending": 4})
+        self.assertGreater(len(ex), len(kshield.exit_program(OFF, {"credexp": 3})))
+        self.assertIn("pending", kshield.Lineage.MAPS)
+        self.assertIn("trk_commit", kshield.TRACKER_LINKS)
+
+
+class RootBeforeArming(unittest.TestCase):
+    """Revisión de L1 (punto 5b): el root que ya corría al armar credforge sin continuidad."""
+
+    def _proc(self, procs):
+        root = tempfile.mkdtemp(dir=_TMP)
+        for pid, (uid, ppid, exe) in procs.items():
+            d = os.path.join(root, str(pid))
+            os.makedirs(d)
+            with open(os.path.join(d, "status"), "w") as f:
+                f.write(f"Name:\tx\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+            with open(os.path.join(d, "stat"), "w") as f:
+                f.write(f"{pid} (x) S {ppid} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {500 + pid} 0 0\n")
+            os.symlink(exe, os.path.join(d, "exe"))
+        return root
+
+    def test_only_a_root_with_nothing_that_explains_it(self):
+        suid = os.path.join(tempfile.mkdtemp(dir=_TMP), "sudo")
+        open(suid, "w").close()
+        os.chmod(suid, 0o4755)
+        root = self._proc({
+            1: (0, 0, "/usr/lib/systemd/systemd"),
+            100: (0, 1, "/usr/sbin/sshd"),                   # servicio: padre root
+            200: (1000, 100, "/usr/bin/bash"),               # la shell de alguien
+            300: (0, 200, suid),                             # sudo (set-uid de root): explicado
+            301: (0, 300, "/usr/bin/vim"),                   # lo que lanza sudo: padre root
+            400: (0, 200, "/tmp/.x/exploit"),                # root bajo una shell de usuario, sin set-uid: no
+            500: (0, 200, "/usr/bin/apt"),                   # pkexec (ejecuta en el sitio), apuntado en el journal
+            600: (0, 2, "/usr/sbin/modprobe"),               # lo lanza el núcleo
+        })
+        with mock.patch.object(os, "getuid", return_value=0):
+            got = kshield.unexplained_root(proc=root, journal=lambda pid: pid == 500)
+        if os.stat(suid).st_uid != 0:   # sin root, el «sudo» de la prueba no es de root: también sale
+            got = [g for g in got if g["pid"] != 300]
+        self.assertEqual([(g["pid"], g["exe"], g["parent_exe"]) for g in got],
+                         [(400, "/tmp/.x/exploit", "/usr/bin/bash")])
+        f = kshield.root_unexplained_finding({**got[0], "pid": 400})
+        self.assertEqual((f["kind"], f["sev"], f["set"]), ("root_unexplained", "med", "root_unexplained"))
+        self.assertEqual(response.classify(f)["tier"], 0)                 # nunca se niega ni se para
+
+    def test_the_journal_check_asks_by_pid_and_identifier(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(stdout="user: Executing command [USER=root]" if "SYSLOG_IDENTIFIER=pkexec" in cmd else "")
+        self.assertTrue(kshield._journal_elevation(777, run=run))
+        self.assertIn("_PID=777", calls[0])
+        self.assertFalse(kshield._journal_elevation(778, run=lambda cmd, **kw: mock.Mock(stdout="")))
+
+    def test_the_gate_starts_before_logins(self):
+        from arx.modules import gate
+        text = gate.unit_text("/usr/bin/arx")
+        self.assertIn("Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service", text)
+        self.assertNotIn("Requires=", text)                               # solo orden: si no arranca, ellos sí
 
 
 class GateOps(unittest.TestCase):

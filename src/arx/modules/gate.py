@@ -1944,6 +1944,9 @@ def unit_text(exec_start: str) -> str:
     return f"""[Unit]
 Description=Arx gate - stops what services and containers try to run from writable places, before it runs
 After=local-fs.target
+# Before logins and scheduled jobs: the kernel shield arms before anyone can get root its way (only ordering: if the
+# gate does not start, they start anyway).
+Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service
 
 [Service]
 Type=notify
@@ -1963,9 +1966,10 @@ OOMScoreAdjust=-1000
 MemoryMin=32M
 MemoryMax=256M
 TasksMax=16
-# It reads /proc and the marked places and writes its state; nothing else.
+# It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
+# that a restart or an update of the gate leaves no gap.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/arx
+ReadWritePaths=/var/lib/arx -/sys/fs/bpf
 ProtectHome=read-only
 NoNewPrivileges=true
 ProtectKernelTunables=true
@@ -2214,6 +2218,13 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action == "kshield_escape":   # 0.1.2 · lim-kernel (L1-9): salió de un contenedor (lo dice su linaje)
             from arx.modules import ctrescape
             for f in ctrescape.lineage_findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
+        if action == "root_unexplained":   # 0.1.2 · lim-kernel (revisión de L1, punto 5b): root de antes de armar
+            from arx.modules import baseline, kshield
+            accepted = set((((baseline.load() or {}).get("sets") or {}).get("root_unexplained") or {}))
+            if str(e.get("exe") or "") not in accepted:
+                f = kshield.root_unexplained_finding(e)
                 groups[(f["fp_key"],)] = f
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra

@@ -2353,10 +2353,20 @@ intérprete se lo pregunta al núcleo (`AT_EXECVE_CHECK`, Linux 6.14+).
 **Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra, sin el LSM bpf (basta con BTF): la de un
 proceso que Arx va a retener, para que lo que lance en el microsegundo antes de su celda congelada (también con doble
 fork) entre en la celda; y la de un proceso que ejecutó algo dentro de un contenedor o de un chroot, que la conserva
-aunque salga de su cgroup, haga doble fork o entre en todos los espacios de nombres del host. Ejecutar con la raíz del
-host llevándola es un escape probado: una shell, un intérprete o una herramienta de red ahí es crítico y el contenedor se
-congela con `--enforce`, aunque no se haya soltado nada en él; el `mount` de un driver de almacenamiento es alto y se
-aprende con `arx accept`.
+aunque salga de su cgroup, haga doble fork o entre en todos los espacios de nombres del host (un espacio de pids propio
+sobre la raíz del host, como `PrivatePIDs=` de systemd o `unshare -p`, no es un contenedor). Ejecutar con la raíz del
+host llevándola es un escape probado: una shell, un intérprete o una herramienta de red ahí es siempre crítico, y el
+contenedor se congela con `--enforce` si se soltó algo en él o su imagen es nueva (no corría mientras la base maduraba y
+su escape nunca se aceptó); desde una imagen ya conocida es crítico sin congelar (algunos drivers de almacenamiento
+entran en el host con `sh`), y esa shell se acepta aparte (`arx accept` sobre esa alerta). El `mount` de un driver de
+almacenamiento es alto y se aprende con `arx accept`.
+
+El linaje y sus rastreadores quedan clavados en bpffs (`/sys/fs/bpf/arx`): un reinicio o una actualización del gate de
+Arx no deja hueco (mientras no está, el núcleo sigue apuntando la identidad legítima de cada hilo y el gate siguiente la
+retoma con credforge aún armado), y lo que ya corría en un contenedor cuando los mapas se crean de nuevo se marca desde
+/proc. Mientras el gate vive, solo Arx puede quitar lo clavado o tomar sus mapas (un intento es una alerta crítica). Si
+Arx corre dentro de un contenedor con su propio espacio de pids, los pids del núcleo no son los que ve: los escapes y la
+retención quedan para el barrido, y `arx status` lo dice. Desinstalar Arx quita lo clavado.
 
 Un agente SSH se reconoce por quién escucha en su socket (un ssh-agent, gpg-agent o sshd verificado), sea cual sea su
 ruta. El `strace` de root de un administrador sobre la sesión SSH de un usuario ya no le quita la protección mientras

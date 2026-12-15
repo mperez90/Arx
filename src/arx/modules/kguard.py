@@ -1020,6 +1020,8 @@ class KernelCover:
                         self.why[h] = str(e)[:200]
             if lineage is not None:
                 fds.update({k: v for k, v in lineage.fds_dict().items() if k in ("credexp", "shield_state")})
+            self._prepare_pins()
+            self._load_commit_tracker(fds)   # antes que setuid: con él, setuid deja la identidad pendiente (#15)
             self.fds_all = fds
             for hook in HOOKS:
                 if hooks is not None and hook not in hooks:
@@ -1178,9 +1180,13 @@ class KernelCover:
         las marcas de los sockets de agentes. Lo que no carga solo se dice."""
         sh, lin = self.shield, self.lineage
         tracks = []
+        # revisión de L1 (#11): con el linaje clavado, los rastreadores se clavan también (siguen apuntando mientras
+        # el gate se reinicia); el de setuid va suelto aunque el programa setuid de kguard ya lo haga, porque ese no se
+        # clava (niega, y solo debe negar con el gate vivo)
+        pin = self.pin
         if lin is not None and "credexec" in self.loaded:
             tracks.append(("trk_exec", "bpf_lsm_bprm_committing_creds", lambda: _ks.track_exec_program(self.off, fds)))
-            if "setuid" not in self.loaded:
+            if "setuid" not in self.loaded or pin:
                 tracks.append(("trk_setuid", "bpf_lsm_task_fix_setuid",
                                lambda: _ks.track_setuid_program(self.off, fds)))
         if sh is not None and "agent" in self.loaded and self.off.get("sock_sk") is not None:
@@ -1195,10 +1201,97 @@ class KernelCover:
                 continue
             try:
                 fd, _log = b.prog_load(build(), tid, f"arx_ks_{name}"[:15].encode())
+                link = self._link(name, fd)
+                self.loaded[name] = True
+                if pin and name in _ks.TRACKER_LINKS and lin.store.pin(link, name):
+                    self.pinned_trk.add(name)
+            except b.BpfError as e:
+                self.why[name] = str(e)[:300]
+        if pin:
+            self._load_pin_guard()
+
+    def _prepare_pins(self) -> None:
+        lin = self.lineage
+        self.pin = lin is not None and getattr(lin, "pinned", False)
+        self.pinned_trk: set[str] = set()
+        self.prev_trk = {n for n in _ks.TRACKER_LINKS if self.pin and lin.store.exists(n)}
+
+    def _load_commit_tracker(self, fds: dict) -> None:
+        """Revisión de L1 (#15): el fentry de commit_creds que confirma la identidad de un setuid cuando su cred se
+        aplica de verdad. Sin él (sin trampolines BPF en este núcleo), el setuid la apunta en el gancho, como antes."""
+        lin = self.lineage
+        tid = (self.off.get("func_ids") or {}).get("commit_creds")
+        if lin is None or "pending" not in lin.fds_dict() or tid is None:
+            return
+        try:
+            fd, _log = b.prog_load(_ks.track_commit_program({"credexp": lin.credexp_fd, "pending": lin.pending_fd}),
+                                   tid, b"arx_ks_trkcomm", 0, b.BPF_PROG_TYPE_TRACING, b.BPF_TRACE_FENTRY)
+            link = self._link("trk_commit", fd)
+        except b.BpfError as e:
+            self.why["trk_commit"] = tr("without fentry on commit_creds: a setuid that the hook lets through and then "
+                                        "fails is taken as applied ({e})", e=str(e)[:160])
+            if self.pin:
+                lin.store.drop("trk_commit")
+            return
+        self.loaded["trk_commit"] = True
+        fds["pending"] = lin.pending_fd
+        if self.pin and lin.store.pin(link, "trk_commit"):
+            self.pinned_trk.add("trk_commit")
+
+    def _trackers_needed(self) -> set[str]:
+        return {"trk_exec", "trk_setuid", *(["trk_commit"] if "trk_commit" in self.loaded else [])}
+
+    def _load_pin_guard(self) -> None:
+        """Revisión de L1 (#11): lo clavado del linaje, protegido mientras el gate vive (kshield.pin_guard_program)."""
+        lin, sh = self.lineage, self.shield
+        key = lin.store.dir_key() if lin is not None and lin.store is not None else None
+        need = ("i_ino", "i_sb", "s_dev", "map_id")
+        if sh is None or key is None or any(self.off.get(f) is None for f in need):
+            self.why["pin_guard"] = tr("the pinned lineage is not guarded on this kernel (it needs the shield maps "
+                                       "and the inode and bpf_map hooks)")
+            return
+        try:
+            self.pindir_fd = self._map(16, 8, 4, b"arx_ks_pindir")
+            self.pinids_fd = self._map(4, 8, 64, b"arx_ks_pinids")
+            self.pindeny_fd = self._map(4, 8, 1024, b"arx_ks_pindeny", 9)
+        except b.BpfError as e:
+            self.why["pin_guard"] = str(e)[:200]
+            return
+        b.map_update(self.pindir_fd, key, struct.pack("<Q", 1))
+        for fd in (getattr(lin, a) for a, *_r in lin.MAPS.values()):
+            mid = _fdinfo(fd).get("map_id")
+            if isinstance(mid, int) and mid:
+                b.map_update(self.pinids_fd, struct.pack("<I", mid), struct.pack("<Q", 1))
+        fds = {"pindir": self.pindir_fd, "pinids": self.pinids_fd, "pindeny": self.pindeny_fd,
+               "arxcg": sh.fds_dict()["arxcg"]}
+        self.pin_seen: dict[int, int] = {}
+        for name, (func, dirs) in _ks.PIN_GUARD.items():
+            tid = (self.off.get("func_ids") or {}).get(func)
+            if tid is None:
+                self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
+                self.absent = {*getattr(self, "absent", set()), name}
+                continue
+            try:
+                fd, _log = b.prog_load(_ks.pin_guard_program(self.off, fds, dirs), tid, f"arx_ks_{name}"[:15].encode())
                 self._link(name, fd)
                 self.loaded[name] = True
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
+
+    def pin_attempts(self) -> list[dict]:
+        """Quién intentó tocar lo clavado del linaje (y el núcleo se lo negó): como los intentos de pedir por su id un
+        objeto BPF de Arx (modguard), para el hallazgo self_tamper."""
+        fd = getattr(self, "pindeny_fd", None)
+        if fd is None:
+            return []
+        out = []
+        for k, v in b.map_items(fd, 4, 8, limit=1024).items():
+            tgid, n = struct.unpack("<I", k)[0], struct.unpack("<Q", v)[0]
+            new = n - self.pin_seen.get(tgid, 0)
+            if new > 0:
+                self.pin_seen[tgid] = n
+                out.append({"pid": tgid, "n": new, "kind": "arx_pin", "decision": "denied", "uid": None, "comm": None})
+        return out
 
     def _arm_credforge(self) -> None:
         """Revisión de L1 (#1, #2): credforge solo se arma con todo lo que lleva la identidad legítima enganchado: el
@@ -1212,7 +1305,20 @@ class KernelCover:
         if missing:
             self.why["credforge"] = tr("not armed: its trackers did not load ({missing})", missing=", ".join(missing))
             return
+        # revisión de L1 (#11): sin hueco tras reiniciar el gate. Si los mapas del linaje y sus cinco rastreadores
+        # siguieron clavados (enganchados) mientras no estaba, la identidad legítima de cada hilo es la de siempre:
+        # credforge sigue armado desde la primera vez. Si falta algo, se borra lo apuntado y se arma de nuevo (TOFU)
+        trk = self._trackers_needed()
+        armed_at = lin.armed_ns() if hasattr(lin, "armed_ns") else 0
+        if getattr(lin, "continuous", False) and armed_at and trk <= getattr(self, "prev_trk", set()) and \
+                trk <= getattr(self, "pinned_trk", set()):
+            lin.load_ns = armed_at
+            self.armed = True
+            self.continued = True
+            return
         try:
+            if armed_at:
+                lin.disarm()
             lin.arm()
             self.armed = True
         except (b.BpfError, OSError) as e:
@@ -1293,7 +1399,11 @@ class KernelCover:
 
     def close(self) -> None:
         if getattr(self, "armed", False) and self.lineage is not None:
-            self.lineage.disarm()   # sin sus rastreadores, credforge no puede seguir juzgando (revisión de L1, #1)
+            if not (getattr(self.lineage, "pinned", False) and
+                    self._trackers_needed() <= getattr(self, "pinned_trk", set())):
+                # sin sus rastreadores, credforge no puede seguir juzgando (revisión de L1, #1); con ellos clavados
+                # (#11), siguen apuntando y el gate siguiente lo retoma sin hueco
+                self.lineage.disarm()
             self.armed = False
         for fd in reversed(self.fds):
             try:

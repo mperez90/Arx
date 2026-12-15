@@ -8336,4 +8336,26 @@ ES = {
         "no se pudo leer la raíz del host: los escapes quedan para el barrido",
     "kernel marks that did not fit (map full): holds {h}, containers {c}":
         "marcas del núcleo que no cupieron (mapa lleno): retención {h}, contenedores {c}",
+    "could not pin the lineage in bpffs ({p}): a restart of the gate starts it afresh":
+        "no se pudo clavar el linaje en bpffs ({p}): un reinicio del gate lo empieza de cero",
+    "the pinned lineage is not guarded on this kernel (it needs the shield maps and the inode and bpf_map hooks)":
+        "el linaje clavado no queda protegido en este núcleo (necesita los mapas del escudo y los ganchos de inodos y bpf_map)",
+    "▸ gate: the lineage continues from the previous gate (pinned in bpffs){gap}":
+        "▸ gate: el linaje sigue desde el gate anterior (clavado en bpffs){gap}",
+    ": its tracepoints had been released, credforge starts afresh":
+        ": sus tracepoints se habían soltado, credforge empieza de cero",
+    "▸ gate: {n} process(es) already running in containers or chroots were marked from /proc":
+        "▸ gate: {n} proceso(s) que ya corrían en contenedores o chroots se marcaron desde /proc",
+    "the kernel stopped {who} when it tried to remove Arx's pinned process lineage or take one of its maps ({n} time(s))":
+        "el núcleo paró a {who} cuando intentó quitar el linaje de procesos que Arx deja clavado o tomar uno de sus mapas ({n} vez/veces)",
+    "without it, a restart of Arx would start blind: whoever does this prepares to escalate without being seen":
+        "sin él, un reinicio de Arx empezaría a ciegas: quien hace esto se prepara para escalar sin que se vea",
+    "without fentry on commit_creds: a setuid that the hook lets through and then fails is taken as applied ({e})":
+        "sin fentry en commit_creds: un setuid que el gancho deja pasar y luego falla se toma por aplicado ({e})",
+    "{exe} (pid {pid}) was already running as root when the kernel shield armed, and nothing explains it: its parent {parent} (uid {uid}) is not root, it is not a set-uid program and no elevation was logged":
+        "{exe} (pid {pid}) ya corría como root cuando se armó el escudo del núcleo y nada lo explica: su padre {parent} (uid {uid}) no es root, no es un programa set-uid y no consta ninguna elevación",
+    "a root obtained before Arx was watching (a kernel exploit, a backdoor) keeps it: from now on it counts as legitimate. Look at it; if it is a tool of yours that elevates without logging it: arx accept":
+        "un root conseguido antes de que Arx vigilara (un exploit del núcleo, una puerta trasera) lo conserva: desde ahora cuenta como legítimo. Revísalo; si es una herramienta tuya que eleva sin apuntarlo: arx accept",
+    "Docker inside a container runs a runc that is not the one its image shipped ({why}): it may not start containers from memory":
+        "Docker dentro de un contenedor ejecuta un runc que no es el que trae su imagen ({why}): puede que no arranque contenedores desde memoria",
 }
