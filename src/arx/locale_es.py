@@ -8268,4 +8268,174 @@ ES = {
     "the attack again":
         "se quitó algo que Arx había dejado en el sistema sin registro ({what}: {who}); si hacía falta, Arx volverá a "
         "ver el ataque",
+    # 0.1.2 · canarios
+    'canary echo key on disk in clear although this machine has a TPM':
+        'llave del eco de los canarios en claro en disco aunque esta máquina tiene TPM',
+    'a copy of /var/lib/arx would carry it: seal it with the TPM by rotating with a new key:  sudo arx canaries rotate --new-key':
+        'una copia de /var/lib/arx se la llevaría: séllala con el TPM rotando con llave nueva:  sudo arx canaries rotate --new-key',
+    'no rotation: this reader was seen before ({when} UTC); if it is your backup, exclude canary.keys from it, or mark it:  sudo arx canaries known-reader {exe}':
+        'sin rotar: este lector ya se vio antes ({when} UTC); si es tu respaldo, excluye de él canary.keys, o márcalo:  sudo arx canaries known-reader {exe}',
+    '✓ reads of the canary key by {v} will not alert (exclude canary.keys from its backups anyway)':
+        '✓ las lecturas de la llave de los canarios por {v} no avisarán (excluye igualmente canary.keys de sus respaldos)',
+    'a program of yours (a backup) that reads the canary key: no alert (account)':
+        'un programa tuyo (un respaldo) que lee la llave de los canarios: sin aviso (cuenta)',
+    "Give the program's full path:  sudo arx canaries known-reader /usr/bin/restic":
+        'Da la ruta completa del programa:  sudo arx canaries known-reader /usr/bin/restic',
+    "Arx's canary registry was read by {who}":
+        'el registro de los canarios de Arx lo leyó {who}',
+    '  key            {m}':
+        '  llave          {m}',
+    'the echo baits were rotated with a new key on their own':
+        'los cebos con eco se rotaron solos con llave nueva',
+    'canary checked from a source you trust: {path} · {where}':
+        'canario comprobado desde un origen de tu confianza: {path} · {where}',
+    "no rotation: the key is sealed with this machine's TPM":
+        'sin rotar: la llave está sellada con el TPM de esta máquina',
+    'the canary key was read by {who}':
+        'la llave de los canarios la leyó {who}',
+    'whoever reads it knows which files are baits and can compute their tokens; a backup of /var/lib/arx copies it too (exclude canary.keys from backups). {action}':
+        'quien la lee sabe qué ficheros son cebos y puede calcular sus tokens; un respaldo de /var/lib/arx también la copia (excluye canary.keys de los respaldos). {action}',
+    'it came from this server itself, right after a read seen here: the local alert says who':
+        'vino de este mismo servidor, justo después de una lectura vista aquí: el aviso local dice quién',
+    'it came from this server itself and no read was seen here: an intruder already inside with Arx blinded, or a tool of yours that copied the file; check who runs secret scanners or backups here':
+        'vino de este mismo servidor y aquí no se vio ninguna lectura: un intruso ya dentro con Arx cegado, o una herramienta tuya que copió el fichero; mira quién ejecuta escáneres de secretos o respaldos aquí',
+    'it came from a source you marked as yours (arx canaries trust): a scanner of your backups or repositories':
+        'vino de un origen que marcaste como tuyo (arx canaries trust): un escáner de tus respaldos o repositorios',
+    'no rotation: it was already rotated less than a week ago':
+        'sin rotar: ya se rotó hace menos de una semana',
+    'the read was denied':
+        'la lectura se denegó',
+    'canary echo channel stale for {h} h':
+        'canal de los ecos de canarios parado desde hace {h} h',
+    'no fresh signed echo channel since {when} UTC: a use of a bait would not reach this server (relay or authority down, a network filter, or someone holding the channel back). Check:  sudo arx canaries echo':
+        'sin un canal de ecos firmado y fresco desde el {when} UTC: el uso de un cebo no llegaría a este servidor (relevo o autoridad caídos, un filtro de red, o alguien reteniendo el canal). Míralo:  sudo arx canaries echo',
+    'canary echo key missing or changed: {n} bait(s) cannot open their echo':
+        'falta o cambió la llave del eco de los canarios: {n} cebo(s) no pueden abrir su eco',
+    "canary.keys was deleted, replaced or no longer opens on this machine, or echoes arrive that it cannot open: a use of those baits would go unseen. If you did not do it, someone with root touched Arx's state. Plant new ones:  sudo arx canaries rotate --new-key":
+        'canary.keys se borró, se cambió o ya no abre en esta máquina, o llegan ecos que no puede abrir: el uso de esos cebos pasaría sin verse. Si no fuiste tú, alguien con root tocó el estado de Arx. Planta otros:  sudo arx canaries rotate --new-key',
+    'relay flooded: {n} use(s) of {path} were not recorded':
+        'relevo inundado: {n} uso(s) de {path} no se guardaron',
+    "the first uses of a bait always arrive; these came after them, while someone was flooding the relay's limits. The bait is in use: treat it as an intrusion":
+        'los primeros usos de un cebo llegan siempre; estos vinieron después, mientras alguien inundaba los topes del relevo. El cebo está en uso: trátalo como una intrusión',
+    "someone registered this bait with another key: that needs the bait's secret, which only this server's state holds, so the state left this server. Rotate with a new key:  sudo arx canaries rotate --new-key":
+        'alguien registró este cebo con otra llave: eso exige el secreto del cebo, que solo está en el estado de este servidor, así que el estado salió de aquí. Rota con llave nueva:  sudo arx canaries rotate --new-key',
+    'a secret scanner checked a copy of the file from outside: an intruder validating stolen credentials (it is how most are caught). If it is a scanner of yours, mark its source:  sudo arx canaries trust <AS number or network>':
+        'un escáner de secretos comprobó desde fuera una copia del fichero: un intruso validando credenciales robadas (así se caza a la mayoría). Si es un escáner tuyo, marca su origen:  sudo arx canaries trust <número de AS o red>',
+    "sealed with this machine's TPM":
+        'sellada con el TPM de esta máquina',
+    'on disk (root only); no TPM here':
+        'en disco (solo root); aquí no hay TPM',
+    '✓ echoes from {v} will be medium, not critical (a scanner of yours)':
+        '✓ los ecos desde {v} serán medios, no críticos (un escáner tuyo)',
+    'also a new key (if the state may have been read); the old baits keep listening':
+        'también llave nueva (si pudieron leer el estado); los cebos viejos siguen escuchando',
+    'a source of yours (a secret scanner): its echoes are medium (account)':
+        'un origen tuyo (un escáner de secretos): sus ecos son medios (cuenta)',
+    'Not an AS number (AS123) or a network (203.0.113.0/24): {v}':
+        'No es un número de AS (AS123) ni una red (203.0.113.0/24): {v}',
+    'a DNS resolver (via Cloudflare {colo})':
+        'un resolver DNS (por Cloudflare {colo})',
+    'an unknown network':
+        'una red desconocida',
+    'read on {when} UTC':
+        'leído el {when} UTC',
+    'times or permissions changed on {when} UTC':
+        'fechas o permisos cambiados el {when} UTC',
+    'modified on {when} UTC':
+        'modificado el {when} UTC',
+    'deleted on {when} UTC':
+        'borrado el {when} UTC',
+    'used {n} time(s) from {where} between {first} and {last} UTC, with {client}{ua}':
+        'usado {n} vez/veces desde {where} entre el {first} y el {last} UTC, con {client}{ua}',
+    'canary used from this server: {path}':
+        'canario usado desde este mismo servidor: {path}',
+    '▸ canary echo  {v}':
+        '▸ eco de los canarios  {v}',
+    '  zone           {z}':
+        '  zona           {z}',
+    '  echo baits     {n} live · {p} waiting for registration · {r} rotated still listening':
+        '  cebos con eco  {n} vivos · {p} esperando registro · {r} rotados que siguen escuchando',
+    '  echoes (30 d)  {n}':
+        '  ecos (30 d)    {n}',
+    'seen here before: {events}':
+        'visto aquí antes: {events}',
+    'no access to it was seen here: Arx may have been blinded, or the file left in a copy of the disk or a backup':
+        'aquí no se vio ningún acceso: Arx pudo estar cegado, o el fichero salió en una copia del disco o un respaldo',
+    'canary checked by a secret scanner: {path} · {where}':
+        'canario comprobado por un escáner de secretos: {path} · {where}',
+    'that address has a connection open to this server right now ({links}): if it is not yours, cut it:  sudo arx block {ip}':
+        'esa dirección tiene ahora mismo una conexión abierta con este servidor ({links}): si no es tuya, córtala:  sudo arx block {ip}',
+    'it is a bait already rotated: it was copied before the rotation':
+        'es un cebo ya rotado: se copió antes de rotarlo',
+    'change the real credentials of that account and find how the file left; then:  sudo arx canaries rotate':
+        'cambia las credenciales reales de esa cuenta y averigua cómo salió el fichero; después:  sudo arx canaries rotate',
+    '  last check     {when} UTC · channel serial {serial}':
+        '  última vuelta  {when} UTC · serial del canal {serial}',
+    'canary echo taken over: {path}':
+        'eco de canario tomado por otro: {path}',
+    'canary name resolved: {path}':
+        'nombre del canario resuelto: {path}',
+    'canary used from outside: {path} · {where}':
+        'canario usado desde fuera: {path} · {where}',
+    'canary echo channel rejected: {why}':
+        'canal de los ecos de canarios rechazado: {why}',
+    'only its name was resolved (a scanner checking it, or someone about to connect)':
+        'solo se resolvió su nombre (un escáner que lo comprueba, o alguien a punto de conectar)',
+    'someone used credentials taken from this server, from their own machine':
+        'alguien usó credenciales sacadas de este servidor, desde su propia máquina',
+    'off (canaries.echo)':
+        'apagado (canaries.echo)',
+    'not published yet: echo baits wait for it':
+        'aún sin publicar: los cebos con eco la esperan',
+    'canary echo: {n} new use(s) of bait credentials':
+        'eco de canarios: {n} uso(s) nuevo(s) de credenciales cebo',
+    '✓ {n} echo bait(s) rotated ({k} left as they were: changed or missing)':
+        '✓ {n} cebo(s) con eco rotado(s) ({k} se quedan como estaban: cambiados o desaparecidos)',
+    '  {n} bait(s) with external echo wait for the echo channel; the guard plants them when it confirms their registration':
+        '  {n} cebo(s) con eco externo esperan al canal de los ecos; el guardián los planta cuando confirme su registro',
+    '  · external echo':
+        '  · eco externo',
+    'This needs root:  sudo arx canaries {a}':
+        'Esto necesita root:  sudo arx canaries {a}',
+    'external echo: check now and show what arrived':
+        'eco externo: mirar ahora y mostrar lo que llegó',
+    'replace the echo baits with new tokens (the old ones keep listening)':
+        'cambiar los cebos con eco por otros con token nuevo (los viejos siguen escuchando)',
+    "log and alert outside the host, with the bait's story":
+        'registrar y avisar fuera del host, con la historia del cebo',
+    'credentials taken from this server were used elsewhere: change the real ones of that account; blocking the address is your call (it may be yours testing the bait)':
+        'se usaron en otro sitio credenciales sacadas de este servidor: cambia las reales de esa cuenta; bloquear la dirección lo decides tú (puede ser la tuya probando el cebo)',
+    ' by {who}':
+        ' por {who}',
+    "only this server's state knows the bait's secret: the state left this server":
+        'solo el estado de este servidor conoce el secreto del cebo: el estado salió de este servidor',
+    'without a fresh signed channel, a use of a bait would not reach this server':
+        'sin un canal firmado y fresco, el uso de un cebo no llegaría a este servidor',
+    "without its key, a bait's echo cannot be opened: plant new ones with a new key":
+        'sin su llave, el eco de un cebo no se puede abrir: planta otros con llave nueva',
+    'the bait is in use: someone flooded the relay after its first uses':
+        'el cebo está en uso: alguien inundó el relevo después de sus primeros usos',
+    'log and alert; with the key on disk, rotate the echo baits with a new key':
+        'registrar y avisar; con la llave en disco, rotar los cebos con eco con llave nueva',
+    'whoever read it knows which files are baits':
+        'quien lo leyó sabe qué ficheros son cebos',
+    # verificación final (X1-X5)
+    'echo bait {id} ({kind})':
+        'cebo con eco {id} ({kind})',
+    'could not rotate the canary echo key: no new key could be sealed':
+        'no se pudo rotar la llave del eco de los canarios: no se pudo sellar una llave nueva',
+    'the baits keep the key they had (if it was read, whoever read it can still compute their tokens). Check the TPM and try again:  sudo arx canaries rotate --new-key':
+        'los cebos siguen con la llave que tenían (si se leyó, quien la leyó aún puede calcular sus tokens). Revisa el TPM y vuelve a probar:  sudo arx canaries rotate --new-key',
+    'no new key could be sealed: the baits were rotated with the key that was read':
+        'no se pudo sellar una llave nueva: los cebos se rotaron con la llave que se leyó',
+    '  ⚠ no new key could be sealed: the baits were rotated with the key they had':
+        '  ⚠ no se pudo sellar una llave nueva: los cebos se rotaron con la llave que tenían',
+    "arx: the guard's answer could not be opened":
+        'arx: la respuesta del guardián no se pudo abrir',
+    'arx: the request to the guard was lost':
+        'arx: la petición al guardián se perdió',
+    'arx: the guard took the request but did not answer in time':
+        'arx: el guardián recogió la petición pero no respondió a tiempo',
+    '{bait} planted on {when}':
+        '{bait} plantado el {when}',
 }

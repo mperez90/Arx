@@ -251,10 +251,11 @@ def decrypt_sample(key: bytes, blob: bytes, net: str, case_id: str, sha: str) ->
 SEAL_MAX = 16 * 1024
 
 
-def seal_to(public: bytes, data: bytes, aad: bytes) -> bytes:
+def seal_to(public: bytes, data: bytes, aad: bytes, *, _eph: bytes | None = None) -> bytes:
+    """`_eph`: solo para los vectores compartidos con el Worker (0.1.2 · canarios); en uso, siempre aleatoria."""
     if len(public) != 32 or len(data) > SEAL_MAX:
         raise ValueError("bad key or too large")
-    eph_secret, eph_public = x25519_keypair()
+    eph_secret, eph_public = x25519_keypair(_eph)
     key = hkdf(shared(eph_secret, public), eph_public + public, b"arx-seal-to-v1|" + aad)
     return eph_public + aead_encrypt(key, _NONCE0, data, aad)
 
