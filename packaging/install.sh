@@ -42,6 +42,9 @@ ARX_RELEASES=https://github.com/mperez90/Arx/releases/latest/download
 # también de una subclave revocada (REVKEYSIG con rc 0, revisión 0.1.2 S-H1); aquí solo cuenta un VALIDSIG limpio de
 # una de estas.
 ARX_KEY_FPRS="BE3213E2D5C9AF816C30283CD9443626F449916A"
+# S-H7: la versión de este instalador (la de su release; pgp.py sync la pone). Nunca instala una release más vieja,
+# tampoco en una instalación nueva (sin Arx instalado no hay otra con la que comparar).
+ARX_MIN_VERSION="0.1.1.1"
 
 # La llave de los repositorios de Arx (packaging/arx-archive-keyring.asc, puesta aquí por packaging/pgp.py sync): la
 # raíz de confianza de este instalador (05-A1). Entera, con sus revocaciones: apt, gpgv y sqv.
@@ -192,6 +195,11 @@ package_version() {  # package_version FICHERO
   if [ "$KIND" = deb ]; then dpkg-deb -f "$1" Version 2>/dev/null
   else rpm -qp --qf '%{VERSION}-%{RELEASE}' "$1" 2>/dev/null; fi
 }
+below_min() {  # below_min VERSIÓN-DEL-PAQUETE: anterior a ARX_MIN_VERSION. deb: 0.1.2rc1 → 0.1.2~rc1, como build-deb.sh;
+  # rpm: solo la versión, sin el «release» (rpm.vercmp no separa «0.1.1-1» de «0.1.1.1») ni el sufijo de candidata
+  if [ "$KIND" = deb ]; then older "$1" "$(printf '%s' "$ARX_MIN_VERSION" | sed -E 's/(a|b|rc)([0-9]+)$/~\1\2/')"
+  else older "${1%-*}" "$(printf '%s' "$ARX_MIN_VERSION" | sed -E 's/(a|b|rc)[0-9]+$//')"; fi
+}
 older() {  # older A B: A es una versión anterior a B
   if [ "$KIND" = deb ]; then dpkg --compare-versions "$1" lt "$2"
   else c=$(rpm --eval "%{lua: print(rpm.vercmp('$1', '$2'))}" 2>/dev/null) || c=""; [ "$c" = "-1" ]; fi
@@ -299,6 +307,9 @@ release_package() {  # descarga y verifica el paquete de la release; deja PKG
   NEWV=$(package_version "$PKG") || NEWV=""
   if [ -n "$BEFORE" ] && [ -n "$NEWV" ] && older "$NEWV" "$BEFORE"; then
     die "The release offers Arx $NEWV, older than the installed $BEFORE. NOT installing."
+  fi
+  if [ -n "$NEWV" ] && below_min "$NEWV"; then
+    die "The release offers Arx $NEWV, older than this installer ($ARX_MIN_VERSION). NOT installing. For an older version, use the install.sh of its release."
   fi
   echo "✓ Signed by Arx's key and intact (sha256 $GOT)"
 }

@@ -51,7 +51,7 @@ class CommittedKey(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         for rel in ("packaging/install.sh", "packaging/arx-archive-keyring.asc", "README.md", "docs/manual.md",
-                    "docs/manual.es.md"):
+                    "docs/manual.es.md", "src/arx/__init__.py"):
             os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, rel), os.path.join(d, rel))
         with open(os.path.join(d, "README.md"), "a") as f:
@@ -62,6 +62,26 @@ class CommittedKey(unittest.TestCase):
         self.assertEqual(pgp.sync(check_only=True, root=d), ["README.md"])
         self.assertEqual(pgp.sync(root=d), ["README.md"])
         self.assertEqual(pgp.sync(check_only=True, root=d), [])
+
+    def test_install_sh_carries_its_own_version_as_the_minimum(self):
+        """S-H7: install.sh nunca instala una versión más vieja que la suya; la suya es la de arx.__version__ (sync)."""
+        sys.path.insert(0, os.path.join(ROOT, "src"))
+        import arx
+        with open(os.path.join(ROOT, "packaging", "install.sh"), encoding="utf-8") as f:
+            self.assertIn(f'\nARX_MIN_VERSION="{arx.__version__}"\n', f.read())
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for rel in ("packaging/install.sh", "packaging/arx-archive-keyring.asc", "README.md", "docs/manual.md",
+                    "docs/manual.es.md", "src/arx/__init__.py"):
+            os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, rel), os.path.join(d, rel))
+        init = os.path.join(d, "src", "arx", "__init__.py")
+        text = open(init, encoding="utf-8").read()
+        with open(init, "w", encoding="utf-8") as f:
+            f.write(text.replace(f'__version__ = "{arx.__version__}"', '__version__ = "9.8.7"'))
+        self.assertEqual(pgp.sync(root=d), ["packaging/install.sh"])
+        with open(os.path.join(d, "packaging", "install.sh"), encoding="utf-8") as f:
+            self.assertIn('\nARX_MIN_VERSION="9.8.7"\n', f.read())
 
 
 @unittest.skipUnless(ck.have("gpg", "gpgconf"), "hace falta gpg")

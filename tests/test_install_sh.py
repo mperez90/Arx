@@ -458,6 +458,14 @@ class SignedReleaseTests(unittest.TestCase):
         self.assertIn("older than the installed 0.1.3", r.stdout)
         self.assertEqual(self.installs(), [])
 
+    def test_a_fresh_install_never_gets_a_release_older_than_the_installer(self):
+        """S-H7: sin Arx instalado no hay «la instalada» con la que comparar: install.sh lleva su propia versión como
+        mínimo (ARX_MIN_VERSION). Quien marque como «latest» una estable vieja no la cuela en una instalación nueva."""
+        r = self.run_install(installed="python3 auditd", FAKE_PKG_VERSION="0.1.0", FAKE_OLDER="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("older than this installer", r.stdout)
+        self.assertEqual(self.installs(), [])
+
     def test_a_damaged_embedded_key_stops_everything(self):
         with open(self.script) as f:
             text = f.read()

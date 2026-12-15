@@ -14,8 +14,9 @@ apt, dnf y rpm; esto sirve para lo que ellos no dicen de forma portable:
   check-retired [FILE]        retired-keys.txt: huellas de 40 hex que estuvieron en el llavero publicado (S-N3; necesita
                               la historia de git entera)
   ci-signers KEYRING          con el gpg de la CI (GNUPGHOME): quién firma, y que la CI no tenga una primaria moderna
-  sync [--check]              la llave de packaging/arx-archive-keyring.asc, embebida en install.sh y su huella en el
-                              README y los manuales (un solo origen; --check: falla si algo no coincide)
+  sync [--check]              la llave de packaging/arx-archive-keyring.asc embebida en install.sh (con arx.__version__
+                              como ARX_MIN_VERSION, S-H7) y su huella en el README y los manuales (un solo origen;
+                              --check: falla si algo no coincide)
 
 Una llave «moderna» es una primaria que solo certifica (fuera de línea) con subclaves de firma (la CI tiene solo la
 subclave). Una llave «heredada» es una primaria que firma y no tiene subclaves: la de antes de la ceremonia, que se
@@ -260,12 +261,25 @@ def check_retired(path: str, history: set[str]) -> list[str]:
     return errors
 
 
+MIN_VERSION_LINE = re.compile(r'(?m)^ARX_MIN_VERSION="[^"\n]*"$')
+
+
+def _min_version(text: str, root: str) -> str:
+    """S-H7: install.sh lleva su propia versión (arx.__version__) como mínimo de lo que instala."""
+    with open(os.path.join(root, "src", "arx", "__init__.py"), encoding="utf-8") as f:
+        m = re.search(r'(?m)^__version__ = "([^"]+)"$', f.read())
+    if not m or not MIN_VERSION_LINE.search(text):
+        raise PGPError("no __version__ in src/arx/__init__.py or no ARX_MIN_VERSION= line in install.sh")
+    return MIN_VERSION_LINE.sub(f'ARX_MIN_VERSION="{m.group(1)}"', text)
+
+
 def sync(check_only: bool = False, root: str = ROOT) -> list[str]:
-    """Pone la llave publicada en install.sh y su huella en README y manuales. Devuelve lo que cambió (o cambiaría)."""
+    """Pone la llave publicada en install.sh (y su versión, S-H7) y su huella en README y manuales. Devuelve lo que
+    cambió (o cambiaría)."""
     armored = armored_keyring_text(os.path.join(root, "packaging", "arx-archive-keyring.asc"))
     keys = parse(dearmor(armored))
     changed = []
-    targets = {"packaging/install.sh": lambda t: embed(t, armored, keys)}
+    targets = {"packaging/install.sh": lambda t: _min_version(embed(t, armored, keys), root)}
     for doc in ("README.md", "docs/manual.md", "docs/manual.es.md"):
         targets[doc] = lambda t, d=doc: _doc(t, keys, d)
     for rel, fn in targets.items():
