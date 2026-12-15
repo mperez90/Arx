@@ -90,9 +90,12 @@ class ON1_ClientsFitTheTasksSystemdAllows(unittest.TestCase):
         self.assertIn("TasksMax=64", gate.unit_text("/usr/bin/arx"))
 
     def test_clients_are_below_pids_max(self):
-        with mock.patch.object(selfprotect, "_own_limit", lambda name: 16 if name == "pids.max" else None):
+        # los hilos del gate en reposo (4), no los que dejan otras pruebas en este proceso (CI de feat, 3.12 y 3.13:
+        # 19 y 22 hilos de otras pruebas hacían fallar esta según el orden)
+        with mock.patch.object(selfprotect, "_own_limit", lambda name: 16 if name == "pids.max" else None), \
+                mock.patch.object(selfprotect.threading, "active_count", lambda: 4):
             n = selfprotect.Keeper({}).clients_max()
-        self.assertLessEqual(n + threading.active_count(), 16)
+        self.assertLessEqual(n + 4, 16)
         self.assertGreaterEqual(n, 2)
         with mock.patch.object(selfprotect, "_own_limit", lambda name: None):
             self.assertEqual(selfprotect.Keeper({}).clients_max(), selfprotect.Keeper.CLIENTS_MAX)
