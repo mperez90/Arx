@@ -122,7 +122,7 @@ async function beat({ env, now, e, a }) {
     return json(200, { ok: true, server_time: now });
   }
   const maxNew = globalCap(env, "MAX_NEW_NODES_DAY");
-  // 0.1.2 · canarios (H4): los topes de altas con contadores O(1); sin su tabla (migración 0004), la consulta de antes
+  // 0.1.2 · canarios (H4): los topes de altas con contadores O(1); sin su tabla (migración 0005), la consulta de antes
   const day = dayOf(now);
   const caps = await takeAll(env, [
     { scope: "prefix", key: `nodes:p:${a.prefix_h || "-"}:${day}`, cap: PER_PREFIX_DAY.nodes },

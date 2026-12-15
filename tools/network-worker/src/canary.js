@@ -235,7 +235,7 @@ async function storeEcho(env, now, tid, src, plainFields, { limiter = true, eph 
     used = (await env.DB.prepare("SELECT COUNT(*) AS n FROM canary_hits WHERE pubid = ?1 AND rx_at >= ?2")
       .bind(row.pubid, hourFloor(now - DAY)).first()).n;
   } catch {
-    return "unknown";   // sin la migración 0004: nada se guarda
+    return "unknown";   // sin la migración 0005: nada se guarda
   }
   const srcKey = src || "-";
   const extra = used >= LIMITS.GUARANTEED;
@@ -515,7 +515,7 @@ export async function myTickets(request, env, now) {
   return json(200, { ok: true, tickets: rows });
 }
 
-// ── purga diaria (aparte: sin la migración 0004, la de la red sigue funcionando) ──
+// ── purga diaria (aparte: sin la migración 0005, la de la red sigue funcionando) ──
 export async function purgeCanaries(env, now, pageTtl) {
   try {
     await env.DB.batch([

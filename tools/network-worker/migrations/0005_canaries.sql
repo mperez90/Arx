@@ -1,5 +1,5 @@
--- 0.1.2 · canarios con eco externo (DevelopDocs/coord/0.1.2-canarios-diseno.md). Numerada 0004: la 0003 es la de las
--- anclas (pista lim-confianza). Ni nodos ni IP. Un canario es su tid (SHA-256 del token: lo que el Worker calcula de un
+-- 0.1.2 · canarios con eco externo (DevelopDocs/coord/0.1.2-canarios-diseno.md). Numerada 0005: la 0003 (anclas) y la 0004
+-- (génesis) son de la pista lim-confianza. Ni nodos ni IP. Un canario es su tid (SHA-256 del token: lo que el Worker calcula de un
 -- disparo), su pubid (lo que se publica: no se deduce del token, así quien tiene el fichero no reconoce su eco en el
 -- canal) y la caja X25519 para la que se sella su eco. Fechas al día: no agrupan los canarios dados de alta juntos.
 

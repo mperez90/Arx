@@ -343,6 +343,14 @@ class DescendantsAndTreeShape(AncestryBase):
 
 class TheListenerFeedsTheRing(unittest.TestCase):
 
+    def setUp(self):
+        # Estas pruebas parchean parse_all, _observe y handle_pid del módulo: un vigilante de exec de verdad (el hilo
+        # «arx-exec» de execwatch.start, con su conector del kernel) que otra prueba dejara vivo los usaría también, con
+        # cada exec del host, y saldrían eventos de más solo a veces. Si lo hay, se dice quién es, siempre.
+        import threading
+        live = [t.name for t in threading.enumerate() if t.name == "arx-exec" and t.is_alive()]
+        self.assertEqual(live, [], "una prueba anterior dejó vivo el vigilante de exec real (execwatch.start)")
+
     def test_the_kernel_datagram_gives_execs_and_exits(self):
         from arx.modules import execwatch
 

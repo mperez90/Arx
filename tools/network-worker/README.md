@@ -72,7 +72,7 @@ notes (`0.1.2-canarios-diseno.md`); in short:
 
 All limits use O(1) counters (`counters` table, `INSERT … ON CONFLICT … WHERE n < cap RETURNING n`): checking one no
 longer reads the day's rows. The network endpoints (`beat`, `report`, `samples`, `vote`) use them too, and fall back to
-their previous `COUNT(*)` queries while the database lacks migration `0004_canaries.sql`. The daily cron deletes echoes
+their previous `COUNT(*)` queries while the database lacks migration `0005_canaries.sql`. The daily cron deletes echoes
 after 7 days, expired canaries (day granularity), expired counters and picked-up tickets after 7 days. Sealing costs
 ~2-3 ms of CPU per echo.
 
@@ -129,10 +129,11 @@ wrangler d1 migrations apply arx-network --remote
 wrangler deploy
 ```
 
-For the canary echoes (0.1.2) the migration is `0004_canaries.sql` (`0003` is the anchors one), plus the new routes,
-`CANARY_ZONES`, `CANARY_POW_BITS` and `CANARY_TICKET_JWK` (see `wrangler.toml`). Without the migration the network keeps
-working (its limits fall back to the previous queries, and the daily purge of the canary tables runs in its own batch)
-and a canary request is answered the same; nothing is stored until it is applied.
+For the canary echoes (0.1.2) the migration is `0005_canaries.sql` (`0003` and `0004` are the anchors and genesis
+ones), plus the new routes, `CANARY_ZONES`, `CANARY_POW_BITS`, `CANARY_TICKET_JWK` and `CANARY_ISOLATION` (see
+`wrangler.toml`). Without the migration the network keeps working (its limits fall back to the previous queries, and
+the daily purge of the canary tables runs in its own batch) and a canary request is answered the same; nothing is
+stored until it is applied.
 
 From 0.1.1.1 to 0.1.2 the migration is `0002_votes_prefix.sql` (the per-prefix vote limit). If the new Worker goes
 out before it, votes still go in with the per-juror limit only, as in 0.1.1.1, until the migration is applied; nothing

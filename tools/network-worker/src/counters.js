@@ -7,7 +7,7 @@
 //
 // Si ya estaba en el tope no cambia nada y no devuelve fila. Ventanas por día UTC (antes, 24 h deslizantes): el mismo
 // orden de magnitud, sin leer nada. Si la base aún no tiene la tabla (el Worker desplegado antes que la migración
-// 0004), `take` devuelve `undefined` y quien llama usa su consulta de siempre: la red nunca se queda sin relevo por el
+// 0005), `take` devuelve `undefined` y quien llama usa su consulta de siempre: la red nunca se queda sin relevo por el
 // orden de un despliegue.
 
 export const DAY = 86400;

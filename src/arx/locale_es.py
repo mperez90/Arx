@@ -7113,6 +7113,247 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · cobertura-kernel
+    "the kernel refuses becoming root or taking a group with an abused capability, from sessions that do not administer and from services (bpf-lsm); reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent are recorded":
+        "el núcleo niega hacerse root o tomar un grupo con una capacidad abusada, a las sesiones de quien no administra y a los servicios (bpf-lsm); leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona se apuntan",
+    "with kernel.guard enforce, also refuse reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent to sessions that do not administer":
+        "con kernel.guard en enforce, negar también leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona a las sesiones de quien no administra",
+    "a session of {user}, who does not administer":
+        "una sesión de {user}, que no administra",
+    "a cron job":
+        "una tarea de cron",
+    "the service {unit}":
+        "el servicio {unit}",
+    "{who} stopped or disabled {n} services in a minute ({units}), from {req}":
+        "{who} paró o desactivó {n} servicios en un minuto ({units}), desde {req}",
+    "before destroying or encrypting, malware stops the services that hold files open (databases, backups, the defenses); an update or an administrator does this from a package or a session of their own":
+        "antes de borrar o cifrar, el malware para los servicios que tienen ficheros abiertos (bases de datos, copias de seguridad, las defensas); una actualización o un administrador lo hacen desde un paquete o desde su propia sesión",
+    " · modified {m} but created {b} (copied keeping its date, or set by hand)":
+        " · modificado el {m} pero creado el {b} (copiado conservando su fecha, o puesta a mano)",
+    " · its dates were forged: modified {m} but created {b}, and touch set them by hand":
+        " · sus fechas son falsas: modificado el {m} pero creado el {b}, y touch se las puso a mano",
+    "BPF program {id} exists (the kernel opens it by its id) but its own list skips it":
+        "el programa BPF {id} existe (el núcleo lo abre por su id) pero su propia lista se lo salta",
+    "the kernel lists every loaded program; one that answers by its id and is missing from the list means the bpf() system call itself is hooked to hide it (ebpfkit)":
+        "el núcleo lista todos los programas cargados; uno que contesta por su id y falta en la lista significa que la propia llamada bpf() está enganchada para esconderlo (ebpfkit)",
+    "sshd, sudo and the key agents hold passwords and private keys in memory: reading them is how credentials are stolen without touching a file":
+        "sshd, sudo y los agentes de claves guardan contraseñas y llaves privadas en memoria: leerla es como se roban credenciales sin tocar un fichero",
+    "its dates look forged":
+        "sus fechas parecen falsificadas",
+    "{exe} (pid {pid}) read the memory of {victim} (pid {vpid}) with {call}":
+        "{exe} (pid {pid}) leyó la memoria de {victim} (pid {vpid}) con {call}",
+    "{who} set the dates of {files} by hand (touch {opt})":
+        "{who} puso a mano las fechas de {files} (touch {opt})",
+    "giving a planted file the date of its neighbours hides it from ls -lt and from a search by date: an administrator does it now and then, a service or a cron job almost never":
+        "dar a un fichero plantado la fecha de sus vecinos lo esconde de ls -lt y de una búsqueda por fecha: un administrador lo hace alguna vez; un servicio o una tarea de cron, casi nunca",
+    "something is mounted over {mp} ({fs} from {root}): every tool that reads /proc now shows another process in place of pid {pid}":
+        "hay algo montado sobre {mp} ({fs} desde {root}): toda herramienta que lee /proc ve ahora otro proceso en lugar del pid {pid}",
+    "mounting over a process's /proc entry hides it from ps, top and every scanner (KV Botnet): nothing legitimate does that":
+        "montar sobre la entrada de /proc de un proceso lo esconde de ps, top y de cualquier escáner (KV Botnet): nada legítimo hace eso",
+    "/proc at {mp} now hides the processes of other accounts (hidepid={v})":
+        "/proc en {mp} esconde ahora los procesos de las demás cuentas (hidepid={v})",
+    "hidepid hides each account's processes from the others; turned on by someone who is not you, it hides what an intruder runs from every account but root":
+        "hidepid esconde los procesos de cada cuenta a las demás; si lo encendió alguien que no eres tú, esconde lo que corre un intruso a todas las cuentas salvo root",
+    "{exe} (pid {pid}, uid {uid}) uses io_uring and is not from a package":
+        "{exe} (pid {pid}, uid {uid}) usa io_uring y no es de un paquete",
+    "io_uring reads, writes and connects without the system calls most security tools watch (Curing, 2025): fine for a database you installed, odd for a program dropped on the server":
+        "io_uring lee, escribe y conecta sin las llamadas al sistema que miran casi todas las herramientas de seguridad (Curing, 2025): normal en una base de datos que instalaste, raro en un programa soltado en el servidor",
+    "{path} no longer matches what its package ({pkg}) installed":
+        "{path} ya no es lo que instaló su paquete ({pkg})",
+    "a trojanized sshd, sudo, ps or libc (Ebury, the xz backdoor) steals passwords or hides the intruder; reinstall the package from your distribution and treat the server as compromised":
+        "un sshd, sudo, ps o libc troyanizado (Ebury, la puerta trasera de xz) roba contraseñas o esconde al intruso; reinstala el paquete desde tu distribución y trata el servidor como comprometido",
+    " · from an administrator's session":
+        " · desde la sesión de un administrador",
+    "{comm} (pid {pid}, uid {uid}{session})":
+        "{comm} (pid {pid}, uid {uid}{session})",
+    "the kernel refused it":
+        "el núcleo lo negó",
+    "the kernel let it through (recorded)":
+        "el núcleo lo dejó pasar (queda apuntado)",
+    ", session of {u}":
+        ", sesión de {u}",
+    "this kernel has no {h} hook":
+        "este núcleo no tiene el gancho {h}",
+    "no kernel-cover program could load: {why}":
+        "no se pudo cargar ningún programa de la cobertura del núcleo: {why}",
+    "{who} asked to become root with setuid() without being root in any of its ids: {verdict}":
+        "{who} pidió hacerse root con setuid() sin ser root en ninguno de sus ids: {verdict}",
+    "only a process with CAP_SETUID can do that: a capability given to the wrong program (an interpreter with cap_setuid) or stolen; nothing legitimate on a server needs it":
+        "eso solo lo puede un proceso con CAP_SETUID: una capacidad dada al programa equivocado (un intérprete con cap_setuid) o robada; nada legítimo en un servidor lo necesita",
+    "it tried to become root with an abused capability":
+        "intentó hacerse root con una capacidad abusada",
+    "{who} opened the memory of {victim} (pid {vpid}) to read or change it (ptrace, /proc/<pid>/mem or process_vm_readv): {verdict}":
+        "{who} abrió la memoria de {victim} (pid {vpid}) para leerla o cambiarla (ptrace, /proc/<pid>/mem o process_vm_readv): {verdict}",
+    "{who} opened a mounted disk ({major}:{minor}) for writing: {verdict}":
+        "{who} abrió para escribir un disco montado ({major}:{minor}): {verdict}",
+    "writing straight to a disk that is mounted (dd, shred, cat > /dev/sda) destroys the filesystem under the running system: it is what wipers do":
+        "escribir directamente en un disco montado (dd, shred, cat > /dev/sda) destruye el sistema de ficheros bajo el sistema en marcha: es lo que hacen los borradores",
+    "{who} connected to the SSH agent of {owner}: {verdict}":
+        "{who} se conectó al agente de SSH de {owner}: {verdict}",
+    "an agent's socket signs with its owner's keys: whoever reaches it logs into every server that trusts those keys (SSH hijacking)":
+        "el socket de un agente firma con las llaves de su dueño: quien llega a él entra en todos los servidores que confían en esas llaves (secuestro de SSH)",
+    "the kernel refused {who} loading a BPF program ({type}, {n} instructions) from a session of {user}, who does not administer":
+        "el núcleo negó a {who} cargar un programa BPF ({type}, {n} instrucciones) desde una sesión de {user}, que no administra",
+    "an eBPF program runs inside the kernel: from a session of an account that does not administer it is a rootkit being installed with a root that was not given":
+        "un programa eBPF corre dentro del núcleo: desde la sesión de una cuenta que no administra es un rootkit instalándose con un root que nadie le dio",
+    "{who} loaded a BPF program ({type}, {n} instructions) from a session of {user}, who does not administer (the module guard only watches here)":
+        "{who} cargó un programa BPF ({type}, {n} instrucciones) desde una sesión de {user}, que no administra (el guardián de módulos aquí solo observa)",
+    "{who} loaded a BPF program inside the window you opened with your word":
+        "{who} cargó un programa BPF dentro de la ventana que abriste con tu palabra",
+    "{who} ran sudo with --chroot (-R) without being an administrator: that is the CVE-2025-32463 exploit, which runs the user's own library as root before sudo checks anything (pid {pid})":
+        "{who} lanzó sudo con --chroot (-R) sin administrar: es el exploit de CVE-2025-32463, que ejecuta como root una biblioteca del propio usuario antes de que sudo compruebe nada (pid {pid})",
+    "sudo -R loads the name-service library of a directory the user controls, as root; only an administrator with a runchroot rule uses -R. Update sudo (1.9.17p1 or later)":
+        "sudo -R carga, como root, la biblioteca de nombres de un directorio que controla el usuario; solo un administrador con una regla runchroot usa -R. Actualiza sudo (1.9.17p1 o posterior)",
+    "{exe} (pid {pid}) runs as root inside a session of {who}, who does not administer, and the kernel never reported it becoming root: its credentials were changed in memory":
+        "{exe} (pid {pid}) corre como root dentro de una sesión de {who}, que no administra, y el núcleo nunca avisó de que se hiciera root: sus credenciales se cambiaron en memoria",
+    "every legitimate way to root (sudo, su, pkexec, a set-uid program) goes through a change the kernel reports; credentials written straight into memory (DirtyCred and its kind) do not":
+        "toda vía legítima a root (sudo, su, pkexec, un programa set-uid) pasa por un cambio del que avisa el núcleo; unas credenciales escritas directamente en memoria (DirtyCred y similares), no",
+    " · stopped in {ms} ms":
+        " · parado en {ms} ms",
+    " · stopped":
+        " · parado",
+    "it became root (or took a privileged group) with no reason":
+        "se hizo root (o tomó un grupo privilegiado) sin razón",
+    " · {s} s after creating a user namespace (how most recent kernel exploits start)":
+        " · {s} s después de crear un espacio de nombres de usuario (así empiezan casi todos los exploits de núcleo recientes)",
+    "{exe} (pid {pid}) of account {who} took group {group} without a set-gid program that gives it":
+        "{exe} (pid {pid}) de la cuenta {who} tomó el grupo {group} sin un programa set-gid que lo dé",
+    "shadow reads every password hash, disk reads and writes the raw disk, docker is root: getting one without newgrp, sg or a set-gid program of a package is an exploit":
+        "shadow lee todos los hashes de contraseñas, disk lee y escribe el disco en crudo, docker es root: conseguir uno sin newgrp, sg o un programa set-gid de un paquete es un exploit",
+    "{exe} (pid {pid}) went from account {who} to root with no reason the system gives: not sudo, su or another set-uid program of a package, and its parent was not root":
+        "{exe} (pid {pid}) pasó de la cuenta {who} a root sin ninguna razón del sistema: ni sudo, ni su, ni otro programa set-uid de un paquete, y su padre no era root",
+    "becoming root without passing through anything that grants it is what a local exploit does (a kernel bug, an abused capability); Arx stops it the instant the kernel reports the change":
+        "hacerse root sin pasar por nada que lo conceda es lo que hace un exploit local (un fallo del núcleo, una capacidad abusada); Arx lo para en el instante en que el núcleo avisa del cambio",
+    "a set-uid root program planted or changed is a backdoor that hands out root":
+        "un programa set-uid de root plantado o cambiado es una puerta trasera que reparte root",
+    "{path} gave root to an account and it is not the program its package installed":
+        "{path} dio root a una cuenta y no es el programa que instaló su paquete",
+    "{path} gave root to an account and it is a set-uid program that no package installed and Arx did not learn":
+        "{path} dio root a una cuenta y es un programa set-uid que no instaló ningún paquete ni aprendió Arx",
+    "no SSH agent forwarding into this server":
+        "nada de reenviar el agente de SSH a este servidor",
+    "nobody forwarded an SSH agent here in days; a forwarded agent can be used by anyone who reaches root on this server to log into your other servers":
+        "en días nadie reenvió aquí su agente de SSH; un agente reenviado lo puede usar quien llegue a root en este servidor para entrar en tus otros servidores",
+    "deleting other accounts' data, or across several data folders, without creating anything is what a wiper does; a backup tool pruning its repository: arx accept":
+        "borrar datos de otras cuentas, o en varias carpetas de datos, sin crear nada es lo que hace un borrador; si es una herramienta de copias podando su repositorio: arx accept",
+    "{exe} (pid {pid}) overwrote system files with random data or zeros, or emptied them: {paths}":
+        "{exe} (pid {pid}) machacó ficheros del sistema con datos al azar o ceros, o los vació: {paths}",
+    "a configuration file or a program turned into random bytes, zeros or nothing is a wiper preparing the server not to boot again; no update writes that":
+        "un fichero de configuración o un programa convertidos en bytes al azar, en ceros o en nada son un borrador preparando el servidor para que no vuelva a arrancar; ninguna actualización escribe eso",
+    "{exe} (pid {pid}) deleted {n} files in {d} directories in {s} s while writing little or nothing ({dirs})":
+        "{exe} (pid {pid}) borró {n} ficheros en {d} directorios en {s} s escribiendo poco o nada ({dirs})",
+    "freeze the process that became root, what it launched and its scope, and cut its network (it does not expire: you decide)":
+        "congelar el proceso que se hizo root, lo que lanzó y su scope, y cortar su red (no caduca: decides tú)",
+    "becoming root with no reason the system gives is an exploit; freezing keeps it intact":
+        "hacerse root sin ninguna razón del sistema es un exploit; congelarlo lo conserva intacto",
+    "freeze the process that took the group, what it launched and its scope, and cut its network (it does not expire: you decide)":
+        "congelar el proceso que tomó el grupo, lo que lanzó y su scope, y cortar su red (no caduca: decides tú)",
+    "taking shadow, disk or docker without newgrp or a set-gid program is an exploit":
+        "tomar shadow, disk o docker sin newgrp ni un programa set-gid es un exploit",
+    "suspend the process that opened the memory (ended instead, if it left its victim stopped)":
+        "suspender el proceso que abrió la memoria (terminarlo, si dejó parada a su víctima)",
+    "suspending stops the reading at once; a stopped sshd would lock everyone out":
+        "suspenderlo corta la lectura al momento; un sshd parado dejaría fuera a todo el mundo",
+    "suspend the process that used another person's SSH agent":
+        "suspender el proceso que usó el agente de SSH de otra persona",
+    "suspending stops it from signing with keys that are not its own":
+        "suspenderlo le impide firmar con llaves que no son suyas",
+    "freeze the process that opened a mounted disk for writing and cut its network":
+        "congelar el proceso que abrió para escribir un disco montado y cortar su red",
+    "every second it runs is more of the filesystem gone":
+        "cada segundo que corre es más sistema de ficheros perdido",
+    "freeze the process that is destroying files, what it launched and its scope":
+        "congelar el proceso que está destruyendo ficheros, lo que lanzó y su scope",
+    "stopping services can be maintenance: the alert says from where; what follows decides":
+        "parar servicios puede ser mantenimiento: el aviso dice desde dónde; lo que venga después decide",
+    "a forged date proves nothing alone; it adds to the story":
+        "una fecha falsificada no prueba nada por sí sola; suma a la historia",
+    "unmount it after keeping the evidence (umount <mount point>); a mount that hides processes means someone with root is hiding something":
+        "desmóntalo después de guardar la evidencia (umount <punto de montaje>); un montaje que esconde procesos significa que alguien con root está escondiendo algo",
+    "reinstall the package from your distribution and treat the server as compromised: Arx does not replace system binaries on its own":
+        "reinstala el paquete desde tu distribución y trata el servidor como comprometido: Arx no reemplaza binarios del sistema por su cuenta",
+    "log and alert (the kernel already refused it if it came from a session without administration)":
+        "registrar y avisar (el núcleo ya lo negó si venía de una sesión sin administración)",
+    "what the program does (its helpers) is checked at once":
+        "lo que hace el programa (sus helpers) se mira al momento",
+    "a database or a program of yours may use io_uring: if it is yours, arx accept":
+        "una base de datos o un programa tuyo pueden usar io_uring: si es tuyo, arx accept",
+    "an administrator's session or something that needs your word: alert only":
+        "una sesión de administración o algo que necesita tu palabra: solo aviso",
+    "no process to contain: alert only":
+        "ningún proceso que contener: solo aviso",
+    "off in the configuration (kernel.guard)":
+        "apagada en la configuración (kernel.guard)",
+    "▸ gate: kernel cover (bpf-lsm): {hooks}":
+        "▸ gate: cobertura del núcleo (bpf-lsm): {hooks}",
+    "⚠ gate: the kernel cover could not load ({e})":
+        "⚠ gate: la cobertura del núcleo no se pudo cargar ({e})",
+    "Arx's configuration says the kernel cover «{m}», without an Arx account: it stays as it was":
+        "la configuración de Arx dice la cobertura del núcleo «{m}», sin una cuenta de Arx: se queda como estaba",
+    "editing the configuration is how an intruder would stop the kernel from refusing escalations; on purpose: open the window first (arx protect modules unlock)":
+        "editar la configuración es como un intruso haría que el núcleo dejara de negar escaladas; si es a propósito: abre antes la ventana (arx protect modules unlock)",
+    "  kernel cover   {v}":
+        "  cobertura del núcleo {v}",
+    "{m}: {hooks}":
+        "{m}: {hooks}",
+    "{who} asked for group {gid} with setgid() without being root: {verdict}":
+        "{who} pidió el grupo {gid} con setgid() sin ser root: {verdict}",
+    "{who} changed its supplementary groups with setgroups() without being root: {verdict}":
+        "{who} cambió sus grupos suplementarios con setgroups() sin ser root: {verdict}",
+    "without root only CAP_SETGID allows that: a capability given to the wrong program or stolen, and groups such as disk, docker or shadow are as good as root":
+        "sin ser root eso solo lo permite CAP_SETGID: una capacidad dada al programa equivocado o robada, y grupos como disk, docker o shadow valen lo que root",
+    "it tried to take a group with an abused capability":
+        "intentó tomar un grupo con una capacidad abusada",
+    "{exe} (pid {pid}) was born from a process of account {who} that had just become root with no reason: it carries the same escalation":
+        "{exe} (pid {pid}) nació de un proceso de la cuenta {who} que acababa de hacerse root sin razón: lleva la misma escalada",
+    "an exploit forks right after becoming root so that its root child survives the stop; the child is part of the same escalation":
+        "un exploit hace fork justo después de hacerse root para que su hijo root sobreviva a la parada; el hijo es parte de la misma escalada",
+    "{exe} (pid {pid}) changed its login session (loginuid) from {old} to {new}, and it is not a login program":
+        "{exe} (pid {pid}) cambió su sesión de inicio (loginuid) de {old} a {new}, y no es un programa de inicio de sesión",
+    "the login session is how Arx tells an administrator from someone who is not; a service that sets its own is trying to pass for someone else":
+        "la sesión de inicio es como Arx distingue a quien administra de quien no; un servicio que se pone la suya intenta hacerse pasar por otro",
+    "loaded without the login session (only records): {e}":
+        "cargado sin la sesión de inicio (solo apunta): {e}",
+    "{who} loaded a BPF program ({type}, {n} instructions) from a session Arx could not classify yet":
+        "{who} cargó un programa BPF ({type}, {n} instrucciones) desde una sesión que Arx aún no pudo comprobar",
+    "⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it only records, it refuses nothing":
+        "⚠ gate: la cobertura del núcleo corre sin la sesión de inicio en este núcleo ({hooks}): solo apunta, no niega nada",
+    "{who} changed the partitions of a mounted disk ({major}:{minor}) with BLKPG: {verdict}":
+        "{who} cambió las particiones de un disco montado ({major}:{minor}) con BLKPG: {verdict}",
+    "{who} opened the pass-through device ({major}:{minor}) of a mounted disk for writing: {verdict}":
+        "{who} abrió para escribir el dispositivo de paso directo ({major}:{minor}) de un disco montado: {verdict}",
+    "a packaged service reading another process's memory: alert only":
+        "un servicio de paquete leyendo la memoria de otro proceso: solo aviso",
+    "{h} (records only: no login session on this kernel)":
+        "{h} (solo apunta: este núcleo no da la sesión de inicio)",
+    "{h} (refuses)":
+        "{h} (niega)",
+    "{h} (records)":
+        "{h} (apunta)",
+    "enforce configured, observe in effect":
+        "«enforce» en la configuración, «observe» en la práctica",
+    "loaded without the exemption for learned file capabilities (this kernel's verifier refused it): {e}":
+        "cargado sin la excepción de las capacidades de fichero aprendidas (el verificador de este núcleo la rechazó): {e}",
+    "{exe} (pid {pid}) overwrote {n} system files in {s} s and it is not a program of any package: {paths}":
+        "{exe} (pid {pid}) sobrescribió {n} ficheros del sistema en {s} s y no es un programa de ningún paquete: {paths}",
+    "io_uring off":
+        "io_uring apagado",
+    "io_uring only for root":
+        "io_uring solo para root",
+    "io_uring lets a program read, write and connect without the system calls security tools watch; nothing here used it":
+        "io_uring permite a un programa leer, escribir y conectar sin las llamadas al sistema que miran las herramientas de seguridad; aquí no lo usó nada",
+    "io_uring lets a program read, write and connect without the system calls security tools watch; here only root used it":
+        "io_uring permite a un programa leer, escribir y conectar sin las llamadas al sistema que miran las herramientas de seguridad; aquí solo lo usó root",
+    "no user namespaces for normal accounts":
+        "sin espacios de nombres de usuario para las cuentas normales",
+    "user namespaces for normal accounts only through AppArmor":
+        "espacios de nombres de usuario para las cuentas normales solo a través de AppArmor",
+    "no user namespaces at all":
+        "ningún espacio de nombres de usuario",
+    "most local kernel exploits of 2023-2025 start by creating a user namespace; no normal account here used one":
+        "casi todos los exploits locales de núcleo de 2023-2025 empiezan creando un espacio de nombres de usuario; aquí ninguna cuenta normal usó uno",
+    "most local kernel exploits of 2023-2025 start by creating a user namespace; nothing here used one (not even a service with PrivateUsers=)":
+        "casi todos los exploits locales de núcleo de 2023-2025 empiezan creando un espacio de nombres de usuario; aquí no usó uno nada (ni un servicio con PrivateUsers=)",
     # 0.1.2 · contención-identidad
     "addresses named in the files it left, not cut (the kernel never saw it connect to them; for your review): {list}":
         "direcciones que nombran los ficheros que dejó, sin cortar (el kernel nunca la vio conectarse a ellas; para que las revises): {list}",

@@ -35,6 +35,27 @@ def system_binaries(test) -> None:
     test.addCleanup(p.stop)
 
 
+def plain_tmpdir(test, avoid=()) -> str:
+    """Un temporal para un «host» de mentira, con su ruta real (sin enlaces) y sin tramos ocultos ni los prefijos de
+    `avoid`; se borra al acabar la prueba. Lo que se juzga por su ruta no puede depender de dónde tiene el temporal
+    quien corre la suite: procid no se fía de un binario con un tramo oculto (/usr/lib/.x/sshd), y con un TMPDIR como
+    ~/.cache/tmp TODO el sistema de mentira lo tenía (27 pruebas de contención-identidad fallaban en macOS); integrity
+    deja /home/* para las cuentas de persona. Si el temporal no vale, /var/tmp o /tmp (los hay en Linux y en macOS)."""
+    import shutil
+    import tempfile
+    for base in (None, "/var/tmp", "/tmp"):
+        try:
+            d = os.path.realpath(tempfile.mkdtemp(dir=base))
+        except OSError:
+            continue
+        if any(part.startswith(".") for part in d.split("/") if part) or d.startswith(tuple(avoid)):
+            shutil.rmtree(d, True)
+            continue
+        test.addCleanup(shutil.rmtree, d, True)
+        return d
+    raise RuntimeError("ni el temporal, ni /var/tmp ni /tmp dan una ruta sin tramos ocultos")
+
+
 def host_network(test, own=("127.0.0.1", "::1"), gateways=(), resolvers=()) -> None:
     """La red del host de la prueba, no la del equipo que la corre: sus pasarelas y resolutores (0.1.2, selfnet: son
     intocables) podrían ser justo la IP que una prueba usa de atacante (un runner de la CI con su DNS en 10.0.0.2)."""

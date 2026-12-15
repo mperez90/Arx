@@ -431,7 +431,7 @@ test("la purga: ecos a los 7 días, canarios caducados y contadores vencidos; el
   assert.equal(rows(e, "SELECT seq FROM canary_hits")[0].seq, 2);
 });
 
-test("sin la migración 0004: la red sigue (sus topes, con la consulta de antes) y el disparo responde igual", async () => {
+test("sin la migración 0005: la red sigue (sus topes, con la consulta de antes) y el disparo responde igual", async () => {
   const { D1 } = await import("./lib/d1.mjs");
   const e = env({ DB: new D1({ upTo: "0002_votes_prefix.sql" }) });
   await purge(e, NOW);
