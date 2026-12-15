@@ -84,6 +84,22 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
 - **Laboratorio:** `--net lab` (10 minutos de antigüedad) con la llave y la delegación de laboratorio
   (`--master` y `delegate --net lab`). Un estado de laboratorio nunca sirve a `prod`, ni al revés.
 
+## Canarios con eco externo (0.1.2, preparado y sin desplegar)
+
+    authority.py run … --canary-zone <ZONA>                         # publica canary.json y sus páginas
+    authority.py run … --canary-zone <ZONA> --cf-dns-token FILE --cf-zone-tag <ID>   # y los ecos DNS (opcional)
+
+- El relevo sella cada eco para la caja de su canario al recibirlo: la autoridad exporta los sobres
+  (`/canary/v1/export`, cursor), no puede abrir ninguno, los guarda 7 días y publica `canary.json` (índice firmado con
+  la llave «red» bajo la misma delegación de siempre, con `zone`: la zona del eco no va en el código de Arx) y
+  `canary-<b>.json` (páginas por cubo del tid, cotejadas por sha256 desde el índice). El serial solo cambia si cambia el
+  contenido. Si ni con 256 cubos cabe, fuera los más viejos (`canary echoes overflow`).
+- Eco DNS (opcional): cada 5 min consulta `dnsAnalyticsAdaptive` de la zona (token de API de **solo lectura de
+  Analytics** de esa zona, en un fichero 0600), saca el token de cada nombre (los nombres no se guardan), y manda cada
+  tid al relevo (`/canary/v1/dns`, firmado), que lo sella como los demás. Comprobar en el despliegue, con la
+  introspección de GraphQL, que la zona admite el filtro `queryName_like`.
+- Sin `--canary-zone`, nada de esto corre. Diseño: `DevelopDocs/coord/0.1.2-canarios-diseno.md`.
+
 ## Comprobar lo publicado como un host
 
     python3 - <<'PY'
