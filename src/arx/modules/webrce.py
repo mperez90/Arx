@@ -285,7 +285,7 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
         data = os.pread(fd, webroots.READ_MAX, 0)
     except OSError:
         data = b""
-    sig = any(rx.search(data) for rx in webroots.SIGNATURES)
+    sig = webroots.has_signature(path, data, root)
     ev = {"path": path, "root": root, "uid": uid, "exe": exe, "pid": pid, "signature": sig, "at": now,
           "size": st.st_size}
     _events.append(ev)
@@ -571,8 +571,8 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
                            "writer": ev.get("exe"), "pid": ev.get("pid"), **({"modified": True} if existed else {})},
                 "fp_key": f"{kind}|{ev['path']}"})
             continue
-        if existed and not webroots.CACHE_DIRS.search(rel):
-            plain.setdefault(ev["root"], []).append(ev)
+        if existed and not webroots.CACHE_DIRS.search(rel) and not webroots.CONFIG_NAMES.search(ev["path"]):
+            plain.setdefault(ev["root"], []).append(ev)   # ronda 3: un .htaccess reescrito sin nada peligroso, nada
     for root, items in plain.items():
         paths = sorted({e["path"] for e in items})
         user = _user_of(items[0]["uid"])

@@ -177,6 +177,45 @@ class Evasions(Base):
             f.write(b"RewriteEngine On\nRewriteRule . /index.php [L]\n")
         self.assertFalse(webroots.signature(path))
 
+    def test_wordfence_ninjafirewall_cpanel_and_wordpress_are_not_webshells(self):
+        """Ronda 3 (O-N1): el paso «Optimize» de Wordfence escribía un .user.ini como www-data y acababa en cuarentena
+        (el WAF apagado); el manejador de cPanel MultiPHP y los enlaces permanentes de WordPress también avisaban."""
+        root = "/var/www/html"
+        benign = (("/var/www/html/.user.ini", b"; Wordfence WAF\nauto_prepend_file = '/var/www/html/wordfence-waf.php'\n"),
+                  ("/var/www/html/.htaccess", b"<IfModule mod_php7.c>\n\tphp_value auto_prepend_file "
+                                              b"'/var/www/html/wordfence-waf.php'\n</IfModule>\n"),
+                  ("/var/www/html/.htaccess", b"php_value auto_prepend_file '/var/www/html/.htninja'\n"),
+                  ("/var/www/html/.htaccess", b"# php -- BEGIN cPanel-generated handler, do not edit\n<IfModule "
+                                              b"mime_module>\n  AddHandler application/x-httpd-ea-php81 .php .php8 "
+                                              b".phtml\n</IfModule>\n"),
+                  ("/var/www/html/.htaccess", b"# BEGIN WordPress\nRewriteEngine On\nRewriteRule . /index.php [L]\n"),
+                  ("/var/www/html/.user.ini", b"auto_prepend_file = /var/www/html/inc/bootstrap.php\n"),
+                  ("/var/www/html/.htaccess", b"<FilesMatch \"\\.php$\">\nSetHandler application/x-httpd-php\n"
+                                              b"</FilesMatch>\n"))
+        for path, data in benign:
+            self.assertFalse(webroots.has_signature(path, data, root), data)
+        bad = (("/var/www/html/.user.ini", b"auto_prepend_file = /var/www/html/wp-content/uploads/2026/x.jpg\n"),
+               ("/var/www/html/.user.ini", b"auto_prepend_file = /tmp/.x\n"),
+               ("/var/www/html/.user.ini", b"auto_prepend_file = /home/other/evil.php\n"),
+               ("/var/www/html/.htaccess", b"AddHandler application/x-httpd-php .jpg .php\n"),
+               ("/var/www/html/.htaccess", b"AddType application/x-httpd-php .txt\n"),
+               ("/var/www/html/.htaccess", b"<FilesMatch \"\\.png$\">\nSetHandler application/x-httpd-php\n"
+                                           b"</FilesMatch>\n"),
+               ("/var/www/html/.htaccess", b"SetHandler application/x-httpd-php\n"),
+               ("/var/www/html/.htaccess", b"Options +ExecCGI\nAddHandler cgi-script .jpg\n"))   # S7
+        for path, data in bad:
+            self.assertTrue(webroots.has_signature(path, data, root), data)
+        self.assertTrue(webroots.has_signature("/var/www/html/x.php", b"<?php eval(base64_decode($_POST[x]));", root))
+
+    def test_a_rewritten_htaccess_without_danger_is_not_even_a_medium(self):
+        webrce._events.clear()
+        webrce._events.append({"path": "/var/www/html/.htaccess", "root": "/var/www/html", "uid": 33, "exe": None,
+                               "pid": 1, "signature": False, "at": NOW, "size": 80})
+        with mock.patch("arx.config.read_json", lambda *a, **k: {"/var/www/html": {"files": {
+                "/var/www/html/.htaccess": [33, 1]}}}), mock.patch.object(webrce, "mark_new", lambda *a, **k: 0):
+            out = webrce.sweep(False, {}, now=NOW)
+        self.assertEqual([f for f in out if f["kind"] in ("web_script_modified", "webshell_file")], [])
+
     def test_uploads_are_only_the_cms_upload_roots_never_plugin_code(self):
         for rel in ("/wp-content/uploads/2026/12/x.php", "/sites/default/files/x.php", "/uploads/x.php"):
             self.assertTrue(webroots.UPLOAD_DIRS.search(rel), rel)

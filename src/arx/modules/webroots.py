@@ -52,10 +52,67 @@ SIGNATURES = (
     re.compile(rb"preg_replace\s*\(\s*['\"].{0,40}/e['\"]", re.I),
     re.compile(rb"Runtime\s*\.\s*getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(\s*request\.getParameter", re.I),
     re.compile(rb"eval\s*\(\s*Request(?:\.Form|\.QueryString|\.Item)?\s*[\(\[]", re.I),
-    # .user.ini / .htaccess: PHP que se carga en cada petición o un .jpg que se ejecuta como PHP (S7)
-    re.compile(rb"^\s*(?:php_value\s+)?auto_(?:prepend|append)_file\s*[=\s]", re.I | re.M),
-    re.compile(rb"^\s*(?:AddHandler|SetHandler|AddType)\s+[^\n]*(?:php|x-httpd)", re.I | re.M),
 )
+# Ronda 3 (O-N1): .user.ini y .htaccess se leen con su significado, no con una expresión: el WAF de Wordfence escribe
+# `auto_prepend_file = '/var/www/html/wordfence-waf.php'` y cPanel MultiPHP `AddHandler application/x-httpd-ea-php81
+# .php`, y con la firma de antes los dos acababan en cuarentena (el WAF apagado). Firma solo si:
+#   · auto_prepend_file/auto_append_file apunta a las subidas, a un temporal o fuera de la raíz (y no es un WAF conocido);
+#   · AddHandler/AddType/SetHandler convierten en PHP (o CGI) extensiones que no lo son (.jpg, .png, .txt…), o un
+#     SetHandler de PHP sin restringir a qué ficheros;
+#   · AddHandler cgi-script (S7): ejecutar como CGI lo que se sube.
+CONFIG_NAMES = re.compile(r"(?:^|/)(?:\.user\.ini|\.htaccess)$", re.I)
+KNOWN_WAF = re.compile(r"(?:^|/)(?:wordfence-waf\.php|\.htninja|ninjafirewall/lib/firewall\.php|"
+                       r"nfwlog/ninjafirewall\.php)$", re.I)
+_PHP_EXT = re.compile(r"^\.?(?:php\d*|phtml|pht|phar)$", re.I)
+_PREPEND = re.compile(r"^\s*(?:php_(?:admin_)?value\s+)?auto_(?:prepend|append)_file\s*[=\s]\s*[\"']?([^\"'\s;]*)",
+                      re.I | re.M)
+_HANDLER = re.compile(r"^\s*(AddHandler|AddType|SetHandler)\s+(\S+)\s*([^\n#]*)", re.I | re.M)
+_FILESMATCH = re.compile(r"<\s*Files(?:Match)?\s+([^>]+)>", re.I)
+
+
+def config_signature(path: str, data: bytes, root: str | None = None) -> bool:
+    """¿Este .user.ini o .htaccess hace que el servidor ejecute lo que no debe? (ver arriba)"""
+    text = data.decode("utf-8", "replace")
+    root = (root or os.path.dirname(path)).rstrip("/")
+    for m in _PREPEND.finditer(text):
+        target = m.group(1).strip()
+        if not target or target.lower() == "none" or KNOWN_WAF.search(target):
+            continue
+        full = target if target.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(path), target))
+        rel = full[len(root):] if full.startswith(root + "/") else None
+        if rel is None or full.startswith(("/tmp/", "/var/tmp/", "/dev/shm/")) or UPLOAD_DIRS.match(rel or ""):
+            return True
+    context = None
+    for line in text.splitlines():
+        fm = _FILESMATCH.search(line)
+        if fm:
+            context = fm.group(1)
+        elif re.match(r"\s*</\s*Files", line, re.I):
+            context = None
+        h = _HANDLER.match(line)
+        if not h:
+            continue
+        what, handler, exts = h.group(1).lower(), h.group(2).lower(), h.group(3).split()
+        runs = "php" in handler or "x-httpd" in handler or handler == "cgi-script"
+        if not runs:
+            continue
+        if handler == "cgi-script" and what == "addhandler":
+            return True
+        if what == "sethandler":
+            if context is None or re.search(r"jpe?g|png|gif|txt|ico|svg|css|js|html?|webp|bmp|pdf|zip", context, re.I):
+                return True
+            continue
+        if any(not _PHP_EXT.match(e) for e in exts):
+            return True
+    return False
+
+
+def has_signature(path: str, data: bytes, root: str | None = None) -> bool:
+    """La firma de un fichero escrito por el servidor web: el código de un webshell, o la configuración que convierte
+    otra cosa en PHP o la carga en cada petición."""
+    if CONFIG_NAMES.search(path or ""):
+        return config_signature(path, data, root)
+    return any(rx.search(data) for rx in SIGNATURES)
 _CONF_GLOBS = {
     "nginx": ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*"),
     "apache": ("/etc/apache2/sites-enabled/*", "/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf",
@@ -134,7 +191,7 @@ def _web_uids(now: float | None = None) -> set[int]:
     return out
 
 
-def signature(path: str) -> bool:
+def signature(path: str, root: str | None = None) -> bool:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
@@ -147,7 +204,7 @@ def signature(path: str) -> bool:
         return False
     finally:
         os.close(fd)
-    return any(rx.search(data) for rx in SIGNATURES)
+    return has_signature(path, data, root)
 
 
 def _walk(root: str, dirs: dict, budget: list) -> list[str]:
@@ -227,7 +284,7 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
                         continue
                 files[e.path] = [st.st_uid, st.st_ino]
                 if seeded and st.st_uid in uids:   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h
-                    _fresh(e.path, signature(e.path))   # sin firma de webshell no se actúa (S5)
+                    _fresh(e.path, signature(e.path, root))   # sin firma de webshell no se actúa (S5)
                 if seeded and st.st_uid in uids and len(out) < NEW_PER_SWEEP_MAX:
                     if (f := _finding(e.path, root)) is not None:
                         out.append(f)
@@ -251,8 +308,10 @@ def _fresh(path: str, risky: bool) -> None:
 
 
 def _finding(path: str, root: str) -> dict | None:
-    sig = signature(path)
+    sig = signature(path, root)
     rel = path[len(root):]
+    if not sig and CONFIG_NAMES.search(path):
+        return None   # ronda 3 (O-N1): un .htaccess de WordPress o el .user.ini de un WAF, sin nada peligroso
     if not sig and CACHE_DIRS.search(rel):
         return None  # una caché que el framework regenera: sin firma no es noticia
     upload = bool(UPLOAD_DIRS.search(rel))
