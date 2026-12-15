@@ -346,7 +346,8 @@ def rules_text(present: str, group: int, cgroup_key: bool = True) -> str:
     rules = rule_handles(present, lambda t: "daddr @imds_dst" in t or "@imds_seen" in t)
     texts = [t for _c, _h, t in rules]
     ok = (not any("@imds_seen" in t or ("@imds_flow" in t and " log " in t)
-                  or ("limit rate" in t and "@imds_r" not in t) for t in texts)
+                  or ("limit rate" in t and "@imds_r" not in t and "@imds_flow" not in t)
+                  or ("@imds_flow" in t and "limit rate" not in t) for t in texts)
           and sum(f"@{RL_SET} " in t for t in texts) == 2
           and sum("@imds_rlf" in t for t in texts) == 2
           and sum(f"@{FLOW_SET} " in t for t in texts) == (2 if cgroup_key else 0)
@@ -357,7 +358,7 @@ def rules_text(present: str, group: int, cgroup_key: bool = True) -> str:
     for name, level in ((FLOW_SET, 2), (FLOW3_SET, 3)):
         if cgroup_key and f"set {name} " not in present:
             lines.append(f"add set inet arx {name} {{ typeof meta skuid . socket cgroupv2 level {level} . tcp sport; "
-                         f"flags dynamic, timeout; timeout 10m; size 8192; }}")
+                         f"flags dynamic, timeout; timeout 2m; size 8192; }}")   # ronda 3 (S-N7): con plazo y tope
     for name, typ in ((RL_SET, "uid"), (RL_FWD4, "ipv4_addr"), (RL_FWD6, "ipv6_addr")):
         if f"set {name} " not in present:
             lines.append(f"add set inet arx {name} {{ type {typ}; flags dynamic, timeout; timeout 1m; size 4096; }}")
@@ -371,7 +372,7 @@ def rules_text(present: str, group: int, cgroup_key: bool = True) -> str:
         if not ok:
             if cgroup_key:   # cada anotación en su regla: sin ese nivel de cgroup, la regla no casa y nada más
                 for name, level in ((FLOW_SET, 2), (FLOW3_SET, 3)):
-                    lines.append(f"add rule inet arx output {match} "
+                    lines.append(f"add rule inet arx output {match} limit rate {RATE} "
                                  f"update @{name} {{ meta skuid . socket cgroupv2 level {level} . tcp sport }}")
             lines.append(f"add rule inet arx output {match} update @{RL_SET} {{ meta skuid limit rate {RATE_EACH} }} "
                          f"log prefix \"{PREFIX_OUT}\" group {group}")

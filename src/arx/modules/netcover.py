@@ -293,13 +293,19 @@ def _imds_cgroups(elems=None, elems3=None) -> dict:
         elems = nftnl.set_elements(imds.FLOW_SET)
         elems3 = nftnl.set_elements(imds.FLOW3_SET) if elems3 is None else elems3
     best: dict = {}
+    fresh: dict = {}
     for e in elems if isinstance(elems, list) else []:
         f = nftnl._fields(e.get("key") or b"", (4, 8, 2)) or nftnl._fields(e.get("key") or b"", (4, 8))
         if not f:
             continue
         uid, cg, left = struct.unpack("=I", f[0])[0], struct.unpack("=Q", f[1])[0], e.get("expires_ms") or 0
         if len(f) == 3:
-            out[(uid, struct.unpack("!H", f[2])[0])] = cgroup_path(cg)
+            # ronda 3 (S-N7): con dos elementos del mismo (uid, puerto) gana el más reciente (el que más vida le queda),
+            # no el último del volcado (el puerto de otro se ve en /proc/net/tcp y se puede reutilizar con bind)
+            fk = (uid, struct.unpack("!H", f[2])[0])
+            if fk not in fresh or left > fresh[fk]:
+                fresh[fk] = left
+                out[fk] = cgroup_path(cg)
         if uid not in best or left > best[uid][0]:
             best[uid] = (left, cg)
     for uid, (_left, cg) in best.items():

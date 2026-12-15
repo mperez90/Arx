@@ -170,8 +170,8 @@ class Judge(unittest.TestCase):
     def test_rules(self):
         text = imds.rules_text("", 9)
         # la anotación del cgroup del flujo, en una regla aparte: sin cgroup de nivel 2 la petición se registra igual
-        self.assertIn("tcp flags & psh == psh update @imds_flow { meta skuid . socket cgroupv2 level 2 . tcp sport }\n",
-                      text)
+        self.assertIn("tcp flags & psh == psh limit rate 20/second burst 40 packets update @imds_flow { meta skuid . "
+                      "socket cgroupv2 level 2 . tcp sport }\n", text)
         self.assertIn('update @imds_rl { meta skuid limit rate 10/second burst 20 packets } log prefix "arximds:"', text)
         self.assertIn("update @imds_rlf4 { ip saddr limit rate", text)
         self.assertIn('log prefix "arximdf:" group 9', text)
@@ -179,10 +179,10 @@ class Judge(unittest.TestCase):
         self.assertIn("add set inet arx imds_rl { type uid;", text)
         self.assertNotIn("cgroupv2", imds.rules_text("", 9, cgroup_key=False))
         chain = "table inet arx {\n\tchain output {\n"
-        rules = ["ip daddr @imds_dst4 tcp dport 80 update @imds_flow { x }",
-                 "ip6 daddr @imds_dst6 tcp dport 80 update @imds_flow { x }",
-                 "ip daddr @imds_dst4 tcp dport 80 update @imds_flow3 { x }",
-                 "ip6 daddr @imds_dst6 tcp dport 80 update @imds_flow3 { x }",
+        rules = ["ip daddr @imds_dst4 tcp dport 80 limit rate 20/second update @imds_flow { x }",
+                 "ip6 daddr @imds_dst6 tcp dport 80 limit rate 20/second update @imds_flow { x }",
+                 "ip daddr @imds_dst4 tcp dport 80 limit rate 20/second update @imds_flow3 { x }",
+                 "ip6 daddr @imds_dst6 tcp dport 80 limit rate 20/second update @imds_flow3 { x }",
                  'ip daddr @imds_dst4 update @imds_rl { meta skuid limit rate 10/second } log prefix "arximds:"',
                  'ip6 daddr @imds_dst6 update @imds_rl { meta skuid limit rate 10/second } log prefix "arximds:"',
                  'ip daddr @imds_dst4 update @imds_rlf4 { ip saddr limit rate 10/second } log prefix "arximdf:"',
@@ -192,7 +192,8 @@ class Judge(unittest.TestCase):
                   "set imds_dst6 {\n" + chain + "".join(f"\t\t{r} # handle {i}\n" for i, r in enumerate(rules, 10))
         self.assertEqual(imds.rules_text(present, 9), "")
         # la versión anterior de esta ronda (cgroup y log en la misma regla): se rehace
-        merged = present.replace("update @imds_flow { x }", 'update @imds_rl { y } update @imds_flow { x } log prefix')
+        merged = present.replace("limit rate 20/second update @imds_flow { x }",
+                                 'update @imds_rl { y } update @imds_flow { x } log prefix')
         self.assertIn("delete rule inet arx output handle 10", imds.rules_text(merged, 9))
 
     def test_rules_of_before_are_removed_by_their_handle(self):
@@ -207,6 +208,30 @@ class Judge(unittest.TestCase):
         self.assertIn("delete rule inet arx forward handle 42", text)
         self.assertIn("delete set inet arx imds_seen", text)
         self.assertIn("update @imds_rl { meta skuid", text)
+
+
+class Round3(unittest.TestCase):
+    def test_any_principal_of_a_system_account_is_a_weak_step(self):
+        """Ronda 3 (O4): desde cron:www-data (WP-CLI con el SDK de S3) la fuerza seguía en 3 y, con un plugin que se
+        actualiza, la intrusión salía confirmada."""
+        f = {"kind": "imds_access", "sev": "high", "target": {"principal": "cron:www-data", "user": "www-data"}}
+        with mock.patch.object(intrusion, "privilege", lambda user: "service"):
+            self.assertEqual(intrusion.signal_of(f), ("cred", 2))
+        with mock.patch.object(intrusion, "privilege", lambda user: "user"):
+            self.assertEqual(intrusion.signal_of(f), ("cred", 3))
+
+    def test_with_two_entries_for_the_same_flow_the_freshest_wins(self):
+        def key(uid, cg, sport):
+            return struct.pack("=I", uid) + struct.pack("=Q", cg) + struct.pack("!H", sport) + b"\0\0"
+        paths = {11: "user.slice/user-1000.slice", 12: "system.slice/php-fpm.service"}
+        real = netcover.cgroup_path
+        netcover.cgroup_path = lambda cg, now=None: paths.get(cg)
+        try:
+            got = netcover._imds_cgroups([{"key": key(33, 12, 40001), "expires_ms": 119000},
+                                          {"key": key(33, 11, 40001), "expires_ms": 3000}])
+        finally:
+            netcover.cgroup_path = real
+        self.assertEqual(got[(33, 40001)], "system.slice/php-fpm.service")
 
 
 class Attribution(unittest.TestCase):
