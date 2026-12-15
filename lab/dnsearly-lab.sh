@@ -282,7 +282,8 @@ reboot_vm   # un arranque con la protección puesta desde el principio
 echo "  primer reinicio tras C y D: $STOP_S s"
 B0=$(boot_id); reboot_vm
 LAST=$(ls -t "$SERIAL_DIR"/apagado-*.log 2>/dev/null | head -1)
-shutdown_says() { awk '/System is powering down/ {on = 1} on' "$LAST" | grep -aq "$1"; }
+# solo awk: con pipefail, «| grep -q» corta la tubería y awk sale con SIGPIPE (141)
+shutdown_says() { awk -v s="$1" '/System is powering down/ {on = 1} on && index($0, s) {hit = 1; exit} END {exit !hit}' "$LAST"; }
 guard_stopped() { shutdown_says "Stopped arx.service"; }
 check "el guardián, parado en el apagado ($STOP_S s)" guard_stopped
 if guard_stopped; then   # el vigía se para después del guardián (Before=arx.service)
