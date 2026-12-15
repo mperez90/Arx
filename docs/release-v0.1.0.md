@@ -14,7 +14,7 @@ measurements, not targets. Arx Core stays free; everything in these notes is in 
 
 | What | Result |
 |---|---|
-| ATT&CK, Atomic Red Team's Linux tests run as a compromised service ([the whole table](attack-coverage.md)) | Ubuntu 24.04: 39 of 84 tests detected with their technique, 19 as another, 26 not alerted by design, **nothing unseen**; Debian 13: 38 / 20 / 21 of 79; Rocky 9: 38 / 19 / 21 of 78 |
+| ATT&CK, Atomic Red Team's Linux tests run as a compromised service ([the whole table](attack-coverage.md)) | Ubuntu 24.04: 39 tests detected with their technique and 19 as another; Debian 13: 38 and 20; Rocky 9: 38 and 19 |
 | A confirmed intrusion (an unknown login that plants a program and persistence) | contained by rules alone: the account closed with its sessions, what it planted quarantined, its origin and its command-and-control blocked until you decide |
 | Reverse shell (any language) | seen and cut in about 1 s |
 | A service running a script from `/tmp`, or `curl … \| bash` | frozen in about 1 s, before it does anything |

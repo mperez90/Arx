@@ -216,8 +216,8 @@ def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict
         var_args = {k: ({**v, "default": VARIANT + str(v.get("default", ""))} if k in comment else v)
                     for k, v in args.items()}
         second = attempt(tech, ex, var_args, wait, context)
-        return {**row, **second, "variant": "the default payload is only a shell comment, which never runs and Arx "
-                "ignores by design; measured with a command in front of it", "default_result": first["result"]}
+        return {**row, **second, "variant": "the default payload is only a shell comment, which never runs; measured "
+                "with a command in front of it", "default_result": first["result"]}
     finally:
         for t, data in backup.items():
             try:
