@@ -16,7 +16,8 @@ D y quien abrió el fichero también (así se colgaba arx-gate con `arx protect 
      A) con una copia de su grupo de permiso (pidfd_getfd) contesta por él lo que espera en la cola y también lo que
      leyó sin contestar: sale limpio y la apertura pasa; B) sin esa copia (EPERM con la autoprotección de 0.1.1.1),
      mata solo a quien lo retiene en fsnotify_destroy_group y lo anota: sale; y B nunca mata a quien espera a OTRO
-     producto con grupo de permiso que tarda en contestar (aunque fije la marca del gate viejo mientras tanto).
+     producto con grupo de permiso que tarda en contestar (aunque fije la marca del gate viejo mientras tanto),
+     tampoco si el /proc de ese producto no se puede leer.
 
 Todo en un tmpfs propio (/mnt/arx-fanotify-order) que se desmonta al acabar.
   sudo python3 lab/fanotify-order.py
@@ -197,7 +198,8 @@ def other_product(ready: int, delay: float = 4.0) -> None:
                 os.close(efd)
 
 
-def rescue_run(name: str, read_one: bool, use_getfd: bool, target: str = "secret") -> dict:
+def rescue_run(name: str, read_one: bool, use_getfd: bool, target: str = "secret", hide_other: bool = False,
+               other_ns: bool = False) -> dict:
     """Un gate «viejo» (permiso en el número más bajo) con una apertura esperando; se para con gate-rescue.rescue.
     Con target «other», quien espera lo hace a otro producto (que contesta a los 4 s), no al gate."""
     gr = _rescue_module()
@@ -228,12 +230,31 @@ def rescue_run(name: str, read_one: bool, use_getfd: bool, target: str = "secret
     op = os.fork()
     if op == 0:
         try:
-            os.close(os.open(MNT + "/" + target, os.O_RDONLY))
+            path = MNT + "/" + target
+            if other_ns:
+                # su propio espacio de montajes, donde «secret» es en realidad el fichero del otro producto: resuelta
+                # desde aquí, la ruta sería la del gate; resuelta como la ve él, la del otro producto
+                lc = libc()
+                os.unshare(os.CLONE_NEWNS)
+                lc.mount(None, b"/", None, 0x4000 | 0x40000, None)          # MS_REC | MS_PRIVATE
+                if lc.mount((MNT + "/other").encode(), (MNT + "/secret").encode(), None, 0x1000, None) != 0:  # MS_BIND
+                    os._exit(3)
+                path = MNT + "/secret"
+            os.close(os.open(path, os.O_RDONLY))
             os._exit(0)
         except OSError:
             os._exit(2)
     time.sleep(0.5)
     waiting = state(op) == "D"
+    if hide_other and prod is not None:
+        # el /proc del otro producto, ilegible para este proceso (una LSM, deny_ptrace): como EACCES al leerlo
+        real = gr.fanotify_groups
+
+        def hidden(pid):
+            if pid == prod:
+                raise gr.Unknown("/proc/%d/fd: Permission denied (lab)" % pid)
+            return real(pid)
+        gr.fanotify_groups = hidden
     t0 = time.monotonic()
     res = gr.rescue(lp, lambda: os.kill(lp, signal.SIGTERM), use_getfd=use_getfd, exit_s=20, stuck_s=1.0)
     took = time.monotonic() - t0
@@ -293,6 +314,14 @@ def main() -> int:
         check("B: a quien espera a otro producto no lo toca; el gate viejo sale cuando ese contesta",
               res["waiting"] and res["how"] == "B" and res["exited"] and res["passed"] and not res["killed"]
               and res.get("spared", 0) >= 1)
+        res = rescue_run("B, otro producto con su /proc ilegible", read_one=False, use_getfd=False, target="other",
+                         hide_other=True)
+        check("B: con el /proc del otro producto ilegible, «no se sabe» (nunca «no hay otro»): no lo toca",
+              res["waiting"] and res["how"] == "B" and res["exited"] and res["passed"] and not res["killed"])
+        res = rescue_run("B, en otro espacio de montajes la ruta del gate es el fichero del otro producto",
+                         read_one=False, use_getfd=False, target="other", other_ns=True)
+        check("B: la ruta se resuelve como la ve quien espera (sus montajes): no lo toca",
+              res["waiting"] and res["how"] == "B" and res["exited"] and res["passed"] and not res["killed"])
     finally:
         subprocess.run(["umount", "-l", MNT])
         try:

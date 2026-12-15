@@ -577,7 +577,7 @@ class GateRescue(unittest.TestCase):
         self.gone = [False]
 
     def clock(self):
-        self.t[0] += 0.25
+        self.t[0] += 0.05
         return self.t[0]
 
     def patch(self, **kw):
@@ -586,35 +586,39 @@ class GateRescue(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def kill(self, pid, tid, start):
+    def kill(self, pid, tid, start, switches):
         self.killed.append((pid, tid, start))
         self.gone[0] = True
         return True
 
-    def b_path(self, waiters, verdicts=None, inits=(), others=True, rounds_until_gone=None, ambiguous_s=30.0,
-               starts=None):
+    GATE_M = {"ino": {(1, 10): 0x10000}, "sb": {}, "mnt": {}}
+    OTHER_M = {"ino": {(1, 20): 0x10000}, "sb": {}, "mnt": {}}
+    FILES = {"gate": {"file": (1, 10), "parent": (1, 2), "mnt": 5, "exec": False},
+             "other": {"file": (1, 20), "parent": (1, 2), "mnt": 5, "exec": False},
+             "unknown": {"uncertain": True}}
+
+    def b_path(self, waiters, verdicts=None, inits=(), others=True, other_unknown=False, rounds_until_gone=None,
+               ambiguous_s=30.0, late=(), switches=None, gate_ok=True):
         """La vía B con un gate retenido en fsnotify_destroy_group y estas tareas esperando; `verdicts`: pid → lo que
-        abre según las marcas («gate», «other», None si no se sabe)."""
+        abre según las marcas («gate», «other», «unknown»); `late`: las que solo aparecen después del primer barrido."""
         verdicts = verdicts or {}
-        gate_m = {"ino": {(1, 10): 0x10000}, "sb": {}, "mnt": {}}
-        other_m = {"ino": {(1, 20): 0x10000}, "sb": {}, "mnt": {}}
-        files = {"gate": {"file": (1, 10), "parent": (1, 2), "mnt": 5, "exec": False},
-                 "other": {"file": (1, 20), "parent": (1, 2), "mnt": 5, "exec": False},
-                 "both": {"file": (1, 30), "parent": (1, 2), "mnt": 5, "exec": False}}
-        loops = [0]
+        loops, sweeps = [0], [0]
 
         def exited(pid, start=None):
             loops[0] += 1
             return self.gone[0] or (rounds_until_gone is not None and loops[0] > rounds_until_gone)
-        starts = starts or {}
-        self.patch(perm_fd=lambda pid: 3 if pid == 777 else None, start_of=lambda pid: starts.get(pid, 1),
-                   tasks=lambda pid: [pid],
+
+        def waiting(skip):
+            sweeps[0] += 1
+            return {(w, w): {"pid": w, "tid": w} for w in waiters if w not in skip
+                    and (w not in late or sweeps[0] > 2)}
+        self.patch(perm_fd=lambda pid: 3 if pid == 777 else None, start_of=lambda pid: 1, tasks=lambda pid: [pid],
                    exited=exited, stack=lambda pid, tid: ["fsnotify_destroy_group", "fanotify_release"],
-                   group_marks=lambda pid, fd: gate_m,
-                   perm_groups=lambda skip: [(555, 4)] if others else [],
-                   merge_marks=lambda groups: other_m,
-                   fanotify_waiters=lambda skip: {(w, w): {"pid": w, "tid": w} for w in waiters if w not in skip},
-                   target_of=lambda pid, tid: files.get(verdicts.get(pid)),
+                   process_marks=lambda pid: (self.GATE_M, True, gate_ok),
+                   other_groups=lambda skip: (self.OTHER_M, others, other_unknown),
+                   fanotify_waiters=waiting,
+                   target_of=lambda pid, tid: self.FILES.get(verdicts.get(pid), {"uncertain": True}),
+                   ctx_switches=(switches or (lambda pid, tid: 7)),
                    container_init=lambda pid: pid in inits,
                    _kthread=lambda pid: False, _who=lambda pid: {"pid": pid, "comm": "sudo", "cgroup": "/x"})
         with mock.patch.object(self.gr.time, "sleep", lambda s: None):
@@ -634,36 +638,57 @@ class GateRescue(unittest.TestCase):
     def test_b_never_kills_who_waits_for_another_product(self):
         """Revisión: fapolicyd, un antivirus en acceso… que tarda en contestar; quien le espera fija la marca del gate
         un rato, pero no lo retiene: nunca se le mata."""
-        res = self.b_path([4242], verdicts={4242: "other"}, rounds_until_gone=1000)
+        res = self.b_path([4242], verdicts={4242: "other"}, rounds_until_gone=3000)
         self.assertEqual(self.killed, [])
         self.assertEqual(res["spared"], 1)
 
-    def test_b_waits_much_longer_when_it_cannot_say_who_is_waited_for(self):
+    def test_an_unreadable_other_group_is_never_no_other_group(self):
+        """Comprobación final: un error leyendo /proc de otro producto (EACCES, EPERM) era «no hay otro grupo» y
+        llevaba al atajo de 1 s. Ahora es «no se sabe»: 30 s como poco."""
         killed_at = []
 
-        def kill(pid, tid, start):
+        def kill(pid, tid, start, switches):
             killed_at.append(self.t[0])
             self.gone[0] = True
             return True
         self.kill = kill
-        self.b_path([4242], verdicts={4242: None}, ambiguous_s=30.0)
+        self.b_path([4242], verdicts={4242: "unknown"}, others=False, other_unknown=True)
         self.assertEqual(len(killed_at), 1)
         self.assertGreaterEqual(killed_at[0], 30.0)
 
+    def test_b_waits_much_longer_when_it_cannot_say_who_is_waited_for(self):
+        killed_at = []
+
+        def kill(pid, tid, start, switches):
+            killed_at.append(self.t[0])
+            self.gone[0] = True
+            return True
+        self.kill = kill
+        self.b_path([4242], verdicts={4242: "unknown"}, ambiguous_s=30.0)
+        self.assertGreaterEqual(killed_at[0], 30.0)
+
     def test_without_other_permission_groups_anyone_waiting_waits_for_the_gate(self):
-        self.b_path([4242], verdicts={4242: None}, others=False)
+        self.b_path([4242], verdicts={4242: "unknown"}, others=False)
         self.assertEqual([k[0] for k in self.killed], [4242])
         self.assertLess(self.t[0], 10)
 
-    def test_who_started_after_the_gate_got_stuck_is_not_what_holds_it(self):
-        """Quien arranca cuando el gate ya se está soltando no pudo fijar sus marcas: no se le mata (pasará en cuanto
-        muera quien lo retiene de verdad)."""
-        self.patch(boot_ticks=lambda: 1000)
-        self.b_path([4243, 4242], verdicts={4242: "gate", 4243: "gate"}, starts={4242: 500, 4243: 2000})
+    def test_only_who_already_waited_when_the_gate_got_stuck(self):
+        """Comprobación final (5): candidatos, solo los del primer barrido (+100 ms) tras verlo retenido."""
+        self.b_path([4243, 4242], verdicts={4242: "gate", 4243: "gate"}, late=(4243,))
         self.assertEqual([k[0] for k in self.killed], [4242])
 
+    def test_a_task_that_woke_up_is_another_wait(self):
+        """Comprobación final (4): si cambian sus cambios de contexto voluntarios, despertó: deja de ser candidata."""
+        n = [0]
+
+        def switches(pid, tid):
+            n[0] += 1
+            return n[0]
+        self.b_path([4242], verdicts={4242: "gate"}, switches=switches, rounds_until_gone=200)
+        self.assertEqual(self.killed, [])
+
     def test_a_container_init_only_with_certainty(self):
-        self.b_path([4242], verdicts={4242: None}, inits=(4242,), rounds_until_gone=1000)
+        self.b_path([4242], verdicts={4242: "unknown"}, inits=(4242,), rounds_until_gone=3000)
         self.assertEqual(self.killed, [])
         self.gone[0] = False
         self.b_path([4243], verdicts={4243: "gate"}, inits=(4243,))
@@ -676,16 +701,19 @@ class GateRescue(unittest.TestCase):
             seen.append(1)
             return ["fsnotify_destroy_group"] if len(seen) == 1 else ["do_exit"]
         self.patch(perm_fd=lambda pid: None, start_of=lambda pid: 1, tasks=lambda pid: [pid],
-                   exited=lambda pid, start=None: len(seen) >= 3, stack=stack, perm_groups=lambda skip: [],
+                   exited=lambda pid, start=None: len(seen) >= 3, stack=stack,
+                   process_marks=lambda pid: (self.GATE_M, True, True),
+                   other_groups=lambda skip: (self.OTHER_M, False, False),
                    fanotify_waiters=lambda skip: {(4242, 4242): {"pid": 4242, "tid": 4242}},
-                   target_of=lambda pid, tid: None, container_init=lambda pid: False,
+                   target_of=lambda pid, tid: {"uncertain": True}, ctx_switches=lambda pid, tid: 1,
+                   container_init=lambda pid: False,
                    _kthread=lambda pid: False, _who=lambda pid: {"pid": pid, "comm": "x", "cgroup": ""})
         with mock.patch.object(self.gr.time, "sleep", lambda s: None):
             res = self.gr.rescue(777, lambda: None, kill=self.kill, now=self.clock, stuck_s=1.0)
         self.assertTrue(res["exited"])
         self.assertEqual(self.killed, [])
 
-    def test_the_marks_of_a_group_come_from_its_fdinfo(self):
+    def test_the_marks_of_a_group_come_from_its_whole_fdinfo(self):
         text = ("pos:\t0\nflags:\t02\nmnt_id:\t20\nino:\t401\n"
                 "fanotify flags:5 event-flags:8000\n"
                 "fanotify ino:4029e sdev:fe00001 mflags:0 mask:10000 ignored_mask:0 fhandle-bytes:8 fhandle-type:1 "
@@ -693,10 +721,11 @@ class GateRescue(unittest.TestCase):
                 "fanotify ino:1b sdev:24 mflags:0 mask:8040000 ignored_mask:0\n"
                 "fanotify sdev:36 mflags:0 mask:40000 ignored_mask:0\n"
                 "fanotify mnt_id:1f mflags:0 mask:10000 ignored_mask:0\n")
-        self.patch(_read=lambda path, limit=65536: text)
-        m = self.gr.group_marks(1, 3)
+        m = self.gr.parse_marks(text)
         self.assertEqual(m, {"ino": {(0xfe00001, 0x4029e): 0x10000, (0x24, 0x1b): 0x8040000},
                              "sb": {0x36: 0x40000}, "mnt": {0x1f: 0x10000}})
+        with self.assertRaises(self.gr.Unknown):          # una línea cortada no se da por buena
+            self.gr.parse_marks("fanotify flags:5\nfanotify ino:4029e sdev:fe0")
         hit = self.gr._hits
         self.assertTrue(hit({"file": (0xfe00001, 0x4029e), "parent": None, "mnt": 1, "exec": False}, m))
         # una carpeta de las zonas (exec, con EVENT_ON_CHILD): ejecutar algo dentro sí, leerlo no
@@ -704,8 +733,31 @@ class GateRescue(unittest.TestCase):
         self.assertFalse(hit({"file": (0x24, 5), "parent": (0x24, 0x1b), "mnt": 1, "exec": False}, m))
         self.assertFalse(hit({"file": (0x36, 5), "parent": None, "mnt": 1, "exec": False}, m))  # sb solo de exec
         self.assertTrue(hit({"file": (0x99, 5), "parent": None, "mnt": 0x1f, "exec": False}, m))
-        self.assertEqual(self.gr.verdict(None, m, m, False), "gate")
-        self.assertEqual(self.gr.verdict(None, m, m, True), "maybe")
+        v, gate = self.gr.verdict, (m, True)
+        none, some, unknown = (m, False, False), (self.gr._empty_marks(), True, False), (m, False, True)
+        t = {"file": (0xfe00001, 0x4029e), "parent": None, "mnt": 1, "exec": False}
+        self.assertEqual(v({"uncertain": True}, gate, none), "gate")   # sin otros grupos, seguro: solo el gate
+        self.assertEqual(v({"uncertain": True}, gate, some), "maybe")
+        self.assertEqual(v(t, gate, some), "gate")
+        self.assertEqual(v(t, gate, unknown), "maybe")                   # ilegible: nunca el atajo
+        self.assertEqual(v(dict(t, exec=True), gate, some), "maybe")     # ejecutar, con otro grupo
+        self.assertEqual(v(t, (m, False), some), "maybe")                # las marcas del gate, ilegibles
+        self.assertEqual(v({"file": (9, 9), "parent": None, "mnt": 1, "exec": False}, gate, some), "other")
+
+    def test_only_fanotify_groups_count_not_paths_that_say_fanotify(self):
+        links = {"3": "anon_inode:[fanotify]", "6": "/mnt/arx-fanotify-order/secret"}
+        infos = {"3": "fanotify flags:5 event-flags:8000\n"}
+        self.patch(_listdir=lambda path: list(links), _read_all=lambda path: infos.get(path.rsplit("/", 1)[1]))
+        with mock.patch.object(self.gr.os, "readlink", lambda path: links[path.rsplit("/", 1)[1]]):
+            self.assertEqual([(fd, fl) for fd, fl, _ in self.gr.fanotify_groups(1)], [(3, 5)])
+
+    def test_errors_reading_proc_are_unknown_never_nothing(self):
+        def boom(path):
+            raise PermissionError(13, "denied")
+        with mock.patch.object(self.gr.os, "listdir", boom):
+            marks, any_perm, unknown = self.gr.other_groups(set())
+        self.assertTrue(unknown)
+        self.assertEqual(self.gr._read_all("/nonexistent/arx-gatefix"), None)   # ya no está: no es un error
 
     def test_a_pid_taken_by_another_process_counts_as_exited(self):
         self.patch(start_of=lambda pid: 99, tasks=lambda pid: [pid], task_state=lambda pid, tid: "S")
