@@ -2688,8 +2688,8 @@ IA, las vacunas, la red de Arx, la telemetría, el testigo) se hace igual, con u
 contesta solo hace fallar esa llamada. Además el servicio vigila sus propios hilos: uno atascado un minuto en
 una espera de sistema de ficheros da `sensor_hung` (alto) con el hilo, la espera, la ruta y el montaje, dicho en el acto
 al diario, a systemd y al registro. Si lo retiene el FUSE de un usuario, Arx aborta esa conexión FUSE (el hilo vuelve;
-su dueño puede volver a montarlo con `fusermount -u`) y no vuelve a leer ese montaje; los FUSE del propio root también
-se abortan si retienen a Arx 10 minutos; un sistema de ficheros de red que no contesta tampoco se vuelve a leer,
+su dueño puede volver a montarlo con `fusermount -u`) y no vuelve a leer ese montaje; los FUSE del propio root (lxcfs,
+ntfs-3g) nunca se abortan: Arx avisa y deja de leerlos; un sistema de ficheros de red que no contesta tampoco se vuelve a leer,
 y si el hilo sigue atascado a los 15 minutos el guardián se reinicia de forma ordenada. Un disco local lento solo se
 avisa (medio): Arx lo sigue leyendo. `arx doctor` tiene una línea `fuse`: avisa cuando `user_allow_other` deja a
 cualquier usuario montar un FUSE en el que root puede entrar, y Arx nunca lee ni se fía de lo que sirven esos montajes

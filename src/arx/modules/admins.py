@@ -185,7 +185,7 @@ def _others_can_write(path: str) -> bool:
         return True
     chain = fsworker.chain(path)
     if not chain:
-        return True    # no se pudo mirar a tiempo: no se puede probar que no, y una concesión dudosa cuenta como root
+        return _unsure()   # ronda 2 (N4): no poder mirar no es «lo reescribe otro»; se vuelve a mirar pronto
     for i, entry in enumerate(chain):
         _p, st = entry[0], entry[1]
         why = entry[2] if len(entry) > 2 else None
@@ -199,9 +199,19 @@ def _others_can_write(path: str) -> bool:
     return False
 
 
+_doubt = threading.local()   # revisión L4 ronda 2 (N4): algo no se pudo mirar a tiempo (el trabajador no contestó)
+DOUBT_RETRY_S = 30.0
+
+
+def _unsure() -> bool:
+    _doubt.v = True
+    return False
+
+
 TRUSTED_OWNERS = frozenset({0})   # quién, además de root, no cuenta como «otro» (las pruebas añaden la suya)
 
 
+VERB_PAGERS = {"apt": frozenset({"changelog"}), "apt-get": frozenset({"changelog"})}
 _CWD_FIXED = frozenset({"-C", "--directory", "-f", "--file", "--makefile", "--git-dir", "--prefix"})
 
 
@@ -218,7 +228,7 @@ def _sudoedit_root(args: list[str]) -> bool:
     for a in args:
         hits = fsworker.glob(a, 256) if _WILDCARD.search(a) and a.startswith("/") else []
         if hits is None:
-            return True   # no se pudo mirar a tiempo: cuenta como root
+            return _unsure()
         cands = [a] + hits
         for c in cands:
             if any(fnmatch.fnmatchcase(c, pat) or fnmatch.fnmatchcase(pat, c) for pat in ROOT_FILES):
@@ -246,7 +256,7 @@ def grant_is_root(cmd: str, *, noexec: bool = False, setenv: bool = False, env_k
         from arx.modules import fsworker
         hits = fsworker.glob(pat, 256)   # revisión L4 (A1): la carpeta puede ser de un usuario (o su FUSE)
         if hits is None:
-            return True   # no se pudo mirar a tiempo: cuenta como root
+            return _unsure()
         return any(grant_is_root(" ".join([h, *args]), noexec=noexec, setenv=setenv, env_keep=env_keep,
                                  _depth=_depth + 1) for h in hits) or (not hits and _others_can_write(os.path.dirname(pat)))
     name = _program_name(first)
@@ -276,10 +286,13 @@ def grant_is_root(cmd: str, *, noexec: bool = False, setenv: bool = False, env_k
             return False   # código o script de root fijados en la regla: lo que diga ese código
     if setenv and caps & {"env", "pager", "editor"}:
         return True   # PAGER, EDITOR, LESSOPEN… los pone quien ejecuta
+    secure_pager = "pagersecure" in caps and (execcaps.systemd_version() or 0) >= 247 and not setenv \
+        and not (env_keep & PAGER_ENV)
     if free:
         if noexec:
             return bool(caps & {"write", "editor", "load"}) or name in INTERPRETERS
-        return bool(caps & {"exec", "load", "write", "interactive", "pager", "editor"})
+        # ronda 2 (N5): el paginador seguro de systemd tampoco escapa con argumentos libres (journalctl)
+        return bool(caps & ({"exec", "load", "write", "interactive", "editor"} | (set() if secure_pager else {"pager"})))
     # argumentos fijos: solo lo que escapa sin elegirlos
     if "editor" in caps and "pager" not in caps:
         return True   # `:w /etc/sudoers.d/x` no ejecuta nada: tampoco NOEXEC lo frena
@@ -287,13 +300,14 @@ def grant_is_root(cmd: str, *, noexec: bool = False, setenv: bool = False, env_k
         return False
     if "interactive" in caps:
         return True
-    if "cwd" in caps and caps & {"exec", "load"} and not set(args) & _CWD_FIXED:
+    if "cwd" in caps and not set(args) & _CWD_FIXED:
         return True   # make, git, npm…: lo que hacen lo dice un fichero del directorio actual, que elige quien ejecuta
     if "pager" in caps:
         if set(args) & _NO_PAGER:
             return False
-        secure = "pagersecure" in caps and (execcaps.systemd_version() or 0) >= 247 and not setenv \
-            and not (env_keep & PAGER_ENV)
+        if name in VERB_PAGERS:   # ronda 2 (N5): apt-get pagina solo en changelog
+            return _verb(args) in VERB_PAGERS[name]
+        secure = secure_pager
         if secure:
             return False   # systemd ≥ 247 bajo sudo abre less con LESSSECURE=1: sin escape (revisión L4, M4)
         if "pagersecure" in caps:   # una herramienta de systemd: solo en los verbos que paginan
@@ -523,7 +537,17 @@ def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, s
     if not block:
         _ask_later(name, uid, sig)
         return None
+    _doubt.v = False
     value = _decide(name, uid)
+    if _doubt.v:
+        # revisión L4 ronda 2 (N4): el trabajador no contestó a tiempo para algo de esta cuenta. No poder mirar no es
+        # una concesión dudosa: se mantiene lo que se sabía (o «no administra») y se vuelve a mirar pronto
+        with _lock:
+            hit = _cache.get(name)
+            prev = hit[2] if hit and hit[0] == sig else None
+            value = prev if prev is not None else (bool(value) and value)
+            _cache[name] = (sig, time.monotonic() - ADMIN_TTL_S + DOUBT_RETRY_S, value)
+        return value
     with _lock:
         if value is not None:
             _cache[name] = (sig, time.monotonic(), value)

@@ -58,7 +58,8 @@ MAN = {   # frases como las de las páginas de manual de verdad
     "fakectl": ".SH ENVIRONMENT\n$SYSTEMD_PAGER\nPager to use when --no-pager is not given.\n"
                "$SYSTEMD_PAGERSECURE\nTakes a boolean argument.\n",
     "fakeid": ".SH DESCRIPTION\nPrint user and group information.\n",
-    "fakekeygen": ".SH DESCRIPTION\nGenerates keys.\n",
+    "fakekeygen": ".SH DESCRIPTION\nGenerates keys.\n.TP\n.B -D pkcs11\nDownload the public keys provided by the "
+                  "PKCS#11 shared library pkcs11.\n",
     "fakemake": ".SH DESCRIPTION\nmake will look for the makefiles GNUmakefile, makefile and Makefile, in that order.\n",
 }
 IMPORTS = {"fakeless": ("execv",), "fakevim": ("execvp",), "fakefind": ("execvp",), "faketee": (),
@@ -97,7 +98,7 @@ class GrantIsRoot(unittest.TestCase):
         return admins._sudo_root(out)
 
     def test_the_host_says_what_a_program_can_do(self):
-        self.assertTrue({"exec", "interactive"} <= execcaps.caps(self.b("fakeless")))
+        self.assertIn("interactive", execcaps.caps(self.b("fakeless")))   # «!command»: lo documenta su página
         self.assertIn("editor", execcaps.caps(self.b("fakevim")))
         self.assertIn("write", execcaps.caps(self.b("faketee")))
         self.assertIn("load", execcaps.caps(self.b("fakekeygen")))
@@ -223,6 +224,41 @@ class GrantIsRoot(unittest.TestCase):
             self.assertNotIn("interactive", execcaps.caps(plain))
             self.assertTrue(self.root(f"(root) {tui} /var/log/syslog"))
             self.assertFalse(self.root(f"(root) {plain} /var/log/syslog"))
+
+    def test_round2_n4_a_worker_that_does_not_answer_never_makes_a_grant_root(self):
+        """Revisión ronda 2 (N4): no poder mirar a tiempo no es «concesión dudosa = root» (eso aflojaba 40 de 41);
+        solo una ruta de riesgo cuenta. Y se vuelve a mirar pronto."""
+        from arx.modules import fsworker
+        with mock.patch.object(fsworker, "call", return_value=None):
+            execcaps._cache.clear()
+            self.assertFalse(self.root(f"(root) {self.b('fakeid')}"))
+            self.assertFalse(self.root(f"(root) {self.bin}/fakei*"))
+            self.assertFalse(self.root(f"(root) {self.b('fakectl')} restart nginx"))
+            self.assertTrue(admins._doubt.v)
+
+    def test_round2_n5_documented_options_decide_over_imports(self):
+        """Revisión ronda 2 (N5): con página de manual, cuenta lo que documenta (ps importa execvp y no tiene salida);
+        sin ella, lo que importa. Una opción cuyo valor es una orden (iptables --modprobe=command) es ejecutar."""
+        man1 = os.path.join(self.d, "man", "man1")
+        for name, imports, text in (("fakeps", ("execvp", "dlopen"), ".SH DESCRIPTION\nReport processes.\n"),
+                                    ("fakeipt", (), ".TP\n\\fB\\-\\-modprobe=\\fP\\fIcommand\\fP\nWhen adding rules, "
+                                                    "use command to load modules.\n"),
+                                    ("fakejctl", ("execvp",), ".SH ENVIRONMENT\n$SYSTEMD_PAGER\nPager to use when "
+                                                              "--no-pager is not given.\n$SYSTEMD_PAGERSECURE\n"),
+                                    ("apt-get", ("execvp",), ".SH DESCRIPTION\nchangelog downloads a changelog and "
+                                                             "shows it with the pager.\n")):
+            elf(os.path.join(self.bin, name), imports)
+            with open(os.path.join(man1, f"{name}.1"), "w") as f:
+                f.write(text)
+        nodoc = elf(os.path.join(self.bin, "fakenodoc"), ("execvp",))
+        execcaps._cache.clear()
+        self.assertFalse(self.root(f"(root) {self.b('fakeps')}"), "importa execvp, documenta nada")
+        self.assertTrue(self.root(f"(root) {nodoc}"), "sin documentación, manda lo que importa")
+        self.assertTrue(self.root(f"(root) {self.b('fakeipt')}"), "--modprobe=command")
+        self.assertFalse(self.root(f"(root) {self.b('fakejctl')}"), "paginador seguro, también con argumentos libres")
+        self.assertTrue(self.root(f"(root) SETENV: {self.b('fakejctl')}"))
+        self.assertFalse(self.root(f"(root) {self.b('apt-get')} update"), "apt-get solo pagina en changelog")
+        self.assertTrue(self.root(f"(root) {self.b('apt-get')} changelog nginx"))
 
     def test_no_third_party_list_ships_with_arx(self):
         """Revisión L4 (licencia): ninguna lista derivada de GTFOBins; solo, si existe, la curada en sala limpia."""

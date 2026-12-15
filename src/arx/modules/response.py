@@ -3423,13 +3423,51 @@ def _relink_by_handle(dirfd: int, name: str, handle: dict, expect: tuple[int, in
 _EMPTY = "vault-empty"
 
 
+_HOST_NS = r"""
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+op, src, target, other = sys.argv[1], sys.argv[2], os.fsencode(sys.argv[3]), sys.argv[4] == "1"
+if other:   # el espacio de montajes de PID 1: lo que se monta ahí lo ve todo el sistema (y llega al del servicio)
+    fd = os.open("/proc/1/ns/mnt", os.O_RDONLY)
+    if libc.setns(fd, 0x20000) != 0:
+        sys.exit(3)
+    os.chdir("/")
+if op == "mount":
+    if libc.mount(os.fsencode(src), target, None, 4096, None) != 0:
+        sys.exit(4)
+    if libc.mount(None, target, None, 4096 | 32 | 1, None) != 0:
+        libc.umount2(target, 2)
+        sys.exit(5)
+elif libc.umount2(target, 0) != 0:
+    sys.exit(6)
+"""
+
+
+def _host_mount(op: str, target: str, src: str = "") -> bool:
+    """Revisión L4 ronda 2 (N3): montar (o desmontar) en el espacio de montajes de PID 1, no en el del servicio. Con
+    ReadOnlyPaths=, systemd da al servicio su propio espacio en propagación «slave»: lo montado ahí no lo veía nadie
+    más, y fuera el fichero seguía ejecutándose. Un proceso auxiliar de un solo hilo entra (setns) y lo hace; lo que se
+    monta en el de PID 1 llega también al del servicio."""
+    try:
+        other = os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt")
+    except OSError:
+        other = False
+    try:
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", _HOST_NS, op, src, target, "1" if other else "0"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
 def _overmount(path: str, st: os.stat_result) -> bool:
     """Revisión L4 (punto 9 de L4-6): lo que no se puede mover ni cambiar (un sistema de ficheros de solo lectura) se
     tapa sin copiar: se monta encima, en solo lectura, un fichero vacío de root sin permisos. Quien abra esa ruta ve
-    eso; el original sigue intacto debajo (evidencia) y `arx restore` lo destapa (umount). Solo root y en Linux."""
+    eso; el original sigue intacto debajo (evidencia) y `arx restore` lo destapa (umount). Solo root y en Linux; en el
+    espacio de montajes de todo el sistema (ronda 2, N3)."""
     if not (sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0):
         return False
-    import ctypes
     run = config.run_dir()
     if run is None:
         return False
@@ -3440,28 +3478,19 @@ def _overmount(path: str, st: os.stat_result) -> bool:
         os.fchown(fd, 0, 0)
         os.fchmod(fd, 0)
         os.close(fd)
-        libc = ctypes.CDLL(None, use_errno=True)
-        ms_rdonly, ms_remount, ms_bind = 1, 32, 4096
-        target = os.fsencode(path)
-        if libc.mount(os.fsencode(empty), target, None, ms_bind, None) != 0:
-            return False
-        if libc.mount(None, target, None, ms_bind | ms_remount | ms_rdonly, None) != 0:
-            libc.umount2(target, 2)
-            return False
-        return True
     except OSError:
         return False
+    return _host_mount("mount", path, empty)
 
 
 def _unovermount(path: str) -> bool:
     """Quita lo que `_overmount` puso encima de `path` (solo si lo que hay montado ahí es el fichero vacío de Arx)."""
-    import ctypes
     from arx.modules import fusefence
     fusefence.invalidate()
     m = fusefence.mount_for(path)
     if not m or m.get("point") != os.path.normpath(path) or not str(m.get("root", "")).endswith(_EMPTY):
         return False
-    return ctypes.CDLL(None, use_errno=True).umount2(os.fsencode(path), 0) == 0
+    return _host_mount("umount", path)
 
 
 def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: str, stamp: str,

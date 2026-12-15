@@ -2646,8 +2646,8 @@ network, telemetry, the witness) is done the same way, with a 10-second limit: a
 only makes that call fail. The service also watches its own threads: one stuck for a minute in a filesystem wait raises
 `sensor_hung` (high) with the thread, the wait, the path and the mount, told right away to the journal, to systemd and
 to the record. If a user's FUSE filesystem is holding it, Arx aborts that FUSE connection (the thread comes back; its
-owner can mount it again with `fusermount -u`) and never reads that mount again; root's own FUSE filesystems are
-aborted too if they hold Arx for 10 minutes; a network filesystem that does not answer is no longer read either,
+owner can mount it again with `fusermount -u`) and never reads that mount again; root's own FUSE filesystems (lxcfs,
+ntfs-3g) are never aborted: Arx warns and stops reading them; a network filesystem that does not answer is no longer read either,
 and if the thread is still stuck after 15 minutes the guard restarts itself in order. A slow local disk is only
 reported (medium): Arx keeps reading it. `arx doctor` has a `fuse` line: it warns when `user_allow_other` lets any user
 mount a FUSE filesystem that root can enter, and Arx never reads or trusts what such mounts serve (`fuse_user_mount`,

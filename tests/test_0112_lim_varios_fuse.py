@@ -332,5 +332,15 @@ class SaysItAtOnce(unittest.TestCase):
         self.assertEqual(recorded[0]["kind"], "sensor_hung")
 
 
+class TheUnitLetsItAbort(unittest.TestCase):
+    def test_fusectl_is_writable_inside_the_service(self):
+        """Revisión L4 ronda 2 (N2): ReadOnlyPaths=/sys dejaba /sys/fs/fuse/connections en solo lectura dentro del
+        servicio, y abortar la conexión FUSE de una cuenta fallaba en producción."""
+        from arx.modules import service
+        text = service.unit_text("/usr/bin/arx guard")
+        rw = " ".join(line.split("=", 1)[1] for line in text.splitlines() if line.startswith("ReadWritePaths="))
+        self.assertIn("-/sys/fs/fuse/connections", rw.split())
+
+
 if __name__ == "__main__":
     unittest.main()

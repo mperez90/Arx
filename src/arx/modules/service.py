@@ -118,10 +118,11 @@ ProtectClock=true
 # What ProtectKernelTunables=true does, minus /proc/kallsyms and /proc/kcore, which systemd would hide and the rootkit
 # checks read (BPF helpers by address, the kernel's own code): the same tunables read-only, cgroups and SELinux writable,
 # the one switch of «only signed kernel modules» (it can only be turned on until the next boot) and SYN cookies (turned
-# on when a SYN flood meets them off).
+# on when a SYN flood meets them off). And fusectl: aborting the FUSE connection of an account that left Arx waiting
+# (/sys/fs/fuse/connections/N/abort) is a write; with /sys read-only it failed inside the service (review L4, N2).
 ReadOnlyPaths=-/proc/acpi -/proc/apm -/proc/asound -/proc/bus -/proc/fs -/proc/irq -/proc/latency_stats -/proc/mtrr
 ReadOnlyPaths=-/proc/scsi /proc/sys /proc/sysrq-trigger -/proc/timer_stats /sys
-ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux -/sys/module/module/parameters/sig_enforce
+ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux -/sys/module/module/parameters/sig_enforce -/sys/fs/fuse/connections
 ReadWritePaths=-/proc/sys/net/ipv4/tcp_syncookies
 RestrictSUIDSGID=true
 LockPersonality=true

@@ -48,11 +48,16 @@ _MAN = {
                               r"shell)"),
     "pager": re.compile(r"(?:\$|\b)(?:SYSTEMD_|MAN|GIT_)?PAGER\b|--no-?pager\b|\bpager\b"),
     "editor": re.compile(r"(?:\$|\b)(?:VISUAL|EDITOR)\b|\btext editor\b"),
-    "exec": re.compile(r"(?i)(?:^|[\s,(])\\?-\\?-?exec(?:dir)?\b|--command\b|execute (?:a|any|arbitrary) "
-                       r"(?:command|program|shell)|run (?:a|any|arbitrary) (?:shell )?command|\bsystem\(\)"),
-    "write": re.compile(r"(?i)--output\b|\bof=|(?:^|\s)\\?-o \\f[IB]file|output file|write[sn]? (?:\w+ ){0,3}to "
-                        r"(?:a |the |each )?(?:\\f[IB])?file|to each (?:\\f[IB])?file"),
+    "exec": re.compile(r"(?i)(?:^|[\s,(\"])\\?-\\?-?exec(?:dir)?\b|--command\b|execute (?:a|any|arbitrary) "
+                       r"(?:command|program|shell)|run (?:a|any|arbitrary) (?:shell )?command|\bsystem\(\)|"
+                       # una opción cuyo valor es una orden o un programa (--modprobe=command, --rsh=COMMAND…)
+                       r"(?:^|[\s\"]|\\f[BIR])\\?-\\?-[a-z][a-z\\-]*(?:=|[ \t]+)(?:\\f[IBPR])*(?:command|program|prog)\b"),
+    "write": re.compile(r"(?i)\boutput file|--output[= ](?:\\f[IB])?file\b|\bof=|(?:^|\s)\\?-o \\f[IB]file|"
+                        r"write[sn]? (?:\w+ ){0,3}to (?:a |the |each )?(?:\\f[IB])?file|to each (?:\\f[IB])?file"),
     "pagersecure": re.compile(r"SYSTEMD_PAGERSECURE|LESSSECURE"),
+    # carga código que elige quien lo ejecuta (una biblioteca PKCS#11, un módulo, un plugin)
+    "load": re.compile(r"(?i)\bPKCS#?11\b[^.\n]{0,40}\blibrary\b|\bload(?:s|ing)? (?:a |an |the )?(?:\w+ )?"
+                       r"(?:module|library|plugin|shared object)s? (?:from|named|specified|given)\b"),
     # lee su configuración o sus recetas del directorio actual (Makefile, .git/config, package.json…): con sudo, el
     # directorio lo elige quien lo ejecuta
     "cwd": re.compile(r"\b(?:reads?|looks? for|searches? for)\b[^.\n]{0,60}\b[Mm]akefiles?\b|\.git/config|\$GIT_DIR\b|\bpackage\.json\b|(?i:(?:configuration|config|rc|"
@@ -147,6 +152,7 @@ def caps(path: str, name: str | None = None) -> set[str]:
     if hit and hit[0] == key and time.monotonic() - hit[1] < TTL_S:
         return set(hit[2])
     out: set[str] = set()
+    elf: set[str] = set()
     if st:
         got = fsworker.read(path, ELF_MAX)
         raw = got[1] if got else b""
@@ -158,17 +164,19 @@ def caps(path: str, name: str | None = None) -> set[str]:
         else:
             syms = _undefined_symbols(raw)
             if syms:
-                out |= {"exec"} if syms & _EXEC_SYMS else set()
+                elf |= {"exec"} if syms & _EXEC_SYMS else set()
                 out |= {"interactive"} if syms & _EXEC_SYMS and syms & _TTY_SYMS else set()
-                out |= {"load"} if syms & _LOAD_SYMS else set()
-                out |= {"write"} if syms & _WRITE_SYMS else set()
+                elf |= {"load"} if syms & _LOAD_SYMS else set()
+                elf |= {"write"} if syms & _WRITE_SYMS else set()
     text = _man_text(name)
     for cap, rx in _MAN.items():
         if text and rx.search(text):
             out.add(cap)
-    if out & {"pager", "editor"}:
-        out |= {"env", "exec"}
+    # revisión L4 ronda 2 (N5): lo que importa el binario solo cuenta si no hay documentación: con su página de
+    # manual (o la lista de sala limpia), manda lo que documenta como opción (ps importa execvp y no tiene salida)
     extra, _evidence = _curated(name)
+    if not text and not extra:
+        out |= elf
     out |= extra
     if len(_cache) > 1024:
         _cache.clear()
