@@ -35,9 +35,9 @@ server's normal (a new program, port or destination) is only reported until the 
 when mature, 3 days by default), and acted on only once you allow it.
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh
 less install.sh          # a root installer for a security tool: read it first
-sudo sh install.sh       # Debian/Ubuntu (.deb) or RHEL/Rocky/Alma/Fedora/Amazon Linux (.rpm); verifies its SHA-256
+sudo sh install.sh       # Debian/Ubuntu or RHEL/Rocky/Alma/Fedora/Amazon Linux: sets up Arx's signed repository
 
 sudo arx setup           # your superadmin account (key, authenticator, recovery words); LLM keys and alerts are
                          # optional. It ends with «Start protecting now?»:
@@ -45,11 +45,19 @@ sudo arx setup           # your superadmin account (key, authenticator, recovery
 sudo arx status          # what it sees and how the learning goes
 ```
 
+The installer carries Arx's signing key and installs nothing it downloads until that key has verified it; from then
+on `apt` or `dnf` verify every update from Arx's [signed repository](docs/manual.md#32-signed-repository). Key
+fingerprint: <!-- arx-key -->`BE32 13E2 D5C9 AF81 6C30  283C D944 3626 F449 916A`<!-- /arx-key -->
+
+If you update from 0.1.1.1 with dnf and added Arx's repository by hand (`/etc/yum.repos.d/arx.repo` from the site),
+run the installer once: dnf alone may not move to the new key (on Fedora it skips the repository without a word), and
+the installer switches that file to the local key file ([manual, 3.2](docs/manual.md#32-signed-repository)).
+
 When you trust what it reports, let it act on anomalies too: `sudo arx service install --enforce`. To try it with
 nothing automatic at all, set `"observe_only": true` in its configuration. On other distros, download `arx.pyz` from
 [Releases](https://github.com/mperez90/Arx/releases) and run it with Python 3.10 or newer.
-From v0.0.7 each release also carries signed build provenance:
-`gh attestation verify arx.pyz -R mperez90/Arx`.
+Each release carries a signed `SHA256SUMS` (`SHA256SUMS.asc`) and signed build provenance:
+`gh attestation verify install.sh -R mperez90/Arx`.
 
 **What it changes on your system:** its config and state (`/etc/arx`,
 `/var/lib/arx`), a backup of your critical files in its vault when you seal the baseline,

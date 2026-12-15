@@ -1,7 +1,29 @@
-# Las Actions van fijadas por SHA: Dependabot propone las actualizaciones como PR, que pasan por CI y revisión.
+# Las Actions van fijadas por SHA y las imágenes de contenedor por digest: Dependabot propone las actualizaciones como
+# PR, que pasan por CI y revisión (revisión 0.1.2, 05-A8: también las imágenes).
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  # El Dockerfile de la imagen de Arx y la lista de imágenes de la CI (.github/ci-images/Dockerfile, que los jobs leen
+  # con scripts/ci-image). Solo digest y versiones menores: cambiar de versión mayor (Fedora, Rocky) es una decisión.
+  - package-ecosystem: docker
+    directories: ["/", "/.github/ci-images", "/lab/systemd"]
+    schedule:
+      interval: weekly
+    # O-H10: una sola PR semanal con todas las imágenes, no una por imagen (cada una corre la CI entera)
+    groups:
+      images:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+  # ruff del lint de la CI, con sus hashes (.github/lint/requirements.txt)
+  - package-ecosystem: pip
+    directory: /.github/lint
+    schedule:
+      interval: monthly

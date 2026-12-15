@@ -161,7 +161,7 @@ fi
 docker exec "$VIC" python3 /src/lab/driver.py release
 
 step "F17 vacunas: canal servido desde otra máquina; la firma manda, y cada host valida por su cuenta"
-docker run -d --name "$VIC2" --network "$NET" -v "$PWD":/src:ro ubuntu:22.04 bash -c '
+docker run -d --name "$VIC2" --network "$NET" -v "$PWD":/src:ro "$(scripts/ci-image ubuntu2204)" bash -c '
   export DEBIAN_FRONTEND=noninteractive
   apt-get -o Acquire::Retries=5 update -qq >>/tmp/setup.log 2>&1
   apt-get -o Acquire::Retries=5 install -y -qq python3 >>/tmp/setup.log 2>&1

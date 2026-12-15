@@ -872,11 +872,19 @@ def check_export(c: dict) -> dict:
     return _check("export", status, " · ".join(parts), fixes[0] if fixes else "")
 
 
+def check_repo_keys(c: dict) -> dict:
+    """0.1.2 (O-H3): el llavero del repositorio de Arx (apt) y su llave en la base de rpm (dnf) son los que trae esta
+    versión. Si no, cuando la llave anterior se retire, el servidor dejará de recibir versiones sin enterarse."""
+    from arx.modules import repokeys
+    status, detail, fix = repokeys.status()
+    return _check("repo_keys", OK if status == "ok" else WARN, detail, fix)
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
-          ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host))
+          ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

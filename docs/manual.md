@@ -105,7 +105,7 @@ The whole path, from nothing to Arx guarding 24/7. Each step is explained in det
 
 ```bash
 # 1. Install (read the installer first: it is a root installer for a security tool)
-curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh
 less install.sh
 sudo sh install.sh
 
@@ -137,16 +137,17 @@ their Telegram equivalents.
 ### 3.1 With the installer (recommended)
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh
 less install.sh          # a root installer for a security tool: read it first
 sudo sh install.sh
 ```
 
-The installer:
+The installer carries Arx's signing key inside (its fingerprint is at the top of the file: compare it with the one
+in [3.2](#32-signed-repository)) and trusts nothing it downloads until that key has verified it. It:
 
 1. checks that it runs as root on Debian or Ubuntu (`apt`) or on the RHEL family (`dnf`);
-2. downloads the latest release's package (`arx_all.deb` or `arx.noarch.rpm`) and its `SHA256SUMS`,
-   and refuses to install if the checksum does not match;
+2. sets up Arx's signed repository ([3.2](#32-signed-repository)) and lets `apt` or `dnf` verify it with that key.
+   If they cannot, it installs nothing and takes the repository files back out;
 3. installs the package in one `apt` or `dnf` step, which brings its dependencies (`python3`, or
    `python3.11` on EL9; `auditd` or `audit`; and `nftables` as a recommendation). Their own output is
    shown only if something fails;
@@ -156,30 +157,109 @@ The installer:
    default is no, and without a terminal it does not ask;
 6. prints one final message with the next steps.
 
+On a server where Arx is already installed without the repository, running it again updates Arx from the latest
+release instead, verified the same way, and tells you how to switch to the repository (`ARX_FROM=repo`): a new
+package source is something Arx itself reports. It never installs a version older than the one installed, and if
+nothing changed it says so instead of «installed». If Arx's repository is already configured in another file (one you
+wrote), it stops and names it: it never adds a second, conflicting source.
+
 Installer variables:
 
 | Variable | Use |
 |---|---|
-| `ARX_DEB_URL` | download the package from another URL (its `SHA256SUMS` must sit next to it) |
-| `ARX_DEB_PATH` | install a local `.deb` (offline or testing). Skips the download and the checksum |
-| `ARX_RPM_URL`, `ARX_RPM_PATH` | the same for the `.rpm` |
+| `ARX_FROM` | `release`: the package of the latest release instead of the repository. It is installed only after its `SHA256SUMS.asc` verifies with the key (`sqv` where there is one, as on Debian 13; otherwise `gpgv`, refusing a revoked or expired signing key) and, for the `.rpm`, its own signature (`rpmkeys`) |
+| `ARX_REPO_URL` | a mirror of the repository (`https://`) |
+| `ARX_DEB_URL`, `ARX_RPM_URL` | download the package from another URL, verified the same way (`SHA256SUMS` and `SHA256SUMS.asc` next to it) |
+| `ARX_DEB_PATH`, `ARX_RPM_PATH` | install a local package (offline or testing) as given: **not verified** |
 
-### 3.2 With the package
+### 3.2 Signed repository
 
-Download `arx_all.deb` and `SHA256SUMS` from [Releases](https://github.com/mperez90/Arx/releases),
-then:
+Arx publishes signed APT and dnf repositories at `https://mperez90.github.io/Arx/`. With them, `apt upgrade` and
+`dnf upgrade` keep Arx up to date and verify every download with Arx's key. The installer sets them up; this is the
+same by hand.
+
+Arx's signing key (fingerprint of the primary key; the same as in `install.sh` and in the README, published outside
+the repository's own site):
+
+<!-- arx-key -->`BE32 13E2 D5C9 AF81 6C30  283C D944 3626 F449 916A`<!-- /arx-key -->
+
+**Debian and Ubuntu:**
 
 ```bash
+curl -fsSL https://mperez90.github.io/Arx/arx-archive-keyring.gpg -o arx-archive-keyring.gpg
+gpg --show-keys arx-archive-keyring.gpg          # its fingerprint must be the one above
+sudo install -m 0644 arx-archive-keyring.gpg /usr/share/keyrings/arx-archive-keyring.gpg
+curl -fsSL https://mperez90.github.io/Arx/arx.sources | sudo tee /etc/apt/sources.list.d/arx.sources
+curl -fsSL https://mperez90.github.io/Arx/arx.pref | sudo tee /etc/apt/preferences.d/arx.pref
+sudo apt update && sudo apt install arx
+```
+
+`arx.sources` ties the repository to that keyring only (`Signed-By`). `arx.pref` takes `arx` from Arx's repository
+(priority 990, above any other source that offered an `arx`, and never a downgrade) and gives everything else from it
+priority 100, so it can never replace a package of your distribution. For apt, its `Release` file carries an expiry
+(`Valid-Until`, 30 days) and is signed again before then, so nobody can keep serving you an old one. If `apt update`
+ever says it has expired, that is an alarm: tell us, do not switch the check off. On Debian 13, where there is no
+`gpg`, `sq inspect arx-archive-keyring.gpg` shows the fingerprint.
+
+**RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux:**
+
+```bash
+curl -fsSL https://mperez90.github.io/Arx/RPM-GPG-KEY-arx -o RPM-GPG-KEY-arx
+gpg --show-keys RPM-GPG-KEY-arx                  # its fingerprint must be the one above
+sudo install -m 0644 RPM-GPG-KEY-arx /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
+sudo curl -fsSL https://mperez90.github.io/Arx/arx.repo -o /etc/yum.repos.d/arx.repo
+sudo dnf install arx
+```
+
+`arx.repo` checks the signature of the packages and of the repository metadata (`gpgcheck=1`, `repo_gpgcheck=1`)
+with that local key file (dnf never takes the key from where the packages come from), and only for the `arx` package
+(`includepkgs=arx`), ahead of any other repository that offered one (`priority=10`, like apt's 990). dnf shows a fingerprint the first time it imports the key: on EL9 and Amazon Linux 2023 it is the
+fingerprint of the signing subkey, which is listed above too. dnf has no expiry like apt's: it looks for news every 6
+hours (`metadata_expire`) and, if the repository does not answer or its signature does not verify, goes on with the
+others and only warns (`skip_if_unavailable=1`): nothing unverified is installed, but nothing stops either, so that
+warning matters.
+
+To see where Arx comes from: `apt-cache policy arx`, or `rpm -q --qf '%{RSAHEADER:pgpsig}\n' arx` for the key that
+signed the installed package. The signing key has one subkey per year, all published from the start. With apt, the
+`arx` package renews the keyring above in an update apt verified with the key you already have. With dnf, rpm on EL9,
+EL10 and Amazon Linux never learns a new subkey or a revocation of a key it imported, so the Arx service (when it is
+installed and running: `sudo arx service install`) brings the key in the rpm database in line with the one the package
+carries, and empties dnf's key cache for Arx's repository, every 6 hours; `arx doctor` (the `repo_keys` line) says when the keyring or the key is not the one of your version.
+`apt purge arx` and `dnf remove arx` remove these files when they carry the installer's header (the same header as
+the ones on the site).
+
+**An `arx.repo` from before 0.1.2** (the one from the site, which takes the key from the site: `gpgkey=https://…`)
+keeps trusting whatever key the site serves, and does not move to the new key reliably: in our tests dnf skipped
+Arx's repository without a word on Fedora and Amazon Linux, and rewriting the file during an update left dnf without
+the repository on EL9 and EL10. Run the installer once: it recognises that file, replaces it with the `arx.repo` above
+(local key file), empties dnf's cache for Arx's repository, and puts the old file back if dnf cannot use the new one
+(`arx doctor` warns while the old one is there):
+
+```bash
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh && sudo ARX_FROM=repo sh install.sh
+```
+
+If you edited that file, the installer leaves it alone and says so: remove it and run the installer again.
+
+### 3.3 With the package
+
+Download `arx_all.deb`, `SHA256SUMS` and `SHA256SUMS.asc` from [Releases](https://github.com/mperez90/Arx/releases),
+check the signature with Arx's key ([3.2](#32-signed-repository)), then:
+
+```bash
+gpgv --keyring /usr/share/keyrings/arx-archive-keyring.gpg SHA256SUMS.asc SHA256SUMS   # Good signature
+# Debian 13 has no gpgv: sqv --keyring /usr/share/keyrings/arx-archive-keyring.gpg SHA256SUMS.asc SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing    # must say: arx_all.deb: OK
 sudo apt install ./arx_all.deb
 ```
 
 `apt` resolves the dependencies. With `dpkg -i`, run `sudo apt-get install -f` afterwards.
 
-On the RHEL family, download `arx.noarch.rpm` and `SHA256SUMS`, then:
+On the RHEL family, download `arx.noarch.rpm`; the package carries its own signature:
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing    # must say: arx.noarch.rpm: OK
+sudo rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-arx    # the key of 3.2, fingerprint checked
+rpm -K arx.noarch.rpm                                 # must say: digests signatures OK
 sudo dnf install ./arx.noarch.rpm
 ```
 
@@ -194,7 +274,7 @@ is one your repositories trust (`gpgkey` in `/etc/yum.repos.d`, with `gpgcheck` 
 the comparison with a fresh copy is made with `dnf download` and the digests of its signed header,
 checked with `rpmkeys`. A repository that turns `gpgcheck` off, or a new one without it, is critical.
 
-### 3.3 Without a package (other distributions)
+### 3.4 Without a package (other distributions)
 
 Download `arx.pyz` from [Releases](https://github.com/mperez90/Arx/releases) and run it:
 
@@ -206,7 +286,7 @@ sudo python3 arx.pyz setup
 Every command in this manual works the same way with `python3 arx.pyz` in place of `arx`.
 Without dpkg nothing counts as proven, so every new program is contained under `--enforce`.
 
-### 3.4 Verifying the release
+### 3.5 Verifying the release
 
 Each release carries signed build provenance (who built it, from which commit, with which
 workflow). With the GitHub CLI:
@@ -214,15 +294,24 @@ workflow). With the GitHub CLI:
 ```bash
 gh attestation verify arx.pyz -R mperez90/Arx
 gh attestation verify arx_all.deb -R mperez90/Arx
+gh attestation verify install.sh -R mperez90/Arx
 ```
 
-### 3.5 What gets installed
+`SHA256SUMS` is signed with Arx's key (`SHA256SUMS.asc`), and the `.rpm` carries that signature too. The packages
+are reproducible: the same commit builds the same `arx.pyz`, `.deb` and unsigned `.rpm` byte for byte in the same
+build container (pinned by digest, though the few packages apt installs inside it are not; the dates come from the
+commit). Before each release they are rebuilt from a clean copy in another path, with another umask and time zone, and
+compared. That proves the build is deterministic; it does
+not prove the build machine is honest: for that, rebuild it yourself and compare the hashes.
+
+### 3.6 What gets installed
 
 | Path | What |
 |---|---|
 | `/usr/bin/arx` | the command |
 | `/usr/lib/arx/arx.pyz` | the program (a Python zip application) |
 | `/usr/share/man/man1/arx.1.gz` | `man arx` |
+| `/usr/lib/arx/keys/` | Arx's repository key, to update the one in `/usr/share/keyrings` or `/etc/pki/rpm-gpg` when it changes |
 | `/etc/arx/` | configuration and secrets, created by `arx setup` (root only) |
 | `/var/lib/arx/` | state: baseline, incidents, vault, quarantine, reports (root only) |
 | `/etc/audit/rules.d/50-arx.rules` | Arx's audit rules, written by `arx service install` so that they load at boot and when auditd restarts, also where the rules are immutable (`-e 2`, STIG and CIS profiles). It starts with `-c`, so a rule of Arx that stops loading never keeps your own rules from loading. Removed by `arx service uninstall` |
@@ -2368,7 +2457,8 @@ It checks the version, the 24/7 service and the age of its last sweep, the proce
 sensitive-file watchers, auditd and its rules, the isolation of helpers, the baseline, that Arx itself
 was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
 mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
-the host (clock, disk, nftables, cgroup v2). Each problem comes with the one command that fixes it. Exit code: 0 everything
+the host (clock, disk, nftables, cgroup v2), and that the key of Arx's repository on this server is the one of this
+version (`repo_keys`). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
 **The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung, a detector that
@@ -3168,7 +3258,7 @@ restart arx`.
 | `DO_NOT_TRACK` | `1` switches the improvement program off |
 | `ARX_OPENAI_API_KEY`, `ARX_ANTHROPIC_API_KEY`, `ARX_KIMI_API_KEY` | model keys without writing them to disk |
 | `ARX_CONFIG_DIR`, `ARX_STATE_DIR` | other configuration and state directories |
-| `ARX_DEB_URL`, `ARX_DEB_PATH` | installer only (see [3.1](#31-with-the-installer-recommended)) |
+| `ARX_FROM`, `ARX_REPO_URL`, `ARX_DEB_URL`, `ARX_DEB_PATH` | installer only (see [3.1](#31-with-the-installer-recommended)) |
 
 ---
 

@@ -5,6 +5,9 @@
 #   /usr/lib/arx/arx.pyz      el agente (zipapp de un fichero)
 #   /usr/bin/arx              envoltorio que elige un Python ≥ 3.10 (en EL9 el de sistema es 3.9: python3.11/3.12)
 #   /usr/share/man/man1/arx.1.gz
+#   /usr/lib/arx/keys/        la llave de los repositorios (renueva la de /etc/pki/rpm-gpg en una rotación, 05-A2)
+# El arx.pyz es el de packaging/build-pyz.py (o ARX_PYZ si ya está hecho): el mismo en el .deb, el .rpm y la release, y
+# reproducible con el mismo SOURCE_DATE_EPOCH (05-A7: fecha de construcción, fechas de los ficheros y host fijos).
 # Las unidades de systemd no van en el paquete: las escribe `arx service install` (fuente única), como en Debian.
 #
 # Scriptlets con el orden de rpm en una actualización: %pre NUEVO → ficheros nuevos → %post NUEVO → %preun VIEJO →
@@ -13,7 +16,11 @@
 #
 #   packaging/build-rpm.sh [version]
 set -euo pipefail
+umask 022
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 315532800)}"
+# ARX_KEYRING_ASC: solo para los labs (lab/chain-lab.sh: paquetes con la llave del lab, revisión O-H12)
+KEYRING_ASC="${ARX_KEYRING_ASC:-$ROOT/packaging/arx-archive-keyring.asc}"
 PY="${PYTHON:-$(command -v python3.12 || command -v python3.11 || command -v python3)}"
 VERSION="${1:-$("$PY" -c "import sys; sys.path.insert(0, '$ROOT/src'); import arx; print(arx.__version__)")}"
 # 0.1.0rc2 → Version 0.1.0, Release 0.rc2 (una candidata se ordena antes que su final); 0.1.0 → Release 1
@@ -24,12 +31,15 @@ command -v rpmbuild >/dev/null || { echo "rpmbuild is missing: dnf install rpm-b
 TOP="$(mktemp -d)"
 trap 'rm -rf "$TOP"' EXIT
 mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,stage}
-# sin __pycache__ (de quien construye) y comprimido
-"$PY" - "$ROOT/src" "$TOP/stage/arx.pyz" <<'PYEOF'
-import sys, zipapp
-zipapp.create_archive(sys.argv[1], sys.argv[2], interpreter="/usr/bin/env python3", main="arx.cli:entry",
-                      filter=lambda p: "__pycache__" not in p.parts and p.suffix != ".pyc", compressed=True)
-PYEOF
+# el mismo arx.pyz que el .deb y la release (05-A7)
+if [ -n "${ARX_PYZ:-}" ]; then
+  cp "$ARX_PYZ" "$TOP/stage/arx.pyz"
+else
+  "$PY" "$ROOT/packaging/build-pyz.py" "$TOP/stage/arx.pyz"
+fi
+# la llave para rpm: sin subclaves revocadas (rpm 4.16 no importa una llave con una revocada, S-H5)
+"$PY" "$ROOT/packaging/pgp.py" rpm-key "$KEYRING_ASC" "$TOP/stage/RPM-GPG-KEY-arx"
+install -m 0644 "$ROOT/packaging/retired-keys.txt" "$TOP/stage/retired-fingerprints"
 gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
@@ -70,12 +80,17 @@ themselves. Human-gated for irreversible actions. Python stdlib only.
 install -D -m 0644 $TOP/stage/arx.pyz %{buildroot}/usr/lib/arx/arx.pyz
 install -D -m 0755 $TOP/stage/arx %{buildroot}/usr/bin/arx
 install -D -m 0644 $TOP/stage/arx.1.gz %{buildroot}/usr/share/man/man1/arx.1.gz
+install -D -m 0644 $TOP/stage/RPM-GPG-KEY-arx %{buildroot}/usr/lib/arx/keys/RPM-GPG-KEY-arx
+install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys/retired-fingerprints
 
 %files
 /usr/lib/arx/arx.pyz
 /usr/bin/arx
 /usr/share/man/man1/arx.1.gz
+/usr/lib/arx/keys/RPM-GPG-KEY-arx
+/usr/lib/arx/keys/retired-fingerprints
 %dir /usr/lib/arx
+%dir /usr/lib/arx/keys
 
 %pre
 # \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
@@ -83,8 +98,29 @@ install -D -m 0644 $TOP/stage/arx.1.gz %{buildroot}/usr/share/man/man1/arx.1.gz
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
-if [ "\$1" -ge 2 ] && [ -x /usr/bin/arx ] && /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
-  rc=0; /usr/bin/arx authorize-upgrade --check upgrade --to "$VERSION" || rc=\$?
+# 05-A10: con un tope de 20 s; si no contesta (124/137), no estorba, salvo con cuentas (S-H3): entonces es «negado»
+# O-N1: el permiso solo cuenta para bajar de versión: a una mayor que la instalada no se pregunta (con cuentas, un Arx
+# colgado impediría instalar la que lo arregla). Si no se sabe la instalada, se pregunta. La sonda (--help) que no
+# contesta cuenta como la consulta.
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+NEWER=""
+if [ "\$1" -ge 2 ]; then
+  OLD=\$(\$T rpm -q --qf '%%{VERSION}-%%{RELEASE}\\n' arx 2>/dev/null | tail -n 1) || OLD=""
+  # (a una variable primero: dentro de "\$(…)" el sh de bash 3.2 partía las llaves por la coma)
+  CMP=\$(rpm --eval "%%{lua: print(rpm.vercmp('$RPMVER-$RELEASE', '\$OLD'))}" 2>/dev/null) || CMP=""
+  if [ -n "\$OLD" ] && [ "\$CMP" = "1" ]; then NEWER=1; fi
+fi
+if [ "\$1" -ge 2 ] && [ -z "\$NEWER" ] && [ -x /usr/bin/arx ]; then
+  rc=0; \$T /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1 || rc=\$?
+  if [ "\$rc" = 0 ]; then
+    \$T /usr/bin/arx authorize-upgrade --check upgrade --to "$VERSION" || rc=\$?
+  elif [ "\$rc" != 124 ] && [ "\$rc" != 137 ]; then
+    rc=0      # un Arx anterior a 0.1.0 (no sabe de permisos) o roto: no estorba
+  fi
+  if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
+    echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
+  fi
   [ "\$rc" = 3 ] && exit 1
 fi
 MARK=/run/arx/package-upgrade-active
@@ -118,6 +154,36 @@ fi
 exit 0
 
 %post
+KR=/etc/pki/rpm-gpg/RPM-GPG-KEY-arx
+NEWKEY=/usr/lib/arx/keys/RPM-GPG-KEY-arx
+CHANGED=""
+# S-H6: un arx.repo de antes de 0.1.2 (el de Pages) toma la llave de https://…/arx-archive-keyring.asc: quien controle
+# ese sitio podría colar otra en la próxima importación. NO se migra solo: cambiar el gpgkey de remoto a local dejó dnf
+# sin repositorio en el lab (EL9/EL10: tras el cambio solo importaba la llave heredada, «Bad GPG signature»), y una
+# actualización no puede dejar al servidor sin su repositorio. Se avisa: install.sh lo cambia fuera de la transacción,
+# con copia, la caché vacía y deshacer si dnf no puede (O-N2, manual 3.2); arx doctor lo repite.
+RF=/etc/yum.repos.d/arx.repo
+if [ -f "\$RF" ] && grep -qE '^gpgkey=https?://' "\$RF"; then
+  echo "arx: /etc/yum.repos.d/arx.repo takes Arx's key from the network; install.sh switches it to the local key file (manual, 3.2):" >&2
+  echo "     curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh && sudo ARX_FROM=repo sh install.sh" >&2
+fi
+# 05-A2: si el repositorio está configurado con /etc/pki/rpm-gpg/RPM-GPG-KEY-arx, se renueva con la llave que trae este
+# paquete. Solo si existe y es distinta (texto armado: sin cmp, que Rocky y Amazon Linux mínimos no traen). La base de
+# rpm no se toca aquí (está bloqueada): la pone al día el servicio de Arx (arx.modules.repokeys).
+if [ -f "\$KR" ] && [ -f "\$NEWKEY" ] && [ "\$(cat "\$NEWKEY")" != "\$(cat "\$KR")" ]; then
+  cp "\$NEWKEY" "\$KR.arx-new" && chmod 0644 "\$KR.arx-new" && mv -f "\$KR.arx-new" "\$KR"
+  CHANGED=1
+fi
+# O-H1: repo_gpgcheck no mira el fichero de la llave cada vez: dnf guarda su propio llavero del repositorio en la caché
+# (…/arx-<hash>/) y, con la llave cambiada, seguía con el de antes: «Bad GPG signature» al migrar (comprobado en Rocky
+# 9; borrar solo pubring no basta, la caché entera del repositorio sí) y, tras una revocación, seguiría aceptando lo
+# firmado por la subclave revocada. Se vacía la caché del repositorio arx (ficheros, no la base de rpm: un paquete que
+# rpm aún tenga abierto sigue legible) y dnf la rehace desde el fichero local la próxima vez.
+if [ -n "\$CHANGED" ]; then
+  for d in /var/cache/dnf/arx-*/ /var/cache/libdnf5/arx-*/; do
+    [ -d "\$d" ] && rm -rf "\$d"
+  done
+fi
 MARK=/run/arx/package-upgrade-active
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   /usr/bin/arx service refresh-maintenance >/dev/null 2>&1 || true
@@ -146,8 +212,13 @@ exit 0
 # \$1 = 0: se desinstala (no es una actualización). Sin Arx no queda nada suyo: lo que confinó recupera la red, y sus
 # unidades, drop-ins y tabla nft se van (como el prerm del .deb)
 # rc14: quitar Arx, solo con el permiso de una cuenta (sudo arx authorize-upgrade --remove). Solo «negado» (3) aborta
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
 if [ "\$1" -eq 0 ]; then
-  rc=0; /usr/bin/arx authorize-upgrade --check remove || rc=\$?
+  rc=0; \$T /usr/bin/arx authorize-upgrade --check remove || rc=\$?
+  if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
+    echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
+  fi
   [ "\$rc" = 3 ] && exit 1
 fi
 if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
@@ -166,9 +237,23 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
   fi
 fi
 exit 0
+
+%postun
+# \$1 = 0: Arx se va del todo. El repositorio que puso install.sh (con su marca) también: sin Arx no queda nada suyo
+if [ "\$1" -eq 0 ] && head -n 1 /etc/yum.repos.d/arx.repo 2>/dev/null | grep -q '^# Arx: signed repository'; then
+  rm -f /etc/yum.repos.d/arx.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
+fi
+exit 0
 EOF
 
-if ! rpmbuild --define "_topdir $TOP" -bb "$TOP/SPECS/arx.spec" >"$TOP/build.log" 2>&1; then
+# 05-A7: el mismo .rpm con el mismo SOURCE_DATE_EPOCH (rpm ≥ 4.14): fecha de construcción y de los ficheros fijas, sin
+# el nombre de la máquina que construye.
+# _rpmformat 4 (revisión 0.1.2, lab de la cadena): el runner de la CI (ubuntu-26.04, rpm 6.0.1) construía paquetes v6, y
+# rpmsign solo les pone la firma v6 (etiqueta OPENPGP), que rpm 4.16 no lee: desde v0.1.0, `dnf install arx` del
+# repositorio publicado fallaba en EL9 y Amazon Linux 2023 con «Package arx.noarch.rpm is not signed». Un paquete v4
+# lo instala y lo verifica todo rpm desde 4.14; un rpm anterior a 6 no conoce la macro y no cambia nada.
+if ! rpmbuild --define "_topdir $TOP" --define "_buildhost reproducible" --define "use_source_date_epoch_as_buildtime 1" \
+     --define "clamp_mtime_to_source_date_epoch 1" --define "_rpmformat 4" -bb "$TOP/SPECS/arx.spec" >"$TOP/build.log" 2>&1; then
   cat "$TOP/build.log" >&2
   exit 1
 fi

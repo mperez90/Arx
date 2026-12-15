@@ -7894,4 +7894,33 @@ ES = {
         "la cuenta '{user}' está cerrada como las cierra Arx pero Arx no tiene registro de ello (¿cerrada con el disco lleno y reiniciado antes de que el registro llegara al disco?). Si la quieres abierta:  sudo usermod -U {user} && sudo chage -E -1 {user}",
     "a lock without its record cannot be undone with arx unlock; it can also be someone else's lock":
         'un bloqueo sin su registro no se deshace con arx unlock; también puede ser el bloqueo de otra persona',
+    # 0.1.2 · cadena
+    "removed {fpr}":
+        "quitada {fpr}",
+    "imported {path}":
+        "importado {path}",
+    "could not import {path}":
+        "no se pudo importar {path}",
+    "emptied the dnf cache of Arx's repository":
+        "vaciada la caché de dnf del repositorio de Arx",
+    "Arx's repository keys in the rpm database were brought up to date: {what}":
+        "las llaves del repositorio de Arx en la base de rpm se pusieron al día: {what}",
+    "{path} is not the keyring this Arx brings: when the previous key retires, apt will stop seeing Arx's updates":
+        "{path} no es el llavero que trae este Arx: cuando se retire la llave anterior, apt dejará de ver las versiones de Arx",
+    "sudo cp {src} {dst}":
+        "sudo cp {src} {dst}",
+    "{path} is not the key this Arx brings":
+        "{path} no es la llave que trae este Arx",
+    "the rpm database has an outdated Arx key ({n}): the service renews it":
+        "la base de rpm tiene una llave de Arx desfasada ({n}): la renueva el servicio",
+    "sudo systemctl restart arx  (or wait: it checks every 6 h)":
+        "sudo systemctl restart arx  (o espera: lo mira cada 6 h)",
+    "no Arx repository configured here":
+        "aquí no hay un repositorio de Arx configurado",
+    "Arx's repository keys match this version ({where})":
+        "las llaves del repositorio de Arx son las de esta versión ({where})",
+    "{path} takes Arx's key from the network: whoever controls that site could slip in another one":
+        "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
+    "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
+        "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
 }
