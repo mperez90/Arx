@@ -79,6 +79,25 @@ class Wiring(unittest.TestCase):
         self.assertIn("traefik", f["detail"])
         self.assertEqual(netcover._window_closed(baseline.load(), False), [])   # una sola vez
 
+    def test_closing_the_upgrade_window_in_the_lab_needs_an_arx_account(self):
+        """Ronda 3 (lab de campo): una forma soportada de cerrar ya la ventana, autenticada, nunca sin cuenta."""
+        import argparse
+        from unittest import mock
+
+        from arx import accounts, cli
+        self._base(sealed=True, upgraded_days=1)
+        args = argparse.Namespace(close_upgrade_window=True, auto_tick=False, cancel=False, status=False)
+        with mock.patch.object(accounts, "exist", lambda: False):
+            self.assertEqual(cli.cmd_learn(args), 1)
+        self.assertTrue(baseline.cobred_learning(baseline.load()))
+        with mock.patch.object(accounts, "exist", lambda: True), \
+                mock.patch.object(accounts, "authorize", lambda perm, action, **k: None):
+            self.assertEqual(cli.cmd_learn(args), 1)
+        with mock.patch.object(accounts, "exist", lambda: True), \
+                mock.patch.object(accounts, "authorize", lambda perm, action, **k: "ana" if perm == "decide" else None):
+            self.assertEqual(cli.cmd_learn(args), 0)
+        self.assertFalse(baseline.cobred_learning(baseline.load()))
+
     def test_credentials_asked_from_a_session_are_never_learned_in_silence(self):
         base = self._base(sealed=True, maturing=True)
         real = netcover._imds_cgroups

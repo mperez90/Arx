@@ -605,6 +605,7 @@ sudo arx learn --auto             # una muestra cada hora; sella solo cuando la 
 sudo arx learn --auto --days 5    # y no antes de que pasen 5 días (por defecto: el mínimo de arx setup, 3)
 sudo arx learn --status           # cuánto lleva
 sudo arx learn --cancel           # pararlo sin sellar
+sudo arx learn --close-upgrade-window   # tras actualizar a 0.1.2: cerrar ya la ventana de 7 días (una cuenta de Arx)
 ```
 
 La línea base está **madura** cuando sus muestras abarcan al menos 24 horas, cubren todas las partes

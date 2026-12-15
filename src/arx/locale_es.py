@@ -7430,4 +7430,14 @@ ES = {
         'lo que este host ya hacía al actualizarlo se toma como normal; revísalo una vez con  arx status (cada cosa se puede quitar de la base). Desde ahora, lo nuevo avisa',
     'its content matches what its package or pip recorded, but it was not written inside a package transaction (or it is not a file pip itself writes): whoever wrote it could have changed the record too':
         'su contenido coincide con lo que registró su paquete o pip, pero no se escribió dentro de una transacción del paquete (o no es un fichero que escriba el propio pip): quien lo escribió pudo cambiar también el registro',
+    'end now the 7-day learning window of the 0.1.2 coverage (needs an Arx account)':
+        'cerrar ya la ventana de aprendizaje de 7 días de la cobertura de 0.1.2 (necesita una cuenta de Arx)',
+    'This needs an Arx account (create the first one with:  arx account init <name>).':
+        'Esto necesita una cuenta de Arx (crea la primera con:  arx account init <nombre>).',
+    '✓ The learning window of the 0.1.2 coverage is closed: what it learned is listed in the next sweep, and from now on what is new alerts.':
+        '✓ La ventana de aprendizaje de la cobertura de 0.1.2 está cerrada: lo que aprendió se lista en el próximo barrido, y desde ahora lo nuevo avisa.',
+    'learning window of the 0.1.2 coverage closed':
+        'ventana de aprendizaje de la cobertura de 0.1.2 cerrada',
+    'No baseline yet: nothing to close.':
+        'Aún no hay base: nada que cerrar.',
 }

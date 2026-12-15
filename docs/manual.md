@@ -592,6 +592,7 @@ sudo arx learn --auto             # a sample every hour; seals by itself when th
 sudo arx learn --auto --days 5    # and not before 5 days have passed (default: the minimum from arx setup, 3)
 sudo arx learn --status           # how far it is
 sudo arx learn --cancel           # stop it without sealing
+sudo arx learn --close-upgrade-window   # after upgrading to 0.1.2: end the 7-day window now (an Arx account)
 ```
 
 The baseline is **mature** when its samples span at least 24 hours, cover every part of the day (four

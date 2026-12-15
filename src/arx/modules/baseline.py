@@ -917,6 +917,27 @@ def cobred_learning(base: dict, now=None) -> bool:
     return (_maturation_hwm(now) - since) <= timedelta(days=COBRED_LEARN_DAYS)
 
 
+def close_cobred_window(by: str) -> int:
+    """Cierra ya la ventana de aprendizaje de 0.1.2 (lab de campo, o un operador que no quiere esperar): lo aprendido
+    hasta ahora se lista en el próximo barrido y desde ahí lo nuevo avisa. Lo pide una cuenta (cli)."""
+    from arx.i18n import tr
+    from arx.modules import response
+    with config.locked("baseline"):
+        b = load()
+        if not b:
+            print(tr("No baseline yet: nothing to close."))
+            return 1
+        past = datetime.now(timezone.utc) - timedelta(days=COBRED_LEARN_DAYS + 1)
+        b["meta"]["cobred_since"] = past.isoformat(timespec="seconds")
+        b["meta"].pop("cobred_listed", None)
+        save(b)
+    response.record({"kind": "cobred_window_closed", "detail": tr("learning window of the 0.1.2 coverage closed"),
+                     "by": by})
+    print(tr("✓ The learning window of the 0.1.2 coverage is closed: what it learned is listed in the next sweep, and "
+             "from now on what is new alerts."))
+    return 0
+
+
 def mark_cobred_since() -> None:
     """La primera vez que corre la cobertura de 0.1.2 con esta base: empieza su ventana de aprendizaje."""
     with config.locked("baseline"):
