@@ -263,26 +263,55 @@ def _locked_with(node):
         for it in node.items)
 
 
+def _released_with(node):
+    return isinstance(node, ast.With) and any(
+        isinstance(it.context_expr, ast.Call) and _name(it.context_expr) == "released" for it in node.items)
+
+
 def unlocked_state_writes(root: str) -> list[str]:
-    """Cada escritura de un fichero de estado vigilado (por su función de guardar o por write_json con su ruta) tiene
-    que estar dentro de un `with config.locked()` de la misma función que, dentro, también lo lee antes (leer fuera y
-    escribir dentro es la misma carrera). Las funciones de guardar se exceptúan (toman el cerrojo ellas mismas)."""
+    """Cada escritura de un fichero de estado vigilado (por su función de guardar o por write_json con su ruta, también
+    a través de una variable) tiene que estar dentro de un `with config.locked()` de la misma función que, dentro y
+    DESPUÉS del último `with config.released()` anterior a la escritura, también lo lee (leer fuera y escribir dentro,
+    o leer, soltar el cerrojo y escribir lo leído, es la misma carrera: revisión J). Las funciones de guardar se
+    exceptúan (toman el cerrojo ellas mismas)."""
     out = []
     for path in sorted(pathlib.Path(root).rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         own = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
         local = {k for k in PATHS if k in own and path.name != "response.py"}   # otra ruta con el mismo nombre
         parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+        # rutas guardadas en una variable de la función (`p = response._blocks_path()`)
+        var_kind: dict[tuple, str] = {}
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            for st in ast.walk(fn):
+                if isinstance(st, ast.Assign) and isinstance(st.value, ast.Call) and len(st.targets) == 1 \
+                        and isinstance(st.targets[0], ast.Name):
+                    a = _name(st.value)
+                    if a in PATHS and not (a in local and isinstance(st.value.func, ast.Name)):
+                        var_kind[(fn.name, st.targets[0].id)] = PATHS[a]
+
+        def func_of(node):
+            cur = node
+            while cur in parents:
+                cur = parents[cur]
+                if isinstance(cur, ast.FunctionDef):
+                    return cur
+            return None
 
         def kind(call, table, writes):
             n = _name(call)
             if n in table and not (n in local and isinstance(call.func, ast.Name)):
                 return table[n]
-            if n in (("write_json", "write_json_or_run") if writes else ("read_json",)) and call.args \
-                    and isinstance(call.args[0], ast.Call):
-                a = _name(call.args[0])
-                if a in PATHS and not (a in local and isinstance(call.args[0].func, ast.Name)):
-                    return PATHS[a]
+            if n in (("write_json", "write_json_or_run") if writes else ("read_json",)) and call.args:
+                arg = call.args[0]
+                if isinstance(arg, ast.Call):
+                    a = _name(arg)
+                    if a in PATHS and not (a in local and isinstance(arg.func, ast.Name)):
+                        return PATHS[a]
+                if isinstance(arg, ast.Name) and (fn := func_of(call)) is not None:
+                    return var_kind.get((fn.name, arg.id))
             return None
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not (k := kind(node, SAVES, True)):
@@ -300,15 +329,53 @@ def unlocked_state_writes(root: str) -> list[str]:
             where = f"{path.name}:{node.lineno} {func.name if func else '?'}"
             if not withs:
                 out.append(f"{where}: {k} sin cerrojo")
-            elif not any(isinstance(c, ast.Call) and kind(c, LOADS, False) == k and c.lineno <= node.end_lineno
-                         for c in ast.walk(withs[-1])):
-                out.append(f"{where}: {k} guardado sin releer dentro del cerrojo")
+                continue
+            w = withs[-1]
+            cutoff = max([r.end_lineno for r in ast.walk(w) if _released_with(r) and r.end_lineno < node.lineno],
+                         default=0)
+            if not any(isinstance(c, ast.Call) and kind(c, LOADS, False) == k and cutoff < c.lineno <= node.end_lineno
+                       for c in ast.walk(w)):
+                out.append(f"{where}: {k} guardado sin releer dentro del cerrojo"
+                           + (" (después de soltarlo con released())" if cutoff else ""))
     return out
 
 
 class Structural(unittest.TestCase):
     def test_every_state_write_reads_and_writes_inside_the_lock(self):
         self.assertEqual(unlocked_state_writes(os.path.join(SRC, "arx")), [])
+
+    def test_it_sees_a_read_before_released_and_a_path_in_a_variable(self):
+        """Revisión J (poc_ast): leer, soltar el cerrojo con released() y escribir lo leído; y escribir por una variable
+        de ruta sin cerrojo. Las dos pasaban la prueba estructural."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "malo.py"), "w", encoding="utf-8") as fh:
+            fh.write(textwrap.dedent("""
+                from arx import config
+                from arx.modules import response
+                def leer_soltar_escribir(x):
+                    with config.locked():
+                        blocks = response._load_blocks()
+                        with config.released():
+                            pass
+                        blocks.append(x)
+                        response._save_blocks(blocks)
+                def leer_soltar_releer(x):
+                    with config.locked():
+                        blocks = response._load_blocks()
+                        with config.released():
+                            pass
+                        blocks = response._load_blocks()
+                        blocks.append(x)
+                        response._save_blocks(blocks)
+                def por_variable(x):
+                    p = response._blocks_path()
+                    config.write_json(p, [x])
+            """))
+        got = unlocked_state_writes(d)
+        self.assertEqual(len(got), 2, got)
+        self.assertTrue(any("leer_soltar_escribir" in g and "released" in g for g in got))
+        self.assertTrue(any("por_variable" in g and "sin cerrojo" in g for g in got))
 
     def test_the_save_functions_take_the_lock_themselves(self):
         """Por si alguien llama a una de ellas desde fuera: la escritura en sí, siempre serializada."""
