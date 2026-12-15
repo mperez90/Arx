@@ -202,6 +202,84 @@ class Elevation(unittest.TestCase):
         if hasattr(os, "geteuid") and os.geteuid() != 0:
             self.assertFalse(privwatch.start_reader(lambda: False))   # y sin root, ni lector propio
 
+    def test_an_exploit_in_a_thread_of_a_fake_rootless_container_is_judged(self):
+        """Tercera ronda (S3): el líder en su userns+mntns+chroot dentro de user@1000.service/…/libpod-<hex>.scope y un
+        HILO que hace commit_creds(&init_cred): un 0 del espacio de nombres inicial en otro userns nunca se exime."""
+        cg = f"user.slice/user-1000.slice/user@1000.service/app.slice/libpod-{'a' * 64}.scope"
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        d = self.p.add(800, 200, 500, uids=(1000,) * 4, exe=self.exploit, loginuid=1000, cgroup=cg)
+        self.snap()
+        os.makedirs(os.path.join(d, "ns"))
+        os.symlink("user:[4026532777]", os.path.join(d, "ns", "user"))
+        os.symlink("mnt:[4026532999]", os.path.join(d, "ns", "mnt"))
+        os.symlink(tempfile.mkdtemp(dir=self.p.root), os.path.join(d, "root"))
+        me = os.path.join(self.p.root, "self", "ns")
+        os.makedirs(me)
+        os.symlink("user:[4026531837]", os.path.join(me, "user"))
+        t = os.path.join(d, "task", "801")
+        os.makedirs(t)
+        with open(os.path.join(t, "status"), "w") as f:
+            f.write("Name:\texploit\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n")
+        from arx.modules import containers
+        with mock.patch.object(containers, "verify", lambda pid, box, proc=None: {"id": "x"}), \
+                mock.patch.object(privwatch, "procsig", create=True):
+            self.assertFalse(privwatch._in_container(800, self.p.root, 801))
+            f = privwatch.on_uid(800, 0, 0, 0, enforce=False, tid=801)
+        self.assertIsNotNone(f)
+        self.assertEqual(f["kind"], "uid_elevation")
+
+    def test_children_past_the_cap_are_stopped_by_the_sweep(self):
+        """S4: más allá de INHERIT_MAX quedan marcados; el barrido los para (stop_marked)."""
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(300, 200, 500, uids=(1000,) * 4, exe=self.exploit, loginuid=1000)
+        self.snap()
+        self.p.add(300, 200, 500, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+        sent = []
+        with mock.patch("arx.modules.procsig.send", lambda pid, sig, birth=None: sent.append(pid) or True), \
+                mock.patch.object(privwatch, "_contain_later", lambda f: None):
+            self.assertIsNotNone(privwatch.on_uid(300, 0, 0, 0, enforce=True))
+            for c in range(1000, 1000 + privwatch.INHERIT_MAX + 6):
+                self.p.add(c, 300, 600, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+                privwatch.on_fork(300, c, enforce=True)
+            privwatch.take()
+            self.assertNotIn(1069, sent)
+            got = privwatch.stop_marked(enforce=True)
+        self.assertEqual(len(got), 6)
+        self.assertIn(1069, sent)
+        self.assertTrue(all(f["target"]["stopped"] for f in got))
+        self.assertEqual(privwatch.stop_marked(enforce=True), [])            # una vez
+
+    def test_born_and_escalated_during_lost_events(self):
+        """S7: nació y escaló durante la pérdida: se juzga con las credenciales de su padre de nacimiento."""
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.snap()
+        self.p.add(700, 200, 600, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+        with mock.patch("arx.modules.procsig.send", lambda *a, **k: True), \
+                mock.patch.object(privwatch, "_contain_later", lambda f: None):
+            got = privwatch.resync(enforce=False)
+        self.assertEqual([(f["kind"], f["target"]["pid"]) for f in got], [("uid_elevation", 700)])
+
+    def test_a_mark_does_not_survive_its_process(self):
+        """S-N5: el marcado sale durante una pérdida y otro proceso reutiliza su pid: sus hijos no heredan la marca."""
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(300, 200, 500, uids=(1000,) * 4, exe=self.exploit, loginuid=1000)
+        self.snap()
+        self.p.add(300, 200, 500, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+        with mock.patch("arx.modules.procsig.send", lambda *a, **k: True), \
+                mock.patch.object(privwatch, "_contain_later", lambda f: None):
+            privwatch.on_uid(300, 0, 0, 0, enforce=True)
+            privwatch.take()
+            shutil.rmtree(os.path.join(self.p.root, "300"))
+            privwatch.resync(enforce=True)
+            self.assertNotIn(300, privwatch._marked)
+            # y aunque la pérdida no se viera: on_fork comprueba el nacimiento del padre marcado
+            privwatch._marked[300] = {"pid": 300, "birth": 500, "root": (300, 500)}
+            self.p.add(300, 1, 9000, uids=(1001,) * 4, exe="/usr/bin/bash", loginuid=1001)
+            self.p.add(1300, 300, 9001, uids=(1001,) * 4, exe="/usr/bin/ls", loginuid=1001)
+            privwatch.on_fork(300, 1300, enforce=True)
+        self.assertEqual(privwatch.take(), [])
+        self.assertNotIn(1300, privwatch._marked)
+
     def test_an_orphan_of_init_with_no_known_parent_gets_no_excuse(self):
         """S4: sin padre de nacimiento conocido, colgar de init no excusa."""
         self.p.add(700, 1, 700, uids=(1000, 0, 0, 0), exe=self.exploit, loginuid=1000)

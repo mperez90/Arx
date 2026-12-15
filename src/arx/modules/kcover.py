@@ -133,6 +133,7 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     out += _quiet(login_records, [])
     out += _quiet(lambda: audit_events(admins), [])
     out += _quiet(privwatch.take, [])
+    out += _quiet(privwatch.stop_marked, [])   # tercera ronda (S4): los marcados más allá del tope
     if _due("sessions_at", SESSIONS_EVERY_S, now):
         out += _quiet(lambda: privwatch.scan_sessions(admins, connector), [])
     out += _quiet(privwatch.verify_pending, [])

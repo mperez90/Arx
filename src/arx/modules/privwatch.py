@@ -117,6 +117,8 @@ def parse(data: bytes) -> list[tuple[int, int, int, int, int, int]]:
 
 def feed(data: bytes, enforce=None) -> None:
     """Desde el hilo del conector (execwatch), con cada datagrama. Nunca lanza: ese hilo no se para por esto."""
+    if enforce is not None:
+        _state["enforce_fn"] = enforce   # para lo que para el barrido (stop_marked)
     try:
         for what, a, b, c, d, ts in parse(data):
             _state["events"] += 1
@@ -193,12 +195,23 @@ def resync(enforce=None, proc: str | None = None) -> list[dict]:
     for gone in [p for p in list(_creds) if p not in pids]:
         _creds.pop(gone, None)
         _gcreds.pop(gone, None)
+    for pid, m in list(_marked.items()):   # S-N5: una marca de un proceso que salió en la pérdida no pasa a otro
+        st = _stat(pid, proc) if pid in pids else None
+        if not st or (m.get("birth") is not None and st[1] != m.get("birth")):
+            _marked.pop(pid, None)
     for pid in pids:
         st = _status(pid, proc)
         u = _uid_tuple(st)
         if u is None:
             continue
         prev = _creds.get(pid)
+        if prev is None and _has0(u):
+            # S7: nació y escaló durante la pérdida: lo de antes es lo de su padre de nacimiento (lo heredó al nacer)
+            stp = _stat(pid, proc)
+            parent = (_born_parent(pid) or (stp[0] if stp else None)) if stp else None
+            pprev = _creds.get(parent) if parent else None
+            if pprev is not None and not _has0(pprev) and stp and (_state["since"] is None or stp[1] >= _state["since"]):
+                prev = pprev
         _remember(_creds, pid, u)
         if _has0(u) and prev is not None and not _has0(prev):
             f = _judge(pid, prev, 0, enforce, "uid")
@@ -255,6 +268,7 @@ def start_reader(enforce) -> bool:
     ptrace y salidas (con el filtro del núcleo desde 6.6). Antes iban en el hilo de los exec, detrás de cada
     `handle_pid`: una ráfaga de exec retrasaba el SIGSTOP de una escalada de < 1 ms a segundos. Sin poder abrirlo, el
     hilo de los exec sigue alimentando este módulo como antes."""
+    _state["enforce_fn"] = enforce
     if _state.get("reader"):
         return True
     if hasattr(os, "geteuid") and os.geteuid() != 0:
@@ -421,10 +435,34 @@ def sensitive_gids() -> dict[int, str]:
     return _sens_gids
 
 
-def _in_container(pid: int, proc: str) -> bool:
+def _userns_of(pid: int, proc: str, tid: int | None = None) -> str | None:
+    for path in ([f"{proc}/{pid}/task/{tid}/ns/user"] if tid and tid != pid else []) + [f"{proc}/{pid}/ns/user"]:
+        try:
+            return os.readlink(path)
+        except OSError:
+            continue
+    return None
+
+
+def _initial_userns(proc: str) -> str | None:
+    for path in (f"{proc}/self/ns/user", f"{proc}/1/ns/user"):
+        try:
+            return os.readlink(path)
+        except OSError:
+            continue
+    return None
+
+
+def _in_container(pid: int, proc: str, tid: int | None = None) -> bool:
     """¿Corre dentro de un contenedor de verdad? Revisión de seguridad 0.1.2 (S3): el nombre del cgroup no basta (un
     usuario crea `…/libpod-<hex>.scope` en su propio user@.service y queda fuera de todo). Hace falta además que su raíz
-    o su espacio de montajes no sean los del host y que el runtime lo confirme (containers.verify)."""
+    o su espacio de montajes no sean los del host y que el runtime lo confirme (containers.verify). Tercera ronda (S3):
+    el uid 0 del aviso es el del espacio de nombres inicial (el conector da los kuid); un hilo (o un proceso) en OTRO
+    espacio de nombres de usuario con ese 0 no es un contenedor sin root (allí root es el kuid 100000): es un exploit
+    disfrazado y nunca se exime. Se mira el espacio del HILO que cambió, no el del líder."""
+    mine, init = _userns_of(pid, proc, tid), _initial_userns(proc)
+    if mine is not None and init is not None and mine != init:
+        return False
     try:
         from arx.modules import containers
         box = containers.identify(_cgroup(pid, proc))
@@ -582,6 +620,10 @@ def on_fork(parent: int, child: int, enforce=None) -> None:
             _remember(cache, child, v)
     m = _marked.get(parent)
     if m:
+        st = _stat(parent)
+        if m.get("birth") is not None and (not st or st[1] != m["birth"]):
+            _marked.pop(parent, None)   # S-N5: el pid es de otro proceso (el marcado salió sin que se viera)
+            return
         _inherit_mark(child, m, enforce)
 
 
@@ -610,7 +652,7 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
         # sin nada sabido de él: con uid real 0 es un demonio de root (O9b); con un estado que ya no es el del aviso
         # no se sabe qué tenía. Con algo sabido (la foto, su fork) sí se juzga, también con carrera: un 0 nuevo es nuevo
         return None
-    return _judge(tgid, prev, ts, enforce, "uid")
+    return _judge(tgid, prev, ts, enforce, "uid", tid=tid)
 
 
 def _genuine(tgid: int, exe: str) -> bool:
@@ -802,10 +844,10 @@ def on_gid(tgid: int, rgid: int, egid: int, ts: int = 0, enforce=None, tid: int 
         return None   # root (o quien puede volver a serlo) cambia de grupo cuando quiere
     if prev is None and rgid in sens:
         return None
-    return _judge(tgid, prev if prev is not None else None, ts, enforce, "gid", gained[0])
+    return _judge(tgid, prev if prev is not None else None, ts, enforce, "gid", gained[0], tid=tid)
 
 
-def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None) -> dict | None:
+def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None, tid: int | None = None) -> dict | None:
     proc = _state["proc"]
     if tgid in (0, 1, 2):
         return None
@@ -823,7 +865,7 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None)
         _note_why(tgid, birth, {"why": "parent", "ppid": ppid})
         return None
     pstat = _status(ppid) if ppid > 1 else None
-    if _own(tgid) or _in_container(tgid, proc):
+    if _own(tgid) or _in_container(tgid, proc, tid):
         return None
     exe = _exe(tgid)
     if not exe:
@@ -869,18 +911,48 @@ def _inherit_mark(child: int, m: dict, enforce=None) -> dict | None:
     birth = st[1] if st else None
     root = m.get("root") or (m.get("pid"), m.get("birth"))
     count = _inherited.get(root, 0)
-    _marked[child] = {**m, "pid": child, "birth": birth, "parent": m.get("pid"), "root": root}
+    _marked[child] = {**m, "pid": child, "birth": birth, "parent": m.get("pid"), "root": root, "stopped": False}
     if count >= INHERIT_MAX or birth is None:
-        return None
+        return None   # más allá del tope, lo para el barrido (stop_marked)
     _inherited[root] = count + 1
     on = bool(enforce()) if callable(enforce) else bool(enforce)
     stopped = bool(on) and procsig.send(child, signal.SIGSTOP, birth=birth)
+    _marked[child]["stopped"] = True
     exe = _exe(child)
     f = elevation_finding(child, birth, m.get("pid") or 0, exe, m.get("uid"), m.get("user"), "uid", via="inherited",
                           stopped=stopped)
     f["target"]["root_pid"] = root[0]
     _push(f)
     return f
+
+
+STOP_MARKED_MAX = 64
+
+
+def stop_marked(enforce=None, proc: str | None = None) -> list[dict]:
+    """Tercera ronda (S4): los hijos de una escalada más allá de INHERIT_MAX quedan marcados pero libres, y el escaneo
+    de sesiones no los ve (heredan el 0). El barrido los para (por pidfd, con su nacimiento), hasta STOP_MARKED_MAX por
+    pasada; una bomba de forks no inunda nada."""
+    from arx.modules import procsig
+    enforce = enforce if enforce is not None else _state.get("enforce_fn")
+    on = bool(enforce()) if callable(enforce) else bool(enforce)
+    out = []
+    for pid, m in list(_marked.items()):
+        if len(out) >= STOP_MARKED_MAX:
+            break
+        if m.get("stopped", True) or m.get("birth") is None:
+            continue
+        st = _stat(pid, proc)
+        if not st or st[1] != m["birth"]:
+            _marked.pop(pid, None)
+            continue
+        m["stopped"] = True
+        stopped = bool(on) and procsig.send(pid, signal.SIGSTOP, birth=m["birth"])
+        f = elevation_finding(pid, m["birth"], m.get("parent") or 0, _exe(pid, proc), m.get("uid"), m.get("user"),
+                              "uid", via="inherited", stopped=stopped)
+        f["target"]["root_pid"] = (m.get("root") or (None,))[0]
+        out.append(f)
+    return out
 
 
 def _parent_excuses(tgid: int, ppid: int, what: str) -> bool:
@@ -1260,7 +1332,7 @@ def scan_sessions(admins, connector_ok: bool, proc: str | None = None) -> list[d
         if not stp:
             continue
         ppid, birth = stp
-        if (pid, birth) in _reported or _own(pid) or _in_container(pid, proc):
+        if (pid, birth) in _reported or _own(pid) or _in_container(pid, proc, root_tid):
             continue
         prev = _creds.get(pid)
         if prev is not None:
@@ -1363,7 +1435,8 @@ def verify_pending(limit: int = 16) -> list[dict]:
 
 
 def status() -> dict:
-    return {k: v for k, v in _state.items() if k not in ("wake", "known_suid", "known_fcaps", "admins")} | {
+    return {k: v for k, v in _state.items() if k not in ("wake", "known_suid", "known_fcaps", "admins", "nonadmins",
+                                                          "enforce_fn")} | {
         "tracked": len(_creds), "reasons": len(_why), "known_suid": len(_state["known_suid"])}
 
 
@@ -1377,6 +1450,7 @@ def reset() -> None:
         _verified.clear()
         _userns.clear()
     _sens_gids.clear()
+    _state.pop("enforce_fn", None)
     _state.update(since=None, events=0, uid=0, gid=0, ptrace=0, elevations=0, stopped=0, lost=0, lost_at=0.0,
                   known_suid=frozenset(), known_fcaps=frozenset(), admins=None, nonadmins=None, wake=None,
                   proc="/proc", latency_ms=None)
