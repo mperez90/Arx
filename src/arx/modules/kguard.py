@@ -1523,12 +1523,13 @@ def kernel_dev(major: int, minor: int) -> int:
 
 
 def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: str | None = None,
-                 dev_root: str = "") -> set[int]:
+                 dev_root: str = "", zfs_devices: list[str] | None = None) -> set[int]:
     """Los dispositivos en uso, como dev | tipo << 32 (1 bloques, 2 caracteres): lo montado (también btrfs y ZFS, cuyo
     montaje dice 0:N: el disco sale de su fuente o de su pool), su disco entero si es una partición, lo que hay debajo
     (LVM, RAID, cifrado: slaves) y lo que hay ENCIMA (un dm o un loop sobre la partición montada: holders, S14), el swap,
     y el paso directo de esos discos (/dev/sg*, /dev/ng*, el controlador NVMe). Escribir en cualquiera destruye lo
-    montado."""
+    montado. `zfs_devices`: los discos de los pools de ZFS ya sabidos (en el gate, los que le pasa el guardián: el gate
+    no ejecuta `zpool`); sin ellos, `zpool status` aquí mismo."""
     if mountinfo is None:
         mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
     todo: list[tuple[int, int]] = []
@@ -1558,7 +1559,8 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
             rd = _rdev(dev_root + dev)
             if rd:
                 todo.append(rd)
-    for path in (_btrfs_devices(sys_root) + (_zfs_devices() if zfs else [])):
+    zfs_list = (list(zfs_devices) if zfs_devices is not None else _zfs_devices()) if zfs else []
+    for path in (_btrfs_devices(sys_root) + zfs_list):
         rd = _rdev(dev_root + path)
         if rd:
             todo.append(rd)
@@ -1646,8 +1648,15 @@ def _btrfs_devices(sys_root: str) -> list[str]:
 _zfs_cache: dict = {"at": -1e9, "devs": []}
 
 
+def zfs_mounted(mountinfo: str | None = None) -> bool:
+    if mountinfo is None:
+        mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
+    return any(line.partition(" - ")[2].split()[:1] == ["zfs"] for line in mountinfo.splitlines())
+
+
 def _zfs_devices() -> list[str]:
-    """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos."""
+    """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos. Solo en el guardián (y la línea
+    de órdenes): el gate los recibe de él (gatefix3)."""
     import shutil
     import subprocess
     now = time.monotonic()

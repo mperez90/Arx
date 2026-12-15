@@ -324,10 +324,10 @@ def set_shield_mode(strict_services: bool) -> None:
 
 def _send_state(now: float) -> None:
     """Al gate (por su socket, que solo atiende a arx.service): las sesiones de administración por su/sudo, lo que
-    escaló sin razón y (gatefix) quién administra y quién no, cuando cambian o cada minuto. Quién administra lo calcula
-    aquí admins.account_is_admin con `sudo -n -l -U`: el gate no puede lanzar sudo (ver admins) y no debe lanzar nada.
-    0.1.2 · lim-kernel: y si kshield niega también a los servicios no aprendidos (BPF que lee el núcleo, el swap), las
-    excepciones aprendidas o aceptadas y los pares (set-uid, biblioteca) aceptados."""
+    escaló sin razón, (gatefix) quién administra y quién no y (gatefix3) los discos de ZFS, cuando cambian o cada
+    minuto. Lo que pide un proceso (sudo -n -l -U, zpool) se calcula aquí: el gate no lanza ninguno. 0.1.2 · lim-kernel:
+    y si kshield niega también a los servicios no aprendidos (BPF que lee el núcleo, el swap), las excepciones
+    aprendidas o aceptadas y los pares (set-uid, biblioteca) aceptados."""
     from arx.modules import kguard, privwatch, selfprotect
     st = {**privwatch.kernel_state(), "strict_services": bool(_state.get("shield_strict")),
           "exempt": dict(_state.get("exempt") or {}), "suid_pairs": list(_state.get("suid_pairs") or [])}
@@ -335,9 +335,12 @@ def _send_state(now: float) -> None:
     if admins_ is not None:   # sin calcular todavía, nada: el gate no confunde «aún no se sabe» con «nadie»
         st["admins"] = sorted(u for u in admins_ if u != 0)[:kguard.MAX_ADMINS]
         st["nonadmins"] = sorted(_state.get("nonadmins") or ())[:kguard.MAX_ADMINS]
+    # gatefix3: los discos de los pools de ZFS (`zpool status`, que el gate no puede lanzar), para que el gate los
+    # cuente entre los montados que nadie escribe en crudo
+    st["zfs"] = _quiet(lambda: kguard._zfs_devices() if kguard.zfs_mounted() else [], [])
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
-           tuple(st.get("nonadmins") or ()), st["strict_services"], tuple(sorted(st["exempt"].items())),
-           tuple(st["suid_pairs"]))
+           tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
+           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]))
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
