@@ -2679,10 +2679,15 @@ auditd, los vigías de ransomware y de ficheros sensibles, el de conexiones cort
 estado en sus propias líneas de `arx doctor` y `arx status`, pero el guardián no los relanza.
 
 Un hilo atascado en el núcleo no se puede matar desde Python, y un proceso que espera a un demonio FUSE que ya leyó su
-petición no se puede matar ni con SIGKILL. Desde 0.1.2 el servicio vigila sus propios hilos: uno atascado un minuto en
-una espera de sistema de ficheros da `sensor_hung` (alto) con el hilo, la espera, la ruta y el montaje. Si lo retiene
-el FUSE de un usuario, Arx aborta esa conexión FUSE (el hilo vuelve; su dueño puede volver a montarlo con
-`fusermount -u`) y no vuelve a leer ese montaje; un sistema de ficheros de red que no contesta tampoco se vuelve a leer,
+petición no se puede matar ni con SIGKILL. Por eso, desde 0.1.2, Arx lee lo que eligió otro (el programa de un proceso,
+un guion, lo que pide el operador IA, el programa que nombra una regla de sudo) en procesos auxiliares de un rato y con
+plazo, nunca en sus hilos, resolviendo cada ruta tramo a tramo sin entrar nunca en el FUSE de un usuario (tampoco por un
+enlace simbólico ni por un enlace de `/proc/<pid>/fd`). Un auxiliar que no contesta a tiempo se tira, el montaje en el
+que estaba ya no se lee y se dice en el acto. Además el servicio vigila sus propios hilos: uno atascado un minuto en
+una espera de sistema de ficheros da `sensor_hung` (alto) con el hilo, la espera, la ruta y el montaje, dicho en el acto
+al diario, a systemd y al registro. Si lo retiene el FUSE de un usuario, Arx aborta esa conexión FUSE (el hilo vuelve;
+su dueño puede volver a montarlo con `fusermount -u`) y no vuelve a leer ese montaje; los FUSE del propio root también
+se abortan si retienen a Arx 10 minutos; un sistema de ficheros de red que no contesta tampoco se vuelve a leer,
 y si el hilo sigue atascado a los 15 minutos el guardián se reinicia de forma ordenada. Un disco local lento solo se
 avisa (medio): Arx lo sigue leyendo. `arx doctor` tiene una línea `fuse`: avisa cuando `user_allow_other` deja a
 cualquier usuario montar un FUSE en el que root puede entrar, y Arx nunca lee ni se fía de lo que sirven esos montajes

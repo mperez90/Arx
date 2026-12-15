@@ -2637,10 +2637,15 @@ ransomware and sensitive-file watchers, the outbound-cut watch and the gate's wa
 lines of `arx doctor` and `arx status`, but the guard does not restart them.
 
 A thread stuck in the kernel cannot be killed from Python, and a process waiting on a FUSE daemon that read its request
-cannot be killed even with SIGKILL. Since 0.1.2 the service watches its own threads: one stuck for a minute in a
-filesystem wait raises `sensor_hung` (high) with the thread, the wait, the path and the mount. If a user's FUSE
-filesystem is holding it, Arx aborts that FUSE connection (the thread comes back; its owner can mount it again with
-`fusermount -u`) and never reads that mount again; a network filesystem that does not answer is no longer read either,
+cannot be killed even with SIGKILL. So, since 0.1.2, Arx reads files someone else chose (a process's program, a script,
+what the AI operator asks for, the program a sudo rule names) in short-lived helper processes with a deadline, never in
+its own threads, resolving each path step by step without ever entering a user's FUSE mount (also through a symlink or
+a `/proc/<pid>/fd` link). A helper that does not answer in time is discarded, the mount it was in is no longer read,
+and it is said at once. The service also watches its own threads: one stuck for a minute in a filesystem wait raises
+`sensor_hung` (high) with the thread, the wait, the path and the mount, told right away to the journal, to systemd and
+to the record. If a user's FUSE filesystem is holding it, Arx aborts that FUSE connection (the thread comes back; its
+owner can mount it again with `fusermount -u`) and never reads that mount again; root's own FUSE filesystems are
+aborted too if they hold Arx for 10 minutes; a network filesystem that does not answer is no longer read either,
 and if the thread is still stuck after 15 minutes the guard restarts itself in order. A slow local disk is only
 reported (medium): Arx keeps reading it. `arx doctor` has a `fuse` line: it warns when `user_allow_other` lets any user
 mount a FUSE filesystem that root can enter, and Arx never reads or trusts what such mounts serve (`fuse_user_mount`,
