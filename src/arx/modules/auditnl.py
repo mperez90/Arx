@@ -150,9 +150,10 @@ def hold_task_never(rules=None) -> list[bytes]:
     raws = task_never_rules(rules)
     if not raws:
         return []
-    if config.write_json(_held_path(), {"v": 1, "rules": [base64.b64encode(r).decode() for r in raws]},
-                         soft=True) is False:
-        return []   # sin apunte no se quita nada: si Arx cayera, no sabría reponerlo
+    try:
+        config.write_json(_held_path(), {"v": 1, "rules": [base64.b64encode(r).decode() for r in raws]})
+    except Exception:  # noqa: BLE001 - sin apunte no se quita nada: si Arx cayera, no sabría reponerlo
+        return []
     return [r for r in raws if rule(False, r)]
 
 
