@@ -173,8 +173,9 @@ class Tunnel(unittest.TestCase):
         """Ronda 3 (S-N5): `mail()` a x@<datos>.evil.com hacía que postfix (excluido en el núcleo) resolviera el MX y los
         datos salían sin registro. Ahora se registran con su propio límite y cuentan los nombres codificados; sus TXT y
         NXDOMAIN, no."""
-        self.assertIn('meta skuid @dns_quiet limit rate 50/second burst 100 packets log prefix "arxdnsm:"',
-                      dnstunnel.rules_text("", 9))
+        # verificación final (N5): con un límite por cada uid (un flood de nombres inexistentes no satura a los demás)
+        self.assertIn('meta skuid @dns_quiet update @dns_rlq { meta skuid limit rate 50/second burst 100 packets } '
+                      'log prefix "arxdnsm:"', dnstunnel.rules_text("", 9))
         rng = random.Random(8)
         for i in range(70):
             data = "".join(rng.choice(string.ascii_lowercase + "234567") for _ in range(56))
@@ -259,10 +260,10 @@ class Tunnel(unittest.TestCase):
         self.assertIn("add element inet arx dns_quiet { 101, 110 }", text)
         self.assertIn("input udp sport 53 limit rate 100/second", dnstunnel.rules_text("", 9, cgroup_key=False))
         self.assertNotIn("cgroupv2", dnstunnel.rules_text("", 9, cgroup_key=False))
-        present = ("set dns_quiet {\nset dns_rl {\nset dns_rlr {\ntable inet arx {\n\tchain output {\n"
+        present = ("set dns_quiet {\nset dns_rl {\nset dns_rlr {\nset dns_rlq {\ntable inet arx {\n\tchain output {\n"
                    f'\t\tudp dport 53 {q} # handle 5\n\t\ttcp dport 53 {q} # handle 6\n'
-                   '\t\tudp dport 53 meta skuid @dns_quiet limit rate 50/second log prefix "arxdnsm:" # handle 9\n'
-                   '\t\ttcp dport 53 meta skuid @dns_quiet limit rate 50/second log prefix "arxdnsm:" # handle 10\n'
+                   '\t\tudp dport 53 meta skuid @dns_quiet update @dns_rlq { x } log prefix "arxdnsm:" # handle 9\n'
+                   '\t\ttcp dport 53 meta skuid @dns_quiet update @dns_rlq { x } log prefix "arxdnsm:" # handle 10\n'
                    '\t}\n\tchain input {\n'
                    '\t\tudp sport 53 update @dns_rlr { x } log prefix "arxdnsr:" # handle 7\n'
                    '\t\ttcp sport 53 update @dns_rlr { x } log prefix "arxdnsr:" # handle 8\n\t}\n}\n')

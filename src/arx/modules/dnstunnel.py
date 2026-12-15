@@ -49,6 +49,7 @@ RATE_QUIET = "50/second burst 100 packets"
 RATE = "100/second burst 200 packets"             # sin cgroup (antes de 5.13): común para las respuestas
 RATE_EACH = "100/second burst 200 packets"        # por cuenta (consultas) o por cgroup (respuestas)
 QUIET_SET, RL_SET, RLR_SET = "dns_quiet", "dns_rl", "dns_rlr"
+RLQ_SET = "dns_rlq"   # verificación final (N5): el límite de cada resolutor y de cada cuenta de correo, por separado
 VOLUME_MIN = 200           # verificación final (nuevo 2): nombres únicos de aspecto aleatorio, sea cual sea su longitud
 VOLUME_HIGH = 800
 EXEMPT_UNIQUE_MAX = 100   # ACME/DMARC/DKIM tal cual por cuenta y dominio en 5 min (Let's Encrypt: 100 nombres por certificado)
@@ -568,7 +569,7 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
     m = [t for _c, _h, t in rules if PREFIX_M in t]
     r = [t for _c, _h, t in rules if PREFIX_R in t]
     ok = (len(q) == 2 and all(f"@{RL_SET} " in t and f"@{QUIET_SET}" in t for t in q)
-          and len(m) == 2 and all(f"@{QUIET_SET}" in t and "limit rate" in t for t in m)
+          and len(m) == 2 and all(f"@{QUIET_SET}" in t and f"@{RLQ_SET} " in t for t in m)
           and len(r) == 2 and all((f"@{RLR_SET} " in t) == bool(cgroup_key) for t in r))
     lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
     if f"set {QUIET_SET} " not in present:
@@ -577,6 +578,8 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
             lines.append(f"add element inet arx {QUIET_SET} {{ {', '.join(str(int(u)) for u in quiet)} }}")
     if f"set {RL_SET} " not in present:
         lines.append(f"add set inet arx {RL_SET} {{ type uid; flags dynamic, timeout; timeout 1m; size 4096; }}")
+    if f"set {RLQ_SET} " not in present:
+        lines.append(f"add set inet arx {RLQ_SET} {{ type uid; flags dynamic, timeout; timeout 1m; size 1024; }}")
     if cgroup_key and f"set {RLR_SET} " not in present:
         lines.append(f"add set inet arx {RLR_SET} {{ typeof socket cgroupv2 level 2; flags dynamic, timeout; "
                      f"timeout 1m; size 4096; }}")
@@ -586,7 +589,8 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
                  else f"limit rate {RATE}")
         for match in ("udp dport 53", "tcp dport 53 tcp flags & psh == psh"):
             lines.append(f"add rule inet arx output {match} {lim_q} log prefix \"{PREFIX_Q}\" group {group}")
-            lines.append(f"add rule inet arx output {match} meta skuid @{QUIET_SET} limit rate {RATE_QUIET} "
+            lines.append(f"add rule inet arx output {match} meta skuid @{QUIET_SET} "
+                         f"update @{RLQ_SET} {{ meta skuid limit rate {RATE_QUIET} }} "
                          f"log prefix \"{PREFIX_M}\" group {group}")
         for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):
             lines.append(f"add rule inet arx input {match} {lim_r} log prefix \"{PREFIX_R}\" group {group}")
