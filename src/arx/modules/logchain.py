@@ -102,12 +102,56 @@ def canonical(entry: dict) -> bytes:
 
 
 def normalize(entry: dict) -> dict:
-    """Lo que se escribe es exactamente lo que se relee: claves de texto, listas en vez de tuplas, lo raro como texto."""
+    """Lo que se escribe es exactamente lo que se relee: claves de texto, listas en vez de tuplas, lo raro como texto.
+    Y nunca más de ENTRY_MAX_BYTES (cap_entry)."""
     try:
         text = json.dumps(entry, ensure_ascii=True, default=str)
     except TypeError:  # una clave que no es texto ni número (una tupla): fuera, antes que perder el incidente
         text = json.dumps(entry, ensure_ascii=True, default=str, skipkeys=True)
+    if len(text) > ENTRY_MAX_BYTES:
+        return cap_entry(json.loads(text), text)
     return json.loads(text)
+
+
+# Verificación final (punto 2): ninguna línea fuerza un salto en el testigo. Las de Arx miden como mucho unos 16 KiB;
+# con este tope (y el sello, ~300 bytes) cualquier línea cabe holgada en un latido (SEND_MAX_BODY = 1,5 MiB). Lo que
+# pase del tope se recorta campo a campo y la línea dice cuánto medía y su sha256 (lo recortado no se puede recuperar:
+# queda dicho, no escondido).
+ENTRY_MAX_BYTES = 64 * 1024
+FIELD_MAX_CHARS = 4096
+LIST_MAX_ITEMS = 50
+DICT_MAX_KEYS = 100
+_KEEP_FIELDS = ("at", "kind", "sev", "detail", "fp_key", "item", "why", "target")
+
+
+def _shrink(v, depth: int = 0):
+    if isinstance(v, str):
+        return v if len(v) <= FIELD_MAX_CHARS else v[:FIELD_MAX_CHARS] + f"…[+{len(v) - FIELD_MAX_CHARS}]"
+    if depth >= 4 and isinstance(v, (list, dict)):
+        return f"…[{type(v).__name__} of {len(v)}]"
+    if isinstance(v, list):
+        out = [_shrink(x, depth + 1) for x in v[:LIST_MAX_ITEMS]]
+        return out + ([f"…[+{len(v) - LIST_MAX_ITEMS}]"] if len(v) > LIST_MAX_ITEMS else [])
+    if isinstance(v, dict):
+        items = list(v.items())
+        out = {k: _shrink(x, depth + 1) for k, x in items[:DICT_MAX_KEYS]}
+        if len(items) > DICT_MAX_KEYS:
+            out["…"] = f"+{len(items) - DICT_MAX_KEYS} keys"
+        return out
+    return v
+
+
+def cap_entry(entry: dict, text: str | None = None) -> dict:
+    """La entrada recortada a ENTRY_MAX_BYTES, con `truncated` = {bytes, sha256} de la original."""
+    text = text if text is not None else json.dumps(entry, ensure_ascii=True, default=str)
+    info = {"bytes": len(text), "sha256": hashlib.sha256(text.encode("ascii", "backslashreplace")).hexdigest()}
+    out = _shrink(entry)
+    out["truncated"] = info
+    if len(json.dumps(out, ensure_ascii=True)) > ENTRY_MAX_BYTES:   # muchos campos: solo lo que dice qué pasó
+        out = {k: _shrink(entry[k], 3) for k in _KEEP_FIELDS if k in entry}
+        out["omitted"] = sorted(str(k) for k in entry if k not in _KEEP_FIELDS)[:50]
+        out["truncated"] = info
+    return out
 
 
 def head_of(body: dict) -> str:

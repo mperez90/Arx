@@ -157,6 +157,39 @@ class AnchorAndMissing(Base):
         self.assertFalse([x for x in rep["problems"] if "falsific" in x["what"]])
 
 
+# ── verificación final, punto 2: ninguna línea del registro fuerza un salto en el testigo ───────────────────
+class LineSizeCap(Base):
+    def test_a_huge_entry_is_trimmed_with_its_original_size_and_sha256(self):
+        big = {"kind": "incident", "sev": "high", "detail": "x" * (2 << 20), "fp_key": "k",
+               "evidence": {"lines": ["y" * 5000] * 400}, "cmd": "z" * 300000}
+        logchain.append(self.log, big, now=T0)
+        with open(self.log, "rb") as fh:
+            raw = fh.read().splitlines()[-1]
+        self.assertLessEqual(len(raw), logchain.ENTRY_MAX_BYTES + 1024)   # + el sello
+        row = json.loads(raw)
+        self.assertEqual((row["kind"], row["sev"], row["fp_key"]), ("incident", "high", "k"))
+        self.assertTrue(row["detail"].startswith("xxx"))
+        self.assertGreater(row["truncated"]["bytes"], 2 << 20)
+        self.assertEqual(len(row["truncated"]["sha256"]), 64)
+        self.assertTrue(logchain.verify(self.log)["ok"])
+
+    def test_a_normal_entry_is_untouched(self):
+        e = {"kind": "incident", "sev": "low", "detail": "normal", "evidence": {"a": [1, 2, 3]}}
+        logchain.append(self.log, e, now=T0)
+        with open(self.log, "rb") as fh:
+            row = json.loads(fh.read().splitlines()[-1])
+        self.assertNotIn("truncated", row)
+        self.assertEqual(row["evidence"], {"a": [1, 2, 3]})
+
+    def test_many_small_fields_are_capped_too(self):
+        e = {"kind": "incident", "sev": "low", "detail": "d", **{f"k{i}": "v" * 200 for i in range(2000)}}
+        logchain.append(self.log, e, now=T0)
+        with open(self.log, "rb") as fh:
+            raw = fh.read().splitlines()[-1]
+        self.assertLessEqual(len(raw), logchain.ENTRY_MAX_BYTES + 1024)
+        self.assertIn("truncated", json.loads(raw))
+
+
 # ── R-N4 / R-N5: un corte entre borrar y anotar; ficheros ajenos con el patrón ──────────────────────────────
 class CutsAndForeign(Base):
     def test_rn4_a_power_cut_between_deleting_and_noting_is_not_a_tamper(self):
