@@ -49,6 +49,8 @@ RATE_QUIET = "50/second burst 100 packets"
 RATE = "100/second burst 200 packets"             # sin cgroup (antes de 5.13): común para las respuestas
 RATE_EACH = "100/second burst 200 packets"        # por cuenta (consultas) o por cgroup (respuestas)
 QUIET_SET, RL_SET, RLR_SET = "dns_quiet", "dns_rl", "dns_rlr"
+VOLUME_MIN = 200           # verificación final (nuevo 2): nombres únicos de aspecto aleatorio, sea cual sea su longitud
+VOLUME_HIGH = 800
 EXEMPT_UNIQUE_MAX = 100   # ACME/DMARC/DKIM tal cual por cuenta y dominio en 5 min (Let's Encrypt: 100 nombres por certificado)
 WINDOW_S = 300
 UNIQUE_MIN = 50
@@ -261,6 +263,19 @@ def exempt(name: str) -> bool:
     return any(name == z or name.endswith("." + z) for z in EXEMPT_ZONES)
 
 
+_VOWELS = frozenset("aeiou")
+
+
+def random_label(label: str) -> bool:
+    """¿Una etiqueta con aspecto de datos codificados (base32, base64, hex), aunque sea corta? Longitud ≥ 10, entropía
+    alta y casi sin vocales (o con varias cifras): una palabra o el nombre de un sitio tienen ~40 % de vocales."""
+    if len(label) < 10:
+        return False
+    vowels = sum(c in _VOWELS for c in label) / len(label)
+    digits = sum(c.isdigit() for c in label)
+    return entropy(label) >= 3.0 and (vowels < 0.2 or (digits >= 2 and vowels < 0.3))
+
+
 def _plain(labels: list[str]) -> bool:
     """Un nombre de host corriente, sin datos dentro: pocas etiquetas, cortas, sin aspecto aleatorio."""
     if len(labels) > 3:
@@ -330,6 +345,8 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
             p["names"].add(sub)
             p["len"] += len(name)
             p["ent"] += entropy(sub.replace(".", ""))
+            if any(random_label(x) for x in sub.split(".")):
+                p["rand"] = p.get("rand", 0) + 1
             if len(p["sample"]) < 3:
                 p["sample"].append(name[:80])
         if qtype in (QTYPE_TXT, QTYPE_NULL):
@@ -418,9 +435,14 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
         encoded = mean_len >= LONG_NAME and mean_ent >= ENTROPY_MIN
         txt = p["txt"] / max(1, p["n"]) >= TXT_SHARE and not quiet
         nx = p["answered"] >= 10 and p["nx"] / p["answered"] >= NX_SHARE and not quiet
-        if not (encoded or txt or nx):
+        # verificación final (nuevo 2): muchos nombres únicos de aspecto aleatorio, aunque sean cortos y por A (2000 de
+        # ~46 caracteres en 5 min no se veían, ni de una cuenta ni del correo)
+        rand = int(p.get("rand") or 0)
+        volume = rand >= VOLUME_MIN
+        if not (encoded or txt or nx or volume):
             continue
-        if learning and not (encoded or txt):   # ronda 3 (S-N3): un túnel codificado o por TXT nunca en silencio
+        loud = encoded or txt or rand >= VOLUME_HIGH
+        if learning and not loud:   # ronda 3 (S-N3): un túnel codificado, por TXT o masivo nunca en silencio
             learn.append(item)
             continue
         if item in told:
@@ -428,9 +450,10 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
         told[item] = now
         why = [x for x, on in ((tr("long, random-looking names (encoded data)"), encoded),
                                (tr("TXT/NULL queries (the return channel of a tunnel)"), txt),
-                               (tr("most answers are NXDOMAIN"), nx)) if on]
+                               (tr("most answers are NXDOMAIN"), nx),
+                               (tr("{n} different random-looking names", n=rand), volume and not encoded)) if on]
         out.append({
-            "sev": "high" if (encoded or txt) else "med", "kind": "dns_tunnel", "set": SET_KEY, "item": item,
+            "sev": "high" if loud else "med", "kind": "dns_tunnel", "set": SET_KEY, "item": item,
             "detail": tr("account {user} asked for {n} different names under {domain} in {m} min: {why}", user=user,
                          n=uniq, domain=domain, m=WINDOW_S // 60, why="; ".join(why)),
             "why": tr("data hidden in DNS names goes out through any firewall that lets DNS out: that is a DNS tunnel "

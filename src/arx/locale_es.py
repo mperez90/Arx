@@ -7444,4 +7444,6 @@ ES = {
         'alguien que este servidor conoce entró desde esa IP, y la línea viene de un registro que la cuenta web puede escribir: solo aviso',
     'the caller is not blocked: someone this server knows logs in from that address, and the line comes from a log the web account can write':
         'quien lo llama no se bloquea: alguien que este servidor conoce entra desde esa dirección, y la línea viene de un registro que la cuenta web puede escribir',
+    '{n} different random-looking names':
+        '{n} nombres distintos de aspecto aleatorio',
 }

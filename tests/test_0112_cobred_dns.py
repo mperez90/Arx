@@ -195,6 +195,40 @@ class Tunnel(unittest.TestCase):
         found = dnstunnel.judge(False, now=NOW + 100)[0]
         self.assertEqual([f["item"] for f in found], ["test|evil-tunnel.com"])
 
+    def test_many_short_random_names_are_a_tunnel_too(self):
+        """Verificación final (nuevo 2, poc4.py): 2000 nombres únicos de ~46 caracteres por A en 5 min no se veían."""
+        import base64
+        rng = random.Random(4)
+        for i in range(2000):
+            data = base64.b32encode(bytes(rng.randrange(256) for _ in range(20))).decode().strip("=").lower()
+            dnstunnel.note_query(1001, query(f"{data}.t.evil-c2.com", 1, qid=i % 65535), NOW + i * 0.1)
+        (f,) = dnstunnel.judge(False, now=NOW + 250)[0]
+        self.assertEqual((f["sev"], f["item"]), ("high", "test|evil-c2.com"))
+        self.assertLess(f["target"]["mean_len"], dnstunnel.LONG_NAME)
+
+    def test_false_positives_measured_with_cdns_crawlers_and_telemetry(self):
+        """Lo que genera nombres «aleatorios» sin ser un túnel: distribuciones de CloudFront, nombres de Akamai, un rastreador
+        que visita muchos blogs. Nada. Una telemetría con un UUID nuevo por evento sí avisa (ya lo hacía la regla de nombres
+        largos de la fase 1: 36 caracteres aleatorios + el dominio pasan de 50); se acepta con arx accept."""
+        rng = random.Random(5)
+        alnum = string.ascii_lowercase + string.digits
+        for i in range(150):   # 150 distribuciones distintas de CloudFront en 5 min: ya es mucho
+            dnstunnel.note_query(1001, query("d" + "".join(rng.choice(alnum) for _ in range(13)) + ".cloudfront.net",
+                                             qid=i), NOW)
+        for i in range(400):   # Akamai: etiquetas cortas
+            dnstunnel.note_query(1001, query(f"e{rng.randrange(99999)}.dscx.akamaiedge.net", qid=i), NOW)
+        words = ["cooking", "travel", "garden", "photo", "music", "family", "design", "recipes", "notes", "journal"]
+        for i in range(300):   # un rastreador: nombres con palabras
+            name = rng.choice(words) + rng.choice(words) + rng.choice(words) + str(rng.randrange(100))
+            dnstunnel.note_query(1001, query(f"{name}.blogspot.com", qid=i), NOW)
+        self.assertEqual(dnstunnel.judge(False, now=NOW + 10)[0], [])
+        import uuid
+        for i in range(250):
+            dnstunnel.note_query(1001, query(f"{uuid.UUID(int=rng.getrandbits(128))}.events.example-apm.io", qid=i),
+                                 NOW + 20)
+        found = dnstunnel.judge(False, now=NOW + 30)[0]
+        self.assertEqual([f["target"]["domain"] for f in found], ["example-apm.io"])
+
     def test_resolved_addresses_feed_the_beacon_check(self):
         dnstunnel.note_query(1001, query("api.example.com", qid=9), NOW)
         dnstunnel.note_response(response("api.example.com", qid=9, ips=("198.51.100.7",)), NOW)
