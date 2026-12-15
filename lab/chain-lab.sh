@@ -39,7 +39,7 @@ cleanup() {
     mkdir -p "$CHAIN_LAB_KEEP" && cp -r "$W/www" "$W"/*.asc "$W"/*.log "$CHAIN_LAB_KEEP/" 2>/dev/null
     rm -f "$CHAIN_LAB_KEEP"/ci*.asc
   fi
-  for h in "$W"/g-*; do [ -d "$h" ] && gpgconf --homedir "$h" --kill gpg-agent >/dev/null 2>&1; done
+  for h in "$W"/g-*; do [ -d "$h" ] && gpgconf --homedir "$h" --kill all >/dev/null 2>&1; done
   rm -rf "$W"
 }
 trap cleanup EXIT

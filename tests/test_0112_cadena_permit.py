@@ -72,8 +72,13 @@ class DecisionBeforeNotice(unittest.TestCase):
                "PYTHONPATH": os.path.join(ROOT, "src")}
         code = ("import sys; from arx import cli; cli._is_root = lambda: True; "
                 "sys.exit(cli.main(['authorize-upgrade', '--check', 'upgrade', '--to', '0.0.1']))")
+        # el aviso desacoplado sigue vivo después de la prueba y escribe en su directorio de estado: se le reconoce por
+        # una marca en la línea de órdenes y se espera a que acabe antes de borrar nada (se ejecuta antes del rmtree)
+        marker = "arx-test-notice-" + os.path.basename(self.tmp)
+        self.addCleanup(self._wait_for_the_notice, marker)
         start = time.monotonic()
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+        r = subprocess.run([sys.executable, "-c", code, marker], capture_output=True, text=True, env=env,
+                           timeout=120)
         took = time.monotonic() - start
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)          # negado
         self.assertLess(took, 10, "la decisión no puede esperar al aviso (el tope del paquete es 20 s)")
@@ -81,6 +86,18 @@ class DecisionBeforeNotice(unittest.TestCase):
         while not self.hook.conns and time.monotonic() < deadline:   # el aviso sale igual, aparte
             time.sleep(0.2)
         self.assertTrue(self.hook.conns, "el aviso del intento tiene que salir")
+
+    def _wait_for_the_notice(self, marker):
+        """El webhook se cierra (el aviso deja de esperar su respuesta) y se espera a que su proceso salga."""
+        self.hook.close()
+        if not shutil.which("pgrep"):
+            time.sleep(3)
+            return
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            if subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode != 0:
+                return
+            time.sleep(0.2)
 
     def test_in_process_callers_keep_the_notice_in_line(self):
         """Quien llama a check() en su propio proceso (el guardián, las pruebas) sigue recibiendo el aviso en línea."""

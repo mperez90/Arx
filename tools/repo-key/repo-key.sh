@@ -115,7 +115,7 @@ case "$cmd" in
     mv "$OUT.tmp" "$OUT"
     # comprobación: lo exportado, en un gpg vacío, es lo que la CI aceptará (y la primaria nueva va sin secreto)
     T=$(mktemp -d); chmod 700 "$T"
-    trap 'gpgconf --homedir "$T" --kill gpg-agent >/dev/null 2>&1; rm -rf "$T"' EXIT
+    trap 'gpgconf --homedir "$T" --kill all >/dev/null 2>&1; rm -rf "$T"' EXIT
     gpg --homedir "$T" --batch --import "$OUT" 2>/dev/null
     PUB=$(mktemp)
     g "$HOME_DIR" --batch --armor --export "$(primary "$HOME_DIR")" > "$PUB"
@@ -136,7 +136,7 @@ case "$cmd" in
     python3 "$PGP" dearmor "$OUT.tmp" "$T/k.gpg"
     gpg --homedir "$T" --batch --import "$T/k.gpg" 2>/dev/null
     gpg --homedir "$T" --batch --armor --export > "$OUT"
-    gpgconf --homedir "$T" --kill gpg-agent >/dev/null 2>&1 || true
+    gpgconf --homedir "$T" --kill all >/dev/null 2>&1 || true
     rm -rf "$T" "$OUT.tmp"
     python3 "$PGP" show "$OUT"
     python3 "$PGP" check "$OUT"
@@ -198,7 +198,7 @@ case "$cmd" in
     "$0" publish "$W/primary" "$PUB_OUT" >/dev/null
     mkdir -p "$CI_HOME"; chmod 700 "$CI_HOME"
     gpg --homedir "$CI_HOME" --batch --import "$W/ci.asc" 2>/dev/null
-    gpgconf --homedir "$W/primary" --kill gpg-agent >/dev/null 2>&1 || true
+    gpgconf --homedir "$W/primary" --kill all >/dev/null 2>&1 || true
     rm -rf "$W"
     echo "throwaway key: $(python3 "$PGP" fingerprints "$PUB_OUT" | head -n 1) (its primary was deleted)"
     ;;
@@ -247,7 +247,7 @@ case "$cmd" in
     echo "$MNT (GNUPGHOME of the primary: $MNT/gnupg)"
     ;;
   vault-close)
-    gpgconf --homedir "$MNT/gnupg" --kill gpg-agent >/dev/null 2>&1 || true
+    gpgconf --homedir "$MNT/gnupg" --kill all >/dev/null 2>&1 || true
     case "$(uname)" in
       Darwin) hdiutil detach "$MNT" >/dev/null ;;
       Linux) umount "$MNT" && cryptsetup close arx-repo-key ;;
