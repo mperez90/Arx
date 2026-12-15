@@ -8299,4 +8299,35 @@ ES = {
         "no se pudo leer a tiempo (su sistema de ficheros no contestó)",
     "{n} pending action(s) from before 0.1.2 found their finding again and were linked to it":
         "{n} acción(es) pendiente(s) de antes de 0.1.2 volvieron a encontrar su hallazgo y quedaron enlazadas a él",
+    # 0.1.2 · estado
+    "Arx could not write down what it was about to do (disk full, and /run too): it does not act without a record, "
+    "because nothing would undo it":
+        "Arx no pudo anotar lo que iba a hacer (disco lleno, y /run también): no actúa sin registro, porque nada lo "
+        "desharía",
+    " · with nowhere to write it down (disk and /run full): {n} min in the kernel, it expires on its own":
+        " · sin dónde anotarlo (disco y /run llenos): {n} min en el kernel, caduca solo",
+    "channel to {ip}:{port} cut":
+        "canal hacia {ip}:{port} cortado",
+    "Arx stopped between doing this and writing it down: it is in the kernel, so it is registered now (arx blocks / "
+    "arx undo)":
+        "Arx se detuvo entre hacerlo y anotarlo: está en el kernel, así que queda registrado ahora (arx blocks / "
+        "arx undo)",
+    "Arx stopped between doing this and writing it down and it cannot be checked: kept so that you can undo it (arx "
+    "blocks / arx undo)":
+        "Arx se detuvo entre hacerlo y anotarlo y no se puede comprobar: se conserva para que puedas deshacerlo (arx "
+        "blocks / arx undo)",
+    "Arx stopped before doing this: it is not in the system, so its note is removed":
+        "Arx se detuvo antes de hacerlo: no está en el sistema, así que se retira su nota",
+    "the system clock jumped by {s} s (NTP or a restored virtual machine): Arx moved its time limits by the same "
+    "amount, so no block ends early or lasts longer than decided":
+        "el reloj del sistema saltó {s} s (NTP o una máquina virtual restaurada): Arx movió sus plazos lo mismo, así "
+        "que ningún bloqueo acaba antes ni dura más de lo decidido",
+    "the limit was no longer in the kernel":
+        "el límite ya no estaba en el kernel",
+    "the ufw rule was no longer there":
+        "la regla de ufw ya no estaba",
+    "something Arx had left in the system without a record was removed ({what}: {who}); if it was needed, Arx will see "
+    "the attack again":
+        "se quitó algo que Arx había dejado en el sistema sin registro ({what}: {who}); si hacía falta, Arx volverá a "
+        "ver el ataque",
 }

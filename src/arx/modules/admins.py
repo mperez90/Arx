@@ -17,6 +17,13 @@ Una sola implementación, para la respuesta y para la cobertura del kernel. Por 
 El resultado se guarda por cuenta mientras no cambien sudoers, sudoers.d, doas.conf, group, passwd ni pam.d/su
 (y ADMIN_TTL_S como mucho). Sin dependencias de response ni de guard.
 
+`use_sudo=False` (revisión 0.1.2, gatefix: lo usa arx-gate) se queda en 1-3, sin lanzar ningún proceso: lo que solo
+sabría `sudo -l` queda en None. El gate no puede preguntar a sudo: para leer sudoers (0440), sudo pasa a la cuenta 1
+con setresuid(-1, 1, -1) (PERM_SUDOERS), y la unidad del gate no tiene CAP_SETUID en su CapabilityBoundingSet (medido
+en Debian 13: «PERM_SUDOERS: setresuid(-1, 1, -1): Operation not permitted» y «unable to open /etc/sudoers: Operation
+not permitted»; con CAP_SETUID funciona; NoNewPrivileges no influye siendo root). Dársela sería aflojar el gate, y el
+gate no debe lanzar procesos: esa parte se la calcula el guardián y se la pasa por su socket (kguard.Accounts.tell).
+
 API: `account_is_admin(name, uid=None) -> True | False | None` (None: no se puede decidir), `admin_names()` (las
 cuentas locales que administran) e `invalidate()`.
 """
@@ -494,7 +501,7 @@ def _by_sudo(name: str) -> bool | None:
     return None
 
 
-def _decide(name: str, uid: int | None) -> bool | None:
+def _decide(name: str, uid: int | None, use_sudo: bool = True) -> bool | None:
     import pwd
     gid = None
     try:
@@ -511,7 +518,7 @@ def _decide(name: str, uid: int | None) -> bool | None:
         return True
     if _by_doas(name, _group_names(name, gid)):
         return True   # doas: su ÚLTIMA regla que la nombra es un permit que equivale a root (un deny después, no)
-    sudo = _by_sudo(name)
+    sudo = _by_sudo(name) if use_sudo else None
     if sudo:
         return True
     if groups is None or sudo is None:
@@ -519,10 +526,12 @@ def _decide(name: str, uid: int | None) -> bool | None:
     return False
 
 
-def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, sig: tuple | None = None) -> bool | None:
+def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, sig: tuple | None = None,
+                     use_sudo: bool = True) -> bool | None:
     """¿Administra esta cuenta? True/False si se sabe; None si no se puede decidir (desconocida, sin red de
     directorio, un error). Con `block=False` (la ruta caliente) nunca espera a `sudo`: contesta lo guardado y, si no
-    hay nada, lo pregunta en segundo plano y devuelve None mientras tanto."""
+    hay nada, lo pregunta en segundo plano y devuelve None mientras tanto. Con `use_sudo=False`, sin `sudo -l` (ver el
+    módulo): nunca lanza un proceso."""
     if not isinstance(name, str) or not _NAME_RE.match(name):
         return None
     if uid == 0:
@@ -535,10 +544,10 @@ def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, s
         if hit and hit[0] == sig and 0 <= now - hit[1] < ADMIN_TTL_S:
             return hit[2]
     if not block:
-        _ask_later(name, uid, sig)
+        _ask_later(name, uid, sig, use_sudo)
         return None
     _doubt.v = False
-    value = _decide(name, uid)
+    value = _decide(name, uid) if use_sudo else _decide(name, uid, use_sudo=False)
     if _doubt.v:
         # revisión L4 ronda 2 (N4): el trabajador no contestó a tiempo para algo de esta cuenta. No poder mirar no es
         # una concesión dudosa: se mantiene lo que se sabía (o «no administra») y se vuelve a mirar pronto
@@ -556,7 +565,7 @@ def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, s
     return value
 
 
-def _ask_later(name: str, uid: int | None, sig: tuple) -> None:
+def _ask_later(name: str, uid: int | None, sig: tuple, use_sudo: bool = True) -> None:
     with _lock:
         if name in _pending:
             return
@@ -564,7 +573,7 @@ def _ask_later(name: str, uid: int | None, sig: tuple) -> None:
 
     def run() -> None:
         try:
-            account_is_admin(name, uid, block=True)
+            account_is_admin(name, uid, block=True, use_sudo=use_sudo)
         finally:
             with _lock:
                 _pending.discard(name)

@@ -1016,11 +1016,48 @@ def locked(name: str = "state", timeout: float | None = None):
     try:
         yield
     finally:
-        held.pop(key, None)
+        # `released()` pudo cambiar el descriptor (soltar y volver a tomar) o no haber podido retomarlo: se suelta el
+        # que haya ahora, nunca uno ya cerrado (su número pudo pasar a otro fichero)
+        cur = held.pop(key, None)
+        if cur is not None:
+            try:
+                fcntl.flock(cur[0], fcntl.LOCK_UN)
+            finally:
+                os.close(cur[0])
+
+
+@contextlib.contextmanager
+def released(name: str = "state"):
+    """Revisión 0.1.2, 04-M2 (pista estado): suelta un momento el cerrojo que este hilo tiene UNA vez, para una acción
+    lenta (un `nft`, `systemctl daemon-reload`, `usermod`), y lo vuelve a tomar al salir (con el plazo de siempre).
+    Antes `handle` retenía el cerrojo durante toda la acción y la CLI, Telegram y la consola esperaban hasta 30 s por
+    cada una. Quien lo usa debe releer lo que cambia después (lo que leyó antes puede haber cambiado). Si el hilo no lo
+    tiene, o lo tiene anidado (no se sabe qué protege el nivel de fuera), no suelta nada."""
+    if fcntl is None:
+        yield
+        return
+    held = _held_locks()
+    sdir = state_dir()
+    key = (str(sdir), name)
+    entry = held.get(key)
+    if entry is None or entry[1] != 1:
+        yield
+        return
+    held.pop(key, None)
+    try:
+        fcntl.flock(entry[0], fcntl.LOCK_UN)
+    finally:
+        os.close(entry[0])
+    try:
+        yield
+    finally:
+        fd = os.open(sdir / f".{name}.lock", os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
+            _acquire(fd, LOCK_WAIT_S, name)
+        except BaseException:
             os.close(fd)
+            raise
+        held[key] = [fd, 1]
 
 
 def load_config() -> dict:

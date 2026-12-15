@@ -28,7 +28,7 @@ import secrets
 import time
 import unicodedata
 
-from arx import config, totp
+from arx import config, obstime, totp
 from arx.i18n import lang, tr
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9._-]{2,31}$")
@@ -551,6 +551,7 @@ def claim(admin_name: str, now: float | None = None) -> tuple[bool, str]:
             c["by"].append(admin_name)
         if len(c["by"]) >= EMERGENCY_ADMINS and not c.get("since"):
             c["since"] = now
+            c["since_o"] = obstime.mark_at(now)   # 0.1.2 · estado (R): las 72 h, también en tiempo observado
         _save(d)
     due = c.get("since")
     _record("account_claim", "high", tr("{a} asked for the superadmin role ({n}/{m})", a=admin_name, n=len(c["by"]),
@@ -581,7 +582,15 @@ def process_claims(now: float | None = None) -> str | None:
     with config.locked("accounts"):
         d = load()
         c = d.get("claims") or {}
-        if not c.get("since") or now - float(c["since"]) < EMERGENCY_WAIT_S:
+        # 0.1.2 · estado (revisión R y N10): un salto del reloj de 72 h completaba la sucesión sin veto. Con una marca
+        # de tiempo observado de esta época, decide SOLO ella (el que no mueve ningún salto, en ningún sentido: con el
+        # mínimo de las dos, un reloj atrasado un año la bloqueaba para siempre); sin marca, la pared, como antes
+        if not c.get("since"):
+            return None
+        waited = obstime.elapsed(c.get("since_o"))
+        if waited is None:
+            waited = now - float(c["since"])
+        if waited < EMERGENCY_WAIT_S:
             return None
         new = c.get("first")
         if (d["accounts"].get(new) or {}).get("role") != "admin":
