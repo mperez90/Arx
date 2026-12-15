@@ -194,8 +194,12 @@ def ll_restrict(policy, libc=None):
         # sin CAP_SYS_ADMIN, el kernel exige no_new_privs; con él, se pone igual si la política lo pide
         if policy.get("nnp", True) and libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             return False, "prctl(PR_SET_NO_NEW_PRIVS) failed (errno %d)" % ctypes.get_errno()
-        if libc.syscall(ctypes.c_long(SYS_RESTRICT), ctypes.c_long(rfd), ctypes.c_uint32(0)) < 0:
-            return False, "landlock_restrict_self failed (errno %d)" % ctypes.get_errno()
+        # ABI 7+: LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON (1<<1): sin él, el núcleo no registra en la auditoría lo que
+        # niega tras el execve del servicio, y esa auditoría es la única evidencia que Arx acepta para revertir (S1)
+        flags = 2 if abi >= 7 else 0
+        if libc.syscall(ctypes.c_long(SYS_RESTRICT), ctypes.c_long(rfd), ctypes.c_uint32(flags)) < 0:
+            if not flags or libc.syscall(ctypes.c_long(SYS_RESTRICT), ctypes.c_long(rfd), ctypes.c_uint32(0)) < 0:
+                return False, "landlock_restrict_self failed (errno %d)" % ctypes.get_errno()
     finally:
         os.close(rfd)
     return True, abi
@@ -235,7 +239,10 @@ WRITE_RIGHTS = (FS_WRITE_FILE | FS_REMOVE_DIR | FS_REMOVE_FILE | FS_MAKE_DIR | F
 HANDLED = WRITE_RIGHTS | FS_EXECUTE | FS_MAKE_CHAR | FS_MAKE_BLOCK
 SCRATCH = ("/tmp", "/var/tmp", "/dev/shm")
 DEVICES = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", "/dev/console",
-           "/dev/kmsg", "/dev/pts", "/dev/ptmx")
+           "/dev/pts", "/dev/ptmx")   # /dev/kmsg no: un servicio confinado escribiría líneas «del núcleo» (S1)
+# directorios demasiado amplios para concederlos enteros (`access_log /dev/stdout` daba todo /dev)
+BROAD = frozenset({"/", "/dev", "/proc", "/sys", "/etc", "/usr", "/boot", "/var", "/run", "/home", "/root", "/lib",
+                   "/lib64", "/bin", "/sbin", "/opt", "/srv", "/mnt", "/media"})
 
 
 def _show(unit: str, props: tuple[str, ...]) -> dict[str, str]:
@@ -396,7 +403,7 @@ def _nginx_writes(exe: str, run=None) -> set[str]:
         return out
     for m in _NGINX_DIRECTIVES.finditer(text):
         v = m.group(1)
-        if v.startswith("/"):
+        if v.startswith("/") and not v.startswith(("/dev/", "/proc/")):   # /dev/stdout es un descriptor ya abierto
             out.add(v if m.group(0).lstrip().split()[0].endswith("_temp_path") else os.path.dirname(v))
     return out
 
@@ -551,7 +558,7 @@ def build_policy(unit: str) -> tuple[dict | None, str]:
     except Exception:  # noqa: BLE001 - sin la web, lo demás
         pass
     # rutas resueltas aquí, por root: el lanzador las abre sin seguir enlaces (S6)
-    writes = {os.path.realpath(w) for w in writes if w.startswith("/") and os.path.realpath(w) != "/"}
+    writes = {os.path.realpath(w) for w in writes if w.startswith("/") and os.path.realpath(w) not in BROAD}
     execute = [os.path.realpath(e) for e in _executables([e for e in [main_exe, *execs] if e])]
     execute = list(dict.fromkeys(execute))
     if main_exe and _under(os.path.realpath(main_exe), writes):
@@ -648,8 +655,9 @@ def proposal_text(unit: str, policy: dict, ports, abi: int) -> tuple[str, str]:
         why += " " + tr("It uses a shell (PHP mail() does), so a web shell could still start one.")
     if policy.get("interpreter"):
         why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.")
-    why += " " + tr("Reads are not limited. It takes effect the next time it restarts; if it then fails to start "
-                    "because of Landlock, Arx puts it back once and tells you")
+    why += " " + tr("Reads are not limited. It takes effect the next time it restarts. If it then fails to start, Arx "
+                    "removes it by itself only with the kernel's Landlock audit for that process (Linux 6.15+); "
+                    "otherwise it tells you and you decide")
     return title, why
 
 
@@ -678,6 +686,55 @@ def memfd_proposal() -> dict | None:
                       "yours stops starting, undo it")}
 
 
+MEMFD_FILTER = "91-arx-memfd.conf"
+
+
+def _systemd_version() -> int:
+    try:
+        r = subprocess.run(["systemctl", "--version"], capture_output=True, text=True, timeout=10)
+        return int((r.stdout.split() or ["0", "0"])[1])
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        return 0
+
+
+def _main_exe(unit: str) -> str:
+    m = re.search(r"path=(\S+)", _show(unit, ("ExecStart",)).get("ExecStart", ""))
+    return m.group(1) if m else ""
+
+
+def filter_proposals(units) -> list[dict]:
+    """Ronda 3 (S6): donde no se puede proponer vm.memfd_noexec (Linux < 6.3, o un runtime de contenedores instalado),
+    un filtro de llamadas al sistema por servicio: `SystemCallFilter=~memfd_create`. Solo para servicios que no son un
+    intérprete (PHP, Python o Java usan memfd a veces) y con el primer arranque comprobado."""
+    from arx.i18n import tr
+    from arx import config
+    if memfd_proposal() is not None or os.path.exists(MEMFD_DROPIN):
+        return []
+    try:
+        with open(MEMFD, encoding="ascii") as f:
+            if f.read().strip() == "2":
+                return []
+    except OSError:
+        pass
+    st = config.read_json(_state_path(), {}) or {}
+    gone = st.get("filters_reverted") or {}
+    out = []
+    for unit in units:
+        exe = os.path.basename(_main_exe(unit))
+        if not exe or INTERPRETERS.match(exe) or SHELLS & {exe} or unit in gone or \
+                os.path.exists(os.path.join(dropin_dir(unit), MEMFD_FILTER)):
+            continue
+        out.append({"id": f"memfd-filter:{unit}", "kind": "posture",
+                    "title": tr("{unit} may not create anonymous memory files (SystemCallFilter=~memfd_create)",
+                                unit=unit),
+                    "why": tr("a program copied into memory (memfd) and run from there escapes Landlock, and this "
+                              "kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container "
+                              "runtime). It only covers this service and only memfd_create: code the intruder maps "
+                              "into memory by other means, or another service, are not covered. If its first start "
+                              "after applying fails, Arx removes it once and tells you")})
+    return out
+
+
 def proposals() -> list[dict]:
     """Una propuesta por servicio expuesto que Arx conoce lo bastante y que aún no está confinado (ni lo estuvo y se
     tuvo que quitar: eso lo decide el operador), y la de memfd."""
@@ -698,6 +755,9 @@ def proposals() -> list[dict]:
     m = memfd_proposal()
     if m and (out or applied()):
         out.append(m)
+    confined = [p.removeprefix("landlock:") for p in applied() if p.startswith("landlock:")]
+    out += filter_proposals(sorted(set(confined) | {p["id"].removeprefix("landlock:") for p in out
+                                                    if p["id"].startswith("landlock:")}))
     return out
 
 
@@ -707,6 +767,7 @@ def applied() -> list[str]:
     except OSError:
         dirs = []
     out = sorted(f"landlock:{d[:-2]}" for d in dirs if os.path.exists(os.path.join(UNITS_DIR, d, DROPIN)))
+    out += sorted(f"memfd-filter:{d[:-2]}" for d in dirs if os.path.exists(os.path.join(UNITS_DIR, d, MEMFD_FILTER)))
     return out + (["landlock-memfd"] if os.path.exists(MEMFD_DROPIN) else [])
 
 
@@ -737,6 +798,8 @@ def apply(pid: str, python: str | None = None) -> str:
     from arx.modules import noexec, response
     if pid == "landlock-memfd":
         return _memfd(True)
+    if pid.startswith("memfd-filter:"):
+        return _filter(pid.removeprefix("memfd-filter:"), True)
     unit = pid.removeprefix("landlock:")
     if not _UNIT_RE.match(unit) or SKIP_UNITS.match(unit):
         return tr("unknown proposal {pid}", pid=pid)
@@ -770,8 +833,9 @@ def apply(pid: str, python: str | None = None) -> str:
     response.record({"kind": "proposal_applied", "detail": tr("Landlock for {unit}", unit=unit),
                      "result": os.path.join(d, DROPIN)})
     return tr("done: {unit} will run confined by Landlock from its next restart (systemctl restart {unit} when it "
-              "suits you, then check it with systemctl status {unit}). If it fails to start, Arx puts it back and "
-              "tells you. Undo with:  arx proposals revert {pid}", unit=unit, pid=pid)
+              "suits you, then check it with systemctl status {unit}). If it fails to start, Arx tells you (and "
+              "removes it by itself only with the kernel's Landlock audit, Linux 6.15+). Undo with:  arx proposals "
+              "revert {pid}", unit=unit, pid=pid)
 
 
 def _remove(unit: str) -> None:
@@ -822,11 +886,95 @@ def _memfd(on: bool) -> str:
     return tr("undone: {key} back to {v}", key="vm.memfd_noexec", v="0")
 
 
+def _filter(unit: str, on: bool, auto: bool = False) -> str:
+    """El drop-in del filtro de memfd_create (ronda 3, S6). Con systemd 247+, la llamada devuelve EPERM en vez de
+    matar el proceso."""
+    from arx import config
+    from arx.i18n import tr
+    from arx.modules import integrity, noexec, response
+    pid = f"memfd-filter:{unit}"
+    path = os.path.join(dropin_dir(unit), MEMFD_FILTER)
+    if not _UNIT_RE.match(unit):
+        return tr("unknown proposal {pid}", pid=pid)
+    st = config.read_json(_state_path(), {}) or {}
+    if on:
+        rule = "~memfd_create:EPERM" if _systemd_version() >= 247 else "~memfd_create"
+        _write(path, f"# Arx: proposal approved by the operator. Undo it with: arx proposals revert {pid}\n"
+                     f"[Service]\nSystemCallFilter={rule}\n", 0o644)
+        r = noexec._systemctl("daemon-reload")
+        if not (r and r.returncode == 0):
+            integrity.retire_own(path)
+            os.unlink(path)
+            return tr("not applied: systemd did not take it. It was left as it was")
+        show = _show(unit, ("InvocationID", "NRestarts"))
+        st.setdefault("filters", {})[unit] = {"at": int(time.time()), "invocation": show.get("InvocationID", ""),
+                                              "nrestarts": _int(show.get("NRestarts"))}
+        st.setdefault("filters_reverted", {}).pop(unit, None)
+        config.write_json(_state_path(), st)
+        response.record({"kind": "proposal_applied", "detail": pid, "result": path})
+        return tr("done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first "
+                  "start fails, Arx removes it and tells you. Undo with:  arx proposals revert {pid}", unit=unit,
+                  pid=pid)
+    if not os.path.exists(path):
+        return tr("proposal {pid} is not applied", pid=pid)
+    integrity.retire_own(path)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    noexec._systemctl("daemon-reload")
+    st.get("filters", {}).pop(unit, None)
+    if auto:
+        st.setdefault("filters_reverted", {})[unit] = int(time.time())
+    config.write_json(_state_path(), st)
+    response.record({"kind": "proposal_reverted", "detail": pid, **({"result": "auto"} if auto else {})})
+    return tr("undone: {pid} (from its next restart)", pid=pid)
+
+
+def filter_sweep(now_mono: float | None = None) -> list[dict]:
+    """El primer arranque tras aplicar el filtro: si falla deprisa, se quita una vez (falla abierto, con aviso); una vez
+    que funcionó PROVEN_AFTER_S, ya no se quita solo."""
+    from arx import config
+    from arx.i18n import tr
+    from arx.modules import noexec
+    st = config.read_json(_state_path(), {}) or {}
+    out = []
+    for unit, mark in list((st.get("filters") or {}).items()):
+        if mark.get("proven"):
+            continue
+        show = _show(unit, ("ActiveState", "SubState", "InvocationID", "NRestarts", "ExecMainStartTimestampMonotonic",
+                            "ExecMainExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"))
+        if not show:
+            continue
+        mono = time.monotonic() if now_mono is None else now_mono
+        if show.get("InvocationID") == mark.get("invocation"):
+            continue   # aún no ha reiniciado: el filtro no está en vigor
+        state, sub = show.get("ActiveState"), show.get("SubState")
+        if state == "active" and sub == "running" and \
+                mono - _int(show.get("ActiveEnterTimestampMonotonic")) / 1e6 >= PROVEN_AFTER_S:
+            mark["proven"] = int(time.time())
+            config.write_json(_state_path(), st)
+            continue
+        ran = (_int(show.get("ExecMainExitTimestampMonotonic")) - _int(show.get("ExecMainStartTimestampMonotonic"))) / 1e6
+        if state == "failed" or (sub == "auto-restart" and 0 <= ran <= REVERT_WINDOW_S):
+            _filter(unit, False, auto=True)
+            noexec._systemctl("reset-failed", unit)
+            noexec._systemctl("restart", unit)
+            out.append({"sev": "med", "kind": "landlock_reverted", "fp_key": f"memfd_filter_reverted|{unit}",
+                        "detail": tr("{unit} did not start with the memfd filter: Arx removed the filter and started "
+                                     "it again (its Landlock confinement stays)", unit=unit),
+                        "why": tr("the service needs memfd_create; the filter is not proposed again for it"),
+                        "target": {"unit": unit}})
+    return out
+
+
 def revert(pid: str) -> str:
     from arx.i18n import tr
     from arx.modules import response
     if pid == "landlock-memfd":
         return _memfd(False)
+    if pid.startswith("memfd-filter:"):
+        return _filter(pid.removeprefix("memfd-filter:"), False)
     unit = pid.removeprefix("landlock:")
     if not _UNIT_RE.match(unit) or not os.path.exists(os.path.join(dropin_dir(unit), DROPIN)):
         return tr("proposal {pid} is not applied", pid=pid)
@@ -846,8 +994,6 @@ def _state_path():
 
 REVERT_WINDOW_S = 120    # un fallo en los primeros 2 min de SU invocación puede ser de Landlock
 PROVEN_AFTER_S = 600     # 10 min en marcha confinado: desde ahí ningún fallo lo quita solo
-_EVIDENCE = re.compile(r"Permission denied|Operation not permitted|EACCES|EPERM", re.I)
-_LL_AUDIT = re.compile(r"(?:type=)?(?:1423|LANDLOCK_ACCESS)\b|landlock.*blockers=|blockers=(?:fs|net)\.", re.I)
 
 
 def _load_marks() -> dict:
@@ -869,17 +1015,77 @@ def _journal(args: list[str]) -> str:
     return r.stdout or ""
 
 
-def landlock_evidence(unit: str, since: float, journal=None) -> bool:
-    """¿Dice el diario que Landlock negó algo a esa unidad desde `since`? Con ABI 7+, los registros de auditoría de
-    Landlock (los escribe el núcleo: un proceso no los falsifica); antes, el aviso del lanzador seguido de un EACCES o
-    EPERM en la salida del servicio."""
-    journal = journal or _journal
-    stamp = f"@{int(since)}"
-    if _LL_AUDIT.search(journal(["_TRANSPORT=audit", "--since", stamp, "-n", "2000"])):
-        return True
-    out = journal(["-u", unit, "--since", stamp, "-n", "400"])
-    i = out.find("confined by Landlock")
-    return i >= 0 and bool(_EVIDENCE.search(out[i:]))
+AUDIT_LOG = "/var/log/audit/audit.log"
+_AUDIT_REC = re.compile(r"type=(\S+)\s+msg=audit\((\d+)(?:\.\d+)?:(\d+)\):\s*(.*)")
+_ACCESS_TYPES = ("LANDLOCK_ACCESS", "1423", "UNKNOWN[1423]")
+_DOMAIN_TYPES = ("LANDLOCK_DOMAIN", "1424", "UNKNOWN[1424]")
+
+
+def audit_records(start: float, end: float, journal=None, log: str = AUDIT_LOG) -> list[tuple[str, str, str]]:
+    """(tipo, serie, cuerpo) de los registros de auditoría del núcleo entre `start` y `end`: los de auditd y los que
+    journald recibe por su transporte de auditoría. Ninguno lo puede escribir un servicio: los tipos 1423/1424 solo los
+    emite el núcleo (un proceso solo puede mandar los de usuario, 1100-1199 y 2100-2999)."""
+    out = []
+    try:
+        size = os.path.getsize(log)
+        with open(log, "rb") as f:
+            f.seek(max(0, size - (8 << 20)))
+            for raw in f.read().decode("utf-8", "replace").splitlines():
+                m = _AUDIT_REC.match(raw)
+                if m and start <= int(m.group(2)) <= end:
+                    out.append((m.group(1), m.group(3), m.group(4)))
+    except OSError:
+        pass
+    journal = journal or _journal_json
+    for e in journal(["_TRANSPORT=audit", "--since", f"@{int(start)}", "--until", f"@{int(end) + 1}", "-n", "5000"]):
+        t = str(e.get("_AUDIT_TYPE_NAME") or e.get("_AUDIT_TYPE") or "")
+        if t:
+            out.append((t, str(e.get("_AUDIT_ID") or ""), str(e.get("MESSAGE") or "")))
+    return out
+
+
+def landlock_evidence(pids, start: float, end: float, abi: int | None = None, records=None) -> bool:
+    """¿Negó Landlock algo a ESA invocación? Ronda 3 (S1): solo cuenta la auditoría del núcleo (ABI 7+, con el lanzador
+    pidiendo LOG_NEW_EXEC_ON), y solo los registros de esos PID (el de la llamada, o el que creó el dominio: el lanzador
+    es el proceso principal) dentro de su ventana. Nunca el diario ni los ficheros de registro del servicio: los escribe
+    él, y un webshell que imprimía «Permission denied» y salía forzaba la reversión. Con ABI < 7: nunca."""
+    abi = available() if abi is None else abi
+    if abi < 7:
+        return False
+    pids = {str(int(p)) for p in pids if _int(p) > 1}
+    if not pids:
+        return False
+    recs = audit_records(start, end) if records is None else records
+    domains, syscall_pid, accesses = set(), {}, []
+    for t, serial, body in recs:
+        if t in _DOMAIN_TYPES and "status=allocated" in body:
+            m, d = re.search(r"\bpid=(\d+)", body), re.search(r"\bdomain=([0-9a-fx]+)", body)
+            if m and d and m.group(1) in pids:
+                domains.add(d.group(1))
+        elif t in ("SYSCALL", "1300"):
+            m = re.search(r"\bpid=(\d+)", body)
+            if m:
+                syscall_pid[serial] = m.group(1)
+        elif t in _ACCESS_TYPES:
+            d = re.search(r"\bdomain=([0-9a-fx]+)", body)
+            accesses.append((serial, d.group(1) if d else None))
+    return any(syscall_pid.get(serial) in pids or (dom and dom in domains) for serial, dom in accesses)
+
+
+def _journal_json(args: list[str]) -> list[dict]:
+    import json
+    try:
+        r = subprocess.run(["journalctl", "--no-pager", "-o", "json", *args], capture_output=True, text=True,
+                           timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for line in (r.stdout or "").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
 
 
 def sweep(now: float | None = None, journal=None) -> list[dict]:
@@ -908,7 +1114,7 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
     dirty = False
     for unit in units:
         mark = st["units"].setdefault(unit, {"at": int(time.time()), "invocation": "", "nrestarts": 0})
-        show = _show(unit, ("ActiveState", "SubState", "Result", "NRestarts", "InvocationID", "ExecMainCode",
+        show = _show(unit, ("ActiveState", "SubState", "Result", "NRestarts", "InvocationID", "ExecMainCode", "ExecMainPID",
                             "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic",
                             "ActiveEnterTimestampMonotonic", "MainPID"))
         if not show:
@@ -930,15 +1136,23 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
                         "why": tr("restart it so the confinement follows the new program:  systemctl restart {unit}",
                                   unit=unit),
                         "target": {"unit": unit}})
-        failing = state == "failed" or sub == "auto-restart" or _int(show.get("NRestarts")) > _int(mark.get("nrestarts"))
+        ran = (_int(show.get("ExecMainExitTimestampMonotonic")) - _int(show.get("ExecMainStartTimestampMonotonic"))) / 1e6
+        quick = 0 <= ran <= REVERT_WINDOW_S
+        restarted = _int(show.get("NRestarts")) > _int(mark.get("nrestarts"))
+        if _int(show.get("NRestarts")) != _int(mark.get("nrestarts")):
+            mark["nrestarts"] = _int(show.get("NRestarts"))   # ronda 3 (O6): cada reinicio se mira una sola vez
+            dirty = True
+        # fallar al arrancar (failed, o reinicios automáticos de vidas cortas); un reinicio tras días funcionando, no
+        failing = state == "failed" or ((sub == "auto-restart" or restarted) and quick)
         if not failing:
             continue
         inv = show.get("InvocationID", "")
-        ran = (_int(show.get("ExecMainExitTimestampMonotonic")) - _int(show.get("ExecMainStartTimestampMonotonic"))) / 1e6
-        quick = 0 <= ran <= REVERT_WINDOW_S
         exited = show.get("ExecMainCode") == "1"
+        abi = available()
+        wall_start = time.time() - (mono - _int(show.get("ExecMainStartTimestampMonotonic")) / 1e6)
         landlock = (not mark.get("proven") and exited and quick and
-                    landlock_evidence(unit, float(mark.get("at") or 0), journal))
+                    landlock_evidence([show.get("ExecMainPID") or show.get("MainPID")], wall_start - 2,
+                                      wall_start + max(ran, 0) + 5, abi, records=journal))
         if not landlock:
             if mark.get("told") != inv:   # una vez por invocación: que lo mire una persona
                 mark["told"] = inv
@@ -948,9 +1162,14 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
                     "detail": tr("{unit}, confined by Landlock, is failing ({state}, {result}), with nothing showing that "
                                  "Landlock caused it: the confinement stays", unit=unit, state=sub or state,
                                  result=show.get("Result") or "?"),
-                    "why": tr("killed by a signal, failing after running fine, or failing without a Landlock denial in "
-                              "its journal: that can also be an intruder trying to get the confinement removed. If it is "
-                              "Landlock:  arx proposals revert landlock:{unit}", unit=unit),
+                    "why": (tr("Arx removes the confinement by itself only with the kernel's Landlock audit for that "
+                               "very process (Linux 6.15+), never with what the service prints: an intruder can print "
+                               "'Permission denied' and exit. If it is Landlock:  arx proposals revert landlock:{unit}",
+                               unit=unit) if abi >= 7 else
+                            tr("this kernel cannot prove that Landlock caused it (its Landlock audit needs Linux "
+                               "6.15+), and what the service prints proves nothing (an intruder can print 'Permission "
+                               "denied' and exit), so Arx never removes it by itself here. Look at journalctl -u {unit}; "
+                               "if it is Landlock:  arx proposals revert landlock:{unit}", unit=unit)),
                     "target": {"unit": unit, "result": show.get("Result"), "substate": sub}})
             continue
         _remove(unit)
@@ -971,6 +1190,10 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
             "target": {"unit": unit}, "fp_key": f"landlock_reverted|{unit}"})
     if dirty:
         config.write_json(_state_path(), st)
+    try:
+        out += filter_sweep()
+    except Exception:  # noqa: BLE001 - el filtro de memfd no deja sin mirar lo demás
+        pass
     return out
 
 

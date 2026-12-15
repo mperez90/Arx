@@ -7400,4 +7400,24 @@ ES = {
         'un túnel SSH suele ser legítimo (autossh a un bastión, un proxy SOCKS): se dice y se aprende, no se para; con otra señal en la historia de esa cuenta, la cuenta se contiene. Si es tuyo: arx accept',
     'an SSH connection with no remote command: it only forwards what its configuration says':
         'una conexión SSH sin orden remota: solo reenvía lo que dice su configuración',
+    "done: {unit} will run confined by Landlock from its next restart (systemctl restart {unit} when it suits you, then check it with systemctl status {unit}). If it fails to start, Arx tells you (and removes it by itself only with the kernel's Landlock audit, Linux 6.15+). Undo with:  arx proposals revert {pid}":
+        'hecho: {unit} correrá confinado por Landlock desde su próximo reinicio (systemctl restart {unit} cuando te venga bien, y compruébalo con systemctl status {unit}). Si no arranca, Arx te avisa (y lo quita por su cuenta solo con la auditoría de Landlock del núcleo, Linux 6.15+). Deshacer:  arx proposals revert {pid}',
+    'undone: {pid} (from its next restart)':
+        'deshecho: {pid} (desde su próximo reinicio)',
+    "Reads are not limited. It takes effect the next time it restarts. If it then fails to start, Arx removes it by itself only with the kernel's Landlock audit for that process (Linux 6.15+); otherwise it tells you and you decide":
+        'Las lecturas no se limitan. Tiene efecto en su próximo reinicio. Si entonces no arranca, Arx lo quita por su cuenta solo con la auditoría de Landlock del núcleo para ese proceso (Linux 6.15+); si no, te avisa y decides tú',
+    'done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first start fails, Arx removes it and tells you. Undo with:  arx proposals revert {pid}':
+        'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla, Arx lo quita y te avisa. Deshacer:  arx proposals revert {pid}',
+    '{unit} may not create anonymous memory files (SystemCallFilter=~memfd_create)':
+        '{unit} no podrá crear ficheros anónimos en memoria (SystemCallFilter=~memfd_create)',
+    'a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails, Arx removes it once and tells you':
+        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla, Arx lo quita una vez y te avisa',
+    '{unit} did not start with the memfd filter: Arx removed the filter and started it again (its Landlock confinement stays)':
+        '{unit} no arrancó con el filtro de memfd: Arx quitó el filtro y lo volvió a arrancar (su confinamiento Landlock se queda)',
+    'the service needs memfd_create; the filter is not proposed again for it':
+        'el servicio necesita memfd_create; el filtro no se le vuelve a proponer',
+    "Arx removes the confinement by itself only with the kernel's Landlock audit for that very process (Linux 6.15+), never with what the service prints: an intruder can print 'Permission denied' and exit. If it is Landlock:  arx proposals revert landlock:{unit}":
+        'Arx quita el confinamiento por su cuenta solo con la auditoría de Landlock del núcleo para ese mismo proceso (Linux 6.15+), nunca por lo que imprime el servicio: un intruso puede imprimir «Permission denied» y salir. Si es Landlock:  arx proposals revert landlock:{unit}',
+    "this kernel cannot prove that Landlock caused it (its Landlock audit needs Linux 6.15+), and what the service prints proves nothing (an intruder can print 'Permission denied' and exit), so Arx never removes it by itself here. Look at journalctl -u {unit}; if it is Landlock:  arx proposals revert landlock:{unit}":
+        'este núcleo no puede probar que lo causó Landlock (su auditoría de Landlock necesita Linux 6.15+), y lo que imprime el servicio no prueba nada (un intruso puede imprimir «Permission denied» y salir), así que aquí Arx nunca lo quita por su cuenta. Mira journalctl -u {unit}; si es Landlock:  arx proposals revert landlock:{unit}',
 }

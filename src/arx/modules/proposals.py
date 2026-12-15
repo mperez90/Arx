@@ -276,7 +276,7 @@ def run(action: str = "list", pid: str | None = None) -> int:
     from arx.modules import hardening, noexec
     if str(pid).startswith("noexec:"):
         msg = noexec.revert(str(pid)) if action == "revert" else noexec.apply(str(pid))
-    elif str(pid).startswith(("landlock:", "landlock-memfd")):   # 0.1.2 · cobertura-red (06-H10)
+    elif str(pid).startswith(("landlock:", "landlock-memfd", "memfd-filter:")):   # 0.1.2 · cobertura-red (06-H10)
         from arx.modules import landlock
         msg = landlock.revert(str(pid)) if action == "revert" else landlock.apply(str(pid))
     elif str(pid).startswith("sysctl:"):
