@@ -828,6 +828,12 @@ def learn_container_exec(items) -> None:
         save(b)
 
 
+# 0.1.2 · cobertura-red: los conjuntos que se aprenden (o se aceptan) de la cobertura de red, contenedores y web
+COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_clients", "ssh_out", "ssh_lateral",
+                "container_risky", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
+                "ssh_tunnels")
+
+
 def accept(key: str, item: str) -> bool:
     """Incorpora a la base un cambio legítimo (p. ej. instalaste nginx → 'tcp 80 all')."""
     with config.locked("baseline"):
@@ -855,7 +861,7 @@ def accept(key: str, item: str) -> bool:
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
-                   "service_logins") and b:
+                   "service_logins", *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False
@@ -913,6 +919,53 @@ def in_maturation(base: dict, now=None) -> bool:
     if meta.get("sealed_immature"):
         return within and not maturity(base)["mature"]
     return within
+
+
+COBRED_LEARN_DAYS = 7
+
+
+def cobred_learning(base: dict, now=None) -> bool:
+    """0.1.2 · cobertura-red (revisión O1): ¿dentro de la ventana de aprendizaje de los conjuntos nuevos (COB_RED_SETS)?
+    Al actualizar un host ya sellado, lo que hacía antes de 0.1.2 (un driver CSI, Traefik con el socket, un backup que
+    pide credenciales a los metadatos) no tenía base: se aprende 7 días desde el primer barrido de 0.1.2
+    (`meta.cobred_since`, con la misma marca monótona que la maduración), como H9 adopta lo que ya había."""
+    meta = base.get("meta") or {}
+    since = _parse(meta.get("cobred_since"))
+    if since is None:
+        return True
+    now = now or datetime.now(timezone.utc)
+    return (_maturation_hwm(now) - since) <= timedelta(days=COBRED_LEARN_DAYS)
+
+
+def close_cobred_window(by: str) -> int:
+    """Cierra ya la ventana de aprendizaje de 0.1.2 (lab de campo, o un operador que no quiere esperar): lo aprendido
+    hasta ahora se lista en el próximo barrido y desde ahí lo nuevo avisa. Lo pide una cuenta (cli)."""
+    from arx.i18n import tr
+    from arx.modules import response
+    with config.locked("baseline"):
+        b = load()
+        if not b:
+            print(tr("No baseline yet: nothing to close."))
+            return 1
+        past = datetime.now(timezone.utc) - timedelta(days=COBRED_LEARN_DAYS + 1)
+        b["meta"]["cobred_since"] = past.isoformat(timespec="seconds")
+        b["meta"].pop("cobred_listed", None)
+        save(b)
+    response.record({"kind": "cobred_window_closed", "detail": tr("learning window of the 0.1.2 coverage closed"),
+                     "by": by})
+    print(tr("✓ The learning window of the 0.1.2 coverage is closed: what it learned is listed in the next sweep, and "
+             "from now on what is new alerts."))
+    return 0
+
+
+def mark_cobred_since() -> None:
+    """La primera vez que corre la cobertura de 0.1.2 con esta base: empieza su ventana de aprendizaje."""
+    with config.locked("baseline"):
+        b = load()
+        if not b or (b.get("meta") or {}).get("cobred_since"):
+            return
+        b["meta"]["cobred_since"] = _now()
+        save(b)
 
 
 def maturity(base: dict) -> dict:

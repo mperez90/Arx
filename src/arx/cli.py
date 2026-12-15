@@ -46,6 +46,17 @@ def cmd_learn(args: argparse.Namespace) -> int:
         return baseline.auto_tick()
     if getattr(args, "cancel", False):  # `arx learn --cancel` a secas también cancela: nunca toma una muestra
         return baseline.auto_cancel()
+    if getattr(args, "close_upgrade_window", False):
+        # 0.1.2 · cobertura-red (ronda 3, lab de campo): cerrar ya la ventana de 7 días. Con una cuenta de Arx siempre,
+        # nunca sin ella (la palabra de antes de las cuentas no basta)
+        from arx import accounts
+        if not accounts.exist():
+            print(tr("This needs an Arx account (create the first one with:  arx account init <name>)."))
+            return 1
+        who = accounts.authorize("decide", "close the 7-day learning window of the 0.1.2 coverage")
+        if not who:
+            return 1
+        return baseline.close_cobred_window(by=who)
     # rc14: sobre una base sellada, aprender absorbe lo que cambió y volver a sellar guarda como buenas las copias de
     # los ficheros críticos de ahora: afloja (decide)
     if not args.status and ((baseline.load() or {}).get("meta") or {}).get("sealed") \
@@ -952,6 +963,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_learn.add_argument("--include-history", action="store_true",
                          help=tr("also learn the SSH accesses of the 30 days before learning started"))
     p_learn.add_argument("--auto-tick", action="store_true", help=argparse.SUPPRESS)  # interno: lo corre el timer
+    p_learn.add_argument("--close-upgrade-window", action="store_true",
+                         help=tr("end now the 7-day learning window of the 0.1.2 coverage (needs an Arx account)"))
     p_guard = sub.add_parser("guard", help=tr("operating mode: watch, detect, respond"))
     p_guard.add_argument("--once", action="store_true", help=tr("a single sweep and exit (cron/tests)"))
     p_guard.add_argument("--interval", type=int, default=30, help=tr("seconds between sweeps"))

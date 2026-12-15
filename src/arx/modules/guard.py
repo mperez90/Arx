@@ -197,6 +197,33 @@ def _package_wrote(path: str) -> bool:
         return False
 
 
+def _package_content(path: str):
+    """Revisión O5: ¿el contenido es el que registró su paquete (de un repositorio firmado) o pip? Sin autoría de auditd
+    (los grupos de 0.1.2), lo que `apt install nginx`, actualizar grub2-common o `pip install -U setuptools` escriben no
+    es una persistencia. True: adoptar; «user»: decirlo en bajo; None: no se sabe.
+    Ronda 3 (S-N4, O-N8): los manifiestos (md5sums, Conffiles del estado de dpkg, RECORD de pip) no están firmados y root
+    los reescribe. Para adoptar en silencio, además, el fichero tiene que haber nacido dentro de una transacción de ese
+    paquete (su ctime, que `touch` no lleva atrás, como en `_package_enabled`). Del RECORD de pip solo se adoptan las
+    plantillas conocidas (distutils-precedence, *-nspkg, __editable__) con su forma; lo demás se dice en bajo."""
+    try:
+        pkg = pkgtx.verified_owner(path)
+        if pkg:
+            ok = provenance.intact(path, pkg)
+            if ok is None and pkgdb.backend() != "rpm":
+                ok = provenance.conffile_intact(path, pkg)
+            if ok is not True:
+                return None
+            return True if pkgtx.transaction(pkg, os.lstat(path).st_ctime) is not None else "user"
+        if path.endswith((".pth", "sitecustomize.py", "usercustomize.py")):
+            got = integrity.pip_recorded(path)
+            if got == "root" and integrity.pip_template(path):
+                return True
+            return "user" if got else None
+    except Exception:  # noqa: BLE001 - ante cualquier duda, no
+        return None
+    return None
+
+
 _INSTALL_DIRS = {".wants": "wantedby", ".requires": "requiredby", ".upholds": "upheldby"}
 
 
@@ -377,7 +404,8 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     own, skip = _own_artifacts()
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
-                                   package_wrote=_package_wrote, package_enabled=_package_enabled)
+                                   package_wrote=_package_wrote, package_enabled=_package_enabled,
+                                   package_content=_package_content)
     _quietly(lambda: _await_authors(found, files), None)
     if adopt:
         baseline.adopt_integrity_files(adopt)
@@ -927,6 +955,12 @@ def _outbound_sweeps(sets: dict | None = None) -> list[dict]:
     return [f for f in netnew.sweeps() if f.get("item") not in known]
 
 
+def _coverage_012(base: dict, sets: dict) -> list[dict]:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H2…H12): lo de netcover y el confinamiento Landlock que no arrancó."""
+    from arx.modules import landlock, netcover
+    return netcover.sweep(base, sets) + _quietly(landlock.sweep, [])
+
+
 def _rootcheck(sets: dict) -> list[dict]:
     """rc9: lo que toca en este barrido (ligero siempre, medio cada 5 min, profundo al azar); lo aceptado no vuelve."""
     from arx.modules import rootcheck
@@ -1029,8 +1063,14 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
     out += _quietly(lambda: _rootcheck(sets), [])                # rc9: rootkits por vista cruzada
     out += _quietly(lambda: modguard.sweep(config.load_config()), [])   # rc10: solo módulos firmados, rechazos
+    ssh_learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base) or \
+        baseline.cobred_learning(base)
     out += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or (),   # W3: criptomineros, y
-                                                  services=sets.get("services") or ()), [])  # herramientas de intruso
+                                                  services=sets.get("services") or (),  # herramientas de intruso
+                                                  ssh_known=sets.get("ssh_tunnels") or (),   # 0.1.2 (revisión O12)
+                                                  ssh_learning=ssh_learning), [])
+    from arx.modules import netcover
+    _quietly(lambda: netcover._learn("ssh_tunnels", sensors.take_ssh_learn()), None)
     out += _quietly(lambda: _container_drift(sets), [])          # W2: ejecutar en un contenedor lo que no traía su imagen
     out += _quietly(lambda: _container_exec(base, snap), [])     # W2: lo que sí traía, aprendido por imagen
     out += _quietly(lambda: webroots.scan(), [])                 # W3: scripts nuevos del servidor web en su raíz
@@ -1042,6 +1082,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
     out += _quietly(lambda: _outbound_sweeps(sets), [])           # rc9: una cuenta que explora la red desde dentro
+    out += _quietly(lambda: _coverage_012(base, sets), [])       # 0.1.2 · cobertura-red: IMDS, latidos, DNS, contenedores, web, SSH
     ransomware.set_known(sets.get("bulk_writers") or ())
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
@@ -2450,6 +2491,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import netnew   # W4: cada destino nuevo despierta el barrido (reverse shells, C2)
         print(tr("  new outbound connections: {mode}", mode=tr("seen as they open (NFLOG)")
                  if _quietly(lambda: netnew.start(_wakeup), False) else tr("each sweep")))
+        from arx.modules import netcover   # 0.1.2 · cobertura-red: metadatos, DNS de todas las cuentas, latidos, web
+        print(tr("  cloud metadata, DNS tunnels, beacons, web writes: {mode}",
+                 mode=_quietly(lambda: netcover.start(_wakeup), tr("not available here"))))
         from arx.modules import auditwake   # W12: SUID/SGID, ptrace y lecturas negadas, cuando auditd las escribe
         print(tr("  auditd (SUID/SGID, ptrace, denied reads): {mode}", mode=tr("seen as auditd writes them")
                  if _quietly(lambda: auditwake.start(_wakeup), False) else tr("each sweep")))

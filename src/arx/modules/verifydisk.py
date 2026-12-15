@@ -38,8 +38,20 @@ PERSIST_GLOBS = ("/etc/cron.d/*", "/etc/cron.hourly/*", "/etc/cron.daily/*", "/e
                  "/etc/systemd/system/*.socket", "/etc/systemd/system/*.path", "/usr/lib/systemd/system/*.service",
                  "/usr/lib/systemd/system/*.timer", "/etc/profile.d/*", "/etc/udev/rules.d/*",
                  "/usr/lib/udev/rules.d/*", "/etc/modules-load.d/*", "/etc/modprobe.d/*", "/etc/sudoers.d/*",
-                 "/etc/ld.so.conf.d/*", "/etc/update-motd.d/*", "/etc/init.d/*")
-ALWAYS = ("/etc/ld.so.preload", "/etc/rc.local", "/etc/crontab", "/etc/environment")
+                 "/etc/ld.so.conf.d/*", "/etc/update-motd.d/*", "/etc/init.d/*",
+                 # 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9): lo que corre solo y ningún paquete trajo
+                 "/etc/logrotate.d/*", "/etc/NetworkManager/dispatcher.d/*", "/etc/dhcp/dhclient-enter-hooks.d/*",
+                 "/etc/dhcp/dhclient-exit-hooks.d/*", "/etc/dhcp/dhclient.d/*", "/etc/network/if-up.d/*",
+                 "/etc/network/if-pre-up.d/*", "/etc/polkit-1/rules.d/*", "/etc/grub.d/*", "/etc/default/grub.d/*",
+                 # revisión O5 y S12: las reglas de polkit de los paquetes (solo aquí), ppp, interfaces.d, environment.d
+                 "/usr/share/polkit-1/rules.d/*", "/etc/ppp/ip-up.d/*", "/etc/ppp/ip-down.d/*",
+                 "/etc/network/interfaces.d/*", "/etc/environment.d/*")
+ALWAYS = ("/etc/ld.so.preload", "/etc/rc.local", "/etc/crontab", "/etc/environment", "/etc/ssh/sshrc",
+          "/etc/security/pam_env.conf", "/etc/gitconfig")
+# 0.1.2 · cobertura-red (06-H9): ficheros de cada cuenta que ejecutan algo solos, y los de arranque de Python
+HOME_PERSIST = (".ssh/rc", ".pam_environment", ".gitconfig", ".config/git/config")
+PY_SITE_PARENTS = ("/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/lib64")
+_GIT_HOOKS = (b"hookspath", b"fsmonitor", b"sshcommand")
 SUID_ROOTS = ("/usr", "/opt", "/home", "/tmp", "/var/tmp", "/root", "/srv", "/etc")
 MANIFEST_DIRS = ("/usr/bin", "/usr/sbin", "/usr/lib/systemd/systemd", "/etc/ld.so.preload", "/etc/pam.d",
                  "/etc/ssh/sshd_config", "/etc/sudoers", "/etc/passwd", "/etc/shadow", "/etc/group",
@@ -387,6 +399,24 @@ def persistence(disk: Disk, owned: set[str]) -> dict:
         for ud in (f"{h}/.config/systemd/user",):
             for p in disk.glob(f"{ud}/*.service") + disk.glob(f"{ud}/*.timer"):
                 out["unowned"].append(p)
+        for rel in HOME_PERSIST:   # 0.1.2 · cobertura-red (06-H9)
+            path = f"{h}/{rel}"
+            if disk.stat(path) is None:
+                continue
+            if rel.endswith(("gitconfig", "git/config")):
+                data = (disk.read(path, 65536) or b"").lower()
+                if not any(k in data for k in _GIT_HOOKS):
+                    continue   # un .gitconfig sin hooks ni fsmonitor no ejecuta nada
+            out["unowned"].append(path)
+        for d in disk.glob(f"{h}/.local/lib/python3*"):
+            out["unowned"] += [p for p in disk.glob(f"{d}/site-packages/*.pth")]
+    for parent in PY_SITE_PARENTS:   # 0.1.2 · cobertura-red (06-H9): .pth y sitecustomize que no son de un paquete
+        for d in disk.glob(f"{parent}/python3*"):
+            for sub in ("site-packages", "dist-packages"):
+                for p in disk.glob(f"{d}/{sub}/*.pth") + disk.glob(f"{d}/{sub}/sitecustomize.py") + \
+                        disk.glob(f"{d}/{sub}/usercustomize.py"):
+                    if not mine(p):
+                        out["unowned"].append(p)
     for mroot in roots(("/usr/lib/modules", "/lib/modules")):
         for path, ino in disk.walk(mroot):
             if stat.S_ISREG(ino["mode"]) and path.endswith((".ko", ".ko.xz", ".ko.zst", ".ko.gz")) and not mine(path):

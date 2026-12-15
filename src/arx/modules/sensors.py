@@ -47,7 +47,12 @@ CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   #
              "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron",
              # persistencias fuera de systemd y cron; en /root, ficheros sueltos (no el historial de la shell)
              "/etc/rc.local", "/etc/profile", "/etc/profile.d", "/etc/bash.bashrc", "/etc/environment",
-             "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/root/.bashrc", "/root/.profile", "/root/.bash_profile"]
+             "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/root/.bashrc", "/root/.profile", "/root/.bash_profile",
+             # 0.1.2 · cobertura-red (revisión O5): los grupos nuevos, para que lo que escribe dpkg se adopte
+             "/etc/logrotate.conf", "/etc/logrotate.d", "/etc/default/grub", "/etc/default/grub.d", "/etc/grub.d",
+             "/etc/kernel/cmdline", "/etc/polkit-1/rules.d", "/etc/NetworkManager/dispatcher.d", "/etc/dhcp",
+             "/etc/network", "/etc/ppp", "/etc/networkd-dispatcher", "/etc/security/pam_env.conf",
+             "/etc/environment.d", "/etc/ssh/sshrc", "/etc/gitconfig", "/etc/fstab"]
 WRITERS_STATE = "cfg-writers.json"
 WRITERS_PER_PATH = 8
 WRITERS_PATHS = 2000
@@ -1229,6 +1234,8 @@ def _container_scan_now(proc_root: str) -> list[dict]:
         return []
     alive, out = set(), []
     flags: dict[str, set] = {"rootless": set(), "undecided": set()}
+    outside: list[tuple] = []   # (pid, padre, inicio, exe) de lo que no está en ningún contenedor (revisión S10)
+    pid_box: dict[int, dict] = {}
     for name in entries:
         if not name.isdigit():
             continue
@@ -1252,8 +1259,11 @@ def _container_scan_now(proc_root: str) -> list[dict]:
                     drift = True if volume else drift
                 _drift_seen[key] = (box, image, drift, upper, volume)
         hit = _drift_seen.get(key)
+        if not hit:
+            outside.append((int(name), parent, start, exe))
         if hit:
             box, image, drift, upper, volume = hit
+            pid_box[int(name)] = {"box": box, "image": image}
             if box.get("rootless"):
                 flags["rootless"].add(image)
             if drift is None:
@@ -1267,7 +1277,82 @@ def _container_scan_now(proc_root: str) -> list[dict]:
     for key in set(_drift_seen) - alive:
         _drift_seen.pop(key, None)
     _image_flags.update(flags)
+    # S10: tras `setns` al host, escribir el propio pid en el cgroup.procs de una unidad del host antes del exec dejaba
+    # el proceso fuera de todo contenedor. Su padre sigue dentro: un proceso fuera de los contenedores cuyo padre está
+    # en uno ha salido de él (nada legítimo lo hace: `docker exec` entra, no sale)
+    moved = [{"pid": pid, "exe": exe, "box": pid_box[parent]["box"], "image": pid_box[parent]["image"],
+              "start": start, "parent": parent}
+             for pid, parent, start, exe in outside if parent in pid_box]
+    # ronda 3 (S10): con un doble fork o setsid el padre pasa a ser el shim o systemd y lo de arriba no lo ve. Un proceso
+    # fuera de todo cgroup de contenedor que comparte un espacio de nombres PROPIO de un contenedor (no el del host:
+    # montajes, pids, red, uts, ipc o cgroup) es de ese contenedor y ha salido de él. Con todos los del host (un
+    # contenedor privilegiado con pid, red, ipc y uts del host que además entró en los montajes del host), no se ve.
+    seen = {m["pid"] for m in moved}
+    owners = _container_namespaces(proc_root, pid_box)
+    for pid, parent, start, exe in outside:
+        if pid in seen or not owners or not _adopted_parent(proc_root, parent):
+            continue   # un administrador que entra con nsenter desde su sesión, o un plugin CNI: su padre es del host
+        key = (pid, start, exe)
+        if key not in _ns_seen:
+            _ns_seen[key] = next((owners[ns] for ns in _namespaces(proc_root, pid) if ns in owners), None)
+        hit = _ns_seen.get(key)
+        if hit:
+            moved.append({"pid": pid, "exe": exe, "box": hit["box"], "image": hit["image"], "start": start,
+                          "parent": parent, "by": "namespace"})
+    for key in set(_ns_seen) - alive:
+        _ns_seen.pop(key, None)
+    _moved[:] = moved[:64]
     return out
+
+
+_moved: list[dict] = []
+_ns_seen: dict = {}
+_NS_KINDS = ("mnt", "pid", "net", "uts", "ipc", "cgroup")
+
+
+_SUBREAPERS = re.compile(r"^(?:containerd-shim[\w-]*|conmon|runc|crun|youki|docker-containerd-shim|tini|catatonit)$")
+
+
+def _adopted_parent(proc_root: str, parent) -> bool:
+    """¿Su padre es quien adopta a los huérfanos (systemd, o el shim del runtime, que es subreaper)? Lo que sale de un
+    contenedor con doble fork o setsid acaba ahí; lo que entra desde el host tiene por padre una sesión o un servicio."""
+    if parent in (None, 0, 1):
+        return parent == 1
+    try:
+        return bool(_SUBREAPERS.match(os.path.basename(os.readlink(f"{proc_root}/{parent}/exe"))))
+    except OSError:
+        return False
+
+
+def _namespaces(proc_root: str, pid) -> list[str]:
+    out = []
+    for kind in _NS_KINDS:
+        try:
+            out.append(os.readlink(f"{proc_root}/{pid}/ns/{kind}"))
+        except OSError:
+            continue
+    return out
+
+
+def _container_namespaces(proc_root: str, pid_box: dict) -> dict:
+    """{espacio de nombres: contenedor} de los espacios propios de cada contenedor (los que no son del host)."""
+    host = set(_namespaces(proc_root, 1))
+    out, done = {}, set()
+    for pid, info in pid_box.items():
+        cid = str(info["box"].get("id"))
+        if cid in done:
+            continue
+        done.add(cid)
+        for ns in _namespaces(proc_root, pid):
+            if ns not in host:
+                out.setdefault(ns, info)
+    return out
+
+
+def moved_out_of_containers(proc_root: str = "/proc") -> list[dict]:
+    """Los procesos que salieron del cgroup de su contenedor (del último recorrido de container_processes)."""
+    container_processes(proc_root)
+    return list(_moved)
 
 
 def _ns_pid(proc_root: str, name: str) -> int | None:
@@ -1287,6 +1372,17 @@ def _read_text(path: str) -> str:
             return fh.read(65536)
     except OSError:
         return ""
+
+
+def _escalate_drift(sev: str, box: dict, volume: str | None = None) -> str:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H3): un programa soltado en un contenedor privilegiado, con el socket del
+    runtime o con el disco del host dentro es un paso del escape: crítico (con --enforce, el contenedor se congela).
+    Revisión O3: lo que corre desde un volumen no sube (el workspace de un runner de CI)."""
+    from arx.modules import ctrescape
+    try:
+        return ctrescape.escalate(sev, box, volume)
+    except Exception:  # noqa: BLE001
+        return sev
 
 
 def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> list[dict]:
@@ -1314,6 +1410,7 @@ def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> li
                "crit" if exe.startswith(_DRIFT_TMP) or _MINER_NAMES.match(os.path.basename(exe)) else
                "med" if g.get("volume") else "high")
         box = g["box"]
+        sev = _escalate_drift(sev, box, g.get("volume"))   # 0.1.2 · cobertura-red (06-H3, revisión O3)
         who = ", ".join(map(str, sorted(g["pids"]))) or tr("{v}, already ended", v=", ".join(map(str, g["ended"])))
         out.append({
             "sev": sev, "kind": "container_drift",
@@ -2746,7 +2843,62 @@ def _verified_exe(exe: str, now: float) -> bool:
     return ok
 
 
-def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), services=()) -> list[dict]:
+_SSH_BINARIES = ("/usr/bin/ssh", "/bin/ssh", "/usr/local/bin/ssh", "/usr/bin/dbclient", "/usr/sbin/dbclient")
+_ssh_ids: dict = {}
+
+
+def ssh_identity(exe: str) -> str | None:
+    """Revisión S13: «ssh» o «dbclient» si el fichero ES el cliente del sistema aunque se llame de otra forma (el mismo
+    inodo, o el mismo contenido: una copia en /tmp/.k), por su identidad y no por su nombre. En caché."""
+    base = os.path.basename(exe or "")
+    if base in ("ssh", "autossh", "dbclient"):
+        return base
+    try:
+        st = os.stat(exe)
+    except OSError:
+        return None
+    key = (exe, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key in _ssh_ids:
+        return _ssh_ids[key]
+    found = None
+    for ref in _SSH_BINARIES:
+        try:
+            rs = os.stat(ref)
+        except OSError:
+            continue
+        if (rs.st_dev, rs.st_ino) == (st.st_dev, st.st_ino) or \
+                (rs.st_size == st.st_size and _sha256_file(ref) == _sha256_file(exe)):
+            found = "dbclient" if ref.endswith("dbclient") else "ssh"
+            break
+    if len(_ssh_ids) > 512:
+        _ssh_ids.clear()
+    _ssh_ids[key] = found
+    return found
+
+
+def _sha256_file(path: str) -> str | None:
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+_ssh_learn: list[str] = []
+
+
+def take_ssh_learn() -> list[str]:
+    out = sorted(set(_ssh_learn))
+    _ssh_learn.clear()
+    return out
+
+
+def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), services=(), ssh_known=(),
+                  ssh_learning: bool = False) -> list[dict]:
     """`known`: programas que alguien aceptó como CPU alta normal (`cpu_heavy`). Solo la CPU (sin nombre ni línea de
     órdenes de minero) es una sospecha: se avisa (med, Tier 0) y se puede aceptar; nunca se suspende por ella sola
     (revisión de la fase 1: un servicio en Go o Java de /opt, un ffmpeg estático o una compilación cargada).
@@ -2754,7 +2906,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     En la misma lectura (una vez en la vida de cada proceso), las herramientas de intruso (ttp.py): túneles, escáneres,
     fuerza bruta, kits de escalada, robo de credenciales, implantes y borrado de huellas. `services`: las unidades de
     la base (un túnel que el administrador ya tenía como servicio al sellar es suyo)."""
-    from arx.modules import response, ttp
+    from arx.modules import response
     known = set(known or ())
     tools: dict[str, dict] = {}
     now = time.monotonic() if now is None else now
@@ -2809,8 +2961,10 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
-            elif (tool := ttp.classify(exe, argv)) and not response._is_own_process(pid):
+            elif (tool := _classify_tool(pid, exe, argv, proc_root)) and not response._is_own_process(pid):
                 seen["tool"] = _tool_context(pid, tool, services, proc_root)
+            if _ssh_like(exe, argv) and ssh_identity(exe):   # S13: el puerto real del SSH de esta cuenta
+                _note_ssh_port(pid, argv, proc_root)
             if seen["marked"] and not response._is_own_process(pid):  # lo inequívoco, en el mismo barrido
                 hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": 0.0})["pids"].append(pid)
             if seen.get("tool"):
@@ -2852,9 +3006,28 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                        **({"heuristic": True} if h.get("heuristic") else {"rule": "miner"})},   # 02-H3: su prueba
             "fp_key": f"cryptominer|{exe}",
             **({"set": "cpu_heavy", "item": exe} if h.get("heuristic") else {})})
+    ssh_known = set(ssh_known or ())
     for exe, t in sorted(tools.items()):
         if t.get("skip"):
             continue
+        ssh_item = None
+        if t.get("ssh"):
+            # revisión O12: autossh -NR o ssh -ND de una cuenta (o de una unidad nueva con su usuario) son a menudo
+            # legítimos: se avisa y se aprende por cuenta y destino, sin suspender; la historia de la cuenta decide
+            ssh_item = f"{t.get('user') or '?'}|{t.get('unit') or '-'}|{t['ssh']}"
+            if ssh_item in ssh_known:
+                continue
+            from arx.modules import intrusion
+            # ronda 3 (S-N3): un ssh -R desde una cuenta de persona no se aprende en silencio, ni aprendiendo; verificación
+            # final (N3): tampoco desde una cuenta de servicio (un webshell de www-data con ssh -fNR)
+            loud = t.get("reverse") and t.get("user") and intrusion.privilege(t["user"]) in ("user", "service")
+            if ssh_learning and not loud:
+                _ssh_learn.append(ssh_item)
+                continue
+            t = {**t, "alert_reason": t.get("alert_reason") or
+                 tr("an SSH tunnel is often a legitimate one (autossh to a bastion, a SOCKS proxy): it is said and "
+                    "learned, not stopped; with another signal in that account's story, the account is contained. "
+                    "If it is yours: arx accept")}
         pids = sorted(t["pids"])
         births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
         out.append({
@@ -2869,8 +3042,136 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                        **({"births": births} if births else {}),
                        **({"unit": t["unit"]} if t.get("unit") else {}),
                        **({"alert_only": True, "alert_reason": t["alert_reason"]} if t.get("alert_reason") else {})},
-            "fp_key": f"attack_tool|{t['category']}|{exe}"})
+            "fp_key": f"attack_tool|{t['category']}|{exe}",
+            **({"set": "ssh_tunnels", "item": ssh_item} if ssh_item else {})})
     return out
+
+
+def _classify_tool(pid: int, exe: str, argv: list, proc_root: str = "/proc") -> dict | None:
+    """ttp.classify con lo que solo sabe el host (ronda 3, S13): el programa de verdad tras el cargador ELF, la identidad
+    del fichero de ssh, una copia retocada que se sigue llamando «ssh» (argv[0] o comm) con -N y un reenvío, y el
+    ~/.ssh/config de esa cuenta (RemoteForward, SessionType none) para el destino al que va."""
+    from arx.modules import ttp
+    real, args = ttp.real_program(exe, argv)
+    ident = ssh_identity(real) if _ssh_like(real, args) else None
+    if ident is None and _ssh_like(real, args):
+        comm = _read_text(f"{proc_root}/{pid}/comm").strip()
+        flags, valued = ttp._ssh_options([str(a) for a in args])
+        if (os.path.basename(str(args[0] if args else "")) == "ssh" or comm == "ssh") and "N" in flags and \
+                any(v[0] in "RLDw" for v in valued):
+            ident = "ssh"   # el límite: una copia retocada que además cambia de nombre y de comm no se reconoce
+    if ident in ("ssh", "autossh"):
+        extra = _ssh_config_opts(pid, args, proc_root)
+        if extra:
+            args = [args[0], *[x for o in extra for x in ("-o", o)], *args[1:]]
+    return ttp.classify(real, args, ssh_as=ident)
+
+
+_FWD_KEYS = re.compile(r"^\s*(RemoteForward|DynamicForward|LocalForward|Tunnel|SessionType|RequestTTY)\s*[= ]\s*(.+?)\s*$",
+                       re.I)
+
+
+def _ssh_config_opts(pid: int, args: list, proc_root: str = "/proc", home: str | None = None) -> list[str]:
+    """Las opciones de reenvío del ~/.ssh/config (y /etc/ssh/ssh_config) de la cuenta de ese proceso para su destino,
+    como si fueran «-o». Ronda 3 (S13): `ssh host` con RemoteForward y SessionType none en el config no era un túnel."""
+    import pwd
+
+    from arx.modules import ttp
+    _f, valued, host = ttp._ssh_options([str(a) for a in args], want_host=True)
+    if not host:
+        return []
+    host = host.rsplit("@", 1)[-1]
+    if home is None:
+        try:
+            home = pwd.getpwuid(int(_proc_uid_str(pid, proc_root))).pw_dir
+        except (KeyError, ValueError):
+            home = None
+    # verificación final (S13): con `-F fichero`, ssh lee SOLO ese fichero (ni ~/.ssh/config ni /etc/ssh/ssh_config)
+    forced = next((v[2:].strip() for v in valued if v[0] == "F"), None)
+    if forced and forced != "none":
+        base = forced if forced.startswith("/") else os.path.join(_cwd_of(pid, proc_root) or "/", forced)
+        files = [(base, os.path.dirname(base))]
+    else:
+        files = ([(f"{home}/.ssh/config", f"{home}/.ssh")] if home else []) + [("/etc/ssh/ssh_config", "/etc/ssh")]
+    out: list[str] = []
+    for path, inc_dir in files:
+        _ssh_conf_walk(path, inc_dir, host, out, depth=0)
+    return out[:16]
+
+
+def _cwd_of(pid: int, proc_root: str = "/proc") -> str | None:
+    try:
+        return os.readlink(f"{proc_root}/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def _ssh_conf_walk(path: str, inc_dir: str, host: str, out: list, depth: int, active: bool = True) -> bool:
+    """Lee un fichero de configuración de ssh: Host, `Match all` / `Match host`, e `Include` (relativo al directorio de
+    ese nivel, como ssh), hasta 4 niveles. Devuelve si el bloque activo sigue activo al terminar."""
+    import fnmatch
+    import glob
+    if depth > 4 or len(out) >= 16:
+        return active
+    try:
+        st = os.lstat(path)
+        if not os.path.isfile(path) or os.path.islink(path) or st.st_size > (1 << 20):
+            return active
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+            lines = f.read(1 << 20).splitlines()
+    except OSError:
+        return active
+
+    def matches(pats) -> bool:
+        return any(fnmatch.fnmatch(host, p) for p in pats if not p.startswith("!")) and \
+            not any(fnmatch.fnmatch(host, p[1:]) for p in pats if p.startswith("!"))
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.replace("=", " ", 1).split()
+        word = parts[0].lower()
+        if word == "host":
+            active = matches(parts[1:])
+        elif word == "match":
+            toks = [t.lower() for t in parts[1:]]
+            if "all" in toks:
+                active = True
+            elif toks[:1] in (["host"], ["originalhost"]) and len(parts) > 2:
+                active = matches(parts[2].split(","))
+            else:
+                active = False   # exec, user, localuser…: condiciones que aquí no se evalúan
+        elif word == "include" and active:
+            for pat in parts[1:]:
+                pat = os.path.expanduser(pat) if pat.startswith("~") else pat
+                for inc in sorted(glob.glob(pat if pat.startswith("/") else os.path.join(inc_dir, pat)))[:16]:
+                    _ssh_conf_walk(inc, inc_dir, host, out, depth + 1, active)
+        elif active:
+            m = _FWD_KEYS.match(s)
+            if m:
+                out.append(f"{m.group(1)}={m.group(2)}")
+    return active
+
+
+def _ssh_like(exe: str, argv: list) -> bool:
+    """¿Merece mirar si es el cliente SSH? Por nombre, o un ejecutable con opciones de ssh (barato: sin leer el fichero)."""
+    base = os.path.basename(exe or "")
+    if base in ("ssh", "autossh", "dbclient"):
+        return True
+    return any(str(a)[:2] in ("-R", "-D", "-L", "-N", "-f", "-p", "-o", "-w") for a in argv[1:8]) or \
+        os.path.basename(str(argv[0] if argv else "")) == "ssh"
+
+
+def _note_ssh_port(pid: int, argv: list, proc_root: str = "/proc") -> None:
+    from arx.modules import netnew, ttp
+    try:
+        uid = int(_proc_uid_str(pid, proc_root))
+    except ValueError:
+        return
+    _host, port = ttp.ssh_target([str(a) for a in argv])
+    if port:
+        netnew.note_ssh_port(uid, port)
 
 
 def _tool_context(pid: int, tool: dict, services, proc_root: str = "/proc") -> dict:
@@ -2958,6 +3259,10 @@ def _loopback(ip: str) -> bool:
 
 _INTERNAL_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
                   "fc00::/7", "fe80::/10")
+# 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2): el servicio de metadatos de la nube está en una dirección de enlace
+# local, pero NO es una máquina vecina: entrega las credenciales de la máquina. Hablar con él no se rebaja como «interno».
+_METADATA_ADDRS = frozenset({"169.254.169.254", "169.254.170.2", "169.254.170.23", "100.100.100.200", "192.0.0.192",
+                             "169.254.0.23", "fd00:ec2::254", "fd00:ec2::23"})
 
 
 def _private(ip: str) -> bool:
@@ -2966,6 +3271,8 @@ def _private(ip: str) -> bool:
     try:
         a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
     except ValueError:
+        return False
+    if str(a) in _METADATA_ADDRS:
         return False
     return any(a in ipaddress.ip_network(n) for n in _INTERNAL_NETS if ipaddress.ip_network(n).version == a.version)
 

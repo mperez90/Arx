@@ -35,6 +35,7 @@ Role: {role}. {role_text}
 How to read the facts:
 - target_kind: "origin" = the address a confirmed intrusion logged in from; "c2" = an address that a process of the \
 intrusion contacted (command and control); "repeat" = an address that kept failing logins here.
+- target_kind "beacon" (0.1.2): several unrelated servers saw a process of theirs call that address at a fixed rhythm (beacon: port, period_s, beats, tests passed; reporters: how many servers report it). That is weak on its own: monitoring agents, updaters and SaaS clients beat too. this_server.beats_to_it_too means this server sees the same rhythm; established logins or blocks from that address here are other evidence. Answer "confirm" only if the rhythm and the reporters fit an implant calling home and nothing suggests a common service; otherwise "insufficient".
 - timeline: one entry per kind of event, in order: "code", "n" (how many distinct events) and "dt" (seconds from the \
 start of the story, the intruder's first access when there is one). Codes: access (a login into the account), exec \
 (a new program run in that session), persist (cron, services, login scripts), privesc, evasion, discovery, impact, \

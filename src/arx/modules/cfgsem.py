@@ -497,7 +497,9 @@ def lines(text: str, sudoers: bool = False) -> Parsed:
 
 # ── clasificación ────────────────────────────────────────────────────────────
 _RUNS_COMMANDS = {"cron", "cron_spool", "at_jobs", "anacron", "rc_local", "rc_local_rhel", "shell_init",
-                  "shell_init_rhel", "user_shell_init", "motd", "systemd", "systemd_user"}
+                  "shell_init_rhel", "user_shell_init", "motd", "systemd", "systemd_user",
+                  # 0.1.2 · cobertura-red (06-H9)
+                  "sshrc", "logrotate", "net_hooks"}
 _ANALYZERS = {
     "apt_sources": apt_sources, "apt_conf": apt_conf, "systemd": systemd_unit,
     "authorized_keys_root": authorized_keys, "authorized_keys_users": authorized_keys, "ssh_ca": authorized_keys,
@@ -511,6 +513,9 @@ _ANALYZERS = {
     "shell_init_rhel": lines,
     # W12
     "audit_conf": lines,
+    # 0.1.2 · cobertura-red (06-H9)
+    "sshrc": lines, "python_startup": lines, "logrotate": lines, "net_hooks": lines, "pam_env": lines,
+    "polkit": lines, "fstab": lines, "gitconfig": lines, "net_ifupdown": lines,
 }
 
 # auditd: lo que lo deja ciego (una regla «never», borrar o apagar, el registro a otra parte o sin escribir) o lo que
@@ -564,12 +569,234 @@ def _pam_risk(line: str) -> str:
     return "med"
 
 
+# ── 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9) ────────────────────────────
+# El arranque: grub.cfg lo regenera update-grub con cada kernel nuevo. Con las versiones de los kernels normalizadas
+# (vmlinuz-6.8.0-51-generic → vmlinuz-*), una actualización no cambia el significado; lo que sí, una opción nueva en la
+# línea del kernel. /proc/cmdline es la del arranque actual: cambia al reiniciar con otra.
+_KVER = re.compile(r"\b\d+\.\d+(?:\.\d+)*(?:-[\w.+~]+)?\b")
+_UUID = re.compile(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", re.I)
+_BOOT_DANGER = re.compile(r"(?:^|\s)(?:init|rdinit)=|(?:^|\s)lsm=(?![^\s]*landlock)|"
+                          r"(?:^|\s)(?:apparmor=0|selinux=0|enforcing=0|security=none|module\.sig_enforce=0|lockdown=none|"
+                          r"audit=0|ima_appraise=off|ima=off|systemd\.unit=emergency(?:\.target)?|single|rd\.break|"
+                          r"nokaslr|mitigations=off|"
+                          # revisión S12: una shell de root en tty9 sin contraseña, y otro LSM en lugar del de siempre
+                          r"systemd\.debug_shell(?:=\S+)?|security=(?!apparmor\b|selinux\b)\S+)(?=[\s\"']|$)", re.I)
+
+
+@_safe
+def boot_lines(text: str) -> Parsed:
+    out = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        out.append(_UUID.sub("<uuid>", _KVER.sub("<ver>", " ".join(line.split()))))
+    return Parsed(True, tuple(sorted(set(out))))
+
+
+_LOGROTATE_SCRIPTS = ("postrotate", "prerotate", "firstaction", "lastaction", "preremove")
+
+
+@_safe
+def logrotate_lines(text: str) -> Parsed:
+    """Las líneas de logrotate, con las de sus scripts (postrotate … endscript) marcadas «run: …»: esas corren como root
+    en cada rotación; una ruta de registro o una opción, no."""
+    out, in_script = [], False
+    for raw in text.splitlines():
+        line = " ".join(raw.strip().split())
+        if not line or line.startswith("#"):
+            continue
+        word = line.split()[0].lower()
+        if in_script:
+            if word == "endscript":
+                in_script = False
+                continue
+            out.append(f"run: {line}")
+            continue
+        if word in _LOGROTATE_SCRIPTS:
+            in_script = True
+            rest = line[len(word):].strip()
+            if rest:
+                out.append(f"run: {rest}")
+            continue
+        out.append(line)
+    return Parsed(True, tuple(out))
+
+
+_PY_DANGER = re.compile(r"\b(?:exec|eval|compile|__import__|subprocess|os\.system|os\.popen|socket|urllib|"
+                        r"http\.client|base64|marshal|zlib|ctypes|pty)\b")
+_ENV_DANGER = re.compile(r"^\s*(?:export\s+)?(?:LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|PYTHONPATH|PYTHONSTARTUP|PERL5OPT|"
+                         r"PERL5LIB|RUBYOPT|NODE_OPTIONS|BASH_ENV|ENV|PROMPT_COMMAND|GCONV_PATH|SSL_CERT_FILE)\b", re.I)
+_POLKIT_YES = re.compile(r"Result\.YES\b|Result(?:Any|Inactive|Active)\s*=\s*yes\b", re.I)
+_FSTAB_WEAK = re.compile(r"^\S+\s+(?:/tmp|/var/tmp|/dev/shm|/home|/run)\s+\S+\s+\S*\b(?:exec|suid|dev)\b|"
+                         r"\s(?:/proc(?:/\d+)?|/bin|/sbin|/usr\S*|/etc|/lib\S*|/boot)\s+\S+\s+\S*\bbind\b", re.I)
+_GIT_RISK = re.compile(r"^(?:hookspath|fsmonitor|sshcommand|askpass|pager|editor|gitproxy|sshcommand)\s*=|"
+                       r"^\w[\w.-]*\s*=\s*!", re.I)
+# revisión S12: la configuración de git, sección a sección (`[core] pager = …` en una línea, `[credential] helper`,
+# `[gpg] program`, `[include] path`): «sección.clave=valor»
+_GIT_SECTION = re.compile(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$')
+_GIT_EXEC = re.compile(r"^(?:core\.(?:hookspath|fsmonitor|sshcommand|askpass|pager|editor|gitproxy)|sequence\.editor|"
+                       r"diff\.external|pager\.[^=]+|uploadpack\.packobjectshook|filter\..+\.(?:clean|smudge|process)|"
+                       r"diff\..+\.(?:textconv|command)|merge\..+\.driver)=", re.I)
+_GIT_PROGRAM = re.compile(r"^(?:credential(?:\..+)?\.helper|gpg(?:\.[^.=]+)?\.program)=(.*)$", re.I)
+_GIT_INCLUDE = re.compile(r"^include(?:if\..+)?\.path=", re.I)
+
+
+@_safe
+def gitconfig_lines(text: str) -> Parsed:
+    out, section = [], ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        m = _GIT_SECTION.match(line)
+        if m:
+            section = m.group(1).lower() + (f".{m.group(2)}" if m.group(2) is not None else "")
+            line = m.group(3).strip()
+            if not line or line[0] in "#;":
+                continue
+        key, sep, value = line.partition("=")
+        out.append(f"{section}.{key.strip().lower()}={value.strip() if sep else 'true'}")
+    return Parsed(True, tuple(out))
+
+
+def git_runs(item: str) -> bool:
+    """¿Esta entrada hace que git ejecute algo? Un alias con «!», las claves que son una orden, y un ayudante de
+    credenciales o un programa de firma con una ruta propia (no un programa del sistema ni un nombre del PATH)."""
+    if _GIT_EXEC.match(item) or re.match(r"^alias\.[^=]+=\s*!", item, re.I) or _GIT_RISK.search(item):
+        return True
+    m = _GIT_PROGRAM.match(item)
+    if m:
+        v = m.group(1).strip().strip('"')
+        return v.startswith("!") or (v.startswith(("/", "~")) and not v.startswith(("/usr/", "/bin/", "/sbin/")))
+    return False
+
+
+_IFUPDOWN_HOOKS = ("up", "down", "pre-up", "post-up", "pre-down", "post-down")
+
+
+@_safe
+def ifupdown_lines(text: str) -> Parsed:
+    """/etc/network/interfaces: las órdenes de up/post-up… (corren como root al subir o bajar la red) marcadas «run: …»;
+    una dirección o una ruta, no."""
+    out = []
+    for raw in text.splitlines():
+        line = " ".join(raw.strip().split())
+        if not line or line.startswith("#"):
+            continue
+        word = line.split()[0].lower()
+        out.append(f"run: {line[len(word):].strip()}" if word in _IFUPDOWN_HOOKS else line)
+    return Parsed(True, tuple(out))
+
+
+_ANALYZERS.update({"gitconfig": gitconfig_lines, "net_ifupdown": ifupdown_lines})
+
+
+def _classify_0_1_2(group: str, added: tuple, removed: tuple) -> Change | None:
+    """Los grupos de persistencia de 0.1.2 (la descarga-y-ejecución ya salió antes como crítica)."""
+    if group == "sshrc":
+        if added:
+            return Change("high", tr("new line in a file that {what}: {items}", what=tr("runs at every SSH login"),
+                                     items=_short(added)), added, removed)
+        return Change("low", tr("line removed from a file that {what}: {items}", what=tr("runs at every SSH login"),
+                                items=_short(removed)), added, removed)
+    if group == "python_startup":
+        bad = [i for i in added if _PY_DANGER.search(str(i))]
+        if bad:
+            return Change("crit", tr("Python runs this at every start of any Python program: {items}",
+                                     items=_short(bad)), added, removed)
+        code = [i for i in added if str(i).startswith(("import ", "import\t")) or "(" in str(i)]
+        if code or added:
+            return Change("high" if code else "med", tr("Python startup file changed (.pth or sitecustomize): {items}",
+                                                        items=_short(code or added)), added, removed)
+        return Change("low", tr("Python startup file lost entries: {items}", items=_short(removed)), added, removed)
+    if group == "logrotate":
+        cmds = [i for i in added if str(i).startswith("run: ")]
+        if cmds:
+            return Change("high", tr("a log rotation script runs a new command as root: {items}", items=_short(cmds)),
+                          added, removed)
+        if added:
+            return Change("med", tr("log rotation changed: {items}", items=_short(added)), added, removed)
+        return Change("low", tr("log rotation lost entries: {items}", items=_short(removed)), added, removed)
+    if group == "net_hooks":
+        if added:
+            return Change("high", tr("new line in a file that {what}: {items}",
+                                     what=tr("runs as root at every network event"), items=_short(added)),
+                          added, removed)
+        return Change("low", tr("line removed from a file that {what}: {items}",
+                                what=tr("runs as root at every network event"), items=_short(removed)), added, removed)
+    if group == "pam_env":
+        bad = [i for i in added if _ENV_DANGER.search(str(i))]
+        if bad:
+            return Change("crit", tr("every login now gets this environment (a library or code injected into every "
+                                     "program): {items}", items=_short(bad)), added, removed)
+        if added:
+            return Change("med", tr("login environment changed: {items}", items=_short(added)), added, removed)
+        return Change("low", tr("login environment lost entries: {items}", items=_short(removed)), added, removed)
+    if group == "polkit":
+        yes = [i for i in added if _POLKIT_YES.search(str(i))]
+        if yes:
+            return Change("crit", tr("a polkit rule grants privileges without a password: {items}", items=_short(yes)),
+                          added, removed)
+        if added:
+            return Change("high", tr("polkit rules changed (who may do what as root): {items}", items=_short(added)),
+                          added, removed)
+        return Change("med", tr("polkit rules lost entries: {items}", items=_short(removed)), added, removed)
+    if group in ("boot", "boot_menu"):
+        bad = [i for i in added if _BOOT_DANGER.search(str(i))]
+        if bad:
+            return Change("crit", tr("the kernel boots with an option that bypasses or switches off a defense: {items}",
+                                     items=_short(bad)), added, removed)
+        if group == "boot_menu":
+            return None   # grub.cfg lo regenera update-grub: sin una opción peligrosa, no es noticia
+        if added:
+            return Change("high", tr("how the system boots changed: {items}", items=_short(added)), added, removed)
+        return Change("low", tr("boot configuration lost entries: {items}", items=_short(removed)), added, removed)
+    if group == "fstab":
+        weak = [i for i in added if _FSTAB_WEAK.search(str(i))]
+        lost = [i for i in removed if re.search(r"\b(?:noexec|nosuid|nodev)\b", str(i))
+                and not any(str(i).split()[:2] == str(a).split()[:2] and re.search(r"\bnoexec\b", str(a)) for a in added)]
+        if weak or lost:
+            return Change("high", tr("mounts changed so that a temporary place runs programs again, or a bind mount "
+                                     "covers a system path: {items}", items=_short(weak or lost)), added, removed)
+        return Change("med", tr("mounts changed: {items}", items=_short(added or removed)), added, removed)
+    if group == "gitconfig":
+        risky = [i for i in added if git_runs(str(i))]
+        if risky:
+            return Change("high", tr("git will run a command chosen in this file (hooks, fsmonitor, ssh, aliases with "
+                                     "!): {items}", items=_short(risky)), added, removed)
+        inc = [i for i in added if _GIT_INCLUDE.match(str(i))]
+        if inc:
+            return Change("med", tr("git now also reads another file (it is watched too): {items}", items=_short(inc)),
+                          added, removed)
+        return Change("low", tr("git configuration changed: {items}", items=_short(added or removed)), added, removed)
+    if group == "net_ifupdown":
+        cmds = [i for i in added if str(i).startswith("run: ")]
+        if cmds:
+            return Change("high", tr("new line in a file that {what}: {items}",
+                                     what=tr("runs as root at every network event"), items=_short(cmds)),
+                          added, removed)
+        src = [i for i in added if str(i).split()[:1] in (["source"], ["source-directory"])]
+        if src:
+            return Change("med", tr("the network configuration now reads other files: {items}", items=_short(src)),
+                          added, removed)
+        if added or removed:
+            return Change("low", tr("network interfaces changed: {items}", items=_short(added or removed)), added,
+                          removed)
+        return None
+    return None
+
+
 def analyze(group: str, text, deb822: bool = False) -> Parsed:
     """Analizador del grupo; los grupos sin significado propio (claves APT) se comparan por contenido."""
     if group == "apt_sources":
         return apt_sources(text, deb822)
     if group in ("sudoers", "sudoers_d"):
         return lines(text, sudoers=True)
+    if group in ("boot", "boot_menu"):
+        return boot_lines(text)
+    if group == "logrotate":
+        return logrotate_lines(text)
     fn = _ANALYZERS.get(group)
     if fn is None:  # sin significado propio (claves APT, a menudo binarias): por contenido
         data = text if isinstance(text, bytes) else str(text).encode("utf-8", "backslashreplace")
@@ -809,6 +1036,9 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
             return Change("med", tr("auditd configuration changed: {items}", items=_short(added)), added, removed)
         return Change("med", tr("auditd rules or settings removed (it sees less): {items}", items=_short(removed)),
                       added, removed)
+    got = _classify_0_1_2(group, added, removed)   # 0.1.2 · cobertura-red (06-H9)
+    if got is not None:
+        return got
     if group == "passwd":
         return Change("high" if added else "med", tr("accounts changed: {items}", items=_short(added or removed)),
                       added, removed)

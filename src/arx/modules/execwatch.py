@@ -151,6 +151,16 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
     return ev
 
 
+def _escape_check(pid: int) -> None:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H3): un exec dentro de un contenedor que es nsenter, mount, un cliente
+    de runtime… o de un proceso que ya vive en el espacio de montaje del host. Solo se anota (ctrescape)."""
+    from arx.modules import ctrescape
+    try:
+        ctrescape.on_exec(pid)
+    except Exception:  # noqa: BLE001 - el hilo de netlink no se para por esto
+        pass
+
+
 def drain_containers() -> list[dict]:
     out = []
     while _ctr_events:
@@ -1190,6 +1200,7 @@ def _listen(sock: socket.socket, root: str, enforce) -> None:
                     pending.append((pid, time.monotonic()))
                 if got is None or got is PENDING:
                     container_exec(pid)  # W2: no es (aún) de un servicio; ¿es drift en un contenedor?
+                    _escape_check(pid)  # 0.1.2 · cobertura-red (06-H3): herramientas de escape o ya fuera
             except Exception:
                 continue
         if pending and time.monotonic() - retried >= ASYNC_WAIT_S:
