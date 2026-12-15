@@ -1801,7 +1801,7 @@ A program started listening on port 4444, which nothing on this server used whil
 
 Secrets (tokens, keys, passwords) are redacted from every message, and from what goes to the model: by their shape
 (a known key prefix, a name that says password or token, a tool's password option) and, since 0.1.2, by their
-context: a random-looking value after a name or option such as `MAILGUN_KEY=`, `--auth`, `?sig=` or
+context: a random-looking value after a name or option such as `SMTP_KEY=`, `--auth`, `?sig=` or
 `aws_secret_access_key`, what is piped to a tool that reads a password (`echo … | sudo -S`, `--password-stdin`),
 and a UUID used as a token. Addresses, paths, hashes, key fingerprints and ids are never hidden: they are evidence.
 
@@ -2723,23 +2723,27 @@ trial start under the kernel's audit (auditd) and, if what Landlock denied is de
 root's configuration (an update that added a log directory), it widens the confinement with exactly that and starts the
 service again; anything else stays denied and you are told what it was.
 
-An interpreter (PHP, Python, Node, Java) can still run code loaded into memory (memfd). On Linux 6.3+ without a container
-runtime Arx proposes `landlock-memfd` (`vm.memfd_noexec=2`, for the whole host). Elsewhere (older kernels, or Docker or
-containerd installed) it proposes `memfd-filter:<unit>` for services that are not an interpreter: a
-`SystemCallFilter=~memfd_create` in the drop-in, removed once if its first start fails. It only covers that service and
-only memfd_create; code mapped into memory by other means, and interpreters, are not covered.
+Landlock decides which files a service may run, not code loaded into memory (memfd). With the bpf LSM, the kernel
+shield refuses running or mapping as code a file with no name to every service and every session that does not
+administer, also when an interpreter does it, with or without Docker; a script an interpreter only reads from memory
+is refused when the interpreter asks the kernel (section 10.7). Without the bpf LSM, on Linux 6.3+ with no container
+runtime Arx proposes `landlock-memfd` (`vm.memfd_noexec=2`, for the whole host); elsewhere (older kernels, or Docker
+or containerd installed) it proposes `memfd-filter:<unit>` for services that are not an interpreter: a
+`SystemCallFilter=~memfd_create` in the drop-in, removed once if its first start fails. It only covers that service
+and only memfd_create.
 
 **Known limits of the 0.1.2 coverage.** What it does not see or stop, on purpose or for now:
-- memfd in interpreters (PHP, Python, Node, Java) on Linux before 6.3 or with Docker or containerd installed;
 - dpkg.log or dpkg's status rewritten by root (the package-transaction check reads them; it needs root to fool);
 - a Sybil juror of the Arx network that invents the statistics of its beacon_here, as in the other kinds of case;
 - a beacon whose intervals follow the same distribution as ordinary traffic (random, with no bound): timing cannot
-  tell them apart; it is still seen if it calls home around the clock (persistence) or to a bare IP;
+  tell them apart; it is still seen if it calls home around the clock (persistence) or to a bare IP, and when a shell
+  starts as a command arrives (`c2_command`);
 - code running inside the web server's own process (mod_php, mod_perl, mod_wsgi, Lua or njs) can write any line in
   its access log with the server's own identity: that log is then treated as writable by the web account (blocks of
-  60 min, no escalation, never a known login origin).
+  60 min, no escalation, never a known login origin, never an address with more requests than the kernel saw data
+  from), and Arx proposes PHP-FPM, which takes the code out of the server's process.
 
-What changed in 0.1.2 for the limits it used to list (lim-red): a beacon with a jitter of up to 90 %, one that rotates
+What changed in 0.1.2 for the limits this list used to have: a beacon with a jitter of up to 90 %, one that rotates
 its port, its addresses or its DNS names, and one that talks over a single long connection (TCP or QUIC) are seen; a
 slow DNS tunnel and one that rotates its domains add up over a day (the information in new names, a label that repeats
 counted once and the resolv.conf search suffix taken off; per account, however few names each domain gets); a
