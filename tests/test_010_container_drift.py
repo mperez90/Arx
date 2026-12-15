@@ -256,7 +256,7 @@ class EndedContainment(unittest.TestCase):
         for p in (mock.patch.object(response, "_freeze_container",
                                     lambda cg, on: self.calls["freeze"].append(cg) or True),
                   mock.patch.object(response, "quarantine_file", self._quarantine),
-                  mock.patch.object(response, "register_block", lambda f, r: None)):
+                  mock.patch.object(response, "register_block", lambda f, r, **k: None)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -337,7 +337,7 @@ class Contain(unittest.TestCase):
             mock.patch.object(response, "quarantine_file",
                               lambda path, source=None, remove=True: self.calls["quarantine"].append(
                                   (path, source, remove)) or "/vault/q1"),
-            mock.patch.object(response, "register_block", lambda f, r: None),
+            mock.patch.object(response, "register_block", lambda f, r, **k: None),
             mock.patch.object(response, "_is_own_process", lambda pid: False),
             mock.patch.object(response, "_isolate_container",
                               lambda pid, f: self.calls.setdefault("iso", []).append(pid) or ["10.42.0.7"]),
@@ -467,7 +467,7 @@ class NetworkIsolation(unittest.TestCase):
                 mock.patch.object(response, "_nft_available", lambda: True), \
                 mock.patch.object(response, "_nft_setup", lambda: True), \
                 mock.patch.object(response.subprocess, "run", lambda argv, **kw: calls.append(argv) or ok), \
-                mock.patch.object(response, "register_block", lambda f, rv: blocks.append(rv)):
+                mock.patch.object(response, "register_block", lambda f, rv, **k: blocks.append(rv)):
             self.assertEqual(response._isolate_container(50, {"kind": "container_drift"}), ["10.42.0.7", "fd00::7"])
         self.assertEqual([c[5] for c in calls], ["ctr_iso4", "ctr_iso6"])
         self.assertEqual(blocks, [{"tool": "nft_ctr_iso", "ip": "10.42.0.7"}, {"tool": "nft_ctr_iso", "ip": "fd00::7"}])

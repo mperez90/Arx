@@ -39,6 +39,12 @@ class Base(unittest.TestCase):
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
         self.data = Path(self.tmp) / "srv"
         system_binaries(self)   # 0.1.2, 03-H1: journald es el del sistema por su identidad, como en un servidor
+        # Ninguna señal de verdad sale de estas pruebas: sus pids son inventados y en el host pueden ser procesos reales.
+        # En la CI (3.10) el 5151 de una prueba era el TID de un hilo de la propia suite: la parada temprana le mandó
+        # SIGSTOP y la suite entera se quedó parada hasta que la cancelaron. La que prueba una señal la parchea ella
+        p = mock.patch.object(ransomware, "_signal", lambda pid, sig: self.fail(f"señal de verdad a {pid}: {sig}"))
+        p.start()
+        self.addCleanup(p.stop)
 
     def files(self, n, dirs, content, ext=""):
         out = []
@@ -389,6 +395,10 @@ class Parse(unittest.TestCase):
         self.assertFalse(ransomware.under("/srvx/a", ["/srv"]))
 
 
+# Pids que ningún kernel da (por encima de PID_MAX_LIMIT, 2^22): los de las escrituras con la parada temprana activa. Con
+# 4242, 5151 o 6161 la prueba dependía de que en el host no hubiera un proceso (o un hilo) con ese número
+NO_PID_A, NO_PID_B, NO_PID_C = 999_904_242, 999_905_151, 999_906_161
+
 
 class DestroyedFormat(Base):
     """rc8: el fichero destruido desde el primero (la firma de su formato ya no está). Cubre el cifrado intermitente,
@@ -437,15 +447,15 @@ class DestroyedFormat(Base):
         frozen, flagged = [], []
         w = ransomware.Watch([str(self.data)], enforce=lambda: True)
         w.tracker = ransomware.Tracker(now=Clock())
-        info = {"pid": 4242, "start": 777, "exe": "/tmp/.x/locker", "unit": "session-3.scope", "uid": os.getuid(),
+        info = {"pid": NO_PID_A, "start": 777, "exe": "/tmp/.x/locker", "unit": "session-3.scope", "uid": os.getuid(),
                 "cgroup": "/user.slice/user-1000.slice/session-3.scope"}
         with mock.patch.object(w, "analyze", lambda pid, inf, paths, judged=None: flagged.append((pid, judged))):
             for i in range(5):   # guardados buenos: nunca
-                w.note(4242, self.write(f"ok/doc{i}.docx", b"PK\x03\x04" + os.urandom(512)), proc=lambda pid: info)
+                w.note(NO_PID_A, self.write(f"ok/doc{i}.docx", b"PK\x03\x04" + os.urandom(512)), proc=lambda pid: info)
             self.assertEqual(flagged, [])
-            w.note(4242, self.write("x/a.pdf", os.urandom(512)), proc=lambda pid: info)
+            w.note(NO_PID_A, self.write("x/a.pdf", os.urandom(512)), proc=lambda pid: info)
             self.assertEqual(flagged, [])                                   # uno solo, sin cebo: aún no
-            w.note(4242, self.write("x/b.jpg", os.urandom(512)), proc=lambda pid: info)
+            w.note(NO_PID_A, self.write("x/b.jpg", os.urandom(512)), proc=lambda pid: info)
         self.assertEqual(len(flagged), 1)
         self.assertEqual(flagged[0][1]["destroyed"], 2)
         self.assertEqual(frozen, [])
@@ -454,26 +464,26 @@ class DestroyedFormat(Base):
         # restic o Duplicati leen los cebos con todo lo demás y escriben su repositorio cifrado en otra parte: nunca
         flagged = []
         w = ransomware.Watch([str(self.data)], enforce=lambda: True)
-        ransomware.bait(6161, path=str(self.data / "docs" / ".!Facturas_2026-00001.xlsx"))
+        ransomware.bait(NO_PID_C, path=str(self.data / "docs" / ".!Facturas_2026-00001.xlsx"))
         self.addCleanup(ransomware._baited.clear)
         with mock.patch.object(w, "analyze", lambda pid, inf, paths, judged=None: flagged.append(judged)):
             for i in range(3):
-                w.note(6161, self.write(f"backup/data/{i:02x}/{os.urandom(16).hex()}", os.urandom(4096)),
+                w.note(NO_PID_C, self.write(f"backup/data/{i:02x}/{os.urandom(16).hex()}", os.urandom(4096)),
                        proc=lambda pid: {"pid": pid})
             self.assertEqual(flagged, [])
-            w.note(6161, self.write("docs/factura-7.pdf.locked", os.urandom(4096)), proc=lambda pid: {"pid": pid})
+            w.note(NO_PID_C, self.write("docs/factura-7.pdf.locked", os.urandom(4096)), proc=lambda pid: {"pid": pid})
         self.assertEqual(len(flagged), 1)
         self.assertTrue(flagged[0]["canary"])
-        self.assertTrue(ransomware.canary_touched(6161))
-        self.assertFalse(ransomware.canary_touched(6161, directory=str(self.data / "backup")))
+        self.assertTrue(ransomware.canary_touched(NO_PID_C))
+        self.assertFalse(ransomware.canary_touched(NO_PID_C, directory=str(self.data / "backup")))
 
     def test_one_destroyed_file_after_a_bait_is_enough(self):
         flagged = []
         w = ransomware.Watch([str(self.data)], enforce=lambda: True)
-        ransomware.bait(5151)
+        ransomware.bait(NO_PID_B)
         self.addCleanup(ransomware._baited.clear)
         with mock.patch.object(w, "analyze", lambda pid, inf, paths, judged=None: flagged.append(judged)):
-            w.note(5151, self.write("y/a.xlsx", os.urandom(512)), proc=lambda pid: {"pid": pid})
+            w.note(NO_PID_B, self.write("y/a.xlsx", os.urandom(512)), proc=lambda pid: {"pid": pid})
         self.assertEqual(len(flagged), 1)
         self.assertTrue(flagged[0]["canary"])
 
@@ -482,7 +492,8 @@ class DestroyedFormat(Base):
 
         def fake_open(path, *a, **k):
             if str(path).startswith("/proc/") and str(path).endswith("/status"):
-                return io.StringIO(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+                pid = str(path).split("/")[2]
+                return io.StringIO(f"Name:\tx\nTgid:\t{pid}\nPid:\t{pid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
             return real_open(path, *a, **k)
         return (mock.patch.object(ransomware.os, "readlink", lambda p: exe),
                 mock.patch("builtins.open", fake_open),
@@ -527,6 +538,36 @@ class DestroyedFormat(Base):
                 for p in patches:
                     p.stop()
         self.assertFalse(ransomware.Watch([str(self.data)], enforce=lambda: False)._early_stop(4242, paths))
+
+    def test_a_thread_id_is_never_stopped_early(self):
+        """/proc/<tid> existe aunque no se liste, y kill() a un TID para el proceso ENTERO: un hilo del propio Arx lo
+        dejaba parado sin nadie que lo reanudara (así se colgó la suite en la CI). Solo se para un proceso."""
+        w = ransomware.Watch([str(self.data)], enforce=lambda: True)
+        paths = [self.write("t/a.pdf", os.urandom(512))]
+        uid = os.getuid()
+        real_open = open
+
+        def fake_open(path, *a, **k):
+            if str(path) == "/proc/4343/status":   # el hilo 4343 del proceso 4242
+                return io.StringIO(f"Name:\tlocker\nTgid:\t4242\nPid:\t4343\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+            return real_open(path, *a, **k)
+        with mock.patch.object(ransomware.os, "readlink", lambda p: "/tmp/.x/locker"), \
+                mock.patch("builtins.open", fake_open), mock.patch.object(response, "_is_own_process", lambda pid: False):
+            self.assertFalse(w._early_stop(4343, paths))   # el _signal de Base falla si sale una señal
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "hilos con su /proc/<tid>: Linux")
+    def test_a_thread_of_this_very_process_is_never_stopped_early(self):
+        """Lo mismo con un hilo de verdad de esta prueba: antes, su SIGSTOP paraba la prueba entera."""
+        import threading
+        w = ransomware.Watch([str(self.data)], enforce=lambda: True)
+        paths = [self.write("t/b.pdf", os.urandom(512))]
+        done = threading.Event()
+        t = threading.Thread(target=done.wait, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(done.set)
+        self.assertNotEqual(t.native_id, os.getpid())
+        self.assertFalse(w._early_stop(t.native_id, paths))
 
     def test_the_finding_says_why(self):
         info = {"pid": 4242, "exe": "/tmp/.x/locker", "unit": "session-3.scope"}
