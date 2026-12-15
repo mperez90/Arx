@@ -1,13 +1,13 @@
 // 0.1.2 · canarios: el Worker de verdad (index.js, con D1 sobre node:sqlite) en un servidor HTTP local, para la prueba
 // de punta a punta entre lenguajes (tests/test_0112_canarios_e2e.py): Arx en Python registra y planta, alguien dispara
 // el cebo, la autoridad en Python exporta y publica, y Arx recoge el eco. Solo pruebas: escucha en 127.0.0.1.
-//   node serve.mjs <NAS_PUBKEY> <CANARY_ZONE>        → imprime el puerto
+//   node serve.mjs <NAS_PUBKEY> <CANARY_ZONES> [CANARY_POW_BITS]        → imprime el puerto
 import http from "node:http";
 import { handle } from "../../src/index.js";
 import { D1 } from "./d1.mjs";
 
 const env = { DB: new D1(), NET: "lab", NAS_PUBKEY: process.argv[2], PREFIX_KEY: "local-test-only",
-  CANARY_ZONE: process.argv[3] };
+  CANARY_ZONES: process.argv[3], CANARY_POW_BITS: process.argv[4] || "4" };
 
 const server = http.createServer(async (req, res) => {
   const chunks = [];

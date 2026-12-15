@@ -4,7 +4,9 @@
 
 import { HEX64, HttpError, b64decode, b64encode, hex, isObj, openEnvelope, readBody, sha256, utf8 } from "./envelope.js";
 import { prefixHash } from "./prefix.js";
-import { canaryHit, dnsEcho, exportEchoes, purgeCanaries, register as canaryRegister } from "./canary.js";
+import { canaryHit, canaryLabel, dnsEcho, exportEchoes, purgeCanaries, register as canaryRegister, zonesOf }
+  from "./canary.js";
+import { dayOf, takeAll } from "./counters.js";
 
 const MAX_BODY = 16 * 1024;
 // Una muestra de 1 MiB + 16 va en base64 dentro de un payload que va otra vez en base64: ≈ 1,79 MiB con 25 envolturas
@@ -117,11 +119,19 @@ async function beat({ env, now, e, a }) {
     return json(200, { ok: true, server_time: now });
   }
   const maxNew = globalCap(env, "MAX_NEW_NODES_DAY");
+  // 0.1.2 · canarios (H4): los topes de altas con contadores O(1); sin su tabla (migración 0004), la consulta de antes
+  const day = dayOf(now);
+  const caps = await takeAll(env, [
+    { scope: "prefix", key: `nodes:p:${a.prefix_h || "-"}:${day}`, cap: PER_PREFIX_DAY.nodes },
+    { scope: "global", key: `nodes:g:${day}`, cap: maxNew }], now);
+  if (caps && !caps.ok) throw quota(caps.scope);
+  // `?n IS ?n`: con contadores la sentencia no usa esos valores, pero SQLite exige que cada uno enlazado aparezca
+  const legacy = caps ? "WHERE ?9 IS ?9 AND ?10 IS ?10" :
+    `WHERE (SELECT COUNT(*) FROM nodes WHERE born_prefix IS ?8 AND born_at > ?9) < ${PER_PREFIX_DAY.nodes} ` +
+    "AND (SELECT COUNT(*) FROM nodes WHERE born_at > ?9) < ?10";
   const r = await env.DB.prepare(
     "INSERT INTO nodes (node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq) " +
-    `SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?5, ?8, ${nextSeq("nodes")} ` +
-    `WHERE (SELECT COUNT(*) FROM nodes WHERE born_prefix IS ?8 AND born_at > ?9) < ${PER_PREFIX_DAY.nodes} ` +
-    "AND (SELECT COUNT(*) FROM nodes WHERE born_at > ?9) < ?10 ON CONFLICT(node) DO NOTHING",
+    `SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?5, ?8, ${nextSeq("nodes")} ${legacy} ON CONFLICT(node) DO NOTHING`,
   ).bind(e.node, o.x25519, e.text, o.at, now, a.asn, a.country, a.prefix_h, now - DAY, maxNew).run();
   if (r.meta.changes) return json(200, { ok: true, server_time: now });
   if (await env.DB.prepare("SELECT 1 AS x FROM nodes WHERE node = ?1").bind(e.node).first()) {
@@ -143,7 +153,17 @@ async function report({ env, now, e, a }) {
       !Array.isArray(o.samples) || o.samples.length > MAX_SAMPLES_PER_CASE || typeof o.kind !== "string" ||
       !isObj(o.ai)) throw bad("payload");
   const caseId = hex(await sha256(new Uint8Array([...new TextEncoder().encode("arx-case-v1"), ...e.bytes])));
-  const counts = [
+  // 0.1.2 · canarios (H4): un duplicado no gasta cupo; los topes con contadores O(1) (sin su tabla, los de antes)
+  if (await env.DB.prepare("SELECT 1 AS x FROM reports WHERE case_id = ?1").bind(caseId).first()) {
+    return json(200, { ok: true, case_id: caseId, dup: true });
+  }
+  const day = dayOf(now);
+  const caps = await takeAll(env, [
+    { scope: "node", key: `reports:n:${e.node}:${day}`, cap: MAX_REPORTS_PER_DAY },
+    { scope: "prefix", key: `reports:p:${a.prefix_h || "-"}:${day}`, cap: PER_PREFIX_DAY.reports },
+    { scope: "global", key: `reports:g:${day}`, cap: globalCap(env, "MAX_REPORTS_DAY") }], now);
+  if (caps && !caps.ok) throw quota(caps.scope);
+  const counts = caps ? [] : [
     ["node", `(SELECT COUNT(*) FROM reports WHERE node = ?2 AND rx_at > ?9)`, MAX_REPORTS_PER_DAY],
     ["prefix", `(SELECT COUNT(*) FROM reports WHERE prefix_h IS ?8 AND rx_at > ?9)`, PER_PREFIX_DAY.reports],
     ["global", `(SELECT COUNT(*) FROM reports WHERE rx_at > ?9)`, globalCap(env, "MAX_REPORTS_DAY")],
@@ -152,7 +172,8 @@ async function report({ env, now, e, a }) {
   const r = await env.DB.prepare(
     "INSERT INTO reports (case_id, node, payload, sig, rx_at, asn, country, prefix_h, seq) " +
     `SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ${nextSeq("reports")} ` +
-    `WHERE ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} ON CONFLICT(case_id) DO NOTHING`,
+    `WHERE ${counts.length ? counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ") : "?9 IS ?9"} ` +
+    "ON CONFLICT(case_id) DO NOTHING",
   ).bind(...args).run();
   if (r.meta.changes) return json(200, { ok: true, case_id: caseId });
   if (await env.DB.prepare("SELECT 1 AS x FROM reports WHERE case_id = ?1").bind(caseId).first()) {
@@ -205,15 +226,27 @@ async function samples({ env, now, e, a }) {
   if (rep.node !== e.node) throw new HttpError(403, { error: "not the reporter" });
   if (!reportShas(rep.payload).includes(o.sha256)) throw bad("sample not in report");
   const body = blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength);
+  // 0.1.2 · canarios (H4): el tope por caso (≤ 3 filas) sigue en la sentencia; los del día, con contadores O(1)
+  if (await env.DB.prepare("SELECT 1 AS x FROM samples WHERE case_id = ?1 AND sha256 = ?2")
+    .bind(o.case_id, o.sha256).first()) return json(200, { ok: true, dup: true });
+  if (await env.DB.prepare("SELECT COUNT(*) AS n FROM samples WHERE case_id = ?1").bind(o.case_id).first("n") >=
+      MAX_SAMPLES_PER_CASE) throw quota("case");
+  const day = dayOf(now);
+  const caps = await takeAll(env, [
+    { scope: "prefix", key: `samples:p:${a.prefix_h || "-"}:${day}`, cap: PER_PREFIX_DAY.samples },
+    { scope: "global", key: `samples:g:${day}`, cap: globalCap(env, "MAX_SAMPLES_DAY") }], now);
+  if (caps && !caps.ok) throw quota(caps.scope);
   const counts = [
     ["case", "(SELECT COUNT(*) FROM samples WHERE case_id = ?1)", MAX_SAMPLES_PER_CASE],
-    ["prefix", "(SELECT COUNT(*) FROM samples WHERE prefix_h IS ?7 AND rx_at > ?8)", PER_PREFIX_DAY.samples],
-    ["global", "(SELECT COUNT(*) FROM samples WHERE rx_at > ?8)", globalCap(env, "MAX_SAMPLES_DAY")],
+    ...(caps ? [] : [
+      ["prefix", "(SELECT COUNT(*) FROM samples WHERE prefix_h IS ?7 AND rx_at > ?8)", PER_PREFIX_DAY.samples],
+      ["global", "(SELECT COUNT(*) FROM samples WHERE rx_at > ?8)", globalCap(env, "MAX_SAMPLES_DAY")]]),
   ];
   const r = await env.DB.prepare(
     "INSERT INTO samples (case_id, sha256, node, blob, wraps, rx_at, prefix_h, seq) " +
     `SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ${nextSeq("samples")} ` +
-    `WHERE ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} ON CONFLICT(case_id, sha256) DO NOTHING`,
+    `WHERE ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} AND ?8 IS ?8 ` +
+    "ON CONFLICT(case_id, sha256) DO NOTHING",
   ).bind(o.case_id, o.sha256, e.node, body, JSON.stringify(wraps), now, a.prefix_h, now - DAY).run();
   if (r.meta.changes) return json(200, { ok: true });
   if (await env.DB.prepare("SELECT 1 AS x FROM samples WHERE case_id = ?1 AND sha256 = ?2")
@@ -292,7 +325,15 @@ async function vote({ env, now, e, a }) {
   let panel = await panelOf(env, o.case_id, now);
   if (!panel || !panel.has(e.node)) panel = await panelOf(env, o.case_id, now, true); // otro aislado pudo verlo ya
   if (!panel || !panel.has(e.node)) throw new HttpError(403, { error: "not on the panel" });
-  let counts = [
+  // 0.1.2 · canarios (H4): un voto repetido no gasta cupo; los topes con contadores O(1) (sin su tabla, los de antes)
+  if (await env.DB.prepare("SELECT 1 AS x FROM votes WHERE case_id = ?1 AND juror = ?2").bind(o.case_id, e.node)
+    .first()) return json(200, { ok: true, dup: true });
+  const day = dayOf(now);
+  const caps = await takeAll(env, [
+    { scope: "juror", key: `votes:j:${e.node}:${day}`, cap: MAX_VOTES_PER_DAY },
+    { scope: "prefix", key: `votes:p:${a.prefix_h || "-"}:${day}`, cap: PER_PREFIX_DAY.votes }], now);
+  if (caps && !caps.ok) throw quota(caps.scope);
+  let counts = caps ? [] : [
     ["juror", "(SELECT COUNT(*) FROM votes WHERE juror = ?2 AND rx_at > ?5)", MAX_VOTES_PER_DAY],
     ["prefix", "(SELECT COUNT(*) FROM votes WHERE prefix_h IS ?6 AND rx_at > ?5)", PER_PREFIX_DAY.votes],
   ];
@@ -302,7 +343,7 @@ async function vote({ env, now, e, a }) {
     `SELECT ?1, ?2, ?3, ?4, ${withPrefix ? "?6, " : ""}${nextSeq("votes")} ` +
     "WHERE EXISTS (SELECT 1 FROM reports WHERE case_id = ?1) " +
     `AND EXISTS (SELECT 1 FROM nodes WHERE node = ?2 AND rx_at >= ?4 - ${BEAT_RECENT_S}) ` +
-    `AND ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} ` +
+    `${counts.length ? `AND ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} ` : "AND ?5 IS ?5 "}` +
     "ON CONFLICT(case_id, juror) DO NOTHING",
   ).bind(...args).run();
   let r;
@@ -462,13 +503,10 @@ const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 const CANARY_ROUTES = { "/canary/v1/register": canaryRegister, "/canary/v1/export": exportEchoes,
   "/canary/v1/dns": dnsEcho };
 
-// La zona del eco nunca puede cubrir el nombre del relevo: con CANARY_ZONE = "adsyslabs.com" por error, cada latido,
-// informe o voto se contestaría como un disparo y la red se quedaría sin relevo. Así configurada, el eco no se atiende.
-const OWN_HOST = "telemetry.adsyslabs.com";
-
-function isCanaryHost(hostname, zone) {
-  if (typeof zone !== "string" || zone.length === 0 || OWN_HOST === zone || OWN_HOST.endsWith(`.${zone}`)) return false;
-  return hostname.toLowerCase().replace(/\.$/, "").endsWith(`.${zone}`);
+// Un nombre de alguna zona del eco (CANARY_ZONES, varias: H10). Una zona que cubriera el nombre del relevo
+// («adsyslabs.com» por error) la descarta zonesOf: cada latido se contestaría como un disparo.
+function isCanaryHost(hostname, env) {
+  return canaryLabel(hostname, zonesOf(env)) !== null;
 }
 
 export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1000)) {
@@ -476,7 +514,7 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
   const path = url.pathname;
   try {
     // un disparo de canario: cualquier método y ruta bajo la zona del eco; responde antes de mirar nada
-    if (isCanaryHost(url.hostname, env.CANARY_ZONE)) return await canaryHit(request, env, _ctx, now);
+    if (isCanaryHost(url.hostname, env)) return await canaryHit(request, env, _ctx, now);
     if (CANARY_ROUTES[path]) {
       if (request.method !== "POST") return json(404, { error: "not found" });
       return await CANARY_ROUTES[path](request, env, now);
@@ -484,7 +522,17 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
     if (path === "/reports" || path.startsWith("/reports/")) return json(410, { error: "gone: update Arx" });
     if (path === "/network/v1/stats" && request.method === "GET") return await stats(env, now);
     const pub = VACCINES.exec(path);
-    if (pub && request.method === "GET" && isPublished(pub[1])) return await served(env, pub[1], now);
+    if (pub && request.method === "GET" && isPublished(pub[1])) {
+      const res = await served(env, pub[1], now);
+      // 0.1.2 · canarios (H11): con el índice del eco, la IP desde la que lo pide cada host (la de salida de ESE
+      // momento: un escáner propio desde una IP dinámica nueva ya no sale como «de fuera»). Sin caché compartida.
+      if (pub[1] !== "canary.json" || res.status !== 200) return res;
+      const ip = request.headers.get("CF-Connecting-IP");
+      const headers = new Headers(res.headers);
+      headers.set("cache-control", "private, no-store");
+      if (ip && /^[0-9a-fA-F.:]{2,45}$/.test(ip)) headers.set("x-arx-you", ip);
+      return new Response(res.body, { status: 200, headers });
+    }
     const route = ROUTES[path];
     if (!route || request.method !== "POST") return json(404, { error: "not found" });
     // antes de leer el cuerpo y verificar firmas: quien abusa no gasta CPU de Ed25519

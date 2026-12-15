@@ -62,7 +62,7 @@ class EndToEnd(unittest.TestCase):
                   mock.patch("arx.modules.sensors.ensure_audit_rules", return_value=True)):
             p.start()
             self.addCleanup(p.stop)
-        self.proc = subprocess.Popen(["node", "--no-warnings", SERVE, NAS_PUB, ZONE], stdout=subprocess.PIPE,
+        self.proc = subprocess.Popen(["node", "--no-warnings", SERVE, NAS_PUB, ZONE, "6"], stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True)
         self.addCleanup(self._stop)
         line = self.proc.stdout.readline().strip()
@@ -79,7 +79,7 @@ class EndToEnd(unittest.TestCase):
         self.auth = authority.Authority(os.path.join(self.tmp, "auth"), "lab", worker=self.url, secret=NAS,
                                         delegation=self.delegation, out=os.path.join(self.tmp, "public"),
                                         master=MASTER_PUB, get=lambda url: b"{}", resolve=lambda *a, **k: [],
-                                        log=lambda m: None, canary_zone=ZONE)
+                                        log=lambda m: None, canary_zone=[ZONE], canary_pow_bits=6)
         self.addCleanup(self.auth.close)
         self.cfg = {"network": {"net": "lab"}, "canaries": {"echo_url": self.url}}
         self.home = os.path.join(self.tmp, "home", "alice")
@@ -127,6 +127,8 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("AS64500", f[0]["detail"])
         self.assertEqual(f[0]["target"]["from_ip"], "203.0.113.9")
         self.assertIn("aws", f[0]["why"])
+        # la siguiente vuelta, sin cambios en las páginas: el índice sí, las páginas no se vuelven a bajar (H9)
+        self.assertEqual(ce.sync(self.cfg, master=MASTER_PUB, now=time.time() + 2 * ce.SYNC_EVERY_S)["echoes"], 0)
 
 
 if __name__ == "__main__":

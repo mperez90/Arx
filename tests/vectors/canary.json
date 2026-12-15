@@ -2,77 +2,77 @@
  "key": "918c461da52f1e44fc81a808d80391a3eadd93a834fda9b58dcaaa5b6e374f09",
  "labels": [
   {
-   "host": "65050d0d82650562200bc480b976f347.example-echo.net",
-   "token": "65050d0d82650562200bc480b976f347",
+   "host": "9d7245aec41ee457e337c7a47c297c81.example-echo.net",
+   "token": "9d7245aec41ee457e337c7a47c297c81",
    "zone": "example-echo.net"
   },
   {
-   "host": "db-65050d0d82650562200bc480b976f347.example-echo.net",
-   "token": "65050d0d82650562200bc480b976f347",
+   "host": "db-9d7245aec41ee457e337c7a47c297c81.example-echo.net",
+   "token": "9d7245aec41ee457e337c7a47c297c81",
    "zone": "example-echo.net"
   },
   {
-   "host": "npm-65050d0d82650562200bc480b976f347.example-echo.net",
-   "token": "65050d0d82650562200bc480b976f347",
+   "host": "npm-9d7245aec41ee457e337c7a47c297c81.example-echo.net",
+   "token": "9d7245aec41ee457e337c7a47c297c81",
    "zone": "example-echo.net"
   },
   {
-   "host": "git-65050d0d82650562200bc480b976f347.example-echo.net",
-   "token": "65050d0d82650562200bc480b976f347",
+   "host": "git-9d7245aec41ee457e337c7a47c297c81.example-echo.net",
+   "token": "9d7245aec41ee457e337c7a47c297c81",
    "zone": "example-echo.net"
   },
   {
-   "host": "65050D0D82650562200BC480B976F347.example-echo.net",
-   "token": "65050d0d82650562200bc480b976f347",
+   "host": "9D7245AEC41EE457E337C7A47C297C81.example-echo.net",
+   "token": "9d7245aec41ee457e337c7a47c297c81",
    "zone": "example-echo.net"
   },
   {
-   "host": "65050d0d82650562200bc480b976f347.example-echo.net.",
-   "token": "65050d0d82650562200bc480b976f347",
+   "host": "9d7245aec41ee457e337c7a47c297c81.example-echo.net.",
+   "token": "9d7245aec41ee457e337c7a47c297c81",
    "zone": "example-echo.net"
   },
   {
-   "host": "x-65050d0d82650562200bc480b976f347.example-echo.net",
-   "token": "65050d0d82650562200bc480b976f347",
+   "host": "x-9d7245aec41ee457e337c7a47c297c81.example-echo.net",
+   "token": "9d7245aec41ee457e337c7a47c297c81",
    "zone": "example-echo.net"
   },
   {
-   "host": "toolongpfx-65050d0d82650562200bc480b976f347.example-echo.net",
+   "host": "toolongpfx-9d7245aec41ee457e337c7a47c297c81.example-echo.net",
    "token": null,
    "zone": "example-echo.net"
   },
   {
-   "host": "65050d0d82650562200bc480b976f34.example-echo.net",
+   "host": "9d7245aec41ee457e337c7a47c297c8.example-echo.net",
    "token": null,
    "zone": "example-echo.net"
   },
   {
-   "host": "65050d0d82650562200bc480b976f347g.example-echo.net",
+   "host": "9d7245aec41ee457e337c7a47c297c81g.example-echo.net",
    "token": null,
    "zone": "example-echo.net"
   },
   {
-   "host": "a.65050d0d82650562200bc480b976f347.example-echo.net",
+   "host": "a.9d7245aec41ee457e337c7a47c297c81.example-echo.net",
    "token": null,
    "zone": "example-echo.net"
   },
   {
-   "host": "65050d0d82650562200bc480b976f347.other.net",
+   "host": "9d7245aec41ee457e337c7a47c297c81.other.net",
    "token": null,
    "zone": "example-echo.net"
   },
   {
-   "host": "65050d0d82650562200bc480b976f347.sub.example-echo.net",
+   "host": "9d7245aec41ee457e337c7a47c297c81.sub.example-echo.net",
    "token": null,
    "zone": "example-echo.net"
   },
   {
-   "host": "-65050d0d82650562200bc480b976f347.example-echo.net",
+   "host": "-9d7245aec41ee457e337c7a47c297c81.example-echo.net",
    "token": null,
    "zone": "example-echo.net"
   },
   {
-   "host": "db_65050d0d82650562200bc480b976f347.example-echo.net",
+   "host": "db_9d7245aec41ee457e337c7a47c297c81.example-echo.net",
    "token": null,
    "zone": "example-echo.net"
   },
@@ -82,61 +82,117 @@
    "zone": "example-echo.net"
   }
  ],
- "note": "Vectores de los canarios con eco (0.1.2). token = HMAC-SHA256(key, 'arx-canary-token-v1|<epoch>|<slot>')[:16] hex; tid = SHA-256('arx-canary-id-v1|' + token); box = X25519(HMAC-SHA256(key, 'arx-canary-box-v1|' + token)); sealed = sealbox.seal_to(box, plain, aad) con la ef\u00edmera fija",
+ "note": "Vectores de los canarios con eco (0.1.2, protocolo v2). r = HMAC-SHA256(key, 'arx-canary-reg-v2|<epoch>|<slot>'); token = SHA-256('arx-canary-token-v2|' + r)[:16] hex; tid = SHA-256('arx-canary-id-v1|' + token); pubid = SHA-256('arx-canary-pub-v1|' + r); box = X25519(HMAC-SHA256(key, 'arx-canary-box-v2|' + r)); sealed = sealbox.seal_to(box, plain, aad) con la ef\u00edmera fija; pow: SHA-256('arx-canary-pow-v1|' + r + nonce) con bits ceros delante",
+ "pow": [
+  {
+   "bits": 0,
+   "nonce": "0000000000000000",
+   "ok": true,
+   "r": "66be5d93ec4f7e0ba655241367c140b569b358403a564e3166d395d05b5c7a9c"
+  },
+  {
+   "bits": 4,
+   "nonce": "0000000000000009",
+   "ok": true,
+   "r": "778cabe24f08bddc0cb77aa5f30a4b58deaefd2daa758ed727e34ead8804e7b6"
+  },
+  {
+   "bits": 16,
+   "nonce": "0000000000000009",
+   "ok": false,
+   "r": "778cabe24f08bddc0cb77aa5f30a4b58deaefd2daa758ed727e34ead8804e7b6"
+  },
+  {
+   "bits": 8,
+   "nonce": "00000000000000c2",
+   "ok": true,
+   "r": "1bdcd58ddd0db0ebbb77e890b63b3ee43842fc84ef87468a89760d1ec58db1f0"
+  },
+  {
+   "bits": 20,
+   "nonce": "00000000000000c2",
+   "ok": false,
+   "r": "1bdcd58ddd0db0ebbb77e890b63b3ee43842fc84ef87468a89760d1ec58db1f0"
+  },
+  {
+   "bits": 12,
+   "nonce": "0000000000000a1c",
+   "ok": true,
+   "r": "df8abacce643b1aea9bc2e49f8127a77ee8bc97022e64f31d7155d8f0e3275fc"
+  },
+  {
+   "bits": 24,
+   "nonce": "0000000000000a1c",
+   "ok": false,
+   "r": "df8abacce643b1aea9bc2e49f8127a77ee8bc97022e64f31d7155d8f0e3275fc"
+  }
+ ],
  "seals": [
   {
-   "aad": "{\"ctx\":\"arx-canary-echo-v1\",\"hid\":\"a948789ef724ea506d65f29bd91d3dc6\",\"net\":\"lab\",\"tid\":\"8719f00144909efb1241525ed5b8d094451cb9f69da56b9bf2a81ee356067cdf\"}",
-   "box": "048e26d43e562434f658494fb953216c3c0cb447e8327923b389ae62682b0502",
+   "aad": "{\"ctx\":\"arx-canary-echo-v2\",\"hid\":\"a948789ef724ea506d65f29bd91d3dc6\",\"net\":\"lab\",\"pubid\":\"95c64c78cca07f8519b2a765115e8bec3aa3be8300847ebdb96aa848e4852ea6\"}",
+   "box": "60d27c2b4f764fa08e2d7dbb57002afdb84c644fc8e313cc61b0535b2e6e4f62",
    "eph_secret": "dcf452e4cd89801c78585f6547bd886db3eb96eca24b2679a0ebac57b7990600",
    "hid": "a948789ef724ea506d65f29bd91d3dc6",
    "net": "lab",
-   "plain": "{\"asn\":64500,\"asorg\":\"Example AS\",\"at\":1765000000,\"client\":\"aws\",\"country\":\"DE\",\"ctx\":\"arx-canary-echo-v1\",\"hid\":\"a948789ef724ea506d65f29bd91d3dc6\",\"ip\":\"203.0.113.7\",\"method\":\"GET\",\"net\":\"lab\",\"tid\":\"8719f00144909efb1241525ed5b8d094451cb9f69da56b9bf2a81ee356067cdf\",\"ua\":\"aws-cli/2.15.0\",\"v\":1,\"via\":\"http\"}",
-   "sealed": "Bhy2rSIvDZu7JkXRT+YuLBBrJ0sxykuWpRkc7Ch1qih+xdl+fPkrYK2bo9qzNF6N8Rtucw0T/na8jlr2s5VfrZGvsvnBM6qImkXmfAoleqkmLRwCF2EIlfwyjJcK4us9l5Ct0TK5sdu6h2egZnHR04YXK5DJKpTl9uuchPghhkp2izvp8X5DWwC7f5UKQSNz8/Xh0pdF1PbfXbRjvaGQCRrMntxC2C5H+H8aS+45teT0dKJiEvLbSTpfNtAqZKhxxbCjjKuLIS0LKp8Ata1DC9HqqH4r49QV+2gZ4QnJcY/R1jEAryDm7TCz+P8MzIQiOkMDfERgiEJr1vfkE2VQb4diSB5UAxrI5QYe88JYNzOzTfS8eDwnAHzIbb+R4risOt5K8rM3sJUnKfEr3ynxGD40zVAixb9pw85WZuEIGid5Q4rB40Xz5B2r2VZLf+FzDeANkttMhqLS9Jo7OVTRzafjRBc=",
-   "tid": "8719f00144909efb1241525ed5b8d094451cb9f69da56b9bf2a81ee356067cdf"
+   "plain": "{\"asn\":64500,\"asorg\":\"Example AS\",\"at\":1765000000,\"client\":\"aws\",\"country\":\"DE\",\"ctx\":\"arx-canary-echo-v2\",\"hid\":\"a948789ef724ea506d65f29bd91d3dc6\",\"ip\":\"203.0.113.7\",\"method\":\"GET\",\"net\":\"lab\",\"pubid\":\"95c64c78cca07f8519b2a765115e8bec3aa3be8300847ebdb96aa848e4852ea6\",\"ua\":\"aws-cli/2.15.0\",\"v\":2,\"via\":\"http\"}",
+   "pubid": "95c64c78cca07f8519b2a765115e8bec3aa3be8300847ebdb96aa848e4852ea6",
+   "sealed": "Bhy2rSIvDZu7JkXRT+YuLBBrJ0sxykuWpRkc7Ch1qijS82u8HvxsYBsTnS1cQ6EvKzjj9UUYjDa6FjY59vKIZS1gSzRY81Kf/4x6Czz5T3bVFfVOSdP2vlGCLoP0KyDpphd8D3p686DIJ3lHghvBBenwwE4mh7gO6164MgXkDcP2/egIcWJSv6e7XcIxh2YUohDSLijxgivJmG9RO679G6vHD/nuiR/GXjkrlqzTO/e9GSa7PE7lbrTkUDKQvgsp9mKJLHDQ0duvzWu0V41fZzujArdbjLm21RAvpA+1JczNSeepGT4PMaTFHWLKLECDDY+gW5hthSU3+Go1CvembpaZVYyfV4nZm+l+xLV1/1oLU9uc0umWqxMRuvZgmHcBp+V9zHgkdqc9LlVeU08LGbXXmnw+aMT5IbX07dCmPz694vE+kSOjaOW2/u7MBQ1Nh6qGbwVpKcP+/EfLzbyil4Z2CVVJqA=="
   },
   {
-   "aad": "{\"ctx\":\"arx-canary-echo-v1\",\"hid\":\"4fa6853ce76d09b94127a5efbfce9123\",\"net\":\"lab\",\"tid\":\"a21181e167222b6da98fc2ec4aa88cfd79b9ff6ceb85612ca7dd6240179b53fa\"}",
-   "box": "1fc8ba485f60db5654eb80c006d5cc9a77c427c9b1083c394569818f39d99916",
+   "aad": "{\"ctx\":\"arx-canary-echo-v2\",\"hid\":\"4fa6853ce76d09b94127a5efbfce9123\",\"net\":\"lab\",\"pubid\":\"7e74dd6b6f943f5cdd472c0b600db5cfd083902ead9b1758a697a6916c80a112\"}",
+   "box": "e4a155d1cdd34305b075e6da13cd1effffe55575eb4866fdef556e6f47a3220b",
    "eph_secret": "f533d53cd0f0dc9a0e1996382665057218018e831764994951e62ad03e5a997d",
    "hid": "4fa6853ce76d09b94127a5efbfce9123",
    "net": "lab",
-   "plain": "{\"asn\":64501,\"asorg\":\"Example AS\",\"at\":1765000001,\"client\":\"aws\",\"country\":\"DE\",\"ctx\":\"arx-canary-echo-v1\",\"hid\":\"4fa6853ce76d09b94127a5efbfce9123\",\"ip\":\"203.0.113.8\",\"method\":\"GET\",\"net\":\"lab\",\"tid\":\"a21181e167222b6da98fc2ec4aa88cfd79b9ff6ceb85612ca7dd6240179b53fa\",\"ua\":\"aws-cli/2.15.0\",\"v\":1,\"via\":\"http\"}",
-   "sealed": "PPUM6WBO45jZaa+FjwnSnAzXBljXkag9Ja1xzlLZLRWWOzoeO9PQNDSqsUAG9A6pdsD/QNFidpZyYsPcd3lt16KOurN0yJTLUGIJ6PlJRD0gzkthcKbo43NK4JiyEyZIu4IpyppROmwSFPx6LVOzaRNJy6D7RiNieCGL7/Xs20wfu6rAkvr+YIoay5B7+TyunZS/tF8Mm8Wrm9H3defLcfDlrAb6SZxTiyOVQ+drdXVm7pHFnNkutOY57QoDmyamFf+yb7L83XZljMagxSh902oAMg64Bl0MosRl+f7TjWEuc75bOUsNLug5e3/RH6cAhJIq+lxInPnibLFGAJzraaKlrrJgVDC36P7I4BXw2FgK23Jr0osvSS0duk8uaqyiSQWRug+d0tsZeoo0FOPms52g4Xr+VN+4zdxdZ10TUJsh/wg9dCzqjE5VGUia3VF8tWE3tVZs7YEnYZLD8WORVjkX2is=",
-   "tid": "a21181e167222b6da98fc2ec4aa88cfd79b9ff6ceb85612ca7dd6240179b53fa"
+   "plain": "{\"asn\":64501,\"asorg\":\"Example AS\",\"at\":1765000001,\"client\":\"aws\",\"country\":\"DE\",\"ctx\":\"arx-canary-echo-v2\",\"hid\":\"4fa6853ce76d09b94127a5efbfce9123\",\"ip\":\"203.0.113.8\",\"method\":\"GET\",\"net\":\"lab\",\"pubid\":\"7e74dd6b6f943f5cdd472c0b600db5cfd083902ead9b1758a697a6916c80a112\",\"ua\":\"aws-cli/2.15.0\",\"v\":2,\"via\":\"http\"}",
+   "pubid": "7e74dd6b6f943f5cdd472c0b600db5cfd083902ead9b1758a697a6916c80a112",
+   "sealed": "PPUM6WBO45jZaa+FjwnSnAzXBljXkag9Ja1xzlLZLRXkGlDdmMiuviKMNRcj2Hrcz4iY/IcbdjwGWfC6AKGmnkUCzHsUfo1u1k8ZaAY82ZVAd0B3w/Ayrpbp8e+T+SE+/94Iu0E6b0hLX+fuSXJ7ifJLwd+bdDRY95H4Few69dQK92oVGxrBNr6yj5LtBnZwCb4AAg3T3UPSAZCfepAmLk8V3IBC3Z5qQEyCUkHewiGKXeL7HY2IIX1xgRY20L/hOndrCWid1jC8m0rj+d6CLr1N7N4PVFCcnVKGggzQo5fRjdimo5NJmGG8K2S+vJUfIevrolF216gMwHZfiJHED32CN1lXjnIhaYwAK+8foR9NrY9xbDyG8Dif6mKVOmpH1LqieSVDubgrZNlr38IbwQSjzFSqoXvS2WkMpgl9vsCX5keMO2n3UjfLSau8KOgozAk2Ln9OX+xwOVLFQ0n949jubjXhNA=="
   }
  ],
  "tokens": [
   {
-   "box": "048e26d43e562434f658494fb953216c3c0cb447e8327923b389ae62682b0502",
-   "box_secret": "d04bbb32c291be5a47162edd0d42f1f3e868c38480b0bd806f183422f6ace0c7",
+   "box": "60d27c2b4f764fa08e2d7dbb57002afdb84c644fc8e313cc61b0535b2e6e4f62",
+   "box_secret": "19e141cfe9a98ad688c839f22dc6158abaca9eb9854318064a022c60b3901586",
    "epoch": 0,
+   "pubid": "95c64c78cca07f8519b2a765115e8bec3aa3be8300847ebdb96aa848e4852ea6",
+   "r": "6f457ba7add51c3304aad58f1876a17b859ed5f7dbfa96339f2bcd80437db655",
    "slot": 0,
-   "tid": "8719f00144909efb1241525ed5b8d094451cb9f69da56b9bf2a81ee356067cdf",
-   "token": "65050d0d82650562200bc480b976f347"
+   "tid": "9a13ac0576039d96c6f683cadb28f972159e2eab5b8831fd3e7c23fced552494",
+   "token": "9d7245aec41ee457e337c7a47c297c81",
+   "zone_index_of_3": 1
   },
   {
-   "box": "1fc8ba485f60db5654eb80c006d5cc9a77c427c9b1083c394569818f39d99916",
-   "box_secret": "13e01e9f28830fa58dddaf6c2e6f1e44f4dff58a7a545533b204c570e93206bc",
+   "box": "e4a155d1cdd34305b075e6da13cd1effffe55575eb4866fdef556e6f47a3220b",
+   "box_secret": "a097c8694b96806789feaf4648ea64f9d09430c7624b74d97ec29160736fd7b7",
    "epoch": 0,
+   "pubid": "7e74dd6b6f943f5cdd472c0b600db5cfd083902ead9b1758a697a6916c80a112",
+   "r": "b06ee547d36530f378a2f365f22207a2ce9916cbe4a264ed411cf7a7f51d01ee",
    "slot": 1,
-   "tid": "a21181e167222b6da98fc2ec4aa88cfd79b9ff6ceb85612ca7dd6240179b53fa",
-   "token": "278f29465fc70224f6e0cb76c4512e88"
+   "tid": "154fc8dd4e3db84bfedbc86b8e3987cd6d860279dd7b886ae9a7906e5e230270",
+   "token": "cfba80528b7293fa16481caec3e7de5b",
+   "zone_index_of_3": 2
   },
   {
-   "box": "f276d22c140fdbb11fbf7f598d7636c6d2edf7b5d776829873e01f5aff6d8871",
-   "box_secret": "ad3a934d2017be2d3863a7cd3658121e0ed40b50faba26ce98951daf75e7860d",
+   "box": "237dcfe8935242caca2cb0501cf04c377a293feecb94c3502ace8c204c13e770",
+   "box_secret": "aec83a5a5fad037c6e141ac410d2cc32e7499eee8afedb17d5b60b871d3e27ed",
    "epoch": 1,
+   "pubid": "766bb53ddc34477198e5586a6e34bdf8c917d4d25e2e882ecb85cc3bfec38251",
+   "r": "d8b1719528cf0d46b0bc0f40d13b3a722df91c3b2b3d9902ffa56bc7060b869e",
    "slot": 0,
-   "tid": "558d66728337c87582b4866a59850089a4df78c3f452ed16c773a889c5817d3e",
-   "token": "152701ca8aaf9a627586316d9d25323b"
+   "tid": "8b4a7df5cf7a5dafb13844697475432ac72305cb50ba5e946d001c5d8a1049e4",
+   "token": "c669605c53455115baac53d5c51a7c9d",
+   "zone_index_of_3": 2
   },
   {
-   "box": "fd8ffd5450aaa976461d2fa5b9292111b7c0cd489802ffcee769bd3aceb92828",
-   "box_secret": "29c4245931c05a107b68f34f4577f2dd7f90d565f8a71d2ac63fbb783ef591bc",
+   "box": "ef47e7e79212196336ea4f9322da8d5592ed2d44030f8c9e2e6f105540130202",
+   "box_secret": "45320bc04093c9c4c76e0283ebae1a1215861d6389ba085d00fb69c7cb5e25eb",
    "epoch": 7,
+   "pubid": "719242e0347526ba574e79b8ff8bb513c0b7001b8830b1bc9cfa1d04aa4e5e79",
+   "r": "d0c66486ee2227952658cb5cea0aa59ab9245f59737c39d50073108f471d484c",
    "slot": 123456,
-   "tid": "f96857996a53c33a2eca88174808e8f6662395765abec0f41cfcc789e1bff935",
-   "token": "8d7afa23e63fa9ff744dcc4cd3d6ab33"
+   "tid": "a5e17d6c707969461024a4eeb1a156c4a0a711c854bc0fdee28f024edc7473c5",
+   "token": "ace637863c71673388bf98da160dc491",
+   "zone_index_of_3": 0
   }
  ],
  "user_agents": [

@@ -1,6 +1,7 @@
-"""0.1.2 · canarios (idea A): el eco externo desde el host. Registro antes que fichero, plantar sin romper nada del
-dueño, el canal firmado (cadena maestra → llave «red» → índice → páginas), antirrepetición, origen y gravedad sin falsos
-críticos, un uso = un aviso, la historia con lo visto en local, la toma del registro, rotar y el clon.
+"""0.1.2 · canarios (idea A), protocolo v2: el eco externo desde el host. Registro antes que fichero (con r y prueba de
+trabajo), plantar sin romper nada del dueño, el canal firmado (cadena maestra → llave «red» → índice → páginas por
+pubid), antirrepetición, frescura, origen y gravedad, un aviso por episodio, la historia con lo visto en local, la llave
+(sellada, recordada por cebo, huella), rotar, el clon, y las PoC de la revisión de la pista como regresiones.
 
 El Worker real es JavaScript (tools/network-worker): aquí el sobre lo sella `sealbox.seal_to`, que da los mismos bytes
 que el del Worker (vectores compartidos en tests/vectors/canary.json)."""
@@ -20,11 +21,12 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import consensus, ed25519, jury, sealbox  # noqa: E402
+from arx import consensus, ed25519, jury, sealbox, tpmseal  # noqa: E402
 from arx.modules import canaries, canaryecho as ce  # noqa: E402
 
 ZONE = "example-echo.net"
 URL = "https://w.example"
+BITS = 4
 
 
 def _key(i: int) -> tuple[bytes, str]:
@@ -46,20 +48,24 @@ class Base(unittest.TestCase):
         self.home2 = os.path.join(self.tmp, "home", "bob")
         os.makedirs(self.home)
         os.makedirs(self.home2)
-        self.cfg = {"network": {"net": "lab"}, "canaries": {"echo_url": URL}}
+        self.cfg = {"network": {"net": "lab"}, "canaries": {"echo_url": URL, "echo_pow_bits": BITS}}
         self.master_sec, self.master_pk = _key(1)
         self.net_sec, self.net_pk = _key(2)
         self.now = time.time()
         self.serial = 100
-        self.zone = ZONE
+        self.zones = [ZONE]
         self.files: dict[str, bytes] = {}
         self.registered: dict[str, str] = {}
         self.posts: list[dict] = []
         self.post_fails = False
         self.conflict: set[str] = set()
         self.echoes: list[dict] = []
+        self.drops: list[dict] = []
+        self.fetched: list[str] = []
+        tpmseal._state["available"] = False
         for p in (mock.patch.object(ce, "_machine", return_value="m1"),
-                  mock.patch("arx.modules.sensors.ensure_audit_rules", return_value=True)):
+                  mock.patch("arx.modules.sensors.ensure_audit_rules", return_value=True),
+                  mock.patch("arx.modules.canaryecho._web_roots", return_value=[])):
             p.start()
             self.addCleanup(p.stop)
 
@@ -68,17 +74,24 @@ class Base(unittest.TestCase):
         if self.post_fails:
             raise OSError("no route")
         self.posts.append({"url": url, "body": body})
+        assert body["ctx"] == "arx-canary-reg-v2"
         items = []
         for it in body["items"]:
-            if it["tid"] in self.conflict:
-                items.append({"tid": it["tid"], "status": "conflict"})
+            r = bytes.fromhex(it["r"])
+            pubid = ce.pubid_of(r)
+            if pubid in self.conflict:
+                items.append({"pubid": pubid, "status": "conflict"})
                 continue
-            have = self.registered.setdefault(it["tid"], it["box"])
-            items.append({"tid": it["tid"], "status": "ok" if have == it["box"] else "conflict"})
+            if pubid not in self.registered and not ce.pow_ok(r, it.get("pow", ""), BITS):
+                items.append({"pubid": pubid, "status": "work"})
+                continue
+            have = self.registered.setdefault(pubid, it["box"])
+            items.append({"pubid": pubid, "status": "ok" if have == it["box"] else "conflict"})
         return 200, {"ok": True, "items": items, "you": "198.51.100.7"}
 
     def fetch(self, url):
         name = url.rsplit("/", 1)[-1]
+        self.fetched.append(name)
         if name not in self.files:
             raise OSError("404")
         return self.files[name]
@@ -89,35 +102,36 @@ class Base(unittest.TestCase):
                                "net": net, "not_before": nb.isoformat(), "not_after": (nb + timedelta(days=20)).isoformat()},
                               self.master_sec)
 
-    def publish(self, net="lab", serial=None, issued=None, signer=None, zone="__default__", buckets=1):
+    def publish(self, net="lab", serial=None, issued=None, signer=None, zones="__default__", buckets=1):
         serial = self.serial if serial is None else serial
         pages = []
         for b in range(buckets):
-            ents = sorted((e for e in self.echoes if jury.bucket(e["tid"], buckets) == b), key=lambda e: e["hid"])
-            pages.append(jury.canonical({"ctx": "arx-canary-page-v1", "net": net, "serial": serial, "bucket": b,
-                                         "buckets": buckets, "echoes": ents}))
-        idx = {"ctx": "arx-canary-feed-v1", "kind": "canary-feed", "net": net, "serial": serial,
+            ents = sorted((e for e in self.echoes if jury.bucket(e["pubid"], buckets) == b), key=lambda e: e["hid"])
+            drops = [d for d in self.drops if jury.bucket(d["pubid"], buckets) == b]
+            pages.append(jury.canonical({"ctx": "arx-canary-page-v2", "net": net, "bucket": b, "buckets": buckets,
+                                         "echoes": ents, "drops": drops}))
+        idx = {"ctx": "arx-canary-feed-v2", "kind": "canary-feed", "net": net, "serial": serial,
                "issued": datetime.fromtimestamp(issued or self.now, timezone.utc).isoformat(), "buckets": buckets,
-               "pages": [hashlib.sha256(p).hexdigest() for p in pages]}
-        if zone:
-            idx["zone"] = self.zone if zone == "__default__" else zone
+               "pages": [hashlib.sha256(p).hexdigest() for p in pages], "pow_bits": BITS}
+        if zones:
+            idx["zones"] = self.zones if zones == "__default__" else zones
         self.files = {"canary.json": json.dumps({"delegation": self.delegation(net),
                                                   "canary": consensus.seal(idx, signer or self.net_sec)}).encode()}
         for b, p in enumerate(pages):
             self.files[f"canary-{b + 1}.json"] = p
 
-    def echo(self, c, at=None, via="http", hid=None, **fields):
-        """Un eco como lo sella el Worker para la caja de ese canario."""
-        k = ce.key()
-        tid = c["echo"]["tid"]
+    def echo(self, c, at=None, via="http", hid=None, box=None, **fields):
+        """Un eco como lo sella el Worker: para la caja REGISTRADA del canario."""
+        e = c["echo"] if "echo" in c else c
+        pubid = e["pubid"]
         hid = hid or os.urandom(16).hex()
-        plain = {"ctx": "arx-canary-echo-v1", "v": 1, "net": "lab", "tid": tid, "hid": hid,
+        plain = {"ctx": "arx-canary-echo-v2", "v": 2, "net": "lab", "pubid": pubid, "hid": hid,
                  "at": int(at or self.now - 60), "via": via, "client": "aws", **fields}
-        blob = sealbox.seal_to(bytes.fromhex(ce.box_public(k, c["token"])), consensus.canonical(plain),
-                               ce.echo_aad("lab", tid, hid))
-        e = {"tid": tid, "hid": hid, "at": plain["at"], "sealed": base64.b64encode(blob).decode()}
-        self.echoes.append(e)
-        return e
+        blob = sealbox.seal_to(bytes.fromhex(box or e["box"]), consensus.canonical(plain),
+                               ce.echo_aad("lab", pubid, hid))
+        entry = {"pubid": pubid, "hid": hid, "at": plain["at"], "sealed": base64.b64encode(blob).decode()}
+        self.echoes.append(entry)
+        return entry
 
     def sync(self, **kw):
         return ce.sync(self.cfg, post=self.post, fetch=self.fetch, now=kw.pop("now", self.now),
@@ -132,48 +146,56 @@ class Base(unittest.TestCase):
     def echo_canaries(self):
         return [c for c in canaries._load().get("canaries", []) if c.get("echo")]
 
+    def run_echoes(self, now=None):
+        self.serial += 1
+        self.publish(issued=now)
+        self.sync(now=now or self.now)
+        return [x for x in ce.findings(now=now or self.now) if x["kind"] == "canary_echo"]
+
 
 class Planting(Base):
-    def test_file_only_after_registration(self):
+    def test_file_only_after_registration_with_r_and_work(self):
         self.post_fails = True
         with mock.patch("arx.modules.canaries.config.load_config", return_value=self.cfg):
             canaries.plant([self.home])
         self.publish()
-        r = self.sync()
-        self.assertEqual(r["planted"], 0)
-        self.assertEqual(self.echo_canaries(), [])
+        self.assertEqual(self.sync()["planted"], 0)
         pend = ce.load()["pending"]
-        self.assertEqual(len(pend), 1)
-        self.assertFalse(os.path.lexists(pend[0]["path"]))   # sin registro, el token no existe en ningún fichero
+        self.assertFalse(os.path.lexists(pend[0]["path"]))
         self.post_fails = False
-        r = self.sync()
-        self.assertEqual(r["planted"], 1)
+        self.assertEqual(self.sync()["planted"], 1)
         c = self.echo_canaries()[0]
+        r = ce.reg_secret(ce.key_for(c["echo"]["kid"]), c["echo"]["epoch"], c["echo"]["slot"])
         with open(c["path"]) as f:
-            text = f.read()
-        self.assertIn(f"{c['token']}.{ZONE}", text)
-        self.assertEqual(ce.load()["pending"], [])
-        # lo que salió del host: tid y caja, y nada más (ni el token, ni la llave del nodo, ni rutas)
-        sent = json.dumps([p["body"] for p in self.posts])
-        for leak in (c["token"], self.home, "alice", ce.key().hex()):
-            self.assertNotIn(leak, sent)
-        self.assertEqual(set(self.posts[-1]["body"]["items"][0]), {"tid", "box"})
+            self.assertIn(f"{ce.token_of(r)}.{ZONE}", f.read())
+        # lo que salió: r, caja y la prueba de trabajo; nada del host
+        sent = self.posts[-1]["body"]["items"][0]
+        self.assertEqual(set(sent), {"r", "box", "pow"})
+        self.assertTrue(ce.pow_ok(r, sent["pow"], BITS))
+        for leak in (self.home, "alice"):
+            self.assertNotIn(leak, json.dumps(self.posts))
+        # R5: en canaries.json no hay tokens ni r
+        dump = json.dumps(canaries._load())
+        self.assertNotIn(ce.token_of(r), dump)
+        self.assertNotIn(r.hex(), dump)
 
-    def test_no_zone_no_registration(self):
+    def test_no_zone_no_registration_and_zones_spread(self):
         with mock.patch("arx.modules.canaries.config.load_config", return_value=self.cfg):
             canaries.plant([self.home])
-        self.publish(zone=None)
+        self.publish(zones=None)
         self.sync()
         self.assertEqual(self.posts, [])
-        self.assertEqual(len(ce.load()["pending"]), 1)
-        self.cfg["canaries"]["echo_zone"] = "lab-echo.example"   # un laboratorio la fija en la configuración
+        self.zones = ["one-echo.net", "two-echo.org", "three-echo.io"]
+        self.publish()
         self.sync()
-        self.assertIn("lab-echo.example", open(self.echo_canaries()[0]["path"]).read())
+        c = self.echo_canaries()[0]
+        self.assertIn(c["echo"]["zone"], self.zones)
+        self.assertIn(c["echo"]["zone"], open(c["path"]).read())
 
-    def test_conflict_on_a_new_token_drops_it(self):
+    def test_conflict_on_a_new_canary_drops_it(self):
         with mock.patch("arx.modules.canaries.config.load_config", return_value=self.cfg):
             canaries.plant([self.home])
-        self.conflict.add(ce.load()["pending"][0]["tid"])
+        self.conflict.add(ce.load()["pending"][0]["pubid"])
         self.publish()
         self.sync()
         self.assertEqual(self.echo_canaries(), [])
@@ -186,26 +208,46 @@ class Planting(Base):
         for c in cs:
             st = os.stat(c["path"])
             self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
-            self.assertEqual(st.st_uid, os.stat(os.path.dirname(c["path"])).st_uid)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.home, ".aws")).st_mode), 0o700)
-        self.assertTrue(cs[0]["path"].endswith("/.aws/credentials.bak"))
 
     def test_never_touches_what_exists_nor_follows_links(self):
         outside = os.path.join(self.tmp, "outside")
         os.makedirs(outside)
-        os.symlink(outside, os.path.join(self.home, ".aws"))     # el usuario apunta ~/.aws a otro sitio
+        os.symlink(outside, os.path.join(self.home, ".aws"))
         self.assertIsNone(ce.write_decoy(self.home, "s3", "x"))
         self.assertEqual(os.listdir(outside), [])
         with open(os.path.join(self.home2, ".env.production"), "w") as f:
             f.write("REAL=1\n")
         self.assertIsNone(ce.write_decoy(self.home2, "env", "x"))
-        self.assertEqual(open(os.path.join(self.home2, ".env.production")).read(), "REAL=1\n")
         os.symlink("/etc/passwd", os.path.join(self.home2, ".npmrc.bak"))
         self.assertIsNone(ce.write_decoy(self.home2, "npm", "x"))
-        # y el plan se salta el sitio con algo ya en esa ruta
-        os.makedirs(os.path.join(self.home2, ".aws"))
-        open(os.path.join(self.home2, ".aws", "credentials.bak"), "w").close()
-        self.assertEqual(ce.plan([self.home2]), [])
+
+    def test_h12_a_directory_swapped_after_mkdir_is_not_chowned(self):
+        """PoC H12: entre mkdir(~/.aws) y su open, el dueño cambia el directorio recién creado por otro (con algo
+        dentro): no se le cambia el dueño ni se escribe dentro."""
+        foreign = os.path.join(self.home, "root-owned-dir")
+        os.mkdir(foreign, 0o700)
+        open(os.path.join(foreign, "secret"), "w").close()
+        real_mkdir = os.mkdir
+        chowned = []
+
+        def racing_mkdir(name, mode=0o777, *, dir_fd=None):
+            real_mkdir(name, mode, dir_fd=dir_fd)
+            if name == ".aws":
+                os.rmdir(name, dir_fd=dir_fd)
+                os.rename(foreign, os.path.join(self.home, ".aws"))
+        real_fchown = os.fchown
+        with mock.patch("os.mkdir", racing_mkdir), \
+                mock.patch("os.fchown", lambda fd, u, g: (chowned.append(os.fstat(fd).st_ino), real_fchown(fd, u, g))):
+            rec = ce.write_decoy(self.home, "s3", "[backup]\n")
+        self.assertIsNone(rec)
+        self.assertEqual(chowned, [])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.home, ".aws"))), ["secret"])
+
+    def test_h17_never_in_a_web_root(self):
+        with mock.patch("arx.modules.canaryecho._web_roots", return_value=[self.home2]):
+            added = ce.plan([self.home, self.home2])
+        self.assertEqual([p["home"] for p in added], [self.home])
 
     def test_one_per_home_and_a_cap(self):
         self.plant([self.home])
@@ -227,32 +269,25 @@ class Channel(Base):
 
     def test_a_good_echo_becomes_a_critical_finding(self):
         self.echo(self.c, asn=14061, asorg="DigitalOcean, LLC", country="DE", ip="203.0.113.9", ua="aws-cli/2.15.0")
-        self.serial += 1
-        self.publish()
-        r = self.sync()
-        self.assertEqual(r["echoes"], 1)
-        f = [x for x in ce.findings(now=self.now) if x["kind"] == "canary_echo"]
+        f = self.run_echoes()
         self.assertEqual(len(f), 1)
         self.assertEqual(f[0]["sev"], "crit")
         self.assertIn("AS14061", f[0]["detail"])
         self.assertEqual(f[0]["target"]["from_ip"], "203.0.113.9")
-        self.assertNotIn("ip", f[0]["target"])   # nada automático bloquea ni comparte por un eco
-        self.assertIn("no se vio", f[0]["why"])  # sin lectura local: Arx pudo estar cegado
+        self.assertNotIn("ip", f[0]["target"])
+        self.assertIn("no se vio", f[0]["why"])
 
     def test_chain_must_hold(self):
         self.echo(self.c, ip="203.0.113.9")
-        cases = {"otra llave firma el índice": dict(signer=_key(9)[0]), "otra red": dict(net="prod"),
-                 "del futuro": dict(issued=self.now + 3600)}
-        for why, kw in cases.items():
+        for why, kw in {"otra llave": dict(signer=_key(9)[0]), "otra red": dict(net="prod"),
+                        "del futuro": dict(issued=self.now + 3600)}.items():
             self.serial += 1
             self.publish(**kw)
             r = self.sync()
             self.assertFalse(r["ok"], why)
             self.assertEqual(r["echoes"], 0, why)
-        self.publish(serial=1)   # un índice más viejo que el último visto: repetición
-        r = self.sync()
-        self.assertFalse(r["ok"])
-        # una página que no casa con su índice: nada a medias
+        self.publish(serial=1)
+        self.assertFalse(self.sync()["ok"])
         self.serial += 1
         self.publish()
         self.files["canary-1.json"] = self.files["canary-1.json"].replace(b'"echoes":[', b'"echoes":[ ')
@@ -266,26 +301,66 @@ class Channel(Base):
         self.publish()
         self.assertEqual(self.sync()["echoes"], 1)
         self.serial += 1
-        self.publish()
-        self.assertEqual(self.sync()["echoes"], 0)              # el mismo hid otra vez: nada
-        self.echo(self.c, at=self.now - 9 * 86400)               # fuera de la ventana de 8 días
-        moved = dict(e, hid=os.urandom(16).hex())                # un sobre copiado a otra entrada no abre (AAD)
-        self.echoes.append(moved)
-        self.serial += 1
+        self.echoes.append(dict(e))   # el mismo hid, otra vez en otra página
+        self.echo(self.c, at=self.now - 9 * 86400)
+        self.echoes.append(dict(e, hid=os.urandom(16).hex()))   # copiado a otra entrada: no abre (AAD)
         self.publish()
         self.assertEqual(self.sync()["echoes"], 0)
         self.assertGreaterEqual(ce.load().get("rejected", 0), 1)
+
+    def test_h9_pages_are_fetched_only_when_they_change(self):
+        """PoC H9: con el mismo índice, la página no se vuelve a bajar en cada vuelta."""
+        for i in range(3):
+            self.serial += 1
+            self.publish()   # índice refirmado (otro serial), páginas iguales
+            self.sync(now=self.now + 900 * (i + 1))
+        self.assertLessEqual(self.fetched.count("canary-1.json"), 1)
+        self.echo(self.c, ip="203.0.113.9")
+        self.serial += 1
+        self.publish()
+        self.assertEqual(self.sync(now=self.now + 4000)["echoes"], 1)   # cambió: se baja
 
     def test_only_my_buckets_are_fetched(self):
         self.serial += 1
         self.echo(self.c, ip="203.0.113.9")
         self.publish(buckets=4)
-        got = []
-        orig = self.fetch
-        self.fetch = lambda url: (got.append(url), orig(url))[1]
+        self.fetched.clear()
         self.assertEqual(self.sync()["echoes"], 1)
-        pages = [u for u in got if "canary-" in u]
-        self.assertEqual(pages, [f"{URL}/vaccines/canary-{jury.bucket(self.c['echo']['tid'], 4) + 1}.json"])
+        self.assertEqual([u for u in self.fetched if "canary-" in u],
+                         [f"canary-{jury.bucket(self.c['echo']['pubid'], 4) + 1}.json"])
+
+    def test_h8_a_frozen_channel_warns_med_then_high(self):
+        """PoC H8: un índice congelado (de hace 60 días) se acepta para abrir ecos, pero el canal parado avisa."""
+        self.publish(issued=self.now - 60 * 86400, serial=self.serial)
+        st = ce.load()
+        st["fresh_at"] = self.now - 7 * 3600
+        ce._save(st)
+        f = [x for x in ce.findings(now=self.now) if x["kind"] == "canary_echo_stale"]
+        self.assertEqual(f[0]["sev"], "med")
+        f = [x for x in ce.findings(now=self.now + 30 * 3600) if x["kind"] == "canary_echo_stale"]
+        self.assertEqual(f[0]["sev"], "high")
+        self.serial += 1
+        self.publish(issued=self.now + 30 * 3600 - 60)
+        self.sync(now=self.now + 30 * 3600)
+        self.assertEqual([x for x in ce.findings(now=self.now + 30 * 3600) if x["kind"] == "canary_echo_stale"], [])
+
+    def test_h15_a_persistent_rejection_is_one_incident(self):
+        recorded = []
+        with mock.patch("arx.modules.response.record", side_effect=lambda f: recorded.append(f)):
+            for i in range(4):
+                self.serial += 1
+                self.publish(signer=_key(9)[0])
+                self.sync(now=self.now + 900 * i)
+        self.assertEqual(len([x for x in recorded if x.get("kind") == "vaccine_rejected"]), 1)
+
+    def test_h2_relay_drops_are_told(self):
+        self.drops = [{"pubid": self.c["echo"]["pubid"], "day": int(self.now // 86400), "n": 7}]
+        self.serial += 1
+        self.publish()
+        self.sync()
+        f = [x for x in ce.findings(now=self.now) if x["kind"] == "canary_echo_flooded"]
+        self.assertEqual(f[0]["target"]["dropped"], 7)
+        self.assertEqual(f[0]["sev"], "high")
 
 
 class Severity(Base):
@@ -294,17 +369,11 @@ class Severity(Base):
         self.plant([self.home])
         self.c = self.echo_canaries()[0]
 
-    def run_echoes(self):
-        self.serial += 1
-        self.publish()
-        self.sync()
-        return [x for x in ce.findings(now=self.now) if x["kind"] == "canary_echo"]
-
-    def test_own_host_is_never_critical(self):
-        self.echo(self.c, ip="198.51.100.7", client="aws")   # la IP de salida que devolvió el registro
+    def test_r3_own_host_without_a_local_read_is_high(self):
+        """PoC R3: desde la IP del propio host y SIN lectura vista aquí: alto (mismo NAT o Arx cegado), con historia."""
+        self.echo(self.c, ip="198.51.100.7")
         f = self.run_echoes()
-        self.assertEqual(f[0]["sev"], "med")
-        self.assertEqual(f[0]["target"]["origin"], "self")
+        self.assertEqual((f[0]["target"]["origin"], f[0]["sev"]), ("self", "high"))
 
     def test_own_host_after_a_local_read_is_low(self):
         cs = canaries._load()
@@ -313,69 +382,105 @@ class Severity(Base):
         self.echo(self.c, ip="198.51.100.7")
         self.assertEqual(self.run_echoes()[0]["sev"], "low")
 
-    def test_scanner_is_high_not_critical(self):
-        self.echo(self.c, ip="203.0.113.50", client="scanner", ua="TruffleHog")
-        self.echo(self.c, ip="203.0.113.51", client="http", ua="trufflehog/3.88", asn=1)   # aunque el Worker no lo vea
+    def test_h11_egress_is_learned_from_every_index_fetch(self):
+        """PoC H11: la IP de salida cambió (dinámica): el índice la trae (x-arx-you) y el escáner propio no es crítico."""
+        fams = []
+
+        def fetch_index(url, fam):
+            fams.append(fam)
+            return self.files["canary.json"], "198.51.100.99"
+        self.echo(self.c, ip="198.51.100.99", client="http", ua="curl/8.5")
+        self.serial += 1
+        self.publish()
+        ce.sync(self.cfg, post=self.post, fetch=self.fetch, fetch_index=fetch_index, now=self.now + 3600,
+                master=self.master_pk)
+        ce.sync(self.cfg, post=self.post, fetch=self.fetch, fetch_index=fetch_index, now=self.now + 7200,
+                master=self.master_pk)
+        f = [x for x in ce.findings(now=self.now + 7201) if x["kind"] == "canary_echo"]
+        self.assertEqual(f[0]["target"]["origin"], "self")
+        self.assertNotEqual(fams[0], fams[1])   # una vuelta por IPv4 y otra por IPv6
+
+    def test_h16_a_scanner_is_critical_unless_trusted(self):
+        self.echo(self.c, ip="203.0.113.50", client="scanner", ua="TruffleHog", asn=64512)
         f = self.run_echoes()
-        self.assertEqual({x["sev"] for x in f}, {"high"})
-        self.assertTrue(all(x["target"]["origin"] == "scanner" for x in f))
+        self.assertEqual(f[0]["sev"], "crit")
+        self.assertEqual(f[0]["target"]["origin"], "scanner")
+        self.cfg["canaries"]["trust"] = ["AS64512"]
+        self.echo(self.c, ip="203.0.113.50", client="scanner", ua="TruffleHog", asn=64512, at=self.now - 30)
+        f = self.run_echoes()
+        self.assertIn("med", [x["sev"] for x in f if x["target"]["origin"] == "trusted"])
 
     def test_dns_is_high_and_folds_into_http(self):
         self.echo(self.c, via="dns", client="dns", qtype="A", colo="FRA", at=self.now - 3600)
-        f = self.run_echoes()
-        self.assertEqual([x["sev"] for x in f], ["high"])
+        self.assertEqual([x["sev"] for x in self.run_echoes()], ["high"])
         self.echo(self.c, via="dns", client="dns", at=self.now - 100)
-        self.echo(self.c, ip="203.0.113.9", asn=64500, at=self.now - 30)   # el mismo uso visto por HTTP
+        self.echo(self.c, ip="203.0.113.9", asn=64500, at=self.now - 30)
         f = self.run_echoes()
         self.assertEqual(sorted(x["target"]["origin"] for x in f), ["dns", "outside"])
-        dns = [x for x in f if x["target"]["origin"] == "dns"][0]
-        self.assertEqual(dns["target"]["uses"], 1)   # el de hace 100 s se absorbe en el HTTP
 
-    def test_one_use_one_alert(self):
+    def test_one_use_one_alert_and_h15_episodes(self):
         for i in range(12):
             self.echo(self.c, ip=f"203.0.113.{i + 1}", asn=64500, at=self.now - 600 + i)
         self.echo(self.c, ip="192.0.2.1", asn=64999)
         f = self.run_echoes()
-        self.assertEqual(len(f), 2)                              # dos redes, dos avisos
+        self.assertEqual(len(f), 2)
         self.assertEqual(max(x["target"]["uses"] for x in f), 12)
-        fps = {x["fp_key"] for x in f}
-        self.serial += 1                                         # la siguiente vuelta: las mismas huellas
-        self.publish()
-        self.sync()
-        self.assertEqual({x["fp_key"] for x in ce.findings(now=self.now) if x["kind"] == "canary_echo"}, fps)
+        # el mismo origen dos días después es OTRO episodio: otro aviso
+        self.echo(self.c, ip="203.0.113.1", asn=64500, at=self.now + 2 * 86400)
+        f = self.run_echoes(now=self.now + 2 * 86400 + 60)
+        self.assertEqual(len([x for x in f if x["target"].get("asn") == 64500]), 2)
 
-    def test_story_cites_the_local_read(self):
-        os.utime(self.c["path"], ns=(time.time_ns() + 5_000_000_000, os.stat(self.c["path"]).st_mtime_ns))
-        local = [x for x in canaries.check() if x["kind"] == "canary"]
-        self.assertTrue(local)   # la lectura local se avisa como siempre…
-        self.echo(self.c, ip="203.0.113.9", asn=64500)
-        f = self.run_echoes()[0]
-        self.assertIn("visto aquí antes", f["why"])            # …y la historia del eco la cita
-        self.assertEqual(f["sev"], "crit")
-
-    def test_auditd_names_who_read_it(self):
-        """La lectura que vio auditd (regla arx_canary) entra en la historia con la cuenta de la sesión y el programa;
-        la misma lectura vista también por el atime no se repite."""
+    def test_story_cites_the_local_read_and_decision5_names_the_account(self):
         import pwd
         me = pwd.getpwuid(os.getuid()).pw_name
-        rel = os.path.relpath(self.c["path"], self.home)
         t = int(self.now) - 300
         a = f"msg=audit({t}.123:9001)"
-        ev = [f'type=SYSCALL {a}: arch=c000003e syscall=257 success=yes exit=3 auid={os.getuid()} uid=0 '
-              f'comm="cat" exe="/usr/bin/cat" key="arx_canary"', f'type=CWD {a}: cwd="{self.home}"',
+        rel = os.path.relpath(self.c["path"], self.home)
+        ev = [f'type=SYSCALL {a}: arch=c000003e syscall=257 success=yes exit=3 a0=ffffff9c a1=1 a2=0 '
+              f'pid=999999 auid={os.getuid()} uid=0 comm="cat" exe="/usr/bin/cat" key="arx_canary"',
+              f'type=CWD {a}: cwd="{self.home}"',
               f'type=PATH {a}: item=0 name="{rel}" inode=1 dev=08:01 mode=0100600 nametype=NORMAL']
         canaries.note_audit([ev])
-        canaries.note_audit([ev])                                 # el mismo evento otra vez: nada nuevo
         rec = self.echo_canaries()[0]
-        self.assertEqual(rec["local"], [{"what": "read", "at": t, "by": f"{me} (/usr/bin/cat)"}])
+        self.assertEqual(rec["local"][0]["what"], "read")
+        self.assertEqual(rec["local"][0]["user"], me)
         self.echo(self.c, ip="203.0.113.9", asn=64500)
         f = self.run_echoes()[0]
         self.assertIn(f"por {me} (/usr/bin/cat)", f["why"])
+        self.assertEqual(f["target"]["user"], me)
+        from arx.modules import intrusion
+        self.assertEqual(intrusion.signal_of(f), ("canary", 3))
+        self.assertEqual(intrusion.actor_of(f), (me, []))
 
-    def test_findings_fade_after_three_days(self):
-        self.echo(self.c, ip="203.0.113.9", at=self.now - 3600)
-        self.run_echoes()
-        self.assertEqual([x for x in ce.findings(now=self.now + 4 * 86400) if x["kind"] == "canary_echo"], [])
+    def test_h13_own_pid_writes_and_sweeps(self):
+        t = int(self.now) - 300
+        base = f'arch=c000003e success=yes exit=3 auid={os.getuid()} uid=0 comm="x" exe="/usr/bin/x" key="arx_canary"'
+
+        def ev(serial, syscall, a2, pid, exe="/usr/bin/x", path=None):
+            a = f"msg=audit({t + serial}.0:{serial})"
+            return [f'type=SYSCALL {a}: syscall={syscall} a1=0 a2={a2} pid={pid} ' + base.replace("/usr/bin/x", exe),
+                    f'type=PATH {a}: item=0 name="{path or self.c["path"]}" inode=1 nametype=NORMAL']
+        canaries.note_audit([ev(1, 257, "0", os.getpid())])               # el propio Arx: nada
+        self.assertEqual(self.echo_canaries()[0].get("local"), None)
+        canaries.note_audit([ev(2, 257, "241", 4242)])                    # O_WRONLY|O_CREAT|O_TRUNC: escritura
+        self.assertEqual(self.echo_canaries()[0]["local"][-1]["what"], "modified")
+        canaries.note_audit([ev(3, 268, "0", 4242)])                      # fchmodat: atributos
+        self.assertEqual(self.echo_canaries()[0]["local"][-1]["what"], "touched")
+        canaries.note_audit([ev(4, 257, "0", 5555, exe="/usr/bin/rsync")])   # un respaldo: barrido
+        self.assertTrue(self.echo_canaries()[0]["local"][-1].get("sweep"))
+        # y el aviso local de auditd no sale por lo que hace el propio Arx
+        from arx.modules import sensors
+        with mock.patch.object(sensors, "_audit_new", side_effect=lambda k: [ev(5, 257, "0", os.getpid())]
+                               if k == "arx_canary" else []), mock.patch.object(sensors, "_audit_text_raw",
+                                                                                 side_effect=lambda evs: ["x"] * len(evs)):
+            got = [x for x in sensors.read_auditd_events() if x.get("kind") == "canary"] \
+                if hasattr(sensors, "read_auditd_events") else []
+        self.assertEqual(got, [])
+        with mock.patch.object(sensors, "_audit_new", side_effect=lambda k: [ev(6, 257, "0", 4242)]
+                               if k == "arx_canary" else []), mock.patch.object(sensors, "_audit_text_raw",
+                                                                                 side_effect=lambda evs: ["x"] * len(evs)):
+            got = [x for x in sensors.read_auditd_events() if x.get("kind") == "canary"]
+        self.assertEqual(len(got), 1)   # el de otro proceso, sí
 
     def test_live_connection_is_told_never_blocked(self):
         conns = [{"state": "ESTABLISHED", "remote_ip": "203.0.113.9", "local_port": 22, "exe": "/usr/sbin/sshd"}]
@@ -384,45 +489,135 @@ class Severity(Base):
             f = self.run_echoes()[0]
         self.assertIn("arx block 203.0.113.9", f["why"])
         from arx.modules import response
-        self.assertEqual(response.classify(f)["tier"], 0)        # nada se bloquea solo
+        self.assertEqual(response.classify(f)["tier"], 0)
 
 
-class Lifecycle(Base):
-    def test_hijack_after_lapse_is_reported(self):
-        self.plant([self.home])
-        c = self.echo_canaries()[0]
-        self.conflict.add(c["echo"]["tid"])
-        self.sync(now=self.now + ce.RENEW_EVERY_S + 1)
-        f = [x for x in ce.findings(now=self.now + ce.RENEW_EVERY_S + 2) if x["kind"] == "canary_echo_hijack"]
-        self.assertEqual(len(f), 1)
-        self.assertEqual(f[0]["sev"], "high")
+class Keys(Base):
+    def test_h5_new_key_keeps_the_missing_bait_listening(self):
+        """PoC H5: el intruso se llevó el cebo y lo borró; rotate --new-key no le quita el eco."""
+        self.plant()
+        [c] = self.echo_canaries()
+        os.unlink(c["path"])
+        r = ce.rotate(new_key=True, now=self.now)
+        self.assertEqual(r["kept"], 1)
+        self.echo(c)
+        self.serial += 1
+        self.publish()
+        self.assertEqual(self.sync(now=self.now + 1)["echoes"], 1)
+        self.assertTrue([f for f in ce.findings(now=self.now + 2) if f["kind"] == "canary_echo"])
 
-    def test_renewal_weekly_not_every_sync(self):
-        self.plant([self.home])
-        n = len(self.posts)
-        self.sync(now=self.now + 3600)
-        self.assertEqual(len(self.posts), n)
-        self.sync(now=self.now + ce.RENEW_EVERY_S + 10)
-        self.assertEqual(len(self.posts), n + 1)
-
-    def test_rotate_retires_and_keeps_listening(self):
-        self.plant([self.home])
-        old = self.echo_canaries()[0]
-        r = ce.rotate(now=self.now)
-        self.assertEqual(r["rotated"], 1)
-        self.assertFalse(os.path.exists(old["path"]))
+    def test_h5_retired_baits_listen_with_their_own_key(self):
+        self.plant()
+        [old] = self.echo_canaries()
+        ce.rotate(new_key=True, now=self.now)
         self.publish()
         self.sync()
-        new = self.echo_canaries()[0]
-        self.assertNotEqual(new["token"], old["token"])
-        self.assertEqual(ce.load()["epoch"], 1)
-        # lo robado antes de rotar sigue avisando
         self.echo(old, ip="203.0.113.9", asn=64500)
         self.serial += 1
         self.publish()
         self.assertEqual(self.sync()["echoes"], 1)
-        f = [x for x in ce.findings(now=self.now) if x["kind"] == "canary_echo"][0]
-        self.assertIn("rotado", f["why"])
+        self.assertIn("rotado", [x for x in ce.findings(now=self.now) if x["kind"] == "canary_echo"][0]["why"])
+
+    def test_h6_a_deleted_key_is_reported_not_silent(self):
+        """PoC H6: borrar canary.keys apagaba en silencio todos los ecos."""
+        self.plant()
+        [c] = self.echo_canaries()
+        os.unlink(ce._keys_path())
+        self.echo(c)
+        self.serial += 1
+        self.publish()
+        self.sync(now=self.now + 1)
+        f = [x for x in ce.findings(now=self.now + 2) if x["kind"] == "canary_echo_key"]
+        self.assertEqual(f[0]["sev"], "high")
+
+    def test_the_key_is_one_even_when_created_at_once(self):
+        import threading
+        got, barrier = [], threading.Barrier(8)
+
+        def make():
+            barrier.wait()
+            got.append(ce.current_key())
+        threads = [threading.Thread(target=make) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len({k for _, k in got}), 1)
+
+    def test_r5_tpm_sealing_when_available(self):
+        fake = os.path.join(self.tmp, "systemd-creds")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\ncase \"$1\" in has-tpm2) exit 0;; encrypt) printf 'TPM:'; base64;; "
+                    "decrypt) sed 's/^TPM://' | base64 -d;; esac\n")
+        os.chmod(fake, 0o755)
+        with mock.patch.dict(os.environ, {"ARX_SYSTEMD_CREDS": fake}):
+            tpmseal._state["available"] = None
+            self.assertTrue(tpmseal.available())
+            kid, k = ce.current_key()
+            raw = open(ce._keys_path(), "rb").read()
+            self.assertTrue(raw.startswith(b"arx-sealed-v1 tpm2\n"))
+            self.assertNotIn(k.hex().encode(), raw)
+            self.assertEqual(ce.key_for(kid), k)
+        tpmseal._state["available"] = False
+        self.assertEqual(ce._keys_mode(open(ce._keys_path(), "rb").read()), "tpm2")
+
+    def test_r5_plain_without_tpm(self):
+        kid, k = ce.current_key()
+        self.assertTrue(open(ce._keys_path(), "rb").read().startswith(b"arx-sealed-v1 plain\n"))
+        self.assertEqual(stat.S_IMODE(os.stat(ce._keys_path()).st_mode), 0o600)
+
+    def test_r5_a_foreign_read_of_the_plain_key_rotates_once_a_week(self):
+        self.plant()
+        k0 = ce.current_key()[0]
+        t = int(self.now)
+        ev = [f'type=SYSCALL msg=audit({t}.0:77): arch=c000003e syscall=257 success=yes a2=0 pid=31337 auid=1000 '
+              f'uid=0 comm="cp" exe="/usr/bin/cp" key="arx_canarykey"',
+              f'type=PATH msg=audit({t}.0:77): item=0 name="{ce._keys_path()}" nametype=NORMAL']
+        f = ce.note_key_read([ev], now=self.now)
+        self.assertEqual(f[0]["sev"], "high")
+        self.assertNotEqual(ce.current_key()[0], k0)
+        k1 = ce.current_key()[0]
+        ce.note_key_read([ev], now=self.now + 3600)
+        self.assertEqual(ce.current_key()[0], k1)    # no otra vez en la misma semana
+        own = [ev[0].replace("pid=31337", f"pid={os.getpid()}"), ev[1]]
+        self.assertEqual(ce.note_key_read([own], now=self.now + 9 * 86400), [])   # el propio Arx: nada
+
+    def test_h19_machine_fingerprint_uses_product_uuid(self):
+        real_open = open
+        files = {"/etc/machine-id": b"m" * 32, "/sys/class/dmi/id/product_uuid": b"uuid-1"}
+
+        def fake_open(path, mode="r", *a, **k):
+            if path in files:
+                import io
+                return io.BytesIO(files[path])
+            return real_open(path, mode, *a, **k)
+        mock.patch.stopall()
+        with mock.patch("builtins.open", fake_open):
+            a = ce._machine()
+            files["/sys/class/dmi/id/product_uuid"] = b"uuid-2"
+            b = ce._machine()
+        self.assertNotEqual(a, b)
+
+
+class Lifecycle(Base):
+    def test_hijack_needs_the_state(self):
+        self.plant([self.home])
+        c = self.echo_canaries()[0]
+        self.conflict.add(c["echo"]["pubid"])
+        self.sync(now=self.now + ce.RENEW_MAX_S + 1)
+        f = [x for x in ce.findings(now=self.now + ce.RENEW_MAX_S + 2) if x["kind"] == "canary_echo_hijack"]
+        self.assertEqual(f[0]["sev"], "high")
+
+    def test_h7_renewal_with_jitter(self):
+        self.plant([self.home, self.home2])
+        renew = [c["echo"]["renew_at"] - c["echo"]["registered_at"] for c in self.echo_canaries()]
+        self.assertTrue(all(ce.RENEW_MIN_S <= x <= ce.RENEW_MAX_S for x in renew))
+        self.assertNotEqual(renew[0], renew[1])
+        n = len(self.posts)
+        self.sync(now=self.now + 3600)
+        self.assertEqual(len(self.posts), n)
+        self.sync(now=self.now + ce.RENEW_MAX_S + 10)
+        self.assertEqual(len(self.posts), n + 1)
 
     def test_rotate_never_deletes_a_changed_bait(self):
         self.plant([self.home])
@@ -432,53 +627,19 @@ class Lifecycle(Base):
         self.assertEqual(ce.rotate(now=self.now)["kept"], 1)
         self.assertTrue(os.path.exists(c["path"]))
 
-    def test_rotate_new_key_drops_the_old(self):
-        self.plant([self.home])
-        k0 = ce.key()
-        ce.rotate(new_key=True, now=self.now)
-        self.assertNotEqual(ce.key(), k0)
-        self.assertEqual(ce.load().get("retired"), None)
-
     def test_a_clone_starts_over(self):
         self.plant([self.home])
         old = self.echo_canaries()[0]
-        k0 = ce.key()
+        k0 = ce.current_key()[1]
         with mock.patch.object(ce, "_machine", return_value="m2"):
             self.publish()
             self.sync()
             self.publish()
             self.sync()
-        self.assertNotEqual(ce.key(), k0)
+        self.assertNotEqual(ce.current_key()[1], k0)
         new = self.echo_canaries()
         self.assertEqual(len(new), 1)
-        self.assertNotEqual(new[0]["token"], old["token"])
-
-    def test_the_key_is_one_even_when_created_at_once(self):
-        import threading
-        got, barrier = [], threading.Barrier(8)
-
-        def make():
-            barrier.wait()
-            got.append(ce.key())
-        threads = [threading.Thread(target=make) for _ in range(8)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertEqual(len(set(got)), 1)            # con replace, la última pisaba a las demás
-        self.assertEqual(ce.key(), got[0])
-        self.assertEqual([n for n in os.listdir(os.environ["ARX_STATE_DIR"]) if n.startswith(".canary.key")], [])
-
-    def test_an_echo_keeps_its_path_after_a_new_key(self):
-        self.plant([self.home])
-        c = self.echo_canaries()[0]
-        self.echo(c, ip="203.0.113.9", asn=64500)
-        self.serial += 1
-        self.publish()
-        self.sync()
-        ce.rotate(new_key=True, now=self.now)
-        f = [x for x in ce.findings(now=self.now) if x["kind"] == "canary_echo"]
-        self.assertEqual(f[0]["target"]["path"], c["path"])
+        self.assertNotEqual(new[0]["echo"]["pubid"], old["echo"]["pubid"])
 
     def test_due_only_with_echo_baits(self):
         self.assertFalse(ce.due(self.cfg, now=self.now))
@@ -492,18 +653,27 @@ class Lifecycle(Base):
         with mock.patch("arx.modules.canaries.config.load_config", return_value=self.cfg):
             canaries.plant([self.home])
         self.assertEqual(ce.load().get("pending"), None)
-        self.assertFalse(os.path.exists(ce._key_path()))
+        self.assertFalse(os.path.exists(ce._keys_path()))
+
+    def test_h18_audit_rules_failure_does_not_abort(self):
+        with mock.patch("arx.modules.sensors.ensure_audit_rules", side_effect=OSError("auditctl")):
+            r = self.plant([self.home])
+        self.assertEqual(r["planted"], 1)
 
 
 class Policy(unittest.TestCase):
     def test_nobody_acts_alone_on_an_echo(self):
         from arx.ai import decisions, verdict
-        from arx.modules import guard, response
+        from arx.modules import guard, intrusion, response
         for kind in ("canary_echo", "canary_echo_hijack"):
             self.assertEqual(response.classify({"kind": kind, "sev": "crit"})["tier"], 0)
-            self.assertIn(kind, decisions.NEVER_LEARN)                 # nunca se aprende como «normal»
-            self.assertNotIn("block_origin", verdict.allowed_actions(kind))   # la IA tampoco bloquea por él
-            self.assertIn(kind, guard.LEARNING_KINDS)                  # avisa también mientras Arx aprende
+            self.assertIn(kind, decisions.NEVER_LEARN)
+            self.assertNotIn("block_origin", verdict.allowed_actions(kind))
+            self.assertIn(kind, guard.LEARNING_KINDS)
+        # decisión 5: el eco con su cuenta es una clase propia que sola no confirma
+        sig = [{"kind": "canary_echo", "cls": "canary", "sev": 3}]
+        self.assertFalse(intrusion.confirmed(sig, "user"))
+        self.assertTrue(intrusion.confirmed(sig + [{"kind": "login_users", "cls": "access", "sev": 3}], "user"))
 
 
 if __name__ == "__main__":

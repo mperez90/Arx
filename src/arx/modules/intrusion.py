@@ -68,6 +68,12 @@ _PRIVESC_GROUPS |= {"polkit"}
 _COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"), "dns_tunnel": ("c2", 3, "TA0011"),
             "dns_over_https": ("c2", 2, "TA0011"), "ssh_lateral": ("discovery", 3, "TA0008"),
             "webshell_invoked": ("exec", 4, "TA0002"), "web_script_modified": ("exec", 4, "TA0003")}
+# 0.1.2 · canarios (decisión 5 de la revisión de la pista): el eco externo de un cebo que una cuenta LEYÓ aquí según
+# auditd (canaries.note_audit; nunca un barrido de ≥ 3 cebos ni un programa de respaldo) es una clase propia, fuerza 3,
+# credenciales robadas usadas fuera. Sola no confirma (no es inequívoca: puede ser el administrador probando su cebo);
+# con otra clase de la misma cuenta (un acceso desde un sitio nuevo, algo ejecutado desde /tmp), es una intrusión.
+CANARY = "canary"
+_CANARY_KINDS = {"canary_echo": (CANARY, 3, "TA0006")}
 _EVASION_KINDS = {"log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "self_tamper", "self_stopped",
                   "log_injection", "firewall_weakened", "sysctl_weakened"}
 _SEV = {"info": 0, "low": 1, "med": 2, "high": 3, "crit": 4}
@@ -141,6 +147,8 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return (str(t.get("user") or "") or None), []
     if kind in _COB_RED and t.get("user"):   # 0.1.2 · cobertura-red: la cuenta que hizo la petición o la conexión
         return str(t["user"]), ([str(t["ip"])] if kind == "webshell_invoked" and t.get("ip") else [])
+    if kind in _CANARY_KINDS and t.get("user"):   # 0.1.2 · canarios: la cuenta que leyó el cebo (auditd)
+        return str(t["user"]), []
     if kind in ("kernel_code_denied", "kernel_code_load") and t.get("user"):   # rc10: la cuenta de la sesión
         return str(t["user"]), []
     if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
@@ -271,6 +279,9 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return EVASION, 4
     if kind == "kernel_code_load" and sev >= 3:
         return EVASION, 3
+    if kind in _CANARY_KINDS:   # 0.1.2 · canarios: solo con la cuenta que lo leyó aquí
+        cls, cap, _tac = _CANARY_KINDS[kind]
+        return (cls, min(sev, cap)) if t.get("user") else None
     if kind in _COB_RED:   # 0.1.2 · cobertura-red
         cls, cap, _tac = _COB_RED[kind]
         if kind == "imds_access" and (str(t.get("principal") or "").startswith("unit:") or
@@ -364,6 +375,8 @@ def tactic_of(sig: dict) -> str:
         return _TOOL_TACTIC.get(str(sig.get("category") or ""), TA_EXEC)
     if kind in _COB_RED:   # 0.1.2 · cobertura-red
         return _COB_RED[kind][2]
+    if kind in _CANARY_KINDS:   # 0.1.2 · canarios
+        return _CANARY_KINDS[kind][2]
     if kind in ("reverse_shell",):
         return TA_C2
     if kind in ("sensitive_denied",):

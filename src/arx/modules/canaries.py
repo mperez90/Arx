@@ -147,7 +147,10 @@ def _plant_local(locations: list[str]) -> list[dict]:
     _save(st)
     from arx.modules import sensors
 
-    sensors.ensure_audit_rules([c["path"] for c in planted])
+    try:   # revisión de la pista, H18: sin poder poner la regla de auditd, los cebos quedan igual (el atime mira)
+        sensors.ensure_audit_rules([c["path"] for c in planted])
+    except Exception:  # noqa: BLE001
+        pass
     return planted
 
 
@@ -164,7 +167,8 @@ def _plan_echo(locations: list[str]) -> None:
         pass
 
 
-def _note_local(c: dict, what: str, at_ns: int | None = None, by: str | None = None) -> bool:
+def _note_local(c: dict, what: str, at_ns: int | None = None, by: str | None = None, user: str | None = None,
+                sweep: bool = False) -> bool:
     """Lo que se vio en local de un cebo con eco (las 5 últimas): la historia del eco lo cita, y así la detección local
     y la externa se refuerzan en vez de avisar dos veces por lo mismo."""
     if not isinstance(c.get("echo"), dict):
@@ -176,48 +180,109 @@ def _note_local(c: dict, what: str, at_ns: int | None = None, by: str | None = N
     same = [e for e in local if e.get("what") == what and abs(int(e.get("at") or 0) - at) <= 1]
     if same:   # lo mismo visto otra vez (otro barrido, o auditd y el atime de la misma lectura): se completa, no se repite
         if by and not same[-1].get("by"):
-            same[-1]["by"] = by
+            same[-1].update({"by": by, **({"user": user} if user else {}), **({"sweep": True} if sweep else {})})
             return True
         return False
-    c["local"] = (local + [{"what": what, "at": at, **({"by": by} if by else {})}])[-5:]
+    c["local"] = (local + [{"what": what, "at": at, **({"by": by} if by else {}), **({"user": user} if user else {}),
+                            **({"sweep": True} if sweep else {})}])[-5:]
     return True
 
 
 _AUDIT_TS = re.compile(r"msg=audit\(([\d.]+):")
 
 
-def note_audit(events: list[list[str]]) -> None:
-    """0.1.2 · canarios: auditd (regla arx_canary) dice QUIÉN abrió un cebo con eco: la cuenta con la que se entró (auid,
-    sobrevive a sudo) y el programa. Va a lo visto en local de ese cebo, y la historia del eco lo cita («leído el … por
-    test (/usr/bin/cat)»): la detección local y la externa cuentan una sola historia."""
+# Revisión de la pista (H13): qué hizo cada llamada que vio auditd sobre un cebo, por su número de llamada al sistema
+# (x86_64 y aarch64; ausearch no siempre está) y, en un open, por sus banderas: leer no es escribir ni tocar atributos.
+_SYSCALLS = {
+    "c000003e": {2: ("open", 1), 257: ("open", 2), 437: ("open", None), 85: ("write", None), 76: ("write", None),
+                 77: ("write", None), 87: ("gone", None), 263: ("gone", None), 82: ("gone", None), 264: ("gone", None),
+                 316: ("gone", None), 90: ("attr", None), 91: ("attr", None), 268: ("attr", None), 92: ("attr", None),
+                 93: ("attr", None), 94: ("attr", None), 260: ("attr", None), 188: ("attr", None), 189: ("attr", None),
+                 190: ("attr", None), 280: ("attr", None), 235: ("attr", None), 132: ("attr", None),
+                 261: ("attr", None)},
+    "c00000b7": {56: ("open", 2), 437: ("open", None), 45: ("write", None), 46: ("write", None), 35: ("gone", None),
+                 38: ("gone", None), 276: ("gone", None), 52: ("attr", None), 53: ("attr", None), 54: ("attr", None),
+                 55: ("attr", None), 5: ("attr", None), 6: ("attr", None), 7: ("attr", None), 88: ("attr", None)},
+}
+_OP_WHAT = {"read": "read", "write": "modified", "gone": "gone", "attr": "touched"}
+# programas de respaldo: su lectura de un cebo es parte de copiar el disco, no de buscar credenciales (decisión 5)
+_BACKUP_EXES = {"rsync", "borg", "restic", "tar", "duplicity", "rclone", "bacula-fd", "amandad", "rdiff-backup",
+                "duplicati", "kopia", "bareos-fd", "zfs", "btrfs", "dump", "cpio", "pax", "rsnapshot"}
+SWEEP_N, SWEEP_S = 3, 60   # un lector que abre ≥ 3 cebos en < 60 s está barriendo el disco (grep, respaldo)
+
+
+def audit_fields(ev: list[str]) -> dict | None:
+    """Lo que importa de un evento de auditd: hora, pid, cuentas, programa, nombres absolutos y qué se hizo."""
     from arx.modules import sensors
+    sc, cwd, names, ts = {}, "/", [], None
+    for line in ev:
+        m = _AUDIT_TS.search(line)
+        if m and ts is None:
+            ts = float(m.group(1))
+        fields = {k: sensors._audit_value(k, v) for k, v in sensors._AUDIT_FIELD.findall(line)}
+        if line.startswith("type=SYSCALL"):
+            sc = fields
+        elif line.startswith("type=CWD"):
+            cwd = fields.get("cwd") or "/"
+        elif line.startswith("type=PATH") and fields.get("name") and fields.get("nametype") != "PARENT":
+            n = fields["name"]
+            names.append(n if n.startswith("/") else os.path.normpath(os.path.join(cwd, n)))
+    if ts is None or not sc:
+        return None
+    op = "read"
+    try:
+        kind, flags_arg = _SYSCALLS.get(sc.get("arch", ""), {}).get(int(sc.get("syscall", "-1")), ("read", None))
+        if kind == "open":
+            flags = int(sc.get(f"a{flags_arg}", "0"), 16) if flags_arg is not None else 0
+            op = "write" if flags & 3 or flags & 0o1000 else "read"   # O_WRONLY/O_RDWR o O_TRUNC
+        else:
+            op = kind
+    except ValueError:
+        op = "read"
+    auid = sc.get("auid") if sc.get("auid") not in (None, "", "4294967295", "-1") else None
+    return {"ts": ts, "pid": sc.get("pid"), "uid": sc.get("uid"), "auid": auid, "exe": sc.get("exe"),
+            "comm": sc.get("comm"), "success": sc.get("success"), "names": names, "op": op}
+
+
+def own_event(a: dict) -> bool:
+    """H13: lo que hace el propio Arx (este proceso: el guardián lee y comprueba sus cebos) no es un acceso de nadie."""
+    return str(a.get("pid")) == str(os.getpid())
+
+
+def who_of(a: dict) -> str:
+    return _account(a.get("auid") or a.get("uid")) + (f" ({a['exe']})" if a.get("exe") else "")
+
+
+def note_audit(events: list[list[str]]) -> None:
+    """0.1.2 · canarios: auditd (regla arx_canary) dice QUIÉN tocó un cebo con eco y QUÉ hizo (leer, escribir, borrar,
+    cambiar atributos: H13): la cuenta con la que se entró (auid, sobrevive a sudo) y el programa. Va a lo visto en local
+    de ese cebo y la historia del eco lo cita. Un lector que abre ≥ 3 cebos en < 60 s, o un programa de respaldo, se
+    marca como barrido: no se atribuye a una cuenta (decisión 5)."""
+    parsed = [a for a in (audit_fields(ev) for ev in events) if a and not own_event(a)]
+    if not parsed:
+        return
     with config.locked(LOCK):
         st = _load()
         by_path = {c["path"]: c for c in st.get("canaries", []) if isinstance(c, dict) and isinstance(c.get("echo"), dict)}
         if not by_path:
             return
+        opened: dict[str, list[float]] = {}
+        for a in parsed:
+            if any(n in by_path for n in a["names"]):
+                opened.setdefault(str(a.get("pid")), []).append(a["ts"])
         dirty = False
-        for ev in events:
-            sc, cwd, names, ts = {}, "/", [], None
-            for line in ev:
-                m = _AUDIT_TS.search(line)
-                if m and ts is None:
-                    ts = float(m.group(1))
-                fields = {k: sensors._audit_value(k, v) for k, v in sensors._AUDIT_FIELD.findall(line)}
-                if line.startswith("type=SYSCALL"):
-                    sc = fields
-                elif line.startswith("type=CWD"):
-                    cwd = fields.get("cwd") or "/"
-                elif line.startswith("type=PATH") and fields.get("name") and fields.get("nametype") != "PARENT":
-                    names.append(fields["name"])
-            if ts is None:
+        for a in parsed:
+            if a.get("success") == "no":
                 continue
-            uid = sc.get("auid") if sc.get("auid") not in (None, "", "4294967295", "-1") else sc.get("uid")
-            who = _account(uid) + (f" ({sc['exe']})" if sc.get("exe") else "")
-            for name in names:
-                c = by_path.get(name if name.startswith("/") else os.path.normpath(os.path.join(cwd, name)))
+            times = sorted(opened.get(str(a.get("pid")), []))
+            sweep = any(times[i + SWEEP_N - 1] - times[i] < SWEEP_S for i in range(len(times) - SWEEP_N + 1)) or \
+                os.path.basename(str(a.get("exe") or "")) in _BACKUP_EXES
+            user = _account(a.get("auid") or a.get("uid"))
+            for name in a["names"]:
+                c = by_path.get(name)
                 if c is not None:
-                    dirty = _note_local(c, "read", int(ts * 1e9), by=who) or dirty
+                    dirty = _note_local(c, _OP_WHAT[a["op"]], int(a["ts"] * 1e9), by=who_of(a), user=user,
+                                        sweep=sweep) or dirty
         if dirty:
             _save(st)
 

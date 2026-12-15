@@ -103,9 +103,18 @@ def cmd_canaries(args: argparse.Namespace) -> int:
             if not _authorized("configure", "canaries baits remove"):
                 return 1
         return ransomcanary.run_cli(args.bait_action)
-    if args.caction in ("echo", "rotate") and not _is_root():   # 0.1.2 · canarios: estado y cebos de root
+    if args.caction in ("echo", "rotate", "trust") and not _is_root():   # 0.1.2 · canarios: estado y cebos de root
         print(tr("This needs root:  sudo arx canaries {a}", a=args.caction))
         return 1
+    if args.caction == "trust":   # H16: rebaja de crítico a medio lo que venga de ese origen: aflojar, con tu palabra
+        if not _authorized("configure", "canaries trust"):
+            return 1
+        from arx.modules import canaryecho
+        if not canaryecho.trust(args.source):
+            print(tr("Not an AS number (AS123) or a network (203.0.113.0/24): {v}", v=args.source))
+            return 1
+        print(tr("✓ echoes from {v} will be medium, not critical (a scanner of yours)", v=args.source))
+        return 0
     return canaries.run(args.caction, locations=getattr(args, "in_dirs", None),
                         new_key=bool(getattr(args, "new_key", False)))
 
@@ -1128,7 +1137,9 @@ def build_parser() -> argparse.ArgumentParser:
     csub.add_parser("echo", help=tr("external echo: check now and show what arrived"))   # 0.1.2 · canarios
     p_cr = csub.add_parser("rotate", help=tr("replace the echo baits with new tokens (the old ones keep listening)"))
     p_cr.add_argument("--new-key", action="store_true", dest="new_key",
-                      help=tr("also a new key (if the state may have been read); the old baits stop listening"))
+                      help=tr("also a new key (if the state may have been read); the old baits keep listening"))
+    p_ct = csub.add_parser("trust", help=tr("a source of yours (a secret scanner): its echoes are medium (account)"))
+    p_ct.add_argument("source", metavar="AS|CIDR")
     p_cb = csub.add_parser("baits", help=tr("ransomware baits: list, place now, or remove them (word)"))
     p_cb.add_argument("bait_action", nargs="?", choices=["list", "place", "remove"], default="list")
     p_svc = sub.add_parser("service", help=tr("install/remove Arx as a systemd service (24/7)"))

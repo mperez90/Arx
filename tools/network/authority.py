@@ -23,7 +23,8 @@ La piscina es solo para auditar: `authority.py pool` baja todas las páginas, la
 Todo lo firmado lleva `ctx` y `net`. La llave nunca se imprime ni sale de la máquina. Solo la biblioteca estándar.
 
 Uso:  authority.py run --state DIR --worker URL --key FILE --delegation FILE --out DIR --net prod|lab [--once]
-                       [--no-publish] [--canary-zone ZONA [--cf-dns-token FILE --cf-zone-tag TAG]]
+                       [--no-publish] [--canary-zone ZONA]... [--canary-pow-bits N]
+                       [--cf-dns-token FILE --cf-zone-tag TAG]
       authority.py status|rewind --state DIR           authority.py pool --state DIR [--source DIR|URL] [--master HEX]
       authority.py approve CASO --state DIR            authority.py reject CASO --reason TEXTO --state DIR
 """
@@ -85,6 +86,9 @@ CANARY_KEEP_S = 7 * DAY               # lo que guarda el relevo; un host que vue
 CANARY_SEALED_MAX = 2048
 CANARY_DNS_EVERY_S = 300
 CANARY_DNS_GAP_S = 60                 # A y AAAA del mismo nombre en el mismo minuto: un eco
+CANARY_RESIGN_S = HOUR                # H8: el índice se refirma cada hora aunque nada cambie (frescura en cada host)
+CANARY_DNS_BATCH = 500                # H14: un lote firmado de tid por petición; el relevo dice cuántos trató
+CANARY_POW_BITS = 20
 CF_GRAPHQL = "https://api.cloudflare.com/client/v4/graphql"
 _HID = re.compile(r"[0-9a-f]{32}")
 _B64 = re.compile(r"[A-Za-z0-9+/]+={0,2}")
@@ -130,8 +134,10 @@ CREATE INDEX IF NOT EXISTS cases_status ON cases(status);
 CREATE INDEX IF NOT EXISTS cases_target ON cases(target);
 CREATE TABLE IF NOT EXISTS votes(case_id TEXT NOT NULL, juror TEXT NOT NULL, verdict TEXT NOT NULL, body TEXT NOT NULL,
   sealed TEXT NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY(case_id, juror));
-CREATE TABLE IF NOT EXISTS canary_echoes(tid TEXT NOT NULL, hid TEXT NOT NULL, sealed TEXT NOT NULL, at INTEGER NOT NULL,
-  seen_at INTEGER NOT NULL, PRIMARY KEY(tid, hid));
+CREATE TABLE IF NOT EXISTS canary_echoes2(pubid TEXT NOT NULL, hid TEXT NOT NULL, sealed TEXT NOT NULL,
+  at INTEGER NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY(pubid, hid));
+CREATE TABLE IF NOT EXISTS canary_drops(pubid TEXT NOT NULL, day INTEGER NOT NULL, n INTEGER NOT NULL,
+  seen_at INTEGER NOT NULL, PRIMARY KEY(pubid, day));
 CREATE TABLE IF NOT EXISTS penalties(node TEXT NOT NULL, case_id TEXT NOT NULL, why TEXT NOT NULL, at INTEGER NOT NULL,
   PRIMARY KEY(node, case_id, why));
 """
@@ -218,21 +224,24 @@ def _splice(head: bytes, key: str, items: list[bytes]) -> bytes:
     return before + f'"{key}":['.encode() + b",".join(items) + b"]" + after
 
 
-def canary_pages(entries: list[dict], net: str, serial: int, limit: int | None = None) -> tuple[int, list[bytes], int]:
-    """0.1.2 · canarios: los ecos repartidos por el cubo de su tid: `(cubos, páginas, dejados fuera)`. La menor cantidad
-    de cubos (1 a 256) con todas las páginas por debajo de `limit`; si ni con 256, fuera los más viejos hasta que quepa
-    (nunca se deja de publicar). Páginas en JSON canónico, ecos por (tid, hid)."""
+def canary_pages(entries: list[dict], net: str, drops: list[dict] | None = None,
+                 limit: int | None = None) -> tuple[int, list[bytes], int]:
+    """0.1.2 · canarios: los ecos (y los descartes de cada canario) repartidos por el cubo de su pubid: `(cubos, páginas,
+    dejados fuera)`. Las páginas NO llevan serial (H9): una página sin cambios tiene el mismo sha256 en cada índice y los
+    hosts no la vuelven a bajar. La menor cantidad de cubos (1 a 256) con páginas por debajo de `limit`; si ni con 256,
+    fuera los ecos más viejos hasta que quepa (nunca se deja de publicar). JSON canónico, por (pubid, hid)."""
     limit = PAGE_MAX if limit is None else limit
-    encoded = [(e, _canonical(e)) for e in sorted(entries, key=lambda e: (e["tid"], e["hid"]))]
+    encoded = [(e, _canonical(e)) for e in sorted(entries, key=lambda e: (e["pubid"], e["hid"]))]
+    drops = sorted(drops or [], key=lambda d: (d["pubid"], d["day"]))
 
     def head(b: int, buckets: int) -> bytes:
-        return _canonical({"ctx": "arx-canary-page-v1", "net": net, "serial": serial, "bucket": b, "buckets": buckets,
-                           "echoes": []})
+        return _canonical({"ctx": "arx-canary-page-v2", "net": net, "bucket": b, "buckets": buckets, "echoes": [],
+                           "drops": [d for d in drops if jury.bucket(d["pubid"], buckets) == b]})
 
     def layout(items, buckets: int) -> list[list[bytes]]:
         pages: list[list[bytes]] = [[] for _ in range(buckets)]
         for e, raw in items:
-            pages[jury.bucket(e["tid"], buckets)].append(raw)
+            pages[jury.bucket(e["pubid"], buckets)].append(raw)
         return pages
 
     def fits(pages, buckets: int) -> bool:
@@ -245,7 +254,7 @@ def canary_pages(entries: list[dict], net: str, serial: int, limit: int | None =
         if fits(pages, buckets):
             break
     else:
-        newest = sorted(encoded, key=lambda x: (-x[0]["at"], x[0]["tid"], x[0]["hid"]))
+        newest = sorted(encoded, key=lambda x: (-x[0]["at"], x[0]["pubid"], x[0]["hid"]))
         while newest and not fits(layout(newest, buckets), buckets):
             newest = newest[:max(0, len(newest) - max(1, len(newest) // 20))]
         held = len(encoded) - len(newest)
@@ -491,7 +500,8 @@ class Authority:
                  delegation: str = "", out: str = "", master: str = MASTER_PUBKEY,
                  never_block: str = NEVER_BLOCK_FILE, relay_publish: bool = True, clock=time.time, post=None, get=None,
                  resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None,
-                 revocations: str = "", canary_zone: str = "", cf_dns: dict | None = None, cf_post=None):
+                 revocations: str = "", canary_zone: str | list = "", cf_dns: dict | None = None, cf_post=None,
+                 canary_pow_bits: int = CANARY_POW_BITS):
         self.worker = worker.rstrip("/")
         self.store = Store(state)
         try:
@@ -525,9 +535,15 @@ class Authority:
         self.attest_judge = attest_judge or attest.assess
         # 0.1.2 · canarios: la zona del eco (vacía = sin canal de ecos) y, opcional, la analítica DNS de esa zona
         from arx.modules import canaryecho
-        if canary_zone and not canaryecho.valid_zone(canary_zone):
+        zones = [canary_zone] if isinstance(canary_zone, str) else list(canary_zone or [])
+        zones = [z for z in zones if z]
+        if any(not canaryecho.valid_zone(z) for z in zones) or len(zones) > 16:
             raise ValueError("--canary-zone is not a valid DNS name")
-        self.canary_zone, self.cf_dns = canary_zone, cf_dns
+        if not 0 <= int(canary_pow_bits) <= 28:
+            raise ValueError("--canary-pow-bits goes from 0 to 28")
+        # H10/R4: varias zonas neutras; cada host reparte sus cebos entre ellas (HMAC de su llave)
+        self.canary_zones, self.canary_zone = zones, (zones[0] if zones else "")
+        self.cf_dns, self.canary_pow_bits = cf_dns, int(canary_pow_bits)
         self.cf_post = cf_post or _cf_http
 
     def close(self) -> None:
@@ -1385,7 +1401,8 @@ class Authority:
             db.execute("DELETE FROM nodes WHERE last_seen < ?", (now - KEEP_S,))
             db.execute("DELETE FROM pools WHERE h < ? AND h NOT IN (SELECT pool_h FROM cases WHERE status = 'drawn' "
                        "AND pool_h IS NOT NULL)", ((now - KEEP_S) // HOUR,))
-            db.execute("DELETE FROM canary_echoes WHERE seen_at < ?", (now - CANARY_KEEP_S,))
+            db.execute("DELETE FROM canary_echoes2 WHERE seen_at < ?", (now - CANARY_KEEP_S,))
+            db.execute("DELETE FROM canary_drops WHERE seen_at < ?", (now - CANARY_KEEP_S,))
 
     # ── 0.1.2 · canarios con eco externo ─────────────────────────────────────
     def pull_canary(self) -> int:
@@ -1407,15 +1424,23 @@ class Authority:
                 raise ValueError("canary export: unexpected answer")
             with self.store.tx():
                 for row in data["echoes"]:
-                    if not (isinstance(row, dict) and _hex64(row.get("tid")) and isinstance(row.get("hid"), str)
+                    if not (isinstance(row, dict) and _hex64(row.get("pubid")) and isinstance(row.get("hid"), str)
                             and _HID.fullmatch(row["hid"]) and isinstance(row.get("sealed"), str)
                             and len(row["sealed"]) <= CANARY_SEALED_MAX and _B64.fullmatch(row["sealed"])
                             and _int(row.get("rx_at"), 1_600_000_000, 4_000_000_000)):
                         self.log("canary_echoes: row ignored (shape)")
                         continue
                     added += self.store.db.execute(
-                        "INSERT OR IGNORE INTO canary_echoes(tid, hid, sealed, at, seen_at) VALUES(?,?,?,?,?)",
-                        (row["tid"], row["hid"], row["sealed"], row["rx_at"], now)).rowcount
+                        "INSERT OR IGNORE INTO canary_echoes2(pubid, hid, sealed, at, seen_at) VALUES(?,?,?,?,?)",
+                        (row["pubid"], row["hid"], row["sealed"], row["rx_at"], now)).rowcount
+                # H2: los descartes (por canario y global «*»): se publican para que el dueño sepa que hubo usos
+                for d in data.get("drops") or []:
+                    if isinstance(d, dict) and (_hex64(d.get("pubid")) or d.get("pubid") == "*") \
+                            and _int(d.get("day"), 0, 10**6) and _int(d.get("n"), 0, 2**40):
+                        self.store.db.execute(
+                            "INSERT INTO canary_drops(pubid, day, n, seen_at) VALUES(?,?,?,?) ON CONFLICT(pubid, day) "
+                            "DO UPDATE SET n = MAX(n, excluded.n), seen_at = excluded.seen_at",
+                            (d["pubid"], d["day"], d["n"], now))
                 self.store.set_meta("canary_cursor", data["cursor"])
             advanced, cursor = data["cursor"] != cursor, data["cursor"]
             if not data["more"] or not advanced:
@@ -1423,84 +1448,104 @@ class Authority:
         return added
 
     def poll_dns(self) -> int:
-        """Opcional: las consultas DNS de la zona del eco en la analítica de Cloudflare (dnsAnalyticsAdaptive, todos los
+        """Opcional: las consultas DNS de las zonas del eco en la analítica de Cloudflare (dnsAnalyticsAdaptive, todos los
         planes, minutos de retraso), para el cebo cuyo cliente resuelve y conecta a un puerto sin proxy (Postgres). De
-        cada nombre solo se saca el tid; los nombres no se guardan. Cada eco va al relevo, que lo sella como los demás."""
-        if not self.cf_dns or not self.worker:
+        cada nombre solo se saca el tid; los nombres no se guardan (el cursor lleva la hora y el sha256 de los nombres
+        ya vistos en ese mismo segundo, para no atascarse ni repetir). Los tid van al relevo en LOTES firmados (H14)."""
+        if not self.cf_dns or not self.worker or not self.canary_zones:
             return 0
         from arx.modules import canaryecho
         now = int(self.clock())
         last = self.store.meta("canary_dns") or {}
         if now - int(last.get("polled") or 0) < CANARY_DNS_EVERY_S:
             return 0
-        # el cursor, en segundos; a GraphQL va en RFC 3339 con «Z», y lo que vuelve se lee también en Python 3.10
-        # (fromisoformat no admite la «Z» hasta la 3.11: en la CI de 3.10 ningún eco DNS pasaba)
         since = int(last["since"]) if _int(last.get("since"), 0, 2**40) else now - HOUR
-        query = ("query($zone: String!, $since: Time!, $suffix: String!) { viewer { zones(filter: {zoneTag: $zone}) { "
-                 "dnsAnalyticsAdaptive(limit: 1000, filter: {datetime_gt: $since, queryName_like: $suffix}, "
-                 "orderBy: [datetime_ASC]) { datetime queryName queryType coloName } } } }")
-        answer = json.loads(self.cf_post(CF_GRAPHQL, json.dumps({"query": query, "variables": {
-            "zone": self.cf_dns["zone_tag"], "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)),
-            "suffix": f"%.{self.canary_zone}"}}).encode(),
-            self.cf_dns["token"]))
-        zones = (((answer or {}).get("data") or {}).get("viewer") or {}).get("zones") or []
-        rows = (zones[0] or {}).get("dnsAnalyticsAdaptive") if zones and isinstance(zones[0], dict) else None
-        if not isinstance(rows, list):
-            raise ValueError("dns analytics: unexpected answer")
-        sent, recent, newest = 0, {}, since
-        for r in rows:
-            raw = r.get("datetime") if isinstance(r, dict) else None
-            when = consensus._parse(raw[:-1] + "+00:00" if isinstance(raw, str) and raw.endswith("Z") else raw)
-            if when is None:
-                continue
-            seen = int(when.timestamp())
-            newest = max(newest, seen)
-            token = canaryecho.parse_label(str(r.get("queryName") or ""), self.canary_zone)
-            if token is None:
-                continue
-            tid = canaryecho.tid_for(token)
-            if seen - recent.get(tid, -10**12) < CANARY_DNS_GAP_S:
-                continue
-            recent[tid] = seen
-            qtype = r.get("queryType") if isinstance(r.get("queryType"), str) and re.fullmatch(
-                r"[A-Z0-9]{1,10}", r["queryType"]) else None
-            colo = r.get("coloName") if isinstance(r.get("coloName"), str) and re.fullmatch(
-                r"[A-Z]{3,4}", r["coloName"]) else None
-            request = consensus.seal({"ctx": "arx-canary-dns-v1", "net": self.net, "at": int(self.clock()),
-                                      "node": self.pub, "tid": tid, "seen": seen, **({"qtype": qtype} if qtype else {}),
-                                      **({"colo": colo} if colo else {})}, self.secret)
+        done_at = set(last.get("done_at") or []) if isinstance(last.get("done_at"), list) else set()
+        items, recent, newest, newest_done = [], {}, since, set(done_at)
+        for zone in self.canary_zones:
+            query = ("query($zone: String!, $since: Time!, $suffix: String!) { viewer { zones(filter: {zoneTag: $zone}) "
+                     "{ dnsAnalyticsAdaptive(limit: 1000, filter: {datetime_geq: $since, queryName_like: $suffix}, "
+                     "orderBy: [datetime_ASC]) { datetime queryName queryType coloName } } } }")
+            answer = json.loads(self.cf_post(CF_GRAPHQL, json.dumps({"query": query, "variables": {
+                "zone": self.cf_dns["zone_tag"], "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)),
+                "suffix": f"%.{zone}"}}).encode(), self.cf_dns["token"]))
+            zones = (((answer or {}).get("data") or {}).get("viewer") or {}).get("zones") or []
+            rows = (zones[0] or {}).get("dnsAnalyticsAdaptive") if zones and isinstance(zones[0], dict) else None
+            if not isinstance(rows, list):
+                raise ValueError("dns analytics: unexpected answer")
+            for r in rows:
+                raw = r.get("datetime") if isinstance(r, dict) else None
+                when = consensus._parse(raw[:-1] + "+00:00" if isinstance(raw, str) and raw.endswith("Z") else raw)
+                if when is None:
+                    continue
+                seen, name = int(when.timestamp()), str(r.get("queryName") or "")
+                mark = hashlib.sha256(f"{seen}|{name}".encode()).hexdigest()[:16]
+                if seen < since or (seen == since and mark in done_at):
+                    continue
+                if seen > newest:
+                    newest, newest_done = seen, set()
+                if seen == newest:
+                    newest_done.add(mark)
+                token = canaryecho.parse_label(name, zone)
+                if token is None:
+                    continue
+                tid = canaryecho.tid_for(token)
+                if seen - recent.get(tid, -10**12) < CANARY_DNS_GAP_S:
+                    continue
+                recent[tid] = seen
+                qtype = r.get("queryType") if isinstance(r.get("queryType"), str) and re.fullmatch(
+                    r"[A-Z0-9]{1,10}", r["queryType"]) else None
+                colo = r.get("coloName") if isinstance(r.get("coloName"), str) and re.fullmatch(
+                    r"[A-Z]{3,4}", r["coloName"]) else None
+                items.append({"tid": tid, "seen": seen, **({"qtype": qtype} if qtype else {}),
+                              **({"colo": colo} if colo else {})})
+        sent = 0
+        while items:
+            batch = items[:CANARY_DNS_BATCH]
+            request = consensus.seal({"ctx": "arx-canary-dns-v2", "net": self.net, "at": int(self.clock()),
+                                      "node": self.pub, "items": batch}, self.secret)
             request["node"] = self.pub
             try:
-                self.post(self.worker + CANARY_DNS_PATH, json.dumps(request).encode())
-                sent += 1
+                answer = json.loads(self.post(self.worker + CANARY_DNS_PATH, json.dumps(request).encode()))
             except (OSError, ValueError) as e:
                 self.log(f"canary dns echo failed: {type(e).__name__}")
+                return sent   # el cursor no avanza: lo que faltaba se repite en el ciclo siguiente
+            done = answer.get("done") if isinstance(answer, dict) else None
+            if not _int(done, 1, len(batch)):
+                self.log("canary dns echo: unexpected answer")
+                return sent
+            sent += int(answer.get("stored") or 0)
+            items = items[done:]
         with self.store.tx():
-            self.store.set_meta("canary_dns", {"polled": now, "since": newest})
+            self.store.set_meta("canary_dns", {"polled": now, "since": newest, "done_at": sorted(newest_done)[:4096]})
         return sent
 
     def publish_canary(self, delegation: dict) -> None:
-        """El índice firmado de los ecos (con la zona del eco: no va en el código de Arx) y sus páginas por cubo del tid.
-        El serial solo cambia cuando cambia el contenido; las páginas lo llevan, así que se decide antes."""
+        """El índice firmado de los ecos (con las zonas y la dificultad de las altas: no van en el código de Arx) y sus
+        páginas por cubo del pubid. Se refirma cada hora aunque nada cambie (H8: cada host sabe si el canal está vivo);
+        las páginas no llevan serial (H9), así que una sin cambios conserva su sha256 y nadie la vuelve a bajar."""
         now = int(self.clock())
-        entries = [{"tid": r["tid"], "hid": r["hid"], "at": r["at"], "sealed": r["sealed"]} for r in self.store.all(
-            "SELECT tid, hid, at, sealed FROM canary_echoes WHERE seen_at >= ? ORDER BY tid, hid",
+        entries = [{"pubid": r["pubid"], "hid": r["hid"], "at": r["at"], "sealed": r["sealed"]} for r in self.store.all(
+            "SELECT pubid, hid, at, sealed FROM canary_echoes2 WHERE seen_at >= ? ORDER BY pubid, hid",
             now - CANARY_KEEP_S)]
-        digest = hashlib.sha256(jury.canonical({"net": self.net, "zone": self.canary_zone,
-                                                "echoes": entries})).hexdigest()
+        day = now // DAY
+        drops = [{"pubid": r["pubid"], "day": r["day"], "n": r["n"]} for r in self.store.all(
+            "SELECT pubid, day, n FROM canary_drops WHERE day >= ? AND pubid != '*' ORDER BY pubid, day", day - 7)]
+        dropped = sum(r["n"] for r in self.store.all("SELECT n FROM canary_drops WHERE pubid = '*' AND day >= ?",
+                                                     day - 1))
+        buckets, pages, held = canary_pages(entries, self.net, drops)
+        body = {"ctx": "arx-canary-feed-v2", "kind": "canary-feed", "net": self.net, "buckets": buckets,
+                "zones": self.canary_zones, "pow_bits": self.canary_pow_bits, "dropped_24h": dropped,
+                "pages": [hashlib.sha256(r).hexdigest() for r in pages]}
+        digest = hashlib.sha256(jury.canonical(body)).hexdigest()
         with self.store.tx():
             last = self.store.meta("signed:canary") or {}
-            if last.get("digest") == digest:
-                serial, sealed = int(last["serial"]), last["sealed"]
-                buckets, pages, held = canary_pages(entries, self.net, serial)
+            if last.get("digest") == digest and 0 <= now - int(last.get("at") or 0) < CANARY_RESIGN_S:
+                sealed = last["sealed"]
             else:
                 serial = max(int(last.get("serial", 0)) + 1, now)
-                buckets, pages, held = canary_pages(entries, self.net, serial)
-                sealed = consensus.seal({"ctx": "arx-canary-feed-v1", "kind": "canary-feed", "net": self.net,
-                                         "serial": serial, "issued": _iso(now), "buckets": buckets,
-                                         "zone": self.canary_zone,
-                                         "pages": [hashlib.sha256(r).hexdigest() for r in pages]}, self.secret)
-                self.store.set_meta("signed:canary", {"digest": digest, "serial": serial, "sealed": sealed})
+                sealed = consensus.seal({**body, "serial": serial, "issued": _iso(now)}, self.secret)
+                self.store.set_meta("signed:canary", {"digest": digest, "serial": serial, "sealed": sealed, "at": now})
         if held:
             self.log(f"canary echoes overflow: {held} left out (oldest first)")
         self._family("canary", {CANARY_PAGE.format(b + 1): raw for b, raw in enumerate(pages)}, CANARY_INDEX,
@@ -1581,7 +1626,10 @@ def main(argv: list[str] | None = None, **deps) -> int:
     run.add_argument("--master", default=MASTER_PUBKEY, help="master public key (lab only)")
     run.add_argument("--never-block", default=NEVER_BLOCK_FILE)
     run.add_argument("--revocations", default="", help="the master's signed revocations file, carried in network.json")
-    run.add_argument("--canary-zone", default="", help="0.1.2: the canary echo zone; publishes canary.json (empty: off)")
+    run.add_argument("--canary-zone", action="append", default=[],
+                     help="0.1.2: a canary echo zone (repeatable); publishes canary.json (none: off)")
+    run.add_argument("--canary-pow-bits", type=int, default=CANARY_POW_BITS,
+                     help="0.1.2: proof of work for a new canary registration (0-28; the Worker's CANARY_POW_BITS)")
     run.add_argument("--cf-dns-token", default="", help="0.1.2: a file (0600) with a Cloudflare API token that can only "
                                                         "read the echo zone's analytics (optional DNS echoes)")
     run.add_argument("--cf-zone-tag", default="", help="0.1.2: the echo zone's id, for the DNS echoes")
@@ -1616,7 +1664,8 @@ def _dispatch(a: argparse.Namespace, deps: dict) -> int:
             cf_dns = {"token": load_secret_text(a.cf_dns_token), "zone_tag": a.cf_zone_tag}
         authority = Authority(a.state, a.net, worker=a.worker, secret=load_key(a.key), delegation=a.delegation,
                               out=a.out, master=a.master, never_block=a.never_block, relay_publish=a.publish,
-                              revocations=a.revocations, canary_zone=a.canary_zone, cf_dns=cf_dns, **deps)
+                              revocations=a.revocations, canary_zone=a.canary_zone, cf_dns=cf_dns,
+                              canary_pow_bits=a.canary_pow_bits, **deps)
         with contextlib.closing(authority):
             return _serve(authority, a.once)
     if not os.path.exists(os.path.join(a.state, "authority.db")):
