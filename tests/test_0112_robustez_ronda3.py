@@ -849,6 +849,26 @@ class NflogAck(Base):
         self.assertEqual(cm.exception.errno, 1)
 
 
+class SubscribeBudget(Base):
+    def test_a_subscription_whose_answers_are_lost_gives_up_within_its_budget(self):
+        """Verificación final, punto 5: con los ACK perdidos, _resubscribe retenía _sub_lock unos 12 s (2 s + 5×2 s) y el
+        relanzado de vitals esperaba todo ese tiempo. Ahora hay un presupuesto total (a escala en la prueba)."""
+        from arx.modules import dnswatch
+
+        class Slow(FakeNetlink):
+            def recv(self, n):
+                if self.pending:
+                    self.pending.clear()
+                    raise OSError(105, "No buffer space available")
+                time.sleep(self.t or 0)
+                raise TimeoutError()
+        with mock.patch.object(dnswatch, "ACK_WAIT_S", 0.2), mock.patch.object(dnswatch, "SUBSCRIBE_BUDGET_S", 0.5):
+            t0 = time.monotonic()
+            with self.assertRaises(OSError):
+                dnswatch.bind_and_mode(Slow(), dnswatch.GROUP, b"\0" * 6)
+            self.assertLess(time.monotonic() - t0, 0.8)
+
+
 class SensorBase(Base):
     def setUp(self):
         super().setUp()

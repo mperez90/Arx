@@ -138,6 +138,9 @@ def parse(data: bytes) -> list[tuple[str, bytes]]:
 
 NLM_F_REQUEST, NLM_F_ACK, NLMSG_ERROR = 1, 4, 2
 ACK_WAIT_S = 2.0
+# Verificación final, punto 5: lo que puede durar una suscripción entera (enlace, modo y reintentos del ACK). Se hace
+# con _sub_lock tomado (G-N8): con los ACK perdidos eran unos 12 s y el relanzado de vitals esperaba todo ese tiempo
+SUBSCRIBE_BUDGET_S = 4.0
 _seq = [0]
 
 
@@ -164,20 +167,25 @@ def _new_socket(rcvbuf: int = RCVBUF) -> socket.socket:
     return sock
 
 
-def _config_checked(sock: socket.socket, family: int, res_id: int, attrs: bytes, tries: int = 3) -> bool:
+def _config_checked(sock: socket.socket, family: int, res_id: int, attrs: bytes, tries: int = 3,
+                    deadline: float | None = None) -> bool:
     """Un mensaje con ACK; si el ACK se perdió por ENOBUFS, se reintenta (los de NFLOG son idempotentes). Devuelve
-    True si el kernel dijo que sí, False si las respuestas se perdieron todas (quien llama verifica con el siguiente).
-    Un error del kernel (EPERM, EBUSY…) lanza."""
+    True si el kernel dijo que sí, False si las respuestas se perdieron todas o se acabó el plazo (quien llama verifica
+    con el siguiente). Un error del kernel (EPERM, EBUSY…) lanza."""
     for _ in range(tries):
+        wait = ACK_WAIT_S if deadline is None else min(ACK_WAIT_S, deadline - time.monotonic())
+        if wait <= 0:
+            return False
         try:
-            _config(sock, family, res_id, attrs, ack=True)
+            _config(sock, family, res_id, attrs, ack=True, wait=wait)
             return True
         except AckLost:
             continue
     return False
 
 
-def _config(sock: socket.socket, family: int, res_id: int, attrs: bytes, ack: bool = False) -> None:
+def _config(sock: socket.socket, family: int, res_id: int, attrs: bytes, ack: bool = False,
+            wait: float | None = None) -> None:
     """Un mensaje de configuración de NFLOG. Con `ack` (revisión G1), se pide y se lee la respuesta del kernel: un
     fallo (EPERM porque otro socket ya tiene ese grupo, EBUSY…) lanza OSError en vez de quedar sin leer."""
     body = struct.pack("=BBH", family, 0, socket.htons(res_id)) + attrs
@@ -187,14 +195,14 @@ def _config(sock: socket.socket, family: int, res_id: int, attrs: bytes, ack: bo
     sock.send(struct.pack("=IHHII", 16 + len(body), (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_CONFIG, flags, seq, 0)
               + body)
     if ack:
-        _read_ack(sock, seq)
+        _read_ack(sock, seq, ACK_WAIT_S if wait is None else wait)
 
 
-def _read_ack(sock: socket.socket, seq: int) -> None:
+def _read_ack(sock: socket.socket, seq: int, wait: float | None = None) -> None:
     """Espera el NLMSG_ERROR de ese mensaje (0 = bien). Lo demás que llegue entre medias (paquetes) se descarta: la
     suscripción aún no está en uso."""
     old = sock.gettimeout()
-    deadline = time.monotonic() + ACK_WAIT_S
+    deadline = time.monotonic() + (ACK_WAIT_S if wait is None else wait)
     dropped = False
     try:
         while True:
@@ -261,13 +269,14 @@ def bind_and_mode(sock: socket.socket, group: int, mode: bytes) -> None:
     varios intentos, ETIMEDOUT (quien llama queda «sordo» y vitals lo reintenta)."""
     # el enlace y el modo en UN mensaje (el kernel crea la instancia y le aplica el modo en la misma llamada): su ACK
     # llega con la cola aún vacía, antes de que la ráfaga la llene
+    deadline = time.monotonic() + SUBSCRIBE_BUDGET_S
     try:
         _config(sock, socket.AF_UNSPEC, group, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_BIND)) +
-                _attr(NFULA_CFG_MODE, mode), ack=True)
+                _attr(NFULA_CFG_MODE, mode), ack=True, wait=min(ACK_WAIT_S, SUBSCRIBE_BUDGET_S))
         return
     except AckLost:
         pass
-    if not _config_checked(sock, socket.AF_UNSPEC, group, _attr(NFULA_CFG_MODE, mode), tries=5):
+    if not _config_checked(sock, socket.AF_UNSPEC, group, _attr(NFULA_CFG_MODE, mode), tries=5, deadline=deadline):
         raise OSError(errno.ETIMEDOUT, "NFLOG: the kernel's answers were dropped (ENOBUFS) every time")
 
 
