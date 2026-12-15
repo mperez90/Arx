@@ -2903,7 +2903,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     En la misma lectura (una vez en la vida de cada proceso), las herramientas de intruso (ttp.py): túneles, escáneres,
     fuerza bruta, kits de escalada, robo de credenciales, implantes y borrado de huellas. `services`: las unidades de
     la base (un túnel que el administrador ya tenía como servicio al sellar es suyo)."""
-    from arx.modules import response, ttp
+    from arx.modules import response
     known = set(known or ())
     tools: dict[str, dict] = {}
     now = time.monotonic() if now is None else now
@@ -2958,8 +2958,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
-            elif (tool := ttp.classify(exe, argv, ssh_as=ssh_identity(exe) if _ssh_like(exe, argv) else None)) \
-                    and not response._is_own_process(pid):
+            elif (tool := _classify_tool(pid, exe, argv, proc_root)) and not response._is_own_process(pid):
                 seen["tool"] = _tool_context(pid, tool, services, proc_root)
             if _ssh_like(exe, argv) and ssh_identity(exe):   # S13: el puerto real del SSH de esta cuenta
                 _note_ssh_port(pid, argv, proc_root)
@@ -3044,12 +3043,82 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     return out
 
 
+def _classify_tool(pid: int, exe: str, argv: list, proc_root: str = "/proc") -> dict | None:
+    """ttp.classify con lo que solo sabe el host (ronda 3, S13): el programa de verdad tras el cargador ELF, la identidad
+    del fichero de ssh, una copia retocada que se sigue llamando «ssh» (argv[0] o comm) con -N y un reenvío, y el
+    ~/.ssh/config de esa cuenta (RemoteForward, SessionType none) para el destino al que va."""
+    from arx.modules import ttp
+    real, args = ttp.real_program(exe, argv)
+    ident = ssh_identity(real) if _ssh_like(real, args) else None
+    if ident is None and _ssh_like(real, args):
+        comm = _read_text(f"{proc_root}/{pid}/comm").strip()
+        flags, valued = ttp._ssh_options([str(a) for a in args])
+        if (os.path.basename(str(args[0] if args else "")) == "ssh" or comm == "ssh") and "N" in flags and \
+                any(v[0] in "RLDw" for v in valued):
+            ident = "ssh"   # el límite: una copia retocada que además cambia de nombre y de comm no se reconoce
+    if ident in ("ssh", "autossh"):
+        extra = _ssh_config_opts(pid, args, proc_root)
+        if extra:
+            args = [args[0], *[x for o in extra for x in ("-o", o)], *args[1:]]
+    return ttp.classify(real, args, ssh_as=ident)
+
+
+_FWD_KEYS = re.compile(r"^\s*(RemoteForward|DynamicForward|LocalForward|Tunnel|SessionType|RequestTTY)\s*[= ]\s*(.+?)\s*$",
+                       re.I)
+
+
+def _ssh_config_opts(pid: int, args: list, proc_root: str = "/proc", home: str | None = None) -> list[str]:
+    """Las opciones de reenvío del ~/.ssh/config (y /etc/ssh/ssh_config) de la cuenta de ese proceso para su destino,
+    como si fueran «-o». Ronda 3 (S13): `ssh host` con RemoteForward y SessionType none en el config no era un túnel."""
+    import fnmatch
+    import pwd
+
+    from arx.modules import ttp
+    _f, _v, host = ttp._ssh_options([str(a) for a in args], want_host=True)
+    if not host:
+        return []
+    host = host.rsplit("@", 1)[-1]
+    if home is None:
+        try:
+            home = pwd.getpwuid(int(_proc_uid_str(pid, proc_root))).pw_dir
+        except (KeyError, ValueError):
+            home = None
+    out: list[str] = []
+    for path in ([f"{home}/.ssh/config"] if home else []) + ["/etc/ssh/ssh_config"]:
+        try:
+            st = os.lstat(path)
+            if not os.path.isfile(path) or os.path.islink(path) or st.st_size > (1 << 20):
+                continue
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        active = True
+        for line in lines:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            word = s.split(None, 1)[0].lower()
+            if word == "host":
+                pats = s.split()[1:]
+                active = any(fnmatch.fnmatch(host, p) for p in pats if not p.startswith("!")) and \
+                    not any(fnmatch.fnmatch(host, p[1:]) for p in pats if p.startswith("!"))
+            elif word == "match":
+                active = False   # Match: condiciones que aquí no se evalúan
+            elif active:
+                m = _FWD_KEYS.match(s)
+                if m:
+                    out.append(f"{m.group(1)}={m.group(2)}")
+    return out[:16]
+
+
 def _ssh_like(exe: str, argv: list) -> bool:
     """¿Merece mirar si es el cliente SSH? Por nombre, o un ejecutable con opciones de ssh (barato: sin leer el fichero)."""
     base = os.path.basename(exe or "")
     if base in ("ssh", "autossh", "dbclient"):
         return True
-    return any(str(a)[:2] in ("-R", "-D", "-L", "-N", "-f", "-p", "-o", "-w") for a in argv[1:8])
+    return any(str(a)[:2] in ("-R", "-D", "-L", "-N", "-f", "-p", "-o", "-w") for a in argv[1:8]) or \
+        os.path.basename(str(argv[0] if argv else "")) == "ssh"
 
 
 def _note_ssh_port(pid: int, argv: list, proc_root: str = "/proc") -> None:

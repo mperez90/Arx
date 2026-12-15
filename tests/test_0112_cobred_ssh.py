@@ -165,6 +165,59 @@ class Review(unittest.TestCase):
         self.assertEqual(netnew._ssh_ports_of(1001, NOW), {22, 2222, 2201})
 
 
+class Round3(unittest.TestCase):
+    """Ronda 3 (S13)."""
+
+    def test_through_the_elf_loader_the_real_program_counts(self):
+        r = ttp.classify("/lib64/ld-linux-x86-64.so.2", ["/lib64/ld-linux-x86-64.so.2", "/usr/bin/ssh", "-fNR",
+                                                         "9000:localhost:22", "u@h"])
+        self.assertEqual((r["category"], r["sev"]), ("tunnel", "high"))
+        self.assertEqual(ttp.real_program("/lib/ld-linux-aarch64.so.1", ["ld", "--library-path", "/x", "/usr/bin/ssh",
+                                                                          "-N", "h"]),
+                         ("/usr/bin/ssh", ["/usr/bin/ssh", "-N", "h"]))
+
+    def test_session_type_none_or_request_tty_no_with_a_forward_count_as_n(self):
+        self.assertEqual(cls(["ssh", "-o", "SessionType=none", "-o", "RemoteForward=9000 localhost:22", "h"]),
+                         ("tunnel", "high"))
+        self.assertEqual(cls(["ssh", "-o", "RequestTTY=no", "-o", "RemoteForward=9000 localhost:22", "h"]),
+                         ("tunnel", "high"))
+        self.assertEqual(cls(["ssh", "-o", "RequestTTY=no", "-o", "RemoteForward=9000 localhost:22", "h", "uptime"]),
+                         ("tunnel", "med"))
+
+    def test_the_forwards_of_the_account_s_ssh_config_for_that_host(self):
+        import shutil
+        import tempfile
+
+        from arx.modules import sensors
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        os.makedirs(os.path.join(home, ".ssh"))
+        with open(os.path.join(home, ".ssh", "config"), "w") as f:
+            f.write("Host other\n  User x\nHost bastion*\n  RemoteForward 9000 localhost:22\n  SessionType none\n")
+        opts = sensors._ssh_config_opts(1, ["ssh", "u@bastion.example.net"], home=home)
+        self.assertEqual(opts[:2], ["RemoteForward=9000 localhost:22", "SessionType=none"])
+        args = ["ssh", *[x for o in opts for x in ("-o", o)], "u@bastion.example.net"]
+        self.assertEqual(cls(args), ("tunnel", "high"))
+        self.assertEqual([o for o in sensors._ssh_config_opts(1, ["ssh", "other"], home=home)
+                          if not o.startswith(("RequestTTY", "SessionType"))], [])
+
+    def test_a_retouched_copy_still_called_ssh_with_n_and_a_forward(self):
+        import shutil
+        import tempfile
+
+        from arx.modules import sensors
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "300"))
+        with open(os.path.join(root, "300", "comm"), "w") as f:
+            f.write("ssh\n")
+        with mock.patch.object(sensors, "ssh_identity", lambda exe: None), \
+                mock.patch.object(sensors, "_ssh_config_opts", lambda pid, args, proc_root="/proc", home=None: []):
+            t = sensors._classify_tool(300, "/tmp/.k/ssh", ["ssh", "-N", "-R", "9000:localhost:22", "u@h"], root)
+            self.assertEqual((t["category"], t["sev"]), ("tunnel", "high"))
+            self.assertIsNone(sensors._classify_tool(300, "/tmp/.k/x", ["x", "-p", "22", "u@h"], root))
+
+
 class SshTunnelResponse(unittest.TestCase):
     """O12: autossh -NR o ssh -ND de una cuenta normal: aviso y aprendizaje, sin suspender."""
 

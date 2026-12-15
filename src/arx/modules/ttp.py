@@ -107,7 +107,7 @@ _SSH_PROXY_TOOLS = re.compile(r"(?:^|[\s/=])(?:corkscrew|proxytunnel|connect-pro
 SSH_CLIENTS = ("ssh", "autossh", "dbclient")   # revisión S13: también el cliente de Dropbear
 
 
-def _ssh_options(args: list[str], want_host: bool = False):
+def _ssh_options(args: list[str], want_host: bool = False, want_cmd: bool = False):
     valued_opts = _SSH_ARG_OPTS | ({"M"} if os.path.basename(str(args[0] if args else "")) == "autossh" else set())
     """(opciones sin argumento, [«X valor»…] con argumento) de una línea de ssh, sin la orden remota (y el destino, con
     `want_host`)."""
@@ -118,6 +118,8 @@ def _ssh_options(args: list[str], want_host: bool = False):
             break
         if not a.startswith("-") or a == "-":
             if host is not None:
+                if want_cmd:
+                    return flags, valued, host, True
                 break   # la orden remota
             host, i = a, i + 1
             continue
@@ -133,7 +135,27 @@ def _ssh_options(args: list[str], want_host: bool = False):
             flags.add(c)
             j += 1
         i += 1
+    if want_cmd:
+        return flags, valued, host, False
     return (flags, valued, host) if want_host else (flags, valued)
+
+
+_LOADER = re.compile(r"^ld(?:-linux(?:-[\w-]+)?|-musl-[\w]+)?\.so(?:\.\d+)*$")
+_LOADER_OPTS = frozenset({"--library-path", "--preload", "--argv0", "--audit", "--inhibit-rpath", "--glibc-hwcaps-mask",
+                          "--glibc-hwcaps-prepend"})
+
+
+def real_program(exe: str, args: list[str]) -> tuple[str, list[str]]:
+    """Ronda 3 (S13): `ld-linux-x86-64.so.2 /usr/bin/ssh -fNR …` ejecuta ssh con el cargador como programa: el programa
+    de verdad es el primer argumento que no es una opción del cargador."""
+    if not _LOADER.match(os.path.basename(str(exe or ""))) or len(args) < 2:
+        return exe, args
+    i = 1
+    while i < len(args) and str(args[i]).startswith("--"):
+        i += 2 if str(args[i]) in _LOADER_OPTS else 1
+    if i < len(args) and str(args[i]).startswith("/"):
+        return str(args[i]), [str(a) for a in args[i:]]
+    return exe, args
 
 
 def ssh_target(args: list[str]) -> tuple[str | None, int | None]:
@@ -168,6 +190,11 @@ def _ssh_tunnel(names: list[str], args: list[str], ssh_as: str | None = None) ->
     fwd = any(v[0] in "RDw" for v in valued) or any(
         re.match(r"(?i)(?:RemoteForward|DynamicForward|Tunnel)\s*[= ]\s*(?!no\b)\S", o) for o in opts)
     proxy = any(re.match(r"(?i)ProxyCommand\s*[= ]", o) and _SSH_PROXY_TOOLS.search(o) for o in opts)
+    # ronda 3 (S13): «SessionType none» es -N; «RequestTTY no» con un reenvío y sin orden remota, también
+    _f, _v, _host, has_cmd = _ssh_options(args, want_host=True, want_cmd=True)
+    if any(re.match(r"(?i)SessionType\s*[= ]\s*none\b", o) for o in opts) or \
+            (fwd and not has_cmd and any(re.match(r"(?i)RequestTTY\s*[= ]\s*no\b", o) for o in opts)):
+        flags = flags | {"N"}
     if fwd and (prog == "autossh" or flags & {"N", "f"}):
         return False, tr("a reverse, SOCKS or device tunnel over SSH with no remote command: only the tunnel is left")
     if fwd:
@@ -186,6 +213,7 @@ def classify(exe: str, argv: list[str] | str, ssh_as: str | None = None) -> dict
     """{category, sev, techniques, unambiguous, weak, name, why} si `exe` con esa línea de órdenes es una herramienta de
     intruso, o None. `argv` es la lista de argumentos (o la línea ya unida). `ssh_as`: ver `_ssh_tunnel`."""
     args = argv if isinstance(argv, list) else str(argv or "").split()
+    exe, args = real_program(exe, args)
     cmd = " ".join(str(a) for a in args)[:MAX_CMD]
     names = [os.path.basename(str(exe or ""))]
     if args and os.path.basename(str(args[0])) not in names:   # renombrado en disco, con su nombre en argv[0]
