@@ -7,12 +7,13 @@ La lista no vive en este repositorio (se pasa con --list). Una línea por ruta:
     publico  tests/test_y.py          # motivo
     privado  lab/algo/                 # un directorio entero (acaba en «/»)
     privado  tests/test_z.py::Clase   # solo esa clase: va a tests/test_z_priv.py del repositorio privado
+    publico  tests/test_z.py::Otra    # y las que se quedan: en un fichero partido, todas sus clases van listadas
 
 Lo privado se copia con la misma ruta en el directorio privado (--private, por defecto ../arx-pruebas) y se quita de
 aquí. Las clases se sacan de su fichero con todo lo que no es una clase de pruebas (importaciones, ayudas, fijaciones
 del módulo), y en los dos ficheros se quitan las importaciones que dejan de usarse. Antes de tocar nada se comprueba:
-  · que cada fichero de tests/, lab/ y tools/network-worker/test/ esté en la lista (una prueba nueva sin clasificar
-    para el script: --allow-unlisted la deja pública);
+  · que cada fichero de tests/, lab/ y tools/network-worker/test/, y cada clase de pruebas de un fichero partido por
+    clases, esté en la lista (una prueba nueva sin clasificar para el script: --allow-unlisted la deja pública);
   · que nada público importe un módulo que pasa a privado, ni un lab público cargue uno privado;
   · que una clase que se mueve no dependa de otra clase de pruebas que se queda.
 Volver a ejecutarlo no cambia nada: lo ya movido se reconoce (igual en los dos sitios: se quita la copia pública;
@@ -83,8 +84,8 @@ def parse_list(path: str) -> list[tuple[str, str, str | None]]:
             rel, _, cls = target.partition("::")
             if os.path.isabs(rel) or ".." in rel.split("/") or not rel.startswith(tuple(s + "/" for s in SCOPES)):
                 raise Fail(f"{path}:{n}: ruta fuera de {', '.join(SCOPES)}: {rel}")
-            if cls and (state != "private" or not rel.endswith(".py") or not cls.isidentifier()):
-                raise Fail(f"{path}:{n}: «::Clase» solo para una clase privada de un .py: {target}")
+            if cls and (not rel.endswith(".py") or not cls.isidentifier()):
+                raise Fail(f"{path}:{n}: «::Clase» solo para una clase de un .py: {target}")
             out.append((state, rel, cls or None))
     return out
 
@@ -117,22 +118,18 @@ def covering(entries, rel):
 
 # ----------------------------------------------------------------------------------------------- clases de pruebas
 
-def _test_like(node: ast.ClassDef, known: set[str]) -> bool:
-    if any(isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)) and b.name.startswith("test") for b in node.body):
-        return True
-    for b in node.bases:
-        name = ast.unparse(b)
-        if name.endswith("TestCase") or name in known:
-            return True
-    return False
-
-
 def test_classes(tree: ast.Module) -> dict[str, ast.ClassDef]:
-    known: set[str] = set()
+    """Las clases con pruebas (suyas o heredadas de otra clase del módulo). Una clase sin ninguna (un Base con su
+    setUp) es una ayuda: se queda en los dos ficheros, como las funciones del módulo."""
+    with_tests: set[str] = set()
     out = {}
     for node in tree.body:
-        if isinstance(node, ast.ClassDef) and _test_like(node, known):
-            known.add(node.name)
+        if not isinstance(node, ast.ClassDef):
+            continue
+        own = any(isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)) and b.name.startswith("test")
+                  for b in node.body)
+        if own or any(ast.unparse(b) in with_tests for b in node.bases):
+            with_tests.add(node.name)
             out[node.name] = node
     return out
 
@@ -319,15 +316,25 @@ def plan(entries, root: str, priv: str, allow_unlisted: bool):
         if not os.path.exists(os.path.join(root, path.rstrip("/"))) and \
                 not os.path.exists(os.path.join(priv, path.rstrip("/"))):
             raise Fail(f"{path} no está ni aquí ni en el directorio privado")
-    # clases
-    splits = {}
+    # clases: un fichero partido por clases tiene que tener todas sus clases de pruebas en la lista
+    splits, listed = {}, {}
     for state, path, cls in entries:
         if cls:
-            splits.setdefault(path, []).append(cls)
+            listed.setdefault(path, set()).add(cls)
+            if state == "private":
+                splits.setdefault(path, []).append(cls)
+    for path, names in sorted(listed.items()):
+        cov = covering(entries, path)
+        if cov and cov[0] == "private":
+            raise Fail(f"{path} es privado entero y además tiene clases listadas")
+        src_path = os.path.join(root, path)
+        here = set(test_classes(ast.parse(_read(src_path)))) if os.path.exists(src_path) else set()
+        for c in sorted(here - names):
+            if not allow_unlisted:
+                raise Fail(f"sin clasificar en la lista: {path}::{c} (añádela como privado o publico)")
+            notes.append(f"sin clasificar, se queda pública: {path}::{c}")
     class_ops = []
     for path, names in sorted(splits.items()):
-        if covering(entries, path) and covering(entries, path)[0] == "private":
-            raise Fail(f"{path} es privado entero y además tiene clases listadas")
         src_path = os.path.join(root, path)
         target = path[:-3] + "_priv.py"
         tgt_path = os.path.join(priv, target)

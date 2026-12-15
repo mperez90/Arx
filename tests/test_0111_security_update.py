@@ -4,9 +4,7 @@ B104: el plazo nativo de nftables vencía unos segundos antes que el de Arx y un
 por borrado («el firewall se vació», alto, falso). Ahora el kernel va un minuto por detrás, lo que está a punto de
 caducar no cuenta como «falta», la marca de una inundación la gobierna el kernel, y «la tabla seguía en pie» no se
 llama reinicio.
-B105: tres atacantes probaban 2-3 contraseñas cada 45-90 min durante un día (85, 48 y 15 fallos) y nunca llegaron a 6
-en 10 min. La memoria de 24 h por IP cuenta credenciales, conexiones sin entrar y nombres de cuenta inexistentes; el
-bloqueo dura más que su cadencia; desde una dirección por la que alguien entra, solo aviso.
+B105: la fuerza bruta lenta (lo que pasó y la regla, en sus clases).
 B106: Kimi suspendida por saldo 36 h con el doctor en verde. El motor apunta lo que el proveedor contestó de verdad;
 el doctor, `arx status` y `arx ai status` lo dicen; el guardián avisa una vez al caer y otra al volver.
 Corre con:  python -m unittest discover -s tests
@@ -162,6 +160,10 @@ class KernelCheckTests(unittest.TestCase):
 
 # ── B105 ──────────────────────────────────────────────────────────────────────
 class SlowBruteForceTests(unittest.TestCase):
+    """B105: tres atacantes probaban 2-3 contraseñas cada 45-90 min durante un día (85, 48 y 15 fallos) y nunca
+    llegaron a 6 en 10 min. La memoria de 24 h por IP cuenta credenciales, conexiones sin entrar y nombres de cuenta
+    inexistentes; el bloqueo dura más que su cadencia; desde una dirección por la que alguien entra, solo aviso."""
+
     def setUp(self):
         _isolate()
         self.lines = []

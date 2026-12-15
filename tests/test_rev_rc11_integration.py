@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import cli, config  # noqa: E402
 from arx.modules import intrusion, peers, response, setup, telegram, vaccines  # noqa: E402
 
-import test_070_intrusion as ti  # noqa: E402  (su Base no tiene pruebas propias: heredarla no las repite)
+import _intrusion_base as ti  # noqa: E402  (su Base no tiene pruebas propias: heredarla no las repite)
 
 C2 = "195.24.237.240"
 

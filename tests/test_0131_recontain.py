@@ -19,7 +19,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import test_070_intrusion as T  # noqa: E402
+import _intrusion_base as T  # noqa: E402
 from arx.modules import intrusion, response  # noqa: E402
 
 BAIT = "/srv/empresa/01_Administracion_Contabilidad/2022/Facturas_Recibidas/T4/.!Budget_2026-00057.docx"

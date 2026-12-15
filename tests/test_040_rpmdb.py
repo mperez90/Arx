@@ -193,9 +193,7 @@ class Database(Base):
             rpmdb.Db(os.path.join(self.root, "missing.sqlite")).packages()
 
 
-class ReviewOfW9(Base):
-    """Lo que encontró `/code-review high` de W9 en el lector de rpm y en rpmtrust."""
-
+class _ReviewOfW9Base(Base):
     def setUp(self):
         super().setUp()
         from unittest import mock
@@ -210,6 +208,10 @@ class ReviewOfW9(Base):
         p.start()
         self.addCleanup(p.stop)
         return db
+
+
+class ReviewOfW9(_ReviewOfW9Base):
+    """Lo que encontró `/code-review high` de W9 en el lector de rpm y en rpmtrust."""
 
     def test_verify_respects_what_the_package_does_not_promise(self):
         """%verify(not md5 size mtime): selinux-policy-targeted rehace esos ficheros al usarse; rpm -V no los mira."""
@@ -281,6 +283,8 @@ class ReviewOfW9(Base):
                                  "file:///etc/pki/$unknown/key https://x/key", v)
         self.assertEqual(got, ["/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-41-aarch64", "/etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-41"])
 
+
+class ReviewOfW9Manager(_ReviewOfW9Base):
     def test_the_package_manager_is_known_by_what_it_runs_not_its_name(self):
         from arx.modules import procring
         procs = {10: ("/usr/bin/rpm", ["rpm", "-i"]), 11: ("/usr/bin/dnf5", ["dnf5", "upgrade"]),
@@ -582,9 +586,7 @@ class RelativeNames(unittest.TestCase):
         self.assertEqual(self.t._files(self.facts("/", "sudoers;6936e1a4")), ["/etc/sudoers.d/sudoers;6936e1a4"])
 
 
-class ManagerStillRunning(unittest.TestCase):
-    """Lo que escribe un gestor aún vivo espera a que cierre su transacción (el plugin escribe al cerrar)."""
-
+class _ManagerStillRunningBase(unittest.TestCase):
     def setUp(self):
         from unittest import mock
         from arx.modules import pkgdb, pkgtx
@@ -614,6 +616,10 @@ class ManagerStillRunning(unittest.TestCase):
         c.owner.return_value = "openssh-server"
         return c
 
+
+class ManagerStillRunning(_ManagerStillRunningBase):
+    """Lo que escribe un gestor aún vivo espera a que cierre su transacción (el plugin escribe al cerrar)."""
+
     def test_alive_it_waits_up_to_half_an_hour(self):
         from unittest import mock
         with mock.patch.object(self.t, "_manager_alive", lambda pid, comm=None: str(pid) == "5036" and comm == "dnf5"):
@@ -631,6 +637,14 @@ class ManagerStillRunning(unittest.TestCase):
         self.assertEqual(state, "explained")
         self.assertEqual(v["package"], "openssh-server")
 
+    def test_another_process_long_before_does_not(self):
+        self.ops = [{"at": 2000.0, "pid": 5036, "name": "openssh-server", "ver": "9.9p1-16", "op": "update"}]
+        from unittest import mock
+        with mock.patch.object(self.t, "_manager_alive", lambda pid, comm=None: False):
+            self.assertEqual(self.t.judge(self.records(pid=777), self.checker())[0], "unexplained")
+
+
+class ManagerImpostor(_ManagerStillRunningBase):
     def test_a_live_impostor_named_dnf_is_not_the_package_manager(self):
         """Revisión de W9: `/root/dnf` (un script) escribe /etc/sudoers y se queda dormido: ni espera media hora ni
         cuenta como el gestor."""
@@ -645,12 +659,6 @@ class ManagerStillRunning(unittest.TestCase):
         with mock.patch.object(procring, "_comm", lambda pid: "dnf"), \
                 mock.patch.object(procring, "package_manager", lambda pid: True):
             self.assertEqual(self.t.judge(rec, self.checker())[0], "explained")  # el dnf de verdad, ligado por pid
-
-    def test_another_process_long_before_does_not(self):
-        self.ops = [{"at": 2000.0, "pid": 5036, "name": "openssh-server", "ver": "9.9p1-16", "op": "update"}]
-        from unittest import mock
-        with mock.patch.object(self.t, "_manager_alive", lambda pid, comm=None: False):
-            self.assertEqual(self.t.judge(self.records(pid=777), self.checker())[0], "unexplained")
 
 
 if __name__ == "__main__":

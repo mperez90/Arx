@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.ai import operator  # noqa: E402
-from test_020_operator import FakeEng, _Op, final  # noqa: E402
+from _operator_fake import FakeEng, _Op, final  # noqa: E402
 
 FACTS = ["F1"]
 

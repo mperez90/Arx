@@ -80,7 +80,7 @@ class Backends(unittest.TestCase):
         self.assertNotIn("arx-239", kept)                                   # más de una semana: fuera
 
 
-class Cycle(unittest.TestCase):
+class _CycleBase(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
@@ -124,6 +124,8 @@ class Cycle(unittest.TestCase):
             out.append(p)
         return out
 
+
+class Cycle(_CycleBase):
     def test_a_version_then_an_encryptor_then_everything_back(self):
         t0 = time.time() - 600
         self.assertEqual(recovery.tick([self.root], {}, now=t0), [])
@@ -202,6 +204,23 @@ class Cycle(unittest.TestCase):
             recovery.tick([self.root], {"recovery": {"copies_max_gb": 0}}, now=t + recovery.EVERY_S + 1)
             self.assertEqual(len(calls), 2)
 
+    def test_btrfs_evidence_stays_in_the_files_subvolume(self):
+        self.assertEqual(recovery.evidence_base({"kind": "btrfs", "subvol": "/srv/data", "mount": "/"}), "/srv/data")
+        self.assertEqual(recovery.evidence_base({"kind": "zfs", "mount": "/tank"}), "/tank")
+        self.assertEqual(recovery.evidence_base({"kind": "copies"}), "/")
+
+    def test_over_budget_nothing_is_copied_and_it_says_so(self):
+        out = recovery.tick([self.root], {"recovery": {"copies_max_gb": 0}}, now=time.time())
+        self.assertEqual([f["kind"] for f in out], ["recovery"])
+        self.assertIn("presupuesto", out[0]["detail"])
+
+    def test_not_while_the_encryptor_runs_and_not_without_a_list(self):
+        with mock.patch.object(recovery, "_alive", lambda t: True):
+            self.assertIn("sigue en marcha", recovery.recover("x", {"touched": "r", "pid": 1})["why"])
+        self.assertFalse(recovery.recover("x", {})["ok"])
+
+
+class CycleLinks(_CycleBase):
     def test_a_link_inside_a_snapshot_never_leads_out_of_it(self):
         """Revisión de seguridad: un directorio del usuario cambiado por un enlace antes de la instantánea llevaba la
         restauración al sistema vivo (p. ej. a un fichero de otra cuenta)."""
@@ -229,21 +248,6 @@ class Cycle(unittest.TestCase):
         dest = os.path.join(self.root, "a", "vuelto")
         self.assertTrue(recovery._restore_one(src, {"mode": 0o4755, "uid": os.getuid(), "gid": os.getgid()}, dest))
         self.assertEqual(os.stat(dest).st_mode & 0o7777, 0o755)
-
-    def test_btrfs_evidence_stays_in_the_files_subvolume(self):
-        self.assertEqual(recovery.evidence_base({"kind": "btrfs", "subvol": "/srv/data", "mount": "/"}), "/srv/data")
-        self.assertEqual(recovery.evidence_base({"kind": "zfs", "mount": "/tank"}), "/tank")
-        self.assertEqual(recovery.evidence_base({"kind": "copies"}), "/")
-
-    def test_over_budget_nothing_is_copied_and_it_says_so(self):
-        out = recovery.tick([self.root], {"recovery": {"copies_max_gb": 0}}, now=time.time())
-        self.assertEqual([f["kind"] for f in out], ["recovery"])
-        self.assertIn("presupuesto", out[0]["detail"])
-
-    def test_not_while_the_encryptor_runs_and_not_without_a_list(self):
-        with mock.patch.object(recovery, "_alive", lambda t: True):
-            self.assertIn("sigue en marcha", recovery.recover("x", {"touched": "r", "pid": 1})["why"])
-        self.assertFalse(recovery.recover("x", {})["ok"])
 
     def test_a_planted_link_as_evidence_dir_is_refused(self):
         with mock.patch.object(recovery, "_root_dir", recovery._root_dir.__wrapped__

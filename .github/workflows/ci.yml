@@ -136,8 +136,8 @@ jobs:
             grep -q "package (rpm)" /tmp/doctor.txt
             dnf -y -q remove arx >/dev/null && ! rpm -q arx >/dev/null'
 
-  # Ataques reales en contenedores desechables, y lo que se instala de verdad. Solo donde importa:
-  # tardan más que toda la suite.
+  # Labs en contenedores desechables y en el runner, con lo que se instala de verdad. Solo donde importa: tardan más
+  # que toda la suite.
   lab:
     needs: test
     if: github.ref_type == 'tag' || github.ref_name == 'f1-core-mvp' || startsWith(github.ref_name, 'feat/') || startsWith(github.ref_name, 'release/')
@@ -155,38 +155,21 @@ jobs:
           ssh-key: ${{ secrets.ARX_PRIVATE_TESTS_KEY }}
           path: arx-pruebas
           persist-credentials: false
-      # los labs privados, encima de este checkout desechable y por su ruta de siempre; un lab que no está (privado y
-      # sin descargar: una rama sin el secreto) se salta, y en una etiqueta ya falló el paso anterior
-      - name: Private labs over this checkout, if any
+      # lo privado, encima de este checkout desechable y por su ruta de siempre (en una etiqueta del repositorio ya
+      # partido, sin ello, este paso falla)
+      - name: Private tests over this checkout, if any
         run: python3 scripts/ci_private_tests.py --overlay
-      - name: Mini-lab (L1-L9, identidad, vacunas, propuestas)
-        if: hashFiles('lab/docker-lab.sh') != ''
-        run: bash lab/docker-lab.sh
+      # los labs del repositorio privado de pruebas: su lab/ci.sh los lanza en orden
+      - name: Private labs (lab/ci.sh)
+        if: hashFiles('lab/ci.sh') != ''
+        run: bash lab/ci.sh
       - name: Lab systemd (servicio, ufw, reinicio, chat)
-        if: hashFiles('lab/systemd-lab.sh') != ''
         run: bash lab/systemd-lab.sh
-      - name: Lab contenedores (drift, base por imagen, congelar, Docker y Podman; Arx en el host)
-        if: hashFiles('lab/containers-lab.sh') != ''
-        run: sudo bash lab/containers-lab.sh
-      - name: Lab del operador IA (inyección, reversión, chat, gasto; modelo falso local)
-        if: hashFiles('lab/ai-lab.sh') != ''
-        run: sudo bash lab/ai-lab.sh
-      - name: Lab del testigo (latido firmado, registro sellado, SIGSTOP, parada sin anunciar; testigo HTTPS local)
-        if: hashFiles('lab/witness-lab.sh') != ''
-        run: sudo bash lab/witness-lab.sh
-      - name: Lab del gate (fanotify de permiso solo en zonas escribibles; fallo abierto; 20 arranques sin cuelgue)
-        if: hashFiles('lab/gate-lab.sh') != ''
-        run: sudo bash lab/gate-lab.sh
-      - name: Labs de límites 0.1.2 (un FUSE de usuario que no contesta; mover sin copiar lo que no cabe en el vault)
+      - name: Labs de límites 0.1.2 (un resolutor que no contesta; lo que solo se ve dentro de la unidad de Arx)
         run: |
           sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
-          for lab in fuse_lab vault_lab dns_lab unit_lab; do
-            if [ -f "lab/lim-varios/$lab.py" ]; then sudo python3 "lab/lim-varios/$lab.py" "$PWD"
-            else echo "::warning::lab/lim-varios/$lab.py no está (privado y sin descargar)"; fi
-          done
-      - name: Labs only in the private repository
-        if: hashFiles('arx-pruebas/lab/ci.sh') != ''
-        run: bash arx-pruebas/lab/ci.sh
+          sudo python3 lab/lim-varios/dns_lab.py "$PWD"
+          sudo python3 lab/lim-varios/unit_lab.py "$PWD"
 
   build-package:
     needs: test

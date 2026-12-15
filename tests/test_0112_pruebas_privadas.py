@@ -190,7 +190,8 @@ class TheSplit(Base):
         put(self.pub, "lab/one-lab.sh", "echo one\n")
         self.lines = ["publico tests/_fix.py", "publico tests/data/", "publico tests/test_pub.py",
                       "privado tests/test_one.py", "publico tests/test_mixed.py",
-                      "privado tests/test_mixed.py::Leaves", "publico lab/pub-lab.sh", "privado lab/one-lab.sh"]
+                      "privado tests/test_mixed.py::Leaves", "publico tests/test_mixed.py::Stays",
+                      "publico lab/pub-lab.sh", "privado lab/one-lab.sh"]
 
     def test_files_and_classes_go_and_a_second_run_changes_nothing(self):
         code, out = self.run_split(self.lines)
@@ -303,6 +304,40 @@ class TheSplit(Base):
             pass
     """)
         self.assertEqual(self.run_split(self.lines)[0], 2)
+
+    def test_a_base_without_tests_goes_to_both_halves(self):
+        put(self.pub, "tests/test_mixed.py", BOOT + """\
+    class Base(unittest.TestCase):
+        def setUp(self):
+            self.x = 1
+
+
+    class Stays(Base):
+        def test_a(self):
+            self.assertEqual(self.x, 1)
+
+
+    class Leaves(Base):
+        def test_b(self):
+            self.assertEqual(self.x, 1)
+    """)
+        self.assertEqual(self.run_split(self.lines)[0], 0)
+        pub = read(os.path.join(self.pub, "tests", "test_mixed.py"))
+        priv = read(os.path.join(self.priv, "tests", "test_mixed_priv.py"))
+        self.assertIn("class Base", pub)
+        self.assertIn("class Base", priv)
+        self.assertNotIn("class Leaves", pub)
+        self.assertNotIn("class Stays", priv)
+
+    def test_a_new_class_in_a_split_file_must_be_classified(self):
+        with open(os.path.join(self.pub, "tests", "test_mixed.py"), "a", encoding="utf-8") as f:
+            f.write("\n\nclass Newer(unittest.TestCase):\n    def test_c(self):\n        pass\n")
+        before = snapshot(self.pub, self.priv)
+        code, out = self.run_split(self.lines)
+        self.assertEqual(code, 2)
+        self.assertIn("test_mixed.py::Newer", out)
+        self.assertEqual(snapshot(self.pub, self.priv), before)
+        self.assertEqual(self.run_split(self.lines + ["publico tests/test_mixed.py::Newer"])[0], 0)
 
     def test_the_private_directory_cannot_live_inside_the_public_one(self):
         lst = put(self.tmp, "lista.txt", "\n".join(self.lines) + "\n")
