@@ -497,3 +497,18 @@ class V0c8_TheRelayIsQuick(_Held):
         self.addCleanup(selfprotect._relay.update, {"on": False})
         self.assertTrue(tried)
         self.assertNotIn("wait_told", selfprotect._gate_seen)
+
+
+class V0c8_TheGuardiansOwnFanotifyReadIsNotAnAttack(unittest.TestCase):
+    """Lab de totp-gate: el vigía de ransomware del guardián (fanotify) recibe un descriptor de cada fichero escrito;
+    el del fichero de los secretos se lo niega el núcleo. Sin aviso por eso; el de cualquier otro, crítico."""
+
+    def test_only_the_guardian_is_quiet(self):
+        k = selfprotect.Keeper({})
+        g = FakeSet()
+        g.attempts = lambda: [{"sender": 500, "n": 1, "sig": bpflsm.SECRET_MARK, "target": 7, "uid": 0, "comm": "python3"},
+                              {"sender": 777, "n": 1, "sig": bpflsm.SECRET_MARK, "target": 7, "uid": 0, "comm": "cat"}]
+        k.sec = g
+        with mock.patch.object(selfprotect, "_main_pid", lambda u: 500 if u == "arx.service" else None):
+            got = [e for e in k.poll() if e.get("action") == "self_denied"]
+        self.assertEqual([e["sender"] for e in got], [777])

@@ -163,7 +163,7 @@ if waitfor 240 on "grep -q \"the guardian could not hand them over\" /var/lib/ar
     pass "y al minuto, un aviso crítico que dice que reiniciar lo libera"
 else
     fail "y al minuto, un aviso crítico que dice que reiniciar lo libera"
-    on "journalctl -u arx --since '-6min' --no-pager | grep -i -E 'secret|gate|crit' | tail -8"
+    on "journalctl -u arx --since '-6min' --no-pager | tail -25; arx protect 2>&1 | tail -6"
 fi
 
 echo

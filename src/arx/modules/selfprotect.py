@@ -1991,6 +1991,7 @@ class Keeper:
 
     def poll(self) -> list[dict]:
         """Los intentos nuevos, como eventos del gate (con el nombre de quien lo intentó, leído ahora)."""
+        from arx.modules import bpflsm
         out = []
         if self.sg is not None:
             try:
@@ -2006,7 +2007,14 @@ class Keeper:
                 got = self.sec.attempts()
             except OSError:
                 got = []
+            guard = _main_pid("arx.service") if got else None
             for a in got:
+                # lab de totp-gate: el vigía de ransomware del guardián (fanotify, FAN_CLOSE_WRITE) recibe un descriptor
+                # de cada fichero escrito, también del de los secretos cuando el gate lo reescribe; el núcleo se lo niega
+                # (bien: el guardián tampoco los lee) y el evento se pierde. Eso no es un ataque: sin aviso
+                if a["sig"] == bpflsm.SECRET_MARK and (a["sender"] == os.getpid()
+                                                       or (guard is not None and a["sender"] == guard)):
+                    continue        # y el propio gate, al arrancar antes del relevo (espera; no es un intento)
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"]})
