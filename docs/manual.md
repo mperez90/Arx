@@ -1823,8 +1823,8 @@ and closes that session. The account itself stays open.
 
 ### 10.4 Floods and saturation
 
-An attacker may try to blind Arx by exhausting the server: thousands of new programs per second,
-the CPU or the disk at 100 %. Arx is built to stay up and say so:
+With the server exhausted (thousands of new programs per second, the CPU or the disk at 100 %), Arx stays up and says
+so:
 
 - **If any sensor loses events, Arx raises a high alert** ("Arx is losing events"), with which
   sensors, how many, who was using the CPU and who was starting the most programs. In normal use no
@@ -2073,9 +2073,9 @@ AI can only hold back. A juror for which that exact address is a login origin it
 
 **Publication.** The network authority (run by ASL) checks everything again (signatures, the draw, the count, a
 never-block list) and signs the network channel; your host counts the signed votes again before applying. While the
-network is small (fewer than 200 eligible hosts or 15 providers), a person at ASL reviews what a jury approved
-before it is published. An address that attacks only your server cannot be validated by peers and is not
-published: your host protects you from it as always.
+network is small (fewer than 200 eligible hosts or 15 providers), a person at ASL reviews what a jury approved before
+it is published. The network publishes what peers confirm with their own evidence; from an address only your server
+has seen, your host protects you as always.
 
 **Samples.** `share_samples`: `"elf"` (default: only ELF binaries from the quarantine of that intrusion that your
 sandbox finds malicious), `"all"` (scripts too; a script can carry your credentials) or `"off"`. At most 1 MiB and
@@ -2244,22 +2244,20 @@ the service calls it on every healthy beat, and that service tells you when the 
 What already reached the witness cannot be erased from it, and a takeover always leaves a signal: a missing beat, a
 stopped guard, a chain that does not follow.
 
-**The view from outside.** A rootkit can make the server lie about its ports to everything that runs inside,
-Arx included; it cannot lie to a connection that comes from another machine. Each beat declares the TCP ports the
-server listens on (and those it forwards to containers), and every 6 hours or so, at a random time, the witness
-calls all 65,535 from outside. A port that answers and is not declared is checked again after the next beat; if it
-still answers and the server still does not list it, the witness alerts (high): a backdoor hidden from inside, or a
-port forwarded elsewhere. If it is yours: `arx witness port-ok <server> <port>` on the witness.
-`arx witness agents` shows the last count. The server does not take its witness's calls for a scan. Only the
+**The view from outside.** A connection from another machine sees the ports a rootkit would hide inside the server.
+Each beat declares the TCP ports the server listens on (and those it forwards to containers), and every 6 hours or so,
+at a random time, the witness calls all 65,535 from outside. A port that answers and is not declared is checked again
+after the next beat; if it still answers and the server still does not list it, the witness alerts (high): a backdoor
+hidden from inside, or a port forwarded elsewhere. If it is yours: `arx witness port-ok <server> <port>` on the
+witness. `arx witness agents` shows the last count. The server does not take its witness's calls for a scan. Only the
 address the beat comes from is scanned, and only if the server has it on an interface. UDP ports are checked by the
 cross-view inside (section 10.5).
 
-**Isolation from the provider.** A rootkit can undo Arx's nftables; it cannot undo the cloud firewall, which is not
-on its machine. With the provider's token kept on the witness (never on the watched server), when a server reports a
-critical kernel rootkit through its sealed log, the witness can put a cloud firewall on it that only lets your SSH
-in and its beat and DNS out, remove its other firewalls (on Hetzner the rules of several firewalls add up), and take
-a forensic snapshot. By default it asks you, with the exact command; with `--auto` it does it on its own. Hetzner
-Cloud for now:
+**Isolation from the provider.** The cloud firewall is not on the server's machine: nothing on the server can undo it.
+With the provider's token kept on the witness (never on the watched server), when a server reports a critical kernel
+rootkit through its sealed log, the witness can put a cloud firewall on it that only lets your SSH in and its beat and
+DNS out, remove its other firewalls (on Hetzner the rules of several firewalls add up), and take a forensic snapshot.
+By default it asks you, with the exact command; with `--auto` it does it on its own. Hetzner Cloud for now:
 
 ```bash
 sudo arx witness isolate <server> --token-stdin < hetzner-token        # on the witness: the provider token
@@ -2555,9 +2553,8 @@ An intruder with root stops the guard first. With self-protection on, three wall
   added or changed behind its back opens nothing until a valid account has opened a window. Otherwise it records the attempt, tells you and keeps guarding.
 - **The kernel**, where the `bpf` LSM is active (Debian 13 and RHEL 9 have it; on Ubuntu add it at boot, `lsm=…,bpf`):
   nobody outside Arx can send it a signal, attach to it (`ptrace`, `/proc/<pid>/mem`) or freeze or kill it through its
-  cgroup (`cgroup.kill`, `cgroup.freeze`). systemd keeps what it needs: its polite SIGTERM (the guard decides), all of
-  the gate, and all of the guard during a shutdown or if the guard has not
-  swept for 14 minutes (its watchdog must be able to restart it). `arx-gate` loads and keeps these programs.
+  cgroup (`cgroup.kill`, `cgroup.freeze`). systemd keeps what it needs to run Arx's
+  units, and the guard decides its own SIGTERM. `arx-gate` loads and keeps these programs.
 
 Every attempt is a critical alert naming who tried (its name and account, taken by the kernel at that moment).
 Removing the package also needs an account: without a removal permit (`sudo arx authorize-upgrade --remove`, section
