@@ -347,9 +347,11 @@ KERNEL_LINEAGE_EVERY_S = 60
 _kernel_lineage = {"at": -1e9, "on": False}
 
 
-def kernel_lineage_active(now: float | None = None) -> bool:
+def kernel_lineage_active(now: float | None = None, refresh: bool = True) -> bool:
+    """¿Tiene el gate el linaje del núcleo? `refresh=False` (el hilo de exec): lo último que dijo, sin preguntar (una
+    pregunta al gate puede tardar y ese hilo no espera a nadie)."""
     now = time.monotonic() if now is None else now
-    if now - _kernel_lineage["at"] < KERNEL_LINEAGE_EVERY_S:
+    if not refresh or now - _kernel_lineage["at"] < KERNEL_LINEAGE_EVERY_S:
         return _kernel_lineage["on"]
     _kernel_lineage["at"] = now
     try:
@@ -413,7 +415,7 @@ def on_exec(pid: int, proc: str = PROC, now: float | None = None) -> dict | None
     if not box:
         # 0.1.2 · lim-red (L2-12): ya fuera de su cgroup, pero nacido en un contenedor y en el pid y el montaje del host:
         # se anota al instante (su exec) para el barrido. Solo de respaldo (revisión #12): con el linaje del núcleo, no
-        b = None if kernel_lineage_active() else _born_box(pid)
+        b = None if kernel_lineage_active(refresh=False) else _born_box(pid)
         for ev in lineage_escapes(proc, boxed={pid: b} if b else {}):
             ev["at"] = time.time()
             _events.append(ev)
