@@ -314,18 +314,21 @@ def header_verified(h, certs: list | None = None):
     (sin firma, sin región, firmada por una llave no fijada o que no cuadra)."""
     from arx import openpgp
     region = h.signed_region()
-    sig = h.bin("RSAHEADER") or h.bin("DSAHEADER")
-    if region is None or not sig:
+    sigs = h.header_signatures()     # punto 7 (b): RPMTAG_OPENPGP de rpm 6 (v4 y v6) o RSAHEADER/DSAHEADER
+    if region is None or not sigs:
         return None
     digest = hashlib.sha256(region).hexdigest()
     certs = repo_certs() if certs is None else certs
-    key = (digest, hashlib.sha256(bytes(sig)).hexdigest(), tuple(sorted(c.fpr for c in certs)))
+    key = (digest, hashlib.sha256(b"".join(sigs)).hexdigest(), tuple(sorted(c.fpr for c in certs)))
     if key in _verified_cache:
         return _verified_cache[key]
     stored = h.str("SHA256HEADER")
     v = None
     if not stored or stored == digest:   # el resumen que guardó rpm, si lo hay, tiene que ser el de esta región
-        v = openpgp.verify_bytes(bytes(sig), region, certs)
+        for sig in sigs:
+            v = openpgp.verify_bytes(sig, region, certs)
+            if v is not None:
+                break
     if len(_verified_cache) >= VERIFIED_CACHE_MAX:
         _verified_cache.clear()
     _verified_cache[key] = v
@@ -346,6 +349,10 @@ def _signed_header(h, repos: dict, imported: set) -> tuple[bool, str]:
         return False, tr("the installed package carries no signature (a local build, or installed with --nosignature)")
     certs = repo_certs()
     pinned = signer.lower() in _pinned_ids(certs)
+    if certs and header_verified(h, certs) is not None:
+        # comprobada contra una llave fijada (las de los repositorios con gpgcheck; también v6 / RPMTAG_OPENPGP)
+        return True, tr("signed with key {k} ({repos})", k=signer,
+                        repos=", ".join(sorted(set(repos.get(signer) or []))[:3]) or "—")
     if signer in repos and pinned and header_verified(h, certs) is None:
         return False, tr("its signature claims key {k} but does not verify: the installed header was forged or "
                          "changed", k=signer)

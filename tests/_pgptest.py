@@ -73,3 +73,29 @@ class Key:
         return ("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n" + "\n".join(lines) + "\n"
                 "-----BEGIN PGP SIGNATURE-----\n\n" + "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
                 + "\n=" + crc + "\n-----END PGP SIGNATURE-----\n").encode()
+
+
+class KeyV6:
+    """Una llave v6 Ed25519 (RFC 9580) de PRUEBA: firma directa de llave (0x1F) y firmas separadas, con sal. Que el
+    verificador es correcto lo prueban los vectores de la propia RFC (tests/vectors/openpgp/rfc9580-*)."""
+
+    def __init__(self, seed: bytes, created: int = 1_700_000_000):
+        self.seed = seed
+        self.pub = ed25519.public_key(seed)
+        self.created = created
+        self.body = b"\x06" + struct.pack(">I", created) + bytes([27]) + struct.pack(">I", 32) + self.pub
+        self.fpr = hashlib.sha256(b"\x9b" + struct.pack(">I", len(self.body)) + self.body).hexdigest().upper()
+
+    def _sig(self, stype: int, data: bytes, created: int, extra_hashed: bytes = b"", salt: bytes = b"\x11" * 16) -> bytes:
+        hashed = _sub(2, struct.pack(">I", created)) + _sub(33, b"\x06" + bytes.fromhex(self.fpr)) + extra_hashed
+        head = bytes([6, stype, 27, 8]) + struct.pack(">I", len(hashed)) + hashed
+        digest = hashlib.sha256(salt + data + head + b"\x06\xff" + struct.pack(">I", len(head))).digest()
+        sig = ed25519.sign(self.seed, digest)
+        return _pkt(2, head + struct.pack(">I", 0) + digest[:2] + bytes([len(salt)]) + salt + sig)
+
+    def keyring(self) -> bytes:
+        blob = b"\x9b" + struct.pack(">I", len(self.body)) + self.body
+        return _pkt(6, self.body) + self._sig(0x1F, blob, self.created, _sub(27, b"\x03"))
+
+    def detached(self, data: bytes, created: int = 1_750_000_000) -> bytes:
+        return self._sig(0x00, data, created)

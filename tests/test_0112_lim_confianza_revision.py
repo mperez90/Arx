@@ -871,5 +871,52 @@ class E_ExpiredKeyAndMergedRevocation(unittest.TestCase):
         self.assertEqual(openpgp.keyring_fprs(junk), [openpgp.read_keyring(ring)[0].fpr])
 
 
+class B_OpenPGPv6AndRpmTag(unittest.TestCase):
+    """Punto 7 (b): firmas v6 (RFC 9580) y RPMTAG_OPENPGP de rpm 6 (varias firmas por paquete, v4 o v6)."""
+    VEC = os.path.join(HERE, "vectors", "openpgp")
+
+    def test_rfc9580_vectors(self):
+        from arx import openpgp
+        with open(os.path.join(self.VEC, "rfc9580-a3-v6-cert.asc")) as f:
+            certs = openpgp.read_keyring(f.read())
+        self.assertEqual(certs[0].fpr, "CB186C4F0609A697E4D52DFA6C722B0C1F1E27C18A56708F6525EC27BAD9ACC9")
+        self.assertEqual(certs[0].key.keyid, "CB186C4F0609A697")          # v6: los 64 bits ALTOS de la huella
+        self.assertEqual(certs[0].subkeys[0].key.fpr,
+                         "12C83F1E706F6308FE151A417743A1F033790E93E9978488D1DB378DA9930885")
+        with open(os.path.join(self.VEC, "rfc9580-a6-v6-cleartext.asc"), "rb") as f:
+            raw = f.read()
+        got = openpgp.verify_cleartext(raw, certs, now=1_700_000_000)
+        self.assertIsNotNone(got)
+        self.assertIn("- tofu", got[0])
+        self.assertIsNone(openpgp.verify_cleartext(raw.replace(b"tofu", b"tufo"), certs, now=1_700_000_000))
+
+    def test_header_signed_only_in_rpmtag_openpgp(self):
+        import base64
+        from arx import openpgp
+        from arx.modules import rpmtrust
+        k6 = _pgptest.KeyV6(b"\x21" * 32)
+        certs = openpgp.read_keyring(k6.keyring())
+        self.assertEqual(certs[0].fpr, k6.fpr)
+        region = b"the immutable region"
+        sig6 = k6.detached(region)
+        other = _pgptest.Key(b"\x22" * 32).detached(region)      # una firma de otra llave, delante
+        h = mock.Mock()
+        h.signed_region.return_value = region
+        h.str.return_value = None
+        h.header_signatures.return_value = [other, sig6]
+        rpmtrust._verified_cache.clear()
+        self.assertIsNotNone(rpmtrust.header_verified(h, certs))
+        h.header_signatures.return_value = [other]
+        rpmtrust._verified_cache.clear()
+        self.assertIsNone(rpmtrust.header_verified(h, certs))
+        # y el empaquetado real de la etiqueta 278 (array de cadenas en base64)
+        from arx.modules import rpmdb
+        tags = {278: [base64.b64encode(other).decode(), base64.b64encode(sig6).decode()]}
+        hdr = type("H", (rpmdb.Header,), {"__init__": lambda self: None,
+                                          "_raw": lambda self, tag: tags.get(tag)})()
+        self.assertEqual(hdr.header_signatures(), [other, sig6])
+        self.assertEqual(hdr.signer(), _pgptest.Key(b"\x22" * 32).fpr[-16:].lower())
+
+
 if __name__ == "__main__":
     unittest.main()

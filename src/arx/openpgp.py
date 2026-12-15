@@ -167,16 +167,37 @@ class PubKey:
     algo: int
     created: int
     material: tuple
+    version: int = 4
 
     @property
     def keyid(self) -> str:
-        return self.fpr[-16:]
+        # v4: los 64 bits bajos de la huella (SHA-1); v6 (RFC 9580 §5.5.4.3): los 64 ALTOS de la huella SHA2-256
+        return self.fpr[:16] if self.version == 6 else self.fpr[-16:]
 
 
 def _pubkey(body: bytes) -> PubKey:
-    if not body or body[0] != 4:
-        raise Error("only v4 keys")
+    """Una llave pública v4 (RFC 4880) o v6 (RFC 9580: huella SHA2-256 sobre 0x9B ‖ longitud de 4 octetos ‖ cuerpo, y la
+    longitud del material de la llave delante de él)."""
+    if not body or body[0] not in (4, 6):
+        raise Error("only v4 and v6 keys")
     created, algo = int.from_bytes(body[1:5], "big"), body[5]
+    if body[0] == 6:
+        if len(body) < 10:
+            raise Error("short v6 key")
+        mlen = int.from_bytes(body[6:10], "big")
+        mat = body[10:10 + mlen]
+        if len(mat) != mlen:
+            raise Error("truncated v6 key")
+        fpr = hashlib.sha256(b"\x9b" + len(body).to_bytes(4, "big") + body).hexdigest().upper()
+        if algo in (1, 3):
+            n, off = _mpi(mat, 0)
+            e, _ = _mpi(mat, off)
+            material = ("rsa", n, e)
+        elif algo == 27 and mlen == 32:
+            material = ("ed25519", mat)
+        else:
+            material = ("?",)    # Ed25519Legacy no existe en v6; ML-DSA (borrador PQC), aún no
+        return PubKey(body, fpr, algo, created, material, 6)
     fpr = hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big") + body).hexdigest().upper()
     if algo in (1, 3):
         n, off = _mpi(body, 6)
@@ -214,22 +235,37 @@ class Signature:
     critical_unknown: bool = False
     left16: bytes = b""
     mpis: tuple = ()
+    salt: bytes = b""
+
+
+SALT_SIZES = {"sha256": 16, "sha384": 24, "sha512": 32, "sha224": 16}   # RFC 9580, tabla 23
 
 
 def parse_signature(body: bytes) -> Signature:
-    if not body or body[0] != 4:
-        raise Error("only v4 signatures")
+    """Una firma v4 (RFC 4880) o v6 (RFC 9580: longitudes de subpaquetes de 4 octetos y una sal antes del material)."""
+    if not body or body[0] not in (4, 6):
+        raise Error("only v4 and v6 signatures")
     if len(body) < 6:
         raise Error("short signature")
     stype, algo, halgo = body[1], body[2], body[3]
-    hlen = int.from_bytes(body[4:6], "big")
-    hashed = body[6:6 + hlen]
-    ulen = int.from_bytes(body[6 + hlen:8 + hlen], "big")
-    unhashed = body[8 + hlen:8 + hlen + ulen]
-    rest = body[8 + hlen + ulen:]
+    w = 4 if body[0] == 6 else 2
+    hlen = int.from_bytes(body[4:4 + w], "big")
+    hashed = body[4 + w:4 + w + hlen]
+    ulen = int.from_bytes(body[4 + w + hlen:4 + 2 * w + hlen], "big")
+    unhashed = body[4 + 2 * w + hlen:4 + 2 * w + hlen + ulen]
+    rest = body[4 + 2 * w + hlen + ulen:]
     if len(hashed) != hlen or len(unhashed) != ulen or len(rest) < 2:
         raise Error("truncated signature")
-    sig = Signature(body, 4, stype, algo, HASHES.get(halgo), 6 + hlen, left16=rest[:2])
+    sig = Signature(body, body[0], stype, algo, HASHES.get(halgo), 4 + w + hlen, left16=rest[:2])
+    salt = b""
+    if body[0] == 6:
+        if len(rest) < 3:
+            raise Error("truncated signature")
+        slen = rest[2]
+        salt = rest[3:3 + slen]
+        if len(salt) != slen or SALT_SIZES.get(sig.hash or "") != slen:
+            raise Error("bad v6 salt")
+        sig.salt = salt
     for area, trusted in ((hashed, True), (unhashed, False)):
         for t, crit, v in _subpackets(area):
             if trusted and crit and t not in _KNOWN_SUB:
@@ -246,20 +282,22 @@ def parse_signature(body: bytes) -> Signature:
                 sig.flags = v[0]
             elif t == 29 and v:
                 sig.reason = v[0]
-            elif t == 33 and len(v) == 21 and v[0] == 4:
+            elif t == 33 and len(v) == 21 and v[0] == 4 and sig.version == 4:
                 sig.issuer_fpr = v[1:].hex().upper()
-            elif t == 16 and len(v) == 8 and not sig.issuer_id:
+            elif t == 33 and len(v) == 33 and v[0] == 6 and sig.version == 6:
+                sig.issuer_fpr = v[1:].hex().upper()
+            elif t == 16 and len(v) == 8 and not sig.issuer_id and sig.version == 4:
                 sig.issuer_id = v.hex().upper()
             elif t == 32:
                 sig.embedded.append(v)
     if sig.issuer_fpr and not sig.issuer_id:
-        sig.issuer_id = sig.issuer_fpr[-16:]
-    off = 2 + len(body) - len(rest)
+        sig.issuer_id = sig.issuer_fpr[:16] if sig.version == 6 else sig.issuer_fpr[-16:]
+    off = 2 + len(body) - len(rest) + ((1 + len(salt)) if sig.version == 6 else 0)
     try:
         if algo in (1, 3):
             s, _ = _mpi(body, off)
             sig.mpis = (s,)
-        elif algo == 22:
+        elif algo == 22 and sig.version == 4:
             r, o2 = _mpi(body, off)
             s, _ = _mpi(body, o2)
             sig.mpis = (r, s)
@@ -272,16 +310,18 @@ def parse_signature(body: bytes) -> Signature:
 
 def _digest(sig: Signature, data: bytes):
     h = hashlib.new(sig.hash)
+    if sig.version == 6:
+        h.update(sig.salt)        # RFC 9580 §5.2.4: la sal, antes que nada
     h.update(data)
     h.update(sig.body[:sig.hashed_len])
-    h.update(b"\x04\xff" + sig.hashed_len.to_bytes(4, "big"))
+    h.update(bytes([sig.version, 0xFF]) + (sig.hashed_len % (1 << 32)).to_bytes(4, "big"))
     return h.digest()
 
 
 def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
     """La matemática de la firma (y nada más: ni tiempos ni capacidades)."""
-    if sig.hash is None or sig.critical_unknown or not sig.mpis:
-        return False
+    if sig.hash is None or sig.critical_unknown or not sig.mpis or sig.version != key.version:
+        return False   # (RFC 9580: una llave v6 firma en v6 y una v4 en v4)
     digest = _digest(sig, data)
     if not hmac.compare_digest(digest[:2], sig.left16):
         return False
@@ -311,6 +351,8 @@ def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
 
 
 def _key_blob(k: PubKey) -> bytes:
+    if k.version == 6:
+        return b"\x9b" + len(k.body).to_bytes(4, "big") + k.body
     return b"\x99" + len(k.body).to_bytes(2, "big") + k.body
 
 

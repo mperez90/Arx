@@ -15,6 +15,7 @@ Sin `rpmdb.sqlite` (EL8: Berkeley DB; SUSE: ndb) no se adivina nada: quien pregu
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import sqlite3
@@ -35,6 +36,7 @@ TAG = {"NAME": 1000, "VERSION": 1001, "RELEASE": 1002, "EPOCH": 1003, "INSTALLTI
        "FILEDIGESTS": 1035, "FILELINKTOS": 1036, "FILEFLAGS": 1037, "SOURCERPM": 1044, "PREINPROG": 1085,
        "POSTINPROG": 1086, "PREUNPROG": 1087, "POSTUNPROG": 1088, "DIRINDEXES": 1116, "BASENAMES": 1117,
        "DIRNAMES": 1118, "FILEDIGESTALGO": 5011, "RSAHEADER": 268, "DSAHEADER": 267, "SHA256HEADER": 273,
+       "OPENPGP": 278,
        "PRETRANS": 1151, "POSTTRANS": 1152, "VENDOR": 1011, "PACKAGER": 1015, "FILESTATES": 1029,
        "FILEVERIFYFLAGS": 1045, "LONGFILESIZES": 5008, "PROVIDENAME": 1047, "PROVIDEVERSION": 1113}
 # FILEVERIFYFLAGS (rpmvf.h): lo que `rpm -V` comprueba de cada fichero; `%verify(not md5 size mtime)` los quita
@@ -181,12 +183,37 @@ class Header:
     def digest_algo(self) -> str:
         return DIGEST_ALGOS.get(self.int("FILEDIGESTALGO") or 1, "md5")
 
+    def header_signatures(self) -> list[bytes]:
+        """Las firmas de la cabecera (paquetes OpenPGP en binario). Revisión de L3 (punto 7 b): rpm 6 lleva varias en
+        RPMTAG_OPENPGP (278, un array de cadenas en base64; v4 o v6 de la RFC 9580) y, si está, las de siempre
+        (RSAHEADER, DSAHEADER) son copias de compatibilidad."""
+        out = []
+        for s in self.strs("OPENPGP"):
+            s = s.strip()
+            try:
+                if s.startswith("-----"):
+                    from arx import openpgp
+                    out.append(openpgp.dearmor(s, "SIGNATURE"))
+                else:
+                    out.append(base64.b64decode(s, validate=True))
+            except (ValueError, TypeError):
+                continue
+        if out:
+            return out[:16]
+        return [bytes(b) for b in (self.bin("RSAHEADER"), self.bin("DSAHEADER")) if b]
+
     def signer(self) -> str | None:
         """El id de la llave (16 hex) que firmó la cabecera, o None si no está firmada."""
-        for tag in ("RSAHEADER", "DSAHEADER"):
-            sig = self.bin(tag)
-            if sig:
-                kid = pgp_issuer(bytes(sig))
+        from arx import openpgp
+        for sig in self.header_signatures():
+            try:
+                for t, body in openpgp.packets(sig):
+                    if t == 2:
+                        ps = openpgp.parse_signature(body)
+                        if ps.issuer_id:
+                            return ps.issuer_id.lower()
+            except openpgp.Error:
+                kid = pgp_issuer(sig)
                 if kid:
                     return kid
         return None
