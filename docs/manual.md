@@ -2317,7 +2317,7 @@ intrusion alone, but with another one (a login from a new place, something run f
 
 **Arx tells you when the echo cannot work.** No fresh signed channel for 6 hours (medium) or 24 (high); a key that is
 missing, replaced or does not open on this machine (high); the relay flooded past a bait's first three uses (high: the
-bait is in use); a bait registered by someone else (high: the state left the server); and a read of the key by anything
+bait is in use); a bait registered by someone else (high: the state left the server); and a read of the key or of the baits' registry by anything
 that is not Arx (high, and the baits are rotated with a new key on their own, at most once a week, unless the key is
 sealed with the TPM).
 

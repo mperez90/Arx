@@ -2352,7 +2352,7 @@ intrusión, pero con otra (un acceso desde un sitio nuevo, algo ejecutado desde 
 **Arx te dice cuándo el eco no puede funcionar.** Sin un canal firmado y fresco durante 6 horas (media) o 24 (alta); una
 llave que falta, se cambió o no abre en esta máquina (alta); el relevo inundado después de los tres primeros usos de un
 cebo (alta: el cebo está en uso); un cebo registrado por otro (alta: el estado salió del servidor); y una lectura de la
-llave por algo que no es Arx (alta, y los cebos se rotan solos con llave nueva, como mucho una vez por semana, salvo que
+llave o del registro de los cebos por algo que no es Arx (alta, y los cebos se rotan solos con llave nueva, como mucho una vez por semana, salvo que
 la llave esté sellada con el TPM).
 
 **Lo que no ve.** Un intruso que nunca usa lo que se llevó, o que lo prueba contra el servicio real en vez de contra la
