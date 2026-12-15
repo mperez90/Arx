@@ -8237,6 +8237,68 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · lim-varios
+    "too many AI queries are in flight at once ({n}); this one did not go out":
+        "hay demasiadas consultas a la IA en vuelo a la vez ({n}); esta no salió",
+    "the AI spending account is locked by another Arx process; this query did not go out":
+        "la cuenta de gasto de la IA la tiene otro proceso de Arx; esta consulta no salió",
+    "this AI query could not be written to the spending account (is the disk full?), so it did not go out: every query is counted before it leaves":
+        "esta consulta a la IA no se pudo apuntar en la cuenta de gasto (¿disco lleno?), así que no salió: toda consulta se cuenta antes de salir",
+    "the file makes rule {v} of vaccine {vid} work pathologically, far beyond what it takes on ordinary files: crafted to evade it":
+        "el fichero hace trabajar a la regla {v} de la vacuna {vid} de forma patológica, muy por encima de lo que tarda con ficheros normales: está hecho para evadirla",
+    "rule {id} of vaccine {vid} is also slow on this server's ordinary files: it stopped applying here ({why})":
+        "la regla {id} de la vacuna {vid} también es lenta con los ficheros normales de este servidor: deja de aplicarse aquí ({why})",
+    "it did not finish on ordinary files either":
+        "tampoco terminó con ficheros normales",
+    "the account with uid {uid} mounted a FUSE filesystem ({fstype}) at {point} that root can enter (allow_other): Arx does not read or trust what it serves":
+        "la cuenta con uid {uid} montó un sistema de ficheros FUSE ({fstype}) en {point} en el que root puede entrar (allow_other): Arx no lee ni se fía de lo que sirve",
+    "whoever serves a FUSE filesystem chooses what root sees there (owners, contents) and can leave a reader waiting forever":
+        "quien sirve un sistema de ficheros FUSE elige lo que root ve ahí (dueños, contenidos) y puede dejar esperando para siempre a quien lee",
+    "the FUSE filesystem at {point} (served by uid {uid}) left Arx's {name} thread waiting for {s} s: Arx aborted its connection, the thread came back, and Arx will not read it again (its owner can mount it again: fusermount -u {point})":
+        "el sistema de ficheros FUSE de {point} (lo sirve el uid {uid}) dejó esperando {s} s al hilo {name} de Arx: Arx abortó su conexión, el hilo volvió y Arx no lo volverá a leer (su dueño puede volver a montarlo: fusermount -u {point})",
+    "Arx's {name} thread has been stuck for {s} s waiting for the FUSE filesystem {mount} ({where}{at}): Arx will not read it again; it is not an account's filesystem Arx may abort, so the thread stays there until it answers or someone unmounts it":
+        "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros FUSE {mount} ({where}{at}): Arx no lo volverá a leer; no es de una cuenta que Arx pueda abortar, así que el hilo sigue ahí hasta que conteste o alguien lo desmonte",
+    "Arx's {name} thread has been stuck for {s} s in a {kind} wait ({where}{at}): Arx will not read {mount} again until it answers; if the thread does not come back, the guard restarts itself":
+        "el hilo {name} de Arx lleva {s} s atascado en una espera de {kind} ({where}{at}): Arx no volverá a leer {mount} hasta que conteste; si el hilo no vuelve, el guardián se reinicia",
+    "a thread stuck in the kernel cannot be killed from Python; whoever serves that filesystem can leave a part of Arx blind":
+        "un hilo atascado en el núcleo no se puede matar desde Python; quien sirve ese sistema de ficheros puede dejar ciega una parte de Arx",
+    "that filesystem":
+        "ese sistema de ficheros",
+    "{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now); Arx does not read or trust what they serve":
+        "{conf} deja a cualquier usuario montar un sistema de ficheros FUSE en el que root puede entrar ({n} montaje(s) así ahora); Arx no lee ni se fía de lo que sirven",
+    "unless a user needs it, remove the line user_allow_other from {conf}":
+        "salvo que un usuario lo necesite, quita la línea user_allow_other de {conf}",
+    "no user may mount a FUSE filesystem that root can read":
+        "ningún usuario puede montar un sistema de ficheros FUSE que root pueda leer",
+    "a FUSE mount option":
+        "una opción de montaje de FUSE",
+    "log and alert: Arx does not read or trust what that filesystem serves":
+        "registrar y avisar: Arx no lee ni se fía de lo que sirve ese sistema de ficheros",
+    "an account's FUSE filesystem that root can enter may answer anything, or never answer":
+        "el sistema de ficheros FUSE de una cuenta en el que root puede entrar puede contestar cualquier cosa, o no contestar nunca",
+    "log and alert; the filesystem that left Arx waiting is no longer read":
+        "registrar y avisar; el sistema de ficheros que dejó esperando a Arx ya no se lee",
+    "Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again":
+        "Arx libera su propio hilo (o se reinicia); el dueño del sistema de ficheros puede volver a montarlo",
+    "served by a user's FUSE filesystem: not read":
+        "lo sirve el sistema de ficheros FUSE de un usuario: no se lee",
+    "it did not fit in the vault ({why}): moved without copying to {where} (same filesystem, no extra disk), with no permissions and owned by root; arx restore {q} puts it back":
+        "no cabía en el vault ({why}): movido sin copiar a {where} (mismo sistema de ficheros, sin ocupar más disco), sin permisos y de root; arx restore {q} lo devuelve",
+    "{dest}: what Arx moved is no longer there: nothing to give back":
+        "{dest}: lo que Arx movió ya no está: no hay nada que devolver",
+    "Arx's {name} thread has been waiting for {s} s on the local filesystem at {mount} ({where}{at}): a slow or saturated disk; Arx keeps reading it and the thread goes on when the disk answers":
+        "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros local de {mount} ({where}{at}): un disco lento o saturado; Arx lo sigue leyendo y el hilo continúa cuando el disco conteste",
+    # 0.1.2 · lim-varios · revisión
+    "reading {path} as root did not finish in time ({mount}, {fstype}): the helper process was discarded and Arx will not read that filesystem again{aborted}":
+        "leer {path} como root no terminó a tiempo ({mount}, {fstype}): el proceso auxiliar se tiró y Arx no volverá a leer ese sistema de ficheros{aborted}",
+    "; its FUSE connection was aborted":
+        "; su conexión FUSE se abortó",
+    "Arx's {name} thread has been stuck for {s} s waiting for the FUSE filesystem {mount} ({where}{at}): if it does not answer within {n} min, Arx aborts its connection":
+        "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros FUSE {mount} ({where}{at}): si no contesta en {n} min, Arx aborta su conexión",
+    "it could not be read in time (its filesystem did not answer)":
+        "no se pudo leer a tiempo (su sistema de ficheros no contestó)",
+    "{n} pending action(s) from before 0.1.2 found their finding again and were linked to it":
+        "{n} acción(es) pendiente(s) de antes de 0.1.2 volvieron a encontrar su hallazgo y quedaron enlazadas a él",
     # 0.1.2 · estado
     "Arx could not write down what it was about to do (disk full, and /run too): it does not act without a record, "
     "because nothing would undo it":
@@ -8438,4 +8500,11 @@ ES = {
         'arx: el guardián recogió la petición pero no respondió a tiempo',
     '{bait} planted on {when}':
         '{bait} plantado el {when}',
+    # 0.1.2 · lim-varios · ronda 3
+    "what Arx had covered on a read-only filesystem is no longer covered and could not be covered again ({why}): review it":
+        "lo que Arx había tapado en un sistema de ficheros de solo lectura ya no está tapado y no se pudo volver a tapar ({why}): revísalo",
+    "it is no longer the same file":
+        "ya no es el mismo fichero",
+    "the mount failed":
+        "el montaje falló",
 }

@@ -571,22 +571,26 @@ class VaccineRules(_State):
         t = threading.Thread(target=worker)
         t.start()
         t.join(60)
-        self.assertEqual(out["r"]["verdict"], "unknown", out["r"])
+        # 0.1.2 · límites (L4-3): la regla lenta la resuelve el autómata lineal: comprobada (no casa), sin «trampa»
+        self.assertEqual(out["r"]["verdict"], "clean", out["r"])
         self.assertFalse([h for h in out["r"]["hits"] if h["sev"] == "suspicious"], out["r"]["hits"])
 
-    def test_a_vaccine_rule_out_of_budget_gives_no_verdict_on_the_main_thread(self):
+    def test_a_slow_vaccine_rule_on_the_main_thread_is_resolved_not_left_without_verdict(self):
         from arx.modules import sandbox
         self.apply(self.SLOW)
         r = sandbox.analyze(self.big(), budget=1.0)
-        self.assertEqual(r["verdict"], "unknown", r)
+        self.assertEqual(r["verdict"], "clean", r)   # L4-3: resuelta por el autómata lineal
         self.assertFalse([h for h in r["hits"] if h["sev"] == "suspicious"], r["hits"])
 
     def test_only_the_cpu_limit_is_a_budget_not_any_sigkill(self):
         import signal
         import subprocess
-        for code, want in ((-signal.SIGKILL, None), (-signal.SIGXCPU, self.v.BUDGET)):
+        # revisión L4 ronda 2 (N9): cualquier muerte del subproceso es como el tope (lo terminado vale; la regla en
+        # marcha gasta un intento), nunca «no casa»
+        for code, want in ((-signal.SIGKILL, self.v.BUDGET), (-signal.SIGXCPU, self.v.BUDGET), (1, self.v.BUDGET)):
             done = subprocess.CompletedProcess([], code, b"", b"")
-            with mock.patch.object(self.v.subprocess, "run", lambda *a, d=done, **k: d):
+            with mock.patch.object(self.v.subprocess, "run", lambda *a, d=done, **k: d), \
+                    mock.patch.object(self.v, "WATCH_PARENT", False):   # el camino de subprocess.run (3.11+)
                 self.assertEqual(self.v.match_isolated(["x"], [b"x"]), want, code)
 
 
@@ -600,7 +604,7 @@ class PendingsAndRevocations(_State):
 
     def legacy(self):
         config.write_json(response._findings_path(), {self.A: {"kind": "suid_new"}, self.B: {"kind": "suid_new"},
-                                                      "9" * 64: {"kind": "integrity"}})
+                                                      "9" * 64: {"kind": "integrity", "item": "/etc/y"}})
         config.write_json(response._pending_path(), [
             {"id": "abcdef", "kind": "suid_new", "detail": "x", "remediation": "r", "target": {"path": "/tmp/x"}},
             {"id": "999999", "kind": "integrity", "detail": "y", "remediation": "r", "target": {"path": "/etc/y"}}])

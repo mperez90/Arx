@@ -40,6 +40,7 @@ from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, vitals, webroots)
+from arx.modules import fusefence, hangguard   # 0.1.2 · límites (L4-7, L4-8)
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -1534,6 +1535,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     with sec("sweep.collect_events"):
         findings += _quietly(sensors.collect_events, [])
     findings += vitals.take_findings()   # la salud del guardián: disco, sensores, detectores, estado corrupto
+    findings += hangguard.take_findings()   # 0.1.2 · límites (L4-8): un hilo colgado en el núcleo, dónde y qué se hizo
+    findings += _quietly(fusefence.findings, [])   # L4-7: un FUSE de usuario con allow_other que root podría leer
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
@@ -2938,6 +2941,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  if ev["healthy"] else tr("each sweep (no event watch here)")))
     if not once:
         _register_sensors(_wakeup)
+        if hangguard.in_service():   # L4-8: quien vigila a los hilos (y saca al que se queda en el núcleo); solo
+            _quietly(hangguard.start, None)   # en el servicio de systemd, como root en Linux
+            _quietly(response.reapply_overmounts, None)   # revisión L4 ronda 3: lo tapado vuelve a taparse al arrancar
         _quietly(persist_watch_status, None)
         _quietly(_canary_ops_start, None)   # 0.1.2 · canarios (X1): lo de la CLI con los cebos, aquí; su pid, apuntado
     if not once and telegram.enabled(cfg):  # en un hilo: el chat nunca retrasa la defensa

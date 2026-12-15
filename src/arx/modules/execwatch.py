@@ -840,10 +840,13 @@ def script_root(pid) -> str:
     mientras vive: después, la ruta de su script en el host puede ser OTRO fichero (tercera ronda, S-7)."""
     try:
         same_ns = os.readlink(f"/proc/{pid}/ns/mnt") == os.readlink("/proc/self/ns/mnt")
-        a, b = os.stat(f"/proc/{pid}/root"), os.stat("/")
-    except (OSError, TypeError):
+        from arx.modules import fsworker   # revisión L4 ronda 2 (N8): la raíz de otro, por el trabajador
+        a, b = fsworker.stat(f"/proc/{int(pid)}/root"), os.stat("/")
+    except (OSError, TypeError, ValueError):
         return "unknown"
-    return "host" if same_ns and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else "own"
+    if a is None:
+        return "unknown"
+    return "host" if same_ns and (a["dev"], a["ino"]) == (b.st_dev, b.st_ino) else "own"
 
 
 def writable_script(ev: dict) -> str | None:
@@ -867,9 +870,10 @@ def writable_script(ev: dict) -> str | None:
     path = os.path.normpath(script)
     if not _in_writable_zone(path):
         try:   # un enlace en /usr/local/bin que lleva a /tmp cuenta como /tmp (visto desde la raíz del proceso)
-            real = os.path.realpath(f"/proc/{ev['pid']}/root{path}")
+            from arx.modules import fsworker   # ronda 2 (N8): por el trabajador, nunca dentro del FUSE de otro
+            real = fsworker.realpath(f"/proc/{int(ev['pid'])}/root{path}") or path   # sin resolver: su ruta, como antes
             real = real.split(f"/proc/{ev['pid']}/root", 1)[-1] or real
-        except (OSError, KeyError, TypeError):
+        except (OSError, KeyError, TypeError, ValueError):
             return None
         if not _in_writable_zone(real):
             if ppid and procring.package_manager(ppid):

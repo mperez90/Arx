@@ -1035,7 +1035,14 @@ would run is left in place. That is bounded: per containment, the account's cron
 was planted or changed among the files Arx watches (cron, units, `sudoers.d`, `profile.d`). While the quota stays
 exceeded, later evidence-only copies (a miner, a program running from memory) keep only their hash. Anything else leaves
 an eighth of the quota free for persistence, and the sweep after an intrusion copies up to half the quota. A file that
-takes more than 64 MB, or one that no longer fits, keeps **only its hash and metadata**. If it had to be removed:
+takes more than 64 MB, or one that no longer fits, is not copied: since 0.1.2, if it had to be removed, it is **moved
+without copying** (the same blocks, not one more byte of disk): into the vault when it is on the same mount; through a
+reflink (Btrfs, XFS with reflink, bcachefs) when it is the same filesystem through another mount; or into a root-only
+`.arx-quarantine` folder at the root of its own mount (when that root is root's and nobody else can write it, or it is
+sticky like `/tmp`). Moved files are left owned by root with no permissions, do not count against the quota and are
+never rotated; `arx restore` renames them back. Only what cannot be moved without copying (a read-only filesystem, a
+file bind-mounted on its own, a mount root someone else writes) keeps **only its hash and metadata** and, if it had to
+be removed:
 
 - a dropper or a webshell is **neutralized where it is**: no permissions at all and owned by root, so its account can
   neither run nor read it (root still can); a hard link of the same account gets the same treatment and that name is
@@ -1334,7 +1341,7 @@ The keys:
 | `recovery.enabled` | true / false | true | hourly versions of the data folders, to recover what ransomware encrypted |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutes a sensitive change requested from outside waits, so you can cancel it |
 | `remote.local_nets` | CIDR, CIDR… | — | networks that count as inside the server's network for arx remote (besides its own) |
-| `vault.max_file_mb` | 1–1024 | 64 | largest file (by the space it really takes) Arx copies to the vault, in MB; above it, only its hash, and what had to be removed is neutralized in place |
+| `vault.max_file_mb` | 1–1024 | 64 | largest file (by the space it really takes) Arx copies to the vault, in MB; above it, it is not copied: what had to be removed is moved without copying (same filesystem) or, if that cannot be done, neutralized in place |
 | `vault.quota_mb` | 64–1048576 | 2048 | space Arx's vault may use for evidence, in MB (the backups of watched files do not count) |
 
 ### 7.12 `arx account`: who governs Arx on this server
@@ -1785,7 +1792,11 @@ A program started listening on port 4444, which nothing on this server used whil
   legitimate.
 - **Analysis**, only with a model, explains the finding in plain language. The model never acts.
 
-Secrets (tokens, keys, passwords) are redacted from every message.
+Secrets (tokens, keys, passwords) are redacted from every message, and from what goes to the model: by their shape
+(a known key prefix, a name that says password or token, a tool's password option) and, since 0.1.2, by their
+context: a random-looking value after a name or option such as `MAILGUN_KEY=`, `--auth`, `?sig=` or
+`aws_secret_access_key`, what is piped to a tool that reads a password (`echo … | sudo -S`, `--password-stdin`),
+and a UUID used as a token. Addresses, paths, hashes, key fingerprints and ids are never hidden: they are evidence.
 
 **Buttons.** With chat control on (step 4), an alert carries buttons for what you can decide about it:
 
@@ -2069,12 +2080,20 @@ and closes that session. The account itself stays open.
   has seen persist (a session of any other account protects nothing).
 - "Administration account" is decided per account, also for directory accounts (sssd, FreeIPA, Active Directory):
   uid 0, the sudo, wheel and admin groups, the group `pam_wheel` requires for `su`, a doas rule that lets it run
-  anything as root (the last rule that names it decides, so a later `deny` wins), or a sudoers grant equivalent to
-  root (`ALL`, or a shell), also for system accounts. Nothing else counts: a single command, even with `NOPASSWD`
-  (restarting a service, a backup), does not make an account an administrator, and neither does `sudo docker`,
-  `sudo systemctl` or `sudo vim`, although each of them can be turned into root. Such a session does not protect its
-  address; that is the safe direction (an attacker with that grant gains nothing from it), and if you administer the
-  server that way, grant yourself `ALL` or use an account in the sudo or wheel group.
+  anything as root (the last rule that names it decides, so a later `deny` wins), or a sudo or doas grant
+  equivalent to root, also for system accounts. Equivalent to root means what the grant really allows, judged from
+  what this host says about each program, with no third-party list and no network: what the binary imports (running
+  other programs, loading libraries, writing files) and what its manual page documents (a shell escape, a pager, an
+  editor, recipes read from the current directory). `ALL` or a shell; any program with a way out when the rule leaves
+  its arguments free (or a wildcard in the arguments, or in the program path: `/usr/bin/*`, `/bin/*sh`); with fixed
+  arguments, an editor, a pager (except systemd tools from 247 on, which page securely under sudo, unless `SETENV` or
+  `env_keep` undo it), an interactive program, and a tool that reads its recipe from the current directory (`make`
+  without `-C`); an interpreter with code fixed in the rule (`python3 -c …`, an awk program) only says what that code
+  does; `sudoedit` only counts on a file that gives root; `env_keep` of `LD_PRELOAD`, `LD_LIBRARY_PATH` or
+  `PYTHONPATH` (and doas `keepenv` or `setenv`) is root; and so is a program or script that someone other than root
+  can rewrite, through any directory above it. `NOEXEC` takes away what needs to run another program (a pager's `!sh`)
+  but not an editor's `:w`; `SETENV` adds the ways through environment variables. A single bounded command (restarting
+  a service, a backup with its arguments fixed) still does not make an account an administrator.
 - The main sshd is the one started by PID 1, by the init of a child PID namespace or by a known supervisor
   (supervisord, s6, runit, tini, dumb-init), and that sees the same files as PID 1 (the same mount namespace: a
   container's root with the host's sshd mounted is not it); a listener of an SSH session (`ssh -R`, X11) never says
@@ -2487,8 +2506,12 @@ server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
 In every channel, **an address your server knows as legitimate is never acted on** (its own, its gateways, an open
 SSH session, an origin you logged in from), also when it became legitimate after the vaccine arrived. A vaccine never
 covers a network wider than a /24 (IPv4) or a /48 (IPv6). Rules are checked on your host in a separate process with
-a CPU limit, and a rule whose backtracking could hang Arx is refused (since 0.1.2, a bounded cost of 1024). A rule
-that runs out of its time on a file leaves that file without a verdict, never «possible trap». If the master key
+a CPU limit, and a rule whose backtracking could hang Arx is refused (since 0.1.2, a bounded cost of 1024). Each
+rule has its own time: one that makes Python's regular expressions backtrack is answered by a linear-time automaton
+Arx carries (one pass, no backtracking), so a slow rule never hides the others and the file gets its real verdict. A
+file that defeats both, against a rule that runs fast on your server's own programs, is «suspicious» (crafted to
+evade it); a rule that is slow on your ordinary files too stops applying on your server (medium alert). What the time
+of one sweep did not reach is continued in the next ones. If the master key
 withdraws a delegated key, the withdrawal travels inside every package of the delegated channels: it reaches your
 server within 15 to 30 minutes, not the next day.
 
@@ -2697,6 +2720,23 @@ subscription: the exec watch, the DNS watch, the new-listener watch, the new-con
 follower (failing twice within an hour is a `✗` and a high `sensor_down` notice). The others (the auditd wake-up, the
 ransomware and sensitive-file watchers, the outbound-cut watch and the gate's wake-up) report their own state in their
 lines of `arx doctor` and `arx status`, but the guard does not restart them.
+
+A thread stuck in the kernel cannot be killed from Python, and a process waiting on a FUSE daemon that read its request
+cannot be killed even with SIGKILL. So, since 0.1.2, Arx reads files someone else chose (a process's program, a script,
+what the AI operator asks for, the program a sudo rule names) in short-lived helper processes with a deadline, never in
+its own threads, resolving each path step by step without ever entering a user's FUSE mount (also through a symlink or
+a `/proc/<pid>/fd` link). A helper that does not answer in time is discarded, the mount it was in is no longer read,
+and it is said at once. Name resolution (DNS) for all of Arx's network traffic (the AI model, vaccines, the Arx
+network, telemetry, the witness) is done the same way, with a 10-second limit: a resolver that never answers
+only makes that call fail. The service also watches its own threads: one stuck for a minute in a filesystem wait raises
+`sensor_hung` (high) with the thread, the wait, the path and the mount, told right away to the journal, to systemd and
+to the record. If a user's FUSE filesystem is holding it, Arx aborts that FUSE connection (the thread comes back; its
+owner can mount it again with `fusermount -u`) and never reads that mount again; root's own FUSE filesystems (lxcfs,
+ntfs-3g) are never aborted: Arx warns and stops reading them; a network filesystem that does not answer is no longer read either,
+and if the thread is still stuck after 15 minutes the guard restarts itself in order. A slow local disk is only
+reported (medium): Arx keeps reading it. `arx doctor` has a `fuse` line: it warns when `user_allow_other` lets any user
+mount a FUSE filesystem that root can enter, and Arx never reads or trusts what such mounts serve (`fuse_user_mount`,
+medium).
 
 It only reads, except what `--model` and `--send-test` do on purpose, and one thing: to check the
 isolation of Arx's helpers it creates a short-lived systemd scope in `arx-maintenance.slice` (it runs

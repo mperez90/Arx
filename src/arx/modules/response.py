@@ -368,6 +368,13 @@ _PLAN.update({
                           tr("the confinement was removed so the service runs: propose it again later")),
 })
 BRAKE_CLASS.update({"container_escape": "proc", "webshell_invoked": "svc"})
+# 0.1.2 · límites (L4-7, L4-8): lo que Arx deja de leer, y por qué
+_PLAN.update({
+    "fuse_user_mount": (0, tr("log and alert: Arx does not read or trust what that filesystem serves"), True,
+                        tr("an account's FUSE filesystem that root can enter may answer anything, or never answer")),
+    "sensor_hung": (0, tr("log and alert; the filesystem that left Arx waiting is no longer read"), True,
+                    tr("Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again")),
+})
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego). Revisión 0.1.2, 03-H1:
 # estos NOMBRES solo dicen qué se protegería; que un proceso lo sea lo dice su identidad (procid.protected: el PID 1, o
@@ -500,7 +507,7 @@ def _keep_script(path: str, pid=None, root_hint: str | None = None) -> str:
     hasta el / del HOST (se copiaba su /etc al vault). Ahora se resuelve con openat2 y RESOLVE_IN_ROOT sobre la raíz del
     proceso (como la ve él); sin openat2, no se sigue ningún enlace."""
     from arx.modules import safepath
-    root = f"/proc/{pid}/root" if isinstance(pid, int) and pid > 1 and os.path.isdir(f"/proc/{pid}/root") else None
+    root = f"/proc/{pid}/root" if isinstance(pid, int) and pid > 1 and _is_dir_safe(f"/proc/{pid}/root") else None
     if root is None and isinstance(pid, int) and root_hint != "host":
         # Tercera ronda (S-7): el proceso ya terminó y, al detectarlo, no veía el mismo sistema de ficheros que el host
         # (o no se supo): su ruta en el host puede ser otro fichero. Se dice, no se copia lo del host
@@ -915,6 +922,11 @@ def _save_findings(st: dict) -> None:
         config.write_json(_findings_path(), st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
+    if _unknown_pending["v"]:   # solo si se cargó alguno sin huella probada (sin candado de más en lo normal)
+        try:
+            link_unknown_pendings(st)   # revisión L4 (punto 9 de L4-4): al reaparecer el hallazgo, se enlaza
+        except Exception:  # noqa: BLE001 - enlazar nunca impide guardar
+            pass
 
 
 # Revisión 0.1.2, 04-M3: cada hallazgo nuevo reescribía findings.json entero con fsync (con 10.000 entradas, 25 ms por
@@ -3836,6 +3848,10 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
             os.unlink(q)
             raise
     if why is not None:
+        if remove:   # 0.1.2 · límites (L4-6): lo que no cabe se MUEVE sin copiar (mismo montaje), antes que dejarlo
+            moved = _move_without_copy(fd, st, path, meta, why, stamp, hash_budget)
+            if moved is not None:
+                return moved
         return _keep_without_copy(fd, st, path, meta, remove, cap, why, stamp, persistence, hash_budget)
     meta.update(**digest.result(), size=size)
     manifest = config.read_json(_vault_manifest_path(), {})
@@ -3871,6 +3887,346 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
     return Kept(str(q), how)
 
 
+# ── mover sin copiar lo que no cabe en el vault (0.1.2 · límites, L4-6) ─────────────────────────────────────────────
+# Lo que pasaba de 64 MiB reales (o no cabía en la cuota) se neutralizaba en su sitio: sin permisos y de root, pero ahí.
+# Copiarlo cuesta lo que ocupa y la cuota existe para que la evidencia no llene el disco; pero MOVERLO dentro del mismo
+# sistema de ficheros no cuesta nada: un `rename` cambia un nombre de sitio y los bloques son los mismos (ni un byte más
+# de disco, ni lectura, ni tiempo). Por orden:
+#   1. `rename` al vault, si está en el mismo montaje (un servidor de una sola partición: lo normal);
+#   2. FICLONE (reflink) al vault y quitar el nombre: mismo sistema de ficheros por otro montaje (un bind mount, un
+#      subvolumen), en Btrfs, XFS con reflink, bcachefs u OCFS2; los bloques se comparten (copy-on-write) y, al quitar
+#      el original, son solo de la copia: tampoco ocupa más (ioctl_ficlone(2); entre montajes del mismo superbloque desde
+#      Linux 5.18);
+#   3. `rename` a una carpeta de cuarentena de root (0700) en la raíz de SU montaje (`<montaje>/.arx-quarantine`), si
+#      esa raíz es de root y nadie más puede escribirla (o tiene el bit pegajoso, como /tmp): mismo montaje, sin copiar.
+# Además el inodo queda de root y sin permisos (sus otros nombres, si los tiene, ya no sirven). Lo movido no cuenta en
+# la cuota (ocupa lo que ya ocupaba) ni se rota nunca. `arx restore` lo devuelve con su dueño y su modo.
+# Lo único que no se puede mover sin copiar es lo que vive en un sistema de ficheros de solo lectura, en un fichero
+# montado por bind, o bajo una raíz de montaje que escribe otro: ahí sigue la neutralización en su sitio (copiarlo
+# exigiría tanto sitio libre como ocupa, que es justo lo que no hay).
+FICLONE = 0x40049409
+QUARANTINE_DIR = ".arx-quarantine"
+
+
+def _mount_point_of(fd: int) -> str | None:
+    """El punto de montaje del montaje de `fd` (por su mnt_id en fdinfo: sin tocar el sistema de ficheros)."""
+    from arx.modules import fusefence
+    m = fusefence.mount_of_fd(fd)
+    return m["point"] if m and not m.get("foreign_ns") else None
+
+
+def _mount_quarantine_dir(point: str) -> int | None:
+    """La carpeta de cuarentena de root (0700) en la raíz del montaje `point`, abierta; None si esa raíz no es de fiar
+    (no es de root, o la puede escribir otro sin bit pegajoso) o la carpeta no es la de Arx."""
+    from arx.modules import safepath
+    rfd = safepath.open_dir(point) if point != "/" else os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    if rfd is None:
+        return None
+    try:
+        rst = os.fstat(rfd)
+        if rst.st_uid != 0 or (rst.st_mode & 0o022 and not rst.st_mode & stat.S_ISVTX):
+            return None
+        try:
+            os.mkdir(QUARANTINE_DIR, 0o700, dir_fd=rfd)
+        except FileExistsError:
+            pass
+        qfd = os.open(QUARANTINE_DIR, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=rfd)
+        qst = os.fstat(qfd)
+        if qst.st_uid != 0 or stat.S_IMODE(qst.st_mode) != 0o700 or qst.st_dev != rst.st_dev:
+            os.close(qfd)
+            return None
+        return qfd
+    except OSError:
+        return None
+    finally:
+        os.close(rfd)
+
+
+MOVED_MAX = 512   # revisión L4 (B2): lo apartado sin copiar, como mucho (después, neutralizado en su sitio)
+VOLATILE_FS = ("tmpfs", "ramfs", "devtmpfs")
+
+
+def _copy_xattrs(src_fd: int, dst_fd: int) -> int:
+    """Revisión L4 (B2): FICLONE copia los datos, no los atributos: ACL (system.posix_acl_*), capacidades
+    (security.capability), etiquetas y user.*. Se copian todos los que se puedan leer. Devuelve cuántos."""
+    if not hasattr(os, "listxattr"):
+        return 0
+    n = 0
+    try:
+        names = os.listxattr(src_fd)
+    except OSError:
+        return 0
+    for name in names:
+        try:
+            os.setxattr(dst_fd, name, os.getxattr(src_fd, name))
+            n += 1
+        except OSError:
+            continue
+    return n
+
+
+def _ficlone_into(src_fd: int, vdir: int, name: str) -> tuple[int, int] | None:
+    """La copia por reflink en `vdir/name`, con sus atributos: su (dev, ino), o None si no se pudo."""
+    import fcntl
+    try:
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=vdir)
+    except OSError:
+        return None
+    try:
+        fcntl.ioctl(out, FICLONE, src_fd)
+        _copy_xattrs(src_fd, out)
+        os.fsync(out)
+        st = os.fstat(out)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=vdir)
+        return None
+    finally:
+        os.close(out)
+
+
+def _handle_of(dirfd: int, name: str) -> dict | None:
+    """Revisión L4 (punto 9 de L4-6): el file handle del inodo apartado (name_to_handle_at): con él, `arx restore` lo
+    encuentra aunque su nombre en la carpeta de root haya desaparecido. None fuera de Linux o si el sistema de ficheros
+    no los da."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = ctypes.create_string_buffer(8 + 128)
+        ctypes.memmove(buf, (128).to_bytes(4, sys.byteorder), 4)
+        mnt = ctypes.c_int()
+        if libc.name_to_handle_at(dirfd, os.fsencode(name), buf, ctypes.byref(mnt), 0) != 0:
+            return None
+        size = int.from_bytes(buf.raw[:4], sys.byteorder)
+        htype = int.from_bytes(buf.raw[4:8], sys.byteorder, signed=True)
+        return {"type": htype, "bytes": buf.raw[8:8 + size].hex()}
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _open_by_handle(mount_fd: int, handle: dict) -> int | None:
+    """El inodo de un file handle (open_by_handle_at, O_PATH), o None."""
+    if not (sys.platform.startswith("linux") and isinstance(handle, dict)):
+        return None
+    import ctypes
+    try:
+        raw = bytes.fromhex(str(handle.get("bytes")))
+        buf = ctypes.create_string_buffer(len(raw).to_bytes(4, sys.byteorder)
+                                          + int(handle.get("type")).to_bytes(4, sys.byteorder, signed=True) + raw)
+        fd = ctypes.CDLL(None, use_errno=True).open_by_handle_at(mount_fd, buf, getattr(os, "O_PATH", 0))
+        return fd if fd >= 0 else None
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _relink_by_handle(dirfd: int, name: str, handle: dict, expect: tuple[int, int]) -> bool:
+    """Le vuelve a dar `name` (en `dirfd`) al inodo del handle, si es `expect` (linkat con AT_EMPTY_PATH)."""
+    fd = _open_by_handle(dirfd, handle)
+    if fd is None:
+        return False
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        import ctypes
+        at_empty_path = 0x1000
+        return ctypes.CDLL(None, use_errno=True).linkat(fd, b"", dirfd, os.fsencode(name), at_empty_path) == 0
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+_EMPTY = "vault-empty"
+
+
+_HOST_NS = r"""
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+op, src, target, other = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+dev, ino = int(sys.argv[5]), int(sys.argv[6])
+if other:   # el espacio de montajes de PID 1: lo que se monta ahí lo ve todo el sistema (y llega al del servicio)
+    fd = os.open("/proc/1/ns/mnt", os.O_RDONLY)
+    if libc.setns(fd, 0x20000) != 0:
+        sys.exit(3)
+    os.chdir("/")
+t = os.fsencode(target)
+if op == "mount":
+    # por el inodo, no por el texto: O_PATH sin seguir enlaces, se comprueba que es ESE fichero y se monta encima de
+    # su descriptor (/proc/self/fd/N); un enlace o un cambio de nombre en medio no lleva el tapado a otro sitio
+    fd = os.open(target, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    st = os.fstat(fd)
+    if (st.st_dev, st.st_ino) != (dev, ino):
+        sys.exit(7)
+    if libc.mount(os.fsencode(src), os.fsencode(f"/proc/self/fd/{fd}"), None, 4096, None) != 0:
+        sys.exit(4)
+    if libc.mount(None, t, None, 4096 | 32 | 1, None) != 0:
+        libc.umount2(t, 2 | 8)
+        sys.exit(5)
+elif libc.umount2(t, 8) != 0:   # UMOUNT_NOFOLLOW
+    sys.exit(6)
+"""
+
+
+def _host_mount(op: str, target: str, src: str = "", expect: tuple[int, int] = (0, 0)) -> bool:
+    """Revisión L4 ronda 2 (N3): montar (o desmontar) en el espacio de montajes de PID 1, no en el del servicio. Con
+    ReadOnlyPaths=, systemd da al servicio su propio espacio en propagación «slave»: lo montado ahí no lo veía nadie
+    más, y fuera el fichero seguía ejecutándose. Un proceso auxiliar de un solo hilo entra (setns) y lo hace; lo que se
+    monta en el de PID 1 llega también al del servicio."""
+    try:
+        other = os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt")
+    except OSError:
+        other = False
+    try:
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", _HOST_NS, op, src, target, "1" if other else "0",
+                            str(int(expect[0])), str(int(expect[1]))],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def _is_dir_safe(path: str) -> bool:
+    """¿Es un directorio? Por el trabajador con plazo (la raíz de otro proceso puede estar en su FUSE: ronda 2, N8)."""
+    from arx.modules import fsworker
+    st = fsworker.stat(path)
+    return bool(st) and stat.S_ISDIR(st["mode"])
+
+
+def _overmount(path: str, st: os.stat_result) -> bool:
+    """Revisión L4 (punto 9 de L4-6): lo que no se puede mover ni cambiar (un sistema de ficheros de solo lectura) se
+    tapa sin copiar: se monta encima, en solo lectura, un fichero vacío de root sin permisos. Quien abra esa ruta ve
+    eso; el original sigue intacto debajo (evidencia) y `arx restore` lo destapa (umount). Solo root y en Linux; en el
+    espacio de montajes de todo el sistema (ronda 2, N3)."""
+    if not (sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0):
+        return False
+    run = config.run_dir()
+    if run is None:
+        return False
+    try:
+        os.makedirs(run, mode=0o700, exist_ok=True)
+        empty = os.path.join(run, _EMPTY)
+        fd = os.open(empty, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0)
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0)
+        os.close(fd)
+    except OSError:
+        return False
+    return _host_mount("mount", path, empty, (st.st_dev, st.st_ino))
+
+
+def reapply_overmounts() -> int:
+    """Al arrancar el servicio (revisión L4 ronda 3): lo que el vault dice «tapado» y ya no lo está (un reinicio del
+    equipo deshace los montajes) se vuelve a tapar si sigue siendo ESE fichero (dev e inodo); si no, se avisa."""
+    from arx.modules import fsworker, fusefence
+    n = 0
+    fusefence.invalidate()
+    for _q, meta in (config.read_json(_vault_manifest_path(), {}) or {}).items():
+        if not (isinstance(meta, dict) and meta.get("overmounted") and meta.get("quarantined_from")):
+            continue
+        dest = str(meta["quarantined_from"])
+        m = fusefence.mount_for(dest)
+        if m and m.get("point") == os.path.normpath(dest) and str(m.get("root", "")).endswith(_EMPTY):
+            continue
+        st = fsworker.stat(dest, follow=False)
+        same = st is not None and (st["dev"], st["ino"]) == (meta.get("dev"), meta.get("ino"))
+        if same and _overmount(dest, os.stat_result((st["mode"], st["ino"], st["dev"], st["nlink"], st["uid"],
+                                                     st["gid"], st["size"], 0, 0, 0))):
+            n += 1
+            continue
+        record({"kind": "evidence_overmount_lost", "sev": "high", "detail": dest,
+                "result": tr("what Arx had covered on a read-only filesystem is no longer covered and could not be "
+                             "covered again ({why}): review it", why=tr("it is no longer the same file") if not same
+                             else tr("the mount failed"))})
+    return n
+
+
+def _unovermount(path: str) -> bool:
+    """Quita lo que `_overmount` puso encima de `path` (solo si lo que hay montado ahí es el fichero vacío de Arx)."""
+    from arx.modules import fusefence
+    fusefence.invalidate()
+    m = fusefence.mount_for(path)
+    if not m or m.get("point") != os.path.normpath(path) or not str(m.get("root", "")).endswith(_EMPTY):
+        return False
+    return _host_mount("umount", path)
+
+
+def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: str, stamp: str,
+                       hash_budget: float | None = HASH_CPU_S) -> Kept | None:
+    """Lo que no cabe en el vault, fuera de su sitio sin copiar (ver arriba). None si no se pudo (el que llama lo
+    neutraliza en su sitio)."""
+    from arx.modules import fusefence, safepath
+    if not isinstance(path, str) or not path.startswith("/") or _MAGIC_SOURCE.fullmatch(path) \
+            or fusefence.risky(path) is not None:
+        return None
+    if st.st_nlink > 1 and st.st_uid == 0:
+        return None   # de root con otros nombres: puede ser de otro (la regla de `_keep_without_copy`)
+    if sum(1 for e in (config.read_json(_vault_manifest_path(), {}) or {}).values()
+           if isinstance(e, dict) and e.get("moved")) >= MOVED_MAX:
+        return None   # revisión L4 (B2): con tope; lo que pase, neutralizado en su sitio
+    expect = (st.st_dev, st.st_ino)
+    entry = {**meta, **_hash_only(fd, st.st_size, hash_budget), "moved": True, "why": why, "dev": st.st_dev,
+             "ino": st.st_ino}
+    if st.st_nlink > 1:
+        entry["other_names"] = _other_names(path, st)
+    name = f"m-{stamp}"
+    vdir = os.open(_vault_dir(), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        how = safepath.move_out(path, expect, vdir, name)
+        where = str(_vault_dir() / name)
+        clone = _ficlone_into(fd, vdir, name) if how == "xdev" else None
+        if how == "ok":
+            entry["move"] = "rename"
+            entry["handle"] = _handle_of(vdir, name)
+        elif clone:
+            entry["move"] = "reflink"
+            entry["copy_dev"], entry["copy_ino"] = clone
+            if not safepath.unlink(path, expect=expect):
+                entry["copy"] = True   # la copia (sin coste) queda; el original no se pudo quitar
+        elif how == "xdev":
+            from arx.modules import fusefence
+            m = fusefence.mount_of_fd(fd)
+            if m is None or m.get("fstype") in VOLATILE_FS:
+                return None   # revisión L4 (B2): en un tmpfs se perdería con el arranque (y ocupa memoria)
+            point = _mount_point_of(fd)
+            qfd = _mount_quarantine_dir(point) if point else None
+            if qfd is None:
+                return None
+            try:
+                if safepath.move_out(path, expect, qfd, name) != "ok":
+                    return None
+                entry["handle"] = _handle_of(qfd, name)
+            finally:
+                os.close(qfd)
+            entry["move"] = "mount"
+            where = os.path.join(point, QUARANTINE_DIR, name)
+        else:
+            return None
+    finally:
+        os.close(vdir)
+    entry["moved_to"] = where
+    try:   # el inodo, de root y sin permisos (también para sus otros nombres); su modo y dueño quedan anotados
+        try:
+            os.fchown(fd, 0, 0)
+        except PermissionError:
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                raise
+        os.fchmod(fd, 0)
+    except OSError:
+        pass
+    q = _vault_dir() / name
+    _manifest_put(q, entry)
+    record({"kind": "evidence_moved", "sev": "med", "detail": path,
+            "result": tr("it did not fit in the vault ({why}): moved without copying to {where} (same filesystem, no "
+                         "extra disk), with no permissions and owned by root; arx restore {q} puts it back", why=why,
+                         where=printable(where), q=os.path.basename(str(q)))})
+    return Kept(str(q), "copy" if entry.get("copy") else "moved")
+
+
 def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remove: bool, cap: int, why: str,
                        stamp: str, persistence: bool = False, hash_budget: float | None = HASH_CPU_S) -> Kept | None:
     """Lo que no cabe: su hash (acotado) y sus metadatos. Si había que retirarlo, se neutraliza por su descriptor:
@@ -3896,11 +4252,17 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
                     raise
             os.fchmod(fd, 0)
             neutralized = True
-        except OSError:
+        except OSError as e:
             neutralized = False
-        if neutralized and st.st_nlink > 1 and safepath.unlink(path, expect=(st.st_dev, st.st_ino)):
+            # revisión L4 (punto 9 de L4-6): en un sistema de ficheros de solo lectura ni se mueve ni se cambia: se
+            # tapa montando encima un fichero vacío de root, en solo lectura; el original queda intacto debajo
+            if e.errno == errno.EROFS and _overmount(path, st):
+                neutralized = True
+                entry["overmounted"] = True
+        if neutralized and not entry.get("overmounted") and st.st_nlink > 1 \
+                and safepath.unlink(path, expect=(st.st_dev, st.st_ino)):
             entry["unlinked"] = True
-        elif neutralized and (persistence or st.st_uid == 0):
+        elif neutralized and not entry.get("overmounted") and (persistence or st.st_uid == 0):
             # Tercera ronda (O-N1): el modo 0 no detiene a root, y root es quien lee cron, systemd, sudoers.d o
             # profile.d. Se aparta en su mismo directorio a un nombre que esos lectores ignoran (empieza por «.»,
             # lleva «.» y acaba en «~»: cron, sudo, *.sh y los sufijos de systemd lo descartan) y se comprueba
@@ -4023,6 +4385,8 @@ def list_quarantine() -> list[dict]:
                 item["unlinked"] = True
         elif m.get("hash_only"):
             item.update(hash_only=True, size=m.get("size"))
+        if m.get("moved"):   # L4-6: movido sin copiar
+            item.update(moved_to=m.get("moved_to"), size=m.get("size"))
         out.append(item)
     return out
 
@@ -4038,7 +4402,7 @@ def forget_quarantined(qid: str) -> str | None:
             return None
         meta = manifest.pop(q)
         try:
-            os.unlink(q)
+            os.unlink(str(meta.get("moved_to") or q) if meta.get("moved") else q)   # L4-6: donde se movió
         except OSError:
             pass
         config.write_json(_vault_manifest_path(), manifest)
@@ -4061,8 +4425,15 @@ def restore_quarantined(qid: str) -> str | None:
             return None
         meta = manifest[q]
         dest = meta["quarantined_from"]
-        if meta.get("neutralized"):   # se quedó en su sitio sin permisos: se le devuelven su modo y su dueño
+        if meta.get("overmounted"):   # tapado con un montaje encima (solo lectura): se destapa
+            if not _unovermount(dest):
+                return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+        elif meta.get("neutralized"):   # se quedó en su sitio sin permisos: se le devuelven su modo y su dueño
             done = _unneutralize(dest, meta)
+            if done is not None:
+                return done
+        elif meta.get("moved") and not meta.get("copy"):   # L4-6: se movió sin copiar: vuelve con un rename
+            done = _move_back(dest, meta)
             if done is not None:
                 return done
         elif meta.get("hash_only"):   # 03-H11: no cupo; nada se movió y no hay copia que devolver
@@ -4101,6 +4472,90 @@ def restore_quarantined(qid: str) -> str | None:
         decisions.record_reverted(meta["bfp"], "restore", detail=dest)
     record({"kind": "quarantine_restored", "detail": dest, "result": done})
     return done
+
+
+def _move_back(dest: str, meta: dict) -> str | None:
+    """Devuelve a su sitio lo que `_move_without_copy` apartó (un rename si es del mismo montaje; si no, lo que hay en el
+    vault se escribe en su sitio, con sus atributos, y se quita). None si se hizo; si no, el porqué.
+
+    Revisión L4 (B1): lo apartado se comprueba ANTES de moverlo (su dev e inodo, los anotados al apartarlo, no los que
+    tenga hoy), por descriptores y sin pisar nunca el destino; si su nombre en la carpeta de root ya no está, se le
+    vuelve a dar por su file handle. Al vaciarse, la carpeta de cuarentena de su montaje se quita."""
+    from arx.modules import safepath
+    src = str(meta.get("moved_to") or "")
+    gone = tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
+    try:
+        expect = (int(meta["dev"]), int(meta["ino"]))
+        owner, mode = (int(meta.get("uid", 0)), int(meta.get("gid", 0))), int(meta.get("mode", 0o600))
+    except (KeyError, TypeError, ValueError):
+        return gone
+    if os.path.lexists(dest):
+        return tr("{dest} already exists: not overwritten. Move it first if you want this one back",
+                  dest=printable(dest))
+    sdir = safepath.open_dir(os.path.dirname(src)) if src.startswith("/") else None
+    if sdir is None:
+        return gone
+    sname = os.path.basename(src)
+    try:
+        if meta.get("move") == "reflink":   # la copia es otro inodo: se escribe en su sitio (con sus atributos)
+            try:
+                cfd = os.open(sname, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=sdir)
+            except OSError:
+                return gone
+            try:
+                cst = os.fstat(cfd)
+                if meta.get("copy_ino") is not None and (cst.st_dev, cst.st_ino) != (int(meta.get("copy_dev")),
+                                                                                    int(meta["copy_ino"])):
+                    return gone
+                with os.fdopen(os.dup(cfd), "rb") as fh:
+                    ok = safepath.write_file(dest, fh, mode, exclusive=True, owner=_restore_owner(dest, meta),
+                                             label=_restore_label(dest, meta, mode), caps=_caps_bytes(meta))
+                if not ok:
+                    return tr("could not restore {dest} ({strerror})", dest=printable(dest),
+                              strerror=tr("the path goes through a link someone else controls"))
+                hit = safepath.open_parent(dest)
+                if hit is not None:
+                    dfd, dname = hit
+                    try:
+                        out = os.open(dname, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+                        try:
+                            _copy_xattrs(cfd, out)   # ACL, etiquetas, user.* (las capacidades, también)
+                        finally:
+                            os.close(out)
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(dfd)
+            finally:
+                os.close(cfd)
+            os.unlink(sname, dir_fd=sdir)
+            _drop_empty_quarantine(src)
+            return None
+        try:
+            cur = os.stat(sname, dir_fd=sdir, follow_symlinks=False)
+            here = (cur.st_dev, cur.st_ino) == expect
+        except FileNotFoundError:
+            here = False
+        if not here and not (meta.get("handle") and _relink_by_handle(sdir, sname, meta["handle"], expect)):
+            return gone
+        if not safepath.move_back(sdir, sname, dest, expect):
+            return gone
+    except OSError as e:
+        return tr("could not restore {dest} ({strerror})", dest=printable(dest), strerror=e.strerror)
+    finally:
+        os.close(sdir)
+    _drop_empty_quarantine(src)
+    if not safepath.chmod_inode(dest, expect, mode, owner=owner, caps=_caps_bytes(meta)):
+        return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+    return None
+
+
+def _drop_empty_quarantine(src: str) -> None:
+    """Revisión L4 (B2): la carpeta de cuarentena de un montaje, cuando ya no guarda nada, no se queda huérfana."""
+    d = os.path.dirname(src)
+    if os.path.basename(d) == QUARANTINE_DIR:
+        with contextlib.suppress(OSError):
+            os.rmdir(d)
 
 
 def _unneutralize(dest: str, meta: dict) -> str | None:
@@ -4187,12 +4642,12 @@ def _kill_and_quarantine(finding: dict) -> str:
 def _running_exe(pid: int, birth: int | None) -> os.stat_result | None:
     """El inodo que ejecuta ESE proceso (stat de /proc/<pid>/exe), leído entre dos lecturas de su nacimiento: si el
     número cambió de dueño entre medias, nada."""
+    from arx.modules import fusefence
     b0 = procsig.birth_of(pid)
     if b0 is None or (birth is not None and b0 != birth):
         return None
-    try:
-        st = os.stat(f"/proc/{pid}/exe")
-    except OSError:
+    st = fusefence.stat_proc_exe(pid)   # L4-7: sin preguntar a un FUSE de usuario (ni quedarse esperándolo)
+    if st is None:
         return None
     return st if procsig.birth_of(pid) == b0 and stat.S_ISREG(st.st_mode) else None
 
@@ -5808,9 +6263,15 @@ def _pending_path():
 _migrated: dict = {"sig": None, "data": None}   # lo migrado, por la firma del fichero de pendientes
 
 
+_unknown_pending = {"v": False}   # ¿hay pendientes antiguos sin huella probada? (los enlaza `link_unknown_pendings`)
+
+
 def _load_pending() -> list[dict]:
     pend = config.read_json(_pending_path(), [])
-    if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp") and not p.get("fp_unknown")
+    if isinstance(pend, list) and any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
+        _unknown_pending["v"] = True
+    if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp")
+                                      and (not p.get("fp_unknown") or p.get("fp_checked") != FP_CHECK)
                                       for p in pend):
         # tercera ronda (C-10): cargar no escribe (lo hace sin el candado de estado); lo migrado se guarda con el
         # siguiente `_save_pending`, que va bajo el candado. Mientras el fichero no cambie, no se migra otra vez (ni se
@@ -5830,30 +6291,185 @@ def _load_pending() -> list[dict]:
 def _migrate_pending(pend: list[dict]) -> list[dict]:
     """0.1.2 (02-H9, revisor de corrección): los pendientes de antes no llevan la huella completa. Se les pone (la
     propuesta de la IA la tenía en `ai_incident`; uno determinista, por su prefijo si solo casa con UN hallazgo) y un
-    id repetido (las propuestas «a» + 5 hex podían duplicarse) se cambia por uno único. Con un prefijo ambiguo (o sin
-    hallazgo), `fp_unknown`: ese pendiente ya nunca casa con una huella por su id; sigue ahí para ti (`arx authorize`
-    con su id). No escribe: lo devuelve (tercera ronda, C-10)."""
+    id repetido (las propuestas «a» + 5 hex podían duplicarse) se cambia por uno único. No escribe: lo devuelve
+    (tercera ronda, C-10).
+
+    0.1.2 · límites (L4-4): con un prefijo ambiguo ya no se rinde. La huella se recalcula de lo que guarda el propio
+    pendiente (`_legacy_fp_by_content`) o se toma del registro de incidentes (`_legacy_fp_from_log`). Solo lo que de
+    verdad no se puede probar (sin fp_key, con el detalle cambiado, el hallazgo olvidado y el registro rotado, o dos
+    huellas que casan igual) queda en `fp_unknown`: nunca casa con una huella por su id y sigue ahí para ti
+    (`arx authorize` con su id)."""
     keys = None
+    log: list | None = None
     out, used = [], set()
     for p in pend:
         if not isinstance(p, dict):
             continue
         p = dict(p)
-        if not p.get("fp") and not p.get("fp_unknown"):
+        if not p.get("fp"):
             if p.get("ai_action") and isinstance(p.get("ai_incident"), str) and p["ai_incident"]:
                 p["fp"] = p["ai_incident"]
-            elif isinstance(p.get("id"), str) and len(p["id"]) >= 6:
-                keys = list(load_findings()) if keys is None else keys
-                hits = [k for k in keys if k.startswith(p["id"])]
-                if len(hits) == 1:
-                    p["fp"] = hits[0]
-            if not p.get("fp"):
-                p["fp_unknown"] = True
+            else:
+                # 0.1.2 · límites (L4-4): primero por su contenido, que no se adivina (la huella es el sha1 de lo que
+                # el pendiente guarda y el id tiene que ser su prefijo); después, por el prefijo si es de UN hallazgo;
+                # y si no, por el registro de incidentes, que llevó la huella entera desde el principio
+                p["fp"] = _legacy_fp_by_content(p)
+                if not p["fp"] and isinstance(p.get("id"), str) and len(p["id"]) >= 6 and not p.get("ai_action"):
+                    # revisión L4 (M8): 24 bits de prefijo se fuerzan; además, el MISMO tipo y el mismo objetivo
+                    # estable (ruta, IP, cuenta, unidad, puerto: nunca un pid, que se reutiliza)
+                    keys = load_findings() if keys is None else keys
+                    hits = [k for k, f in keys.items() if k.startswith(p["id"]) and _same_finding(p, f)]
+                    p["fp"] = hits[0] if len(hits) == 1 else None
+                if not p["fp"]:
+                    log = _legacy_incidents() if log is None else log
+                    p["fp"] = _legacy_fp_from_log(p, log)
+            if p.get("fp"):
+                p.pop("fp_unknown", None)
+                p.pop("fp_checked", None)
+            else:
+                p.pop("fp", None)
+                p.update(fp_unknown=True, fp_checked=FP_CHECK)   # lo que no se pudo probar no se vuelve a buscar
+                _unknown_pending["v"] = True
         if str(p.get("id")) in used and p.get("fp"):
             p["id"] = pending_id_for(p["fp"], out, prefix="ai" if p.get("ai_action") else "")
         used.add(str(p.get("id")))
         out.append(p)
     return out
+
+
+# 0.1.2 · límites (L4-4): la versión de la reconciliación por contenido; un `fp_unknown` de la tercera ronda (sin esta
+# marca) se vuelve a intentar una vez, y lo que tampoco así se prueba ya no se busca más
+FP_CHECK = "content-1"
+LEGACY_LOG_MAX = 64 << 20   # lo más que se lee del registro de incidentes para reconciliar (una vez por migración)
+_HEX = frozenset("0123456789abcdef")
+
+
+def _legacy_prefix(p: dict) -> str | None:
+    """El trozo de huella que lleva el id de un pendiente de antes de 0.1.2: `fp[:6]`, o «a» + `fp[:5]` en una propuesta
+    de la IA. None si el id no tiene esa forma (un id nuevo, más largo, ya lleva su huella)."""
+    pid = p.get("id")
+    if not isinstance(pid, str):
+        return None
+    if p.get("ai_action"):
+        return pid[1:] if len(pid) == 6 and pid[0] == "a" and set(pid[1:]) <= _HEX else None
+    return pid if len(pid) == 6 and set(pid) <= _HEX else None
+
+
+def _legacy_fp_by_content(p: dict) -> str | None:
+    """La huella de un pendiente antiguo recalculada de lo que él mismo guarda: `fingerprint` es el sha1 de su `fp_key` o
+    de «kind|detail», y su id es el prefijo de esa huella. Si el prefijo cuadra, es ESA (24 o 20 bits de comprobación
+    sobre un contenido que escribió Arx, no una búsqueda por parecido); si no cuadra (el detalle cambió con una ráfaga,
+    o el fp_key no es el de entonces), None."""
+    prefix = _legacy_prefix(p)
+    if prefix is None:
+        return None
+    basis = {"kind": p.get("kind"), "detail": p.get("detail", ""), "fp_key": p.get("fp_key")}
+    cand = fingerprint(basis)
+    return cand if cand.startswith(prefix) else None
+
+
+def _legacy_incidents() -> list[dict]:
+    """Lo que el registro de incidentes dice de cada huella con un pendiente (tier 2): huella, tipo, detalle y objetivo.
+    Del fichero actual y de sus apartados, hasta LEGACY_LOG_MAX; solo se analizan las líneas que llevan una huella."""
+    from arx.modules import logchain
+    path = _incidents_path()
+    try:
+        files = [path, *reversed(logchain.rotated_files(path))]
+    except Exception:  # noqa: BLE001 - sin apartados legibles, el actual
+        files = [path]
+    out, budget = [], LEGACY_LOG_MAX
+    for f in files:
+        try:
+            with open(f, "rb") as fh:
+                raw = fh.read(budget)
+        except OSError:
+            continue
+        budget -= len(raw)
+        for line in raw.splitlines():
+            if b'"fp"' not in line or b'"finding_kind"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and isinstance(e.get("fp"), str):
+                out.append({"fp": e["fp"], "kind": e.get("finding_kind"), "detail": e.get("detail"),
+                            "target": e.get("target") if isinstance(e.get("target"), dict) else {}})
+        if budget <= 0:
+            break
+    return out
+
+
+_TARGET_KEYS = ("path", "file", "exe", "ip", "user", "unit", "port")   # revisión L4 (M8): sin pid (se reutiliza)
+
+
+def _same_finding(p: dict, f) -> bool:
+    """¿Es este hallazgo el de ese pendiente? El mismo tipo y el mismo objetivo estable (todas las claves que el
+    pendiente tiene), o el mismo detalle exacto. Sin objetivo ni detalle, no se puede decir: no."""
+    if not isinstance(f, dict):
+        return False
+    if (f.get("kind") if f.get("kind") is not None else f.get("set")) != p.get("kind"):
+        return False
+    target = p.get("target") if isinstance(p.get("target"), dict) else {}
+    wanted = {k: target.get(k) for k in _TARGET_KEYS if target.get(k) not in (None, "", [])}
+    if wanted:
+        ft = f.get("target") if isinstance(f.get("target"), dict) else {}
+        if ft and all(ft.get(k) == v for k, v in wanted.items()):
+            return True
+        # en findings.json el objetivo de un hallazgo es su «item» (ruta, cuenta, unidad…) o su IP
+        ids = {str(f.get(k)) for k in ("item", "ip") if f.get(k) not in (None, "")}
+        if ids & {str(v) for v in wanted.values()}:
+            return True
+    return bool(p.get("detail")) and f.get("detail") == p.get("detail")
+
+
+def link_unknown_pendings(st: dict) -> int:
+    """Punto 9 de la revisión (L4-4): un pendiente antiguo sin huella probada se enlaza SOLO cuando su hallazgo vuelve:
+    uno (y solo uno) con el prefijo de su id, el mismo tipo y el mismo objetivo estable. Lo llama quien guarda los
+    hallazgos; no hace nada si no hay pendientes así. Devuelve cuántos enlazó. Leer y escribir, bajo el candado de
+    estado (reentrante: quien guarda los hallazgos suele tenerlo ya)."""
+    linked = 0
+    with config.locked():
+        pend = config.read_json(_pending_path(), [])
+        if not isinstance(pend, list) or not any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
+            _unknown_pending["v"] = False
+            return 0
+        for p in pend:
+            if not (isinstance(p, dict) and p.get("fp_unknown") and not p.get("fp")):
+                continue
+            prefix = _legacy_prefix(p)
+            if prefix is None:
+                continue
+            hits = [k for k, f in st.items() if isinstance(k, str) and k.startswith(prefix) and _same_finding(p, f)]
+            if len(hits) == 1:
+                p["fp"] = hits[0]
+                p.pop("fp_unknown", None)
+                p.pop("fp_checked", None)
+                linked += 1
+        if linked:
+            _save_pending(pend)
+    if linked:
+        record({"kind": "pending_linked", "detail": tr("{n} pending action(s) from before 0.1.2 found their finding "
+                                                      "again and were linked to it", n=linked)})
+    return linked
+
+
+def _legacy_fp_from_log(p: dict, log: list[dict]) -> str | None:
+    """La huella de un pendiente antiguo por el registro de incidentes: la de un incidente con el prefijo de su id, el
+    mismo tipo y el mismo objetivo (o el mismo detalle). Solo si es UNA: con dos que casan igual de bien no se elige."""
+    prefix = _legacy_prefix(p)
+    if prefix is None:
+        return None
+    target = p.get("target") if isinstance(p.get("target"), dict) else {}
+    wanted = {k: target.get(k) for k in _TARGET_KEYS if target.get(k) not in (None, "", [])}
+    found = set()
+    for e in log:
+        if not e["fp"].startswith(prefix) or e.get("kind") != p.get("kind"):
+            continue
+        same_target = bool(wanted) and all(e["target"].get(k) == v for k, v in wanted.items())
+        if same_target or (e.get("detail") and e.get("detail") == p.get("detail")):
+            found.add(e["fp"])
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def _save_pending(pend: list[dict]) -> None:
