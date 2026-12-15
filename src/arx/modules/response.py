@@ -1669,7 +1669,7 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
     if (finding.get("target") or {}).get("slow") and ttl_min:
         ttl_min = max(int(ttl_min), slow_ttl(ip, now))   # B105: a quien prueba cada hora, 60 min no le hacen nada
     status, revert = _execute_tier1(finding, cfg, ttl_min=ttl_min)
-    if revert and ip:
+    if revert and ip and not revert.get("existing"):   # 07-#7: lo que ya estaba bloqueado no es reincidencia
         st = _strike(ip, now)
         if (net := _net_offender(ip, now, cfg, st)):
             status += f" · {net}"
@@ -4170,7 +4170,7 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True,
     if indefinite:
         f["group"] = f"intrusion:{user}"
     status, revert = _execute_tier1(f, cfg, ttl_min=None if indefinite else DEFAULT_TTL_MIN)
-    if revert:
+    if revert and not revert.get("existing"):   # 07-#7: lo que ya estaba bloqueado no gasta freno
         _note_action(finding=f)
     return status
 
@@ -5697,6 +5697,17 @@ def _ip_blocked_until(ip: str, now=None, tools=("nft_ip", "ufw_ip")):
     return best
 
 
+def _already_blocked(ip: str, ttl_min: int | None, tools=("nft_ip", "ufw_ip"), now=None):
+    """07-#7: el bloqueo vigente que ya cubre esta petición: «forever», la fecha en que vence, o None si hay que
+    bloquear. Una petición con plazo nunca acorta ni alarga un bloqueo vigente: es el mismo ataque visto otra vez (la
+    huella de la fuerza bruta cambia con el número de fallos), y si vuelve cuando el bloqueo vence, la escalera sube
+    entonces. Solo una petición sin plazo (el origen de una intrusión confirmada) sustituye a uno con plazo."""
+    cur = _ip_blocked_until(ip, now, tools=tools)
+    if cur is None or (cur != "forever" and not ttl_min):
+        return None
+    return cur
+
+
 def _nft_has(name: str, element: str) -> bool:
     try:
         return subprocess.run(["nft", "get", "element", "inet", "arx", name, f"{{ {element} }}"],
@@ -6667,8 +6678,8 @@ def _nft_setup_scan() -> bool:
 def _scan_block(finding: dict, ip: str, fam: int, ttl_min: int) -> tuple[str, dict | None]:
     """03-H2: un escaneo (solo SYN) se frena en su set: conexiones nuevas desde esa IP, nada más. Sin el set (un kernel
     sin conntrack, un nft viejo), no se bloquea: un bloqueo pleno por SYN es lo que deja a otro elegir a quién cortas."""
-    cur = _ip_blocked_until(ip, tools=("nft_ip", "ufw_ip", "nft_scan"))
-    if cur == "forever" or (cur is not None and cur >= _now() + timedelta(minutes=ttl_min)):
+    cur = _already_blocked(ip, ttl_min, tools=("nft_ip", "ufw_ip", "nft_scan"))
+    if cur is not None:
         return (tr("IP {ip} was already blocked with no time limit", ip=ip) if cur == "forever" else
                 tr("IP {ip} was already blocked until {v} UTC", ip=ip, v=cur.strftime("%Y-%m-%d %H:%M"))), \
             {"tool": "nft_scan", "ip": ip, "existing": True}
@@ -7863,9 +7874,9 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             # sin nft no hay tarpit posible → se sigue por la rama de bloqueo (honesto)
         if syn_only(finding) and _nft_available():   # un escaneo, o una vacuna vista solo por SYN (S7)
             return _scan_block(finding, ip, fam, ttl_min or DEFAULT_TTL_MIN)
-        cur = _ip_blocked_until(ip)
-        if cur == "forever" or (cur is not None and ttl_min and cur >= _now() + timedelta(minutes=ttl_min)):
-            # ya bloqueada al menos hasta entonces (un reincidente, el origen de una intrusión): nunca se acorta
+        cur = _already_blocked(ip, ttl_min)
+        if cur is not None:
+            # ya bloqueada (un reincidente, el origen de una intrusión, el mismo ataque visto otra vez): nunca se acorta
             return (tr("IP {ip} was already blocked with no time limit", ip=ip) if cur == "forever" else
                     tr("IP {ip} was already blocked until {v} UTC", ip=ip, v=cur.strftime("%Y-%m-%d %H:%M"))), \
                 {"tool": "nft_ip" if _nft_available() else "ufw_ip", "ip": ip, "existing": True}
@@ -8122,7 +8133,10 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             ttl = repeat_ttl((finding.get("target") or {})["ip"], now) if finding.get("kind") in ESCALATE_KINDS \
                 else DEFAULT_TTL_MIN
             status, revert = _net_block(finding, cfg, now, ttl)
-            if revert:
+            if revert and revert.get("existing"):
+                # 07-#7: sigue bloqueada (el mismo ataque, con otra cuenta de fallos): ni ha vuelto ni es otra acción
+                outcome["revert"] = revert
+            elif revert:
                 entry.pop("blocked_before", None)
                 outcome["revert"], outcome["repeat_ttl_min"] = revert, ttl
                 _note_action(now, finding=finding)
@@ -8190,8 +8204,9 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 except Exception:  # noqa: BLE001
                     pass
                 # lo que el vigilante ya congeló no gasta el freno: en una cadena de ataque, el cupo
-                # queda para lo que aún necesita decisión (B48, prueba real F2)
-                if not (finding.get("target") or {}).get("stopped"):
+                # queda para lo que aún necesita decisión (B48, prueba real F2). Tampoco lo que ya estaba bloqueado
+                # (07-#7): no es una acción nueva
+                if not (finding.get("target") or {}).get("stopped") and not revert.get("existing"):
                     if own := OWN_BUDGET.get(finding.get("kind")):
                         _note_action(now, own, finding)
                     else:
