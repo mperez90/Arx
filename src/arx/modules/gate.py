@@ -1839,6 +1839,7 @@ def _save_status(g: Gate) -> None:
     """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
     no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s)."""
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
+           bool(_seccomp_state.get("on")), len(_refused_where),
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0))
     if getattr(g, "_saved_sig", None) == sig:
@@ -1857,7 +1858,10 @@ def _save_status(g: Gate) -> None:
                     "denied": g.bpf_denied},
         "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
                   "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
-                  "denied": getattr(g, "brake_denied", 0)}})
+                  "denied": getattr(g, "brake_denied", 0)},
+        # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
+        "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
+                         "refused": sorted(_refused_where)[:20]}})
     config.write_json(_state_path(), st)
 
 
@@ -1991,6 +1995,9 @@ def run_service(cfg: dict | None = None) -> int:
     sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
     _no_core_dumps()
     _forbid_processes()
+    if not _seccomp_no_processes():
+        print(tr("⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is",
+                 why=_seccomp_state["why"]), flush=True)
     g = Gate(cfg, mode)
     try:
         g.open()
@@ -2200,6 +2207,104 @@ def _forbid_processes() -> None:
     for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp", "system"):
         if hasattr(os, name):
             setattr(os, name, lambda *a, _n=name, **k: refuse(f"os.{_n}"))
+    try:   # multiprocessing (spawn, forkserver) va directo a _posixsubprocess.fork_exec
+        import _posixsubprocess
+        _posixsubprocess.fork_exec = lambda *a, **k: refuse("_posixsubprocess.fork_exec")
+    except ImportError:
+        pass
+
+
+# ── la barrera del núcleo: seccomp ───────────────────────────────────────────
+# Revisión de gatefix3: lo de Python dice desde dónde, pero no para a ctypes (libc.system) ni a nada que no pase por
+# esos nombres. El filtro, sí: con TSYNC en todos los hilos del gate, fork, vfork, execve y execveat devuelven EPERM;
+# clone, solo con CLONE_THREAD (un hilo; sin él, un proceso: EPERM); clone3 devuelve ENOSYS (sus flags van en una
+# estructura que seccomp no puede leer): glibc ≥ 2.34 lo intenta primero y, con ENOSYS, crea el hilo con clone.
+SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC = 1, 1
+PR_SET_NO_NEW_PRIVS = 38
+SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO = 0x7FFF0000, 0x00050000
+CLONE_THREAD = 0x00010000
+X32_BIT = 0x40000000
+# arquitectura: (AUDIT_ARCH, número de seccomp(2), {llamada: número}); en aarch64 no hay fork ni vfork (van por clone)
+SECCOMP_ARCHES = {
+    "x86_64": (0xC000003E, 317, {"fork": 57, "vfork": 58, "execve": 59, "execveat": 322, "clone": 56,
+                                 "clone3": 435}),
+    "aarch64": (0xC00000B7, 277, {"execve": 221, "execveat": 281, "clone": 220, "clone3": 435}),
+}
+_seccomp_state: dict = {"on": False, "why": None}
+
+
+def seccomp_program(machine: str) -> bytes | None:
+    """El programa BPF clásico del filtro (struct sock_filter[]), o None si no se conoce la arquitectura."""
+    spec = SECCOMP_ARCHES.get(machine)
+    if spec is None:
+        return None
+    arch, _nr, calls = spec
+    ld, jeq, jset, ret = 0x20, 0x15, 0x45, 0x06     # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_JMP|JSET|K, BPF_RET|K
+    eperm, enosys = SECCOMP_RET_ERRNO | 1, SECCOMP_RET_ERRNO | 38     # EPERM y ENOSYS de Linux (no los del host)
+    deny = [calls[n] for n in ("fork", "vfork", "execve", "execveat") if n in calls]
+    # (instrucción, objetivo si se cumple, objetivo si no): objetivos por nombre, resueltos abajo
+    prog: list = [("ld", 4), ("jeq", arch, None, "eperm"), ("ld", 0)]
+    if machine == "x86_64":
+        prog.append(("jge", X32_BIT, "eperm", None))
+    prog += [("jeq", nr, "eperm", None) for nr in deny]
+    prog += [("jeq", calls["clone3"], "enosys", None), ("jeq", calls["clone"], "clone", None),
+             ("ret", SECCOMP_RET_ALLOW),
+             # clone: args[0] (las flags; sus 32 bits bajos, en little-endian) — los saltos de BPF solo van hacia delante
+             ("label", "clone"), ("ld", 16), ("jset", CLONE_THREAD, "thread", "eperm"),
+             ("label", "thread"), ("ret", SECCOMP_RET_ALLOW),
+             ("label", "eperm"), ("ret", eperm),
+             ("label", "enosys"), ("ret", enosys)]
+    labels, idx = {}, 0
+    for ins in prog:
+        if ins[0] == "label":
+            labels[ins[1]] = idx
+        else:
+            idx += 1
+    out, idx = [], 0
+    for ins in prog:
+        if ins[0] == "label":
+            continue
+
+        def off(target, here=idx):
+            return 0 if target is None else labels[target] - here - 1
+        if ins[0] == "ld":
+            out.append(struct.pack("=HBBI", ld, 0, 0, ins[1]))
+        elif ins[0] == "ret":
+            out.append(struct.pack("=HBBI", ret, 0, 0, ins[1]))
+        else:
+            code = {"jeq": jeq, "jset": jset, "jge": 0x35}[ins[0]]
+            out.append(struct.pack("=HBBI", code, off(ins[2]), off(ins[3]), ins[1]))
+        idx += 1
+    return b"".join(out)
+
+
+def _seccomp_no_processes() -> bool:
+    """Pone el filtro en todos los hilos del proceso (TSYNC). ¿Quedó puesto? Sin él (otra arquitectura, un núcleo
+    sin seccomp), queda la red de Python y se dice."""
+    import platform
+    machine = platform.machine()
+    prog = seccomp_program(machine)
+    if prog is None:
+        _seccomp_state.update(on=False, why=f"unknown architecture {machine}")
+        return False
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        _seccomp_state.update(on=False, why="no_new_privs: " + os.strerror(ctypes.get_errno()))
+        return False
+    buf = ctypes.create_string_buffer(prog, len(prog))
+
+    class SockFprog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+    fprog = SockFprog(len(prog) // 8, ctypes.cast(buf, ctypes.c_void_p))
+    rc = libc.syscall(SECCOMP_ARCHES[machine][1], SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC,
+                      ctypes.byref(fprog))
+    if rc != 0:   # > 0: el hilo que no se pudo sincronizar; < 0: errno
+        why = f"thread {rc} could not be synchronized" if rc > 0 else os.strerror(ctypes.get_errno())
+        _seccomp_state.update(on=False, why=why)
+        return False
+    _seccomp_state.update(on=True, why=None)
+    return True
 
 
 def _no_core_dumps() -> None:
