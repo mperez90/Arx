@@ -16,6 +16,7 @@ const COLUMNS = {
 test("ciclo completo con Python: latido, informe, muestra, caso, voto y export paginado", async () => {
   const nas = await keypair();
   const env = makeEnv({ NAS_PUBKEY: nas.pub });
+  env._nas = nas;   // 0.1.2 · lim-confianza (L3-3): la autoridad firma el índice de paneles con su llave
   const juror = await pyKeypair("juror", PY.juror);
   let maxQueries = 0;
   const step = async (req, now = NOW) => {
@@ -42,7 +43,7 @@ test("ciclo completo con Python: latido, informe, muestra, caso, voto y export p
   const sent = JSON.parse(utf8(b64decode(PY.sample.payload)));
   assert.deepEqual(c.body.samples, [{ sha256: PY.sample_sha256, blob: sent.blob, wrap: sent.wraps[PY.juror] }]);
 
-  publishPanels(env, { [PY.case_id]: [PY.juror] });   // 0.1.2 (02-H12): el jurado está en el panel publicado
+  await publishPanels(env, { [PY.case_id]: [PY.juror] });   // 0.1.2 (02-H12): el jurado está en el panel publicado
   assert.deepEqual((await step(request("/network/v1/vote", PY.vote))).body, { ok: true });
 
   // export de 1 en 1 hasta que no quede nada

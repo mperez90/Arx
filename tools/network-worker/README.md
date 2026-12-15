@@ -9,6 +9,10 @@ of that network:
 - the authority (the NAS) exports everything, paginated, and does the rest: eligibility, the draw, the count and the
   publication;
 - it **does not** draw juries, count votes or sign anything. It holds no signing key.
+- 0.1.2 (L3-3): before it lets a vote in, it checks the published panels as every Arx does: the master's delegation for
+  the authority key (in force, for this `NET`, not revoked in the master's latest list it holds), that key's signature on
+  `network-panels.json` and the page's sha256 against the index. Anything that does not add up leaves the case without a
+  panel (`403 not on the panel`). Without `MASTER_PUBKEY` it checks only the index signature with `NAS_PUBKEY`.
 
 It is plain JavaScript (ES modules), with no dependencies and no build step. It is **not** part of the Arx package.
 
@@ -38,6 +42,7 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 | `POST /network/v1/anchor` | `arx-anchor-v1` | 0.1.2 (L3-2): the external anchor of each Arx's incident log. `kind: "genesis"` stores the public key the log's public seal starts with (`pk`, with `chain`, `seq`, `head`) the first time and never another one for that chain (`409 conflict`); at most 10 new chains per node, 40 per prefix and `MAX_ANCHORS_DAY` (5000) a day. `kind: "checkpoint"` stores `(seq, head)`: only from the node that registered the chain (`403`), only forwards (`409 stale`), at most one per 10 minutes (`429`). The Worker's arrival time is what counts. |
 | `GET /network/v1/anchor/<chain>` | – | That chain's genesis (`node`, `pk0`, `seq0`, `head0`, `rx_at`) and its last 500 checkpoints, or 404. No credentials (only hashes and a pseudonymous key). |
 | `GET /network/v1/anchor/node/<key>` | – | The chains a node registered (a log that started over shows up as a second chain). |
+| `POST /network/v1/revocations` | `arx-revocations-v1` | 0.1.2 (L3-3): only for `MASTER_PUBKEY` (checked before the signature): the master key's whole signed revocation list (`revocations`, sealed by the master itself), stored as `network-revocations.json` if its `serial` is higher (an older one → `409 stale`; `issued` in the future → 400). The second path of revocations, independent of the NAS. |
 | `GET /vaccines/<name>` | – | One of those files (indexes and pages), byte for byte as published (`Cache-Control: public, max-age=60`), or 404. Receivers verify the signature inside (a page through the sha256 its signed index carries); the Worker does not interpret it. |
 | `GET /network/v1/stats` | – | Public counts, no identities: `online_3h`, `online_24h`, `nodes`, `reports_24h` (cached 60 s). |
 | `/reports/*` | – | `410 {"error": "gone: update Arx"}` (the endpoint of earlier releases). |

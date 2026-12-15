@@ -120,7 +120,13 @@ CREATE TABLE IF NOT EXISTS votes(case_id TEXT NOT NULL, juror TEXT NOT NULL, ver
   sealed TEXT NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY(case_id, juror));
 CREATE TABLE IF NOT EXISTS penalties(node TEXT NOT NULL, case_id TEXT NOT NULL, why TEXT NOT NULL, at INTEGER NOT NULL,
   PRIMARY KEY(node, case_id, why));
+CREATE TABLE IF NOT EXISTS obs(node TEXT NOT NULL, at INTEGER NOT NULL, root TEXT NOT NULL, rx_at INTEGER NOT NULL,
+  PRIMARY KEY(node, at));
 """
+# 0.1.2 · lim-confianza (L3-3): `obs` guarda el compromiso de las series de latidos que cada nodo publica en su latido
+# (beaconstats), con la hora de llegada al relevo. Un beacon_here solo cuenta si su serie estaba comprometida ANTES de
+# que la autoridad viera el caso (inventarla después ya no vale). Se guardan 4 días.
+OBS_KEEP_S = 4 * DAY
 # estados de un caso: waiting (esperando su sorteo) → drawn (jurado votando) → approved | escalated | rejected
 
 
@@ -572,6 +578,10 @@ class Authority:
             "country = excluded.country, prefix_h = excluded.prefix_h, net_since = excluded.net_since",
             (node, now, now, at, *values, old["net_since"] if same else now))
         self.store.db.execute("INSERT OR IGNORE INTO seen_days(node, day) VALUES(?, ?)", (node, now // DAY))
+        if _hex64(beat.get("obs")):   # L3-3: con la hora del relevo, no la del nodo
+            rx = row.get("rx_at")
+            self.store.db.execute("INSERT OR IGNORE INTO obs(node, at, root, rx_at) VALUES(?, ?, ?, ?)",
+                                  (node, at, beat["obs"], min(int(rx), now) if _int(rx, 0, 2**40) else now))
         r = self._attest(beat, node, at, values[4], values[5])
         self.store.db.execute("UPDATE nodes SET att_state = ?, att_provider = ?, att_country = ?, att_inst = ?, "
                               "att_why = ? WHERE node = ?", (r["state"], r.get("provider"), r.get("country"),
@@ -966,6 +976,27 @@ class Authority:
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": int(self.clock()), **entry}, sort_keys=True) + "\n")
 
+    def _obs_ok(self, case, votes: dict) -> set | None:
+        """L3-3: los jurados de un caso «beacon» cuyo beacon_here abre una hoja del compromiso que publicaron en un
+        latido llegado al relevo ANTES de que la autoridad viera el caso. None si el caso no es «beacon»."""
+        if case["kind"] != "beacon":
+            return None
+        try:
+            b = (json.loads(case["report"] or "{}") or {}).get("beacon") or {}
+            port, ip = int(b.get("port") or 0), case["target"]
+        except (ValueError, TypeError):
+            return set()
+        out = set()
+        for juror, v in votes.items():
+            ev = v.get("evidence") if isinstance(v, dict) else None
+            obs = ev.get("obs") if isinstance(ev, dict) else None
+            if "beacon_here" not in (v.get("signals") or []) or not isinstance(obs, dict):
+                continue
+            row = self.store.one("SELECT root, rx_at FROM obs WHERE node = ? AND at = ?", juror, obs.get("at"))
+            if row and row["rx_at"] <= case["seen_at"] and jury.obs_opens(ev, ip, port, row["root"]):
+                out.add(juror)
+        return out
+
     @staticmethod
     def _period(case) -> int | None:
         """El periodo del informe de un caso «beacon» (para comprobar las estadísticas de los `beacon_here`)."""
@@ -985,7 +1016,8 @@ class Authority:
                 votes = {k: v for k, v in self._votes(case["case_id"]).items() if k in keys}
                 if int(self.clock()) < case["deadline"] and len(votes) < len(keys):
                     continue
-                result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case))
+                result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case),
+                                    obs_ok=self._obs_ok(case, votes))
                 veto_networks = {p["asn"] for p in panel if p["node"] in result["vetoes"]}
                 if len(veto_networks) >= 2:
                     self._close(case["case_id"], "rejected", "veto")
@@ -1039,7 +1071,8 @@ class Authority:
                 raise ValueError("no escalated case with that id")
             keys = [p["node"] for p in json.loads(case["panel"])]
             votes = {k: v for k, v in self._votes(case_id).items() if k in keys}
-            result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case))
+            result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case),
+                                obs_ok=self._obs_ok(case, votes))
             if result["confirms"] < result["need"]:
                 raise ValueError(f"only {result['confirms']} of {result['need']} confirmations: every Arx would reject it")
             self._close(case_id, "approved", f"review: {case['reason']}")
@@ -1172,6 +1205,7 @@ class Authority:
             keys = [p["node"] for p in drawn]
             verified = sorted(p["node"] for p in drawn if p.get("v") in jury.VERIFIED)
             votes = {r["juror"]: r for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", c["case_id"])}
+            obs_ok = self._obs_ok(c, {k: json.loads(r["body"]) for k, r in votes.items()})
             item = {"ctx": "arx-network-item-v1", "net": self.net, "case_id": c["case_id"],
                     "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"],
                     "expires": c["approved_at"] + (jury.BEACON_ITEM_TTL_S if c["kind"] == "beacon"
@@ -1181,7 +1215,10 @@ class Authority:
                              "pool_root": c["pool_root"], "pool_size": c["pool_size"], "n": c["n"],
                              "need": jury.need(c["n"], self.net),
                              # rc12: qué jurados eran nodos verificados (solo si alguno: lo de antes no cambia)
-                             **({"verified": verified} if verified else {})},
+                             **({"verified": verified} if verified else {}),
+                             # L3-3: en un «beacon», qué beacon_here estaban comprometidos antes del caso (cada Arx
+                             # que recibe el ítem solo cuenta esos)
+                             **({"obs_ok": sorted(obs_ok)} if obs_ok is not None else {})},
                     "panel": keys,
                     # un veto descartado por la revisión humana no viaja: quien lo dio cuenta como «no confirmó»
                     "votes": [json.loads(votes[k]["sealed"]) for k in keys
@@ -1306,6 +1343,7 @@ class Authority:
                        (now - KEEP_S,))
             db.execute("DELETE FROM cases WHERE seen_at < ? AND status IN ('rejected', 'approved')", (now - KEEP_S,))
             db.execute("DELETE FROM penalties WHERE at < ?", (now - 2 * SUSPEND_WINDOW,))
+            db.execute("DELETE FROM obs WHERE rx_at < ?", (now - OBS_KEEP_S,))
             db.execute("DELETE FROM seen_days WHERE day < ?", (now // DAY - 2 * self.policy.seen_window,))
             db.execute("DELETE FROM nodes WHERE last_seen < ?", (now - KEEP_S,))
             db.execute("DELETE FROM pools WHERE h < ? AND h NOT IN (SELECT pool_h FROM cases WHERE status = 'drawn' "

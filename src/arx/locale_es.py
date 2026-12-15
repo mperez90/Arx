@@ -8091,4 +8091,6 @@ ES = {
         "aún sin respuesta",
     "anchor the public key of the incident log's seal off this server, at the Arx network relay (only hashes leave; whoever takes this server later cannot rewrite what was certified)":
         "anclar la llave pública del sello del registro de incidentes fuera de este servidor, en el relevo de la red de Arx (solo salen resúmenes; quien tome este servidor después no puede reescribir lo certificado)",
+    "the master's revocation list expired on {date}: delegated channels wait for a fresh one":
+        "la lista de revocaciones de la maestra venció el {date}: los canales delegados esperan a una vigente",
 }

@@ -66,6 +66,14 @@ _NETWORK_ATTACK = {"c2": ["TA0011", "T1071"], "origin": ["TA0001", "T1110", "T10
 # sueltas y hashes (nada de reglas ni redes), caducidad corta, pocos por paquete, y NUNCA una IP que este host tiene
 # por legítima (las suyas, una sesión SSH abierta, un origen de inicio de sesión aprendido).
 DECOY_FEED_URL = "https://telemetry.adsyslabs.com/vaccines/decoy.json"
+# 0.1.2 · lim-confianza (L3-3): la segunda vía de las revocaciones, independiente del NAS. La maestra (el Mac de ASL)
+# publica su lista firmada en el relevo de la red (Worker); cada Arx la baja de aquí además de recibirla dentro de los
+# paquetes del NAS, y se queda con la de serial más alto. Un NAS comprometido ya no puede retener una revocación.
+REVOCATIONS_URL = "https://telemetry.adsyslabs.com/vaccines/network-revocations.json"
+# Y su frescura (el rol «timestamp» de TUF): una lista que trae `expires` deja de valer al vencer. Desde que un host ve
+# la primera con `expires` (trinquete), los canales DELEGADOS (señuelos y red) solo se aplican con una lista vigente: quien
+# retuviera la lista nueva (NAS y relevo a la vez) solo gana hasta que vence la última, no los 30 días de una delegación.
+REVOCATIONS_GRACE_S = 6 * 3600
 DECOY_EVERY_S = 900
 DECOY_MAX_DELEGATION_DAYS = 30
 DECOY_MAX_TTL_S = 72 * 3600
@@ -574,10 +582,59 @@ def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: 
     return out
 
 
+def revocations_stale(st: dict, now: datetime) -> str | None:
+    """L3-3: por qué la última lista de revocaciones de la maestra ya no vale (vencida), o None. Solo desde que este host
+    vio una lista con `expires`."""
+    exp = consensus._parse(st.get("revocations_expires"))
+    if exp is not None and now > exp + timedelta(seconds=REVOCATIONS_GRACE_S):
+        return tr("the master's revocation list expired on {date}: delegated channels wait for a fresh one",
+                  date=exp.strftime("%Y-%m-%d %H:%M UTC"))
+    return None
+
+
+def _stale_noted(st: dict, why: str) -> bool:
+    """Una lista vencida se dice una vez por vencimiento (no en cada pasada de cada canal)."""
+    if st.get("revocations_stale_noted") == st.get("revocations_expires"):
+        return True
+    st["revocations_stale_noted"] = st.get("revocations_expires")
+    _save(st)
+    response.record({"kind": "vaccine_rejected", "sev": "high", "detail": why,
+                     "fp_key": f"vaccine_revocations_stale|{st.get('revocations_expires')}"})
+    return False
+
+
+def update_revocations(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
+                       now: datetime | None = None) -> dict:
+    """L3-3: la lista de la maestra por la segunda vía (el relevo), sin pasar por el NAS. Nunca lanza."""
+    fetch = fetch or _fetch
+    cfg = cfg if cfg is not None else config.load_config()
+    now = now or _now()
+    master = (network_settings(cfg)["lab_master"] or ASL_PUBKEY) if pubkey is None else pubkey
+    if cfg.get("vaccines_enabled") is False or not master:
+        return {"ok": False}
+    try:
+        sealed = json.loads(fetch(cfg.get("vaccine_revocations_url") or REVOCATIONS_URL))
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
+        return {"ok": False, "unavailable": True, "reason": type(e).__name__}
+    with config.locked("vaccines"):
+        st = _load()
+        before = st.get("revocations_serial")
+        gone = apply_revocations(sealed, master, st, now)
+        st["revocations_checked"] = _iso(now)
+        _save(st)
+        if st.get("revocations_serial") != before:
+            _reset_index()
+    return {"ok": True, "serial": st.get("revocations_serial"), "revoked": gone}
+
+
 def _delegated(outer: dict, master: str, st: dict, now: datetime, kind: str, key_field: str, revoked: str,
                serial_key: str, max_days: int, revoked_msg: str) -> tuple[dict | None, str]:
     """La llave delegada vigente de un canal (señuelos, red), si la maestra la firmó para ESO (kind propio), por poco
-    tiempo, sin retirar y no más vieja que la que ya estaba en vigor."""
+    tiempo, sin retirar y no más vieja que la que ya estaba en vigor. L3-3: y solo con la palabra de la maestra vigente
+    (una lista de revocaciones sin vencer, desde que se vio la primera con fecha de caducidad)."""
+    stale = revocations_stale(st, now)
+    if stale:
+        return None, stale
     d = consensus.unseal(outer.get("delegation") or {}, master)
     if d is None or d.get("kind") != kind:   # nunca otro paquete leído como este
         return None, tr("invalid delegation signature")
@@ -637,6 +694,9 @@ def apply_revocations(sealed, master: str, st: dict, now: datetime) -> list[str]
     # lo retirado se guarda (llaves e ids): quien llama guarda el estado ANTES de cualquier otra comprobación, para que
     # un paquete rechazado después no la deje sin efecto (revisor de corrección)
     st["revocations_serial"] = r["serial"]
+    expires = consensus._parse(r.get("expires"))   # L3-3: la frescura de la palabra de la maestra
+    if expires is not None:   # una lista sin `expires` después de haber visto una con él no alarga nada (trinquete)
+        st["revocations_expires"] = _iso(expires)
     st["decoy_revoked"] = sorted(set(st.get("decoy_revoked") or []) | set(decoy))
     st["network_revoked"] = sorted(set(st.get("network_revoked") or []) | set(network))
     st["revoked_ids"] = sorted(set(st.get("revoked_ids") or []) | set(ids))
@@ -705,6 +765,10 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
         if st.get("revocations_serial") != before:
             _save(st)
             _reset_index()
+        stale = revocations_stale(st, now)   # L3-3: sin la palabra vigente de la maestra, el canal delegado espera
+        if stale:
+            _stale_noted(st, stale)
+            return {"ok": False, "reason": stale}
         d, why = _delegated(outer, master, st, now, "network-delegation",
                             "network_key", "network_revoked", "network_delegation_serial",
                             NETWORK_MAX_DELEGATION_DAYS, tr("network key revoked by ASL"))
@@ -880,6 +944,10 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
         if st.get("revocations_serial") != before:   # se guarda YA: un rechazo después no la deshace
             _save(st)
             _reset_index()
+        stale = revocations_stale(st, now)   # L3-3: sin la palabra vigente de la maestra, el canal delegado espera
+        if stale:
+            _stale_noted(st, stale)
+            return {"ok": False, "reason": stale}
         d, why = _decoy_delegation(outer, master, st, now)
         feed = consensus.unseal(outer.get("feed") or {}, d["decoy_key"]) if d else None
         if d and (feed is None or feed.get("kind") != "decoy-feed"):
@@ -995,6 +1063,9 @@ def update_safely() -> None:
     _running.set()
     try:
         steps = [(update, "last_check")] if due() else []
+        if network_due() or decoy_due():
+            # L3-3: antes que los canales delegados, la lista de la maestra por la vía que no pasa por el NAS
+            steps.append((update_revocations, "revocations_checked"))
         if network_due():
             steps.append((update_network, "network_last_check"))
         if decoy_due():

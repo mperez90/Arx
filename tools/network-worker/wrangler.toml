@@ -15,6 +15,9 @@ routes = [
 [vars]
 NET = "prod"
 NAS_PUBKEY = "b92b2bf492925645dba24b097ce9bf1b6026ed8147440b5bff24efef2987e0f2"   # llave «red» de la autoridad (NAS, 2026-12-11)
+# 0.1.2 · lim-confianza (L3-3): la pública de la maestra de vacunas (ASL, la de vaccines.ASL_PUBKEY). Con ella el relevo
+# solo usa paneles de una llave que la maestra delega ahora, y admite sus revocaciones (POST /network/v1/revocations)
+MASTER_PUBKEY = "27f571fdc377b08b6291f42997ce42f31c3686cfbff2aa17a44c9a812f1d4e03"
 # Topes globales por día (429 al llegar); los de cada prefijo van en el código (20 altas, 40 informes, 30 muestras)
 MAX_NEW_NODES_DAY = "500"
 MAX_REPORTS_DAY = "2000"
@@ -51,6 +54,7 @@ routes = []
 [env.staging.vars]
 NET = "lab"
 NAS_PUBKEY = "9ada7e27371173e41e85b3a553ba494c92022b1f38e23344293793eda80099eb"   # llave de la autoridad del laboratorio (no es la de producción)
+# MASTER_PUBKEY = "<pública de la maestra del laboratorio>"   # L3-3: sin ella, como antes (solo la firma del índice)
 MAX_NEW_NODES_DAY = "500"
 MAX_REPORTS_DAY = "2000"
 MAX_SAMPLES_DAY = "300"

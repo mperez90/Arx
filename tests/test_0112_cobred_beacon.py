@@ -19,7 +19,10 @@ from arx.modules import attack, beacon, intrusion, nftnl  # noqa: E402
 
 NOW = 1_765_400_000.0
 C2 = "45.9.148.99"
-EV = {"period": 300, "beats": 40, "coherence": 0.95, "madm": 0.1}   # las estadísticas de un «beacon_here»
+# las estadísticas de un «beacon_here». 0.1.2 · lim-confianza (L3-3): con su serie (cada 5 min, 40 latidos), de la que
+# se recalculan; cuatro números sueltos ya no son evidencia
+EV = {"period": 300, "beats": 40, "coherence": 1.0, "madm": 0.0, "minutes": list(range(0, 200, 5)), "t0": 29_666_000}
+EV900 = {"period": 900, "beats": 40, "coherence": 1.0, "madm": 0.0, "minutes": list(range(0, 600, 15)), "t0": 29_666_000}
 
 
 def reset():
@@ -440,7 +443,7 @@ class OwnEvidence(unittest.TestCase):
         # ronda 3: un «beacon_here» sin sus estadísticas, o con un periodo que no es el del caso, no cuenta
         votes[panel[1]] = {"verdict": "confirm", "signals": ["beacon_corroborated", "beacon_here"]}
         self.assertFalse(jury.tally(panel, votes, 7, "prod", "beacon")["approved"])
-        votes[panel[1]] = {**own, "evidence": {**EV, "period": 900}}
+        votes[panel[1]] = {**own, "evidence": EV900}
         self.assertTrue(jury.tally(panel, votes, 7, "prod", "beacon")["approved"])
         self.assertFalse(jury.tally(panel, votes, 7, "prod", "beacon", period=300)["approved"])
         self.assertFalse(jury.beacon_evidence_ok({**EV, "coherence": 0.4, "madm": 0.6}))
@@ -550,16 +553,35 @@ class AuthorityQuorum(unittest.TestCase):
         w.cycle()
         self.assertEqual((w.case(ids[0])["status"], w.case(ids[0])["reason"]), ("rejected", "confirmations"))
 
-    def test_with_own_evidence_from_two_jurors_it_goes_to_review_and_then_the_channel(self):
+    @staticmethod
+    def _commit_all(w, ta):
+        """0.1.2 · lim-confianza (L3-3): cada nodo publica en su latido el compromiso de la serie que ve hacia C2:443;
+        devuelve {nodo: apertura} para su evidencia."""
+        from arx import beaconstats
+        at = int(w.t) + 60
+        out = {}
+        for node in w.nodes:
+            salt = beaconstats.obs_salt(node.secret, at)
+            root = beaconstats.merkle_root([beaconstats.obs_leaf(salt, C2, 443, EV["t0"], EV["minutes"])]).hex()
+            w.relay.beat(node, node.beat(at, "prod", obs=root))
+            out[node.pub] = {"at": at, "salt": salt, "i": 0, "n": 1, "proof": []}
+        w.cycle()
+        return out
+
+    def _beacon_case(self, commit_before=True):
         import test_0123_authority as ta
         w = ta.mature(self)
         w.ready_for_a_report()
+        opening = self._commit_all(w, ta) if commit_before else None
         extra = {"kind": "beacon", "tactics": ["T1071", "TA0011"], "ai": {"verdict": "confirm", "confidence": 80},
                  "beacon": {"port": 443, "period": 300, "beats": 40, "tests": 2}}
         ids = []
         for node in w.nodes[:3]:
             ids.append(w.report(node, target=C2, **extra))
             w.cycle()
+        if not commit_before:   # el compromiso llega DESPUÉS de que la autoridad viera el caso: no vale
+            w.t += 120
+            opening = self._commit_all(w, ta)
         w.t = jury.draw_time(max(w.case(c)["at"] for c in ids)) + 1
         w.beat_all()
         w.cycle()
@@ -568,8 +590,17 @@ class AuthorityQuorum(unittest.TestCase):
         for i, member in enumerate(panel["panel"]):
             w.vote(lead, member["node"], "confirm", panel=panel,
                    signals=["beacon_corroborated", "beacon_here"] if i < 2 else ["beacon_corroborated"],
-                   **({"evidence": EV} if i < 2 else {}))
+                   **({"evidence": {**EV, "obs": opening[member["node"]]}} if i < 2 else {}))
         w.cycle()
+        return w, ta, lead
+
+    def test_a_beacon_here_committed_only_after_the_case_does_not_count(self):
+        """L3-3: un jurado Sybil que «ve» el latido solo después de conocer el caso (su compromiso llega tarde)."""
+        w, _ta, lead = self._beacon_case(commit_before=False)
+        self.assertEqual((w.case(lead)["status"], w.case(lead)["reason"]), ("rejected", "confirmations"))
+
+    def test_with_own_evidence_from_two_jurors_it_goes_to_review_and_then_the_channel(self):
+        w, ta, lead = self._beacon_case()
         self.assertEqual(w.case(lead)["status"], "escalated")             # arranque: revisión humana
         w.authority.approve(lead)
         w.cycle()
@@ -578,6 +609,9 @@ class AuthorityQuorum(unittest.TestCase):
         self.assertEqual(item["kind"], "beacon")
         self.assertLessEqual(item["expires"], ta.epoch(feed["issued"]) + jury.BEACON_ITEM_TTL_S)
         self.assertEqual(jury.verify_item(item, "prod", ta.epoch(feed["issued"]), consensus.unseal), (C2, ""))
+        self.assertEqual(len(item["draw"]["obs_ok"]), 2)   # L3-3: lo que comprobó la autoridad, firmado en el ítem
+        forged = {**item, "draw": {**item["draw"], "obs_ok": []}}
+        self.assertEqual(jury.verify_item(forged, "prod", ta.epoch(feed["issued"]), consensus.unseal)[0], None)
 
     def test_without_quorum_in_three_days_it_closes(self):
         import test_0123_authority as ta

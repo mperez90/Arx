@@ -124,3 +124,22 @@ export async function openEnvelope(body, env, ctx, now, signer = "node", only = 
   const { node, payload, sig } = outer;
   return { node, payload, sig, bytes, obj, text: JSON.stringify({ node, payload, sig }) };
 }
+
+// 0.1.2 · lim-confianza (L3-3): abre un objeto firmado como `consensus.seal` ({payload, sig}) con una llave concreta, sin
+// las reglas de un sobre de petición (ctx, net, at): lo firmado por la maestra o por la autoridad dentro de lo que se
+// publica. null si la firma no es de esa llave o no se entiende.
+export async function unsealWith(sealed, pubHex) {
+  if (!isObj(sealed) || typeof sealed.payload !== "string" || !HEX128.test(sealed.sig || "") || !HEX64.test(pubHex || "")) {
+    return null;
+  }
+  const pub = unhex(pubHex);
+  if (!validPublic(pub)) return null;
+  const bytes = b64decode(sealed.payload);
+  if (!bytes || !(await verify(pub, unhex(sealed.sig), bytes))) return null;
+  try {
+    const obj = JSON.parse(utf8(bytes));
+    return isObj(obj) ? obj : null;
+  } catch {
+    return null;
+  }
+}
