@@ -947,8 +947,9 @@ def part_webservers() -> None:
         lighttpd_user = user
         with open(conf, "w") as f:
             f.write(f'server.document-root = "/var/www"\nserver.port = 8009\nserver.username = "{user}"\n'
-                    f'server.groupname = "{user}"\nserver.modules += ( "mod_accesslog" )\nserver.use-ipv6 = "disable"\n'
-                    'accesslog.filename = "/var/log/lighttpd/lr-access.log"\n')
+                    f'server.groupname = "{user}"\nserver.modules += ( "mod_accesslog", "mod_cgi" )\n'
+                    'server.use-ipv6 = "disable"\naccesslog.filename = "/var/log/lighttpd/lr-access.log"\n'
+                    f'cgi.assign = ( ".py" => "{sys.executable}" )\n')
         sh("mkdir -p /var/www")
         servers.append(("lighttpd", "lr-lighttpd", f"{shutil.which('lighttpd')} -D -f {conf}", 8009,
                         "/var/log/lighttpd/lr-access.log", ""))
@@ -987,10 +988,55 @@ def part_webservers() -> None:
                   v == "trusted", f"{v} {r.stderr}")
             check(f"{name}: su propio registro es de fiar, sin web_log_forged", weblog.trusted(log) is True and
                   not weblog._pending, str(weblog._pending))
+            if name == "lighttpd":
+                _cgi_impostors(main, port)
     finally:
         for name, unit, cmd, port, log, extra in servers:
             sh(f"systemctl stop {unit}")
             sh(f"rm -f {log} /etc/lighttpd/lr-lab.conf /etc/caddy/lr-Caddyfile /tmp/lr-Caddyfile")
+
+
+def _cgi_impostors(main: int, port: int) -> None:
+    """Revisión (ronda 3): un CGI, hijo directo del MainPID de lighttpd, que hace exec de OTRO servidor de la lista
+    (caddy) o del mismo lighttpd con su configuración: no es de fiar."""
+    from arx.modules import weblog
+    enforcing = sh("getenforce").stdout.strip() == "Enforcing"
+    if enforcing:
+        sh("setenforce 0")   # el CGI de python bajo httpd_t; solo durante esta comprobación
+    other = "/var/www/lr-other.conf"
+    with open(other, "w") as f:
+        f.write('server.document-root = "/var/www"\nserver.port = 8098\nserver.bind = "127.0.0.1"\n')
+    variants = [("lighttpd con otra configuración", [shutil.which("lighttpd"), "-D", "-f", other])]
+    if shutil.which("caddy"):
+        variants.append(("caddy", [shutil.which("caddy"), "run", "--adapter", "caddyfile", "--config",
+                                   "/var/www/lr-cf"]))
+        with open("/var/www/lr-cf", "w") as f:
+            f.write(":8097 {\n\trespond ok\n}\n")
+    try:
+        for what, argv in variants:
+            with open("/var/www/lr-x.py", "w") as f:
+                f.write(f"import os\nos.environ['XDG_DATA_HOME'] = os.environ['XDG_CONFIG_HOME'] = '/tmp'\n"
+                        f"os.dup2(os.open('/dev/null', os.O_RDWR), 0)\nos.execv({argv[0]!r}, {argv!r})\n")
+            os.chmod("/var/www/lr-x.py", 0o755)
+            subprocess.Popen(["curl", "-s", "-m", "8", f"http://127.0.0.1:{port}/lr-x.py"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            evil = None
+            for _ in range(30):
+                kids = [int(x) for x in sh(f"pgrep -P {main}").stdout.split()]
+                evil = next((k for k in kids if os.path.basename(os.readlink(f"/proc/{k}/exe")) in
+                             ("caddy", "lighttpd")), None) if kids else None
+                if evil:
+                    break
+                time.sleep(0.2)
+            weblog._state["verdicts"].clear()
+            v = weblog.writer(evil)[0] if evil else None
+            check(f"un CGI de lighttpd que hace exec de {what} no es de fiar", v == "foreign", f"pid {evil}: {v}")
+            if evil:
+                sh(f"kill {evil}")
+    finally:
+        sh("rm -f /var/www/lr-x.py /var/www/lr-other.conf /var/www/lr-cf")
+        if enforcing:
+            sh("setenforce 1")
 
 
 # ── revisión (ronda 2): la unidad REAL arranca (SELinux: 226/NAMESPACE con un fichero de /proc/sys) ───────────────
