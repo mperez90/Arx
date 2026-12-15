@@ -695,6 +695,8 @@ class GuardLoop(Base):
 
 
 SOFT_CALLS = {
+    # 0.1.2 · lim-red (L2-8, L2-2): memorias de red guardadas para el reinicio; sin disco se pierden como antes
+    "modules/response.py:save_net_memory", "modules/netnew.py:save_memory", "modules/dnstunnel.py:save_long",
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
     "modules/response.py:_strike", "modules/response.py:_net_offender", "modules/response.py:_note_action",
     "modules/response.py:remind_decisions", "modules/response.py:_never_block_ips",
@@ -715,6 +717,9 @@ SOFT_CALLS = {
     "notify.py:defer_findings", "notify.py:_record_results", "notify.py:take_deferred",
     "telemetry.py:due", "telemetry.py:send", "export/prom.py:deliver", "export/runner.py:update_state",
     "modules/baseline.py:_maturation_hwm", "modules/baseline.py:auto_start",
+    # 0.1.2 · límites (L4-3): la medida de una regla de vacuna sobre el host es una caché (se vuelve a medir si falta)
+    "modules/vaccines.py:_note_bench",
+    "modules/vaccines.py:_quarantine",   # revisión L4 (A3): con el disco lleno vale en memoria; nunca «limpio» por error
     # 0.1.2 · estado (04-M7): reanclar los plazos del freno y de la reincidencia a su tiempo observado (los mismos
     # ficheros que ya eran soft en _note_action y _strike) y el propio tiempo observado (obstime: lo perdido se rehace
     # desde lo último guardado, a favor de plazos más largos)

@@ -205,7 +205,7 @@ class BudgetSecondRound(_State):
                 t.start()
             gate.set()
             for t in ts:
-                t.join(10)
+                t.join()   # revisión L4 ronda 3: sin plazo corto (con la máquina cargada, intermitente)
         self.assertEqual(len(posted), 10)
 
     def test_triage_gets_at_most_thirty_percent(self):
@@ -1005,7 +1005,8 @@ class PendingIdsSecondRound(_State):
         self.assertEqual(len(response._load_pending()), 1, "no se tocó")
 
     def test_legacy_pending_items_are_migrated_on_load(self):
-        config.write_json(config.state_dir() / "findings.json", {"abcdef1111": {"set": "integrity"},
+        # revisión L4 (M8): el prefijo de UN hallazgo cuenta si además es del mismo tipo y del mismo objetivo/detalle
+        config.write_json(config.state_dir() / "findings.json", {"abcdef1111": {"set": "integrity", "detail": "3"},
                                                                  "fedcba2222": {}, "fedcba3333": {}})
         config.write_json(response._pending_path(), [
             {"id": "a12345", "ai_action": "contain", "ai_incident": "12345aaaaa", "kind": "executables", "detail": "1"},

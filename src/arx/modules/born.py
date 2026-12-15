@@ -46,7 +46,11 @@ def feed(data: bytes, now: float | None = None) -> None:
             if what == PROC_EVENT_FORK and len(body) >= 52:
                 _parent_pid, parent, child_pid, child = struct.unpack_from("=IIII", body, 36)
                 if child_pid == child:                       # un proceso nuevo; un hilo comparte el tgid
-                    _add(child, now, parent)
+                    e = _add(child, now, parent)
+                    box = _box_to_inherit(parent)
+                    if box:   # 0.1.2 · lim-red (L2-12): el contenedor de nacimiento pasa al hijo, en el mismo aviso
+                        e["box"] = box
+                        e["ns"] = struct.unpack_from("=Q", body, 28)[0]   # su nacimiento (CLOCK_MONOTONIC)
             elif what == PROC_EVENT_EXEC:
                 tgid = struct.unpack_from("=I", body, 40)[0]
                 e = _alive.get(tgid) or _add(tgid, now, None)
@@ -69,10 +73,135 @@ def _add(tgid: int, now: float, parent: int | None) -> dict:
     return e
 
 
-def lost(now: float | None = None) -> None:
-    """El kernel tiró avisos: lo que se daba por vivo ya no se puede probar."""
+# 0.1.2 · lim-red (L2-12, coordinado con L1-9): el LINAJE DE NACIMIENTO. Un escape que entra en todos los espacios del
+# host (nsenter -t 1 -a), sale del cgroup de su contenedor y hace doble fork ya no comparte nada con él: el huérfano lo
+# adopta el init del HOST (find_new_reaper no cruza niveles de espacio de pids: el subreaper del shim no lo recoge,
+# comprobado en el núcleo y en el lab). Lo que no puede borrar es de quién nació: el núcleo avisa de cada fork con su
+# padre, y aquí el contenedor de nacimiento se hereda en el mismo aviso, sin leer /proc (sin carrera aunque el padre
+# muera al microsegundo). Un proceso marcado que vive en el espacio de pids y de montaje del host salió.
+#
+# Revisión #12: cada marca lleva con qué proceso va (su inicio en ticks, leído de /proc al marcar, o el instante del
+# aviso de fork), y solo vale para ese proceso: un pid reutilizado no hereda nada aunque el aviso de su salida se
+# perdiera. Por eso, si el núcleo tira avisos (ENOBUFS), las marcas ya no se borran: quedan «por comprobar» y se
+# comprueban contra /proc antes de usarlas (como padre en un fork, o en el barrido). Y el barrido siembra cada proceso
+# que hoy está en un contenedor: un exec que el tope por segundo no miró no deja a sus hijos sin linaje.
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+MATCH_TICKS = 3   # el aviso de fork y el inicio de /proc son del mismo instante, con la resolución de un tick
+
+
+def _boot_offset_ns() -> int:
+    """CLOCK_BOOTTIME − CLOCK_MONOTONIC (lo suspendido): /proc da el inicio en el primero, el aviso de fork en el otro."""
+    boot = getattr(time, "CLOCK_BOOTTIME", None)
+    if boot is None:
+        return 0
+    return time.clock_gettime_ns(boot) - time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
+PROC = "/proc"
+
+
+def _start_ticks(pid: int, proc: str | None = None) -> int | None:
+    proc = PROC if proc is None else proc
+    try:
+        with open(f"{proc}/{pid}/stat", "rb") as f:
+            raw = f.read(1024).decode("ascii", "replace")
+        return int(raw.rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _matches(e: dict, start: int | None) -> bool | None:
+    """¿Es la marca de ese proceso (inicio en ticks)? None: la marca no dice con cuál va."""
+    if start is None:
+        return False
+    if e.get("start") is not None:
+        return abs(int(e["start"]) - start) <= 1
+    if e.get("ns"):
+        want = (int(e["ns"]) + _boot_offset_ns()) * CLK_TCK // 1_000_000_000
+        return abs(want - start) <= MATCH_TICKS
+    return None
+
+
+def _box_to_inherit(parent: int) -> str | None:
+    """El contenedor del padre (con `_lock`); si su marca está por comprobar, se comprueba ahora contra /proc."""
+    e = _alive.get(parent)
+    if not e or not e.get("box"):
+        return None
+    if e.get("stale"):
+        if _matches(e, _start_ticks(parent)):
+            e.pop("stale", None)
+        else:
+            e.pop("box", None)
+            return None
+    return e["box"]
+
+
+def mark_box(pid: int, box_id: str, start: int | None = None, proc: str | None = None) -> None:
+    """Un proceso que se vio dentro de un contenedor (execwatch al verlo hacer exec ahí, o la siembra del barrido)."""
+    if not box_id:
+        return
+    start = _start_ticks(pid, proc) if start is None else start
     with _lock:
+        e = _alive.get(pid)
+        if e is None:
+            e = _add(pid, time.monotonic(), None)
+        e["box"] = str(box_id)
+        e.pop("stale", None)
+        e.pop("ns", None)
+        e["start"] = start
+
+
+def seed(procs) -> int:
+    """Del barrido: cada proceso que está hoy en un contenedor [(pid, contenedor, inicio en ticks)]."""
+    n = 0
+    for pid, box_id, start in list(procs)[:MAX]:
+        if isinstance(pid, int) and box_id and isinstance(start, int):
+            with _lock:
+                e = _alive.get(pid)
+                same = e is not None and e.get("box") == str(box_id) and e.get("start") == start
+            if not same:
+                mark_box(pid, box_id, start)
+                n += 1
+    return n
+
+
+def box_of(pid: int) -> str | None:
+    with _lock:
+        return (_alive.get(pid) or {}).get("box")
+
+
+def boxed() -> dict[int, str]:
+    """{pid: contenedor de nacimiento} de lo vivo que nació en un contenedor (acotado como el libro)."""
+    with _lock:
+        return {pid: e["box"] for pid, e in _alive.items() if e.get("box")}
+
+
+def birth_box(pid: int, start: int | None) -> str | None:
+    """El contenedor de nacimiento de ESE proceso (pid e inicio): nada si la marca es de otro que tuvo su número, o si
+    está por comprobar y no dice con cuál va."""
+    with _lock:
+        e = _alive.get(pid)
+        if not e or not e.get("box"):
+            return None
+        ok = _matches(e, start)
+        if ok is None:
+            ok = not e.get("stale")
+        if not ok:
+            if e.get("stale"):
+                e.pop("box", None)
+            return None
+        e.pop("stale", None)
+        return e["box"]
+
+
+def lost(now: float | None = None) -> None:
+    """El kernel tiró avisos: lo que se daba por vivo ya no se puede probar. Las marcas de contenedor se quedan, por
+    comprobar (cada una dice con qué proceso va)."""
+    with _lock:
+        keep = [(pid, e) for pid, e in _alive.items() if e.get("box") and (e.get("start") is not None or e.get("ns"))]
         _alive.clear()
+        for pid, e in keep:
+            _alive[pid] = {**e, "stale": True}
         _state["lost"] += 1
         _state["since"] = time.monotonic() if now is None else now
 
@@ -82,7 +211,7 @@ def candidates(now: float | None = None, exists=None) -> dict[int, dict]:
     now = time.monotonic() if now is None else now
     exists = exists or (lambda pid: os.path.exists(f"/proc/{pid}"))
     with _lock:
-        snap = [(pid, dict(e)) for pid, e in _alive.items() if now - e["at"] >= MIN_AGE_S]
+        snap = [(pid, dict(e)) for pid, e in _alive.items() if now - e["at"] >= MIN_AGE_S and not e.get("stale")]
     out = {}
     for pid, e in snap:
         if not exists(pid):

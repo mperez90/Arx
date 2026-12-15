@@ -22,15 +22,39 @@ para el papel «critical» (lo crítico nunca se queda sin modelo porque lo leve
 (`engine.BudgetExhausted`) y la defensa determinista sigue igual; se dice una vez al día (`hard_notice`).
 La cuenta vive en `ai_usage.json` (compartida entre procesos, bajo su cerrojo) y, por si el disco falla, en memoria: se
 mira lo mayor de las dos.
+
+Reserva ENTRE PROCESOS (0.1.2 · límites, L4-2). La reserva de la segunda vuelta era atómica dentro de un proceso (un
+contador en memoria bajo un `threading.Lock`): el guardián y la CLI (`arx ai chat`, `arx ai test`) no se veían las
+consultas en vuelo y entre los dos podía pasar una de más; una consulta cuyo proceso moría antes de apuntarla no se
+contaba nunca. Ahora una consulta en vuelo es dos cosas a la vez, ambas bajo el cerrojo de `ai_usage.json`:
+  · una ranura `.ai_slot.N.lock` con un `flock` que el proceso mantiene mientras la consulta está en el aire. El núcleo
+    suelta un `flock` cuando muere su dueño, sin plazos ni pids que se reciclan (un fichero de pid con plazo, la idea de
+    partida, cuenta mal a un proceso parado y a un pid reutilizado). Dos hilos del mismo proceso abren cada uno su
+    descripción, así que también se excluyen entre sí;
+  · una entrada en `inflight` de `ai_usage.json` con su ranura y lo más que puede costar (entrada estimada por lo largo
+    de la petición y salida por su `max_tokens`).
+Lo gastado de hoy, para decidir, es lo apuntado más lo que está en vuelo en CUALQUIER proceso (llamadas, tokens y USD
+estimados): con N consultas concurrentes el tope se pasa como mucho en una, igual que en serie. `record` apunta lo real y
+quita la entrada en la misma escritura. Una entrada cuya ranura ya está libre es de un proceso que murió (o que no pudo
+apuntar con el disco lleno) antes de `record`: se cuenta como hecha con su estimación (por arriba: el proveedor pudo
+cobrarla), nunca se pierde y nunca se cuenta dos veces. Si la reserva no se puede escribir (disco lleno en la CLI, sin
+/run en el servicio) la consulta no sale: es el modelo, no la defensa.
 """
 from __future__ import annotations
 
 import fnmatch
+import json
+import os
 import threading
 import time
 from datetime import datetime, timezone
 
 from arx import config
+
+try:
+    import fcntl
+except ImportError:   # pragma: no cover - fuera de POSIX no hay flock: la reserva queda en memoria
+    fcntl = None
 
 KEEP_DAYS = 35
 ANOMALY_FACTOR = 5.0
@@ -49,6 +73,12 @@ TRIAGE_ROLES = frozenset({"triage"})
 _lock = threading.Lock()
 # la cuenta de hoy de ESTE proceso (por si el disco falla) y las llamadas en vuelo (reservadas, aún sin contestar)
 _mem: dict = {"day": None, "calls": 0, "tokens": 0, "usd": 0.0, "inflight": 0}
+# L4-2: ranuras de consultas en vuelo entre procesos. Más consultas a la vez que ranuras no salen (el tope es por día:
+# esperar no pierde nada, y un proceso parado con una reserva cuenta mientras viva, por arriba)
+SLOTS = 32
+RESERVE_WAIT_S = 10.0     # lo más que se espera al cerrojo de la cuenta para reservar (si no, no sale: falla cerrado)
+EST_BYTES_PER_TOKEN = 3   # por arriba: un token son ~4 caracteres en inglés; los bytes no ASCII cuentan más
+_local = threading.local()   # la reserva en curso de cada hilo (reservar → preguntar → apuntar → soltar)
 
 
 def _path():
@@ -98,48 +128,67 @@ def cost(model: str, inp: int, out: int, cached: int = 0, cfg: dict | None = Non
     return ((int(inp) - cached) * p[0] + cached * (p[2] if p[2] is not None else p[0]) + int(out) * p[1]) / 1e6
 
 
+def _blank_day() -> dict:
+    return {"calls": 0, "in": 0, "out": 0, "usd": 0.0, "priced": True, "reused": 0, "by_model": {}}
+
+
+def _write(data: dict) -> None:
+    """La cuenta, en el disco o, en el servicio con el disco lleno, en /run/arx (que la CLI también lee): lo que la
+    otra parte no ve no es una cuenta compartida. Si no queda en ninguno, lanza."""
+    config.write_json_or_run(_path(), data)
+
+
 def record(prov: str, model: str, inp: int, out: int, role: str | None = None, cached: int = 0,
            cfg: dict | None = None, now: float | None = None) -> None:
     usd = cost(model, inp, out, cached, cfg)
     today = _day(now)
+    res = getattr(_local, "res", None)
+    if res is not None:
+        res["state"] = "record_failed"   # si la escritura no sale, la entrada se queda y se cuenta por su estimación
     with _lock:
         if _mem["day"] != _mem_key(now):   # otro día, u otro estado (otro ARX_STATE_DIR): cuenta nueva
             _mem.update(day=_mem_key(now), calls=0, tokens=0, usd=0.0, inflight=0)
         _mem["calls"] += 1
         _mem["tokens"] += int(inp) + int(out)
         _mem["usd"] += usd or 0.0
-        with config.locked("ai_usage"):   # 02-H1: el guardián y la CLI (`arx ai chat`) gastan de la misma cuenta
-            data = config.read_json(_path(), {}) or {}
-            days = data.setdefault("days", {})
-            d = days.setdefault(today, {"calls": 0, "in": 0, "out": 0, "usd": 0.0, "priced": True, "reused": 0,
-                                        "by_model": {}})
-            d["calls"] += 1
-            d["in"] += int(inp)
-            d["out"] += int(out)
-            if usd is None:
-                d["priced"] = False  # algún modelo sin precio: el dinero de hoy es un mínimo
-            else:
-                d["usd"] = round(d["usd"] + usd, 6)
-            m = d["by_model"].setdefault(f"{prov}/{model}", {"calls": 0, "in": 0, "out": 0, "role": role})
-            m["calls"] += 1
-            m["in"] += int(inp)
-            m["out"] += int(out)
-            if cached:
-                m["cached"] = int(m.get("cached") or 0) + int(cached)
-            if usd is not None:
-                m["usd"] = round(float(m.get("usd") or 0) + usd, 6)
-            if role:   # 02-H1: por papel, para ver qué se come el tope (`arx ai spend`)
-                r = d.setdefault("by_role", {}).setdefault(str(role)[:16], {"calls": 0, "tokens": 0})
-                r["calls"] += 1
-                r["tokens"] += int(inp) + int(out)
-            for old in sorted(days)[:-KEEP_DAYS]:
-                days.pop(old, None)
-            config.write_json(_path(), data)
+    # L4-2: el cerrojo de la cuenta, nunca dentro de `_lock` (la reserva toma `_lock` dentro del cerrojo: el orden es
+    # siempre cerrojo → `_lock`, o dos hilos se esperarían el uno al otro)
+    with config.locked("ai_usage"):   # 02-H1: el guardián y la CLI (`arx ai chat`) gastan de la misma cuenta
+        data = config.read_json(_path(), {}) or {}
+        days = data.setdefault("days", {})
+        if res is not None:   # L4-2: lo real sustituye a lo reservado, en la misma escritura
+            data["inflight"] = [e for e in data.get("inflight") or []
+                                if not (isinstance(e, dict) and e.get("id") == res["id"])]
+        d = days.setdefault(today, _blank_day())
+        d["calls"] += 1
+        d["in"] += int(inp)
+        d["out"] += int(out)
+        if usd is None:
+            d["priced"] = False  # algún modelo sin precio: el dinero de hoy es un mínimo
+        else:
+            d["usd"] = round(d["usd"] + usd, 6)
+        m = d["by_model"].setdefault(f"{prov}/{model}", {"calls": 0, "in": 0, "out": 0, "role": role})
+        m["calls"] += 1
+        m["in"] += int(inp)
+        m["out"] += int(out)
+        if cached:
+            m["cached"] = int(m.get("cached") or 0) + int(cached)
+        if usd is not None:
+            m["usd"] = round(float(m.get("usd") or 0) + usd, 6)
+        if role:   # 02-H1: por papel, para ver qué se come el tope (`arx ai spend`)
+            r = d.setdefault("by_role", {}).setdefault(str(role)[:16], {"calls": 0, "tokens": 0})
+            r["calls"] += 1
+            r["tokens"] += int(inp) + int(out)
+        for old in sorted(days)[:-KEEP_DAYS]:
+            days.pop(old, None)
+        _write(data)
+    if res is not None:
+        res["state"] = "recorded"
 
 
 def note_reuse(now: float | None = None) -> None:
     """Un veredicto reutilizado por huella: una consulta que no se hizo."""
-    with _lock, config.locked("ai_usage"):   # el mismo cerrojo que `record`: nunca se pisan (revisión de la pista)
+    with config.locked("ai_usage"):   # el mismo cerrojo que `record`: nunca se pisan (revisión de la pista)
         data = config.read_json(_path(), {}) or {}
         d = data.setdefault("days", {}).setdefault(_day(now), {"calls": 0, "in": 0, "out": 0, "usd": 0.0,
                                                                "priced": True, "reused": 0, "by_model": {}})
@@ -169,21 +218,126 @@ def hard_caps(cfg: dict | None) -> dict:
 
 
 def used_today(now: float | None = None) -> dict:
-    """{calls, tokens, usd, priced} gastados hoy: lo mayor entre la cuenta compartida y la de este proceso, con las
-    llamadas en vuelo de este proceso contadas ya como hechas."""
-    d = day(now)
+    """{calls, tokens, usd, priced} gastados hoy: lo mayor entre la cuenta compartida y la de este proceso, más lo que
+    está en vuelo en cualquier proceso (L4-2: por su estimación), contado ya como hecho."""
+    data = config.read_json(_path(), {}) or {}
+    live, _dead = _inflight(data)
+    return _spent(data, live, now)
+
+
+def _spent(data: dict, live: list[dict], now: float | None) -> dict:
+    d = ((data.get("days") or {}).get(_day(now))) or {}
     out = {"calls": int(d.get("calls") or 0), "tokens": int(d.get("in") or 0) + int(d.get("out") or 0),
            "usd": float(d.get("usd") or 0.0), "priced": bool(d.get("priced", True))}
     with _lock:
         _merge_mem(out, now)
+    out["calls"] += len(live)
+    out["tokens"] += sum(int(e.get("tokens") or 0) for e in live)
+    out["usd"] += sum(float(e.get("usd") or 0.0) for e in live)
     return out
 
 
 def _merge_mem(out: dict, now: float | None) -> None:
     if _mem["day"] == _mem_key(now):
-        out["calls"] = max(out["calls"], _mem["calls"]) + _mem["inflight"]
+        out["calls"] = max(out["calls"], _mem["calls"]) + _mem["inflight"]   # inflight: solo sin flock (fuera de POSIX)
         out["tokens"] = max(out["tokens"], _mem["tokens"])
         out["usd"] = max(out["usd"], _mem["usd"])
+
+
+# ── las consultas en vuelo, entre procesos (L4-2) ────────────────────────────
+def _slot_dir() -> str:
+    """Revisión L4 (B6): las ranuras viven en /run/arx (tmpfs: con el disco lleno o sin inodos se siguen pudiendo crear,
+    y no sobreviven a un reinicio, como los procesos que las tienen). Si no se puede (otra cuenta sin acceso), en el
+    estado; cada entrada en vuelo apunta dónde está su ranura, así nadie mira la de otro sitio."""
+    d = config.run_dir()
+    if d is not None:
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            if os.access(d, os.W_OK | os.X_OK):
+                return str(d)
+        except OSError:
+            pass
+    return str(config.state_dir())
+
+
+def _slot_path(n: int, where: str | None = None):
+    return os.path.join(where or _slot_dir(), f".ai_slot.{n}.lock")
+
+
+def _try_slot(n: int, where: str | None = None) -> int | None:
+    """El descriptor con la ranura `n` tomada si estaba libre; None si la tiene otro (otro proceso u otro hilo) o no se
+    puede abrir."""
+    try:
+        fd = os.open(_slot_path(n, where), os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _free(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _inflight(data: dict) -> tuple[list[dict], list[dict]]:
+    """(vivas, muertas) de las entradas en vuelo de la cuenta. Viva: su ranura la tiene alguien (o no se puede mirar:
+    por arriba, sigue contando). Muerta: su ranura está libre, así que su dueño ya no está y no la apuntó."""
+    live, dead = [], []
+    for e in data.get("inflight") or []:
+        if not (isinstance(e, dict) and type(e.get("slot")) is int and 0 <= e["slot"] < SLOTS):
+            continue
+        if fcntl is None:
+            live.append(e)
+            continue
+        fd = _try_slot(e["slot"], e.get("where") if isinstance(e.get("where"), str) else None)
+        if fd is None:
+            live.append(e)
+        else:
+            _free(fd)
+            dead.append(e)
+    return live, dead
+
+
+def _settle(data: dict, dead: list[dict], now: float | None) -> None:
+    """Las reservas cuyo proceso murió (o no pudo apuntarlas) se cuentan como hechas, con lo más que podían costar: el
+    proveedor pudo cobrarlas. Salen de `inflight` en la misma escritura: una vez."""
+    ids = {e.get("id") for e in dead}
+    data["inflight"] = [e for e in data.get("inflight") or [] if not (isinstance(e, dict) and e.get("id") in ids)]
+    days = data.setdefault("days", {})
+    for e in dead:
+        key = e.get("day") if e.get("day") in days else _day(now)
+        d = days.setdefault(key, _blank_day())
+        d["calls"] = int(d.get("calls") or 0) + 1
+        d["in"] = int(d.get("in") or 0) + int(e.get("tokens") or 0)
+        d["unrecorded"] = int(d.get("unrecorded") or 0) + 1
+        if e.get("usd") is None:
+            d["priced"] = False
+        else:
+            d["usd"] = round(float(d.get("usd") or 0.0) + float(e["usd"]), 6)
+
+
+def estimate(payload: dict, model: str, cfg: dict | None, max_tokens: int | None = None) -> tuple[int, float | None]:
+    """(tokens, USD) que como mucho puede costar una petición: la entrada por lo largo de lo que se envía (por arriba) y
+    la salida por su `max_tokens`."""
+    try:
+        size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8", "replace"))
+    except (TypeError, ValueError):
+        size = 0
+    out = max_tokens or 0
+    for k in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+        v = (payload or {}).get(k) if isinstance(payload, dict) else None
+        if isinstance(v, int) and v > 0:
+            out = max(out, v)
+    inp = size // EST_BYTES_PER_TOKEN
+    return inp + out, cost(model, inp, out, cfg=cfg)
 
 
 def share_of(role: str | None, caps: dict) -> float:
@@ -213,28 +367,112 @@ def hard_state(cfg: dict | None, role: str | None = None, now: float | None = No
     return _state(hard_caps(cfg), used_today(now), role)
 
 
-def reserve(cfg: dict | None, role: str | None = None, now: float | None = None) -> dict:
-    """Reserva, de forma ATÓMICA, una llamada: comprobar y apuntarla en vuelo es una sola operación bajo el cerrojo
-    (revisor de corrección: 8 hilos con tope 10 hacían 16 consultas). Devuelve el estado; si no cabe, no reserva."""
+TRANSIENT_DIMS = frozenset({"inflight", "busy", "unaccounted"})
+
+
+def _refused(caps: dict, spent: dict, role: str | None, dim: str) -> dict:
+    return {"allowed": False, "dim": dim, "used": None, "cap": None, "limit": None, "caps": caps, "spent": spent,
+            "role": role, "reserve_spent": False}
+
+
+def reserve(cfg: dict | None, role: str | None = None, now: float | None = None, est_tokens: int = 0,
+            est_usd: float | None = 0.0, model: str | None = None) -> dict:
+    """Reserva, de forma ATÓMICA entre hilos y entre procesos (L4-2), una llamada: comprobar el tope con lo apuntado más
+    lo que está en vuelo en cualquier proceso, tomar una ranura y apuntar la reserva es una sola operación bajo el
+    cerrojo de la cuenta (revisor de corrección: 8 hilos con tope 10 hacían 16 consultas; entre el guardián y la CLI,
+    una de más). Devuelve el estado; si no cabe, no reserva. Quien reserva llama después a `record` (si contestó) y
+    siempre a `release`."""
     caps = hard_caps(cfg)
-    d = day(now)
+    release(now)   # una reserva de este hilo que quedó sin soltar (no debería): fuera antes de otra
     with _lock:
         if _mem["day"] != _mem_key(now):
             _mem.update(day=_mem_key(now), calls=0, tokens=0, usd=0.0, inflight=0)
-        spent = {"calls": int(d.get("calls") or 0), "tokens": int(d.get("in") or 0) + int(d.get("out") or 0),
-                 "usd": float(d.get("usd") or 0.0), "priced": bool(d.get("priced", True))}
-        _merge_mem(spent, now)
-        st = _state(caps, spent, role)
-        if st["allowed"]:
-            _mem["inflight"] += 1
+    if fcntl is None:   # sin flock no hay reserva entre procesos: la de este proceso, como antes
+        spent = used_today(now)
+        with _lock:
+            st = _state(caps, spent, role)
+            if st["allowed"]:
+                _mem["inflight"] += 1
+                _local.res = {"id": None, "fd": None, "state": "reserved"}
         return st
+    try:
+        with config.locked("ai_usage", timeout=RESERVE_WAIT_S):
+            data = config.read_json(_path(), {}) or {}
+            live, dead = _inflight(data)
+            if dead:
+                _settle(data, dead, now)
+            spent = _spent(data, live, now)
+            st = _state(caps, spent, role)
+            if st["allowed"]:
+                where = _slot_dir()
+                held = {e["slot"] for e in live if e.get("where", where) == where}
+                fd = slot = None
+                for n in range(SLOTS):
+                    if n in held:
+                        continue
+                    fd = _try_slot(n, where)
+                    if fd is not None:
+                        slot = n
+                        break
+                if fd is None:
+                    st = _refused(caps, spent, role, "inflight")
+                else:
+                    rid = os.urandom(6).hex()
+                    data.setdefault("inflight", []).append(
+                        {"id": rid, "slot": slot, "where": where, "pid": os.getpid(), "at": round(time.time(), 3),
+                         "day": _day(now),
+                         "role": str(role or "")[:16], "model": str(model or "")[:80], "tokens": max(0, int(est_tokens)),
+                         "usd": None if est_usd is None else round(max(0.0, float(est_usd)), 6)})
+                    try:
+                        _write(data)
+                    except OSError:
+                        _free(fd)
+                        return _refused(caps, spent, role, "unaccounted")
+                    _local.res = {"id": rid, "fd": fd, "state": "reserved"}
+                    return st
+            if dead:
+                try:
+                    _write(data)
+                except OSError:
+                    pass   # se vuelven a contar en la siguiente: siguen en el fichero y su ranura sigue libre
+            return st
+    except config.LockTimeout:
+        return _refused(caps, {"calls": 0, "tokens": 0, "usd": 0.0, "priced": True}, role, "busy")
 
 
-def release(now: float | None = None) -> None:
-    """La llamada reservada terminó (bien o mal): ya no está en vuelo (si contestó, `record` ya la contó)."""
-    with _lock:
-        if _mem["day"] == _mem_key(now) and _mem["inflight"] > 0:
-            _mem["inflight"] -= 1
+def release(now: float | None = None, sent: bool = False) -> None:
+    """La llamada reservada terminó (bien o mal): ya no está en vuelo. Si contestó, `record` ya quitó su entrada y apuntó
+    lo real. Si no llegó a salir, la entrada se quita sin contarla (una caída de red no gasta el tope). Revisión L4 (M6):
+    si SALIÓ y no hubo respuesta útil (`sent`: plazo vencido esperando, conexión cortada, un 5xx), el proveedor pudo
+    cobrarla: se cuenta con lo más que podía costar, en la misma escritura que la saca de en vuelo. Si contestó pero no
+    se pudo apuntar, la entrada se queda y la siguiente reserva la cuenta por su estimación."""
+    res = getattr(_local, "res", None)
+    if res is None:
+        return
+    _local.res = None
+    if res.get("fd") is None:   # sin flock (fuera de POSIX)
+        with _lock:
+            if _mem["day"] == _mem_key(now) and _mem["inflight"] > 0:
+                _mem["inflight"] -= 1
+        return
+    try:
+        if res.get("state") == "reserved":
+            try:
+                with config.locked("ai_usage", timeout=RESERVE_WAIT_S):
+                    data = config.read_json(_path(), {}) or {}
+                    mine = [e for e in data.get("inflight") or [] if isinstance(e, dict) and e.get("id") == res["id"]]
+                    if sent and mine:
+                        _settle(data, mine, now)
+                        d = data["days"].get(mine[0].get("day")) or data["days"].get(_day(now)) or {}
+                        d["unrecorded"] = max(0, int(d.get("unrecorded") or 0) - 1)
+                        d["unanswered"] = int(d.get("unanswered") or 0) + 1
+                    data["inflight"] = [e for e in data.get("inflight") or []
+                                        if not (isinstance(e, dict) and e.get("id") == res["id"])]
+                    _write(data)
+            except (OSError, config.LockTimeout):
+                pass   # se queda: al soltar la ranura, la siguiente reserva la cuenta (por arriba)
+    finally:
+        _free(res["fd"])
 
 
 def over_hard_budget(cfg: dict | None, role: str | None = None, now: float | None = None) -> bool:
@@ -274,6 +512,13 @@ def hard_text(st: dict) -> str:
     reserva de lo crítico o ya no, y qué ajuste lo sube (revisor de operación)."""
     from arx.i18n import tr
     dim, used, cap = st.get("dim"), st.get("used"), st.get("cap")
+    if dim == "inflight":   # L4-2: lo que no sale ahora por no poder apuntarse, no por el tope del día
+        return tr("too many AI queries are in flight at once ({n}); this one did not go out", n=SLOTS)
+    if dim == "busy":
+        return tr("the AI spending account is locked by another Arx process; this query did not go out")
+    if dim == "unaccounted":
+        return tr("this AI query could not be written to the spending account (is the disk full?), so it did not go "
+                  "out: every query is counted before it leaves")
     shown = {"usd": lambda v: f"{money(v)} USD", "tokens": lambda v: tr("{n} tokens", n=number(v)),
              "calls": lambda v: tr("{n} queries", n=number(v))}.get(dim, str)
     hint = _HINT.get(dim, "ai.daily_usd")

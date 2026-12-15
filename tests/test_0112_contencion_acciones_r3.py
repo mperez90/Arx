@@ -139,6 +139,15 @@ class ZombieLeader(Isolated):
 
 # ── 2 · S-B: un enlace duro ya no deja vivo lo que no cabe ──────────────────────────────────────────────────────
 class HardLinks(Isolated):
+    # 0.1.2 · límites (L4-6): donde se puede, lo que no cabe en el vault ahora se MUEVE sin copiar (mismo sistema de
+    # ficheros); estas pruebas son de lo que queda cuando no se puede (otro sistema de ficheros sin reflink, una raíz
+    # de montaje que escribe otro): la neutralización en su sitio. Lo movido: test_0112_lim_varios_vault.
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(response, "_move_without_copy", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+
 
     def test_an_account_file_with_a_hard_link_is_neutralized_and_this_name_removed_and_restore_brings_it_back(self):
         import stat
@@ -172,6 +181,15 @@ class HardLinks(Isolated):
 
 # ── 3 · O-N1: la persistencia de root con el vault lleno ─────────────────────────────────────────────────────────
 class RootPersistence(Isolated):
+    # 0.1.2 · límites (L4-6): donde se puede, lo que no cabe en el vault ahora se MUEVE sin copiar (mismo sistema de
+    # ficheros); estas pruebas son de lo que queda cuando no se puede (otro sistema de ficheros sin reflink, una raíz
+    # de montaje que escribe otro): la neutralización en su sitio. Lo movido: test_0112_lim_varios_vault.
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(response, "_move_without_copy", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+
 
     def test_small_persistence_is_always_copied_even_with_the_vault_full(self):
         self.cfg(quota_mb=64)
@@ -383,6 +401,15 @@ class HoldAreaBySystemd(Isolated):
 
 # ── 8 · O-N6: las capacidades de fichero vuelven con él ─────────────────────────────────────────────────────────
 class FileCaps(Isolated):
+    # 0.1.2 · límites (L4-6): donde se puede, lo que no cabe en el vault ahora se MUEVE sin copiar (mismo sistema de
+    # ficheros); estas pruebas son de lo que queda cuando no se puede (otro sistema de ficheros sin reflink, una raíz
+    # de montaje que escribe otro): la neutralización en su sitio. Lo movido: test_0112_lim_varios_vault.
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(response, "_move_without_copy", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+
 
     def test_neutralizing_keeps_its_capabilities_and_restore_puts_them_back(self):
         import base64

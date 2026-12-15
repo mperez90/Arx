@@ -118,11 +118,14 @@ ProtectClock=true
 # What ProtectKernelTunables=true does, minus /proc/kallsyms and /proc/kcore, which systemd would hide and the rootkit
 # checks read (BPF helpers by address, the kernel's own code): the same tunables read-only, cgroups and SELinux writable,
 # the one switch of «only signed kernel modules» (it can only be turned on until the next boot) and SYN cookies (turned
-# on when a SYN flood meets them off).
+# on when a SYN flood meets them off). The IPv4 directory, not the file: with SELinux enforcing (Fedora 44) systemd may
+# not bind-mount over a single sysctl file and the unit would not start at all (226/NAMESPACE). And fusectl: aborting the
+# FUSE connection of an account that left Arx waiting (/sys/fs/fuse/connections/N/abort) is a write; with /sys read-only
+# it failed inside the service (review L4, N2).
 ReadOnlyPaths=-/proc/acpi -/proc/apm -/proc/asound -/proc/bus -/proc/fs -/proc/irq -/proc/latency_stats -/proc/mtrr
 ReadOnlyPaths=-/proc/scsi /proc/sys /proc/sysrq-trigger -/proc/timer_stats /sys
-ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux -/sys/module/module/parameters/sig_enforce
-ReadWritePaths=-/proc/sys/net/ipv4/tcp_syncookies
+ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux -/sys/module/module/parameters/sig_enforce -/sys/fs/fuse/connections
+ReadWritePaths=-/proc/sys/net/ipv4
 RestrictSUIDSGID=true
 LockPersonality=true
 
@@ -789,6 +792,12 @@ def stopped(env=None, notify_send=None) -> int:
     """ExecStopPost: Arx se ha parado. Fuera de su desinstalación o de un apagado, se avisa fuera del host."""
     import socket
     env = os.environ if env is None else env
+    try:   # 0.1.2 · lim-red (revisión, ronda 2): lo que una prueba de Landlock cortada dejó en la auditoría del núcleo
+        from arx.modules import auditnl, landlock
+        auditnl.remove_key(landlock.TRIAL_KEY)
+        auditnl.restore_held()
+    except Exception:  # noqa: BLE001 - la parada sigue aunque esto falle
+        pass
     try:  # Prometheus: el último fichero diría arx_up 1 mientras Arx está parado
         from arx.export import prom
         prom.mark_down()
@@ -873,6 +882,12 @@ def uninstall() -> int:
                  "off), then uninstall."))
         return UNINSTALL_PROTECTED
     selfprotect.remove_dropin()
+    try:   # 0.1.2 · lim-red (revisión #7): ninguna regla de auditoría temporal de una prueba de Landlock interrumpida
+        from arx.modules import auditnl, landlock
+        auditnl.remove_key(landlock.TRIAL_KEY)
+        auditnl.restore_held()
+    except Exception:  # noqa: BLE001
+        pass
     try:  # la parada que viene es la de su propia desinstalación: no es un ataque
         os.makedirs(os.path.dirname(PLANNED_STOP), exist_ok=True)
         Path(PLANNED_STOP).touch()

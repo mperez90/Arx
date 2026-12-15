@@ -134,6 +134,82 @@ MAX_FIRST_PER_UID = MAX_PER_UID
 FIRST_KEEP_S = 7 * 24 * 3600     # sin usarlo en una semana, ya no es «lo de siempre» de la cuenta
 
 
+# 0.1.2 · lim-red (L2-8): la memoria de «cuenta → destino» (de cuándo es cada destino para cada cuenta: lo que separa el
+# canal de un atacante de lo que la aplicación ya usaba) se perdía al reiniciar Arx. Se guarda en disco, acotada (las
+# cuentas y destinos usados más recientemente) y validada al recargar.
+SAVE_UIDS, SAVE_RECENT, SAVE_FIRST = 64, 64, 128
+
+
+def _memory_path():
+    from arx import config
+    return config.state_dir() / "netnew.json"
+
+
+def save_memory(now: float | None = None) -> bool:
+    from arx import config
+    now = time.time() if now is None else now
+    with _recent_lock:
+        recent = {str(u): [[d, p, round(t, 1)] for (d, p), t in list(per.items())[-SAVE_RECENT:]
+                           if now - t <= KEEP_S]
+                  for u, per in list(_recent.items())[-SAVE_UIDS:]}
+        first = {str(u): [[d, p, round(h[0], 1), round(h[1], 1)] for (d, p), h in list(per.items())[-SAVE_FIRST:]
+                          if now - h[1] < FIRST_KEEP_S]
+                 for u, per in list(_first.items())[-SAVE_UIDS:]}
+    ok = config.write_json(_memory_path(), {"v": 1, "at": now, "recent": recent, "first": first}, soft=True)
+    return ok is not False
+
+
+def _valid(daddr, port) -> bool:
+    import ipaddress
+    try:
+        ipaddress.ip_address(daddr)
+    except (TypeError, ValueError):
+        return False
+    return type(port) is int and 0 < port < 65536
+
+
+def load_memory(now: float | None = None) -> int:
+    from arx import config
+    now = time.time() if now is None else now
+    data = config.read_json(_memory_path(), {}) or {}
+    if not isinstance(data, dict):
+        return 0
+    n = 0
+    with _recent_lock:
+        for u, rows in (data.get("first") or {}).items() if isinstance(data.get("first"), dict) else ():
+            if not str(u).isdigit() or not isinstance(rows, list):
+                continue
+            per = _first.setdefault(int(u), OrderedDict())
+            for row in rows[:SAVE_FIRST]:
+                if not (isinstance(row, list) and len(row) == 4 and _valid(row[0], row[1])):
+                    continue
+                try:
+                    t0, t1 = float(row[2]), float(row[3])
+                except (TypeError, ValueError):
+                    continue
+                if 0 < t0 <= t1 <= now + 60 and now - t1 < FIRST_KEEP_S and (row[0], row[1]) not in per:
+                    per[(row[0], row[1])] = [t0, t1]
+                    n += 1
+        for u, rows in (data.get("recent") or {}).items() if isinstance(data.get("recent"), dict) else ():
+            if not str(u).isdigit() or not isinstance(rows, list):
+                continue
+            per = _recent.setdefault(int(u), OrderedDict())
+            for row in rows[:SAVE_RECENT]:
+                if not (isinstance(row, list) and len(row) == 3 and _valid(row[0], row[1])):
+                    continue
+                try:
+                    t = float(row[2])
+                except (TypeError, ValueError):
+                    continue
+                if 0 < t <= now + 60 and now - t <= KEEP_S and (row[0], row[1]) not in per:
+                    per[(row[0], row[1])] = t
+                    n += 1
+        for m in (_recent, _first):
+            for u in [u for u, per in m.items() if not per]:
+                m.pop(u, None)
+    return n
+
+
 def first_seen(uid: int, daddr: str, port: int, now: float | None = None) -> float | None:
     now = time.time() if now is None else now
     with _recent_lock:

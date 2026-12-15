@@ -16,6 +16,12 @@ REGULAR sin abrir de verdad nada más: primero O_PATH (no llama al driver ni esp
 mismo dev/ino que esperaba quien llama) y solo entonces se reabre ese mismo inodo por /proc/self/fd/N. En kernels
 ≥ 5.6 la resolución la hace `openat2` con RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS|RESOLVE_BENEATH (todo el camino en el
 núcleo, de una vez); donde no existe (o un seccomp la niega) se degrada al recorrido de `open_parent`.
+
+0.1.2 · límites (L4-7): una ruta que pasa por un FUSE de un usuario (con `user_allow_other`) no se recorre ni se abre:
+detrás de cada búsqueda de nombre hay un demonio del usuario que puede no contestar nunca (el hilo de Arx se queda dentro
+para siempre) o inventarse lo que quiera. Se mira antes de tocar nada (`fusefence.risky`, por la tabla de montajes) y,
+para lo que llega por un enlace mágico de /proc, por el montaje del descriptor O_PATH (`fusefence.fd_risky`) antes de
+su `fstat`.
 """
 from __future__ import annotations
 
@@ -34,7 +40,7 @@ NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 def open_parent(path: str) -> tuple[int, str] | None:
     """(fd del directorio padre, nombre final) de una ruta absoluta, o None si pasa por un enlace que no es de fiar,
     por algo que no es un directorio, o no existe. El que llama cierra el fd."""
-    if not isinstance(path, str) or not path.startswith("/"):
+    if not isinstance(path, str) or not path.startswith("/") or _fuse_risky(path):
         return None
     parts = [p for p in path.split("/") if p]
     if not parts or any(p in (".", "..") for p in parts):
@@ -65,7 +71,7 @@ def open_parent(path: str) -> tuple[int, str] | None:
             links += 1
             base = "/" + "/".join(parts[:i])
             parts = [p for p in os.path.normpath(os.path.join(base, target)).split("/") if p] + parts[i + 1:]
-            if not parts or any(p in (".", "..") for p in parts):
+            if not parts or any(p in (".", "..") for p in parts) or _fuse_risky("/" + "/".join(parts)):
                 os.close(fd)
                 return None
             os.close(fd)
@@ -352,8 +358,19 @@ def _path_fd(dirfd: int, rel: str, beneath: bool):
         return None
 
 
+def _fuse_risky(path: str) -> bool:
+    """L4-7: ¿pasa por un FUSE de un usuario (o por uno que ya dejó colgado a Arx)? Sin tocar la ruta."""
+    from arx.modules import fusefence
+    return fusefence.risky(path) is not None
+
+
+def _fd_fuse_risky(fd: int, pid: int | None = None) -> bool:
+    from arx.modules import fusefence
+    return fusefence.fd_risky(fd, pid)
+
+
 def _parts(path: str) -> list[str] | None:
-    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path or _fuse_risky(path):
         return None
     parts = [p for p in path.split("/") if p]
     return parts if parts and not any(p in (".", "..") for p in parts) else None
@@ -436,6 +453,10 @@ def _last_fd(path: str, parts: list[str], beneath: str | None, strict: bool):
         # lo que se observa (la integridad de un ~/.bashrc): los directorios, como los resuelve el núcleo (un ~/.config
         # que es un enlace del propio usuario sigue siendo su configuración); el último tramo, nunca
         parent = "/" + "/".join(parts[:-1])
+        if _untrusted_fuse_present():
+            parent = _resolve_dirs_safely(parent)   # L4-7: un enlace del usuario hacia su FUSE no se cruza
+            if parent is None:
+                return None
         try:
             dfd = os.open(parent, _DIR | CLOEXEC)
         except OSError:
@@ -465,6 +486,46 @@ def _last_fd(path: str, parts: list[str], beneath: str | None, strict: bool):
         return None
     finally:
         os.close(dfd)
+
+
+def _untrusted_fuse_present() -> bool:
+    from arx.modules import fusefence
+    return bool(fusefence.untrusted_mounts())
+
+
+def _resolve_dirs_safely(path: str) -> str | None:
+    """La ruta real de un directorio siguiendo los enlaces a mano y mirando, ANTES de tocar cada tramo, que no esté en
+    un FUSE que no es de fiar (L4-7): `os.open` los seguiría en el núcleo y un `~/.config` del usuario que apunta a su
+    FUSE haría entrar a root (y quedarse esperando). Sin `realpath`, que hace lstat del propio punto de montaje."""
+    parts, done, links = [p for p in path.split("/") if p], "", 0
+    while parts:
+        name = parts.pop(0)
+        if name in ("", "."):
+            continue
+        if name == "..":
+            done = os.path.dirname(done) if done else ""
+            continue
+        cand = f"{done}/{name}"
+        if _fuse_risky(cand):
+            return None
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            links += 1
+            if links > MAX_LINKS:
+                return None
+            try:
+                target = os.readlink(cand)
+            except OSError:
+                return None
+            parts = [p for p in target.split("/") if p] + parts
+            if target.startswith("/"):
+                done = ""
+            continue
+        done = cand
+    return done or "/"
 
 
 def _proc_fd_reopen(pfd: int) -> int | None:
@@ -530,11 +591,14 @@ def open_regular(path: str, expect: tuple[int, int] | None = None, beneath: str 
     return _reopen_checked(pfd, expect)
 
 
-def _reopen_checked(pfd: int, expect: tuple[int, int] | None = None) -> tuple[int, os.stat_result] | None:
+def _reopen_checked(pfd: int, expect: tuple[int, int] | None = None,
+                    pid: int | None = None) -> tuple[int, os.stat_result] | None:
     """De un O_PATH a un descriptor de lectura del MISMO inodo (por /proc/self/fd: el enlace mágico apunta a él, no a la
     ruta), solo si es un fichero regular de un sistema de ficheros de verdad y, si se da, el inodo esperado. Cierra
     `pfd`."""
     try:
+        if _fd_fuse_risky(pfd, pid):   # L4-7: antes del fstat, que en un FUSE ya es una petición a su demonio
+            return None
         pst = os.fstat(pfd)
         if not stat.S_ISREG(pst.st_mode) or virtual_fd(pfd) \
                 or (expect is not None and (pst.st_dev, pst.st_ino) != tuple(expect)):
@@ -582,7 +646,8 @@ def open_source(source: str) -> tuple[int, os.stat_result] | None:
         pfd = os.open(source, O_PATH | CLOEXEC)
     except OSError:
         return None
-    return _reopen_checked(pfd)
+    m = re.fullmatch(r"/proc/(\d+)/exe", source)
+    return _reopen_checked(pfd, pid=int(m.group(1)) if m else None)
 
 
 # Revisión de la pista (TOCTOU/kernel, punto 4): un fichero de /proc o /sys es «regular» para fstat, pero leerlo tiene
@@ -776,6 +841,79 @@ def rename_back(hidden: str, path: str, expect: tuple[int, int]) -> bool:
         os.close(dfd)
 
 
+_RENAME_NOREPLACE = 1
+_libc = {"h": None}
+
+
+def rename_noreplace(src_dirfd: int, src_name: str, dst_dirfd: int, dst_name: str) -> None:
+    """Revisión L4 (B2): un `rename` que NUNCA pisa lo que haya en el destino (renameat2 con RENAME_NOREPLACE; sin él,
+    link + unlink, que tampoco pisa). Lanza OSError (EEXIST si ya hay algo; EXDEV entre montajes)."""
+    import ctypes
+    import ctypes.util
+    if sys.platform.startswith("linux"):
+        if _libc["h"] is None:
+            _libc["h"] = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
+        fn = getattr(_libc["h"], "renameat2", None)
+        if fn is not None:
+            if fn(src_dirfd, os.fsencode(src_name), dst_dirfd, os.fsencode(dst_name), _RENAME_NOREPLACE) == 0:
+                return
+            err = ctypes.get_errno()
+            if err not in (errno.ENOSYS, errno.EINVAL):
+                raise OSError(err, os.strerror(err))
+    os.link(src_name, dst_name, src_dir_fd=src_dirfd, dst_dir_fd=dst_dirfd, follow_symlinks=False)
+    os.unlink(src_name, dir_fd=src_dirfd)
+
+
+def move_out(path: str, expect: tuple[int, int], dst_dirfd: int, dst_name: str) -> str:
+    """Mueve el nombre `path` (sin enlaces de usuario por el camino) a `dst_dirfd/dst_name`, solo si es el inodo
+    `expect`, con un `rename` (mismo montaje: sin copiar nada). «ok», «xdev» (otro montaje: hay que probar otra cosa) o
+    «fail». Si entre mirar y mover alguien cambió el nombre por otro inodo, lo movido vuelve a su sitio y es «fail»
+    (0.1.2 · límites, L4-6)."""
+    hit = open_parent(path)
+    if hit is None:
+        return "fail"
+    dfd, name = hit
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != tuple(expect):
+            return "fail"
+        try:
+            rename_noreplace(dfd, name, dst_dirfd, dst_name)
+        except OSError as e:
+            return "xdev" if e.errno == errno.EXDEV else "fail"
+        got = os.stat(dst_name, dir_fd=dst_dirfd, follow_symlinks=False)
+        if (got.st_dev, got.st_ino) != tuple(expect):   # se cambió en la carrera: lo de otro vuelve a su sitio
+            try:
+                os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                os.rename(dst_name, name, src_dir_fd=dst_dirfd, dst_dir_fd=dfd)
+            return "fail"
+        return "ok"
+    except OSError:
+        return "fail"
+    finally:
+        os.close(dfd)
+
+
+def move_back(src_dirfd: int, src_name: str, path: str, expect: tuple[int, int]) -> bool:
+    """Devuelve a `path` lo que `move_out` apartó: si `path` no existe (nunca se pisa) y lo apartado sigue siendo ese
+    inodo; el camino de `path`, sin enlaces de usuario."""
+    hit = open_parent(path)
+    if hit is None:
+        return False
+    dfd, name = hit
+    try:
+        st = os.stat(src_name, dir_fd=src_dirfd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        rename_noreplace(src_dirfd, src_name, dfd, name)   # si alguien ocupó ese nombre, EEXIST: no se pisa
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(dfd)
+
+
 def link_existing(src: str, dst: str, expect: tuple[int, int]) -> bool:
     """Un nombre nuevo `dst` para el inodo que hoy es `src`, solo si `src` sigue siendo ese inodo `expect` y `dst` no
     existe; los dos sin enlaces de usuario por el camino. Lo que devuelve a su sitio un nombre que Arx quitó."""
@@ -862,7 +1000,7 @@ def open_in_root(rootdir: str, path: str) -> tuple[int, os.stat_result] | None:
     esa raíz y nunca en la del host; sin openat2, no se sigue ningún enlace. Último tramo y fichero, como
     `open_regular`."""
     parts = _parts(path)
-    if parts is None or not O_PATH:
+    if parts is None or not O_PATH or _foreign_fuse(rootdir, path):
         return None
     try:
         rfd = os.open(rootdir, O_PATH | _DIR | CLOEXEC)   # el enlace mágico de /proc/<pid>/root sí se sigue
@@ -890,6 +1028,23 @@ def open_in_root(rootdir: str, path: str) -> tuple[int, os.stat_result] | None:
         return _reopen_checked(pfd)
     finally:
         os.close(rfd)
+
+
+def _foreign_fuse(rootdir: str, path: str) -> bool:
+    """L4-7: ¿pasa `path`, visto desde la raíz de otro proceso, por un FUSE de SU espacio de montajes? (fuse-overlayfs
+    de un contenedor sin root, un FUSE montado dentro de un espacio de usuario: el demonio es de esa cuenta.)"""
+    import re
+    from arx.modules import fusefence
+    m = re.fullmatch(r"/proc/(\d+)/root/?", rootdir or "")
+    if not m:
+        return False
+    try:
+        with open(f"/proc/{m.group(1)}/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+            mounts = fusefence.parse(f.read(4 << 20))
+    except OSError:
+        return False
+    norm = os.path.normpath("/" + path.lstrip("/"))
+    return any(fusefence.is_fuse(x) and fusefence._under(norm, x["point"]) for x in mounts)
 
 
 def read_fd(fd: int, limit: int) -> bytes:
