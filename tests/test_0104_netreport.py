@@ -32,7 +32,7 @@ class Share(unittest.TestCase):
              "revert": {"tool": "nft_c2", "ip": "195.24.237.240", "port": 80}, "expires_at": None},
             {"fp": "orbbbbbbbb", "kind": "auth_bruteforce", "decision": "pending", "group": "intrusion:test",
              "origin_of": "test", "detail": "origen", "applied_at": "2026-12-10T00:29:27+00:00",
-             "revert": {"tool": "nft_ip", "ip": "10.20.0.15"}, "expires_at": None}])
+             "revert": {"tool": "nft_ip", "ip": "10.0.0.15"}, "expires_at": None}])
 
     def test_share_makes_permanent_and_hands_it_to_the_network_without_anything_of_the_server(self):
         from unittest import mock
@@ -46,7 +46,7 @@ class Share(unittest.TestCase):
         self.assertEqual(set(box), {"195.24.237.240"})          # la IP privada no se informa
         rep = netreport.build(response._load_blocks()[0])
         text = json.dumps(rep)
-        for leak in ("test", "intrusión", "HTV", "/var", "10.20.0.15"):
+        for leak in ("test", "intrusión", "/var", "10.0.0.15"):
             self.assertNotIn(leak, text)
         self.assertEqual(rep["reason"], "confirmed_intrusion_c2")
 

@@ -58,7 +58,7 @@ from arx.modules import admins, procid, procsig, recon, selfnet
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
-# B104 (señuelo HTV-FS01, 2026-12-13): el plazo nativo de nftables se contaba desde el `nft add` y el de Arx desde el
+# B104 (en pruebas, 2026-12-13): el plazo nativo de nftables se contaba desde el `nft add` y el de Arx desde el
 # `register_block` de después: el kernel soltaba el elemento unos segundos ANTES que Arx, y un barrido que caía en ese
 # hueco lo daba por borrado («el firewall se vació», alto, falso), lo reponía 1 min y Arx lo expiraba a continuación.
 # Quien levanta cada bloqueo a su hora es Arx (expire_blocks); el plazo del kernel es la red de seguridad por si Arx
@@ -74,11 +74,11 @@ KERNEL_GRACE_S = 120
 # hasta Linux 6.12). Para Arx sigue sin plazo: lo levanta una persona.
 LONG_NATIVE_MIN = 7 * 24 * 60
 RENEW_AFTER_MIN = 24 * 60      # se renueva cuando ha pasado un día: siempre quedan ≥ 6 días por delante
-# B105 (señuelo HTV-FS01, 2026-12-13): tres atacantes probaban 2-3 contraseñas por conexión cada 45-90 min durante un
+# B105 (en pruebas, 2026-12-13): tres atacantes probaban 2-3 contraseñas por conexión cada 45-90 min durante un
 # día entero y nunca llegaron a 6 fallos en 10 min. A quien ataca despacio, un bloqueo de 60 min no le hace nada: vuelve
 # a los 88 y ni lo nota. El primer bloqueo de un origen lento dura SLOW_TTL_MIN; después, la escalera de reincidencia.
 SLOW_TTL_MIN = 360
-# Reincidencia de un origen de red (señuelo HTV-FS01, 2026-12-10: 176.53.159.197 y .198 volvían cada 2 h y, al caducar
+# Reincidencia de un origen de red (servidor de pruebas, 2026-12-10: dos IP vecinas volvían cada 2 h y, al caducar
 # su bloqueo, quedaban como Tier 2 pendiente SIN bloqueo; 29 pendientes, inacción). Quien vuelve se bloquea otra vez y
 # más tiempo, sin preguntar: 1 h, 6 h, 24 h, 7 días. Techo de 7 días: una IP cambia de manos. Se cuenta por IP (la
 # huella de un aviso de fuerza bruta cambia con el número de fallos), y se olvida a los 30 días sin volver.
@@ -89,8 +89,8 @@ NET_ORIGIN_KINDS = frozenset({"port_scan", "auth_bruteforce", "intel_ip", "crede
 ESCALATE_KINDS = frozenset({"auth_bruteforce", "intel_ip", "credential_guessed"})
 REPEAT_TTL_MIN = (60, 360, 1440, 10080)
 REPEAT_MEMORY_S = 30 * 24 * 3600
-# Una red que ataca desde varias direcciones a la vez (la del bot de B83: 77.239.124.75, .77, .217, .220; o
-# 176.53.159.197 y .198): con NET_AGG_MIN direcciones distintas bloqueadas en 24 h, se bloquea su /24 (/64 en IPv6),
+# Una red que ataca desde varias direcciones a la vez (la del bot de B83: cuatro direcciones de una /24;
+# o dos vecinas que vuelven): con NET_AGG_MIN direcciones distintas bloqueadas en 24 h, se bloquea su /24 (/64 en IPv6),
 # 24 h la primera vez y 7 días después. Nunca una red con una dirección del host, del operador, fuera de límites o desde
 # la que alguien entró con éxito y la base lo conoce; nunca una red privada.
 NET_AGG_MIN = 3
@@ -1513,9 +1513,9 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
                 pass
 
 
-# Señuelo HTV-FS01 (8 de diciembre, ataque real): un bot entró por SSH con una contraseña débil, dejó su programa en
+# En pruebas (8 de diciembre, ataque real): un bot entró por SSH con una contraseña débil, dejó su programa en
 # /var/tmp/.update-logs y persistencia en cron. Arx lo suspendió a los 38 s; a los 60 min la suspensión caducó, Arx
-# escaló a «decide tú» y, sin nadie que decidiera, el bot volvió a correr 19 h. Lo que se suspende con señales claras
+# escaló a «decide tú» y, sin nadie que decidiera, el bot volvió a correr. Lo que se suspende con señales claras
 # de daño no se reanuda solo: queda retenido hasta que una persona decida (`arx undo` lo suelta; `arx authorize`, lo
 # termina y guarda su programa). Un proceso parado no gasta nada, y mientras exista, el `pgrep` de su persistencia lo
 # da por vivo y no lanza otro.
@@ -2743,7 +2743,7 @@ def _apply_revert(revert) -> str | None:
 
 
 # Lo que Arx escribe en los ficheros de identidad al contener o al deshacer (usermod, restaurar /etc/shadow del vault)
-# también lo ve auditd: salía como cuatro «auditd · identity» altos tras cada cuenta contenida (lab B2, Hetzner). Cada
+# también lo ve auditd: salía como cuatro «auditd · identity» altos tras cada cuenta contenida (lab B2). Cada
 # escritura propia se anota antes (quién: el pid de Arx que lanza la herramienta, o que escribe él mismo) y el lector de
 # auditd la reconoce por su ppid/pid, su programa y su hora. Nadie fuera de Arx puede tener a Arx de padre.
 OWN_WRITES = "own-identity-writes.json"
@@ -3135,8 +3135,8 @@ _C2_USER = re.compile(r"\b(?:on|en) ([a-z_][a-z0-9_.-]{0,31}\$?): [0-9a-fA-F.:\[
 
 def upgrade_blocks(now=None) -> dict:
     """Lo que una versión anterior dejó registrado con otras reglas, a las de ahora (una vez por arranque):
-    · el C2 de una intrusión confirmada que rc5/rc6 cortaron 7 días pasa a sin plazo, esperando tu decisión (señuelo
-      HTV-FS01: 195.24.237.240 caducaba el 17-dic y el bot volvería a llamar);
+    · el C2 de una intrusión confirmada que rc5/rc6 cortaron 7 días pasa a sin plazo, esperando tu decisión (en
+      pruebas: el corte de su C2 caducaba el 17-dic y el bot volvería a llamar);
     · el origen de una intrusión cuya cuenta sigue bloqueada, igual;
     · los Tier 2 pendientes de orígenes de red («reapareció tras caducar el bloqueo») se retiran: ahora quien vuelve se
       bloquea solo y más tiempo, así que esperar tu palabra ya no tiene sentido.
@@ -5446,7 +5446,7 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     except KeyError:
         return False, tr("account '{user}' no longer exists: nothing to lock", user=user)
     # Una cuenta de sistema sin shell de entrada no se bloquea (nadie entra con ella y bloquearla tumbaría su servicio).
-    # Con shell y contraseña SÍ es una puerta (señuelo HTV-FS01: `backup`, uid 34, /bin/bash, contraseña adivinada
+    # Con shell y contraseña SÍ es una puerta (servidor de pruebas: `backup`, uid 34, /bin/bash, contraseña adivinada
     # desde dentro): se cierra su contraseña y, si tiene llaves, también la cuenta; sus servicios y su cron siguen.
     system = 0 < uid < 1000
     if user == "root" or (uid == 0 and not allow_uid0) or (system and not _login_shell(user)):
@@ -10886,8 +10886,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 and (entry.get("blocked_before") or repeat_ttl((finding.get("target") or {})["ip"], now) > DEFAULT_TTL_MIN) \
                 and not breaker_tripped(now, finding.get("sev"), finding):
             # Quien vuelve (con la misma huella tras caducar su bloqueo, o con otra: la de la fuerza bruta cambia con
-            # el número de fallos) se bloquea otra vez y más tiempo, sin preguntar: es el mismo ataque (señuelo
-            # HTV-FS01, 2026-12-10). Antes quedaba como Tier 2 pendiente y sin bloqueo.
+            # el número de fallos) se bloquea otra vez y más tiempo, sin preguntar: es el mismo ataque (servidor
+            # de pruebas, 2026-12-10). Antes quedaba como Tier 2 pendiente y sin bloqueo.
             ttl = repeat_ttl((finding.get("target") or {})["ip"], now) if finding.get("kind") in ESCALATE_KINDS \
                 else DEFAULT_TTL_MIN
             with config.released():   # 04-M2
@@ -10909,7 +10909,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                             "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {status}"
         elif tier == 1 and entry.get("blocked_before") and enforce and _hold_worthy(finding, {"tool": "sigstop"}) \
                 and not breaker_tripped(now, finding.get("sev"), finding):
-            # Volvió tras caducar su bloqueo y sigue con señales claras de daño (señuelo HTV-FS01: el bot corrió 19 h
+            # Volvió tras caducar su bloqueo y sigue con señales claras de daño (en pruebas, el bot siguió
             # así). Con la retención no hay bucle de bloquear y soltar: se suspende otra vez y queda retenido hasta que
             # decidas; la decisión de terminarlo queda pendiente. También lo que se escapó con una versión anterior.
             pid = _add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",

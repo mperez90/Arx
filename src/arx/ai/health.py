@@ -1,6 +1,6 @@
 """Arx · ai.health: si el proveedor del modelo contesta (B106, 0.1.1.1).
 
-Señuelo HTV-FS01, 12-dic: Moonshot suspendió la cuenta por falta de saldo a las 16:34 UTC. Desde entonces cada caza,
+Servidor de pruebas, 12-dic: Moonshot suspendió la cuenta por falta de saldo a las 16:34 UTC. Desde entonces cada caza,
 cada veredicto y cada pendiente fallaban con un 429, y `arx doctor` seguía diciendo «✓ model»: solo miraba la
 configuración y el presupuesto, no lo que el proveedor contestaba. La IA del servidor llevó 36 horas parada sin que
 ningún indicador lo dijera.

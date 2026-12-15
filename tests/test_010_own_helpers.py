@@ -1,4 +1,4 @@
-"""v0.1.0 · B82 (señuelo HTV-FS01, 2026-12-07): tras sellar, el `journalctl -f` que lanza el propio Arx salía como
+"""v0.1.0 · B82 (servidor de pruebas, 2026-12-07): tras sellar, el `journalctl -f` que lanza el propio Arx salía como
 «nuevo en executables» (low, T0), porque mientras se aprendía no había guardián que lo lanzara. Un ejecutable nuevo
 que solo corre dentro de Arx (su pid o su cgroup) no es del sistema vigilado; uno que corre también fuera sí avisa.
 Corre con:  python -m unittest discover -s tests

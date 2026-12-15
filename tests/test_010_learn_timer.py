@@ -1,4 +1,4 @@
-"""v0.1.0 · W0 · B80 y B81, encontrados al montar el señuelo HTV-FS01 (2026-12-06).
+"""v0.1.0 · W0 · B80 y B81, encontrados al montar un servidor de pruebas (2026-12-06).
 
 B80: `learn --auto` → `learn --cancel` → `learn --auto` en el mismo arranque dejaba `arx-learn.timer` sin próxima
 ejecución (OnBootSec ya vencido y OnUnitActiveSec sin activación de referencia): el aprendizaje se paraba en silencio.

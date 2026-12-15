@@ -1,4 +1,4 @@
-"""v0.1.1.1 · actualización de seguridad: B104, B105 y B106 (señuelo HTV-FS01, 2026-12-13).
+"""v0.1.1.1 · actualización de seguridad: B104, B105 y B106 (servidor de pruebas, 2026-12-13).
 
 B104: el plazo nativo de nftables vencía unos segundos antes que el de Arx y un barrido en ese hueco daba el bloqueo
 por borrado («el firewall se vació», alto, falso). Ahora el kernel va un minuto por detrás, lo que está a punto de
@@ -219,7 +219,7 @@ class SlowBruteForceTests(unittest.TestCase):
             self.assertEqual(self._read(T0 + i * 45 * 60), [])
 
     def test_too_many_connections_without_logging_in(self):
-        """193.46.255.86: siempre `admin`, que aquí no existe pero es un solo nombre; 16 conexiones en 19 h."""
+        """Un origen real: siempre `admin`, que aquí no existe pero es un solo nombre; 16 conexiones en un día."""
         found, at = [], []
         for i in range(10):
             self._connection("admin", 2, invalid=True)

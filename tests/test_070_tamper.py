@@ -1,4 +1,4 @@
-"""A4 (ATT&CK en Hetzner): lo que un intruso apaga para que no le estorbe ni le vean. El cortafuegos del host vaciado
+"""A4 (ATT&CK): lo que un intruso apaga para que no le estorbe ni le vean. El cortafuegos del host vaciado
 (`iptables -F`), los sysctl del núcleo debilitados (`sysctl -w kernel.randomize_va_space=0`), los registros clave
 borrados (`rm -rf /var/log/messages`), la auditoría del núcleo apagada (`auditctl -e 0`) y SELinux endurecido después
 del sellado (que entonces no avisaba de `setenforce 0`)."""
