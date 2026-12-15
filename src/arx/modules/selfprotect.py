@@ -272,6 +272,7 @@ _main_cache: dict = {}         # unidad → (pid, comienzo en ticks, cuándo se 
 _forged: dict = {}             # unidad → el pid que systemd da y no es Arx (N1)
 _ambiguous: dict = {}          # unidad → los candidatos, cuando hay más de uno (verificación final N1)
 _unresolved: dict = {}         # unidad → cuándo se miró sin encontrar a nadie (para no recorrer /proc en cada pregunta)
+_doubt: dict = {}              # unidad → por qué hay duda: "many" (dos o más) o "early" (uno nacido antes del lanzamiento)
 _ROLE_ARGS = {"arx.service": ("guard",), "arx-gate.service": ("gate", "run")}
 MAIN_RECHECK_S = 10.0          # cada cuánto, con el MainPID ya aceptado, se mira si systemd dice otro
 UNRESOLVED_RECHECK_S = 1.5     # sin nadie (unidad parada, o rearrancando), cada cuánto se vuelve a buscar
@@ -325,12 +326,19 @@ def _quiet_env() -> dict:
 # El gate contesta a fanotify desde su hilo principal, y ese hilo preguntaba a systemd con `systemctl show` (quién es el
 # guardián, en qué estado está cada unidad): un hijo que espera a un permiso que solo puede dar quien espera al hijo.
 # Ahora: (1) a systemd se le pregunta por su socket privado de D-Bus (arx.sdbus), sin procesos hijos; y (2) en el gate,
-# un hilo propio (arx-gate-units) trae cada UNIT_CACHE_S lo de las dos unidades y el resto del gate lo lee de esa
-# caché, sin esperar a nadie. Fuera del gate (la CLI, el guardián) se pregunta al momento, por D-Bus si es root y si no
-# con `systemctl show`. El gate nunca lanza `systemctl`: sin respuesta de systemd, no sabe (y no barre).
-UNIT_CACHE_S = 1.0
+# un hilo propio (arx-gate-units) trae cada UNIT_CACHE_S lo de las dos unidades, por una sola conexión, y el resto del
+# gate lo lee de esa caché, sin esperar a nadie. Fuera del gate (la CLI, el guardián) se pregunta al momento, por D-Bus
+# si es root y si no con `systemctl show`. El gate nunca lanza `systemctl`: sin respuesta de systemd, no sabe (y no barre).
+# Verificación de 0c8abc4: la caché caduca. Lo traído hace más de UNIT_STALE_S no se sabe (no da identidad nueva ni
+# deja barrer) y el gate avisa en alto de que no puede preguntar a systemd. Cada 2 s (antes 1: medido ≈0,3 % de un
+# núcleo); y cuando el gate no reconoce a quien debería (un guardián recién arrancado), pide traerlo ya (`refresh_soon`,
+# como mucho cada UNIT_SOON_S).
+UNIT_CACHE_S = 2.0
+UNIT_STALE_S = 5.0
+UNIT_SOON_S = 0.25
 _UNITS = ("arx.service", "arx-gate.service")
 _unit_cache: dict = {"on": False, "data": {}, "at": {}}
+_unit_wake = threading.Event()
 
 
 def _gate_props() -> tuple[str, ...]:
@@ -341,20 +349,42 @@ def _gate_props() -> tuple[str, ...]:
 
 def _refresh_units() -> None:
     from arx import sdbus
+    got = sdbus.show_many(_UNITS, _gate_props())
+    if got is None:
+        return
+    now = time.monotonic()
     for unit in _UNITS:
-        d = sdbus.show(unit, _gate_props())
-        if d is not None:
-            _unit_cache["data"][unit] = d
-            _unit_cache["at"][unit] = time.monotonic()
+        if isinstance(got.get(unit), dict):
+            _unit_cache["data"][unit] = got[unit]
+            _unit_cache["at"][unit] = now
 
 
 def _units_loop() -> None:
+    last = time.monotonic()
     while _unit_cache["on"]:
-        time.sleep(UNIT_CACHE_S)
+        woke = _unit_wake.wait(UNIT_CACHE_S)
+        _unit_wake.clear()
+        if woke:
+            time.sleep(max(0.0, UNIT_SOON_S - (time.monotonic() - last)))
+        last = time.monotonic()
         try:
             _refresh_units()
-        except Exception:  # noqa: BLE001 - la caché se queda con lo último; nunca tumba al gate
+        except Exception:  # noqa: BLE001 - la caché se queda con lo último (y caduca); nunca tumba al gate
             pass
+
+
+def refresh_soon() -> None:
+    """En el gate: trae ya lo de systemd (sin esperar al siguiente repaso del hilo)."""
+    if _unit_cache["on"]:
+        _unit_wake.set()
+
+
+def unit_cache_stale(now: float | None = None) -> list[str]:
+    """En el gate: las unidades de las que no se sabe nada desde hace más de UNIT_STALE_S."""
+    if not _unit_cache["on"]:
+        return []
+    now = time.monotonic() if now is None else now
+    return [u for u in _UNITS if now - _unit_cache["at"].get(u, -1e18) > UNIT_STALE_S]
 
 
 def start_unit_cache() -> None:
@@ -372,7 +402,10 @@ def start_unit_cache() -> None:
 def _systemd_show(unit: str, props: tuple[str, ...]) -> dict:
     if _unit_cache["on"]:                         # en el gate: de la caché, sin esperar a nadie ni lanzar nada
         d = _unit_cache["data"].get(unit)
-        return {p: d[p] for p in props if p in d} if isinstance(d, dict) else {}
+        at = _unit_cache["at"].get(unit)
+        if not isinstance(d, dict) or at is None or time.monotonic() - at > UNIT_STALE_S:
+            return {}                             # caducada: no se sabe (verificación de 0c8abc4)
+        return {p: d[p] for p in props if p in d}
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         from arx import sdbus
         d = sdbus.show(unit, props)
@@ -443,7 +476,7 @@ def _kernel_dev(st_dev: int) -> int:
 
 def forget_identity() -> None:
     """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
-    for d in (_main_cache, _forged, _ambiguous, _unresolved):
+    for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt):
         d.clear()
 
 
@@ -454,9 +487,27 @@ ACTIVE_SLACK_S = 0.5           # entre que systemd lanza el proceso principal y 
 # el gate se quedaba sin identidad y ningún cliente lo aceptaba («el gate no contesta», cuatro runs de la CI de feat).
 # Lo que entra por este margen solo puede crear duda (dos candidatos), nunca llevarse la identidad.
 LAUNCH_SLACK_S = 5.0
+# Verificación de 0c8abc4, punto 4: lo que entra por ese margen solo crea duda, también cuando es el ÚNICO candidato
+# (el de verdad aún sin exec, o un ExecStart cambiado que no es Arx). Un candidato nacido antes del lanzamiento, más
+# allá de esta tolerancia, no se lleva la identidad. No es un tick: /proc trunca a ticks y systemd apunta la salida de
+# «inactive» 0,2 ms DESPUÉS de lanzarlo; con un tick, el de verdad caía fuera una de cada ~50 veces (y para siempre, la
+# duda no se va mientras viva). 50 ms: el de verdad solo, si pid 1 tarda más que eso entre lanzarlo y apuntarlo.
+LAUNCH_TOL_S = 0.05
 
 
-def _candidates(unit: str) -> list[int]:
+def _born_early(pid: int, times: tuple) -> bool:
+    """¿Nació, seguro, antes de que systemd lanzara este arranque de la unidad (más de LAUNCH_TOL_S antes)? Sin corregir
+    la suspensión: el comienzo en /proc (CLOCK_BOOTTIME) nunca es anterior al del reloj de systemd, así que lo que ya es
+    anterior sin corregir lo es seguro; una suspensión después del lanzamiento no convierte al de verdad en «de antes»."""
+    began = times[0] if times else None
+    st = _stat(pid)
+    if began is None or not st:
+        return False
+    tick = 1.0 / _clk_tck()
+    return (st[1] + 1) * tick < began - LAUNCH_TOL_S
+
+
+def _candidates(unit: str, times: tuple | None = None) -> list[int]:
     """Los procesos que pueden ser el principal de la unidad: hijos de pid 1, nacidos con este arranque de la unidad,
     con el ejecutable y los argumentos de Arx. Del más antiguo al más nuevo.
 
@@ -476,7 +527,7 @@ def _candidates(unit: str) -> list[int]:
     tolerancia) y los de systemd en el que no (CLOCK_MONOTONIC): la primera comparación suma toda la suspensión hasta
     ahora (exacta si no hubo suspensión después del lanzamiento, el caso de un servidor). Sin datos de systemd no se
     descarta a nadie por la hora."""
-    began, active, kind = _unit_times(unit)
+    began, active, kind = times if times is not None else _unit_times(unit)
     tick = 1.0 / _clk_tck()
     lo = hi = None
     if began is not None:
@@ -526,12 +577,22 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
     if not claimed:                                # para systemd la unidad no tiene proceso principal: no corre
         _unresolved[unit] = now
         _ambiguous.pop(unit, None)
+        _doubt.pop(unit, None)
         _forged.pop(unit, None)
+        refresh_soon()                             # en el gate: lo de systemd, ya (un servicio recién arrancado)
         return None
-    cands = _candidates(unit)
-    if len(cands) == 1:
+    if _systemd_newborn(claimed):
+        # verificación de 0c8abc4, punto 4: systemd ya lo lanzó y aún no hizo exec (systemd-executor). Hasta entonces no
+        # parece Arx, y una copia nacida en el margen era el único candidato: se llevaba la identidad (y la caché). Sin
+        # resolver y sin caché: la pregunta siguiente lo ve ya con su programa (y con la copia, dos: la duda)
+        return None
+    times = _unit_times(unit)
+    cands = _candidates(unit, times)
+    early = len(cands) == 1 and _born_early(cands[0], times)
+    if len(cands) == 1 and not early:
         pid = cands[0]
         _ambiguous.pop(unit, None)
+        _doubt.pop(unit, None)
         _unresolved.pop(unit, None)
         if claimed != pid:
             _forged[unit] = claimed                # systemd nombra otro: el de verdad sigue siendo este
@@ -544,11 +605,14 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
         return pid
     _unresolved[unit] = now
     if cands:
-        _ambiguous[unit] = cands                   # dos que pueden ser Arx: ninguno es el servicio
+        _ambiguous[unit] = cands                   # dos que pueden ser Arx, o uno de antes del lanzamiento: la duda
+        _doubt[unit] = "early" if early else "many"
         forged = claimed not in cands
     else:
         _ambiguous.pop(unit, None)                 # nadie: rearrancando (aún sin exec), otro ExecStart o un falso de antes
+        _doubt.pop(unit, None)
         forged = _stat(claimed) is not None and _looks_like_arx(claimed, unit)   # parece Arx, pero es de antes
+        refresh_soon()
     if forged:
         _forged[unit] = claimed
     else:
@@ -972,11 +1036,12 @@ class Backoff:
 # ── los secretos TOTP de las cuentas, solo del gate (revisión de L3, 0.1.2) ─────────────────────────────────────
 # Hasta aquí vivían en /etc/arx/secrets.json, que root lee: con ellos calculaba el código de cualquier cuenta sin llave.
 # Ahora los tiene el gate en su fichero (/var/lib/arx/gate-totp.json, 0600), y con la autoprotección puesta el núcleo
-# (bpf-lsm) niega abrirlo a todo proceso que no sea el gate, root incluido; la CLI, el guardián y los canales comprueban
-# los códigos preguntándole al gate. Un alta o una recuperación escriben el secreto nuevo en secrets.json, el gate lo
-# adopta como cualquier cambio de cuentas y, cuando dice tenerlo, el guardián lo quita de secrets.json. Con un TPM, el
-# fichero va sellado (arx.tpmseal: available/seal/unseal): una copia del disco no sirve en otra máquina. Sin bpf-lsm el
-# fichero lo lee root, como antes secrets.json: `arx protect` lo dice.
+# (bpf-lsm) niega abrirlo a todo proceso que no sea el gate MIENTRAS EL GATE CORRE (verificación de 0c8abc4, punto 2:
+# con el gate parado o leyendo el disco en crudo, root lo lee; el conjunto fijado en bpffs y el cifrado con la llave
+# sellada por TPM están en curso); la CLI, el guardián y los canales comprueban los códigos preguntándole al gate. Un
+# alta o una recuperación escriben el secreto nuevo en secrets.json, el gate lo adopta como cualquier cambio de cuentas
+# y, cuando dice tenerlo, el guardián lo quita de secrets.json. Con arx.tpmseal (pista L3) el gancho sella el fichero.
+# Sin bpf-lsm el fichero lo lee root, como antes secrets.json: `arx protect` lo dice.
 TOTP_FILE = "gate-totp.json"
 
 
@@ -1164,7 +1229,16 @@ class Keeper:
                 what = "; ".join(f"{c}: " + " ".join(((_exe_argv(c) or ("", ["?"]))[1])[:4])[:80] for c in cands[:4])
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_identity_ambiguous", "unit": unit,
-                                        "pids": list(cands)[:8], "what": what})
+                                        "pids": list(cands)[:8], "what": what, "early": _doubt.get(unit) == "early"})
+        # verificación de 0c8abc4, punto 1: sin noticias de systemd desde hace más de UNIT_STALE_S, el gate no sabe quién
+        # es Arx (no da identidad nueva ni barre). Un aviso por episodio; se olvida cuando vuelve a contestar
+        stale = unit_cache_stale()
+        if stale and "systemd_stale" not in told:
+            told.add("systemd_stale")
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_systemd_unreachable", "units": stale})
+        elif not stale:
+            told.discard("systemd_stale")
         for pid, role in procs.items():
             if role == bpflsm.ROLE_CHILD:
                 continue
@@ -2791,21 +2865,62 @@ def status(cfg: dict | None) -> dict:
             "unlocked_until": st.get("unlocked_until") or 0}
 
 
+# Verificación de 0c8abc4, punto 3: herramientas de copia de seguridad, de integridad y antivirus que recorren /var/lib.
+# Por el nombre del programa o del proceso: quien quiera puede llamarse así, pero el núcleo lo niega igual; solo cambia
+# la gravedad del aviso (alto, uno por herramienta, con la indicación de excluir el fichero).
+BACKUP_TOOLS = frozenset({
+    "restic", "borg", "borgbackup", "rsync", "rclone", "duplicity", "duply", "rdiff-backup", "rsnapshot", "kopia",
+    "bacula-fd", "bareos-fd", "urbackupclientbackend", "urbackupclientb", "tar", "bsdtar", "cpio", "dar", "zip", "7z",
+    "clamscan", "clamdscan", "clamd", "clamonacc", "aide", "tripwire", "samhain", "rkhunter", "osqueryd",
+    "wazuh-syscheckd", "ossec-syscheckd", "auditbeat", "sosreport", "sos", "veeamagent", "veeamservice", "dsmc",
+    "cohesity_agent", "acronis_agent", "mbagent", "cbagentd", "falcon-sensor", "mdatp", "wdavdaemon", "sophos-spl",
+    "savscan", "esets_daemon", "bdsec", "f-secure", "fsav", "chkrootkit",
+})
+
+
+def _backup_tool(e: dict) -> str | None:
+    """El nombre de la herramienta de copia o de análisis que intentó abrir los secretos, si lo es."""
+    for name in (os.path.basename(str(e.get("exe") or "")), str(e.get("comm") or "")):
+        base = name.split(" ")[0].lower()
+        if base.startswith("python") or base.startswith("perl"):
+            continue
+        if base in BACKUP_TOOLS:
+            return base
+    return None
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     out = []
     for e in events:
         a = e.get("action")
-        if a == "self_denied":
+        if a == "self_denied" and e.get("sig") == 253 and _backup_tool(e):
+            # verificación de 0c8abc4, punto 3: una copia de seguridad o un antivirus que recorre /var/lib tropieza con el
+            # fichero de los secretos. El núcleo lo niega igual; el aviso es alto (no crítico), uno por herramienta, y
+            # dice cómo dejar de verlo. Las copias nunca llevan esos secretos (están solo con el gate)
+            tool = _backup_tool(e)
+            out.append({"sev": "high", "kind": "self_secrets_read",
+                        "detail": tr("the kernel did not let {comm} (pid {pid}) read {path}, the secrets of the Arx "
+                                     "accounts' codes ({n} time(s))", comm=e.get("comm") or tool, pid=e.get("sender"),
+                                     path=str(_totp_path()), n=e.get("n")),
+                        "why": tr("{tool} looks like a backup or antivirus tool walking /var/lib. Exclude that file from "
+                                  "it: only Arx's gate reads it, and backups never carry those secrets (after restoring "
+                                  "on another server, the accounts enrol their codes again). If {tool} is not yours, "
+                                  "treat it as an attempt", tool=tool),
+                        "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
+                        "fp_key": f"self_secrets_read|{tool}"})
+        elif a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze or kill Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("read the secrets of the Arx accounts' codes") \
                 if e.get("sig") == 253 else tr("send signal {s} to Arx", s=e.get("sig"))
+            why = tr("reading them is how someone with root would make valid codes for an Arx account and loosen Arx "
+                     "with it; only Arx's gate reads them") if e.get("sig") == 253 else \
+                tr("killing or tracing the guard is how an intruder blinds it; nobody legitimate does it without the word")
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
                                      uid=e.get("uid") if e.get("uid") is not None else "?", what=what, n=e.get("n")),
-                        "why": tr("killing or tracing the guard is how an intruder blinds it; nobody legitimate does "
-                                  "it without the word"),
+                        "why": why,
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
         elif a == "self_unlock_refused":
@@ -2872,6 +2987,23 @@ def findings(events: list[dict]) -> list[dict]:
                                   "for Arx before its gate. Find and stop that process"),
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_identity_ambiguous" and e.get("early"):   # verificación de 0c8abc4, punto 4
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("the only process that passes for the main process of {unit} ({what}) was born "
+                                     "before systemd started the unit: it is not taken as Arx", unit=e.get("unit") or "?",
+                                     what=e.get("what") or "?"),
+                        "why": tr("a copy of Arx's program started just before a restart is how someone with root would "
+                                  "pass for Arx while the real one is not there yet (or its unit runs something else). "
+                                  "Find that process and stop it; look at:  systemctl cat {unit}", unit=e.get("unit") or "?"),
+                        "target": {"pids": e.get("pids")},
+                        "fp_key": f"self_tamper|early|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
+        elif a == "self_systemd_unreachable":   # verificación de 0c8abc4, punto 1
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's gate cannot ask systemd about {units}: until it can, it takes no new process "
+                                     "as Arx and does not sweep their cgroups", units=", ".join(e.get("units") or []) or "?"),
+                        "why": tr("systemd not answering on its private socket (/run/systemd/private) for seconds is a "
+                                  "systemd in trouble, or someone in the way. Check:  systemctl status"),
+                        "fp_key": f"self_tamper|systemd_stale|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_identity_ambiguous":   # verificación final N1
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("more than one process passes for the main process of {unit} ({what}): none of "
@@ -3157,9 +3289,14 @@ def run(args) -> int:
             print(tr("  accounts       checked on this side, against the files (the gate is not running or holds none)"))
         gst = ask_gate({"op": "status"}) or {}
         if gst.get("totp_held"):
-            print(tr("  code secrets   only the gate reads them (the kernel refuses everyone else, root included)")
-                  if gst.get("totp_kernel") else
-                  tr("  code secrets   in the gate's file; without the bpf LSM, root can still read them"))
+            # verificación de 0c8abc4, punto 4: lo que es verdad hoy, también con la autoprotección apagada
+            if not st["enabled"]:
+                print(tr("  code secrets   in the gate's file; self-protection is off: root can read them"))
+            elif gst.get("totp_kernel"):
+                print(tr("  code secrets   while the gate runs, the kernel lets only the gate open them; with the gate "
+                         "stopped, or reading the raw disk, root can still read them (not encrypted)"))
+            else:
+                print(tr("  code secrets   in the gate's file; without the bpf LSM, root can still read them"))
         if (kw := accounts.key_warning()):
             print("  " + kw)
         return 0
@@ -3250,29 +3387,51 @@ def _seen_seal(d: dict | None) -> str | None:
     return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-SEEN_SEAL_TAIL = 2 * 1024 * 1024
+SEEN_SCAN_CHUNK = 1024 * 1024
+
+
+def _lines_back(path, needle: bytes):
+    """Las líneas de un fichero que contienen `needle`, de la última a la primera, leyendo hacia atrás por trozos (sin
+    cargarlo entero; un registro de 32 MiB se recorre sin pasar de un trozo y una línea en memoria)."""
+    try:
+        with open(path, "rb") as f:
+            pos = os.fstat(f.fileno()).st_size
+            carry = b""
+            while pos > 0:
+                step = min(SEEN_SCAN_CHUNK, pos)
+                pos -= step
+                f.seek(pos)
+                buf = f.read(step) + carry
+                cut = buf.find(b"\n") if pos > 0 else -1
+                carry, buf = (buf[:cut], buf[cut + 1:]) if cut >= 0 else ((buf, b"") if pos > 0 else (b"", buf))
+                if needle in buf:
+                    for line in reversed(buf.split(b"\n")):
+                        if needle in line:
+                            yield line
+            if carry and needle in carry:
+                yield carry
+    except OSError:
+        return
 
 
 def _last_seen_record() -> dict | None:
-    """El último «self_gate_seen» del registro encadenado (de su último trozo; None si no hay o ya se recortó)."""
+    """El último «self_gate_seen» del registro encadenado: en todo el registro, del fichero actual a los apartados, del
+    más nuevo al más viejo (verificación de 0c8abc4: antes, solo en sus últimos 2 MiB; con más de 2 MiB de avisos
+    después, el sello «ya no estaba» y un gate-seen.json editado volvía a mandar)."""
+    from arx.modules import logchain, response
+    path = response._incidents_path()
     try:
-        from arx.modules import response
-        path = response._incidents_path()
-        size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            f.seek(max(0, size - SEEN_SEAL_TAIL))
-            raw = f.read()
-    except (OSError, ValueError):
-        return None
-    for line in reversed(raw.split(b"\n")):
-        if b'"self_gate_seen"' not in line:
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(rec, dict) and rec.get("kind") == "self_gate_seen":
-            return rec
+        older = list(reversed(logchain.rotated_files(path)))
+    except Exception:  # noqa: BLE001 - sin los apartados, al menos el actual
+        older = []
+    for f in [path] + older:
+        for line in _lines_back(f, b'"self_gate_seen"'):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("kind") == "self_gate_seen":
+                return rec
     return None
 
 

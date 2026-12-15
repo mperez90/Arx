@@ -171,3 +171,64 @@ class TheKernelRefusesEveryoneButTheGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V0c8_BackupToolsAreHighNotCritical(unittest.TestCase):
+    """Verificación de 0c8abc4, punto 3: restic, borg, rsync, clamscan o AIDE recorren /var/lib y tropiezan con el
+    fichero de los secretos: el núcleo lo niega igual, pero el aviso es alto, uno por herramienta y con qué hacer."""
+
+    def ev(self, comm, exe, sig=bpflsm.SECRET_MARK):
+        return {"action": "self_denied", "sender": 4242, "comm": comm, "exe": exe, "uid": 0, "sig": sig, "n": 3,
+                "target": 99, "at": 1000.0}
+
+    def test_a_backup_is_high_and_says_what_to_exclude(self):
+        for comm, exe in (("restic", "/usr/bin/restic"), ("borg", "/usr/bin/python3.11"), ("rsync", "/usr/bin/rsync"),
+                          ("clamscan", "/usr/bin/clamscan"), ("aide", "/usr/bin/aide")):
+            f = selfprotect.findings([self.ev(comm, exe)])[0]
+            self.assertEqual(f["sev"], "high", comm)
+            self.assertEqual(f["kind"], "self_secrets_read")
+            self.assertIn("gate-totp.json", f["detail"])
+            self.assertIn("Excluye", f["why"])
+            self.assertEqual(f["fp_key"], f"self_secrets_read|{comm}")
+
+    def test_anything_else_is_critical_with_its_own_reason(self):
+        f = selfprotect.findings([self.ev("cat", "/usr/bin/cat")])[0]
+        self.assertEqual(f["sev"], "crit")
+        self.assertIn("códigos válidos", f["why"])
+        self.assertNotIn("matar o trazar", f["why"].lower())
+
+    def test_the_name_only_counts_for_the_secrets(self):
+        f = selfprotect.findings([self.ev("rsync", "/usr/bin/rsync", sig=15)])[0]
+        self.assertEqual(f["sev"], "crit")
+
+
+class V0c8_ThePinnedSetAssembles(unittest.TestCase):
+    """Verificación de 0c8abc4, punto 2 (en curso): los cinco programas del conjunto fijado se ensamblan con los
+    saltos dentro del programa y llevan su marca (el núcleo los verifica en el lab)."""
+    OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
+           "map_id": 9}
+    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
+
+    def test_jumps_stay_inside_and_the_marks_are_there(self):
+        import struct
+        marks = {"open": bpflsm.SECRET_MARK, "unlink": bpflsm.PIN_MARK, "rename": bpflsm.PIN_MARK,
+                 "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK}
+        for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
+            code = build(self.OFF, self.MAPS)
+            n = len(code) // 8
+            for i in range(n):
+                op = code[8 * i]
+                if op & 0x07 == 0x05 and op not in (0x85, 0x95):
+                    rel = struct.unpack_from("<h", code, 8 * i + 2)[0]
+                    self.assertTrue(0 <= i + 1 + rel < n, hook)
+            imms = [struct.unpack_from("<i", code, 8 * i + 4)[0] for i in range(n) if code[8 * i] == 0xB7]
+            self.assertIn(marks[hook], imms, hook)
+
+    def test_the_identity_is_in_the_key(self):
+        self.assertEqual(bpflsm.who_key(4242, bpflsm.ROLE_GATE, 123456), struct_pack("<IIQ", 4242, 2, 123456))
+        self.assertEqual(bpflsm.file_key((8 << 20) | 1, 77), struct_pack("<QII", 77, (8 << 20) | 1, 0))
+
+
+def struct_pack(fmt, *a):
+    import struct
+    return struct.pack(fmt, *a)

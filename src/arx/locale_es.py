@@ -7493,8 +7493,10 @@ ES = {
         'editarlo es como alguien con root conseguiría que un guardián reiniciado se fiara de un gate del que ya no se fiaba. No lo consigue: el guardián se rige por lo que selló en su registro',
     "read the secrets of the Arx accounts' codes":
         'leer los secretos de los códigos de las cuentas de Arx',
-    "  code secrets   only the gate reads them (the kernel refuses everyone else, root included)":
-        '  secretos TOTP   solo los lee el gate (el núcleo se lo niega a todos los demás, root incluido)',
+    "  code secrets   while the gate runs, the kernel lets only the gate open them; with the gate stopped, or reading the raw disk, root can still read them (not encrypted)":
+        '  secretos TOTP   mientras el gate corre, el núcleo solo le deja abrirlos a él; con el gate parado, o leyendo el disco en crudo, root aún puede leerlos (no van cifrados)',
+    "  code secrets   in the gate's file; self-protection is off: root can read them":
+        '  secretos TOTP   en el fichero del gate; la autoprotección está apagada: root puede leerlos',
     "  code secrets   in the gate's file; without the bpf LSM, root can still read them":
         '  secretos TOTP   en el fichero del gate; sin el LSM bpf, root aún puede leerlos',
     # 0.1.2 · cobertura-kernel
@@ -8652,4 +8654,19 @@ ES = {
     "the attack again":
         "se quitó algo que Arx había dejado en el sistema sin registro ({what}: {who}); si hacía falta, Arx volverá a "
         "ver el ataque",
+    # verificación de 0c8abc4 (pista cuentas): identidad de antes del lanzamiento y systemd sin contestar
+    "the only process that passes for the main process of {unit} ({what}) was born before systemd started the unit: it is not taken as Arx":
+        "el único proceso que pasa por el principal de {unit} ({what}) nació antes de que systemd arrancara la unidad: no se toma por Arx",
+    "a copy of Arx's program started just before a restart is how someone with root would pass for Arx while the real one is not there yet (or its unit runs something else). Find that process and stop it; look at:  systemctl cat {unit}":
+        "una copia del programa de Arx arrancada justo antes de un reinicio es como alguien con root pasaría por Arx mientras el de verdad aún no está (o su unidad ejecuta otra cosa). Busca ese proceso y páralo; mira:  systemctl cat {unit}",
+    "Arx's gate cannot ask systemd about {units}: until it can, it takes no new process as Arx and does not sweep their cgroups":
+        "el gate de Arx no puede preguntar a systemd por {units}: hasta que pueda, no toma ningún proceso nuevo por Arx ni barre sus cgroups",
+    "systemd not answering on its private socket (/run/systemd/private) for seconds is a systemd in trouble, or someone in the way. Check:  systemctl status":
+        "que systemd no conteste en su socket privado (/run/systemd/private) durante segundos es un systemd con problemas, o alguien en medio. Revisa:  systemctl status",
+    "the kernel did not let {comm} (pid {pid}) read {path}, the secrets of the Arx accounts' codes ({n} time(s))":
+        "el núcleo no dejó a {comm} (pid {pid}) leer {path}, los secretos de los códigos de las cuentas de Arx ({n} vez/veces)",
+    "{tool} looks like a backup or antivirus tool walking /var/lib. Exclude that file from it: only Arx's gate reads it, and backups never carry those secrets (after restoring on another server, the accounts enrol their codes again). If {tool} is not yours, treat it as an attempt":
+        "{tool} parece una herramienta de copias o un antivirus que recorre /var/lib. Excluye ese fichero: solo lo lee el gate de Arx, y las copias nunca llevan esos secretos (al restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Si {tool} no es tuyo, trátalo como un intento",
+    "reading them is how someone with root would make valid codes for an Arx account and loosen Arx with it; only Arx's gate reads them":
+        "leerlos es como alguien con root fabricaría códigos válidos de una cuenta de Arx y con ella aflojaría Arx; solo los lee el gate de Arx",
 }

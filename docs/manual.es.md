@@ -1446,11 +1446,16 @@ de una pausa ni de un modo «observar» que no puso nadie con cuenta. Si editast
 cuenta con el permiso `accounts`).
 
 **Dónde están los secretos de los códigos.** La clave que usa la app de autenticación de cada cuenta la guarda el gate,
-en `/var/lib/arx/gate-totp.json`, que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, el núcleo
-niega abrir ese fichero a cualquier otro proceso, root incluido, y cada intento es un aviso crítico. Una clave nueva (un
-alta, una recuperación con las 12 palabras) se escribe en `/etc/arx/secrets.json` solo hasta que la toma el gate, y
-entonces Arx la quita de ahí. Donde el servidor tiene TPM, el fichero va sellado con él. Sin el LSM bpf, `arx protect`
-dice que root aún puede leerlo: en esos servidores, lo que root no puede usar es una llave (`arx account key add`).
+en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, y
+mientras el gate corre, el núcleo niega abrir ese fichero a los demás procesos y cada intento es un aviso crítico.
+Hoy eso tiene límites que se están cerrando: con el gate parado (`systemctl stop arx-gate`), root puede leerlo; quien
+lea el disco en crudo, también; y el fichero no va cifrado. Una clave nueva (un alta, una recuperación con las 12
+palabras) se escribe en `/etc/arx/secrets.json` solo hasta que la toma el gate, y entonces Arx la quita de ahí. Sin el
+LSM bpf o con la autoprotección apagada, root puede leerlo, y `arx protect` lo dice: en esos servidores, lo que root no
+puede usar es una llave (`arx account key add`). Una herramienta de copias o un antivirus que recorre `/var/lib`
+(restic, borg, rsync, clamscan, AIDE…) tropieza con ese fichero: el núcleo se lo niega, Arx avisa una vez por
+herramienta (alto, no crítico) y basta con excluirlo; las copias no llevan esos secretos, y al restaurar en otro
+servidor las cuentas vuelven a dar de alta su código.
 
 Lo que el gate devuelve por una credencial buena es un pase de un solo uso que solo vive en su memoria: vale 120
 segundos, para ese proceso y para esa acción (con una llave, la acción que se firmó). El gate no se va mientras las
@@ -3611,7 +3616,7 @@ BotFather con `/deletebot` si ya no lo necesitas.
 |---|---|
 | `/etc/arx/config.json` | configuración (0600) |
 | `/etc/arx/secrets.json` | claves de modelo, token del bot, claves locales (0600); la clave del autenticador de una cuenta solo hasta que la tiene el gate |
-| `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con el LSM bpf ningún otro proceso puede abrirlo, root incluido; sellado con el TPM donde lo hay) |
+| `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con el LSM bpf y el gate corriendo, el núcleo niega abrirlo a los demás procesos) |
 | `/var/lib/arx/baseline.json` | la línea base |
 | `/var/lib/arx/incidents.jsonl` | todos los incidentes, un JSON por línea |
 | `/var/lib/arx/findings.json` | los hallazgos conocidos y sus ids |
