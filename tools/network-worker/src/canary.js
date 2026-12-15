@@ -11,7 +11,7 @@
 //     reconocer su eco en el canal (H1, R2). Un alta nueva cuesta una prueba de trabajo por canario (R1);
 //   · lo del NAS: exportar los ecos sellados y los descartes, e ingerir en lote los ecos DNS de la analítica (H14).
 
-import { HEX64, HttpError, b64encode, hex, isObj, openEnvelope, readBody, sha256, unhex } from "./envelope.js";
+import { HEX64, HttpError, b64decode, b64encode, hex, isObj, openEnvelope, readBody, sha256, unhex } from "./envelope.js";
 import { prefixHash } from "./prefix.js";
 import { sealTo } from "./sealbox.js";
 import { DAY, bump, dayOf, take } from "./counters.js";
@@ -33,6 +33,9 @@ export const LIMITS = {
   ASORG_MAX: 64,
   POW_BITS: 20,                // `CANARY_POW_BITS` (0-28): ~1 M de SHA-256 por canario nuevo
   DNS_MAX_ITEMS: 500,
+  MAX_TICKET_TOKENS_DAY: 50000, // altas con ticket (R1), global: `MAX_CANARY_TICKET_TOKENS_DAY`
+  TICKET_SPENT_TTL_S: 400 * DAY,
+  TICKETS_PER_POST: 200,
   DNS_SEALS_PER_CALL: 3,       // sellar cuesta ~2,5 ms: el resto del lote, en la llamada siguiente (`done`)
 };
 const LABEL = /^(?:([a-z0-9]{1,8})-)?([0-9a-f]{32})$/;
@@ -271,6 +274,28 @@ export async function canaryHit(request, env, ctx, now) {
   return resp;
 }
 
+// R1: un ticket ciego (RFC 9474): firma RSA-PSS SHA-384 (sal 48) de la autoridad sobre un mensaje que ella no vio.
+// La pública, en CANARY_TICKET_JWK (JWK). Sin ella, los tickets no valen y queda la prueba de trabajo.
+const ticketKeys = new WeakMap();
+async function ticketOk(env, t) {
+  if (!isObj(t) || typeof t.msg !== "string" || typeof t.sig !== "string" || !env.CANARY_TICKET_JWK) return false;
+  const msg = b64decode(t.msg);
+  const sig = b64decode(t.sig);
+  if (!msg || !sig || msg.length < 33 || msg.length > 512 || sig.length < 256 || sig.length > 512) return false;
+  try {
+    let key = ticketKeys.get(env);
+    if (!key) {
+      const j = JSON.parse(env.CANARY_TICKET_JWK);
+      key = await crypto.subtle.importKey("jwk", { kty: "RSA", n: j.n, e: j.e, alg: "PS384", ext: true },
+        { name: "RSA-PSS", hash: "SHA-384" }, false, ["verify"]);
+      ticketKeys.set(env, key);
+    }
+    return await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 48 }, key, sig, msg);
+  } catch {
+    return false;
+  }
+}
+
 // ── POST /canary/v1/register ─────────────────────────────────────────────────
 export async function register(request, env, now) {
   const ip = env.NET === "lab" && request.headers.get("X-Arx-Lab-Attrs")
@@ -292,9 +317,11 @@ export async function register(request, env, now) {
   const seen = new Set();
   for (const it of o.items) {
     if (!isObj(it) || !HEX64.test(it.r || "") || !HEX64.test(it.box || "") || /^0+$/.test(it.box) || seen.has(it.r) ||
-        (it.pow !== undefined && typeof it.pow !== "string")) throw bad("items");
+        (it.pow !== undefined && typeof it.pow !== "string") || (it.ticket !== undefined && !isObj(it.ticket))) {
+      throw bad("items");
+    }
     seen.add(it.r);
-    items.push({ ...(await derive(unhex(it.r))), r: unhex(it.r), box: it.box, pow: it.pow });
+    items.push({ ...(await derive(unhex(it.r))), r: unhex(it.r), box: it.box, pow: it.pow, ticket: it.ticket });
   }
   const day = dayOf(now);
   const powBits = Math.max(0, Math.min(28, Number.isSafeInteger(Number(env.CANARY_POW_BITS))
@@ -314,12 +341,31 @@ export async function register(request, env, now) {
       out.push({ pubid: it.pubid, status: "ok" });
       continue;
     }
-    if (!(await powOk(it.r, it.pow, powBits))) {
-      out.push({ pubid: it.pubid, status: "work", bits: powBits });
-      continue;
+    // R1: con un ticket de la autoridad (un nodo de la red lo pidió, sin saberse cuál), ni trabajo ni tope por prefijo;
+    // sin él, la prueba de trabajo y los topes de siempre. Un ticket se gasta una vez.
+    let p, g;
+    if (it.ticket !== undefined) {
+      if (!(await ticketOk(env, it.ticket))) {
+        out.push({ pubid: it.pubid, status: "ticket" });
+        continue;
+      }
+      const spent = await take(env, `ctk:${hex(await sha256(b64decode(it.ticket.msg)))}`, 1, now,
+        LIMITS.TICKET_SPENT_TTL_S);
+      if (spent === null) {
+        out.push({ pubid: it.pubid, status: "ticket" });
+        continue;
+      }
+      p = spent;
+      g = spent === undefined ? undefined : await take(env, `creg:gt:${day}`,
+        globalCap(env, "MAX_CANARY_TICKET_TOKENS_DAY", LIMITS.MAX_TICKET_TOKENS_DAY), now);
+    } else {
+      if (!(await powOk(it.r, it.pow, powBits))) {
+        out.push({ pubid: it.pubid, status: "work", bits: powBits });
+        continue;
+      }
+      p = await take(env, `creg:p:${prefixH || "-"}:${day}`, LIMITS.NEW_PER_PREFIX_DAY, now);
+      g = p === null || p === undefined ? p : await take(env, `creg:g:${day}`, maxDay, now);
     }
-    const p = await take(env, `creg:p:${prefixH || "-"}:${day}`, LIMITS.NEW_PER_PREFIX_DAY, now);
-    const g = p === null || p === undefined ? p : await take(env, `creg:g:${day}`, maxDay, now);
     if (p === undefined || g === undefined) throw new HttpError(503, { error: "migration" });
     if (p === null || g === null) {
       out.push({ pubid: it.pubid, status: "quota" });
@@ -384,6 +430,38 @@ export async function dnsEcho(request, env, now) {
   return json(200, { ok: true, done, stored });
 }
 
+// ── R1: la autoridad deja las firmas ciegas; cada nodo recoge las suyas ──────
+export async function postTickets(request, env, now) {
+  if (!HEX64.test(env.NAS_PUBKEY || "")) throw new HttpError(403, { error: "forbidden" });
+  const e = await openEnvelope(await readBody(request, 256 * 1024), env, "arx-canary-tickets-v1", now, "node",
+    env.NAS_PUBKEY);
+  const items = e.obj.items;
+  if (!Array.isArray(items) || items.length < 1 || items.length > LIMITS.TICKETS_PER_POST) throw bad("payload");
+  const stmts = [];
+  for (const it of items) {
+    const sig = isObj(it) ? b64decode(it.sig) : null;
+    if (!isObj(it) || !HEX64.test(it.node || "") || !HEX64.test(it.h || "") || !sig || sig.length > 512) {
+      throw bad("items");
+    }
+    stmts.push(env.DB.prepare("INSERT INTO canary_tickets (node, h, sig, rx_at) VALUES (?1, ?2, ?3, ?4) " +
+      "ON CONFLICT DO NOTHING").bind(it.node, it.h, it.sig, now));
+  }
+  await env.DB.batch(stmts);
+  return json(200, { ok: true, stored: items.length });
+}
+
+export async function myTickets(request, env, now) {
+  const e = await openEnvelope(await readBody(request, 16 * 1024), env, "arx-req-v1", now);
+  if (e.obj.path !== "/canary/v1/mytickets") throw bad("path");
+  const rows = (await env.DB.prepare("SELECT h, sig FROM canary_tickets WHERE node = ?1 LIMIT 64").bind(e.node).all())
+    .results || [];
+  if (rows.length) {
+    await env.DB.batch(rows.map((r) => env.DB.prepare("DELETE FROM canary_tickets WHERE node = ?1 AND h = ?2")
+      .bind(e.node, r.h)));
+  }
+  return json(200, { ok: true, tickets: rows });
+}
+
 // ── purga diaria (aparte: sin la migración 0004, la de la red sigue funcionando) ──
 export async function purgeCanaries(env, now, pageTtl) {
   try {
@@ -393,6 +471,7 @@ export async function purgeCanaries(env, now, pageTtl) {
       env.DB.prepare("DELETE FROM canary_hits WHERE rx_at < ?1").bind(now - LIMITS.HIT_KEEP_S),
       env.DB.prepare("DELETE FROM canary_tokens WHERE exp_day < ?1").bind(dayOf(now)),
       env.DB.prepare("DELETE FROM counters WHERE exp < ?1").bind(now),
+      env.DB.prepare("DELETE FROM canary_tickets WHERE rx_at < ?1").bind(now - 7 * DAY),
       env.DB.prepare("DELETE FROM published WHERE at < ?1 AND name GLOB 'canary-[1-9]*.json'").bind(now - pageTtl),
     ]);
     return true;

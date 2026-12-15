@@ -4,8 +4,8 @@
 
 import { HEX64, HttpError, b64decode, b64encode, hex, isObj, openEnvelope, readBody, sha256, utf8 } from "./envelope.js";
 import { prefixHash } from "./prefix.js";
-import { canaryHit, canaryLabel, dnsEcho, exportEchoes, purgeCanaries, register as canaryRegister, zonesOf }
-  from "./canary.js";
+import { canaryHit, canaryLabel, dnsEcho, exportEchoes, myTickets, postTickets, purgeCanaries,
+  register as canaryRegister, zonesOf } from "./canary.js";
 import { dayOf, takeAll } from "./counters.js";
 
 const MAX_BODY = 16 * 1024;
@@ -107,6 +107,9 @@ async function beat({ env, now, e, a }) {
       typeof o.version !== "string" || o.version.length > 32) throw bad("payload");
   // rc12: la prueba de instancia del nodo, cifrada para la autoridad (el relevo no la abre): solo su forma y su tamaño
   if (o.attest !== undefined && (typeof o.attest !== "string" || !ATTEST_B64.test(o.attest))) throw bad("payload");
+  // 0.1.2 · canarios (R1): hasta 4 mensajes cegados por latido, para tickets de alta de canarios (los firma el NAS)
+  if (o.tickets !== undefined && (!Array.isArray(o.tickets) || o.tickets.length > 4 ||
+      o.tickets.some((t) => typeof t !== "string" || !/^[A-Za-z0-9+/]{340,700}={0,2}$/.test(t)))) throw bad("payload");
   const prev = await env.DB.prepare("SELECT last_at, rx_at FROM nodes WHERE node = ?1").bind(e.node).first();
   if (prev) {
     if (o.at <= prev.last_at) throw new HttpError(409, { error: "replay" });
@@ -501,7 +504,7 @@ const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 
 // 0.1.2 · canarios: las rutas del eco (el registro y lo del NAS; el disparo va por el nombre, no por la ruta)
 const CANARY_ROUTES = { "/canary/v1/register": canaryRegister, "/canary/v1/export": exportEchoes,
-  "/canary/v1/dns": dnsEcho };
+  "/canary/v1/dns": dnsEcho, "/canary/v1/tickets": postTickets, "/canary/v1/mytickets": myTickets };
 
 // Un nombre de alguna zona del eco (CANARY_ZONES, varias: H10). Una zona que cubriera el nombre del relevo
 // («adsyslabs.com» por error) la descarta zonesOf: cada latido se contestaría como un disparo.

@@ -32,3 +32,14 @@ CREATE TABLE counters (
   exp INTEGER NOT NULL
 );
 CREATE INDEX counters_exp ON counters (exp);
+
+-- R1: tickets ciegos (RFC 9474). La autoridad firma a ciegas lo que los nodos con latido piden en su latido y deja
+-- aquí la respuesta para ese nodo, que la recoge (y se borra) con una petición firmada. El relevo no ve el mensaje.
+CREATE TABLE canary_tickets (
+  node   TEXT NOT NULL,          -- la llave del nodo que la pidió
+  h      TEXT NOT NULL,          -- sha256 del mensaje cegado (para que el nodo la case con su petición)
+  sig    TEXT NOT NULL,          -- la firma ciega (base64)
+  rx_at  INTEGER NOT NULL,
+  PRIMARY KEY (node, h)
+);
+CREATE INDEX canary_tickets_rx ON canary_tickets (rx_at);

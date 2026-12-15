@@ -661,6 +661,61 @@ class Lifecycle(Base):
         self.assertEqual(r["planted"], 1)
 
 
+class Tickets(Base):
+    """R1: un host que late en la red pide tickets ciegos en su latido, los recoge, les quita el cegado y da de alta sus
+    cebos con ellos (sin prueba de trabajo); la autoridad nunca ve el mensaje que luego se presenta."""
+
+    def setUp(self):
+        super().setUp()
+        from pathlib import Path
+        v = json.loads((Path(__file__).parent / "vectors" / "blindsig.json").read_text())
+        self.tkey = {k: int(x, 16) for k, x in v["key"].items()}
+        self.jwk = v["jwk"]
+        self.seen_msgs = []
+
+    def post(self, url, body):
+        if url.endswith("/canary/v1/mytickets"):
+            return 200, {"ok": True, "tickets": self.relay_tickets}
+        for it in body.get("items") or []:
+            if "ticket" in it:
+                from arx import blindsig as bs
+                msg = base64.b64decode(it["ticket"]["msg"])
+                assert bs.verify(bs.public(self.tkey), msg, base64.b64decode(it["ticket"]["sig"]))
+                self.seen_msgs.append(msg)
+                it["pow"] = ce.pow_nonce(bytes.fromhex(it["r"]), BITS)   # el de prueba no sabe de tickets: se le da trabajo
+        return super().post(url, body)
+
+    def test_request_collect_and_use(self):
+        from arx import blindsig as bs
+        with mock.patch("arx.modules.canaries.config.load_config", return_value=self.cfg):
+            canaries.plant([self.home])
+        st = ce.load()
+        st["ticket_pk"] = ce._jwk_pk(self.jwk)
+        ce._save(st)
+        blinded = ce.ticket_requests(self.now)
+        self.assertEqual(len(blinded), 4)
+        # la autoridad firma a ciegas lo que ve (el cegado), y el relevo se lo devuelve a este nodo
+        self.relay_tickets = [{"h": hashlib.sha256(base64.b64decode(b)).hexdigest(),
+                               "sig": base64.b64encode(bs.blind_sign(self.tkey, base64.b64decode(b))).decode()}
+                              for b in blinded]
+        ident = {"node": "ab" * 32, "secret": b"\x01" * 32}
+        self.assertEqual(ce.collect_tickets(ident, "lab", URL, self.post, self.now), 4)
+        self.assertEqual(len(ce.load()["tickets"]), 4)
+        self.publish()
+        r = self.sync()
+        self.assertEqual(r["planted"], 1)
+        self.assertEqual(len(self.seen_msgs), 1)              # se dio de alta con un ticket
+        self.assertEqual(len(ce.load()["tickets"]), 3)
+        # lo que vio la autoridad (cegado) no es lo que se presentó (el mensaje): no se enlazan
+        self.assertNotIn(self.seen_msgs[0], [base64.b64decode(b) for b in blinded])
+
+    def test_no_key_no_requests(self):
+        self.assertEqual(ce.ticket_requests(self.now), [])
+        self.assertEqual(ce.collect_tickets({"node": "ab" * 32, "secret": b"\x01" * 32}, "lab", URL,
+                                            lambda *a: (_ for _ in ()).throw(AssertionError("no request")),
+                                            self.now), 0)
+
+
 class Policy(unittest.TestCase):
     def test_nobody_acts_alone_on_an_echo(self):
         from arx.ai import decisions, verdict

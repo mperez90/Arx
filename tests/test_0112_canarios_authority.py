@@ -29,6 +29,8 @@ MASTER = hashlib.sha256(b"canary-master").digest()
 MASTER_PUB = ed25519.public_key(MASTER).hex()
 NAS = hashlib.sha256(b"canary-nas").digest()
 NAS_PUB = ed25519.public_key(NAS).hex()
+TICKET_KEY = {k: int(x, 16) for k, x in json.loads(open(os.path.join(HERE, "vectors", "blindsig.json")).read())["key"]
+              .items()}
 
 
 class Relay:
@@ -53,6 +55,11 @@ class Relay:
         if path == "/network/v1/publish":
             self.published[payload["name"]] = payload["body"].encode()
             return json.dumps({"ok": True}).encode()
+        if path == "/canary/v1/tickets":
+            getattr(self, "ticket_posts", []).extend(payload["items"])
+            if not hasattr(self, "ticket_posts"):
+                self.ticket_posts = list(payload["items"])
+            return json.dumps({"ok": True, "stored": len(payload["items"])}).encode()
         if path == "/canary/v1/dns":
             assert payload["ctx"] == "arx-canary-dns-v2"
             done = min(self.dns_done, len(payload["items"]))
@@ -95,7 +102,7 @@ class World(unittest.TestCase):
         args = dict(worker="https://relay.test", secret=NAS, delegation=self.delegation, out=self.out,
                     master=MASTER_PUB, clock=lambda: self.t, post=self.relay.post, get=lambda url: b"{}",
                     resolve=lambda *a, **k: [], log=self.logs.append, canary_zone=[ZONE, "two-echo.org"],
-                    canary_pow_bits=2)
+                    canary_pow_bits=2, ticket_key=TICKET_KEY)
         args.update(over)
         a = authority.Authority(os.path.join(self.tmp, "auth"), "lab", **args)
         self.addCleanup(a.close)
@@ -235,6 +242,31 @@ class World(unittest.TestCase):
         self.assertEqual(asked[-1][1]["variables"]["since"], when)
         db = open(os.path.join(self.tmp, "auth", "authority.db"), "rb").read()
         self.assertNotIn(token.encode(), db)
+
+    def test_r1_blind_tickets_for_nodes_with_a_heartbeat(self):
+        from pathlib import Path
+        from arx import blindsig as bs
+        v = json.loads((Path(HERE) / "vectors" / "blindsig.json").read_text())
+        key = {k: int(x, 16) for k, x in v["key"].items()}
+        a = self.make(ticket_key=key)
+        node = "ab" * 32
+        msgs = [bs.prepare(os.urandom(32)) for _ in range(40)]
+        blinded = [bs.blind(bs.public(key), m) for m in msgs]
+        with a.store.tx():
+            a._sign_tickets(node, [base64.b64encode(b).decode() for b, _ in blinded[:4]], int(self.t))
+        self.relay.ticket_posts = []
+        a.post_tickets()
+        got = {t["h"]: t["sig"] for t in self.relay.ticket_posts}
+        b0, inv0 = blinded[0]
+        sig = bs.finalize(bs.public(key), msgs[0], base64.b64decode(got[hashlib.sha256(b0).hexdigest()]), inv0)
+        self.assertTrue(bs.verify(bs.public(key), msgs[0], sig))
+        with a.store.tx():   # tope semanal por nodo
+            for i in range(4, 40, 4):
+                a._sign_tickets(node, [base64.b64encode(b).decode() for b, _ in blinded[i:i + 4]], int(self.t))
+        self.assertEqual(a.store.one("SELECT COUNT(*) AS n FROM canary_tickets")["n"], authority.CANARY_TICKETS_WEEK)
+        a.cycle()
+        idx = consensus.unseal(json.loads(self.relay.published["canary.json"])["canary"], NAS_PUB)
+        self.assertEqual(idx["ticket_jwk"]["n"], v["jwk"]["n"])
 
     def test_secret_text_must_be_private(self):
         path = os.path.join(self.tmp, "cf.token")

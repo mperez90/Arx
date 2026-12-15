@@ -9,7 +9,7 @@ import { aeadEncrypt, chacha20, hkdf, poly1305, sealTo, x25519, BASE } from "../
 import { canaryLabel, clientOf, derive, powOk, tidOf, validZone, zonesOf, LIMITS } from "../src/canary.js";
 import { b64decode, hex, unhex } from "../src/envelope.js";
 import { handle, purge } from "../src/index.js";
-import { NOW, keypair, makeEnv, seal } from "./lib/helpers.mjs";
+import { NOW, bodies, keypair, makeEnv, post, seal } from "./lib/helpers.mjs";
 
 const V = JSON.parse(readFileSync(new URL("../../../tests/vectors/canary.json", import.meta.url), "utf8"));
 const ZONE = "example-echo.net";
@@ -437,4 +437,62 @@ test("H4 · los topes de la red, con contadores: 20 altas por prefijo y día sig
   }
   assert.equal(ok, 20);
   assert.deepEqual(last, { error: "quota", scope: "prefix" });
+});
+
+// ── R1: tickets ciegos (RFC 9474) ────────────────────────────────────────────
+const BS = JSON.parse(readFileSync(new URL("../../../tests/vectors/blindsig.json", import.meta.url), "utf8"));
+
+test("R1 · las firmas ciegas de Python verifican con WebCrypto (RSA-PSS SHA-384, sal 48): otra implementación", async () => {
+  const key = await crypto.subtle.importKey("jwk", { kty: "RSA", n: BS.jwk.n, e: BS.jwk.e, alg: "PS384", ext: true },
+    { name: "RSA-PSS", hash: "SHA-384" }, false, ["verify"]);
+  for (const s of BS.sigs) {
+    assert.ok(await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 48 }, key, Buffer.from(s.sig, "base64"),
+      Buffer.from(s.msg, "base64")));
+  }
+  assert.ok(!(await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 48 }, key, Buffer.from(BS.bad.sig, "base64"),
+    Buffer.from(BS.bad.msg, "base64"))));
+});
+
+test("R1 · un alta con ticket no pide trabajo ni gasta el tope del prefijo; el ticket vale una vez", async () => {
+  const e = env({ CANARY_POW_BITS: "20", CANARY_TICKET_JWK: JSON.stringify(BS.jwk) });
+  const r = rnd(32);
+  const t = { msg: BS.sigs[0].msg, sig: BS.sigs[0].sig };
+  const ok = await registerItems(e, [{ r, box: T0.box, ticket: t }]);
+  assert.equal(ok.body.items[0].status, "ok");
+  const again = await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: t }]);
+  assert.equal(again.body.items[0].status, "ticket");                 // gastado
+  const forged = await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: { msg: BS.bad.msg, sig: BS.bad.sig } }]);
+  assert.equal(forged.body.items[0].status, "ticket");
+  const nokey = env({ CANARY_POW_BITS: "20" });
+  assert.equal((await registerItems(nokey, [{ r: rnd(32), box: T0.box, ticket: { msg: BS.sigs[1].msg,
+    sig: BS.sigs[1].sig } }])).body.items[0].status, "ticket");    // sin la llave en el Worker, no valen
+});
+
+test("R1 · la autoridad deja las firmas ciegas y cada nodo recoge solo las suyas (y se borran)", async () => {
+  const { nas, e } = await nasEnv();
+  const a = await keypair();
+  const b = await keypair();
+  const sig = BS.sigs[0].sig;
+  const r = await nasPost(e, "/canary/v1/tickets", { ctx: "arx-canary-tickets-v1", net: "lab", at: NOW, node: nas.pub,
+    items: [{ node: a.pub, h: "11".repeat(32), sig }, { node: b.pub, h: "22".repeat(32), sig }] }, nas);
+  assert.equal(r.status, 200);
+  const other = await keypair();
+  assert.equal((await nasPost(e, "/canary/v1/tickets", { ctx: "arx-canary-tickets-v1", net: "lab", at: NOW,
+    node: other.pub, items: [{ node: a.pub, h: "33".repeat(32), sig }] }, other)).status, 403);
+  const mine = await nasPost(e, "/canary/v1/mytickets", { ctx: "arx-req-v1", net: "lab", at: NOW, node: a.pub,
+    path: "/canary/v1/mytickets" }, a);
+  assert.deepEqual(mine.body.tickets.map((t) => t.h), ["11".repeat(32)]);
+  const again = await nasPost(e, "/canary/v1/mytickets", { ctx: "arx-req-v1", net: "lab", at: NOW, node: a.pub,
+    path: "/canary/v1/mytickets" }, a);
+  assert.deepEqual(again.body.tickets, []);
+});
+
+test("R1 · el latido lleva hasta 4 mensajes cegados; con otra forma, 400", async () => {
+  const e = env();
+  const kp = await keypair();
+  const blinded = Buffer.alloc(256, 7).toString("base64");
+  const beat = (tickets) => post(e, "/network/v1/beat", { ...bodies.beat(kp), tickets }, kp);
+  assert.equal((await beat(["x"])).status, 400);
+  assert.equal((await beat([blinded, blinded, blinded, blinded, blinded])).status, 400);
+  assert.equal((await beat([blinded])).status, 200);
 });

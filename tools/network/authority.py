@@ -89,6 +89,9 @@ CANARY_DNS_GAP_S = 60                 # A y AAAA del mismo nombre en el mismo mi
 CANARY_RESIGN_S = HOUR                # H8: el índice se refirma cada hora aunque nada cambie (frescura en cada host)
 CANARY_DNS_BATCH = 500                # H14: un lote firmado de tid por petición; el relevo dice cuántos trató
 CANARY_POW_BITS = 20
+CANARY_TICKETS_WEEK = 32              # R1: tickets ciegos por nodo y semana (cada uno, un canario nuevo sin trabajo)
+CANARY_TICKETS_PATH = "/canary/v1/tickets"
+TICKET_KEY_FILE = "canary-tickets.key"
 CF_GRAPHQL = "https://api.cloudflare.com/client/v4/graphql"
 _HID = re.compile(r"[0-9a-f]{32}")
 _B64 = re.compile(r"[A-Za-z0-9+/]+={0,2}")
@@ -138,6 +141,8 @@ CREATE TABLE IF NOT EXISTS canary_echoes2(pubid TEXT NOT NULL, hid TEXT NOT NULL
   at INTEGER NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY(pubid, hid));
 CREATE TABLE IF NOT EXISTS canary_drops(pubid TEXT NOT NULL, day INTEGER NOT NULL, n INTEGER NOT NULL,
   seen_at INTEGER NOT NULL, PRIMARY KEY(pubid, day));
+CREATE TABLE IF NOT EXISTS canary_tickets(node TEXT NOT NULL, h TEXT NOT NULL, sig TEXT NOT NULL, at INTEGER NOT NULL,
+  sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(node, h));
 CREATE TABLE IF NOT EXISTS penalties(node TEXT NOT NULL, case_id TEXT NOT NULL, why TEXT NOT NULL, at INTEGER NOT NULL,
   PRIMARY KEY(node, case_id, why));
 """
@@ -501,7 +506,7 @@ class Authority:
                  never_block: str = NEVER_BLOCK_FILE, relay_publish: bool = True, clock=time.time, post=None, get=None,
                  resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None,
                  revocations: str = "", canary_zone: str | list = "", cf_dns: dict | None = None, cf_post=None,
-                 canary_pow_bits: int = CANARY_POW_BITS):
+                 canary_pow_bits: int = CANARY_POW_BITS, ticket_key: dict | None = None):
         self.worker = worker.rstrip("/")
         self.store = Store(state)
         try:
@@ -544,6 +549,7 @@ class Authority:
         # H10/R4: varias zonas neutras; cada host reparte sus cebos entre ellas (HMAC de su llave)
         self.canary_zones, self.canary_zone = zones, (zones[0] if zones else "")
         self.cf_dns, self.canary_pow_bits = cf_dns, int(canary_pow_bits)
+        self._tkey = ticket_key
         self.cf_post = cf_post or _cf_http
 
     def close(self) -> None:
@@ -558,7 +564,7 @@ class Authority:
         except (OSError, ValueError, KeyError, TypeError) as e:  # el relevo caído no detiene lo que ya está en marcha
             self.log(f"pull failed: {type(e).__name__}: {e}")
         if self.canary_zone:   # 0.1.2 · canarios: cada parte por su cuenta; ninguna para lo demás
-            for step in (self.pull_canary, self.poll_dns):
+            for step in (self.pull_canary, self.poll_dns, self.post_tickets):
                 try:
                     step()
                 except (OSError, ValueError, KeyError, TypeError) as e:
@@ -661,6 +667,8 @@ class Authority:
             "country = excluded.country, prefix_h = excluded.prefix_h, net_since = excluded.net_since",
             (node, now, now, at, *values, old["net_since"] if same else now))
         self.store.db.execute("INSERT OR IGNORE INTO seen_days(node, day) VALUES(?, ?)", (node, now // DAY))
+        if self.canary_zones and isinstance(beat.get("tickets"), list):   # 0.1.2 · canarios (R1)
+            self._sign_tickets(node, beat["tickets"][:4], now)
         r = self._attest(beat, node, at, values[4], values[5])
         self.store.db.execute("UPDATE nodes SET att_state = ?, att_provider = ?, att_country = ?, att_inst = ?, "
                               "att_why = ? WHERE node = ?", (r["state"], r.get("provider"), r.get("country"),
@@ -1403,8 +1411,56 @@ class Authority:
                        "AND pool_h IS NOT NULL)", ((now - KEEP_S) // HOUR,))
             db.execute("DELETE FROM canary_echoes2 WHERE seen_at < ?", (now - CANARY_KEEP_S,))
             db.execute("DELETE FROM canary_drops WHERE seen_at < ?", (now - CANARY_KEEP_S,))
+            db.execute("DELETE FROM canary_tickets WHERE at < ?", (now - 14 * DAY,))
 
     # ── 0.1.2 · canarios con eco externo ─────────────────────────────────────
+    def _ticket_key(self) -> dict:
+        if getattr(self, "_tkey", None) is None:
+            self._tkey = load_or_create_ticket_key(os.path.join(self.store.directory, TICKET_KEY_FILE))
+        return self._tkey
+
+    def _sign_tickets(self, node: str, blinded: list, now: int) -> None:
+        """R1: firma a ciegas (RFC 9474) lo que un nodo con latido pide en él, hasta CANARY_TICKETS_WEEK por semana. La
+        autoridad no ve el mensaje: luego, al dar de alta un canario, nadie sabe qué nodo lo pidió."""
+        from arx import blindsig
+        week = now - 7 * DAY
+        done = self.store.one("SELECT COUNT(*) AS n FROM canary_tickets WHERE node = ? AND at > ?", node, week)["n"]
+        key = self._ticket_key()
+        for b in blinded:
+            if done >= CANARY_TICKETS_WEEK:
+                return
+            try:
+                raw = base64.b64decode(b, validate=True)
+                sig = blindsig.blind_sign(key, raw)
+            except (ValueError, TypeError):
+                self.log("canary ticket: blinded message ignored (shape)")
+                continue
+            h = hashlib.sha256(raw).hexdigest()
+            if self.store.db.execute("INSERT OR IGNORE INTO canary_tickets(node, h, sig, at) VALUES(?,?,?,?)",
+                                     (node, h, base64.b64encode(sig).decode(), now)).rowcount:
+                done += 1
+
+    def post_tickets(self) -> int:
+        """Las firmas ciegas pendientes, al relevo (cada nodo recoge las suyas con una petición firmada)."""
+        rows = self.store.all("SELECT node, h, sig FROM canary_tickets WHERE sent = 0 LIMIT 200")
+        if not rows:
+            return 0
+        request = consensus.seal({"ctx": "arx-canary-tickets-v1", "net": self.net, "at": int(self.clock()),
+                                  "node": self.pub, "items": [{"node": r["node"], "h": r["h"], "sig": r["sig"]}
+                                                              for r in rows]}, self.secret)
+        request["node"] = self.pub
+        answer = json.loads(self.post(self.worker + CANARY_TICKETS_PATH, json.dumps(request).encode()))
+        if not isinstance(answer, dict) or answer.get("ok") is not True:
+            raise ValueError("canary tickets: unexpected answer")
+        with self.store.tx():
+            for r in rows:
+                self.store.db.execute("UPDATE canary_tickets SET sent = 1 WHERE node = ? AND h = ?", (r["node"], r["h"]))
+        return len(rows)
+
+    def ticket_jwk(self) -> dict:
+        from arx import blindsig
+        return blindsig.jwk(blindsig.public(self._ticket_key()))
+
     def pull_canary(self) -> int:
         """Los ecos sellados del relevo, por cursor. La autoridad no puede abrir ninguno (van sellados para la caja de
         cada canario): solo comprueba su forma, los guarda una semana y los firma en el índice."""
@@ -1536,6 +1592,7 @@ class Authority:
         buckets, pages, held = canary_pages(entries, self.net, drops)
         body = {"ctx": "arx-canary-feed-v2", "kind": "canary-feed", "net": self.net, "buckets": buckets,
                 "zones": self.canary_zones, "pow_bits": self.canary_pow_bits, "dropped_24h": dropped,
+                "ticket_jwk": self.ticket_jwk(),
                 "pages": [hashlib.sha256(r).hexdigest() for r in pages]}
         digest = hashlib.sha256(jury.canonical(body)).hexdigest()
         with self.store.tx():
@@ -1577,6 +1634,22 @@ class Authority:
 ATTEST_KEY_FILE = "attest.key"
 ATTEST_MAX_B64 = 24 * 1024
 JWKS_EVERY_S = 6 * HOUR
+
+
+def load_or_create_ticket_key(path: str) -> dict:
+    """R1: la llave RSA de los tickets ciegos (RFC 9474), 2048 bits, solo de su dueño. La primera vez se crea. Su pública
+    (JWK) va en canary.json y en el Worker (CANARY_TICKET_JWK): `authority.py canary-ticket-key --state DIR`."""
+    from arx import blindsig
+    if not os.path.exists(path):
+        key = blindsig.generate(2048)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            json.dump({k: hex(v) for k, v in key.items()}, f)
+    if os.stat(path).st_mode & 0o077:
+        raise ValueError(f"{path}: the key must be readable only by its owner (chmod 600)")
+    with open(path, encoding="ascii") as f:
+        d = json.load(f)
+    return {k: int(d[k], 16) for k in ("n", "e", "d", "p", "q")}
 
 
 def load_or_create_attest_key(path: str) -> bytes:
@@ -1633,7 +1706,7 @@ def main(argv: list[str] | None = None, **deps) -> int:
     run.add_argument("--cf-dns-token", default="", help="0.1.2: a file (0600) with a Cloudflare API token that can only "
                                                         "read the echo zone's analytics (optional DNS echoes)")
     run.add_argument("--cf-zone-tag", default="", help="0.1.2: the echo zone's id, for the DNS echoes")
-    for name in ("status", "pool", "approve", "reject", "rewind"):
+    for name in ("status", "pool", "approve", "reject", "rewind", "canary-ticket-key"):
         s = sub.add_parser(name)
         if name in ("approve", "reject"):
             s.add_argument("case_id")
@@ -1710,6 +1783,8 @@ def _command(authority: Authority, a: argparse.Namespace) -> int:
                 summary["audit"] = {"ok": False, "error": str(e)}
             print(json.dumps(summary, indent=1))
             return 0 if summary["audit"]["ok"] else 1
+    elif a.cmd == "canary-ticket-key":                     # R1: la pública de los tickets, para CANARY_TICKET_JWK
+        print(json.dumps(authority.ticket_jwk(), separators=(",", ":")))
     elif a.cmd == "rewind":                                # si se reconstruye el relevo: volver a tirar de todo
         with authority.store.tx():
             authority.store.db.execute("DELETE FROM meta WHERE k = 'cursor'")

@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from arx import __version__, config, consensus, jury, sealbox, tpmseal
+from arx import __version__, blindsig, config, consensus, jury, sealbox, tpmseal
 from arx.i18n import tr
 
 ECHO_URL = "https://telemetry.adsyslabs.com"
@@ -700,7 +700,86 @@ def open_index(raw: bytes, s: dict, master: str, now: float, st: dict) -> tuple[
     bits = doc.get("pow_bits") if type(doc.get("pow_bits")) is int and 0 <= doc["pow_bits"] <= POW_MAX_BITS \
         else POW_DEFAULT_BITS
     return {**doc, "_delegation_serial": d["serial"], "_issued": issued.timestamp(), "zones": zones,
-            "pow_bits": bits}, ""
+            "pow_bits": bits, "ticket_pk": _jwk_pk(doc.get("ticket_jwk"))}, ""
+
+
+def _jwk_pk(j) -> dict | None:
+    """La pública RSA de los tickets (R1), del índice firmado; None si no la trae o no tiene forma."""
+    try:
+        def num(v: str) -> int:
+            return int.from_bytes(base64.urlsafe_b64decode(v + "=" * (-len(v) % 4)), "big")
+        n, e = num(j["n"]), num(j["e"])
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return None
+    return {"n": hex(n), "e": hex(e)} if 2048 <= n.bit_length() <= 4096 and e in (3, 65537) else None
+
+
+# ── R1: tickets ciegos (solo para un host que late en la red: peers) ─────────
+TICKET_STOCK = 8
+
+
+def ticket_requests(now: float | None = None) -> list[str]:
+    """Mensajes cegados para pedir tickets en el próximo latido (hasta 4), si el canal publica la llave de tickets y el
+    host tiene menos de TICKET_STOCK entre guardados y pedidos. El host guarda el mensaje y el factor para quitar el
+    cegado; la autoridad solo ve el cegado."""
+    now = time.time() if now is None else now
+    with config.locked(_canaries().LOCK):
+        st = load()
+        pk = st.get("ticket_pk")
+        if not isinstance(pk, dict):
+            return []
+        pk = {"n": int(pk["n"], 16), "e": int(pk["e"], 16)}
+        pend = [p for p in st.get("ticket_pending") or [] if now - float(p.get("at") or 0) < 7 * 86400]
+        have = len(st.get("tickets") or []) + len(pend)
+        out = []
+        for _ in range(max(0, min(4, TICKET_STOCK - have))):
+            msg = blindsig.prepare(os.urandom(32))
+            blinded, inv = blindsig.blind(pk, msg)
+            pend.append({"h": hashlib.sha256(blinded).hexdigest(), "msg": base64.b64encode(msg).decode(),
+                         "inv": hex(inv), "at": now})
+            out.append(base64.b64encode(blinded).decode())
+        st["ticket_pending"] = pend[-TICKET_STOCK:]
+        _save(st)
+    return out
+
+
+def collect_tickets(ident: dict, net: str, url: str | None = None, post=None, now: float | None = None) -> int:
+    """Recoge del relevo las firmas ciegas de este nodo (petición firmada con su llave), les quita el cegado y las guarda
+    como tickets. Devuelve cuántos tickets nuevos."""
+    now = time.time() if now is None else now
+    st0 = load()
+    if not isinstance(st0.get("ticket_pk"), dict) or not st0.get("ticket_pending"):
+        return 0   # nada pedido: ni una petición
+    req = {"node": ident["node"], **consensus.seal({"ctx": "arx-req-v1", "net": net, "path": "/canary/v1/mytickets",
+                                                    "at": int(now), "node": ident["node"]}, ident["secret"])}
+    try:
+        status, resp = (post or _post)((url or ECHO_URL).rstrip("/") + "/canary/v1/mytickets", req)
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        return 0
+    rows = resp.get("tickets") if status == 200 and isinstance(resp.get("tickets"), list) else []
+    added = 0
+    with config.locked(_canaries().LOCK):
+        st = load()
+        pk = st.get("ticket_pk")
+        if not isinstance(pk, dict):
+            return 0
+        pk = {"n": int(pk["n"], 16), "e": int(pk["e"], 16)}
+        pend = {p["h"]: p for p in st.get("ticket_pending") or [] if isinstance(p, dict)}
+        stock = list(st.get("tickets") or [])
+        for r in rows:
+            p = pend.pop(r.get("h"), None) if isinstance(r, dict) else None
+            if p is None:
+                continue
+            try:
+                msg = base64.b64decode(p["msg"])
+                sig = blindsig.finalize(pk, msg, base64.b64decode(r["sig"], validate=True), int(p["inv"], 16))
+            except (ValueError, TypeError, KeyError):
+                continue
+            stock.append({"msg": p["msg"], "sig": base64.b64encode(sig).decode()})
+            added += 1
+        st["tickets"], st["ticket_pending"] = stock[-2 * TICKET_STOCK:], list(pend.values())
+        _save(st)
+    return added
 
 
 def page_url(s: dict, b: int) -> str:
@@ -862,8 +941,8 @@ def _register(s: dict, items: list[dict], post, st: dict, now: float) -> dict[st
     out: dict[str, str] = {}
     for i in range(0, len(items), REG_BATCH):
         batch = items[i:i + REG_BATCH]
-        body = [{"r": it["r"].hex(), "box": it["box"], **({"pow": it["pow"]} if it.get("pow") else {})}
-                for it in batch]
+        body = [{"r": it["r"].hex(), "box": it["box"], **({"pow": it["pow"]} if it.get("pow") else {}),
+                 **({"ticket": it["ticket"]} if it.get("ticket") else {})} for it in batch]
         try:
             status, resp = (post or _post)(s["url"] + REGISTER_PATH,
                                            {"ctx": "arx-canary-reg-v2", "net": s["net"], "items": body})
@@ -873,7 +952,8 @@ def _register(s: dict, items: list[dict], post, st: dict, now: float) -> dict[st
             break
         want = {it["pubid"] for it in batch}
         for r in resp["items"]:
-            if isinstance(r, dict) and r.get("status") in ("ok", "conflict", "quota", "work") and r.get("pubid") in want:
+            if isinstance(r, dict) and r.get("status") in ("ok", "conflict", "quota", "work", "ticket") \
+                    and r.get("pubid") in want:
                 out[r["pubid"]] = r["status"]
         _note_egress(st, resp.get("you"), now)
     return out
@@ -911,13 +991,18 @@ def _reset_for_clone(st: dict, cs: dict) -> None:
     st["replant"] = sorted({h for h in homes if h})
 
 
-def _pow_items(pending: list[dict], bits: int) -> list[dict]:
+def _pow_items(pending: list[dict], bits: int, tickets: list[dict] | None = None) -> list[dict]:
+    """Las altas: con un ticket ciego si lo hay (R1: sin trabajo), si no con la prueba de trabajo."""
     out = []
+    tickets = tickets if tickets is not None else []
     for p in pending:
         kr = _rec_r(p)
         if kr is None:
             continue
-        out.append({"pubid": p["pubid"], "r": kr[1], "box": p["box"], "pow": pow_nonce(kr[1], bits)})
+        if tickets:
+            out.append({"pubid": p["pubid"], "r": kr[1], "box": p["box"], "ticket": tickets.pop(0)})
+        else:
+            out.append({"pubid": p["pubid"], "r": kr[1], "box": p["box"], "pow": pow_nonce(kr[1], bits)})
     return out
 
 
@@ -1002,6 +1087,8 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
             if doc["zones"]:
                 st["zones"] = doc["zones"]
             st["pow_bits"] = doc["pow_bits"]
+            if doc.get("ticket_pk"):
+                st["ticket_pk"] = doc["ticket_pk"]
             st["dropped_24h"] = doc.get("dropped_24h") if type(doc.get("dropped_24h")) is int else 0
         _save(st)
         cs = canaries._load()
@@ -1015,7 +1102,13 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
                 kr = _rec_r(e)
                 if kr is not None:
                     renew.append({"pubid": e["pubid"], "r": kr[1], "box": e["box"]})
-    items = _pow_items(pending, bits) + renew
+    with config.locked(canaries.LOCK):   # R1: los tickets que haya se gastan aquí (uno por alta)
+        st2 = load()
+        stock = [t for t in st2.get("tickets") or [] if isinstance(t, dict)]
+        items = _pow_items(pending, bits, stock)
+        st2["tickets"] = stock
+        _save(st2)
+    items += renew
     status = _register(s, items, post, st, now) if items else {}
     with config.locked(canaries.LOCK):
         fresh = load()
