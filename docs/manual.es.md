@@ -1821,7 +1821,7 @@ Un programa empezó a escuchar en el puerto 4444, que nada usaba en este servido
 
 Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes y en lo que va al modelo: por su forma (un
 prefijo de llave conocido, un nombre que dice contraseña o token, la opción de clave de una herramienta) y, desde
-0.1.2, por su contexto: un valor que parece aleatorio tras un nombre o una opción como `MAILGUN_KEY=`, `--auth`,
+0.1.2, por su contexto: un valor que parece aleatorio tras un nombre o una opción como `SMTP_KEY=`, `--auth`,
 `?sig=` o `aws_secret_access_key`, lo que se pasa por una tubería a quien lee una clave (`echo … | sudo -S`,
 `--password-stdin`) y un UUID usado como token. Las direcciones, rutas, hashes, huellas de llaves e ids nunca se
 tapan: son evidencia.
@@ -2762,25 +2762,29 @@ declaran el paquete del servicio o la configuración de root (una actualización
 amplía el confinamiento con eso exactamente y vuelve a arrancar el servicio; lo demás sigue negado y se te dice qué
 era.
 
-Un intérprete (PHP, Python, Node, Java) aún puede ejecutar código cargado en memoria (memfd). En Linux 6.3+ sin runtime
-de contenedores Arx propone `landlock-memfd` (`vm.memfd_noexec=2`, para todo el host). En los demás (núcleos
-anteriores, o con Docker o containerd instalados) propone `memfd-filter:<unidad>` para los servicios que no son un
-intérprete: un `SystemCallFilter=~memfd_create` en el drop-in, que se quita una vez si su primer arranque falla. Solo
-cubre ese servicio y solo memfd_create; el código cargado en memoria por otros medios, y los intérpretes, no quedan
-cubiertos.
+Landlock decide qué ficheros puede ejecutar un servicio, no el código cargado en memoria (memfd). Con el LSM bpf, el
+escudo del núcleo niega ejecutar o mapear como código un fichero sin nombre a todo servicio y a toda sesión que no
+administra, también cuando lo hace un intérprete, con Docker o sin él; un script que un intérprete solo lee de memoria
+se niega cuando el intérprete se lo pregunta al núcleo (sección 10.7). Sin el LSM bpf, en Linux 6.3+ sin runtime de
+contenedores Arx propone `landlock-memfd` (`vm.memfd_noexec=2`, para todo el host); en los demás (núcleos anteriores,
+o con Docker o containerd instalados) propone `memfd-filter:<unidad>` para los servicios que no son un intérprete: un
+`SystemCallFilter=~memfd_create` en el drop-in, que se quita una vez si su primer arranque falla. Solo cubre ese
+servicio y solo memfd_create.
 
 **Límites conocidos de la cobertura de 0.1.2.** Lo que no ve o no para, a propósito o de momento:
-- memfd en intérpretes (PHP, Python, Node, Java) con Linux anterior a 6.3 o con Docker o containerd instalados;
 - dpkg.log o el estado de dpkg reescritos por root (la comprobación de la transacción del paquete los lee; engañarla
   exige root);
 - un jurado Sybil de la red de Arx que se inventa las estadísticas de su beacon_here, como en los demás tipos de caso;
 - un latido cuyos intervalos siguen la misma distribución que el tráfico corriente (aleatoria, sin cota): por tiempos
-  no se distinguen; se sigue viendo si llama a casa a todas horas (persistencia) o a una IP sin DNS;
+  no se distinguen; se sigue viendo si llama a casa a todas horas (persistencia) o a una IP sin DNS, y cuando arranca
+  una shell al llegar una orden (`c2_command`);
 - código que corre dentro del propio proceso del servidor web (mod_php, mod_perl, mod_wsgi, Lua o njs) puede escribir
   cualquier línea en su registro de acceso con la identidad del servidor: ese registro se trata entonces como
-  escribible por la cuenta web (bloqueos de 60 min, sin reincidencia, nunca un origen de inicio de sesión conocido).
+  escribible por la cuenta web (bloqueos de 60 min, sin reincidencia, nunca un origen de inicio de sesión conocido,
+  nunca una dirección con más peticiones que datos vistos de ella por el núcleo), y Arx propone PHP-FPM, que saca el
+  código del proceso del servidor.
 
-Lo que cambió en 0.1.2 de los límites que se listaban (lim-red): se ven los latidos con un jitter de hasta el 90 %,
+Lo que cambió en 0.1.2 de los límites que tenía esta lista: se ven los latidos con un jitter de hasta el 90 %,
 los que rotan de puerto, de direcciones o de nombres DNS y los que hablan por una sola conexión larga (TCP o QUIC); un
 túnel DNS lento y uno que rota de dominio se suman a lo largo de un día (la información de los nombres nuevos, una
 etiqueta que se repite cuenta una vez y sin el sufijo de búsqueda de resolv.conf; por cuenta, por pocos nombres que
