@@ -7462,4 +7462,8 @@ ES = {
         'el guardián de Arx vuelve a fiarse del gate: {a} respondió de él tras su reinicio con otras cuentas',
     'its windows can stop Arx again. If {a} did not do it, the accounts in the gate are not yours':
         'sus ventanas vuelven a poder parar a Arx. Si no fue {a}, las cuentas del gate no son las tuyas',
+    'its gate was restarted and came back with its record of used codes set back (or without the mark that the server is governed by Arx accounts): someone with root edited it while the gate was stopped':
+        'su gate se reinició y volvió con el registro de códigos usados hacia atrás (o sin la marca de que el servidor se gobierna con cuentas de Arx): alguien con root lo editó con el gate parado',
+    'its gate was restarted and now trusts a different configuration, mode or pause than before: they may have been written while it was stopped':
+        'su gate se reinició y ahora da por buena otra configuración, otro modo u otra pausa que antes: puede que se escribieran con él parado',
 }

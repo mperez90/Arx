@@ -272,8 +272,8 @@ def build(state: str = "running", why: str | None = None, entries: list[str] | N
     }
     try:   # 0.1.2 (S3): el gate que el guardián sigue: un reinicio con otras cuentas lo ve también el testigo
         from arx.modules import selfprotect
-        if _SOURCE[0] == "service" and selfprotect.gate_beat().get("started"):
-            beat["gate"] = selfprotect.gate_beat()
+        if _SOURCE[0] == "service" and (g := selfprotect.gate_beat()).get("started"):
+            beat["gate"] = g
     except Exception:  # noqa: BLE001 - el latido sale igual
         pass
     if _SOURCE[0] == "service":

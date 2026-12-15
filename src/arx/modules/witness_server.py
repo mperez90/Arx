@@ -148,6 +148,25 @@ def _take_code(base: Path, code: str, now: float) -> bool:
 
 
 # ── el testigo ───────────────────────────────────────────────────────────────
+def _auth_went_back(old, new) -> bool:
+    """¿El resumen del verificador del gate bajó de un arranque al siguiente?"""
+    if not (isinstance(old, dict) and isinstance(new, dict)):
+        return False
+    if old.get("governs") and not new.get("governs"):
+        return True
+    for k in ("counters", "sk"):
+        a, b = old.get(k) or {}, new.get(k) or {}
+        if not (isinstance(a, dict) and isinstance(b, dict)):
+            continue
+        for name, v in a.items():
+            try:
+                if int(b.get(name, -1)) < int(v):
+                    return True
+            except (TypeError, ValueError):
+                continue
+    return False
+
+
 class Witness:
     def __init__(self, base: Path | None = None, notify_fn=None, now_fn=None, quiet: bool = False):
         self.base = base or base_dir()
@@ -303,9 +322,9 @@ class Witness:
             notes = self._transitions(a, p, now, was_silent, gone_for)
             status, out = self._entries(a, p, now)
             self._gate_transition(a, p)
-            a["last"] = {k: p.get(k) for k in ("boot_id", "pid", "started", "state", "why", "version", "enforce",
-                                               "sensors", "watch", "guard", "pause", "at", "chain", "uptime_s",
-                                               "unsealed_waiting", "gate")}
+            a["last"] = self._keep_gate(a, p, {k: p.get(k) for k in (
+                "boot_id", "pid", "started", "state", "why", "version", "enforce", "sensors", "watch", "guard", "pause",
+                "at", "chain", "uptime_s", "unsealed_waiting", "gate")})
             if isinstance(p.get("interval"), int):
                 a["interval"] = max(15, min(600, p["interval"]))
             if (decl := outscan.clean_declared(p.get("ports"))) is not None:
@@ -362,16 +381,35 @@ class Witness:
             self._save()
             return True, qid
 
+    @staticmethod
+    def _keep_gate(a: dict, p: dict, last: dict) -> dict:
+        """Verificación S-N5: un latido sin gate (el de arranque, antes de la 0.1.2) no borra el último que se vio."""
+        if not isinstance(last.get("gate"), dict) and isinstance((a.get("last") or {}).get("gate"), dict):
+            last["gate"] = a["last"]["gate"]
+        return last
+
     def _gate_transition(self, a: dict, p: dict) -> None:
         """0.1.2 (S3): el gate de ese servidor volvió de un reinicio con OTRAS cuentas. En el servidor lo avisa el
-        guardián, pero root puede reiniciar los dos; aquí queda lo que se vio antes, y eso no lo borra nadie."""
+        guardián, pero root puede reiniciar los dos; aquí queda lo que se vio antes, y eso no lo borra nadie.
+        Verificación S-N9/O-N8: también si vuelve dando por buena otra configuración, otro modo u otra pausa (escritos
+        con él parado), o con su verificador hacia atrás (contadores de códigos o de llaves que bajan, la marca de
+        que el servidor se gobierna con cuentas quitada)."""
         old, new = (a.get("last") or {}).get("gate"), p.get("gate")
         if not (isinstance(old, dict) and isinstance(new, dict)):
             return
-        if old.get("started") and new.get("started") and old.get("started") != new.get("started") \
-                and old.get("accounts") != new.get("accounts"):
+        if not (old.get("started") and new.get("started") and old.get("started") != new.get("started")):
+            return
+        if old.get("accounts") != new.get("accounts"):
             self.alert(a, "crit", None, tr("its gate was restarted and came back with different Arx accounts: someone "
                                            "with root may have given themselves an account"))
+            return
+        if _auth_went_back(old.get("auth"), new.get("auth")):
+            self.alert(a, "crit", None, tr("its gate was restarted and came back with its record of used codes set back "
+                                           "(or without the mark that the server is governed by Arx accounts): someone "
+                                           "with root edited it while the gate was stopped"))
+        if old.get("files") and new.get("files") and old.get("files") != new.get("files"):
+            self.alert(a, "high", None, tr("its gate was restarted and now trusts a different configuration, mode or "
+                                           "pause than before: they may have been written while it was stopped"))
 
     def _transitions(self, a: dict, p: dict, now: float, was_silent: bool, gone_for: float) -> list[str]:
         last = a.get("last") or {}

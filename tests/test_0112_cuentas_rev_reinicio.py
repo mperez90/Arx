@@ -126,7 +126,7 @@ class S3_TheGuardianRemembersAcrossRestarts(_Restart):
         self.start()
         self.sweep()
         g1 = selfprotect.gate_beat()
-        self.assertEqual(set(g1), {"started", "accounts"})
+        self.assertEqual(set(g1), {"started", "accounts", "files", "auth"})
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
         self.restart_gate()
         self.sweep()
@@ -186,6 +186,96 @@ class ON3_ATaintedGate(_Restart):
         self.assertFalse(self.ask({"op": "trust", **creds.gate})["ok"])
         self.sweep()
         self.assertTrue(selfprotect._gate_seen["tainted"])
+
+
+class N5_TheWitnessKeepsWhatItSaw(_Restart):
+    """Verificación S-N5 y S-N9/O-N8: root escribe cuentas suyas y su huella en gate-seen.json y lanza un reinstall
+    (reinicia guardián y gate): el guardián no ve nada, y el testigo tampoco (el latido «starting» iba sin gate y
+    sobrescribía el último con None). Igual con config/mode/pause o gate-auth.json escritos con el gate parado."""
+
+    def witness(self):
+        from arx.modules import witness_server as ws
+        alerts = []
+        w = ws.Witness.__new__(ws.Witness)
+        w.alert = lambda a, sev, key, text, throttle=None: alerts.append((sev, text))
+        return w, alerts
+
+    def test_a_beat_without_gate_does_not_erase_the_last_one(self):
+        from arx.modules import witness_server as ws
+        a = {"last": {"gate": {"started": 1.0, "accounts": "aaaa"}}}
+        p = {"state": "starting"}
+        ws.Witness._keep_gate(a, p, {k: p.get(k) for k in ("state",)})
+        last = ws.Witness._keep_gate(a, p, {"state": "starting", "gate": None})
+        self.assertEqual(last["gate"], {"started": 1.0, "accounts": "aaaa"})
+
+    def test_the_starting_beat_asks_the_gate(self):
+        self.start()
+        selfprotect._gate_seen.update(started=None, accounts=None)       # el guardián acaba de arrancar
+        g = selfprotect.gate_beat(ask=True)
+        self.assertEqual(g["started"], self.k.started)
+        self.assertTrue(g["accounts"])
+
+    def test_a_reinstall_with_roots_accounts_is_seen_by_the_witness(self):
+        self.start()
+        self.sweep()
+        g1 = selfprotect.gate_beat()
+        self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["luis"], "name": "intruso"}))
+        self.restart_gate()
+        selfprotect._gate_seen.update(started=None, accounts=None)       # reinstall: el guardián también se reinició
+        g2 = selfprotect.gate_beat(ask=True)
+        w, alerts = self.witness()
+        w._gate_transition({"last": {"gate": g1}}, {"gate": g2})
+        self.assertEqual(alerts[0][0], "crit")
+
+    def test_config_written_while_the_gate_was_stopped(self):
+        self.start()
+        self.sweep()
+        g1 = selfprotect.gate_beat(ask=True)
+        cfg = config.load_config()
+        cfg.setdefault("channels", {})["loosen"] = "code"
+        with mock.patch.dict(accounts._GATE, {"seen": False}):
+            config.save_config(cfg)
+        self.restart_gate()
+        g2 = selfprotect.gate_beat(ask=True)
+        w, alerts = self.witness()
+        w._gate_transition({"last": {"gate": g1}}, {"gate": g2})
+        self.assertTrue(alerts and alerts[0][0] in ("high", "crit"))
+
+    def test_gate_auth_counters_set_back_while_it_was_stopped(self):
+        self.start()
+        self.assertEqual(self.login("mperez", KEY), "mperez")              # un código usado: su contador sube
+        g1 = selfprotect.gate_beat(ask=True)
+        d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
+        d["counters"] = {}
+        d["governs"] = False
+        config.write_json(config.state_dir() / accounts.GATE_STATE, d)
+        self.restart_gate()
+        g2 = selfprotect.gate_beat(ask=True)
+        w, alerts = self.witness()
+        w._gate_transition({"last": {"gate": g1}}, {"gate": g2})
+        self.assertTrue(alerts and alerts[0][0] == "crit")
+
+    def test_a_clean_restart_says_nothing(self):
+        self.start()
+        self.assertEqual(self.login("mperez", KEY), "mperez")
+        g1 = selfprotect.gate_beat(ask=True)
+        self.restart_gate()
+        g2 = selfprotect.gate_beat(ask=True)
+        w, alerts = self.witness()
+        w._gate_transition({"last": {"gate": g1}}, {"gate": g2})
+        self.assertEqual(alerts, [])
+
+    def test_the_gate_notices_a_foreign_write_to_its_state(self):
+        self.start()
+        self.assertEqual(self.login("mperez", KEY), "mperez")
+        d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
+        d["counters"] = {}
+        config.write_json(config.state_dir() / accounts.GATE_STATE, d)
+        self.k.watch_auth_file()
+        self.assertTrue(any(e["action"] == "self_state_tampered" and e.get("file") == "gate-auth.json"
+                            for e in self.k.events))
+        self.assertTrue(config.read_json(config.state_dir() / accounts.GATE_STATE, {}).get("counters"),
+                        "y lo vuelve a escribir con lo que tiene")
 
 
 class N1_EveryUnexplainedRestartOfTheGateIsTold(_Restart):

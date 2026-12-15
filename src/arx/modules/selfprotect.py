@@ -823,6 +823,7 @@ class Keeper:
         with section("keeper.watch"), self.state_lock:
             try:
                 self.watch_files()
+                self.watch_auth_file()
             except Exception:  # noqa: BLE001 - vigilar ficheros nunca tumba al gate
                 pass
         want = settings(self.cfg)["enabled"]
@@ -1154,6 +1155,7 @@ class Keeper:
                      "last_window": self.last_window, "word": word_print(self.word),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "trusted": getattr(self, "trusted", None),
+                     "files": _files_print(self.files), "auth": self._auth_summary(),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
@@ -1239,6 +1241,34 @@ class Keeper:
         if known:
             self._persist_auth()
 
+    def _auth_summary(self) -> dict:
+        """Para el testigo (verificación S-N9): lo que no debe bajar entre un arranque del gate y el siguiente, sin
+        nombres (un hash corto de cada cuenta y llave): la marca «governs», los contadores de códigos usados y los de
+        las llaves sk-. Solo de las cuentas que tiene: una cuenta quitada con su pase deja de contar antes."""
+        known = set(self.accts.get("accounts") or {})
+
+        def h(x) -> str:
+            return hashlib.sha256(str(x).encode()).hexdigest()[:8]
+        return {"governs": bool(known),
+                "counters": {h(n): int(v) for n, v in (self.auth.get("counters") or {}).items()
+                             if n in known and isinstance(v, int)},
+                "sk": {h(k): int(v) for k, v in (self.auth.get("sk_counters") or {}).items() if isinstance(v, int)}}
+
+    def watch_auth_file(self) -> None:
+        """Verificación S-N9: gate-auth.json lo escribe solo el gate. Si cambia por otra mano (contadores a cero, la
+        marca «governs» quitada para que el prerm pase), se avisa y se vuelve a escribir con lo que tiene en memoria."""
+        from arx import accounts
+        if not self.accts.get("accounts"):
+            return
+        path = config.state_dir() / accounts.GATE_STATE
+        try:
+            now = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            now = None
+        if now != getattr(self, "_auth_sig", None):
+            self._event("self_state_tampered", file="gate-auth.json", what=["gate-auth.json"], by=None)
+            self._persist_auth()
+
     def _persist_auth(self) -> None:
         """Lo que hay que conservar del verificador, en /var/lib/arx (el gate puede escribir ahí). También la marca de
         que este servidor se gobierna con cuentas: el prerm, otro proceso, la mira si el gate no contesta (S4)."""
@@ -1247,7 +1277,9 @@ class Keeper:
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
                 d = {"governs": bool(self.accts.get("accounts")),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")}}
-            config.write_json(config.state_dir() / accounts.GATE_STATE, d)
+            path = config.state_dir() / accounts.GATE_STATE
+            config.write_json(path, d)
+            self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
         except (OSError, TypeError, ValueError):
             pass   # en memoria sigue valiendo: guardarlo es para después de un reinicio
 
@@ -2412,9 +2444,23 @@ def tainted_text() -> str:
               "accounts), vouch for the gate with an account with the «accounts» permission:  sudo arx protect trust")
 
 
-def gate_beat() -> dict:
-    """Lo que va en el latido al testigo: cuándo arrancó el gate y la huella de sus cuentas."""
-    return {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts")}
+def _files_print(files: dict | None) -> str | None:
+    """Una huella de lo que el gate da por bueno de config.json, mode.json y pause.json."""
+    try:
+        return hashlib.sha256(json.dumps(files or {}, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    except (TypeError, ValueError):
+        return None
+
+
+def gate_beat(ask: bool = False) -> dict:
+    """Lo que va en el latido al testigo: cuándo arrancó el gate, la huella de sus cuentas, la de lo que da por bueno
+    de la configuración, el modo y la pausa, y el resumen de su verificador. Verificación S-N5: al arrancar (el
+    guardián aún no ha barrido) se le pregunta al gate; antes el latido «starting» iba sin nada."""
+    if ask or not _gate_seen.get("started"):
+        st = ask_gate({"op": "status"}) or {}
+        if st.get("started"):
+            return {k: st.get(k) for k in ("started", "accounts", "files", "auth")}
+    return {k: _gate_seen.get(k) for k in ("started", "accounts", "files", "auth")}
 
 
 def gate_restart_findings(st: dict | None) -> list[dict]:
@@ -2437,6 +2483,7 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if st.get("accounts"):
         accounts._see_gate()
     _gate_seen["down"] = False
+    _gate_seen.update(files=st.get("files"), auth=st.get("auth"))
     t = st.get("trusted") if isinstance(st.get("trusted"), dict) else None
     if _gate_seen.get("tainted") and t and t.get("started") == st.get("started") \
             and t.get("accounts") == st.get("accounts"):
