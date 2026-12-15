@@ -411,6 +411,15 @@ class Keeper:
             if len(digest) == 32:
                 shield.add_hash(digest)   # el hallazgo (bajo) sale del propio registro (kshield.findings_for)
 
+    def _lin_counters(self) -> dict:
+        lin = self.lin
+        if lin is None:
+            return {}
+        try:
+            return lin.counters()
+        except Exception:  # noqa: BLE001
+            return {}
+
     def _hold_op(self, req: dict) -> dict:
         """Del guardián (L1-8): marcar lo que va a retener ANTES del SIGSTOP, pedir su familia (lo que lanzó, aunque
         haya quedado huérfano) y soltar la marca."""
@@ -420,7 +429,10 @@ class Keeper:
         try:
             if req.get("op") == "hold_mark":
                 procs = [(int(p), 0) for p in list(req.get("pids") or [])[:4096] if isinstance(p, int) and p > 1]
-                return {"ok": True, "id": lin.hold_mark(procs)}
+                hid = lin.hold_mark(procs)
+                if not hid:   # en un espacio de pids anidado: los pids de aquí no son los del núcleo
+                    return {"ok": False, "why": lin.why.get("containers") or "nested"}
+                return {"ok": True, "id": hid}
             hid = req.get("id")
             if not isinstance(hid, int):
                 return {"ok": False, "why": "id"}
@@ -833,6 +845,8 @@ class Keeper:
                      "kcover_enforcing": sorted(getattr(self.kc, "enforcing", ()) or ()) if self.kc is not None
                      else [],
                      "lineage": sorted(self.lin.loaded) if self.lin is not None else None, "lineage_why": self.lin_why,
+                     "lineage_partial": dict(self.lin.why) if self.lin is not None else {},
+                     "lineage_counters": self._lin_counters(),
                      "kcover_missing": self.kc.missing() if self.kc is not None else {},
                      "shield_verified": getattr(self, "shield_verified", None),
                      "shield_sleepable": dict(getattr(self.kc, "sleepable", {}) or {}) if self.kc is not None else {},

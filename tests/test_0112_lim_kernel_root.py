@@ -27,6 +27,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import json  # noqa: E402
 import shutil  # noqa: E402
 import socket  # noqa: E402
 import struct  # noqa: E402
@@ -501,7 +502,11 @@ except b.BpfError as e:
             kc.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.SHIELD_HOOKS)
             loop.wait(120)
             time.sleep(5)
-            res = [open(os.path.join(out, f)).read() for f in os.listdir(out) if f.startswith("r")]
+            res = []
+            for f in os.listdir(out):
+                if f.startswith("r"):
+                    with open(os.path.join(out, f)) as fh:
+                        res.append(fh.read())
             forged = [e for e in kc.drain() if e["hook"] == "credforge"]
             kc.close()
             lin.close()
@@ -622,6 +627,25 @@ except b.BpfError as e:
             self.assertEqual(self.lin.escapes(), [])
         finally:
             shutil.rmtree(base, True)
+
+    def test_arx_inside_a_container_with_its_own_pid_namespace_marks_nothing(self):
+        """Revisión de L1 (lab systemd de CI): el linaje cargado desde un espacio de pids propio (Arx dentro de un
+        contenedor) no marca ni da escapes de los procesos de su contenedor, y no retiene por pid (serían de otros)."""
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+        code = ("import os, sys, subprocess, time, json\n"
+                f"sys.path.insert(0, {src!r})\n"
+                "from arx.modules import kshield\n"
+                "lin = kshield.Lineage()\n"
+                "for _ in range(3):\n"
+                "    subprocess.run(['/bin/sh', '-c', '/bin/true; /bin/true'])\n"
+                "time.sleep(0.2)\n"
+                "print(json.dumps({'nested': lin.nested, 'esc': lin.escapes(), 'marks': len(lin.contained()),\n"
+                "                  'hold': lin.hold_mark([(os.getpid(), 0)]), 'why': sorted(lin.why)}))\n"
+                "lin.close()\n")
+        rc, out = sh(f"unshare --pid --fork --mount-proc {sys.executable} -I -c {shlex_quote(code)}")
+        self.assertEqual(rc, 0, out)
+        got = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(got, {"nested": True, "esc": [], "marks": 0, "hold": 0, "why": ["containers"]})
 
 
 if __name__ == "__main__":

@@ -7522,16 +7522,15 @@ def _presumed_orphans(origins: dict, held: list[int], since: int | None) -> list
             uids.add(st)
     out = []
     for cg in cgs:
+        unit = _unit_pids(cg)   # revisión de L1 (#21): el proceso principal que systemd relanzó no es un huérfano
         for pid in _cgroup_procs(cg)[:4096]:
-            if pid in held or pid <= 1 or _is_own_process(pid):
+            if pid in held or pid <= 1 or pid in unit or _is_own_process(pid):
                 continue
             birth = procsig.birth_of(pid)
             if not isinstance(birth, int) or birth < since:
                 continue
-            try:
-                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
-                    ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-            except (OSError, ValueError, IndexError):
+            ppid = _ppid_of(pid)
+            if ppid is None:
                 continue
             if ppid != 1 and ppid in held:
                 continue   # un hijo directo ya lo recoge la familia
@@ -7540,6 +7539,20 @@ def _presumed_orphans(origins: dict, held: list[int], since: int | None) -> list
             if _proc_status_uid(pid) in uids:
                 out.append((pid, birth))
     return out
+
+
+def _unit_pids(cg: str) -> set[int]:
+    """MainPID y ControlPID de la unidad de servicio de ese cgroup (systemd los relanza al reiniciar el servicio:
+    nacen después de la marca con padre 1 y no son lo que lanzó lo retenido)."""
+    unit = str(cg).rstrip("/").rsplit("/", 1)[-1]
+    if not unit.endswith(".service"):
+        return set()
+    try:
+        out = subprocess.run(["systemctl", "show", "-p", "MainPID", "-p", "ControlPID", "--value", "--", unit],
+                             capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {int(x) for x in out.split() if x.isdigit() and int(x) > 1}
 
 
 def _proc_status_uid(pid: int) -> int | None:

@@ -8328,4 +8328,12 @@ ES = {
         "el escudo del núcleo está incompleto: {parts}",
     "what did not load or no longer answers leaves that limit open again on this server":
         "lo que no cargó o ya no responde deja ese límite abierto otra vez en este servidor",
+    "a shell or an interpreter running on the host from inside a container is how an escape is used. Its image was already running while the baseline matured (or its escape was accepted) and nothing was dropped in the container, so it is not frozen. If this image does it by design: arx accept":
+        "una shell o un intérprete que corre en el host desde dentro de un contenedor es como se aprovecha un escape. Su imagen ya corría mientras la base maduraba (o se aceptó su escape) y no se soltó nada en el contenedor, así que no se congela. Si esta imagen lo hace a propósito: arx accept",
+    "Arx runs inside a container with its own pid namespace: the kernel's pids are not the ones it sees, so escapes and holds are left to the sweep":
+        "Arx corre dentro de un contenedor con su propio espacio de pids: los pids del núcleo no son los que ve, así que los escapes y la retención quedan para el barrido",
+    "the host's root could not be read: escapes are left to the sweep":
+        "no se pudo leer la raíz del host: los escapes quedan para el barrido",
+    "kernel marks that did not fit (map full): holds {h}, containers {c}":
+        "marcas del núcleo que no cupieron (mapa lleno): retención {h}, contenedores {c}",
 }

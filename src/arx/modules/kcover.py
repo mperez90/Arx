@@ -224,13 +224,19 @@ def shield_health(now: float) -> list[dict]:
     missing = dict(st.get("kcover_missing") or {})
     if st.get("lineage") is None and st.get("lineage_why"):
         missing["lineage"] = str(st.get("lineage_why"))
+    elif st.get("lineage") is not None:
+        # revisión de L1 (#7, #22): un linaje cargado a medias (un tracepoint que no enganchó, sin la raíz del host,
+        # dentro de un contenedor con su espacio de pids) también se dice
+        for part, why in sorted((st.get("lineage_partial") or {}).items()):
+            missing[f"lineage.{part}"] = str(why)
+    full = {k: int(v) for k, v in (st.get("lineage_counters") or {}).items() if isinstance(v, int) and v > 0}
     ver = st.get("shield_verified") or {}
     bad = list(ver.get("bad") or [])
     canary = ver.get("canary")
     _state["shield"] = {"loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total"),
-                        "missing": sorted(missing), "canary": canary}
-    sig = (tuple(sorted(missing)), tuple(bad), canary is False)
-    if not missing and not bad and canary is not False:
+                        "missing": sorted(missing), "canary": canary, **({"full": full} if full else {})}
+    sig = (tuple(sorted(missing)), tuple(bad), canary is False, tuple(sorted(full)))
+    if not missing and not bad and canary is not False and not full:
         _state["shield_sig"] = sig
         return []
     if sig == _state.get("shield_sig"):
@@ -240,10 +246,13 @@ def shield_health(now: float) -> list[dict]:
     parts += [tr("link no longer its own: {h}", h=h) for h in bad]
     if canary is False:
         parts.append(tr("the credential canary was not refused"))
+    if full:
+        parts.append(tr("kernel marks that did not fit (map full): holds {h}, containers {c}",
+                        h=full.get("holds_full", 0), c=full.get("ctrs_full", 0)))
     return [{"kind": "kernel_shield_degraded", "sev": "med",
              "detail": tr("the kernel shield is incomplete: {parts}", parts="; ".join(parts)),
              "why": tr("what did not load or no longer answers leaves that limit open again on this server"),
-             "target": {"missing": missing, "bad": bad, "canary": canary},
+             "target": {"missing": missing, "bad": bad, "canary": canary, "full": full},
              "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad)}|{canary is False}"}]
 
 

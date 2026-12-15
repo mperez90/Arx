@@ -378,6 +378,50 @@ def _image_fresh(base: dict):
     return fresh
 
 
+def _image_matured(base: dict, now=None):
+    """Revisión de L1 (#10): `known(repo, image_id)`, ¿se vio esa imagen mientras la base maduraba? Se vio si su
+    repositorio o su id se anotaron por primera vez antes de que acabase la maduración (7 días desde el sellado), o si
+    ya estaba en lo aprendido de lo que ejecutan los contenedores sin fecha (una base anterior a 0.1.0). Sin sellar,
+    todo es maduración."""
+    from datetime import datetime, timedelta, timezone
+
+    from arx.modules import baseline
+    meta = base.get("meta") or {}
+    sealed = baseline._parse(meta.get("sealed_at")) if meta.get("sealed") else None
+    if sealed is not None and sealed.tzinfo is None:
+        sealed = sealed.replace(tzinfo=timezone.utc)
+    end = sealed + timedelta(days=baseline.MATURATION_DAYS) if sealed else None
+    since = baseline._parse(meta.get("cobred_since"))
+    if end is not None and since is not None:
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        end = max(end, since + timedelta(days=baseline.COBRED_LEARN_DAYS))   # al actualizar un host ya sellado
+    repos = meta.get("container_repos") or {}
+    images = meta.get("container_images") or {}
+    learned = {str(i).partition("|")[0] for i in ((base.get("sets") or {}).get("container_exec") or ())}
+    now = now or datetime.now(timezone.utc)
+
+    def before(stamp) -> bool:
+        t = baseline._parse(stamp)
+        if t is None:
+            return False
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        return end is None or t <= end
+
+    def known(repo: str, image_id=None) -> bool:
+        if end is None:
+            return True
+        if end >= now:
+            return True   # aún madura: lo que corre ahora es parte de lo normal
+        for key, table in ((repo, repos), (image_id, images), (f"id:{image_id}", repos)):
+            if key and key in table:
+                if before(table[key]):
+                    return True
+        return bool(image_id) and str(image_id) in learned and str(image_id) not in images
+    return known
+
+
 def _save_fresh_seen() -> None:
     """Lo anotado en este barrido, a `meta.container_repos` (acotado)."""
     if not _fresh_seen:
@@ -532,7 +576,7 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     _quiet(lambda: _learn("ssh_lateral", learn_lat), None)
     # H3 · contenedores
     fresh = _image_fresh(base)
-    found, learned = _quiet(lambda: ctrescape.sweep(learning, sets, images=fresh), ([], {}))
+    found, learned = _quiet(lambda: ctrescape.sweep(learning, sets, images=fresh, known=_image_matured(base)), ([], {}))
     _quiet(_save_fresh_seen, None)
     out += found
     for key, items in (learned or {}).items():

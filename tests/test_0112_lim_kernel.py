@@ -491,6 +491,59 @@ class ContainerLineage(unittest.TestCase):
         with mock.patch.object(ctrescape, "escaped", return_value=None):
             self.assertEqual(ctrescape.lineage_candidates([{"pid": 50, "cgroup": 9}], proc=root, host={}), [])
 
+    def _shell_sweep(self, sets, known, exe="/bin/bash", drift=False):
+        box = {"runtime": "docker", "id": "c" * 64, "cgroup": "system.slice/docker-cc.scope"}
+        procs = [{"pid": 210, "exe": exe, "box": box, "image": "sha256:img", "start": None}]
+        if drift:
+            procs.append({"pid": 211, "exe": "/tmp/x", "box": box, "image": "sha256:img", "drift": True,
+                          "admin": False})
+        ctrescape._events.clear()
+        with mock.patch.object(ctrescape, "escaped", side_effect=lambda pid, *a: "mnt" if pid == 210 else None), \
+                mock.patch.object(ctrescape, "host_ns", return_value={}), \
+                mock.patch.object(ctrescape, "risky", return_value=None):
+            found, _ = ctrescape.sweep(False, sets, _TMP, procs=procs, peers=lambda: b"", moved=[], lineage=[],
+                                       known=known)
+        return [f for f in found if f["kind"] == "container_escape"]
+
+    def test_a_host_shell_freezes_only_with_a_new_image_or_drift(self):
+        """Revisión de L1 (#10): una shell en el host desde un contenedor es crítica; se congela si la imagen es nueva
+        o hay drift; si la imagen se vio mientras la base maduraba o su escape se aceptó, crítica sin congelar; aceptar
+        la shell la calla; un envoltorio de paso (nsenter) no es una shell."""
+        (f,) = self._shell_sweep({}, None)
+        self.assertEqual((f["sev"], f["target"]["drift"], response.classify(f)["tier"]), ("crit", True, 1))
+        (f,) = self._shell_sweep({}, lambda repo, image_id: True)
+        self.assertEqual((f["sev"], f["target"]["drift"], response.classify(f)["tier"]), ("crit", False, 0))
+        self.assertEqual(f["item"], "sha256:img|shell:bash")
+        (f,) = self._shell_sweep({"container_escape": {"sha256:img": 1}}, None)
+        self.assertEqual((f["sev"], f["target"]["drift"]), ("crit", False))
+        self.assertEqual(self._shell_sweep({"container_escape": {"sha256:img|shell:bash": 1}}, None), [])
+        (f,) = self._shell_sweep({}, lambda repo, image_id: True, drift=True)
+        self.assertEqual((f["sev"], f["target"]["drift"]), ("crit", True))
+        (f,) = self._shell_sweep({}, None, exe="/usr/bin/nsenter")
+        self.assertEqual((f["sev"], f["target"]["drift"]), ("high", False))
+
+    def test_an_image_seen_while_the_baseline_matured(self):
+        from datetime import datetime, timedelta, timezone
+
+        from arx.modules import netcover
+        now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+
+        def ago(days):
+            return (now - timedelta(days=days)).isoformat(timespec="seconds")
+        base = {"meta": {"sealed": True, "sealed_at": ago(30),
+                         "container_repos": {"old/repo": ago(28), "new/repo": ago(20), "id:sha256:o": ago(27)},
+                         "container_images": {"sha256:n": ago(2)}},
+                "sets": {"container_exec": {"sha256:legacy|/app": 1, "sha256:n|/app": 1}}}
+        known = netcover._image_matured(base, now=now)
+        self.assertTrue(known("old/repo", None))
+        self.assertFalse(known("new/repo", "sha256:n"))
+        self.assertTrue(known("other", "sha256:o"))
+        self.assertTrue(known("other", "sha256:legacy"))   # una base anterior a 0.1.0, sin fecha
+        self.assertFalse(known("other", None))
+        self.assertTrue(netcover._image_matured({"meta": {}}, now=now)("x", None))   # sin sellar, todo madura
+        fresh = {"meta": {"sealed": True, "sealed_at": ago(3)}}
+        self.assertTrue(netcover._image_matured(fresh, now=now)("x", None))
+
     def test_cgroup_path_by_id(self):
         root = tempfile.mkdtemp(dir=_TMP)
         os.makedirs(os.path.join(root, "system.slice", "docker-abc.scope"))
@@ -520,6 +573,70 @@ class Holding(unittest.TestCase):
         with mock.patch.object(selfprotect, "ask_gate") as gate:
             response._prepare_hold({"kind": "executables", "sev": "med", "target": {"pids": [4000]}})
             gate.assert_not_called()
+
+
+class Orphans(unittest.TestCase):
+    def test_the_main_process_systemd_restarted_is_not_an_orphan(self):
+        """Revisión de L1 (#21): el MainPID relanzado de la unidad (padre 1, nacido tras la marca) no se congela; otro
+        huérfano de la misma cuenta, sí."""
+        with mock.patch.object(response, "_cgroup_procs", return_value=[100, 300, 301]), \
+                mock.patch.object(response, "_unit_pids", return_value={300}), \
+                mock.patch.object(response, "_is_own_process", return_value=False), \
+                mock.patch.object(response.procsig, "birth_of", return_value=50), \
+                mock.patch.object(response, "_ppid_of", return_value=1), \
+                mock.patch.object(response, "_proc_status_uid", return_value=33):
+            got = response._presumed_orphans({100: "system.slice/web.service"}, [100], since=10)
+        self.assertEqual(got, [(301, 50)])
+
+    def test_unit_pids_only_for_services(self):
+        self.assertEqual(response._unit_pids("user.slice/user-1000.slice/session-3.scope"), set())
+        done = mock.Mock(stdout="812\n0\n")
+        with mock.patch.object(response.subprocess, "run", return_value=done) as run:
+            self.assertEqual(response._unit_pids("system.slice/web.service"), {812})
+        self.assertEqual(run.call_args[0][0][-1], "web.service")
+
+
+class NestedAndFull(unittest.TestCase):
+    def test_a_nested_pid_namespace_is_told_apart_from_the_initial_one(self):
+        """Revisión de L1 (CI, lab systemd): Arx dentro de un contenedor con su espacio de pids no marca contenedores
+        (los pids del núcleo no son los suyos: daban escapes falsos de su propio contenedor) ni retiene por pid."""
+        root = tempfile.mkdtemp(dir=_TMP)
+        path = os.path.join(root, "pid")
+        open(path, "w").close()
+        self.assertTrue(kshield.nested_pidns(path))                    # otro número: anidado
+        self.assertFalse(kshield.nested_pidns(os.path.join(root, "no")))
+        with mock.patch.object(kshield.os, "stat", return_value=mock.Mock(st_ino=kshield.PROC_PID_INIT_INO)):
+            self.assertFalse(kshield.nested_pidns(path))
+        lin = kshield.Lineage.__new__(kshield.Lineage)
+        lin.nested, lin.why = True, {"containers": "x"}
+        self.assertEqual(lin.hold_mark([(4000, 0)]), 0)
+        self.assertIsNone(kshield.canary(lin))
+
+    def test_what_did_not_fit_is_counted_in_the_programs(self):
+        """Revisión de L1 (#22): tras el map_update de una marca, si falla (mapa lleno), lineage_cnt[i] += 1."""
+        fds = {"credexp": 3, "holds": 4, "ctrs": 5, "escapes": 6, "esc_seq": 7, "shield_state": 8,
+               "lineage_state": 9, "lineage_cnt": 10}
+        code = kshield._count_failed(fds, 1, "done")
+        self.assertEqual(code[0], ("jeq_imm", 0, 0, "done"))
+        self.assertEqual(kshield._count_failed({}, 1, "done"), [])
+        off = dict(OFF)
+        for build in (kshield.fork_program, kshield.exec_program):
+            with_cnt = build(off, fds)
+            without = build(off, {k: v for k, v in fds.items() if k != "lineage_cnt"})
+            self.assertGreater(len(with_cnt), len(without))
+
+    def test_partial_lineage_and_full_maps_reach_the_shield_finding(self):
+        from arx.modules import kcover
+        kcover._state.pop("shield_sig", None)
+        kcover._state["shield_at"] = 0.0
+        st = {"kcover": ["exec"], "kcover_missing": {}, "lineage": ["exec", "fork"], "lineage_why": None,
+              "lineage_partial": {"containers": "nested"}, "lineage_counters": {"holds_full": 0, "ctrs_full": 3},
+              "shield_verified": {"ok": 1, "total": 1, "bad": []}}
+        with mock.patch.object(selfprotect, "ask_gate", return_value=st):
+            (f,) = kcover.shield_health(1e9)
+        self.assertIn("lineage.containers", f["target"]["missing"])
+        self.assertEqual(f["target"]["full"], {"ctrs_full": 3})
+        self.assertIn("contenedores 3", f["detail"])
 
 
 class GateOps(unittest.TestCase):
@@ -639,6 +756,22 @@ class Wipers(unittest.TestCase):
         kexec._runs.append({"at": 50.0, "pid": 7, "unit": "limpia", "uid": 0, "loginuid": None, "cgroup": "x"})
         self.assertEqual(kexec.requester_of("limpia.service", None)["pid"], 7)   # --unit lo nombra
         kexec._runs.clear()
+
+    def test_sudo_systemd_run_still_passes_by_the_sudo_check(self):
+        """Revisión de L1 (#20): «sudo systemd-run …» se anota como lanzador de unidad Y pasa por sudo_child_exec."""
+        from arx.modules import kexec, privwatch
+        root = tempfile.mkdtemp(dir=_TMP)
+        os.makedirs(os.path.join(root, "60"))
+        os.symlink("/usr/bin/systemd-run", os.path.join(root, "60", "exe"))
+        with open(os.path.join(root, "60", "stat"), "w") as f:
+            f.write("60 (systemd-run) S 59 60 60 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999 0 0\n")
+        seen = []
+        with mock.patch.object(privwatch, "_sudo_root", {59: {}}), \
+                mock.patch.object(privwatch, "sudo_child_exec", side_effect=lambda pid, ppid: seen.append((pid, ppid))), \
+                mock.patch.object(kexec, "_note_run") as noted:
+            kexec.observe_exec(60, proc=root)
+        noted.assert_called_once()
+        self.assertEqual(seen, [(60, 59)])
 
     def test_transient_units_of_one_requester_count_together(self):
         from arx.modules import kexec, ransomware

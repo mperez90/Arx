@@ -66,7 +66,8 @@ def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dic
     base = os.path.basename(exe)
     if base == "systemd-run":
         _note_run(pid, proc, now)
-        return None
+        # revisión de L1 (#20): sin volver aquí. «sudo systemd-run …» es la orden de un sudo ya root y también pasa
+        # por sudo_child_exec (abajo), como cualquier otra
     if base not in WATCHED and base not in SUDO:
         from arx.modules import privwatch
         if privwatch._sudo_root:   # 0.1.2 (S6): mientras viva un sudo ya root, ¿es este su orden autorizada?

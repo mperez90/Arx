@@ -384,6 +384,7 @@ def drain() -> list[dict]:
 HOST_SHELLS = re.compile(r"^(?:sh|bash|dash|zsh|ksh|mksh|ash|fish|busybox|python[\d.]*|perl[\d.]*|ruby[\d.]*|node|"
                          r"php[\d.]*|lua[\d.]*|tclsh[\d.]*|nc|ncat|netcat|socat|telnet|curl|wget|ssh|scp|sshd|"
                          r"crontab|at|systemd-run|chroot|nsenter|unshare|setsid|nohup|script|expect)$")
+HOST_WRAPPERS = frozenset(("nsenter", "unshare", "chroot", "setsid", "nohup"))
 _cg_paths: dict = {}
 
 
@@ -604,6 +605,17 @@ def latest_id(repo: str) -> str | None:
     return _latest.get(repo)
 
 
+def _known_image(known, item: str, image_id) -> bool:
+    """¿Se vio esta imagen (repositorio o id) mientras la base maduraba? Sin la función, no: una shell en el host
+    desde una imagen de la que no se sabe nada se congela."""
+    if not callable(known):
+        return False
+    try:
+        return bool(known(item, image_id))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _fresh(d: dict, first) -> bool:
     """¿La gracia de imagen? Ronda 3 (O-N2): solo un id nuevo de un repositorio ya conocido (`first(repo, id)`, la de
     netcover); un repositorio que nunca se vio no tiene gracia."""
@@ -633,9 +645,10 @@ def _comm(pid, proc: str = PROC) -> str:
 
 
 def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, images: dict | None = None,
-          moved=None, lineage=None) -> tuple[list[dict], dict]:
+          moved=None, lineage=None, known=None) -> tuple[list[dict], dict]:
     """(hallazgos, {conjunto: imágenes que se aprenden}). `procs`: sensors.container_processes(); `images`: la primera
-    vez que se vio correr cada imagen (gracia de imagen); `moved`: procesos que salieron del cgroup de su contenedor."""
+    vez que se vio correr cada imagen (gracia de imagen); `moved`: procesos que salieron del cgroup de su contenedor;
+    `known(repo, image_id)`: ¿se vio esa imagen mientras la base maduraba? (revisión de L1, #10)."""
     from arx.i18n import tr
     if procs is None:
         from arx.modules import sensors
@@ -711,9 +724,13 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
         age = _age(d.get("start"), proc) if d.get("start") is not None else None
         if (age is not None and age < ESCAPE_MIN_AGE_S) or _comm(d["pid"], proc).startswith("runc:"):
             continue   # O2: `runc init` aún sin su espacio de montaje; si sigue fuera, lo ve el barrido siguiente
+        base = os.path.basename(str(d.get("exe") or ""))
         candidates.append({"pid": d["pid"], "exe": d.get("exe"), "box": d["box"], "escaped": where,
                            "tool": False, "image": d.get("image"), "start": d.get("start"),
-                           "drift": bool(d.get("drift"))})
+                           "drift": bool(d.get("drift")),
+                           # revisión de L1 (#10): una shell que ya vive en el host, como la que marca el núcleo (sin
+                           # los envoltorios de paso: el nsenter de un driver que aún no ha ejecutado lo suyo)
+                           "host_shell": bool(HOST_SHELLS.match(base)) and base not in HOST_WRAPPERS})
     for m in moved or ():
         age = _age(m.get("start"), proc) if m.get("start") is not None else None
         if age is None or age >= ESCAPE_MIN_AGE_S:
@@ -740,9 +757,20 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
             seen_escape.add(key)
             # O2: congelar solo con drift (lo soltado en el contenedor, o un proceso suyo que no venía en la imagen) o
             # si salió de su cgroup a mano; sin eso (el nsenter de serie de un driver CSI), alto, aviso y se aprende
-            drift = bool(ev.get("drift")) or str(box.get("id")) in drift_boxes or ev["escaped"] in ("cgroup", "helper") \
-                or bool(ev.get("host_shell"))   # lim-kernel: una shell o un intérprete en el host, sin drift también
-            if not drift and names & known_escape:
+            drift = bool(ev.get("drift")) or str(box.get("id")) in drift_boxes or ev["escaped"] in ("cgroup", "helper")
+            shell = bool(ev.get("host_shell")) and not drift
+            if shell:
+                # revisión de L1 (#10): una shell o un intérprete en el host desde un contenedor es crítico siempre; se
+                # congela si la imagen es nueva (no se vio mientras la base maduraba ni se aceptó su escape); si se vio
+                # o se aceptó, crítico sin congelar (el nsenter con sh de un driver de almacenamiento). Aceptar el
+                # escape de la imagen no calla la shell: se acepta aparte («imagen|shell:bash»)
+                shell_key = f"{item}|shell:{os.path.basename(exe)}"
+                if shell_key in known_escape:
+                    continue
+                seen_before = bool(names & known_escape) or _known_image(known, item, ev.get("image")
+                                                                         or ref.get("image"))
+                drift = not seen_before
+            elif not drift and names & known_escape:
                 continue
             # verificación final (N3): un escape, aun sin drift, no se aprende en silencio (alto, sin congelar: se acepta
             # con arx accept si es un driver de almacenamiento o de red)
@@ -753,14 +781,19 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
                     "lineage_root": tr("root filesystem (it mounted the host's disk from inside the container)")
                     }.get(ev["escaped"], ev["escaped"])
             out.append({
-                "sev": "crit" if drift else "high", "kind": "container_escape", "set": "container_escape",
-                "item": item,
+                "sev": "crit" if drift or shell else "high", "kind": "container_escape", "set": "container_escape",
+                "item": f"{item}|shell:{os.path.basename(exe)}" if shell else item,
                 "detail": tr("a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} "
                              "(pid {pid})", cid=str(box.get("id"))[:12], image=item, what=what, exe=exe,
                              pid=ev.get("pid")),
                 "why": (tr("from there it sees and changes the host's files as the host: a container escape (nsenter, "
                            "a mounted host disk, a runtime socket). With --enforce the container is frozen whole")
                         if drift else
+                        tr("a shell or an interpreter running on the host from inside a container is how an escape "
+                           "is used. Its image was already running while the baseline matured (or its escape was "
+                           "accepted) and nothing was dropped in the container, so it is not frozen. If this image "
+                           "does it by design: arx accept")
+                        if shell else
                         tr("from there it sees and changes the host's files as the host. It runs what came in its image "
                            "and nothing was dropped in the container: some storage and network drivers do it by "
                            "design, so it is not frozen. If this image does it on purpose: arx accept")),

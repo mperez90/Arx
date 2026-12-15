@@ -778,6 +778,7 @@ L_TMP = -48
 L_BIRTH = -56
 L_CRED = -64                 # 8 bytes de valor de credexp
 L_U = -80                    # los 4 uid de una cred (16 bytes)
+L_CNT = -120                 # la clave de lineage_cnt (4 bytes; el exec usa hasta -112)
 
 
 def _cred_val(cred_ptr_slot: int, off: dict, tag: str) -> list:
@@ -836,8 +837,22 @@ def fork_program(off: dict, fds: dict) -> bytes:
                 b.ldx_dw(1, 0, 0), b.stx_dw(10, 1, L_VAL), b.ldx_dw(1, 10, L_BIRTH), b.stx_dw(10, 1, L_V2),
                 b.ld_map_fd(1, fds[name]), b.mov_reg(2, 10), b.add_imm(2, L_CTGID), b.mov_reg(3, 10),
                 b.add_imm(3, L_VAL), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+                *_count_failed(fds, i, f"f_m{i}"),
                 f"f_m{i}"]
     return b.assemble(out + ["f_out", b.mov_imm(0, 0), b.exit_()])
+
+
+LCNT = ("holds_full", "ctrs_full")
+
+
+def _count_failed(fds: dict, slot: int, done: str) -> list:
+    """Tras un map_update: si falló (el mapa lleno), lineage_cnt[slot] += 1 (revisión de L1, #22). Usa r1-r2 y
+    [L_CNT]; salta a `done`."""
+    if "lineage_cnt" not in fds:
+        return []
+    return [("jeq_imm", 0, 0, done), b.st_w(10, L_CNT, slot), b.ld_map_fd(1, fds["lineage_cnt"]), b.mov_reg(2, 10),
+            b.add_imm(2, L_CNT), b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, done), b.mov_imm(1, 1),
+            b.atomic_add_dw(0, 1, 0)]
 
 
 def exit_program(off: dict, fds: dict) -> bytes:
@@ -917,6 +932,7 @@ def exec_program(off: dict, fds: dict) -> bytes:
            b.call(HELPER_CURRENT_CGROUP), b.stx_dw(10, 0, L_VAL), b.ldx_dw(1, 10, L_BIRTH), b.stx_dw(10, 1, L_V2),
            b.ld_map_fd(1, fds["ctrs"]), b.mov_reg(2, 10), b.add_imm(2, L_CTGID), b.mov_reg(3, 10),
            b.add_imm(3, L_VAL), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+           *_count_failed(fds, 1, "x_out"),
            "x_out", b.mov_imm(0, 0), b.exit_()]
     return b.assemble(out)
 
@@ -941,6 +957,18 @@ def threads_max() -> int:
 
 def boottime_ns() -> int:
     return time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", 7))
+
+
+PROC_PID_INIT_INO = 0xEFFFFFFC   # el número del espacio de pids inicial (include/linux/proc_ns.h): fijo
+
+
+def nested_pidns(path: str = "/proc/self/ns/pid") -> bool:
+    """¿Corre Arx en un espacio de pids que no es el inicial (dentro de un contenedor)? Entonces los pids que da el
+    núcleo (los del espacio inicial) no son los que ve en su /proc: el linaje no puede ligar lo que marca con lo que ve."""
+    try:
+        return os.stat(path).st_ino != PROC_PID_INIT_INO
+    except OSError:
+        return False
 
 
 def host_root() -> tuple[int, int] | None:
@@ -975,10 +1003,21 @@ class Lineage:
             self.esc_seq_fd = self._map(4, 8, 1, b"arx_ks_escseq", kind=b.BPF_MAP_TYPE_ARRAY)
             self.state_fd = self._map(4, 8, 4, b"arx_ks_state", kind=b.BPF_MAP_TYPE_ARRAY)
             self.lstate_fd = self._map(4, 8, 4, b"arx_ks_lstate", kind=b.BPF_MAP_TYPE_ARRAY)
-            root = host_root()
+            # revisión de L1 (#22): lo que no cupo (marcas de retención o de contenedor con su mapa lleno), contado
+            self.lcnt_fd = self._map(4, 8, len(LCNT), b"arx_ks_lcnt", kind=b.BPF_MAP_TYPE_ARRAY)
+            # dentro de un contenedor con su propio espacio de pids, los pids del núcleo no son los de su /proc: sin la
+            # raíz del host el programa del exec no marca nada (ni da escapes falsos de los procesos de su contenedor),
+            # y la retención no marca pids que serían de otros (hold_mark)
+            self.nested = nested_pidns()
+            root = None if self.nested else host_root()
             if root:
                 b.map_update(self.lstate_fd, struct.pack("<I", 0), struct.pack("<Q", root[0]))
                 b.map_update(self.lstate_fd, struct.pack("<I", 1), struct.pack("<Q", root[1]))
+            elif self.nested:
+                self.why["containers"] = tr("Arx runs inside a container with its own pid namespace: the kernel's pids "
+                                            "are not the ones it sees, so escapes and holds are left to the sweep")
+            else:
+                self.why["containers"] = tr("the host's root could not be read: escapes are left to the sweep")
             fds = self.fds_dict()
             for name, tp, build in (("fork", "sched_process_fork", fork_program),
                                     ("exit", "sched_process_exit", exit_program),
@@ -1029,12 +1068,25 @@ class Lineage:
     def fds_dict(self) -> dict:
         return {"credexp": self.credexp_fd, "holds": self.holds_fd, "ctrs": self.ctrs_fd,
                 "escapes": self.escapes_fd, "esc_seq": self.esc_seq_fd, "shield_state": self.state_fd,
-                "lineage_state": self.lstate_fd}
+                "lineage_state": self.lstate_fd, "lineage_cnt": self.lcnt_fd}
+
+    def counters(self) -> dict[str, int]:
+        """Revisión de L1 (#22): {«holds_full»: marcas de retención que no cupieron, «ctrs_full»: de contenedor}."""
+        out = {}
+        for i, name in enumerate(LCNT):
+            try:
+                raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.lcnt_fd, struct.pack("<I", i), b"\0" * 8)
+                out[name] = struct.unpack("<Q", raw)[0] if raw else 0
+            except (b.BpfError, OSError, AttributeError):
+                out[name] = 0
+        return out
 
     # retención (L1-8)
     def hold_mark(self, procs) -> int:
         """Marca esos procesos [(pid, nacimiento en ns desde el arranque)] con un id nuevo: todo lo que lancen desde ya
-        la hereda en el núcleo, antes de correr. Devuelve el id."""
+        la hereda en el núcleo, antes de correr. Devuelve el id (0: no se puede, en un espacio de pids anidado)."""
+        if getattr(self, "nested", False):
+            return 0
         hid = self.next_hold
         self.next_hold = hid + 1 if hid < 0x7FFFFFFF else 1
         for pid, birth in list(procs)[:4096]:
@@ -1109,6 +1161,8 @@ def canary(lin: "Lineage", timeout: float = 5.0) -> bool | None:
     EPERM. True si se negó, False si no, None si no se pudo probar. Su registro es del propio Arx: no da hallazgo."""
     import subprocess
     import sys
+    if getattr(lin, "nested", False):
+        return None   # el pid del hijo en el núcleo no es el que ve Arx: no se puede escribir su identidad
     code = ("import os, sys\nprint('r', flush=True)\nsys.stdin.readline()\ntry:\n"
             "    os.close(os.open('/etc/hostname', os.O_RDONLY))\n"
             "    print('o', flush=True)\nexcept PermissionError:\n    print('d', flush=True)\nexcept OSError:\n"
