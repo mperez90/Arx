@@ -577,6 +577,21 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         f = [x for x in selfprotect.findings(self.k.events) if x["fp_key"].startswith("self_permit|totp_back")]
         self.assertEqual(f[0]["sev"], "high")
 
+    def test_the_signing_accounts_key_is_stored_with_the_cost_that_version_checks(self):
+        """Lab de bajada real: 0.1.1.1 comprueba scrypt con 64 MiB como mucho y desde 0.1.2 la clave va con 2^17
+        («wrong key» tras bajar). La de quien firma la bajada se guarda con 2^15 (la propone el gate) y no se vuelve a
+        subir mientras dure el permiso."""
+        self.held_and_scrubbed()
+        ok, msg = self.downgrade_to("0.1.1")
+        self.assertTrue(ok, msg)
+        pw = accounts.load()["accounts"]["mperez"]["pw"]
+        self.assertEqual(pw["n"], accounts.LEGACY_SCRYPT_N)
+        self.assertTrue(accounts.verify_pw(KEY, pw))
+        self.assertEqual(self.k.accts["accounts"]["mperez"]["pw"], pw)          # el gate lo adoptó (sin aviso)
+        self.assertNotIn("self_state_tampered", self.events())
+        self.assertEqual(self.login("mperez", KEY), "mperez")                     # sigue entrando…
+        self.assertEqual(accounts.load()["accounts"]["mperez"]["pw"]["n"], accounts.LEGACY_SCRYPT_N)   # …sin subirla
+
     def test_when_the_permit_ends_the_guardian_takes_them_out_again(self):
         self.held_and_scrubbed()
         self.assertTrue(self.downgrade_to("0.1.1")[0])

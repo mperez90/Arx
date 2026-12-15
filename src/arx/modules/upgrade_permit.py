@@ -117,12 +117,21 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
     if for_gate.get("grant"):
         # 0.1.2 (01-H3): el permiso lo guarda el gate en su memoria, con el pase que él mismo dio a esa cuenta. Ya no
         # es un fichero firmado con un HMAC cuya llave está en secrets.json (root lo falsificaba)
+        back = what == "downgrade" and selfprotect.totp_back_for(to)
         r = selfprotect.ask_gate({"op": "permit", "grant": for_gate["grant"], "what": what,
-                                  "to": to if what == "downgrade" else None}, timeout=15) or {}
+                                  "to": to if what == "downgrade" else None,
+                                  **({"pw": creds[1]} if back and len(creds) > 1 and creds[1] else {})},
+                                 timeout=15) or {}
         if not r.get("ok"):
             return False, tr("the gate did not take the permit ({why}): nothing was allowed", why=r.get("why") or "?")
         if what == "remove":
             extra = tr(" The self-protection window is open too.")
+        if isinstance(r.get("rehash"), dict):
+            # la clave de esta cuenta, con el coste que esa versión lee (la propone el gate; se guarda como cualquier
+            # migración de coste)
+            from arx import accounts
+            accounts._store_rehash(name, r["rehash"])
+            extra += tr(" Your account's key is stored so that version can check it.")
         if isinstance(r.get("totp"), dict) and r["totp"]:
             # verificación de 0c8abc4: esa versión lee los secretos de los códigos de secrets.json; el gate los devolvió
             # por su socket a esta orden (la de la cuenta que firmó la bajada). Se escriben ahora, justo antes de bajar

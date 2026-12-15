@@ -37,7 +37,11 @@ disk_has() { on "python3 -c \"import json,sys; d=json.load(open('/etc/arx/secret
 disk_gone() { ! disk_has "$1"; }
 # verificación de c0dbcc0: «config set lang» fallaba («unknown key lang») y el grep casaba con el error. Una orden que
 # de verdad pide clave y código y dice si se hizo: abrir la ventana («Open for») y cerrarla en seguida
-code_ok() { local R; R=$(acct protect unlock); on "arx protect lock >/dev/null 2>&1"; grep -q 'Open for' <<<"$R"; }
+code_ok() {
+  local R; R=$(acct protect unlock); on "arx protect lock >/dev/null 2>&1"
+  grep -q 'Open for' <<<"$R" && return 0
+  sed 's/^/    · /' <<<"$R" | tail -6 >&2; return 1
+}
 
 wipe() {
     on "dpkg -l arx 2>/dev/null | grep -q '^.[iU]' && test -s /etc/arx/enroll-$ACCT.txt" >/dev/null 2>&1 \
@@ -91,6 +95,8 @@ R=$(acct authorize-upgrade --to 0.1.1.1)
 check "permiso dado y lo dice" bash -c "echo \"$R\" | grep -q 'back in /etc/arx/secrets.json'"
 check "el secreto del superadmin, otra vez en secrets.json" disk_has "$ACCT"
 check "secrets.json sigue 0600" on "test \"\$(stat -c %a /etc/arx/secrets.json)\" = 600"
+check "la clave de la cuenta, con el coste de scrypt que 0.1.1.1 comprueba (2^15)" on \
+    "python3 -c \"import json, sys; sys.exit(0 if json.load(open('/etc/arx/accounts.json'))['accounts']['$ACCT']['pw']['n'] == 32768 else 1)\""
 sleep 40
 check "el guardián no lo vuelve a quitar mientras dura el permiso" disk_has "$ACCT"
 

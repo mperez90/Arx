@@ -43,7 +43,11 @@ disk_has() { on "python3 -c \"import json,sys; d=json.load(open('/etc/arx/secret
 disk_gone() { ! disk_has "$1"; }
 # verificación de c0dbcc0: «config set lang» fallaba («unknown key lang») y el grep casaba con el error. Una orden que
 # de verdad pide clave y código y dice si se hizo: abrir la ventana («Open for») y cerrarla en seguida
-code_ok() { local R; R=$(acct protect unlock); on "arx protect lock >/dev/null 2>&1"; grep -q 'Open for' <<<"$R"; }
+code_ok() {
+  local R; R=$(acct protect unlock); on "arx protect lock >/dev/null 2>&1"
+  grep -q 'Open for' <<<"$R" && return 0
+  sed 's/^/    · /' <<<"$R" | tail -6 >&2; return 1
+}
 
 wipe() {
     on "dpkg -l arx 2>/dev/null | grep -q '^.[iU]' && test -s /etc/arx/enroll-$ACCT.txt" >/dev/null 2>&1 \

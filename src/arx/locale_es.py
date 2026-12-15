@@ -9053,4 +9053,6 @@ ES = {
         "cada una:  sudo arx account recover <nombre>  (con sus 12 palabras). Si no fue {a}, alguien tiene sus palabras",
     "  code secrets   the TPM does not open their key: nothing is overwritten and no account code can be checked (restart the gate when the TPM is back, or  arx account recover <name>)":
         "  secretos TOTP   el TPM no abre su llave: no se sobrescribe nada y no se puede comprobar ningún código de cuenta (reinicia el gate cuando vuelva el TPM, o  arx account recover <nombre>)",
+    " Your account's key is stored so that version can check it.":
+        " La clave de tu cuenta queda guardada para que esa versión pueda comprobarla.",
 }

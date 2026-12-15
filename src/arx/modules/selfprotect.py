@@ -2409,8 +2409,13 @@ class Keeper:
         self._persist_auth()
         self._event("self_authorized", peer=pid, account=name, channel=channel, perm=perm, factor=info.get("factor"),
                     what=str(info.get("action") or "")[:120])
+        rehash = info.get("rehash")
+        if rehash and self._totp_handed_back():
+            # bajando a un Arx que lee la clave con el coste de scrypt de antes: no se vuelve a subir ahora
+            (self.auth.get("rehash") or {}).pop(name, None)
+            rehash = None
         return {"ok": True, "grant": token, "until": until, "factor": info.get("factor"),
-                **({"rehash": info["rehash"]} if info.get("rehash") else {})}
+                **({"rehash": rehash} if rehash else {})}
 
     def _require_key(self) -> bool:
         """accounts.require_key, de la configuración que el gate tiene por buena (no de la del disco)."""
@@ -2684,6 +2689,17 @@ class Keeper:
         out = {"ok": True, "until": until}
         if what == "remove":   # quitarlo pasa por parar el servicio: la misma cuenta abre también la ventana
             out["window"] = self._unlock_until(until, pid, "unlock", account=g["account"]).get("until")
+        if what == "downgrade" and totp_back_for(self.permits[what]["to"]):
+            # y la clave de quien firmó la bajada, con el coste de scrypt que esa versión lee (2^15; desde 0.1.2 se
+            # guarda con 2^17 y 0.1.1.1 no puede comprobarla: «wrong key» tras bajar, medido en cobr-d13). Llega en
+            # claro por este socket, como en cada autorización; se comprueba aquí con la foto del gate, y el hash nuevo
+            # se le propone a la CLI como la migración de coste de siempre (`adopt` lo acepta de esa cuenta)
+            a = (self.accts.get("accounts") or {}).get(g["account"]) or {}
+            pw = req.get("pw")
+            if isinstance(pw, str) and pw and accounts.verify_pw(pw, a.get("pw")):
+                legacy = accounts.hash_pw(pw, n=accounts.LEGACY_SCRYPT_N)
+                self.auth.setdefault("rehash", {})[g["account"]] = legacy
+                out["rehash"] = legacy
         if what == "downgrade" and totp_back_for(self.permits[what]["to"]) and not self.totp_wait:
             # verificación de 0c8abc4: un Arx anterior a que los secretos vivieran con el gate solo los busca en
             # secrets.json. Con el permiso de esa bajada (la cuenta lo firmó), se devuelven a la CLI que lo pidió, por

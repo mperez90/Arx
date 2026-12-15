@@ -156,10 +156,16 @@ def _maxmem(n: int, r: int, p: int) -> int:
     return 128 * r * (n + 2) + 128 * r * p + (1 << 20)
 
 
-def hash_pw(pw: str) -> dict:
+# El coste de scrypt de antes de 0.1.2: lo único que un Arx anterior sabe comprobar (pide 64 MiB como mucho). Solo para
+# la clave de quien firma una bajada a esa versión (verificación de c0dbcc0, lab de bajada real a 0.1.1.1).
+LEGACY_SCRYPT_N = 2 ** 15
+
+
+def hash_pw(pw: str, n: int | None = None) -> dict:
+    n = SCRYPT_N if n is None else n          # el de ahora (las pruebas lo cambian), no el de cuando se cargó el módulo
     salt = secrets.token_bytes(16)
-    h = hashlib.scrypt(pw.encode(), salt=salt, n=SCRYPT_N, r=8, p=1, dklen=32, maxmem=_maxmem(SCRYPT_N, 8, 1))
-    return {"algo": "scrypt", "n": SCRYPT_N, "r": 8, "p": 1, "salt": salt.hex(), "hash": h.hex()}
+    h = hashlib.scrypt(pw.encode(), salt=salt, n=n, r=8, p=1, dklen=32, maxmem=_maxmem(n, 8, 1))
+    return {"algo": "scrypt", "n": n, "r": 8, "p": 1, "salt": salt.hex(), "hash": h.hex()}
 
 
 def verify_pw(pw: str, stored: dict | None) -> bool:
@@ -2189,7 +2195,10 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
             return None
         _record("account_authorized", "info", tr("{name} authorized: {action}", name=name, action=action),
                 account=name, perm=perm, factor=r.get("factor"), via="gate")
-        return Creds(name, None, None, {"grant": r.get("grant")})
+        # verificación de c0dbcc0: para bajar de versión, la clave sigue a mano (en esta orden): el gate la vuelve a
+        # comprobar y propone guardarla con el coste de scrypt que esa versión lee
+        keep = r.get("key") if str(action).startswith("authorize-upgrade --to") else None
+        return Creds(name, keep, None, {"grant": r.get("grant")})
     if not exist():
         cfg = config.load_config()
         if not cfg.get("auth_word"):
