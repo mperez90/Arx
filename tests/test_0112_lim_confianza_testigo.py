@@ -97,12 +97,12 @@ class PublicSeal(unittest.TestCase):
                 c = r["cert"]
                 c["head"] = logchain.head_of(prev)
                 c["sig"] = ed25519.sign(sign[1], logchain.epoch_statement(anchor["id"], c["seq"], c["head"], c["ep"],
-                                                                            c["next"])).hex()
+                                                                            c["next"], c["keep"])).hex()
             prev = r
         self.write_rows(rows)
         rep = logchain.verify_public(self.log, anchor["pk0"])
         self.assertFalse(rep["ok"])
-        self.assertIn("signature", rep["why"])
+        self.assertIn("firma", rep["why"])
 
     def test_a_new_chain_from_scratch_does_not_match_the_published_key(self):
         anchor = self.history()
@@ -139,6 +139,7 @@ class PublicSeal(unittest.TestCase):
         self.assertEqual(rep["restarts"], 0)
 
     def test_deleted_seal_key_is_critical_and_old_part_still_verifies(self):
+        """Revisión C1: un tramo nuevo a media cadena ya no es «ok» (lo de después no lo prueba pk0); lo de antes, sí."""
         anchor = self.history()
         os.unlink(os.path.join(os.environ["ARX_STATE_DIR"], "logchain.sign"))
         logchain.tick(T0 + 3 * H + 3, self.log)
@@ -146,8 +147,9 @@ class PublicSeal(unittest.TestCase):
         self.assertTrue(any(r.get("fp_key") == "log_seal_restart" and r.get("sev") == "crit" for r in rows))
         self.assertEqual(logchain.public_anchor()["pk0"], anchor["pk0"])   # la pública publicada no cambia
         rep = logchain.verify_public(self.log, anchor["pk0"])
-        self.assertTrue(rep["ok"], rep)
+        self.assertFalse(rep["ok"], rep)
         self.assertEqual(rep["restarts"], 1)
+        self.assertEqual(rep["certs_ok"], 2)        # lo certificado antes del corte sigue verificando con pk0
 
     def test_cut_between_announcing_and_erasing_the_key(self):
         """Corte justo después de guardar la llave siguiente y antes de escribir el certificado: se descarta y la
@@ -250,8 +252,10 @@ class ExternalAnchorAndLatePairing(unittest.TestCase):
         code = self.ws.new_code(self.d / "w")
         sec = witness.secret()
         pub = witness.public_hex(sec)
+        certs = logchain.cert_skeleton()
         body = {"code": code, "pub": pub, "host": "srv", "anchor": logchain.anchor(), "interval": 60,
-                "public": logchain.public_anchor(), "certs": logchain.cert_skeleton()}
+                "public": logchain.public_anchor(), "certs": certs, "certs_total": len(certs),
+                "cert_last": certs[-1] if certs else None}
         body["proof"] = ed25519.sign(sec, witness.pair_message(code, pub)).hex()
         return body
 
@@ -274,7 +278,7 @@ class ExternalAnchorAndLatePairing(unittest.TestCase):
         c = body["certs"][0]
         c["head"] = "00" * 32
         c["sig"] = ed25519.sign(sign[1], logchain.epoch_statement(body["public"]["id"], c["seq"], c["head"], c["ep"],
-                                                                    c["next"])).hex()
+                                                                    c["next"], c["keep"])).hex()
         status, out = self.w.pair(json.loads(json.dumps(body)), "192.0.2.1")
         self.assertEqual(status, 200)
         self.assertFalse(self.w.agents[out["agent"]]["public"]["ok"])

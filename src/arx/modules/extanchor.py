@@ -6,7 +6,9 @@ Ed25519 que avanza y certifica cada época cerrada) y su pública inicial (pk0) 
 
   · «genesis»: id de la cadena, pk0, su primera línea; el relevo de la red de Arx (Worker) la guarda la primera vez y
     nunca la cambia, con SU hora de llegada (no la del servidor);
-  · «checkpoint» cada 6 h si hubo líneas: (seq, cabeza). Solo crecen: un registro recortado o devuelto atrás no casa.
+  · «checkpoint» cada 6 h si hubo líneas, y a los 10 min tras algo grave (revisión, punto 7 c): (seq, cabeza) del
+    último CERTIFICADO de época (revisión A6/C1: así el testigo los coteja uno a uno con el esqueleto firmado). Solo
+    crecen: un registro recortado o devuelto atrás no casa.
 
 Con eso, cualquiera (un testigo emparejado tarde, una auditoría, `arx log verify --public`) comprueba todo lo
 certificado desde el primer minuto sin fiarse del servidor. El relevo no guarda la IP; lo publicado son resúmenes
@@ -25,6 +27,7 @@ from arx.modules import logchain
 
 STATE = "extanchor.json"
 CHECKPOINT_EVERY_S = 6 * 3600
+HOT_CHECKPOINT_S = 600         # tras un certificado por algo grave (lo que el relevo admite: un punto cada 10 min)
 BACKOFF_MAX_S = 86400
 TIMEOUT_S = 15
 
@@ -62,10 +65,11 @@ def due(cfg: dict | None = None, now: float | None = None) -> bool:
         return False
     if (st.get("genesis") or {}).get("chain") != pub.get("id"):
         return True
-    head = logchain.head()
+    cert = logchain.last_cert()
     last = st.get("point") or {}
-    return bool(head) and head.get("seq", -1) > int(last.get("seq", -1)) and \
-        now - float(last.get("at") or 0) >= CHECKPOINT_EVERY_S
+    if not cert or cert.get("seq", -1) <= int(last.get("seq", -1)):
+        return False
+    return now - float(last.get("at") or 0) >= (HOT_CHECKPOINT_S if cert.get("hot") else CHECKPOINT_EVERY_S)
 
 
 def _post(url: str, body: dict) -> tuple[int, dict]:
@@ -92,11 +96,11 @@ def publish(cfg: dict | None = None, now: float | None = None, post=None) -> dic
                "kind": "genesis", "seq": int(pub.get("pk0_seq") or 0), "head": pub.get("pk0_head") or "",
                "pk": pub["pk0"]}
     else:
-        head = logchain.head()
-        if not head:
-            return {"ok": False, "why": "no chain"}
+        cert = logchain.last_cert()
+        if not cert:
+            return {"ok": False, "why": "no certificate yet"}
         obj = {"ctx": "arx-anchor-v1", "net": s["net"], "node": node, "at": int(now), "chain": pub["id"],
-               "kind": "checkpoint", "seq": int(head["seq"]), "head": head["head"]}
+               "kind": "checkpoint", "seq": int(cert["seq"]), "head": cert["head"]}
     body = {"node": node, **consensus.seal(obj, secret)}
     try:
         status, out = (post or _post)(f"{s['worker']}/anchor", body)

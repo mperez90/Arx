@@ -8720,4 +8720,30 @@ ES = {
         "así se ve una versión escrita a mano en el estado de dpkg con la lista de sumas reescrita; hasta que se verifique, sus sumas no prueban nada",
     "trusted time raised by a signed timestamp ({src})":
         "hora de confianza subida por una hora firmada ({src})",
+    "  ✓ certified from line {a} to line {b}; {n} newer line(s) wait for their certificate (seconds if serious, minutes otherwise)":
+        "  ✓ certificado de la línea {a} a la {b}; {n} línea(s) más nueva(s) esperan su certificado (segundos si es grave, minutos si no)",
+    "  ✗ the seal key was lost {n} time(s): from each of those points only Arx's word backs it":
+        "  ✗ la llave del sello se perdió {n} vez/veces: desde cada uno de esos puntos solo lo respalda la palabra de Arx",
+    "a set-aside incident log file was changed after it was written: the chain breaks at line {seq} ({files}); it is kept whole as evidence, not compacted":
+        "un fichero apartado del registro de incidentes se cambió después de escribirse: la cadena se rompe en la línea {seq} ({files}); se guarda entero como prueba, sin compactar",
+    "the public seal started over here: what follows is not proven by the key it started with":
+        "el sello público empezó de nuevo aquí: lo que sigue no lo prueba la llave con la que empezó",
+    "a public seal certificate that does not close the line before it":
+        "un certificado del sello público que no cierra la línea anterior",
+    "a line the compaction had to keep is missing or was changed: it does not match what the public seal certified then":
+        "falta o se cambió una línea que la compactación tenía que conservar: no casa con lo que certificó entonces el sello público",
+    "a public seal certificate whose signature does not verify":
+        "un certificado del sello público cuya firma no verifica",
+    "its incident log before this pairing does not match the public seal it started with: that history was rewritten ({why})":
+        "su registro de incidentes de antes de este emparejamiento no casa con el sello público con el que empezó: esa historia se reescribió ({why})",
+    "its incident log says it compacted lines {a}-{b}, but what it kept is not what the rule keeps from the copy here: something serious was removed":
+        "su registro de incidentes dice que compactó las líneas {a}-{b}, pero lo que conservó no es lo que la regla conserva de la copia de aquí: se quitó algo grave",
+    "this server's network key registered {n} other incident log(s) before this one: its log was replaced (deleted and started over) before this pairing":
+        "la llave de red de este servidor registró {n} registro(s) de incidentes más antes de este: su registro se sustituyó (borrado y empezado de nuevo) antes de este emparejamiento",
+    "paired again with ANOTHER incident log chain than the one this witness already watched: the log was replaced":
+        "emparejado de nuevo con OTRA cadena del registro de incidentes distinta de la que ya vigilaba este testigo: el registro se sustituyó",
+    "checking the incident log history before this pairing: {n} of {t} certificates":
+        "comprobando la historia del registro de incidentes de antes de este emparejamiento: {n} de {t} certificados",
+    "the incident log history before this pairing checks out: {n} certificates":
+        "la historia del registro de incidentes de antes de este emparejamiento cuadra: {n} certificados",
 }

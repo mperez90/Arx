@@ -338,5 +338,326 @@ class GateWatchesTheSeal(unittest.TestCase):
             self.assertFalse(accounts.announce("pkgseal")["ok"])
 
 
+# ── L3-2 / L3-7: el registro (poc_l32.py, poc_l37.py) ────────────────────────
+class _Log(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from arx.modules import logchain
+        self.lc = logchain
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for k, sub in (("ARX_STATE_DIR", "s"), ("ARX_CONFIG_DIR", "c"), ("ARX_WITNESS_DIR", "w")):
+            old = os.environ.get(k)
+            os.environ[k] = os.path.join(d, sub)
+            os.makedirs(os.environ[k])
+            self.addCleanup(lambda k=k, old=old: os.environ.__setitem__(k, old) if old is not None
+                            else os.environ.pop(k, None))
+        self.d = Path(d)
+        config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        config._unwritable_paths.clear()
+        config._overlay.clear()
+        logchain._queue.clear()
+        logchain._rot_backoff.update(fails=0, until=0.0)
+        self.p = self.d / "s" / "incidents.jsonl"
+
+    def lines(self):
+        return [json.loads(x) for x in self.p.read_text().splitlines() if x.strip()]
+
+    def write(self, ls):
+        self.p.write_text("".join(json.dumps(x, sort_keys=True, separators=(",", ":")) + "\n" for x in ls))
+
+    def history(self):
+        t = 1_800_000_000
+        for i in range(4):
+            self.lc.append(self.p, {"kind": "x", "sev": "crit" if i == 1 else "info", "detail": f"line {i}"}, t + i)
+        self.lc.append(self.p, {"kind": "x", "sev": "info", "detail": "next epoch"}, t + 3700)
+        self.lc.append(self.p, {"kind": "x", "sev": "info", "detail": "more"}, t + 7400)
+        self.pk0 = self.lc.public_anchor()
+        rep = self.lc.verify_public(self.p, pk0=self.pk0["pk0"], chain_id=self.pk0["id"])
+        self.assertTrue(rep["ok"], rep)
+        return rep
+
+
+class L32_EditInsideClosedEpoch(_Log):
+    """A6: verify_public comprueba la cadena entera (prev y seq), no solo los certificados."""
+
+    def test_editing_or_deleting_a_certified_line_is_seen(self):
+        self.history()
+        ls = self.lines()
+        idx = next(i for i, x in enumerate(ls) if x.get("sev") == "crit")
+        ls[idx]["sev"], ls[idx]["detail"] = "info", "nothing to see"
+        self.write(ls)
+        self.assertFalse(self.lc.verify_public(self.p, pk0=self.pk0["pk0"], chain_id=self.pk0["id"])["ok"])
+        ls = self.lines()
+        del ls[idx]
+        self.write(ls)
+        self.assertFalse(self.lc.verify_public(self.p, pk0=self.pk0["pk0"], chain_id=self.pk0["id"])["ok"])
+
+
+class L32_ForgedRestart(_Log):
+    """C1: un «start» a media cadena (o uno inicial que no es pk0) no deja pasar una historia reescrita."""
+
+    def test_forged_restart_is_not_ok(self):
+        from arx import ed25519
+        self.history()
+        ls = self.lines()
+        g = ls[0]
+        seed = b"\x42" * 32
+        pk = ed25519.public_key(seed).hex()
+        forged = [g, {"kind": "log_epoch", "sev": "info", "cert": {"start": True, "ep": 1, "seq": 0, "head": "x",
+                                                                    "next": pk, "keep": "00" * 32},
+                      self.lc.FIELD: {"seq": 1, "ep": 0, "prev": self.lc.head_of(g)}}]
+        self.write(forged)
+        rep = self.lc.verify_public(self.p, pk0=self.pk0["pk0"], chain_id=self.pk0["id"])
+        self.assertFalse(rep["ok"])
+        # el testigo tardío: un start después del primero, o uno inicial que no es pk0, es un fallo
+        cert = {"seq": 3, "head": "ab" * 32, "ep": 2, "next": pk, "keep": "00" * 32}
+        cert["sig"] = ed25519.sign(seed, self.lc.epoch_statement(self.pk0["id"], 3, cert["head"], 2, pk,
+                                                                 cert["keep"])).hex()
+        v = self.lc.verify_skeleton([{"start": True, "next": pk, "ep": 1, "seq": 0, "head": "x"}, cert],
+                                    self.pk0["pk0"], self.pk0["id"])
+        self.assertFalse(v["ok"])
+        good = self.lc.cert_skeleton(self.p)
+        v = self.lc.verify_skeleton([*good, {"start": True, "next": pk, "ep": 9, "seq": 99, "head": "x"}],
+                                    self.pk0["pk0"], self.pk0["id"])
+        self.assertFalse(v["ok"])
+        self.assertEqual(v["restarts"], 1)
+        # recortado: el primero tiene que verificar con pk0 (ya no hay «truncated» que lo excuse)
+        self.assertFalse(self.lc.verify_skeleton([cert], self.pk0["pk0"], self.pk0["id"])["ok"])
+        import inspect
+        self.assertNotIn("truncated", inspect.signature(self.lc.verify_skeleton).parameters)
+
+    def test_relay_checkpoints_are_cross_checked(self):
+        self.history()
+        certs = self.lc.cert_skeleton(self.p)
+        c = certs[-1]
+        ok = self.lc.verify_skeleton(certs, self.pk0["pk0"], self.pk0["id"],
+                                     points=[{"seq": c["seq"], "head": c["head"]}], head_seq=c["seq"] + 1)
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["matched"], 1)
+        bad = self.lc.verify_skeleton(certs, self.pk0["pk0"], self.pk0["id"],
+                                      points=[{"seq": c["seq"], "head": "00" * 32}])
+        self.assertFalse(bad["ok"])
+        behind = self.lc.verify_skeleton(certs, self.pk0["pk0"], self.pk0["id"],
+                                         points=[{"seq": 10 ** 6, "head": "00" * 32}], head_seq=c["seq"] + 1)
+        self.assertFalse(behind["ok"])
+
+    def test_the_skeleton_survives_the_retention(self):
+        """Sin tope y sin perder el principio: los certificados de ficheros borrados se guardan aparte."""
+        with mock.patch.multiple(self.lc, ROTATE_BYTES=1500, ROTATE_MIN_BYTES=600, ROTATE_KEEP=2,
+                                 COMPACT_KEEP_BYTES=0):
+            t = 1_800_000_000
+            for i in range(80):
+                self.lc.append(self.p, {"kind": "x", "sev": "high" if i % 3 == 0 else "low",
+                                        "detail": f"cosa {i:03d}"}, t + 20 * i)
+        pk0 = self.lc.public_anchor()
+        self.assertTrue(self.lc.rotated_files(self.p))
+        skel = self.lc.cert_skeleton(self.p)
+        v = self.lc.verify_skeleton(skel, pk0["pk0"], pk0["id"])
+        self.assertTrue(v["ok"], v)
+        rep = self.lc.verify_public(self.p, pk0=pk0["pk0"], chain_id=pk0["id"])
+        self.assertTrue(rep["ok"], rep)
+        self.assertTrue(rep.get("bridged", {}).get("ok"))
+
+
+class L37_FakeCompaction(unittest.TestCase):
+    """C4: una «compactación» fabricada después con la llave de ahora que quita un grave no pasa."""
+
+    def test_fake_compaction_dropping_a_serious_incident_is_seen(self):
+        import hashlib as _h
+        from arx.modules import logchain
+        from test_0112_lim_confianza_retencion import Compaction, T0
+        c = type("C", (Compaction,), {"runTest": lambda s: None})()
+        c.setUp()
+        self.addCleanup(c.doCleanups)
+        c.flood()
+        target = victim = None
+        for f in logchain.rotated_files(c.log):
+            with open(f, "rb") as fh:
+                rows = fh.read().splitlines(keepends=True)
+            for i, x in enumerate(rows):
+                o = json.loads(x)
+                if i > 0 and o.get("sev") == "high" and o.get("kind") == "incident":
+                    target, victim, lines = f, i, rows
+                    break
+            if target:
+                break
+        self.assertIsNotNone(target)
+        with open(target, "rb") as fh:
+            raw = fh.read()
+        kept = b"".join(x for i, x in enumerate(lines) if i != victim)
+        meta = {"orig_bytes": len(raw), "orig_sha256": _h.sha256(raw).hexdigest(), "kept_bytes": len(kept),
+                "kept_sha256": _h.sha256(kept).hexdigest(), "kept_lines": len(lines) - 1, "dropped": 1}
+        prev = (logchain._load_state().get("compacted") or {}).get(target.name)
+        if prev and prev.get("dropped"):
+            meta.update(orig_bytes=prev["orig_bytes"], orig_sha256=prev["orig_sha256"])
+        _steps, steps_sha = logchain._load_keysteps()
+        logchain.append(c.log, {"at": "x", "kind": "log_compacted", "sev": "info", "file": target.name, **meta,
+                                "key_steps_sha256": steps_sha, "detail": "retention"}, now=T0 + 5000)
+        with open(target, "wb") as fh:
+            fh.write(kept)
+        st = logchain._load_state()
+        ident = logchain._file_ident(target)
+        st["rotated"] = [ident if isinstance(e, dict) and e.get("name") == target.name else e
+                         for e in st.get("rotated") or []]
+        st.setdefault("compacted", {})[target.name] = meta
+        logchain._save_quietly(st)
+        self.assertFalse(logchain.verify(c.log, history=True)["ok"])
+        self.assertFalse(logchain.verify_public(c.log, logchain.public_anchor().get("pk0"))["ok"])
+
+    def test_the_witness_recomputes_what_a_compaction_kept(self):
+        from pathlib import Path
+        import shutil
+        import tempfile
+        from arx.modules import logchain, witness_server as ws
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        alerts = []
+        w = ws.Witness(d, notify_fn=alerts.append, quiet=True)
+        a = {"id": "ab" * 16, "host": "h", "alerted": {}}
+        w.agents[a["id"]] = a
+        rows = []
+        for seq, sev in enumerate(["info", "high", "low", "low", "crit", "low"]):
+            rows.append(json.dumps({"kind": "incident", "sev": sev, "detail": f"l{seq}",
+                                    logchain.FIELD: {"seq": 10 + seq, "ep": 0, "prev": "x", "mac": "y"}},
+                                   sort_keys=True).encode())
+        w._copy_path(a["id"]).write_bytes(b"".join(r + b"\n" for r in rows))
+        good = b"".join(r + b"\n" for i, r in enumerate(rows) if logchain._keep_line(r, i == 0))
+        line = json.dumps({"kind": "log_compacted", "seq_from": 10, "seq_to": 15,
+                           "kept_sha256": hashlib.sha256(good).hexdigest()})
+        w._check_compacted(a, line)
+        self.assertEqual(alerts, [])
+        bad = b"".join(r + b"\n" for i, r in enumerate(rows) if logchain._keep_line(r, i == 0) and i != 4)
+        line = json.dumps({"kind": "log_compacted", "seq_from": 10, "seq_to": 15,
+                           "kept_sha256": hashlib.sha256(bad).hexdigest()})
+        w._check_compacted(a, line)
+        self.assertTrue(alerts)
+
+
+class HotCertification(_Log):
+    """Punto 7 (c): lo grave queda certificado en público (y con la llave del HMAC ya avanzada) en segundos."""
+
+    def test_a_serious_line_is_certified_within_seconds(self):
+        t = 1_800_000_000
+        self.lc.append(self.p, {"kind": "x", "sev": "info", "detail": "boot"}, t)
+        self.lc.append(self.p, {"kind": "x", "sev": "crit", "detail": "intrusion"}, t + 1)
+        crit_seq = self.lc.head()["seq"]
+        due = self.lc.next_due(t + 2)
+        self.assertIsNotNone(due)
+        self.assertLessEqual(due, self.lc.HOT_EPOCH_S)
+        ep0 = self.lc._read_key()[0]
+        self.lc.tick(t + 1 + self.lc.HOT_EPOCH_S, self.p)
+        cert = self.lc.last_cert()
+        self.assertGreaterEqual(cert["seq"], crit_seq)
+        self.assertTrue(cert["hot"])
+        self.assertGreater(self.lc._read_key()[0], ep0)
+        self.assertIsNone(self.lc.next_due(t + 30))
+
+    def test_routine_lines_do_not_flood_certificates(self):
+        t = 1_800_000_000
+        for i in range(30):
+            self.lc.append(self.p, {"kind": "x", "sev": "low", "detail": f"l{i}"}, t + 15 * i)
+        certs = [x for x in self.lines() if x.get("kind") == "log_epoch"]
+        self.assertLessEqual(len(certs), 1)
+
+
+class LateWitnessPagesAndNode(unittest.TestCase):
+    """C1/A6: el esqueleto por páginas (sin tope), la llave de red del nodo y lo que dice el relevo."""
+
+    def setUp(self):
+        from test_0112_lim_confianza_testigo import ExternalAnchorAndLatePairing
+        self.h = type("H", (ExternalAnchorAndLatePairing,), {"runTest": lambda s: None})()
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+        from arx.modules import logchain
+        self.lc = logchain
+        t = 1_780_000_000.0
+        for i in range(12):
+            logchain.append(self.h.log, {"kind": "incident", "sev": "high", "detail": f"i{i}"}, now=t + 20 * i)
+
+    def body(self, page=None):
+        from arx import consensus, ed25519
+        from arx.modules import witness
+        b = self.h._pair_body()
+        if page is not None:
+            b["certs"] = b["certs"][:page]
+        nsec = consensus.node_secret()
+        b["node"] = ed25519.public_key(nsec).hex()
+        b["node_sig"] = ed25519.sign(nsec, witness.pair_node_message(b["code"], b["pub"], b["public"]["id"],
+                                                                     b["public"]["pk0"])).hex()
+        return b
+
+    def test_pages_complete_the_history(self):
+        b = self.body(page=2)
+        total = b["certs_total"]
+        self.assertGreater(total, 3)
+        status, out = self.h.w.pair(json.loads(json.dumps(b)), "192.0.2.1")
+        self.assertEqual(status, 200, out)
+        a = self.h.w.agents[out["agent"]]
+        self.assertFalse(a["public"]["complete"])
+        skel = self.lc.cert_skeleton(self.h.log)
+        nxt = 2
+        while nxt < total:
+            got = self.h.w._skeleton_page(a, {"from": nxt, "certs": skel[nxt:nxt + 2]})
+            nxt = got["skel_next"]
+        self.assertTrue(a["public"]["complete"])
+        self.assertTrue(a["public"]["ok"], a["public"])
+
+    def test_a_rewritten_page_is_critical(self):
+        from arx import ed25519
+        b = self.body(page=2)
+        status, out = self.h.w.pair(json.loads(json.dumps(b)), "192.0.2.1")
+        a = self.h.w.agents[out["agent"]]
+        skel = self.lc.cert_skeleton(self.h.log)
+        page = [dict(c) for c in skel[2:4]]
+        page[0]["head"] = "00" * 32
+        sign = self.lc._read_sign()
+        page[0]["sig"] = ed25519.sign(sign[1], self.lc.epoch_statement(
+            b["public"]["id"], page[0]["seq"], page[0]["head"], page[0]["ep"], page[0]["next"], page[0]["keep"])).hex()
+        self.h.w._skeleton_page(a, {"from": 2, "certs": page})
+        self.assertFalse(a["public"]["ok"])
+        self.assertTrue(any("reescribi" in x or "rewritten" in x for x in self.h.alerts), self.h.alerts)
+
+    def test_a_node_that_registered_another_chain_before_is_critical(self):
+        b = self.body()
+        self.h.w.node_fetch = lambda node: {"node": node, "chains": [
+            {"chain": "cd" * 16, "rx_at": 1}, {"chain": b["public"]["id"], "rx_at": 5}]}
+        status, out = self.h.w.pair(json.loads(json.dumps(b)), "192.0.2.1")
+        self.assertEqual(status, 200, out)
+        self.assertEqual(self.h.w.agents[out["agent"]]["public"]["replaced"], ["cd" * 16])
+        self.assertTrue(any("registro(s) de incidentes más" in x for x in self.h.alerts), self.h.alerts)
+
+    def test_a_forged_node_signature_is_refused(self):
+        b = self.body()
+        b["node_sig"] = "00" * 64
+        status, _out = self.h.w.pair(json.loads(json.dumps(b)), "192.0.2.1")
+        self.assertEqual(status, 403)
+
+    def test_relay_checkpoint_ahead_of_the_log_is_critical(self):
+        b = self.body()
+        self.h.w.anchor_fetch = lambda chain: {"pk0": b["public"]["pk0"], "rx_at": 1,
+                                               "points": [{"seq": 10 ** 6, "head": "00" * 32}]}
+        status, out = self.h.w.pair(json.loads(json.dumps(b)), "192.0.2.1")
+        self.assertFalse(self.h.w.agents[out["agent"]]["public"]["ok"])
+
+    def test_paired_again_with_another_chain_is_critical(self):
+        b = self.body()
+        status, out = self.h.w.pair(json.loads(json.dumps(b)), "192.0.2.1")
+        for name in ("logchain.json", "logchain.key", "logchain.sign"):
+            os.unlink(os.path.join(os.environ["ARX_STATE_DIR"], name))
+        os.unlink(self.h.log)
+        self.lc.append(self.h.log, {"kind": "incident", "sev": "low", "detail": "clean"}, now=1_790_000_000.0)
+        b2 = self.body()
+        b2["pub"], b2["proof"] = b["pub"], None
+        from arx import ed25519
+        from arx.modules import witness
+        b2["proof"] = ed25519.sign(witness.secret(), witness.pair_message(b2["code"], b2["pub"])).hex()
+        status, out = self.h.w.pair(json.loads(json.dumps(b2)), "192.0.2.1")
+        self.assertEqual(status, 200, out)
+        self.assertTrue(any("ANOTHER" in x or "OTRA" in x for x in self.h.alerts), self.h.alerts)
+
+
 if __name__ == "__main__":
     unittest.main()

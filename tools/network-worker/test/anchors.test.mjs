@@ -85,3 +85,21 @@ test("anchor: lo mal formado no entra", async () => {
     assert.equal(r.status, 400, JSON.stringify(extra));
   }
 });
+
+test("anchor (revisión M6): una avalancha de llaves nuevas no agota el cupo de los nodos con historia", async () => {
+  const env = makeEnv({ MAX_ANCHORS_DAY: "3", MAX_ANCHORS_DAY_EST: "3" });
+  const old = await keypair();
+  // un nodo con historia: su primer latido hace más de 7 días
+  await env.DB.prepare("INSERT INTO nodes (node, x25519, env, last_at, rx_at, born_at, seq) VALUES (?1, ?2, ?3, ?4, ?4, ?5, 1)")
+    .bind(old.pub, "ab".repeat(32), "{}", NOW, NOW - 30 * 86400).run();
+  for (let i = 0; i < 3; i++) {
+    const kp = await keypair();
+    const r = await post(env, "/network/v1/anchor", body(kp, { chain: (i + 1).toString(16).padStart(32, "a") }), kp);
+    assert.equal(r.status, 200);
+  }
+  const fresh = await keypair();
+  const over = await post(env, "/network/v1/anchor", body(fresh, { chain: "e".repeat(32) }), fresh);
+  assert.deepEqual([over.status, over.body], [429, { error: "quota", scope: "anchor" }]);
+  const r = await post(env, "/network/v1/anchor", body(old, { chain: "d".repeat(32) }), old);
+  assert.equal(r.status, 200);
+});

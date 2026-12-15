@@ -23,7 +23,8 @@ const ATTEST_B64 = /^[A-Za-z0-9+/]{4,11996}={0,2}$/;
 // Topes por prefijo y día (una red no da de alta un enjambre de llaves ni llena D1) y globales por día (vars)
 // 0.1.2 (02-H12, OWASP API4): también los votos, por prefijo y día; un voto exige además un latido previo del jurado
 const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100 };
-const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300, MAX_ANCHORS_DAY: 5000 };
+const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300, MAX_ANCHORS_DAY: 5000,
+  MAX_ANCHORS_DAY_EST: 5000 };
 const TABLES = {
   nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq",
   reports: "case_id, node, payload, sig, rx_at, asn, country, prefix_h, seq",
@@ -506,6 +507,7 @@ async function stats(env, now) {
 // Worker no firma nada: lo que vale es la hora a la que llegó (rx_at) y que no se puede reescribir desde el servidor.
 const CHAIN = /^[0-9a-f]{32}$/;
 const ANCHOR_CHAINS_PER_DAY = { node: 10, prefix: 40 };
+const ANCHOR_ESTABLISHED_DAYS = 7;   // revisión M6: un nodo con historia tiene su propio cupo diario de génesis
 const ANCHOR_POINT_GAP_S = 600;
 const ANCHOR_POINTS_SHOWN = 500;
 const ANCHOR_POINTS_TTL_S = 400 * DAY;
@@ -524,14 +526,18 @@ async function anchor({ env, now, e, a }) {
       }
       throw new HttpError(409, { error: "conflict" });   // primero que escribe, gana
     }
+    const born = await env.DB.prepare("SELECT born_at FROM nodes WHERE node = ?1").bind(e.node).first();
+    const est = born && born.born_at <= now - ANCHOR_ESTABLISHED_DAYS * DAY ? 1 : 0;
+    const cap = globalCap(env, est ? "MAX_ANCHORS_DAY_EST" : "MAX_ANCHORS_DAY");
     const r = await env.DB.prepare(
-      "INSERT INTO anchor_chains (chain, node, pk0, seq0, head0, rx_at, prefix_h) " +
-      "SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE " +
+      "INSERT INTO anchor_chains (chain, node, pk0, seq0, head0, rx_at, prefix_h, est) " +
+      "SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?9 WHERE " +
       `(SELECT COUNT(*) FROM anchor_chains WHERE node = ?2 AND rx_at > ?6 - ${DAY}) < ${ANCHOR_CHAINS_PER_DAY.node} ` +
       `AND (SELECT COUNT(*) FROM anchor_chains WHERE prefix_h IS ?7 AND rx_at > ?6 - ${DAY}) < ` +
       `${ANCHOR_CHAINS_PER_DAY.prefix} ` +
-      `AND (SELECT COUNT(*) FROM anchor_chains WHERE rx_at > ?6 - ${DAY}) < ?8 ON CONFLICT(chain) DO NOTHING`,
-    ).bind(o.chain, e.node, o.pk, o.seq, o.head, now, a.prefix_h, globalCap(env, "MAX_ANCHORS_DAY")).run();
+      `AND (SELECT COUNT(*) FROM anchor_chains WHERE est = ?9 AND rx_at > ?6 - ${DAY}) < ?8 ` +
+      "ON CONFLICT(chain) DO NOTHING",
+    ).bind(o.chain, e.node, o.pk, o.seq, o.head, now, a.prefix_h, cap, est).run();
     if (!r.meta.changes) {
       const again = await env.DB.prepare("SELECT 1 AS x FROM anchor_chains WHERE chain = ?1").bind(o.chain).first();
       throw again ? new HttpError(409, { error: "conflict" }) : quota("anchor");

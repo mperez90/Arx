@@ -440,6 +440,10 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             rs = _resync(path, lines, _target_state(url).get("wkep"))
             if rs:
                 extra["resync"] = rs   # N1: con qué cabeza y pasos sigue la llave tras el hueco
+        tst = _target_state(url)
+        if batches == 0 and _SOURCE[0] == "service" and int(tst.get("skel_next") or 0) < int(tst.get("skel_total") or 0):
+            nxt = int(tst.get("skel_next") or 0)   # revisión C1: la siguiente página del esqueleto de certificados
+            extra["skel"] = {"from": nxt, "certs": logchain.cert_skeleton()[nxt:nxt + SKELETON_PAGE]}
         beat = build(state, why, lines, {**extra, "chain": head, **(console or {})})
         if lines and _body_size(beat) > SEND_MAX_BODY and fits < 2 * MAX_BATCHES:
             # R-N2: no cabe. Se vuelve a leer solo lo que cabe (unidades enteras: una línea sellada con lo sin sellar
@@ -479,6 +483,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             values = {"last_ok": now, "last_try": now, "last_error": None, "notes": resp.get("notes") or []}
             if isinstance(ack.get("key_ep"), int):
                 values["wkep"] = ack["key_ep"]   # la época de la llave del testigo (para un resync tras un hueco)
+            if isinstance(resp.get("skel_next"), int):
+                values["skel_next"] = resp["skel_next"]
             if resp.get("_peer"):
                 values["peer"] = resp["_peer"]   # su escaneo desde fuera (rc10) no es un escaneo hostil
             if lines:
@@ -715,7 +721,14 @@ class Heartbeater(threading.Thread):
         last = time.monotonic()
         while not self.stop.is_set():
             interval = next_interval(settings(config.load_config() or self.cfg)["interval_s"])
-            logchain.written.wait(max(0.0, interval - (time.monotonic() - last)))
+            wait = max(0.0, interval - (time.monotonic() - last))
+            try:   # punto 7 (c): lo grave se certifica en cuanto se pueda, y sale en ese mismo latido
+                due = logchain.next_due()
+            except Exception:  # noqa: BLE001
+                due = None
+            if due is not None:
+                wait = min(wait, max(due, WAKE_GAP_S))
+            logchain.written.wait(wait)
             if self.stop.is_set():
                 break
             if logchain.written.is_set():
@@ -771,6 +784,14 @@ def final(why: str) -> dict:
 # ── emparejar y quitar ───────────────────────────────────────────────────────
 def pair_message(code: str, pub: str) -> bytes:
     return f"arx-witness-pair|{str(code).strip().upper()}|{pub}".encode()
+
+
+def pair_node_message(code: str, pub: str, chain_id, pk0) -> bytes:
+    """Revisión A6: lo que firma la llave de red del nodo al emparejar (la del relevo): este latido, esta cadena."""
+    return f"arx-witness-pair-node|{str(code).strip().upper()}|{pub}|{chain_id}|{pk0}".encode()
+
+
+SKELETON_PAGE = 1000      # certificados por página del esqueleto (la primera, al emparejar; las demás, en los latidos)
 def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
     """Presenta este servidor a un testigo con el código de un solo uso que te dio `arx witness pair` allí. Le da la
     llave pública del latido y el ancla del registro (la llave de ahora: con ella verifica todo lo que venga)."""
@@ -789,12 +810,24 @@ def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
     # 0.1.2 · lim-confianza (L3-2): la pública con la que empezó el sello público y los certificados de época: con
     # ellos el testigo comprueba que lo anterior a emparejarse es lo que se firmó entonces
     pub_anchor = logchain.public_anchor()
+    certs: list = []
     if pub_anchor:
+        # revisión C1: todos, desde el primero, por páginas (sin tope): esta y las siguientes en los latidos
         body["public"] = pub_anchor
-        certs = logchain.cert_skeleton(max_items=3001)
-        body["certs"], body["certs_truncated"] = certs[-3000:], len(certs) > 3000
+        certs = logchain.cert_skeleton()
+        body["certs"], body["certs_total"] = certs[:SKELETON_PAGE], len(certs)
+        if certs:
+            body["cert_last"] = certs[-1]
     # prueba de que tenemos la llave privada: con solo la pública de otro servidor no se suplanta su registro
     body["proof"] = ed25519.sign(sec, pair_message(body["code"], pub)).hex()
+    try:   # revisión A6: y la llave de red del nodo (con ella el testigo pregunta al relevo por sus cadenas)
+        from arx import consensus
+        nsec = consensus.node_secret()
+        body["node"] = ed25519.public_key(nsec).hex()
+        body["node_sig"] = ed25519.sign(nsec, pair_node_message(body["code"], pub, (pub_anchor or {}).get("id"),
+                                                                (pub_anchor or {}).get("pk0"))).hex()
+    except Exception:  # noqa: BLE001 - sin llave de red, el testigo lo empareja sin esa comprobación
+        pass
     try:
         resp = post(url, pin, "/v1/pair", body)
     except (PinError, OSError, ValueError, http.client.HTTPException) as e:
@@ -816,7 +849,8 @@ def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
         ino = os.stat(_log_path()).st_ino
     except OSError:
         size, ino = 0, None
-    _update_target(url, offset=size, seq=a.get("seq"), id=a.get("id"), ino=ino, last_error=None)
+    _update_target(url, offset=size, seq=a.get("seq"), id=a.get("id"), ino=ino, last_error=None,
+                   skel_next=min(len(certs), SKELETON_PAGE), skel_total=len(certs))
     response.record({"kind": "witness_paired", "sev": "info",
                      "detail": tr("an external witness now watches this server: {url}", url=url)})
     return {"ok": True, "agent": agent_id(pub), "witness": resp.get("witness")}

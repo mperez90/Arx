@@ -344,7 +344,10 @@ def run_log(args: argparse.Namespace) -> int:
     path = Path(file_arg) if file_arg else response._incidents_path()
     pub_arg = getattr(args, "public", None)
     if isinstance(pub_arg, str) and pub_arg:
-        return _verify_public(path, pub_arg)
+        # revisión A6: --public comprueba el sello público Y la cadena entera (sellos HMAC, final, ficheros apartados)
+        code = _verify_public(path, pub_arg)
+        rep = logchain.verify(path, anchor_key=anchor, local=not file_arg, history=not file_arg)
+        return max(code, _print_verify(rep))
     # 0.1.2 (04-M9): el registro de este servidor, con los ficheros apartados por la rotación, como una sola cadena
     rep = logchain.verify(path, anchor_key=anchor, local=not file_arg, history=not file_arg)
     return _print_verify(rep)
@@ -384,12 +387,12 @@ def _verify_public(path, arg: str) -> int:
         print(tr("  ✗ this log is another chain ({id}): it started over after that key was published",
                  id=rep["id"]))
         return 1
+    if rep.get("restarts"):
+        print(tr("  ✗ the seal key was lost {n} time(s): from each of those points only Arx's word backs it",
+                 n=rep["restarts"]))
     if not rep.get("ok"):
         print(tr("  ✗ line {seq}: {why}", seq=rep.get("broken"), why=printable(rep.get("why") or "")))
         return 1
-    print(tr("  ✓ certified from line {a} to line {b}; {n} newer line(s) wait for the hour to close",
-             a=rep.get("from_seq"), b=rep.get("certified_to"), n=rep.get("after", 0)))
-    if rep.get("restarts"):
-        print(tr("  ⚠ the seal key was lost {n} time(s): from each of those points only Arx's word backs it",
-                 n=rep["restarts"]))
+    print(tr("  ✓ certified from line {a} to line {b}; {n} newer line(s) wait for their certificate (seconds if "
+             "serious, minutes otherwise)", a=rep.get("from_seq"), b=rep.get("certified_to"), n=rep.get("after", 0)))
     return 0
