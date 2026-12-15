@@ -512,3 +512,69 @@ class V0c8_TheGuardiansOwnFanotifyReadIsNotAnAttack(unittest.TestCase):
         with mock.patch.object(selfprotect, "_main_pid", lambda u: 500 if u == "arx.service" else None):
             got = [e for e in k.poll() if e.get("action") == "self_denied"]
         self.assertEqual([e["sender"] for e in got], [777])
+
+
+class V0c8_GoingBackKeepsTheSecrets(_Held):
+    """Bajar a un Arx anterior a que los secretos vivieran con el gate (664c069, 0.1.2): esa versión solo los busca en
+    secrets.json. Con el permiso de la bajada, el gate los devuelve a la CLI que lo pidió y ella los escribe ahí."""
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import upgrade_permit
+        self.up = upgrade_permit
+
+    def downgrade_to(self, to):
+        creds = self.login("mperez", KEY, "configure", f"authorize-upgrade --to {to}", creds=True)
+        return self.up.issue("downgrade", to, creds)
+
+    def test_the_cli_writes_them_back_0600_and_the_guardian_leaves_them(self):
+        self.held_and_scrubbed()
+        self.assertEqual(disk_secrets(), {})
+        ok, msg = self.downgrade_to("0.1.1")
+        self.assertTrue(ok, msg)
+        self.assertIn("secrets.json", msg)
+        self.assertEqual(disk_secrets(), {n: self.secrets[n] for n in ("mperez", "ana", "luis")})
+        self.assertEqual(oct(os.stat(config.secrets_path()).st_mode & 0o777), "0o600")
+        st = self.ask({"op": "status"})
+        self.assertEqual(st["totp_held"], {})                # mientras dure el permiso, no son «suyos»
+        with self.as_guardian():
+            selfprotect.gate_restart_findings(st)
+        self.assertEqual(len(disk_secrets()), 3)              # el guardián no los vuelve a quitar
+        f = [x for x in selfprotect.findings(self.k.events) if x["fp_key"].startswith("self_permit|totp_back")]
+        self.assertEqual(f[0]["sev"], "high")
+
+    def test_when_the_permit_ends_the_guardian_takes_them_out_again(self):
+        self.held_and_scrubbed()
+        self.assertTrue(self.downgrade_to("0.1.1")[0])
+        self.k.permits["downgrade"]["until"] = time.time() - 1
+        with self.as_guardian():
+            selfprotect.gate_restart_findings(self.ask({"op": "status"}))
+        self.assertEqual(disk_secrets(), {})
+
+    def test_a_version_that_keeps_them_in_the_gate_gets_nothing(self):
+        self.assertFalse(selfprotect.totp_back_for("0.1.2"))
+        self.assertFalse(selfprotect.totp_back_for("0.1.3"))
+        self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
+        self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
+        self.assertFalse(selfprotect.totp_back_for("nope"))
+
+    def test_without_the_permit_nobody_gets_them(self):
+        self.held_and_scrubbed()
+        r = self.ask({"op": "permit", "grant": "no-such-grant", "what": "downgrade", "to": "0.1.1"})
+        self.assertFalse(r.get("ok"))
+        self.assertNotIn("totp", r)
+
+    def test_the_gate_leaving_for_that_version_takes_its_file_and_its_guard(self):
+        self.held_and_scrubbed()
+        self.assertTrue(self.downgrade_to("0.1.1")[0])
+        g = FakeSet()
+        self.k.sec = g
+        self.k.leave_secrets()
+        self.assertTrue(g.unpinned)
+        self.assertFalse((config.state_dir() / selfprotect.TOTP_FILE).exists())
+
+    def test_only_well_formed_secrets_are_written(self):
+        self.held_and_scrubbed()
+        self.assertEqual(self.up.restore_totp({"mperez": "not base32!", "x": 5, "ana": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"}),
+                         1)
+        self.assertEqual(disk_secrets().get("ana"), "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")

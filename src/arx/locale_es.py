@@ -8706,4 +8706,11 @@ ES = {
         "el fichero de los secretos de los códigos de las cuentas ({path}) se sustituyó a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
     "swapping it is how someone with root would slip in codes of their own; restoring it from a backup does the same (backups do not carry those secrets)":
         "cambiarlo es como alguien con root colaría códigos suyos; restaurarlo de una copia hace lo mismo (las copias no llevan esos secretos)",
+    # verificación de 0c8abc4: bajar de versión sin perder los secretos de los códigos
+    "Arx's gate handed the secrets of the accounts' codes ({n}) back to /etc/arx/secrets.json for the permit of {a} to go back to Arx {to}":
+        "el gate de Arx devolvió los secretos de los códigos de las cuentas ({n}) a /etc/arx/secrets.json por el permiso de {a} para volver a Arx {to}",
+    "that version reads them only from there, where root can read them too. If nobody is going back to that version, the guardian takes them out again when the permit ends":
+        "esa versión solo los lee de ahí, donde root también puede leerlos. Si nadie vuelve a esa versión, el guardián los vuelve a quitar cuando acaba el permiso",
+    " The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that version.":
+        " Los secretos de los códigos de las cuentas ({n}) vuelven a estar en /etc/arx/secrets.json para esa versión.",
 }

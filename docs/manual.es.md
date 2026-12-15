@@ -1451,7 +1451,9 @@ núcleo niega abrir ese fichero a cualquier otro proceso y cada intento es un av
 bpffs (`/sys/fs/bpf/arx-sec-…`): sigue aunque el gate se pare, y el propio núcleo niega quitarla, desmontar bpffs o
 escribir en sus mapas. Un gate que vuelve no lee los secretos hasta que el guardián lo comprueba y se los pasa; si al
 gate y al guardián los matan a los dos, nadie los lee hasta reiniciar el servidor (y Arx lo avisa). Al quitar Arx con
-permiso o apagar la autoprotección con tu cuenta, la guarda se va. La memoria del gate está bloqueada: lo que guarda
+permiso o apagar la autoprotección con tu cuenta, la guarda se va. Para volver a una versión anterior a 0.1.2
+(`arx authorize-upgrade --to …`), que solo los busca en `/etc/arx/secrets.json`, el permiso de tu cuenta los
+devuelve ahí justo antes de la bajada: los códigos siguen valiendo en esa versión. La memoria del gate está bloqueada: lo que guarda
 nunca va al swap. Donde el servidor tiene TPM (con la pista que lo trae), el fichero va cifrado con una llave que el TPM
 sella; sin TPM va en claro, y quien lea el disco en crudo como root (o la memoria entera por `/proc/kcore`, que Arx no
 cierra porque la usa para buscar rootkits) puede leerlo: `arx protect` dice cuál es tu caso. Una clave nueva (un alta,

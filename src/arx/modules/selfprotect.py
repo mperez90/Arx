@@ -1134,6 +1134,15 @@ def load_totp(path: Path | None = None, strict: bool = False) -> dict:
 
 
 TOTP_AAD = b"arx-gate-totp-v2"
+# Desde esta versión los secretos TOTP viven con el gate (664c069, 0.1.2). Bajar a una anterior (también a una
+# candidata de 0.1.2, que puede ser de antes) necesita tenerlos otra vez en secrets.json.
+TOTP_IN_GATE_SINCE = "0.1.2"
+
+
+def totp_back_for(to: str | None) -> bool:
+    """¿El Arx `to` necesita los secretos TOTP en secrets.json?"""
+    from arx.modules import upgrade_permit as up
+    return bool(to) and up.valid_version(str(to)) and up.version_key(str(to)) < up.version_key(TOTP_IN_GATE_SINCE)
 
 
 def _totp_sig(held: dict | None) -> str:
@@ -1426,6 +1435,10 @@ class Keeper:
         self.totp_inode = _totp_ident()
         self.totp_wait = False
 
+    def _totp_handed_back(self) -> bool:
+        p = self.permits.get("downgrade")
+        return isinstance(p, dict) and bool(p.get("totp_back")) and float(p.get("until") or 0) > time.time()
+
     def _exit_reason(self) -> str | None:
         """Por qué se va el gate, si es una salida aceptada para el conjunto: quitar Arx con permiso o la protección
         apagada (se quita entero), la ventana de una cuenta o una transacción del paquete de Arx (deja su registro)."""
@@ -1453,6 +1466,10 @@ class Keeper:
         sec, self.sec = self.sec, None
         reason = reason or self._exit_reason()
         try:
+            if reason == "remove" and self._totp_handed_back():
+                # bajando a un Arx que los lee de secrets.json (ya están allí): ninguna copia más, sin guarda, en el disco
+                with contextlib.suppress(OSError):
+                    os.unlink(_totp_path())
             if reason in ("off", "remove"):
                 sec.unpin()
             elif reason in ("window", "package"):
@@ -2216,7 +2233,8 @@ class Keeper:
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "trusted": getattr(self, "trusted", None),
                      "distrusted": getattr(self, "distrust", None) is not None, "vouchers": self._vouchers(),
-                     "totp_held": totp_prints(self.totp_saved),   # lo escrito: lo que el guardián puede quitar
+                     # lo escrito: lo que el guardián puede quitar (nada mientras están devueltos para una bajada)
+                     "totp_held": {} if self._totp_handed_back() else totp_prints(self.totp_saved),
                      "totp_kernel": bool(self.sec is not None and self.totp_inode is not None
                                          and self.totp_inode in self.sec.files),
                      "totp_wait": self.totp_wait, "secrets": self.sec_state,
@@ -2563,6 +2581,15 @@ class Keeper:
         out = {"ok": True, "until": until}
         if what == "remove":   # quitarlo pasa por parar el servicio: la misma cuenta abre también la ventana
             out["window"] = self._unlock_until(until, pid, "unlock", account=g["account"]).get("until")
+        if what == "downgrade" and totp_back_for(self.permits[what]["to"]) and not self.totp_wait:
+            # verificación de 0c8abc4: un Arx anterior a que los secretos vivieran con el gate solo los busca en
+            # secrets.json. Con el permiso de esa bajada (la cuenta lo firmó), se devuelven a la CLI que lo pidió, por
+            # este socket; ella los escribe en secrets.json justo antes de la bajada. Mientras dure el permiso, el
+            # gate no los anuncia como suyos (el guardián no los vuelve a quitar de allí)
+            out["totp"] = self._held()
+            self.permits[what]["totp_back"] = True
+            self._event("self_totp_handed_back", account=g["account"], to=self.permits[what]["to"],
+                        n=len(out["totp"]))
         return out
 
     def _permit_check(self, what: str, to) -> dict:
@@ -3302,6 +3329,14 @@ def findings(events: list[dict]) -> list[dict]:
                                   "Find that process and stop it; look at:  systemctl cat {unit}", unit=e.get("unit") or "?"),
                         "target": {"pids": e.get("pids")},
                         "fp_key": f"self_tamper|early|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
+        elif a == "self_totp_handed_back":   # verificación de 0c8abc4: bajar a un Arx que no los guarda en el gate
+            out.append({"sev": "high", "kind": "self_permit",
+                        "detail": tr("Arx's gate handed the secrets of the accounts' codes ({n}) back to /etc/arx/"
+                                     "secrets.json for the permit of {a} to go back to Arx {to}", n=e.get("n") or 0,
+                                     a=e.get("account") or "?", to=e.get("to") or "?"),
+                        "why": tr("that version reads them only from there, where root can read them too. If nobody is "
+                                  "going back to that version, the guardian takes them out again when the permit ends"),
+                        "fp_key": f"self_permit|totp_back|{int(float(e.get('at') or 0))}"})
         elif a == "self_totp_replaced":   # verificación de 0c8abc4, punto 4
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the file with the secrets of the accounts' codes ({path}) was removed behind the "

@@ -123,10 +123,22 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
             return False, tr("the gate did not take the permit ({why}): nothing was allowed", why=r.get("why") or "?")
         if what == "remove":
             extra = tr(" The self-protection window is open too.")
+        if isinstance(r.get("totp"), dict) and r["totp"]:
+            # verificación de 0c8abc4: esa versión lee los secretos de los códigos de secrets.json; el gate los devolvió
+            # por su socket a esta orden (la de la cuenta que firmó la bajada). Se escriben ahora, justo antes de bajar
+            n = restore_totp(r["totp"])
+            extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
+                        "version.", n=n)
     else:
         p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name}
         p["mac"] = _mac(p)
         config.write_json(_path(), p)
+        if what == "downgrade" and selfprotect.totp_back_for(to):
+            # sin gate que conteste: si su fichero se deja leer (sin guarda del núcleo), los secretos vuelven igual
+            n = restore_totp(selfprotect.load_totp())
+            if n:
+                extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
+                            "version.", n=n)
     detail = (tr("{by} allowed removing Arx for 15 min", by=name) if what == "remove" else
               tr("{by} allowed going back to Arx {to} for 15 min", by=name, to=to))
     _record("upgrade_permit", "high", detail, by=name, what=what, to=to)
@@ -139,6 +151,25 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
     return True, "✓ " + detail + "." + extra + (tr(" Now:  sudo apt remove arx  (or dnf remove arx)")
                                                 if what == "remove" else
                                                 tr(" Now install that version with your package manager."))
+
+
+def restore_totp(held: dict) -> int:
+    """Escribe en secrets.json (0600, atómico) los secretos TOTP que devolvió el gate para una bajada de versión. Lo
+    que ya está para una cuenta (un alta aún sin adoptar) se queda; devuelve cuántos se escribieron."""
+    good = {str(k): str(v) for k, v in (held or {}).items()
+            if isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[A-Z2-7]{16,128}=*", v)}
+    if not good:
+        return 0
+    sec = config.load_secrets()
+    box = dict(sec.get("accounts_totp") or {}) if isinstance(sec.get("accounts_totp"), dict) else {}
+    n = 0
+    for name, secret in good.items():
+        if not box.get(name):
+            box[name] = secret
+            n += 1
+    sec["accounts_totp"] = box
+    config.save_secrets(sec)
+    return n
 
 
 # ── comprobar (los scripts del paquete y el guardián) ────────────────────────
