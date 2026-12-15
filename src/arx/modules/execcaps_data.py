@@ -244,7 +244,139 @@ _ROWS: tuple[tuple[str, str, str], ...] = (
                                         "→ exec; sqlite3 :memory: .help: «.import FILE TABLE» → read; "
                                         "sqlite3 :memory: .help: «.output ?FILE?», «.once ?OPTIONS? ?FILE?» → write; "
                                         "sqlite3 :memory: .help: «.load FILE ?ENTRY?» → load"),
-
+    # ── sistema: lanzadores de órdenes ──
+    ("env", "exec", "env(1): «[COMMAND [ARG]...]» → exec"),
+    ("nice", "exec", "nice(1): «nice [OPTION] [COMMAND [ARG]...]» → exec"),
+    ("nohup", "exec", "nohup(1): «nohup COMMAND [ARG]...» → exec"),
+    ("stdbuf", "exec", "stdbuf(1): «stdbuf OPTION... COMMAND» → exec"),
+    ("timeout", "exec", "timeout(1): «timeout [OPTION] DURATION COMMAND [ARG]...» → exec"),
+    ("taskset", "exec", "taskset(1): «taskset [options] mask command [argument...]» → exec"),
+    ("chrt", "exec", "chrt(1): «chrt [options] priority command argument ...» → exec"),
+    ("ionice", "exec", "ionice(1): «command [argument] ...» → exec"),
+    ("setsid", "exec", "setsid(1): «setsid [options] program [arguments]» → exec"),
+    ("setpriv", "exec", "setpriv(1): «setpriv [options] program [arguments]» → exec"),
+    ("prlimit", "exec", "prlimit(1): «prlimit [options] [--resource[=limits]] command [argument...]» → exec"),
+    ("numactl", "exec", "numactl(8): «[--] command {arguments ...}» → exec"),
+    ("unshare", "exec", "unshare(1): «unshare [options] [program [arguments]]» → exec"),
+    ("nsenter", "exec", "nsenter(1): «nsenter [options] [program [arguments]]» → exec"),
+    ("chroot", "exec", "chroot(8): «chroot [OPTION] NEWROOT [COMMAND [ARG]...]» → exec"),
+    ("flock", "exec", "flock(1): «-c, --command command» → exec"),
+    ("xargs", "exec read", "xargs(1): «xargs [options] [command [initial-arguments]]» → exec; "
+                           "xargs(1): «-a file, --arg-file=file» → read"),
+    ("find", "exec write", "find(1): «-exec command ;», «-execdir command ;», «-ok command ;» → exec; "
+                           "find(1): «-fprintf file format», «-fprint file», «-fls file» → write"),
+    ("watch", "exec", "watch(1): «watch [options] command», «-x, --exec» → exec"),
+    ("time", "exec write", "time(1): «COMMAND [ ARGS ]» → exec; time(1): «-o FILE, --output=FILE» → write"),
+    ("script", "exec write", "script(1): «-c, --command command» → exec; script(1): «script [options] [file]» "
+                             "→ write"),
+    ("tmux", "exec", "tmux(1): «-c shell-command», «run-shell» → exec"),
+    ("screen", "exec write", "screen(1): «screen [ -options ] [ cmd [ args ] ]» → exec; screen(1): «-Logfile file» "
+                             "→ write"),
+    ("run-parts", "exec", "run-parts(8): «run scripts or programs in a directory» → exec"),
+    ("start-stop-daemon", "exec", "start-stop-daemon(8): «-a, --startas pathname», «-x, --exec executable» → exec"),
+    ("capsh", "exec", "capsh(1): «-- [args]», «== [args]» → exec"),
+    ("logsave", "exec write", "logsave(8): «logsave [ -asv ] logfile cmd_prog [ ... ]» → exec, write"),
+    ("su", "exec", "su(1): «-c, --command command» → exec"),
+    ("runuser", "exec", "runuser(1): «-c, --command=command» → exec"),
+    ("sudo", "exec", "sudo(8): «-s, --shell» → exec"),
+    ("run0", "exec", "run0(1): «run0 [OPTIONS...] [COMMAND...]», «an interactive shell is invoked» → exec"),
+    ("ld.so", "exec load", _LDSO),
+    ("ld-linux-x86-64.so.2", "exec load", _LDSO),
+    ("ld-linux-aarch64.so.1", "exec load", _LDSO),
+    # ── sistema: servicios, tareas, contenedores, módulos ──
+    ("systemctl", "exec write env", "systemctl(1): «link PATH...», «start PATTERN...» → exec; "
+                                    "systemctl(1): «edit UNIT...» → write; "
+                                    "systemctl(1): «$SYSTEMD_EDITOR», " + _SYSCTL_ENV),
+    ("systemd-run", "exec", "systemd-run(1): «systemd-run [OPTIONS...] COMMAND [ARGS...]», «--shell, -S» → exec"),
+    ("machinectl", "exec", "machinectl(1): «shell [[NAME@]NAME [PATH [ARGUMENTS...]]]», «.host» → exec"),
+    ("coredumpctl", "exec env", "coredumpctl(1): «--debugger=DEBUGGER» → exec; coredumpctl(1): «$SYSTEMD_DEBUGGER» "
+                                "→ env"),
+    ("crontab", "exec env", "crontab(1): «install a new crontab» → exec; crontab(1): «sensible-editor(1)» → env"),
+    ("at", "exec", _AT),
+    ("batch", "exec", _AT),
+    ("docker", "exec read write", "docker-run(1): «--privileged [true|false]», "
+                                  "«-v|--volume[=[[HOST-DIR:]CONTAINER-DIR[:OPTIONS]]]» → exec, read, write"),
+    ("podman", "exec read write", "podman-run(1): «--privileged», "
+                                  "«--volume, -v=[[SOURCE-VOLUME|HOST-DIR:]CONTAINER-DIR[:OPTIONS]]» "
+                                  "→ exec, read, write"),
+    ("modprobe", "exec load", "modprobe(8): «-C directory, --config=directory» → exec; "
+                              "modprobe.d(5): «install modulename command...» → exec; "
+                              "modprobe(8): «-d, --dirname» → load"),
+    ("insmod", "load", "insmod(8): «insmod [OPTIONS] [filename] [module options]» → load"),
+    ("debugfs", "read write", "debugfs(8): «cat filespec», «dump [-p] filespec out_file» → read; "
+                              "debugfs(8): «-w», «write source_file out_file» → write"),
+    ("mount", "write", "mount(8): «mount --bind olddir newdir» → write"),
+    # ── sistema: cuentas, editores de configuración y alternativas ──
+    ("visudo", "write env", "visudo(8): «-f sudoers, --file=sudoers» → write; "
+                            "visudo(8): «env_editor», «VISUAL», «EDITOR» → env"),
+    ("passwd", "write", "passwd(1): «passwd [options] [LOGIN]», "
+                        "«the superuser may change the password for any account» → write"),
+    ("chpasswd", "write", "chpasswd(8): «reads a list of user name and password pairs from standard input» → write"),
+    ("newusers", "write", "newusers(8): «newusers [options] [file]», "
+                          "«update a set of existing users or to create new users» → write"),
+    ("usermod", "write", "usermod(8): «-p, --password PASSWORD», «-o, --non-unique», «-u, --uid UID», "
+                         "«-G, --groups GROUP1[,GROUP2,...[,GROUPN]]]» → write"),
+    ("useradd", "write", "useradd(8): «-o, --non-unique», «-u, --uid UID» → write"),
+    ("gpasswd", "write", "gpasswd(1): «-a, --add user» → write"),
+    ("vipw", "write env", _VIPW),
+    ("vigr", "write env", _VIPW),
+    ("sensible-editor", "env", "sensible-editor(1): «$VISUAL», «$EDITOR», «$SELECTED_EDITOR» → env"),
+    ("sensible-pager", "env", "sensible-pager(1): «PAGER» → env"),
+    ("update-alternatives", "write", "update-alternatives(1): «--install link name path priority» → write"),
+    # ── ficheros: permisos y copia ──
+    ("chmod", "read write", "chmod(1): «changes the file mode bits of each given file» → read, write"),
+    ("chown", "read write", "chown(1): «changes the user and/or group ownership of each given file» → read, write"),
+    ("chgrp", "read write", "chgrp(1): «Change the group of each FILE to GROUP» → read, write"),
+    ("setfacl", "read write", "setfacl(1): «[{-m|-x} acl_spec]» → read, write"),
+    ("cp", "read write", "cp(1): «cp [OPTION]... [-T] SOURCE DEST» → read, write"),
+    ("mv", "write", "mv(1): «mv [OPTION]... [-T] SOURCE DEST» → write"),
+    ("install", "read write", "install(1): «copy files and set attributes» → read, write"),
+    ("dd", "read write", "dd(1): «if=FILE» → read; dd(1): «of=FILE» → write"),
+    ("tee", "write", "tee(1): «write to standard output and files» → write"),
+    ("ln", "write", "ln(1): «ln [OPTION]... [-T] TARGET LINK_NAME», «-f, --force» → write"),
+    ("truncate", "write", "truncate(1): «shrink or extend the size of a file to the specified size» → write"),
+    ("patch", "write", "patch(1): «-o outfile or --output=outfile» → write"),
+    ("xxd", "read write", "xxd(1): «make a hex dump» → read; xxd(1): «xxd -r[evert] [options] [infile [outfile]]» "
+                          "→ write"),
+    # ── texto ──
+    ("sort", "exec read write", "sort(1): «--compress-program=PROG» → exec; sort(1): «sort lines of text files» "
+                                "→ read; sort(1): «-o, --output=FILE» → write"),
+    ("split", "exec read write", "split(1): «--filter=COMMAND» → exec; split(1): «split [OPTION]... [FILE [PREFIX]]» "
+                                 "→ read, write"),
+    ("csplit", "read write", "csplit(1): «csplit [OPTION]... FILE PATTERN...» → read; "
+                             "csplit(1): «-f, --prefix=PREFIX» → write"),
+    ("uniq", "read write", "uniq(1): «uniq [OPTION]... [INPUT [OUTPUT]]» → read, write"),
+    ("shuf", "read write", "shuf(1): «shuf [OPTION]... [FILE]» → read; shuf(1): «-o, --output=FILE» → write"),
+    ("iconv", "read write", "iconv(1): «[inputfile]...» → read; iconv(1): «--output=outputfile» → write"),
+    ("cat", "read", "cat(1): «concatenate files and print on the standard output» → read"),
+    ("head", "read", "head(1): «output the first part of files» → read"),
+    ("tail", "read", "tail(1): «output the last part of files» → read"),
+    ("tac", "read", "tac(1): «concatenate and print files in reverse» → read"),
+    ("nl", "read", "nl(1): «number lines of files» → read"),
+    ("od", "read", "od(1): «dump files in octal and other formats» → read"),
+    ("base64", "read", "base64(1): «base64 encode/decode data and print to standard output» → read"),
+    ("base32", "read", "base32(1): «base32 encode/decode data and print to standard output» → read"),
+    ("basenc", "read", "basenc(1): «Encode/decode data and print to standard output» → read"),
+    ("strings", "read", "strings(1): «print the sequences of printable characters in files» → read"),
+    ("hexdump", "read", "hexdump(1): «display file contents in hexadecimal, decimal, octal, or ascii» → read"),
+    ("grep", "read", "grep(1): «print lines that match patterns» → read"),
+    ("egrep", "read", _GREP),
+    ("fgrep", "read", _GREP),
+    ("rgrep", "read", _GREP),
+    ("diff", "read", "diff(1): «compare files line by line» → read"),
+    ("cut", "read", "cut(1): «remove sections from each line of files» → read"),
+    ("paste", "read", "paste(1): «merge lines of files» → read"),
+    ("fold", "read", "fold(1): «wrap each input line to fit in specified width» → read"),
+    ("fmt", "read", "fmt(1): «simple optimal text formatter» → read"),
+    ("pr", "read", "pr(1): «convert text files for printing» → read"),
+    ("expand", "read", "expand(1): «convert tabs to spaces» → read"),
+    ("unexpand", "read", "unexpand(1): «convert spaces to tabs» → read"),
+    ("comm", "read", "comm(1): «compare two sorted files line by line» → read"),
+    ("join", "read", "join(1): «join lines of two files on a common field» → read"),
+    ("column", "read", "column(1): «column [options] [file ...]» → read"),
+    ("look", "read", "look(1): «look [options] string [file]» → read"),
+    ("rev", "read", "rev(1): «reverse lines characterwise» → read"),
+    ("date", "read", "date(1): «-f, --file=DATEFILE» → read"),
 )
 
 CAPS: dict[str, frozenset[str]] = {name: frozenset(cats.split()) for name, cats, _ in _ROWS}
