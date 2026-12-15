@@ -1584,6 +1584,9 @@ resumen:
 | «… dio root a una cuenta y es un programa set-uid que no instaló ningún paquete …» (alto) (desde 0.1.2) | Avisó, sin parar nada: un set-uid de root fuera de las carpetas del sistema (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) que solo root puede cambiar pasa y se comprueba contra su paquete | Si es tuyo: `sudo arx accept <id>`. Si no lo instalaste, alguien con root plantó una puerta trasera |
 | «… abrió la memoria de sshd/sudo/ssh-agent…» o «… se enganchó a …» (crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; alto desde un servicio de paquete o una sesión que no administra; informativo desde la sesión de un administrador; medio desde una cuenta aún sin comprobar) (desde 0.1.2) | Crítico: suspendió al lector (o lo terminó, si dejó parada a su víctima: sshd sigue atendiendo). Alto (un EDR, KernelCare, CRIU): solo aviso. El núcleo solo lo niega con `kernel.strict: true` | Alguien robando contraseñas o llaves de la memoria: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… se conectó al agente de SSH de …» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; informativo desde la sesión de un administrador) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde /tmp o /dev/shm. Con `kernel.strict: true` el núcleo lo niega a una sesión que no administra | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
+| «… intentó ejecutar un programa que solo existe en memoria…», «… con el cargador… sin execve…» o «… abrió su propia memoria para escribir…» (crítico desde un servicio o una sesión que no administra; informativo desde la sesión de un administrador) (desde 0.1.2) | Lo niega el núcleo y el proceso queda parado; el fichero de memoria que aún tenía se guarda como evidencia | Un programa que nunca tocó el disco: busca cómo entró el intruso |
+| «… un programa set-uid de root que corre para el uid … intentó cargar código…» o «… tiene una credencial de root que nunca obtuvo…» (crítico) (desde 0.1.2) | Lo niega el núcleo; el proceso queda parado (nunca sshd, systemd ni journald) y congelado con lo que lanzó | Una escalada de privilegios en marcha (PwnKit, Looney Tunables, `sudo --chroot`, DirtyCred): parchea y da la cuenta por comprometida |
+| «… pidió la memoria del núcleo por /proc/kcore», «… memoria del núcleo desde un programa BPF…» o «… abrió … de swap para leer» (crítico desde una sesión que no administra; alto o crítico desde un servicio; informativo desde la sesión de un administrador) (desde 0.1.2) | Se niega como en la sección 10.7, y se para si se negó | Alguien con root leyendo los secretos de todos los procesos: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… abrió para escribir un disco montado», «… cambió las particiones de un disco montado con BLKPG» o «… abrió para escribir el dispositivo de paso directo de un disco montado» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; bajo para las herramientas de discos y las transacciones de paquetes) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal. Con `kernel.strict: true` el núcleo lo niega antes del primer byte a una sesión que no administra | Un borrador: guarda la evidencia y reconstruye. grub-install desde una actualización o un administrador ampliando un disco: nada parado |
 | «… borró N ficheros en M directorios en 20 s escribiendo poco o nada» o «… machacó ficheros del sistema con datos al azar o ceros, o los vació» (crítico; alto desde root o un servicio; medio desde una cuenta aún sin comprobar; informativo desde la sesión de un administrador) (desde 0.1.2) | Crítico: lo congeló, con lo que lanzó y su scope, también sin `--enforce`. Eso es una sesión que no administra, o root o un servicio cuando algo más lo respalda: un cebo tocado, un programa desde /tmp, /dev/shm o que cualquiera puede cambiar, o ficheros del sistema destruidos a la vez (un programa de ningún paquete solo cuenta en la sesión de una cuenta normal: restic o rclone lanzados por root, no). Root o un servicio solos (rsnapshot, `doveadm expunge`, la purga de Puppet): solo aviso. Se cuenta por proceso y también por sesión, persona y cuenta (`xargs -n39 rm` no se escapa). Borrar tu propio proyecto con `rm -rf` no cuenta, ni las carpetas compartidas (Samba, NFS, escribibles por el grupo), ni los objetos de git bajo /etc (etckeeper), las llaves de LUKS o las credenciales de systemd | Un borrador: recupera de la copia. Una herramienta de copias podando su repositorio: `sudo arx accept <id>` (acepta ese programa en esa carpeta, nunca `rm` o `find` en general) |
 | «… paró o desactivó N servicios en un minuto» (alto) (desde 0.1.2) | Avisó, con el script que lo hizo (un patrón como `'*.service'` cuenta lo que alcanza; `isolate rescue.target` o `emergency` cuentan como pararlo todo; pasar por `service`, `xargs` o `bash -c` no lo excusa) | Si no fuiste tú: así se prepara el malware para borrar o cifrar |
@@ -2308,11 +2311,54 @@ los usó: `kernel.io_uring_disabled` (nunca con PostgreSQL 18 configurado con `i
 espacios de nombres de usuario a las cuentas normales (nunca mientras una unidad, también de usuario, tenga
 `PrivateUsers=` o `DynamicUser=`) y `AllowAgentForwarding no` en sshd.
 
-**Lo que no cubre.** Quien ya es root tiene otras vías a la memoria (`/proc/kcore`, el swap, un programa BPF desde un
-servicio) y puede quitarle a Arx la vista de un proceso con su propio código de núcleo; eso lo cierran lockdown y
-`kernel.modules_disabled` (sección 10.5). Un borrador que borra despacio (menos de 40 ficheros en 20 s) o solo los
-datos de su propia cuenta no es cosa de esta regla: lo son las copias. Los programas con una capacidad aprendida en la
-base se dan por buenos tal como están.
+Un borrador que va despacio también se ve: además de la ventana de 20 segundos, cada proceso, sesión y cuenta lleva una
+cuenta que se queda en la mitad cada hora, y unos 200 borrados netos en tres carpetas (dos o tres ficheros por minuto,
+sostenidos) se juzgan como un borrador rápido. La firma de un formato (DER, lzma, TZif, cpio, un almacén de Java…) solo
+avala un fichero del sistema si la estructura que anuncia se sostiene: `TZif` delante de bytes al azar encima de
+`/etc/passwd` es destrucción. Las unidades transitorias (`systemd-run`) cuentan con las de quien las pidió; si no se sabe,
+por cuenta.
+
+**Lo que no cubre.** Quien tiene un exploit de núcleo que escribe en su memoria es el núcleo: ningún módulo de seguridad
+sobrevive a eso, tampoco el nuestro (el escudo del núcleo de abajo y la sección 10.5 cierran las vías que no lo
+necesitan). Borrar tus propios ficheros lo permite el sistema y no se distingue técnicamente de una limpieza: solo cuenta
+en dos carpetas de datos, en los datos de otra cuenta o en el sistema. Los programas con una capacidad aprendida en la
+base se dan por buenos tal como están, reconocidos por inodo y fecha de cambio (un `chmod` o un enlace nuevo de root
+obliga al gate a comprobar otra vez el fichero, y lo hace cada segundo).
+
+### 10.7 El escudo del núcleo: ejecutar desde memoria, credenciales falsificadas, memoria con root, linaje (desde 0.1.2)
+
+Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la misma llamada al sistema:
+
+| | Sesión de quien no administra | Servicio | Sesión de administración |
+|---|---|---|---|
+| Ejecutar un fichero sin nombre (memfd, `O_TMPFILE`, un borrado de /dev/shm), también con `ld.so /proc/self/fd/N`, y escribir la propia `/proc/self/mem` | **Negado** y parado | **Negado** y parado | Apuntado |
+| Un programa set-uid de root que corre para otra cuenta y carga código que puede escribir alguien que no es root (PwnKit, Looney Tunables, `sudo --chroot`) | **Negado** | **Negado** | **Negado** |
+| Una credencial de root que no dio ningún camino legítimo (DirtyCred, el `commit_creds` de un exploit) | **Negado** y parado | **Negado** (a sshd, systemd y journald no se les para nunca) | **Negado** |
+| `/proc/kcore`; BPF que escribe en otro proceso | **Negado** | **Negado** | Apuntado |
+| `/dev/mem`, `/dev/port` | **Negado** | Apuntado (negado si el núcleo no tiene `STRICT_DEVMEM`) | Apuntado |
+| Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | Apuntado (negado con `--enforce` y la base madura, salvo lo aprendido) | Apuntado |
+| MSR, puertos de E/S, PCI, hibernar, kexec (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
+
+Los runtimes de contenedores siguen funcionando: runc ejecuta desde memoria una copia sellada de sí mismo, y esa copia
+pasa solo si es, byte a byte, un runtime verificado (el núcleo la resume) o, en núcleos que no pueden resumir desde BPF
+(antes de 5.18), si la lanza un runtime verificado. Los compiladores JIT (.NET, libffi) y UPX proyectan ficheros de
+memoria compartidos, y eso no se toca. Falco, Tetragon, bpftrace y systemd pueden cargar BPF que lee la memoria del
+núcleo; Arx también. Un script que un intérprete lee de memoria (`python3 /proc/self/fd/3`) solo se niega si el
+intérprete se lo pregunta al núcleo (`AT_EXECVE_CHECK`, Linux 6.14+).
+
+**Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra, sin el LSM bpf (basta con BTF): la de un
+proceso que Arx va a retener, para que lo que lance en el microsegundo antes de su celda congelada (también con doble
+fork) entre en la celda; y la de un proceso que ejecutó algo dentro de un contenedor o de un chroot, que la conserva
+aunque salga de su cgroup, haga doble fork o entre en todos los espacios de nombres del host. Ejecutar con la raíz del
+host llevándola es un escape probado: una shell, un intérprete o una herramienta de red ahí es crítico y el contenedor se
+congela con `--enforce`, aunque no se haya soltado nada en él; el `mount` de un driver de almacenamiento es alto y se
+aprende con `arx accept`.
+
+Un agente SSH se reconoce por quién escucha en su socket (un ssh-agent, gpg-agent o sshd verificado), sea cual sea su
+ruta. El `strace` de root de un administrador sobre la sesión SSH de un usuario ya no le quita la protección mientras
+dura. `systemctl stop '<patrón>'` se expande en el instante en que se ejecuta, antes de que se paren las unidades.
+
+Salida de emergencia: la misma que en la sección 10.6 (`kernel.guard observe` con la ventana de una cuenta de Arx).
 
 ## 11. Herramientas
 
