@@ -75,6 +75,7 @@ FMODE_WRITE = 0x2
 S_IFMT, S_IFBLK = 0o170000, 0o060000
 HELPER_CURRENT_TASK_BTF = 158
 HELPER_PROBE_READ_KERNEL = 113
+HELPER_PROBE_READ_KERNEL_STR = 115
 UNSET = 0xFFFFFFFF
 MAX_LOG = 2048
 MAX_USERNS = 1024   # S17: los espacios de nombres de usuario, en su propio mapa y por cuenta
@@ -372,9 +373,15 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             ("jeq_imm", 0, 1, "allow"),                                     # systemd
             # tercera ronda (S19): por el nombre del PROCESO (group_leader->comm), no del hilo: engancharse al hilo
             # «gdbus» de polkitd o usar /proc/<pid>/task/<tid>/mem ya no pasa
+            # 0.1.2 · lim-kernel (Rocky 9): el nombre como cadena, en un hueco puesto a cero. En núcleos cuyo
+            # __set_task_comm copia con strlcpy sin rellenar (el 5.14 de RHEL 9, medido: tras «sshd» y su NUL quedan
+            # restos del nombre de antes del exec), leer los 16 bytes metía basura detrás del NUL y la clave de
+            # `victims` nunca casaba: la memoria de sshd, sudo o los agentes quedaba sin vigilar ni negar.
+            # bpf_probe_read_kernel_str (5.5+) para en el NUL y deja el resto a cero
             b.ldx_dw(3, 7, off["group_leader"]), ("jeq_imm", 3, 0, "allow"), b.add_imm(3, off["comm"]),
-            b.mov_reg(1, 10), b.add_imm(1, V + O_COMM2), b.mov_imm(2, 16), b.call(HELPER_PROBE_READ_KERNEL),
-            ("jne_imm", 0, 0, "allow"),
+            b.st_dw(10, V + O_COMM2, 0), b.st_dw(10, V + O_COMM2 + 8, 0),
+            b.mov_reg(1, 10), b.add_imm(1, V + O_COMM2), b.mov_imm(2, 16), b.call(HELPER_PROBE_READ_KERNEL_STR),
+            ("jgt_imm", 0, 16, "allow"),                                    # un error (negativo: enorme sin signo)
             b.ld_map_fd(1, fds["victims"]), b.mov_reg(2, 10), b.add_imm(2, V + O_COMM2),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
         ]

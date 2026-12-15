@@ -97,6 +97,15 @@ class Programs(unittest.TestCase):
         full = kshield.track_exec_program({**OFF, "bprm_executable": 48}, FDS)
         self.assertGreater(len(full), len(short))
 
+    def test_ptrace_victim_name_is_read_as_a_string(self):
+        """Rocky 9 (5.14): task->comm no va rellenado de ceros tras el NUL; la clave de `victims` se lee con
+        bpf_probe_read_kernel_str sobre un hueco a cero, no con los 16 bytes en bruto."""
+        code = kguard.program("ptrace", OFF, FDS)
+        self.assertIn(kguard.HELPER_PROBE_READ_KERNEL_STR, helpers(code))
+        stores = {struct.unpack("<h", code[i + 2:i + 4])[0] for i in range(0, len(code), 8)
+                  if code[i] == 0x7A and code[i + 1] & 0xF == 10}
+        self.assertTrue({kguard.V + kguard.O_COMM2, kguard.V + kguard.O_COMM2 + 8} <= stores)
+
     def test_setuid_carries_the_legitimate_identity(self):
         """credforge: el programa de setuid de kguard escribe la nueva identidad legítima en su salida «allow»."""
         self.assertIn(FDS["credexp"], maps_loaded(kguard.program("setuid", OFF, FDS)))
