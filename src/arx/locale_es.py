@@ -8037,4 +8037,22 @@ ES = {
         "{exe} (pid {pid}, cuenta {user}) escribió en el registro de acceso del servidor web {path}",
     "only the web server writes its access log; someone else writing in it is making up lines (to get a visitor blocked or to hide its own requests). Nothing from that part of the log is acted upon":
         "solo el servidor web escribe su registro de acceso; que otro escriba en él es inventar líneas (para que se bloquee a un visitante o para esconder sus propias peticiones). Nada de ese tramo del registro se usa para actuar",
+    "Reads: everything except the homes of people (/home, /root), other than the ones it uses.":
+        "Lecturas: todo menos las casas de las personas (/home, /root), salvo las que usa.",
+    "Reads are not limited.":
+        "Las lecturas no se limitan.",
+    "UDP and IP addresses are limited by Arx's outbound profile of this service, already cutting.":
+        "UDP y las direcciones IP las limita el perfil de salida de Arx de este servicio, que ya corta.",
+    "UDP (before Linux with Landlock ABI 10) and IP addresses are limited by Arx's outbound profile of this service once it finishes learning; Landlock only knows ports.":
+        "UDP (antes de un Linux con Landlock ABI 10) y las direcciones IP las limita el perfil de salida de Arx de este servicio cuando acabe de aprender; Landlock solo sabe de puertos.",
+    "It takes effect the next time it restarts. If it then fails to start, Arx never removes it on a hunch: with the kernel's Landlock audit (Linux 6.15+) it removes it once; otherwise it runs a trial start under the kernel's audit and only widens it with what the package or root's configuration declares":
+        "Se aplica en su próximo reinicio. Si entonces no arranca, Arx nunca lo quita por intuición: con la auditoría de Landlock del núcleo (Linux 6.15+) lo quita una vez; si no, hace un arranque de prueba bajo la auditoría del núcleo y solo lo amplía con lo que declaran el paquete o la configuración de root",
+    "{unit} did not start confined: a trial start under the kernel's audit showed Landlock denied {what}, which its package or root's configuration declares. Arx widened the confinement with exactly that (it stays confined) and started it again ({state})":
+        "{unit} no arrancaba confinado: un arranque de prueba bajo la auditoría del núcleo mostró que Landlock negaba {what}, que declaran su paquete o la configuración de root. Arx amplió el confinamiento con eso exactamente (sigue confinado) y lo arrancó otra vez ({state})",
+    "an update needed something new; nothing was removed from the confinement":
+        "una actualización necesitaba algo nuevo; no se quitó nada del confinamiento",
+    "{unit} does not start confined. A trial start under the kernel's audit shows Landlock denied: {what}; neither its package nor root's configuration declares it, so the confinement stays":
+        "{unit} no arranca confinado. Un arranque de prueba bajo la auditoría del núcleo muestra que Landlock negó: {what}; ni su paquete ni la configuración de root lo declaran, así que el confinamiento se queda",
+    "an intruder with the service's account can make it fail and ask for anything, but not make a package or root's configuration declare it. If it is legitimate:  arx proposals revert landlock:{unit}":
+        "un intruso con la cuenta del servicio puede hacer que falle y pedir cualquier cosa, pero no que un paquete o la configuración de root lo declaren. Si es legítimo:  arx proposals revert landlock:{unit}",
 }

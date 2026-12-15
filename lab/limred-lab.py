@@ -441,8 +441,106 @@ def part_weblog() -> None:
             sh("systemctl stop nginx")
 
 
+# ── L2-4: Landlock en nginx de verdad, roto por una actualización de su configuración y curado por la prueba ────
+def _seed_profile(unit: str, execs: list[str]) -> None:
+    from arx import config
+    from arx.modules import profile
+    st = profile.load() or {}
+    st.setdefault("subjects", {})[f"system.slice/{unit}"] = {
+        "unit": unit, "status": "fixed", "mode": "fixed", "exec_until": "2020-01-01T00:00:00+00:00",
+        "execs": execs, "dest": {"tcp|0.0.0.0/0|443": 1}}
+    config.write_json(profile._state_path(), st)
+
+
+def part_landlock() -> None:
+    from arx.modules import landlock
+    print("── landlock (L2-4)")
+    if landlock.available() < 1 or not shutil.which("nginx") or not shutil.which("auditctl"):
+        ko("landlock: hace falta Landlock, nginx y auditctl")
+        return
+    unit, conf, newdir = "nginx.service", "/etc/nginx/conf.d/lr-landlock.conf", "/var/log/nginx-lr"
+    app_unit, app_dir = "lr-app.service", "/opt/lr-app"
+    try:
+        sh("systemctl start nginx", True)
+        _seed_profile(unit, ["/usr/sbin/nginx"])
+        policy, why = landlock.build_policy(unit)
+        check("la política de nginx se construye (con lecturas)", bool(policy) and bool(policy.get("reads")), why)
+        check("y no deja leer /home ni /root", policy and "/home" not in policy["reads"] and
+              "/root" not in policy["reads"], str(policy.get("reads") if policy else None))
+        res = landlock.apply(f"landlock:{unit}")
+        check("se aplica con el lanzador", os.path.exists(os.path.join(landlock.dropin_dir(unit), landlock.DROPIN)),
+              res)
+        sh("systemctl restart nginx")
+        log = sh("journalctl -u nginx -n 20 --no-pager").stdout
+        check("nginx arranca confinado", sh("systemctl is-active nginx").stdout.strip() == "active" and
+              "confined by Landlock" in log, log[-300:])
+        # una actualización (de root) que añade un registro en un directorio nuevo: Landlock lo niega
+        os.makedirs(newdir, exist_ok=True)
+        with open(conf, "w") as f:
+            f.write(f"error_log {newdir}/error.log;\n")
+        sh("systemctl restart nginx")
+        time.sleep(1.5)
+        check("con la configuración nueva no arranca (Landlock niega el registro nuevo)",
+              sh("systemctl is-active nginx").stdout.strip() != "active")
+        show = landlock._show(unit, ("User",))
+        f = landlock.trial_and_heal(unit, show)
+        check("la prueba bajo la auditoría lo ve y lo AMPLÍA (lo declara la configuración de root)",
+              bool(f) and f.get("kind") == "landlock_healed", str(f))
+        time.sleep(1.5)
+        check("nginx arranca, sigue confinado", sh("systemctl is-active nginx").stdout.strip() == "active" and
+              os.path.exists(os.path.join(landlock.dropin_dir(unit), landlock.DROPIN)))
+        # un servicio cuyo código controla un intruso: pide escribir donde nadie lo declara → se queda confinado
+        os.makedirs(app_dir, exist_ok=True)
+        os.makedirs("/var/lib/lr-loot", exist_ok=True)
+        os.chmod("/var/lib/lr-loot", 0o777)
+        with open(f"{app_dir}/run.py", "w") as f2:
+            f2.write("import sys,time\ntry:\n    open('/var/lib/lr-loot/x','w').write('x')\nexcept OSError:\n"
+                     "    sys.exit(1)\ntime.sleep(3600)\n")
+        with open(f"/etc/systemd/system/{app_unit}", "w") as f3:
+            f3.write(f"[Service]\nUser=nobody\nExecStart=/usr/bin/python3.12 {app_dir}/run.py\n")
+        sh("systemctl daemon-reload")
+        _seed_profile(app_unit, ["/usr/bin/python3.12"])
+        with mock_exposed():
+            res = landlock.apply(f"landlock:{app_unit}")
+        sh(f"systemctl restart {app_unit}")
+        time.sleep(1.5)
+        check("el servicio del «intruso» no arranca confinado", sh(f"systemctl is-active {app_unit}").stdout.strip()
+              != "active", res)
+        f = landlock.trial_and_heal(app_unit, landlock._show(app_unit, ("User",)))
+        check("la prueba ve lo negado, nada lo legitima: el confinamiento se queda", bool(f) and
+              f.get("kind") == "landlock_suspect" and "/var/lib/lr-loot" in f.get("detail", "") and
+              os.path.exists(os.path.join(landlock.dropin_dir(app_unit), landlock.DROPIN)), str(f))
+        check("la regla de auditoría temporal ya no está", landlock.TRIAL_KEY not in sh("auditctl -l").stdout)
+    finally:
+        for u in (unit, app_unit):
+            try:
+                landlock.revert(f"landlock:{u}")
+            except Exception:  # noqa: BLE001
+                pass
+        sh(f"systemctl stop {app_unit}")
+        for path in (conf, f"/etc/systemd/system/{app_unit}"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        shutil.rmtree(newdir, True)
+        shutil.rmtree(app_dir, True)
+        shutil.rmtree("/var/lib/lr-loot", True)
+        sh("systemctl daemon-reload")
+        sh("systemctl restart nginx")
+        sh("systemctl stop nginx")
+
+
+class mock_exposed:   # noqa: N801 - el servicio del lab no escucha: apply no lo necesita
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
 PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows,
-             "sshwire": part_sshwire, "weblog": part_weblog}
+             "sshwire": part_sshwire, "weblog": part_weblog, "landlock": part_landlock}
 
 
 def main() -> int:
