@@ -30,7 +30,7 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 RAW = {"open", "io.open", "os.open", "os.stat", "os.lstat", "os.listdir", "os.scandir", "os.walk", "os.access",
        "os.readlink", "os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.islink", "os.path.getsize",
        "os.path.getmtime", "os.path.realpath", "glob.glob", "shutil.copy", "shutil.copy2", "shutil.copyfile",
-       "pathlib.Path"}
+       "pathlib.Path", "os.getxattr", "os.listxattr", "os.path.lexists", "os.statvfs"}   # ronda 2 (N8)
 GUARDED = ("ai/fingerprint.py", "ai/tools.py", "modules/provenance.py", "modules/sandbox.py", "modules/admins.py",
            "modules/execcaps.py")
 # (módulo, función) → por qué puede leer directamente: /proc del proceso (sin enlaces mágicos que se sigan) o ficheros
@@ -101,6 +101,42 @@ def raw_calls(rel: str) -> list[tuple[str, int, str]]:
             visit(ch, fn)
     visit(tree, "")
     return out
+
+
+FOLLOW = {"open", "io.open", "os.open", "os.stat", "os.listdir", "os.scandir", "os.walk", "os.path.exists",
+          "os.path.isfile", "os.path.isdir", "os.path.getsize", "os.path.getmtime", "os.access", "os.statvfs",
+          "os.getxattr", "os.listxattr", "os.path.realpath", "shutil.copyfile", "shutil.copy2", "os.chdir"}
+
+
+def _text(node) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+    if isinstance(node, ast.BinOp):
+        return _text(node.left) + _text(node.right)
+    return "{}"
+
+
+class NoMagicLinkIsFollowedInArx(unittest.TestCase):
+    def test_no_module_follows_another_process_root_cwd_exe_or_fd_in_its_own_threads(self):
+        """Revisión L4 ronda 2 (N8): en TODO el código, seguir /proc/<pid>/root, cwd, exe o fd/N (stat, open, realpath,
+        isdir…) entra en el sistema de ficheros de otro proceso (quizá su FUSE): va por fsworker o fusefence.safe_*.
+        readlink y lstat no siguen el enlace y valen."""
+        import re
+        bad = []
+        for base, _d, files in os.walk(SRC):
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(base, name)
+                with open(path, encoding="utf-8") as f:
+                    tree = ast.parse(f.read())
+                for n in ast.walk(tree):
+                    if isinstance(n, ast.Call) and _name(n.func) in FOLLOW and n.args \
+                            and re.search(r"/proc/\{\}/(?:root|cwd|exe|fd/)", _text(n.args[0])):
+                        bad.append(f"{os.path.relpath(path, SRC)}:{n.lineno} {_name(n.func)}")
+        self.assertEqual(bad, [])
 
 
 class OnlyThroughTheWorkerTests(unittest.TestCase):

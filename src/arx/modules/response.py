@@ -486,7 +486,7 @@ def _keep_script(path: str, pid=None, root_hint: str | None = None) -> str:
     hasta el / del HOST (se copiaba su /etc al vault). Ahora se resuelve con openat2 y RESOLVE_IN_ROOT sobre la raíz del
     proceso (como la ve él); sin openat2, no se sigue ningún enlace."""
     from arx.modules import safepath
-    root = f"/proc/{pid}/root" if isinstance(pid, int) and pid > 1 and os.path.isdir(f"/proc/{pid}/root") else None
+    root = f"/proc/{pid}/root" if isinstance(pid, int) and pid > 1 and _is_dir_safe(f"/proc/{pid}/root") else None
     if root is None and isinstance(pid, int) and root_hint != "host":
         # Tercera ronda (S-7): el proceso ya terminó y, al detectarlo, no veía el mismo sistema de ficheros que el host
         # (o no se supo): su ruta en el host puede ser otro fichero. Se dice, no se copia lo del host
@@ -3459,6 +3459,13 @@ def _host_mount(op: str, target: str, src: str = "") -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0
+
+
+def _is_dir_safe(path: str) -> bool:
+    """¿Es un directorio? Por el trabajador con plazo (la raíz de otro proceso puede estar en su FUSE: ronda 2, N8)."""
+    from arx.modules import fsworker
+    st = fsworker.stat(path)
+    return bool(st) and stat.S_ISDIR(st["mode"])
 
 
 def _overmount(path: str, st: os.stat_result) -> bool:

@@ -504,9 +504,15 @@ def container_zones(immutable: set[str]) -> list[dict]:
         if image not in immutable and box["id"][:12] not in immutable:
             continue
         out.append({"kind": "container", "name": f"{box.get('runtime')}:{box['id'][:12]}", "image": image,
-                    "path": f"/proc/{pid}/root", "merged": os.path.realpath(f"/proc/{pid}/root"),
+                    "path": f"/proc/{pid}/root", "merged": _real_safe(f"/proc/{pid}/root"),
                     "upper": upper, "container": box["id"]})
     return out
+
+
+def _real_safe(path: str) -> str:
+    """La ruta real, resuelta por el trabajador con plazo (un fuse-overlayfs de usuario no retiene a Arx: ronda 2, N8)."""
+    from arx.modules import fsworker
+    return fsworker.realpath(path) or path
 
 
 # ── el grupo fanotify ────────────────────────────────────────────────────────

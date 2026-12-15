@@ -114,6 +114,7 @@ jobs:
           sudo python3 lab/lim-varios/fuse_lab.py "$PWD"
           sudo python3 lab/lim-varios/vault_lab.py "$PWD"
           sudo python3 lab/lim-varios/dns_lab.py "$PWD"
+          sudo python3 lab/lim-varios/unit_lab.py "$PWD"
 
   build-package:
     needs: test
