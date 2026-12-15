@@ -1529,8 +1529,16 @@ class Watch:
         try:
             exe = os.readlink(f"/proc/{pid}/exe")
             with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
-                uids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
+                status = [line.split() for line in f]
         except OSError:
+            return False
+        uids = next((parts[1:5] for parts in status if parts[:1] == ["Uid:"]), [])
+        tgid = next((parts[1] for parts in status if parts[:1] == ["Tgid:"] and len(parts) > 1), "")
+        # solo un proceso, nunca el número de uno de sus hilos: /proc/<tid> existe aunque no se liste, y kill() a un TID
+        # para el proceso ENTERO. Si era un hilo del propio Arx, Arx quedaba parado sin nadie que lo reanudara (en la
+        # CI, un hilo de la suite con el TID 5151 de una prueba la dejó colgada). El pid de fanotify es siempre el del
+        # proceso: lo que no lo es no se para aquí (lo decide `analyze`, con su identidad)
+        if tgid != str(pid):
             return False
         from arx.modules import procid, response
         # 03-H1: por su identidad, sin la prueba del paquete (es el instante de la decisión)
