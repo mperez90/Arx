@@ -5571,13 +5571,20 @@ _TARGET_KEYS = ("path", "file", "exe", "ip", "user", "unit", "port")   # revisi�
 def _same_finding(p: dict, f) -> bool:
     """¿Es este hallazgo el de ese pendiente? El mismo tipo y el mismo objetivo estable (todas las claves que el
     pendiente tiene), o el mismo detalle exacto. Sin objetivo ni detalle, no se puede decir: no."""
-    if not isinstance(f, dict) or f.get("kind") != p.get("kind"):
+    if not isinstance(f, dict):
+        return False
+    if (f.get("kind") if f.get("kind") is not None else f.get("set")) != p.get("kind"):
         return False
     target = p.get("target") if isinstance(p.get("target"), dict) else {}
     wanted = {k: target.get(k) for k in _TARGET_KEYS if target.get(k) not in (None, "", [])}
-    ft = f.get("target") if isinstance(f.get("target"), dict) else {}
-    if wanted and all(ft.get(k) == v for k, v in wanted.items()):
-        return True
+    if wanted:
+        ft = f.get("target") if isinstance(f.get("target"), dict) else {}
+        if ft and all(ft.get(k) == v for k, v in wanted.items()):
+            return True
+        # en findings.json el objetivo de un hallazgo es su «item» (ruta, cuenta, unidad…) o su IP
+        ids = {str(f.get(k)) for k in ("item", "ip") if f.get(k) not in (None, "")}
+        if ids & {str(v) for v in wanted.values()}:
+            return True
     return bool(p.get("detail")) and f.get("detail") == p.get("detail")
 
 

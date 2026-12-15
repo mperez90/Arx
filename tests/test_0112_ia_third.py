@@ -601,7 +601,7 @@ class PendingsAndRevocations(_State):
 
     def legacy(self):
         config.write_json(response._findings_path(), {self.A: {"kind": "suid_new"}, self.B: {"kind": "suid_new"},
-                                                      "9" * 64: {"kind": "integrity"}})
+                                                      "9" * 64: {"kind": "integrity", "item": "/etc/y"}})
         config.write_json(response._pending_path(), [
             {"id": "abcdef", "kind": "suid_new", "detail": "x", "remediation": "r", "target": {"path": "/tmp/x"}},
             {"id": "999999", "kind": "integrity", "detail": "y", "remediation": "r", "target": {"path": "/etc/y"}}])
