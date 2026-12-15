@@ -15,12 +15,25 @@ El gate nuevo ya sale limpio; el viejo hay que pararlo desde fuera:
      ningún permiso nuevo) y «permitir» a todo lo que espere, también a lo que el gate leyó y no llegó a contestar
      (la respuesta va por número de descriptor: se prueban todos), hasta que el gate termine de salir. Nadie queda
      esperando, así que soltar sus grupos no espera a nadie.
-  B) Si A no puede (EPERM con la autoprotección de 0.1.1.1, que niega adjuntarse al gate; un núcleo < 5.6): se para
-     sin esperar y se vigila. Si un hilo del gate se queda más de STUCK_S en fsnotify_destroy_group, las tareas que
-     llevan ese tiempo esperando un permiso de fanotify reciben SIGKILL (su espera se puede matar: eso suelta al gate),
-     nunca pid 1, ni un hilo del núcleo, ni este proceso ni sus padres (dpkg, apt). Se anota a quién y qué abría.
+  B) Si A no puede (EPERM con la autoprotección de 0.1.1.1, que niega adjuntarse al gate; un núcleo < 5.6; un RHEL
+     con deny_ptrace): se para sin esperar y se vigila. Si un hilo del gate se queda en fsnotify_destroy_group, puede
+     haber que matar a quien espera (su espera se puede matar: eso suelta al gate). Pero solo a quien espera AL GATE
+     (revisión: otro producto con grupo de permiso, fapolicyd, un antivirus en acceso, puede tardar en contestar y quien
+     le espera también fija la marca del gate un rato). Antes de pararlo se guardan las marcas de su grupo de permiso
+     (fdinfo, que la autoprotección deja leer) y las de los demás grupos de permiso del host; de cada tarea que espera
+     se mira qué abre o ejecuta (/proc/<pid>/syscall y su memoria):
+       · solo lo marca el gate (o no hay otro grupo de permiso en el host): SIGKILL a los STUCK_S;
+       · lo marcan el gate y otro, o no se sabe qué abre: a los AMBIGUOUS_S (el otro producto ya habrá contestado);
+       · lo marca otro y no el gate: nunca;
+       · el init de un contenedor: solo con la certeza del primer caso.
+     Se mata por pidfd (pidfd_open y pidfd_send_signal), comprobando otra vez arranque, estado D y pila: nunca a otro
+     proceso que herede el número. Ni pid 1, ni hilos del núcleo, ni este proceso ni sus padres (dpkg, apt).
 
-Lo hecho va a la salida de errores (dpkg/rpm lo muestran) y, si existe /var/lib/arx, a /var/lib/arx/gate-upgrade.jsonl.
+Durante la ventana de la actualización, lo que el gate viejo estaba decidiendo se permite (A contesta «permitir»; en B,
+el núcleo lo permite al soltar el grupo): es la misma regla de fallo abierto del gate.
+
+Lo hecho va a la salida de errores (dpkg/rpm lo muestran) y, si existe /var/lib/arx, a /var/lib/arx/gate-upgrade.jsonl
+(de quien se mató, solo su nombre de proceso, pid y cgroup).
 Sale 0 con el gate parado (o sin gate que parar) y 1 si no pudo; quien lo llama entonces hace `systemctl stop`.
 
   python3 gate-rescue.py            (en los scripts: python3 -c '…exec(base64…)' <b64>)
@@ -28,6 +41,8 @@ Sale 0 con el gate parado (o sin gate que parar) y 1 si no pudo; quien lo llama 
 import ctypes
 import json
 import os
+import platform
+import re
 import signal
 import struct
 import subprocess
@@ -46,6 +61,18 @@ EVENT = struct.Struct("=IBBHQii")
 RESPONSE = struct.Struct("=iI")
 EXIT_S = 90.0        # lo que se espera a que el gate viejo termine de salir
 STUCK_S = 1.0        # en fsnotify_destroy_group más que esto no es un paso normal: alguien lo retiene
+AMBIGUOUS_S = 30.0   # quien quizá espera a otro producto: ese ya habrá contestado
+SYS_PIDFD_SEND_SIGNAL = 424
+WAIT_FRAMES = ("fanotify_get_response", "fanotify_handle_event")   # el marco de arriba de quien espera un permiso
+DESTROY_FRAME = "fsnotify_destroy_group"
+FAN_OPEN_PERM, FAN_OPEN_EXEC_PERM, FAN_EVENT_ON_CHILD = 0x00010000, 0x00040000, 0x08000000
+# las llamadas que esperan un permiso al abrir o ejecutar: número → (argumento del dirfd o None, argumento de la ruta,
+# ¿ejecuta?)
+OPEN_CALLS = {
+    "x86_64": {2: (None, 0, False), 85: (None, 0, False), 257: (0, 1, False), 437: (0, 1, False),
+               59: (None, 0, True), 322: (0, 1, True)},
+    "aarch64": {56: (0, 1, False), 437: (0, 1, False), 221: (None, 0, True), 281: (0, 1, True)},
+}
 SWEEP_FDS = 1024     # números de descriptor que se prueban para lo leído y no contestado
 
 
@@ -228,6 +255,157 @@ def _kthread(pid):
     return bool(flags & 0x00200000)   # PF_KTHREAD
 
 
+def group_marks(pid, fd):
+    """Las marcas de un grupo de fanotify (de su fdinfo): {"ino": {(sdev, ino): máscara}, "sb": {sdev: máscara},
+    "mnt": {mnt_id: máscara}}. sdev es el número de dispositivo del núcleo (major << 20 | minor)."""
+    out = {"ino": {}, "sb": {}, "mnt": {}}
+    for line in _read("/proc/%d/fdinfo/%d" % (pid, fd), 1 << 20).splitlines():
+        if not line.startswith("fanotify ") or line.startswith("fanotify flags:"):
+            continue
+        f = dict(kv.split(":", 1) for kv in line[9:].split() if ":" in kv)
+        try:
+            mask = int(f.get("mask", "0"), 16)
+            if "ino" in f:
+                key, kind = (int(f["sdev"], 16), int(f["ino"], 16)), "ino"
+            elif "mnt_id" in f:
+                key, kind = int(f["mnt_id"], 16), "mnt"
+            elif "sdev" in f:
+                key, kind = int(f["sdev"], 16), "sb"
+            else:
+                continue
+        except (KeyError, ValueError):
+            continue
+        out[kind][key] = out[kind].get(key, 0) | mask
+    return out
+
+
+def perm_groups(skip):
+    """[(pid, fd)] de cada grupo de PERMISO de fanotify del host, salvo los de los procesos de `skip`."""
+    out = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or int(p) in skip:
+            continue
+        fd = perm_fd(int(p))
+        if fd is not None:
+            out.append((int(p), fd))
+    return out
+
+
+def merge_marks(groups):
+    out = {"ino": {}, "sb": {}, "mnt": {}}
+    for pid, fd in groups:
+        for kind, marks in group_marks(pid, fd).items():
+            for k, m in marks.items():
+                out[kind][k] = out[kind].get(k, 0) | m
+    return out
+
+
+def _kdev(st_dev):
+    return os.major(st_dev) << 20 | os.minor(st_dev)
+
+
+def _identity(path):
+    """(dispositivo, inodo) del fichero, de su carpeta y su montaje, sin abrirlo de verdad (O_PATH no pasa por
+    fanotify: ni el gate ni otro producto retienen esto)."""
+    try:
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        m = re.search(r"^mnt_id:\s*(\d+)", _read("/proc/self/fdinfo/%d" % fd), re.M)
+        mnt = int(m.group(1)) if m else None
+    finally:
+        os.close(fd)
+    try:
+        pst = os.stat(os.path.dirname(path.rstrip("/")) or "/")
+        parent = (_kdev(pst.st_dev), pst.st_ino)
+    except OSError:
+        parent = None
+    return {"file": (_kdev(st.st_dev), st.st_ino), "parent": parent, "mnt": mnt}
+
+
+def target_of(pid, tid):
+    """Lo que abre o ejecuta la tarea, parada a mitad de la llamada: {"file", "parent", "mnt", "exec"} o None si no se
+    sabe (otra llamada, memoria ilegible, un fichero que ya no está)."""
+    parts = _read("/proc/%d/task/%d/syscall" % (pid, tid), 512).split()
+    try:
+        nr, args = int(parts[0]), [int(a, 16) for a in parts[1:7]]
+    except (IndexError, ValueError):
+        return None
+    spec = OPEN_CALLS.get(platform.machine(), {}).get(nr)
+    if spec is None:
+        return None
+    dirarg, patharg, is_exec = spec
+    try:
+        with open("/proc/%d/mem" % pid, "rb") as m:
+            m.seek(args[patharg])
+            path = m.read(4096).split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
+    except (OSError, ValueError, OverflowError):
+        return None
+    if not path:
+        return None
+    if path.startswith("/"):
+        full = "/proc/%d/root%s" % (pid, path)          # su raíz: la de un contenedor, también
+    else:
+        dirfd = ctypes.c_int32(args[dirarg] & 0xffffffff).value if dirarg is not None else AT_FDCWD
+        full = ("/proc/%d/cwd/" % pid if dirfd == AT_FDCWD else "/proc/%d/fd/%d/" % (pid, dirfd)) + path
+    ident = _identity(full)
+    if ident is not None:
+        ident["exec"] = is_exec
+    return ident
+
+
+def _hits(t, marks):
+    """¿Hay en `marks` una marca que pide un permiso para lo que hace `t`?"""
+    want = FAN_OPEN_PERM | (FAN_OPEN_EXEC_PERM if t.get("exec") else 0)
+    if marks["ino"].get(t["file"], 0) & want:
+        return True
+    pm = marks["ino"].get(t["parent"], 0) if t.get("parent") else 0
+    if pm & want and pm & FAN_EVENT_ON_CHILD:
+        return True
+    if marks["sb"].get(t["file"][0], 0) & want:
+        return True
+    return t.get("mnt") is not None and bool(marks["mnt"].get(t["mnt"], 0) & want)
+
+
+def verdict(t, gate_marks, other_marks, others):
+    """«gate» (espera al gate con certeza), «maybe» (no se sabe) u «other» (espera a otro producto)."""
+    if not others:
+        return "gate"        # no hay más grupos de permiso en el host: solo puede esperar al gate
+    if t is None:
+        return "maybe"
+    g, o = _hits(t, gate_marks), _hits(t, other_marks)
+    if g and not o:
+        return "gate"
+    if o and not g:
+        return "other"
+    return "maybe"
+
+
+def container_init(pid):
+    m = re.search(r"^NSpid:\s*(.*)$", _read("/proc/%d/status" % pid), re.M)
+    ids = m.group(1).split() if m else []
+    return len(ids) > 1 and ids[-1] == "1"
+
+
+def kill_exact(pid, tid, start):
+    """SIGKILL a ESE proceso: por pidfd y comprobado otra vez después de abrirlo (mismo arranque, en D, esperando a
+    fanotify en lo alto de su pila). Nunca a otro que herede el número. ¿Se mandó?"""
+    lc = _libc()
+    pidfd = lc.syscall(SYS_PIDFD_OPEN, pid, 0)
+    if pidfd < 0:
+        return False
+    try:
+        if start is None or start_of(pid) != start or task_state(pid, tid) != "D":
+            return False
+        if stack(pid, tid)[:1] not in [[f] for f in WAIT_FRAMES]:
+            return False
+        return lc.syscall(SYS_PIDFD_SEND_SIGNAL, pidfd, signal.SIGKILL, None, 0) == 0
+    finally:
+        os.close(int(pidfd))
+
+
 def fanotify_waiters(skip):
     """{(pid, tid): {…}} de las tareas en D esperando una respuesta de permiso de fanotify."""
     out = {}
@@ -241,14 +419,14 @@ def fanotify_waiters(skip):
             if task_state(pid, tid) != "D":
                 continue
             st = stack(pid, tid)
-            if any(f in ("fanotify_get_response", "fanotify_handle_event") for f in st):
-                out[(pid, tid)] = {"pid": pid, "tid": tid, "stack": st[:4]}
+            if st[:1] and st[0] in WAIT_FRAMES:
+                out[(pid, tid)] = {"pid": pid, "tid": tid}
     return out
 
 
 def _who(pid):
-    return {"comm": _read("/proc/%d/comm" % pid, 64).strip(),
-            "cmd": _read("/proc/%d/cmdline" % pid, 300).replace("\0", " ").strip(),
+    """Lo que se anota de quien se mató: nombre de proceso, pid y cgroup (sin su línea de órdenes)."""
+    return {"pid": pid, "comm": _read("/proc/%d/comm" % pid, 64).strip(),
             "cgroup": _read("/proc/%d/cgroup" % pid, 300).strip().rsplit(":", 1)[-1]}
 
 
@@ -260,13 +438,20 @@ def _stop(no_block=True):
         pass
 
 
-def rescue(pid, stop, use_getfd=True, exit_s=EXIT_S, stuck_s=STUCK_S, kill=os.kill, now=time.monotonic):
+def rescue(pid, stop, use_getfd=True, exit_s=EXIT_S, stuck_s=STUCK_S, ambiguous_s=AMBIGUOUS_S, kill=kill_exact,
+           now=time.monotonic):
     """Para el gate `pid` con `stop()` sin que se cuelgue. Devuelve un resumen ({"exited", "how", "allowed",
-    "killed"}). Separado de systemd para el lab (lab/fanotify-order.py lo usa con un gate viejo de mentira)."""
-    res = {"exited": False, "how": None, "allowed": 0, "killed": []}
+    "killed", "spared"}). Separado de systemd para el lab (lab/fanotify-order.py lo usa con un gate viejo de
+    mentira)."""
+    res = {"exited": False, "how": None, "allowed": 0, "killed": [], "spared": 0}
     group, err = (None, None)
     start = start_of(pid)
     fd = perm_fd(pid)
+    skip = ancestors() | {pid}
+    # antes de pararlo (y antes de A, que quita sus marcas): las marcas de su grupo de permiso y las de los demás
+    gate_marks = group_marks(pid, fd) if fd is not None else {"ino": {}, "sb": {}, "mnt": {}}
+    others = perm_groups(skip)
+    other_marks = merge_marks(others)
     if use_getfd and fd is not None:
         group, err = getfd(pid, fd)
     if group is not None:
@@ -294,30 +479,33 @@ def rescue(pid, stop, use_getfd=True, exit_s=EXIT_S, stuck_s=STUCK_S, kill=os.ki
         res["how"] = "B"
         res["getfd_errno"] = err
         stop()
-    # B (o A sin salir a tiempo): vigilar y, si se queda en fsnotify_destroy_group, matar a quien lo retiene
-    skip = ancestors() | {pid}
+    # B (o A sin salir a tiempo): vigilar y, si se queda en fsnotify_destroy_group, matar a quien lo retiene a ÉL
     until, stuck_since, seen = now() + exit_s, None, {}
     while now() < until and not exited(pid, start):
-        destroying = any("fsnotify_destroy_group" in stack(pid, t) for t in tasks(pid))
+        destroying = any(stack(pid, t)[:1] == [DESTROY_FRAME] for t in tasks(pid))
         stuck_since = (stuck_since or now()) if destroying else None
         waiting = fanotify_waiters(skip) if destroying else {}
         for k in list(seen):
             if k not in waiting:
                 seen.pop(k)
         for k in waiting:
-            seen.setdefault(k, now())
+            if k not in seen:
+                v = verdict(target_of(*k), gate_marks, other_marks, bool(others))
+                seen[k] = {"since": now(), "start": start_of(k[0]), "verdict": v, "init": container_init(k[0])}
+                if v != "gate":
+                    res["spared"] += 1
         if stuck_since is not None and now() - stuck_since >= stuck_s:
-            for (wpid, wtid), since in list(seen.items()):
-                if now() - since < stuck_s or wpid in skip or _kthread(wpid):
+            for (wpid, wtid), w in list(seen.items()):
+                wait = {"gate": stuck_s, "maybe": ambiguous_s}.get(w["verdict"])
+                if wait is None or (w["init"] and w["verdict"] != "gate"):
+                    continue             # espera a otro producto, o el init de un contenedor sin certeza: nunca
+                if now() - w["since"] < wait or wpid in skip or _kthread(wpid):
                     continue
-                who = dict(waiting[(wpid, wtid)], **_who(wpid))
-                try:
-                    kill(wpid, signal.SIGKILL)
+                who = dict(_who(wpid), why=w["verdict"])
+                if kill(wpid, wtid, w["start"]):
                     res["killed"].append(who)
                     log("the old arx-gate was stuck letting go of fanotify; killed pid %d (%s) waiting for its answer"
                         % (wpid, who["comm"]), action="killed_waiter", **who)
-                except OSError:
-                    pass
                 seen.pop((wpid, wtid), None)
         time.sleep(0.1)
     res["exited"] = exited(pid, start)
@@ -338,7 +526,7 @@ def main(argv=None):
         res["how"], "clean" if res["exited"] and not res["killed"] else
         "%d waiter(s) killed" % len(res["killed"]) if res["exited"] else "it did NOT exit"),
         action="gate_upgrade_stop", pid=pid, how=res["how"], allowed=res["allowed"], killed=len(res["killed"]),
-        exited=res["exited"], getfd_errno=res.get("getfd_errno"))
+        spared=res["spared"], exited=res["exited"], getfd_errno=res.get("getfd_errno"))
     return 0 if res["exited"] else 1
 
 

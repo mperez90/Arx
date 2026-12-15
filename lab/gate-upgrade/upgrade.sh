@@ -1,7 +1,8 @@
 #!/bin/bash
 # Dentro de la VM, como root: N veces, Arx v0.1.1.1 de la release (con su gate y la autoprotección) → el paquete de
-# este árbol, con aperturas retenidas a la vez (sudo lee /etc/sudoers, cat /etc/shadow). Lo llama
-# lab/gate-upgrade-lab.sh; todo corre aquí dentro para poder deshacer un cuelgue sin sudo.
+# este árbol, con aperturas retenidas a la vez (sudo lee /etc/sudoers, cat /etc/shadow) y OTRO producto con grupo de
+# permiso que contesta a los 3 s (other-product.py), con quien lo espera sin parar: el auxiliar nunca debe matar a
+# este. Lo llama lab/gate-upgrade-lab.sh; todo corre aquí dentro para poder deshacer un cuelgue sin sudo.
 #   upgrade.sh OLD.deb NEW.deb N PROTECT(1/0…: una por vuelta, p. ej. «1 1 1 0»)
 set -u
 OLD=$1; NEW=$2; N=$3; shift 3
@@ -53,6 +54,12 @@ for i in $(seq "$N"); do
     OLDV=$(dpkg-query -W -f '${Version}' arx); GATE=$(systemctl show -p MainPID --value arx-gate)
     say "antes: arx $OLDV · arx $(systemctl is-active arx) · arx-gate $(systemctl is-active arx-gate) (pid $GATE)" \
         "· $(arx protect 2>/dev/null | grep -m1 kernel | sed 's/^ *//')"
+    # otro producto con grupo de permiso, y quien le espera (nada de esto es del gate: nadie debe matarlo)
+    OTHER=/var/tmp/arxlab-up/other-product.dat; echo x > "$OTHER"; rm -f /var/tmp/arxlab-up/other-killed
+    python3 "$DIR/other-product.py" "$OTHER" 3 >/dev/null 2>&1 & PROD=$!
+    sleep 1
+    ( while :; do cat "$OTHER" >/dev/null 2>&1; rc=$?; [ "$rc" = 0 ] || echo "$rc" >> /var/tmp/arxlab-up/other-killed
+      done ) 2>/dev/null & L3=$!
     # aperturas retenidas por el gate mientras se actualiza
     # (su salida de errores, fuera: el «Killed» de un sudo que el auxiliar mató lo cuenta su registro)
     ( while :; do sudo -n -l -U root >/dev/null 2>&1; done ) 2>/dev/null & L1=$!
@@ -80,7 +87,10 @@ for i in $(seq "$N"); do
     done
     wait "$DP"; RC=$?
     D=$(python3 -c "import time; print(round(time.time() - $T0, 1))")
-    kill -9 $L1 $L2 2>/dev/null; wait $L1 $L2 2>/dev/null
+    kill -9 $L1 $L2 $L3 2>/dev/null; wait $L1 $L2 $L3 2>/dev/null
+    kill -9 $PROD 2>/dev/null; wait $PROD 2>/dev/null
+    OK3=$([ -s /var/tmp/arxlab-up/other-killed ] && echo "NO ($(sort -u /var/tmp/arxlab-up/other-killed | tr '\n' ' '))" \
+          || echo sí)
     sleep 8
     NEWV=$(dpkg-query -W -f '${Version}' arx)
     LEFT=$(waiters | wc -l)
@@ -88,6 +98,10 @@ for i in $(seq "$N"); do
     say "dpkg -i: rc=$RC en ${D}s · arx $NEWV · arx $(systemctl is-active arx) · arx-gate $(systemctl is-active arx-gate)" \
         "· esperando fanotify: $LEFT"
     say "auxiliar: ${REC:-(sin registro)}"
+    say "quien esperaba al otro producto terminó siempre bien: $OK3"
+    KILLED=$(grep '"killed_waiter"' /var/lib/arx/gate-upgrade.jsonl 2>/dev/null | python3 -c "import json, sys
+print(', '.join(sorted({json.loads(l)['comm'] for l in sys.stdin})))")
+    [ -n "$KILLED" ] && say "matados por el auxiliar (esperaban al gate viejo): $KILLED"
     if [ -n "$seen" ]; then
         if grep -q '"killed": [1-9]' <<<"$REC"; then
             say "(el gate viejo se quedó en fsnotify_destroy_group con alguien esperando: sin el auxiliar, ahí seguía)"
@@ -96,7 +110,8 @@ for i in $(seq "$N"); do
         fi
     fi
     if [ "$RC" = 0 ] && [ -z "$hung" ] && [ "$NEWV" != "$OLDV" ] && [ "$LEFT" = 0 ] && systemctl is-active -q arx-gate \
-            && systemctl is-active -q arx && grep -q '"exited": true' <<<"$REC" && timeout 20 sudo -n true; then
+            && systemctl is-active -q arx && grep -q '"exited": true' <<<"$REC" && [ "$OK3" = sí ] \
+            && timeout 20 sudo -n true; then
         say "✓ vuelta $i limpia"; OK=$((OK + 1))
     else
         say "✗ vuelta $i"; tail -5 /tmp/arxlab-up-new.log | sed 's/^/      /'; BAD=$((BAD + 1))

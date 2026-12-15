@@ -79,6 +79,13 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
 The upgrade itself is the usual one: `sudo apt upgrade` / `sudo dnf upgrade` from the signed repository, or
 `sudo sh install.sh`. It needs no permit.
 
+Stopping the 0.1.1.1 gate during the upgrade is done with care: an older gate could stay stuck letting go of its
+kernel hooks if someone was waiting for its answer at that moment (and `sudo` and `systemctl` with it). For the few
+seconds of that stop, whatever the old gate was still deciding is **allowed**, as when the gate fails open: the
+package answers "allow" for it. If 0.1.1.1's self-protection forbids that and the old gate stays stuck, only the
+processes waiting for that gate's answer are stopped, never one waiting for another security product; their process
+name, pid and cgroup are logged in `/var/lib/arx/gate-upgrade.jsonl`.
+
 <!-- TODO-0.1.2 pending merge: dev/0.1.2-cuentas. Check every item against the merged code. -->
 ## Accounts and access: what root can no longer do quietly
 
@@ -382,6 +389,10 @@ sweep.
 
 ## Fixed
 
+- The gate could hang the server when it stopped or restarted (`arx protect on`, an upgrade): if someone was waiting
+  for its answer to an open at that moment, the kernel let go of its hooks in an order that never finished, and
+  `sudo` and `systemctl` hung behind it. It now answers everything pending and lets go in a safe order, also when
+  killed. The gate no longer runs `sudo` either (it failed every 2 seconds): the guard tells it who administers.
 - A license cache without a signature was accepted; it now needs its signature.
 - `arx setup` could drop secrets created while it ran, which made a valid license look tampered with.
 - `--json`, `--indicators` and `--public` output no longer carries terminal color codes.

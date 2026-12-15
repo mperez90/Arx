@@ -15,7 +15,8 @@ D y quien abrió el fichero también (así se colgaba arx-gate con `arx protect 
   3. la actualización desde un gate anterior a 0.1.2 (packaging/gate-rescue.py, el que ejecutan el preinst y el %pre):
      A) con una copia de su grupo de permiso (pidfd_getfd) contesta por él lo que espera en la cola y también lo que
      leyó sin contestar: sale limpio y la apertura pasa; B) sin esa copia (EPERM con la autoprotección de 0.1.1.1),
-     mata solo a quien lo retiene en fsnotify_destroy_group y lo anota: sale.
+     mata solo a quien lo retiene en fsnotify_destroy_group y lo anota: sale; y B nunca mata a quien espera a OTRO
+     producto con grupo de permiso que tarda en contestar (aunque fije la marca del gate viejo mientras tanto).
 
 Todo en un tmpfs propio (/mnt/arx-fanotify-order) que se desmonta al acabar.
   sudo python3 lab/fanotify-order.py
@@ -23,6 +24,7 @@ Todo en un tmpfs propio (/mnt/arx-fanotify-order) que se desmonta al acabar.
 import ctypes
 import os
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -176,9 +178,42 @@ def _rescue_module():
     return mod
 
 
-def rescue_run(name: str, read_one: bool, use_getfd: bool) -> dict:
-    """Un gate «viejo» (permiso en el número más bajo) con una apertura esperando; se para con gate-rescue.rescue."""
+def other_product(ready: int, delay: float = 4.0) -> None:
+    """Otro producto con grupo de permiso (como fapolicyd o un antivirus en acceso) que contesta tarde."""
+    lc = libc()
+    g = lc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC, os.O_RDONLY)
+    assert g >= 0 and lc.fanotify_mark(g, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, (MNT + "/other").encode()) == 0
+    os.write(ready, b"ok\n")
+    ev, resp = struct.Struct("=IBBHQii"), struct.Struct("=iI")
+    while True:
+        data = os.read(g, 4096)
+        time.sleep(delay)
+        off = 0
+        while off + ev.size <= len(data):
+            length, _v, _r, _m, _mask, efd, _pid = ev.unpack_from(data, off)
+            off += length
+            if efd >= 0:
+                os.write(g, resp.pack(efd, 1))
+                os.close(efd)
+
+
+def rescue_run(name: str, read_one: bool, use_getfd: bool, target: str = "secret") -> dict:
+    """Un gate «viejo» (permiso en el número más bajo) con una apertura esperando; se para con gate-rescue.rescue.
+    Con target «other», quien espera lo hace a otro producto (que contesta a los 4 s), no al gate."""
     gr = _rescue_module()
+    prod = None
+    if target == "other":
+        r0, w0 = os.pipe()
+        prod = os.fork()
+        if prod == 0:
+            os.close(r0)
+            try:
+                other_product(w0)
+            finally:
+                os._exit(1)
+        os.close(w0)
+        os.read(r0, 8)
+        os.close(r0)
     r, w = os.pipe()
     lp = os.fork()
     if lp == 0:
@@ -193,7 +228,7 @@ def rescue_run(name: str, read_one: bool, use_getfd: bool) -> dict:
     op = os.fork()
     if op == 0:
         try:
-            os.close(os.open(MNT + "/secret", os.O_RDONLY))
+            os.close(os.open(MNT + "/" + target, os.O_RDONLY))
             os._exit(0)
         except OSError:
             os._exit(2)
@@ -206,12 +241,16 @@ def rescue_run(name: str, read_one: bool, use_getfd: bool) -> dict:
         os.kill(op, signal.SIGKILL)
     _, st = os.waitpid(op, 0)
     os.waitpid(lp, 0)
+    if prod is not None:
+        os.kill(prod, signal.SIGKILL)
+        os.waitpid(prod, 0)
     res.update(waiting=waiting, passed=os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0,
                opener_killed=os.WIFSIGNALED(st) and os.WTERMSIG(st) == signal.SIGKILL, opener=op)
     print(f"    {name}: esperaba: {waiting}; vía {res['how']}"
           f"{' (pidfd_getfd: errno ' + str(res.get('getfd_errno')) + ')' if res.get('getfd_errno') else ''}; "
           f"sale: {res['exited']} en {took:.2f} s; permitidos: {res['allowed']}; matados: "
-          f"{[k['pid'] for k in res['killed']]}; apertura {'pasa' if res['passed'] else 'no pasa'}", flush=True)
+          f"{[k['pid'] for k in res['killed']]}; respetados: {res.get('spared', 0)}; apertura "
+          f"{'pasa' if res['passed'] else 'no pasa'}", flush=True)
     return res
 
 
@@ -222,8 +261,9 @@ def main() -> int:
     os.makedirs(MNT, exist_ok=True)
     subprocess.run(["mount", "-t", "tmpfs", "-o", "size=4m,mode=0700", "arx-fanotify-order", MNT], check=True)
     try:
-        with open(MNT + "/secret", "w") as f:
-            f.write("x")
+        for name in ("secret", "other"):
+            with open(MNT + "/" + name, "w") as f:
+                f.write("x")
         print("\n▸ el núcleo suelta del descriptor más alto al más bajo")
         clean, _ = run("permiso abajo", lambda w: raw_listener("low", w), signal.SIGKILL)
         check("con el permiso en el número más bajo, la salida se bloquea (lo que le pasaba al gate)", not clean)
@@ -249,6 +289,10 @@ def main() -> int:
         check("B: mata solo a quien lo retiene (y lo anota) y el gate viejo sale",
               res["waiting"] and res["how"] == "B" and res["exited"] and res["opener_killed"]
               and [k["pid"] for k in res["killed"]] == [res["opener"]])
+        res = rescue_run("B, quien espera a otro producto (4 s)", read_one=False, use_getfd=False, target="other")
+        check("B: a quien espera a otro producto no lo toca; el gate viejo sale cuando ese contesta",
+              res["waiting"] and res["how"] == "B" and res["exited"] and res["passed"] and not res["killed"]
+              and res.get("spared", 0) >= 1)
     finally:
         subprocess.run(["umount", "-l", MNT])
         try:

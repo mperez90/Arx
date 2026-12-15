@@ -8,7 +8,9 @@
 #      ARX_UPGRADE_PROTECT, «1 1 1 0»: una por vuelta) la autoprotección; con sudo y cat /etc/shadow abriendo sin parar
 #      lo que el gate retiene, `dpkg -i` del paquete nuevo. Pasa si dpkg acaba bien, el gate viejo nunca se queda en
 #      fsnotify_destroy_group, nada espera a fanotify después, guardián y gate nuevos activos, el auxiliar anotó cómo lo
-#      paró (A: pidfd_getfd; B: con la autoprotección de 0.1.1.1, que lo impide) y sudo responde.
+#      paró (A: pidfd_getfd; B: con la autoprotección de 0.1.1.1, que lo impide) y sudo responde. Además, otro
+#      producto con grupo de permiso (lab/gate-upgrade/other-product.py) contesta a los 3 s y alguien lo espera sin
+#      parar: el auxiliar nunca lo mata (revisión de gatefix2).
 # Deja la VM sin Arx.
 #   bash lab/gate-upgrade-lab.sh        ARX_LIMA_VICTIM=cobk-d13 bash lab/gate-upgrade-lab.sh
 set -uo pipefail
@@ -37,7 +39,7 @@ OLDDEB=/var/tmp/arxlab-up/arx_${FROM#v}_all.deb
 NEWDEB=/var/tmp/arxlab-up/arx_${TO}_all.deb
 limactl copy "$DL/arx_all.deb" "$VM:/tmp/arx-old.deb" && vb "mv /tmp/arx-old.deb $OLDDEB"
 git archive HEAD src packaging lab/gate-restart/acct.sh lab/gate-upgrade | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
-vb "cp /tmp/arxsrc/lab/gate-restart/acct.sh /tmp/arxsrc/lab/gate-upgrade/upgrade.sh /var/tmp/arxlab-up/
+vb "cp /tmp/arxsrc/lab/gate-restart/acct.sh /tmp/arxsrc/lab/gate-upgrade/* /var/tmp/arxlab-up/
     cd /tmp/arxsrc && sed -i 's/^__version__ = .*/__version__ = \"$TO\"/' src/arx/__init__.py \
     && packaging/build-deb.sh >/tmp/arxlab-up-build.log 2>&1 && cp dist/arx_all.deb $NEWDEB" \
     || { echo "  ✗ no se construyó el paquete"; exit 1; }
