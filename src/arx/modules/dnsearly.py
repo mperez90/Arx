@@ -55,6 +55,7 @@ LIVE_S = 30.0             # lo guardado hace más que esto ya no dice que se est
 READ_EVERY_S = 2.0        # el guardián vuelve a mirar el fichero como mucho cada 2 s
 RECHECK_S = 60.0          # la regla se comprueba también sin avisos de cambios
 POLL_RULE_S = 2.0         # sin avisos de cambios (no se pudo suscribir), cada 2 s
+CHECK_MIN_S = 0.25        # con avisos seguidos, la regla se mira como mucho cada 0,25 s
 RETRY_S = 15.0            # sin el grupo de NFLOG, se reintenta
 CODE_EVERY_S = 30.0       # ¿hay código nuevo instalado?
 GUARD_LIVE_S = 20.0       # el guardián mira el DNS si su tramo llegó hasta hace menos de esto
@@ -353,6 +354,7 @@ class Watch:
         self.ident = None
         self.rule_ok: float | None = None
         self.checked = float("-inf")
+        self.pending = False
         self.bound_error: str | None = None
         self.retry_at = 0.0
         self.before_at: float | None = None
@@ -367,7 +369,6 @@ class Watch:
         self.restart: str | None = None
         self.code = code_id()
         self.code_at = float("-inf")
-        self.ready = False
         self._load()
 
     # lo de antes: respuestas en plazo (de cualquier arranque) y, del mismo arranque, tramos y conexiones de entonces
@@ -525,13 +526,20 @@ class Watch:
             return
         if fresh:
             self.checked = float("-inf")   # un grupo recién suscrito: la regla se mira ya
-        socks = [s for s in (self.sock, self.changes) if s is not None]
+        # con un cambio pendiente de mirar, solo se espera a las respuestas (una ráfaga de cambios no hace girar el bucle)
+        socks = [s for s in (self.sock, None if self.pending else self.changes) if s is not None]
+        if self.pending:
+            wait = min(wait, max(0.0, self.checked + CHECK_MIN_S - self.now()))
         try:
             select.select(socks, [], [], wait)
         except (OSError, ValueError):
             pass
         t0 = self.now()
-        if self._drain_changes() or t0 - self.checked >= RECHECK_S:
+        changed = self._drain_changes() or self.pending
+        if changed and t0 - self.checked < CHECK_MIN_S:
+            self.pending = True   # se mira en un momento; hasta entonces el tramo no avanza
+        elif changed or t0 - self.checked >= RECHECK_S:
+            self.pending = False
             self.check_rule()
         elif self.ident is not None and self.changes is not None:
             self.rule_ok = t0   # ningún cambio en nf_tables hasta este momento: la regla sigue
@@ -541,7 +549,7 @@ class Watch:
             if self.sock is not None and self.ident is not None:
                 self._open(self.now())
             return
-        if self.span is not None and self.rule_ok is not None:
+        if self.span is not None and self.rule_ok is not None and not self.pending:
             self.span[1] = max(self.span[1], min(self.rule_ok, t0))
         self.persist()
 

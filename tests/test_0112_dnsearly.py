@@ -201,6 +201,23 @@ class Listening(unittest.TestCase):
         w.step()
         self.assertEqual(w.spans, [[1000.0, 1003.0], [1006.0, 1006.0]])
 
+    def test_a_burst_of_changes_is_checked_once_and_the_span_waits_for_it(self):
+        w = self._watch()
+        calls = []
+        real = dnsearly.rule_identity
+        with mock.patch.object(dnsearly, "rule_identity", lambda: calls.append(1) or real()):
+            self.clock.t = 1000.1                      # recién mirada: el cambio espera su turno
+            self.changes.q.append(b"x" * 20)
+            w.step()
+            self.assertEqual((calls, w.pending, w.spans), ([], True, [[1000.0, 1000.0]]))
+            self.clock.t = 1000.2
+            self.changes.q.append(b"x" * 20)
+            w.step()
+            self.assertEqual((calls, w.spans), ([], [[1000.0, 1000.0]]))   # el tramo no avanza a ciegas
+            self.clock.t = 1000.4
+            w.step()
+            self.assertEqual((calls, w.pending, w.spans), ([1], False, [[1000.0, 1000.4]]))
+
     def test_lost_change_notices_are_checked_against_the_rule(self):
         w = self._watch()
         self.clock.t = 1004.0
