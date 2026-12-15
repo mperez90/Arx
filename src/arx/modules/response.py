@@ -417,23 +417,27 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
     if not isinstance(pid, int) or pid <= 1 or _is_own_process(pid) or protected_daemon(exe, pid):
         return tr("critical process ({base}): observed only", base=base or "?"), None
     birth = procsig.birth_of(pid)   # con su nacimiento: retenerlo después (03-H10) es a ESE proceso
-    _prepare_hold(finding)
-    if not _signal(pid, signal.SIGSTOP, exe=exe, **({"birth": birth} if birth is not None else {})):
-        return tr("could not suspend (race or permissions)"), None
-    # Revisión de la fase 1: si la víctima quedó parada por el rastreo (estado «t»), suspender al rastreador la deja
-    # parada toda la hora (sshd sin aceptar a nadie). Solo terminar al rastreador la suelta: el núcleo lo desengancha.
-    # Antes, la copia de su programa como evidencia.
-    victim = target.get("victim_pid")
-    if isinstance(victim, int) and victim > 1 and _proc_state(victim) == "t":
-        q = quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
-        if _signal(pid, signal.SIGKILL, exe=exe):
-            evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
-            return tr("the process that attached was ended so that {victim} resumes (it had it stopped)",
-                      victim=str(target.get("victim_exe") or victim)) + f" · {evidence}", None
     revert = {"tool": "sigstop", "exe": exe, "pids": [pid], "pid_only": True,
               **({"births": {str(pid): birth}} if birth is not None else {})}
-    held = _hold(finding, revert)
-    register_block(finding, revert)
+    with _write_ahead(finding, revert) as w:   # 03-H8: anotado antes de pararlo
+        if not w.ok:
+            return w.refusal, None
+        _prepare_hold(finding)
+        if not _signal(pid, signal.SIGSTOP, exe=exe, **({"birth": birth} if birth is not None else {})):
+            return tr("could not suspend (race or permissions)"), None
+        # Revisión de la fase 1: si la víctima quedó parada por el rastreo (estado «t»), suspender al rastreador la deja
+        # parada toda la hora (sshd sin aceptar a nadie). Solo terminar al rastreador la suelta: el núcleo lo
+        # desengancha. Antes, la copia de su programa como evidencia.
+        victim = target.get("victim_pid")
+        if isinstance(victim, int) and victim > 1 and _proc_state(victim) == "t":
+            q = quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
+            if _signal(pid, signal.SIGKILL, exe=exe):
+                evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else \
+                    tr("no copy could be kept")
+                return tr("the process that attached was ended so that {victim} resumes (it had it stopped)",
+                          victim=str(target.get("victim_exe") or victim)) + f" · {evidence}", None
+        held = _hold(finding, revert)
+        w.commit(revert)
     return _suspended_text(finding, revert, 1) + held, revert
 
 
@@ -489,15 +493,21 @@ def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
     for p in pids:   # sin el nacimiento del sensor, el de ahora: retenerlo o soltarlo después es a ESE proceso
         if str(p) not in births and (b := procsig.birth_of(p)) is not None:
             births[str(p)] = b
-    _prepare_hold(finding)
-    stopped = [p for p in pids if str(p) in births and _signal(p, signal.SIGSTOP, birth=births[str(p)])]
     evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
-    if not stopped:
-        return tr("could not suspend (race or permissions)") + f" · {evidence}", None
-    revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
-              "births": {k: v for k, v in births.items() if int(k) in stopped}}
-    held = _hold(finding, revert)   # 03-H10: retenido de verdad, en el congelador del cgroup
-    register_block(finding, revert)
+    candidates = [p for p in pids if str(p) in births]
+    planned = {"tool": "sigstop", "exe": exe, "pids": candidates, "pid_only": True,
+               "births": {k: v for k, v in births.items() if int(k) in candidates}}
+    with _write_ahead(finding, planned) as w:   # 03-H8: anotado antes de pararlos (los candidatos)
+        if not w.ok:
+            return w.refusal + f" · {evidence}", None
+        _prepare_hold(finding)
+        stopped = [p for p in candidates if _signal(p, signal.SIGSTOP, birth=births[str(p)])]
+        if not stopped:
+            return tr("could not suspend (race or permissions)") + f" · {evidence}", None
+        revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
+                  "births": {k: v for k, v in births.items() if int(k) in stopped}}
+        held = _hold(finding, revert)   # 03-H10: retenido de verdad, en el congelador del cgroup
+        w.commit(revert)
     return _suspended_text(finding, revert, len(stopped)) + held + f" · {evidence}", revert
 
 
@@ -1337,10 +1347,56 @@ def _intend_block(finding: dict, revert: dict) -> str | None:
     """R-N6 (0.1.2): lo que sobrevive a un reinicio sin caducar solo (una cuenta bloqueada) se anota en disco ANTES de
     hacerlo, y de forma estricta: si el disco no lo admite, no se hace. Así nunca queda una cuenta cerrada sin que Arx
     sepa cómo abrirla (la capa en memoria y su copia en /run mueren con un reinicio; el bloqueo de la cuenta, no).
-    Devuelve la marca de la intención, que register_block(replaces=…) sustituye por el bloqueo hecho; None si no cupo."""
+    Devuelve la marca de la intención, que register_block(replaces=…) sustituye por el bloqueo hecho; None si no cupo.
+    Desde 03-H8 es un caso de `_write_intent` (sin plazo: la cuenta espera a una persona)."""
+    return _write_intent(finding, revert, None, None, None)
+
+
+# ── write-ahead (revisión 0.1.2, 03-H8) ──────────────────────────────────────────────────────────────────────────
+# «Actuar y luego anotar»: el kernel recibía la acción (nft, SIGSTOP, el congelador, un confinamiento con sus drop-ins
+# en /etc/systemd, ufw, systemctl) y el registro iba después. Si el servicio moría entre las dos (OOM, el watchdog, un
+# SIGKILL) o el registro no cabía, quedaba algo hecho que Arx no sabía deshacer: un proceso parado para siempre, un
+# servicio sin red tras cada reinicio, un elemento en el kernel durante días sin que `arx unblock` lo encontrara.
+# Ahora, para toda acción:
+#   1. la intención se escribe ANTES, estricta: en disco o, si no cabe, en /run/arx (`config.write_json_or_run`);
+#   2. se actúa;
+#   3. el registro aplicado sustituye a la intención (register_block(replaces=…)); si la acción no se hizo, la intención
+#      se retira; si algo lanza a mitad, la intención SE QUEDA (pudo hacerse) y la reconcilia `reconcile_intents`.
+# Sin dónde escribir (disco lleno y /run tampoco) solo se hace lo que el kernel deshace solo: un elemento de un set de
+# nft con plazo, y nunca sin plazo ni más largo que DEFAULT_TTL_MIN (si Arx lo olvida, caduca en una hora; si el ataque
+# sigue, el barrido siguiente lo vuelve a ver). Lo demás (SIGSTOP, congelar, confinar, ufw, una cuenta) no se hace: no
+# se deja nada sin dueño. Al arrancar y en cada vuelta, `reconcile_intents` mira las intenciones de procesos que ya no
+# existen: lo que el kernel confirma se adopta, lo que no está se retira y lo que no se puede comprobar se adopta
+# (deshacer lo que nunca se hizo no hace nada: `_apply_revert` da por deshecho lo que ya no estaba).
+INTENT_STALE_S = 3600.0   # una intención de un proceso vivo más vieja que esto también se reconcilia
+
+
+_own_births: dict[int, int | None] = {}
+
+
+def _own_birth() -> int | None:
+    """El nacimiento de este proceso (campo 22 de /proc/self/stat), leído una vez por pid (por si hace fork)."""
+    pid = os.getpid()
+    if pid not in _own_births:
+        try:
+            fd = os.open(f"/proc/{pid}/stat", os.O_RDONLY)
+            try:
+                raw = os.read(fd, 4096)
+            finally:
+                os.close(fd)
+            _own_births[pid] = int(raw.rpartition(b")")[2].split()[19])
+        except (OSError, IndexError, ValueError):
+            _own_births[pid] = None
+    return _own_births[pid]
+
+
+def _write_intent(finding: dict, revert, ttl_min: int | None, decision: str | None, group: str | None) -> str | None:
+    """Anota la intención (03-H8), estricta en disco o en /run. Devuelve su marca, o None si no cupo en ninguno."""
     token = secrets.token_hex(8)
-    rec = _block_record(finding, revert, None, _now(), None, None)
-    rec["intent"] = token
+    rec = _block_record(finding, revert, ttl_min, _now(), decision, group)
+    rec.update(intent=token, intent_pid=os.getpid())
+    if (birth := _own_birth()) is not None:
+        rec["intent_birth"] = birth
     try:
         # verificación final N3: con el disco lleno, estricta en /run/arx (memoria) y al disco en cuanto quepa:
         # llenar el disco no desactiva la contención. Al arrancar, orphan_account_locks avisa de lo que se perdiera
@@ -1349,6 +1405,86 @@ def _intend_block(finding: dict, revert: dict) -> str | None:
     except OSError:
         return None
     return token
+
+
+def _self_expiring(revert) -> bool:
+    """¿Lo deshace el kernel solo? Un elemento de un set de nft de Arx (siempre lleva plazo: B104 y 03-H5)."""
+    return isinstance(revert, dict) and revert.get("tool") in _NFT_ELEMENT
+
+
+_KEEP = object()
+
+
+class _WriteAhead:
+    """Una acción con su intención anotada antes (03-H8). Úsese con `with _write_ahead(...) as w:`."""
+
+    def __init__(self, finding: dict, revert, ttl_min: int | None, decision: str | None, group: str | None):
+        self.finding, self.revert, self.group = finding, revert, group
+        self.ttl_min, self.decision = ttl_min, decision
+        self.token = _write_intent(finding, revert, ttl_min, decision, group)
+        self.recorded = self.token is not None
+        self.degraded = False
+        self.done = False
+        if not self.recorded and _self_expiring(revert):
+            # sin dónde anotarlo: solo con plazo, y corto (si se olvida, caduca solo)
+            self.degraded = True
+            self.ttl_min = DEFAULT_TTL_MIN if ttl_min is None else min(int(ttl_min), DEFAULT_TTL_MIN)
+            self.decision = None
+
+    @property
+    def ok(self) -> bool:
+        """¿Se puede actuar? Con la intención anotada, o si el kernel lo deshace solo."""
+        return self.recorded or self.degraded
+
+    @property
+    def refusal(self) -> str:
+        return tr("Arx could not write down what it was about to do (disk full, and /run too): it does not act "
+                  "without a record, because nothing would undo it")
+
+    @property
+    def note(self) -> str:
+        """Lo que se añade al texto de la acción si fue sin registro."""
+        if not self.degraded:
+            return ""
+        return tr(" · with nowhere to write it down (disk and /run full): {n} min in the kernel, it expires on its own",
+                  n=self.ttl_min)
+
+    def commit(self, revert=None, ttl_min=_KEEP, decision=_KEEP, group=_KEEP, now=None) -> None:
+        """Hecho: el registro aplicado sustituye a la intención."""
+        rv = self.revert if revert is None else revert
+        ttl = self.ttl_min if ttl_min is _KEEP or self.degraded else ttl_min
+        dec = self.decision if decision is _KEEP or self.degraded else decision
+        grp = self.group if group is _KEEP else group
+        try:
+            register_block(self.finding, rv, ttl_min=ttl, now=now, decision=dec, group=grp, replaces=self.token)
+        except OSError:
+            if self.recorded:
+                raise   # la intención sigue en su sitio: la reconcilia reconcile_intents
+            # sin registro posible (la CLI con el disco lleno): lo hecho caduca solo en el kernel
+        self.done = True
+
+
+class _write_ahead:
+    """Contexto de una acción con write-ahead: intención antes, `w.commit(...)` después. Salir sin commit (la acción no
+    se hizo, o se vuelve antes) retira la intención; una excepción la deja (pudo hacerse: la reconcilia
+    `reconcile_intents`)."""
+
+    def __init__(self, finding: dict, revert, ttl_min: int | None = DEFAULT_TTL_MIN, decision: str | None = None,
+                 group: str | None = None):
+        self.args = (finding, revert, ttl_min, decision, group)
+
+    def __enter__(self) -> _WriteAhead:
+        self.w = _WriteAhead(*self.args)
+        return self.w
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        w = self.w
+        if exc_type is None and not w.done and w.token:
+            try:
+                _drop_intent(w.token)
+            except OSError:
+                pass   # se queda como intención: la reconcilia reconcile_intents
+        return False
 
 
 def _drop_intent(token: str) -> None:
@@ -1653,14 +1789,16 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
     fam = ipaddress.ip_network(net).version
     if not _nft_setup_net():
         return None
-    r = _nft_put(f"block_net{fam}", net, ttl)
-    if r.returncode != 0:
-        return tr("its network {net} could not be blocked ({v})", net=net, v=r.stderr.strip()[:48])
     f = {"kind": "auth_bruteforce", "sev": "high", "target": {"net": net, "ips": members[:16]},
          "fp_key": f"net_offender|{net}",
          "detail": tr("network {net}: {n} addresses attacking in 24 h ({ips})", net=net, n=len(members),
                       ips=", ".join(members[:6]))}
-    register_block(f, {"tool": "nft_net", "net": net}, ttl_min=ttl, now=now)
+    with _write_ahead(f, {"tool": "nft_net", "net": net}, ttl) as w:   # 03-H8: anotado antes de tocar el kernel
+        ttl = w.ttl_min
+        r = _nft_put(f"block_net{fam}", net, ttl)
+        if r.returncode != 0:
+            return tr("its network {net} could not be blocked ({v})", net=net, v=r.stderr.strip()[:48])
+        w.commit(now=now)
     with config.locked():   # 03-H7: lo de ahora, no lo que se leyó antes del bloqueo
         cur = config.read_json(_strikes_path(), {}) or {}
         nets = cur.setdefault("net", {})
@@ -2203,7 +2341,7 @@ def upgrade_blocks(now=None) -> dict:
         for b in blocks:
             rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
             exp = _parse_dt(b.get("expires_at"))
-            if b.get("decision") in BLOCK_DECISIONS or not exp or exp <= now:
+            if b.get("decision") in BLOCK_DECISIONS or not exp or exp <= now or b.get("intent"):
                 continue
             if rv.get("tool") == "nft_c2" and b.get("kind") == "c2_contact":
                 m = _C2_USER.search(str(b.get("detail") or ""))   # rc6 no guardaba la cuenta: va en el detalle
@@ -3950,6 +4088,8 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     note_own_write(shutil.which("usermod") or "usermod")
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        raise   # 03-H8: pudo cerrarla: la intención se queda y reconcile_intents mira /etc/shadow
     except (OSError, subprocess.SubprocessError):
         _drop_intent(intent)
         raise
@@ -4308,14 +4448,17 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid:
         return tr("the channel to {ip}:{port} is not cut: {why}", ip=c, port=port, why=why)
     if not (_nft_available() and _nft_setup()):
         return tr("the channel to {ip}:{port} is STILL OPEN (no usable nftables)", ip=ip, port=port)
-    r = _nft_put(f"c2_out{addr.version}", f"{addr} . {port}", ttl_min)
-    if r.returncode != 0:
-        return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
     f = {"kind": "c2_contact", "sev": "crit", "target": {"ip": str(addr), "port": port, "user": user},
          "detail": tr("C2 of the intrusion on {user}: {ip}:{port}", user=user, ip=addr, port=port),
          "fp_key": f"c2_contact|{user}|{addr}|{port}"}
-    register_block(f, {"tool": "nft_c2", "ip": str(addr), "port": port}, ttl_min=ttl_min,
-                   decision=None if ttl_min else "pending", group=f"intrusion:{user}")
+    with _write_ahead(f, {"tool": "nft_c2", "ip": str(addr), "port": port}, ttl_min,
+                      decision=None if ttl_min else "pending", group=f"intrusion:{user}") as w:   # 03-H8
+        r = _nft_put(f"c2_out{addr.version}", f"{addr} . {port}", w.ttl_min)
+        if r.returncode != 0:
+            return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
+        w.commit()
+    if w.degraded:
+        return tr("channel to {ip}:{port} cut", ip=addr, port=port) + w.note
     if ttl_min:
         return tr("channel to {ip}:{port} cut (it spoke with it; {d} days, arx undo lifts it)", ip=addr, port=port,
                   d=max(1, ttl_min // 1440))
@@ -5634,7 +5777,8 @@ def renew_native(now=None) -> int:
 
     def due(b: dict) -> bool:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-        if b.get("expires_at") is not None or rv.get("tool") not in _NFT_ELEMENT or rv.get("tool") == "nft_flood":
+        if b.get("expires_at") is not None or rv.get("tool") not in _NFT_ELEMENT or rv.get("tool") == "nft_flood" \
+                or b.get("intent"):
             return False
         until = _parse_dt(b.get("native_until"))
         return until is None or until - now <= timedelta(minutes=LONG_NATIVE_MIN - RENEW_AFTER_MIN)
@@ -5711,6 +5855,92 @@ def _already_blocked(ip: str, ttl_min: int | None, tools=("nft_ip", "ufw_ip"), n
     return cur
 
 
+def _intent_writer_alive(b: dict) -> bool:
+    """¿Sigue vivo el proceso que anotó esta intención (el mismo: por su nacimiento en /proc, sin señales)?"""
+    pid = b.get("intent_pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    want = b.get("intent_birth")
+    if pid == os.getpid():
+        return want is None or want == _own_birth()
+    now = procsig.birth_of(pid)
+    return now is not None and (want is None or now == want)
+
+
+def _intent_stale(b: dict, now) -> bool:
+    at = _parse_dt(b.get("applied_at"))
+    return not _intent_writer_alive(b) or (at is not None and (now - at).total_seconds() > INTENT_STALE_S)
+
+
+def _intent_applied(b: dict) -> bool | None:
+    """¿Se hizo lo que anunciaba esta intención? True (el kernel lo confirma), False (no está) o None (no se puede
+    saber: se adopta, porque deshacer lo que no se hizo no hace nada)."""
+    rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+    tool = rv.get("tool")
+    if tool in _NFT_ELEMENT:
+        try:
+            name, element = _element_of(rv)
+        except ValueError:
+            return False   # un elemento que no valida nunca llegó al kernel
+        if not (_is_linux_root() and _nft_available()):
+            return None
+        return _nft_has(name, element)
+    if tool == "usermod":
+        st = _shadow_state(str(rv.get("user") or ""))
+        if st is None:
+            return None
+        if not st[0]:
+            return False
+        return None if rv.get("was_locked") else True   # ya estaba cerrada antes: no se sabe quién
+    if tool == "sigstop":
+        if not _is_linux_root():
+            return None
+        return any(held for _pid, held in _held_alive(b))
+    return None
+
+
+def reconcile_intents(now=None) -> list[dict]:
+    """03-H8: las intenciones de procesos que ya no existen (o de hace más de INTENT_STALE_S). Lo que el kernel
+    confirma se adopta como bloqueo; lo que no está se retira; lo que no se puede comprobar se adopta con
+    `unconfirmed` (lo deshace `arx undo`/`arx unblock` como cualquier otro). Las comprobaciones (nft, shadow, /proc),
+    fuera del cerrojo; el cambio, dentro y releyendo. Devuelve [{"what": adopted|unconfirmed|dropped, "block"}]."""
+    now = now or _now()
+    stale = [b for b in _load_blocks() if isinstance(b, dict) and b.get("intent") and _intent_stale(b, now)]
+    if not stale:
+        return []
+    verdicts = {b["intent"]: _intent_applied(b) for b in stale}
+    out = []
+    with config.locked():
+        keep = []
+        for b in _load_blocks():
+            tok = b.get("intent") if isinstance(b, dict) else None
+            if tok not in verdicts:
+                keep.append(b)
+                continue
+            applied = verdicts[tok]
+            if applied is False:
+                out.append({"what": "dropped", "block": b})
+                continue
+            nb = {k: v for k, v in b.items() if k not in ("intent", "intent_pid", "intent_birth")}
+            if applied is None:
+                nb["unconfirmed"] = True
+            keep.append(nb)
+            out.append({"what": "adopted" if applied else "unconfirmed", "block": nb})
+        if out:
+            _save_blocks(keep)
+    for e in out:
+        b = e["block"]
+        text = {"adopted": tr("Arx stopped between doing this and writing it down: it is in the kernel, so it is "
+                              "registered now (arx blocks / arx undo)"),
+                "unconfirmed": tr("Arx stopped between doing this and writing it down and it cannot be checked: kept "
+                                  "so that you can undo it (arx blocks / arx undo)"),
+                "dropped": tr("Arx stopped before doing this: it is not in the system, so its note is removed")}
+        record({"kind": "intent_" + e["what"], "sev": "info" if e["what"] == "dropped" else "med",
+                "detail": b.get("detail"), "reverted": None, "result": text[e["what"]],
+                "target": {"revert": b.get("revert")}})
+    return out
+
+
 def _nft_has(name: str, element: str) -> bool:
     try:
         return subprocess.run(["nft", "get", "element", "inet", "arx", name, f"{{ {element} }}"],
@@ -5771,7 +6001,9 @@ def restore_kernel_blocks(now=None) -> dict | None:
         lift_untouchable(now)    # revisión S8: lo que se bloqueó antes de saber que Arx lo necesita
     except Exception:  # noqa: BLE001
         pass
-    blocks = _load_blocks()
+    # 03-H8: lo que aún es una intención no se repone (si la acción falla, quedaría en el kernel sin registro): la
+    # decide quien la anotó o, si murió, reconcile_intents
+    blocks = [b for b in _load_blocks() if isinstance(b, dict) and not b.get("intent")]
     confines = [b for b in blocks if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"]
     # lo que caduca y aún no caducó, y lo que espera una decisión sin plazo (el C2 y el origen de una intrusión): un
     # reinicio no puede devolverle su canal al atacante
@@ -6689,14 +6921,16 @@ def _scan_block(finding: dict, ip: str, fam: int, ttl_min: int) -> tuple[str, di
     if not _nft_setup_scan():
         return tr("the scan set could not be prepared in nftables: {ip} is not blocked (a scan is only SYNs, and "
                   "anyone can forge them with another's address)", ip=ip), None
-    r = _nft_put(f"scan_block{fam}", ip, ttl_min)
-    if r.returncode != 0:
-        return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
     revert = {"tool": "nft_scan", "ip": ip}
-    register_block(finding, revert, ttl_min=ttl_min)
+    with _write_ahead(finding, revert, ttl_min) as w:   # 03-H8
+        ttl_min = w.ttl_min
+        r = _nft_put(f"scan_block{fam}", ip, ttl_min)
+        if r.returncode != 0:
+            return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
+        w.commit()
     return tr("IP {ip}: new connections from it dropped in nftables for {n} min (a scan is made of SYNs anyone can "
               "forge: replies to this server's own traffic and connections already open are never cut)",
-              ip=ip, n=ttl_min), revert
+              ip=ip, n=ttl_min) + w.note, revert
 
 
 def _nft_setup_confine() -> bool:
@@ -6844,21 +7078,47 @@ def boot_restore() -> str:
     return msg
 
 
+def _confine_plan(pids: list[int]) -> dict:
+    """03-H8: lo que `_confine_pid` haría con estos procesos, sin hacerlo (la intención que se anota antes): la unidad
+    de cada uno o su scope propio. Un confinamiento de unidad sobrevive a los reinicios (NFTSet= o un drop-in en
+    /etc/systemd): sin su registro, ese servicio se quedaría sin red para siempre sin que Arx lo supiera."""
+    from arx.modules import provenance  # perezoso: provenance importa este módulo
+    plan = {"tool": "confine", "exe": None, "units": [], "scopes": []}
+    for pid in pids:
+        if _in_container(pid):
+            continue
+        unit = provenance.unit_of(pid)
+        if unit:
+            path, name = unit
+            set_name = _CONFINE_SETS.get(path.count("/") + 1)
+            if set_name and not _PROTECTED_UNITS.match(name) and provenance._UNIT_RE.match(name) \
+                    and not any(u["unit"] == name for u in plan["units"]):
+                plan["units"].append({"unit": name, "path": path, "set": set_name})
+            continue
+        path = _confine_root() + f"arxconfine-{pid}.scope"
+        if (set_name := _CONFINE_SETS.get(path.count("/") + 1)):
+            plan["scopes"].append({"scope": f"arxconfine-{pid}.scope", "path": path, "set": set_name, "pid": pid})
+    return plan
+
+
 def _confine(exe: str, pids: list[int], finding: dict) -> tuple[str, dict | None, list[int]]:
     """Confina lo que puede. Devuelve (estado, revert, pids que NO se pudieron confinar)."""
     revert = {"tool": "confine", "exe": exe, "units": [], "scopes": []}
     left = []
-    for pid in pids:
-        if _already_confined(pid, revert):
-            continue
-        done = _confine_pid(pid)
-        if done:
-            revert["units" if "unit" in done else "scopes"].append(done)
-        else:
-            left.append(pid)
-    if not (revert["units"] or revert["scopes"]):
-        return "", None, left
-    register_block(finding, revert, ttl_min=None)
+    with _write_ahead(finding, {**_confine_plan(pids), "exe": exe}, None) as w:   # 03-H8: anotado antes
+        if not w.ok:
+            return w.refusal, None, []
+        for pid in pids:
+            if _already_confined(pid, revert):
+                continue
+            done = _confine_pid(pid)
+            if done:
+                revert["units" if "unit" in done else "scopes"].append(done)
+            else:
+                left.append(pid)
+        if not (revert["units"] or revert["scopes"]):
+            return "", None, left
+        w.commit(revert)
     what = [u["unit"] for u in revert["units"]] + [f"pid {s['pid']}" for s in revert["scopes"]]
     return (tr("confined without outbound network: {what}. It keeps running; it does not expire, "
                "you decide", what=", ".join(what))), revert, left
@@ -6989,12 +7249,13 @@ def _restore_confinements(report: dict | None = None) -> int:
     asked: set = set()  # varios bloqueos pueden recordar el mismo confinamiento: una pregunta a nft por cada uno
     for b in _load_blocks():
         revert = b.get("revert")
-        if not (isinstance(revert, dict) and revert.get("tool") == "confine"):
-            continue
+        if not (isinstance(revert, dict) and revert.get("tool") == "confine") or b.get("intent"):
+            continue   # 03-H8: lo que aún es una intención lo decide quien la anotó o reconcile_intents
         for entry in (revert.get("units") or []) + (revert.get("scopes") or []):
             path, set_name = str(entry.get("path", "")), str(entry.get("set", ""))
-            if (path, set_name) in asked:
-                continue
+            if (path, set_name) in asked or set_name not in _CONFINE_SETS.values() \
+                    or not _CGROUP_PATH_RE.match(path) or ".." in path:
+                continue   # 03-H13: lo que va a nft, validado también al reponer (el registro se puede editar)
             asked.add((path, set_name))
             if not os.path.isdir(f"/sys/fs/cgroup/{path}"):
                 continue  # el servicio está parado o el proceso ya no existe
@@ -7067,17 +7328,25 @@ def _confine_unit(unit: str, cgroup: str, finding: dict) -> tuple[str, dict | No
     entry = {"unit": unit, "path": cgroup, "set": set_name}
     if is_ssh:  # sin salida, pero con DNS y sus servidores de autenticación; la entrada, intacta
         entry["allow"] = [list(x) for x in auth_backends()]
-        if not _pin_allow(unit, cgroup, _valid_allow(entry["allow"])):
-            return tr("could not prepare what {unit} needs to keep authenticating: not confined", unit=unit), None
-        _pin_ssh_live({cgroup.count("/") + 1, 2})  # antes de cerrar: las sesiones abiertas no se cortan
-    _nft_cgroup("add", set_name, cgroup)
-    _pin_confinement(unit, cgroup, set_name)
-    revert = {"tool": "confine", "exe": None, "units": [entry], "scopes": []}
-    what = unit
-    if is_ssh:  # y las conexiones por instancia, si las hay
-        revert["templates"] = _confine_ssh_instances(_valid_allow(entry["allow"]))
-        what += "".join(f", {t['template']}@" for t in revert["templates"])
-    register_block(finding, revert, ttl_min=None)
+    plan = {"tool": "confine", "exe": None, "units": [entry], "scopes": []}
+    if is_ssh:   # lo que _confine_ssh_instances tocaría (sus drop-ins sobreviven a un reinicio)
+        plan["templates"] = [{"template": t, "path": f"system.slice/system-{t}.slice", "set": _CONFINE_SETS[2],
+                              "allow": entry["allow"]} for t in _ssh_templates()]
+    with _write_ahead(finding, plan, None) as w:   # 03-H8: anotado antes de los drop-ins y del set
+        if not w.ok:
+            return w.refusal, None
+        if is_ssh:
+            if not _pin_allow(unit, cgroup, _valid_allow(entry["allow"])):
+                return tr("could not prepare what {unit} needs to keep authenticating: not confined", unit=unit), None
+            _pin_ssh_live({cgroup.count("/") + 1, 2})  # antes de cerrar: las sesiones abiertas no se cortan
+        _nft_cgroup("add", set_name, cgroup)
+        _pin_confinement(unit, cgroup, set_name)
+        revert = {"tool": "confine", "exe": None, "units": [entry], "scopes": []}
+        what = unit
+        if is_ssh:  # y las conexiones por instancia, si las hay
+            revert["templates"] = _confine_ssh_instances(_valid_allow(entry["allow"]))
+            what += "".join(f", {t['template']}@" for t in revert["templates"])
+        w.commit(revert)
     note = tr("; your open SSH sessions keep working") if is_ssh else ""
     return tr("confined without outbound network: {what}. It keeps running; it does not expire, "
               "you decide{note}", what=what, note=note), revert
@@ -7490,15 +7759,16 @@ def _isolate_container(pid: int, finding: dict) -> list[str]:
             fam = ipaddress.ip_address(ip).version
         except ValueError:
             continue
-        try:
-            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"ctr_iso{fam}",
-                                f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"], capture_output=True, text=True,
-                               timeout=15)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if r.returncode == 0:
-            register_block(finding, {"tool": "nft_ctr_iso", "ip": ip})
-            ips.append(ip)
+        with _write_ahead(finding, {"tool": "nft_ctr_iso", "ip": ip}) as w:   # 03-H8
+            try:
+                r = subprocess.run(["nft", "add", "element", "inet", "arx", f"ctr_iso{fam}",
+                                    f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"], capture_output=True, text=True,
+                                   timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if r.returncode == 0:
+                w.commit()
+                ips.append(ip)
     return ips
 
 
@@ -7516,12 +7786,21 @@ def _contain_ended_drift(exe: str, box: dict, target: dict, finding: dict,
     evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
     cg = str(box.get("cgroup") or "")
     if finding.get("sev") == "crit" and box.get("runtime") in ("docker", "podman", "nerdctl") and cg \
-            and _freeze_container(cg, True):
+            and _freeze_whole(finding, cg, box):
         revert = {"tool": "ctr_freeze", "cgroup": cg, "cid": str(box.get("id"))[:64]}
-        register_block(finding, revert)
         return tr("container {cid} frozen whole (like docker pause): automatic thaw on expiry ({m} min)",
                   cid=str(box.get("id"))[:12], m=DEFAULT_TTL_MIN) + f" · {evidence}", revert
     return tr("the process had already ended: nothing to suspend") + f" · {evidence}", None
+
+
+def _freeze_whole(finding: dict, cg: str, box: dict) -> bool:
+    """Congela el contenedor entero con su intención anotada antes (03-H8); True si quedó congelado y registrado."""
+    revert = {"tool": "ctr_freeze", "cgroup": cg, "cid": str(box.get("id"))[:64]}
+    with _write_ahead(finding, revert) as w:
+        if not w.ok or not _freeze_container(cg, True):
+            return False
+        w.commit()
+    return True
 
 
 def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | None]:
@@ -7540,23 +7819,25 @@ def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | N
     evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
     live = containers.of_process(pids[0]) or {}
     if finding.get("sev") == "crit" and box.get("runtime") in ("docker", "podman", "nerdctl") \
-            and live.get("cgroup") == box.get("cgroup") and _freeze_container(str(box.get("cgroup")), True):
+            and live.get("cgroup") == box.get("cgroup") and _freeze_whole(finding, str(box.get("cgroup")), box):
         revert = {"tool": "ctr_freeze", "cgroup": box["cgroup"], "cid": str(box.get("id"))[:64]}
-        register_block(finding, revert)
         return tr("container {cid} frozen whole (like docker pause): automatic thaw on expiry ({m} min)",
                   cid=str(box.get("id"))[:12], m=DEFAULT_TTL_MIN) + f" · {evidence}", revert
     # crítico donde no se congela (Kubernetes, CRI-O, containerd): además de parar el proceso, el contenedor sin red
     isolated = _isolate_container(pids[0], finding) if finding.get("sev") == "crit" and live else []
     net = tr("container network cut ({ips})", ips=", ".join(isolated)) if isolated else ""
-    stopped = [p for p in pids if _signal(p, signal.SIGSTOP, exe=exe)]
-    if not stopped and not live and box.get("cgroup"):
-        # terminó entre el barrido y la respuesta (un dropper de 2 s; lab de contenedores en la CI, intermitente): su
-        # contenedor sigue siendo lo que se contiene, como cuando lo ve el hilo de exec (por su ruta, que lleva su id)
-        return _contain_ended_drift(exe, box, target, finding, q=q)
-    if not stopped:
-        return " · ".join(x for x in (tr("could not suspend (race or permissions)"), net, evidence) if x), None
-    revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True}
-    register_block(finding, revert)
+    with _write_ahead(finding, {"tool": "sigstop", "exe": exe, "pids": pids, "pid_only": True}) as w:   # 03-H8
+        stopped = [p for p in pids if _signal(p, signal.SIGSTOP, exe=exe)] if w.ok else []
+        if not stopped and not live and box.get("cgroup"):
+            # terminó entre el barrido y la respuesta (un dropper de 2 s; lab de contenedores en la CI, intermitente):
+            # su contenedor sigue siendo lo que se contiene, como cuando lo ve el hilo de exec (por su ruta, que lleva
+            # su id)
+            return _contain_ended_drift(exe, box, target, finding, q=q)
+        if not stopped:
+            why = tr("could not suspend (race or permissions)") if w.ok else w.refusal
+            return " · ".join(x for x in (why, net, evidence) if x), None
+        revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True}
+        w.commit(revert)
     return " · ".join(x for x in (tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)",
                                      n=len(stopped), m=DEFAULT_TTL_MIN), net, evidence) if x), revert
 
@@ -7589,25 +7870,35 @@ def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
     stopped = bool(target.get("stopped"))
     family = [m for m in target.get("family") or [] if isinstance(m, dict) and isinstance(m.get("pid"), int)
               and execwatch.same_process(m["pid"], str(m.get("exe") or ""), m.get("start"))]
-    if finding.get("harm") and not stopped:
-        stopped = _signal(pid, signal.SIGSTOP, birth=start)  # (pid, nacimiento): el mismo proceso, aunque haya hecho exec
-        family += execwatch.freeze_family(pid)  # lo que ya lanzó, también
     given = target.get("scope") if isinstance(target.get("scope"), dict) else None
-    if given and _CGROUP_PATH_RE.match(str(given.get("path", ""))) and _cgroup_of(pid) == given.get("path"):
-        scope = {k: given[k] for k in ("scope", "path", "set", "pid") if k in given}  # ya lo hizo el vigilante
-        frozen = bool(target.get("scope_frozen")) or (stopped and _freeze_cgroup(scope["path"], True))
-    else:
-        scope = _adopt_into_scope(pid, [m["pid"] for m in family]) if _can_confine() else None
-        frozen = bool(scope and stopped and _freeze_cgroup(scope["path"], True))  # ni un SIGCONT ajeno lo despierta
-    if not scope and not stopped:  # lo que no se puede aislar se congela: nunca libre y con red
-        if not _signal(pid, signal.SIGSTOP, birth=start):
-            return tr("could not suspend (race or permissions)"), None
-        stopped = True
-    revert = {"tool": "confine", "exe": exe, "pid_only": True, "units": [], "scopes": [scope] if scope else [],
-              "stopped": ([pid] + [m["pid"] for m in family]) if stopped else [],
-              "stopped_exes": {str(m["pid"]): m["exe"] for m in family},
-              "frozen_cgroups": [scope["path"]] if frozen else []}
-    register_block(finding, revert, ttl_min=None)
+    # 03-H8: lo que se va a hacer, anotado antes (su scope, la suspensión de él y de su familia y el congelador)
+    sc_path = given.get("path") if given else _confine_root() + f"arxconfine-{pid}.scope"
+    plan = {"tool": "confine", "exe": exe, "pid_only": True, "units": [],
+            "scopes": [{"scope": f"arxconfine-{pid}.scope", "path": sc_path,
+                        "set": _CONFINE_SETS.get(str(sc_path).count("/") + 1), "pid": pid}],
+            "stopped": [pid] + [m["pid"] for m in family], "stopped_exes": {str(m["pid"]): m["exe"] for m in family},
+            "frozen_cgroups": [sc_path]}
+    with _write_ahead(finding, plan, None) as w:
+        if not w.ok:
+            return w.refusal, None
+        if finding.get("harm") and not stopped:
+            stopped = _signal(pid, signal.SIGSTOP, birth=start)  # (pid, nacimiento): el mismo proceso, aunque haya hecho exec
+            family += execwatch.freeze_family(pid)  # lo que ya lanzó, también
+        if given and _CGROUP_PATH_RE.match(str(given.get("path", ""))) and _cgroup_of(pid) == given.get("path"):
+            scope = {k: given[k] for k in ("scope", "path", "set", "pid") if k in given}  # ya lo hizo el vigilante
+            frozen = bool(target.get("scope_frozen")) or (stopped and _freeze_cgroup(scope["path"], True))
+        else:
+            scope = _adopt_into_scope(pid, [m["pid"] for m in family]) if _can_confine() else None
+            frozen = bool(scope and stopped and _freeze_cgroup(scope["path"], True))  # ni un SIGCONT ajeno lo despierta
+        if not scope and not stopped:  # lo que no se puede aislar se congela: nunca libre y con red
+            if not _signal(pid, signal.SIGSTOP, birth=start):
+                return tr("could not suspend (race or permissions)"), None
+            stopped = True
+        revert = {"tool": "confine", "exe": exe, "pid_only": True, "units": [], "scopes": [scope] if scope else [],
+                  "stopped": ([pid] + [m["pid"] for m in family]) if stopped else [],
+                  "stopped_exes": {str(m["pid"]): m["exe"] for m in family},
+                  "frozen_cgroups": [scope["path"]] if frozen else []}
+        w.commit(revert)
     parts = [tr("pid {pid} ({exe}) without network", pid=pid, exe=exe)] if scope else []
     if stopped:
         parts.append(tr("pid {pid} suspended", pid=pid))
@@ -7640,12 +7931,15 @@ def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
                 return tr("{unit} already has its own CPU limit: not touched", unit=unit), None
     except OSError:
         pass  # sin controlador de CPU aún en ese subárbol: systemd lo activa
-    r = subprocess.run(["systemctl", "set-property", "--runtime", unit, f"CPUQuota={THROTTLE_QUOTA}"],
-                       capture_output=True, text=True, timeout=15)
-    if r.returncode != 0:
-        return tr("could not limit {unit} ({v})", unit=unit, v=r.stderr.strip()[:60]), None
     revert = {"tool": "cpuquota", "unit": unit, "cgroup": cgroup}
-    register_block(finding, revert, ttl_min=THROTTLE_TTL_MIN)
+    with _write_ahead(finding, revert, THROTTLE_TTL_MIN) as w:   # 03-H8: anotado antes de limitarlo
+        if not w.ok:
+            return w.refusal, None
+        r = subprocess.run(["systemctl", "set-property", "--runtime", unit, f"CPUQuota={THROTTLE_QUOTA}"],
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return tr("could not limit {unit} ({v})", unit=unit, v=r.stderr.strip()[:60]), None
+        w.commit()
     return tr("{unit} limited to {q} of one core for {m} min (reversible: arx unblock)", unit=unit, q=THROTTLE_QUOTA,
               m=THROTTLE_TTL_MIN), revert
 
@@ -7664,12 +7958,13 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
         except ValueError:
             return tr("invalid IP ({ip}): not throttled", ip=ip), None
         base = "flood_r" if what == "rate" else "flood_c"
-        r = subprocess.run(["nft", "add", "element", "inet", "arx", f"{base}{fam}",
-                            f"{{ {ip} timeout {flood.FLAG_MIN}m }}"], capture_output=True, text=True, timeout=15)
-        if r.returncode != 0:
-            return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
         revert = {"tool": "nft_flood", "ip": ip, "set": base}
-        register_block(finding, revert)
+        with _write_ahead(finding, revert) as w:   # 03-H8
+            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"{base}{fam}",
+                                f"{{ {ip} timeout {flood.FLAG_MIN}m }}"], capture_output=True, text=True, timeout=15)
+            if r.returncode != 0:
+                return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
+            w.commit()
         return tr("IP {ip} throttled in the kernel: a few new connections per second, the rest of the server "
                   "untouched (auto-expires; arx unblock {ip} lifts it now)", ip=ip), revert
     if what == "http" and ip and target.get("shaped") and not target.get("unverified"):
@@ -7679,13 +7974,14 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
             return tr("invalid IP ({ip}): not throttled", ip=ip), None
         if not _nft_setup():
             return tr("nftables present but the arx table could not be prepared"), None
-        r = subprocess.run(["nft", "add", "element", "inet", "arx", f"tarpit{fam}",
-                            f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"], capture_output=True, text=True,
-                           timeout=15)
-        if r.returncode != 0:
-            return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
         revert = {"tool": "nft_tarpit", "ip": ip}
-        register_block(finding, revert)
+        with _write_ahead(finding, revert) as w:   # 03-H8
+            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"tarpit{fam}",
+                                f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"], capture_output=True, text=True,
+                               timeout=15)
+            if r.returncode != 0:
+                return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
+            w.commit()
         return tr("IP {ip} THROTTLED in nftables (per-IP rate limit ~2 conn/s and ~50 pkt/s; auto-expires in "
                   "{DEFAULT_TTL_MIN} min)", ip=ip, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN), revert
     if what == "syn" and target.get("syncookies") == 0:
@@ -7723,12 +8019,14 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             # orden de las reglas de ufw, no toca las del admin y expira solo aunque Arx caiga.
             if not _nft_setup():
                 return tr("nftables present but the arx table could not be prepared"), None
-            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"block_{proto}",
-                                f"{{ {port}{_native_timeout(DEFAULT_TTL_MIN)} }}"],
-                               capture_output=True, text=True, timeout=15)
+            revert = {"tool": "nft", "port": port, "proto": proto}
+            with _write_ahead(finding, revert) as w:   # 03-H8
+                r = subprocess.run(["nft", "add", "element", "inet", "arx", f"block_{proto}",
+                                    f"{{ {port}{_native_timeout(DEFAULT_TTL_MIN)} }}"],
+                                   capture_output=True, text=True, timeout=15)
+                if r.returncode == 0:
+                    w.commit()
             if r.returncode == 0:
-                revert = {"tool": "nft", "port": port, "proto": proto}
-                register_block(finding, revert)
                 return (tr("port {port}/{proto} blocked in nftables for {n} min (the kernel holds it a minute "
                            "longer, in case Arx is not running)", port=port, proto=proto, n=DEFAULT_TTL_MIN)), revert
             return tr("nft failed to block ({v})", v=r.stderr.strip()[:48]), None
@@ -7738,11 +8036,15 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                 return (tr("ufw already has a rule for port {port}: not touched (blocking would "
                            "destroy it). Install nftables to cut it without touching your rules",
                            port=port)), None
-            r = subprocess.run(["ufw", "prepend", "deny", f"{port}/{proto}"],
-                               capture_output=True, text=True, timeout=15)
+            revert = {"tool": "ufw", "port": port, "proto": proto}
+            with _write_ahead(finding, revert) as w:   # 03-H8: una regla de ufw sobrevive a un reinicio
+                if not w.ok:
+                    return w.refusal, None
+                r = subprocess.run(["ufw", "prepend", "deny", f"{port}/{proto}"],
+                                   capture_output=True, text=True, timeout=15)
+                if r.returncode == 0:
+                    w.commit()
             if r.returncode == 0:
-                revert = {"tool": "ufw", "port": port, "proto": proto}
-                register_block(finding, revert)
                 return (tr("port {port}/{proto} blocked in ufw (auto-expires in {DEFAULT_TTL_MIN} "
                            "min)", port=port, proto=proto, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)), revert
             return tr("could not block the port ({v})", v=r.stderr.strip()[:48]), None
@@ -7763,9 +8065,14 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         return _contain_process(target, {**finding, "harm": True})
     if kind == "exfiltration":   # W4: su salida, limitada en el kernel durante una hora
         from arx.modules import exfil
-        status, revert = exfil.limit(str(target.get("cgroup") or ""))
-        if revert:
-            register_block(finding, revert, ttl_min=exfil.LIMIT_TTL_MIN)
+        path = str(target.get("cgroup") or "")
+        plan = {"tool": "nft_exfil", "handle": None, "tag": exfil.tag_of(path), "path": path}
+        with _write_ahead(finding, plan, exfil.LIMIT_TTL_MIN) as w:   # 03-H8: la regla no caduca sola en el kernel
+            if not w.ok:
+                return w.refusal, None
+            status, revert = exfil.limit(path)
+            if revert:
+                w.commit(revert)
         return status, revert
     if kind in ("fileless_exec", "cryptominer", "attack_tool"):  # copia de /proc/<pid>/exe (sin borrar) y suspensión
         return _contain_fileless(target, finding)
@@ -7830,16 +8137,21 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                 # mover: medido en el kernel de GitHub, dentro de un contenedor), lo seguro es suspender.
                 # Nunca queda libre y con red.
                 fallback = tr(" (confinement is not possible on this host: suspended instead)")
-        _prepare_hold(finding)
-        stopped_pids = [pid for pid in pids if _signal(pid, signal.SIGSTOP, **_identity_of(exe, births, pid))]
-        if not stopped_pids:
-            return tr("could not suspend (race or permissions)"), None
-        # solo lo que de verdad se paró (revisión de la pista): un pid que ya era otro no se retiene ni se reanuda
-        revert = {"tool": "sigstop", "exe": exe, "pids": stopped_pids,
-                  **({"pid_only": True} if pid_only else {}),
-                  **({"births": _births_json(births, stopped_pids)} if _births_json(births, stopped_pids) else {})}
-        held = _hold(finding, revert)   # 03-H10: con señales claras de daño, retenido en el congelador
-        register_block(finding, revert)
+        plan = {"tool": "sigstop", "exe": exe, "pids": pids, **({"pid_only": True} if pid_only else {}),
+                **({"births": _births_json(births, pids)} if _births_json(births, pids) else {})}
+        with _write_ahead(finding, plan) as w:   # 03-H8: anotado antes de pararlos
+            if not w.ok:
+                return " · ".join(x for x in (confined_status, w.refusal) if x), None
+            _prepare_hold(finding)
+            stopped_pids = [pid for pid in pids if _signal(pid, signal.SIGSTOP, **_identity_of(exe, births, pid))]
+            if not stopped_pids:
+                return tr("could not suspend (race or permissions)"), None
+            # solo lo que de verdad se paró (revisión de la pista): un pid que ya era otro no se retiene ni se reanuda
+            revert = {"tool": "sigstop", "exe": exe, "pids": stopped_pids,
+                      **({"pid_only": True} if pid_only else {}),
+                      **({"births": _births_json(births, stopped_pids)} if _births_json(births, stopped_pids) else {})}
+            held = _hold(finding, revert)   # 03-H10: con señales claras de daño, retenido en el congelador
+            w.commit(revert)
         return ((f"{confined_status} · " if confined_status else "")
                 + _suspended_text(finding, revert, len(revert["pids"])) + held + fallback), revert
     if kind == "rootkit_process" and isinstance(target.get("pid"), int):
@@ -7865,12 +8177,14 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             if _nft_available():
                 if not _nft_setup():
                     return tr("nftables present but the arx table could not be prepared"), None
-                r = subprocess.run(["nft", "add", "element", "inet", "arx", f"tarpit{fam}",
-                                    f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"],
-                                   capture_output=True, text=True, timeout=15)
+                revert = {"tool": "nft_tarpit", "ip": ip}
+                with _write_ahead(finding, revert) as w:   # 03-H8
+                    r = subprocess.run(["nft", "add", "element", "inet", "arx", f"tarpit{fam}",
+                                        f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"],
+                                       capture_output=True, text=True, timeout=15)
+                    if r.returncode == 0:
+                        w.commit()
                 if r.returncode == 0:
-                    revert = {"tool": "nft_tarpit", "ip": ip}
-                    register_block(finding, revert)
                     return (tr("IP {ip} THROTTLED in nftables (per-IP rate limit ~2 conn/s and ~50 "
                                "pkt/s; auto-expires in {DEFAULT_TTL_MIN} min)",
                                ip=ip, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)), revert
@@ -7887,29 +8201,37 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         if _nft_available():
             if not _nft_setup():
                 return tr("nftables present but the arx table could not be prepared"), None
-            r = _nft_put(f"block_ipv{fam}", ip, ttl_min)
+            revert = {"tool": "nft_ip", "ip": ip}
+            # el origen de una intrusión confirmada (sin plazo): hasta que alguien decida
+            with _write_ahead(finding, revert, ttl_min or None, decision=None if ttl_min else "pending",
+                              group=None if ttl_min else finding.get("group")) as w:   # 03-H8
+                ttl_min = w.ttl_min
+                r = _nft_put(f"block_ipv{fam}", ip, ttl_min)
+                if r.returncode == 0:
+                    w.commit()
             if r.returncode == 0:
-                revert = {"tool": "nft_ip", "ip": ip}
-                if not ttl_min:   # el origen de una intrusión confirmada: hasta que alguien decida
-                    register_block(finding, revert, ttl_min=None, decision="pending", group=finding.get("group"))
+                if not ttl_min:
                     return tr("IP {ip} blocked in nftables with no time limit, until you decide: keep it, make it "
                               "permanent or lift it (arx blocks)", ip=ip), revert
-                register_block(finding, revert, ttl_min=ttl_min)
                 return (tr("IP {ip} blocked in nftables for {n} min (the kernel holds it a minute longer, in case "
-                           "Arx is not running)", ip=ip, n=ttl_min)), revert
+                           "Arx is not running)", ip=ip, n=ttl_min)) + w.note, revert
             return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
         if shutil.which("ufw") and _ufw_active():
             # prepend: ufw aplica la primera regla que casa, y un `deny` añadido al final queda
             # detrás de tu `allow 22/tcp`: la IP "bloqueada" seguiría llegando al SSH.
-            r = subprocess.run(["ufw", "prepend", "deny", "from", ip],
-                               capture_output=True, text=True, timeout=15)
+            revert = {"tool": "ufw_ip", "ip": ip}
+            with _write_ahead(finding, revert, ttl_min or None, decision=None if ttl_min else "pending",
+                              group=None if ttl_min else finding.get("group")) as w:   # 03-H8: ufw sobrevive a reinicios
+                if not w.ok:
+                    return w.refusal, None
+                r = subprocess.run(["ufw", "prepend", "deny", "from", ip],
+                                   capture_output=True, text=True, timeout=15)
+                if r.returncode == 0:
+                    w.commit()
             if r.returncode == 0:
-                revert = {"tool": "ufw_ip", "ip": ip}
                 if not ttl_min:
-                    register_block(finding, revert, ttl_min=None, decision="pending", group=finding.get("group"))
                     return tr("IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); only new "
                               "connections: those already open stay up", ip=ip), revert
-                register_block(finding, revert, ttl_min=ttl_min)
                 return (tr("IP {ip} blocked in ufw, for new connections only: those already open "
                            "stay up (install nftables to cut them). Auto-expires in "
                            "{DEFAULT_TTL_MIN} min", ip=ip, DEFAULT_TTL_MIN=ttl_min)), revert
@@ -7936,12 +8258,17 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             actions.append(tr("the channel to {ip}:{port} is not cut: {why}", ip=ip, port=port, why=keep))
         elif isinstance(port, int) and 0 < port < 65536 and _nft_available() and _nft_setup():
             # sin plazo para Arx, como el C2 de una intrusión: lo que vuelve a llamar a casa a la hora no ha terminado
-            # (en el kernel, el plazo largo que Arx renueva: 03-H5)
-            r = _nft_put(f"c2_out{fam}", f"{ip} . {port}", None)
+            # (en el kernel, el plazo largo que Arx renueva: 03-H5). 03-H8: anotado antes de tocar el kernel
+            c2 = {"tool": "nft_c2", "ip": ip, "port": port}
+            with _write_ahead(finding, c2, None, decision="pending", group=f"revshell:{ip}:{port}") as w:
+                r = _nft_put(f"c2_out{fam}", f"{ip} . {port}", w.ttl_min)
+                if r.returncode == 0:
+                    w.commit()
             if r.returncode == 0:
-                reverts.append({"tool": "nft_c2", "ip": ip, "port": port})
+                reverts.append(c2)
                 actions.append(tr("C2 channel cut in nftables ({ip}:{port}) with no time limit, until you decide "
-                                  "(arx blocks)", ip=ip, port=port))
+                                  "(arx blocks)", ip=ip, port=port) if not w.degraded else
+                               tr("C2 channel cut in nftables ({ip}:{port})", ip=ip, port=port) + w.note)
         if not reverts and not keep:
             actions.append(tr("the C2 channel IS STILL OPEN (no usable nftables)"))
         # 2) suspender SOLO el proceso dueño, nunca por nombre. Con su nacimiento (pid, inicio) es el mismo
@@ -7949,37 +8276,37 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         #    antiguo), solo si /proc/<pid>/exe sigue siendo el mismo binario.
         births = target.get("births") if isinstance(target.get("births"), dict) else {}
         stopped, kept = [], {}
-        if exe.startswith("/"):
-            _prepare_hold(finding)
-            for pid in target.get("pids") or []:
-                if not (isinstance(pid, int) and pid > 1 and pid != os.getpid()):
-                    continue
-                start = births.get(str(pid))
-                # con su nacimiento (pid, inicio) es el mismo proceso aunque haya hecho exec (B52); sin él, solo si
-                # /proc/<pid>/exe sigue siendo el mismo binario (y su nacimiento de ahora queda anotado: retenerlo o
-                # soltarlo después es a ESE proceso, 03-H10). Por pidfd: nada llega a quien herede el número
-                ident = {"birth": start} if isinstance(start, int) else \
-                    {"exe": exe, **({"birth": b} if (b := procsig.birth_of(pid)) is not None else {})}
-                if _signal(pid, signal.SIGSTOP, **ident):
-                    stopped.append(pid)
-                    if isinstance(ident.get("birth"), int):
-                        kept[str(pid)] = ident["birth"]
-        if stopped:
-            reverts.append({"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
-                            **({"births": kept} if kept else {})})
-            # el texto de siempre de la suspensión (retenida o con su SIGCONT a la hora) y, si entró, el congelador
-            actions.append(_suspended_text(finding, reverts[-1], len(stopped))
-                           + _hold(finding, reverts[-1]))   # 03-H10: retenido, en el congelador
-        else:
-            actions.append(tr("no live process to suspend"))
+        cands = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and p != os.getpid()]
+        plan = {"tool": "sigstop", "exe": exe, "pids": cands, "pid_only": True,
+                **({"births": {k: v for k, v in births.items() if k in {str(p) for p in cands}}} if births else {})}
+        with _write_ahead(finding, plan) as w:   # 03-H8: anotado antes de pararlos
+            if exe.startswith("/") and cands and not w.ok:
+                actions.append(w.refusal)
+            elif exe.startswith("/"):
+                _prepare_hold(finding)
+                for pid in cands:
+                    start = births.get(str(pid))
+                    # con su nacimiento (pid, inicio) es el mismo proceso aunque haya hecho exec (B52); sin él, solo si
+                    # /proc/<pid>/exe sigue siendo el mismo binario (y su nacimiento de ahora queda anotado: retenerlo
+                    # o soltarlo después es a ESE proceso, 03-H10). Por pidfd: nada llega a quien herede el número
+                    ident = {"birth": start} if isinstance(start, int) else \
+                        {"exe": exe, **({"birth": b} if (b := procsig.birth_of(pid)) is not None else {})}
+                    if _signal(pid, signal.SIGSTOP, **ident):
+                        stopped.append(pid)
+                        if isinstance(ident.get("birth"), int):
+                            kept[str(pid)] = ident["birth"]
+            if stopped:
+                revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
+                          **({"births": kept} if kept else {})}
+                # el texto de siempre de la suspensión (retenida o con su SIGCONT a la hora) y, si entró, el congelador
+                actions.append(_suspended_text(finding, revert, len(stopped))
+                               + _hold(finding, revert))   # 03-H10: retenido, en el congelador
+                w.commit(revert)
+                reverts.append(revert)
+            elif w.ok or not cands:
+                actions.append(tr("no live process to suspend"))
         if not reverts:
             return " · ".join(actions), None
-        for revert in reverts:
-            if revert.get("tool") == "nft_c2":   # el canal: hasta que alguien decida
-                register_block(finding, revert, ttl_min=None, decision="pending",
-                               group=f"revshell:{ip}:{port}")
-            else:
-                register_block(finding, revert)
         return " · ".join(actions), reverts[0]
     return tr("proposal (no safe automatic executor for this type)"), None
 

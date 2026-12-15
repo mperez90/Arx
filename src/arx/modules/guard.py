@@ -2800,6 +2800,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         config.degrade_when_unwritable(True)
         from arx.modules import service
         _quietly(service.clear_upgrade_mark, False)
+        # 03-H8: lo que quedó anotado como intención sin confirmar (el servicio murió entre actuar y registrar)
+        _quietly(response.reconcile_intents, [])
         if response._is_linux_root():   # N3: una cuenta cerrada por Arx cuyo registro se perdió (disco lleno + reinicio)
             for f in _quietly(response.orphan_account_locks, []) or []:
                 vitals.report(f)
@@ -2967,6 +2969,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: remote.run_due(cfg_now), [])
                 from arx import accounts   # rc14: una sucesión de emergencia que cumplió sus 72 h sin veto
                 _quietly(accounts.process_claims, None)
+            _quietly(response.reconcile_intents, [])   # 03-H8: intenciones de un proceso que murió (la CLI, otro hilo)
             expired = _quietly(response.expire_blocks, [])  # auto-expira bloqueos Tier 1 vencidos
             if expired:
                 print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))

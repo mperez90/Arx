@@ -7996,4 +7996,23 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · estado
+    "Arx could not write down what it was about to do (disk full, and /run too): it does not act without a record, "
+    "because nothing would undo it":
+        "Arx no pudo anotar lo que iba a hacer (disco lleno, y /run también): no actúa sin registro, porque nada lo "
+        "desharía",
+    " · with nowhere to write it down (disk and /run full): {n} min in the kernel, it expires on its own":
+        " · sin dónde anotarlo (disco y /run llenos): {n} min en el kernel, caduca solo",
+    "channel to {ip}:{port} cut":
+        "canal hacia {ip}:{port} cortado",
+    "Arx stopped between doing this and writing it down: it is in the kernel, so it is registered now (arx blocks / "
+    "arx undo)":
+        "Arx se detuvo entre hacerlo y anotarlo: está en el kernel, así que queda registrado ahora (arx blocks / "
+        "arx undo)",
+    "Arx stopped between doing this and writing it down and it cannot be checked: kept so that you can undo it (arx "
+    "blocks / arx undo)":
+        "Arx se detuvo entre hacerlo y anotarlo y no se puede comprobar: se conserva para que puedas deshacerlo (arx "
+        "blocks / arx undo)",
+    "Arx stopped before doing this: it is not in the system, so its note is removed":
+        "Arx se detuvo antes de hacerlo: no está en el sistema, así que se retira su nota",
 }
