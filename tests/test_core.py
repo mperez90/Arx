@@ -1569,10 +1569,16 @@ class ReverseShellSensorTests(unittest.TestCase):
 
     def setUp(self):
         _isolate()
-        from arx.modules import recon, sensors
+        from arx.modules import execwatch, recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips",
                               lambda: {"127.0.0.1", "::1", "10.0.0.9"})
+        p.start()
+        self.addCleanup(p.stop)
+        # el pid inventado de estas pruebas (4242) puede existir en la máquina que las corre (en la CI existió): su
+        # nacimiento no es el de ningún proceso de la prueba
+        real_stat = execwatch._stat
+        p = mock.patch.object(execwatch, "_stat", lambda pid, *a, **k: None if pid == 4242 else real_stat(pid, *a, **k))
         p.start()
         self.addCleanup(p.stop)
 
@@ -1855,6 +1861,9 @@ class RevShellActuatorTests(unittest.TestCase):
         self._patch(response.os, "readlink", lambda p: "/bin/bash")  # exe estable (anti-reuso)
         # 0.1.2: pasarelas y resolutores son intocables; los del runner de la CI (su DNS puede ser 10.0.0.2) no cuentan
         host_network(self, own=("127.0.0.1", "::1", "10.0.0.9"))
+        # el pid inventado (4242) puede existir en la máquina que corre las pruebas (en la CI existió): sin nacimiento
+        real_birth = response.procsig.birth_of
+        self._patch(response.procsig, "birth_of", lambda pid, *a, **k: None if pid == 4242 else real_birth(pid, *a, **k))
 
     def _patch(self, obj, name, value):
         p = mock.patch.object(obj, name, value)
