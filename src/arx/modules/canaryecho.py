@@ -306,7 +306,10 @@ def _http(url: str, body: dict | None = None) -> tuple[int, bytes]:
         with _OPENER.open(req, timeout=TIMEOUT_S) as r:   # URL de la configuración (https); sin redirecciones
             raw, status = r.read(MAX_RESPONSE + 1), r.status
     except urllib.error.HTTPError as e:
-        raw, status = e.read(65536), e.code
+        try:
+            raw, status = e.read(65536), e.code
+        finally:
+            e.close()
     if len(raw) > MAX_RESPONSE:
         raise ValueError("response too large")
     return status, raw
