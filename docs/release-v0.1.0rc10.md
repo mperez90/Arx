@@ -21,7 +21,7 @@ A rootkit has to lie the same way through every path at once. rc10 adds paths a 
 - **Ports through two kernel paths:** sock_diag against `/proc/net`, every 5 minutes.
 - **Hidden processes contained:** moved to their own scope, cut from the network and frozen.
 
-Measured on Hetzner lab servers: no false alarm on clean Ubuntu 24.04 (6.8), Debian 13 (6.12) and Rocky 9 (5.14),
+Measured on cloud lab servers: no false alarm on clean Ubuntu 24.04 (6.8), Debian 13 (6.12) and Rocky 9 (5.14),
 also with legitimate ftrace tracing on; Diamorphine on Rocky 9: the system call table names the three calls it
 replaced (62, 78, 217) and the disk read finds the files it hides; **Singularity on Debian 13: five critical alerts
 through four independent channels in 10 seconds** (the hidden process, its hidden port, two hidden files, kcore

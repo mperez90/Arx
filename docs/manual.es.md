@@ -1880,7 +1880,7 @@ dice:
   basta para frenar a otro), va al tarpit (unas 2 conexiones nuevas y 50 paquetes por segundo, una
   hora). Un rastreador variado y sin errores solo se avisa.
 
-Medido en Hetzner (Ubuntu 24.04, nginx, `--enforce`): una inundación de conexiones quedó en 5 por segundo desde el
+Medido en un servidor en la nube (Ubuntu 24.04, nginx, `--enforce`): una inundación de conexiones quedó en 5 por segundo desde el
 segundo segundo; 450 conexiones sostenidas quedaron topadas; una inundación HTTP de 21.000 peticiones por segundo bajó
 a 22 en un minuto. Un cliente legítimo desde otra dirección tuvo todas sus respuestas, a su velocidad de siempre,
 durante las tres.
@@ -2298,7 +2298,7 @@ sudo arx witness isolate <servidor> --hetzner <id-servidor> --keep <tu-red>/24 -
 sudo arx witness isolate <servidor> --now    # aislarlo ya · --undo devuelve sus cortafuegos · --off lo olvida
 ```
 
-Medido en un servidor de laboratorio de Hetzner: aislado en 13 s (el SSH desde la red conservada seguía, nada más
+Medido en un servidor de laboratorio: aislado en 13 s (el SSH desde la red conservada seguía, nada más
 entraba y nada salía), deshecho en 10 s con su cortafuegos de vuelta. Cada acción del proveedor se espera antes de
 la siguiente: el servidor nunca se queda sin cortafuegos.
 
@@ -2372,7 +2372,7 @@ propios (`--unit`) se deja a fanotify (una cuenta con los suyos, `--user`, tambi
 cuenta, no arranca. `arx gate` dice si se cargó, cuántos cgroups protege y qué denegó; una denegación es el mismo
 hallazgo alto, marcado «denegado en el núcleo».
 
-Medido en Hetzner con el gate en modo prevenir (Ubuntu 24.04, Debian 13, Rocky 9): un servicio y una cuenta sin
+Medido en servidores en la nube con el gate en modo prevenir (Ubuntu 24.04, Debian 13, Rocky 9): un servicio y una cuenta sin
 administración que escriben un script en `/tmp` y lo ejecutan reciben «Operation not permitted» y el script no llega a
 correr; la sesión de root lo ejecuta como siempre.
 
@@ -2599,7 +2599,7 @@ Quitar el paquete también pide una cuenta: sin un permiso de desinstalación (`
 sección 7.12), `apt remove arx` o `dnf remove arx` se detiene con un mensaje y Arx se queda. Las actualizaciones pasan: el paquete quita el drop-in, el guardián ve la actualización de
 `arx` y se para, y la versión nueva vuelve a poner el drop-in.
 
-Medido en Hetzner (Debian 13, como root): `kill -9`, `kill -STOP` y `pkill` contra el guardián y el gate,
+Medido en un servidor en la nube (Debian 13, como root): `kill -9`, `kill -STOP` y `pkill` contra el guardián y el gate,
 `systemctl stop`, `systemctl kill -s KILL` y `-s TERM`, escribir en `cgroup.kill` y `cgroup.freeze` y abrir
 `/proc/<pid>/mem` fallaron, el guardián conservó su pid y cada intento llegó al registro de incidentes.
 

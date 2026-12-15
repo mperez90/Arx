@@ -80,6 +80,6 @@ their time; the new margin applies to the blocks made from now on.
   positives in operation) over the whole diff; what they found is fixed here and listed in the pull request.
 - Against a real day's log (329 failures from 27 sources, replayed through the sensor):
   the three slow attackers are caught, two of them at their fourth connection; no legitimate source is flagged.
-- Field lab (Ubuntu 24.04, Hetzner): a slow attacker with invented names every 2 minutes is blocked at the fourth
+- Field lab (Ubuntu 24.04, cloud server): a slow attacker with invented names every 2 minutes is blocked at the fourth
   connection for 6 h, with no burst alarm and no firewall alarm; the suspended provider shows as `✗ model` in `arx
   doctor` and as one `ai_provider_down` notice. Details in the pull request.
