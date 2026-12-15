@@ -277,15 +277,31 @@ sys.exit(os.waitstatus_to_exitcode(st))
         rt = os.path.join(d, "runc")
         shutil.copy("/usr/bin/true", rt)
         os.chmod(rt, 0o755)
-        from unittest import mock
+        engine = "/usr/local/sbin/rke2"          # rke2 instalado por su script: de root, sin paquete
+        made_engine = not os.path.exists(engine)
+        if made_engine:
+            shutil.copy("/usr/bin/sleep", engine)
+            os.chmod(engine, 0o755)
+        seal = "import fcntl; fcntl.fcntl(fd, 1033, 0x2 | 0x4 | 0x8)"
+        run = as_user(MEMFD_EXEC.format(flags=0x2, src=rt, seal=seal))
+        eng = None
         try:
-            with mock.patch.object(self.ks, "verified_files", side_effect=lambda paths: frozenset(paths)):
-                self.kc.shield.refresh()   # el de rke2 de su paquete (RPM), verificado (verificación de 5e578fe)
             self.as_admin(False)
-            seal = "import fcntl; fcntl.fcntl(fd, 1033, 0x2 | 0x4 | 0x8)"
-            self.assertEqual(sh(as_user(MEMFD_EXEC.format(flags=0x2, src=rt, seal=seal)))[0], 0, self.events())
+            # verificación de dd5b203: sin su motor en marcha, el runc de su directorio de datos no vale de serie
+            self.kc.shield.refresh()
+            self.assertEqual(sh(run)[0], 101)
+            # con rke2 en marcha (de root, nadie más puede reescribirlo) y su runc en su directorio de datos, sí
+            eng = subprocess.Popen([engine, "60"])
+            time.sleep(0.2)
+            self.kc.shield.refresh()
+            self.assertEqual(sh(run)[0], 0, self.events())
         finally:
+            if eng is not None:
+                eng.kill()
+                eng.wait()
             os.unlink(rt)
+            if made_engine:
+                os.unlink(engine)
             if made:
                 shutil.rmtree("/var/lib/rancher", True)
         odd = tempfile.mkdtemp(dir="/opt")
@@ -308,6 +324,16 @@ sys.exit(os.waitstatus_to_exitcode(st))
             self.assertTrue(ev and ev[0].get("self_clone"), ev)
             self.assertFalse(self.kguard.should_stop(ev[0]))
             self.kc.shield.add_hash(bytes.fromhex(ev[0]["self_clone"]))   # lo que hace el gate al verlo
+            self.assertEqual(sh(f"su {USER} -s /bin/sh -c {shlex_quote(rtpy + ' -c ' + shlex_quote(code))}")[0], 0)
+            # verificación de dd5b203: y su programa por su clave, que el gate guarda: tras reiniciar el gate (mapas
+            # nuevos, sin el resumen añadido) sigue valiendo
+            self.assertEqual(ev[0].get("self_clone_exe"), os.path.realpath(rtpy))
+            self.assertTrue(self.kc.shield.learn_runtime(ev[0]["self_clone_exe"]))
+            saved = dict(self.kc.shield.learned_rt)
+            self.kc.shield.set_hashes(set())                    # como un gate recién arrancado
+            self.kc.shield.learned_rt = saved                   # lo que lee de su estado
+            self.kc.shield._rt_sig = None
+            self.kc.shield.refresh()
             self.assertEqual(sh(f"su {USER} -s /bin/sh -c {shlex_quote(rtpy + ' -c ' + shlex_quote(code))}")[0], 0)
         finally:
             shutil.rmtree(odd, True)
@@ -1008,6 +1034,14 @@ try:
 except Exception as e:
     out["kc"] = repr(e)
 lin.close()
+import os
+out["ro"] = {{}}
+for p in ("/sys", "/sys/kernel", "/sys/kernel/debug", "/sys/kernel/tracing", "/sys/module", "/sys/power", "/sys/devices",
+          "/sys/firmware", "/sys/fs/cgroup", "/proc/sys", "/sys/fs/bpf"):
+    try:
+        out["ro"][p] = bool(os.statvfs(p).f_flag & os.ST_RDONLY)
+    except OSError:
+        out["ro"][p] = None
 print(json.dumps(out))
 """
 
@@ -1046,6 +1080,11 @@ print(json.dumps(out))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         first = self._as_gate_unit(PIN_BASE)
         self.assertTrue(first["ok"] and first["pinned"] and not first["reused"], first)
+        # verificación de dd5b203: todo /sys (también debugfs y tracefs, que en systemd 257 quedaban de escritura) y
+        # /proc/sys de solo lectura; bpffs, de escritura
+        ro = first["ro"]
+        self.assertEqual({p: v for p, v in ro.items() if p != "/sys/fs/bpf" and v is False}, {}, ro)
+        self.assertIs(ro["/sys/fs/bpf"], False)
         self.assertTrue(first.get("armed") and first.get("canary") is True, first)
         second = self._as_gate_unit(PIN_BASE)
         self.assertTrue(second["reused"] and second["continuous"] and second.get("continued"), second)

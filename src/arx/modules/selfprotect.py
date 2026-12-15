@@ -169,6 +169,7 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
 
 # ── en el gate ───────────────────────────────────────────────────────────────
 FCAPS_STATE = "kcover-fcaps.json"
+RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
 class Backoff:
     """Reintentar una carga con espera creciente (revisión 0.1.2, S25: kguard, modguard y bindtrace se reintentaban cada
     2 s con un parseo de BTF de 0,13 s de CPU): 2 s, 4 s, 8 s… hasta una hora; un acierto lo deja a cero."""
@@ -418,6 +419,7 @@ class Keeper:
         shield = getattr(kc, "shield", None)
         if shield is None:
             return
+        learned = False
         for ev in events:
             try:
                 digest = bytes.fromhex(ev.get("self_clone") or "")
@@ -425,6 +427,16 @@ class Keeper:
                 continue
             if len(digest) == 32:
                 shield.add_hash(digest)   # el hallazgo (bajo) sale del propio registro (kshield.findings_for)
+                # verificación de dd5b203: y su programa, por su clave (vale sin bpf_ima_file_hash, y tras reiniciar el
+                # gate: se guarda en su estado)
+                if isinstance(ev.get("self_clone_exe"), str) and shield.learn_runtime(ev["self_clone_exe"]):
+                    learned = True
+        if learned:
+            try:
+                config.write_json(config.state_dir() / RUNTIMES_STATE, {"runtimes": dict(shield.learned_rt)})
+            except OSError:
+                pass
+            self._shield_refresh()
 
     def _valuable_sync(self, kc) -> None:
         """Revisión de L1 (punto 5c): los árboles valiosos de la configuración (kernel.valuable), al núcleo."""
@@ -574,6 +586,15 @@ class Keeper:
         if kc is None or getattr(kc, "shield", None) is None:
             return
         from arx.modules import kshield
+        if not getattr(kc.shield, "_rt_loaded", False):
+            # verificación de dd5b203: los runtimes aprendidos antes de este arranque (refresh vuelve a comprobar cada
+            # uno: el mismo fichero, de root, con su cadena de directorios de root)
+            kc.shield._rt_loaded = True
+            saved = config.read_json(config.state_dir() / RUNTIMES_STATE, None) or {}
+            rt = saved.get("runtimes") if isinstance(saved, dict) else None
+            if isinstance(rt, dict):
+                kc.shield.learned_rt = {str(p): str(k) for p, k in list(rt.items())[:32]
+                                        if isinstance(p, str) and isinstance(k, str)}
         try:
             kc.shield.refresh(getattr(self, "shield_learned", None), suid_pairs=getattr(self, "shield_pairs", None))
             kc.set_shield_flags(bool(getattr(self, "shield_strict", False)), kshield.strict_devmem() is False)

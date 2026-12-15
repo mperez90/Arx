@@ -1072,6 +1072,81 @@ class SecondVerification(unittest.TestCase):
             self.assertIsNotNone(kshield.self_clone(9, os.path.join(root, "proc"), ino=os.stat(twin).st_ino))
 
 
+class ThirdVerification(unittest.TestCase):
+    """Verificación de dd5b203 (lo de root, en test_0112_lim_kernel_root)."""
+
+    def test_the_gate_unit_keeps_all_of_sys_read_only(self):
+        from arx.modules import gate
+        text = gate.unit_text("/usr/bin/arx")
+        self.assertNotIn("\nProtectControlGroups=", text)      # en systemd 257 volvía a montar /sys de escritura
+        for p in ("-/sys/kernel/debug", "-/sys/kernel/tracing", "/sys/fs/cgroup", "-/sys/devices"):
+            self.assertIn(p, text)
+        self.assertIn("ReadWritePaths=/var/lib/arx -/sys/fs/bpf", text)
+
+    def test_an_engine_runtime_counts_with_its_engine_running(self):
+        root = tempfile.mkdtemp(dir=_TMP)
+        os.makedirs(os.path.join(root, "70"))
+        with open(os.path.join(root, "70", "comm"), "w") as f:
+            f.write("rke2\n")
+        os.symlink("/usr/local/bin/rke2", os.path.join(root, "70", "exe"))
+        rt = "/var/lib/rancher/rke2/data/v1/bin/runc"
+        from arx.modules import procid
+        with mock.patch.object(procid, "trusted_file", return_value=True), \
+                mock.patch.object(kshield, "_trusted_chain", side_effect=lambda p: p == rt):
+            self.assertEqual(kshield.engine_owned([rt, "/opt/bin/runc"], proc=root), frozenset({rt}))
+            self.assertEqual(kshield.engine_owned(["/var/lib/rancher/k3s/data/x/bin/runc"], proc=root), frozenset())
+        with mock.patch.object(procid, "trusted_file", return_value=None):
+            self.assertEqual(kshield.engine_owned([rt], proc=root), frozenset())   # su motor no es de fiar
+
+    def test_a_runtime_learned_by_self_clone_survives_a_restart(self):
+        sm = kshield.ShieldMaps.__new__(kshield.ShieldMaps)
+        key = b"K" * 24
+        with mock.patch.object(kshield, "exe_key_of", return_value=key), \
+                mock.patch.object(kshield, "_trusted_chain", return_value=True):
+            self.assertTrue(sm.learn_runtime("/opt/odd/runc"))
+            self.assertFalse(sm.learn_runtime("/opt/odd/runc"))           # ya estaba
+        put = {}
+        sm.set_exempt = put.update
+        sm.set_hashes = lambda h: put.__setitem__("hashed", h)
+        sm.set_swapdevs = sm.set_arxcg = lambda *a: None
+        with mock.patch.object(kshield, "exempt_paths", return_value={}), \
+                mock.patch.object(kshield, "inner_runtime_verdicts", return_value=[]), \
+                mock.patch.object(kshield, "swap_devices", return_value=set()), \
+                mock.patch.object(kshield, "arx_cgroups", return_value=set()), \
+                mock.patch.object(kshield, "runtime_hashes", side_effect=lambda paths: {p.encode().ljust(32, b"_")
+                                                                                     for p in paths}), \
+                mock.patch.object(kshield, "exe_key_of", return_value=key), \
+                mock.patch.object(kshield, "_trusted_chain", return_value=True):
+            sm.refresh()
+        self.assertEqual(put.get(key), kshield.X_RUNTIME)
+        self.assertEqual(put["hashed"], {b"/opt/odd/runc".ljust(32, b"_")})
+        # otro fichero en esa ruta (otra clave): se olvida
+        with mock.patch.object(kshield, "exempt_paths", return_value={}), \
+                mock.patch.object(kshield, "inner_runtime_verdicts", return_value=[]), \
+                mock.patch.object(kshield, "swap_devices", return_value=set()), \
+                mock.patch.object(kshield, "arx_cgroups", return_value=set()), \
+                mock.patch.object(kshield, "exe_key_of", return_value=b"Z" * 24):
+            put.clear()
+            sm.refresh()
+        self.assertEqual(sm.learned_rt, {})
+
+    def test_the_gate_saves_what_it_learned(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        shield = mock.Mock(learned_rt={})
+
+        def learn(path):
+            shield.learned_rt[path] = "ab"
+            return True
+        shield.learn_runtime.side_effect = learn
+        kc = mock.Mock(shield=shield)
+        with mock.patch.object(selfprotect.config, "write_json") as w, \
+                mock.patch.object(selfprotect.Keeper, "_shield_refresh") as r:
+            k._learn_self_clones(kc, [{"self_clone": "cd" * 32, "self_clone_exe": "/opt/odd/runc"}])
+        shield.add_hash.assert_called_once()
+        self.assertEqual(w.call_args[0][1], {"runtimes": {"/opt/odd/runc": "ab"}})
+        r.assert_called_once()
+
+
 class GateOps(unittest.TestCase):
     class Lin:
         def __init__(self):

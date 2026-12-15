@@ -2164,9 +2164,10 @@ def exempt_paths(learned: dict | None = None) -> dict[str, int]:
                        (X_KCORE, KCORE_TOOLS), (X_PKGMGR, PKG_TOOLS)):
         for p in find_tools(names):
             named[p] = named.get(p, 0) | bit
-    for p in engine_runtimes():   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
+    engine = engine_runtimes()   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
+    for p in engine:
         named[p] = named.get(p, 0) | X_RUNTIME
-    ok = verified_files(named)
+    ok = verified_files(named) | engine_owned(engine)
     for p, bits in named.items():
         if p in ok:
             out[p] = bits
@@ -2177,6 +2178,12 @@ def exempt_paths(learned: dict | None = None) -> dict[str, int]:
 
 
 def self_clone(pid: int, proc: str = "/proc", ino: int | None = None, dev: int | None = None) -> bytes | None:
+    got = self_clone_of(pid, proc, ino, dev)
+    return got[0] if got else None
+
+
+def self_clone_of(pid: int, proc: str = "/proc", ino: int | None = None,
+                  dev: int | None = None) -> tuple[bytes, str] | None:
     """Revisión de L1 (#3): un memfd negado que es, byte a byte, el propio ejecutable de quien lo intentó (un runtime
     que se reejecuta desde una copia sellada, con un nombre o una ruta que Arx no conocía) → su SHA-256 para `hashes`,
     para la próxima vez. Solo si el ejecutable es de root, nadie más puede reescribirlo y está en disco (no es una vía
@@ -2221,7 +2228,7 @@ def self_clone(pid: int, proc: str = "/proc", ino: int | None = None, dev: int |
             return None
         return h.digest()
     a, b_ = digest(exe), digest(target)
-    return a if a is not None and a == b_ else None
+    return (a, exe) if a is not None and a == b_ else None
 
 
 def runtime_hashes(paths) -> set[bytes]:
@@ -2256,6 +2263,65 @@ RUNTIME_CONFIGS = ("/etc/containerd/config.toml", "/var/lib/rancher/k3s/agent/et
                    "/var/lib/rancher/rke2/agent/etc/containerd/config.toml", "/etc/docker/daemon.json",
                    "/etc/crio/crio.conf", "/etc/crio/crio.conf.d/*")
 _CONF_PATH_RE = __import__("re").compile(r'(?:BinaryName|runtime_path|"path")\s*[=:]\s*"(/[^"]{1,200})"')
+# verificación de dd5b203 (regresión parcial del #3): el directorio de datos de cada motor que trae su propio runtime, y
+# el nombre de su proceso. Un runtime ahí vale de serie si es de root, nadie más puede reescribirlo (ni él ni ningún
+# directorio por encima) y su motor está en marcha desde un programa de root que nadie más puede reescribir
+ENGINE_DATA = {"/var/lib/rancher/k3s/": ("k3s", "k3s-server", "k3s-agent"), "/var/lib/rancher/rke2/": ("rke2",),
+               "/snap/docker/": ("dockerd",), "/snap/microk8s/": ("microk8s.daemon-containerd", "containerd")}
+
+
+def _trusted_chain(path: str) -> bool:
+    """¿El fichero y cada directorio por encima, hasta /, son de root y nadie más puede escribirlos (salvo un directorio
+    con el bit pegajoso)? Si no, quien escribe en uno de ellos puede cambiar el fichero de debajo."""
+    from arx.modules import procid
+    if procid.trusted_file(path) is None:
+        return False
+    d = os.path.dirname(path)
+    while True:
+        try:
+            st = os.stat(d)
+        except OSError:
+            return False
+        if st.st_uid not in procid.TRUSTED_UIDS or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+            return False
+        if d == "/":
+            return True
+        d = os.path.dirname(d)
+
+
+def running_engines(proc: str = "/proc") -> set[str]:
+    """Los nombres de los motores en marcha cuyo programa es de root y nadie más puede reescribirlo."""
+    from arx.modules import procid
+    want = {c for comms in ENGINE_DATA.values() for c in comms}
+    out: set[str] = set()
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        try:
+            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+            if comm not in want or comm in out:
+                continue
+            exe = os.path.realpath(f"{proc}/{pid}/exe")
+        except OSError:
+            continue
+        if procid.trusted_file(exe) is not None:
+            out.add(comm)
+    return out
+
+
+def engine_owned(paths, proc: str = "/proc") -> frozenset:
+    """De esas rutas, las que viven en el directorio de datos de un motor en marcha (ENGINE_DATA) con toda su cadena de
+    directorios de root (k3s y rke2 instalados por script, el snap de docker)."""
+    cands = [p for p in paths if any(p.startswith(root) for root in ENGINE_DATA)]
+    if not cands:
+        return frozenset()
+    engines = running_engines(proc)
+    return frozenset(p for p in cands
+                     if any(p.startswith(root) and engines & set(comms) for root, comms in ENGINE_DATA.items())
+                     and _trusted_chain(p))
 
 
 def engine_runtimes(proc: str = "/proc") -> list[str]:
@@ -2552,8 +2618,17 @@ class ShieldMaps:
             if v["verified"]:
                 keys[v["key"]] = keys.get(v["key"], 0) | X_RUNTIME
         self.inner = inner
+        # verificación de dd5b203: los runtimes aprendidos al reejecutarse desde su copia sellada (self_clone), que el
+        # gate guarda en su estado: valen tras reiniciar o actualizar el gate mientras sean el mismo fichero (su clave)
+        learned_rt = {}
+        for p, khex in dict(getattr(self, "learned_rt", None) or {}).items():
+            k = exe_key_of(p, mountinfo)
+            if k is not None and k.hex() == khex and _trusted_chain(p):
+                keys[k] = keys.get(k, 0) | X_RUNTIME
+                learned_rt[p] = khex
+        self.learned_rt = learned_rt
         self.set_exempt(keys)
-        runtimes = [p for p, bits in paths.items() if bits & X_RUNTIME]
+        runtimes = [p for p, bits in paths.items() if bits & X_RUNTIME] + list(learned_rt)
         sig = tuple((p, exe_key_of(p, mountinfo)) for p in runtimes)
         if sig != getattr(self, "_rt_sig", None):
             self._rt_sig = sig
@@ -2572,6 +2647,19 @@ class ShieldMaps:
         if not paths:
             return False
         return tuple((p, exe_key_of(p, mountinfo)) for p in paths) != getattr(self, "_rt_sig", None)
+
+    def learn_runtime(self, path: str) -> bool:
+        """Un runtime que se reejecutó desde su copia sellada (self_clone): por su ruta y su clave, para que el gate lo
+        guarde y lo vuelva a poner tras reiniciar. Solo un fichero de root con toda su cadena de directorios de root."""
+        k = exe_key_of(path)
+        if k is None or not _trusted_chain(path):
+            return False
+        rt = dict(getattr(self, "learned_rt", None) or {})
+        if rt.get(path) == k.hex():
+            return False
+        rt[path] = k.hex()
+        self.learned_rt = dict(list(rt.items())[-32:])
+        return True
 
     def add_hash(self, digest32: bytes) -> bool:
         """Un resumen más en `hashes` (la copia sellada de sí mismo que un runtime ejecutó desde memoria y el núcleo

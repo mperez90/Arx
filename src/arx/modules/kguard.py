@@ -1757,9 +1757,9 @@ def act(ev: dict, *_ignored) -> dict:
         bb = ev.get("b") if isinstance(ev.get("b"), int) else 0
         parent = (bb & 0xFFFFFFFF) if (bb & 0xFFFFFFFF) > 1 else None
         ino, dev = (ev.get("a") or None), (bb >> 32) or None   # el memfd del registro (verificación de 5e578fe)
-        digest = _ks.self_clone(pid, ino=ino, dev=dev) or (_ks.self_clone(parent, ino=ino, dev=dev) if parent else None)
-        if digest:
-            ev["self_clone"] = digest.hex()
+        got = _ks.self_clone_of(pid, ino=ino, dev=dev) or (_ks.self_clone_of(parent, ino=ino, dev=dev) if parent else None)
+        if got:
+            ev["self_clone"], ev["self_clone_exe"] = got[0].hex(), got[1]
     if ev.get("birth_ns"):
         if not same_birth(pid, ev["birth_ns"], start):
             ev["exe"], ev["start"] = None, None   # ya es otro proceso: no se le toca
