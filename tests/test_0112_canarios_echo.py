@@ -581,6 +581,21 @@ class Keys(Base):
         self.assertEqual(ce.current_key()[0], k1)    # no otra vez en la misma semana
         own = [ev[0].replace("pid=31337", f"pid={os.getpid()}"), ev[1]]
         self.assertEqual(ce.note_key_read([own], now=self.now + 9 * 86400), [])   # el propio Arx: nada
+        cli = [ev[0].replace('comm="cp" exe="/usr/bin/cp"', 'comm="arx" exe="/usr/bin/python3.12"'), ev[1]]
+        self.assertEqual(ce.note_key_read([cli], now=self.now + 9 * 86400), [])   # sudo arx canaries echo: nada
+
+    def test_the_keyring_is_read_once_while_unchanged(self):
+        ce.current_key()
+        ce._ring_cache["stamp"] = None
+        opened = []
+        real_read = ce._read_keyring
+        with mock.patch.object(ce, "_read_keyring", side_effect=lambda: (opened.append(1), real_read())[1]):
+            for _ in range(5):
+                ce.keyring()
+            self.assertEqual(len(opened), 1)
+            ce._new_key()                                    # cambió: se vuelve a leer
+            ce.keyring()
+        self.assertGreaterEqual(len(opened), 2)
 
     def test_h19_machine_fingerprint_uses_product_uuid(self):
         real_open = open

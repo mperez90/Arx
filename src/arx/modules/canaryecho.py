@@ -322,8 +322,28 @@ def _keys_mode(blob: bytes | None) -> str | None:
     return head[1].decode("ascii", "replace") if len(head) == 2 and head[0] == tpmseal.HEADER else "unknown"
 
 
+_ring_cache: dict = {"stamp": None, "ring": None}
+
+
 def keyring() -> dict:
-    """{"keys": {kid: hex}, "current": kid, "mode": tpm2|plain|unknown|None}. Se llama con el cerrojo tomado."""
+    """{"keys": {kid: hex}, "current": kid, "mode": tpm2|plain|unknown|None}. Se llama con el cerrojo tomado.
+
+    En memoria mientras el fichero no cambie (inodo, tamaño, mtime): cada barrido mira los cebos, y abrirlo cada vez
+    sería un systemd-creds decrypt por barrido con TPM y una lectura más para la regla de auditd de la llave."""
+    try:
+        st = os.stat(_keys_path())
+        stamp = (str(_keys_path()), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        stamp = None
+    if stamp is not None and _ring_cache["stamp"] == stamp and _ring_cache["ring"] is not None:
+        r = _ring_cache["ring"]
+        return {"keys": dict(r["keys"]), "current": r["current"], "mode": r["mode"]}
+    ring = _read_keyring()
+    _ring_cache["stamp"], _ring_cache["ring"] = (stamp, ring) if stamp is not None else (None, None)
+    return {"keys": dict(ring["keys"]), "current": ring["current"], "mode": ring["mode"]}
+
+
+def _read_keyring() -> dict:
     try:
         with open(_keys_path(), "rb") as f:
             blob = f.read(1 << 20)
@@ -1230,7 +1250,7 @@ def note_key_read(events: list[list[str]], now: float | None = None) -> list[dic
     out = []
     for ev in events:
         a = canaries.audit_fields(ev)
-        if a is None or canaries.own_event(a):
+        if a is None or canaries.own_event(a) or _arx_cli(a):
             continue
         ok = a.get("success") == "yes"
         with config.locked(canaries.LOCK):
@@ -1256,6 +1276,13 @@ def note_key_read(events: list[list[str]], now: float | None = None) -> list[dic
                               action=action),
                     "fp_key": f"canary_key_read|{who}|{int(now // 86400)}"})
     return out
+
+
+def _arx_cli(a: dict) -> bool:
+    """La propia CLI de Arx como root (`sudo arx canaries echo`, que muestra si la llave va sellada): comm «arx» bajo un
+    intérprete de Python. Root puede fingirlo, pero root vivo ya lo puede todo (límite de §14 del diseño)."""
+    return a.get("comm") == "arx" and os.path.basename(str(a.get("exe") or "")).startswith("python") \
+        and str(a.get("uid")) == "0"
 
 
 def key_paths() -> list[str]:
@@ -1346,12 +1373,9 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
                                   "server (relay or authority down, a network filter, or someone holding the channel "
                                   "back). Check:  sudo arx canaries echo", when=_when(fresh)),
                         "fp_key": f"canary_echo_stale|{sev}|{int(fresh)}"})
-        # H6: la llave de algún cebo ya no está o ya no es la suya; o llegan sobres nuestros que no abren
-        broken = []
-        for pubid, t in tracked.items():
-            kr = _rec_r(t)
-            if kr is None or (t.get("box") and box_public(kr[0], kr[1]) != t["box"]):
-                broken.append(t.get("path") or pubid[:16])
+        # H6: la llave de algún cebo ya no está o ya no es la suya; o llegan sobres nuestros que no abren. Se recalcula
+        # solo si cambió el llavero o los cebos (X25519 en Python: unos ms por cebo, en cada barrido no)
+        broken = _broken_keys(tracked)
         if broken or (int(st.get("rejected") or 0) > 0 and now - float(st.get("rejected_at") or 0) <= ECHO_LIVE_S):
             out.append({"sev": "high", "kind": "canary_echo_key", "target": {"paths": broken[:8],
                                                                               "rejected": int(st.get("rejected") or 0)},
@@ -1379,6 +1403,26 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
                                   "key:  sudo arx canaries rotate --new-key"),
                         "fp_key": f"canary_echo_hijack|{str(h.get('pubid'))[:16]}"})
     return out
+
+
+_broken_memo: dict = {"sig": None, "broken": []}
+
+
+def _broken_keys(tracked: dict) -> list[str]:
+    try:
+        st = os.stat(_keys_path())
+        stamp = (str(_keys_path()), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        stamp = None
+    sig = (stamp, tuple(sorted((p, t.get("kid"), t.get("box")) for p, t in tracked.items())))
+    if _broken_memo["sig"] != sig:
+        broken = []
+        for pubid, t in tracked.items():
+            kr = _rec_r(t)
+            if kr is None or (t.get("box") and box_public(kr[0], kr[1]) != t["box"]):
+                broken.append(t.get("path") or pubid[:16])
+        _broken_memo["sig"], _broken_memo["broken"] = sig, broken
+    return list(_broken_memo["broken"])
 
 
 # lo visto en local de un cebo (canaries._note_local), en la historia del eco; plantillas literales para el catálogo
