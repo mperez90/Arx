@@ -359,11 +359,14 @@ class KernelCover(unittest.TestCase):
         self.assertEqual(sh(cmd)[0], 0)                                   # apuntado (de quien administra)
         flood = ("import os\nfor i in range(2100):\n    p = os.fork()\n    if p == 0:\n        "
                  "os.unshare(os.CLONE_NEWUSER)\n        os._exit(0)\n    os.waitpid(p, 0)\n")
-        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        d = tempfile.mkdtemp(prefix="arx-flood-", dir="/var/tmp")   # legible por la cuenta de pruebas (TMPDIR no)
+        self.addCleanup(shutil.rmtree, d, True)
+        os.chmod(d, 0o755)
+        script = os.path.join(d, "flood.py")
+        with open(script, "w") as f:
             f.write(flood)
-        self.addCleanup(os.unlink, f.name)
-        os.chmod(f.name, 0o644)
-        rc, out = sh(f"su {USER} -s /bin/sh -c 'python3 {f.name}'")
+        os.chmod(script, 0o644)
+        rc, out = sh(f"su {USER} -s /bin/sh -c 'python3 {script}'")
         self.assertEqual(rc, 0, out)
         got = self.events()
         self.assertTrue([e for e in got if e["hook"] == "setuid"], "lo apuntado antes se perdió")
