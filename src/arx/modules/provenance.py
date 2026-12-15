@@ -204,12 +204,12 @@ def verify_package(pkg: str, root: str | None = None) -> tuple[list[str], list[s
             lines = f.read().splitlines()
     except (StopIteration, OSError):
         return None
+    from arx.modules import aptchain
+    parsed = aptchain.parse_md5sums("\n".join(lines))   # revisión A2: el único lector, estricto
+    if not parsed:
+        return None
     changed, missing, checked = [], [], 0
-    for line in lines:
-        digest, sep, rel = line.partition("  ")
-        if not (sep and _MD5_RE.match(digest) and rel and not rel.startswith("/")
-                and ".." not in rel.split("/")):
-            return None
+    for rel, digest in parsed.items():
         path = os.path.join(root, rel)
         if not os.path.lexists(path):
             missing.append("/" + rel)
@@ -312,13 +312,16 @@ def _intact_uncached(path: str, pkg: str) -> bool | None:
             return None   # 0.1.2 (L3-1): reescrito o fabricado: con él no se prueba nada
         try:
             with open(s, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    digest, _, rel = line.rstrip("\n").partition("  ")
-                    if rel in wanted:
-                        current = _md5_file(path)
-                        return None if current is None else current == digest
+                from arx.modules import aptchain
+                parsed = aptchain.parse_md5sums(f.read())   # revisión A2: el único lector, estricto
         except OSError:
             continue
+        if parsed is None:
+            return None
+        for rel in wanted:
+            if rel in parsed:
+                current = _md5_file(path)
+                return None if current is None else current == parsed[rel]
     return None
 
 

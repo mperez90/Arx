@@ -852,7 +852,7 @@ KEY_STEPS_MAX = 20000
 COMPACT_KEEP_BYTES = 256 * 1024 * 1024
 COMPACT_KEEP_KINDS = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
                                 "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
-                                "pkg_manifest_sealed", "self_tamper", "gate_restart"})
+                                "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark"})
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
@@ -906,6 +906,39 @@ def _candidates(path: Path) -> list[Path]:
             continue
         out.append(p)
     return out
+
+
+def last_record(path: Path, kind: str, max_bytes: int = 64 * 1024 * 1024) -> dict | None:
+    """La última línea sellada (con `mac`) de ese `kind` en el registro y sus apartados, del más nuevo al más viejo,
+    leyendo hacia atrás como mucho `max_bytes`. La usan los estados que se atan al registro (pkgseal, trusttime)."""
+    path = Path(path)
+    needle = json.dumps(kind).encode()
+    scanned = 0
+    for f in [path, *reversed(rotated_files(path))]:
+        try:
+            with open(f, "rb") as fh:
+                end, tail = os.fstat(fh.fileno()).st_size, b""
+                while end > 0 and scanned < max_bytes:
+                    start = max(0, end - (1 << 16))
+                    fh.seek(start)
+                    chunk = fh.read(end - start) + tail
+                    scanned += end - start
+                    lines = chunk.split(b"\n")
+                    tail = lines[0] if start > 0 else b""
+                    for raw in reversed(lines[1:] if start > 0 else lines):
+                        if needle not in raw:
+                            continue
+                        obj = parse(raw)
+                        chain = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
+                        if isinstance(obj, dict) and obj.get("kind") == kind and isinstance(chain, dict) \
+                                and "mac" in chain:
+                            return obj
+                    end = start
+        except OSError:
+            continue
+        if scanned >= max_bytes:
+            break
+    return None
 
 
 def rotated_files(path: Path) -> list[Path]:

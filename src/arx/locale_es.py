@@ -8705,4 +8705,19 @@ ES = {
         "alguien intentó instalar un Arx {to} que el mantenedor no firmó, sin permiso",
     "the list of remote devices was changed without an Arx account (or the gate is not answering): only reading until an account adopts it  sudo arx protect adopt":
         "la lista de equipos remotos se cambió sin una cuenta de Arx (o el gate no contesta): solo lectura hasta que una cuenta la adopte  sudo arx protect adopt",
+    # 0.1.2 · lim-confianza · revisión
+    "the package manifest seal is not the one in the chained log (rewritten or deleted): Arx judges nothing with it and verifies every package again against the signature":
+        "el sello de los manifiestos de paquete no es el del registro encadenado (reescrito o borrado): Arx no juzga nada con él y vuelve a verificar cada paquete contra la firma",
+    "only root can rewrite Arx's state; it is how a replaced program would be made to pass as the distribution's":
+        "solo root puede reescribir el estado de Arx; es como se haría pasar un programa sustituido por el de la distribución",
+    "{n} packages have waited more than {h} h to be verified against the distribution's signature: {pkgs}":
+        "{n} paquetes llevan más de {h} h esperando a verificarse contra la firma de la distribución: {pkgs}",
+    "until then their checksum lists prove nothing; Arx needs their .deb (apt's cache, its spool or the mirror)":
+        "hasta entonces sus listas de sumas no prueban nada; Arx necesita su .deb (la caché de apt, su depósito o el espejo)",
+    "package {pkg} changed to {ver} and Arx could not get the .deb dpkg used (not in its spool, not in apt's cache, not downloadable) to check it against the distribution's signature":
+        "el paquete {pkg} pasó a {ver} y Arx no pudo conseguir el .deb que usó dpkg (ni en su depósito, ni en la caché de apt, ni descargable) para comprobarlo contra la firma de la distribución",
+    "a version written into dpkg's status by hand with a rewritten checksum list looks like this; until it is verified, its checksums prove nothing":
+        "así se ve una versión escrita a mano en el estado de dpkg con la lista de sumas reescrita; hasta que se verifique, sus sumas no prueban nada",
+    "trusted time raised by a signed timestamp ({src})":
+        "hora de confianza subida por una hora firmada ({src})",
 }

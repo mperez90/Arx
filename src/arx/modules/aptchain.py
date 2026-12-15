@@ -32,11 +32,11 @@ import lzma
 import os
 import re
 import stat
-import subprocess
 import tarfile
 import threading
 import urllib.parse
 import urllib.request
+import zlib
 
 from arx import config, openpgp
 
@@ -110,13 +110,18 @@ def _unquote_rel(name: str) -> str:
 
 
 # ── fuentes y llaveros ──────────────────────────────────────────────────────
+def _read_text(path: str, limit: int = 1 << 20) -> str:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read(limit)
+
+
 def sources() -> list[dict]:
     """Las fuentes «deb» habilitadas: [{uris, suites, components, signed_by, trusted}]. One-line y deb822."""
     out = []
     files = list(SOURCES) + sorted(glob.glob(f"{SOURCES_DIR}/*.list"))
     for f in files:
         try:
-            text = open(f, encoding="utf-8", errors="replace").read()
+            text = _read_text(f)
         except OSError:
             continue
         for line in text.splitlines():
@@ -130,7 +135,7 @@ def sources() -> list[dict]:
                         "file": f})
     for f in sorted(glob.glob(f"{SOURCES_DIR}/*.sources")):
         try:
-            text = open(f, encoding="utf-8", errors="replace").read()
+            text = _read_text(f)
         except OSError:
             continue
         for stanza in re.split(r"\n\s*\n", text):
@@ -187,7 +192,7 @@ def mirror_uris(uri: str) -> list[str]:
         return [uri]
     path = urllib.parse.urlsplit(uri.split("+", 1)[-1]).path
     try:
-        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        lines = _read_text(path, 1 << 24).splitlines()
     except OSError:
         return []
     return [ln.split()[0] for ln in lines if ln.strip() and not ln.startswith("#") and "://" in ln.split()[0]]
@@ -368,97 +373,110 @@ def ar_members(data: bytes) -> list[tuple[str, bytes]]:
     return out
 
 
-def _decompress_member(name: str, blob: bytes, deb_path: str | None, which: str) -> bytes | None:
-    if name.endswith(".tar"):
-        return blob
-    if name.endswith(".gz"):
-        return gzip.decompress(blob)
-    if name.endswith(".xz"):
-        return lzma.decompress(blob)
-    if name.endswith(".zst"):
-        try:   # Python 3.14
-            from compression import zstd  # type: ignore[import-not-found]
-            return zstd.decompress(blob)
-        except ImportError:
-            pass
-        if deb_path:   # dpkg-deb lleva libzstd (Ubuntu); su integridad la juzga el propio manifiesto de dpkg
-            try:
-                r = subprocess.run(["dpkg-deb", "--ctrl-tarfile" if which == "control" else "--fsys-tarfile",
-                                    deb_path], capture_output=True, timeout=120)
-                return r.stdout if r.returncode == 0 else None
-            except (OSError, subprocess.TimeoutExpired):
-                return None
-    return None
+def _stdlib_zstd():
+    """compression.zstd (Python 3.14) si está; si no, None (y se usa arx.zstd, en Python puro)."""
+    try:
+        from compression import zstd as czstd  # type: ignore[import-not-found]
+        return czstd
+    except ImportError:
+        return None
 
 
-def _md5sums_map(text: str) -> dict[str, str] | None:
-    out = {}
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        digest, sep, rel = line.partition("  ")
-        if not sep or not re.fullmatch(r"[0-9a-f]{32}", digest) or not rel:
+def _decompress(name: str, blob: bytes, limit: int) -> bytes | None:
+    """Un miembro comprimido del .deb, en proceso (revisión C3: nunca `dpkg-deb`, que reabría el fichero por su ruta
+    y es un binario del sistema que se está juzgando), con tope de salida (un control.tar de 1 MiB que se infla a 1 GiB
+    no llega a memoria). zstd con el de Python 3.14 o el propio (arx.zstd)."""
+    try:
+        if name.endswith(".tar"):
+            return blob if len(blob) <= limit else None
+        if name.endswith(".gz"):
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            out = d.decompress(blob, limit + 1)
+        elif name.endswith(".xz"):
+            d = lzma.LZMADecompressor()
+            out = d.decompress(blob, max_length=limit + 1)
+        elif name.endswith(".zst"):
+            czstd = _stdlib_zstd()
+            if czstd is not None:
+                out = czstd.ZstdDecompressor().decompress(blob, max_length=limit + 1)
+            else:
+                from arx import zstd
+                out = zstd.decompress(blob, max_out=limit)
+        else:
             return None
-        out[rel.lstrip("./")] = digest
+        return out if len(out) <= limit else None
+    except Exception:  # noqa: BLE001 - cualquier fallo al descomprimir (también ZstdError): no se entiende
+        return None
+
+
+_MD5_LINE = re.compile(r"^([0-9a-f]{32})  ([^\n]+)$")
+
+
+def parse_md5sums(text: str) -> dict[str, str] | None:
+    """El único lector de un `.md5sums` (revisión A2: dos lectores distintos, uno con la primera línea de una ruta y
+    otro con la última, dejaban colar una línea duplicada). Estricto: «md5  ruta» relativa, sin «./», sin «..», sin
+    rutas repetidas. None si algo no es así."""
+    out: dict[str, str] = {}
+    for line in text.split("\n"):
+        if not line:
+            continue
+        m = _MD5_LINE.match(line)
+        if not m:
+            return None
+        rel = m.group(2)
+        if rel.startswith(("/", "./")) or ".." in rel.split("/") or rel in out:
+            return None
+        out[rel] = m.group(1)
     return out
 
 
-class _Window(io.RawIOBase):
-    """Un trozo [inicio, inicio+tamaño) de un fichero abierto, como fichero de solo lectura (tarfile en modo flujo)."""
+_md5sums_map = parse_md5sums   # el nombre de antes
 
-    def __init__(self, fh, start: int, size: int):
-        self.fh, self.pos, self.end = fh, start, start + size
+
+class _Hashing:
+    """Todo lo que se lee del .deb pasa por aquí y entra en su sha256: lo que se extrae son esos mismos bytes."""
+
+    def __init__(self, fh):
+        self.fh, self.h, self.n = fh, hashlib.sha256(), 0
+
+    def read(self, n: int) -> bytes:
+        b = self.fh.read(n)
+        self.h.update(b)
+        self.n += len(b)
+        return b
+
+
+class _Member(io.RawIOBase):
+    """Un miembro del ar, leído en flujo a través de _Hashing (sin volver a buscar en el fichero)."""
+
+    def __init__(self, src: _Hashing, size: int):
+        self.src, self.left = src, size
 
     def readable(self) -> bool:
         return True
 
     def readinto(self, b) -> int:
-        n = min(len(b), self.end - self.pos)
+        n = min(len(b), self.left)
         if n <= 0:
             return 0
-        self.fh.seek(self.pos)
-        data = self.fh.read(n)
+        data = self.src.read(n)
         b[:len(data)] = data
-        self.pos += len(data)
+        self.left -= len(data)
         return len(data)
 
-
-def _ar_index(fh) -> tuple[str, list[tuple[str, int, int]]]:
-    """(sha256 del fichero entero, [(miembro, desplazamiento, tamaño)]) leyendo por trozos: un .deb grande (un núcleo,
-    firmware) nunca entra entero en la memoria del guardián."""
-    h = hashlib.sha256()
-    magic = fh.read(8)
-    if magic != b"!<arch>\n":
-        raise ValueError("not an ar archive")
-    h.update(magic)
-    members, pos = [], 8
-    while True:
-        hdr = fh.read(60)
-        if not hdr:
-            break
-        if len(hdr) < 60 or hdr[58:60] != b"`\n":
-            raise ValueError("bad ar header")
-        h.update(hdr)
-        name = hdr[:16].decode("ascii", "replace").strip().rstrip("/")
-        size = int(hdr[48:58].decode("ascii").strip() or "0")
-        pos += 60
-        members.append((name, pos, size))
-        left = size + (size & 1)
-        while left > 0:
-            chunk = fh.read(min(left, 1 << 20))
-            if not chunk:
-                if left == 1 and size & 1:
-                    break
-                raise ValueError("truncated ar member")
-            h.update(chunk)
-            left -= len(chunk)
-        pos += size + (size & 1)
-    return h.hexdigest(), members
+    def drain(self) -> None:
+        while self.left > 0:
+            got = self.src.read(min(self.left, 1 << 20))
+            if not got:
+                raise EOFError("truncated ar member")
+            self.left -= len(got)
 
 
 def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
-    """Lo que trae un .deb: {sha256, package, version, architecture, md5sums: {ruta: md5}, conffiles: {ruta: md5}}.
-    Sin md5sums en control, se calculan de data.tar (como hace dpkg al desempaquetar). None si no se entiende."""
+    """Lo que trae un .deb, leído UNA vez (revisión C3): {sha256, package, version, architecture, md5sums_raw (los bytes
+    del md5sums de control.tar, o None), md5sums: {ruta: md5}, conffiles: {ruta: md5}, conffile_names}. Todo lo
+    devuelto sale de los mismos bytes que dan el sha256: quien lo compara con el firmado sabe que habla de eso. None si
+    no se entiende."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
     except OSError:
@@ -468,70 +486,87 @@ def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
             st = os.fstat(fh.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DEB:
                 return None
-            sha, members = _ar_index(fh)
-            out: dict = {"sha256": sha}
-            ctl = next((m for m in members if m[0].startswith("control.tar")), None)
-            dat = next((m for m in members if m[0].startswith("data.tar")), None)
-            if ctl is None or dat is None or members[0][0] != "debian-binary" or ctl[2] > MAX_CONTROL:
+            src = _Hashing(fh)
+            if src.read(8) != b"!<arch>\n":
                 return None
-            fh.seek(ctl[1])
-            raw = _decompress_member(ctl[0], fh.read(ctl[2]), path, "control")
-            if raw is None or len(raw) > MAX_CONTROL:
-                return None
+            out: dict = {"conffiles": {}}
             files: dict[str, bytes] = {}
-            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
-                for m in t.getmembers():
-                    nm = m.name.lstrip("./")
-                    if m.isfile() and nm in ("control", "md5sums", "conffiles"):
-                        f = t.extractfile(m)
-                        files[nm] = f.read(MAX_CONTROL) if f else b""
-            ctrl = files.get("control", b"").decode("utf-8", "replace")
-            for line in ctrl.splitlines():
+            md5 = None
+            conf: list[str] = []
+            first = True
+            hashed = None
+            while True:
+                hdr = src.read(60)
+                if not hdr:
+                    break
+                if len(hdr) < 60 or hdr[58:60] != b"`\n":
+                    return None
+                name = hdr[:16].decode("ascii", "replace").strip().rstrip("/")
+                size = int(hdr[48:58].decode("ascii").strip() or "0")
+                if first and name != "debian-binary":
+                    return None
+                first = False
+                mem = _Member(src, size)
+                if name.startswith("control.tar"):
+                    if size > MAX_CONTROL:
+                        return None
+                    raw = _decompress(name, src.read(size), MAX_CONTROL)
+                    mem.left = 0
+                    if raw is None or len(raw) > MAX_CONTROL:
+                        return None
+                    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
+                        for m in t.getmembers():
+                            nm = m.name.lstrip("./")
+                            if m.isfile() and nm in ("control", "md5sums", "conffiles"):
+                                f = t.extractfile(m)
+                                files[nm] = f.read(MAX_CONTROL) if f else b""
+                    if "md5sums" in files:
+                        md5 = parse_md5sums(files["md5sums"].decode("utf-8", "replace"))
+                        if md5 is None:
+                            return None
+                    for ln in files.get("conffiles", b"").decode("utf-8", "replace").splitlines():
+                        parts = ln.split()
+                        if parts and parts[0] != "remove-on-upgrade":
+                            conf.append(parts[-1].lstrip("/"))
+                elif name.startswith("data.tar") and (md5 is None or (conf and need_conffiles)):
+                    hashed = _hash_data(name, mem, None if md5 is None else set(conf))
+                mem.drain()
+                if size % 2:
+                    src.read(1)
+            if "control" not in files:
+                return None
+            out["sha256"] = src.h.hexdigest()
+            for line in files["control"].decode("utf-8", "replace").splitlines():
                 k, sep, v = line.partition(":")
                 if sep and k.strip().lower() in ("package", "version", "architecture"):
                     out[k.strip().lower()] = v.strip()
-            md5 = _md5sums_map(files["md5sums"].decode("utf-8", "replace")) if "md5sums" in files else None
-            if "md5sums" in files and md5 is None:
+            if md5 is None and hashed is None:
                 return None
-            conf = []
-            for ln in files.get("conffiles", b"").decode("utf-8", "replace").splitlines():
-                parts = ln.split()
-                if parts and parts[0] != "remove-on-upgrade":
-                    conf.append(parts[-1].lstrip("/"))
-                elif len(parts) > 1:
-                    continue
-            out["conffiles"] = {}
-            if md5 is None or (conf and need_conffiles):
-                hashed = _hash_data(dat[0], fh, dat[1], dat[2], path, None if md5 is None else set(conf))
-                if hashed is None:
-                    if md5 is None:
-                        return None
-                else:
-                    if md5 is None:
-                        md5 = {k: v for k, v in hashed.items() if k not in conf}
-                    out["conffiles"] = {c: hashed[c] for c in conf if c in hashed}
+            if hashed is not None:
+                if md5 is None:
+                    md5 = {k: v for k, v in hashed.items() if k not in conf}
+                out["conffiles"] = {c: hashed[c] for c in conf if c in hashed}
             out["md5sums"] = md5
+            out["md5sums_raw"] = files.get("md5sums")
             out["conffile_names"] = conf
             return out
     except (OSError, EOFError, lzma.LZMAError, tarfile.TarError, ValueError, UnicodeDecodeError):
         return None
 
 
-def _hash_data(name: str, fh, offset: int, size: int, deb_path: str, only: set | None) -> dict | None:
-    """{ruta: md5} de los ficheros regulares de data.tar (o solo de `only`), descomprimiendo en flujo."""
-    proc = None
+def _hash_data(name: str, mem: _Member, only: set | None) -> dict | None:
+    """{ruta: md5} de los ficheros regulares de data.tar (o solo de `only`), de los bytes que ya pasan por el sha256."""
     try:
         if name.endswith(".zst"):
-            try:
-                from compression import zstd  # type: ignore[import-not-found]   # Python 3.14
-                fobj = zstd.ZstdFile(io.BufferedReader(_Window(fh, offset, size)))
-            except ImportError:
-                proc = subprocess.Popen(["dpkg-deb", "--fsys-tarfile", deb_path], stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL)
-                fobj = proc.stdout
+            czstd = _stdlib_zstd()
+            if czstd is not None:
+                fobj = czstd.ZstdFile(io.BufferedReader(mem))
+            else:   # en flujo, con solo la ventana en memoria (arx.zstd)
+                from arx import zstd
+                fobj = zstd.Reader(io.BufferedReader(mem), max_out=MAX_DATA_UNPACKED)
             mode = "r|"
         else:
-            fobj = io.BufferedReader(_Window(fh, offset, size))
+            fobj = io.BufferedReader(mem)
             mode = {"gz": "r|gz", "xz": "r|xz", "tar": "r|", "bz2": "r|bz2"}.get(name.rsplit(".", 1)[-1])
             if mode is None:
                 return None
@@ -552,15 +587,12 @@ def _hash_data(name: str, fh, offset: int, size: int, deb_path: str, only: set |
                     h.update(chunk)
                 out[nm] = h.hexdigest()
         return out
-    except (OSError, EOFError, lzma.LZMAError, tarfile.TarError, ValueError):
+    except (OSError, EOFError, lzma.LZMAError, zlib.error, tarfile.TarError, ValueError):
         return None
-    finally:
-        if proc is not None:
-            try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+    except Exception as e:  # noqa: BLE001 - compression.zstd.ZstdError
+        if type(e).__name__ == "ZstdError":
+            return None
+        raise
 
 
 def deb_filename(pkg: str, version: str, arch: str) -> str:
@@ -635,18 +667,26 @@ def installed_md5sums(pkg: str, arch: str) -> tuple[bytes | None, str | None]:
 
 
 def compare(manifest: dict, installed: bytes | None, conffiles_status: dict | None = None) -> str:
-    """«signed» si el manifiesto instalado es el del .deb; «mismatch» si no. Las rutas del .md5sums instalado tienen
-    que estar todas, con su md5, y no puede faltar ninguna del .deb (salvo conffiles, que dpkg no lista ahí)."""
-    want = manifest.get("md5sums") or {}
-    have = _md5sums_map((installed or b"").decode("utf-8", "replace")) if installed is not None else {}
-    if have is None:
+    """«signed» si el manifiesto instalado es el del .deb; «mismatch» si no. Revisión A2: si el .deb trae md5sums, dpkg lo
+    copia tal cual, así que se compara BYTE A BYTE (ni una línea de más, ni duplicada, ni reordenada); si no lo trae
+    (dpkg lo genera), con el lector estricto. Y los Conffiles del estado, contra los del .deb."""
+    if installed is None:
         return "mismatch"
-    conf = set(manifest.get("conffile_names") or [])
-    for rel, digest in have.items():
-        if want.get(rel) != digest and not (rel in conf and manifest.get("conffiles", {}).get(rel) == digest):
+    raw = manifest.get("md5sums_raw")
+    if raw is not None:
+        if installed != raw:
             return "mismatch"
-    if any(rel not in have for rel in want if rel not in conf):
-        return "mismatch"
+    else:
+        have = parse_md5sums(installed.decode("utf-8", "replace"))
+        want = manifest.get("md5sums") or {}
+        conf = set(manifest.get("conffile_names") or [])
+        if have is None:
+            return "mismatch"
+        for rel, digest in have.items():
+            if want.get(rel) != digest and not (rel in conf and manifest.get("conffiles", {}).get(rel) == digest):
+                return "mismatch"
+        if any(rel not in have for rel in want if rel not in conf):
+            return "mismatch"
     for rel, digest in (conffiles_status or {}).items():
         exp = manifest.get("conffiles", {}).get(rel.lstrip("/"))
         if exp is not None and exp != digest:

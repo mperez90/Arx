@@ -64,7 +64,10 @@ WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se 
 # 0.1.2 · lim-confianza (L3-6): también los equipos de `arx remote` (remote.json): root añadía un equipo «de confianza»
 # a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
 # por ese canal solo vale con la lista que el gate reconoce.
-WATCHED = ("accounts", "config", "mode", "pause", "remote")
+WATCHED = ("accounts", "config", "mode", "pause", "remote", "pkgseal", "pkgseal-keys", "trusttime")
+# Revisión C2 de L3: el sello de los manifiestos de paquete, la copia de las llaves fijadas y la hora de confianza solo
+# los escribe el guardián (que lo anuncia); cualquier otro cambio es un aviso crítico. Nadie con cuenta los cambia.
+SERVICE_ONLY = ("pkgseal", "pkgseal-keys", "trusttime")
 
 
 def settings(cfg: dict | None) -> dict:
@@ -82,6 +85,8 @@ def _watched_path(key: str):
         return config.config_path()
     if key == "remote":
         return config.config_dir() / "remote.json"
+    if key == "pkgseal-keys":
+        return config.state_dir() / "pkgseal-keys.gpg"
     return config.state_dir() / f"{key}.json"
 
 
@@ -100,6 +105,12 @@ def _watch_sig(key: str) -> tuple:
 
 def read_watched(key: str) -> dict | None:
     """Lo que decide de ese fichero, o None si no está (o está vacío): el modo, la pausa o la configuración entera."""
+    if key in SERVICE_ONLY:   # C2: su huella (el sello y las llaves pueden ser grandes; lo que importa es si cambió)
+        try:
+            data = _watched_path(key).read_bytes()
+        except OSError:
+            return None
+        return {"sha256": hashlib.sha256(data).hexdigest()} if data else None
     d = config.read_json(_watched_path(key), {})
     if not isinstance(d, dict) or not d:
         return None
@@ -134,7 +145,10 @@ def _remote_hardens(prev: dict | None, cur: dict | None) -> bool:
 
 
 def _hardens_state(key: str, cur: dict | None) -> bool:
-    """¿Lo que hay ahora solo endurece? Sin fichero no hay pausa ni modo «observar»; «proteger» endurece."""
+    """¿Lo que hay ahora solo endurece? Sin fichero no hay pausa ni modo «observar»; «proteger» endurece. Borrar el sello
+    de los paquetes, sus llaves o la hora de confianza NO endurece nada (C2)."""
+    if key in SERVICE_ONLY:
+        return False
     if cur is None:
         return True
     return key == "mode" and cur.get("mode") in ("protect", "proteger")
@@ -758,8 +772,8 @@ class Keeper:
         self.permits: dict = {}
         self.confirms: dict = {}    # revisión S9: las peticiones de los canales, aquí y no en un fichero de root
         self.started = time.time()
-        self.files: dict = {}        # lo último autenticado de config.json, mode.json y pause.json
-        for key in ("config", "mode", "pause"):
+        self.files: dict = {}        # lo último autenticado de cada fichero vigilado (WATCHED)
+        for key in [k for k in WATCHED if k != "accounts"]:
             try:
                 self.files[key] = read_watched(key)
             except Exception:  # noqa: BLE001
@@ -1611,7 +1625,7 @@ class Keeper:
         # permiso. Un pase de solo código (un canal) no da por buena una pausa, un «observar» ni una configuración:
         # lo que afloja un canal lo hace el guardián tras la confirmación
         need = {"config": ("configure", "maintain"), "mode": ("decide",), "pause": ("maintain",),
-                "remote": ("configure", "accounts")}[key]
+                "remote": ("configure", "accounts"), "pkgseal": (), "pkgseal-keys": (), "trusttime": ()}[key]
         ok = service or bool(g and g["full"] and g["perm"] in need)
         if ok and not service and key == "config":
             # verificación S5/C7: el pase vale para lo que nombra su acción. La firma de «config set lang» no atestigua

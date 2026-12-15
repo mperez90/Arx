@@ -12,6 +12,10 @@ que va por detrás de lo firmado se dice (`clock_behind`).
 
 Lo que no hace: adelantar la hora más de lo que dicen las firmas (una firma «del futuro», más de un día, no cuenta), ni
 fiarse de nada sin firma.
+
+Revisión B2: trusttime.json lo puede borrar root (y con él la marca). La marca también va al registro encadenado
+(`trusttime_mark`, cuando sube más de MARK_LOG_S desde la última anotada) y, al arrancar, vale el máximo de las dos; el
+fichero lo vigila el gate (un cambio que el guardián no anuncia es un aviso crítico).
 """
 from __future__ import annotations
 
@@ -24,21 +28,36 @@ from arx.i18n import tr
 STATE = "trusttime.json"
 FUTURE_MAX_S = 86400          # una hora firmada más adelantada que esto respecto al reloj no se cree (se anota aparte)
 BEHIND_ALERT_S = 6 * 3600     # el reloj del sistema por detrás de lo firmado más que esto: aviso
+MARK_LOG_S = 3600             # la marca va al registro cuando sube al menos esto desde la última anotada
 _lock = threading.Lock()
-_mem: dict = {"t": None, "path": None}
+_mem: dict = {"t": None, "path": None, "logged": 0.0}
 
 
 def _path():
     return config.state_dir() / STATE
 
 
+def _logged_mark() -> float:
+    try:
+        from arx.modules import logchain, response
+        obj = logchain.last_record(response._incidents_path(), "trusttime_mark", 16 * 1024 * 1024)
+    except Exception:  # noqa: BLE001 - sin registro legible, solo el fichero
+        return 0.0
+    t = (obj or {}).get("t")
+    return float(t) if isinstance(t, (int, float)) and t > 0 else 0.0
+
+
 def mark() -> float:
     p = str(_path())
     with _lock:
+        if _mem["t"] is not None and _mem["path"] == p:
+            return _mem["t"]
+    d = config.read_json(_path(), {})
+    filed = float(d.get("t") or 0) if isinstance(d, dict) and isinstance(d.get("t"), (int, float)) else 0.0
+    logged = _logged_mark()
+    with _lock:
         if _mem["t"] is None or _mem["path"] != p:
-            d = config.read_json(_path(), {})
-            _mem["t"] = float(d.get("t") or 0) if isinstance(d, dict) else 0.0
-            _mem["path"] = p
+            _mem.update(t=max(filed, logged), path=p, logged=logged)
         return _mem["t"]
 
 
@@ -54,11 +73,31 @@ def observe(ts: float | None, source: str) -> bool:
         return False
     with _lock:
         _mem["t"] = float(ts)
+        log_it = ts - (_mem.get("logged") or 0.0) >= MARK_LOG_S
+        if log_it:
+            _mem["logged"] = float(ts)
     try:
         config.write_json(_path(), {"t": float(ts), "src": str(source)[:80], "seen_at": local})
+        _announce()
     except OSError:
         pass
+    if log_it:
+        try:
+            from arx.modules import response
+            response.record({"kind": "trusttime_mark", "sev": "info", "t": float(ts), "src": str(source)[:80],
+                             "fp_key": "trusttime_mark",
+                             "detail": tr("trusted time raised by a signed timestamp ({src})", src=str(source)[:80])})
+        except Exception:  # noqa: BLE001 - sin registro, la marca sigue en memoria y en el fichero
+            pass
     return True
+
+
+def _announce() -> None:
+    try:
+        from arx import accounts
+        accounts.announce("trusttime")
+    except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
+        pass
 
 
 def now() -> float:

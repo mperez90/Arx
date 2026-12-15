@@ -52,8 +52,11 @@ class Compaction(unittest.TestCase):
                                now=T0 + i if now is None else now)
 
     def all_rows(self):
-        return [json.loads(x) for f in [*logchain.rotated_files(self.log), self.log]
-                for x in open(f, "rb").read().splitlines()]
+        out = []
+        for f in [*logchain.rotated_files(self.log), self.log]:
+            with open(f, "rb") as fh:
+                out += [json.loads(x) for x in fh.read().splitlines()]
+        return out
 
     def flood(self, n=400, every=37):
         for i in range(n):

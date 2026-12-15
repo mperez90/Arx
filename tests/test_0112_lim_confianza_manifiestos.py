@@ -254,7 +254,7 @@ class AptChain(unittest.TestCase):
         self.assertEqual(res["verified"], 1)
         self.assertEqual(pkgseal.origin("openssh-server"), "signed")
         self.assertEqual(self.r.kinds(), set())
-        self.assertTrue(any(e.get("kind") == "pkg_manifest_sealed" for e in self.r.records))
+        self.assertEqual((pkgseal.last_seal() or {}).get("root"), pkgseal.load()["root"])   # C2: atado al registro
 
     def test_rewritten_md5sums_same_version_is_tamper(self):
         """T1554: sshd cambiado y su línea del .md5sums reescrita; la versión no cambia."""
