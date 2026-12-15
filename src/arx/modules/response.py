@@ -3697,11 +3697,13 @@ def session_origin_of_pid(pid, uid: int | None = None) -> str | None:
     Verificación S-N2/O-N7: solo si el `loginuid` es la cuenta del actor (`uid`). Un servicio que otra persona lanzó
     desde su sesión (tmux, pm2, `sudo -u app …`) hereda su loginuid y su sessionid: si ese servicio se compromete, su
     IP no es el origen de la intrusión. El caso de quien entra con su cuenta y hace `sudo -u <cuenta comprometida>`
-    queda igual: sus procesos llevan SU loginuid, no el de la cuenta, y no se toma su IP."""
-    if not isinstance(pid, int) or pid <= 1:
+    queda igual: sus procesos llevan SU loginuid, no el de la cuenta, y no se toma su IP.
+
+    Verificación final F: sin `uid` (la cuenta del actor no se resolvió) no hay con qué comparar el loginuid: None."""
+    if not isinstance(pid, int) or pid <= 1 or not isinstance(uid, int):
         return None
     sid, luid = _proc_int(pid, "sessionid"), _proc_int(pid, "loginuid")
-    if sid is None or luid is None or 4294967295 in (sid, luid) or (uid is not None and luid != uid):
+    if sid is None or luid is None or 4294967295 in (sid, luid) or luid != uid:
         return None
     for sess in logind_sessions(luid):
         if sess.get("audit") == sid and sess["remote"] and sess["service"] == "sshd" \

@@ -164,10 +164,10 @@ class TheIntrusionTakesTheVerifiedOrigin(Host):
         other = self.process(4310, self.sshd, 0, f"sshd: {ME.pw_name} [priv]", loginuid=ME.pw_uid, sessionid=18)
         self.logind(18, ME.pw_uid, ADMIN_IP, other, audit=18)            # otra persona en la misma cuenta
         bot = self.process(5150, self.fake_sshd, ME.pw_uid, "", loginuid=ME.pw_uid, sessionid=17, ppid=4300)
-        self.assertEqual(response.session_origin_of_pid(bot), BOT_IP)
+        self.assertEqual(response.session_origin_of_pid(bot, ME.pw_uid), BOT_IP)
         loose = self.process(5151, self.fake_sshd, ME.pw_uid, "", loginuid=ME.pw_uid, sessionid=99, ppid=1)
-        self.assertIsNone(response.session_origin_of_pid(loose))          # sin sesión que lo avale, nada
-        self.assertEqual(intrusion._session_origins_of([bot, loose]), [BOT_IP])
+        self.assertIsNone(response.session_origin_of_pid(loose, ME.pw_uid))   # sin sesión que lo avale, nada
+        self.assertEqual(intrusion._session_origins_of([bot, loose], ME.pw_uid), [BOT_IP])
 
     def test_a_service_launched_from_someone_elses_session_does_not_take_their_ip(self):
         """Verificación S-N2/O-N7: tmux, pm2 o `sudo -u app …` desde la sesión de ana: el servicio hereda SU loginuid
@@ -175,9 +175,12 @@ class TheIntrusionTakesTheVerifiedOrigin(Host):
         leader = self.process(4300, self.sshd, 0, f"sshd: {ME.pw_name} [priv]", loginuid=ME.pw_uid, sessionid=17)
         self.logind(17, ME.pw_uid, ADMIN_IP, leader, audit=17)
         app = self.process(5200, self.fake_sshd, 998, "", loginuid=ME.pw_uid, sessionid=17, ppid=4300)
-        self.assertEqual(response.session_origin_of_pid(app), ADMIN_IP)           # sin saber quién es el actor
         self.assertIsNone(response.session_origin_of_pid(app, 998))                # el actor es app: no es su sesión
         self.assertEqual(intrusion._session_origins_of([app], 998), [])
+        # verificación final F: sin saber de qué cuenta es el actor (la cuenta no se resuelve), tampoco
+        self.assertIsNone(response.session_origin_of_pid(app))
+        self.assertEqual(intrusion._session_origins_of([app], None), [])
+        self.assertEqual(response.session_origin_of_pid(app, ME.pw_uid), ADMIN_IP)  # la de ana, para ana sí
 
     def test_without_any_verified_session_no_ip_at_all(self):
         self.assertEqual(intrusion.actor_of(self.login(ADMIN_IP)), (ME.pw_name, []))
