@@ -61,7 +61,10 @@ USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect
 GRANTS_MAX = 64
 PERMIT_TTL_S = 15 * 60
 WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
-WATCHED = ("accounts", "config", "mode", "pause")
+# 0.1.2 · lim-confianza (L3-6): también los equipos de `arx remote` (remote.json): root añadía un equipo «de confianza»
+# a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
+# por ese canal solo vale con la lista que el gate reconoce.
+WATCHED = ("accounts", "config", "mode", "pause", "remote")
 
 
 def settings(cfg: dict | None) -> dict:
@@ -77,6 +80,8 @@ def settings(cfg: dict | None) -> dict:
 def _watched_path(key: str):
     if key == "config":
         return config.config_path()
+    if key == "remote":
+        return config.config_dir() / "remote.json"
     return config.state_dir() / f"{key}.json"
 
 
@@ -102,7 +107,30 @@ def read_watched(key: str) -> dict | None:
         return {"mode": d.get("mode")}
     if key == "pause":
         return {k: d.get(k) for k in ("at", "until", "by", "reason")}
+    if key == "remote":   # L3-6: lo que decide la confianza de un equipo (no su última conexión)
+        devs = d.get("devices") if isinstance(d.get("devices"), dict) else {}
+        return {"devices": {i: {k: v.get(k) for k in ("fp", "key", "trusted", "disabled", "breakglass", "account")}
+                            for i, v in devs.items() if isinstance(v, dict)}}
     return d
+
+
+def _remote_hardens(prev: dict | None, cur: dict | None) -> bool:
+    """L3-6: ¿el cambio en los equipos de `arx remote` solo endurece? Quitar un equipo, desactivarlo o quitarle la
+    confianza, y apagar el rompecristales, sí; añadir uno, cambiar su llave, darle confianza o encender el
+    rompecristales, no (eso lo tiene que anunciar alguien con cuenta)."""
+    if cur is None:
+        return True
+    prev = prev or {"devices": {}}
+    for i, d in (cur.get("devices") or {}).items():
+        old = (prev.get("devices") or {}).get(i)
+        if old is None or d.get("fp") != old.get("fp") or d.get("key") != old.get("key") \
+                or d.get("account") != old.get("account"):
+            return False
+        if (d.get("trusted") and not old.get("trusted")) or (d.get("breakglass") and not old.get("breakglass")):
+            return False
+        if old.get("disabled") and not d.get("disabled"):
+            return False
+    return True
 
 
 def _hardens_state(key: str, cur: dict | None) -> bool:
@@ -556,6 +584,10 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
     out: dict[int, int] = {}
     for unit, role in (("arx.service", bpflsm.ROLE_GUARD), ("arx-gate.service", bpflsm.ROLE_GATE)):
         for dirpath, _dirs, files in os.walk(os.path.join(root, unit)):
+            try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
+                out[os.stat(dirpath).st_ino] = role
+            except OSError:
+                pass
             for name in bpflsm.CG_FILES:
                 if name in files:
                     try:
@@ -1578,7 +1610,8 @@ class Keeper:
         # revisión 0.1.2 (S1): solo un pase COMPLETO (con la clave, y la firma si la cuenta tiene llaves) de su
         # permiso. Un pase de solo código (un canal) no da por buena una pausa, un «observar» ni una configuración:
         # lo que afloja un canal lo hace el guardián tras la confirmación
-        need = {"config": ("configure", "maintain"), "mode": ("decide",), "pause": ("maintain",)}[key]
+        need = {"config": ("configure", "maintain"), "mode": ("decide",), "pause": ("maintain",),
+                "remote": ("configure", "accounts")}[key]
         ok = service or bool(g and g["full"] and g["perm"] in need)
         if ok and not service and key == "config":
             # verificación S5/C7: el pase vale para lo que nombra su acción. La firma de «config set lang» no atestigua
@@ -1693,9 +1726,12 @@ class Keeper:
     def _attest(self, key: str) -> dict:
         """¿Lo que hay en disco es lo que alguien con cuenta dejó? Lo pregunta el guardián antes de obedecer una
         pausa o el modo «observar»."""
-        if key not in ("config", "mode", "pause"):
+        if key not in ("config", "mode", "pause", "remote"):
             return {"ok": False, "why": "file"}
         cur = read_watched(key)
+        if key == "remote":
+            return {"ok": True, "same": cur == self.files.get(key) or _remote_hardens(self.files.get(key), cur),
+                    "accounts": bool(self.accts.get("accounts"))}
         return {"ok": True, "same": cur == self.files.get(key) or (key != "config" and _hardens_state(key, cur)),
                 "accounts": bool(self.accts.get("accounts"))}
 
@@ -1788,6 +1824,9 @@ class Keeper:
                 if not same and key == "config":
                     what = config_suspicious(self.files.get(key), cur)
                     if not what:                      # solo endurece, o es contabilidad: se adopta sin más
+                        self.files[key], same = cur, True
+                elif not same and key == "remote":
+                    if _remote_hardens(self.files.get(key), cur):   # quitar o desconfiar de un equipo solo endurece
                         self.files[key], same = cur, True
                 elif not same and _hardens_state(key, cur):
                     self.files[key], same = cur, True

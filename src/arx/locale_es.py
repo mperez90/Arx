@@ -8703,4 +8703,6 @@ ES = {
         "se está instalando un paquete de Arx {to} que el mantenedor no firmó ({why})",
     "someone tried to install an Arx {to} that the maintainer did not sign, without a permit":
         "alguien intentó instalar un Arx {to} que el mantenedor no firmó, sin permiso",
+    "the list of remote devices was changed without an Arx account (or the gate is not answering): only reading until an account adopts it  sudo arx protect adopt":
+        "la lista de equipos remotos se cambió sin una cuenta de Arx (o el gate no contesta): solo lectura hasta que una cuenta la adopte  sudo arx protect adopt",
 }

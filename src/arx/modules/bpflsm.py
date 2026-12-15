@@ -577,7 +577,10 @@ def self_offsets(btf: BTF) -> dict | None:
            "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
            "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"),
            "s_magic": btf.member("super_block", "s_magic")}
-    return out if all(v is not None for v in out.values()) else None
+    if not all(v is not None for v in out.values()):
+        return None
+    out["mkdir"] = btf.find(BTF.KIND_FUNC, MKDIR_HOOK)   # L3-6: opcional (un núcleo sin él sigue con el repaso de 2 s)
+    return out
 
 
 def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, sigterm_ok: bool = True) -> list:
@@ -702,6 +705,36 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
     ])
 
 
+# 0.1.2 · lim-confianza (L3-6): `inode_mkdir` bajo los cgroups de Arx. Root creaba `arx.service/x` y metía ahí lo que
+# quisiera; el gate lo mataba en su repaso de 2 s (S-N3), pero esos dos segundos el proceso estaba en el árbol de Arx.
+# Ahora el núcleo niega crear un subcgroup dentro de las unidades de Arx a quien no es Arx (con las reglas de pid 1:
+# systemd no crea subcgroups en una unidad sin Delegate=, y si lo hiciera, pid 1 pasa). El directorio de cada unidad va
+# en el mismo mapa que sus ficheros de control (un directorio nunca se abre para escribir: cgfile_program no lo toca).
+MKDIR_HOOK = "bpf_lsm_inode_mkdir"
+
+
+def mkdir_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int) -> bytes:
+    """inode_mkdir(dir, dentry, mode): crear un directorio dentro de un cgroup de Arx (el inodo del padre, en `files`).
+    r8 = inodo del padre (lo que se anota como «destino»), r7 = CG_MARK."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 0),                       # dir (el inodo del padre)
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_dw(3, 3, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ld_map_fd(1, files_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),                      # el rol de la unidad dueña del directorio
+        mov_imm(7, CG_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False),
+    ])
+
+
 def kill_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int) -> bytes:
     harmless = [("jeq_imm", 7, s, "allow") for s in HARMLESS_SIGNALS]
     return assemble([mov_reg(6, 1), ldx_dw(7, 6, 16), *harmless, *_target(off, protect_fd),
@@ -741,6 +774,16 @@ class SelfGuard:
                 fd, _log = prog_load(prog(*args), self.off[hook], name)
                 self.fds.append(fd)
                 self.fds.append(attach(fd))
+            self.mkdir_guarded = False
+            if self.off.get("mkdir") is not None:
+                try:   # L3-6: si este núcleo no lo admite, sigue lo demás (y el repaso de 2 s del gate)
+                    fd, _log = prog_load(mkdir_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                       self.files_fd), self.off["mkdir"], b"arx_self_mkdir")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.mkdir_guarded = True
+                except BpfError:
+                    self.mkdir_guarded = False
         except BaseException:
             self.close()
             raise

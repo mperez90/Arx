@@ -31,6 +31,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
+import os
 import re
 import secrets
 import time
@@ -259,8 +261,60 @@ def _ident(name: str) -> str:
     return name + "|" + hashlib.sha256(_secret_of(name).encode()).hexdigest()[:16]
 
 
+# 0.1.2 · lim-confianza (L3-6): sin gate y con el disco lleno, la CLI (un proceso corto) no podía apuntar el uso de un
+# código y lo rechazaba: el administrador se quedaba sin poder autenticar justo cuando hace falta liberar sitio. El uso
+# se apunta además en /run/arx (tmpfs: no depende del disco lleno; root solo, 0600), que comparten todos los procesos
+# hasta el reinicio; entonces los códigos de este rato ya caducaron (una ventana TOTP son 30 s). Lo que impide repetir
+# un código sigue fallando cerrado si tampoco se puede apuntar allí.
+RUN_USED_MAX = 256
+
+
+def _run_used_path() -> str | None:
+    d = config.run_dir()
+    return str(d / "auth-used.json") if d else None
+
+
+def _run_used(name: str) -> int:
+    path = _run_used_path()
+    if not path:
+        return -1
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return int((d if isinstance(d, dict) else {}).get(_ident(name), -1))
+    except (OSError, ValueError, TypeError):
+        return -1
+
+
+def _run_spend(name: str, counter: int) -> bool:
+    """Apunta en /run/arx que ese contador de esa cuenta ya se usó. True si quedó apuntado."""
+    path = _run_used_path()
+    if not path:
+        return False
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            d = d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            d = {}
+        key = _ident(name)
+        d[key] = max(int(d.get(key, -1)), int(counter))
+        while len(d) > RUN_USED_MAX:
+            d.pop(next(iter(d)))
+        tmp = path + f".{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, path)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _mem_used(name: str) -> int:
-    return int(_MEM["counters"].get(_ident(name), -1))
+    return max(int(_MEM["counters"].get(_ident(name), -1)), _run_used(name))
 
 
 def _mem_spend(name: str, counter: int) -> None:
@@ -410,7 +464,9 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
     if failed:
         _tell(name, channel, notes)
         return tr("wrong or already used code")
-    if not saved:     # el uso del código no quedó apuntado: otro proceso podría aceptarlo otra vez. Falla cerrado
+    if not saved and not _run_spend(name, counter):
+        # el uso del código no quedó apuntado ni en el disco ni en /run (L3-6): otro proceso podría aceptarlo otra vez.
+        # Falla cerrado
         return UNSAVED_TEXT()
     return None
 
@@ -1265,7 +1321,8 @@ _ATTESTED: dict = {}
 
 def _file_digest(key: str) -> str:
     try:
-        path = config.config_path() if key == "config" else config.state_dir() / f"{key}.json"
+        path = config.config_path() if key == "config" else (config.config_dir() / "remote.json" if key == "remote"
+                                                              else config.state_dir() / f"{key}.json")
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         return ""

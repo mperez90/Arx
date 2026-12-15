@@ -83,6 +83,11 @@ def load() -> dict:
 
 def _save(d: dict) -> None:
     config.write_json(_registry_path(), d)
+    try:   # 0.1.2 · lim-confianza (L3-6): el gate adopta el cambio si quien lo hace tiene un pase que lo permite
+        from arx import accounts
+        accounts.announce("remote")
+    except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
+        pass
 
 
 def parse_key(line: str) -> dict:
@@ -475,6 +480,12 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
             action, why = "deny", tr("this device belongs to no active account (arx remote add … --account)")
         elif perm_for(level, name, argv) not in accounts.perms_of(a):
             action, why = "deny", tr("the account {a} has no «{p}» permission", a=acct, p=perm_for(level, name, argv))
+        elif level in (OPERATE, SENSITIVE) and not accounts.attested("remote"):
+            # 0.1.2 · lim-confianza (L3-6): la lista de equipos (remote.json) no es la que dejó alguien con cuenta (root la
+            # escribió a mano, o el gate calla): por este canal solo se lee
+            action, why = "deny", tr("the list of remote devices was changed without an Arx account (or the gate is "
+                                     "not answering): only reading until an account adopts it  sudo arx protect adopt")
+            _record("remote_unattested", "crit", why, device=did, origin=origin)
         else:
             action, why = decide(dev, level, name, where)
     else:

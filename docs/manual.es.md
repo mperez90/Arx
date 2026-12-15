@@ -231,6 +231,16 @@ acuerdo con la que trae el paquete, y vacía la caché de llaves de dnf del repo
 no son los de tu versión. `apt purge arx` y `dnf remove arx` quitan estos ficheros si llevan la cabecera del instalador
 (la misma que los del sitio).
 
+**Los paquetes de tu sistema, comprobados contra lo que firmó tu distribución** (desde 0.1.2). Arx ya no se fía solo de
+las listas de sumas de dpkg ni de la base de rpm (root las reescribe): comprueba cada paquete contra la cadena firmada
+de la distribución (InRelease → Packages → el `.deb`; en rpm, la firma de la cabecera instalada) con las llaves de los
+repositorios que fijó al instalarse, y sella el resultado. Una lista de sumas cambiada sin transacción de paquetes, o un
+paquete que no es lo que la distribución firmó para su versión, es un aviso crítico; una llave nueva en los llaveros de
+apt (o importada a mano en rpm) que no trajo ningún paquete verificado, y las fuentes que aceptan paquetes sin firma, se
+avisan. Para verificar lo instalado antes de Arx puede bajar sus `.deb` de tu espejo (hasta 256 MiB al día).
+`arx doctor` → `packages`. Si está dada de alta la llave del mantenedor, Arx solo instala sobre sí una versión que él
+firmó con su llave de hardware (si no, hace falta el permiso de una cuenta, como para volver atrás).
+
 **Un `arx.repo` de antes de 0.1.2** (el del sitio, que toma la llave del sitio: `gpgkey=https://…`)
 sigue fiándose de la llave que sirva el sitio, y no pasa a la llave nueva de forma fiable: en nuestras pruebas dnf se
 saltó el repositorio de Arx sin decir nada en Fedora y Amazon Linux, y reescribir el fichero durante una actualización
@@ -2867,6 +2877,23 @@ línea que se va con ellos, su SHA-256 y la huella de la última; el testigo lo 
 lo que el servidor dice que borró no es lo que recibió. Un fichero con el mismo patrón de nombre que no escribió Arx
 (una copia tuya) no se verifica como parte del registro y nunca se borra: Arx te lo dice una vez
 (`log_foreign_file`).
+
+**Sello público y ancla externa** (desde 0.1.2). La cadena tiene además un sello público: una llave que avanza con cada
+hora que tuvo incidentes firma su cierre y se borra. Con la pública con la que empezó el registro, cualquiera comprueba
+todo lo certificado sin ningún secreto, también un testigo emparejado meses después (al emparejar comprueba la historia
+de antes). Arx envía esa pública, y un punto de control cada 6 horas (solo resúmenes), al relevo de la red de Arx desde
+el primer minuto (`log.public_anchor`, encendido por defecto; `arx doctor` → `log_anchor`):
+
+```bash
+sudo arx log anchor --public                 # ID:LLAVE: se puede compartir; guárdala también fuera
+sudo arx log verify --public <ID:LLAVE>      # todo lo certificado desde la primera línea
+```
+
+**Los ficheros viejos se compactan antes de borrar nada** (desde 0.1.2). Más allá de los 12 apartados más nuevos, cada
+uno conserva sus incidentes graves (alto, crítico) y lo del propio registro, y quita lo demás; una línea sellada
+`log_compacted` lo dice, con el SHA-256 del original y del resultado, y `arx log verify` comprueba los dos. Solo cuando lo
+compactado pasa de `log_keep_compact_mb` (256) se borra lo más viejo, como antes (0 = borrar ficheros enteros, como
+antes de 0.1.2).
 
 **Lo que el registro del servidor puede probar y lo que no.** En el servidor, `arx log verify` prueba que las líneas
 que aún tiene están encadenadas, en orden y selladas; con un ancla guardada fuera del servidor prueba además que nadie

@@ -225,6 +225,16 @@ signed the installed package. The signing key has one subkey per year, all publi
 EL10 and Amazon Linux never learns a new subkey or a revocation of a key it imported, so the Arx service (when it is
 installed and running: `sudo arx service install`) brings the key in the rpm database in line with the one the package
 carries, and empties dnf's key cache for Arx's repository, every 6 hours; `arx doctor` (the `repo_keys` line) says when the keyring or the key is not the one of your version.
+
+**Your system's packages, checked against what your distribution signed** (since 0.1.2). Arx no longer trusts dpkg's
+checksum lists or rpm's database on their own (root can rewrite them): it verifies each package against the
+distribution's signed chain (InRelease → Packages → the `.deb`; for rpm, the signature over the installed header) with
+the repository keys it pinned when it was installed, and seals the result. A checksum list changed without a package
+transaction, or a package that is not what the distribution signed for its version, is a critical alert; a new key in
+apt's keyrings (or imported into rpm by hand) that no verified package brought, and sources that accept unsigned
+packages, are reported. To verify packages installed before Arx it may download their `.deb` from your mirror (up to
+256 MiB a day). `arx doctor` → `packages`. If the maintainer's release key is enrolled, Arx only installs over itself a
+version the maintainer signed with his hardware key (otherwise it needs an account's permit, like going back).
 `apt purge arx` and `dnf remove arx` remove these files when they carry the installer's header (the same header as
 the ones on the site).
 
@@ -2828,6 +2838,22 @@ line numbers that goes with them, their SHA-256 and the hash of the last one; th
 copy and alerts (critical) if what the server says it removed is not what it received. A file with the same name
 pattern that Arx did not write (a copy of yours) is not verified as part of the log and is never removed: Arx tells
 you once (`log_foreign_file`).
+
+**Public seal and external anchor** (since 0.1.2). The chain also has a public seal: a key that moves forward with every
+hour that had incidents signs that hour's close and is erased. With the public key the log started with, anyone checks
+everything certified, without a secret, also a witness paired months later (it checks the history before pairing when
+it pairs). Arx sends that public key, and a checkpoint every 6 hours (hashes only), to the Arx network relay from the
+first minute (`log.public_anchor`, on by default; `arx doctor` → `log_anchor`):
+
+```bash
+sudo arx log anchor --public                 # ID:KEY: safe to share; keep it off the server too
+sudo arx log verify --public <ID:KEY>        # everything certified since the first line
+```
+
+**Old files are compacted before anything is removed** (since 0.1.2). Beyond the 12 newest set-aside files, each one
+keeps its serious incidents (high, critical) and the log's own records, and drops the rest; a sealed `log_compacted`
+line says so, with the SHA-256 of the original and of the result, and `arx log verify` checks both. Only when the
+compacted files pass `log_keep_compact_mb` (256) is the oldest removed, as above (0 = remove whole files, as before).
 
 **What the log on the server can prove, and what it cannot.** On the server, `arx log verify` proves that the lines it
 still has are chained, in order, and sealed; with an anchor kept off the server it also proves that nobody rewrote
