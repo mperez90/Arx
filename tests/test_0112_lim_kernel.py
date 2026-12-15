@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx.modules import bpflsm as b  # noqa: E402
 from arx.modules import ctrescape, kguard, kshield, procid, response, safepath, selfprotect  # noqa: E402
 
+PID = 3999902   # un pid de evento que no es el de la prueba (should_stop nunca para al propio proceso)
 # desplazamientos de mentira (el ensamblador no los mira; el verificador sí, en la prueba de root)
 OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000, "tgid": 1200, "comm": 1800,
        "cred_uid": 4, "cred_euid": 20, "cred_suid": 12, "cred_fsuid": 32, "cred_gid": 12, "cred_egid": 28,
@@ -119,7 +120,9 @@ class Programs(unittest.TestCase):
         self.assertTrue({kguard.DEC_KSTOP, kguard.SIGSTOP} <= movs)
         value = bytearray(104)
         struct.pack_into("<Q", value, kguard.O_DEC, kguard.DEC_KSTOP | kguard.CLS_NONADMIN << 8)
-        ev = kguard.decode(struct.pack("<Q", kguard.KIND["setgroups"] << 32 | 77), bytes(value))
+        # un pid que no puede ser el de la prueba (should_stop nunca para al propio proceso: en un contenedor de la CI
+        # la prueba puede tener un pid pequeño, el 77 de antes salió en Fedora)
+        ev = kguard.decode(struct.pack("<Q", kguard.KIND["setgroups"] << 32 | 3999901), bytes(value))
         self.assertEqual((ev["hook"], ev["denied"], ev.get("kstopped")), ("setgroups", False, True))
         self.assertTrue(kguard.should_stop(ev))
         with mock.patch.object(kguard, "sensitive_gids", return_value=[0, 6]):
@@ -157,7 +160,7 @@ class Decode(unittest.TestCase):
         value = bytearray(104)
         struct.pack_into("<QQQ", value, kguard.O_A, a, bb, dec | cls << 8)
         value[kguard.O_COMM2:kguard.O_COMM2 + 13] = b"memfd:payload"
-        return {**kguard.decode(struct.pack("<Q", kind << 32 | 4242), bytes(value)), "action": "kcover"}
+        return {**kguard.decode(struct.pack("<Q", kind << 32 | PID), bytes(value)), "action": "kcover"}
 
     def test_names_of_the_dynamic_kinds(self):
         for name, kind in kshield.KIND.items():
@@ -189,20 +192,20 @@ class Decode(unittest.TestCase):
             self.assertEqual(kguard.findings([self.ev(kshield.KIND["memdev"])]), [])
 
     def test_a_runtime_that_reexecutes_itself_is_low_and_never_stopped(self):
-        ev = {**self.ev(kshield.KIND["memexec"]), "pid": 4242, "self_clone": "ab" * 32}
+        ev = {**self.ev(kshield.KIND["memexec"]), "pid": PID, "self_clone": "ab" * 32}
         self.assertFalse(kguard.should_stop(ev))
         with mock.patch.object(kshield, "_own", return_value=False):
             f = kguard.findings([ev])[0]
         self.assertEqual((f["kind"], f["sev"]), ("fileless_exec", "low"))
 
     def test_a_forged_credential_on_sshd_is_refused_but_not_stopped(self):
-        ev = {**self.ev(kshield.KIND["credforge"], cls=kguard.CLS_SERVICE), "pid": 4242}
+        ev = {**self.ev(kshield.KIND["credforge"], cls=kguard.CLS_SERVICE), "pid": PID}
         with mock.patch.object(kshield, "protected_daemon", return_value=True):
             self.assertFalse(kguard.should_stop(ev))
         with mock.patch.object(kshield, "protected_daemon", return_value=False):
             self.assertTrue(kguard.should_stop(ev))
-        self.assertTrue(kguard.should_stop({**self.ev(kshield.KIND["memexec"]), "pid": 4242}))
-        self.assertFalse(kguard.should_stop({**self.ev(kshield.KIND["suidmap"], cls=kguard.CLS_ADMIN), "pid": 4242}))
+        self.assertTrue(kguard.should_stop({**self.ev(kshield.KIND["memexec"]), "pid": PID}))
+        self.assertFalse(kguard.should_stop({**self.ev(kshield.KIND["suidmap"], cls=kguard.CLS_ADMIN), "pid": PID}))
 
     def test_policy(self):
         st = kguard.settings({})
