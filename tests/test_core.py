@@ -1569,10 +1569,14 @@ class ReverseShellSensorTests(unittest.TestCase):
 
     def setUp(self):
         _isolate()
-        from arx.modules import recon, sensors
+        from arx.modules import execwatch, recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips",
                               lambda: {"127.0.0.1", "::1", "10.0.0.9"})
+        p.start()
+        self.addCleanup(p.stop)
+        # el dueño (4242) es inventado: su nacimiento no se lee del /proc del host, donde ese número puede estar vivo
+        p = mock.patch.object(execwatch, "_stat", lambda pid: None)
         p.start()
         self.addCleanup(p.stop)
 
@@ -1853,6 +1857,12 @@ class RevShellActuatorTests(unittest.TestCase):
         self._patch(response.recon, "collect_connections", lambda: [])
         self._patch(response.os, "kill", lambda pid, sig: self.kills.append((pid, sig)))
         self._patch(response.os, "readlink", lambda p: "/bin/bash")  # exe estable (anti-reuso)
+        # el 4242 de estas pruebas es inventado, pero en el host que las corre puede estar vivo: su nacimiento y su cuenta
+        # reales se colaban en el revert (en la CI, «births: {4242: 14952}»). Sin /proc legible para él, salvo donde una
+        # prueba diga otra cosa
+        from arx.modules import procsig
+        self._patch(procsig, "birth_of", lambda pid: None)
+        self._patch(response, "_proc_uid", lambda pid: None)
         # 0.1.2: pasarelas y resolutores son intocables; los del runner de la CI (su DNS puede ser 10.0.0.2) no cuentan
         host_network(self, own=("127.0.0.1", "::1", "10.0.0.9"))
 
@@ -2553,7 +2563,10 @@ class Tier2ExecutorGapTests(unittest.TestCase):
     def test_a_process_that_came_back_is_killed_and_its_file_kept_as_evidence(self):
         exe = self._file()
         killed = []
+        # el 4242 corre ESE fichero (lo que mira la evidencia), no lo que tenga ese número en el host de la prueba: un
+        # proceso real con otro programa dejaba el fichero en su sitio (la copia sale de /proc/<pid>/exe)
         with mock.patch.object(self.r, "_pids_for_exe", lambda e, births=None: [4242]), \
+             mock.patch.object(self.r, "_running_exe", lambda pid, birth: os.stat(exe) if pid == 4242 else None), \
              mock.patch.object(self.r.os, "kill", lambda pid, sig: killed.append((pid, sig))):
             out = self.r._execute_tier2(self._exe(exe))
         self.assertEqual(killed, [(4242, self.r.signal.SIGKILL)])
