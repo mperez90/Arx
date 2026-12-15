@@ -15,7 +15,7 @@ os.environ["ARX_LANG"] = "es"
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
-from arx.modules import landlock  # noqa: E402
+from arx.modules import auditnl, landlock  # noqa: E402
 
 W = landlock.WRITE_RIGHTS
 
@@ -105,6 +105,23 @@ class Trial(unittest.TestCase):
         self.assertIn({"op": "connect", "port": 4444}, got)
         self.assertFalse([d for d in got if d.get("path") in ("/etc/selinux-only", "/bin/sh")])
 
+    def test_landlock_own_records_without_any_syscall_record(self):
+        # Fedora («-a task,never»): ningún SYSCALL; con ABI 7+ queda lo que registra Landlock en el dominio del lanzador
+        recs = [_rec("1424", 9, 'domain=15a2ce60d status=allocated mode=enforcing pid=3503 uid=0 '
+                                'exe="/usr/bin/python3.14" comm="python3"'),
+                _rec("1423", 10, 'domain=15a2ce60d blockers=fs.write_file path="/var/log/nginx-lr/error.log" '
+                                 'dev="vda2" ino=6194'),
+                _rec("1423", 11, 'domain=15a2ce60d blockers=net.connect_tcp daddr=127.0.0.1 dest=8080'),
+                _rec("1423", 12, 'domain=99 blockers=fs.write_file path="/srv/other"')]   # otro dominio: no
+        got = landlock.trial_denials(recs, 0, machine="aarch64", exes={"/usr/bin/python3.14"})
+        self.assertEqual(got, [{"op": "write", "path": "/var/log/nginx-lr/error.log", "create": False,
+                                "landlock": True}, {"op": "connect", "port": 8080, "landlock": True}])
+        old = {"paths": []}
+        new = {"paths": [["/var/log/nginx-lr", int(W)]]}
+        legit, rest = landlock.heal_plan(got, old, new, "/usr/bin/nginx", dac=lambda d: False,
+                                         package_of=lambda p: None)
+        self.assertEqual([d.get("path") for d in legit], ["/var/log/nginx-lr/error.log"])   # sin mirar el DAC
+
     def test_only_what_root_or_the_package_declares_widens_it(self):
         old = {"paths": [["/var/log/nginx", int(W)]], "connect": [443], "bind": [80]}
         new = {"paths": [["/var/log/nginx", int(W)], ["/var/log/nginx-new", int(W)]], "connect": [443], "bind": [80]}
@@ -173,6 +190,31 @@ class Trial(unittest.TestCase):
                                         package_of=lambda p: None, rebuild=lambda u: (dict(old), ""))
         self.assertEqual((f["kind"], f["sev"]), ("landlock_suspect", "high"))
         self.assertIn("/srv/loot/x", f["detail"])
+
+
+class AuditNetlink(unittest.TestCase):
+    """Sin auditd: la regla y el multicast de la auditoría del núcleo, por netlink."""
+
+    def test_the_rule_is_what_auditctl_would_send(self):
+        import struct
+        data = auditnl.rule_data(33, "arx-lltrial", machine="aarch64")
+        self.assertEqual(len(data), 12 + 4 * 64 * 4 + 4 + len("arx-lltrial"))
+        flags, action, count = struct.unpack_from("=III", data, 0)
+        self.assertEqual((flags, action, count), (auditnl.AUDIT_FILTER_EXIT, auditnl.AUDIT_ALWAYS, 4))
+        mask = struct.unpack_from("=64I", data, 12)
+        self.assertTrue(all(m == 0xFFFFFFFF for m in mask))                       # -S all
+        fields = struct.unpack_from("=4I", data, 12 + 256)
+        values = struct.unpack_from("=4I", data, 12 + 512)
+        self.assertEqual(fields, (auditnl.AUDIT_ARCH, auditnl.AUDIT_EXIT, auditnl.AUDIT_UID, auditnl.AUDIT_FILTERKEY))
+        self.assertEqual(values, (0xC00000B7, 0xFFFFFFF3, 33, len("arx-lltrial")))  # exit=-EACCES
+        self.assertTrue(data.endswith(b"arx-lltrial"))
+
+    def test_a_multicast_record_becomes_what_the_trial_reads(self):
+        import struct
+        body = b"audit(1797310531.793:2028): arch=c00000b7 syscall=56 success=no exit=-13 pid=7 ppid=1"
+        msg = struct.pack("=IHHII", 16 + len(body), 1300, 0, 0, 0) + body
+        self.assertEqual(auditnl.parse_stream(msg), [("1300", "2028", "arch=c00000b7 syscall=56 success=no "
+                                                                         "exit=-13 pid=7 ppid=1")])
 
 
 if __name__ == "__main__":

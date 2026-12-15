@@ -1401,6 +1401,7 @@ def trial_denials(records, main_pid, machine: str | None = None, exes=()) -> lis
         if not path.startswith("/") and e.get("cwd"):
             path = os.path.normpath(os.path.join(e["cwd"], path))
         out.append({"op": op, "path": path, "create": target.get("nametype") in ("CREATE", "DELETE")})
+    out += _landlock_records(records, exes)
     seen, uniq = set(), []
     for d in out:
         k = (d["op"], d.get("path"), d.get("port"))
@@ -1408,6 +1409,40 @@ def trial_denials(records, main_pid, machine: str | None = None, exes=()) -> lis
             seen.add(k)
             uniq.append(d)
     return uniq[:64]
+
+
+_BLOCKER_OP = (("fs.execute", "exec"), ("fs.read_file", "read"), ("fs.read_dir", "read"), ("net.bind", "bind"),
+               ("net.connect", "connect"), ("fs.", "write"))
+
+
+def _landlock_records(records, exes=()) -> list[dict]:
+    """Con ABI 7+, lo que registra el PROPIO Landlock (LANDLOCK_ACCESS, 1423) en los dominios que creó el lanzador de
+    la unidad (LANDLOCK_DOMAIN «allocated», 1424, con el programa del lanzador o el de la unidad). Sirve también donde no
+    hay registros de llamadas (Fedora trae «-a task,never»: ningún SYSCALL), y es la negación de Landlock en persona:
+    no hace falta comprobar el permiso normal. Lo legitimado se sigue exigiendo igual."""
+    ours, access = set(), []
+    for t, _serial, body in records:
+        kv = {k: v.strip('"') for k, v in _REC.findall(body)}
+        if t in _DOMAIN_TYPES and kv.get("status") == "allocated" and kv.get("exe") in set(exes):
+            ours.add(kv.get("domain"))
+        elif t in _ACCESS_TYPES:
+            access.append(kv)
+    out = []
+    for kv in access:
+        if kv.get("domain") not in ours:
+            continue
+        blocker = kv.get("blockers", "").split(",")[0]
+        op = next((o for prefix, o in _BLOCKER_OP if blocker.startswith(prefix)), None)
+        if op in ("bind", "connect"):
+            try:
+                out.append({"op": op, "port": int(kv.get("dest") or kv.get("src") or 0) or None, "landlock": True})
+            except ValueError:
+                continue
+        elif op and kv.get("path", "").startswith("/"):
+            out.append({"op": op, "path": kv["path"], "create": blocker in ("fs.make_reg", "fs.make_dir",
+                                                                             "fs.remove_file", "fs.remove_dir"),
+                        "landlock": True})
+    return out
 
 
 def dac_allows(path: str, op: str, uid: int, gid: int, groups=()) -> bool | None:
@@ -1468,7 +1503,7 @@ def heal_plan(denials: list[dict], old: dict, new: dict | None, main_exe: str, d
     """(lo legitimado que Landlock negó, lo demás que Landlock negó). `dac(d) -> bool|None`."""
     legit, rest = [], []
     for d in denials:
-        if d["op"] not in ("bind", "connect"):
+        if d["op"] not in ("bind", "connect") and not d.get("landlock"):
             if dac is not None and dac(d) is not True:
                 continue   # lo niega el permiso normal (o no se sabe): no es de Landlock
         if _covers(old, d):
@@ -1520,7 +1555,25 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
     except KeyError:
         return None
     rule = ["-F", "arch=b64", "-S", "all", "-F", "exit=-EACCES", "-F", f"uid={uid}", "-k", TRIAL_KEY]
-    if records is None and not _auditctl(["-a", "always,exit", *rule], run):
+    # 0.1.2 · lim-red (L2-4): la auditoría del núcleo por netlink (auditnl), sin auditd: la regla, encender la
+    # auditoría si estaba apagada (y dejarla como estaba) y leer el multicast que también lee journald. auditctl y sus
+    # ficheros quedan como otra vía, no como requisito
+    from arx.modules import auditnl
+    via_nl = records is None and run is None and auditnl.available()
+    was, data, reader = None, None, None
+    if via_nl:
+        st0 = auditnl.status() or {}
+        was = st0.get("enabled")
+        data = auditnl.rule_data(uid, TRIAL_KEY)
+        if not was:
+            auditnl.set_enabled(1)
+        if not auditnl.rule(True, data):
+            if not was:
+                auditnl.set_enabled(0)
+            via_nl = False
+        else:
+            reader = auditnl.Reader(TRIAL_KEY).__enter__()
+    if not via_nl and records is None and not _auditctl(["-a", "always,exit", *rule], run):
         return None
     from arx.modules import noexec
     start = time.time()
@@ -1534,14 +1587,32 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
                     break
             wait(0.5)
     finally:
-        if records is None:
+        if via_nl:
+            reader.__exit__(None, None, None)
+            auditnl.rule(False, data)
+            if not was:
+                auditnl.set_enabled(0)
+        elif records is None:
             _auditctl(["-d", "always,exit", *rule], run)
     st = _show(unit, ("ActiveState", "SubState", "ExecMainPID"))
     if st.get("ActiveState") == "active" and st.get("SubState") == "running":
         return []   # arrancó: no era Landlock (o algo pasajero)
-    recs = records if records is not None else [r for r in audit_records(start - 1, time.time() + 1)]
-    exes = {os.path.realpath(x) for x in (_orig_exe(unit), sys.executable) if x}
+    if via_nl:
+        recs = list(reader.records)
+    else:
+        recs = records if records is not None else [r for r in audit_records(start - 1, time.time() + 1)]
+    exes = {os.path.realpath(x) for x in (_orig_exe(unit), sys.executable, _launcher_python(unit)) if x}
     return trial_denials(recs, st.get("ExecMainPID"), exes=exes)
+
+
+def _launcher_python(unit: str) -> str:
+    """El python con que el drop-in de Arx arranca el lanzador de esta unidad."""
+    try:
+        with open(os.path.join(dropin_dir(unit), DROPIN), encoding="utf-8") as f:
+            m = re.search(r"^ExecStart=[-+!:]*(\S+) -I ", f.read(), re.M)
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
 
 
 def _orig_exe(unit: str) -> str:
@@ -1637,9 +1708,10 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
         landlock = (not mark.get("proven") and not mark.get("listened") and exited and quick and
                     landlock_evidence([show.get("ExecMainPID") or show.get("MainPID")], wall_start - 2,
                                       wall_start + max(ran, 0) + 5, abi, records=journal))
-        if not landlock and abi < 7 and exited and quick and not mark.get("proven") and not mark.get("listened") \
+        if not landlock and exited and quick and not mark.get("proven") and not mark.get("listened") \
                 and mark.get("trial") != inv:
-            # 0.1.2 · lim-red (L2-4): sin la auditoría de Landlock, el arranque de prueba controlado por Arx
+            # 0.1.2 · lim-red (L2-4): sin la auditoría de Landlock (ABI < 7, o con ella pero la auditoría del núcleo
+            # apagada: entonces no hay registros), el arranque de prueba controlado por Arx, que la enciende un momento
             mark["trial"] = inv
             dirty = True
             healed = _quiet_trial(unit, show)
