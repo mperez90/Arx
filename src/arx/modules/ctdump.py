@@ -133,7 +133,7 @@ def parse_netlink(data: bytes) -> tuple[list[dict], bool]:
     return out, done
 
 
-def _dump_netlink(timeout: float = 5.0) -> list[dict] | None:
+def _dump_netlink(timeout: float = 5.0, limit: int = MAX_FLOWS) -> list[dict] | None:
     try:
         s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER)
     except (OSError, AttributeError):
@@ -146,7 +146,7 @@ def _dump_netlink(timeout: float = 5.0) -> list[dict] | None:
             msg = struct.pack("=IHHII", 20, (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET,
                               NLM_F_REQUEST | NLM_F_DUMP, fam, 0) + struct.pack("=BBH", fam, 0, 0)
             s.send(msg)
-            while len(out) < MAX_FLOWS:
+            while len(out) < limit:
                 data = s.recv(1 << 16)
                 if not data:
                     break
@@ -158,23 +158,24 @@ def _dump_netlink(timeout: float = 5.0) -> list[dict] | None:
         return out or None
     finally:
         s.close()
-    return out[:MAX_FLOWS]
+    return out[:limit]
 
 
-def flows(proc: str = PROC) -> list[dict]:
-    """Todos los flujos de conntrack (acotado). [] si no se puede leer (sin root, sin conntrack)."""
+def flows(proc: str = PROC, limit: int = MAX_FLOWS) -> list[dict]:
+    """Todos los flujos de conntrack (acotado a `limit`). [] si no se puede leer (sin root, sin conntrack)."""
     out: list[dict] = []
+    limit = max(1, min(int(limit), MAX_FLOWS))
     try:
         with open(proc, encoding="ascii", errors="replace") as f:
             for line in f:
                 fl = parse_proc_line(line)
                 if fl:
                     out.append(fl)
-                    if len(out) >= MAX_FLOWS:
+                    if len(out) >= limit:
                         break
         return out
     except OSError:
         pass
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         return []
-    return _dump_netlink() or []
+    return (_dump_netlink(limit=limit) or [])[:limit]

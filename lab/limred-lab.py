@@ -198,22 +198,59 @@ def _peer_connects(port: int) -> bool:
     return r.stdout.strip() == "OK"
 
 
+def _udp_server(port: int) -> subprocess.Popen:
+    code = ("import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+            f"s.bind(('10.77.0.1',{port}))\n"
+            "while True:\n d,a=s.recvfrom(64);s.sendto(b'hola',a)\n")
+    p = subprocess.Popen([sys.executable, "-c", code])
+    time.sleep(0.4)
+    return p
+
+
+def _peer_udp(port: int) -> bool:
+    code = ("import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(2)\n"
+            f"s.sendto(b'x',('10.77.0.1',{port}))\nprint('OK' if s.recv(8)==b'hola' else 'NO')\n")
+    r = subprocess.run(["ip", "netns", "exec", "lrpeer", sys.executable, "-c", code], capture_output=True, text=True,
+                       timeout=15)
+    return r.stdout.strip() == "OK"
+
+
 def part_scanpass() -> None:
     from arx.modules import response
-    print("── scanpass (L2-9)")
+    print("── scanpass (L2-9, revisión #11)")
     sh("nft delete table inet arx")
+    sh("nft delete table ip limrednat")
     netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
-    servers = [_host_server(8080), _host_server(2222)]
+    netns_pair("lrctr", "lrv2", "lrv3", "10.78.0.1", "10.78.0.2")   # un «contenedor» con un puerto publicado (DNAT)
+    sh("ip netns exec lrctr ip route add default via 10.78.0.1")
+    sh("ip netns exec lrpeer ip route add default via 10.77.0.1")
+    fwd_old = sh("sysctl -n net.ipv4.ip_forward").stdout.strip() or "0"
+    sh("sysctl -qw net.ipv4.ip_forward=1")
+    sh("nft add table ip limrednat")
+    sh("nft 'add chain ip limrednat pre { type nat hook prerouting priority -100; }'")
+    sh("nft add rule ip limrednat pre ip daddr 10.77.0.1 tcp dport 8088 dnat to 10.78.0.2:80")
+    servers = [_host_server(8080), _host_server(2222), _udp_server(5353), _udp_server(5354)]
     peer_srv = serve_in("lrpeer", "10.77.0.2", 8443)
+    ctr_srv = serve_in("lrctr", "10.78.0.2", 80)
     try:
-        check("el set de escaneo se monta (con pub_ports)", response._nft_setup_scan())
-        check("los puertos públicos llegan al núcleo", response.sync_public_ports({"public_ports": [8080]}))
+        check("el set de escaneo se monta (con pub_ports y pub_udp)", response._nft_setup_scan())
+        check("los puertos públicos llegan al núcleo",
+              response.sync_public_ports({"public_ports": [8080, 8088, 5353]}))
         r = response._nft_put("scan_block4", "10.77.0.2", 60)
         check("la IP del «escáner» entra en el set", r.returncode == 0, r.stderr)
         check("desde esa IP, lo nuevo hacia un puerto público (8080) pasa: el visitante real sigue entrando",
               _peer_connects(8080))
         check("desde esa IP, lo nuevo hacia un puerto no público (2222) se corta", not _peer_connects(2222))
         check("las respuestas a lo que inicia el host hacia esa IP pasan", try_connect("10.77.0.2", 8443))
+        check("un puerto publicado por DNAT (8088 → contenedor:80) pasa por su puerto original",
+              _peer_connects(8088))
+        check("un servicio UDP público (5353) contesta a esa IP", _peer_udp(5353))
+        check("un UDP no público (5354) se corta", not _peer_udp(5354))
+        sh("nft flush set inet arx scan_block4")
+        flows = [f for f in __import__("arx.modules.ctdump", fromlist=["x"]).flows()
+                 if f.get("dport") == 8088 and f.get("assured")]
+        check("conntrack ve el DNAT asegurado (la respuesta sale del contenedor)",
+              bool(flows) and flows[0].get("rsrc") == "10.78.0.2", str(flows[:1]))
         # migración: las reglas de antes (sin pub_ports) se cambian por las nuevas, por su handle
         sh("nft delete table inet arx")
         response._nft_setup()
@@ -227,16 +264,25 @@ def part_scanpass() -> None:
                                 "l4proto", "!=", "tcp", "ct", "state", "new", "drop"])
         response._struct_cache.clear() if hasattr(response, "_struct_cache") and \
             isinstance(response._struct_cache, dict) else None
+        response._public[8080] = {net: time.time() for net in ("8.8.8.0/24", "9.9.9.0/24", "1.1.1.0/24")}
         response._nft_setup_scan()
         listing = sh("nft list table inet arx").stdout
         old = [ln for ln in listing.splitlines() if "@scan_block" in ln and "tcp flags" in ln]
         check("las reglas de escaneo de antes se cambian (4, todas con pub_ports, sin duplicados)",
-              len(old) == 4 and all("@pub_ports" in ln for ln in old), "\n".join(old))
+              len(old) == 4 and all("@pub_ports" in ln and "original proto-dst" in ln for ln in old), "\n".join(old))
+        udp = [ln for ln in listing.splitlines() if "@scan_block" in ln and "@pub_udp" in ln]
+        check("y las de UDP aparte (4, con pub_udp)", len(udp) == 4, "\n".join(udp))
+        check("el set nuevo recibe los puertos al momento, sin esperar al barrido",
+              "8080" in sh("nft list set inet arx pub_ports").stdout, sh("nft list set inet arx pub_ports").stdout)
+        response._public.pop(8080, None)
     finally:
-        for p in servers + [peer_srv]:
+        for p in servers + [peer_srv, ctr_srv]:
             p.kill()
-        sh("ip netns del lrpeer")
-        sh("ip link del lrv0")
+        sh(f"sysctl -qw net.ipv4.ip_forward={fwd_old}")
+        sh("nft delete table ip limrednat")
+        for ns, link in (("lrpeer", "lrv0"), ("lrctr", "lrv2")):
+            sh(f"ip netns del {ns}")
+            sh(f"ip link del {link}")
         sh("nft delete table inet arx")
 
 

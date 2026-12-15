@@ -573,9 +573,10 @@ by step for someone who has never used Telegram.
   SYN packets (completed connections seen in at least two different sweeps, ten minutes or more apart: a load
   balancer, a proxy, a health check; one handshake is not enough), or from a network you list with
   `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, is only reported. New connections to the
-  host's public ports (those many networks complete connections to, found by themselves, or the ones you list with
-  `sudo arx config set public_ports 80,443`) are never cut by a scan: a real visitor whose address someone forged
-  keeps reaching the site. What only has SYN evidence is never sent out: not to AbuseIPDB, not to CrowdSec, not in
+  host's public ports, TCP and UDP (those many networks complete connections to, found by themselves, also the ones
+  Docker publishes and the UDP services that answer the Internet; or the ones you list with
+  `sudo arx config set public_ports 80,443`, valid for both) are never cut by a scan: a real visitor whose address
+  someone forged keeps reaching the site. What only has SYN evidence is never sent out: not to AbuseIPDB, not to CrowdSec, not in
   `arx forensics --indicators`.
 - **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-accounts).
 

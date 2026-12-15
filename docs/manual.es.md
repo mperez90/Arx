@@ -582,9 +582,10 @@ quien nunca ha usado Telegram.
   dos barridos distintos, con diez minutos o más entre ellas: un balanceador, un proxy, un healthcheck; un handshake
   suelto no basta), o desde una red que pongas con
   `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, solo se avisa. Las conexiones nuevas a los
-  puertos públicos del host (los que alcanzan con conexiones completas muchas redes, que se descubren solos, o los que
-  pongas con `sudo arx config set public_ports 80,443`) nunca las corta un escaneo: un visitante real cuya dirección
-  alguien falsificó sigue entrando en la web. Lo que solo tiene SYN como prueba nunca sale del servidor: ni a
+  puertos públicos del host, TCP y UDP (los que alcanzan con conexiones completas muchas redes, que se descubren
+  solos, también los que publica Docker y los servicios UDP que contestan a Internet; o los que pongas con
+  `sudo arx config set public_ports 80,443`, que valen para los dos) nunca las corta un escaneo: un visitante real
+  cuya dirección alguien falsificó sigue entrando en la web. Lo que solo tiene SYN como prueba nunca sale del servidor: ni a
   AbuseIPDB, ni a CrowdSec, ni en `arx forensics --indicators`.
 - **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-las-cuentas).
 

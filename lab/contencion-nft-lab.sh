@@ -97,7 +97,7 @@ echo "dirección de enlace local del «atacante»: ${NS_LL:-(ninguna)}"
 
 python3 "$HELPER" setup || { echo "no se pudo montar la tabla de Arx"; exit 1; }
 check "las reglas del set de escaneo están en input y forward, con SYN y ct state new" \
-  bash -c 'nft list chain inet arx input | grep -q "ip saddr @scan_block4 tcp dport != @pub_ports tcp flags & (syn | ack) == syn ct state new drop" &&
+  bash -c 'nft list chain inet arx input | grep -qE "ip saddr @scan_block4 .*ct original proto-dst != @pub_ports tcp flags & \(syn \| ack\) == syn ct state new drop" &&
            nft list chain inet arx forward | grep -q "@scan_block4"'
 
 python3 "$HELPER" serve-host &

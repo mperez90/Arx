@@ -1597,6 +1597,13 @@ def _long_peer(e: dict) -> bool:
 # que no es público. Por redes (/24, /48) y no por direcciones: mil IP de una misma red no lo hacen público.
 PUBLIC_MIN_NETS, PUBLIC_KEEP_S, PUBLIC_PORTS_MAX, PUBLIC_NETS_MAX = 3, 7 * 24 * 3600, 128, 64
 _public: dict[int, dict[str, float]] = {}   # puerto → {red: última vez}
+# revisión #11: los puertos UDP públicos (un DNS, WireGuard, QUIC), aparte: un SYN falsificado con la IP de un par de
+# WireGuard cortaba su UDP. Y los puertos que publica Docker llegan con DNAT: en FORWARD `tcp dport` es ya el del
+# contenedor; las reglas miran `ct original proto-dst` y lo público se aprende también de conntrack (flujos asegurados
+# con DNAT o hacia un puerto UDP en escucha), cada PUBLIC_CT_EVERY_S y acotado
+_public_udp: dict[int, dict[str, float]] = {}
+PUBLIC_CT_EVERY_S, PUBLIC_CT_MAX = 600, 50000
+_public_ct = {"at": 0.0}
 
 
 def _public_net(ip) -> str | None:
@@ -1609,23 +1616,51 @@ def _public_net(ip) -> str | None:
     return str(ipaddress.ip_network(f"{c}/{24 if a.version == 4 else 48}", strict=False))
 
 
-def _note_public(port: int, ip, now: float) -> None:
+def _note_public(port: int, ip, now: float, udp: bool = False) -> None:
     net = _public_net(ip)
     if net is None or not isinstance(port, int) or not 0 < port < 65536:
         return
-    nets = _public.get(port)
+    memory = _public_udp if udp else _public
+    nets = memory.get(port)
     if nets is None:
-        if len(_public) >= PUBLIC_PORTS_MAX:
+        if len(memory) >= PUBLIC_PORTS_MAX:
             return
-        nets = _public[port] = {}
+        nets = memory[port] = {}
     if net in nets or len(nets) < PUBLIC_NETS_MAX:
         nets[net] = now
 
 
-def public_ports(cfg: dict | None = None, now: float | None = None) -> list[int]:
-    """Los puertos públicos: los configurados (`public_ports`) y los que recibieron conexiones completadas desde al
-    menos PUBLIC_MIN_NETS redes de Internet en la última semana."""
+def note_public_conntrack(now: float | None = None, flows=None, udp_listening=None) -> int:
+    """Lo público que solo conntrack ve: un puerto publicado por Docker (DNAT: la respuesta sale de otra dirección
+    que el destino original) con flujos ASEGURADOS (un SYN o un UDP falsificados no aseguran nada: hace falta la
+    respuesta y otro paquete de vuelta), y los puertos UDP en escucha que contestan a Internet."""
+    from arx.modules import ctdump
     now = time.time() if now is None else now
+    if flows is None:
+        if now - _public_ct["at"] < PUBLIC_CT_EVERY_S:
+            return 0
+        _public_ct["at"] = now
+        flows = ctdump.flows(limit=PUBLIC_CT_MAX)
+    if udp_listening is None:
+        try:
+            udp_listening = {int(str(p.get("local") or "").rsplit(":", 1)[-1]) for p in recon.collect_ports()
+                             if str(p.get("proto") or "").startswith("udp")
+                             and str(p.get("local") or "").rsplit(":", 1)[-1].isdigit()}
+        except Exception:  # noqa: BLE001
+            udp_listening = set()
+    n = 0
+    for f in flows or ():
+        if not f.get("assured") or f.get("proto") not in ("tcp", "udp"):
+            continue
+        dnat = f.get("rsrc") and f.get("rsrc") != f.get("dst")
+        udp = f["proto"] == "udp"
+        if dnat or (udp and f.get("dport") in udp_listening):
+            _note_public(f.get("dport"), f.get("src"), now, udp=udp)
+            n += 1
+    return n
+
+
+def _configured_ports(cfg: dict | None) -> set:
     out = set()
     for p in ((cfg or {}).get("public_ports") or [])[:256] if isinstance((cfg or {}).get("public_ports"), list) else []:
         try:
@@ -1634,7 +1669,16 @@ def public_ports(cfg: dict | None = None, now: float | None = None) -> list[int]
             continue
         if 0 < p < 65536:
             out.add(p)
-    for port, nets in list(_public.items()):
+    return out
+
+
+def public_ports(cfg: dict | None = None, now: float | None = None, udp: bool = False) -> list[int]:
+    """Los puertos públicos (TCP o, `udp`, UDP): los configurados (`public_ports`, valen para los dos) y los que
+    recibieron conexiones completadas (o flujos asegurados) desde al menos PUBLIC_MIN_NETS redes de Internet en la
+    última semana."""
+    now = time.time() if now is None else now
+    out = _configured_ports(cfg)
+    for port, nets in list((_public_udp if udp else _public).items()):
         if sum(1 for t in nets.values() if now - float(t) <= PUBLIC_KEEP_S) >= PUBLIC_MIN_NETS:
             out.add(port)
     return sorted(out)
@@ -1644,9 +1688,9 @@ _public_synced = {"ports": None, "epoch": None}
 
 
 def sync_public_ports(cfg: dict | None = None) -> bool:
-    """Lleva `public_ports` al set del núcleo (solo si cambió o la tabla se recreó). Solo donde ya existe el set de
-    escaneo: no crea nada en un host que nunca frenó un escaneo."""
-    ports = public_ports(cfg)
+    """Lleva `public_ports` a los sets del núcleo (pub_ports, pub_udp; solo si cambió o la tabla se recreó). Solo
+    donde ya existe el set de escaneo: no crea nada en un host que nunca frenó un escaneo."""
+    ports = (public_ports(cfg), public_ports(cfg, udp=True))
     if _public_synced["ports"] == ports and _public_synced["epoch"] == _tracking["epoch"]:
         return _public_synced.get("ok", True)
     listing = _table_listing()
@@ -1655,8 +1699,12 @@ def sync_public_ports(cfg: dict | None = None) -> bool:
         # o el set de escaneo, que pone `ports` a None al crearse); en reposo, ningún proceso de más por barrido
         _public_synced.update(ports=ports, epoch=_tracking["epoch"], ok=False)
         return False
-    script = "flush set inet arx pub_ports\n" + \
-        (f"add element inet arx pub_ports {{ {', '.join(str(p) for p in ports)} }}\n" if ports else "")
+    script = ""
+    for name, got in zip(("pub_ports", "pub_udp"), ports):
+        if f"set {name} " not in listing:
+            continue
+        script += f"flush set inet arx {name}\n" + \
+            (f"add element inet arx {name} {{ {', '.join(str(p) for p in got)} }}\n" if got else "")
     try:
         r = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
@@ -1689,6 +1737,10 @@ def note_inbound_peers(now: float | None = None) -> int:
             e["last"], e["sweeps"] = now, int(e.get("sweeps") or 0) + 1   # una vista por barrido
             _inbound[key] = e
             n += 1
+    try:
+        note_public_conntrack(now)   # revisión #11: lo publicado por Docker y lo UDP
+    except Exception:  # noqa: BLE001
+        pass
     for key in [k for k, e in _inbound.items() if now - float(e.get("last") or 0) > INBOUND_KEEP_S]:
         _inbound.pop(key, None)
     if len(_inbound) > INBOUND_MAX:
@@ -7069,13 +7121,15 @@ def _nft_setup_scan() -> bool:
                   "}"],
                  ["nft", "add", "set", "inet", "arx", "scan_block6", "{", "type", "ipv6_addr;", "flags", "timeout;",
                   "}"]]
-    if "set pub_ports " not in listing:   # 0.1.2 · lim-red (L2-9): lo nuevo hacia lo público pasa
-        cmds.append(["nft", "add", "set", "inet", "arx", "pub_ports", "{", "type", "inet_service;", "}"])
-        _public_synced.update(ports=None)
+    for name in ("pub_ports", "pub_udp"):   # 0.1.2 · lim-red (L2-9, revisión #11): lo nuevo hacia lo público pasa
+        if f"set {name} " not in listing:
+            cmds.append(["nft", "add", "set", "inet", "arx", name, "{", "type", "inet_service;", "}"])
+            _public_synced.update(ports=None)
     for chain in ("input", "forward"):
         text = _nft_chain(listing, chain)
-        if "@scan_block4" in text and "@pub_ports" not in text:
-            # las reglas de antes (sin el paso a lo público), fuera por su handle
+        if "@scan_block4" in text and "@pub_udp" not in text:
+            # las reglas de antes (sin el paso a lo público, o con `tcp dport`, que tras el DNAT de Docker ya es el
+            # puerto del contenedor), fuera por su handle
             try:
                 handled = subprocess.run(["nft", "-a", "-t", "list", "chain", "inet", "arx", chain],
                                          capture_output=True, text=True, timeout=15).stdout or ""
@@ -7088,12 +7142,21 @@ def _nft_setup_scan() -> bool:
             text = ""
         if "@scan_block4" not in text:
             for fam, sset in (("ip", "scan_block4"), ("ip6", "scan_block6")):
-                cmds += [["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "tcp", "dport", "!=",
-                          "@pub_ports", "tcp", "flags", "&", "(", "syn", "|", "ack", ")", "==", "syn", "ct", "state",
-                          "new", "drop"],
+                cmds += [["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta", "l4proto",
+                          "tcp", "ct", "original", "proto-dst", "!=", "@pub_ports", "tcp", "flags", "&", "(", "syn", "|",
+                          "ack", ")", "==", "syn", "ct", "state", "new", "drop"],
                          ["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta", "l4proto",
-                          "!=", "tcp", "ct", "state", "new", "drop"]]
-    return _run_nft_cmds(cmds)
+                          "udp", "ct", "original", "proto-dst", "!=", "@pub_udp", "ct", "state", "new", "drop"],
+                         ["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta", "l4proto",
+                          "!=", "{", "tcp,", "udp", "}", "ct", "state", "new", "drop"]]
+    if not _run_nft_cmds(cmds):
+        return False
+    if cmds:   # revisión #11: los puertos públicos en el set ya, no en el barrido siguiente (el set nace vacío)
+        try:
+            sync_public_ports(config.load_config())
+        except Exception:  # noqa: BLE001 - sin los puertos, el corte sigue siendo solo de lo nuevo
+            pass
+    return True
 
 
 def _scan_block(finding: dict, ip: str, fam: int, ttl_min: int) -> tuple[str, dict | None]:
