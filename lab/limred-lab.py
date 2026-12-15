@@ -311,6 +311,12 @@ def part_flows() -> None:
         check("tcpi_bytes_acked cuenta lo que salió", acked and acked[-1] >= 900, str(acked))
         check("con root, el núcleo da la marca del socket (INET_DIAG_MARK)", seen and seen[0]["mark"] == 0,
               str(seen[:1]))
+        out_only = flowwatch.dump_tcp(outbound_only=True) or []
+        everything = flowwatch.dump_tcp() or []
+        check("el filtro del núcleo (puerto local efímero) deja la salida y quita lo de entrada",
+              any(x["dst"] == "10.77.0.2" for x in out_only) and
+              all(flowwatch._ephemeral()[0] <= x["sport"] <= flowwatch._ephemeral()[1] for x in out_only) and
+              len(out_only) <= len(everything), f"{len(out_only)} de {len(everything)}")
         # el set de QUIC carga en este núcleo y cuenta paquetes UDP/443 de salida
         response._nft_setup()
         check("las reglas de QUIC cargan", netcover._nft_text(flowwatch.rules_text(netcover._present() or "")))

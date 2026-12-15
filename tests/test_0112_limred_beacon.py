@@ -215,6 +215,16 @@ class PersistentFlows(unittest.TestCase):
                                       owner=lambda f: ("session:bob", "session of bob", "bob", None))
         self.assertEqual(found, [])
 
+    def test_only_outbound_sockets_are_dumped_by_a_kernel_filter(self):
+        # S_GE efímero bajo y S_LE alto; «no» salta más allá del final (rechazo), como inet_diag_bc_run
+        bc = flowwatch.bytecode(32768, 60999)
+        self.assertEqual(struct.unpack("=BBH BBH BBH BBH", bc),
+                         (flowwatch.INET_DIAG_BC_S_GE, 8, 20, 0, 0, 32768, flowwatch.INET_DIAG_BC_S_LE, 8, 12, 0, 0,
+                          60999))
+        req = flowwatch._request(socket.AF_INET, (32768, 60999))
+        self.assertEqual(struct.unpack_from("=I", req, 0)[0], len(req))
+        self.assertTrue(req.endswith(bc))
+
     def test_quic_rules_and_flows(self):
         text = flowwatch.rules_text("")
         self.assertIn("udp dport 443 ct direction original", text)

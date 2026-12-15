@@ -49,9 +49,34 @@ _state = {"samples": 0, "analyzed": 0.0, "errors": 0, "told": {}}
 
 
 # ── tcp_info por sock_diag ───────────────────────────────────────────────────
-def _request(family: int) -> bytes:
+INET_DIAG_REQ_BYTECODE, INET_DIAG_BC_S_GE, INET_DIAG_BC_S_LE = 1, 2, 3
+
+
+def _ephemeral(path: str = "/proc/sys/net/ipv4/ip_local_port_range") -> tuple[int, int]:
+    try:
+        with open(path, encoding="ascii") as f:
+            lo, hi = (int(x) for x in f.read().split()[:2])
+        if 0 < lo <= hi < 65536:
+            return lo, hi
+    except (OSError, ValueError):
+        pass
+    return 32768, 60999
+
+
+def bytecode(lo: int, hi: int) -> bytes:
+    """El filtro del núcleo: solo los sockets cuyo puerto LOCAL es efímero (lo que inicia este host). En un servidor web
+    con cien mil clientes conectados, sin esto se volcarían todos cada minuto; con él, solo sus conexiones de salida.
+    inet_diag_bc_run: «yes» salta a la siguiente prueba; «no» salta más allá del final (rechazo)."""
+    return struct.pack("=BBH", INET_DIAG_BC_S_GE, 8, 16 + 4) + struct.pack("=BBH", 0, 0, lo) + \
+        struct.pack("=BBH", INET_DIAG_BC_S_LE, 8, 8 + 4) + struct.pack("=BBH", 0, 0, hi)
+
+
+def _request(family: int, ports: tuple[int, int] | None = None) -> bytes:
     req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 1 << (INET_DIAG_INFO - 1), 0, 1 << TCP_ESTABLISHED) + \
         b"\0" * 48
+    if ports:
+        bc = bytecode(*ports)
+        req += struct.pack("=HH", 4 + len(bc), INET_DIAG_REQ_BYTECODE) + bc
     return struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req
 
 
@@ -109,8 +134,9 @@ def parse_dump(data: bytes) -> tuple[list[dict], bool]:
     return out, done
 
 
-def dump_tcp(timeout: float = 3.0) -> list[dict] | None:
-    """Los sockets TCP establecidos del espacio de red de este proceso, con su tcp_info. None si no se puede."""
+def dump_tcp(timeout: float = 3.0, outbound_only: bool = False) -> list[dict] | None:
+    """Los sockets TCP establecidos del espacio de red de este proceso, con su tcp_info. None si no se puede.
+    `outbound_only`: solo los de puerto local efímero (filtro en el núcleo)."""
     try:
         s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
     except (OSError, AttributeError):
@@ -118,8 +144,9 @@ def dump_tcp(timeout: float = 3.0) -> list[dict] | None:
     out: list[dict] = []
     try:
         s.settimeout(timeout)
+        ports = _ephemeral() if outbound_only else None
         for fam in (socket.AF_INET, socket.AF_INET6):
-            s.send(_request(fam))
+            s.send(_request(fam, ports))
             while True:
                 data = s.recv(1 << 17)
                 if not data:
@@ -332,7 +359,7 @@ def read_quic() -> list[tuple[int, str, int, int]]:
 
 def sample(now: float | None = None) -> int:
     """Un muestreo completo (lo llama el hilo de la cobertura de red cada minuto)."""
-    socks = dump_tcp()
+    socks = dump_tcp(outbound_only=True)   # lo de entrada (los clientes de la web) ni se vuelca
     quic = []
     try:
         quic = read_quic()
