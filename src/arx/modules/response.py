@@ -245,6 +245,35 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "unexpected_exec": (1, tr("isolate that process: no network, and suspended if there are signs of harm"), True,
                         tr("a program its service never started: the service keeps running")),
     "self_unlocked": (0, tr("log"), True, tr("you opened Arx's self-protection with your word")),
+    # 0.1.2 · cobertura-kernel (anexo 06: H1, H5, H7, H8, H11, T1554)
+    "uid_elevation": (1, tr("freeze the process that became root, what it launched and its scope, and cut its network "
+                            "(it does not expire: you decide)"), True,
+                      tr("becoming root with no reason the system gives is an exploit; freezing keeps it intact")),
+    "gid_elevation": (1, tr("freeze the process that took the group, what it launched and its scope, and cut its "
+                            "network (it does not expire: you decide)"), True,
+                      tr("taking shadow, disk or docker without newgrp or a set-gid program is an exploit")),
+    "memory_access": (1, tr("suspend the process that opened the memory (ended instead, if it left its victim "
+                            "stopped)"), True,
+                      tr("suspending stops the reading at once; a stopped sshd would lock everyone out")),
+    "agent_hijack": (1, tr("suspend the process that used another person's SSH agent"), True,
+                     tr("suspending stops it from signing with keys that are not its own")),
+    "disk_wipe": (1, tr("freeze the process that opened a mounted disk for writing and cut its network"), True,
+                  tr("every second it runs is more of the filesystem gone")),
+    "data_destruction": (1, tr("freeze the process that is destroying files, what it launched and its scope"), True,
+                         tr("every second it runs is more data lost; freezing keeps it intact for you to decide")),
+    "service_stop": (0, tr("log and alert"), True,
+                     tr("stopping services can be maintenance: the alert says from where; what follows decides")),
+    "timestomp": (0, tr("log and alert"), True, tr("a forged date proves nothing alone; it adds to the story")),
+    "hidden_mount": (0, tr("log and alert"), True,
+                     tr("unmount it after keeping the evidence (umount <mount point>); a mount that hides processes "
+                        "means someone with root is hiding something")),
+    "system_binary_modified": (0, tr("log and alert"), True,
+                               tr("reinstall the package from your distribution and treat the server as compromised: "
+                                  "Arx does not replace system binaries on its own")),
+    "bpf_load": (0, tr("log and alert (the kernel already refused it if it came from a session without "
+                       "administration)"), True, tr("what the program does (its helpers) is checked at once")),
+    "io_uring_use": (0, tr("log and alert"), True,
+                     tr("a database or a program of yours may use io_uring: if it is yours, arx accept")),
     # C1: una vulnerabilidad conocida. Con el arreglo ya en tu repositorio, actualizar (con tu palabra: cambia un
     # paquete del sistema); si no, saberlo
     "vuln_known": (0, tr("log and alert (no installable fix yet)"), True,
@@ -1275,7 +1304,8 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
 # de daño no se reanuda solo: queda retenido hasta que una persona decida (`arx undo` lo suelta; `arx authorize`, lo
 # termina y guarda su programa). Un proceso parado no gasta nada, y mientras exista, el `pgrep` de su persistencia lo
 # da por vivo y no lanza otro.
-_HOLD_KINDS = {"fileless_exec", "cryptominer", "ptrace_attach", "reverse_shell", "attack_tool"}
+_HOLD_KINDS = {"fileless_exec", "cryptominer", "ptrace_attach", "reverse_shell", "attack_tool",
+               "memory_access", "agent_hijack"}   # 0.1.2 · cobertura-kernel
 _STRONG_HARM = ("static analysis flagged it", "its file was deleted while it runs",
                 "started by a network service (webshell pattern)", "comes from a session the baseline does not know")
 # Lo que es daño SIN mirar lo normal de este servidor (rc7, minuto cero): «una sesión que la base no conoce» depende de
@@ -1284,6 +1314,10 @@ _UNIVERSAL_HARM = _STRONG_HARM[:3]
 # Lo que se contiene solo aunque Arx no tenga `--enforce` (doctrina de rc7, decisión de Mauricio: «en casos de
 # vulneración confirmada debe actuar sin aprobación humana»): no depende de lo aprendido y no deja dudas. Lo anómalo
 # (un puerto, un ejecutable o un destino nuevos sin daño) sigue esperando a `--enforce`.
+# 0.1.2 · cobertura-kernel (revisión 0.1.2, anexo 06): lo que se contiene, solo cuando es crítico (lo alto es una
+# sesión de administración o algo que espera a tu palabra)
+KERNEL_COVER_CONTAIN = frozenset({"uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe",
+                                  "data_destruction"})
 UNEQUIVOCAL_KINDS = frozenset({"auth_bruteforce", "port_scan", "credential_guessed", "flood", "intel_ip",
                                "webshell_file", "ransomware", "c2_contact", "rootkit_process"})
 
@@ -1297,6 +1331,8 @@ def unequivocal(finding: dict) -> bool:
         return True
     if kind in ("reverse_shell", "fileless_exec", "attack_tool"):
         return sev in ("high", "crit")
+    if kind in KERNEL_COVER_CONTAIN:   # 0.1.2 · cobertura-kernel: crítico es sin justificación posible (escalada sin
+        return sev == "crit"           # razón, la memoria de sshd, el agente de otro, un disco montado, un borrado masivo)
     if kind == "cryptominer":
         return not t.get("heuristic")   # por su nombre o su línea de órdenes; la CPU sola es una sospecha
     if kind in ("executables", "processes", "unexpected_exec"):
@@ -8041,6 +8077,14 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         return status, revert
     if kind == "ransomware":   # W6: congelado y sin red; el vigía ya lo congeló si podía (target.stopped)
         return _contain_process(target, {**finding, "harm": True})
+    if kind in KERNEL_COVER_CONTAIN:   # 0.1.2 · cobertura-kernel: solo lo crítico; lo alto es aviso
+        if finding.get("sev") != "crit":
+            return tr("an administrator's session or something that needs your word: alert only"), None
+        if kind == "memory_access" or (kind == "agent_hijack" and not isinstance(target.get("start"), int)):
+            return _suspend_tracer(target, finding)
+        if not isinstance(target.get("pid"), int):
+            return tr("no process to contain: alert only"), None
+        return _contain_process(target, {**finding, "harm": True})
     if kind == "exfiltration":   # W4: su salida, limitada en el kernel durante una hora
         from arx.modules import exfil
         status, revert = exfil.limit(str(target.get("cgroup") or ""))
@@ -8054,6 +8098,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
     if kind == "ptrace_attach":
         if finding.get("sev") in ("info", "low"):
             return tr("debugging in a login session: logged only"), None
+        if target.get("service_packaged"):   # 0.1.2 (O10): EDR, KernelCare, CRIU: aviso, sin suspender
+            return tr("a packaged service reading another process's memory: alert only"), None
         return _suspend_tracer(target, finding)
     if kind == "container_drift":
         return _contain_container_drift(target, finding)

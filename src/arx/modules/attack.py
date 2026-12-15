@@ -29,6 +29,7 @@ LEGACY = {"T1685": "T1562.001", "T1686": "T1562.004", "T1685.004": "T1562.012", 
 
 NAMES = {
     "T1003": "OS Credential Dumping",
+    "T1003.007": "OS Credential Dumping: Proc Filesystem",
     "T1003.008": "OS Credential Dumping: /etc/passwd and /etc/shadow",
     "T1005": "Data from Local System",
     "T1014": "Rootkit",
@@ -41,6 +42,7 @@ NAMES = {
     "T1053.003": "Scheduled Task/Job: Cron",
     "T1055.008": "Process Injection: Ptrace System Calls",
     "T1059": "Command and Scripting Interpreter",
+    "T1070.006": "Indicator Removal: Timestomp",
     "T1059.004": "Command and Scripting Interpreter: Unix Shell",
     "T1059.006": "Command and Scripting Interpreter: Python",
     "T1068": "Exploitation for Privilege Escalation",
@@ -56,7 +58,9 @@ NAMES = {
     "T1195.002": "Supply Chain Compromise: Compromise Software Supply Chain",
     "T1205": "Traffic Signaling",
     "T1219": "Remote Access Tools",
+    "T1485": "Data Destruction",
     "T1486": "Data Encrypted for Impact",
+    "T1489": "Service Stop",
     "T1496": "Resource Hijacking",
     "T1505.003": "Server Software Component: Web Shell",
     "T1543.002": "Create or Modify System Process: Systemd Service",
@@ -68,9 +72,13 @@ NAMES = {
     "T1548.001": "Abuse Elevation Control Mechanism: Setuid and Setgid",
     "T1548.003": "Abuse Elevation Control Mechanism: Sudo and Sudo Caching",
     "T1552": "Unsecured Credentials",
+    "T1554": "Compromise Host Software Binary",
     "T1556": "Modify Authentication Process",
     "T1556.003": "Modify Authentication Process: Pluggable Authentication Modules",
+    "T1561": "Disk Wipe",
+    "T1563.001": "Remote Service Session Hijacking: SSH Hijacking",
     "T1564": "Hide Artifacts",
+    "T1564.013": "Hide Artifacts: Bind Mounts",
     "T1565.001": "Data Manipulation: Stored Data Manipulation",
     "T1572": "Protocol Tunneling",
     "T1574.006": "Hijack Execution Flow: Dynamic Linker Hijacking",
@@ -94,7 +102,6 @@ NAMES = {
     "T1546.018": "Event Triggered Execution: Python Startup Hooks",
     "T1552.005": "Unsecured Credentials: Cloud Instance Metadata API",
     "T1542": "Pre-OS Boot",
-    "T1564.013": "Hide Artifacts: Bind Mounts",
     "T1595.003": "Active Scanning: Wordlist Scanning",
     "T1611": "Escape to Host",
     "T1613": "Container and Resource Discovery",
@@ -149,6 +156,16 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "container_drift": ("T1105",),
     "untrusted_update": ("T1195.002",),
     "services": ("T1543.002",),
+    # 0.1.2 · cobertura-kernel (anexo 06)
+    "uid_elevation": ("T1068",),
+    "gid_elevation": ("T1068",),
+    "memory_access": ("T1003.007",),
+    "agent_hijack": ("T1563.001",),
+    "disk_wipe": ("T1561",),
+    "data_destruction": ("T1485",),
+    "service_stop": ("T1489",),
+    "timestomp": ("T1070.006",),
+    "system_binary_modified": ("T1554",),
     # 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2…H12)
     "imds_access": ("T1552.005",),
     "imds_v1": ("T1552.005",),
@@ -237,6 +254,14 @@ BY_PATH: tuple[tuple[re.Pattern, tuple[str, ...]], ...] = (
 
 def technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
     """Las técnicas que el hallazgo demuestra (puede no haber ninguna)."""
+    out = _technique_ids(kind, target)
+    # 0.1.2 (H8): un fichero nuevo con fechas falsificadas (statx: modificado antes de existir) demuestra además eso
+    if isinstance(target, dict) and target.get("timestomp") and "T1070.006" not in out:
+        out = [*out, "T1070.006"]
+    return out
+
+
+def _technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
     if kind == "auditd":
         paths = (target or {}).get("paths") if isinstance(target, dict) else None
         out: list[str] = []
@@ -256,6 +281,13 @@ def technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
     if kind == "integrity":
         group = (target or {}).get("file") if isinstance(target, dict) else None
         return list(BY_GROUP.get(group or "", ()))
+    if kind == "uid_elevation" and isinstance(target, dict):
+        # 0.1.2: con una capacidad abusada (setuid desde quien tenía CAP_SETUID) es T1548; el sudo -R de
+        # CVE-2025-32463, además T1548.003; lo demás (un fallo del kernel, credenciales escritas), T1068
+        via = target.get("via")
+        return ["T1068", "T1548.003"] if via == "sudo-chroot" else ["T1548"] if via == "kernel" else ["T1068"]
+    if kind == "hidden_mount" and isinstance(target, dict):   # 0.1.2: montar sobre /proc/<pid>; hidepid, ocultar
+        return ["T1564.013"] if target.get("root") is not None else ["T1564"]
     if kind == "log_tamper" and isinstance(target, dict) and target.get("what") == "storage":
         return ["T1685"]   # el diario solo en memoria: debilitar el registro, no borrarlo
     if kind == "attack_tool":   # por la categoría de la herramienta (ttp.CATEGORIES), nunca por lo que diga el hallazgo
