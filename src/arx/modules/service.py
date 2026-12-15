@@ -125,7 +125,9 @@ ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux -/sys/module/module/parameters/si
 ReadWritePaths=-/proc/sys/net/ipv4/tcp_syncookies
 RestrictSUIDSGID=true
 LockPersonality=true
-# Revisión B3 (L3): sin volcados de memoria (las llaves del registro y del sello público viven en ella)
+# Revisión B3 (L3): sin volcados de memoria (las llaves del registro y del sello público viven en ella). Sin
+# PR_SET_DUMPABLE 0: dejaba /proc/<pid>/exe de Arx solo para quien tiene CAP_SYS_PTRACE y, en un contenedor, la CLI ya
+# no reconocía al gate (lo vio el laboratorio de CI); leer su memoria ya lo niega el programa ptrace del LSM
 LimitCORE=0
 
 [Install]

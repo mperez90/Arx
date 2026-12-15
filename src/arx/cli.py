@@ -71,10 +71,7 @@ def cmd_learn(args: argparse.Namespace) -> int:
 
 
 def cmd_guard(args: argparse.Namespace) -> int:
-    from arx import config
     from arx.modules import guard
-    if not args.once and sys.platform.startswith("linux"):
-        config.undumpable()   # revisión B3: sin volcados de memoria con las llaves dentro
     return guard.run(once=args.once, interval=args.interval, chat=args.chat, enforce=args.enforce,
                      verbose=args.verbose)
 

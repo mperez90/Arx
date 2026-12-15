@@ -119,7 +119,6 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import gate, guard
     cmd = getattr(args, "gate_cmd", None) or "status"
     if cmd == "run":
-        config.undumpable()   # revisión B3: el estado del gate y sus secretos, sin volcados de memoria
         return gate.run_service()
     cfg = config.load_config() or {}
     s = gate.settings(cfg)

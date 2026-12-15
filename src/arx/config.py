@@ -1168,15 +1168,3 @@ def redact(key: str | None) -> str:
         return "—"
     return f"{'•' * 8}{key[-4:]}" if len(key) > 4 else "•" * len(key)
 
-
-def undumpable() -> bool:
-    """Revisión B3 de L3: el guardián y el gate guardan en memoria llaves (la del registro, la del sello público, el
-    estado del gate): PR_SET_DUMPABLE 0 los deja sin volcado de memoria (core) y sin ptrace de un proceso que no sea
-    root con CAP_SYS_PTRACE. Junto a LimitCORE=0 en sus units. Solo Linux; en otro sitio, nada."""
-    try:
-        import ctypes
-        import ctypes.util
-        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
-        return libc.prctl(4, 0, 0, 0, 0) == 0    # PR_SET_DUMPABLE = 4
-    except (OSError, AttributeError):
-        return False
