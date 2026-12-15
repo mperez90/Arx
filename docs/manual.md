@@ -1839,8 +1839,11 @@ and closes that session. The account itself stays open.
 - "Administration account" is decided per account, also for directory accounts (sssd, FreeIPA, Active Directory):
   uid 0, the sudo, wheel and admin groups, the group `pam_wheel` requires for `su`, a doas rule that lets it run
   anything as root (the last rule that names it decides, so a later `deny` wins), or a sudoers grant equivalent to
-  root (`ALL`, or a shell), also for system accounts. A single command, even with `NOPASSWD` (restarting a service,
-  a backup), does not make an account an administrator.
+  root (`ALL`, or a shell), also for system accounts. Nothing else counts: a single command, even with `NOPASSWD`
+  (restarting a service, a backup), does not make an account an administrator, and neither does `sudo docker`,
+  `sudo systemctl` or `sudo vim`, although each of them can be turned into root. Such a session does not protect its
+  address; that is the safe direction (an attacker with that grant gains nothing from it), and if you administer the
+  server that way, grant yourself `ALL` or use an account in the sudo or wheel group.
 - The main sshd is the one started by PID 1, by the init of a child PID namespace or by a known supervisor
   (supervisord, s6, runit, tini, dumb-init), and that sees the same files as PID 1 (the same mount namespace: a
   container's root with the host's sshd mounted is not it); a listener of an SSH session (`ssh -R`, X11) never says
