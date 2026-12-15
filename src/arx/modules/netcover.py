@@ -14,6 +14,7 @@ Fallo abierto: sin NFLOG, sin `socket cgroupv2` o sin nftables, cada parte degra
 """
 from __future__ import annotations
 
+import collections
 import os
 import socket
 import struct
@@ -61,6 +62,90 @@ def packets(data: bytes) -> list[tuple[str, int | None, bytes]]:
     return out
 
 
+# ── 0.1.2 · lim-red (L2-5): el cliente SSH por el cable ───────────────────────
+# Una copia retocada de ssh que además cambia de nombre y de comm no casaba ni por nombre ni por contenido. El
+# protocolo no se puede cambiar: RFC 4253 §4.2, el cliente manda primero su cadena de identificación, que empieza por
+# «SSH-2.0-» (o «SSH-1.99-»); un servidor no habla con quien no la manda. Una regla de salida mira solo los 4 primeros
+# bytes de los datos de lo que INICIA este host (`ct direction original`, con PSH) y, si son «SSH-», lo manda por NFLOG
+# con su cuenta y un límite por cuenta. El dueño del socket ES un cliente SSH, se llame como se llame. No se guarda nada
+# del contenido: la 5-tupla y la cuenta.
+SSH_PREFIX = "arxssh:"
+SSH_RL_SET = "ssh_rl"
+SSH_RATE = "30/minute burst 10 packets"
+SSH_WIRE_MAX, SSH_WIRE_TTL_S = 512, 6 * 3600
+_ssh_wire: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()   # (sport, dst, dport) → (uid, cuándo)
+_ssh_pids: dict = {}   # pid → (sport, dst, dport)
+
+
+def sshwire_rules_text(present: str, ih: bool = True) -> str:
+    """El set de límite y la regla (o las dos de desplazamiento TCP, sin `@ih`: núcleos antiguos) si faltan."""
+    if f'"{SSH_PREFIX}"' in present:
+        return ""
+    lines = []
+    if f"set {SSH_RL_SET} " not in present:
+        lines.append(f"add set inet arx {SSH_RL_SET} {{ type uid; flags dynamic, timeout; timeout 1m; size 4096; }}")
+    head = "add rule inet arx output meta l4proto tcp ct direction original tcp flags & psh == psh"
+    tail = f'update @{SSH_RL_SET} {{ meta skuid limit rate {SSH_RATE} }} log prefix "{SSH_PREFIX}" group {GROUP}'
+    for match in (["@ih,0,32 0x5353482d"] if ih else ["@th,160,32 0x5353482d", "@th,256,32 0x5353482d"]):
+        lines.append(f"{head} {match} {tail}")
+    return "\n".join(lines) + "\n"
+
+
+def _tcp_tuple(packet: bytes) -> tuple[str, int, str, int, bytes] | None:
+    """(origen, puerto origen, destino, puerto destino, datos) de un paquete IPv4/IPv6 TCP."""
+    if not packet:
+        return None
+    v = packet[0] >> 4
+    if v == 4 and len(packet) >= 20 and packet[9] == 6:
+        u, src, dst = (packet[0] & 0x0F) * 4, socket.inet_ntop(socket.AF_INET, packet[12:16]), \
+            socket.inet_ntop(socket.AF_INET, packet[16:20])
+    elif v == 6 and len(packet) >= 40 and packet[6] == 6:
+        u, src, dst = 40, socket.inet_ntop(socket.AF_INET6, packet[8:24]), socket.inet_ntop(socket.AF_INET6, packet[24:40])
+    else:
+        return None
+    if len(packet) < u + 20:
+        return None
+    sport, dport = struct.unpack_from("!HH", packet, u)
+    doff = (packet[u + 12] >> 4) * 4
+    return src, sport, dst, dport, packet[u + doff:]
+
+
+def note_ssh_wire(uid, packet: bytes, now: float | None = None) -> tuple | None:
+    t = _tcp_tuple(packet)
+    if not t or not t[4].startswith(b"SSH-"):
+        return None   # la regla ya lo filtra; aquí se comprueba otra vez (un paquete hostil no cuela otra cosa)
+    now = time.time() if now is None else now
+    key = (t[1], t[2], t[3])
+    _ssh_wire.pop(key, None)
+    _ssh_wire[key] = (uid, now)
+    while len(_ssh_wire) > SSH_WIRE_MAX:
+        _ssh_wire.popitem(last=False)
+    return key
+
+
+def ssh_wire_pids(now: float | None = None) -> set[int]:
+    """Los procesos vivos que el cable dice que son clientes SSH. Busca el dueño (sock_diag y /proc) solo de lo nuevo."""
+    from arx.modules import flowwatch
+    now = time.time() if now is None else now
+    for k in [k for k, (_u, t) in _ssh_wire.items() if now - t > SSH_WIRE_TTL_S]:
+        _ssh_wire.pop(k, None)
+    for pid in [p for p in _ssh_pids if not os.path.exists(f"/proc/{p}")]:
+        _ssh_pids.pop(pid, None)
+    pending = [k for k in _ssh_wire if k not in set(_ssh_pids.values())]
+    if pending:
+        socks = flowwatch.dump_tcp() or []
+        by = {(x.get("sport"), x.get("dst"), x.get("dport")): x for x in socks}
+        for k in pending:
+            x = by.get(k)
+            if x is None:
+                continue
+            pid = flowwatch._owner_pid(x.get("inode"))
+            if pid:
+                _ssh_pids[pid] = k
+    return set(_ssh_pids)
+
+
+
 def dispatch(items: list[tuple[str, int | None, bytes]], now: float | None = None) -> bool:
     """Reparte lo leído. True si algo merece despertar al barrido (credenciales de la nube pedidas)."""
     from arx.modules import dnstunnel, imds
@@ -75,6 +160,8 @@ def dispatch(items: list[tuple[str, int | None, bytes]], now: float | None = Non
                 dnstunnel.note_query(uid, payload, now, quiet=True)
             elif prefix == dnstunnel.PREFIX_R:
                 dnstunnel.note_response(payload, now)
+            elif prefix == SSH_PREFIX:   # 0.1.2 · lim-red (L2-5)
+                note_ssh_wire(uid, payload, now)
         except Exception:  # noqa: BLE001 - un paquete hostil no para la escucha
             continue
     return urgent
@@ -219,6 +306,9 @@ def install() -> dict:
     got["beacon"] = ok
     from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): QUIC, aparte (si no carga, lo demás sigue)
     got["quic"] = _nft_text(flowwatch.rules_text(_present() or ""))
+    # 0.1.2 · lim-red (L2-5): el cliente SSH por el cable; sin `@ih` (núcleos antiguos), por desplazamiento TCP
+    got["sshwire"] = _nft_text(sshwire_rules_text(_present() or "")) or \
+        _nft_text(sshwire_rules_text(_present() or "", ih=False))
     got["cgroup"] = cg
     _state["cgroup"] = cg
     beacon._state["cgroup"] = cg

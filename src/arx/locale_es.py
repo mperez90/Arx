@@ -8023,4 +8023,10 @@ ES = {
         "llamar a casa con un ritmo fijo cambiando de puerto en la misma dirección: los clientes legítimos mantienen el suyo",
     "a call home with a fixed rhythm towards one logical destination (a domain or a network) whose addresses rotate: each address alone looks irregular, together they beat":
         "llamar a casa con un ritmo fijo hacia un mismo destino lógico (un dominio o una red) cuyas direcciones rotan: cada dirección sola parece irregular, juntas laten",
+    "it listens on {n} local port(s) of its own (a -L/-D forward)":
+        "escucha en {n} puerto(s) local(es) suyo(s) (un reenvío -L/-D)",
+    "it talks to {n} destinations besides its SSH server (it forwards)":
+        "habla con {n} destinos además de su servidor SSH (reenvía)",
+    "an SSH client (by its protocol on the wire) that tunnels: {what}":
+        "un cliente SSH (por su protocolo en el cable) que hace de túnel: {what}",
 }

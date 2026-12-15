@@ -332,7 +332,65 @@ def part_flows() -> None:
         sh("nft delete table inet arx")
 
 
-PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows}
+# ── L2-5: un cliente SSH con otro nombre, otro comm y opciones cambiadas, reconocido por el cable ──────────────
+def part_sshwire() -> None:
+    from arx.modules import netcover, response, sensors
+    print("── sshwire (L2-5)")
+    sh("nft delete table inet arx")
+    netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
+    server = subprocess.Popen(["ip", "netns", "exec", "lrpeer", sys.executable, "-c",
+                               "import socket\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+                               "s.bind(('10.77.0.2',2222));s.listen(4)\n"
+                               "while True:\n c,_=s.accept();c.sendall(b'SSH-2.0-OpenSSH_9.6\\r\\n');c.recv(64)\n"])
+    tmp = tempfile.mkdtemp(prefix="limred-ssh-")
+    fake = os.path.join(tmp, "kworker")
+    shutil.copy(sys.executable, fake)   # otro programa, otro nombre: ningún hash de ssh casa
+    client = None
+    sock = None
+    try:
+        response._nft_setup()
+        check("la regla del cable carga (@ih o desplazamientos)", netcover._nft_text(
+            netcover.sshwire_rules_text(netcover._present() or "")) or netcover._nft_text(
+            netcover.sshwire_rules_text(netcover._present() or "", ih=False)))
+        sock = netcover._subscribe()
+        time.sleep(0.3)
+        client = subprocess.Popen([fake, "-c",
+                                   "import os,socket,time\nos.setgid(65534);os.setuid(65534)\n"
+                                   "l=socket.socket();l.bind(('127.0.0.1',0));l.listen(1)\n"   # un -L/-D: escucha
+                                   "s=socket.create_connection(('10.77.0.2',2222));s.recv(64)\n"
+                                   "s.sendall(b'SSH-2.0-Go\\r\\n')\ntime.sleep(30)\n", "--zz", "10.77.0.2"])
+        got, t0 = [], time.time()
+        while time.time() - t0 < 6 and not got:
+            try:
+                data = sock.recv(1 << 16)
+            except OSError:
+                continue
+            got = [x for x in netcover.packets(data) if x[0] == netcover.SSH_PREFIX]
+        check("el núcleo manda el comienzo «SSH-» del cliente por NFLOG, con su cuenta",
+              bool(got) and got[0][1] == 65534, str(got[:1]))
+        netcover.dispatch(got)
+        pids = netcover.ssh_wire_pids()
+        check("el dueño del socket se encuentra (sock_diag y /proc)", client.pid in pids, f"{pids} vs {client.pid}")
+        argv = open(f"/proc/{client.pid}/cmdline", "rb").read().rstrip(b"\0").split(b"\0")
+        tool = sensors._classify_tool(client.pid, fake, [a.decode() for a in argv], wire=True)
+        check("sin nombre ni hash de ssh, por lo que hace (escucha y conecta): túnel",
+              bool(tool) and tool["category"] == "tunnel", str(tool))
+        check("sin el cable, nada (el límite de antes)",
+              sensors._classify_tool(client.pid, fake, [a.decode() for a in argv]) is None)
+    finally:
+        for p in (client, server):
+            if p:
+                p.kill()
+        if sock:
+            sock.close()
+        shutil.rmtree(tmp, True)
+        sh("ip netns del lrpeer")
+        sh("ip link del lrv0")
+        sh("nft delete table inet arx")
+
+
+PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows,
+             "sshwire": part_sshwire}
 
 
 def main() -> int:

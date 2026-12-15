@@ -3237,13 +3237,20 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     _miner_sweeps[0] += 1
     full = not live or _miner_sweeps[0] % FULL_EVERY == 1
     rates: dict = {}
+    wire: set = set()
+    if live:   # 0.1.2 · lim-red (L2-5): los clientes SSH que dijo el cable (se miran otra vez, una vez cada uno)
+        try:
+            from arx.modules import netcover
+            wire = netcover.ssh_wire_pids() if netcover._ssh_wire else set()
+        except Exception:  # noqa: BLE001
+            wire = set()
     for name in entries:
         if not name.isdigit():
             continue
         pid = int(name)
         old = _pid_key.get(pid)
         prev = _cpu_seen.get(old) if old else None
-        if prev is not None and not full and prev.get("cg") is not None:
+        if prev is not None and not full and prev.get("cg") is not None and pid not in wire:
             r = _cgroup_rate(prev["cg"], now, rates)
             if r is not None and r < MINER_CPU and not prev.get("marked") and not prev.get("tool"):
                 alive.add(old)          # vivo y en un cgroup tranquilo: ni CPU ni nada nuevo que mirar
@@ -3301,6 +3308,16 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
         exe = seen.get("exe") or ""
         if not exe or response._is_own_process(pid):
             continue
+        if pid in wire and not seen.get("tool") and not seen.get("wired"):
+            seen["wired"] = True   # L2-5: el cable dijo SSH después de su primera lectura
+            try:
+                with open(f"{proc_root}/{name}/cmdline", "rb") as fh:
+                    raw = fh.read(4096)
+                argv = [a.decode("utf-8", "replace") for a in raw.rstrip(b"\0").split(b"\0")] if raw else []
+                if (tool := _classify_tool(pid, exe, argv, proc_root, wire=True)):
+                    seen["tool"] = _tool_context(pid, tool, services, proc_root)
+            except OSError:
+                pass
         if seen.get("tool"):   # mientras viva, cada barrido (como un minero reconocido)
             tools.setdefault(exe, {**seen["tool"], "pids": []})["pids"].append(pid)
         if seen["marked"]:
@@ -3369,7 +3386,38 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     return out
 
 
-def _classify_tool(pid: int, exe: str, argv: list, proc_root: str = "/proc") -> dict | None:
+def _ssh_behavior(pid: int, proc_root: str = "/proc") -> list[str]:
+    """0.1.2 · lim-red (L2-5): lo que HACE un cliente SSH (que el cable dijo que lo es), sin mirar sus opciones: sockets
+    en escucha suyos (-L, -D) y conexiones a más destinos que su servidor (-D, o -R entregando a servicios locales)."""
+    try:
+        mine = {link[8:-1] for fd in os.listdir(f"{proc_root}/{pid}/fd")
+                if (link := os.readlink(f"{proc_root}/{pid}/fd/{fd}")).startswith("socket:[")}
+    except OSError:
+        return []
+    listen, peers = 0, set()
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(f"{proc_root}/{pid}/net/{name}", encoding="ascii", errors="replace") as fh:
+                next(fh, None)
+                for line in fh:
+                    f = line.split()
+                    if len(f) < 10 or f[9] not in mine:
+                        continue
+                    if f[3] == "0A":
+                        listen += 1
+                    elif f[3] == "01":
+                        peers.add(f[2])
+        except OSError:
+            continue
+    out = []
+    if listen:
+        out.append(tr("it listens on {n} local port(s) of its own (a -L/-D forward)", n=listen))
+    if len(peers) > 1:
+        out.append(tr("it talks to {n} destinations besides its SSH server (it forwards)", n=len(peers) - 1))
+    return out
+
+
+def _classify_tool(pid: int, exe: str, argv: list, proc_root: str = "/proc", wire: bool = False) -> dict | None:
     """ttp.classify con lo que solo sabe el host (ronda 3, S13): el programa de verdad tras el cargador ELF, la identidad
     del fichero de ssh, una copia retocada que se sigue llamando «ssh» (argv[0] o comm) con -N y un reenvío, y el
     ~/.ssh/config de esa cuenta (RemoteForward, SessionType none) para el destino al que va."""
@@ -3381,12 +3429,24 @@ def _classify_tool(pid: int, exe: str, argv: list, proc_root: str = "/proc") -> 
         flags, valued = ttp._ssh_options([str(a) for a in args])
         if (os.path.basename(str(args[0] if args else "")) == "ssh" or comm == "ssh") and "N" in flags and \
                 any(v[0] in "RLDw" for v in valued):
-            ident = "ssh"   # el límite: una copia retocada que además cambia de nombre y de comm no se reconoce
+            ident = "ssh"
+    if ident is None and wire:
+        # 0.1.2 · lim-red (L2-5): una copia retocada que además cambia de nombre y de comm: el cable dice que es SSH
+        ident = "ssh"
     if ident in ("ssh", "autossh"):
         extra = _ssh_config_opts(pid, args, proc_root)
         if extra:
             args = [args[0], *[x for o in extra for x in ("-o", o)], *args[1:]]
-    return ttp.classify(real, args, ssh_as=ident)
+    hit = ttp.classify(real, args, ssh_as=ident)
+    if hit is None and wire:
+        acts = _ssh_behavior(pid, proc_root)   # sus opciones pueden estar renombradas: lo que hace, no
+        if acts:
+            hit = {**ttp._hit("tunnel", os.path.basename(real or exe or "?"), False,
+                              tr("an SSH client (by its protocol on the wire) that tunnels: {what}", what="; ".join(acts))),
+                   "ssh": ttp.ssh_target([str(a) for a in args])[0] or "?", "reverse": False, "wire": True}
+    elif hit is not None and wire:
+        hit = {**hit, "wire": True}
+    return hit
 
 
 _FWD_KEYS = re.compile(r"^\s*(RemoteForward|DynamicForward|LocalForward|Tunnel|SessionType|RequestTTY)\s*[= ]\s*(.+?)\s*$",
