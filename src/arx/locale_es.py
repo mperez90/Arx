@@ -8825,6 +8825,12 @@ ES = {
         "activa Secure Boot en el firmware (antes:  sudo arx protect reseal)",
     "use the TPM that seals Arx's state":
         "usar el TPM que sella el estado de Arx",
+    "this witness runs an Arx older than 0.1.2: it cannot follow this server's log key and would report every new "
+    "line as forged. Update Arx on the witness first (witnesses before servers); it follows the log from its next beat "
+    "on":
+        "este testigo tiene un Arx anterior a 0.1.2: no puede seguir la llave del registro de este servidor y daría "
+        "por falsificada cada línea nueva. Actualiza antes Arx en el testigo (primero los testigos, después los "
+        "servidores); desde su latido siguiente sigue el registro",
     # 0.1.2 · estado
     "Arx could not write down what it was about to do (disk full, and /run too): it does not act without a record, "
     "because nothing would undo it":

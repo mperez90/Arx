@@ -3536,6 +3536,13 @@ and `ssh -R` from a person's account. What was learned or accepted for a contain
 image version does not make it new again; the 15-minute grace of a new image applies only to a new version of a
 repository already known, never to one never seen.
 
+**Witnesses before servers.** From 0.1.2 the key of the sealed log evolves without the chain head (it no longer needs
+a "step" for every epoch that compaction removes). A witness older than 0.1.2 does not know that derivation and would
+report every new line as forged, so a server only switches to it when **all** its witnesses announce they know it
+(every 0.1.2 witness says so in each answer); until then it keeps the previous derivation. Update the witnesses first,
+then the servers: a server updated first keeps working with the old derivation and switches on its own once its
+witnesses are updated. `arx witness add` warns if you pair an older witness to a server that already uses the new one.
+
 ### 14.2 Removing
 
 Before removing:

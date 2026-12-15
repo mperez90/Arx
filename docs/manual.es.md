@@ -3598,6 +3598,14 @@ aprendido o aceptado de un contenedor va por el repositorio de su imagen, así q
 vuelve a hacer nuevo; la gracia de 15 minutos de una imagen nueva vale solo para una versión nueva de un repositorio
 ya conocido, nunca para uno que no se había visto.
 
+**Primero los testigos, después los servidores.** Desde 0.1.2 la llave del registro sellado avanza sin la cabeza de
+la cadena (ya no necesita un «paso» por cada época que quita la compactación). Un testigo anterior a 0.1.2 no conoce
+esa derivación y daría por falsificada cada línea nueva, así que un servidor solo pasa a ella cuando **todos** sus
+testigos anuncian que la saben (cada testigo 0.1.2 lo dice en cada respuesta); hasta entonces, sigue con la de antes.
+Actualiza primero los testigos y después los servidores: un servidor actualizado antes sigue funcionando con la
+derivación de antes y cambia solo cuando sus testigos estén al día. `arx witness add` avisa si emparejas un testigo
+anterior a un servidor que ya usa la nueva.
+
 ### 14.2 Desinstalar
 
 Antes de desinstalar:

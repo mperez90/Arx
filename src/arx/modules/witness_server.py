@@ -49,6 +49,10 @@ except ImportError:  # pragma: no cover
     fcntl = None
 
 DEFAULT_PORT = 8445
+# Tercera revisión de L3 (T3): lo que este testigo sabe hacer y el servidor necesita saber. «kd2»: verificar la llave
+# del registro con la derivación v2 (0.1.2, sin la cabeza); un servidor no pasa a ella hasta que TODOS sus testigos la
+# anuncian (uno ≤ 0.1.1.1 no la anuncia y daría por falsificada cada línea)
+CAPS = ("kd2",)
 SILENT_FACTOR = 3
 MIN_SILENT_S = 150
 RESTART_GRACE_S = 180
@@ -247,6 +251,12 @@ class Witness:
 
     # emparejar
     def pair(self, body: dict, ip: str = "?") -> tuple[int, dict]:
+        status, out = self._pair(body, ip)
+        if isinstance(out, dict):
+            out["caps"] = list(CAPS)
+        return status, out
+
+    def _pair(self, body: dict, ip: str = "?") -> tuple[int, dict]:
         now = self.now()
         fails = [t for t in self._fails.get(ip, []) if now - t < 600]
         if len(fails) >= PAIR_FAILS:
@@ -441,6 +451,12 @@ class Witness:
 
     # latido
     def beat(self, body: dict, ip: str | None = None) -> tuple[int, dict]:
+        status, out = self._beat(body, ip)
+        if isinstance(out, dict):
+            out["caps"] = list(CAPS)   # T3: lo que sabe este testigo (el servidor pasa a kd2 cuando todos lo saben)
+        return status, out
+
+    def _beat(self, body: dict, ip: str | None = None) -> tuple[int, dict]:
         aid = body.get("agent")
         with self.lock:
             a = self.agents.get(aid) if _hex(aid, 32) else None

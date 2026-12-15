@@ -249,6 +249,27 @@ def evolve2(key: bytes, ep: int) -> bytes:
     return hmac.new(key, EVOLVE2 + str(int(ep)).encode("ascii"), hashlib.sha256).digest()
 
 
+def kd2_allowed() -> bool:
+    """Tercera revisión de L3 (T3): ¿puede una cadena PASAR a la derivación v2? Solo si todos sus testigos la entienden:
+    un testigo ≤ 0.1.1.1 deriva la llave con la cabeza y daría por falsificada cada línea v2 (crítico falso en cada una).
+    El testigo lo anuncia en su respuesta (`caps`: «kd2»); sin testigos, sí. Hasta entonces, la derivación de antes
+    (con sus pasos). Una vez en v2, una cadena no vuelve (no hace falta: lo nuevo lo entiende cualquier testigo ≥ 0.1.2).
+    Orden de despliegue: primero los testigos, después los servidores (y lo dice `arx witness add` si es al revés)."""
+    if not KD2:
+        return False
+    try:   # se mira solo al empezar la cadena y al avanzar de época mientras no esté en v2 (cada 10 s como mucho)
+        from arx.modules import witness
+        return bool(witness.kd2_ready())
+    except Exception:  # noqa: BLE001 - sin poder saberlo, la de antes (la que entiende cualquier testigo)
+        return False
+
+
+def kd2_in_use() -> bool:
+    """¿La cadena de este servidor ya deriva en v2 (o empieza a hacerlo en su época siguiente)?"""
+    st = config.read_json(_state_path(), {}) or {}
+    return isinstance(st.get("kd2"), int)
+
+
 def step_key(key: bytes, ep: int, kd2: int | None, head: str) -> bytes:
     """La llave de la época ep + 1 desde la de `ep`: v2 desde `kd2`, la de siempre (con la cabeza) antes."""
     if kd2 is not None and ep + 1 >= kd2:
@@ -494,8 +515,8 @@ def _maybe_evolve(st: dict, k: tuple[int, bytes], now: float) -> tuple[int, byte
         if now < at - CLOCK_BACK_S:  # el reloj volvió atrás: la época cuenta desde ahora
             st["ep_at"] = now
         return k
-    if "kd2" not in st and KD2:
-        st["kd2"] = ep + 1            # R3: desde esta época, la derivación v2 (sin la cabeza)
+    if "kd2" not in st and kd2_allowed():
+        st["kd2"] = ep + 1            # R3: desde esta época, la derivación v2 (sin la cabeza); T3: si sus testigos la saben
     key = step_key(key, ep, st.get("kd2"), st.get("head") or "")
     _write_key(ep + 1, key)
     st["ep_at"] = now
@@ -625,7 +646,7 @@ def _genesis(fd: int, size: int, prior: dict, now: float) -> tuple[list[bytes], 
     _write_sign(0, seed)
     st = {"v": 1, "id": chain_id, "seq": -1, "head": genesis_prev(chain_id), "ep_at": now, "cert_seq": -1,
           "pk0": public_of(seed), "pk0_seq": 0, "pk0_head": genesis_prev(chain_id), "keep": keep_genesis(chain_id),
-          "ep_seq": -1, "cert_at": now, **({"kd2": 1} if KD2 else {})}
+          "ep_seq": -1, "cert_at": now, **({"kd2": 1} if kd2_allowed() else {})}
     first = {"id": chain_id, "legacy_bytes": off, "legacy_sha256": h.hexdigest(), "pk": public_of(seed)}
     out = [b"\n"] if nl else []
     last = parse(_last_line(fd, size) or b"") if size else None

@@ -198,6 +198,8 @@ def run(args: argparse.Namespace) -> int:
             print(tr("✓ Paired. The witness now receives this server's beat every minute and its incident log as "
                      "it is written."))
             print(tr("  agent id: {a}", a=r["agent"]))
+            if r.get("warning"):
+                print("  ⚠ " + str(r["warning"]))
             return 0
         print(tr("Could not pair: {e}", e=printable(r.get("error"))))
         return 1

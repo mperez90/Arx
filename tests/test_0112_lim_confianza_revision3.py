@@ -436,5 +436,103 @@ class T5_LaunchpadDoesNotWhitewashAChangedManifest(unittest.TestCase):
         self.assertIn("manifest_tamper", kinds)
 
 
+class T3_Kd2IsNegotiatedWithTheWitnesses(unittest.TestCase):
+    """Un testigo ≤ 0.1.1.1 deriva la llave del registro con la cabeza: si el servidor pasaba a v2 al actualizarse, el
+    testigo daba por falsificada cada línea. Ahora el servidor pasa a v2 solo cuando todos sus testigos lo anuncian."""
+
+    def setUp(self):
+        from unittest import mock
+        from test_0112_lim_confianza_retencion import Compaction
+        c = type("C", (Compaction,), {"runTest": lambda s: None})()
+        c.setUp()
+        self.addCleanup(c.doCleanups)
+        self.c = c
+        from arx import config
+        from arx.modules import witness
+        self.config, self.witness = config, witness
+        self.url = "https://testigo.test:8445"
+        cfg = config.load_config() or {}
+        cfg["witness"] = {"targets": [{"url": self.url, "pin": "ab" * 32, "agent": "cd" * 16}]}
+        config.save_config(cfg)
+        p = mock.patch.object(witness, "kd2_ready", wraps=witness.kd2_ready)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _chain_kd2(self):
+        from arx.modules import logchain
+        rows = self.c.all_rows()
+        return [r.get(logchain.FIELD, {}).get("kd2") for r in rows if isinstance(r.get(logchain.FIELD), dict)]
+
+    def test_an_old_witness_keeps_the_old_derivation_and_a_new_one_moves_it(self):
+        from test_0112_lim_confianza_retencion import T0
+        from arx.modules import logchain
+        self.assertFalse(self.witness.kd2_ready())            # emparejado y sin anunciar nada: un testigo de antes
+        for i in range(30):
+            self.c.add(i, now=T0 + 11 * i)
+        self.assertEqual(set(self._chain_kd2()), {None})      # ni una línea en v2
+        self.assertFalse(logchain.kd2_in_use())
+        # lo que vería el testigo de antes (sin saber de kd2): verifica
+        a_rows = self.c.all_rows()
+        self.assertTrue(all("kd2" not in (r.get(logchain.FIELD) or {}) for r in a_rows))
+        # el testigo se actualiza: lo anuncia en su respuesta, y desde la época siguiente la cadena pasa a v2
+        self.witness._update_target(self.url, kd2=True)
+        self.assertTrue(self.witness.kd2_ready())
+        for i in range(30, 60):
+            self.c.add(i, now=T0 + 11 * i)
+        got = [k for k in self._chain_kd2() if k is not None]
+        self.assertTrue(got)
+        self.assertTrue(logchain.kd2_in_use())
+        rep = logchain.verify(self.c.log, history=True)
+        self.assertTrue(rep["ok"], rep["problems"][:2])
+
+    def test_without_witnesses_v2_from_the_start(self):
+        cfg = self.config.load_config() or {}
+        cfg["witness"] = {"targets": []}
+        self.config.save_config(cfg)
+        self.assertTrue(self.witness.kd2_ready())
+
+    def test_the_witness_announces_it_in_every_answer(self):
+        import tempfile
+        from arx.modules import witness_server
+        self.assertIn("kd2", witness_server.CAPS)
+        from pathlib import Path
+        w = witness_server.Witness(Path(tempfile.mkdtemp(prefix="arx-t3w-")), quiet=True)
+        self.assertIn("kd2", w.beat({"agent": "00" * 16})[1]["caps"])
+        self.assertIn("kd2", w.pair({"code": "x"}, "127.0.0.1")[1]["caps"])
+
+    def test_the_beat_answer_sets_what_the_witness_knows(self):
+        from unittest import mock
+        w = self.witness
+        target = {"url": self.url, "pin": "ab" * 32}
+        old = {"ok": True, "ack": {"id": None}}
+        with mock.patch.object(w, "post", lambda *a, **k: dict(old)):
+            w._send(target, b"\x01" * 32, "running", None, 5)
+        self.assertIs(w._target_state(self.url).get("kd2"), False)
+        with mock.patch.object(w, "post", lambda *a, **k: {**old, "caps": ["kd2"]}):
+            w._send(target, b"\x01" * 32, "running", None, 5)
+        self.assertIs(w._target_state(self.url).get("kd2"), True)
+
+    def test_pairing_an_old_witness_to_a_v2_chain_warns(self):
+        from unittest import mock
+        from test_0112_lim_confianza_retencion import T0
+        from arx.modules import logchain
+        w = self.witness
+        cfg = self.config.load_config() or {}
+        cfg["witness"] = {"targets": []}
+        self.config.save_config(cfg)
+        for i in range(5):
+            self.c.add(i, now=T0 + 11 * i)
+        self.assertTrue(logchain.kd2_in_use())
+        pub = w.public_hex(w.secret())
+        reply = {"ok": True, "agent": w.agent_id(pub), "witness": "viejo"}
+        with mock.patch.object(w, "post", lambda *a, **k: dict(reply)):
+            r = w.pair("https://viejo.test:8445", "ef" * 32, "123456")
+        self.assertTrue(r["ok"])
+        self.assertIn("0.1.2", r.get("warning", ""))
+        with mock.patch.object(w, "post", lambda *a, **k: {**reply, "caps": ["kd2"]}):
+            r = w.pair("https://nuevo.test:8445", "ef" * 32, "123456")
+        self.assertNotIn("warning", r)
+
+
 if __name__ == "__main__":
     unittest.main()

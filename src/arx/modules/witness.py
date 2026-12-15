@@ -163,6 +163,21 @@ def _target_state(url: str) -> dict:
     return dict((_load().get("targets") or {}).get(url) or {})
 
 
+def kd2_ready(cfg: dict | None = None) -> bool:
+    """Tercera revisión de L3 (T3): ¿todos los testigos de este servidor entienden la derivación v2 de la llave del
+    registro? (lo anuncian en cada respuesta: `caps` con «kd2»; uno ≤ 0.1.1.1 no). Sin testigos, sí."""
+    targets = settings(cfg)["targets"]
+    if not targets:
+        return True
+    st = _load().get("targets") or {}
+    return all((st.get(t["url"]) or {}).get("kd2") is True for t in targets)
+
+
+def _caps(resp: dict) -> set:
+    c = resp.get("caps") if isinstance(resp, dict) else None
+    return {x for x in c if isinstance(x, str)} if isinstance(c, list) else set()
+
+
 # ── lo que el guardián cuenta al latido ──────────────────────────────────────
 _guard = {"started": time.time(), "last_sweep": None, "sweeps": 0, "interval": None, "enforce": None}
 
@@ -485,6 +500,7 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 values["wkep"] = ack["key_ep"]   # la época de la llave del testigo (para un resync tras un hueco)
             if isinstance(resp.get("skel_next"), int):
                 values["skel_next"] = resp["skel_next"]
+            values["kd2"] = "kd2" in _caps(resp)   # T3: lo que sabe derivar este testigo
             if resp.get("_peer"):
                 values["peer"] = resp["_peer"]   # su escaneo desde fuera (rc10) no es un escaneo hostil
             if lines:
@@ -849,11 +865,18 @@ def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
         ino = os.stat(_log_path()).st_ino
     except OSError:
         size, ino = 0, None
+    knows_kd2 = "kd2" in _caps(resp)
     _update_target(url, offset=size, seq=a.get("seq"), id=a.get("id"), ino=ino, last_error=None,
-                   skel_next=min(len(certs), SKELETON_PAGE), skel_total=len(certs))
+                   skel_next=min(len(certs), SKELETON_PAGE), skel_total=len(certs), kd2=knows_kd2)
     response.record({"kind": "witness_paired", "sev": "info",
                      "detail": tr("an external witness now watches this server: {url}", url=url)})
-    return {"ok": True, "agent": agent_id(pub), "witness": resp.get("witness")}
+    out = {"ok": True, "agent": agent_id(pub), "witness": resp.get("witness")}
+    if not knows_kd2 and logchain.kd2_in_use():
+        # T3: un testigo anterior a 0.1.2 emparejado a una cadena que ya deriva en v2: no podría seguir su llave
+        out["warning"] = tr("this witness runs an Arx older than 0.1.2: it cannot follow this server's log key and "
+                            "would report every new line as forged. Update Arx on the witness first (witnesses "
+                            "before servers); it follows the log from its next beat on")
+    return out
 
 
 def remove(which: str) -> bool:
