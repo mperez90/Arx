@@ -3166,9 +3166,16 @@ def breaker_tripped(now=None, sev: str | None = None, finding: dict | None = Non
 def _note_action(now=None, budget: str = "", finding: dict | None = None) -> None:
     now = now or _now()
     entry = {"at": _iso(now), "cls": brake_class(finding) if finding else "other",
-             "origin": brake_origin(finding) if finding else "", **({"o": m} if (m := _obs_for(now)) else {})}
+             "origin": brake_origin(finding) if finding else "", **({"o": m} if (m := _obs_for(now)) else {}),
+             **({"fp": fingerprint(finding), "by": f"{os.getpid()}:{threading.get_ident()}"} if finding else {})}
     with config.locked():   # 03-H7: el origen de una intrusión (sin cerrojo) y el barrido a la vez se comían acciones
-        config.write_json(_actions_path(budget), _action_entries(now, budget) + [entry], soft=True)
+        entries = _action_entries(now, budget)
+        # revisión H: la misma huella en el mismo minuto anotada por OTRO actor (otro proceso u otro hilo: el de exec y
+        # el barrido) es la misma acción vista dos veces; el mismo actor repitiendo es otra acción
+        if entry.get("fp") and any(e.get("fp") == entry["fp"] and str(e.get("at"))[:16] == entry["at"][:16]
+                                   and e.get("by") and e.get("by") != entry["by"] for e in entries):
+            return
+        config.write_json(_actions_path(budget), entries + [entry], soft=True)
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -9188,6 +9195,57 @@ def _decision_now():
     return getattr(_decision, "now", None)
 
 
+# Revisión independiente (H, diseño 7a): con el cerrojo de estado suelto durante la acción (04-M2), dos `handle` del
+# MISMO hallazgo a la vez (el hilo de exec y el barrido; el guardián y un `arx guard --once --enforce`) actuaban los
+# dos: dos registros, dos acciones del freno (minero 1/10, fuerza bruta 2/10 en la VM). Ahora cada hallazgo reserva su
+# huella mientras se decide y se actúa: un `flock` por franja (ACT_STRIPES ficheros en /run/arx/act, por el hash de la
+# huella), tomado ANTES que el cerrojo de estado (orden: franja → estado, siempre igual; nadie toma una franja con el
+# estado tomado). El segundo espera a que el primero termine y entonces ve «ya contenido». Si la espera vence (otro
+# atascado más de ACT_WAIT_S), sigue sin reserva: nunca se queda sin contener por esperar.
+ACT_STRIPES = 256
+ACT_WAIT_S = 120.0
+
+
+@contextlib.contextmanager
+def _reserve_fp(fp: str):
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    base = config.run_dir() or config.state_dir()
+    n = int(hashlib.sha1(str(fp).encode("utf-8", "surrogateescape")).hexdigest()[:4], 16) % ACT_STRIPES
+    fd = None
+    try:
+        (base / "act").mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(base / "act" / f"{n:02x}.lock", os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+        deadline = time.monotonic() + ACT_WAIT_S
+        delay = 0.005
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    fd = None
+                    break
+                time.sleep(delay)
+                delay = min(delay * 2, 0.05)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
 def handle(finding: dict, enforce: bool = False, authorized: bool = False,
            cfg: dict | None = None, now=None) -> dict:
     """Decide y registra la respuesta a un hallazgo (ver `_handle`)."""
@@ -9195,7 +9253,10 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
     prev = _decision_now()
     _decision.now = now
     try:
-        return _handle(finding, enforce, authorized, cfg, now)
+        if config.holds("state"):   # quien llama ya tiene el estado: tomar la franja después rompería el orden
+            return _handle(finding, enforce, authorized, cfg, now)
+        with _reserve_fp(fingerprint(finding)):
+            return _handle(finding, enforce, authorized, cfg, now)
     finally:
         _decision.now = prev
 

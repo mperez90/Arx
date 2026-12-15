@@ -121,7 +121,8 @@ class TwoProcesses(ProcBase):
         una intrusión (sin cerrojo, desde intrusion) y el barrido a la vez se comían acciones del cupo."""
         self._race(*[f"""
             for i in range({self.N // 2}):
-                response._note_action(finding={{"kind": "auth_bruteforce", "target": {{"ip": "198.51.100.{tag}"}}}})
+                response._note_action(finding={{"kind": "auth_bruteforce", "target": {{"ip": "198.51.100.{tag}"}},
+                                                "fp_key": f"bf|{tag}|{{i}}"}})
                 response._strike("198.51.100.{tag}", response._now())
         """ for tag in (7, 8)])
         self.assertEqual(len(response.recent_actions()), self.N)
@@ -196,6 +197,49 @@ class ActionsDoNotHoldTheLock(ProcBase):
             """)
             self.assertEqual(r.stdout.strip(), "esperando")
         self.assertFalse(config.holds("state"))
+
+
+class OneFindingOneAction(ProcBase):
+    """Revisión H (diseño 7a): dos `handle` del MISMO hallazgo a la vez (el hilo de exec y el barrido, el guardián y
+    un `arx guard --once --enforce`) actuaban los dos. Con la reserva por huella, el segundo espera y ve «ya
+    contenido»: un registro y una acción del freno. (En kernel real: vm_race.py de la revisión, 0/50.)"""
+
+    def test_the_same_finding_from_two_processes_is_contained_once(self):
+        for i in range(5):
+            go = os.path.join(self.tmp, f"go{i}")
+            code = textwrap.dedent(f"""
+                import json, os, sys, time, subprocess
+                from unittest import mock
+                from arx.modules import response
+                class R:
+                    returncode, stdout, stderr = 0, "", ""
+                def run(argv, **kw):
+                    if list(argv[:3]) == ["nft", "get", "element"]:
+                        r = R(); r.returncode = 1; return r
+                    time.sleep(0.2)            # una acción que tarda (nft bajo carga)
+                    return R()
+                response.subprocess.run = run
+                response._is_linux_root = lambda: True
+                response._nft_available = lambda: True
+                response._nft_setup = lambda: True
+                response._never_block_ips = lambda: set()
+                f = {{"kind": "auth_bruteforce", "sev": "high", "target": {{"ip": "203.0.113.{i + 1}", "user": "root"}},
+                      "fp_key": "bf|203.0.113.{i + 1}", "detail": "fuerza bruta"}}
+                while not os.path.exists({go!r}):
+                    time.sleep(0.0005)
+                o = response.handle(f, enforce=True, cfg={{}})
+                print(json.dumps(bool(o.get("revert"))))
+            """)
+            procs = [subprocess.Popen([sys.executable, "-c", code], env=self.env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            time.sleep(0.4)
+            open(go, "w").close()
+            for p in procs:
+                out, err = p.communicate(timeout=60)
+                self.assertEqual(p.returncode, 0, err[-1500:])
+        blocks = [b for b in config.read_json(response._blocks_path(), []) if not b.get("intent")]
+        self.assertEqual(sorted(b["revert"]["ip"] for b in blocks), [f"203.0.113.{i + 1}" for i in range(5)])
+        self.assertEqual(len(response.recent_actions()), 5)
 
 
 # ── estructural: ninguna mutación de esos ficheros fuera del cerrojo ─────────────────────────────────────────────
