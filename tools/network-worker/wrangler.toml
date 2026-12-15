@@ -15,7 +15,7 @@ routes = [
   # con su zone_id). Descomentar al desplegar, con la zona decidida:
   # { pattern = "telemetry.adsyslabs.com/canary/*", zone_id = "b32f68604b469fc3a37908e89e473659" },
   # { pattern = "telemetry.adsyslabs.com/vaccines/canary*", zone_id = "b32f68604b469fc3a37908e89e473659" },
-  # { pattern = "*.<ZONA-DEL-ECO>/*", zone_id = "<ZONE_ID-DE-LA-ZONA-DEL-ECO>" },
+  # { pattern = "*.<ZONA-DEL-ECO>/*", zone_id = "<ZONE_ID-DE-LA-ZONA-DEL-ECO>" },   (una por zona del eco)
 ]
 
 [vars]
@@ -25,10 +25,15 @@ NAS_PUBKEY = "b92b2bf492925645dba24b097ce9bf1b6026ed8147440b5bff24efef2987e0f2" 
 MAX_NEW_NODES_DAY = "500"
 MAX_REPORTS_DAY = "2000"
 MAX_SAMPLES_DAY = "300"
-# 0.1.2 · canarios: la zona del eco (vacía = el disparo no se atiende) y sus topes globales por día
-CANARY_ZONE = ""
+# 0.1.2 · canarios: las zonas del eco (separadas por comas; vacías = el disparo no se atiende; al cambiar de zona se
+# AÑADE la nueva y se mantienen las viejas mientras queden cebos), la dificultad de las altas sin ticket, la pública de
+# los tickets ciegos (la imprime `authority.py canary-ticket-key --state DIR`; vacía = sin tickets) y los topes por día
+CANARY_ZONES = ""
+CANARY_POW_BITS = "20"
+CANARY_TICKET_JWK = ""
 MAX_CANARY_HITS_DAY = "5000"
 MAX_CANARY_TOKENS_DAY = "20000"
+MAX_CANARY_TICKET_TOKENS_DAY = "50000"
 
 # 60 peticiones POST por minuto y prefijo (por ubicación de Cloudflare: aproximado)
 [[ratelimits]]
@@ -64,9 +69,12 @@ NAS_PUBKEY = "9ada7e27371173e41e85b3a553ba494c92022b1f38e23344293793eda80099eb" 
 MAX_NEW_NODES_DAY = "500"
 MAX_REPORTS_DAY = "2000"
 MAX_SAMPLES_DAY = "300"
-CANARY_ZONE = ""          # staging no tiene comodín propio: el lab usa una zona de pruebas o la deja vacía
+CANARY_ZONES = ""         # staging no tiene comodín propio: el lab usa una zona de pruebas o la deja vacía
+CANARY_POW_BITS = "20"
+CANARY_TICKET_JWK = ""
 MAX_CANARY_HITS_DAY = "5000"
 MAX_CANARY_TOKENS_DAY = "20000"
+MAX_CANARY_TICKET_TOKENS_DAY = "50000"
 
 [[env.staging.ratelimits]]
 name = "RL"
