@@ -260,7 +260,10 @@ class EndedContainment(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def _quarantine(self, path, source=None, remove=True):
+    def _quarantine(self, path, source=None, remove=True, fd=None):
+        if fd is not None:   # 0.1.2 (03-H4): el descriptor ya validado, no una ruta /dev/fd
+            self.calls["quarantine"].append((path, os.pread(fd, 1 << 20, 0), remove))
+            return "/vault/q2"
         with open(source, "rb") as f:
             self.calls["quarantine"].append((path, f.read(), remove))
         return "/vault/q2"

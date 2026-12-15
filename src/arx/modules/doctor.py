@@ -261,6 +261,51 @@ def check_file_watch(c: dict) -> dict:
     return _check("file_watch", status, detail, fix)
 
 
+# ── 4b. la salud del propio guardián (revisión 0.1.2: 04-A1, A2, A3) ─────────
+def check_vitals(c: dict) -> dict:
+    """Sensores muertos o relanzados, detectores que fallan, barridos fallidos y disco: lo que antes solo se veía en el
+    journal, si alguien lo miraba."""
+    from arx.modules import guard, vitals
+    w = guard.watch_status()
+    v = w.get("vitals") if isinstance(w, dict) else None
+    if not v:
+        return _check("vitals", WARN, tr("the guard has not reported its health yet"), _not_reported_fix())
+    bad, warn = vitals.problems(v)
+    net = _net_watch_problems(w)
+    if net and not bad:
+        return _check("vitals", FAIL, " · ".join(net + warn),
+                      tr("another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on "
+                         "its own; if it persists:  sudo systemctl restart arx"))
+    bad += net
+    if bad:
+        disk = (v.get("disk") or {})
+        fix = tr("free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and "
+                 "writes it when there is room") if disk.get("full") else \
+            tr("see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx")
+        return _check("vitals", FAIL, " · ".join(bad + warn), fix)
+    if warn:
+        return _check("vitals", WARN, " · ".join(warn),
+                      tr("usually passing; if it repeats:  journalctl -u arx -n 100"))
+    return _check("vitals", OK, vitals.summary(v))
+
+
+# ── 4c. DNS y conexiones nuevas en vivo (NFLOG) — verificación G-N1 ──────────
+def _net_watch_problems(w: dict) -> list[str]:
+    """Los dos vigías de red por NFLOG. Si su suscripción falló al arrancar (ENOBUFS, sin respuesta del kernel, el grupo
+    de otro programa como ulogd) antes quedaban apagados hasta reiniciar Arx, sin aviso y sin línea en doctor. Ahora
+    son parte de la salud del guardián: lo que no escucha y debería, es ✗."""
+    dns = w.get("dns_watch") or {}
+    conn = w.get("conn_watch") or {}
+    bad = []
+    if dns.get("wanted") and not dns.get("on"):
+        bad.append(tr("DNS watch is not listening (NFLOG group {g}: {error})", g=dns.get("group") or 7,
+                      error=dns.get("error") or "?"))
+    if conn.get("mode") in ("failed", "restarting"):
+        bad.append(tr("new connections watch is not listening (NFLOG group {g}: {error})", g=8,
+                      error=conn.get("error") or "?"))
+    return bad
+
+
 # ── 5. auditd ────────────────────────────────────────────────────────────────
 def check_auditd(c: dict) -> dict:
     from arx.modules import canaries, pkgdb, sensors
@@ -367,6 +412,7 @@ def check_baseline(c: dict) -> dict:
     if watched and backed < watched // 2:
         parts.append(tr("only {n} have a known-good copy in the vault", n=backed))
         status, fix = WARN, tr("sudo arx learn --seal  (it backs the files up again)")
+
     pending = meta.get("integrity_pending") or []
     waiting = [f for f in response.load_findings().values() if f.get("set")]
     if pending:
@@ -419,12 +465,39 @@ def check_model(c: dict) -> dict:
                                         "on new logins)"), tr("optional:  sudo arx setup"))
     keyless = [p for p in providers if p != "local" and not config.get_api_key(p)]
     total = int(cfg.get("llm_daily_budget", guard.LLM_DAILY_BUDGET))
+    from arx import engine
+    from arx.ai import usage
+    hard = usage.hard_state(cfg, None)
     parts = [tr("providers: {names}", names=", ".join(providers)),
-             tr("budget used today: {used}/{total}", used=total - guard._budget_left(cfg), total=total)]
+             tr("budget used today: {used}/{total}", used=total - guard._budget_left(cfg), total=total),
+             tr("daily cap: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} queries", u=usage.money(hard["spent"]["usd"]),
+                cu=usage.money(hard["caps"]["usd"]), t=hard["spent"]["tokens"], ct=hard["caps"]["tokens"],
+                c=hard["spent"]["calls"], cc=hard["caps"]["calls"])]
+    if not usage.priced(cfg):
+        parts.append(tr("no price known for your models: the cap in force is the tokens one (ai.daily_tokens)"))
     status, fix = OK, ""
     if keyless:
         parts.append(tr("no key for {names}", names=", ".join(keyless)))
         status, fix = WARN, tr("sudo arx setup  (step: model keys)")
+    if not hard["allowed"]:   # 02-H1: el tope duro de hoy, agotado (la defensa sigue; el modelo, no)
+        parts.append(usage.hard_text(hard))
+        status = _worst(status, WARN)
+        fix = fix or tr("if nothing explains the spend, look at  arx ai spend ; to raise the cap:  arx config set "
+                        "{key} …", key={"usd": "ai.daily_usd", "tokens": "ai.daily_tokens",
+                                        "calls": "ai.daily_calls"}.get(hard["dim"], "ai.daily_usd"))
+    if "local" in providers:   # 02-H2: el modelo local, por http en claro solo al propio servidor
+        problem = engine.local_url_problem(cfg)
+        if problem:
+            parts.append(problem)
+            status = _worst(status, FAIL)
+            fix = fix or tr("set local_url to https, or to http://127.0.0.1:<port> on this server; or, knowing the risk "
+                            "(whoever is in between reads and writes what the model sees and says):  arx config set "
+                            "ai.local_insecure_http true")
+        elif engine.local_url_insecure(cfg):
+            parts.append(tr("the local model is reached over plain http on the network (ai.local_insecure_http): "
+                            "whoever is in between reads the dossier and can write the verdicts"))
+            status = _worst(status, WARN)
+            fix = fix or tr("serve the local model over https, or run it on this server (127.0.0.1)")
     # B106: lo que el proveedor contestó de verdad en la última llamada (señuelo: Kimi suspendida por saldo 36 h con
     # el doctor en verde). El saldo y la clave son un fallo a la primera; lo transitorio, a partir de dos seguidos
     from arx.ai import health
@@ -667,6 +740,21 @@ def check_host(c: dict) -> dict:
         statuses.append(WARN)
         fixes.append(tr("boot with systemd.unified_cgroup_hierarchy=1"))
     parts.append(tr("kernel {k}", k=platform.release()))
+    # 0.1.2 (contención-acciones): un vault lleno ya no copia evidencia (lo que hay que retirar se neutraliza o se
+    # aparta en su sitio). Aquí y no con la base: también sin la base sellada (tercera ronda, O-11)
+    from arx.modules import response
+    if (config.state_dir() / "vault" / "manifest.json").exists():
+        quota, _cap = response._vault_limits()
+        used = response.vault_usage(fresh=True)
+        if used >= quota * 0.8:
+            parts.append(tr("the vault uses {used} of its {quota} MiB", used=used >> 20, quota=quota >> 20))
+            statuses.append(WARN)
+            fixes.append(tr("see what is in it:  sudo arx restore  ·  free evidence you no longer need:  sudo arx "
+                            "restore --forget <id>  ·  or raise it:  sudo arx config set vault.quota_mb <MB>"))
+    from arx.modules import safepath   # 0.1.2 (contención-acciones): cómo abre Arx lo que puede tocar otro
+    o2 = safepath.openat2_status()
+    parts.append(tr("paths opened with openat2") if o2["mode"] == "openat2"
+                 else tr("paths opened by walking them (no openat2: {why})", why=o2["reason"] or "?"))
     status = _worst(*statuses)
     return _check("host", status, " · ".join(parts), fixes[0] if fixes else "")
 
@@ -784,11 +872,36 @@ def check_export(c: dict) -> dict:
     return _check("export", status, " · ".join(parts), fixes[0] if fixes else "")
 
 
+def check_repo_keys(c: dict) -> dict:
+    """0.1.2 (O-H3): el llavero del repositorio de Arx (apt) y su llave en la base de rpm (dnf) son los que trae esta
+    versión. Si no, cuando la llave anterior se retire, el servidor dejará de recibir versiones sin enterarse."""
+    from arx.modules import repokeys
+    status, detail, fix = repokeys.status()
+    return _check("repo_keys", OK if status == "ok" else WARN, detail, fix)
+
+
+def check_blocks(c: dict) -> dict:
+    """0.1.2 (contención-identidad, revisión O9): con ufw (sin nftables), un bloqueo «sin plazo» (el origen de una
+    intrusión que espera tu decisión) es una regla de ufw sin caducidad: si Arx deja de funcionar, se queda para
+    siempre. Con nftables lleva siete días que Arx renueva. Se listan para que no queden olvidados."""
+    from arx.modules import response
+    lasting = [b for b in response._load_blocks() if isinstance(b.get("revert"), dict)
+               and b["revert"].get("tool") == "ufw_ip" and b.get("expires_at") is None]
+    if not lasting:
+        return _check("blocks", OK, tr("no block that would outlive Arx"))
+    ips = ", ".join(str(b["revert"].get("ip")) for b in lasting[:8]) + (" …" if len(lasting) > 8 else "")
+    return _check("blocks", WARN, tr("{n} ufw block(s) with no time limit: they stay even if Arx stops ({ips})",
+                                     n=len(lasting), ips=ips),
+                  tr("decide on them:  sudo arx blocks  (or install nftables: there they expire 7 days after Arx "
+                     "stops)"))
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
-          ("file_watch", check_file_watch), ("auditd", check_auditd), ("maintenance", check_maintenance),
+          ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
-          ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host))
+          ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
+          ("blocks", check_blocks))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

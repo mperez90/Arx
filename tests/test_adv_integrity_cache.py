@@ -19,6 +19,7 @@ horaria. Fix sugerido: invalidar por una señal monótona (el serial de auditd),
 Ejecutar:  python3 -m pytest tests/test_adv_integrity_cache.py -q
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -45,6 +46,7 @@ class CacheGoodBehavior(unittest.TestCase):
     def setUp(self):
         I.clear_cache()
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         self.p = os.path.join(self.d, "sudoers")
         open(self.p, "w").write("nobody ALL=(ALL) ALL\n")
 
@@ -88,6 +90,7 @@ class ClockRollbackEvadesCache(unittest.TestCase):
         self.addCleanup(lambda: setattr(I, "_stat_key", self._stat_key))
         I.clear_cache()
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         self.p = os.path.join(self.d, "sudoers")
         open(self.p, "w").write("nobody ALL=(ALL) ALL\n")
 

@@ -223,7 +223,7 @@ def assemble(parts: list) -> bytes:
         if isinstance(part, tuple):
             rel = labels[part[-1]] - pos - 1
             code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D,
-                    "jne_reg": 0x5D}[part[0]]
+                    "jne_reg": 0x5D, "jgt_imm": 0x25}[part[0]]
             if part[0] == "ja":
                 out += insn(code, 0, 0, rel)
             elif part[0].endswith("_reg"):
@@ -428,14 +428,24 @@ def lsm_list(path: str | None = None) -> list[str]:
         return []
 
 
+def recommended_lsm(lsms: list[str]) -> str:
+    """La lista lsm= que se recomienda: la de ahora, con landlock y bpf al final si faltan. Revisión 0.1.2 (O5): una
+    lista sin landlock es justo lo que el grupo «boot» marca como crítico (se apaga una defensa)."""
+    out = [x for x in lsms if x]
+    for want in ("landlock", "bpf"):
+        if want not in out:
+            out.append(want)
+    return ",".join(out)
+
+
 def available() -> tuple[bool, str]:
     """(¿se puede?, por qué no / qué hay)."""
     if not os.path.exists(BTF_PATH):
         return False, tr("this kernel has no BTF ({p})", p=BTF_PATH)
     lsms = lsm_list()
     if "bpf" not in lsms:
-        return False, tr("the bpf LSM is not active (now: {l}); add it at boot: lsm={l},bpf",
-                         l=",".join(lsms) or "?")
+        return False, tr("the bpf LSM is not active (now: {l}); add it at boot, keeping the list: lsm={want}",
+                         l=",".join(lsms) or "?", want=recommended_lsm(lsms))
     if platform.machine() not in SYS_BPF:
         return False, tr("unsupported architecture: {a}", a=platform.machine())
     if hasattr(os, "geteuid") and os.geteuid() != 0:

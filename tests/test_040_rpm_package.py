@@ -37,9 +37,12 @@ class RpmSpecTests(unittest.TestCase):
     def test_same_payload_as_the_deb(self):
         for path in ("/usr/lib/arx/arx.pyz", "/usr/bin/arx", "/usr/share/man/man1/arx.1.gz"):
             self.assertIn(path + "\n", self.spec.split("%files", 1)[1])
-        # sin __pycache__ de quien construye, en los dos paquetes
+        # el mismo arx.pyz en los dos paquetes, del constructor único y reproducible, sin __pycache__ de quien construye
+        # (revisión 0.1.2, 05-A7)
         for name in ("packaging/build-rpm.sh", "packaging/build-deb.sh"):
-            self.assertIn('"__pycache__" not in p.parts', read(name), name)
+            self.assertIn('packaging/build-pyz.py', read(name), name)
+            self.assertNotIn("zipapp.create_archive", read(name), name)
+        self.assertIn('p == "__pycache__"', read("packaging/build-pyz.py"))
 
     def test_upgrade_stops_the_gate_and_the_guard_before_replacing_the_archive(self):
         pre = section(self.spec, "\n%pre\n", "\n%post\n")

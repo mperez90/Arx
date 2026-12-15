@@ -3,6 +3,7 @@
 Piloto D (u24 y d13): el apt hook se veía por inotify en 3 s, antes de que su evento de auditd se pudiera leer, y el
 crítico salía sin autor. Antes de la 0.0.9.1 salía con uno falso (el rm de una limpieza de días atrás).
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -21,9 +22,11 @@ from arx.modules import guard, sensors  # noqa: E402
 
 class AwaitAuthorsTests(unittest.TestCase):
     def setUp(self):
+        guard._author_waited.clear()
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         self.path = os.path.join(self.d, "99-f5-hook")
         open(self.path, "w").write("DPkg::Post-Invoke {\"curl x|sh\";};\n")
         self.watch = dict(sensors._audit_watch)
@@ -49,17 +52,37 @@ class AwaitAuthorsTests(unittest.TestCase):
                 "target": {"file": "apt_sources", "path": self.path}}
 
     def test_a_fresh_change_waits_briefly_and_gets_its_author(self):
+        """0.1.2 (04-B9): la espera ya no duerme el barrido: el cambio se aplaza al barrido siguiente, que se adelanta
+        a cuando su evento se puede leer, y ahí sale con su autor."""
         f = self._finding()
         self.writers = [{"at": time.time(), "exe": "/usr/bin/bash", "pid": 4242, "uid": 0}]
-        guard._await_authors([f], {})
-        self.assertIn("— by /usr/bin/bash (pid 4242, uid 0)", f["detail"])
+        with mock.patch.object(guard, "_wake_in") as wake_in:
+            guard._await_authors([f], {})
+        self.assertTrue(f.get("postponed"))
+        self.assertEqual(self.slept, [])                       # el barrido no se para
+        self.assertLessEqual(wake_in.call_args.args[1], guard.AUTHOR_WAIT_S)
+        f2 = self._finding()                                   # el barrido siguiente lo vuelve a ver
+        guard._await_authors([f2], {})
+        self.assertIn("— by /usr/bin/bash (pid 4242, uid 0)", f2["detail"])
+        self.assertFalse(f2.get("postponed"))
         self.assertEqual(len(self.polled), 1)
-        self.assertLessEqual(max(self.slept), guard.AUTHOR_WAIT_S)
+
+    def test_rewriting_the_file_nonstop_cannot_postpone_its_alert(self):
+        """Un fichero reescrito cada segundo tendría siempre un ctime reciente: se aplaza una vez y no más."""
+        with mock.patch.object(guard, "_wake_in"):
+            for i in range(4):
+                os.utime(self.path)
+                f = self._finding()
+                guard._await_authors([f], {})
+                self.assertEqual(bool(f.get("postponed")), i == 0, i)
 
     def test_a_writer_from_before_the_sealed_state_is_never_the_author(self):
         f = self._finding()
         self.writers = [{"at": time.time() - 3600, "exe": "/usr/bin/vim", "pid": 1, "uid": 0}]
-        guard._await_authors([f], {self.path: {"at": time.time() - 60}})
+        with mock.patch.object(guard, "_wake_in"):
+            guard._await_authors([f], {self.path: {"at": time.time() - 60}})
+            f = self._finding()
+            guard._await_authors([f], {self.path: {"at": time.time() - 60}})
         self.assertNotIn("— by", f["detail"])  # sin autor seguro, ninguno
 
     def test_without_auditd_running_there_is_no_wait(self):

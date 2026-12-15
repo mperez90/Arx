@@ -39,7 +39,7 @@ from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
-                         telegram, vaccines, webroots)
+                         telegram, vaccines, vitals, webroots)
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -90,6 +90,7 @@ _verdict_stats_path = metrics.verdict_stats_path
 
 _SEV_RANK = notify.SEV_RANK
 SUID_EVERY_S = 3600          # el recorrido SUID es caro: cada hora, no cada barrido
+SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio (ver la medida en las notas de 0.1.2)
 # ── minuto cero (rc7, punto 4 de Mauricio) ────────────────────────────────────
 # El guardián vigila desde que se instala, también mientras aprende: lo inequívoco se avisa y se contiene ya; lo que
 # depende de «lo normal de este servidor» (ejecutables, servicios, puertos, destinos nuevos…) es aprendizaje hasta que
@@ -100,7 +101,12 @@ LEARNING_KINDS = frozenset({
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
     "uid0_account", "ptrace_attach", "gate_denied", "gate_avalanche", "sigma", "log_injection", "block_decisions",
     "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer",
-    "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port"})
+    "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
+    # 0.1.2 · cobertura-kernel: lo que es ataque sin mirar la base
+    "uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe", "data_destruction",
+    "hidden_mount", "system_binary_modified", "bpf_load",
+    # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
+    "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -197,6 +203,33 @@ def _package_wrote(path: str) -> bool:
         return False
 
 
+def _package_content(path: str):
+    """Revisión O5: ¿el contenido es el que registró su paquete (de un repositorio firmado) o pip? Sin autoría de auditd
+    (los grupos de 0.1.2), lo que `apt install nginx`, actualizar grub2-common o `pip install -U setuptools` escriben no
+    es una persistencia. True: adoptar; «user»: decirlo en bajo; None: no se sabe.
+    Ronda 3 (S-N4, O-N8): los manifiestos (md5sums, Conffiles del estado de dpkg, RECORD de pip) no están firmados y root
+    los reescribe. Para adoptar en silencio, además, el fichero tiene que haber nacido dentro de una transacción de ese
+    paquete (su ctime, que `touch` no lleva atrás, como en `_package_enabled`). Del RECORD de pip solo se adoptan las
+    plantillas conocidas (distutils-precedence, *-nspkg, __editable__) con su forma; lo demás se dice en bajo."""
+    try:
+        pkg = pkgtx.verified_owner(path)
+        if pkg:
+            ok = provenance.intact(path, pkg)
+            if ok is None and pkgdb.backend() != "rpm":
+                ok = provenance.conffile_intact(path, pkg)
+            if ok is not True:
+                return None
+            return True if pkgtx.transaction(pkg, os.lstat(path).st_ctime) is not None else "user"
+        if path.endswith((".pth", "sitecustomize.py", "usercustomize.py")):
+            got = integrity.pip_recorded(path)
+            if got == "root" and integrity.pip_template(path):
+                return True
+            return "user" if got else None
+    except Exception:  # noqa: BLE001 - ante cualquier duda, no
+        return None
+    return None
+
+
 _INSTALL_DIRS = {".wants": "wantedby", ".requires": "requiredby", ".upholds": "upheldby"}
 
 
@@ -271,18 +304,24 @@ def _watch_added(newly: list[str], now_files: dict, own: set) -> dict:
 
 
 AUTHOR_WAIT_S = 3.0  # lo más que espera un barrido al autor de un cambio que acaba de ocurrir
+AUTHOR_WAITED_MAX = 512
+AUTHOR_REWAIT_S = 30.0   # una ruta espera a su autor una vez cada tanto: reescribirla sin parar no aplaza su aviso
+_author_waited: dict[str, float] = {}   # ruta → cuándo se aplazó por última vez
 
 
 def _await_authors(found: list[dict], sealed: dict) -> None:
     """Un cambio recién hecho se ve por inotify antes de que su evento de auditd se pueda leer (el último evento se
     aplaza AUDIT_YOUNG_S por si está a medio escribir). Piloto D: el apt hook salía sin autor a los 3 s. Si auditd
-    está en marcha y algún cambio sin autor es de hace segundos, se espera lo justo (AUTHOR_WAIT_S como mucho, una
-    vez por barrido) y se vuelve a leer. Solo cuenta lo escrito después del estado sellado (un fichero nuevo: desde
-    poco antes de su modificación): nunca un autor anterior."""
+    está en marcha y algún cambio sin autor es de hace segundos, ese cambio espera al barrido siguiente, que se adelanta
+    a cuando su evento ya se pueda leer (AUTHOR_WAIT_S como mucho); entonces se vuelve a leer. Solo cuenta lo escrito
+    después del estado sellado (un fichero nuevo: desde poco antes de su modificación): nunca un autor anterior.
+
+    Revisión 0.1.2, 04-B9: antes el barrido DORMÍA aquí hasta 3 s (y con él todo lo demás que tenía que ver, una fuerza
+    bruta incluida). Ahora lo que espera se aplaza un barrido (`postponed`, como lo que espera a dpkg) y el resto sigue."""
     w = sensors._audit_watch
     if not found or not w.get("seen") or w.get("disabled"):
         return
-    now, fresh = time.time(), []
+    now, fresh, waited = time.time(), [], []
     for f in found:
         path = (f.get("target") or {}).get("path")
         if f.get("kind") != "integrity" or f.get("by") or not path:
@@ -293,16 +332,25 @@ def _await_authors(found: list[dict], sealed: dict) -> None:
             continue  # borrado: un borrado nunca es el autor de nada
         if now - st.st_ctime < sensors.AUDIT_YOUNG_S + AUTHOR_WAIT_S:
             since = (sealed.get(path) or {}).get("at") or st.st_mtime - 120
-            fresh.append((f, path, st.st_ctime, since))
+            # ya aplazado hace poco: no otra vez (quien reescribe el fichero sin parar no puede aplazar su aviso)
+            recent = now - _author_waited.get(path, float("-inf")) < AUTHOR_REWAIT_S
+            (waited if recent else fresh).append((f, path, st.st_ctime, since, path))
+    if waited:   # ya esperaron un barrido: su evento, si lo hay, ya se puede leer
+        sensors.poll_writers()
+        for f, path, _, since, key in waited:
+            ws = sensors.authors_of(path, since)
+            if ws:
+                f["by"] = ws[-3:]
+                f["detail"] += f" — {integrity.who(ws[-1])}"
     if not fresh:
         return
-    time.sleep(min(AUTHOR_WAIT_S, max(0.0, max(c for _, _, c, _ in fresh) + sensors.AUDIT_YOUNG_S + 0.3 - now)))
-    sensors.poll_writers()
-    for f, path, _, since in fresh:
-        ws = sensors.authors_of(path, since)
-        if ws:
-            f["by"] = ws[-3:]
-            f["detail"] += f" — {integrity.who(ws[-1])}"
+    wait = min(AUTHOR_WAIT_S, max(0.0, max(c for _, _, c, _, _ in fresh) + sensors.AUDIT_YOUNG_S + 0.3 - now))
+    for f, _path, _c, _since, key in fresh:
+        f["postponed"] = True
+        _author_waited[key] = now
+    while len(_author_waited) > AUTHOR_WAITED_MAX:
+        _author_waited.pop(next(iter(_author_waited)))
+    _wake_in("author", wait)
 
 
 def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
@@ -377,7 +425,8 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     own, skip = _own_artifacts()
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
-                                   package_wrote=_package_wrote, package_enabled=_package_enabled)
+                                   package_wrote=_package_wrote, package_enabled=_package_enabled,
+                                   package_content=_package_content)
     _quietly(lambda: _await_authors(found, files), None)
     if adopt:
         baseline.adopt_integrity_files(adopt)
@@ -564,24 +613,59 @@ def _retro_hunt(cfg: dict | None, protect: bool) -> None:
 
 
 def _quietly(fn, default):
-    """Un sensor roto se queda sin ver lo suyo; no deja al host sin guardia."""
+    """Un sensor roto se queda sin ver lo suyo; no deja al host sin guardia. Revisión 0.1.2, 04-A3: y ya no en silencio.
+    Antes imprimía una línea y devolvía `default`, en cada barrido, para siempre: un detector roto dejaba un punto
+    ciego mientras el latido seguía diciendo «barrió». Cada fallo cuenta (vitals): al tercero seguido, `detector_failed`
+    (alto), una vez; al volver a funcionar se anota."""
+    label = _label(fn)
     try:
         if selfprofile._sections_on[0]:   # `arx profile`: la CPU exacta de cada detector (rc12)
-            with selfprofile.section(_label(fn)):
-                return fn()
-        return fn()
+            with selfprofile.section(label):
+                out = fn()
+        else:
+            out = fn()
     except Exception as e:
-        print(tr("  ⚠ {fn} failed ({name}); the rest continues.",
-                 fn=getattr(fn, '__name__', None) or getattr(getattr(fn, 'func', None), '__name__', 'sensor'), name=type(e).__name__))
+        name = _detector_name(fn)
+        print(tr("  ⚠ {fn} failed ({name}); the rest continues.", fn=name, name=type(e).__name__))
+        vitals.detector_result(label, name, e)
         return default
+    vitals.detector_result(label, "", None)
+    return out
+
+
+def _detector_name(fn) -> str:
+    """Un nombre legible para el aviso: «sensors.detect_miners», «_integrity_drift», «flood.sweep». De una lambda, lo
+    primero a lo que llama (su primer nombre global, y su atributo si es un módulo)."""
+    f = getattr(fn, "func", fn)
+    name = getattr(f, "__name__", "") or type(f).__name__
+    code = getattr(f, "__code__", None)
+    if name != "<lambda>" or code is None:
+        mod = str(getattr(f, "__module__", "") or "").rsplit(".", 1)[-1]
+        return f"{mod}.{name}" if mod and mod not in ("guard", "builtins") else name
+    names = list(code.co_names)
+    if not names:
+        return f"guard.py:{code.co_firstlineno}"
+    first = names[0]
+    target = getattr(f, "__globals__", {}).get(first)
+    if isinstance(target, type(sys)) and len(names) > 1:
+        return f"{first}.{names[1]}"
+    return first
+
+
+_labels: dict = {}
 
 
 def _label(fn) -> str:
-    """«guard:guard.py:<lambda>@1006» o «guard:sweep»: el detector, para el perfilado."""
+    """«guard:guard.py:<lambda>@1006» o «guard:sweep»: el detector, para el perfilado y la cuenta de fallos."""
     code = getattr(fn, "__code__", None) or getattr(getattr(fn, "func", None), "__code__", None)
     if code is None:
         return f"guard:{getattr(fn, '__name__', type(fn).__name__)}"
-    return f"guard:{os.path.basename(code.co_filename)}:{code.co_name}@{code.co_firstlineno}"
+    hit = _labels.get(code)
+    if hit is None:
+        if len(_labels) > 1024:
+            _labels.clear()
+        hit = _labels[code] = f"guard:{os.path.basename(code.co_filename)}:{code.co_name}@{code.co_firstlineno}"
+    return hit
 
 
 # ── M3: periodo de maduración tras sellar — adopción SOLO de lo verificado ────
@@ -927,6 +1011,12 @@ def _outbound_sweeps(sets: dict | None = None) -> list[dict]:
     return [f for f in netnew.sweeps() if f.get("item") not in known]
 
 
+def _coverage_012(base: dict, sets: dict) -> list[dict]:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H2…H12): lo de netcover y el confinamiento Landlock que no arrancó."""
+    from arx.modules import landlock, netcover
+    return netcover.sweep(base, sets) + _quietly(landlock.sweep, [])
+
+
 def _rootcheck(sets: dict) -> list[dict]:
     """rc9: lo que toca en este barrido (ligero siempre, medio cada 5 min, profundo al azar); lo aceptado no vuelve."""
     from arx.modules import rootcheck
@@ -1029,8 +1119,14 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
     out += _quietly(lambda: _rootcheck(sets), [])                # rc9: rootkits por vista cruzada
     out += _quietly(lambda: modguard.sweep(config.load_config()), [])   # rc10: solo módulos firmados, rechazos
+    ssh_learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base) or \
+        baseline.cobred_learning(base)
     out += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or (),   # W3: criptomineros, y
-                                                  services=sets.get("services") or ()), [])  # herramientas de intruso
+                                                  services=sets.get("services") or (),  # herramientas de intruso
+                                                  ssh_known=sets.get("ssh_tunnels") or (),   # 0.1.2 (revisión O12)
+                                                  ssh_learning=ssh_learning), [])
+    from arx.modules import netcover
+    _quietly(lambda: netcover._learn("ssh_tunnels", sensors.take_ssh_learn()), None)
     out += _quietly(lambda: _container_drift(sets), [])          # W2: ejecutar en un contenedor lo que no traía su imagen
     out += _quietly(lambda: _container_exec(base, snap), [])     # W2: lo que sí traía, aprendido por imagen
     out += _quietly(lambda: webroots.scan(), [])                 # W3: scripts nuevos del servidor web en su raíz
@@ -1038,16 +1134,25 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: authsvc.scan(learning=learning, known=set(sets.get("service_logins") or ())), [])
     # W7: fuerza bruta contra web, FTP, Samba y PostgreSQL, y accesos con éxito desde orígenes nuevos
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
+    out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
     out += _quietly(lambda: _outbound_sweeps(sets), [])           # rc9: una cuenta que explora la red desde dentro
+    out += _quietly(lambda: _coverage_012(base, sets), [])       # 0.1.2 · cobertura-red: IMDS, latidos, DNS, contenedores, web, SSH
     ransomware.set_known(sets.get("bulk_writers") or ())
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
     out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
     return out
+
+
+def _kcover(sets: dict) -> list[dict]:
+    """0.1.2 · cobertura-kernel: lo que no espera (escaladas, memoria de sshd, montajes, BPF, binarios troyanizados).
+    Después de los eventos del gate: de ahí salen las cargas de BPF y los espacios de nombres que cruza."""
+    from arx.modules import kcover
+    return kcover.sweep(None, sets, connector=execwatch.status().get("mode") == "netlink")
 
 
 def _mac(sets: dict, snap: dict) -> list[dict]:
@@ -1092,11 +1197,95 @@ _sysctl_checked = [False]
 GATE_ADMINS_EVERY_S = 3600
 _gate_admins_state: dict = {"at": -GATE_ADMINS_EVERY_S, "sig": None, "base": set(), "seen": {}}
 _ADMIN_FILES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
+# Revisión 0.1.2, 04-M6: `sudo -n -l -U` por cada uid con sesión, en el hilo del barrido. Con sssd caído cada uno tarda
+# sus 5 s: 300 cuentas eran 25 min con el barrido parado → el watchdog lo mataba → al volver, lo mismo. Ahora todo esto
+# corre en su propio hilo (el barrido solo le avisa) y `sudo -l` es el último recurso: antes, los grupos (getgrouplist)
+# y lo que nombra /etc/sudoers*; y como mucho GATE_SUDO_PER_HOUR por hora. Sin respuesta, «sí administra» (el gate
+# nunca deniega a quien quizá administra).
+GATE_SUDO_PER_HOUR = 30
+_SUDOERS = ("/etc/sudoers", "/etc/sudoers.d")
+_sudoers_cache: dict = {"sig": None, "names": frozenset()}
+_sudo_runs: list[float] = []
+_gate_admins_bg = [False]          # el servicio: el cálculo va en su hilo
+_gate_admins_worker: dict = {"thread": None, "again": False, "lock": threading.Lock()}
+
+
+def _sudoers_files() -> list[str]:
+    out = []
+    for p in _SUDOERS:
+        if os.path.isdir(p):
+            try:
+                out += sorted(os.path.join(p, n) for n in os.listdir(p)
+                              if not n.startswith(".") and "~" not in n and not n.endswith(".dpkg-old"))
+            except OSError:
+                continue
+        elif os.path.exists(p):
+            out.append(p)
+    return out
+
+
+def _sudoers_names() -> frozenset:
+    """Quién aparece con reglas en sudoers: cuentas, `%grupos`, miembros de User_Alias y `ALL`. Una aproximación: lo
+    que no salga aquí puede venir de LDAP (sssd), y eso lo dice `sudo -l`."""
+    files = _sudoers_files()
+    sig = []
+    for f in files:
+        try:
+            st = os.stat(f)
+            sig.append((f, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        except OSError:
+            continue
+    sig = tuple(sig)
+    if sig == _sudoers_cache["sig"]:
+        return _sudoers_cache["names"]
+    names: set[str] = set()
+    for f in files:
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                text = fh.read(1 << 20)
+        except OSError:
+            continue
+        for line in text.replace("\\\n", " ").splitlines():
+            line = line.strip()
+            if not line or line.startswith(("#include", "@include", "Defaults")) or line.startswith("#") \
+                    and not re.match(r"#\d", line):
+                continue
+            if line.startswith(("Host_Alias", "Runas_Alias", "Cmnd_Alias", "Cmd_Alias")):
+                continue
+            if line.startswith("User_Alias"):
+                _, _, members = line.partition("=")
+                names.update(m.strip() for m in members.split(",") if m.strip())
+                continue
+            first = line.split(None, 1)[0]
+            names.update(x.strip() for x in first.split(",") if x.strip())
+    _sudoers_cache.update(sig=sig, names=frozenset(names))
+    return _sudoers_cache["names"]
+
+
+def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
+    """`sudo -n -l -U`: lo que de verdad concede sudo (también reglas de LDAP). None si no se pudo (o se gastó el
+    cupo de la hora)."""
+    if not shutil.which("sudo"):
+        return None
+    now = time.monotonic() if now is None else now
+    _sudo_runs[:] = [t for t in _sudo_runs if now - t < 3600]
+    if len(_sudo_runs) >= GATE_SUDO_PER_HOUR:
+        return None
+    _sudo_runs.append(now)
+    try:
+        r = subprocess.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5,
+                           env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if "may run the following" in (r.stdout or ""):
+        return True
+    return False if r.returncode in (0, 1) else None
 
 
 def _is_admin_uid(uid: int) -> bool:
-    """¿Administra esta cuenta? Sus grupos (sudo, wheel, admin) por NSS, también los de LDAP/SSSD, y si sudoers le da
-    algo. Sin poder saberlo, sí: el gate nunca deniega a quien quizá administra."""
+    """¿Administra esta cuenta? Sus grupos (sudo, wheel, admin) por NSS, también los de LDAP/SSSD; lo que nombra
+    sudoers; y, si nada de eso lo dice, `sudo -l`. Sin poder saberlo, sí: el gate nunca deniega a quien quizá
+    administra."""
     import pwd
     from arx.modules import response
     try:
@@ -1113,23 +1302,60 @@ def _is_admin_uid(uid: int) -> bool:
                 continue
         if names & {"sudo", "wheel", "admin"}:
             return True
+        listed = _sudoers_names()
+        if "ALL" in listed or p.pw_name in listed or any(f"%{g}" in listed for g in names) \
+                or f"#{uid}" in listed:
+            return True
         if shutil.which("sudo"):
-            r = subprocess.run(["sudo", "-n", "-l", "-U", p.pw_name], capture_output=True, text=True, timeout=5,
-                               env={**os.environ, "LC_ALL": "C"})
-            return "may run the following" in (r.stdout or "") or r.returncode not in (0, 1)
+            said = _sudo_says_admin(p.pw_name)
+            return True if said is None else said
         return p.pw_name in response._admin_accounts()
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         return True
 
 
 def _gate_admins(cfg: dict | None, now: float | None = None) -> bool:
     """B2: quién administra, para el gate (que no puede preguntar a NSS ni a sudoers en su camino). Las cuentas con
     administración del sistema (cada hora o si cambian passwd, group o sudoers) y, además, cada cuenta que abre una
-    sesión (una de LDAP no sale en la lista del sistema), una vez por hora. Solo con el gate encendido."""
-    import pwd
+    sesión (una de LDAP no sale en la lista del sistema), una vez por hora. Solo con el gate encendido. En el servicio
+    (04-M6) el cálculo va en su propio hilo: el barrido solo lo pide y sigue."""
     from arx.modules import gate
     if gate.settings(cfg if cfg is not None and "gate" in cfg else None)["mode"] == "off":
         return False   # sin `gate` en la configuración del guardián (cargada al arrancar), la del disco: `arx gate on`
+    if _gate_admins_bg[0] and now is None:
+        _gate_admins_kick()
+        return False
+    return _gate_admins_compute(now)
+
+
+def _gate_admins_kick() -> None:
+    w = _gate_admins_worker
+    with w["lock"]:
+        t = w["thread"]
+        if t is not None and t.is_alive():
+            w["again"] = True
+            return
+        w["again"] = False
+
+        def work():
+            while True:
+                try:
+                    _gate_admins_compute(None)
+                except Exception:  # noqa: BLE001 - se reintenta en el barrido siguiente
+                    pass
+                with w["lock"]:
+                    if not w["again"]:
+                        w["thread"] = None
+                        return
+                    w["again"] = False
+        t = threading.Thread(target=work, name="arx-gate-admins", daemon=True)
+        w["thread"] = t
+    t.start()
+
+
+def _gate_admins_compute(now: float | None = None) -> bool:
+    import pwd
+    from arx.modules import gate
     now = time.monotonic() if now is None else now
     st = _gate_admins_state
     sig = []
@@ -1258,27 +1484,38 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     remind = _quietly(response.remind_decisions, None)      # lo bloqueado sin plazo que espera tu decisión (semanal)
     _quietly(response.retire_stale_pending, [])             # rc10: lo pendiente que ya no tiene objeto
     sec = selfprofile.section   # `arx profile`: cada parte del barrido (nada fuera de un perfilado)
+    # Revisión 0.1.2, 04-A1/A3: estas partes iban sin red. Un fallo en la integridad (un ENOSPC al adoptar) abortaba el
+    # barrido ANTES de leer los sensores: tampoco se veía la fuerza bruta. Ahora cada una va por su cuenta, y lo que no
+    # se pudo mirar no se da por «ido» (su ámbito sale de `scopes`).
     with sec("sweep.ensure_nft"):
-        response.ensure_nft_tracking()  # la pista de escaneo debe existir ANTES del ataque
+        _quietly(response.ensure_nft_tracking, None)  # la pista de escaneo debe existir ANTES del ataque
     with sec("sweep.snapshot"):
-        snap = baseline.snapshot()
+        snap = _quietly(baseline.snapshot, None)
+    snap_ok = isinstance(snap, dict)
+    snap = snap if snap_ok else {"sets": {}}
     portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())
     sensors.set_known_agents((base.get("sets") or {}).get("remote_agents") or ())
     # Aprendiendo, «nuevo» no significa nada todavía: de la comparación solo cuenta lo que nunca se aprende (un programa
     # desde /tmp, /var/tmp, /dev/shm, una ruta oculta o borrado), y la integridad contra la primera muestra (un crontab
     # que baja y ejecuta). Las dos son señales para la historia de una intrusión; avisar, solo lo inequívoco.
     with sec("sweep.compare"):
-        novel = baseline.compare(base, snap)
+        novel = _quietly(lambda: baseline.compare(base, snap), []) if snap_ok else []
     if learning:
         novel = [f for f in novel if _never_normal(f)]
     findings = novel + _quietly(lambda: _closed_listeners(portwatch.take(),
                                                           set((snap.get("sets") or {}).get("listen_ports") or ())), [])
     with sec("sweep.integrity"):
-        findings += _integrity_drift(base, include_suid) if full else []
+        # 0.1.2 (contención-acciones): una lectura de integridad que falla no tumba el barrido entero, y el aviso de
+        # fallo la nombra («integridad», no «<lambda>»: tercera ronda, O-N4); robustez: None = falló (sin adopción)
+        def integridad():
+            return _integrity_drift(base, include_suid)
+        drift = _quietly(integridad, None) if full else []
+    findings += drift or []
     with sec("sweep.canaries"):
-        findings += canaries.check()
+        findings += _quietly(canaries.check, [])
     with sec("sweep.collect_events"):
-        findings += sensors.collect_events()
+        findings += _quietly(sensors.collect_events, [])
+    findings += vitals.take_findings()   # la salud del guardián: disco, sensores, detectores, estado corrupto
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
@@ -1299,8 +1536,12 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings.append(reset)
     if remind:
         findings.append(remind)
+    findings += _quietly(response.protected_notices, []) or []   # 0.1.2 (O3): un demonio protegido modificado
+    _quietly(response.note_inbound_peers, 0)   # 0.1.2 (S6): quién ya completó conexiones con el servidor
+    from arx.modules import kcover   # 0.1.2 (H8): fechas falsificadas en lo nuevo (sube un nivel, nunca decide sola)
+    findings = _quietly(lambda: kcover.mark_timestomp(findings), findings)
     # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
-    scopes = {"files", *(["suid"] if include_suid else [])} if full else set()
+    scopes = {"files", *(["suid"] if include_suid else [])} if full and drift is not None else set()
     if any(str(f.get("fp_key", "")).startswith("integrity|overflow|") for f in findings):
         scopes.discard("files")  # un grupo desbordado no se miró entero: lo que no salió puede seguir ahí (RV de Q)
     if uid0 is not None:  # su detección no falló: lo que no salió, no está
@@ -1313,14 +1554,17 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
     findings = _quietly(lambda: _drop_only_arx(findings), findings)  # B82
     with sec("sweep.logins_maturation"):
-        findings = _new_logins_only(findings, base)
-        findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura
+        findings = _quietly(lambda: _new_logins_only(findings, base), findings)
+        # M3: adopta en silencio lo verificado mientras la base madura (si falla, nada se adopta: se avisa como siempre)
+        findings = _quietly(lambda: _maturation_step(findings, base), findings)
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
-    provenance.set_batch_logins(str(f.get("item") or "").partition("@")[0] for f in findings
-                                if f.get("kind") == "login_users" and not response._was_cleared(response.fingerprint(f)))
+    _quietly(lambda: provenance.set_batch_logins(
+        str(f.get("item") or "").partition("@")[0] for f in findings
+        if f.get("kind") == "login_users" and not response._was_cleared(response.fingerprint(f))), None)
     try:
         with sec("sweep.prepare"):
-            findings = _ready([_prepare(f, enrich=time.monotonic() < deadline) for f in findings])
+            findings = _ready([_quietly(lambda f=f: _prepare(f, enrich=time.monotonic() < deadline), f)
+                               for f in findings])
     finally:
         provenance.set_batch_logins(())
     findings.sort(key=lambda f: _SEV_RANK.get(f["sev"], 9))
@@ -1377,6 +1621,9 @@ def _access_note(access: dict, keys: set, cas: set) -> dict:
     ok = sensors.access_severity(access, keys, cas) == "low"
     return {"method": access.get("method"), "key_type": access.get("key_type"),
             "fingerprint": access.get("fingerprint"), "known": ok,
+            # 0.1.2 (contención-identidad, S3): el origen que escribió sshd y si lo avala el journal (root, su unidad)
+            **({"origin": access["origin"]} if access.get("origin") else {}),
+            **({"vouched": True} if access.get("vouched") else {}),
             **({"cert": {"id": cert["id"], "ca_fingerprint": cert["ca_fingerprint"]}} if cert else {})}
 
 
@@ -1638,22 +1885,14 @@ def _spend_budget() -> None:
     today = datetime.now(timezone.utc).date().isoformat()
     with _budget_lock:
         u = config.read_json(_usage_path())
-        config.write_json(_usage_path(), {today: u.get(today, 0) + 1})  # solo el día en curso
+        config.write_json(_usage_path(), {today: u.get(today, 0) + 1}, soft=True)  # solo el día en curso
 
 
 def _recent_incidents(n: int = 15) -> list[dict]:
-    try:
-        lines = (config.state_dir() / "incidents.jsonl").read_text().splitlines()[-n:]
-    except OSError:
-        return []
-    out = []
-    for line in lines:
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        out.append({k: e.get(k) for k in ("at", "sev", "detail", "tier", "status") if e.get(k)})
-    return out
+    """Los últimos `n`, leídos desde el final (revisión 0.1.2, 04-M9: antes, el fichero entero en cada consulta)."""
+    from arx.modules import logcursor
+    return [{k: e.get(k) for k in ("at", "sev", "detail", "tier", "status") if e.get(k)}
+            for e in logcursor.recent(response._incidents_path(), n=n)]
 
 
 def _host_context() -> dict:
@@ -1715,23 +1954,39 @@ def build_dossier(new: list[tuple[dict, dict]], base: dict) -> dict:
     }
 
 
-def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str) -> str:
+def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, fence: str | None = None) -> str:
     """El expediente (datos NO fiables, con el bloque sin poder cerrarse desde dentro) y la petición. El redactor de
     secretos va SIEMPRE antes de mandar nada al LLM."""
-    data = json.dumps(build_dossier(new, base), ensure_ascii=False, indent=1)
+    # 02-H8: las líneas de órdenes y los detalles (texto que escribe cualquiera) sin contraseñas ni blobs de llave; lo
+    # que comprobó el código (`facts`: la huella de la llave con que se entró) no se toca (revisor de corrección)
+    dossier = build_dossier(new, base)
+    for item in dossier.get("new_findings") or []:
+        for k in [k for k in item if k not in ("facts", "id", "sev", "type", "arx_response")]:
+            item[k] = redact.scrub_free(item[k])
+    for k in ("host", "groups", "active_blocks", "pending_tier2", "recent_history"):
+        dossier[k] = redact.scrub_free(dossier.get(k))
+    data = json.dumps(dossier, ensure_ascii=False, indent=1)
     data = data.encode("utf-8", "backslashreplace").decode("utf-8")  # rutas no UTF-8
-    data = data.replace("</telemetry", "<\\/telemetry")  # que nadie cierre el bloque desde dentro
-    return redact.scrub(f"<telemetry>\n{data}\n</telemetry>\n\n{request}")
+    # que nadie cierre el bloque desde dentro: se escapa DESPUÉS del filtro de secretos (tercera ronda, S-N1)
+    # y con el sufijo aleatorio de esta petición, que citan las instrucciones del sistema (0.1.2, ia, verificación final)
+    return redact.untrusted("telemetry", data, fence) + f"\n\n{request}"
+
+
+def _text_budget_role(new: list[tuple[dict, dict]]) -> str | None:
+    """De qué tramo del tope duro gasta el análisis de texto (0.1.2, ia, C-3): un lote sin nada grave, del de lo leve;
+    si no, con el tramo leve agotado, lo leve caía aquí y gastaba del general."""
+    return None if any(f.get("sev") in ("crit", "high") for f, _o in new) else "triage"
 
 
 def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> str | None:
     try:
-        eng = engine.Engine(cfg)
+        eng = engine.Engine(cfg, budget_role=_text_budget_role(new))
         if not eng.providers_in_order():
             return None
-        content = _request_for_model(new, base, ANALYSIS_REQUEST)
+        fence = redact.nonce()
+        content = _request_for_model(new, base, ANALYSIS_REQUEST, fence)
         _spend_budget()
-        ans, _ = eng.ask([{"role": "user", "content": content}], system=SYSTEM_PROMPT)
+        ans, _ = eng.ask([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence))
         return ans
     except engine.ProviderError:
         return None
@@ -1747,16 +2002,17 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
     ids = [o["fp"] for f, o in new if f.get("kind") == "login_users" and isinstance(o.get("fp"), str) and o["fp"]]
     if not ids:
         return []
-    eng = engine.Engine(cfg)
+    eng = engine.Engine(cfg, budget_role=_text_budget_role(new))
     if not eng.providers_in_order():
         return []
     if _budget_left(cfg) <= 0:  # la segunda llamada también cuesta una consulta del presupuesto diario
         _count_verdicts(None, len(ids), 0, None)
         return []
     try:
-        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)))
+        fence = redact.nonce()
+        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)), fence)
         _spend_budget()
-        obj, prov, how = eng.ask_json([{"role": "user", "content": content}], system=SYSTEM_PROMPT,
+        obj, prov, how = eng.ask_json([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence),
                                       schema=VERDICT_SCHEMA, name="verdicts")
     except engine.ProviderError:
         _count_verdicts(None, len(ids), 0, None)
@@ -1832,9 +2088,19 @@ _events: list = [None]  # el vigilante de eventos del bucle (para el estado)
 
 # P0-2: lo que despierta un barrido COMPLETO por actividad de usuarios (un acceso, un sudo fallido, un exec de sesión
 # desde /tmp) despierta una vez por motivo cada WAKE_GAP_S: el primero adelanta la historia; un bucle de `sudo` o una
-# compilación que ejecuta cientos de binarios en /tmp no encadena barridos (el siguiente llega igual).
-WAKE_GAP_S = {"login": 10.0, "gate": 10.0}
+# compilación que ejecuta cientos de binarios en /tmp no encadena barridos.
+# Revisión 0.1.2, 04-M4: `exec` y `port` no tenían pausa: un servicio que lanza intérpretes a ráfagas encadenaba un
+# barrido COMPLETO cada 2 s (≈ 15 veces el coste normal). Ahora todo motivo que llega en ráfagas tiene su pausa, y lo
+# que llega dentro de ella no se pierde: se aplaza al final de la pausa (antes, esperaba al intervalo entero). Además,
+# los barridos adelantados tienen un presupuesto de CPU por minuto (WAKE_CPU_BUDGET_S): agotado, los adelantos van en
+# ligero (sin la integridad de ficheros, que vigilan los eventos) y no más a menudo que cada MIN_GAP_BUSY_S.
+WAKE_GAP_S = {"login": 10.0, "gate": 10.0, "exec": 5.0, "port": 5.0, "conn": 5.0, "egress": 5.0}
+WAKE_CPU_BUDGET_S = 3.0     # CPU de barridos adelantados en un minuto (5 % de un núcleo) antes de degradar
+WAKE_CPU_WINDOW_S = 60.0
+MIN_GAP_BUSY_S = 10.0
 _wake_last: dict[str, float] = {}
+_deferred: dict[str, float] = {}     # motivo → cuándo (monótono) toca el barrido aplazado
+_sweep_costs: list[tuple[float, float, bool]] = []   # (fin, CPU en s, ¿adelantado?) del último minuto
 
 
 def _wakeup(reason: str) -> None:
@@ -1842,7 +2108,13 @@ def _wakeup(reason: str) -> None:
     gap = WAKE_GAP_S.get(reason)
     if gap is not None:
         now = time.monotonic()
-        if now - _wake_last.get(reason, -gap) < gap:
+        last = _wake_last.get(reason, -gap)
+        if now - last < gap:
+            with _woken_lock:
+                due = last + gap
+                if _deferred.get(reason, float("inf")) > due:
+                    _deferred[reason] = due
+            _wake.set()   # que la espera recalcule su plazo (no empieza un barrido antes de tiempo)
             return
         _wake_last[reason] = now
     with _woken_lock:
@@ -1851,31 +2123,103 @@ def _wakeup(reason: str) -> None:
     _wake.set()
 
 
+def _wake_in(reason: str, delay: float) -> None:
+    """Un barrido dentro de `delay` segundos (lo que espera a su autor, B9)."""
+    with _woken_lock:
+        due = time.monotonic() + max(0.0, delay)
+        if _deferred.get(reason, float("inf")) > due:
+            _deferred[reason] = due
+    _wake.set()
+
+
 # W4: una conexión nueva pide mirar la red y los procesos, no todo; W12: un evento urgente de auditd (SUID, ptrace),
 # solo los sensores, que van en el ligero
 LIGHT_WAKES = frozenset({"conn", "audit"})
+DEGRADABLE_WAKES = frozenset({"exec", "port", "conn", "egress", "gate", "login"})
+
+
+def _wake_cpu(now: float | None = None) -> float:
+    """CPU de los barridos adelantados del último minuto."""
+    now = time.monotonic() if now is None else now
+    _sweep_costs[:] = [c for c in _sweep_costs if now - c[0] < WAKE_CPU_WINDOW_S]
+    return sum(c[1] for c in _sweep_costs if c[2])
+
+
+def _over_budget(now: float | None = None) -> bool:
+    return _wake_cpu(now) >= WAKE_CPU_BUDGET_S
+
+
+def _note_sweep_cost(cpu_s: float, woken: list[str], now: float | None = None) -> None:
+    _sweep_costs.append((time.monotonic() if now is None else now, max(0.0, cpu_s), bool(woken)))
+    del _sweep_costs[:-256]
+
+
+def _cpu_now() -> float:
+    """CPU de este hilo más la de los procesos hijos ya recogidos (nft, ss…): lo que cuesta un barrido."""
+    t = os.times()
+    return time.thread_time() + t.children_user + t.children_system
 
 
 def _needs_full(woken: list[str], last_full: float) -> bool:
     """¿Este barrido va entero? Sí si los eventos no están sanos (o algo cambió debajo de una vigilancia), si un
     evento lo despertó o si toca el respaldo (BACKUP_SWEEP_S). Si no, lo ligero: red, procesos, sensores. Un
     despertar por conexión nueva se queda en lo ligero (un servidor con mucho tráfico saliente no barre entero sin
-    parar)."""
+    parar); con el presupuesto de adelantos agotado (M4), tampoco los que llegan en ráfagas."""
     healthy, why = events.check(_events[0])
     # una ventana de cambios de un fichero que venció: su aviso de cierre no espera al barrido de respaldo
-    return (not healthy or bool(why) or any(w not in LIGHT_WAKES for w in woken)
-            or time.monotonic() - last_full >= events.BACKUP_SWEEP_S or burst.due())
+    if not healthy or bool(why) or time.monotonic() - last_full >= events.BACKUP_SWEEP_S or burst.due():
+        return True
+    heavy = [w for w in woken if w not in LIGHT_WAKES]
+    if heavy and _over_budget() and all(w in DEGRADABLE_WAKES for w in heavy):
+        return False
+    return bool(heavy)
 
 
 def _wait(interval: float, last_start: float) -> list[str]:
     """Espera al barrido siguiente: el intervalo, o menos si llega un evento (pero no antes de MIN_GAP_S desde que
-    empezó el anterior). Un evento llegado DURANTE el barrido también adelanta el siguiente: el cambio pudo ser
-    posterior a lo que se leyó. Devuelve los motivos."""
+    empezó el anterior; MIN_GAP_BUSY_S si los adelantos ya gastaron su presupuesto). Un evento llegado DURANTE el barrido
+    también adelanta el siguiente: el cambio pudo ser posterior a lo que se leyó. Lo aplazado por su pausa (M4) cuenta
+    como un evento a su hora. Devuelve los motivos."""
     left = burst.next_deadline()  # el barrido de cierre de una ventana abierta, a su hora y no al final del intervalo
-    _wake.wait(interval if left is None else max(1.0, min(interval, left)))
-    gap = MIN_GAP_S - (time.monotonic() - last_start)
-    if gap > 0:
-        time.sleep(gap)
+    first = interval if left is None else max(1.0, min(interval, left))
+    end = time.monotonic() + first
+    rounds = 0
+    while True:
+        _wake.clear()   # antes de mirar: un aviso que llegue mientras se mira no se pierde (la espera vuelve ya)
+        now = time.monotonic()
+        with _woken_lock:
+            for r in [r for r, t in _deferred.items() if t <= now]:
+                _deferred.pop(r, None)
+                _wake_last[r] = now
+                if len(_woken) < 50:
+                    _woken.append(r)
+            pending = bool(_woken)
+            nxt = min(_deferred.values(), default=None)
+        timeout = first if rounds == 0 else end - now
+        rounds += 1
+        if pending or timeout <= 0:
+            break
+        early = nxt is not None and nxt - now < timeout
+        if early:
+            timeout = max(0.0, nxt - now)
+        if not _wake.wait(timeout) and not early:
+            break   # venció el plazo: el intervalo o el cierre de una ráfaga
+    # G5: la pausa larga es solo para los adelantos que se degradan; si espera algo urgente (ransomware, audit, el autor
+    # de un cambio, un fichero vigilado), la de siempre. G-N2 (0.1.2): se espera con _wake y se recalcula al despertar:
+    # decidirlo una vez y dormir con time.sleep dejaba un ransomware llegado a los 0,5 s esperando los 10 s enteros
+    while True:
+        _wake.clear()   # antes de mirar: lo que llegue mientras se mira despierta la espera
+        with _woken_lock:
+            reasons = list(_woken)
+        busy = bool(reasons) and _over_budget() and all(r in DEGRADABLE_WAKES for r in reasons)
+        gap = (MIN_GAP_BUSY_S if busy else MIN_GAP_S) - (time.monotonic() - last_start)
+        if gap <= 0:
+            break
+        if not busy:   # la pausa corta: nada la acorta
+            time.sleep(gap)
+            break
+        if not _wake.wait(gap):
+            break      # se cumplió la pausa larga sin que llegara nada
     _wake.clear()
     with _woken_lock:
         why, _woken[:] = list(_woken), []
@@ -1895,10 +2239,17 @@ def _auditwake_status() -> dict:
 def persist_watch_status() -> dict:
     """Solo desde el bucle del guardián: jamás escribir disco antes de un FAN_ALLOW."""
     _quietly(filewatch.refresh, None)  # arx-gate retiene las aperturas sensibles; si no está, notificación
+    from arx.modules import netnew
     state = {"process": execwatch.status(), "sensitive_files": filewatch.status(),
              "config_events": events.status(_events[0]), "audit_events": _quietly(_auditwake_status, {}),
+             # revisión 0.1.2 (04-A2): los vigías que antes no salían aquí, y la salud del guardián (vitals)
+             "ports_watch": {k: v for k, v in portwatch.status().items() if k != "beat"},
+             "conn_watch": {k: v for k, v in netnew.status().items() if k not in ("beat", "last")},
+             "dns_watch": dnswatch.status(),
+             "journal": sensors.follow_status(),
+             "vitals": vitals.status(),
              "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    config.write_json(_watch_path(), state)
+    config.write_json(_watch_path(), state, soft=True)
     return state
 
 
@@ -1923,17 +2274,30 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     today = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
     sent = []
     if seen.get("anomaly_day") != today and (a := usage.anomaly(now)):
+        hard = usage.hard_caps(cfg)
         sent.append(tr("Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing "
                        "explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; "
-                       "details:  arx ai spend", t=a["today"], m=a["mean"]))
+                       "the daily cap stops it at {usd} USD or {tok} tokens; details:  arx ai spend",
+                       t=usage.number(a["today"]), m=usage.number(a["mean"]), usd=usage.money(hard["usd"]),
+                       tok=usage.number(hard["tokens"])))
         seen["anomaly_day"] = today
+    # 02-H1: el tope duro agotado, una vez al día (el registro ya lo tiene: `ai_budget_exhausted`), y otra cuando se
+    # vacía también la reserva de lo crítico (revisor de operación)
+    hard_now = usage.hard_state(cfg, None, now)
+    if seen.get("hard_day") != today and not hard_now["allowed"]:
+        sent.append("⚠ " + usage.hard_text(hard_now) + ". " + tr("Defense goes on as usual; details:  arx ai spend"))
+        seen["hard_day"] = today
+    crit_now = usage.hard_state(cfg, "critical", now)
+    if seen.get("reserve_day") != today and not crit_now["allowed"]:
+        sent.append("⚠ " + usage.hard_text(crit_now) + ". " + tr("Defense goes on as usual; details:  arx ai spend"))
+        seen["reserve_day"] = today
     if not seen.get("offer_sent") and (o := ai_cli.offer(cfg)):
         sent.append(o)
         seen["offer_sent"] = today
     for text in sent:
         notify.send(text, cfg)
     if sent:
-        config.write_json(path, seen)
+        config.write_json(path, seen, soft=True)
     return sent
 
 
@@ -1952,7 +2316,7 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
         prov, st = d["providers"][0]
         # lo transitorio (límite, caída, red) tiene que durar: dos 429 de una caza que roza el límite por minuto no son
         # un proveedor caído, y avisar y desavisar a cada llamada llenaría los canales (revisión de 0.1.1.1)
-        if st.get("class") not in ("billing", "key") and t - float(d.get("since_t") or t) < AI_DOWN_MIN_S:
+        if st.get("class") not in ("billing", "key", "config") and t - float(d.get("since_t") or t) < AI_DOWN_MIN_S:
             return None
         why = health.describe(prov, st)
         fix = health.fix_for(prov, st)
@@ -1963,7 +2327,7 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
                   since=d["since"][:16].replace("T", " "), why=why, fix=fix)
         if notify.channels(cfg):
             notify.send(text, cfg)
-        config.write_json(path, {"down_since": d["since"], "provider": prov})
+        config.write_json(path, {"down_since": d["since"], "provider": prov}, soft=True)
         return text
     if not d and seen.get("down_since"):
         response.record({"kind": "ai_provider_back", "sev": "info",
@@ -1973,7 +2337,7 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
                   since=str(seen["down_since"])[:16].replace("T", " "))
         if notify.channels(cfg):
             notify.send(text, cfg)
-        config.write_json(path, {})
+        config.write_json(path, {}, soft=True)
         return text
     return None
 
@@ -1986,7 +2350,7 @@ def _daily_report(cfg: dict, now: float | None = None) -> bool:
     path = config.state_dir() / "daily_report.json"
     last = config.read_json(path, {}).get("at")
     if last is None or now - last >= 86400:
-        config.write_json(path, {"at": now})
+        config.write_json(path, {"at": now}, soft=True)
         if last is not None:  # el primer día no hay nada que resumir
             notify.send(telegram.daily_text(), cfg)
             return True
@@ -2029,35 +2393,64 @@ class SlowLayer:
     # ── el hilo del modelo ───────────────────────────────────────────────────
     LOW_INCIDENTS_PER_BATCH = 5   # lo leve que se juzga por lote; el resto se queda con la capa determinista
     LOW_BUDGET_S = 90             # y como mucho este tiempo: uno crítico nunca espera detrás de mil leves (E10)
+    # Revisión 0.1.2, 02-H1: lo grave tampoco va todo al modelo. Cientos de ejecutables distintos en /tmp (huella
+    # distinta, sin veredicto que reutilizar) eran cientos de juicios de hasta 8 pasos con el modelo más caro, y el
+    # hilo del modelo ocupado horas. Por lote, los SERIOUS_PER_BATCH más graves (los críticos primero); el resto se
+    # avisa igual, sin modelo, y la capa determinista ya actuó sobre todos.
+    SERIOUS_PER_BATCH = 3
 
     def _ask_model(self, batch: list[tuple[dict, dict]]) -> tuple[str | None, list[dict], list[tuple]]:
         """Lo que se le pregunta al modelo por un lote: (análisis, veredictos de cuentas, juicios del operador). Es lo
         único que tarda. 0.1.0 (fase 2): el operador juzga cada incidente (grupo) por orden de gravedad; si no da
-        ningún juicio (sin salida estructurada, sin clave), se cae al análisis de texto de siempre."""
-        from arx.ai import operator
+        ningún juicio (sin salida estructurada, sin clave), se cae al análisis de texto de siempre. 0.1.2 (02-H1): con
+        topes de incidentes graves por lote, de pasos por hora y diario duro; lo que queda fuera se dice en el aviso."""
+        from arx.ai import operator, usage
         judgements: list[tuple] = []
         _quietly(lambda: intel.annotate([f for f, _o in batch], wait_s=3.0), None)  # el expediente, con su reputación
         groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
         groups = [g for g in groups if not operator.settled({"members": g["members"]})]   # ya resuelto: sin modelo
         if not groups:
             return None, [], []
-        started, low = time.monotonic(), 0
+        started, low, serious_n, skipped, why = time.monotonic(), 0, 0, 0, set()
+        per_batch = (self.cfg.get("ai") or {}).get("serious_per_batch")
+        per_batch = per_batch if isinstance(per_batch, int) and not isinstance(per_batch, bool) and per_batch > 0 \
+            else self.SERIOUS_PER_BATCH
         for g in groups:
             serious = g["sev"] in ("crit", "high")
+            model_ok = True
             if not serious:
                 if low >= self.LOW_INCIDENTS_PER_BATCH or time.monotonic() - started > self.LOW_BUDGET_S \
                         or self._urgent.is_set():
                     continue
                 low += 1
+            else:
+                role = "critical" if g["sev"] == "crit" else "decision"
+                cap = ("batch" if serious_n >= per_batch else "hour" if operator.steps_left(self.cfg, g["sev"]) <= 0
+                       else "day" if usage.over_hard_budget(self.cfg, role) else None)
+                if cap:   # con el tope, solo un veredicto que ya hubiera (02-H1: reutilizar no gasta nada)
+                    model_ok = False
             lead = min(g["members"], key=lambda m: explain._SEV_ORDER.get(m[0].get("sev"), 9))
+            asked = operator.queries()
             try:
                 j = operator.judge({"lead": lead, "members": g["members"], "title": g.get("title"),
-                                    "sev": g["sev"]}, self.base, self.cfg)
+                                    "sev": g["sev"]}, self.base, self.cfg, model_ok=model_ok)
             except Exception:  # noqa: BLE001 - un incidente que falla no tumba los demás
                 j = None
+            if serious and not model_ok and not j:
+                skipped += 1
+                why.add(cap)
+            elif serious and operator.queries() > asked:
+                serious_n += 1   # solo cuentan las consultas de verdad, no lo reutilizado (revisor de corrección)
             if j:
                 judgements.append((j, lead))
+        reasons = {"batch": tr("the cap of {n} per batch", n=per_batch), "hour": tr("the hourly cap"),
+                   "day": tr("the daily cap")}
+        note = tr("{n} serious incident(s) of this batch went without the AI operator ({why}); Arx's usual response "
+                  "applies to them", n=skipped, why=", ".join(reasons[w] for w in ("batch", "hour", "day")
+                                                              if w in why)) if skipped else ""
         if not judgements:
+            if skipped:   # los topes: tampoco el análisis de texto (sería otra consulta)
+                return note, [], []
             assessment = _assess_with_engine(batch, self.base, self.cfg)
             if not assessment:
                 return None, [], []
@@ -2069,7 +2462,7 @@ class SlowLayer:
         # tras entrar, intrusion.py) y con sus niveles, su sombra, su memoria y sus botones. El camino aparte de
         # 0.0.9.2 (el modelo cerraba una cuenta al 70 % por el acceso solo, fuera de niveles y de la sombra) ya no se
         # alimenta; lo evidente lo contiene antes la historia, sin modelo.
-        return "", [], judgements
+        return note, [], judgements
 
     def _work(self) -> None:
         while True:
@@ -2152,7 +2545,7 @@ class SlowLayer:
     def _dispatch(self, batch: list[tuple[dict, dict]], no_model: bool, fresh: list[dict]) -> str | None:
         """Un lote que ya toca: al hilo del modelo (y se avisa cuando conteste) o, sin modelo, sin presupuesto, o si el hilo
         no admite más, ahora mismo."""
-        if _budget_left(self.cfg) <= 0:
+        if _budget_left(self.cfg) <= 0:   # el tope duro lo mira `_ask_model`: con él agotado aún se reutiliza (02-H1)
             return self._deliver(batch, None, [], fresh)
         if self.threaded and not no_model:
             self.last_llm = time.monotonic()  # desde ya: mientras contesta no sale otro lote por la ventana
@@ -2189,7 +2582,7 @@ class SlowLayer:
                                                               "analysis": j.get("summary", "")[:explain.MAX_ANALYSIS],
                                                               "action": j["decided"], "shadow": j["shadow"],
                                                               "executed": executed}})
-            assessment = "\n\n".join(lines)
+            assessment = "\n\n".join(lines + ([assessment] if assessment else []))   # 02-H1: lo que quedó fuera
         if assessment is not None and (assessment or verdicts):
             reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)
             self.reports += reports
@@ -2253,6 +2646,110 @@ class SlowLayer:
         return assessment
 
 
+REPORTED_MAX = 4096
+
+
+class _Recent:
+    """Un conjunto con tope: lo más viejo se olvida primero (B1: `reported` crecía sin cota con la flota)."""
+
+    def __init__(self, cap: int):
+        self.cap = cap
+        self._d: dict = {}
+
+    def __contains__(self, item) -> bool:
+        return item in self._d
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+    def update(self, items) -> None:
+        for it in items:
+            self._d.pop(it, None)
+            self._d[it] = None
+        while len(self._d) > self.cap:
+            self._d.pop(next(iter(self._d)))
+
+
+def _spawn(target, name: str, *args) -> None:
+    """Un hilo de trabajo de la cabecera del bucle. Sin hilos libres (RuntimeError) no se cae el barrido: se dice."""
+    _quietly(lambda: threading.Thread(target=target, args=args, name=name, daemon=True).start(), None)
+
+
+_base_seen: dict = {"sig": None, "at": 0.0}
+BASE_RELOAD_MAX_S = 600   # aunque la firma no cambie, se relee de vez en cuando
+
+
+def _reload_base(base: dict | None) -> dict | None:
+    """B2 (revisión 0.1.2, 04-B2): `baseline.json` se parseaba entero en cada barrido (cientos de KB en un servidor con
+    mucha integridad vigilada). Solo se relee si su firma cambió (`arx accept`, el aprendizaje, una adopción) o cada
+    BASE_RELOAD_MAX_S; una firma reciente («racy») no acierta nunca."""
+    try:
+        st = os.stat(baseline._baseline_path())
+    except OSError:
+        return baseline.load() or base
+    sig = statsig.sig(st)
+    now = time.monotonic()
+    if base is not None and sig == _base_seen["sig"] and now - _base_seen["at"] < BASE_RELOAD_MAX_S:
+        return base
+    fresh = baseline.load()
+    if fresh is not None:
+        _base_seen.update(sig=None if statsig.racy(sig) else sig, at=now)
+    return fresh or base
+
+
+def _register_sensors(wake) -> None:
+    """A2: los hilos de sensores que arrancaron, en la tabla del vigía de hilos (vitals): cómo saber si siguen sanos y
+    cómo relanzarlos."""
+    from arx.modules import netnew
+    if execwatch.status().get("mode") == "netlink":
+        vitals.register_sensor("exec", execwatch.health, execwatch.restart, label=tr("process (exec) watch"))
+    # G-N1: también si su suscripción falló al arrancar (ENOBUFS, sin ACK, el grupo de otro programa): así vitals la
+    # reintenta y doctor la ve, en vez de quedar apagada en silencio hasta reiniciar Arx
+    if dnswatch._state.get("running") or dnswatch._state.get("wanted"):
+        vitals.register_sensor("dns", dnswatch.health, dnswatch.restart, label=tr("DNS watch"))
+    if portwatch.status().get("mode") == "on":
+        vitals.register_sensor("ports", portwatch.health, lambda: portwatch.restart(wake),
+                               label=tr("new listeners watch"))
+    if netnew.status().get("mode") in ("on", "failed"):
+        vitals.register_sensor("conn", netnew.health, lambda: netnew.restart(wake),
+                               label=tr("new outbound connections watch"))
+    if sensors.follow_status().get("on"):
+        vitals.register_sensor("journal", sensors.follow_health, sensors.follow_restart,
+                               label=tr("SSH log follower (journal)"))
+
+
+def _vitals_tick() -> None:
+    """Cada vuelta, antes del barrido: sitio en disco, estado corrupto, hilos de sensores, y lo que esperaba en memoria
+    por el disco lleno (al volver el sitio, se escribe en orden)."""
+    from arx.modules import logchain
+    # primero lo que esperaba en memoria (si ya cabe, el disco deja de contar como lleno en esta misma vuelta)
+    _quietly(lambda: logchain.flush_queued(response._incidents_path()), 0)
+    _quietly(config.flush_overlays, 0)
+    _quietly(vitals.check_disk, None)
+    _quietly(vitals.check_state, None)
+    _quietly(vitals.check_sensors, None)
+    for rec in vitals.take_records():
+        _quietly(lambda rec=rec: response.record(rec), None)
+
+
+def _sweep_failed(e: BaseException, cfg: dict) -> None:
+    """A3: un barrido entero falló. Al tercero seguido, aviso directo por los canales (sin pasar por el barrido, que es
+    lo que falla) y al registro."""
+    text = vitals.sweep_failed(e)
+    for rec in vitals.take_records():
+        _quietly(lambda rec=rec: response.record(rec), None)
+    if text and notify.channels(cfg):
+        _quietly(lambda: notify.send(text, cfg), None)
+
+
+def _sweep_ok(cfg: dict) -> None:
+    text = vitals.sweep_ok()
+    for rec in vitals.take_records():
+        _quietly(lambda rec=rec: response.record(rec), None)
+    if text and notify.channels(cfg):
+        _quietly(lambda: notify.send(text, cfg), None)
+
+
 def _mode_text(protect: bool, enforce: bool) -> str:
     if not protect:
         return tr("observe only (observe_only): nothing automatic")
@@ -2273,7 +2770,7 @@ def _start_learning(base: dict | None) -> dict:
         base = baseline.load() or baseline.new_baseline()
     if not baseline.auto_state():
         _quietly(lambda: config.write_json(baseline._auto_path(), {"started_at": baseline._now(),
-                                                                   "days": baseline.configured_days()}), None)
+                                                                   "days": baseline.configured_days()}, soft=True), None)
     return base
 
 
@@ -2311,12 +2808,18 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if chat:
         return _chat(cfg)
     if not once:  # el servicio ya corre: ninguna operación de paquete tiene que volver a arrancarlo
+        # 04-A1: con el disco lleno, una escritura de estado devuelve False y se avisa una vez, en vez de matar al
+        # servicio (desde el arranque: también lo que se escribe antes del bucle)
+        config.degrade_when_unwritable(True)
         from arx.modules import service
         _quietly(service.clear_upgrade_mark, False)
+        if response._is_linux_root():   # N3: una cuenta cerrada por Arx cuyo registro se perdió (disco lleno + reinicio)
+            for f in _quietly(response.orphan_account_locks, []) or []:
+                vitals.report(f)
         # rc8: el vigía de ransomware compite por el intérprete con los demás hilos; un cifrador rápido escribe un
         # fichero por milisegundo, así que el turno pasa cada 1 ms (5 por defecto). Solo cuesta si hay hilos en
-        # espera a la vez: en reposo, nada.
-        sys.setswitchinterval(0.001)
+        # espera a la vez: en reposo, nada. B6 (revisión 0.1.2): medido, ver SWITCH_INTERVAL_S.
+        sys.setswitchinterval(SWITCH_INTERVAL_S)
 
     base = baseline.load()
     # rc7, minuto cero: sin base sellada no se espera a nadie. Se vigila ya lo inequívoco y se aprende a la vez; la base
@@ -2329,9 +2832,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("⚠ Baseline from an earlier version: executables are not watched until you "
                  "re-learn.\n  (arx learn several times and then arx learn --seal)"))
 
-    lic.validate()  # best-effort: refresca la caché; nunca bloquea el arranque (fallar-abierto)
+    # best-effort: refresca la caché; nunca bloquea el arranque (fallar-abierto). Con el disco lleno escribir la caché
+    # lanza (escritura estricta, 0.1.2): el arranque sigue, sin un bucle de reinicios
+    _quietly(lic.validate, None)
     _quietly(_publish_console_tier, False)
-    tier, why = lic.effective_tier()
+    tier, why = _quietly(lic.effective_tier, None) or ("core", tr("license state not readable"))
     enforce = telegram.effective_enforce(enforce)  # lo último que dijo el dueño desde el chat
     sens = sensors.available()
     audit_st = sensors.audit_status() if sens.get("auditd") else None
@@ -2341,7 +2846,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     # solo si el núcleo no deja: sin daemon todavía (arranca después que Arx) las reglas se ponen cuando aparezca
     sensors._audit_watch["disabled"] = audit_st == "unreachable"
     active = [k for k, v in sens.items() if v] or [tr("base collectors (/proc)")]
-    sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])])
+    _quietly(lambda: sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])]), None)
     chans = notify.channels(cfg)
     print(tr("▸ Arx on guard  ·  tier {tier} ({why})", tier=tier, why=why))
     print(tr("  sensors: {active}  ·  {v}  ·  {v2}",
@@ -2387,6 +2892,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import netnew   # W4: cada destino nuevo despierta el barrido (reverse shells, C2)
         print(tr("  new outbound connections: {mode}", mode=tr("seen as they open (NFLOG)")
                  if _quietly(lambda: netnew.start(_wakeup), False) else tr("each sweep")))
+        from arx.modules import netcover   # 0.1.2 · cobertura-red: metadatos, DNS de todas las cuentas, latidos, web
+        print(tr("  cloud metadata, DNS tunnels, beacons, web writes: {mode}",
+                 mode=_quietly(lambda: netcover.start(_wakeup), tr("not available here"))))
         from arx.modules import auditwake   # W12: SUID/SGID, ptrace y lecturas negadas, cuando auditd las escribe
         print(tr("  auditd (SUID/SGID, ptrace, denied reads): {mode}", mode=tr("seen as auditd writes them")
                  if _quietly(lambda: auditwake.start(_wakeup), False) else tr("each sweep")))
@@ -2406,6 +2914,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  configuration changes: {mode}", mode=tr("at once (inotify, {n} directories)", n=ev["watches"])
                  if ev["healthy"] else tr("each sweep (no event watch here)")))
     if not once:
+        _register_sensors(_wakeup)
         _quietly(persist_watch_status, None)
     if not once and telegram.enabled(cfg):  # en un hilo: el chat nunca retrasa la defensa
         threading.Thread(target=telegram.loop, args=(cfg,), daemon=True).start()
@@ -2425,61 +2934,79 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once and response._is_linux_root():   # la historia de antes de esta versión, una vez y en su hilo
         threading.Thread(target=_retro_hunt, args=(cfg, protect), name="arx-retro", daemon=True).start()
     started_with = enforce
-    config.write_json(_mode_seen_path(), {"enforce": enforce})
+    _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
         from arx.modules import selfprotect
         _protect_cfg[0] = cfg
         _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
-    reported: set = set()  # dedup de eventos ya enviados a la consola en esta sesión
+    if not once:
+        _gate_admins_bg[0] = True            # 04-M6: quién administra (para el gate), en su hilo, no en el del barrido
+        sensors.defer_window_writes(True)    # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho
+        import atexit
+        atexit.register(lambda: _quietly(sensors.flush_windows, None))
+    # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
+    reported = _Recent(REPORTED_MAX)
     while True:
-        if time.monotonic() - last_val >= 86400:  # re-validar licencia cada 24 h
-            lic.validate()
-            _quietly(_publish_console_tier, False)   # W10: el nivel, para la consola de este host (si la hay)
-            last_val = time.monotonic()
-        if not once and (vaccines.due() or vaccines.decoy_due() or vaccines.network_due()):  # la capa rápida no
-            threading.Thread(target=vaccines.update_safely, daemon=True).start()           # espera a la red
-        if not once and _quietly(lambda: peers.due(config.load_config() or cfg), False):   # rc11: red por pares
-            threading.Thread(target=peers.participate_safely, args=(cfg,), name="arx-peers", daemon=True).start()
-        if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
-            threading.Thread(target=telemetry.send_safely, daemon=True).start()
-        if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
-            threading.Thread(target=_hunt_safely, args=(cfg,), name="arx-hunt", daemon=True).start()
-        if not once and protect and _quietly(lambda: _pending_due(cfg), False):   # rc13: la IA y lo que espera
-            threading.Thread(target=_pending_safely, args=(cfg, base), name="arx-pending", daemon=True).start()
-        if not once:   # lo que la IA decidió sobre los pendientes se ejecuta aquí, en el hilo del guardián
-            _quietly(lambda: _pending_apply(cfg, enforce), None)
-        if not once and response._is_linux_root():   # rc13: lo sensible pedido desde fuera, cuando vence su espera
-            from arx.modules import remote
-            _quietly(lambda: remote.run_due(config.load_config() or cfg), [])
-            from arx import accounts   # rc14: una sucesión de emergencia que cumplió sus 72 h sin veto
-            _quietly(accounts.process_claims, None)
-        expired = response.expire_blocks()  # auto-expira bloqueos Tier 1 vencidos
-        if expired:
-            print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))
-        base = baseline.load() or base  # `arx accept` debe valer sin reiniciar el servicio
-        if learning:
-            learning, base = _learning_step(base, cfg, once)
-        slow.base = base
-        enforce = slow.enforce = telegram.effective_enforce(started_with)  # /modo desde el chat
-        config.write_json(_mode_seen_path(), {"enforce": enforce})
-        if not once:
-            _quietly(persist_watch_status, None)
-        _quietly(lambda: _daily_report(cfg), None)
-        _quietly(lambda: _ai_notices(cfg), None)
-        _quietly(lambda: _ai_health_notices(config.load_config() or cfg), None)   # B106: proveedor caído o de vuelta
-        from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
-        _quietly(lambda: confirm.upgrade_notice(config.load_config() or cfg), None)
-        full = _needs_full(woken, last_full)
-        if full:
-            last_full = time.monotonic()
-        include_suid = full and time.monotonic() - last_suid >= SUID_EVERY_S  # solo cuenta si de verdad se mira
-        if include_suid:
-            last_suid = time.monotonic()
-        if not once:
-            _quietly(selfprofile.maybe_start, False)  # `arx profile`: se mide dentro del servicio, sin reiniciarlo
+        # Revisión 0.1.2, 04-A1/A3: la cabecera del bucle estaba FUERA del try. Con el disco lleno, el primer bloqueo
+        # que vencía (expire_blocks → registro → ENOSPC) mataba al servicio; systemd lo rearrancaba y el arranque volvía
+        # a escribir: un bucle de reinicios cada 10 s, ciego y sin un aviso. Ahora cada paso de la cabecera va por su
+        # cuenta (uno roto no deja sin barrido) y el conjunto dentro del mismo try que el barrido.
         last_start = time.monotonic()
+        cpu0 = _cpu_now()
+        vitals.cycle_begin()   # G8: los fallos de un detector se cuentan por vuelta, no por llamada
         try:
+            cfg_now = _quietly(config.load_config, None) or cfg   # B3: una lectura por vuelta, compartida
+            if not once:
+                _vitals_tick()
+            if time.monotonic() - last_val >= 86400:  # re-validar licencia cada 24 h
+                _quietly(lic.validate, None)
+                _quietly(_publish_console_tier, False)   # W10: el nivel, para la consola de este host (si la hay)
+                last_val = time.monotonic()
+            if not once and _quietly(lambda: vaccines.due() or vaccines.decoy_due() or vaccines.network_due(), False):
+                _spawn(vaccines.update_safely, "arx-vaccines")          # la capa rápida no espera a la red
+            if not once and _quietly(lambda: peers.due(cfg_now), False):   # rc11: red por pares
+                _spawn(peers.participate_safely, "arx-peers", cfg)
+            if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
+                _spawn(telemetry.send_safely, "arx-telemetry")
+            if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
+                _spawn(_hunt_safely, "arx-hunt", cfg)
+            if not once and protect and _quietly(lambda: _pending_due(cfg), False):   # rc13: la IA y lo que espera
+                _spawn(_pending_safely, "arx-pending", cfg, base)
+            if not once:   # lo que la IA decidió sobre los pendientes se ejecuta aquí, en el hilo del guardián
+                _quietly(lambda: _pending_apply(cfg, enforce), None)
+            if not once and response._is_linux_root():   # rc13: lo sensible pedido desde fuera, cuando vence su espera
+                from arx.modules import remote
+                _quietly(lambda: remote.run_due(cfg_now), [])
+                from arx import accounts   # rc14: una sucesión de emergencia que cumplió sus 72 h sin veto
+                _quietly(accounts.process_claims, None)
+            expired = _quietly(response.expire_blocks, [])  # auto-expira bloqueos Tier 1 vencidos
+            if expired:
+                print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))
+            base = _quietly(lambda: _reload_base(base), None) or base  # `arx accept` vale sin reiniciar el servicio
+            if learning:
+                learning, base = _quietly(lambda: _learning_step(base, cfg, once), (learning, base))
+            slow.base = base
+            enforce = slow.enforce = _quietly(lambda: telegram.effective_enforce(started_with), enforce)  # /modo
+            _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
+            if not once:
+                _quietly(persist_watch_status, None)
+            _quietly(lambda: _daily_report(cfg), None)
+            if not once:   # 0.1.2 (cadena, S-H4, S-H5): las llaves de Arx en la base de rpm, como las trae el paquete
+                from arx.modules import repokeys
+                _quietly(lambda: repokeys.upkeep_due(record=response.record), [])
+            _quietly(lambda: _ai_notices(cfg), None)
+            _quietly(lambda: _ai_health_notices(cfg_now), None)   # B106: proveedor caído o de vuelta
+            from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
+            _quietly(lambda: confirm.upgrade_notice(cfg_now), None)
+            full = _needs_full(woken, last_full)
+            if full:
+                last_full = time.monotonic()
+            include_suid = full and time.monotonic() - last_suid >= SUID_EVERY_S  # solo cuenta si de verdad se mira
+            if include_suid:
+                last_suid = time.monotonic()
+            if not once:
+                _quietly(selfprofile.maybe_start, False)  # `arx profile`: se mide dentro del servicio, sin reiniciarlo
             with selfprofile.section("guard:sweep (total)"):
                 findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg, full=full,
                                            learning=learning, protect=protect)
@@ -2491,8 +3018,13 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 raise
             print(tr("  ⚠ the sweep failed ({name}: {e}); still on guard.",
                      name=type(e).__name__, e=redact.printable(e)))
+            vitals.cycle_end()
+            _sweep_failed(e, cfg)
             woken = _wait(interval, last_start)
             continue
+        vitals.cycle_end()
+        if not once:
+            _sweep_ok(cfg)
         if not once:
             _quietly(functools.partial(_ai_shadow_check, cfg), None)
         if not once or protect:   # una intrusión confirmada se contiene en el acto (y lo pendiente sin respuesta, al minuto)
@@ -2522,11 +3054,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             print("\n" + rep["summary"])
         if not once and response._is_linux_root():
             from arx.modules import witness
-            witness.note_sweep(enforce, interval)  # el latido dice cuándo barrió el guardián por última vez
+            _quietly(lambda: witness.note_sweep(enforce, interval), None)  # el latido dice cuándo barrió por última vez
             if fleet.enabled():  # flota (Business): lo nuevo, a la cola del hilo del latido (la red nunca aquí)
                 fresh = [f for f in findings if (f.get("kind"), f.get("detail")) not in reported]
                 if fresh:
-                    witness.fleet_findings(fresh)
+                    _quietly(lambda: witness.fleet_findings(fresh), None)
                     reported.update((f.get("kind"), f.get("detail")) for f in fresh)
         elif fleet.enabled():  # sin hilo de latido (--once, o fuera del servicio): como antes
             try:
@@ -2539,6 +3071,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 pass  # la consola nunca bloquea la defensa local (falla-abierto)
         if once:
             break
+        _note_sweep_cost(_cpu_now() - cpu0, woken)
         woken = _wait(interval, last_start)
         if woken and verbose:
             print(tr("  ↯ change seen at once: {why}", why="; ".join(woken)[:300]))

@@ -37,6 +37,23 @@ def _is_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
+# Revisión 0.1.2, 07-#10: `systemctl` sin `timeout`. Con systemd atascado (un job colgado, dbus sin responder) la orden
+# esperaba para siempre, y con ella `arx service install`, `arx status` o el desinstalador. Ahora con plazo por verbo;
+# al vencer, un resultado con código 124 (como `timeout(1)`): quien llama lo trata como un fallo más.
+SYSTEMCTL_TIMEOUT_S = {"is-active": 10, "is-enabled": 10, "show": 15, "status": 15, "daemon-reload": 60}
+SYSTEMCTL_DEFAULT_TIMEOUT_S = 90
+
+
+def systemctl(*args: str, timeout: float | None = None, **kw) -> subprocess.CompletedProcess:
+    verb = next((a for a in args if not a.startswith("-")), "")
+    t = timeout if timeout is not None else SYSTEMCTL_TIMEOUT_S.get(verb, SYSTEMCTL_DEFAULT_TIMEOUT_S)
+    try:
+        return subprocess.run(["systemctl", *args], timeout=t, **kw)
+    except subprocess.TimeoutExpired as e:
+        empty = "" if kw.get("text") or kw.get("universal_newlines") else b""
+        return subprocess.CompletedProcess(e.cmd, 124, stdout=empty, stderr=empty)
+
+
 def _systemd_available() -> bool:
     """Linux con systemd como init y systemctl disponible (no basta con ser root)."""
     return (
@@ -100,10 +117,12 @@ ManagedOOMPreference=avoid
 ProtectClock=true
 # What ProtectKernelTunables=true does, minus /proc/kallsyms and /proc/kcore, which systemd would hide and the rootkit
 # checks read (BPF helpers by address, the kernel's own code): the same tunables read-only, cgroups and SELinux writable,
-# and the one switch of «only signed kernel modules» (it can only be turned on until the next boot).
+# the one switch of «only signed kernel modules» (it can only be turned on until the next boot) and SYN cookies (turned
+# on when a SYN flood meets them off).
 ReadOnlyPaths=-/proc/acpi -/proc/apm -/proc/asound -/proc/bus -/proc/fs -/proc/irq -/proc/latency_stats -/proc/mtrr
 ReadOnlyPaths=-/proc/scsi /proc/sys /proc/sysrq-trigger -/proc/timer_stats /sys
 ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux -/sys/module/module/parameters/sig_enforce
+ReadWritePaths=-/proc/sys/net/ipv4/tcp_syncookies
 RestrictSUIDSGID=true
 LockPersonality=true
 
@@ -237,8 +256,8 @@ def install_auto_timer() -> bool:
     Path(AUTO_SERVICE_PATH).write_text(svc)
     Path(AUTO_TIMER_PATH).write_text(tmr)
     _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=True)  # pieza propia: no se acusa a sí misma (B73)
-    subprocess.run(["systemctl", "daemon-reload"], check=False)
-    return subprocess.run(["systemctl", "enable", "--now", "arx-learn.timer"], check=False).returncode == 0
+    systemctl("daemon-reload", check=False)
+    return systemctl("enable", "--now", "arx-learn.timer", check=False).returncode == 0
 
 
 def auto_timer_scheduled() -> bool | None:
@@ -285,14 +304,14 @@ def _refresh_auto_timer() -> bool:
 
 def remove_auto_timer() -> None:
     if _systemd_available() and _is_root():
-        subprocess.run(["systemctl", "disable", "--now", "arx-learn.timer"], check=False)
+        systemctl("disable", "--now", "arx-learn.timer", check=False)
         for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH):
             try:
                 os.remove(p)
             except OSError:
                 pass
         _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=False)
-        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        systemctl("daemon-reload", check=False)
 
 
 def _prereqs_ok() -> bool:
@@ -387,16 +406,16 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     Path(REVIVE_TIMER_PATH).write_text(revive_timer_text())
     Path(MAINTENANCE_SLICE_PATH).write_text(maintenance_slice_text())
     # Ya en marcha, `enable --now` no hace nada: seguiría con el modo anterior hasta un reinicio a mano (HZ#11).
-    was_active = subprocess.run(["systemctl", "is-active", "--quiet", "arx"], check=False).returncode == 0
+    was_active = systemctl("is-active", "--quiet", "arx", check=False).returncode == 0
     _seal_units()
     _install_gate(exec_start or _default_exec(), start=False)
     _persist_audit_rules()
-    subprocess.run(["systemctl", "daemon-reload"], check=False)
-    subprocess.run(["systemctl", "enable", "arx-firewall"], check=False)
-    subprocess.run(["systemctl", "enable", "--now", "arx-revive.timer"], check=False)
+    systemctl("daemon-reload", check=False)
+    systemctl("enable", "arx-firewall", check=False)
+    systemctl("enable", "--now", "arx-revive.timer", check=False)
     # W5/W8: el proceso de permisos (identidad de quien abre shadow/sudoers/llaves; bloqueo previo si lo activas).
     # Va antes que el guardián: así el guardián nunca abre un grupo de permiso propio.
-    subprocess.run(["systemctl", "enable", "--now", "arx-gate"], check=False)
+    systemctl("enable", "--now", "arx-gate", check=False)
     if pending and not was_active:
         # Sin línea base sellada, guard sale con error: arrancarlo sería un bucle de reinicios con un aviso de
         # caída en cada uno durante días de aprendizaje. Queda instalado y sin habilitar; lo arranca el sellado.
@@ -410,9 +429,9 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
             _pending_path().unlink()  # ya no espera nada: se arranca ahora
         except OSError:
             pass
-    r = subprocess.run(["systemctl", "enable", "--now", "arx"], check=False)
+    r = systemctl("enable", "--now", "arx", check=False)
     if r.returncode == 0 and was_active:
-        r = subprocess.run(["systemctl", "restart", "arx"], check=False)
+        r = systemctl("restart", "arx", check=False)
         if r.returncode == 0:
             print(tr("✓ Arx was already running: restarted with the new unit ({mode}).").format(
                 mode="enforce" if enforce else tr("protects the unequivocal")))
@@ -873,7 +892,7 @@ def uninstall() -> int:
         Path(PLANNED_STOP).touch()
     except OSError:
         pass
-    subprocess.run(["systemctl", "disable", "--now", "arx-revive.timer", "arx", "arx-firewall"], check=False)
+    systemctl("disable", "--now", "arx-revive.timer", "arx", "arx-firewall", check=False)
     # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta. Salvo
     # que lo lance una persona con un permiso de retirada en el gate (lab de systemd, 0.1.2): el permiso vive en su
     # memoria, y sin él el `apt remove` que viene después se negaba (fallo cerrado). Sigue hasta el paquete, cuyo
@@ -883,7 +902,7 @@ def uninstall() -> int:
         print(tr("arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo "
                  "apt remove arx  (or dnf remove arx)"))
     else:
-        subprocess.run(["systemctl", "disable", "--now", "arx-gate"], check=False)
+        systemctl("disable", "--now", "arx-gate", check=False)
     maintenance.stop_all()
     try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
         from arx.modules import ransomcanary
@@ -912,7 +931,7 @@ def uninstall() -> int:
     _seal_extra([gate.UNIT_PATH], add=False)
     from arx.modules import sensors
     sensors.remove_audit_rules_file()  # las reglas cargadas se quedan hasta que auditd se reinicie: no estorban
-    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    systemctl("daemon-reload", check=False)
     print(tr("✓ Arx service removed."))
     return 0
 
@@ -922,7 +941,7 @@ def status() -> int:
         print(tr("Service status: requires systemd (systemctl). On the server:  systemctl status "
                  "arx"))
         return 0
-    subprocess.run(["systemctl", "status", "arx", "--no-pager"], check=False)
+    systemctl("status", "arx", "--no-pager", check=False)
     return 0
 
 

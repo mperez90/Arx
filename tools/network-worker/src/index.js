@@ -20,7 +20,8 @@ const DAY = 86400;
 const VERDICTS = ["confirm", "insufficient", "veto", "recuse"];
 const ATTEST_B64 = /^[A-Za-z0-9+/]{4,11996}={0,2}$/;
 // Topes por prefijo y día (una red no da de alta un enjambre de llaves ni llena D1) y globales por día (vars)
-const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30 };
+// 0.1.2 (02-H12, OWASP API4): también los votos, por prefijo y día; un voto exige además un latido previo del jurado
+const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100 };
 const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300 };
 const TABLES = {
   nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq",
@@ -240,23 +241,85 @@ async function getCase({ env, e }) {
 }
 
 // ── POST /network/v1/vote ────────────────────────────────────────────────────
-async function vote({ env, now, e }) {
+// 0.1.2 (02-H12): llaves de jurado sin coste ni latido votaban sin más tope que 50 por llave: un prefijo con mil llaves
+// eran 50 000 votos al día en D1, y cualquiera con un latido agotaba los 100 votos del prefijo que comparte con
+// jurados honrados (revisión de la pista). Ahora un voto solo entra si su jurado latió hace poco (BEAT_RECENT_S) y es
+// MIEMBRO DEL PANEL de ese caso según lo que publicó la autoridad (network-panels*.json): el cupo del prefijo lo
+// gastan solo los jurados de verdad. Los topes van en la misma sentencia que la escritura, como los demás.
+const BEAT_RECENT_S = 2 * DAY;
+const PANEL_TTL_S = 60;
+const panelMemo = new WeakMap();
+
+function b64json(s) {
+  return JSON.parse(utf8(b64decode(s)));
+}
+
+// Los jurados del panel de un caso, según lo publicado por la autoridad (el índice firmado dice cuántos cubos hay; la
+// página del cubo del case_id lo lleva). null si no hay panel publicado para él. `fresh`: sin la memoria del aislado.
+async function panelOf(env, caseId, now, fresh = false) {
+  let memo = panelMemo.get(env.DB);
+  if (!memo) panelMemo.set(env.DB, (memo = new Map()));
+  const hit = memo.get(caseId);
+  if (!fresh && hit && now - hit.at < PANEL_TTL_S) return hit.nodes;
+  let nodes = null;
+  try {
+    const idx = await env.DB.prepare("SELECT body FROM published WHERE name = 'network-panels.json'").first();
+    const buckets = idx ? b64json(JSON.parse(idx.body).panels.payload).buckets : null;
+    if (Number.isSafeInteger(buckets) && buckets >= 1 && buckets <= 256) {
+      const b = parseInt(caseId.slice(0, 8), 16) % buckets;
+      const page = await env.DB.prepare("SELECT body FROM published WHERE name = ?1")
+        .bind(`network-panels-${b + 1}.json`).first();
+      const entry = page ? (JSON.parse(page.body).panels || []).find((p) => p && p.case_id === caseId) : null;
+      if (entry && Array.isArray(entry.panel)) nodes = new Set(entry.panel.map((m) => m && m.node));
+    }
+  } catch {
+    nodes = null; // lo publicado no se entiende: nadie es miembro (cerrado)
+  }
+  memo.set(caseId, { at: now, nodes });
+  return nodes;
+}
+
+async function vote({ env, now, e, a }) {
   const o = e.obj;
   if (!HEX64.test(o.case_id || "") || !VERDICTS.includes(o.verdict)) throw bad("payload");
-  const r = await env.DB.prepare(
-    "INSERT INTO votes (case_id, juror, sealed, rx_at, seq) " +
-    `SELECT ?1, ?2, ?3, ?4, ${nextSeq("votes")} ` +
-    "WHERE EXISTS (SELECT 1 FROM reports WHERE case_id = ?1) " +
-    `AND (SELECT COUNT(*) FROM votes WHERE juror = ?2 AND rx_at > ?5) < ${MAX_VOTES_PER_DAY} ` +
-    "ON CONFLICT(case_id, juror) DO NOTHING",
-  ).bind(o.case_id, e.node, e.text, now, now - DAY).run();
-  if (r.meta.changes) return json(200, { ok: true });
-  if (await env.DB.prepare("SELECT 1 AS x FROM votes WHERE case_id = ?1 AND juror = ?2").bind(o.case_id, e.node)
-    .first()) return json(200, { ok: true, dup: true });
   if (!(await env.DB.prepare("SELECT 1 AS x FROM reports WHERE case_id = ?1").bind(o.case_id).first())) {
     throw new HttpError(404, { error: "case" });
   }
-  throw new HttpError(429, { error: "quota" });
+  const node = await env.DB.prepare("SELECT rx_at FROM nodes WHERE node = ?1").bind(e.node).first();
+  if (!node) throw new HttpError(403, { error: "unknown node" }); // al menos un latido antes de votar
+  if (node.rx_at < now - BEAT_RECENT_S) throw new HttpError(403, { error: "stale node" }); // y reciente
+  let panel = await panelOf(env, o.case_id, now);
+  if (!panel || !panel.has(e.node)) panel = await panelOf(env, o.case_id, now, true); // otro aislado pudo verlo ya
+  if (!panel || !panel.has(e.node)) throw new HttpError(403, { error: "not on the panel" });
+  let counts = [
+    ["juror", "(SELECT COUNT(*) FROM votes WHERE juror = ?2 AND rx_at > ?5)", MAX_VOTES_PER_DAY],
+    ["prefix", "(SELECT COUNT(*) FROM votes WHERE prefix_h IS ?6 AND rx_at > ?5)", PER_PREFIX_DAY.votes],
+  ];
+  let args = [o.case_id, e.node, e.text, now, now - DAY, a.prefix_h];
+  const insert = (withPrefix) => env.DB.prepare(
+    `INSERT INTO votes (case_id, juror, sealed, rx_at, ${withPrefix ? "prefix_h, " : ""}seq) ` +
+    `SELECT ?1, ?2, ?3, ?4, ${withPrefix ? "?6, " : ""}${nextSeq("votes")} ` +
+    "WHERE EXISTS (SELECT 1 FROM reports WHERE case_id = ?1) " +
+    `AND EXISTS (SELECT 1 FROM nodes WHERE node = ?2 AND rx_at >= ?4 - ${BEAT_RECENT_S}) ` +
+    `AND ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} ` +
+    "ON CONFLICT(case_id, juror) DO NOTHING",
+  ).bind(...args).run();
+  let r;
+  try {
+    r = await insert(true);
+  } catch (err) {
+    // 0.1.2 (tercera ronda, O-D): el Worker nuevo desplegado antes que la migración 0002 (sin `votes.prefix_h`) no
+    // deja la red sin votos: entra con el tope por jurado, como en 0.1.1.1, hasta que se aplique la migración
+    // (SQLite: «table votes has no column named prefix_h» o «no such column: prefix_h»; D1 antepone D1_ERROR)
+    if (!/(?:no such column:?|has no column named)\s*prefix_h/i.test(String(err && err.message))) throw err;
+    counts = counts.slice(0, 1);
+    args = args.slice(0, 5);
+    r = await insert(false);
+  }
+  if (r.meta.changes) return json(200, { ok: true });
+  if (await env.DB.prepare("SELECT 1 AS x FROM votes WHERE case_id = ?1 AND juror = ?2").bind(o.case_id, e.node)
+    .first()) return json(200, { ok: true, dup: true });
+  throw quota(await whichCap(env, counts, args));
 }
 
 // ── POST /network/v1/export (solo el NAS) ────────────────────────────────────

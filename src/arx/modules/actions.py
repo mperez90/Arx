@@ -115,6 +115,8 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
     if outcome.get("pending_id"):
         out.append({"action": "authorize", "ref": outcome["pending_id"],
                     "reversible": bool(outcome.get("reversible")), **ctx})
+    if outcome.get("ai_pending_id"):   # 0.1.2 (ia, O-B): lo que propone el operador IA; autorizarlo pide tu código
+        out.append({"action": "authorize", "ref": outcome["ai_pending_id"], "reversible": False, **ctx})
     if outcome.get("revert") and fp:
         out.append({"action": "undo", "ref": str(fp)[:10], **ctx})
     if finding.get("set"):

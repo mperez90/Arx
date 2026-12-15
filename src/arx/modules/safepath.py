@@ -8,11 +8,23 @@ directorio o el propio fichero por un enlace a /etc/shadow, y root escribiría (
 abierto: lo que se haga después es relativo a ese descriptor (openat, unlinkat, fchmod) y un cambio posterior no lo
 redirige. Un enlace solo se sigue si es de root y vive en un directorio de root que nadie más puede escribir: así
 siguen valiendo /bin → usr/bin (merged-usr) o /etc/alternatives, y nunca uno que haya puesto un usuario.
+
+Leer es igual de delicado (revisión 0.1.2, 03-H4): `open()` de una ruta que puede tocar otro sigue sus enlaces, se queda
+esperando en un FIFO para siempre y, si la ruta acaba en un dispositivo, el propio `open()` ya tiene efecto (abrir
+/dev/watchdog lo arma; cerrarlo sin la «V» reinicia la máquina). `open_regular` da un descriptor de lectura de un fichero
+REGULAR sin abrir de verdad nada más: primero O_PATH (no llama al driver ni espera a nadie), `fstat` (solo S_ISREG, y el
+mismo dev/ino que esperaba quien llama) y solo entonces se reabre ese mismo inodo por /proc/self/fd/N. En kernels
+≥ 5.6 la resolución la hace `openat2` con RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS|RESOLVE_BENEATH (todo el camino en el
+núcleo, de una vez); donde no existe (o un seccomp la niega) se degrada al recorrido de `open_parent`.
 """
 from __future__ import annotations
 
+import errno
 import os
+import platform
 import stat
+import struct
+import sys
 
 MAX_LINKS = 40
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -99,8 +111,17 @@ def _write(fd: int, data) -> None:
                 view = view[os.write(fd, view):]
 
 
+def _set_caps(target, caps: bytes | None) -> None:
+    """security.capability, si la había (necesita CAP_SETFCAP: root). Va lo último: un chown la borraría."""
+    if caps and hasattr(os, "setxattr"):
+        try:
+            os.setxattr(target, "security.capability", caps)
+        except OSError:
+            pass
+
+
 def write_file(path: str, data, mode: int, exclusive: bool = False, owner: tuple[int, int] | None = None,
-               label: str | None = None) -> bool:
+               label: str | None = None, caps: bytes | None = None) -> bool:
     """Escribe `data` (bytes, o un fichero abierto que se copia por bloques) en `path` (creándolo; con `exclusive`,
     solo si no existe) y le pone `mode` (y, si se dan, dueño y etiqueta SELinux) sobre el propio descriptor. False si
     la ruta no es de fiar o no se pudo. Nunca sigue un enlace en el último componente."""
@@ -123,6 +144,7 @@ def write_file(path: str, data, mode: int, exclusive: bool = False, owner: tuple
                 selinux.set_label(fd, label)
             _write(fd, data)
             _apply(fd, mode, owner, None)
+            _set_caps(fd, caps)
             return True
         except OSError:
             return False
@@ -188,16 +210,707 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
         os.close(dfd)
 
 
-def unlink(path: str) -> bool:
-    """Borra `path` (el último componente tal cual, aunque sea un enlace) sin seguir enlaces por el camino."""
+def replace_link(path: str, target: str, owner: tuple[int, int] | None = None) -> str:
+    """Sustituye `path` de golpe por el enlace `path` → `target` (un enlace de root que se respaldó como tal, p. ej.
+    /etc/pam.d/system-auth de authselect): enlace temporal en el mismo directorio y rename encima. «ok», «unsafe» o
+    «error», como `replace_file`."""
+    import secrets
+    hit = open_parent(path)
+    if hit is None:
+        return "unsafe"
+    dfd, name = hit
+    tmp = f".arx-restore-{secrets.token_hex(8)}"
+    try:
+        try:
+            os.symlink(target, tmp, dir_fd=dfd)
+        except OSError:
+            return "error"
+        try:
+            if owner is not None:
+                try:
+                    os.chown(tmp, int(owner[0]), int(owner[1]), dir_fd=dfd, follow_symlinks=False)
+                except PermissionError:
+                    if os.geteuid() == 0:
+                        raise
+            try:
+                if stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+                    raise IsADirectoryError(name)
+            except FileNotFoundError:
+                pass
+            os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            return "ok"
+        except OSError:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            return "error"
+    finally:
+        os.close(dfd)
+
+
+def unlink(path: str, expect: tuple[int, int] | None = None) -> bool:
+    """Borra `path` (el último componente tal cual, aunque sea un enlace) sin seguir enlaces por el camino. Con `expect`
+    (dev, ino), solo si ese nombre sigue siendo ESE inodo: lo que se copió como evidencia es lo que sale de su sitio, no
+    lo que alguien puso en su lugar entre medias (revisión 0.1.2, 03-H4)."""
     hit = open_parent(path)
     if hit is None:
         return False
     dfd, name = hit
     try:
+        if expect is not None:
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if (st.st_dev, st.st_ino) != tuple(expect):
+                return False
         os.unlink(name, dir_fd=dfd)
         return True
     except OSError:
         return False
     finally:
         os.close(dfd)
+
+
+# ── leer sin abrir de verdad lo que no es un fichero (revisión 0.1.2, 03-H4) ──────────────────────────────────────
+O_PATH = getattr(os, "O_PATH", 0)
+CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+READ = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0) | CLOEXEC
+# include/uapi/linux/openat2.h
+RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_BENEATH = 0x01, 0x02, 0x04, 0x08
+# openat2 (Linux 5.6) tiene el mismo número en la tabla unificada de todas las arquitecturas que Arx soporta (desde la
+# 5.1 las llamadas nuevas se numeran igual); alpha y mips lo desplazan: ahí, el recorrido de siempre.
+_OPENAT2_NR = {m: 437 for m in ("x86_64", "amd64", "aarch64", "arm64", "i386", "i486", "i586", "i686", "armv6l",
+                                "armv7l", "armv8l", "ppc64", "ppc64le", "s390x", "riscv64", "loongarch64")}
+_openat2: dict = {"call": None, "why": None}   # se resuelve una vez; lo que el núcleo no tiene no se vuelve a pedir
+_WALK = object()   # «openat2 no decide: resuélvelo con el recorrido»
+
+
+def openat2_status() -> dict:
+    """{'mode': 'openat2'|'walk', 'reason': por qué no hay openat2 (vacío si lo hay)} (para `arx doctor`)."""
+    call = _openat2_call()
+    return {"mode": "openat2" if call else "walk", "reason": "" if call else str(_openat2["why"] or "")}
+
+
+def _openat2_call():
+    """La llamada openat2 por ctypes (glibc no la envuelve: `syscall(SYS_openat2, dirfd, path, &how, sizeof how)`), o
+    None si aquí no existe."""
+    if _openat2["call"] is not None or _openat2["why"] is not None:
+        return _openat2["call"]
+    if not sys.platform.startswith("linux") or not O_PATH:
+        _openat2["why"] = "not Linux"
+        return None
+    if os.environ.get("ARX_OPENAT2") == "0":
+        _openat2["why"] = "ARX_OPENAT2=0"
+        return None
+    nr = _OPENAT2_NR.get(platform.machine())
+    if nr is None:
+        _openat2["why"] = f"no known openat2 number on {platform.machine()}"
+        return None
+    try:
+        import ctypes
+
+        class OpenHow(ctypes.Structure):   # struct open_how: tres __u64 (OPEN_HOW_SIZE_VER0 = 24)
+            _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        syscall = libc.syscall
+        syscall.restype = ctypes.c_long
+    except (OSError, AttributeError, ImportError) as e:
+        _openat2["why"] = f"no syscall(): {e}"
+        return None
+
+    def call(dirfd: int, rel: bytes, flags: int, resolve: int) -> int:
+        how = OpenHow(flags, 0, resolve)
+        r = syscall(ctypes.c_long(nr), ctypes.c_int(dirfd), ctypes.c_char_p(rel), ctypes.byref(how),
+                    ctypes.c_size_t(ctypes.sizeof(how)))
+        if r < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return int(r)
+
+    _openat2["call"] = call
+    return call
+
+
+def _path_fd(dirfd: int, rel: str, beneath: bool):
+    """Un descriptor O_PATH del último tramo de `rel` (relativo a `dirfd`), resuelto en el núcleo sin seguir ningún
+    enlace (ni mágico) y sin salir de `dirfd`. _WALK si openat2 no puede decidir (no existe, un seccomp la niega, o el
+    camino pasa por un enlace que quizá sea de fiar); None si no existe."""
+    call = _openat2_call()
+    if call is None:
+        return _WALK
+    resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_BENEATH
+    try:
+        return call(dirfd, os.fsencode(rel), O_PATH | NOFOLLOW | CLOEXEC, resolve)
+    except OSError as e:
+        if e.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL, errno.E2BIG):
+            _openat2["call"], _openat2["why"] = None, f"openat2 failed: {os.strerror(e.errno)}"
+            return _WALK
+        if e.errno == errno.ELOOP and not beneath:
+            return _WALK   # un enlace en medio: el recorrido decide si es de los de root que se siguen
+        if e.errno == errno.EAGAIN:
+            return _WALK   # «..» en carrera: el núcleo pide reintentar; el recorrido no usa «..»
+        return None
+
+
+def _parts(path: str) -> list[str] | None:
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        return None
+    parts = [p for p in path.split("/") if p]
+    return parts if parts and not any(p in (".", "..") for p in parts) else None
+
+
+def _walk_beneath(rootfd: int, parts: list[str]) -> tuple[int, str] | None:
+    """(fd del directorio, último nombre) bajo `rootfd` sin seguir NINGÚN enlace (el respaldo de RESOLVE_BENEATH)."""
+    flags = _DIR | NOFOLLOW | CLOEXEC
+    try:
+        fd = os.dup(rootfd)
+    except OSError:
+        return None
+    for name in parts[:-1]:
+        try:
+            nxt = os.open(name, flags, dir_fd=fd)
+        except OSError:
+            os.close(fd)
+            return None
+        os.close(fd)
+        fd = nxt
+    return fd, parts[-1]
+
+
+def open_dir(path: str) -> int | None:
+    """Un directorio, abierto por el recorrido de `open_parent` (solo enlaces de root en directorios de root)."""
+    hit = open_parent(path)
+    if hit is None:
+        return None
+    dfd, name = hit
+    try:
+        return os.open(name, _DIR | NOFOLLOW | CLOEXEC, dir_fd=dfd)
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+
+
+def _trusted_target(path: str) -> str | None:
+    """Adónde apunta el enlace del último tramo de `path`, solo si es un enlace de root (o de quien corre Arx) en un
+    directorio de root que nadie más puede escribir (la regla de `open_parent`). None si no lo es."""
+    hit = open_parent(path)
+    if hit is None:
+        return None
+    dfd, name = hit
+    try:
+        lst = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        here = os.fstat(dfd)
+        trusted = (0, os.geteuid())
+        if not stat.S_ISLNK(lst.st_mode) or lst.st_uid not in trusted or here.st_uid not in trusted \
+                or here.st_mode & 0o022:
+            return None
+        target = os.readlink(name, dir_fd=dfd)
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+    return os.path.normpath(os.path.join(os.path.dirname(path), target))
+
+
+def _last_fd(path: str, parts: list[str], beneath: str | None, strict: bool):
+    """O_PATH del último tramo (o, sin O_PATH, (fd de su directorio, nombre)): ver `open_regular`."""
+    if beneath is not None:
+        root = beneath.rstrip("/") or "/"
+        rparts = _parts(root) if root != "/" else []
+        if rparts is None or parts[:len(rparts)] != rparts or len(parts) <= len(rparts):
+            return None
+        rootfd = open_dir(root) if root != "/" else os.open("/", _DIR | CLOEXEC)
+        if rootfd is None:
+            return None
+        inner = parts[len(rparts):]
+        try:
+            if O_PATH:
+                got = _path_fd(rootfd, "/".join(inner), beneath=True)
+                if got is not _WALK:
+                    return got
+            hit = _walk_beneath(rootfd, inner)
+        finally:
+            os.close(rootfd)
+    elif not strict:
+        # lo que se observa (la integridad de un ~/.bashrc): los directorios, como los resuelve el núcleo (un ~/.config
+        # que es un enlace del propio usuario sigue siendo su configuración); el último tramo, nunca
+        parent = "/" + "/".join(parts[:-1])
+        try:
+            dfd = os.open(parent, _DIR | CLOEXEC)
+        except OSError:
+            return None
+        hit = (dfd, parts[-1])
+    else:
+        if O_PATH:
+            try:
+                rootfd = os.open("/", _DIR | CLOEXEC)
+            except OSError:
+                return None
+            try:
+                got = _path_fd(rootfd, "/".join(parts), beneath=False)
+            finally:
+                os.close(rootfd)
+            if got is not _WALK:
+                return got
+        hit = open_parent(path)
+    if hit is None:
+        return None
+    dfd, name = hit
+    if not O_PATH:
+        return hit   # sin O_PATH (fuera de Linux): quien llama mira y abre por el directorio
+    try:
+        return os.open(name, O_PATH | NOFOLLOW | CLOEXEC, dir_fd=dfd)
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+
+
+def _proc_fd_reopen(pfd: int) -> int | None:
+    try:
+        return os.open(f"/proc/self/fd/{pfd}", READ)
+    except OSError:
+        return None
+
+
+def open_regular(path: str, expect: tuple[int, int] | None = None, beneath: str | None = None,
+                 strict: bool = True, trusted_link: bool = False,
+                 _depth: int = 0) -> tuple[int, os.stat_result] | None:
+    """(fd de solo lectura, stat) de un fichero REGULAR en `path`, o None. El que llama cierra el fd.
+
+    Nunca abre de verdad otra cosa que un fichero regular (ni un FIFO que lo deje esperando, ni un dispositivo que
+    reaccione al abrirlo) y nunca sigue un enlace en el último tramo. Con `strict` (por defecto), tampoco en medio salvo
+    los de root en directorios de root (`open_parent`): es lo que se va a mover, borrar o restaurar. Sin `strict`, los
+    directorios del camino los resuelve el núcleo (lo que solo se observa). `beneath`: la ruta no sale de ese
+    directorio (una raíz web, la capa de un contenedor), y ahí no se sigue ningún enlace. `expect` (dev, ino): tiene que
+    ser ese inodo (el programa que corre). `trusted_link`: un enlace del último tramo se sigue si es de root en un
+    directorio de root (la copia de seguridad de lo vigilado, la huella). Nunca uno de /proc, /sys y demás sistemas de
+    ficheros virtuales (`virtual_fs`)."""
+    parts = _parts(path)
+    if parts is None:
+        return None
+    got = _last_fd(path, parts, beneath, strict)
+    if got is None:
+        return None
+    if isinstance(got, tuple):   # sin O_PATH: mirar sin abrir, abrir sin seguir y comprobar que es lo mismo
+        dfd, name = got
+        try:
+            lst = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if stat.S_ISLNK(lst.st_mode) and trusted_link and beneath is None:
+                target = _trusted_target(path) if _depth < MAX_LINKS else None
+                return open_regular(target, expect=expect, strict=strict, trusted_link=True,
+                                    _depth=_depth + 1) if target else None
+            if not stat.S_ISREG(lst.st_mode) or virtual_fs(lst) \
+                    or (expect is not None and (lst.st_dev, lst.st_ino) != tuple(expect)):
+                return None
+            fd = os.open(name, READ | NOFOLLOW, dir_fd=dfd)
+        except OSError:
+            return None
+        finally:
+            os.close(dfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino) or virtual_fd(fd):
+            os.close(fd)
+            return None
+        return fd, st
+    pfd = got
+    try:
+        is_link = stat.S_ISLNK(os.fstat(pfd).st_mode)
+    except OSError:
+        os.close(pfd)
+        return None
+    if is_link and trusted_link and beneath is None:
+        os.close(pfd)
+        # revisión de la pista: `_depth` iba por posición en el sitio de otro argumento y MAX_LINKS nunca paraba un bucle
+        # de enlaces de root (RecursionError en `learn --seal`)
+        target = _trusted_target(path) if _depth < MAX_LINKS else None
+        return open_regular(target, expect=expect, strict=strict, trusted_link=True,
+                            _depth=_depth + 1) if target else None
+    return _reopen_checked(pfd, expect)
+
+
+def _reopen_checked(pfd: int, expect: tuple[int, int] | None = None) -> tuple[int, os.stat_result] | None:
+    """De un O_PATH a un descriptor de lectura del MISMO inodo (por /proc/self/fd: el enlace mágico apunta a él, no a la
+    ruta), solo si es un fichero regular de un sistema de ficheros de verdad y, si se da, el inodo esperado. Cierra
+    `pfd`."""
+    try:
+        pst = os.fstat(pfd)
+        if not stat.S_ISREG(pst.st_mode) or virtual_fd(pfd) \
+                or (expect is not None and (pst.st_dev, pst.st_ino) != tuple(expect)):
+            return None
+        fd = _proc_fd_reopen(pfd)
+    except OSError:
+        return None
+    finally:
+        os.close(pfd)
+    if fd is None:
+        return None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (pst.st_dev, pst.st_ino):
+        os.close(fd)
+        return None
+    return fd, st
+
+
+_MAGIC = ("/proc/self/fd/", "/dev/fd/")
+
+
+def open_source(source: str) -> tuple[int, os.stat_result] | None:
+    """(fd, stat) de lo que hay detrás de un enlace mágico de /proc (`/proc/<pid>/exe`, `/proc/self/fd/N`,
+    `/dev/fd/N`): el inodo exacto que ejecuta un proceso o que ya tiene abierto Arx, aunque su ruta ya no exista o sea
+    otra cosa. Se sigue el enlace mágico, pero con O_PATH: si detrás no hay un fichero regular, no se abre."""
+    import re
+    if not isinstance(source, str) or not (re.fullmatch(r"/proc/\d+/exe", source)
+                                           or re.fullmatch(r"(?:/proc/self/fd|/dev/fd)/\d+", source)):
+        return None
+    if not O_PATH:   # fuera de Linux: /dev/fd/N de un descriptor propio, o nada
+        if not source.startswith(_MAGIC):
+            return None
+        try:
+            fd = os.open(source, READ)
+        except OSError:
+            return None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+        return fd, st
+    try:
+        pfd = os.open(source, O_PATH | CLOEXEC)
+    except OSError:
+        return None
+    return _reopen_checked(pfd)
+
+
+# Revisión de la pista (TOCTOU/kernel, punto 4): un fichero de /proc o /sys es «regular» para fstat, pero leerlo tiene
+# efectos (/proc/kmsg consume el registro del núcleo, /proc/sysrq-trigger da EIO y tumbaba el barrido). Lo que Arx lee
+# como root de una ruta que puede tocar otro nunca está en un sistema de ficheros virtual: se reconoce por su st_dev.
+_VIRTUAL_MOUNTS = ("/proc", "/sys", "/sys/kernel/debug", "/sys/kernel/tracing", "/sys/kernel/security",
+                   "/sys/fs/cgroup", "/sys/fs/bpf", "/sys/fs/pstore", "/sys/kernel/config", "/sys/firmware/efi/efivars",
+                   "/dev/mqueue")
+_virtual: dict = {"devs": None, "fstatfs": None}
+# f_type de statfs(2) (include/uapi/linux/magic.h): lo que no es un sistema de ficheros de verdad
+_VIRTUAL_MAGIC = frozenset({
+    0x9FA0,        # proc
+    0x62656572,    # sysfs
+    0x64626720,    # debugfs
+    0x74726163,    # tracefs
+    0x73636673,    # securityfs
+    0x63677270,    # cgroup2
+    0x0027E0EB,    # cgroup (v1)
+    0xCAFE4A11,    # bpf
+    0x6165676C,    # pstore
+    0x62656570,    # configfs
+    0xDE5E81E4,    # efivarfs
+    0x19800202,    # mqueue
+    0x42494E4D,    # binfmt_misc
+    0xF97CFF8C,    # selinuxfs
+    0x43415D53,    # smackfs
+    0x65735543,    # fusectl
+    0x6E736673,    # nsfs
+    0x00001CD1,    # devpts
+    # verificación final (N3), comprobados en las fuentes del núcleo: include/uapi/linux/magic.h (autofs, xenfs,
+    # resctrl, apparmorfs), fs/nfsd/nfsctl.c, net/sunrpc/rpc_pipe.c, drivers/usb/gadget/function/f_fs.c y
+    # fs/ocfs2/dlmfs/userdlm.h
+    0x6E667364,    # nfsd (/proc/fs/nfsd)
+    0x67596969,    # rpc_pipefs (RPCAUTH_GSSMAGIC)
+    0x5A3C69F0,    # apparmorfs (AAFS_MAGIC)
+    0x07655821,    # resctrl (RDTGROUP_SUPER_MAGIC)
+    0x00000187,    # autofs (AUTOFS_SUPER_MAGIC)
+    0xABBA1974,    # xenfs (XENFS_SUPER_MAGIC)
+    0x0A647361,    # functionfs (FUNCTIONFS_MAGIC)
+    0x76A9F425,    # ocfs2_dlmfs (DLMFS_MAGIC)
+})
+
+
+def _f_type_from(raw: bytes, machine: str, order: str = sys.byteorder, long_size: int | None = None) -> int:
+    """f_type de una `struct statfs` en bruto. Es el primer campo en todas las arquitecturas de Linux, pero no siempre
+    del mismo tipo: un long casi en todas (4 u 8 bytes), y un unsigned int en s390 y s390x (big-endian: leído como
+    long daba f_bsize y /proc nunca se reconocía). Se lee con su anchura y el orden de bytes de la máquina."""
+    if long_size is None:
+        long_size = struct.calcsize("l")
+    width = 4 if machine.startswith("s390") else long_size
+    return int.from_bytes(raw[:width], order) & 0xFFFFFFFF
+
+
+def _fs_type(fd: int) -> int | None:
+    """El f_type de fstatfs(2) de `fd` (por ctypes: os.fstatvfs no lo da), o None fuera de Linux o si falla. Es el
+    primer campo de struct statfs en todas las arquitecturas de Linux; su tipo, en `_f_type_from`."""
+    if not sys.platform.startswith("linux"):
+        return None
+    fn = _virtual["fstatfs"]
+    if fn is None:
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            raw = libc.fstatfs
+            raw.argtypes = [ctypes.c_int, ctypes.c_void_p]
+            raw.restype = ctypes.c_int
+
+            machine = platform.machine()
+
+            def fn(fd_: int) -> int | None:
+                buf = ctypes.create_string_buffer(512)
+                if raw(fd_, buf) != 0:
+                    return None
+                return _f_type_from(buf.raw, machine)
+        except (OSError, AttributeError, ImportError):
+            fn = False
+        _virtual["fstatfs"] = fn
+    return fn(fd) if fn else None
+
+
+def virtual_fd(fd: int) -> bool:
+    """¿Está `fd` en /proc, /sys o un sistema de ficheros parecido? Por su f_type (revisión de la pista, S-C): así
+    también OTRA instancia de proc o sysfs (la de un contenedor, la de un `unshare --mount-proc`), que no tiene el
+    st_dev de las del host. Sin fstatfs, por el st_dev de los montajes del host."""
+    kind = _fs_type(fd)
+    if kind is not None:
+        return kind in _VIRTUAL_MAGIC
+    try:
+        return virtual_fs(os.fstat(fd))
+    except OSError:
+        return True
+
+
+def virtual_fs(st) -> bool:
+    devs = _virtual["devs"]
+    if devs is None:
+        devs = set()
+        for m in _VIRTUAL_MOUNTS:
+            try:
+                devs.add(os.stat(m).st_dev)
+            except OSError:
+                continue
+        _virtual["devs"] = devs
+    return st.st_dev in devs
+
+
+def read_link(path: str) -> tuple[str, os.stat_result] | None:
+    """(destino, lstat) si el último tramo de `path` es un enlace simbólico, leído por el descriptor de su directorio
+    (sin enlaces de usuario por el camino). Su destino nunca se abre."""
+    hit = open_parent(path)
+    if hit is None:
+        return None
+    dfd, name = hit
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISLNK(st.st_mode):
+            return None
+        return os.readlink(name, dir_fd=dfd), st
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+
+
+def make_link(path: str, target: str, owner: tuple[int, int] | None = None) -> bool:
+    """Crea el enlace `path` → `target` (solo si no existe nada con ese nombre) sin seguir enlaces por el camino, con su
+    dueño de antes. Lo que devuelve `arx restore` de un enlace puesto en cuarentena."""
+    hit = open_parent(path)
+    if hit is None:
+        return False
+    dfd, name = hit
+    try:
+        os.symlink(target, name, dir_fd=dfd)
+        if owner is not None:
+            try:
+                os.chown(name, int(owner[0]), int(owner[1]), dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                pass
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(dfd)
+
+
+def hide_in_place(path: str, expect: tuple[int, int]) -> str | None:
+    """Aparta `path` en su mismo directorio con un nombre que sus lectores ignoran, si sigue siendo el inodo `expect`.
+    El nombre empieza por «.», lleva «.» y acaba en «~»: cron de Debian ignora los que llevan «.» y cronie los que
+    empiezan por «.» (cron.d), sudo los que llevan «.» o acaban en «~» (sudoers.d), /etc/profile solo lee *.sh, y
+    systemd, udev o modprobe solo sus sufijos. Devuelve la ruta nueva, o None."""
+    import secrets
+    hit = open_parent(path)
+    if hit is None:
+        return None
+    dfd, name = hit
+    hidden = f".{name[:180]}.arx-{secrets.token_hex(4)}~"
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            return None
+        os.rename(name, hidden, src_dir_fd=dfd, dst_dir_fd=dfd)
+        return os.path.join(os.path.dirname(path), hidden)
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+
+
+def rename_back(hidden: str, path: str, expect: tuple[int, int]) -> bool:
+    """Devuelve a su nombre lo que `hide_in_place` apartó: si `path` no existe y `hidden` sigue siendo ese inodo."""
+    if os.path.dirname(hidden) != os.path.dirname(path):
+        return False
+    hit = open_parent(path)
+    if hit is None:
+        return False
+    dfd, name = hit
+    try:
+        st = os.stat(os.path.basename(hidden), dir_fd=dfd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        try:
+            os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            return False   # alguien ocupó ese nombre: no se pisa
+        except FileNotFoundError:
+            pass
+        os.rename(os.path.basename(hidden), name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(dfd)
+
+
+def link_existing(src: str, dst: str, expect: tuple[int, int]) -> bool:
+    """Un nombre nuevo `dst` para el inodo que hoy es `src`, solo si `src` sigue siendo ese inodo `expect` y `dst` no
+    existe; los dos sin enlaces de usuario por el camino. Lo que devuelve a su sitio un nombre que Arx quitó."""
+    hs, hd = open_parent(src), open_parent(dst)
+    try:
+        if hs is None or hd is None:
+            return False
+        (sfd, sname), (dfd, dname) = hs, hd
+        st = os.stat(sname, dir_fd=sfd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        os.link(sname, dname, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
+        return True
+    except OSError:
+        return False
+    finally:
+        for h in (hs, hd):
+            if h is not None:
+                os.close(h[0])
+
+
+def chmod_inode(path: str, expect: tuple[int, int], mode: int, owner: tuple[int, int] | None = None,
+                caps: bytes | None = None) -> bool:
+    """Dueño y modo de `path` solo si sigue siendo el inodo `expect` (dev, ino) y un fichero regular, sin seguir enlaces
+    y sin abrirlo para leer (un fichero sin permisos: lo que `arx restore` devuelve a uno neutralizado). El dueño va
+    antes que el modo (chown quita setuid y setgid)."""
+    hit = open_parent(path)
+    if hit is None:
+        return False
+    dfd, name = hit
+    try:
+        if O_PATH:
+            pfd = os.open(name, O_PATH | NOFOLLOW | CLOEXEC, dir_fd=dfd)
+            try:
+                st = os.fstat(pfd)
+                if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != tuple(expect):
+                    return False
+                magic = f"/proc/self/fd/{pfd}"   # el inodo de ese descriptor, no la ruta
+                if owner is not None:
+                    _chown_soft(magic, owner)
+                os.chmod(magic, mode & 0o7777)
+                _set_caps(magic, caps)
+                return True
+            finally:
+                os.close(pfd)
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        if owner is not None:
+            try:
+                os.chown(name, int(owner[0]), int(owner[1]), dir_fd=dfd, follow_symlinks=False)
+            except PermissionError:
+                if os.geteuid() == 0:
+                    raise
+        os.chmod(name, mode & 0o7777, dir_fd=dfd, follow_symlinks=False)
+        if caps:
+            fd = os.open(name, READ | NOFOLLOW, dir_fd=dfd)
+            try:
+                _set_caps(fd, caps)
+            finally:
+                os.close(fd)
+        return True
+    except (OSError, NotImplementedError):
+        return False
+    finally:
+        os.close(dfd)
+
+
+def _chown_soft(path: str, owner: tuple[int, int]) -> None:
+    """chown que, sin ser root, no puede dar el fichero a otro: sin root solo se prueba (las pruebas no son root)."""
+    try:
+        os.chown(path, int(owner[0]), int(owner[1]))
+    except PermissionError:
+        if os.geteuid() == 0:
+            raise
+
+
+RESOLVE_IN_ROOT = 0x10
+
+
+def open_in_root(rootdir: str, path: str) -> tuple[int, os.stat_result] | None:
+    """(fd, stat) de `path` tal como lo ve un proceso cuya raíz es `rootdir` (`/proc/<pid>/root`, la de un
+    contenedor): con openat2 y RESOLVE_IN_ROOT, un enlace absoluto de dentro (`/tmp/x → /etc`) se resuelve dentro de
+    esa raíz y nunca en la del host; sin openat2, no se sigue ningún enlace. Último tramo y fichero, como
+    `open_regular`."""
+    parts = _parts(path)
+    if parts is None or not O_PATH:
+        return None
+    try:
+        rfd = os.open(rootdir, O_PATH | _DIR | CLOEXEC)   # el enlace mágico de /proc/<pid>/root sí se sigue
+    except OSError:
+        return None
+    try:
+        call = _openat2_call()
+        if call is not None:
+            try:
+                return _reopen_checked(call(rfd, os.fsencode("/".join(parts)), O_PATH | NOFOLLOW | CLOEXEC,
+                                            RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS))
+            except OSError as e:
+                if e.errno not in (errno.ENOSYS, errno.EPERM, errno.EINVAL, errno.E2BIG):
+                    return None
+        hit = _walk_beneath(rfd, parts)
+        if hit is None:
+            return None
+        dfd, name = hit
+        try:
+            pfd = os.open(name, O_PATH | NOFOLLOW | CLOEXEC, dir_fd=dfd)
+        except OSError:
+            return None
+        finally:
+            os.close(dfd)
+        return _reopen_checked(pfd)
+    finally:
+        os.close(rfd)
+
+
+def read_fd(fd: int, limit: int) -> bytes:
+    """Hasta `limit` bytes desde el principio (pread: no mueve la posición de quien lo abrió)."""
+    out, off = [], 0
+    while off < limit:
+        chunk = os.pread(fd, min(1 << 20, limit - off), off)
+        if not chunk:
+            break
+        out.append(chunk)
+        off += len(chunk)
+    return b"".join(out)
+
+
+def read_regular(path: str, limit: int, **kw) -> tuple[bytes, os.stat_result] | None:
+    """(los primeros `limit` bytes, stat) de un fichero regular (`open_regular`), o None."""
+    got = open_regular(path, **kw)
+    if got is None:
+        return None
+    fd, st = got
+    try:
+        return read_fd(fd, limit), st
+    except OSError:
+        return None
+    finally:
+        os.close(fd)

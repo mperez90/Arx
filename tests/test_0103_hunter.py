@@ -59,7 +59,9 @@ class Hunter(unittest.TestCase):
 
     def facts(self, text, name_part):
         import json
-        data = json.loads(text.split("<telemetry>\n", 1)[1].split("\n</telemetry>", 1)[0])
+        import re   # 0.1.2: el bloque lleva un sufijo aleatorio por petición (<telemetry-…>)
+        data = json.loads(re.split(r"\n</telemetry(?:-[0-9a-f]{16})?>", re.split(
+            r"<telemetry(?:-[0-9a-f]{16})?>\n", text, maxsplit=1)[1], maxsplit=1)[0])
         return [f["id"] for f in data["facts"] if name_part in f["name"]]
 
     def test_a_verified_story_adds_to_the_account_but_never_contains_alone(self):

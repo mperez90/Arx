@@ -58,7 +58,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import statsig
+from arx.modules import procid, statsig
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
 FAN_CLASS_NOTIF, FAN_NONBLOCK = 0x0, 0x2
@@ -74,9 +74,17 @@ BAIT_WATCH_S = 600.0       # lo que se vigila la carpeta de un cebo leído (= ra
 BAIT_READERS_MAX = 256
 FAN_MARK_FILESYSTEM_ADD = 0x1 | 0x100
 DESTROYED_WINDOW_S, DESTROYED_MIN = 10.0, 2   # = ransomware: dos documentos destruidos por el mismo proceso en 10 s
-# = response._PROTECTED_DAEMONS (el gate no carga el módulo de respuesta): nunca se paran solos
-_PROTECTED = frozenset({"sshd", "systemd", "init", "dbus-daemon", "journald", "systemd-journald", "auditd", "falco",
-                        "osqueryd", "arx"})
+# = response._PROTECTED_DAEMONS (el gate no carga el módulo de respuesta): nunca se paran solos. Revisión 0.1.2, 03-H1:
+# por su IDENTIDAD (procid.protected: binario del sistema, de root, el mismo fichero que corre), no por el nombre; aquí
+# sin la prueba del paquete (100 ms por decisión). `cp cifrador /tmp/.x/sshd` ya no pasa por demonio protegido.
+_PROTECTED = procid.DAEMON_NAMES
+
+
+def _protected(exe_link: str, pid: int) -> bool:
+    try:
+        return procid.protected(exe_link, pid, verify_package=False) is not None
+    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se protege por un nombre
+        return False
 FAN_Q_OVERFLOW = 0x00004000
 FANOTIFY_METADATA_VERSION = 3
 AT_FDCWD = -100
@@ -229,19 +237,20 @@ _SESSION_CG = re.compile(r"/(?:session-\d+|run-[A-Za-z0-9_.-]+)\.scope$")
 _CONFINE_CG = re.compile(r"/arxconfine-\d+\.scope$")   # el scope propio al que la contención mueve a un proceso
 
 
-def _sigstop(pid: int) -> bool:
-    try:
-        os.kill(pid, signal.SIGSTOP)
-        return True
-    except OSError:
-        return False
+def _sigstop(pid: int, birth: int | None = None) -> bool:
+    """SIGSTOP a ESE proceso (revisión 0.1.2, 03-H15). Con `os.kill(pid)`, entre ver quién escribía y mandar la señal
+    el proceso pudo terminar y su número pasar a otro, que quedaba parado sin culpa: ahora va por pidfd (procsig) y
+    con su nacimiento (el que trae quien llama, o el de ahora). Sin nacimiento legible ya no existe: nada."""
+    from arx.modules import procsig
+    birth = _start_of(pid) if birth is None else birth
+    return birth is not None and procsig.send(pid, signal.SIGSTOP, birth=birth)
 
 
-def _sigcont(pid: int) -> None:
-    try:
-        os.kill(pid, signal.SIGCONT)
-    except OSError:
-        pass
+def _sigcont(pid: int, birth: int | None = None) -> None:
+    from arx.modules import procsig
+    birth = _start_of(pid) if birth is None else birth
+    if birth is not None:
+        procsig.send(pid, signal.SIGCONT, birth=birth)
 
 
 def who(pid: int) -> dict:
@@ -706,14 +715,14 @@ class Gate:
         """`observe_only` (solo para probar): nada automático, ni siquiera lo inequívoco."""
         return bool((getattr(self, "cfg", None) or {}).get("observe_only"))
 
-    def _halt(self, pid: int) -> bool:
+    def _halt(self, pid: int, birth: int | None = None) -> bool:
         """SIGSTOP, salvo en solo observación: ahí se anota y nadie se para. Con el freno del núcleo, en el mismo
         instante el núcleo le niega escribir, truncar, borrar y renombrar (y a su sesión, si es una), aunque alguien lo
-        reanude."""
+        reanude. `birth`: el nacimiento que se vio con el evento (03-H15: a ESE proceso, no a quien herede el número)."""
         if self.observing():
             self.counts["observed_only"] += 1
             return False
-        stopped = _sigstop(pid)
+        stopped = _sigstop(pid, birth)
         brake = getattr(self, "brake", None)
         if stopped and brake is not None:
             try:
@@ -990,7 +999,7 @@ class Gate:
             return
         if not ransomware.scrambled(path, data):
             return
-        stopped = self._halt(pid)
+        stopped = self._halt(pid, r.get("start"))
         self.readers.pop(pid, None)
         w = who(pid)
         rec = {"at": time.time(), "action": "bait", "intent": "encrypt", "pid": pid, "path": path,
@@ -1066,15 +1075,19 @@ class Gate:
         if not hit_q:
             return
         q = hit_q
+        start = _start_of(pid)   # antes que su programa: lo que se para después es este proceso (03-H15)
         try:
-            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            exe_link = os.readlink(f"/proc/{pid}/exe")
+            exe = exe_link.removesuffix(" (deleted)")
             uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
                                                               errors="replace") if line.startswith("Uid:")), [])
         except OSError:
             return
-        if os.path.basename(exe) in _PROTECTED or str(owner) not in uids:
+        # fusión con contención-acciones: la identidad del proceso (procid, con el readlink sin quitar « (deleted)»),
+        # no su nombre; y de acciones, el arranque leído antes (start is None: se fue o se reutilizó el pid)
+        if _protected(exe_link, pid) or str(owner) not in uids or start is None:
             return
-        stopped = self._halt(pid)
+        stopped = self._halt(pid, start)
         if stopped:
             self.stopped_pids.add(pid)
         parent = self._stop_spawner(pid, uids, cg) if len({k for _t, _p, k in q}) > 1 else None
@@ -1096,12 +1109,13 @@ class Gate:
         try:
             with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
                 ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-            pexe = os.readlink(f"/proc/{ppid}/exe").removesuffix(" (deleted)")
+            pexe_link = os.readlink(f"/proc/{ppid}/exe")
+            pexe = pexe_link.removesuffix(" (deleted)")
             with open(f"/proc/{ppid}/status", encoding="ascii", errors="replace") as f:
                 puids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
         except (OSError, ValueError, IndexError):
             return None
-        if ppid <= 1 or ppid == os.getpid() or os.path.basename(pexe) in _PROTECTED or puids[:1] != uids[:1] \
+        if ppid <= 1 or ppid == os.getpid() or _protected(pexe_link, ppid) or puids[:1] != uids[:1] \
                 or (who(ppid).get("cgroup") or "") != cg:
             return None
         if skip_shells:
@@ -2230,6 +2244,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             for f in modguard.findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
+        if action == "kcover":   # 0.1.2 · cobertura-kernel: setuid, memoria, discos montados, agentes (kguard)
+            from arx.modules import kguard
+            for f in kguard.findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
             from arx.modules import selfprotect
             for f in selfprotect.findings([e]):
@@ -2336,7 +2355,7 @@ def _release_if_known(e: dict) -> bool:
         return True   # ya no es el mismo proceso: nada que soltar
     from arx.modules import kbrake
     kbrake.request_thaw([pid])   # primero fuera del freno (lo confirma el gate), después SIGCONT
-    _sigcont(pid)
+    _sigcont(pid, e.get("start") if isinstance(e.get("start"), int) else None)
     return True
 
 

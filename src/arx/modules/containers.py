@@ -179,22 +179,18 @@ def drifted(path: str, upper: str | None) -> bool | None:
 
 def open_in_layer(upper: str | None, path: str) -> int | None:
     """Un fd de solo lectura del ejecutable soltado, leído de la capa escribible sin seguir enlaces (evidencia de un
-    proceso que ya terminó). None si no está o no es un fichero normal. El que llama lo cierra."""
-    hit = _beneath(upper or "", path)
-    if hit is None:
+    proceso que ya terminó). None si no está o no es un fichero normal. El que llama lo cierra.
+
+    Revisión 0.1.2, 03-H4: un proceso del contenedor con CAP_MKNOD (Docker la da por defecto) puede dejar en su capa,
+    con el nombre de lo que ejecutó, un nodo de dispositivo: el `open()` de Arx (root en el host, fuera del cgroup de
+    dispositivos del contenedor) abría el dispositivo del HOST (un /dev/watchdog lo arma y reinicia la máquina). Ahora
+    O_PATH + fstat antes de abrir de verdad, y la ruta no sale de la capa (openat2 con RESOLVE_BENEATH donde existe)."""
+    if not upper or not upper.startswith("/") or not path.startswith("/") or ".." in path.split("/"):
         return None
-    dfd, name = hit
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
-    except OSError:
-        return None
-    finally:
-        os.close(dfd)
-    import stat
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        return None
-    return fd
+    from arx.modules import safepath
+    root = upper.rstrip("/")
+    got = safepath.open_regular(root + path, beneath=root)
+    return got[0] if got else None
 
 
 def addresses(pid: int) -> list[str]:
@@ -400,6 +396,39 @@ def _by_ip(ip: str) -> dict | None:
     return None
 
 
+def by_ip(ip: str) -> dict | None:
+    """El contenedor de una IP: Docker (config.v2.json) o un pod/contenedor de CRI (revisión O13)."""
+    return _by_ip(ip) or _cri_by_ip(ip)
+
+
+_cri_ips: dict = {"at": 0.0, "map": {}}
+
+
+def _cri_by_ip(ip: str, procs=None, now: float | None = None) -> dict | None:
+    """Revisión 0.1.2 (O13): la IP de un pod de Kubernetes, de containerd o de CRI-O (sin config.v2.json), por los
+    procesos de los contenedores y las direcciones de su espacio de red; {id, image (repositorio), pod}. Cada minuto."""
+    import time as _time
+    now = _time.monotonic() if now is None else now
+    if procs is not None or now - _cri_ips["at"] >= 60 or not _cri_ips["at"]:
+        if procs is None:
+            from arx.modules import sensors
+            procs = sensors.container_processes()
+        found, seen = {}, set()
+        for d in procs:
+            box = d.get("box") or {}
+            cid = str(box.get("id") or "")
+            if box.get("runtime") == "docker" or cid in seen:
+                continue
+            seen.add(cid)
+            for a in addresses(int(d["pid"])):
+                found[a] = {"id": cid[:12], "image": image_name(box) or "", "key": d.get("image") or "",
+                            "pod": pod_of(str(box.get("cgroup") or "")), "ips": [a]}
+            if len(seen) >= CONTAINERS_MAX:
+                break
+        _cri_ips.update(at=now, map=found)
+    return _cri_ips["map"].get(ip)
+
+
 def _arg(argv: list[str], name: str) -> str | None:
     for i, a in enumerate(argv):
         if a == name and i + 1 < len(argv):
@@ -437,3 +466,112 @@ def of_pids(pids: list[int]) -> dict | None:
 
 def describe(c: dict) -> str:
     return f"{c.get('name') or c.get('id')} ({c.get('image') or '?'})"
+
+
+# ── 0.1.2 · cobertura-red (revisión O2, O13): la imagen por su repositorio y el pod de Kubernetes ─────────────────
+# Lo aprendido de un contenedor iba por el id de su imagen, que cambia con cada `helm upgrade`, Watchtower o `compose
+# pull`: la misma carga, con la imagen nueva, volvía a ser «nueva». El repositorio sin tag ni digest no cambia.
+CRI_TASKS = ("/run/containerd/io.containerd.runtime.v2.task/k8s.io", "/run/containerd/io.containerd.runtime.v2.task/moby",
+             "/run/containerd/io.containerd.runtime.v2.task/default")
+CRIO_USERDATA = "/run/containers/storage/overlay-containers"
+PODMAN_CONTAINERS_JSON = ("/var/lib/containers/storage/overlay-containers/containers.json",)
+PODS_LOG = "/var/log/pods"
+_repo_cache: dict[str, str | None] = {}
+
+
+_FALLBACK = re.compile(r"^(?:sha256|lower|docker|podman|containerd|crio|nerdctl|kubepods):[0-9a-f]{6,64}$")
+
+
+def repository(name: str) -> str:
+    """`registry:5000/org/app:1.2@sha256:…` → `registry:5000/org/app`; `docker.io/library/nginx:1` → `nginx`. Ronda 3
+    (O-N3): una clave de reserva (`lower:<hash>`, `sha256:<id>`) no es un repositorio: «» (antes daba «lower» y todos
+    los pods sin anotación compartían el principal `image:lower`)."""
+    n = str(name or "").strip()
+    if _FALLBACK.match(n):
+        return ""
+    n = n.split("@", 1)[0]
+    if n.rfind(":") > n.rfind("/"):
+        n = n[:n.rfind(":")]
+    for prefix in ("docker.io/library/", "index.docker.io/library/", "docker.io/", "index.docker.io/"):
+        if n.startswith(prefix):
+            n = n[len(prefix):]
+            break
+    return redact.printable(n)[:128]
+
+
+def _json_file(path: str):
+    try:
+        if os.stat(path).st_size > CONFIG_MAX_BYTES * 8:
+            return None
+        return json.loads(_read(path, CONFIG_MAX_BYTES * 8) or "")
+    except (OSError, ValueError):
+        return None
+
+
+def image_name(box: dict | None) -> str | None:
+    """El repositorio de la imagen de un contenedor, de lo que escribe su runtime (sin hablar con él): Docker
+    (config.v2.json, Config.Image), containerd/CRI (anotación io.kubernetes.cri.image-name del config.json de la
+    tarea), CRI-O (io.kubernetes.cri-o.ImageName) y Podman (containers.json). None si no se sabe."""
+    cid = str((box or {}).get("id") or "")
+    if not _ID_RE.match(cid):
+        return None
+    if cid in _repo_cache:
+        return _repo_cache[cid]
+    name = None
+    if box.get("runtime") == "docker":
+        name = (_summary(cid) or {}).get("image") or None
+    if not name:
+        for root in CRI_TASKS:
+            c = _json_file(os.path.join(root, cid, "config.json"))
+            ann = c.get("annotations") if isinstance(c, dict) and isinstance(c.get("annotations"), dict) else {}
+            name = ann.get("io.kubernetes.cri.image-name") or ann.get("nerdctl/image") or None
+            if name:
+                break
+    if not name:
+        c = _json_file(os.path.join(CRIO_USERDATA, cid, "userdata", "config.json"))
+        ann = c.get("annotations") if isinstance(c, dict) and isinstance(c.get("annotations"), dict) else {}
+        name = ann.get("io.kubernetes.cri-o.ImageName") or ann.get("io.kubernetes.cri-o.Image") or None
+    if not name and box.get("runtime") == "podman":
+        for path in PODMAN_CONTAINERS_JSON:
+            for c in _json_file(path) or []:
+                if isinstance(c, dict) and c.get("id") == cid:
+                    try:
+                        name = (json.loads(c.get("metadata") or "{}") or {}).get("image-name")
+                    except (ValueError, AttributeError):
+                        name = None
+    repo = repository(name) if isinstance(name, str) and name and not name.startswith("sha256:") else None
+    if len(_repo_cache) >= CONTAINERS_MAX:
+        _repo_cache.pop(next(iter(_repo_cache)))
+    _repo_cache[cid] = repo
+    return repo
+
+
+_POD_RE = re.compile(r"(?:^|/)kubepods[a-z._/-]*?(?:/|-)pod([0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12})"
+                     r"(?:\.slice)?(?=/|$)")
+_QOS_RE = re.compile(r"(?:^|/)kubepods(?:\.slice)?(?:/kubepods-|/)(burstable|besteffort)(?:\.slice)?(?=/|$)")
+_WORKLOAD_RE = re.compile(r"^(?P<w>.+?)(?:-[0-9a-f]{6,10}-[0-9a-z]{5}|-[0-9a-z]{5}|-\d+)$")
+
+
+def pod_uid(cgroup: str) -> str | None:
+    m = _POD_RE.search(str(cgroup or ""))
+    return m.group(1).replace("_", "-") if m else None
+
+
+def pod_of(cgroup: str, logs: str = PODS_LOG) -> str | None:
+    """«espacio/carga» del pod de una ruta de cgroup de Kubernetes, estable entre reinicios (sin el sufijo aleatorio
+    del ReplicaSet, del DaemonSet o el ordinal del StatefulSet), de /var/log/pods/<espacio>_<pod>_<uid>. «qos:…» si solo
+    se ve la clase (un cgroup de nivel 2 de un pod Burstable o BestEffort); None si no es de Kubernetes."""
+    uid = pod_uid(cgroup)
+    if uid:
+        try:
+            for d in os.listdir(logs)[:4096]:
+                ns, _, rest = d.partition("_")
+                pod, _, puid = rest.rpartition("_")
+                if puid == uid and ns and pod:
+                    m = _WORKLOAD_RE.match(pod)
+                    return f"{ns}/{m.group('w') if m else pod}"
+        except OSError:
+            pass
+        return f"pod-{uid[:8]}"
+    m = _QOS_RE.search(str(cgroup or ""))
+    return f"qos:{m.group(1)}" if m else None

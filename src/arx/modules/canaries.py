@@ -42,7 +42,7 @@ def _load() -> dict:
 
 
 def _save(d: dict) -> None:
-    config.write_json(_path(), d)
+    config.write_json(_path(), d, soft=True)
 
 
 def _decoy_content(name: str, token: str) -> str:

@@ -238,32 +238,19 @@ def _informe() -> str:
 
 def _m7_day() -> str:
     """M7: lo del día — grupos, adopciones (M3/B77), madurez (M3), salud y recordatorios. Compacto."""
-    import json
     from datetime import datetime, timedelta, timezone
 
     from arx import config, notify
     from arx.modules import baseline, guard, metrics, sensors
 
+    from arx.modules import logcursor   # 0.1.2 (04-M9): las 24 h desde el final, no el fichero entero
     since = datetime.now(timezone.utc) - timedelta(hours=24)
     groups = adopted_mat = adopted_pkg = 0
-    try:
-        for line in (config.state_dir() / "incidents.jsonl").read_text().splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            at = e.get("at")
-            try:
-                if at and datetime.fromisoformat(at) < since:
-                    continue
-            except (ValueError, TypeError):
-                pass
-            k = e.get("kind")
-            groups += k == "incident_group"
-            adopted_mat += k == "adopted_while_maturing"
-            adopted_pkg += k == "package_update_adopted"
-    except OSError:
-        pass
+    for e in logcursor.recent(config.state_dir() / "incidents.jsonl", since=since.isoformat()):
+        k = e.get("kind")
+        groups += k == "incident_group"
+        adopted_mat += k == "adopted_while_maturing"
+        adopted_pkg += k == "package_update_adopted"
     out = [tr("Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.",
               groups=groups, mat=adopted_mat, pkg=adopted_pkg)]
     base = baseline.load()
@@ -343,11 +330,13 @@ def _ask_model(text: str, cfg: dict) -> str:
     if not engine.Engine(cfg).providers_in_order():
         return tr("No model configured. ") + HELP
     # 0.1.0: el chat conoce el estado del servidor (en <telemetry>, como datos) y mira con herramientas de solo
-    # lectura; tu texto va fuera del bloque. Lo pide el dueño: no hay tope diario, cuenta en el gasto (arx ai spend)
+    # lectura; tu texto va fuera del bloque. 0.1.2 (02-H1): gasta del mismo tope duro diario que todo lo demás
     try:
         from arx import accounts
         asker = chat.asker_of(accounts.channel_account("telegram"))
         return chat.answer(text, cfg, asker=asker) or tr("No model provider responded.")
+    except engine.BudgetExhausted as e:
+        return tr("The AI cannot answer now: {why}", why=str(e))
     except engine.ProviderError:
         return tr("No model provider responded.")
 
@@ -619,11 +608,15 @@ def poll_once(cfg: dict, post=_post, now: float | None = None, timeout: int = PO
 
 
 def loop(cfg: dict) -> None:
-    """Para un hilo aparte: nada de lo que pase aquí puede afectar a la defensa local."""
+    """Para un hilo aparte: nada de lo que pase aquí puede afectar a la defensa local. Revisión 0.1.2 (R1): si el offset
+    no se puede guardar (disco lleno), `_save` lanza ANTES de atender el mensaje: no se atiende (atenderlo sin apuntarlo
+    lo repetía en cada ronda, en bucle) y se espera cada vez más, hasta que vuelva el sitio."""
     warned = False
+    fails = 0
     while True:
         try:
             poll_once(cfg)
+            fails = 0
         except Conflict:
             if not warned:
                 print(tr("  ⚠ Another program is reading this bot's messages: Telegram stays for "
@@ -631,7 +624,8 @@ def loop(cfg: dict) -> None:
                 warned = True
             time.sleep(60)
         except Exception:
-            time.sleep(15)
+            fails += 1
+            time.sleep(min(300, 15 * 2 ** min(fails - 1, 5)))
 
 
 # ── asistente de `arx setup` ─────────────────────────────────────────────────

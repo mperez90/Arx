@@ -82,3 +82,15 @@ export const bodies = {
 };
 
 export const wrapFor = (pub) => ({ [pub]: { eph: "cd".repeat(32), key: "ef".repeat(48) } });
+
+// 0.1.2 (02-H12): lo que publicaría la autoridad (un cubo): el índice con `buckets` y la página con el panel de cada caso
+export function publishPanels(env, panels, at = NOW) {
+  const index = { delegation: {}, panels: { payload: b64encode(new TextEncoder().encode(JSON.stringify({ buckets: 1 }))),
+    sig: "00" } };
+  const page = { ctx: "arx-panels-page-v1", bucket: 0, buckets: 1,
+    panels: Object.entries(panels).map(([caseId, nodes]) => ({ case_id: caseId, panel: nodes.map((n) => ({ node: n })) })) };
+  const put = env.DB.db.prepare("INSERT INTO published (name, body, sha256, at, rx_at) VALUES (?, ?, 'x', ?, ?) " +
+    "ON CONFLICT(name) DO UPDATE SET body = excluded.body, at = excluded.at");
+  put.run("network-panels.json", JSON.stringify(index), at, at);
+  put.run("network-panels-1.json", JSON.stringify(page), at, at);
+}

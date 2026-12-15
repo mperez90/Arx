@@ -6,6 +6,7 @@ dotfiles de cuentas no root ni /etc/hosts se vigilaban. Cada lugar va en un grup
 ficheros se adopten con un aviso único en lugar de salir como «nuevos», y cada grupo tiene su gravedad.
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -94,6 +95,7 @@ class ArxOwnSshDropIn(unittest.TestCase):
 
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
         self.path = os.path.join(d, "00-arx-hardening.conf")

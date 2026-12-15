@@ -600,7 +600,7 @@ def assess(pkg: str, deep: bool = False, now: datetime | None = None) -> dict:
         with config.locked("trust"):
             cache = config.read_json(_cache_path(), {}) or {}
             cache[key] = {"t": time.time(), "checks": checks, "v": CACHE_V}
-            config.write_json(_cache_path(), cache)
+            config.write_json(_cache_path(), cache, soft=True)
     reason = tr("trust {score:.2f} of {min:.2f}", score=s, min=TRUST_MIN)
     if worst:
         reason += f": {worst.get('detail') or worst.get('why', '')}"
@@ -726,7 +726,7 @@ def note_concerns(pkg: str, version: str, concerns: list[dict]) -> None:
     with config.locked("trust"):
         cache = config.read_json(_cache_path(), {}) or {}
         cache[f"{pkg}={version}|model"] = {"t": time.time(), "concerns": concerns}
-        config.write_json(_cache_path(), cache)
+        config.write_json(_cache_path(), cache, soft=True)
 
 
 # ── el modelo investiga: elige las herramientas, y solo puede bajar la confianza ──
@@ -849,13 +849,14 @@ def investigate(pkg: str, why: str, cfg: dict, ask=None) -> list[dict]:
     base = assess(pkg, deep=False)
     evidence = json.dumps({"package": f, "why_now": why, "checks": base["checks"], "tools": TOOLS},
                           ensure_ascii=False)
-    messages = [{"role": "user", "content": redact.scrub(_wrap("evidence", evidence) + "\n\n" + INVESTIGATE_REQUEST)}]
+    fence = redact.nonce()   # 0.1.2 (ia, verificación final): el sufijo aleatorio que citan las instrucciones
+    messages = [{"role": "user", "content": _wrap("evidence", evidence, fence) + "\n\n" + INVESTIGATE_REQUEST}]
     for _ in range(INVESTIGATE_STEPS):
         if guard._budget_left(cfg) <= 0:
             return []
         guard._spend_budget()
         try:
-            ans, _ = ask(messages, system=guard.SYSTEM_PROMPT)
+            ans, _ = ask(messages, system=redact.fenced(guard.SYSTEM_PROMPT, fence, ("evidence", "telemetry")))
         except engine.ProviderError:
             return []
         final = _last_json(ans, FINAL_PREFIX)
@@ -871,10 +872,12 @@ def investigate(pkg: str, why: str, cfg: dict, ask=None) -> list[dict]:
             return []  # ni herramienta ni veredicto con la forma pedida: no cuenta
         out = _tool(f, str(call.get("tool")), call.get("args") or {})
         messages += [{"role": "assistant", "content": ans},
-                     {"role": "user", "content": redact.scrub(_wrap("evidence", out[:12000]))}]
+                     {"role": "user", "content": _wrap("evidence", out[:12000], fence)}]
     return []
 
 
-def _wrap(tag: str, text: str) -> str:
-    """Que nada de dentro pueda cerrar el bloque y hablarle al modelo desde fuera."""
-    return f"<{tag}>\n{text.replace('</' + tag, '<' + chr(92) + '/' + tag)}\n</{tag}>"
+def _wrap(tag: str, text: str, fence: str | None = None) -> str:
+    """Que nada de dentro pueda cerrar el bloque y hablarle al modelo desde fuera: sin secretos y escapado después
+    (0.1.2, S-N1: `redact.untrusted`), y con el sufijo aleatorio de la conversación (verificación final)."""
+    from arx import redact
+    return redact.untrusted(tag, text, fence)

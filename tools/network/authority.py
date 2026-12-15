@@ -112,7 +112,8 @@ CREATE TABLE IF NOT EXISTS pools(h INTEGER PRIMARY KEY, root TEXT NOT NULL, prev
 CREATE TABLE IF NOT EXISTS cases(case_id TEXT PRIMARY KEY, node TEXT NOT NULL, report_hash TEXT NOT NULL,
   at INTEGER NOT NULL, seen_at INTEGER NOT NULL, target TEXT, kind TEXT, reporter TEXT, status TEXT NOT NULL,
   report TEXT, reason TEXT, drawn_at INTEGER, round INTEGER, randomness TEXT, pool_h INTEGER, pool_root TEXT, pool_size INTEGER,
-  pool_asns INTEGER, n INTEGER, panel TEXT, recused TEXT, deadline INTEGER, approved_at INTEGER, drand_failed_at INTEGER);
+  pool_asns INTEGER, n INTEGER, panel TEXT, recused TEXT, deadline INTEGER, approved_at INTEGER, drand_failed_at INTEGER,
+  corroboration TEXT);
 CREATE INDEX IF NOT EXISTS cases_status ON cases(status);
 CREATE INDEX IF NOT EXISTS cases_target ON cases(target);
 CREATE TABLE IF NOT EXISTS votes(case_id TEXT NOT NULL, juror TEXT NOT NULL, verdict TEXT NOT NULL, body TEXT NOT NULL,
@@ -385,6 +386,9 @@ class Store:
             # un estado anterior a la red estable (rc11): nadie pierde lo que ya tenía, su red cuenta desde su alta
             self.db.execute("ALTER TABLE nodes ADD COLUMN net_since INTEGER NOT NULL DEFAULT 0")
             self.db.execute("UPDATE nodes SET net_since = first_seen")
+        if not any(c["name"] == "corroboration" for c in self.db.execute("PRAGMA table_info(cases)")):
+            # 0.1.2 · el jurado de latidos: los informes que corroboran un caso «beacon» (case_id y hash)
+            self.db.execute("ALTER TABLE cases ADD COLUMN corroboration TEXT")
         have = {c["name"] for c in self.db.execute("PRAGMA table_info(nodes)")}
         for column, kind in (("att_state", "TEXT NOT NULL DEFAULT 'unverified'"), ("att_provider", "TEXT"),
                              ("att_country", "TEXT"), ("att_inst", "TEXT"), ("att_why", "TEXT")):
@@ -425,7 +429,8 @@ class Authority:
     def __init__(self, state: str, net: str | None = None, *, worker: str = "", secret: bytes | None = None,
                  delegation: str = "", out: str = "", master: str = MASTER_PUBKEY,
                  never_block: str = NEVER_BLOCK_FILE, relay_publish: bool = True, clock=time.time, post=None, get=None,
-                 resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None):
+                 resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None,
+                 revocations: str = ""):
         self.worker = worker.rstrip("/")
         self.store = Store(state)
         try:
@@ -446,6 +451,7 @@ class Authority:
         self.secret = secret
         self.pub = ed25519.public_key(secret).hex() if secret else ""
         self.delegation_path, self.out, self.master = delegation, out, master
+        self.revocations_path = revocations   # 0.1.2, 02-H6: la lista de la maestra, tal cual, dentro de network.json
         self.never_block_file, self.resolve, self.relay_publish = never_block, resolve, relay_publish
         self.clock, self.log = clock, log
         self.post = post or (lambda url, body: http(url, body))
@@ -616,6 +622,13 @@ class Authority:
                     and now - row["net_since"] >= self.policy.reporter_age
                     and now - row["last_seen"] <= self.policy.seen_within and row["suspended_until"] <= now)
 
+    def _beacon_reporter_ok(self, node: str, now: int) -> bool:
+        """0.1.2 · el jurado de latidos: tres informes bastan para abrir un caso, así que quien informa de un latido
+        tiene que tener la antigüedad de un jurado (no la de quien informa de un ataque que ya contuvo)."""
+        row = self.store.one("SELECT first_seen, net_since FROM nodes WHERE node = ?", node)
+        return bool(row and now - row["first_seen"] >= self.policy.juror_age
+                    and now - row["net_since"] >= self.policy.juror_age)
+
     def _registered_network(self, node: str, attributes: dict) -> bool:
         row = self.store.one("SELECT asn, country FROM nodes WHERE node = ?", node)
         return bool(row and (row["asn"], row["country"]) == (attributes["asn"], attributes["country"]))
@@ -649,6 +662,8 @@ class Authority:
                 reason = "late"
             elif not self._reporter_ok(node, now):
                 reason = "reporter"
+            elif kind == "beacon" and not self._beacon_reporter_ok(node, now):
+                reason = "reporter"   # 0.1.2: un latido solo lo informa quien tiene la antigüedad de un jurado
             elif recent >= jury.MAX_REPORTS_PER_NODE_DAY:
                 reason = "reporter_cap"
             elif target in self.never:
@@ -685,7 +700,7 @@ class Authority:
         body = consensus.unseal(envelope, juror)
         target = {"type": "ip", "value": case["target"]}
         why = "signature" if body is None else jury.vote_problem(body, self.net, case_id, case["round"],
-                                                                 case["pool_root"], target, juror)
+                                                                 case["pool_root"], target, juror, case["kind"])
         if why:
             self.log(f"case {case_id[:12]}: vote ignored ({why})")
             return why
@@ -714,8 +729,9 @@ class Authority:
         recused = set(json.loads(case["recused"] or "[]")) | {juror}
         entries = json.loads(self.store.one("SELECT entries FROM pools WHERE h = ?", case["pool_h"])["entries"])
         prior = [p["node"] for p in json.loads(case["panel"] or "[]")]   # conservar a los demás en su sitio
+        corr = [c["case_id"] for c in json.loads(case["corroboration"] or "[]")] if case["corroboration"] else []
         panel = jury.draw(case["case_id"], case["round"], case["randomness"], entries, json.loads(case["reporter"]),
-                          case["n"], recused=recused, net=self.net, keep=prior)
+                          case["n"], recused=recused, net=self.net, keep=prior, others=self._corroborators(corr))
         if panel is None:
             self._close(case["case_id"], "rejected", "no_jury")
             return
@@ -812,13 +828,70 @@ class Authority:
             return "quota"
         return None
 
+    # ── 0.1.2 · el jurado de latidos (revisión 0.1.2, 06-idea C) ─────────────
+    # Un caso «beacon» espera (hasta BEACON_WINDOW_S) a que BEACON_MIN_REPORTERS hosts de redes, países y prefijos
+    # distintos informen del mismo latido (jury.beacon_compatible). Lo sortea el de case_id más bajo, con la ronda de
+    # drand del informe que COMPLETÓ el quórum (nadie conoce el azar cuando se forma: quien manda el último informe no
+    # puede elegir jurado), y los demás quedan unidos a él («merged») como su corroboración, que va en el panel.
+    def _beacon_group(self, target: str) -> tuple | None:
+        """(caso que se sortea, miembros) del primer quórum de ese objetivo, en orden de case_id: cada caso en espera,
+        por turno, reúne los compatibles con él (jury.beacon_compatible), uno por prefijo de red. Hay quórum con
+        BEACON_MIN_REPORTERS de sistemas autónomos distintos (en el
+        laboratorio, nodos distintos). Así todo nodo honesto llega al mismo, y uno raro no bloquea a los demás."""
+        rows = self.store.all("SELECT * FROM cases WHERE target = ? AND kind = 'beacon' AND status = 'waiting' "
+                              "AND report IS NOT NULL ORDER BY case_id", target)
+        for lead in rows:
+            report = json.loads(lead["report"] or "{}")
+            prefixes, members = set(), []
+            for r in [lead] + [r for r in rows if r["case_id"] != lead["case_id"]]:
+                if r is not lead and not jury.beacon_compatible(report, json.loads(r["report"] or "{}")):
+                    continue
+                who = json.loads(r["reporter"] or "{}")
+                key = who.get("node") if self.net == "lab" else who.get("prefix_h")
+                if key in (None, "") or key in prefixes:
+                    continue   # dos informes desde el mismo prefijo cuentan como uno
+                prefixes.add(key)
+                members.append(r)
+            asns = {json.loads(m["reporter"] or "{}").get("asn") for m in members}
+            # ronda 3 (S2): sistemas autónomos distintos, siempre (cinco prefijos de un mismo proveedor no bastan)
+            if (self.net == "lab" and len(members) >= jury.BEACON_MIN_REPORTERS) or \
+                    len(asns - {None, ""}) >= jury.BEACON_MIN_REPORTERS:
+                return lead, members
+        return None
+
+    def _beacon_due(self, row, now: int):
+        """(el caso con su `at` efectivo, corroboración) si toca sortearlo ya; None si aún no (o se cerró)."""
+        group = self._beacon_group(row["target"])
+        if group is None or row["case_id"] not in {m["case_id"] for m in group[1]}:
+            if now > row["at"] + jury.BEACON_WINDOW_S:
+                with self.store.tx():
+                    self._close(row["case_id"], "rejected", "no_quorum")
+            return None
+        lead, members = group
+        if lead["case_id"] != row["case_id"]:
+            return None   # lo sortea el caso que abre el quórum; este irá unido a él
+        at = max(m["at"] for m in members)
+        if now < jury.draw_time(at):
+            return None
+        case = dict(row)
+        case["at"] = at
+        return case, [{"case_id": m["case_id"], "report_hash": m["report_hash"]} for m in members
+                      if m["case_id"] != row["case_id"]]
+
     def draw_due(self) -> None:
         for row in self.store.all("SELECT * FROM cases WHERE status = 'waiting' ORDER BY at, case_id"):
             now = int(self.clock())
-            if now < jury.draw_time(row["at"]):
+            beacon = None
+            if row["kind"] == "beacon":
+                beacon = self._beacon_due(row, now)
+                if beacon is None:
+                    continue
+            elif now < jury.draw_time(row["at"]):
                 continue
             with self.store.tx():
                 case = self.store.one("SELECT * FROM cases WHERE case_id = ? AND status = 'waiting'", row["case_id"])
+                if case and beacon:
+                    case = {**dict(case), "at": beacon[0]["at"]}
                 why = case and self._why_not_draw(case, now)
                 if why:
                     self._close(case["case_id"], "rejected", why)
@@ -830,6 +903,8 @@ class Authority:
                 case = self.store.one("SELECT * FROM cases WHERE case_id = ? AND status = 'waiting'", row["case_id"])
                 if not case:
                     continue
+                if beacon:
+                    case = {**dict(case), "at": beacon[0]["at"]}
                 if randomness is None:                  # se congela y se reintenta; al cabo de una hora, se cierra
                     failed = case["drand_failed_at"] or now
                     self.store.db.execute("UPDATE cases SET drand_failed_at = ? WHERE case_id = ?",
@@ -842,13 +917,31 @@ class Authority:
                 if why:
                     self._close(case["case_id"], "rejected", why)
                     continue
-                self._draw(case, round_, randomness, now)
+                self._draw(case, round_, randomness, now,
+                           others=self._corroborators([m["case_id"] for m in beacon[1]]) if beacon else ())
+                if beacon and self.store.one("SELECT 1 FROM cases WHERE case_id = ? AND status = 'drawn'",
+                                             case["case_id"]):
+                    self.store.db.execute("UPDATE cases SET corroboration = ? WHERE case_id = ?",
+                                          (json.dumps(beacon[1]), case["case_id"]))
+                    for m in beacon[1]:
+                        self.store.db.execute("UPDATE cases SET status = 'merged', reason = ? WHERE case_id = ?",
+                                              (case["case_id"], m["case_id"]))
 
-    def _draw(self, case, round_: int, randomness: str, now: int) -> None:
+    def _corroborators(self, ids) -> list:
+        """Las redes (node, asn, country, prefix_h) de quienes corroboran un caso «beacon»: fuera del jurado (S2)."""
+        out = []
+        for cid in ids or ():
+            row = self.store.one("SELECT reporter FROM cases WHERE case_id = ?", cid)
+            if row and row["reporter"]:
+                out.append(json.loads(row["reporter"]))
+        return out
+
+    def _draw(self, case, round_: int, randomness: str, now: int, others=()) -> None:
         pool = self.store.one("SELECT * FROM pools WHERE h = ?", jury.pool_hour(case["at"]))
         entries = json.loads(pool["entries"])
         n = jury.jury_size(len(entries), self.net)
-        panel = jury.draw(case["case_id"], round_, randomness, entries, json.loads(case["reporter"]), n, net=self.net)
+        panel = jury.draw(case["case_id"], round_, randomness, entries, json.loads(case["reporter"]), n, net=self.net,
+                          others=others)
         if panel is None:
             self._close(case["case_id"], "rejected", "no_jury")
             return
@@ -873,6 +966,14 @@ class Authority:
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": int(self.clock()), **entry}, sort_keys=True) + "\n")
 
+    @staticmethod
+    def _period(case) -> int | None:
+        """El periodo del informe de un caso «beacon» (para comprobar las estadísticas de los `beacon_here`)."""
+        try:
+            return int(((json.loads(case["report"] or "{}") or {}).get("beacon") or {}).get("period") or 0) or None
+        except (ValueError, TypeError, KeyError, IndexError):
+            return None
+
     def close_due(self) -> None:
         for row in self.store.all("SELECT case_id FROM cases WHERE status = 'drawn' ORDER BY case_id"):
             with self.store.tx():
@@ -884,7 +985,7 @@ class Authority:
                 votes = {k: v for k, v in self._votes(case["case_id"]).items() if k in keys}
                 if int(self.clock()) < case["deadline"] and len(votes) < len(keys):
                     continue
-                result = jury.tally(keys, votes, case["n"], self.net)
+                result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case))
                 veto_networks = {p["asn"] for p in panel if p["node"] in result["vetoes"]}
                 if len(veto_networks) >= 2:
                     self._close(case["case_id"], "rejected", "veto")
@@ -938,7 +1039,7 @@ class Authority:
                 raise ValueError("no escalated case with that id")
             keys = [p["node"] for p in json.loads(case["panel"])]
             votes = {k: v for k, v in self._votes(case_id).items() if k in keys}
-            result = jury.tally(keys, votes, case["n"], self.net)
+            result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case))
             if result["confirms"] < result["need"]:
                 raise ValueError(f"only {result['confirms']} of {result['need']} confirmations: every Arx would reject it")
             self._close(case_id, "approved", f"review: {case['reason']}")
@@ -1053,6 +1154,7 @@ class Authority:
                         "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"], "round": c["round"],
                         "randomness": c["randomness"], "pool_root": c["pool_root"], "pool_size": c["pool_size"],
                         "n": c["n"], "need": jury.need(c["n"], self.net), "deadline": c["deadline"],
+                        **({"corroboration": json.loads(c["corroboration"])} if c["corroboration"] else {}),
                         "panel": [{"node": p["node"], "x25519": p["x25519"],
                                    **({"v": p["v"]} if p.get("v") in jury.VERIFIED else {})}
                                   for p in json.loads(c["panel"])]})
@@ -1072,7 +1174,8 @@ class Authority:
             votes = {r["juror"]: r for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", c["case_id"])}
             item = {"ctx": "arx-network-item-v1", "net": self.net, "case_id": c["case_id"],
                     "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"],
-                    "expires": c["approved_at"] + jury.ITEM_MAX_TTL_S,
+                    "expires": c["approved_at"] + (jury.BEACON_ITEM_TTL_S if c["kind"] == "beacon"
+                                                   else jury.ITEM_MAX_TTL_S),
                     "reporter": {"node": c["node"], "report_hash": c["report_hash"]},
                     "draw": {"chain": jury.DRAND_CHAIN, "round": c["round"], "randomness": c["randomness"],
                              "pool_root": c["pool_root"], "pool_size": c["pool_size"], "n": c["n"],
@@ -1107,7 +1210,8 @@ class Authority:
                 self.store.set_meta("out", self.out)
         feed = self._sealed("feed", {"ctx": "arx-network-feed-v1", "kind": "network-feed", "net": self.net,
                                      "items": self.items()})
-        data = self._json({"delegation": delegation, "feed": feed})
+        rev = self.revocations()
+        data = self._json({"delegation": delegation, "feed": feed, **({"revocations": rev} if rev else {})})
         self._write("network.json", data)
         self._relay("network.json", data)
         sealed, pages, held = self._panels()
@@ -1127,6 +1231,23 @@ class Authority:
                                            "asns": pool["asns"], "pages": [hashlib.sha256(r).hexdigest() for r in raws]})
             self._family("pool", {POOL_PAGE.format(k): raw for k, raw in enumerate(raws, 1)}, "network-pool.json",
                          {"delegation": delegation, "pool": sealed})
+
+    def revocations(self) -> dict | None:
+        """La lista de revocaciones firmada por la maestra (02-H6), si hay una y la firma vale; si no, nada (el
+        paquete sale igual: cada host guarda lo que ya retiró)."""
+        if not self.revocations_path:
+            return None
+        try:
+            with open(self.revocations_path, encoding="utf-8") as f:
+                sealed = json.load(f)
+        except (OSError, ValueError) as e:
+            self.log(f"revocations unreadable ({type(e).__name__}): published without them")
+            return None
+        body = consensus.unseal(sealed, self.master)
+        if not body or body.get("kind") != "revocations":
+            self.log("revocations not signed by the master key: published without them")
+            return None
+        return sealed
 
     @staticmethod
     def _json(obj: dict) -> bytes:
@@ -1253,6 +1374,7 @@ def main(argv: list[str] | None = None, **deps) -> int:
                      help="also upload the signed files to the relay (default: yes)")
     run.add_argument("--master", default=MASTER_PUBKEY, help="master public key (lab only)")
     run.add_argument("--never-block", default=NEVER_BLOCK_FILE)
+    run.add_argument("--revocations", default="", help="the master's signed revocations file, carried in network.json")
     for name in ("status", "pool", "approve", "reject", "rewind"):
         s = sub.add_parser(name)
         if name in ("approve", "reject"):
@@ -1279,7 +1401,7 @@ def _dispatch(a: argparse.Namespace, deps: dict) -> int:
             raise SystemExit("--master is for the lab: production uses the master key that every Arx carries")
         authority = Authority(a.state, a.net, worker=a.worker, secret=load_key(a.key), delegation=a.delegation,
                               out=a.out, master=a.master, never_block=a.never_block, relay_publish=a.publish,
-                              **deps)
+                              revocations=a.revocations, **deps)
         with contextlib.closing(authority):
             return _serve(authority, a.once)
     if not os.path.exists(os.path.join(a.state, "authority.db")):

@@ -264,7 +264,7 @@ def note_rpm_ops(lines: list[str]) -> bool:
         ops[:] = [o for o in ops if o["at"] >= horizon][-RPM_OPS_MAX:]
         from arx import config
         try:
-            config.write_json(_ops_path(), ops)
+            config.write_json(_ops_path(), ops, soft=True)
         except OSError:
             pass
     return new
@@ -390,7 +390,7 @@ def defer(records: list[str], at: float) -> bool:
 def save_deferred() -> None:
     from arx import config
     try:
-        config.write_json(_deferred_path(), _deferred)
+        config.write_json(_deferred_path(), _deferred, soft=True)
     except OSError:
         pass  # sin disco lo que espera sigue en memoria
 

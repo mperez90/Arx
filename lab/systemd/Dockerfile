@@ -1,6 +1,6 @@
 # Víctima con systemd de verdad como PID 1: lo que el mini-lab no puede probar (el servicio, su
 # endurecimiento, journald, logind). Solo parte de la imagen oficial y de los paquetes de Ubuntu.
-FROM ubuntu:22.04
+FROM ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
 ENV DEBIAN_FRONTEND=noninteractive
 # el espejo de apt falla a veces en la CI (exit 100): tres intentos antes de darlo por roto
 RUN for i in 1 2 3; do \

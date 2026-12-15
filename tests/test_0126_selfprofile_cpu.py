@@ -5,6 +5,7 @@ espera dentro de C (recv, poll) pesaba igual que un cálculo, las lambdas del ba
 («guard.py:<lambda>») y el propio muestreo costaba 2,7 % de un núcleo. Con el reloj de CPU de cada hilo, cada muestra
 reparte los nanosegundos gastados desde la anterior; un hilo que no gastó no se recorre."""
 import os
+import shutil
 import sys
 import threading
 import time
@@ -94,6 +95,7 @@ class GateProfile(unittest.TestCase):
         import tempfile
         from arx import config
         d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
         p = mock.patch.object(config, "state_dir", lambda: d)
         p.start()
         self.addCleanup(p.stop)
@@ -180,6 +182,7 @@ class StateWrites(unittest.TestCase):
         import tempfile
         from arx import config
         d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
         stop = threading.Event()
         config.write_json(d / "same.json", {"x": 1})              # ya escrito antes de medir
 

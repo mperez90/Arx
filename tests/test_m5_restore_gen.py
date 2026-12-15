@@ -5,6 +5,7 @@ los mismos bloqueos y el mismo cgroup en cada confinado, no se pregunta. Un serv
 cgroup sin tocar nftables: eso SÍ obliga a mirar (si no, saldría a la red hasta 5 min). Corre con:
 python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -24,6 +25,7 @@ NGINX = "system.slice/nginx.service"
 class RestoreByGeneration(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "s"), os.path.join(d, "c")
         response._kernel_verified.update(gen=None, sig=None, at=0.0)
         self.calls, self.gen, self.ino, self.add_ok = [], [7], [100], True

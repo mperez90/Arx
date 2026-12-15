@@ -142,7 +142,7 @@ def _failed(ip: str | None, now: float, code: int | None, retry_after=None) -> N
             if n >= 3:
                 st["pause_until"] = now + NET_PAUSES[min(n - 3, len(NET_PAUSES) - 1)]
                 st["pause_why"] = "net"
-        config.write_json(_state_path(), st)
+        config.write_json(_state_path(), st, soft=True)
     if warn:  # una vez al día: sin esto la reputación se apaga en silencio
         from arx.modules import response
         response.record({"kind": "intel_key_rejected", "sev": "med",
@@ -156,7 +156,7 @@ def _ok() -> None:
         if st.get("fails") or st.get("pause_until"):
             for k in ("pause_until", "pause_why", "fails"):
                 st.pop(k, None)
-            config.write_json(_state_path(), st)
+            config.write_json(_state_path(), st, soft=True)
 
 
 def _skip(st: dict, ip: str, now: float) -> bool:
@@ -205,7 +205,7 @@ def check(ip: str, now: float | None = None, http=None) -> dict | None:
         if used >= settings()["daily_checks"]:
             return None   # presupuesto del día gastado: sin reputación, la defensa sigue igual
         st["day"] = {day: used + 1}
-        config.write_json(_state_path(), st)
+        config.write_json(_state_path(), st, soft=True)
     try:
         data = (http or _http)("GET", "check", {"ipAddress": ip, "maxAgeInDays": 90}).get("data") or {}
     except urllib.error.HTTPError as e:
@@ -226,7 +226,7 @@ def check(ip: str, now: float | None = None, http=None) -> dict | None:
         if len(st["cache"]) > 5000:
             for old in sorted(st["cache"], key=lambda k: st["cache"][k].get("at", 0))[:1000]:
                 st["cache"].pop(old, None)
-        config.write_json(_state_path(), st)
+        config.write_json(_state_path(), st, soft=True)
     return rep
 
 
@@ -339,7 +339,7 @@ def _unmark(ip: str, at: float) -> None:
         st = _load()
         if st["reported"].get(ip) == at:
             st["reported"].pop(ip, None)
-            config.write_json(_state_path(), st)
+            config.write_json(_state_path(), st, soft=True)
 
 
 def report(finding: dict, now: float | None = None, http=None) -> bool:
@@ -359,7 +359,7 @@ def report(finding: dict, now: float | None = None, http=None) -> bool:
         if len(st["reported"]) > 5000:
             for old in sorted(st["reported"], key=st["reported"].get)[:1000]:
                 st["reported"].pop(old, None)
-        config.write_json(_state_path(), st)
+        config.write_json(_state_path(), st, soft=True)
     try:
         (http or _http)("POST", "report", {"ip": ip, "categories": ",".join(str(c) for c in cats),
                                            "comment": comment_of(finding)})

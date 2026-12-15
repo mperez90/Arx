@@ -15,6 +15,7 @@ Aquí:
 Ejecutar:  python3 -m pytest tests/test_budgets.py -q
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -43,6 +44,7 @@ class IntegrityReadBudget(unittest.TestCase):
     def setUp(self):
         integrity.clear_cache()
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         self.files = []
         for i in range(12):  # un número realista de ficheros vigilados en un grupo
             p = os.path.join(self.d, f"f{i}")
@@ -81,6 +83,7 @@ class IdleRecordsBudget(unittest.TestCase):
 
     def test_no_drift_no_findings(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         p = os.path.join(d, "sudoers")
         open(p, "w").write("root ALL=(ALL) ALL\n")
         with mock.patch.object(integrity, "groups", lambda: {"sudoers_d": [p]}):
@@ -120,6 +123,7 @@ class CacheMemoryBudget(unittest.TestCase):
     def test_integrity_cache_drops_unwatched_paths(self):
         integrity.clear_cache()
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         a, b = os.path.join(d, "a"), os.path.join(d, "b")
         open(a, "w").write("x\n"); open(b, "w").write("y\n")
         with mock.patch.object(integrity, "groups", lambda: {"sudoers_d": [a, b]}):

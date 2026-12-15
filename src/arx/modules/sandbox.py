@@ -250,11 +250,17 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
     entropy = shannon_entropy(head)
     text = data.decode("latin-1")  # 1 byte ↔ 1 char: regex/substr sobre binario también
     hits = _rule_hits(data, text, ftype, entropy)
+    unchecked = None
     try:
         from arx.modules import vaccines  # perezoso: vaccines importa este módulo
         hits += vaccines.static_hits(text, digest.hexdigest())
-    except Exception:  # una vacuna rota no puede dejar a Arx sin análisis
-        pass
+    except (_BudgetExceeded, _TooBusy):
+        raise
+    except Exception as e:  # una vacuna rota no puede dejar a Arx sin análisis
+        # 0.1.2 (tercera ronda, S-H10, C-7): las reglas de las vacunas no se pudieron comprobar (su presupuesto se agotó
+        # en ellas, o su subproceso no terminó): sin veredicto, ni «trampa» ni «limpio»
+        if type(e).__name__ == "RulesUnchecked":
+            unchecked = str(e)
     if with_yara:   # W11: tus reglas YARA (solo en `arx scan`: el guardián no espera a un yara externo)
         from arx.modules import yara
         try:
@@ -264,6 +270,8 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
     partial = total > len(head) + len(tail)
     verdict = _verdict(hits)
     reasons = [h["why"] for h in hits]
+    if unchecked and verdict == "clean":
+        verdict, reasons = "unknown", [unchecked]
     if partial and verdict == "clean":  # lo no analizado no se puede declarar limpio
         verdict = "unknown"
         reasons = [tr("no indicators, but only {v} of {total} B were analyzed",

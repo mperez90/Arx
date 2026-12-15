@@ -7,6 +7,7 @@ se observa y se avisa. Es la función que usarán el botón «Revertir» del ope
 Corre con:  python -m unittest discover -s tests
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -34,6 +35,7 @@ def iso(dt):
 class Undo(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
         self.recorded = []
@@ -97,6 +99,7 @@ class OneFindingSeveralActions(unittest.TestCase):
 
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
         for name, value in (("_is_linux_root", lambda: False), ("record", lambda e: None)):
@@ -156,6 +159,7 @@ class UndoCommand(unittest.TestCase):
 
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
         config.save_config({"auth_word": config.hash_word("la-palabra-buena")})
@@ -197,6 +201,7 @@ class LiftVersusRestore(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
         self.block = {"fp": "e1075a64df", "detail": "reverse shell", "revert": {"tool": "nft_c2", "ip": "203.0.113.4",

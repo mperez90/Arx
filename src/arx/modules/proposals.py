@@ -32,6 +32,10 @@ _SSH_FIXES = {
     "ssh-root-key-only": {"line": "PermitRootLogin prohibit-password", "key": "permitrootlogin",
                                 "value": "without-password", "bad": ("yes",),
                                 "title": tr("root can only log in over SSH with a key")},
+    # 0.1.2 · cobertura-kernel (H5, T1563.001): un agente reenviado a este servidor lo usa cualquiera que llegue a root
+    # aquí; solo se propone si en días nadie reenvió el suyo (kcover.agent_forwarding_used)
+    "ssh-no-agent-forwarding": {"line": "AllowAgentForwarding no", "key": "allowagentforwarding", "value": "no",
+                                "bad": ("yes",), "title": tr("no SSH agent forwarding into this server")},
 }
 
 
@@ -93,6 +97,14 @@ def _ssh_proposals() -> list[dict]:
     for pid, fix in _SSH_FIXES.items():
         if effective.get(fix["key"]) not in fix["bad"] or pid in _applied():
             continue
+        if pid == "ssh-no-agent-forwarding":
+            from arx.modules import kcover
+            if kcover.agent_forwarding_used():
+                continue
+            out.append({"id": pid, "kind": "posture", "title": fix["title"],
+                        "why": tr("nobody forwarded an SSH agent here in days; a forwarded agent can be used by "
+                                  "anyone who reaches root on this server to log into your other servers")})
+            continue
         out.append({"id": pid, "kind": "posture", "title": fix["title"],
                     "why": (tr("you have had {attacks} brute-force attack(s): with this they could "
                                "no longer work", attacks=attacks)
@@ -132,7 +144,12 @@ def all_proposals(now: datetime | None = None) -> list[dict]:
         kernel = hardening.sysctl_proposals()   # W6: parámetros del kernel, aplicables y reversibles
     except Exception:
         kernel = []
-    return _ssh_proposals() + execs + kernel + _repeat_proposals(now)
+    try:
+        from arx.modules import landlock   # 0.1.2 · cobertura-red (06-H10): confinamiento aprendido
+        confine = landlock.proposals()
+    except Exception:
+        confine = []
+    return _ssh_proposals() + execs + confine + kernel + _repeat_proposals(now)
 
 
 def _print_score() -> None:
@@ -246,7 +263,8 @@ def run(action: str = "list", pid: str | None = None) -> int:
     if action == "list":
         from arx.modules import hardening, noexec
         props = all_proposals()
-        applied = _applied() + noexec.applied() + hardening.sysctl_applied()
+        from arx.modules import landlock
+        applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied()
         _print_score()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
@@ -270,6 +288,9 @@ def run(action: str = "list", pid: str | None = None) -> int:
     from arx.modules import hardening, noexec
     if str(pid).startswith("noexec:"):
         msg = noexec.revert(str(pid)) if action == "revert" else noexec.apply(str(pid))
+    elif str(pid).startswith(("landlock:", "landlock-memfd", "memfd-filter:")):   # 0.1.2 · cobertura-red (06-H10)
+        from arx.modules import landlock
+        msg = landlock.revert(str(pid)) if action == "revert" else landlock.apply(str(pid))
     elif str(pid).startswith("sysctl:"):
         msg = hardening.revert_sysctl(str(pid)) if action == "revert" else hardening.apply_sysctl(str(pid))
     elif action == "revert":

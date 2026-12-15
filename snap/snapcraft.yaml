@@ -1,6 +1,8 @@
 name: arx
 base: core24
-version: "0.1.1.1"
+# La versión sale de src/arx/__init__.py al construir (craftctl set version), como en el .deb, el .rpm y el pyproject:
+# una sola fuente (revisión 0.1.2, 05-A9).
+adopt-info: arx
 summary: Autonomous defensive security agent for servers
 description: |
   Arx learns your server's normal and contains threats automatically with actions
@@ -27,7 +29,8 @@ parts:
     source: .
     build-packages: [python3]
     override-build: |
-      python3 -m zipapp src -m "arx.cli:entry" -o "$CRAFT_PART_INSTALL/arx.pyz"
+      craftctl set version="$(python3 -c 'import re; print(re.search(r"^__version__ = \"([^\"]+)\"", open("src/arx/__init__.py").read(), re.M).group(1))')"
+      python3 packaging/build-pyz.py "$CRAFT_PART_INSTALL/arx.pyz"
       mkdir -p "$CRAFT_PART_INSTALL/bin"
       printf '#!/bin/sh\nexec /usr/bin/env python3 "$SNAP/arx.pyz" "$@"\n' > "$CRAFT_PART_INSTALL/bin/arx"
       chmod 0755 "$CRAFT_PART_INSTALL/bin/arx"

@@ -209,5 +209,5 @@ class Notices(_State):
             guard._ai_notices({}, now=T0 + 4 * DAY)
             guard._ai_notices({}, now=T0 + 4 * DAY + 60)
         self.assertEqual(len(sent), 2)
-        self.assertIn("9000", sent[0])
+        self.assertIn("9.000", sent[0])   # 0.1.2 (ia, O-E): con separador de miles
         self.assertEqual(sent[1], "oferta")

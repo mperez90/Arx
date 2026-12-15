@@ -14,11 +14,15 @@ detección por anomalía de la baseline.
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import glob
+import hashlib
 import ipaddress
 import json
 import os
 import re
+import secrets
 import stat
 import shutil
 import subprocess
@@ -47,7 +51,12 @@ CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   #
              "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron",
              # persistencias fuera de systemd y cron; en /root, ficheros sueltos (no el historial de la shell)
              "/etc/rc.local", "/etc/profile", "/etc/profile.d", "/etc/bash.bashrc", "/etc/environment",
-             "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/root/.bashrc", "/root/.profile", "/root/.bash_profile"]
+             "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/root/.bashrc", "/root/.profile", "/root/.bash_profile",
+             # 0.1.2 · cobertura-red (revisión O5): los grupos nuevos, para que lo que escribe dpkg se adopte
+             "/etc/logrotate.conf", "/etc/logrotate.d", "/etc/default/grub", "/etc/default/grub.d", "/etc/grub.d",
+             "/etc/kernel/cmdline", "/etc/polkit-1/rules.d", "/etc/NetworkManager/dispatcher.d", "/etc/dhcp",
+             "/etc/network", "/etc/ppp", "/etc/networkd-dispatcher", "/etc/security/pam_env.conf",
+             "/etc/environment.d", "/etc/ssh/sshrc", "/etc/gitconfig", "/etc/fstab"]
 WRITERS_STATE = "cfg-writers.json"
 WRITERS_PER_PATH = 8
 WRITERS_PATHS = 2000
@@ -104,11 +113,67 @@ def _cursor_path():
     return config.state_dir() / "sensor_cursors.json"
 
 
+TAIL_PROOF = 256   # bytes del final de lo leído que se recuerdan (su sha256) para reconocer una rotación legítima
+
+
+def _tail_proof(f, off: int) -> tuple[str | None, int]:
+    """(sha256, longitud) de los bytes justo antes de `off`: lo que una copia rotada tiene que tener en el mismo sitio."""
+    n = min(TAIL_PROOF, off)
+    if n <= 0:
+        return None, 0
+    try:
+        f.seek(off - n)
+        return hashlib.sha256(f.read(n)).hexdigest(), n
+    except OSError:
+        return None, 0
+
+
+def _rotated_copy(path: str, off: int, proof: str | None, n: int, since: float | None = None) -> str | None:
+    """Revisión 0.1.2, 07-#10: logrotate con `copytruncate` copia el log a su rotado y lo VACÍA en su sitio (mismo
+    inodo, tamaño menor): eso salía como `log_tamper` alto en cada rotación de auth.log. Es legítimo si una copia
+    rotada (auth.log.1, auth.log-AAAAMMDD, también comprimida) tiene, en el mismo sitio, los mismos bytes que se
+    leyeron por última vez: la rotación conservó lo que había. Vaciarlo sin dejar copia (o dejando otra cosa) sigue
+    siendo borrar huellas.
+
+    Revisión G3: una copia .gz se leía ENTERA en memoria hasta `off` (un auth.log de 300 MB: de 31 a 359 MB de memoria
+    residente, con MemoryMax=512M). Ahora se busca con `seek` (descomprime por trozos, sin juntarlo) y se leen solo los
+    `n` bytes; y solo se miran las copias de después de la última lectura (`since`): una más vieja no puede tenerlos."""
+    if not proof or n <= 0:
+        return None
+    import gzip
+    cands = []
+    for c in set(glob.glob(path + ".1") + glob.glob(path + ".1.gz") + glob.glob(path + "-[0-9]*")):
+        try:
+            mt = os.path.getmtime(c)
+        except OSError:
+            continue
+        if since is None or mt >= since - 3600:   # con margen: logrotate puede conservar la fecha del original
+            cands.append((mt, c))
+    for _mt, cand in sorted(cands, reverse=True)[:6]:
+        try:
+            if cand.endswith(".gz"):
+                with gzip.open(cand, "rb") as g:
+                    g.seek(off - n)
+                    chunk = g.read(n)
+            else:
+                with open(cand, "rb") as g:
+                    if os.fstat(g.fileno()).st_size < off:
+                        continue
+                    g.seek(off - n)
+                    chunk = g.read(n)
+        except (OSError, EOFError, ValueError):
+            continue
+        if len(chunk) == n and hashlib.sha256(chunk).hexdigest() == proof:
+            return cand
+    return None
+
+
 def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
     """(Líneas añadidas a `path` desde la última lectura, hubo_truncado).
 
     Detecta rotación (cambio de inode: normal, logrotate) y TRUNCADO (mismo inode,
-    tamaño menor: alguien vació el log — anti-forense clásico, ver lab L9).
+    tamaño menor: alguien vació el log — anti-forense clásico, ver lab L9). Un truncado que
+    deja su copia rotada con lo que ya se había leído es `copytruncate` de logrotate: no se avisa.
     El primer barrido arranca al final y no re-emite la historia.
     """
     cursors = config.read_json(_cursor_path())
@@ -118,21 +183,34 @@ def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
     except OSError:
         return [], False
     if cur is None:  # primera vez: arrancar al final, no re-emitir la historia
-        cursors[name] = {"ino": st.st_ino, "off": st.st_size}
-        config.write_json(_cursor_path(), cursors)
+        proof, n = None, 0
+        try:
+            with open(path, "rb") as f:
+                proof, n = _tail_proof(f, st.st_size)
+        except OSError:
+            pass
+        cursors[name] = {"ino": st.st_ino, "off": st.st_size, "tail": proof, "tail_n": n, "at": time.time()}
+        config.write_json(_cursor_path(), cursors, soft=True)
         return [], False
     tampered = cur.get("ino") == st.st_ino and st.st_size < cur.get("off", 0)
+    if tampered and _rotated_copy(path, int(cur.get("off") or 0), cur.get("tail"), int(cur.get("tail_n") or 0),
+                                  since=cur.get("at")):
+        tampered = False   # copytruncate: lo leído está en la copia rotada; lo nuevo empieza en 0
+        cur = {**cur, "off": 0}
     off = cur.get("off", 0) if cur.get("ino") == st.st_ino and not tampered else 0
     try:
         with open(path, "rb") as f:
             f.seek(off)
             data = f.read(4 * 1024 * 1024)
+            # no partir una línea a medias: avanzar solo hasta el último salto de línea completo
+            cut = data.rfind(b"\n") + 1
+            proof, n = _tail_proof(f, off + cut)
     except OSError:
         return [], False
-    # no partir una línea a medias: avanzar solo hasta el último salto de línea completo
-    cut = data.rfind(b"\n") + 1
-    cursors[name] = {"ino": st.st_ino, "off": off + cut}
-    config.write_json(_cursor_path(), cursors)
+    # «at»: cuándo se leyó algo nuevo por última vez (sin nada nuevo no cambia: el cursor no se reescribe en reposo)
+    at = time.time() if cut or off != cur.get("off") or st.st_ino != cur.get("ino") else cur.get("at")
+    cursors[name] = {"ino": st.st_ino, "off": off + cut, "tail": proof, "tail_n": n, "at": at}
+    config.write_json(_cursor_path(), cursors, soft=True)
     return data[:cut].decode("utf-8", "replace").splitlines(), tampered
 
 
@@ -190,8 +268,38 @@ def ensure_audit_rules(canary_paths: list[str] | None = None) -> bool:
     """Instala (idempotente) las reglas de Arx en auditd. Requiere root + auditctl."""
     if not (_is_root() and shutil.which("auditctl")):
         return False
-    _install_audit_rules(canary_paths)
+    _load_audit_rules(canary_paths)
     return True
+
+
+def _load_audit_rules(canary_paths: list[str] | None = None) -> int:
+    """G-N6 (0.1.2): _install_audit_rules anotando si no se pudo (auditctl colgado o que falla). Antes, si fallaba al
+    arrancar y auditctl seguía colgado, el intento solo se repetía cada AUDIT_RULES_CHECK_S y las vueltas de entre
+    medias contaban como buenas: nadie avisaba de que auditd no tenía las reglas de Arx."""
+    try:
+        added = _install_audit_rules(canary_paths)
+    except (OSError, subprocess.SubprocessError) as e:
+        lf = _audit_watch.get("load_failed") or {"since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                                 "reported": False}
+        lf["error"] = f"{type(e).__name__}: {e}"[:160]
+        _audit_watch["load_failed"] = lf
+        raise
+    _audit_watch.pop("load_failed", None)
+    return added
+
+
+def _rules_missing_finding() -> list[dict]:
+    """Una vez por episodio: las reglas de Arx no se pudieron cargar."""
+    lf = _audit_watch.get("load_failed")
+    if not lf or lf.get("reported") or _audit_watch.get("disabled"):
+        return []
+    lf["reported"] = True
+    return [{"sev": "high", "kind": "audit_rules_missing", "fp_key": f"audit_rules_missing|{lf['since']}",
+             "detail": tr("Arx's audit rules could not be loaded ({error}): writes to identity files, canaries, denied "
+                          "reads and authorship are not seen until they load; Arx retries every {m} min",
+                          error=lf.get("error") or "?", m=AUDIT_RULES_CHECK_S // 60),
+             "why": tr("auditctl hanging or failing leaves auditd without Arx's rules while everything else looks "
+                       "fine")}]
 
 
 def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
@@ -206,6 +314,8 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
                   for req in PTRACE_REQUESTS]
         rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"{arg}&0xc00", "-F", "success=1",
                    "-k", PRIVBIT_KEY] for sc, arg in PRIVBIT_SYSCALLS]
+        from arx.modules import kcover   # 0.1.2 · cobertura-kernel: process_vm_readv/writev y CLONE_NEWUSER
+        rules += kcover.audit_rules(arch)
     from arx.modules import filewatch  # perezoso: los mismos ficheros que vigila fanotify
     for path in filewatch.sensitive_files()[:DENIED_MAX_PATHS]:
         rules += [["-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall, "-F", f"path={path}",
@@ -223,6 +333,9 @@ def _rule_present(rule: list[str], current: str) -> bool:
         arch = next(v for v in fields if v.startswith("arch="))
         req = next(v for v in fields if v.startswith("a0="))
         return f"-S ptrace -F {req} " in f"{current} " and f"key={PTRACE_KEY}" in current and arch in current
+    if key in ("arx_procmem", "arx_userns"):   # 0.1.2 · cobertura-kernel: la llamada, la clave y la arquitectura
+        from arx.modules import kcover
+        return kcover.rule_present(rule, current)
     if key == PRIVBIT_KEY:   # auditctl -l reescribe la máscara a su manera: basta la llamada, la clave y la arquitectura
         arch = next(v for v in fields if v.startswith("arch="))
         sc = rule[rule.index("-S") + 1]
@@ -237,7 +350,9 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     error, así que un formato de `auditctl -l` distinto no cuenta como «faltaba»). Una regla que se pone por primera
     vez (una ruta vigilada que acaba de aparecer: el ~/.ssh de una cuenta nueva) no faltaba: no cuenta. Si el fichero
     persistente de Arx existe, queda al día con lo que se cargó."""
-    current = recon._run(["auditctl", "-l"]) or ""
+    current = recon._run(["auditctl", "-l"])
+    if current is None:   # G-N6: sin respuesta (colgado o fallando): no se intenta regla a regla (10 s cada una)
+        raise OSError(errno.EIO, "auditctl -l did not answer")
     readded = loaded_now = 0
     wanted = _wanted_rules(canary_paths)
     loaded: set = _audit_watch.setdefault("loaded", set())
@@ -246,6 +361,11 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     # `auditctl -s` (rc3 en Rocky 9: 0,70 % de CPU en reposo). Otra vez al cabo de una hora o si auditd se reinicia.
     bad: dict = _audit_watch.setdefault("unloadable", {})
     mono = time.monotonic()
+    from arx.modules import kcover   # 0.1.2 · cobertura-kernel (O11): lo que ya ve el núcleo sale de auditd
+    for arch in sorted({_audit_arch(), "b32"}):
+        for rule in kcover.retired_rules(arch):
+            if _rule_present(rule, current):
+                subprocess.run(["auditctl", "-d", *rule[1:]], capture_output=True, text=True, timeout=10)
     for rule in wanted:
         ident = " ".join(rule)
         if _rule_present(rule, current):
@@ -477,12 +597,15 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
     removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx: se comprueba ya, no al sondeo
     off = auditwake.take_audit_off()           # o apagó la auditoría del núcleo (auditctl -e 0)
     if not (first or restarted or was_down or removed or off or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
-        return []
+        return _rules_missing_finding()   # G-N6: si al arrancar no se pudieron cargar, se dice ya, no al sondeo
     w["checked"] = mono
     switched = [] if first else audit_enabled_findings()
     if restarted or was_down:   # otro auditd: lo que no cargaba puede cargar ahora
         w.pop("unloadable", None)
-    added = _install_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
+    try:
+        added = _load_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
+    except (OSError, subprocess.SubprocessError):
+        return switched + _rules_missing_finding()
     if not added or first:  # al arrancar las puso ensure_audit_rules: lo que falte entonces no es una retirada
         return switched
     if restarted or was_down:
@@ -503,7 +626,8 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
 AUDIT_CONF = "/etc/audit/auditd.conf"
 AUDIT_LOG = "/var/log/audit/audit.log"
 AUDIT_TAIL_STATE = "audit-tail.json"
-AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBIT_KEY)
+AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBIT_KEY,
+              "arx_procmem", "arx_userns")   # 0.1.2 · cobertura-kernel (kcover)
 _WRITER_KEYS = ("arx_ident", CFG_KEY)  # las que dicen quién escribió un fichero vigilado
 AUDIT_READ_MAX = 8 << 20   # por barrido: un atasco se drena en varios barridos, no se salta
 AUDIT_QUEUE_MAX = 200      # eventos pendientes por clave
@@ -526,11 +650,10 @@ def _audit_log_path() -> str:
 
 
 def _audit_save(dev: int, ino: int, off: int) -> None:
-    p = config.state_dir() / AUDIT_TAIL_STATE
+    """Revisión 0.1.2, 04-B8: con un `.tmp` de nombre fijo, dos escritores a la vez se pisaban el temporal, y sin fsync
+    un corte podía dejar un fichero vacío (y releer el log de auditd desde el principio). Como el resto del estado."""
     try:
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"dev": dev, "ino": ino, "off": off}))
-        os.replace(tmp, p)
+        config.write_json(config.state_dir() / AUDIT_TAIL_STATE, {"dev": dev, "ino": ino, "off": off}, soft=True)
     except OSError:
         pass
 
@@ -607,6 +730,10 @@ def _audit_poll(now: float | None = None) -> None:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
             if k and e and k.group(1) in AUDIT_KEYS:
                 keyed[e.group(0)] = k.group(1)
+        elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
+            queue = _audit_pending.setdefault("arx_login", [])
+            queue.append([text])
+            del queue[:-AUDIT_QUEUE_MAX]
     if keyed:
         grouped: dict[str, list[str]] = {}
         for text in lines:
@@ -652,7 +779,7 @@ def _writers_save() -> None:
         keep = sorted(data, key=lambda p: max(float(w.get("at", 0)) for w in data[p]))[-WRITERS_PATHS:]
         for p in set(data) - set(keep):
             del data[p]
-    config.write_json(config.state_dir() / WRITERS_STATE, data)
+    config.write_json(config.state_dir() / WRITERS_STATE, data, soft=True)
 
 
 def _note_writer(records: list[str]) -> bool:
@@ -974,8 +1101,16 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
         tname, vname = os.path.basename(exe), os.path.basename(target_exe)
         cg = _proc_cgroup(int(tracer)) if str(tracer).isdigit() else ""
         login = f.get("auid", "4294967295") not in ("4294967295", "-1")
+        quiet = False
         if _PTRACE_SENSITIVE.match(vname):
-            sev = "crit"
+            # 0.1.2 · cobertura-kernel (bloque 7, O10; tercera ronda, O-N3): la misma gravedad que el conector y el
+            # núcleo para el mismo acto: una sesión de administración, informativo (el `sudo strace -p sshd` de un
+            # admin ya no es crítico por aquí); un servicio de paquete (EDR, KernelCare/libcare, CRIU), alto sin
+            # suspender; de fuera de un paquete o desde un sitio temporal, crítico
+            from arx.modules import privwatch
+            auid = int(f["auid"]) if login and str(f.get("auid", "")).isdigit() else None
+            sev = privwatch.memory_sev(auid, exe, int(tracer) if str(tracer).isdigit() else None)
+            quiet = sev != "crit" and auid is None
         elif (str(tracer).isdigit() and _in_a_container(cg, int(tracer))) or \
                 (cg.startswith("system.slice/") and cg.endswith(".service")):
             sev = "high"
@@ -994,7 +1129,9 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             "why": tr("attaching to another process reads or changes its memory: it is how passwords are stolen "
                       "from sshd or sudo and how code is injected into a service"),
             "target": {"pid": int(tracer) if str(tracer).isdigit() else None, "exe": exe, "victim_pid": victim,
-                       "victim_exe": target_exe, "uid": f.get("uid")},
+                       "victim_exe": target_exe, "uid": f.get("uid"), **({"service_packaged": True} if quiet else {}),
+                       # 02-H3: contra sshd, sudo, un agente de claves…: la prueba que el operador puede citar
+                       **({"rule": "sensitive_victim"} if _PTRACE_SENSITIVE.match(vname) else {})},
             "fp_key": f"ptrace_attach|{exe}|{target_exe or victim}"})
     return out[-MAX_EVENTS:]
 
@@ -1183,6 +1320,13 @@ def image_flags() -> dict[str, set]:
 
 def _stat_of(proc_root: str, name: str) -> tuple[int | None, int | None]:
     """(padre, arranque en ticks) de /proc/<pid>/stat; (None, None) si el proceso ya no está."""
+    if proc_root == "/proc":   # 0.1.2 (04-M5): una lectura por barrido, compartida
+        from arx.modules import proctable
+        f = proctable.stat_fields(int(name))
+        try:
+            return (int(f[1]), int(f[19])) if f else (None, None)
+        except (ValueError, IndexError):
+            return None, None
     try:
         with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
             f = fh.read().rsplit(")", 1)[1].split()
@@ -1220,20 +1364,26 @@ def container_processes(proc_root: str = "/proc") -> list[dict]:
 
 
 def _container_scan_now(proc_root: str) -> list[dict]:
-    from arx.modules import containers
+    from arx.modules import containers, proctable
+    live = proc_root == "/proc"   # 0.1.2 (04-M5): pids, ejecutables y stat de la pasada única del barrido
     try:
-        entries = os.listdir(proc_root)
+        entries = [str(p) for p in proctable.pids()] if live else os.listdir(proc_root)
     except OSError:
         return []
     alive, out = set(), []
     flags: dict[str, set] = {"rootless": set(), "undecided": set()}
+    outside: list[tuple] = []   # (pid, padre, inicio, exe) de lo que no está en ningún contenedor (revisión S10)
+    pid_box: dict[int, dict] = {}
     for name in entries:
         if not name.isdigit():
             continue
         try:
-            exe = os.readlink(f"{proc_root}/{name}/exe").removesuffix(" (deleted)")
+            link = proctable.exe_link(int(name)) if live else os.readlink(f"{proc_root}/{name}/exe")
         except OSError:
             continue
+        if link is None:
+            continue
+        exe = link.removesuffix(" (deleted)")
         parent, start = _stat_of(proc_root, name)
         key = (int(name), start, exe)
         alive.add(key)
@@ -1250,8 +1400,11 @@ def _container_scan_now(proc_root: str) -> list[dict]:
                     drift = True if volume else drift
                 _drift_seen[key] = (box, image, drift, upper, volume)
         hit = _drift_seen.get(key)
+        if not hit:
+            outside.append((int(name), parent, start, exe))
         if hit:
             box, image, drift, upper, volume = hit
+            pid_box[int(name)] = {"box": box, "image": image}
             if box.get("rootless"):
                 flags["rootless"].add(image)
             if drift is None:
@@ -1265,7 +1418,82 @@ def _container_scan_now(proc_root: str) -> list[dict]:
     for key in set(_drift_seen) - alive:
         _drift_seen.pop(key, None)
     _image_flags.update(flags)
+    # S10: tras `setns` al host, escribir el propio pid en el cgroup.procs de una unidad del host antes del exec dejaba
+    # el proceso fuera de todo contenedor. Su padre sigue dentro: un proceso fuera de los contenedores cuyo padre está
+    # en uno ha salido de él (nada legítimo lo hace: `docker exec` entra, no sale)
+    moved = [{"pid": pid, "exe": exe, "box": pid_box[parent]["box"], "image": pid_box[parent]["image"],
+              "start": start, "parent": parent}
+             for pid, parent, start, exe in outside if parent in pid_box]
+    # ronda 3 (S10): con un doble fork o setsid el padre pasa a ser el shim o systemd y lo de arriba no lo ve. Un proceso
+    # fuera de todo cgroup de contenedor que comparte un espacio de nombres PROPIO de un contenedor (no el del host:
+    # montajes, pids, red, uts, ipc o cgroup) es de ese contenedor y ha salido de él. Con todos los del host (un
+    # contenedor privilegiado con pid, red, ipc y uts del host que además entró en los montajes del host), no se ve.
+    seen = {m["pid"] for m in moved}
+    owners = _container_namespaces(proc_root, pid_box)
+    for pid, parent, start, exe in outside:
+        if pid in seen or not owners or not _adopted_parent(proc_root, parent):
+            continue   # un administrador que entra con nsenter desde su sesión, o un plugin CNI: su padre es del host
+        key = (pid, start, exe)
+        if key not in _ns_seen:
+            _ns_seen[key] = next((owners[ns] for ns in _namespaces(proc_root, pid) if ns in owners), None)
+        hit = _ns_seen.get(key)
+        if hit:
+            moved.append({"pid": pid, "exe": exe, "box": hit["box"], "image": hit["image"], "start": start,
+                          "parent": parent, "by": "namespace"})
+    for key in set(_ns_seen) - alive:
+        _ns_seen.pop(key, None)
+    _moved[:] = moved[:64]
     return out
+
+
+_moved: list[dict] = []
+_ns_seen: dict = {}
+_NS_KINDS = ("mnt", "pid", "net", "uts", "ipc", "cgroup")
+
+
+_SUBREAPERS = re.compile(r"^(?:containerd-shim[\w-]*|conmon|runc|crun|youki|docker-containerd-shim|tini|catatonit)$")
+
+
+def _adopted_parent(proc_root: str, parent) -> bool:
+    """¿Su padre es quien adopta a los huérfanos (systemd, o el shim del runtime, que es subreaper)? Lo que sale de un
+    contenedor con doble fork o setsid acaba ahí; lo que entra desde el host tiene por padre una sesión o un servicio."""
+    if parent in (None, 0, 1):
+        return parent == 1
+    try:
+        return bool(_SUBREAPERS.match(os.path.basename(os.readlink(f"{proc_root}/{parent}/exe"))))
+    except OSError:
+        return False
+
+
+def _namespaces(proc_root: str, pid) -> list[str]:
+    out = []
+    for kind in _NS_KINDS:
+        try:
+            out.append(os.readlink(f"{proc_root}/{pid}/ns/{kind}"))
+        except OSError:
+            continue
+    return out
+
+
+def _container_namespaces(proc_root: str, pid_box: dict) -> dict:
+    """{espacio de nombres: contenedor} de los espacios propios de cada contenedor (los que no son del host)."""
+    host = set(_namespaces(proc_root, 1))
+    out, done = {}, set()
+    for pid, info in pid_box.items():
+        cid = str(info["box"].get("id"))
+        if cid in done:
+            continue
+        done.add(cid)
+        for ns in _namespaces(proc_root, pid):
+            if ns not in host:
+                out.setdefault(ns, info)
+    return out
+
+
+def moved_out_of_containers(proc_root: str = "/proc") -> list[dict]:
+    """Los procesos que salieron del cgroup de su contenedor (del último recorrido de container_processes)."""
+    container_processes(proc_root)
+    return list(_moved)
 
 
 def _ns_pid(proc_root: str, name: str) -> int | None:
@@ -1285,6 +1513,17 @@ def _read_text(path: str) -> str:
             return fh.read(65536)
     except OSError:
         return ""
+
+
+def _escalate_drift(sev: str, box: dict, volume: str | None = None) -> str:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H3): un programa soltado en un contenedor privilegiado, con el socket del
+    runtime o con el disco del host dentro es un paso del escape: crítico (con --enforce, el contenedor se congela).
+    Revisión O3: lo que corre desde un volumen no sube (el workspace de un runner de CI)."""
+    from arx.modules import ctrescape
+    try:
+        return ctrescape.escalate(sev, box, volume)
+    except Exception:  # noqa: BLE001
+        return sev
 
 
 def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> list[dict]:
@@ -1312,6 +1551,7 @@ def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> li
                "crit" if exe.startswith(_DRIFT_TMP) or _MINER_NAMES.match(os.path.basename(exe)) else
                "med" if g.get("volume") else "high")
         box = g["box"]
+        sev = _escalate_drift(sev, box, g.get("volume"))   # 0.1.2 · cobertura-red (06-H3, revisión O3)
         who = ", ".join(map(str, sorted(g["pids"]))) or tr("{v}, already ended", v=", ".join(map(str, g["ended"])))
         out.append({
             "sev": sev, "kind": "container_drift",
@@ -1401,6 +1641,53 @@ SCAN_THRESHOLD = 8      # puertos locales distintos tocados por una misma IP
 
 def _window_path(name: str):
     return config.state_dir() / f"sensor-window-{name}.json"
+
+
+# Revisión 0.1.2, 04-B4: bajo una fuerza bruta las ventanas cambian en cada barrido y se reescribían (con fsync) en cada
+# uno. En el servicio (`defer_window_writes`) viven en memoria y van a disco como mucho cada WINDOW_FLUSH_S; lo que
+# un corte se lleve son, como mucho, esos segundos de cuenta (la fuerza bruta se sigue contando desde ahí). Se leen
+# de memoria mientras el fichero siga siendo el que se dejó (otro proceso pudo tocarlo: entonces, del disco).
+WINDOW_FLUSH_S = 60.0
+_win_defer = [False]
+_windows: dict[str, dict] = {}
+
+
+def defer_window_writes(on: bool = True) -> None:
+    _win_defer[0] = bool(on)
+
+
+def _win_read(name: str, default=None):
+    path = _window_path(name)
+    hit = _windows.get(name)
+    if _win_defer[0] and hit is not None and hit["path"] == str(path) and hit["sig"] == config._file_sig(path):
+        return hit["data"]
+    data = config.read_json(path, {} if default is None else default)
+    if _win_defer[0]:
+        _windows[name] = {"path": str(path), "data": data, "sig": config._file_sig(path), "flushed": float("-inf"),
+                          "dirty": False}   # leída, no escrita: la primera escritura va a disco
+    return data
+
+
+def _win_write(name: str, data, force: bool = False) -> None:
+    path = _window_path(name)
+    if not _win_defer[0]:
+        config.write_json(path, data, soft=True)
+        return
+    hit = _windows.get(name)
+    now = time.monotonic()
+    if not force and hit is not None and hit["path"] == str(path) and now - hit["flushed"] < WINDOW_FLUSH_S:
+        hit.update(data=data, dirty=True)
+        return
+    config.write_json(path, data, soft=True)
+    _windows[name] = {"path": str(path), "data": data, "sig": config._file_sig(path), "flushed": now,
+                      "dirty": False}
+
+
+def flush_windows() -> None:
+    """Lo que esperaba en memoria, a disco (al parar el guardián, o cuando se quiera)."""
+    for name, hit in list(_windows.items()):
+        if hit.get("dirty"):
+            _win_write(name, hit["data"], force=True)
 
 
 def _prune(win: dict, now: float, ttl: int) -> dict:
@@ -1696,7 +1983,7 @@ def _log_vanished(path: str | None) -> dict | None:
     if "authlog" not in cursors:
         return None
     del cursors["authlog"]
-    config.write_json(_cursor_path(), cursors)
+    config.write_json(_cursor_path(), cursors, soft=True)
     return {"sev": "high", "kind": "log_tamper", "detail": tr("the authentication log disappeared"),
             "fp_key": "log_tamper|el log de autenticación desapareció",
             "why": tr("deleting the authentication log is anti-forensic: someone is wiping traces")}
@@ -1818,6 +2105,17 @@ _LOCAL_AUTH_MAX = 2000
 _local_auth: list[tuple[str, str]] = []   # (comm, mensaje) pendientes para el barrido
 
 
+# 0.1.2 (contención-identidad, revisión S3): los «Accepted …» que escribió el sshd de ROOT desde su propia unidad
+# (`_UID=0` y `_SYSTEMD_UNIT` de ssh): solo esos valen como origen verificado de un acceso (la IP que se bloquea al
+# confirmarse una intrusión). Un `_EXE` de sshd lo tiene también un sshd lanzado por un usuario.
+_VOUCHED: dict[str, None] = {}
+_SSH_UNIT_RE = re.compile(r"^(?:ssh|sshd)(?:@[^/]*)?\.service$")
+
+
+def vouched(line: str) -> bool:
+    return line in _VOUCHED
+
+
 def _sshd_entries(out: str, stamped: bool = False) -> list:
     """Los mensajes de sshd de una salida `journalctl -o json`, decidiendo por entrada con su `_EXE`.
 
@@ -1826,13 +2124,31 @@ def _sshd_entries(out: str, stamped: bool = False) -> list:
     así elegía a qué IP bloqueaba Tier 1 (HZ#1 de Q). Lo que de verdad llega sin `_EXE` son los cierres de los
     escáneres (piloto A: ~8 de cada 100 líneas, ningún acceso ni fallo de contraseña), que no se usan. Sin binarios
     fijados, todo (como antes)."""
-    exes = sshd_exes_filter()
-    lines = []
+    entries = []
     for raw in out.splitlines():
         try:
             e = json.loads(raw)
         except ValueError:
             continue
+        if isinstance(e, dict):
+            entries.append(e)
+    return _sshd_entries_from(entries, stamped)
+
+
+# Revisión 0.1.2, 04-B7: el seguidor guardaba cada línea JSON entera del journal (~1 KB con todos sus campos): 20.000
+# en cola eran ~20 MB. Solo hacen falta estos campos; el cursor se guarda aparte (el de la última línea en cola).
+_ENTRY_FIELDS = ("MESSAGE", "_EXE", "_COMM", "__REALTIME_TIMESTAMP")
+
+
+def _compact(e: dict) -> dict:
+    return {k: e[k] for k in _ENTRY_FIELDS if k in e}
+
+
+def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
+    """Lo de `_sshd_entries` con las entradas ya leídas (las del seguidor llegan así)."""
+    exes = sshd_exes_filter()
+    lines = []
+    for e in entries:
         msg = e.get("MESSAGE")
         if isinstance(msg, list):  # journald da bytes sueltos si el mensaje no es UTF-8
             msg = bytes(b & 0xFF for b in msg if isinstance(b, int)).decode("utf-8", "replace")
@@ -1849,6 +2165,11 @@ def _sshd_entries(out: str, stamped: bool = False) -> list:
             continue  # nunca como línea de sshd
         if exes is not None and exe not in exes:
             continue
+        if msg.startswith("Accepted ") and str(e.get("_UID")) == "0" \
+                and _SSH_UNIT_RE.match(str(e.get("_SYSTEMD_UNIT") or "")):
+            _VOUCHED[msg] = None
+            while len(_VOUCHED) > 256:
+                _VOUCHED.pop(next(iter(_VOUCHED)))
         lines.append((_journal_time(e), msg) if stamped else msg)
     return lines
 
@@ -1894,9 +2215,18 @@ def first_accepted_login(ip: str, since: str = "-90d") -> float | None:
 # Cada barrido lanzaba un `journalctl --cursor-file` (u24 0,023 %, d13 0,038 % de un núcleo). En el daemon, un seguidor
 # persistente deja lo nuevo en una cola; el barrido la vacía y solo entonces avanza el cursor, así que una caída no pierde
 # nada (como mucho relee lo que no se llegó a consumir). Si el seguidor falta o muere, se vuelve a la lectura por barrido.
+# Revisión 0.1.2, 04-A2: si moría el HILO lector con `journalctl -f` vivo (o se atascaba), `_follow_drain` devolvía []
+# para siempre: ciego a los accesos SSH y a la fuerza bruta sin que nada lo dijera. Ahora `follow_health` (lo mira el
+# guardián en cada barrido, vitals) da por caído un seguidor con el lector muerto, y si lleva FOLLOW_PROBE_S sin
+# entregar nada, pregunta una vez al journal por su última línea de los mismos programas: si el journal tiene algo más
+# nuevo que lo entregado (y no de hace un instante), el seguidor está atascado y se relanza.
 FOLLOW_MAX_LINES = 20000  # tope de la cola; lo que no cabe se cuenta y el barrido sigue por el cursor
 FOLLOW_RESTART_S = 30.0
-_follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started": 0.0, "lock": None, "on": False}
+FOLLOW_PROBE_S = 900.0    # en silencio tanto tiempo: una consulta al journal para saber si es silencio o atasco
+FOLLOW_PROBE_GRACE_S = 60.0
+_follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started": 0.0, "lock": None, "on": False,
+                 "thread": None, "last_at": None, "last_ts": None, "started_wall": None, "probed": 0.0,
+                 "paused_at": None, "error": None}
 
 
 def _follow_cmd(cursor_text: str | None) -> list[str]:
@@ -1920,6 +2250,16 @@ def _wakes(line: str) -> bool:
     return bool(_SUDO_COMM_RE.search(line)) and any(k in line for k in _SUDO_WAKE)
 
 
+def _wakes_entry(e: dict) -> bool:
+    """`_wakes` sobre la entrada ya leída."""
+    msg = e.get("MESSAGE")
+    if not isinstance(msg, str):
+        return False
+    if msg.startswith("Accepted "):
+        return True
+    return e.get("_COMM") in ("sudo", "su") and any(k in msg for k in _SUDO_WAKE)
+
+
 _SUDO_COMM_RE = re.compile(r'"_COMM"\s*:\s*"(?:sudo|su)"')   # con o sin espacios: el formato varía con systemd
 
 
@@ -1928,20 +2268,37 @@ def set_follow_wake(fn) -> None:
 
 
 def _follow_reader(proc) -> None:
-    for line in proc.stdout:
-        if not line.strip():
-            continue
-        with _follow["lock"]:
-            if len(_follow["lines"]) < FOLLOW_MAX_LINES:
-                _follow["lines"].append(line)
-            else:
-                _follow["lost"] += 1
-        wake = _follow_wake[0]
-        if wake is not None and _wakes(line):
+    try:
+        for line in proc.stdout:
+            if not line.strip():
+                continue
             try:
-                wake("login")
-            except Exception:  # noqa: BLE001 - despertar es un adelanto; el barrido llega igual
-                pass
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            with _follow["lock"]:
+                cur = _follow.get("proc")
+                if cur is not None and cur is not proc:
+                    return   # G-N5: un lector de un journalctl ya sustituido no añade nada a la cola del nuevo (lo
+                    # que añada entre follow_stop y el arranque siguiente lo vacía follow_start)
+                if len(_follow["lines"]) < FOLLOW_MAX_LINES:
+                    _follow["lines"].append(_compact(e))
+                    if isinstance(e.get("__CURSOR"), str):
+                        _follow["cursor"] = e["__CURSOR"]
+                else:
+                    _follow["lost"] += 1
+                _follow["last_at"] = time.monotonic()
+                _follow["last_ts"] = _journal_time(e) or _follow["last_ts"]
+            wake = _follow_wake[0]
+            if wake is not None and _wakes_entry(e):
+                try:
+                    wake("login")
+                except Exception:  # noqa: BLE001 - despertar es un adelanto; el barrido llega igual
+                    pass
+    except Exception as e:  # noqa: BLE001 - el guardián lo ve (follow_health) y lo relanza
+        _follow["error"] = f"{type(e).__name__}: {e}"[:200]
 
 
 def follow_start() -> bool:
@@ -1965,8 +2322,17 @@ def follow_start() -> bool:
                                 text=True, errors="replace", bufsize=1)
     except OSError:
         return False
-    _follow.update(proc=proc, started=time.monotonic(), on=True)
-    threading.Thread(target=_follow_reader, args=(proc,), name="arx-journal", daemon=True).start()
+    t = threading.Thread(target=_follow_reader, args=(proc,), name="arx-journal", daemon=True)
+    with _follow["lock"]:
+        # G-N5 (0.1.2): en TODO arranque, no solo en follow_restart: el relanzado propio de _follow_drain dejaba las
+        # líneas del viejo en la cola y el nuevo `journalctl` las releía desde el cursor del disco (que solo avanza al
+        # consumir): líneas dobles y una fuerza bruta que contaba el doble
+        _follow["lines"] = []
+        _follow["cursor"] = None
+        _follow["lost"] = 0
+        _follow.update(proc=proc, started=time.monotonic(), on=True, thread=t, started_wall=time.time(),
+                       last_at=None, paused_at=None, error=None)
+    t.start()
     return True
 
 
@@ -1981,10 +2347,82 @@ def follow_stop() -> None:
     _follow["proc"] = None
 
 
+def follow_restart() -> bool:
+    """Revisión G6: lo que el seguidor viejo dejó en la cola (y su cursor en memoria) se tira antes de relanzarlo: el
+    nuevo `journalctl` relee desde el cursor del DISCO, que solo avanza al consumir, así que no se pierde nada; si se
+    quedara, esas líneas saldrían dos veces y la fuerza bruta contaría el doble."""
+    follow_stop()
+    if _follow.get("lock") is not None:
+        with _follow["lock"]:
+            _follow["lines"] = []
+            _follow["cursor"] = None
+            _follow["lost"] = 0
+    return follow_start()
+
+
 def follow_status() -> dict:
     proc = _follow.get("proc")
     return {"on": bool(_follow["on"]), "alive": proc is not None and proc.poll() is None, "lost": _follow["lost"],
             "queued": len(_follow["lines"])}
+
+
+def _journal_newest_ts() -> float | None:
+    """La hora de la última línea que el journal tiene de los programas que sigue el seguidor."""
+    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_LOCAL_AUTH_COMM, *_AUDITD_COMM,
+                      *_SSHD_COMM], timeout=10)
+    newest = None
+    for raw in (out or "").splitlines():
+        try:
+            ts = _journal_time(json.loads(raw))
+        except (ValueError, AttributeError):
+            continue
+        if ts is not None:
+            newest = ts if newest is None else max(newest, ts)
+    return newest
+
+
+def follow_health(now: float | None = None, wall: float | None = None) -> dict:
+    """Para el vigía de hilos del guardián (vitals): vivo = journalctl vivo y su lector también; atascado = el journal
+    tiene líneas más nuevas que lo entregado tras FOLLOW_PROBE_S de silencio."""
+    now = time.monotonic() if now is None else now
+    wall = time.time() if wall is None else wall
+    proc, t = _follow.get("proc"), _follow.get("thread")
+    if _follow.get("on") and proc is None and _follow.get("paused_at") is not None \
+            and now - _follow["paused_at"] < 2 * FOLLOW_RESTART_S:
+        return {"alive": True, "idle_s": 0.0, "stale_s": None}   # parado a propósito (cola llena): vuelve solo
+    if proc is None or proc.poll() is not None:
+        return {"alive": False, "error": tr("journalctl ended")}
+    if t is None or not t.is_alive():
+        return {"alive": False, "error": _follow.get("error") or tr("its reading thread stopped")}
+    idle = now - (_follow.get("last_at") or _follow.get("started") or now)
+    if idle >= FOLLOW_PROBE_S and now - float(_follow.get("probed") or 0.0) >= FOLLOW_PROBE_S:
+        _follow["probed"] = now
+        newest = _journal_newest_ts()
+        seen = _follow.get("last_ts") or _follow.get("started_wall") or wall
+        if newest is not None and newest > seen + 5 and newest < wall - FOLLOW_PROBE_GRACE_S:
+            return {"alive": False, "error": tr("stuck: the journal has lines the follower never delivered")}
+    return {"alive": True, "idle_s": idle, "stale_s": None}
+
+
+def _write_text_atomic(path, text: str) -> None:
+    """Como config.write_json, para un texto (el cursor del journal): nombre de temporal único, 0600, fsync, rename."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    except OSError as e:
+        if not config.note_unwritable(path, e):
+            raise
 
 
 def _follow_drain() -> list[str] | None:
@@ -1999,27 +2437,16 @@ def _follow_drain() -> list[str] | None:
     with _follow["lock"]:
         lines, _follow["lines"] = _follow["lines"], []
         lost, _follow["lost"] = _follow["lost"], 0
+        last = _follow.get("cursor")
     if lost:  # la cola se llenó: lo perdido está en el journal, desde el cursor; se relee por barrido una vez
         follow_stop()
         _follow["on"] = True
+        _follow["paused_at"] = time.monotonic()
         return None
-    last = None
-    for line in reversed(lines):
-        try:
-            last = json.loads(line).get("__CURSOR")
-        except ValueError:
-            continue
-        if last:
-            break
-    if last:  # el cursor avanza solo con lo consumido: una caída no pierde nada
-        cursor = config.state_dir() / "journal-sshd.cursor"
-        tmp = cursor.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(last)
-        os.replace(tmp, cursor)
+    if lines and last:  # el cursor avanza solo con lo consumido: una caída no pierde nada
+        _write_text_atomic(config.state_dir() / "journal-sshd.cursor", last)
         (config.state_dir() / "journal-sshd.fresh").unlink(missing_ok=True)
-    return _sshd_entries("".join(lines))
+    return _sshd_entries_from(lines)
 
 
 def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
@@ -2087,8 +2514,8 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             "fp_key": f"log_tamper|{path} fue truncado (mismo inode, tamaño menor)",
             "why": tr("emptying the authentication log is anti-forensic: someone is wiping traces"),
         })
-    win = _prune(config.read_json(_window_path("auth"), {}), now, AUTH_WINDOW_S)
-    slow_raw = config.read_json(_window_path("auth_slow"), {})
+    win = _prune(_win_read("auth", {}), now, AUTH_WINDOW_S)
+    slow_raw = _win_read("auth_slow", {})
     slow = _slow_prune(slow_raw, now)   # B105: la memoria de 24 h
     slow_changed = len(slow) != len(slow_raw or {})
     for line in lines:
@@ -2097,6 +2524,8 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             access = parse_accepted(line)
             if not access or (access["user"], access["origin"]) != (ok.group(1), ok.group(2)):
                 access = {}  # casó con «Accepted» pero no es la línea entera de sshd de esa cuenta: sin identidad
+            elif vouched(line):
+                access["vouched"] = True   # 0.1.2 (S3): del sshd de root en su unidad, según el journal
             events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}", access=access))
             # B105: la dirección queda como «conocida» para el detector lento si la base SELLADA conoce ese
             # cuenta@origen, o si entró con LLAVE (una llave no se adivina; una oficina nueva entra con llave desde el
@@ -2190,7 +2619,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                 "fp_key": f"auth_bruteforce|{e['fails']} fallos de autenticación desde {ip} "
                           f"(usuario más probado: {user})",
                 "why": tr("brute force against the remote access service"),
-                "target": {"ip": ip, "user": user},
+                "target": {"ip": ip, "user": user, "fails": e["fails"]},   # 02-H3: lo contado es la prueba
             })
     # B105: lo lento. Solo las IP de las que llegó algo en este lote, y como mucho una vez por hora cada una; la
     # ráfaga de arriba, si la hubo, ya se avisó y se bloqueó (el mismo origen con la huella de la ráfaga)
@@ -2212,11 +2641,11 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             fired += internal_bruteforce(ip, e, max(users, key=lambda u: int(users[u][0])) if users else "?")
             continue
         fired.append(_slow_finding(ip, s, reasons, now))
-    config.write_json(_window_path("auth"), win)
+    _win_write("auth", win, force=bool(fired))
     if slow_changed or any(s.get("touched") for s in slow.values()):
         for s in slow.values():
             s.pop("touched", None)
-        config.write_json(_window_path("auth_slow"), _slow_prune(slow, now))   # acotada también con lo de este lote
+        _win_write("auth_slow", _slow_prune(slow, now))   # acotada también con lo de este lote
     return events + fired + local_auth_findings(now)
 
 
@@ -2234,7 +2663,8 @@ def _ssh_guessed(user: str, ip: str, w: dict) -> dict:
             "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                          user=user, service="SSH", ip=ip, n=w.get("fails", 0)),
             "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
-            "target": {"ip": ip, "user": user, "service": "ssh", **({"internal": True} if internal else {})},
+            "target": {"ip": ip, "user": user, "service": "ssh", "fails": w.get("fails", 0),
+                       **({"internal": True} if internal else {})},
             "fp_key": f"credential_guessed|ssh|{user}|{ip}"}
 
 
@@ -2277,10 +2707,18 @@ def self_ssh_clients() -> dict[int, set[int]]:
     if not inodes:
         return {}
     out: dict[int, set[int]] = {}
+    seen: set[str] = set()
     for pid in sorted(recon._proc_pids()):
         found = recon._socket_inodes(pid)
         if found and (hit := found & inodes.keys()):
             out[pid] = {inodes[i] for i in hit}
+            seen |= hit
+    if inodes.keys() - seen:   # G7: el cliente nació a mitad del barrido (no está en la foto): solo lo nuevo
+        from arx.modules import proctable
+        for pid in proctable.new_pids():
+            found = recon._socket_inodes(pid)
+            if found and (hit := found & inodes.keys()):
+                out[pid] = {inodes[i] for i in hit}
     return out
 
 
@@ -2371,7 +2809,7 @@ def internal_bruteforce(ip: str, e: dict, user: str) -> list[dict]:
                           "user: {user}): a program here is guessing passwords", fails=e["fails"], ip=ip, user=user),
              "why": tr("no service and no normal account tries passwords against its own server; the program had "
                        "already closed its connections when Arx looked"),
-             "target": {"ip": ip, "user": user, "internal": True},
+             "target": {"ip": ip, "user": user, "internal": True, "fails": e["fails"]},
              "fp_key": f"auth_bruteforce|interna|{ip}|{user}"}]
 
 
@@ -2398,7 +2836,7 @@ def local_auth_findings(now: float | None = None) -> list[dict]:
     persona fuera de sudoers → med; contraseñas mal escritas → med a partir de LOCAL_AUTH_THRESHOLD en la ventana."""
     now = now if now is not None else time.time()
     pending, _local_auth[:] = list(_local_auth), []
-    win = _prune(config.read_json(_window_path("local_auth"), {}), now, AUTH_WINDOW_S)
+    win = _prune(_win_read("local_auth", {}), now, AUTH_WINDOW_S)
     out = []
     for comm, msg in pending:
         if (m := SUDO_FAIL_RE.match(msg)):
@@ -2427,7 +2865,7 @@ def local_auth_findings(now: float | None = None) -> list[dict]:
                                  user=user, to=to, how="su" if how == "su" else "sudo", n=e["fails"], d=e["denied"]),
                     "why": why, "target": {"user": user, "to": to, "denied": e["denied"]},
                     "fp_key": f"local_auth_failure|{user}|{to}"})
-    config.write_json(_window_path("local_auth"), win)
+    _win_write("local_auth", win)
     return out
 
 
@@ -2511,7 +2949,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 "fp_key": f"port_scan|escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos en 10 min, pista kernel)",
                 "why": tr("reconnaissance ahead of an attack: nobody legitimate touches this many "
                           "ports"),
-                "target": {"ip": ip},
+                "target": {"ip": ip, "ports": len(ports)},   # 02-H3: cuántos puertos tocó, según el núcleo
             })
         return events
     # ── fallback procfs: solo conexiones aceptadas a puertos en escucha ──
@@ -2524,7 +2962,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 listen_ports.add(int(str(p.get("local", "")).rsplit(":", 1)[-1]))
             except (ValueError, IndexError):
                 continue
-    win = _prune(config.read_json(_window_path("scan"), {}), now, SCAN_WINDOW_S)
+    win = _prune(_win_read("scan", {}), now, SCAN_WINDOW_S)
     for c in conns:
         ip = c.get("remote_ip", "")
         if not ip or ip in own or c.get("local_port") not in listen_ports:
@@ -2544,9 +2982,9 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 "fp_key": f"port_scan|escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos aceptados en 10 min)",
                 "why": tr("reconnaissance ahead of an attack: nobody legitimate touches this many "
                           "ports"),
-                "target": {"ip": ip},
+                "target": {"ip": ip, "ports": len(e["ports"])},
             })
-    config.write_json(_window_path("scan"), win)
+    _win_write("scan", win)
     return events
 
 
@@ -2582,13 +3020,10 @@ def _proc_ppid(pid: int) -> int | None:
 
 
 def _proc_cgroup(pid: int) -> str:
-    try:
-        with open(f"/proc/{pid}/cgroup", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("0::"):
-                    return line.strip()[3:].strip("/")
-    except OSError:
-        pass
+    from arx.modules import proctable   # 0.1.2 (04-M5): una lectura por barrido
+    for line in (proctable.cgroup_text(pid) or "").splitlines():
+        if line.startswith("0::"):
+            return line.strip()[3:].strip("/")
     return ""
 
 
@@ -2632,16 +3067,20 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
       proceso, que en un contenedor es la suya), es una actualización pendiente de reinicio: no se avisa.
     Se agrupa por programa: varios procesos del mismo implante son un aviso."""
     groups: dict[tuple, list[int]] = {}
+    from arx.modules import proctable
+    live = proc_root == "/proc"   # 0.1.2 (04-M5): la pasada única del barrido
     try:
-        entries = os.listdir(proc_root)
+        entries = [str(p) for p in proctable.pids()] if live else os.listdir(proc_root)
     except OSError:
         return []
     for name in entries:
         if not name.isdigit():
             continue
         try:
-            link = os.readlink(f"{proc_root}/{name}/exe")
+            link = proctable.exe_link(int(name)) if live else os.readlink(f"{proc_root}/{name}/exe")
         except OSError:
+            continue
+        if link is None:
             continue
         path = link.removesuffix(" (deleted)")
         pid = int(name)
@@ -2743,7 +3182,62 @@ def _verified_exe(exe: str, now: float) -> bool:
     return ok
 
 
-def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), services=()) -> list[dict]:
+_SSH_BINARIES = ("/usr/bin/ssh", "/bin/ssh", "/usr/local/bin/ssh", "/usr/bin/dbclient", "/usr/sbin/dbclient")
+_ssh_ids: dict = {}
+
+
+def ssh_identity(exe: str) -> str | None:
+    """Revisión S13: «ssh» o «dbclient» si el fichero ES el cliente del sistema aunque se llame de otra forma (el mismo
+    inodo, o el mismo contenido: una copia en /tmp/.k), por su identidad y no por su nombre. En caché."""
+    base = os.path.basename(exe or "")
+    if base in ("ssh", "autossh", "dbclient"):
+        return base
+    try:
+        st = os.stat(exe)
+    except OSError:
+        return None
+    key = (exe, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key in _ssh_ids:
+        return _ssh_ids[key]
+    found = None
+    for ref in _SSH_BINARIES:
+        try:
+            rs = os.stat(ref)
+        except OSError:
+            continue
+        if (rs.st_dev, rs.st_ino) == (st.st_dev, st.st_ino) or \
+                (rs.st_size == st.st_size and _sha256_file(ref) == _sha256_file(exe)):
+            found = "dbclient" if ref.endswith("dbclient") else "ssh"
+            break
+    if len(_ssh_ids) > 512:
+        _ssh_ids.clear()
+    _ssh_ids[key] = found
+    return found
+
+
+def _sha256_file(path: str) -> str | None:
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+_ssh_learn: list[str] = []
+
+
+def take_ssh_learn() -> list[str]:
+    out = sorted(set(_ssh_learn))
+    _ssh_learn.clear()
+    return out
+
+
+def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), services=(), ssh_known=(),
+                  ssh_learning: bool = False) -> list[dict]:
     """`known`: programas que alguien aceptó como CPU alta normal (`cpu_heavy`). Solo la CPU (sin nombre ni línea de
     órdenes de minero) es una sospecha: se avisa (med, Tier 0) y se puede aceptar; nunca se suspende por ella sola
     (revisión de la fase 1: un servicio en Go o Java de /opt, un ffmpeg estático o una compilación cargada).
@@ -2751,18 +3245,19 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     En la misma lectura (una vez en la vida de cada proceso), las herramientas de intruso (ttp.py): túneles, escáneres,
     fuerza bruta, kits de escalada, robo de credenciales, implantes y borrado de huellas. `services`: las unidades de
     la base (un túnel que el administrador ya tenía como servicio al sellar es suyo)."""
-    from arx.modules import response, ttp
+    from arx.modules import response
     known = set(known or ())
     tools: dict[str, dict] = {}
     now = time.monotonic() if now is None else now
+    from arx.modules import proctable
+    live = proc_root == PREFILTER_PROC
     try:
         hz = os.sysconf("SC_CLK_TCK") or 100
-        entries = os.listdir(proc_root)
+        entries = [str(p) for p in proctable.pids()] if live and proc_root == "/proc" else os.listdir(proc_root)
     except (OSError, ValueError):
         return []
     alive, hits = set(), {}
     _miner_sweeps[0] += 1
-    live = proc_root == PREFILTER_PROC
     full = not live or _miner_sweeps[0] % FULL_EVERY == 1
     rates: dict = {}
     for name in entries:
@@ -2778,8 +3273,13 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                 prev["streak"] = 0
                 continue
         try:
-            with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
-                rest = fh.read().rsplit(")", 1)[1].split()
+            if proc_root == "/proc":   # 0.1.2 (04-M5): el stat de la pasada única
+                rest = proctable.stat_fields(pid)
+                if rest is None:
+                    continue
+            else:
+                with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
+                    rest = fh.read().rsplit(")", 1)[1].split()
             ticks, start = int(rest[11]) + int(rest[12]), int(rest[19])
         except (OSError, ValueError, IndexError):
             continue
@@ -2806,8 +3306,10 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
-            elif (tool := ttp.classify(exe, argv)) and not response._is_own_process(pid):
+            elif (tool := _classify_tool(pid, exe, argv, proc_root)) and not response._is_own_process(pid):
                 seen["tool"] = _tool_context(pid, tool, services, proc_root)
+            if _ssh_like(exe, argv) and ssh_identity(exe):   # S13: el puerto real del SSH de esta cuenta
+                _note_ssh_port(pid, argv, proc_root)
             if seen["marked"] and not response._is_own_process(pid):  # lo inequívoco, en el mismo barrido
                 hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": 0.0})["pids"].append(pid)
             if seen.get("tool"):
@@ -2846,12 +3348,31 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                          v=", ".join(map(str, pids)), cpu=round(100 * h["rate"]), why=h["why"]),
             "why": tr("mining on a server that is not yours burns its CPU and is the first thing intruders install"),
             "target": {"exe": exe, "pids": pids, **({"births": births} if births else {}),
-                       **({"heuristic": True} if h.get("heuristic") else {})},
+                       **({"heuristic": True} if h.get("heuristic") else {"rule": "miner"})},   # 02-H3: su prueba
             "fp_key": f"cryptominer|{exe}",
             **({"set": "cpu_heavy", "item": exe} if h.get("heuristic") else {})})
+    ssh_known = set(ssh_known or ())
     for exe, t in sorted(tools.items()):
         if t.get("skip"):
             continue
+        ssh_item = None
+        if t.get("ssh"):
+            # revisión O12: autossh -NR o ssh -ND de una cuenta (o de una unidad nueva con su usuario) son a menudo
+            # legítimos: se avisa y se aprende por cuenta y destino, sin suspender; la historia de la cuenta decide
+            ssh_item = f"{t.get('user') or '?'}|{t.get('unit') or '-'}|{t['ssh']}"
+            if ssh_item in ssh_known:
+                continue
+            from arx.modules import intrusion
+            # ronda 3 (S-N3): un ssh -R desde una cuenta de persona no se aprende en silencio, ni aprendiendo; verificación
+            # final (N3): tampoco desde una cuenta de servicio (un webshell de www-data con ssh -fNR)
+            loud = t.get("reverse") and t.get("user") and intrusion.privilege(t["user"]) in ("user", "service")
+            if ssh_learning and not loud:
+                _ssh_learn.append(ssh_item)
+                continue
+            t = {**t, "alert_reason": t.get("alert_reason") or
+                 tr("an SSH tunnel is often a legitimate one (autossh to a bastion, a SOCKS proxy): it is said and "
+                    "learned, not stopped; with another signal in that account's story, the account is contained. "
+                    "If it is yours: arx accept")}
         pids = sorted(t["pids"])
         births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
         out.append({
@@ -2866,8 +3387,136 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                        **({"births": births} if births else {}),
                        **({"unit": t["unit"]} if t.get("unit") else {}),
                        **({"alert_only": True, "alert_reason": t["alert_reason"]} if t.get("alert_reason") else {})},
-            "fp_key": f"attack_tool|{t['category']}|{exe}"})
+            "fp_key": f"attack_tool|{t['category']}|{exe}",
+            **({"set": "ssh_tunnels", "item": ssh_item} if ssh_item else {})})
     return out
+
+
+def _classify_tool(pid: int, exe: str, argv: list, proc_root: str = "/proc") -> dict | None:
+    """ttp.classify con lo que solo sabe el host (ronda 3, S13): el programa de verdad tras el cargador ELF, la identidad
+    del fichero de ssh, una copia retocada que se sigue llamando «ssh» (argv[0] o comm) con -N y un reenvío, y el
+    ~/.ssh/config de esa cuenta (RemoteForward, SessionType none) para el destino al que va."""
+    from arx.modules import ttp
+    real, args = ttp.real_program(exe, argv)
+    ident = ssh_identity(real) if _ssh_like(real, args) else None
+    if ident is None and _ssh_like(real, args):
+        comm = _read_text(f"{proc_root}/{pid}/comm").strip()
+        flags, valued = ttp._ssh_options([str(a) for a in args])
+        if (os.path.basename(str(args[0] if args else "")) == "ssh" or comm == "ssh") and "N" in flags and \
+                any(v[0] in "RLDw" for v in valued):
+            ident = "ssh"   # el límite: una copia retocada que además cambia de nombre y de comm no se reconoce
+    if ident in ("ssh", "autossh"):
+        extra = _ssh_config_opts(pid, args, proc_root)
+        if extra:
+            args = [args[0], *[x for o in extra for x in ("-o", o)], *args[1:]]
+    return ttp.classify(real, args, ssh_as=ident)
+
+
+_FWD_KEYS = re.compile(r"^\s*(RemoteForward|DynamicForward|LocalForward|Tunnel|SessionType|RequestTTY)\s*[= ]\s*(.+?)\s*$",
+                       re.I)
+
+
+def _ssh_config_opts(pid: int, args: list, proc_root: str = "/proc", home: str | None = None) -> list[str]:
+    """Las opciones de reenvío del ~/.ssh/config (y /etc/ssh/ssh_config) de la cuenta de ese proceso para su destino,
+    como si fueran «-o». Ronda 3 (S13): `ssh host` con RemoteForward y SessionType none en el config no era un túnel."""
+    import pwd
+
+    from arx.modules import ttp
+    _f, valued, host = ttp._ssh_options([str(a) for a in args], want_host=True)
+    if not host:
+        return []
+    host = host.rsplit("@", 1)[-1]
+    if home is None:
+        try:
+            home = pwd.getpwuid(int(_proc_uid_str(pid, proc_root))).pw_dir
+        except (KeyError, ValueError):
+            home = None
+    # verificación final (S13): con `-F fichero`, ssh lee SOLO ese fichero (ni ~/.ssh/config ni /etc/ssh/ssh_config)
+    forced = next((v[2:].strip() for v in valued if v[0] == "F"), None)
+    if forced and forced != "none":
+        base = forced if forced.startswith("/") else os.path.join(_cwd_of(pid, proc_root) or "/", forced)
+        files = [(base, os.path.dirname(base))]
+    else:
+        files = ([(f"{home}/.ssh/config", f"{home}/.ssh")] if home else []) + [("/etc/ssh/ssh_config", "/etc/ssh")]
+    out: list[str] = []
+    for path, inc_dir in files:
+        _ssh_conf_walk(path, inc_dir, host, out, depth=0)
+    return out[:16]
+
+
+def _cwd_of(pid: int, proc_root: str = "/proc") -> str | None:
+    try:
+        return os.readlink(f"{proc_root}/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def _ssh_conf_walk(path: str, inc_dir: str, host: str, out: list, depth: int, active: bool = True) -> bool:
+    """Lee un fichero de configuración de ssh: Host, `Match all` / `Match host`, e `Include` (relativo al directorio de
+    ese nivel, como ssh), hasta 4 niveles. Devuelve si el bloque activo sigue activo al terminar."""
+    import fnmatch
+    import glob
+    if depth > 4 or len(out) >= 16:
+        return active
+    try:
+        st = os.lstat(path)
+        if not os.path.isfile(path) or os.path.islink(path) or st.st_size > (1 << 20):
+            return active
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+            lines = f.read(1 << 20).splitlines()
+    except OSError:
+        return active
+
+    def matches(pats) -> bool:
+        return any(fnmatch.fnmatch(host, p) for p in pats if not p.startswith("!")) and \
+            not any(fnmatch.fnmatch(host, p[1:]) for p in pats if p.startswith("!"))
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.replace("=", " ", 1).split()
+        word = parts[0].lower()
+        if word == "host":
+            active = matches(parts[1:])
+        elif word == "match":
+            toks = [t.lower() for t in parts[1:]]
+            if "all" in toks:
+                active = True
+            elif toks[:1] in (["host"], ["originalhost"]) and len(parts) > 2:
+                active = matches(parts[2].split(","))
+            else:
+                active = False   # exec, user, localuser…: condiciones que aquí no se evalúan
+        elif word == "include" and active:
+            for pat in parts[1:]:
+                pat = os.path.expanduser(pat) if pat.startswith("~") else pat
+                for inc in sorted(glob.glob(pat if pat.startswith("/") else os.path.join(inc_dir, pat)))[:16]:
+                    _ssh_conf_walk(inc, inc_dir, host, out, depth + 1, active)
+        elif active:
+            m = _FWD_KEYS.match(s)
+            if m:
+                out.append(f"{m.group(1)}={m.group(2)}")
+    return active
+
+
+def _ssh_like(exe: str, argv: list) -> bool:
+    """¿Merece mirar si es el cliente SSH? Por nombre, o un ejecutable con opciones de ssh (barato: sin leer el fichero)."""
+    base = os.path.basename(exe or "")
+    if base in ("ssh", "autossh", "dbclient"):
+        return True
+    return any(str(a)[:2] in ("-R", "-D", "-L", "-N", "-f", "-p", "-o", "-w") for a in argv[1:8]) or \
+        os.path.basename(str(argv[0] if argv else "")) == "ssh"
+
+
+def _note_ssh_port(pid: int, argv: list, proc_root: str = "/proc") -> None:
+    from arx.modules import netnew, ttp
+    try:
+        uid = int(_proc_uid_str(pid, proc_root))
+    except ValueError:
+        return
+    _host, port = ttp.ssh_target([str(a) for a in argv])
+    if port:
+        netnew.note_ssh_port(uid, port)
 
 
 def _tool_context(pid: int, tool: dict, services, proc_root: str = "/proc") -> dict:
@@ -2955,6 +3604,10 @@ def _loopback(ip: str) -> bool:
 
 _INTERNAL_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
                   "fc00::/7", "fe80::/10")
+# 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2): el servicio de metadatos de la nube está en una dirección de enlace
+# local, pero NO es una máquina vecina: entrega las credenciales de la máquina. Hablar con él no se rebaja como «interno».
+_METADATA_ADDRS = frozenset({"169.254.169.254", "169.254.170.2", "169.254.170.23", "100.100.100.200", "192.0.0.192",
+                             "169.254.0.23", "fd00:ec2::254", "fd00:ec2::23"})
 
 
 def _private(ip: str) -> bool:
@@ -2963,6 +3616,8 @@ def _private(ip: str) -> bool:
     try:
         a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
     except ValueError:
+        return False
+    if str(a) in _METADATA_ADDRS:
         return False
     return any(a in ipaddress.ip_network(n) for n in _INTERNAL_NETS if ipaddress.ip_network(n).version == a.version)
 
@@ -3045,7 +3700,10 @@ def detect_reverse_shell(owners: list[dict] | None = None,
                          exe=exe, ip=ip, port=port, v=', '.join(map(str, pids)) or '?'),
             "why": tr("a shell owning an outbound network socket is the C2 signature of a reverse "
                       "shell: nobody legitimate does this"),
-            "target": {"ip": ip, "port": port, "exe": exe, "pids": pids, **({"births": births} if births else {})},
+            # 0.1.2 (02-H3): la regla con la que el sensor lo vio, como en la rama por comportamiento: es la prueba que
+            # el operador IA puede citar (sin ella, el techo de su certeza era 60 hasta pedir una herramienta)
+            "target": {"ip": ip, "port": port, "exe": exe, "pids": pids, "rule": "shell",
+                       **({"births": births} if births else {})},
             # la huella no incluye el pid (cambia entre barridos); el canal C2 sí es estable
             "fp_key": f"reverse_shell|{exe}|{ip}:{port}",
         })

@@ -82,7 +82,7 @@ class PromSink(Sink):
         with config.locked("export_prom"):
             st = config.read_json(_state_path(), {}) or {}
             st[self.name] = self.counters
-            config.write_json(_state_path(), st)
+            config.write_json(_state_path(), st, soft=True)
         self.dirty = True
 
     def tick(self, now):

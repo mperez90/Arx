@@ -108,12 +108,21 @@ class BrakeLogic(unittest.TestCase):
                    mock.patch.object(kbrake, "offsets", lambda btf: OFF),
                    mock.patch.object(bpflsm, "BTF", lambda data: None),
                    mock.patch("builtins.open", mock.mock_open(read_data=b"")),
-                   mock.patch.object(kbrake.os, "close", lambda fd: None)]
+                   # solo los descriptores de mentira (mapas 11+, programa 99, enlace 98): cerrar uno de verdad
+                   # (0.1.2: el fsync del directorio tras escribir estado abre uno) no se puede tragar
+                   mock.patch.object(kbrake.os, "close", self._fake_close)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
         self.k = kbrake.Brake("/sys/kernel/btf/vmlinux")
         self.addCleanup(self.k.close)
+
+    _real_close = staticmethod(os.close)
+
+    def _fake_close(self, fd):
+        if fd in self.m.maps or fd in (98, 99):
+            return None
+        return self._real_close(fd)
 
     def armed(self):
         return struct.unpack("<Q", self.m.by_name(b"arx_brk_armed")[struct.pack("<I", 0)])[0]
@@ -329,7 +338,7 @@ class GateIntegration(unittest.TestCase):
             self.assertEqual(any(e.get("action") == "brake_denied" for e in self.g.queue), alerted, state)
 
     def test_reading_a_bait_resumes_and_unbrakes(self):
-        with mock.patch.object(self.gate, "_sigcont", lambda pid: None):
+        with mock.patch.object(self.gate, "_sigcont", lambda pid, birth=None: None):
             self.g._unhalt(4246)
         self.assertEqual(self.thawed, [4246])
 
@@ -416,6 +425,7 @@ class OutboundSweep(unittest.TestCase):
         self.n = netnew
         self.saved = (dict(netnew._recent), dict(netnew._swept))
         netnew._recent.clear()
+        netnew._first.clear()
         netnew._swept.clear()
         self.addCleanup(lambda: (netnew._recent.clear(), netnew._recent.update(self.saved[0]),
                                  netnew._swept.clear(), netnew._swept.update(self.saved[1])))

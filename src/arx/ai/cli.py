@@ -126,8 +126,9 @@ def status(cfg: dict) -> int:
     u = usage.summary(7)
     money = (f" · {u['usd']:.2f} USD" + ("" if u["priced"] else tr(" (some models without a price)"))) \
         if u["usd"] else ""
-    print(tr("  last 7 days    {c} queries · {t} tokens · {r} reused{m}", c=u["calls"], t=u["in"] + u["out"],
+    print(tr("  last 7 days    {c} queries · {t} tokens · {r} reused{m}", c=u["calls"], t=usage.number(u["in"] + u["out"]),
              r=u["reused"], m=money))
+    print(_hard_line(cfg))
     for model, m in sorted(corpus.precision().items()):
         print(tr("  {model:<14} judged {j} · threats {t} (confirmed {c}, refuted {f}) · precision {p}",
                  model=printable(model)[:14], j=m["judged"], t=m["threats"], c=m["confirmed"], f=m["refuted"],
@@ -268,20 +269,42 @@ def learned_cmd(cfg: dict, add: str | None, fp: str | None, forget: str | None) 
     return 0
 
 
+def _role_name(role: str) -> str:
+    return {"triage": tr("triage"), "decision": tr("decision"), "critical": tr("critical"),
+            "second": tr("second opinion"), "review": tr("review"), "peer": tr("network jury")}.get(role, role)
+
+
+def _hard_line(cfg: dict) -> str:
+    """02-H1: lo gastado hoy frente al tope duro, en las tres medidas, y si está agotado (y cuál)."""
+    from arx.ai import usage
+    st = usage.hard_state(cfg, None)
+    caps, spent = st["caps"], st["spent"]
+    line = tr("  daily cap      {u} of {cu} USD · {t} of {ct} tokens · {c} of {cc} queries · the last {r}% only for "
+              "critical incidents", u=usage.money(spent["usd"]), cu=usage.money(caps["usd"]), t=usage.number(spent["tokens"]),
+              ct=usage.number(caps["tokens"]), c=spent["calls"], cc=caps["calls"], r=round(caps["reserve"] * 100))
+    if cfg.get("providers") and not usage.priced(cfg):
+        line += "\n" + tr("                 no price known for your models: the cap in force is the tokens one "
+                          "(ai.daily_tokens); set ai.prices to cap it in USD")
+    if not st["allowed"]:
+        line += "\n  ✗ " + usage.hard_text(st)
+    return line
+
+
 def spend() -> int:
     from arx.ai import usage
     days = (config.read_json(usage._path(), {}) or {}).get("days") or {}
+    cfg = config.load_config()
+    print(_hard_line(cfg))
     if not days:
         print(tr("No queries to the model yet."))
         return 0
-    cfg = config.load_config()
     models: dict[str, dict] = {}
     total, priced = 0.0, True
     for day in sorted(days)[-7:]:
         d = days[day]
         money = f" · {d['usd']:.4f} USD" + ("" if d.get("priced", True) else "+") if d.get("usd") else ""
         print(tr("  {day}  {c} queries · {i} in / {o} out tokens · {r} reused{m}", day=day, c=d.get("calls", 0),
-                 i=d.get("in", 0), o=d.get("out", 0), r=d.get("reused", 0), m=money))
+                 i=usage.number(d.get("in", 0)), o=usage.number(d.get("out", 0)), r=d.get("reused", 0), m=money))
         total += float(d.get("usd") or 0)
         priced = priced and bool(d.get("priced", True))
         for name, m in (d.get("by_model") or {}).items():
@@ -291,12 +314,16 @@ def spend() -> int:
             agg["usd"] += float(m.get("usd") or 0)
     print(tr("  7 days: {usd} USD{plus}", usd=f"{total:.4f}", plus="" if priced else tr(" (at least: a model without "
                                                                                           "a price)")))
+    roles = (days.get(sorted(days)[-1]) or {}).get("by_role") or {}
+    if roles:   # 02-H1: qué papel se come el tope hoy
+        print(tr("  today by role: {v}", v=" · ".join(f"{_role_name(printable(k))} {r.get('calls', 0)}" for k, r in
+                                                       sorted(roles.items(), key=lambda kv: -kv[1].get("calls", 0)))))
     for name, m in sorted(models.items(), key=lambda kv: -kv[1]["usd"]):
         p = usage.price_full(name.split("/", 1)[-1], cfg)
         src = tr("no price: tokens only") if not p else (tr("your price (ai.prices)") if p[3] == "config" else
                                                           tr("price measured on {d}", d=usage.MEASURED_ON))
-        print(tr("    {name}  {c} queries · {i}/{o} tokens · {usd} USD · {src}", name=name, c=m["calls"], i=m["in"],
-                 o=m["out"], usd=f"{m['usd']:.4f}", src=src))
+        print(tr("    {name}  {c} queries · {i}/{o} tokens · {usd} USD · {src}", name=name, c=m["calls"],
+                 i=usage.number(m["in"]), o=usage.number(m["out"]), usd=f"{m['usd']:.4f}", src=src))
     return 0
 
 

@@ -45,6 +45,7 @@ docs/*
 !docs/release-v0.1.0.md
 !docs/release-v0.1.1.md
 !docs/release-v0.1.1.1.md
+!docs/release-v0.1.2.md
 !docs/attack-coverage.md
 !docs/manual.md
 !docs/manual.es.md
@@ -64,3 +65,4 @@ arsenal/
 
 # Plan de desarrollo interno — fuera del Core source-available
 DevelopDocs/
+dist-rebuild/

@@ -6,6 +6,7 @@ un fichero con secretos literales debe ser 0600; «env:NOMBRE» toma el valor de
 puede llegar por la entrada estándar; Telegram no espera 90 s a un mensaje (el chat_id va en las respuestas).
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -30,6 +31,7 @@ ADMIN = {"admin_name": "mperez", "admin_key": KEY}
 class Answers(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.d, "c")
         for target, name, value in ((telegram, "bot_name", self._no_network), (telegram, "detect_chat_id", self._no_network)):

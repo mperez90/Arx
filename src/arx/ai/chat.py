@@ -99,23 +99,23 @@ def asker_of(name: str | None) -> dict | None:
 def answer(text: str, cfg: dict, eng=None, history: list[dict] | None = None, asker: dict | None = None) -> str:
     """La respuesta a una pregunta de quien gobierna Arx, con el estado del servidor y herramientas de solo lectura."""
     from arx import engine
-    from arx.ai import usage
-    eng = eng or engine.Engine(cfg, role="decision", on_usage=lambda *a: usage.record(*a, cfg=cfg))
+    eng = eng or engine.Engine(cfg, role="decision")
     if not eng.providers_in_order():
         raise engine.ProviderError("no provider")
     d = state_facts()
     data = dossier.render(d)
-    messages = list(history or []) + [{"role": "user", "content": redact.scrub(
-        f"<telemetry>\n{data}\n</telemetry>\n\nThe question: {text}")}]
+    fence = redact.nonce()   # verificación final: el bloque lleva un sufijo aleatorio que citan las instrucciones
+    messages = list(history or []) + [{"role": "user", "content": redact.untrusted("telemetry", data, fence)
+                                       + "\n\nThe question: " + redact.scrub(text)}]
     for i in range(CHAT_STEPS):
-        obj, _prov, _how = eng.ask_json(messages, system_prompt(asker), _SCHEMA, name="chat")
+        obj, _prov, _how = eng.ask_json(messages, redact.fenced(system_prompt(asker), fence), _SCHEMA, name="chat")
         if obj.get("next") == "tool" and obj.get("tool") in tools.TOOL_NAMES and i < CHAT_STEPS - 1:
             facts = tools.run(obj["tool"], obj.get("args") or {}, {})
             shown = [d.by_id[fid] for n, v, t in facts if (fid := d.add(n, v, t))]
             messages += [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:4000]},
-                         {"role": "user", "content": redact.scrub(
-                             "<telemetry>\n" + json.dumps({"facts": shown}, ensure_ascii=False)
-                             .replace("</telemetry", "<\\/telemetry") + "\n</telemetry>")}]
+                         {"role": "user", "content": redact.untrusted(
+                             "telemetry", json.dumps({"facts": shown}, ensure_ascii=False), fence)}]
             continue
-        return redact.scrub(str(obj.get("answer") or "").strip())[:3500]
+        # 02-H11 (revisor de seguridad): lo que escribe el modelo, sin caracteres de control (salvo los saltos de línea)
+        return redact.printable_lines(redact.scrub(str(obj.get("answer") or "").strip()))[:3500]
     return ""

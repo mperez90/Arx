@@ -7,6 +7,11 @@ on:
   pull_request:
   workflow_dispatch:   # a mano: construye y verifica los repositorios firmados sin publicar nada (job repos)
 
+# Revisión 0.1.2, 05-A4: el GITHUB_TOKEN de todos los jobs es de solo lectura; se eleva solo donde hace falta (release:
+# contents/attestations; repos: pages). Un job sin `permissions` propio hereda esto, no los permisos del repositorio.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -19,10 +24,14 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Lint (errores reales, no estilo)
-        run: pipx run ruff check src tests scripts/vaccine_tool.py --select F,E9
+      - name: Lint (errores reales, no estilo; ruff fijado por versión y hash, 05-A8 y S-H12)
+        run: |
+          python -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install -q --require-hashes --only-binary :all: -r .github/lint/requirements.txt
+          "$RUNNER_TEMP/lint/bin/ruff" check src tests scripts/vaccine_tool.py packaging/pgp.py packaging/build-pyz.py --select F,E9
       - name: Unit tests
-        run: python -m unittest discover -s tests -v
+        # un TMPDIR propio que se borra al terminar; falla si alguna prueba deja temporales (scripts/run_tests.py)
+        run: python scripts/run_tests.py -v
 
   # Red de Arx (rc11): el Worker de Cloudflare, JavaScript sin dependencias; D1 imitado con node:sqlite. El patrón va
   # entre comillas para que lo expanda node: `node --test <directorio>` no busca dentro en Node 24.
@@ -32,11 +41,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Worker tests (node --test)
-        run: docker run --rm -v "$PWD":/src:ro -w /src node:24-slim node --test 'tools/network-worker/test/*.test.mjs'
+        run: docker run --rm -v "$PWD":/src:ro -w /src "$(scripts/ci-image node)" node --test 'tools/network-worker/test/*.test.mjs'
 
   # W9: la suite y el .rpm en la familia RHEL. La suite como usuario normal (como root se niega: test_000), el .rpm
   # construido, instalado, usado y desinstalado con dnf. SELinux de verdad no hay en un contenedor: eso es el lab RPM
-  # en una VM (lab/rpm-lab.sh).
+  # en una VM (lab/rpm-lab.sh). Con gnupg2 y rpm-sign, las pruebas de install.sh firman y verifican .rpm de verdad
+  # (05-A1). Las imágenes, por digest (scripts/ci-image, 05-A8).
   test-el:
     needs: test
     runs-on: ubuntu-latest
@@ -45,25 +55,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: rockylinux/rockylinux:9
+          - image: rocky9
             py: python3.11
-          - image: almalinux:10
+          - image: alma10
             py: python3
-          - image: fedora:latest
+          - image: fedora
             py: python3
-          - image: amazonlinux:2023
+          - image: al2023
             py: python3.11
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Unit tests and the .rpm on ${{ matrix.image }}
         run: |
-          docker run --rm -v "$PWD":/src:ro -e PY=${{ matrix.py }} ${{ matrix.image }} bash -c '
+          docker run --rm -v "$PWD":/src:ro -e PY=${{ matrix.py }} "$(scripts/ci-image ${{ matrix.image }})" bash -c '
             set -euo pipefail
-            dnf -y -q install "$PY" rpm-build shadow-utils util-linux procps-ng findutils >/dev/null
+            dnf -y -q install --allowerasing "$PY" rpm-build rpm-sign gnupg2 shadow-utils util-linux procps-ng findutils >/dev/null
             useradd -m t
             cp -r /src /home/t/arx && chown -R t /home/t/arx
             echo "▸ suite como usuario normal con $($PY --version)"
-            if ! su t -c "cd /home/t/arx && $PY -m unittest discover -s tests" > /tmp/suite.log 2>&1; then
+            if ! su t -c "cd /home/t/arx && $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
               grep -A30 -E "^(FAIL|ERROR):" /tmp/suite.log | head -400
               tail -25 /tmp/suite.log
               exit 1
@@ -104,31 +114,46 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0       # la historia del llavero publicado (check-retired)
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
+      # S-N3: el servicio quita de la base de rpm, como root, las llaves de retired-keys.txt: solo huellas que se
+      # publicaron alguna vez en packaging/arx-archive-keyring.asc
+      - name: Retired repository keys were once published
+        run: python3 packaging/pgp.py check-retired
+
+      - name: Tag must match __version__ (before anything is built for a release)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v="$(python3 -c "import sys; sys.path.insert(0,'src'); import arx; print(arx.__version__)")"
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != versión v$v"; exit 1; }
+
+      # 05-A7: un único arx.pyz (packaging/build-pyz.py), el que llevan el .deb, el .rpm y la release, con las fechas del
+      # commit (SOURCE_DATE_EPOCH), construidos en el constructor fijado por digest (O-H10): el job reproducible los
+      # reconstruye desde cero en el mismo y tienen que salir idénticos.
+      - name: Build arx.pyz, .deb and .rpm in the pinned builder (reproducible)
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
+          packaging/in-builder.sh sh -c 'python3 packaging/build-pyz.py dist/arx.pyz &&
+            ARX_PYZ=dist/arx.pyz bash packaging/build-deb.sh >/dev/null && ARX_PYZ=dist/arx.pyz bash packaging/build-rpm.sh >/dev/null'
+          ls -l dist
+
       - name: Smoke test — CLI runs
         run: |
-          python -m zipapp src -m "arx.cli:entry" -o arx.pyz
-          python arx.pyz --version
-          python arx.pyz status
-          python arx.pyz license status
-          python arx.pyz service status
-
-      - name: Build .deb
-        run: packaging/build-deb.sh
-
-      - name: Build .rpm (W9; rpmbuild from Ubuntu's rpm package)
-        run: |
-          sudo apt-get install -y -qq rpm >/dev/null
-          packaging/build-rpm.sh
+          python dist/arx.pyz --version
+          python dist/arx.pyz status
+          python dist/arx.pyz license status
+          python dist/arx.pyz service status
 
       - name: Install & verify the .rpm on Rocky 9 (python3.11) and Fedora, without systemd
         run: |
-          for img in rockylinux/rockylinux:9 fedora:latest; do
-            docker run --rm -v "$PWD":/src "$img" bash -c '
+          for img in rocky9 fedora; do
+            docker run --rm -v "$PWD":/src "$(scripts/ci-image $img)" bash -c '
               cd /src && dnf -y -q install dist/arx.noarch.rpm >/dev/null
               arx --version && arx service status && arx status >/dev/null && dnf -y -q remove arx >/dev/null'
           done
@@ -141,17 +166,15 @@ jobs:
 
       - name: Verify on Ubuntu 22.04 (python 3.10) and 24.04, without systemd
         run: |
-          for img in ubuntu:22.04 ubuntu:24.04; do
-            docker run --rm -v "$PWD":/src "$img" bash -c '
+          for img in ubuntu2204 ubuntu2404; do
+            docker run --rm -v "$PWD":/src "$(scripts/ci-image $img)" bash -c '
               apt-get update -qq && apt-get install -y -qq python3 >/dev/null
               cd /src && (dpkg -i dist/arx_all.deb || apt-get install -f -y)
               arx --version && arx service status && arx status'
           done
 
       - name: Checksums
-        run: |
-          cp arx.pyz dist/arx.pyz
-          cd dist && sha256sum arx_all.deb arx.noarch.rpm arx.pyz > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && sha256sum arx_all.deb arx.noarch.rpm arx.pyz > SHA256SUMS && cat SHA256SUMS
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -164,9 +187,12 @@ jobs:
             dist/SHA256SUMS
 
   release:
-    # Solo al empujar un tag vX.Y.Z: publica lo que install.sh descarga y verifica.
+    # Solo al empujar un tag vX.Y.Z: publica lo que install.sh descarga y verifica. 05-A3: después de la suite RHEL, el
+    # lab, la reproducibilidad, el lab de la cadena y los repositorios. Una versión estable publica el .rpm firmado y SHA256SUMS con su
+    # firma (SHA256SUMS.asc, 05-A1), comprobada aquí otra vez contra el llavero publicado; una candidata, sin firma
+    # (la firmó una llave desechable). install.sh va como fichero de la release, con su procedencia.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-package
+    needs: [build-package, test-el, lab, reproducible, chain, repos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -178,10 +204,28 @@ jobs:
         with:
           name: arx-packages
           path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: arx-signed
+          path: signed
       - name: Tag must match __version__
         run: |
           v="$(python3 -c "import sys; sys.path.insert(0,'src'); import arx; print(arx.__version__)")"
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != versión v$v"; exit 1; }
+      - name: Files of the release
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            python3 packaging/pgp.py dearmor packaging/arx-archive-keyring.asc "$RUNNER_TEMP/keyring.gpg"
+            gpgv --keyring "$RUNNER_TEMP/keyring.gpg" signed/SHA256SUMS.asc signed/SHA256SUMS
+            (cd signed && sha256sum -c SHA256SUMS)
+            cmp dist/arx_all.deb signed/arx_all.deb && cmp dist/arx.pyz signed/arx.pyz
+            cp signed/arx.noarch.rpm signed/install.sh signed/SHA256SUMS signed/SHA256SUMS.asc dist/
+          else
+            cp packaging/install.sh dist/
+            (cd dist && sha256sum arx_all.deb arx.noarch.rpm arx.pyz install.sh > SHA256SUMS)
+          fi
+          cat dist/SHA256SUMS
       - name: Build provenance (verify with `gh attestation verify <file> -R mperez90/Arx`)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
@@ -189,6 +233,7 @@ jobs:
             dist/arx_all.deb
             dist/arx.noarch.rpm
             dist/arx.pyz
+            dist/install.sh
             dist/SHA256SUMS
       - name: GitHub Release
         env:
@@ -201,8 +246,10 @@ jobs:
           # las notas escritas de esa versión (docs/release-<tag>.md); si no las hay, las generadas
           notes="--generate-notes"
           [ -f "docs/release-$GITHUB_REF_NAME.md" ] && notes="--notes-file docs/release-$GITHUB_REF_NAME.md"
-          gh release create "$GITHUB_REF_NAME" dist/arx_all.deb dist/arx.noarch.rpm dist/arx.pyz dist/SHA256SUMS \
-            --title "Arx $GITHUB_REF_NAME" $notes $channel
+          sig=""
+          [ -f dist/SHA256SUMS.asc ] && sig="dist/SHA256SUMS.asc"
+          gh release create "$GITHUB_REF_NAME" dist/arx_all.deb dist/arx.noarch.rpm dist/arx.pyz dist/install.sh \
+            dist/SHA256SUMS $sig --title "Arx $GITHUB_REF_NAME" $notes $channel
 
   wazuh:
     # W11: las reglas de Arx (arx export wazuh-rules) en un manager de Wazuh de verdad: cada evento de muestra sale por
@@ -216,7 +263,7 @@ jobs:
         run: |
           PYTHONPATH=src python3 -c "from arx.cli import main; main(['export', 'wazuh-rules'])" > /tmp/arx_rules.xml
           docker run -d --name wazuh -v /tmp/arx_rules.xml:/var/ossec/etc/rules/arx_rules.xml:ro \
-            wazuh/wazuh-manager:4.14.11 >/dev/null
+            "$(scripts/ci-image wazuh)" >/dev/null
           for _ in $(seq 120); do
             docker exec wazuh /var/ossec/bin/wazuh-control status 2>/dev/null | grep -q "wazuh-analysisd is running" && break
             sleep 2
@@ -240,7 +287,7 @@ jobs:
         run: |
           # su base local va en un volumen (sin él, la imagen se niega a arrancar)
           docker run -d --name cs -p 127.0.0.1:8080:8080 -e DISABLE_ONLINE_API=true -v arx-cs-data:/var/lib/crowdsec/data \
-            crowdsecurity/crowdsec:v1.8.3 >/dev/null
+            "$(scripts/ci-image crowdsec)" >/dev/null
           for _ in $(seq 90); do docker exec cs cscli lapi status >/dev/null 2>&1 && break; sleep 2; done
           docker exec cs cscli bouncers add arx-ci -o raw > "$RUNNER_TEMP/bouncer.key"
           docker exec cs cscli machines add arx-ci --password ci-machine-password-123 -f /tmp/arx-ci.yaml --force >/dev/null
@@ -253,21 +300,92 @@ jobs:
         if: failure()
         run: docker logs --tail 80 cs || true
 
-  repos:
-    # W12: los repositorios APT y dnf, firmados con la llave que guarda la CI (secreto ARX_REPO_SIGNING_KEY, sin
-    # contraseña; su huella pública está en packaging/arx-archive-keyring.asc y se comprueba aquí, para que nadie la
-    # cambie en silencio). Con una versión ESTABLE (vX.Y.Z, sin rc/a/b) se publican en GitHub Pages; con una RC o
-    # lanzado a mano (workflow_dispatch) se construyen, se firman con una llave desechable y se verifican: un
-    # artefacto, nada público, y la llave de release nunca firma código sin publicar.
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+  # 05-A7: lo que se publica sale de este commit. Reconstruye arx.pyz, .deb y .rpm desde una copia limpia, en otra
+  # ruta, con otra umask y otra zona horaria, y los compara byte a byte con los de build-package; es puerta de la
+  # release. Si difieren, diffoscope dice dónde.
+  reproducible:
     needs: build-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: arx-packages
+          path: published
+      - name: Rebuild from scratch in the same pinned builder and compare
+        run: packaging/in-builder.sh bash packaging/check-reproducible.sh published
+      - name: Where they differ (diffoscope)
+        if: failure()
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y diffoscope-minimal >/dev/null 2>&1 || true
+          for f in dist-rebuild/*; do [ -f "$f" ] && diffoscope --text - "published/${f##*/}" "$f" | head -n 300; done || true
+
+  # 05-A1/A2/A5: los pasos de repos y release con llaves de usar y tirar (la forma de la ceremonia: la llave heredada y
+  # la nueva con solo su subclave en la «CI»), sin publicar nada, y después install.sh de punta a punta en un contenedor
+  # limpio de cada distribución, con apt, dnf, gpgv, sqv y rpmkeys de verdad: repositorio bueno, con la firma rota, de
+  # otra llave y caducado; release buena, de otra llave, con el .rpm sin firmar y sin gpgv/sqv; un cliente con solo la
+  # llave heredada; purge/remove. En cada push: es lo que se ejecuta de verdad en el servidor de cada usuario.
+  chain:
+    # El lab construye sus propios paquetes con la llave del lab (O-H12): no espera a build-package.
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [debian12, debian13, ubuntu2204, ubuntu2404, rocky9, alma10, fedora, al2023]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Tools
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y apt-utils createrepo-c rpm gnupg >/dev/null
+      - name: Chain lab on ${{ matrix.image }}
+        run: |
+          rpm --version; gpg --version | head -n 1
+          CHAIN_LAB_KEEP="$RUNNER_TEMP/chain-keep" bash lab/chain-lab.sh "$(scripts/ci-image ${{ matrix.image }})"
+      - name: What the lab served (on failure; public keys only)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chain-lab-${{ matrix.image }}
+          path: ${{ runner.temp }}/chain-keep
+
+  repos:
+    # W12: los repositorios APT y dnf, firmados con la llave que guarda la CI (secreto ARX_REPO_SIGNING_KEY del
+    # environment github-pages, con revisor obligatorio: 05-A2). Lo que firma tiene que estar en el llavero publicado
+    # (packaging/arx-archive-keyring.asc) y, si la llave es moderna, la CI solo tiene su subclave: pgp.py ci-signers se
+    # niega si tiene la primaria. Con una versión ESTABLE (vX.Y.Z, sin rc/a/b) se publican en GitHub Pages y se firman
+    # SHA256SUMS y el .rpm de la release (05-A1); con una RC o lanzado a mano (workflow_dispatch) se construyen, se
+    # firman con una llave desechable y se verifican: un artefacto, nada público, y la llave de release nunca firma
+    # código sin publicar.
+    # 05-A3: solo con la suite RHEL, el lab, la reproducibilidad y el lab de la cadena en verde. El lab solo corre en
+    # tags y ramas feat/release: lanzado a mano en otra rama, que se haya saltado no bloquea la comprobación (nunca en
+    # un tag).
+    needs: [build-package, test-el, lab, reproducible, chain]
+    if: >-
+      ${{ !cancelled()
+      && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+      && needs.build-package.result == 'success' && needs.test-el.result == 'success'
+      && needs.reproducible.result == 'success' && needs.chain.result == 'success'
+      && (needs.lab.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pages: write
       id-token: write
+    # O-H9: solo una versión estable usa github-pages (y su revisor); una candidata (rc/a/b) o lanzado a mano, repo-check.
+    # Si esta expresión y el paso «kind» discreparan, sin el secreto del environment no se firma nada: falla cerrado.
     environment:
-      name: ${{ (startsWith(github.ref, 'refs/tags/v') && 'github-pages') || 'repo-check' }}
+      name: >-
+        ${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'rc') && !contains(github.ref_name, 'a')
+        && !contains(github.ref_name, 'b')) && 'github-pages' || 'repo-check' }}
+    # O-H8: un solo despliegue de Pages a la vez, compartido con repo-refresh
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -281,44 +399,73 @@ jobs:
           else echo "publish=false" >> "$GITHUB_OUTPUT"; fi
       - name: Tools
         run: sudo apt-get -qq update && sudo apt-get -qq install -y apt-utils createrepo-c rpm gnupg >/dev/null
-      - name: Signing key from the CI secret, checked against the committed public key (stable release only)
+      - name: Signing key from the CI secret, checked against the published keyring (stable release only)
         if: steps.kind.outputs.publish == 'true'
         env:
           ARX_REPO_SIGNING_KEY: ${{ secrets.ARX_REPO_SIGNING_KEY }}
+          # 05-A2: la subclave de la llave nueva, si va en un secreto aparte (cuando la heredada solo existe en el
+          # secreto de siempre y no se puede volver a leer para juntarlas): DevelopDocs/coord/0.1.2-ceremonia-llave.md
+          ARX_REPO_SIGNING_SUBKEY: ${{ secrets.ARX_REPO_SIGNING_SUBKEY }}
         run: |
           set -euo pipefail
-          [ -n "${ARX_REPO_SIGNING_KEY:-}" ] || { echo "::error::secret ARX_REPO_SIGNING_KEY is not set"; exit 1; }
+          [ -n "${ARX_REPO_SIGNING_KEY:-}${ARX_REPO_SIGNING_SUBKEY:-}" ] || { echo "::error::no signing key secret"; exit 1; }
           export GNUPGHOME="$RUNNER_TEMP/gnupg"; mkdir -m 700 "$GNUPGHOME"
-          printf '%s\n' "$ARX_REPO_SIGNING_KEY" | gpg --batch --import 2>/dev/null
-          have=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ {print $10; exit}')
-          want=$(gpg --batch --with-colons --import-options show-only --import packaging/arx-archive-keyring.asc \
-                 | awk -F: '/^fpr/ {print $10; exit}')
-          [ -n "$have" ] && [ "$have" = "$want" ] || { echo "::error::the secret key is not the committed one"; exit 1; }
+          for k in "${ARX_REPO_SIGNING_KEY:-}" "${ARX_REPO_SIGNING_SUBKEY:-}"; do
+            [ -n "$k" ] && printf '%s\n' "$k" | gpg --batch --import 2>/dev/null
+          done
+          # S-N2/O-N4: «ceremonia antes del tag», forzado: una versión estable no sale con solo la llave heredada
+          python3 packaging/pgp.py check --require-modern packaging/arx-archive-keyring.asc
+          # quién firma: la subclave de la llave moderna (y la heredada durante la transición); se niega si la CI
+          # tiene una primaria moderna o una llave que no es la publicada (05-A2)
+          python3 packaging/pgp.py ci-signers packaging/arx-archive-keyring.asc >> "$GITHUB_ENV"
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
-          echo "ARX_REPO_KEY=$have" >> "$GITHUB_ENV"
+          echo "ARX_REPO_KEYRING=$PWD/packaging/arx-archive-keyring.asc" >> "$GITHUB_ENV"
       - name: Throwaway signing key (check only; the release key never signs unpublished code)
         if: steps.kind.outputs.publish != 'true'
         run: |
           set -euo pipefail
-          export GNUPGHOME="$RUNNER_TEMP/gnupg"; mkdir -m 700 "$GNUPGHOME"
-          gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key "Arx repo CHECK ONLY (throwaway) <ci@invalid>" rsa3072 sign 1d \
-            2>/dev/null
+          # la misma forma que la de verdad (tools/repo-key/repo-key.sh): su primaria se borra, la CI solo tiene la subclave
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          ARX_REPO_KEY_ALGO=rsa3072 tools/repo-key/repo-key.sh throwaway "$GNUPGHOME" "$RUNNER_TEMP/throwaway.asc"
+          python3 packaging/pgp.py ci-signers "$RUNNER_TEMP/throwaway.asc" >> "$GITHUB_ENV"
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
-          echo "ARX_REPO_KEY=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ {print $10; exit}')" \
-            >> "$GITHUB_ENV"
+          echo "ARX_REPO_KEYRING=$RUNNER_TEMP/throwaway.asc" >> "$GITHUB_ENV"
       - name: Build, sign and verify (packaging/build-repos.sh checks its own signatures)
         run: |
           ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
             packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm site
           printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Arx packages</title>' \
-            '<p>Signed APT and dnf repositories of Arx. Instructions: the manual, section 3.</p>' > site/index.html
-          gpg --batch --fingerprint "$ARX_REPO_KEY" | tee site/FINGERPRINT.txt
+            '<p>Signed APT and dnf repositories of Arx. Instructions: the manual, section 3.2.</p>' > site/index.html
+          python3 packaging/pgp.py show site/arx-archive-keyring.asc | tee site/FINGERPRINT.txt
+      - name: The signed .rpm verifies with rpm 4.16 (EL9, the oldest rpm Arx supports)
+        # el rpm del runner (6.x) ve firmas que rpm 4.16 no ve: lo que cuenta es el de los clientes (revisión 0.1.2)
+        run: |
+          docker run --rm -v "$PWD/site":/site:ro "$(scripts/ci-image rocky9)" bash -c 'd=$(mktemp -d) &&
+            rpmkeys --dbpath "$d" --import /site/RPM-GPG-KEY-arx &&
+            rpmkeys --dbpath "$d" --define "_pkgverify_level signature" --checksig /site/rpm/arx.noarch.rpm'
+      - name: Signed files of the release (05-A1)
+        run: |
+          set -euo pipefail
+          mkdir signed
+          cp site/rpm/arx.noarch.rpm signed/arx.noarch.rpm      # el .rpm de la release, firmado como el del repositorio
+          cp dist/arx_all.deb dist/arx.pyz packaging/install.sh signed/
+          packaging/sign-release.sh signed arx_all.deb arx.noarch.rpm arx.pyz install.sh
+      - name: Keep the signed release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arx-signed
+          path: signed
       - name: Keep the result (check only)
         if: steps.kind.outputs.publish != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: arx-repos
           path: site
+      - name: The highest stable tag (S-H7; relaunching an old tag never republishes an older Arx)
+        if: steps.kind.outputs.publish == 'true'
+        run: |
+          highest=$(packaging/latest-stable-tag.sh "https://github.com/${GITHUB_REPOSITORY}.git")
+          [ "$highest" = "$GITHUB_REF_NAME" ] || { echo "::error::$GITHUB_REF_NAME is not the highest stable tag ($highest)"; exit 1; }
       - name: Pages artifact
         if: steps.kind.outputs.publish == 'true'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

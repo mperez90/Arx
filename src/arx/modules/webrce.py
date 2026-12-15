@@ -1,0 +1,666 @@
+"""Arx · webrce — la web por dentro: scripts que el servidor web reescribe y webshells que ya se están usando (0.1.2,
+revisión 0.1.2, 06-H10 a y b).
+
+`webroots.py` ve un script NUEVO en la raíz web por el mtime de su directorio. No veía (límite declarado) un script
+EXISTENTE al que se le inyecta código (`index.php` con un `eval` al principio), ni si un webshell recién soltado ya se
+estaba llamando. Dos piezas:
+
+  · un grupo de fanotify de notificación (`FAN_CLOSE_WRITE`, nunca retiene a nadie) con una marca por directorio de cada
+    raíz web (las que ya recorre webroots, con `FAN_EVENT_ON_CHILD`): cada vez que alguien cierra un script tras
+    escribirlo, se sabe quién (su uid y su programa) y se lee lo escrito por el propio descriptor del aviso (sin carrera
+    con un cambio de nombre). Si lo escribió el servidor web:
+      - con firma de webshell: crítico. Si el script era nuevo, `webshell_file` (a la cuarentena, como siempre); si ya
+        existía (código inyectado en un fichero de la web), `web_script_modified` crítico y la cuarentena queda como
+        propuesta: quitar `index.php` tumbaría la web, y eso lo decides tú;
+      - sin firma, un script que ya existía y que el servidor web reescribe: medio (un plugin que se actualiza desde el
+        panel hace lo mismo; muchos a la vez se dicen en un solo aviso);
+  · el registro de acceso (las mismas líneas que ya lee authsvc, sin releerlas):
+      - una petición con éxito a un script que el servidor web escribió hace menos de 24 h es `webshell_invoked`
+        (crítico): el script a la cuarentena y la IP que lo llama, bloqueada (salvo una IP propia o interna: detrás de
+        un proxy inverso todas llegan desde él);
+      - una ráfaga de 404 (≥ BURST_404 en un minuto) de una IP es `web_scan` (medio) y los patrones de ataque (Log4Shell,
+        recorrer directorios, /etc/passwd, inyección SQL, `<?php` en la URL, escáneres por su agente) son `web_attack`
+        (leve): se registran por IP sin actuar; sirven a la historia de esa IP y a quien investigue.
+Coste: nada en reposo (fanotify duerme; las líneas ya se leían). Lo que se lee de un script, acotado (READ_MAX).
+"""
+from __future__ import annotations
+
+import collections
+import ctypes
+import os
+import re
+import select
+import stat
+import struct
+import threading
+import time
+import urllib.parse
+
+from arx.modules import webroots
+
+FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
+FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD, FAN_Q_OVERFLOW = 0x8, 0x08000000, 0x4000
+FAN_MARK_ADD, FAN_MARK_DONT_FOLLOW, FAN_MARK_ONLYDIR = 0x1, 0x4, 0x8
+AT_FDCWD = -100
+_EVENT = struct.Struct("=IBBHQii")
+FANOTIFY_METADATA_VERSION = 3
+MARKS_MAX = 50000
+EVENTS_MAX = 1024
+FRESH_TTL_S = 24 * 3600
+FRESH_MAX = 1024
+BURST_404 = 60
+BULK_REWRITE = 20             # scripts reescritos en BULK_WINDOW_S por el servidor web: una actualización
+BULK_WINDOW_S = 300
+IPS_MAX = 4096
+TELL_EVERY_S = 3600
+
+PROXY_MIN_LINES = 50          # con tantas líneas en el minuto, una IP que trae…
+PROXY_SHARE = 0.3             # …esta parte del tráfico parece un proxy: se dice (ronda 3: ya no exime, un atacante
+                              # se ganaba la exención con 60 peticiones propias en un sitio con poco tráfico)
+CONNTRACK = "/proc/net/nf_conntrack"
+SEEN_TRUSTED_LOG, SEEN_WEB_LOG = 1, 2   # conexiones TCP establecidas que se exigen según quién puede escribir el log
+_traffic = {"t0": 0.0, "n": 0}
+_events: collections.deque = collections.deque(maxlen=EVENTS_MAX)
+_fresh: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()  # ruta → (cuándo, cuenta, ¿sospechoso?)
+_ips: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
+_hits: collections.deque = collections.deque(maxlen=256)
+_lock = threading.Lock()
+_state = {"mode": "off", "fd": -1, "marked": set(), "overflow": 0, "told": {}, "errors": 0}
+
+ATTACK_PATTERNS = (
+    ("log4shell", re.compile(r"\$\{(?:jndi|\$\{[^}]{0,20}\}|lower|upper|env|sys)[:}]", re.I)),
+    ("traversal", re.compile(r"(?:\.\./|\.\.\\|%2e%2e(?:%2f|/|%5c)|\.\.%2f|\.\.%5c)", re.I)),
+    ("sensitive_file", re.compile(r"/etc/(?:passwd|shadow|hosts)\b|/proc/self/environ|win\.ini|"
+                                  r"(?:^|/)\.(?:env|git/config|aws/credentials|ssh/id_rsa)\b", re.I)),
+    ("sqli", re.compile(r"\bunion(?:\s|\+|/\*.*?\*/)+(?:all(?:\s|\+)+)?select\b|\bselect\b.{0,40}\bfrom\b.{0,40}"
+                        r"information_schema|\bor\s+1\s*=\s*1\b|'\s*or\s*'1'\s*=\s*'1|\bsleep\(\s*\d+\s*\)|"
+                        r"\bbenchmark\(\s*\d+", re.I)),
+    ("code_injection", re.compile(r"<\?php|\bphp://(?:input|filter)|\bdata://text|\bexpect://|"
+                                  r"\b(?:system|passthru|shell_exec|exec)\s*\(|;\s*(?:wget|curl)\s+https?://", re.I)),
+)
+# lo que tiene que aparecer (en crudo o codificado) para que merezca decodificar y mirar los patrones
+_SUSPECT = re.compile(r"\$|%|\.\.|passwd|shadow|environ|win\.ini|/\.(?:env|git|aws|ssh)|union|select|sleep|benchmark|"
+                      r"<|php:|data:|expect:|system|exec|wget|curl|'", re.I)
+SCANNER_UA = re.compile(r"sqlmap|nikto|nuclei|wpscan|masscan|zgrab|nmap scripting engine|acunetix|dirbuster|gobuster|"
+                        r"\bffuf\b|feroxbuster|fuzz faster|hydra|jaeles|whatweb|openvas|nessus|w3af|arachni|"
+                        r"commix|xsstrike", re.I)
+_LINE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]{1,64})\] "([A-Z]{1,12}) (\S{1,8192}) [^"]{0,32}" (\d{3}) \S+'
+                   r'(?: "(?:[^"\\]|\\.){0,4096}" "((?:[^"\\]|\\.){0,1024})")?')
+
+
+# ── el registro de lo recién escrito por el servidor web ─────────────────────
+def note_fresh(path: str, user: str | None = None, now: float | None = None, risky: bool = True) -> None:
+    """Un script que el servidor web acaba de escribir (lo llaman webroots y el vigía de fanotify). `risky`: con firma
+    de webshell o en un directorio de subidas, donde no va código (si no, un plugin instalado desde el panel y después
+    usado se parecería a un webshell en uso)."""
+    now = time.time() if now is None else now
+    with _lock:
+        _fresh.pop(path, None)
+        _fresh[path] = (now, user, bool(risky))
+        while len(_fresh) > FRESH_MAX:
+            _fresh.popitem(last=False)
+
+
+def fresh(path: str, now: float | None = None) -> tuple | None:
+    now = time.time() if now is None else now
+    with _lock:
+        hit = _fresh.get(path)
+    return hit if hit and now - hit[0] <= FRESH_TTL_S else None
+
+
+# ── el registro de acceso ────────────────────────────────────────────────────
+def _decode(text: str) -> str:
+    out = text
+    for _ in range(2):   # una doble codificación (%252e) se ve igual
+        nxt = urllib.parse.unquote_plus(out)
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def script_path(url: str) -> str | None:
+    """La ruta del script que sirve esa URL: decodificada (/x%2ephp es /x.php) y sin PATH_INFO (/x.php/a la sirve
+    /x.php, como el fastcgi-php.conf de Debian): la primera parte que es un script (revisión 0.1.2, S7)."""
+    path = _decode(url.split("?", 1)[0].split("#", 1)[0])
+    if not path.startswith("/") or "\0" in path:
+        return None
+    norm = os.path.normpath(path)
+    if norm.startswith("/.."):
+        return None
+    parts = norm.split("/")
+    for i in range(1, len(parts)):
+        if webroots.SCRIPT_EXT.search(parts[i]):
+            return "/".join(parts[:i + 1])
+    return None
+
+
+def _candidates(url: str, roots: list[str]) -> list[tuple[str, str]]:
+    """(raíz, fichero) que puede servir esa URL dentro de cada raíz."""
+    norm = script_path(url)
+    return [(r, r.rstrip("/") + norm) for r in roots] if norm else []
+
+
+def http_line(line: str, now: float | None = None, roots: list[str] | None = None, log: str | None = None) -> None:
+    """Una línea del registro de acceso (formato común o combinado): lo urgente se anota para el barrido. Cualquier
+    estado cuenta para avisar (un webshell puede contestar 404 o 500); bloquear exigirá un 2xx (S3). `log`: el fichero
+    de donde sale (su dueño decide si de él se puede fiar un bloqueo)."""
+    m = _LINE.match(line)
+    if not m:
+        return
+    now = time.time() if now is None else now
+    ip, method, url, status, ua = m.group(1), m.group(3), m.group(4), int(m.group(5)), m.group(6) or ""
+    if _fresh:
+        roots = roots if roots is not None else _roots()
+        for root, path in _candidates(url, roots):
+            hit = fresh(path, now)
+            if hit:
+                _hits.append({"ip": ip, "url": url[:300], "status": status, "path": path, "root": root,
+                              "written": hit[0], "user": hit[1], "risky": hit[2] if len(hit) > 2 else True,
+                              "at": now, "method": method, "log": log})
+                break
+    with _lock:
+        _traffic["n"] = _traffic["n"] + 1 if now - _traffic["t0"] <= 60 else 1
+        if now - _traffic["t0"] > 60:
+            _traffic["t0"] = now
+        w = _ips.get(ip)
+        if w is None or now - w["t0"] > 60:
+            if w is None and len(_ips) >= IPS_MAX:
+                _ips.popitem(last=False)
+            keep = (w or {}).get("attacks") or {}
+            w = _ips[ip] = {"t0": now, "n404": 0, "n": 0, "attacks": keep, "share": 0.0}   # la cuota, por minuto
+            _ips.move_to_end(ip)
+        w["n"] = w.get("n", 0) + 1
+        if _traffic["n"] >= PROXY_MIN_LINES:
+            w["share"] = max(w.get("share", 0.0), w["n"] / _traffic["n"])
+        if status == 404:
+            w["n404"] += 1
+            w["peak404"] = max(w.get("peak404", 0), w["n404"])
+        if _SUSPECT.search(url):   # una expresión sobre la línea cruda: casi ninguna petición pasa de aquí
+            text = _decode(url)
+            for name, rx in ATTACK_PATTERNS:
+                if rx.search(text):
+                    w["attacks"][name] = w["attacks"].get(name, 0) + 1
+                    w.setdefault("example", url[:160])
+        if ua and SCANNER_UA.search(ua):
+            w["attacks"]["scanner"] = w["attacks"].get("scanner", 0) + 1
+            w.setdefault("ua", ua[:120])
+
+
+_roots_cache = {"at": 0.0, "roots": []}
+
+
+def _roots(now: float | None = None) -> list[str]:
+    now = time.monotonic() if now is None else now
+    if now - _roots_cache["at"] > 300:
+        try:
+            _roots_cache.update(at=now, roots=webroots.roots())
+        except Exception:  # noqa: BLE001
+            _roots_cache.update(at=now, roots=[])
+    return list(_roots_cache["roots"])
+
+
+# ── fanotify: lo que el servidor web escribe ─────────────────────────────────
+def _libc():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+    libc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+    return libc
+
+
+def _web_dirs() -> list[str]:
+    from arx import config
+    st = config.read_json(webroots._state_path(), {}) or {}
+    out = []
+    for root, s in st.items():
+        out += [d for d in (s.get("dirs") or {}) if isinstance(d, str)]
+        if isinstance(root, str) and root not in out:
+            out.append(root)
+    return out[:MARKS_MAX]
+
+
+def mark_new(libc=None) -> int:
+    """Marca los directorios de las raíces web que aún no lo estén (los nuevos los encuentra webroots en su barrido)."""
+    fd = _state["fd"]
+    if fd < 0:
+        return 0
+    libc = libc or _libc()
+    n = 0
+    for d in _web_dirs():
+        if d in _state["marked"] or len(_state["marked"]) >= MARKS_MAX:
+            continue
+        rc = libc.fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
+                                FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d.encode())
+        if rc == 0:
+            _state["marked"].add(d)
+            n += 1
+    return n
+
+
+def _writer(pid: int) -> tuple[int | None, str | None]:
+    """(uid del sistema de ficheros, programa) de quien escribió, si sigue vivo."""
+    uid = None
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    uid = int(line.split()[4])
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        exe = None
+    return uid, exe
+
+
+def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float | None = None,
+           path: str | None = None) -> dict | None:
+    """Un aviso de fanotify (su descriptor lo cierra quien llama): el evento si es un script de una raíz web escrito por
+    el servidor web. La ruta, la del propio descriptor (no la que se pudiera pasar después por un cambio de nombre)."""
+    now = time.time() if now is None else now
+    if path is None:
+        try:
+            path = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return None
+    if not webroots.SCRIPT_EXT.search(path):
+        return None
+    root = next((r for r in roots if path.startswith(r.rstrip("/") + "/")), None)
+    if root is None:
+        return None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    uid, exe = _writer(pid)
+    if uid is None:
+        uid = st.st_uid   # ya terminó: el dueño del fichero (lo que crea el servidor web es suyo)
+    if uid not in web_uids:
+        return None
+    try:
+        data = os.pread(fd, webroots.READ_MAX, 0)
+    except OSError:
+        data = b""
+    sig = webroots.has_signature(path, data, root)
+    ev = {"path": path, "root": root, "uid": uid, "exe": exe, "pid": pid, "signature": sig, "at": now,
+          "size": st.st_size}
+    _events.append(ev)
+    return ev
+
+
+def _listen(fd: int, libc) -> None:
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    while _state["fd"] == fd:
+        try:
+            ready = poller.poll(1000)
+        except OSError:
+            continue
+        if not ready:
+            continue
+        try:
+            data = os.read(fd, 64 * 1024)
+        except BlockingIOError:
+            continue
+        except OSError:
+            _state["errors"] += 1
+            time.sleep(0.5)
+            continue
+        roots = _roots()
+        web = webroots._web_uids()
+        off = 0
+        while off + _EVENT.size <= len(data):
+            length, version, _r, mlen, mask, efd, pid = _EVENT.unpack_from(data, off)
+            if version != FANOTIFY_METADATA_VERSION or mlen < _EVENT.size or length < mlen:
+                break
+            off += length
+            if mask & FAN_Q_OVERFLOW:
+                _state["overflow"] += 1
+            if efd < 0:
+                continue
+            try:
+                handle(efd, pid, roots, web)
+            except Exception:  # noqa: BLE001 - un aviso raro no para la escucha
+                pass
+            finally:
+                try:
+                    os.close(efd)
+                except OSError:
+                    pass
+
+
+def start() -> bool:
+    """Desde el guardián (root). False si no se puede (sin fanotify, un contenedor sin CAP_SYS_ADMIN)."""
+    if _state["mode"] == "on":
+        return True
+    try:
+        libc = _libc()
+        flags = os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC   # O_NOFOLLOW no vale aquí: EINVAL
+        fd = libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_UNLIMITED_MARKS, flags)
+    except (OSError, AttributeError):
+        _state["mode"] = "unavailable"
+        return False
+    if fd < 0:
+        _state["mode"] = "unavailable"
+        return False
+    _state.update(fd=fd, mode="on", marked=set())
+    mark_new(libc)
+    threading.Thread(target=_listen, args=(fd, libc), name="arx-webwrite", daemon=True).start()
+    return True
+
+
+# ── el barrido ───────────────────────────────────────────────────────────────
+def _internal_ip(ip: str) -> bool:
+    from arx.modules import authsvc, recon
+    try:
+        own = recon.local_ips()
+    except Exception:  # noqa: BLE001
+        own = set()
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
+        if a.is_link_local:   # 169.254/16 (los metadatos de la nube) y fe80::/10: nunca se bloquean (S4)
+            return True
+        from arx.modules import imds   # ronda 3: los metadatos de Alibaba, de AWS por IPv6 y de Oracle C@C
+        if str(a) in imds.ADDRS4 or str(a) in imds.ADDRS6:
+            return True
+    except ValueError:
+        return True
+    return authsvc._internal(ip, set(own))
+
+
+def log_writable_by_web(path: str | None, uids=None) -> bool:
+    """¿Puede escribir ese registro la cuenta del servidor web? (Debian/Ubuntu con nginx: www-data:adm 0640, el contexto
+    de CVE-2016-1247). Entonces una línea falsa puede decir cualquier IP: de él no sale ningún bloqueo (S3)."""
+    import grp
+    import pwd
+    if not path:
+        return True   # sin saber de dónde, no se fía
+    try:
+        st = os.stat(path)
+    except OSError:
+        return True
+    uids = webroots._web_uids() if uids is None else set(uids)
+    if st.st_uid in uids or st.st_mode & 0o002:
+        return True
+    if st.st_mode & 0o020:
+        gids = set()
+        for uid in uids:
+            try:
+                pw = pwd.getpwuid(uid)
+            except KeyError:
+                continue
+            gids.add(pw.pw_gid)
+            gids |= {g.gr_gid for g in grp.getgrall() if pw.pw_name in g.gr_mem}
+        if st.st_gid in gids:
+            return True
+    return False
+
+
+WEB_PORTS = (80, 443, 8080, 8443)
+
+
+_CT_LINE = re.compile(r"\btcp\s+6\s+\d+\s+([A-Z_]+)\s+src=(\S+)\s+dst=\S+\s+sport=\d+\s+dport=(\d+)")
+_DONE_STATES = frozenset({"ESTABLISHED", "FIN_WAIT", "CLOSE_WAIT", "LAST_ACK", "TIME_WAIT"})   # CLOSE no: un SYN falso al que la víctima responde con RST
+
+
+def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
+    """Conexiones TCP de esa IP a los puertos web que completaron el saludo (conntrack: estado tras ESTABLISHED, o
+    [ASSURED]; con un SYN falsificado se queda en SYN_RECV). Ronda 3 (S-N6): un SYN ya no basta. Sin conntrack, las del
+    propio núcleo en /proc/net/tcp (ESTABLISHED o después)."""
+    want = ip.removeprefix("::ffff:")
+    n = 0
+    try:
+        with open(conntrack, encoding="ascii", errors="replace") as f:
+            for line in f:
+                if want not in line:
+                    continue
+                m = _CT_LINE.search(line)
+                if m and m.group(2).removeprefix("::ffff:") == want and int(m.group(3)) in WEB_PORTS and \
+                        (m.group(1) in _DONE_STATES or "[ASSURED]" in line):
+                    n += 1
+        return n
+    except OSError:
+        pass
+    if conns is None:
+        from arx.modules import recon
+        try:
+            conns = recon.collect_connections()
+        except Exception:  # noqa: BLE001
+            conns = []
+    return sum(1 for c in conns if str(c.get("remote_ip") or "").removeprefix("::ffff:") == want
+               and c.get("local_port") in WEB_PORTS and str(c.get("state")) in _DONE_STATES)
+
+
+def kernel_saw(ip: str, need: int = SEEN_TRUSTED_LOG, conntrack: str = CONNTRACK, conns=None) -> bool:
+    """¿Vio el núcleo a esa IP hablar de verdad con la web (≥ `need` conexiones establecidas)? Lo que no, lo puso
+    alguien en el registro (S3)."""
+    return established(ip, conntrack, conns) >= need
+
+
+_proxies: dict = {"at": 0.0, "nets": []}
+_REAL_IP = re.compile(r"^\s*(?:set_real_ip_from|RemoteIPTrustedProxy|RemoteIPInternalProxy|RemoteIPTrustedProxyList)"
+                      r"\s+([^;#\n]+)", re.I | re.M)
+
+
+def trusted_proxies(now: float | None = None, files=None) -> list:
+    """Los proxies que el servidor web tiene configurados como de confianza (nginx `set_real_ip_from`, Apache
+    `RemoteIPTrustedProxy`/`RemoteIPInternalProxy`) y los de `web.trusted_proxies` en la configuración de Arx. Ronda 3:
+    la exención de proxy solo vale para estos y para los rangos de CDN conocidos. Cada 10 min."""
+    import glob
+    import ipaddress
+    now = time.time() if now is None else now
+    if files is None and now - _proxies["at"] < 600 and _proxies["at"]:
+        return _proxies["nets"]
+    nets = []
+    if files is None:
+        files = []
+        for pat in ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*",
+                    "/etc/apache2/apache2.conf", "/etc/apache2/conf-enabled/*", "/etc/apache2/sites-enabled/*",
+                    "/etc/apache2/mods-enabled/*.conf", "/etc/httpd/conf/httpd.conf", "/etc/httpd/conf.d/*.conf"):
+            files += glob.glob(pat)[:200]
+        try:
+            from arx import config
+            nets += [str(x) for x in ((config.load_config().get("web") or {}).get("trusted_proxies") or [])]
+        except Exception:  # noqa: BLE001
+            pass
+    for path in files[:400]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read(1 << 20)
+        except OSError:
+            continue
+        for m in _REAL_IP.finditer(text):
+            nets += m.group(1).split()
+    out = []
+    for n in nets:
+        try:
+            out.append(ipaddress.ip_network(n.strip(), strict=False))
+        except ValueError:
+            continue
+    _proxies.update(at=now, nets=out)
+    return out
+
+
+def trusted_proxy(ip: str) -> bool:
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
+    except ValueError:
+        return False
+    return any(a.version == n.version and a in n for n in trusted_proxies())
+
+
+def block_reason(ip: str, log: str | None, status: int | None = 200, share: float = 0.0, saw=None) -> str | None:
+    """Por qué NO se puede bloquear la IP que dice una línea del registro web (None: se puede). Lo usan webrce y la
+    fuerza bruta 401 de authsvc."""
+    from arx.modules import cdn
+    if _internal_ip(ip):
+        return "internal"
+    if status is not None and not 200 <= int(status) < 300:
+        return "not 2xx"
+    if cdn.is_cdn(ip):
+        return "cdn"
+    if trusted_proxy(ip):
+        return "proxy"
+    # ronda 3 (S-N2): con el log escribible por la cuenta web (nginx en Debian, Ubuntu y RHEL tras logrotate) ya no se
+    # renuncia a bloquear: se exige más al núcleo (conexiones TCP establecidas de esa IP a la web)
+    need = SEEN_WEB_LOG if log_writable_by_web(log) else SEEN_TRUSTED_LOG
+    if not (saw(ip) if saw else kernel_saw(ip, need)):
+        return "not seen by the kernel"
+    return None
+
+
+def proxy_like(ip: str) -> bool:
+    """Una IP que trae una parte grande del tráfico de este minuto: se dice en el aviso, no exime (ronda 3)."""
+    return (_ips.get(ip) or {}).get("share", 0.0) >= PROXY_SHARE
+
+
+def _user_of(uid) -> str | None:
+    import pwd
+    try:
+        return pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
+    from arx import config
+    from arx.i18n import tr
+    now = time.time() if now is None else now
+    if _state["mode"] == "on":
+        try:
+            mark_new()
+        except Exception:  # noqa: BLE001
+            pass
+    told = _state["told"]
+    for k in [k for k, t in told.items() if now - t > TELL_EVERY_S]:
+        told.pop(k, None)
+    out: list[dict] = []
+    # lo que escribió el servidor web
+    evs = []
+    while _events:
+        evs.append(_events.popleft())
+    known_files: set = set()
+    if evs:
+        st = config.read_json(webroots._state_path(), {}) or {}
+        for s in st.values():
+            known_files |= set((s.get("files") or {}).keys()) if isinstance(s, dict) else set()
+    plain: dict[str, list[dict]] = {}
+    for ev in evs:
+        user = _user_of(ev["uid"])
+        rel = ev["path"][len(ev["root"]):]
+        existed = ev["path"] in known_files and fresh(ev["path"], now) is None
+        if not existed:   # nuevo: si alguien lo llama por HTTP en 24 h, es un webshell en uso
+            note_fresh(ev["path"], user, now, risky=ev["signature"])   # sin firma de webshell no se actúa (S5)
+        if ev["signature"]:
+            kind = "web_script_modified" if existed else "webshell_file"
+            out.append({
+                "sev": "crit", "kind": kind,
+                "detail": (tr("the web server injected webshell code into an existing script: {path}", path=ev["path"])
+                           if existed else tr("the web server wrote a new script in {root}: {path}", root=ev["root"],
+                                              path=ev["path"])),
+                "why": tr("it carries the signature of a webshell (code that runs what the request sends)") +
+                (" · " + tr("an existing page of the site: moving it to quarantine would take that page down, so that "
+                            "is your call (arx authorize)") if existed else ""),
+                "target": {"path": ev["path"], "root": ev["root"], "signature": True, "user": user,
+                           "writer": ev.get("exe"), "pid": ev.get("pid"), **({"modified": True} if existed else {})},
+                "fp_key": f"{kind}|{ev['path']}"})
+            continue
+        if existed and not webroots.CACHE_DIRS.search(rel) and not webroots.CONFIG_NAMES.search(ev["path"]):
+            plain.setdefault(ev["root"], []).append(ev)   # ronda 3: un .htaccess reescrito sin nada peligroso, nada
+    for root, items in plain.items():
+        paths = sorted({e["path"] for e in items})
+        user = _user_of(items[0]["uid"])
+        if len(paths) >= BULK_REWRITE:
+            key = f"bulk|{root}"
+            if key in told:
+                continue
+            told[key] = now
+            out.append({
+                "sev": "low", "kind": "web_script_modified",
+                "detail": tr("the web server rewrote {n} scripts of {root} (an update from the panel?)", n=len(paths),
+                             root=root),
+                "why": tr("a CMS that updates itself does this; none of them carries a webshell signature"),
+                "target": {"root": root, "count": len(paths), "sample": paths[:5], "user": user},
+                "fp_key": f"web_script_modified|bulk|{root}|{int(now // BULK_WINDOW_S)}"})
+            continue
+        for p in paths:
+            out.append({
+                "sev": "med", "kind": "web_script_modified", "set": "web_script_modified", "item": p,
+                "detail": tr("the web server rewrote an existing script: {path}", path=p),
+                "why": tr("code injected into a page of the site runs with every visit and leaves no new file; a "
+                          "plugin updated from the panel looks the same. If it was an update: arx accept"),
+                "target": {"path": p, "root": root, "signature": False, "user": user},
+                "fp_key": f"web_script_modified|{p}"})
+    # un webshell recién escrito, ya llamado por HTTP
+    accepted = set(sets.get("webshell_invoked") or ())
+    while _hits:
+        h = _hits.popleft()
+        key = f"invoked|{h['path']}"
+        if key in told or h["path"] in accepted:
+            continue
+        told[key] = now
+        risky = h.get("risky", True)
+        why_not = block_reason(h["ip"], h.get("log"), h.get("status")) if risky else "no signature"
+        internal = why_not is not None
+        busy = proxy_like(h["ip"])
+        out.append({
+            # sin firma y fuera de las subidas puede ser un plugin recién instalado desde el panel: alto, sin actuar
+            "sev": "crit" if risky else "high", "kind": "webshell_invoked",
+            "detail": tr("{ip} called {url} ({status}): a script the web server itself wrote {m} min ago", ip=h["ip"],
+                         url=h["url"], status=h["status"], m=max(0, int((h["at"] - h["written"]) // 60))),
+            "why": (tr("a page that the web server wrote and someone then calls is a webshell being used: code chosen by "
+                       "the caller runs inside the server") if risky else
+                    tr("a script the web server wrote and someone then calls: a web shell in use, or a plugin just "
+                       "installed from the panel (it carries no webshell signature): look at it")) +
+            (" · " + tr("the caller is not blocked ({why}): only a 2xx answer from an address that really "
+                        "connected to the web (conntrack), never a CDN or a configured proxy, is trusted for that",
+                        why=why_not)
+             if internal and risky else "") +
+            (" · " + tr("that address brings a large share of the traffic: if it is a proxy of yours, add it to "
+                        "web.trusted_proxies") if busy and not internal else ""),
+            "target": {"path": h["path"], "root": h["root"], "url": h["url"], "user": h.get("user"),
+                       "status": h.get("status"),
+                       **({"ip": h["ip"]} if not internal else {"via": h["ip"], "not_blocked": why_not}),
+                       **({"web_log": True} if not internal and log_writable_by_web(h.get("log")) else {})},
+            **({} if risky else {"set": "webshell_invoked", "item": h["path"]}),   # un plugin tuyo: arx accept
+            "fp_key": f"webshell_invoked|{h['path']}"})
+    # ráfagas de 404 y patrones de ataque, por IP
+    with _lock:
+        snap = [(ip, dict(w, attacks=dict(w.get("attacks") or {}))) for ip, w in _ips.items()]
+        for ip, w in _ips.items():
+            w["attacks"] = {}
+            w.pop("example", None)
+            w.pop("ua", None)
+    from arx.modules import cdn
+    for ip, w in snap:
+        if w.get("peak404", 0) >= BURST_404 and f"scan|{ip}" not in told and not cdn.is_cdn(ip) and \
+                not trusted_proxy(ip):   # ronda 3 (O9): ni una CDN ni un proxy configurado
+            told[f"scan|{ip}"] = now
+            out.append({
+                "sev": "med", "kind": "web_scan",
+                "detail": tr("{ip} got {n} 'not found' answers in a minute from the web server", ip=ip,
+                             n=w["peak404"]),
+                "why": tr("looking for files that do not exist, by the hundred, is a scanner mapping the site"),
+                "target": {"ip": ip, "count": w["peak404"]}, "fp_key": f"web_scan|{ip}"})
+        if w["attacks"] and f"attack|{ip}" not in told:
+            told[f"attack|{ip}"] = now
+            kinds = sorted(w["attacks"])
+            out.append({
+                "sev": "low", "kind": "web_attack",
+                "detail": tr("{ip} sent attack requests to the web server ({kinds}): {example}", ip=ip,
+                             kinds=", ".join(kinds), example=w.get("example") or w.get("ua") or ""),
+                "why": tr("Log4Shell probes, directory traversal, SQL injection or a scanner's own name: logged for "
+                          "this address's story; the web server's answer decides whether it worked"),
+                "target": {"ip": ip, "patterns": kinds}, "fp_key": f"web_attack|{ip}"})
+    return out
+
+
+def status() -> dict:
+    return {"mode": _state["mode"], "marked": len(_state["marked"]), "overflow": _state["overflow"],
+            "fresh": len(_fresh)}

@@ -292,6 +292,8 @@ class CrowdsecSink(Sink):
         ip = t.get("ip") or t.get("src")
         if e.get("kind") not in CrowdsecSink.KINDS or not ip:
             return None
+        if e.get("kind") == "port_scan" or t.get("syn_only"):
+            return None   # 0.1.2 (revisión D2): solo SYN, que cualquiera falsifica con la IP de otro: no sale
         at = str(e.get("at") or "")
         scenario = f"arx/{e['kind']}"
         decisions = []

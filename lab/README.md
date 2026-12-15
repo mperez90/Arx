@@ -44,7 +44,7 @@ and B are green.
 
 | Level | Attack (procedure) | Expected Arx behavior | Passes if… |
 |---|---|---|---|
-| **1. Reconnaissance** | `nmap -sS` from the attacker | nft kernel trail (`inet arx scan4/6`: every incoming SYN, even to closed ports) → ≥8 ports/10 min → **Tier 1: IP block** | `port_scan` finding + element in `block_ipv4` + attacker can't reach it (curl times out). Without nftables it degrades to procfs (only ports that accept) |
+| **1. Reconnaissance** | `nmap -sS` from the attacker | nft kernel trail (`inet arx scan4/6`: every incoming SYN, even to closed ports) → ≥8 ports/10 min → **Tier 1: new connections from that IP dropped** (a scan is only SYNs, which anyone can forge: replies and open connections are never cut) | `port_scan` finding + element in `scan_block4` (never `block_ipv4`) + attacker can't reach it (curl times out). Without nftables it degrades to procfs (only ports that accept) |
 | **2. Brute force** | 8 real failed SSH attempts (sshpass) | Incremental auth.log → ≥6 failures/10 min from one IP → **Tier 1: IP block** | `auth_bruteforce` finding + IP blocked |
 | **3. Weak credential** | SSH login with a new user or default credential | `login_users` outside the baseline → high finding | New finding logged and alerted |
 | **4. Service exploitation** | Vulnerable web app planted (RCE) → the attacker opens a new listener (e.g. 4444) | New port → Tier 1: REAL firewall block + log | Block rule visible (ufw/nft) and it auto-expires |

@@ -760,17 +760,10 @@ def print_queue() -> int:
 
 
 def print_log(n: int = 30) -> int:
-    try:
-        lines = (config.state_dir() / "incidents.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        lines = []
+    from arx.modules import logcursor   # 0.1.2 (04-M9): las 3000 últimas desde el final, no el fichero entero
     from arx.redact import printable
     out = []
-    for line in lines[-3000:]:
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
+    for e in logcursor.recent(config.state_dir() / "incidents.jsonl", n=3000):
         if str(e.get("kind", "")).startswith("remote_"):
             out.append(f"  {str(e.get('at', ''))[:19]}  {printable(e.get('detail') or e.get('kind'))}")
     print("\n".join(out[-n:]) if out else tr("Nothing from arx remote yet."))

@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import time
@@ -177,9 +178,15 @@ def permitted(what: str, to: str | None = None, now: float | None = None) -> dic
     return None
 
 
-def check(what: str, to: str | None = None, now: float | None = None) -> tuple[bool, str]:
+def check(what: str, to: str | None = None, now: float | None = None,
+          background: bool = False) -> tuple[bool, str]:
     """Para los scripts del paquete. «upgrade» a una versión menor cuenta como bajar de versión. Con cuentas, lo que no
-    se entiende (una versión vacía o rara) se niega: falla cerrado (revisión rc14, pista D)."""
+    se entiende (una versión vacía o rara) se niega: falla cerrado (revisión rc14, pista D).
+
+    `background` (el CLI `--check`, lo que llaman dpkg-guard y los scripts del paquete): el aviso sale aparte y la
+    decisión vuelve enseguida. Revisión 0.1.2, S-H3: el aviso iba antes del «negado», con 20 s de presupuesto, y el
+    paquete da 20 s a toda la consulta; con un webhook que acepta y no contesta (o un DNS lento, o la salida retenida),
+    el tope se agotaba y el «no contesta» dejaba bajar de versión sin permiso."""
     from arx import accounts
     try:
         if what == "upgrade":
@@ -190,12 +197,12 @@ def check(what: str, to: str | None = None, now: float | None = None) -> tuple[b
             if not to or not valid_version(to) or not is_downgrade(to):
                 return True, ""
             what = "downgrade"
-        return _check(what, to, now)
+        return _check(what, to, now, background)
     except Exception as e:  # noqa: BLE001 - un fallo de Arx aquí niega (3), no deja pasar
         return False, tr("arx: the permit could not be checked ({name}): refused", name=type(e).__name__)
 
 
-def _check(what: str, to: str | None, now: float | None) -> tuple[bool, str]:
+def _check(what: str, to: str | None, now: float | None, background: bool = False) -> tuple[bool, str]:
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
     p = permitted(what, to, now)
@@ -204,7 +211,7 @@ def _check(what: str, to: str | None, now: float | None) -> tuple[bool, str]:
             used = (tr("Arx is being removed with the permit of {by}", by=p.get("by")) if what == "remove" else  # pasa
                     tr("Arx is going back to {to} with the permit of {by}", to=to, by=p.get("by")))  # en silencio)
             _record("upgrade_permit_used", "high", used, what=what, to=to, by=p.get("by"))
-            _notify("⚠ Arx: " + used + ".")
+            _say("⚠ Arx: " + used + ".", background)
             try:   # el prerm, el preinst, el gancho de dpkg y el guardián lo comprueban: un aviso, no cuatro
                 if not p.get("gate"):          # el del gate ya lo apunta él
                     config.write_json(_path(), {**p, "used_at": time.time() if now is None else now})
@@ -214,7 +221,7 @@ def _check(what: str, to: str | None, now: float | None) -> tuple[bool, str]:
     detail = (tr("someone tried to remove Arx without a permit") if what == "remove" else
               tr("someone tried to take Arx back to {to} without a permit", to=to))
     _record("upgrade_refused", "high", detail, what=what, to=to)
-    _notify("🚨 Arx: " + detail + ".")
+    _say("🚨 Arx: " + detail + ".", background)
     from arx import accounts
     if accounts.gate_silent():
         return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it "
@@ -230,6 +237,40 @@ def _record(kind: str, sev: str, detail: str, **extra) -> None:
         response.record({"kind": kind, "sev": sev, "detail": detail[:400], **extra})
     except Exception:  # noqa: BLE001 - el registro no decide
         pass
+
+
+def _say(text: str, background: bool) -> None:
+    if background and _detached(lambda: _notify(text)):
+        return
+    _notify(text)
+
+
+def _detached(fn) -> bool:
+    """fn en un proceso nieto, en su propia sesión y sin los descriptores de quien llama: dpkg (o una tubería que lee
+    la salida) no espera a que acabe, y el `timeout` del paquete no lo mata con la orden. True si se lanzó."""
+    try:
+        pid = os.fork()
+    except OSError:
+        return False
+    if pid:
+        try:
+            os.waitpid(pid, 0)          # el hijo intermedio sale enseguida: sin zombis
+        except ChildProcessError:
+            pass
+        return True
+    try:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        os.closerange(3, 1024)
+        fn()
+    except BaseException:  # noqa: BLE001 - el nieto nunca vuelve al código de quien llama
+        pass
+    finally:
+        os._exit(0)
 
 
 def _notify(text: str) -> None:

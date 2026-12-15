@@ -93,7 +93,9 @@ def _clean(text: str) -> str:
 
 def classify(exc: BaseException) -> tuple[str, int | None, str]:
     """(clase, código HTTP o None, texto corto sin secretos) de lo que lanzó la llamada al proveedor. La clase «format»
-    es una respuesta que no se entendió, no un proveedor que no contesta."""
+    es una respuesta que no se entendió, no un proveedor que no contesta; «config», un `local_url` que Arx no usa."""
+    if type(exc).__name__ == "LocalURLRefused":
+        return "config", None, _clean(str(exc))
     if isinstance(exc, urllib.error.HTTPError):
         code = int(getattr(exc, "code", 0) or 0)
         body = _body(exc)
@@ -188,7 +190,7 @@ def provider_state(prov: str, data: dict | None = None) -> dict | None:
 
 def _counts(st: dict) -> bool:
     """¿Este fallo ya cuenta como proveedor caído? El saldo y la clave, a la primera; lo transitorio, repetido."""
-    return st["failing"] and (st["class"] in ("billing", "key", "format") or st["fails"] >= TRANSIENT_FAILS)
+    return st["failing"] and (st["class"] in ("billing", "key", "format", "config") or st["fails"] >= TRANSIENT_FAILS)
 
 
 def failing(cfg: dict | None) -> list[tuple[str, dict]]:
@@ -226,14 +228,24 @@ def class_text(cls: str | None) -> str:
     return {"billing": tr("account suspended or out of balance"), "key": tr("the key was rejected"),
             "rate": tr("rate limited by the provider"), "server": tr("the provider is failing"),
             "network": tr("could not be reached"), "http": tr("unexpected answer"),
-            "format": tr("rejects every request (model name or parameters)")}.get(cls or "", tr("failed"))
+            "format": tr("rejects every request (model name or parameters)"),
+            "config": tr("its local_url is not used (plain http to another machine)")}.get(cls or "", tr("failed"))
+
+
+def _cut(text: str, n: int) -> str:
+    """Corta en un límite de palabra, con «…» (tercera ronda, O-E: «…use https o)»)."""
+    text = str(text or "")
+    if len(text) <= n:
+        return text
+    head = text[:n + 1].rsplit(" ", 1)[0] if " " in text[:n + 1] else text[:n]
+    return head.rstrip(" ,;:.") + "…"
 
 
 def describe(prov: str, st: dict) -> str:
     """Una línea: «kimi: cuenta suspendida o sin saldo desde el 12-12 16:34 UTC (HTTP 429: …) · última buena: …»."""
     since = _iso(float(st["since"])) if st.get("since") else "?"
-    code = tr(" (HTTP {code}: {msg})", code=st["code"], msg=(st.get("detail") or "")[:90]) if st.get("code") \
-        else (tr(" ({msg})", msg=(st.get("detail") or "")[:90]) if st.get("detail") else "")
+    code = tr(" (HTTP {code}: {msg})", code=st["code"], msg=_cut(st.get("detail"), 90)) if st.get("code") \
+        else (tr(" ({msg})", msg=_cut(st.get("detail"), 90)) if st.get("detail") else "")
     good = _iso(float(st["last_ok"])) if st.get("last_ok") else tr("never")
     return tr("{prov}: {what} since {since} UTC{code} · last good answer: {good}", prov=prov,
               what=class_text(st.get("class")), since=since[:16].replace("T", " "), code=code,
@@ -251,5 +263,8 @@ def fix_for(prov: str, st: dict) -> str:
     if cls == "format":
         return tr("check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} "
                   "--model <model>", prov=prov)
+    if cls == "config":
+        return tr("serve the local model over https or on this server; or, knowing the risk:  arx config set "
+                  "ai.local_insecure_http true")
     return tr("check the network from this host and the provider status page; then:  arx ai key test {prov}",
               prov=prov)

@@ -312,9 +312,11 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
         touched = touched or changed
         if service == "http":   # B1: la capa 7 del freno de inundaciones cuenta las mismas líneas, sin releerlas
             from arx.modules import flood
+            from arx.modules import webrce   # 0.1.2 · cobertura-red (06-H10): webshells en uso, 404, ataques
             for _path, line in lines:
                 flood.http_line(line, now)
-        for _path, line in lines:
+                webrce.http_line(line, now, log=_path)
+        for log_path, line in lines:
             port = None
             if service == "pg":
                 ev = _pg_event(pg, line, now, injected)
@@ -350,6 +352,8 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 continue
             key = f"{service}|{ip}"
             e = win.setdefault(key, {"start": now, "t": now, "fails": 0, "users": {}})
+            if service == "http":
+                e["log"] = log_path
             e["t"], e["fails"] = now, e["fails"] + 1
             if len(e["users"]) < 50 or user in e["users"]:
                 e["users"][user] = e["users"].get(user, 0) + 1
@@ -361,14 +365,23 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 top = max(e["users"], key=e["users"].get)
                 # PostgreSQL: lo que se bloquea lo confirma el núcleo (una conexión de esa IP y ese puerto), no el log
                 unverified = service == "pg" and not any(tcp_peer_seen(ip, p) for p in reversed(e.get("ports") or []))
+                not_blocked = None
+                web_log = False
+                if service == "http":   # 0.1.2 · cobertura-red (S3): el registro web, con las mismas condiciones
+                    from arx.modules import webrce
+                    not_blocked = webrce.block_reason(ip, e.get("log"), status=None)
+                    unverified = unverified or not_blocked is not None
+                    web_log = webrce.log_writable_by_web(e.get("log"))
                 fired.append({
                     "sev": "high", "kind": "auth_bruteforce",
                     "detail": tr("{fails} failed logins to {service} from {ip} (most tried user: {user})",
                                  fails=e["fails"], service=service.upper(), ip=ip, user=top),
                     "why": tr("brute force against {service}: nobody legitimate fails this often from one place",
                               service=service.upper()),
-                    "target": {"ip": ip, "user": top, "service": service,
-                               **({"unverified": True} if unverified else {})},
+                    "target": {"ip": ip, "user": top, "service": service, "fails": e["fails"],   # 02-H3
+                               **({"unverified": True} if unverified else {}),
+                               **({"not_blocked": not_blocked} if not_blocked else {}),
+                               **({"web_log": True} if service == "http" and web_log else {})},
                     "fp_key": f"auth_bruteforce|{service}|{ip}"})
     for inj in injected:
         fired.append({
@@ -380,12 +393,12 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
             "target": {"service": "pg", "pid": inj["pid"], "claimed": inj["ips"]},
             "fp_key": f"log_injection|pg|{inj['pid']}|{'|'.join(inj['ips'])}"})
     if pg_changed:
-        config.write_json(_pg_state_path(), pg)
+        config.write_json(_pg_state_path(), pg, soft=True)
     if touched:
-        config.write_json(_cursor_path(), cursors)
-        config.write_json(_window_path(), win)
+        config.write_json(_cursor_path(), cursors, soft=True)
+        config.write_json(_window_path(), win, soft=True)
     if origins_changed:
-        config.write_json(_origins_path(), origins)
+        config.write_json(_origins_path(), origins, soft=True)
     return fired
 
 
@@ -414,7 +427,7 @@ def _success(service: str, ip: str, user: str, origins: dict, win: dict, now: fl
                 "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                              user=user, service=service.upper(), ip=ip, n=failed),
                 "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
-                "target": {"ip": ip, "user": user, "service": service, "origin": net},
+                "target": {"ip": ip, "user": user, "service": service, "origin": net, "fails": failed},
                 "fp_key": f"credential_guessed|{service}|{user}|{ip}"}, changed
     if net in seen or item in known:
         return None, changed
