@@ -1694,66 +1694,19 @@ def _revert_argv(revert) -> list[str] | None:
         if isinstance(port, int) and 0 < port < 65536 and proto in ("tcp", "udp"):
             return ["ufw", "delete", "deny", f"{port}/{proto}"]
         return None
-    if isinstance(revert, dict) and revert.get("tool") == "nft":
-        port, proto = revert.get("port"), revert.get("proto")
-        if isinstance(port, int) and 0 < port < 65536 and proto in ("tcp", "udp"):
-            return ["nft", "delete", "element", "inet", "arx", f"block_{proto}",
-                    f"{{ {port} }}"]
-        return None
-    if isinstance(revert, dict) and revert.get("tool") == "nft_ip":
+    if isinstance(revert, dict) and revert.get("tool") in _NFT_ELEMENT:
+        # 03-H13: el mismo elemento que se puso, de la misma función estricta (sin texto libre ni zona IPv6)
         try:
-            fam = ipaddress.ip_address(str(revert.get("ip", ""))).version
+            name, element = _element_of(revert)
         except ValueError:
             return None
-        return ["nft", "delete", "element", "inet", "arx", f"block_ipv{fam}",
-                f"{{ {revert['ip']} }}"]
-    if isinstance(revert, dict) and revert.get("tool") == "nft_scan":   # 03-H2: solo conexiones nuevas
-        try:
-            addr = ipaddress.ip_address(str(revert.get("ip", "")))
-        except ValueError:
-            return None
-        return ["nft", "delete", "element", "inet", "arx", f"scan_block{addr.version}", f"{{ {addr} }}"]
-    if isinstance(revert, dict) and revert.get("tool") == "nft_net":
-        try:
-            net = _net_of(revert)
-        except ValueError:
-            return None
-        return ["nft", "delete", "element", "inet", "arx", f"block_net{net.version}", f"{{ {net} }}"]
+        return ["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"]
     if isinstance(revert, dict) and revert.get("tool") == "ufw_ip":
         try:
-            ipaddress.ip_address(str(revert.get("ip", "")))
+            ip = _ip_of(revert)
         except ValueError:
             return None
-        return ["ufw", "delete", "deny", "from", str(revert["ip"])]
-    if isinstance(revert, dict) and revert.get("tool") == "nft_c2":
-        port = revert.get("port")
-        try:
-            fam = ipaddress.ip_address(str(revert.get("ip", ""))).version
-        except ValueError:
-            return None
-        if not (isinstance(port, int) and 0 < port < 65536):
-            return None
-        return ["nft", "delete", "element", "inet", "arx", f"c2_out{fam}",
-                f"{{ {revert['ip']} . {port} }}"]
-    if isinstance(revert, dict) and revert.get("tool") == "nft_ctr_iso":
-        try:
-            fam = ipaddress.ip_address(str(revert.get("ip", ""))).version
-        except ValueError:
-            return None
-        return ["nft", "delete", "element", "inet", "arx", f"ctr_iso{fam}", f"{{ {revert['ip']} }}"]
-    if isinstance(revert, dict) and revert.get("tool") == "nft_tarpit":
-        try:
-            fam = ipaddress.ip_address(str(revert.get("ip", ""))).version
-        except ValueError:
-            return None
-        return ["nft", "delete", "element", "inet", "arx", f"tarpit{fam}",
-                f"{{ {revert['ip']} }}"]
-    if isinstance(revert, dict) and revert.get("tool") == "nft_flood" and revert.get("set") in ("flood_r", "flood_c"):
-        try:
-            fam = ipaddress.ip_address(str(revert.get("ip", ""))).version
-        except ValueError:
-            return None
-        return ["nft", "delete", "element", "inet", "arx", f"{revert['set']}{fam}", f"{{ {revert['ip']} }}"]
+        return ["ufw", "delete", "deny", "from", str(ip)]
     if isinstance(revert, dict) and revert.get("tool") == "nft_exfil":
         h = revert.get("handle")
         return ["nft", "delete", "rule", "inet", "arx", "exfil", "handle", str(h)] \
@@ -2250,7 +2203,7 @@ def upgrade_blocks(now=None) -> dict:
     if changed and _is_linux_root() and _nft_available() and _nft_setup():
         for b in changed:
             try:
-                name, element = _NFT_ELEMENT[b["revert"]["tool"]](b["revert"])
+                name, element = _element_of(b["revert"])
             except (KeyError, ValueError):
                 continue
             _nft_put(name, element, None)
@@ -5462,8 +5415,20 @@ def ensure_nft_tracking() -> bool:
 
 
 def _ip_of(r: dict):
-    """La IP de una reversión, validada y canónica (revisión S11: lo que va a `nft -f` nunca es texto libre)."""
-    return ipaddress.ip_address(str(r.get("ip")))
+    """La IP de una reversión, validada y canónica (revisión S11: lo que va a `nft -f` nunca es texto libre).
+
+    Revisión 0.1.2, 03-H13: sin ámbito. Desde Python 3.9 `ipaddress` acepta una zona IPv6 con cualquier texto
+    (`fe80::1%x; flush ruleset` es una dirección válida y `str()` la devuelve tal cual), y nft acepta `;` entre órdenes:
+    un registro editado metía una orden en `nft -f` o en los argumentos de `nft delete`. Un elemento de un set de nft
+    nunca lleva zona, así que se rechaza; y solo un texto (no un entero que `ipaddress` convertiría)."""
+    return _strict_ip(r.get("ip"))
+
+
+def _strict_ip(raw):
+    """Una IP para nft: un texto, sin zona IPv6 (03-H13). ValueError si no."""
+    if not isinstance(raw, str) or "%" in raw:
+        raise ValueError("ip")
+    return ipaddress.ip_address(raw)
 
 
 def _port_of(r: dict) -> int:
@@ -5489,9 +5454,21 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
                 "nft_scan": lambda r: (f"scan_block{_ip_of(r).version}", str(_ip_of(r)))}
 
 
+def _element_of(r) -> tuple[str, str]:
+    """03-H13: (set, elemento) de una reversión de nft, de la ÚNICA función que lo valida: la usan la reversión
+    (`_revert_argv`), la reposición, la renovación y el levantamiento. ValueError si algo no encaja."""
+    fn = _NFT_ELEMENT.get(r.get("tool")) if isinstance(r, dict) else None
+    if fn is None:
+        raise ValueError("tool")
+    return fn(r)
+
+
 def _net_of(r: dict):
-    """La red de un bloqueo de red, validada (prefijo exacto, /16 a /32 en IPv4, /32 a /128 en IPv6)."""
-    net = ipaddress.ip_network(str(r.get("net") or ""), strict=True)
+    """La red de un bloqueo de red, validada (prefijo exacto, /16 a /32 en IPv4, /32 a /128 en IPv6; sin zona: 03-H13)."""
+    raw = r.get("net")
+    if not isinstance(raw, str) or "%" in raw:
+        raise ValueError("net")
+    net = ipaddress.ip_network(raw, strict=True)
     if net.prefixlen < (16 if net.version == 4 else 32):
         raise ValueError("network too wide")
     return net
@@ -5646,7 +5623,7 @@ def renew_native(now=None) -> int:
             if not due(b):
                 continue
             try:
-                name, element = _NFT_ELEMENT[b["revert"]["tool"]](b["revert"])
+                name, element = _element_of(b["revert"])
             except (KeyError, ValueError):
                 continue
             key = f"{name} {element}"
@@ -5825,7 +5802,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
     missing, restored = 0, 0
     for b, exp in active:
         try:
-            name, element = _NFT_ELEMENT[b["revert"]["tool"]](b["revert"])
+            name, element = _element_of(b["revert"])
         except ValueError:
             continue
         if _nft_has(name, element):
@@ -6400,9 +6377,9 @@ def _valid_allow(items) -> list:
     for item in items if isinstance(items, list) else []:
         try:
             proto, ip, port = item
-            ipaddress.ip_address(str(ip))
-            if proto in ("tcp", "udp") and isinstance(port, int) and 0 < port < 65536:
-                out.append((proto, str(ip), port))
+            ip = str(_strict_ip(ip))   # 03-H13: sin zona IPv6 (va a nft y a una línea ExecStartPre), canónica
+            if proto in ("tcp", "udp") and isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536:
+                out.append((proto, ip, port))
         except (TypeError, ValueError):
             continue
     return out

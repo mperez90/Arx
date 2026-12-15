@@ -123,5 +123,69 @@ class AlreadyBlockedIsNotARepeat(Isolated):
         self.assertEqual(len(response.recent_actions(now)), 1)
 
 
+class StrictElements(Isolated):
+    """03-H13: lo que va a `nft` sale de UNA función estricta (`_element_of`) que comparten la reversión, la reposición
+    y la renovación. `ipaddress` acepta desde Python 3.9 el ámbito IPv6 con cualquier texto (`fe80::1%x; flush ruleset`
+    es una dirección válida y `str()` lo conserva), y nft acepta `;` entre órdenes: un registro editado bastaba para
+    meter una orden en `nft -f` o en los argumentos de `nft delete`."""
+
+    EVIL = ("fe80::1%x; flush ruleset", "fe80::1%x } ; flush ruleset ; add element inet arx b { ::1",
+            "2001:db8::1%eth0")
+
+    def test_a_scope_id_is_never_an_element(self):
+        for ip in self.EVIL:
+            for tool in ("nft_ip", "nft_scan", "nft_tarpit", "nft_ctr_iso"):
+                with self.assertRaises(ValueError, msg=(tool, ip)):
+                    response._element_of({"tool": tool, "ip": ip})
+                self.assertIsNone(response._revert_argv({"tool": tool, "ip": ip}), (tool, ip))
+            with self.assertRaises(ValueError):
+                response._element_of({"tool": "nft_c2", "ip": ip, "port": 443})
+            self.assertIsNone(response._revert_argv({"tool": "nft_c2", "ip": ip, "port": 443}))
+            self.assertIsNone(response._revert_argv({"tool": "ufw_ip", "ip": ip}))
+        for net in ("fe80::%x;flush ruleset/64", "2001:db8::%a/64"):
+            with self.assertRaises(ValueError):
+                response._element_of({"tool": "nft_net", "net": net})
+            self.assertIsNone(response._revert_argv({"tool": "nft_net", "net": net}))
+
+    def test_the_exceptions_of_a_confinement_are_strict_too(self):
+        got = response._valid_allow([["tcp", self.EVIL[0], 443], ["udp", "2001:0db8::0001", 53], ["tcp", "10.0.0.1", True],
+                                     ["tcp", "10.0.0.1", 389]])
+        self.assertEqual(got, [("udp", "2001:db8::1", 53), ("tcp", "10.0.0.1", 389)])
+
+    def test_ports_protocols_and_sets_are_strict(self):
+        for rv in ({"tool": "nft", "port": True, "proto": "tcp"}, {"tool": "nft", "port": "22", "proto": "tcp"},
+                   {"tool": "nft", "port": 22, "proto": "tcp;"}, {"tool": "nft_c2", "ip": "198.51.100.9", "port": 0},
+                   {"tool": "nft_flood", "ip": "198.51.100.9", "set": "flood_r; flush ruleset"},
+                   {"tool": "nft_ip", "ip": 3325256713}, {"tool": "nft_ip", "ip": " 198.51.100.9"}):
+            with self.assertRaises(ValueError, msg=rv):
+                response._element_of(rv)
+            self.assertIsNone(response._revert_argv(rv), rv)
+
+    def test_the_revert_and_the_element_are_the_same_function(self):
+        for rv in ({"tool": "nft", "port": 8080, "proto": "udp"}, {"tool": "nft_ip", "ip": "2001:0db8:0000::0001"},
+                   {"tool": "nft_scan", "ip": "198.51.100.9"}, {"tool": "nft_c2", "ip": "198.51.100.9", "port": 4444},
+                   {"tool": "nft_tarpit", "ip": "198.51.100.9"}, {"tool": "nft_ctr_iso", "ip": "10.1.2.3"},
+                   {"tool": "nft_flood", "ip": "198.51.100.9", "set": "flood_c"},
+                   {"tool": "nft_net", "net": "77.239.124.0/24"}):
+            name, element = response._element_of(rv)
+            self.assertEqual(response._revert_argv(rv), ["nft", "delete", "element", "inet", "arx", name,
+                                                         f"{{ {element} }}"], rv)
+        self.assertEqual(response._element_of({"tool": "nft_ip", "ip": "2001:0db8:0000::0001"}),
+                         ("block_ipv6", "2001:db8::1"))   # canónica
+
+    def test_a_tampered_record_never_reaches_nft(self):
+        now = datetime.now(timezone.utc)
+        bad = {"tool": "nft_c2", "ip": self.EVIL[0], "port": 443}
+        response._save_blocks([{"fp": "c", "decision": "pending", "expires_at": None, "revert": bad,
+                                "applied_at": response._iso(now)},
+                               {"fp": "i", "expires_at": response._iso(now + timedelta(minutes=30)),
+                                "revert": {"tool": "nft_ip", "ip": self.EVIL[1]}, "applied_at": response._iso(now)}])
+        response.renew_native(now)
+        response.restore_kernel_blocks(now)
+        response.unblock("c", now=now)
+        sent = [" ".join(c) for c in self.calls if c and c[0] == "nft"] + self.scripts
+        self.assertFalse([x for x in sent if "flush" in x or "%" in x], sent)
+
+
 if __name__ == "__main__":
     unittest.main()
