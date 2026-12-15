@@ -733,6 +733,11 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     out += more
     found = found + more
     _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
+    # revisión, punto 8: una orden que llega y una shell al momento, aunque el ritmo sea normal
+    more, learn = _quiet(lambda: flowwatch.command_findings(learning, sets.get(flowwatch.CMD_SET) or (), now),
+                         ([], []))
+    out += more
+    _quiet(lambda: _learn(flowwatch.CMD_SET, learn), None)
     for f in found:
         _quiet(lambda f=f: beacon.consider(f), False)   # idea C: a la red, si participa y lo merece
     # H6 · túneles DNS y DNS sobre HTTPS

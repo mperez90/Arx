@@ -20,8 +20,10 @@ FLOWS_MAX flujos, BEATS_MAX minutos cada uno.
 """
 from __future__ import annotations
 
+import collections
 import ipaddress
 import os
+import re
 import socket
 import struct
 import threading
@@ -105,9 +107,14 @@ def _addr(family: int, raw: bytes) -> str:
 
 def parse_tcp_info(info: bytes) -> dict:
     """Lo que se usa de struct tcp_info (linux/tcp.h, que solo crece por el final)."""
-    out = {"last_data_sent": None, "data_segs_out": None, "bytes_acked": None, "bytes_received": None}
+    out = {"last_data_sent": None, "last_data_recv": None, "data_segs_out": None, "bytes_acked": None,
+           "bytes_received": None, "data_segs_in": None}
     if len(info) >= 48:
         out["last_data_sent"] = struct.unpack_from("=I", info, 44)[0]
+    if len(info) >= 56:
+        out["last_data_recv"] = struct.unpack_from("=I", info, 52)[0]
+    if len(info) >= 156:
+        out["data_segs_in"] = struct.unpack_from("=I", info, 152)[0]
     if len(info) >= 136:
         out["bytes_acked"], out["bytes_received"] = struct.unpack_from("=QQ", info, 120)
     if len(info) >= 160:
@@ -609,3 +616,168 @@ def sample(now: float | None = None) -> int:
 def status() -> dict:
     with _lock:
         return {"flows": len(_flows), "samples": _state["samples"], "errors": _state["errors"]}
+
+
+# ── Punto 8 de la revisión: la orden y su llegada ─────────────────────────────
+# Un implante con intervalos normales (ni ritmo ni persistencia que lo delaten: se conecta cuando quiere, por HTTPS) se
+# delata por lo que hace con lo que recibe: le llega una orden y, al momento, un descendiente del dueño del socket
+# ejecuta una shell o un intérprete. Del exec (el conector de procesos) a su llegada: los antecesores del proceso nuevo,
+# sus sockets de salida y, de cada uno, cuánto hace que recibió datos (tcpi_last_data_recv). Lo recibido hace menos de
+# CMD_RECV_MS es una orden que llegó. Una vez no es nada (pip descarga y
+# ejecuta setup.py); CMD_MIN veces hacia el mismo destino, y además una IP que nadie resolvió, una conexión que dura o un
+# destino nuevo para esa cuenta: un C2 que recibe órdenes. Un agente de gestión (salt, SSM) hace lo mismo: se aprende.
+CMD_RECV_MS, CMD_CHECKS_PER_S, CMD_MIN, CMD_KEYS_MAX = 2000, 10, 2, 512
+CMD_ANCESTORS, CMD_FDS_MAX, CMD_KEEP_S, CMD_NEW_S = 4, 1024, 24 * 3600, 24 * 3600
+CMD_SET = "c2_command"
+_CMD_RE = re.compile(r"^(?:(?:ba|da|z|k|a|tc|c|fi|mk|ya|po)?sh|busybox|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|"
+                     r"php[0-9.]*(?:-cli|-cgi)?|node|nodejs|lua[0-9.]*|luajit|pwsh|tclsh[0-9.]*|socat|nc|ncat)$")
+_cmd: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()
+_cmd_budget = {"t": 0.0, "n": 0}
+_cmd_socks = {"at": -1e9, "socks": None}
+
+
+def _ppid(pid: int, proc: str) -> int | None:
+    try:
+        with open(f"{proc}/{pid}/stat", "rb") as f:
+            raw = f.read(1024).decode("ascii", "replace")
+        return int(raw.rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _socket_inodes(pid: int, proc: str) -> list[int]:
+    out = []
+    try:
+        fds = os.listdir(f"{proc}/{pid}/fd")
+    except OSError:
+        return out
+    for fd in fds[:CMD_FDS_MAX]:
+        try:
+            link = os.readlink(f"{proc}/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if link.startswith("socket:["):
+            try:
+                out.append(int(link[8:-1]))
+            except ValueError:
+                continue
+    return out
+
+
+def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=None) -> dict | None:
+    """Del hilo de exec: si `pid` es una shell o un intérprete y a un antecesor suyo acaba de llegarle algo por un socket
+    de salida, se anota (sin juzgar: lo juzga el barrido). Acotado por segundo."""
+    from arx.modules import selfnet
+    try:
+        base = os.path.basename(os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)"))
+    except OSError:
+        return None
+    if not _CMD_RE.match(base):
+        return None
+    mono = time.monotonic()
+    if mono - _cmd_budget["t"] >= 1.0:
+        _cmd_budget.update(t=mono, n=0)
+    if _cmd_budget["n"] >= CMD_CHECKS_PER_S:
+        return None
+    _cmd_budget["n"] += 1
+    now = time.time() if now is None else now
+    owners: dict[int, int] = {}
+    cur = pid
+    for _ in range(CMD_ANCESTORS):
+        cur = _ppid(cur, proc)
+        if not cur or cur <= 1:
+            break
+        for ino in _socket_inodes(cur, proc):
+            owners.setdefault(ino, cur)
+    if not owners:
+        return None
+    if socks is None:
+        if mono - _cmd_socks["at"] > 1.0 or _cmd_socks["socks"] is None:
+            _cmd_socks.update(at=mono, socks=dump_tcp(outbound_only=True) or [])
+        socks = _cmd_socks["socks"]
+    hit = None
+    for s in socks:
+        owner = owners.get(s.get("inode"))
+        recv = s.get("last_data_recv")
+        if owner is None or recv is None or recv > CMD_RECV_MS:
+            continue
+        if s.get("mark") == selfnet.OWN_MARK or _skip(s["dst"], s["dport"]):
+            continue
+        try:
+            owner_exe = os.readlink(f"{proc}/{owner}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+        key = (s["uid"], owner_exe, s["dst"], s["dport"])
+        with _lock:
+            e = _cmd.pop(key, None) or {"n": 0, "first": now, "shells": [], "cookies": []}
+            e.update(n=e["n"] + 1, last=now, pid=owner)
+            if base not in e["shells"] and len(e["shells"]) < 4:
+                e["shells"].append(base)
+            if s.get("cookie") not in e["cookies"] and len(e["cookies"]) < 8:
+                e["cookies"].append(s.get("cookie"))
+            _cmd[key] = e
+            while len(_cmd) > CMD_KEYS_MAX:
+                _cmd.popitem(last=False)
+        hit = hit or {"owner": owner, "exe": owner_exe, "dst": s["dst"], "port": s["dport"], "shell": base}
+    return hit
+
+
+def command_findings(learning: bool, known=(), now: float | None = None) -> tuple[list[dict], list[str]]:
+    """(hallazgos, lo que se aprende): órdenes que llegaron CMD_MIN veces y algo más del destino."""
+    import pwd
+
+    from arx.i18n import tr
+    from arx.modules import beacon
+    now = time.time() if now is None else now
+    known = set(known or ())
+    told = _state.setdefault("told_cmd", {})
+    with _lock:
+        for k in [k for k, e in _cmd.items() if now - e["last"] > CMD_KEEP_S]:
+            _cmd.pop(k, None)
+        snap = [(k, dict(e)) for k, e in _cmd.items() if e["n"] >= CMD_MIN]
+        long_cookies = {k[1] for k, f in _flows.items() if k[0] == "tcp" and now - f["first"] >= LONG_MIN * 60}
+    out, learn = [], []
+    for (uid, exe, dst, port), e in snap:
+        try:
+            user = pwd.getpwuid(int(uid)).pw_name
+        except (KeyError, ValueError):
+            user = str(uid)
+        item = f"{user}|{exe}|{dst}:{port}"
+        if item in known:
+            continue
+        literal = beacon._resolved(dst) is False
+        lasting = any(c in long_cookies for c in e["cookies"])
+        first = _first_seen(uid, dst, port, now)
+        new = first is not None and now - first < CMD_NEW_S
+        if not (literal or lasting or new):
+            continue
+        high = literal or lasting
+        if learning and not high:
+            learn.append(item)
+            continue
+        if item in told and now - told[item] < beacon.TELL_EVERY_S:
+            continue
+        told[item] = now
+        why = [x for x, on in ((tr("an address nobody looked up by DNS"), literal),
+                               (tr("a connection that stays open"), lasting),
+                               (tr("a destination new for this account"), new)) if on]
+        out.append({
+            "sev": "high" if high else "med", "kind": "c2_command", "set": CMD_SET, "item": item,
+            "detail": tr("{exe} (account {user}) received data from {ip}:{port} and, within {s} s, started {shells} "
+                         "({n} times): {why}", exe=exe, user=user, ip=dst, port=port, s=CMD_RECV_MS // 1000,
+                         shells=", ".join(e["shells"]), n=e["n"], why="; ".join(why)),
+            "why": tr("a command that arrives and a shell right after is how an implant works, whatever its rhythm. A "
+                      "remote management agent does the same: if it is yours, arx accept"),
+            "target": {"user": user, "uid": uid, "exe": exe, "pid": e.get("pid"), "ip": dst, "port": port,
+                       "count": e["n"], "shells": e["shells"], "literal": literal, "persistent": lasting,
+                       "new": new},
+            "fp_key": f"c2_command|{item}"})
+    return out, sorted(set(learn))
+
+
+def _first_seen(uid, dst, port, now):
+    try:
+        from arx.modules import netnew
+        return netnew.first_seen(int(uid), dst, int(port), now)
+    except Exception:  # noqa: BLE001
+        return None

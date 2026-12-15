@@ -152,5 +152,46 @@ class Writers(unittest.TestCase):
         self.assertEqual(weblog.findings(), [])
 
 
+
+class InProcessBudget(unittest.TestCase):
+    """Revisión, punto 8: con código en el proceso del servidor (mod_php), el núcleo pone un presupuesto por IP: cada
+    petición del registro necesitó al menos un segmento de datos de esa IP hacia la web."""
+
+    def setUp(self):
+        _reset()
+        weblog._state["inproc"] = (time.time(), True, ["libphp8.2.so"])
+        self.addCleanup(_reset)
+        webrce._state.pop("inproc_told", None)
+        self.addCleanup(webrce._state.pop, "inproc_told", None)
+
+    SOCKS = [{"dst": "203.0.113.50", "sport": 443, "dport": 51000, "data_segs_in": 3},
+             {"dst": "203.0.113.99", "sport": 443, "dport": 52000, "data_segs_in": 40}]
+    FLOWS = [{"proto": "tcp", "src": "203.0.113.50", "dport": 443, "sport": 50990, "state": "TIME_WAIT",
+              "assured": True},
+             {"proto": "tcp", "src": "203.0.113.50", "dport": 443, "sport": 51000, "state": "ESTABLISHED",
+              "assured": True}]   # la viva no cuenta dos veces
+
+    def test_the_budget_counts_live_segments_and_closed_connections(self):
+        self.assertEqual(webrce.kernel_budget("203.0.113.50", socks=self.SOCKS, flows=self.FLOWS), 4)
+        self.assertEqual(webrce.kernel_budget("198.51.100.1", socks=self.SOCKS, flows=self.FLOWS), 0)
+
+    def test_more_requests_in_the_log_than_the_kernel_saw_block_nobody(self):
+        budget = lambda ip: webrce.kernel_budget(ip, socks=self.SOCKS, flows=self.FLOWS)   # noqa: E731
+        why = webrce.block_reason("203.0.113.50", LOG, saw=lambda ip: True, claimed=10, budget=budget)
+        self.assertEqual(why, "more requests in the log than the kernel saw from that address")
+        self.assertIsNone(webrce.block_reason("203.0.113.50", LOG, saw=lambda ip: True, claimed=2, budget=budget))
+
+    def test_without_code_in_the_server_process_there_is_no_budget(self):
+        weblog._state["inproc"] = (time.time(), False, [])
+        self.assertIsNone(webrce.block_reason("203.0.113.50", LOG, saw=lambda ip: True, claimed=10,
+                                              budget=lambda ip: 0))
+
+    def test_php_fpm_is_proposed_once_a_day(self):
+        (f,) = webrce.inprocess_findings(1000.0, {})
+        self.assertEqual((f["kind"], f["sev"]), ("web_inprocess_code", "low"))
+        self.assertIn("PHP-FPM", f["why"])
+        self.assertEqual(webrce.inprocess_findings(1000.0 + 3600, {}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

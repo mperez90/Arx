@@ -166,6 +166,15 @@ def _escape_check(pid: int) -> None:
         pass
 
 
+def _command_check(pid: int) -> None:
+    """Una shell o un intérprete cuyo antecesor acaba de recibir algo por un socket de salida (flowwatch, acotado)."""
+    try:
+        from arx.modules import flowwatch
+        flowwatch.note_exec(pid)
+    except Exception:  # noqa: BLE001 - el hilo de netlink no se para por esto
+        pass
+
+
 def drain_containers() -> list[dict]:
     out = []
     while _ctr_events:
@@ -1261,6 +1270,7 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
                     _escape_check(pid)  # 0.1.2 · cobertura-red (06-H3): herramientas de escape o ya fuera
             except Exception:
                 continue
+            _command_check(pid)   # 0.1.2 · lim-red (revisión, punto 8): ¿una orden que acaba de llegar?
         if pending and time.monotonic() - retried >= ASYNC_WAIT_S:
             retry_pending(pending, root, enforce)
             retried = time.monotonic()

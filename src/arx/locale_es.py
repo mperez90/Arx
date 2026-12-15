@@ -8308,4 +8308,17 @@ ES = {
         "la cuenta {user} mantiene más conexiones largas de salida de las que Arx sigue por cuenta ({max}): las nuevas solo ocupan el sitio de las que callan",
     "thousands of live connections can be cover for one that calls home: look at what keeps them open":
         "miles de conexiones vivas pueden tapar una que llama a casa: mira qué las mantiene abiertas",
+    "an address nobody looked up by DNS": "una dirección que nadie resolvió por DNS",
+    "a connection that stays open": "una conexión que sigue abierta",
+    "a destination new for this account": "un destino nuevo para esta cuenta",
+    "{exe} (account {user}) received data from {ip}:{port} and, within {s} s, started {shells} ({n} times): {why}":
+        "{exe} (cuenta {user}) recibió datos de {ip}:{port} y, en menos de {s} s, arrancó {shells} ({n} veces): {why}",
+    "a command that arrives and a shell right after is how an implant works, whatever its rhythm. A remote management agent does the same: if it is yours, arx accept":
+        "una orden que llega y una shell al momento es como trabaja un implante, tenga el ritmo que tenga. Un agente de gestión remota hace lo mismo: si es tuyo, arx accept",
+    "a command that arrives and a shell right after: a remote management agent does it too, so the account's story decides":
+        "una orden que llega y una shell al momento: un agente de gestión remota también lo hace, así que decide la historia de la cuenta",
+    "the web server runs code inside its own process ({what}): that code can write lines in its access log as the server does":
+        "el servidor web ejecuta código dentro de su propio proceso ({what}): ese código puede escribir líneas en su registro de acceso como el servidor",
+    "blocks that come from that log are limited (60 min, never a known login origin, never more requests than the kernel saw from the address). With PHP-FPM (Apache: proxy_fcgi) the code runs in its own process and Arx knows who writes each line. If it stays like this: arx accept":
+        "los bloqueos que salen de ese registro van limitados (60 min, nunca un origen de inicio de sesión conocido, nunca más peticiones de las que el núcleo vio de esa dirección). Con PHP-FPM (Apache: proxy_fcgi) el código corre en su propio proceso y Arx sabe quién escribe cada línea. Si se queda así: arx accept",
 }

@@ -374,7 +374,7 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 web_log = False
                 if service == "http":   # 0.1.2 · cobertura-red (S3): el registro web, con las mismas condiciones
                     from arx.modules import webrce
-                    not_blocked = webrce.block_reason(ip, e.get("log"), status=None)
+                    not_blocked = webrce.block_reason(ip, e.get("log"), status=None, claimed=e["fails"])
                     unverified = unverified or not_blocked is not None
                     web_log = webrce.forgeable_log(e.get("log"))   # L2-3
                 fired.append({

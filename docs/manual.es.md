@@ -2589,17 +2589,18 @@ cubiertos.
   cualquier línea en su registro de acceso con la identidad del servidor: ese registro se trata entonces como
   escribible por la cuenta web (bloqueos de 60 min, sin reincidencia, nunca un origen de inicio de sesión conocido).
 
-Lo que cambió en 0.1.2 de los límites que se listaban (lim-red): se ven los latidos con un jitter de hasta el 90 %, los
-que rotan de puerto, de direcciones o de nombres DNS y los que hablan por una sola conexión larga (TCP o QUIC); un
+Lo que cambió en 0.1.2 de los límites que se listaban (lim-red): se ven los latidos con un jitter de hasta el 90 %,
+los que rotan de puerto, de direcciones o de nombres DNS y los que hablan por una sola conexión larga (TCP o QUIC); un
 túnel DNS lento y uno que rota de dominio se suman a lo largo de un día (la información de los nombres nuevos, una
 etiqueta que se repite cuenta una vez y sin el sufijo de búsqueda de resolv.conf; por cuenta, por pocos nombres que
-reciba cada dominio); un proceso de un contenedor que entra en el
-host, sale de su cgroup y hace doble fork sigue siendo del contenedor por nacimiento (los avisos de fork del núcleo);
-un cliente SSH renombrado o recompilado se reconoce por su protocolo en el cable (su cadena o la de su servidor,
-aunque vengan en trozos); un registro de acceso que escribe
-alguien que no es el servidor web no bloquea a nadie; y con Linux anterior a 6.15, un servicio que su confinamiento
-Landlock rompe tras una actualización vuelve con un arranque de prueba bajo la auditoría del núcleo, ampliado solo con
-lo que declaran su paquete o la configuración de root (nunca se quita por intuición).
+reciba cada dominio); un proceso de un contenedor que entra en el host, sale de su cgroup y hace doble fork sigue
+siendo del contenedor por nacimiento (los avisos de fork del núcleo); un cliente SSH renombrado o recompilado se
+reconoce por su protocolo en el cable (su cadena o la de su servidor, aunque vengan en trozos); un registro de acceso
+que escribe alguien que no es el servidor web no bloquea a nadie (y con código dentro del proceso del servidor web,
+nunca más peticiones de las que el núcleo vio de esa dirección, y Arx propone PHP-FPM); un implante con un ritmo
+corriente se delata cuando le llega una orden y arranca una shell al momento; y con Linux anterior a 6.15, un servicio
+que su confinamiento Landlock rompe tras una actualización vuelve con un arranque de prueba bajo la auditoría del
+núcleo, ampliado solo con lo que declaran su paquete o la configuración de root (nunca se quita por intuición).
 
 ### 11.6 `arx metrics`: cuánto ruido hace
 

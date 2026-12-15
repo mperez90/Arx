@@ -318,5 +318,86 @@ class PersistentFlows(unittest.TestCase):
         self.assertIn("QUIC", found[0]["detail"])
 
 
+
+class CommandArrival(unittest.TestCase):
+    """Revisión, punto 8: un implante con ritmo normal se delata porque, al llegarle una orden, un descendiente del
+    dueño del socket ejecuta una shell en menos de 2 s."""
+
+    def setUp(self):
+        reset(self)
+        flowwatch._cmd.clear()
+        self.addCleanup(flowwatch._cmd.clear)
+        flowwatch._cmd_budget.update(t=0.0, n=0)
+        flowwatch._state["told_cmd"] = {}
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def _proc(self, pid, ppid, exe, sockets=()):
+        d = os.path.join(self.root, str(pid))
+        os.makedirs(os.path.join(d, "fd"), exist_ok=True)
+        if not os.path.lexists(os.path.join(d, "exe")):
+            os.symlink(exe, os.path.join(d, "exe"))
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write(f"{pid} (x) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
+        for i, ino in enumerate(sockets):
+            os.symlink(f"socket:[{ino}]", os.path.join(d, "fd", str(10 + i)))
+
+    def _sock(self, recv=300, dst=C2):
+        return [{"inode": 777, "uid": 1001, "dst": dst, "dport": 443, "sport": 50000, "cookie": 9, "mark": None,
+                 "last_data_recv": recv, "last_data_sent": 4000}]
+
+    def _commands(self, n=2, recv=300, dst=C2, shell="/bin/sh"):
+        self._proc(2999, 1, "/tmp/.x/updater", sockets=(777,))
+        for i in range(n):
+            self._proc(3000 + i, 2999, shell)
+            flowwatch._cmd_budget.update(t=0.0, n=0)
+            flowwatch.note_exec(3000 + i, proc=self.root, now=NOW + i * 60, socks=self._sock(recv, dst))
+
+    def test_two_commands_to_an_address_nobody_resolved(self):
+        self._commands()
+        found, _ = flowwatch.command_findings(False, (), NOW + 300)
+        self.assertEqual([(f["kind"], f["sev"], f["target"]["count"]) for f in found], [("c2_command", "high", 2)])
+        self.assertEqual(found[0]["target"]["exe"], "/tmp/.x/updater")
+
+    def test_one_command_is_not_enough(self):
+        self._commands(n=1)
+        self.assertEqual(flowwatch.command_findings(False, (), NOW + 300)[0], [])
+
+    def test_data_that_arrived_long_before_is_not_a_command(self):
+        self._commands(recv=60000)
+        self.assertEqual(flowwatch.command_findings(False, (), NOW + 300)[0], [])
+
+    def test_a_program_that_is_not_a_shell_is_not_looked_at(self):
+        self._commands(shell="/usr/bin/ls")
+        self.assertEqual(dict(flowwatch._cmd), {})
+
+    def test_a_download_from_a_known_name_then_a_script_is_not_a_c2(self):
+        # pip descarga de un nombre resuelto y ejecuta setup.py: ni IP sin DNS, ni conexión que dure, ni destino nuevo
+        dnstunnel._resolved[C2] = ("pypi.org", time.time())
+        self._commands(shell="/usr/bin/python3.12")
+        self.assertEqual(flowwatch.command_findings(False, (), NOW + 300)[0], [])
+
+    def test_a_new_destination_is_learned_while_the_baseline_matures(self):
+        from unittest import mock
+
+        from arx.modules import netnew
+        dnstunnel._resolved[C2] = ("agent.example.com", time.time())
+        self._commands()
+        with mock.patch.object(netnew, "first_seen", lambda uid, d, p, now=None: NOW - 60):
+            found, learn = flowwatch.command_findings(True, (), NOW + 300)
+            self.assertEqual(found, [])
+            self.assertEqual(learn, [f"{_user(1001) or 1001}|/tmp/.x/updater|{C2}:443"])
+            found, _ = flowwatch.command_findings(False, (), NOW + 300)
+            self.assertEqual([f["sev"] for f in found], ["med"])
+
+
+def _user(uid):
+    import pwd
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return None
+
+
 if __name__ == "__main__":
     unittest.main()

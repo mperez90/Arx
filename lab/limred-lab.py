@@ -804,9 +804,67 @@ class mock_exposed:   # noqa: N801 - el servicio del lab no escucha: apply no lo
         return False
 
 
+# ── revisión, punto 8: una orden que llega y una shell al momento (tcpi_last_data_recv de verdad) ─────────────────
+def part_cmdarrival() -> None:
+    from arx.modules import beacon, dnstunnel, flowwatch
+    print("── cmdarrival (revisión, punto 8)")
+    netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
+    server = subprocess.Popen(["ip", "netns", "exec", "lrpeer", sys.executable, "-c",
+                               "import socket,time\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+                               "s.bind(('10.77.0.2',4444));s.listen(4)\nc,_=s.accept()\n"
+                               "for i in range(2):\n time.sleep(2);c.sendall(b'run\\n')\n"
+                               "time.sleep(30)\n"])
+    time.sleep(0.5)
+    implant = subprocess.Popen([sys.executable, "-c",
+                                "import os,socket,subprocess,time\nos.setgid(65534);os.setuid(65534)\n"
+                                "s=socket.create_connection(('10.77.0.2',4444))\n"
+                                "for i in range(2):\n s.recv(16);subprocess.Popen(['/bin/sh','-c','sleep 4; true'])\n"
+                                "time.sleep(30)\n"])
+    beacon._skipped["10.77.0.2"] = False   # el lab usa una red privada: aquí cuenta como Internet
+    dnstunnel._state["listening"] = True   # y nadie la resolvió por DNS
+    flowwatch._cmd.clear()
+    flowwatch._state["told_cmd"] = {}
+    seen, hits, t0 = set(), [], time.time()
+    try:
+        while time.time() - t0 < 10 and len(hits) < 2:
+            r = sh(f"pgrep -P {implant.pid} -x sh")
+            for pid in [int(x) for x in r.stdout.split()]:
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                flowwatch._cmd_budget.update(t=0.0, n=0)
+                flowwatch._cmd_socks.update(at=-1e9)
+                hit = flowwatch.note_exec(pid)
+                if hit:
+                    hits.append(hit)
+            time.sleep(0.05)
+        check("el núcleo dice que acaba de llegar algo al socket del dueño (tcpi_last_data_recv) cuando arranca la shell",
+              len(hits) == 2 and all(h["dst"] == "10.77.0.2" and h["shell"] == "sh" for h in hits), str(hits))
+        found, _ = flowwatch.command_findings(False, (), time.time())
+        check("dos órdenes hacia una IP sin DNS: c2_command alto, del programa que tiene el socket",
+              [(f["kind"], f["sev"]) for f in found] == [("c2_command", "high")] and
+              found[0]["target"]["pid"] == implant.pid, str(found))
+        quiet = flowwatch.dump_tcp(outbound_only=True) or []
+        mine = [x for x in quiet if x["dst"] == "10.77.0.2" and x["dport"] == 4444]
+        time.sleep(2.5)
+        later = [x for x in (flowwatch.dump_tcp(outbound_only=True) or []) if x["dst"] == "10.77.0.2"]
+        check("sin nada nuevo, lo recibido se aleja (last_data_recv crece)",
+              mine and later and later[0]["last_data_recv"] > mine[0]["last_data_recv"] + 2000,
+              f"{[x.get('last_data_recv') for x in mine]} → {[x.get('last_data_recv') for x in later]}")
+    finally:
+        for p in (implant, server):
+            p.kill()
+        sh(f"pkill -P {implant.pid}")
+        beacon._skipped.pop("10.77.0.2", None)
+        dnstunnel._state["listening"] = False
+        sh("ip netns del lrpeer")
+        sh("ip link del lrv0")
+
+
 PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows,
              "sshwire": part_sshwire, "weblog": part_weblog, "landlock": part_landlock, "lineage": part_lineage,
-             "landlock-udp": part_landlock_udp, "landlock-noauditd": part_landlock_noauditd}
+             "landlock-udp": part_landlock_udp, "landlock-noauditd": part_landlock_noauditd,
+             "cmdarrival": part_cmdarrival}
 
 
 def main() -> int:

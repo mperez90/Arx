@@ -325,6 +325,9 @@ _PLAN.update({
     "imds_v1": (0, tr("log and alert"), True, tr("a setting of the cloud instance: only its owner can change it")),
     "beacon": (0, tr("log and alert; the account's story decides the containment"), True,
                tr("a regular call home is a weak signal on its own (agents do it too): never contained alone")),
+    "c2_command": (0, tr("log and alert; the account's story decides the containment"), True,
+                   tr("a command that arrives and a shell right after: a remote management agent does it too, so the "
+                      "account's story decides")),
     "dns_tunnel": (0, tr("log and alert; the account's story decides the containment"), True,
                    tr("a DNS tunnel cannot be cut without cutting DNS: the account's story decides")),
     "dns_over_https": (0, tr("log and alert"), True, tr("hidden DNS is a weak signal on its own")),

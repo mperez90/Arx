@@ -173,6 +173,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "imds_access": ("T1552.005",),
     "imds_v1": ("T1552.005",),
     "beacon": ("T1071",),
+    "c2_command": ("T1071", "T1059"),   # 0.1.2 · lim-red (revisión, punto 8)
     "dns_tunnel": ("T1071.004", "T1572", "T1048"),
     "dns_over_https": ("T1071.004", "T1572"),
     "ssh_lateral": ("T1021.004",),
