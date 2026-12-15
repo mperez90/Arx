@@ -1194,11 +1194,48 @@ class Keeper:
             with section("keeper.cgfiles"):
                 self.sg.protect_files(arx_cgfiles())
                 if getattr(self.sg, "tpm_guarded", False):
-                    self.sg.protect_devices()   # revisión de L3 (R6): el TPM, solo para Arx
+                    self._sync_tpm(procs)   # revisión de L3 (R6, T1): el TPM, para Arx y sus usuarios legítimos
             with section("keeper.allow_systemd"):
                 self.sg.allow_systemd(self.shutdown or self._guard_stale())
         except OSError as e:
             self.why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def _tpm_status(self) -> dict:
+        """Para arx doctor (T1): lo del TPM visto desde el gate (que puede abrirlo sin avisarse a sí mismo)."""
+        try:
+            from arx import tpmseal
+            st = tpmseal.status()
+        except Exception:  # noqa: BLE001
+            st = {}
+        return {**st, "guarded": bool(self.sg is not None and getattr(self.sg, "tpm_guarded", False)),
+                "strict": bool(self.sg is not None and getattr(self.sg, "tpm_strict", False)),
+                "exes": sorted(set((getattr(self.sg, "tpm_exes", None) or {}).values())) if self.sg is not None
+                else []}
+
+    def _tpm_strict(self) -> bool:
+        """`protect.tpm_strict`, de la configuración que el gate tiene por buena (endurecer; aflojarlo pide cuenta)."""
+        good = self.files.get("config") if isinstance(getattr(self, "files", None), dict) else None
+        return (((good or self.cfg) or {}).get("protect") or {}).get("tpm_strict") is True
+
+    def _sync_tpm(self, procs: dict) -> None:
+        """T1: los dispositivos del TPM (con «estricto» o no) y, cada TPM_EXES_EVERY_S, los ejecutables que pasan si
+        los lanza PID 1 (una actualización de systemd cambia su inodo). T6: al cargarlo, quién lo tenía ya abierto (un
+        descriptor de antes no pasa por file_open: el LSM no lo ve)."""
+        from arx.modules import tpmusers
+        self.sg.protect_devices(strict=self._tpm_strict())
+        now = time.time()
+        if now - getattr(self, "_tpm_exes_at", 0.0) < TPM_EXES_EVERY_S:
+            return
+        self._tpm_exes_at = now
+        exes = tpmusers.allowed_exes()
+        self.sg.allow_tpm_exes(exes)
+        if getattr(self, "_tpm_held_told", False):
+            return
+        self._tpm_held_told = True
+        held = [h for h in tpmusers.holders(skip=set(procs) | {os.getpid()}) if not tpmusers.excepted(h, exes)]
+        if held:
+            with self.lock:
+                self.events.append({"at": now, "action": "self_tpm_held", "holders": held[:8]})
 
     def _sync_binds(self) -> None:
         """Quién hizo bind a cada puerto (solo apunta, nunca niega): lo pregunta el guardián cuando un oyente nuevo se
@@ -1506,10 +1543,12 @@ class Keeper:
                 got = self.sg.attempts()
             except OSError:
                 got = []
+            soft = not getattr(self.sg, "tpm_strict", True)
             for a in got:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
-                            "sig": a["sig"], "n": a["n"], "target": a["target"]})
+                            "sig": a["sig"], "n": a["n"], "target": a["target"],
+                            **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {})})
         if self.mg is not None:
             try:
                 got = self.mg.attempts()
@@ -1700,7 +1739,8 @@ class Keeper:
                      "kcover_enforcing": sorted(getattr(self.kc, "enforcing", ()) or ()) if self.kc is not None
                      else [],
                      "kcover_accounts": self._accounts_status(),
-                     "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
+                     "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0,
+                     "tpm": self._tpm_status()}
         return reply
 
     # ── 0.1.2 (01-H2): el gate comprueba, da pases y adopta solo cambios autenticados ──
@@ -1783,9 +1823,11 @@ class Keeper:
         if verdict in ("forged", "rolled_back"):
             early.append({"at": time.time(), "action": "self_state_tampered", "file": "gate-auth.json",
                           "what": [verdict], "by": None})
-        elif verdict == "key_lost":
+        prepared = False
+        if verdict == "key_lost":
+            prepared = _reseal_prepared()
             early.append({"at": time.time(), "action": "self_state_key_lost", "file": "gate-auth.json",
-                          "prepared": _reseal_prepared()})
+                          "prepared": prepared})
         known = set(self.accts.get("accounts") or {})
         unverifiable = verdict in ("forged", "rolled_back", "key_lost")
         for k in ("counters", "fails", "sk_counters"):
@@ -1794,15 +1836,23 @@ class Keeper:
                 if unverifiable and k == "sk_counters":
                     continue   # R6: un estado que no se puede comprobar no aporta contadores (los pone quien lo trae)
                 self.auth[k] = {n: x for n, x in v.items() if k == "sk_counters" or n in known}
-        if unverifiable:
+        pr = d.get("prudent") if not unverifiable else None
+        if isinstance(pr, dict) and float(pr.get("until") or 0) > time.time():
+            self.auth["prudent"] = {"until": float(pr["until"]), "why": str(pr.get("why") or "")[:20]}
+        if unverifiable and not prepared:
             # R6: valor prudente: cada canal con fallos anotados espera la espera máxima antes de volver a probar (un
-            # estado de antes no le quita a nadie las esperas)
+            # estado de antes no le quita a nadie las esperas). Tercera revisión (T9): y TODOS los canales remotos
+            # (Telegram, la consola, cada dispositivo de arx remote; también los que nunca fallaron, de los que el
+            # estado traído no dice nada), salvo un re-sellado preparado con cuenta (arx protect reseal). El canal
+            # local (la terminal del servidor) no espera: por ahí se entra a ver qué pasó (y arx account reopen,
+            # con cuenta, lo levanta)
             from arx import throttle
             until = time.time() + throttle.CAP_S
             for box in (self.auth.get("fails") or {}).values():
                 for e in (box or {}).values():
                     if isinstance(e, dict):
                         e["until"] = max(float(e.get("until") or 0), until)
+            self.auth["prudent"] = {"until": until, "why": verdict}
         # y, con o sin TPM: tras arrancar el gate no vale ningún código de antes (si el estado se perdió o se volvió
         # atrás, un código ya usado y visto no se puede repetir; el titular espera como mucho 30 s)
         step = int(accounts._now() // totp.STEP_S) - 1    # los de la ventana en curso aún valen (≤ 30 s de espera)
@@ -1853,7 +1903,8 @@ class Keeper:
             from arx import tpmseal
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
                 d = {"governs": bool(self.accts.get("accounts")),
-                     **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")}}
+                     **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
+                     **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
             d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
             path = config.state_dir() / accounts.GATE_STATE
             config.write_json(path, d)
@@ -2150,6 +2201,7 @@ class Keeper:
         chan = req.get("channel")
         for c in [c for c in box if chan is None or c == chan or str(c).split(":", 1)[0] == chan]:
             box.pop(c, None)
+        self.auth.pop("prudent", None)   # T9: quien reabre lo hace con un pase completo (estaba ahí y se autenticó)
         return {"ok": True}
 
     def watch_files(self, now: float | None = None) -> None:
@@ -2722,11 +2774,43 @@ def status(cfg: dict | None) -> dict:
             "unlocked_until": st.get("unlocked_until") or 0}
 
 
+def bpflsm_dev_mark() -> int:
+    from arx.modules import bpflsm
+    return bpflsm.DEV_MARK
+
+
+TPM_EXES_EVERY_S = 60.0
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     out = []
     for e in events:
         a = e.get("action")
+        if a == "self_denied" and e.get("soft"):
+            # T1: el TPM abierto por alguien que no es Arx ni un usuario legítimo conocido (sin protect.tpm_strict, se
+            # avisa y no se niega: negarlo rompía usos legítimos)
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("{comm} (pid {pid}, uid {uid}) opened the TPM that seals Arx's state ({n} "
+                                     "time(s)); it is neither Arx nor a known TPM user", comm=e.get("comm") or "?",
+                                     pid=e.get("sender"), uid=e.get("uid") if e.get("uid") is not None else "?",
+                                     n=e.get("n")),
+                        "why": tr("whoever talks to the TPM can ask it what Arx asks (open the sealed gate state). If "
+                                  "it is yours, nothing to do; protect.tpm_strict makes the kernel deny it"),
+                        "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
+                        "fp_key": f"self_tamper|tpm|{e.get('exe')}"})
+            continue
+        if a == "self_tpm_held":
+            # T6: un descriptor del TPM abierto ANTES de que el LSM lo protegiera no pasa por file_open
+            names = ", ".join(f"{h.get('comm')} (pid {h.get('pid')})" for h in (e.get("holders") or [])[:8])
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("when the gate started, these processes already had the TPM open: {who}",
+                                     who=names),
+                        "why": tr("an open TPM descriptor from before Arx protected it lets that process ask the TPM "
+                                  "what Arx asks; if it is a TPM service of yours, nothing to do"),
+                        "target": {"pid": ((e.get("holders") or [{}])[0]).get("pid")},
+                        "fp_key": f"self_tamper|tpm_held|{names}"})
+            continue
         if a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze or kill Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("use the TPM that seals Arx's state") if e.get("sig") == 253 \

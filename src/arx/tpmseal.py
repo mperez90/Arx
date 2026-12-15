@@ -1,9 +1,8 @@
 """Arx · tpmseal — un secreto que solo abre ESTA máquina (TPM2), con degradación limpia; y lo que no se puede volver atrás.
 
 Pista canarios (R5): una copia del disco o un respaldo de /var/lib/arx se llevaba en claro la llave de los canarios.
-Donde hay TPM2 (systemd ≥ 251: `systemd-creds has-tpm2`) y somos root, el secreto se cifra con una llave que vive en el
-TPM de esta máquina (`systemd-creds encrypt --with-key=tpm2 --name=<nombre>`): el sobre copiado a otra máquina no abre, y
-el nombre va atado dentro (un credencial no se hace pasar por otro).
+Donde hay TPM2 y somos root, el secreto se cifra con una llave que vive en el TPM de esta máquina: el sobre copiado a
+otra máquina no abre, y el nombre va atado dentro (un sobre no se hace pasar por otro).
 
 0.1.2 · lim-confianza (revisión de L3, «reiniciar el gate»): el superconjunto de esta pista.
   · `seal(name, data, pcrs="7")`: el sobre además atado a los PCR (el estado de arranque medido: Secure Boot y sus
@@ -13,12 +12,19 @@ el nombre va atado dentro (un credencial no se hace pasar por otro).
   · `state_seal(name, obj)` / `state_open(name, obj)`: un estado (el del gate) con un MAC cuya llave está sellada al TPM
     (y a los PCR) y el valor del contador dentro. Un fichero de estado restaurado de una copia anterior (para volver a
     poner a cero las esperas o los contadores) no casa con el contador; uno reescrito, no casa con el MAC.
+Tercera revisión (T6): Arx sella y abre hablando con el TPM él mismo (abajo), no con systemd-creds del PATH.
 
-Degradación (nunca un fallo): sin TPM, sin systemd-creds o sin root, `seal` devuelve el secreto dentro de un sobre «plain»
-(un fichero 0600 de root: protegido de los usuarios, no de una copia del disco) y el estado va sin MAC de TPM (lo dice
-`status()` y lo enseña arx doctor). Contra root VIVO en la máquina, con el núcleo sano, no hay hardware que valga: puede
-pedirle al TPM lo mismo que Arx; esto cierra lo que sale del disco y lo que se hace con la máquina apagada o reiniciada
-(un estado de antes, otro núcleo).
+Degradación (nunca un fallo): sin TPM o sin root, `seal` devuelve el secreto dentro de un sobre «plain» (un fichero
+0600 de root: protegido de los usuarios, no de una copia del disco) y el estado va sin MAC de TPM (lo dice `status()` y
+lo enseña arx doctor).
+
+Lo que esto NO cierra (la imposibilidad conocida, mitigada): root VIVO puede pedirle al TPM lo mismo que Arx. El LSM de
+Arx (bpflsm) avisa (o, endurecido, niega) a quien abre /dev/tpm* sin ser Arx ni un usuario legítimo conocido, y el gate
+avisa al arrancar de quien ya lo tenía abierto. Y root que además REINICIA (o arranca otro sistema con el mismo arranque
+medido) antes de que Arx vuelva puede abrir lo sellado: el PCR 7 ata a la cadena de arranque, no a quién la usa. Contra
+eso, el testigo (el estado que se sube a un testigo no se reescribe sin que lo note) y el aviso crítico de un estado que
+no cuadra. Lo que sí cierra: lo que sale del disco (una copia, un respaldo), otra máquina, otro arranque medido y un
+estado de antes restaurado.
 
 API compartida: available(), seal(name, data[, pcrs]), unseal(name, blob). Solo la biblioteca estándar.
 """
@@ -30,111 +36,440 @@ import json
 import os
 import re
 import secrets
-import shutil
 import struct
-import subprocess
 import threading
 
-HEADER = b"arx-sealed-v1"
+HEADER = b"arx-sealed-v1"          # «plain» (sin TPM); los «tpm2» de systemd-creds de las pruebas de 0.1.2 ya no abren
+HEADER2 = b"arx-sealed-v2"         # T6: sellado por Arx con el TPM, sin systemd-creds
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 _PCRS = re.compile(r"[0-9]{1,2}(\+[0-9]{1,2}){0,7}")
-_state: dict = {"available": None}
-TIMEOUT_S = 30
+_state: dict = {"available": None, "why": None}
 DEFAULT_PCRS = "7"
+DEVICES = ("/dev/tpmrm0", "/dev/tpm0")
 
 
-def _creds() -> str | None:
-    return os.environ.get("ARX_SYSTEMD_CREDS") or shutil.which("systemd-creds")   # la variable, solo para pruebas
+def _device() -> str | None:
+    if os.environ.get("ARX_TPM_DEVICE"):          # pruebas y laboratorio (swtpm)
+        return os.environ["ARX_TPM_DEVICE"]
+    return next((d for d in DEVICES if os.path.exists(d)), None)
 
 
 def available() -> bool:
-    """¿Hay TPM2 utilizable por systemd-creds aquí (y somos root)? Se mira una vez por proceso."""
+    """¿Hay un TPM 2.0 que Arx puede usar aquí (y somos root)? Se prueba una vez por proceso: crear la llave primaria
+    de almacenamiento (la del propietario; sin contraseña del propietario puesta)."""
     if _state["available"] is None:
-        ok = False
-        tool = _creds()
-        if tool and (os.geteuid() == 0 or os.environ.get("ARX_SYSTEMD_CREDS")):
+        ok, why = False, None
+        dev = _device()
+        if dev and (os.geteuid() == 0 or os.environ.get("ARX_TPM_DEVICE")):
             try:
-                ok = subprocess.run([tool, "has-tpm2", "--quiet"], capture_output=True,
-                                    timeout=TIMEOUT_S).returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                ok = False
-            if not ok and any(os.path.exists(d) for d in DEVICES):
-                # «partial» (un TPM sin registro de eventos del firmware: muchas VM, swtpm): se prueba de verdad
-                ok = _probe(tool)
-        _state["available"] = ok
+                with _Tpm(dev) as t:
+                    h, _pub, _name = t.create_primary()
+                    t.flush(h)
+                ok = True
+            except (OSError, TPMError) as e:
+                why = str(e)[:160]
+        else:
+            why = "no TPM device" if not dev else "not root"
+        _state.update(available=ok, why=why)
     return _state["available"]
 
 
-def _probe(tool: str) -> bool:
-    try:
-        r = subprocess.run([tool, "encrypt", "--with-key=tpm2", "--name=arx-probe", "-", "-"], input=b"arx",
-                           capture_output=True, timeout=TIMEOUT_S)
-        if r.returncode != 0 or not r.stdout:
-            return False
-        d = subprocess.run([tool, "decrypt", "--name=arx-probe", "-", "-"], input=r.stdout, capture_output=True,
-                           timeout=TIMEOUT_S)
-        return d.returncode == 0 and d.stdout == b"arx"
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def seal(name: str, data: bytes, pcrs: str | None = None) -> bytes:
-    """El sobre de `data` atado a `name` (y, con `pcrs`, al estado de arranque medido): con TPM2, el de systemd-creds;
-    sin él, «plain» (degradación limpia)."""
+    """El sobre de `data` atado a `name` (y, con `pcrs`, al estado de arranque medido): con TPM2, sellado por Arx (una
+    llave de 32 octetos en un objeto del TPM bajo su llave primaria, con política PolicyPCR; `data`, cifrado y
+    autenticado con ella); sin él, «plain» (degradación limpia)."""
     if not _NAME.fullmatch(name):
         raise ValueError("bad credential name")
     if pcrs is not None and not _PCRS.fullmatch(pcrs):
         raise ValueError("bad pcr list")
-    tool = _creds()
-    if available() and tool:
-        cmd = [tool, "encrypt", "--with-key=tpm2", f"--name={name}"]
-        if pcrs:
-            cmd.append(f"--tpm2-pcrs={pcrs}")
+    if available():
         try:
-            r = subprocess.run(cmd + ["-", "-"], input=data, capture_output=True, timeout=TIMEOUT_S)
-            if r.returncode == 0 and r.stdout:
-                return HEADER + b" tpm2\n" + r.stdout
-        except (OSError, subprocess.SubprocessError):
+            return _seal_tpm(name, bytes(data), [int(x) for x in pcrs.split("+")] if pcrs else [])
+        except (OSError, TPMError, ValueError):
             pass
-    return HEADER + b" plain\n" + data.hex().encode("ascii")
+    return HEADER + b" plain\n" + bytes(data).hex().encode("ascii")
 
 
 def sealed_kind(blob: bytes) -> str | None:
     """«tpm2», «plain» o None (no es un sobre)."""
     head = bytes(blob).partition(b"\n")[0].split()
-    return head[1].decode("ascii", "replace") if len(head) == 2 and head[0] == HEADER else None
+    if len(head) == 2 and head[0] in (HEADER, HEADER2):
+        return head[1].decode("ascii", "replace")
+    return None
 
 
 def unseal(name: str, blob: bytes) -> bytes:
-    """El secreto; ValueError si no abre (otra máquina u otro TPM, otro arranque medido, otro nombre, sobre roto, sin
-    systemd-creds)."""
+    """El secreto; ValueError si no abre (otra máquina u otro TPM, otro arranque medido, otro nombre, sobre roto, el
+    TPM borrado)."""
     head, _, body = bytes(blob).partition(b"\n")
     parts = head.split()
-    if len(parts) != 2 or parts[0] != HEADER or not _NAME.fullmatch(name):
+    if len(parts) != 2 or parts[0] not in (HEADER, HEADER2) or not _NAME.fullmatch(name):
         raise ValueError("not a sealed blob")
-    if parts[1] == b"plain":
+    if parts == [HEADER, b"plain"]:
         try:
             return bytes.fromhex(body.decode("ascii").strip())
         except (UnicodeDecodeError, ValueError):
             raise ValueError("broken plain blob") from None
-    if parts[1] != b"tpm2" or not _creds():
-        raise ValueError("cannot open a TPM2 blob here")
+    if parts != [HEADER2, b"tpm2"]:
+        raise ValueError("cannot open this blob here")
     try:
-        r = subprocess.run([_creds(), "decrypt", f"--name={name}", "-", "-"], input=body, capture_output=True,
-                           timeout=TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError("systemd-creds failed") from None
-    if r.returncode != 0:
-        raise ValueError("the TPM2 blob does not open on this machine")
-    return r.stdout
+        return _unseal_tpm(name, body)
+    except (OSError, TPMError, KeyError, TypeError, struct.error) as e:
+        raise ValueError(f"the TPM2 blob does not open on this machine ({e})"[:200]) from None
 
 
-# ── el contador monotónico en la NVRAM del TPM (TPM 2.0, parte 3), en Python puro ──────────────────────────────────
+# ── TPM 2.0 en Python puro: sellar y abrir (tercera revisión de L3, T6) ────────────────────────────────────────────
+# Antes, systemd-creds del PATH (otro programa, buscado donde dijera el entorno, y un formato que cualquier unidad con
+# LoadCredentialEncrypted= puede pedirle a systemd que abra). Ahora Arx habla con el TPM por /dev/tpmrm0:
+#   · una llave primaria de almacenamiento ECC P-256 creada CADA VEZ de la jerarquía del propietario (la misma plantilla
+#     da la misma llave mientras no se borre el TPM). Nunca un manejador persistente: root podría poner en 0x81000001
+#     una llave importada cuya parte privada conoce, y con ella descifrar lo sellado debajo. Su nombre va en el sobre:
+#     otra llave (el TPM borrado, otra máquina) no lo abre;
+#   · un objeto «sealed data» (keyedhash, sin userWithAuth: solo lo abre su política) con PolicyPCR sobre los PCR
+#     pedidos (7 por omisión: Secure Boot y sus llaves) en el banco SHA-256 (SHA-1 si es el único);
+#   · sesiones SALADAS con la llave primaria (ECDH P-256 + KDFe) y cifrado de parámetros XOR (KDFa sobre la llave de la
+#     sesión): el secreto no cruza en claro el bus del TPM ni al sellarlo ni al abrirlo, y la respuesta de Unseal se
+#     comprueba con su HMAC (quien esté en medio ni la lee ni la cambia);
+#   · dentro va «nombre ‖ 0 ‖ llave»: un sobre no se hace pasar por otro. Lo sellado se cifra con esa llave (HMAC-SHA256
+#     en modo contador) y se autentica (HMAC-SHA256).
+# Referencias: TPM 2.0 Library, partes 1 (19.6 HMAC, 21 cifrado de parámetros, 11.4.10 KDFa/KDFe, anexo C.6 sal ECC),
+# 2 (estructuras) y 3 (comandos). Probado contra swtpm (libtpms, la implementación de referencia) en una VM.
 TPM_ST_NO_SESSIONS = 0x8001
 TPM_ST_SESSIONS = 0x8002
 TPM_RH_OWNER = 0x40000001
+TPM_RH_NULL = 0x40000007
 TPM_RS_PW = 0x40000009
+TPM_ALG_SHA1 = 0x0004
+TPM_ALG_AES = 0x0006
+TPM_ALG_KEYEDHASH = 0x0008
+TPM_ALG_XOR = 0x000A
 TPM_ALG_SHA256 = 0x000B
+TPM_ALG_NULL = 0x0010
+TPM_ALG_ECC = 0x0023
+TPM_ALG_CFB = 0x0043
+TPM_ECC_NIST_P256 = 0x0003
+CC_CREATE_PRIMARY = 0x00000131
+CC_CREATE = 0x00000153
+CC_LOAD = 0x00000157
+CC_UNSEAL = 0x0000015E
+CC_FLUSH = 0x00000165
+CC_START_AUTH = 0x00000176
+CC_PCR_READ = 0x0000017E
+CC_POLICY_PCR = 0x0000017F
+TPM_SE_HMAC, TPM_SE_POLICY = 0x00, 0x01
+ATTR_CONTINUE, ATTR_DECRYPT, ATTR_ENCRYPT = 0x01, 0x20, 0x40
+# fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | noDA | restricted | decrypt
+SRK_ATTRS = 0x00000002 | 0x00000010 | 0x00000020 | 0x00000040 | 0x00000400 | 0x00010000 | 0x00020000
+# fixedTPM | fixedParent | noDA (sin userWithAuth: solo la política lo abre)
+SEALED_ATTRS = 0x00000002 | 0x00000010 | 0x00000400
+MAX_SEALED = 128                    # MAX_SYM_DATA
+
+
+class TPMError(Exception):
+    def __init__(self, rc: int, what: str = ""):
+        super().__init__(f"TPM rc=0x{rc:x} {what}".strip())
+        self.rc = rc
+
+
+def _b2(data: bytes) -> bytes:
+    return struct.pack(">H", len(data)) + bytes(data)
+
+
+def _take2(buf: bytes, off: int) -> tuple[bytes, int]:
+    n = struct.unpack(">H", buf[off:off + 2])[0]
+    if off + 2 + n > len(buf):
+        raise TPMError(-1, "short TPM2B")
+    return buf[off + 2:off + 2 + n], off + 2 + n
+
+
+def kdfa(key: bytes, label: bytes, ctx_u: bytes, ctx_v: bytes, bits: int) -> bytes:
+    """KDFa con SHA-256 (parte 1, 11.4.10.2): HMAC en modo contador; la etiqueta con su cero final."""
+    out, i = b"", 1
+    while len(out) * 8 < bits:
+        out += hmac.new(key, struct.pack(">I", i) + label + b"\0" + ctx_u + ctx_v + struct.pack(">I", bits),
+                        hashlib.sha256).digest()
+        i += 1
+    return out[:(bits + 7) // 8]
+
+
+def kdfe(z: bytes, label: bytes, party_u: bytes, party_v: bytes, bits: int) -> bytes:
+    """KDFe con SHA-256 (parte 1, 11.4.10.3): el KDF de un solo paso de SP 800-56A."""
+    out, i = b"", 1
+    while len(out) * 8 < bits:
+        out += hashlib.sha256(struct.pack(">I", i) + z + label + b"\0" + party_u + party_v).digest()
+        i += 1
+    return out[:(bits + 7) // 8]
+
+
+def _xor(data: bytes, mask: bytes) -> bytes:
+    return bytes(a ^ b for a, b in zip(data, mask))
+
+
+def _pcr_select(bank: int, pcrs: list[int]) -> bytes:
+    bits = bytearray(3)
+    for p in pcrs:
+        bits[p // 8] |= 1 << (p % 8)
+    return struct.pack(">IHB", 1, bank, 3) + bytes(bits)
+
+
+def srk_template() -> bytes:
+    """La plantilla de la llave primaria (TPMT_PUBLIC): ECC P-256, restringida, de descifrar, AES-128-CFB; la de
+    almacenamiento de siempre (la misma que usan systemd y tpm2-tss), con `unique` vacío."""
+    return struct.pack(">HHI", TPM_ALG_ECC, TPM_ALG_SHA256, SRK_ATTRS) + _b2(b"") + \
+        struct.pack(">HHH", TPM_ALG_AES, 128, TPM_ALG_CFB) + struct.pack(">HHH", TPM_ALG_NULL, TPM_ECC_NIST_P256,
+                                                                          TPM_ALG_NULL) + _b2(b"") + _b2(b"")
+
+
+def sealed_template(policy: bytes) -> bytes:
+    return struct.pack(">HHI", TPM_ALG_KEYEDHASH, TPM_ALG_SHA256, SEALED_ATTRS) + _b2(policy) + \
+        struct.pack(">H", TPM_ALG_NULL) + _b2(b"")
+
+
+def name_of(tpmt_public: bytes) -> bytes:
+    return struct.pack(">H", TPM_ALG_SHA256) + hashlib.sha256(tpmt_public).digest()
+
+
+def ecc_point(tpmt_public: bytes) -> tuple[int, int]:
+    """El punto público de una llave ECC (TPMT_PUBLIC), comprobado en la curva P-256."""
+    from arx import p256
+    typ, _alg, _attrs = struct.unpack(">HHI", tpmt_public[:8])
+    if typ != TPM_ALG_ECC:
+        raise TPMError(-1, "not an ECC key")
+    _pol, off = _take2(tpmt_public, 8)
+    sym = struct.unpack(">H", tpmt_public[off:off + 2])[0]
+    off += 2 + (4 if sym != TPM_ALG_NULL else 0)
+    scheme = struct.unpack(">H", tpmt_public[off:off + 2])[0]
+    off += 2 + (2 if scheme != TPM_ALG_NULL else 0)
+    curve = struct.unpack(">H", tpmt_public[off:off + 2])[0]
+    off += 2
+    kdf = struct.unpack(">H", tpmt_public[off:off + 2])[0]
+    off += 2 + (2 if kdf != TPM_ALG_NULL else 0)
+    x, off = _take2(tpmt_public, off)
+    y, off = _take2(tpmt_public, off)
+    px, py = int.from_bytes(x, "big"), int.from_bytes(y, "big")
+    if curve != TPM_ECC_NIST_P256 or len(x) != 32 or len(y) != 32 or not p256.on_curve(px, py):
+        raise TPMError(-1, "bad ECC point")
+    return px, py
+
+
+def ecdh_salt(point: tuple[int, int], d: int | None = None) -> tuple[bytes, bytes]:
+    """(sal, secreto cifrado para TPM2_StartAuthSession): ECDH efímero con la llave del TPM y KDFe «SECRET» (parte 1,
+    anexo C.6.1)."""
+    from arx import p256
+    d = d if d is not None else secrets.randbelow(p256.N - 1) + 1
+
+    def affine(j):
+        x, y, z = j
+        zi = pow(z, -1, p256.P)
+        return x * zi * zi % p256.P, y * zi * zi * zi % p256.P
+    ex, ey = affine(p256._mul2(d, 0, (point[0], point[1], 1)))
+    zx, _zy = affine(p256._mul2(0, d, (point[0], point[1], 1)))
+    e_x, e_y = ex.to_bytes(32, "big"), ey.to_bytes(32, "big")
+    salt = kdfe(zx.to_bytes(32, "big"), b"SECRET", e_x, point[0].to_bytes(32, "big"), 256)
+    return salt, _b2(_b2(e_x) + _b2(e_y))
+
+
+class _Session:
+    def __init__(self, handle: int, nonce_tpm: bytes, key: bytes, policy: bool):
+        self.handle, self.nonce_tpm, self.key, self.policy = handle, nonce_tpm, key, policy
+        self.nonce_caller = b""
+
+
+class _Tpm:
+    """Una conexión al TPM (con /dev/tpmrm0, lo cargado se descarga solo al cerrarla; con /dev/tpm0, a mano)."""
+
+    def __init__(self, device: str):
+        self.device = device
+        self.fd = -1
+        self.loaded: list[int] = []
+
+    def __enter__(self):
+        if not self.device:
+            raise OSError("no TPM device")
+        self.fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+        return self
+
+    def __exit__(self, *exc):
+        for h in reversed(self.loaded):
+            try:
+                self.flush(h)
+            except (OSError, TPMError):
+                pass
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def _raw(self, cmd: bytes) -> bytes:
+        os.write(self.fd, cmd)
+        return os.read(self.fd, 4096)
+
+    def _xfer(self, cmd: bytes) -> bytes:
+        resp = self._raw(cmd)
+        if len(resp) < 10:
+            raise TPMError(-1, "short response")
+        _tag, size, rc = struct.unpack(">HII", resp[:10])
+        if rc != 0:
+            raise TPMError(rc)
+        return resp[10:size]
+
+    def run(self, cc: int, handles: list[int], params: bytes, names: list[bytes] | None = None,
+            session: _Session | None = None, attrs: int = 0, pw: bool = False, out_handles: int = 0,
+            encrypt_first: bool = False) -> tuple[list[int], bytes]:
+        """Un comando. `session`: una sesión salada (HMAC o de política) que autoriza el primer manejador; `pw`: la
+        de contraseña vacía. Con ATTR_DECRYPT el primer parámetro va cifrado; con ATTR_ENCRYPT, el de la respuesta."""
+        hdr = b"".join(struct.pack(">I", h) for h in handles)
+        if session is not None:
+            session.nonce_caller = secrets.token_bytes(32)
+            if attrs & ATTR_DECRYPT:
+                body, rest = _take2(params, 0)
+                mask = kdfa(session.key, b"XOR", session.nonce_caller, session.nonce_tpm, len(body) * 8)
+                params = _b2(_xor(body, mask)) + params[rest:]
+            cp = hashlib.sha256(struct.pack(">I", cc) + b"".join(names or []) + params).digest()
+            mac = hmac.new(session.key, cp + session.nonce_caller + session.nonce_tpm + bytes([attrs]),
+                           hashlib.sha256).digest()
+            auth = struct.pack(">I", session.handle) + _b2(session.nonce_caller) + bytes([attrs]) + _b2(mac)
+        elif pw:
+            auth = struct.pack(">I", TPM_RS_PW) + _b2(b"") + bytes([ATTR_CONTINUE]) + _b2(b"")
+        else:
+            auth = None
+        tag = TPM_ST_SESSIONS if auth is not None else TPM_ST_NO_SESSIONS
+        body = hdr + (struct.pack(">I", len(auth)) + auth if auth is not None else b"") + params
+        out = self._xfer(struct.pack(">HII", tag, 10 + len(body), cc) + body)
+        rh = [struct.unpack(">I", out[4 * i:4 * i + 4])[0] for i in range(out_handles)]
+        out = out[4 * out_handles:]
+        if tag == TPM_ST_NO_SESSIONS:
+            return rh, out
+        psize = struct.unpack(">I", out[:4])[0]
+        rparams, rauth = out[4:4 + psize], out[4 + psize:]
+        if session is not None:
+            nonce_tpm, off = _take2(rauth, 0)
+            rattrs = rauth[off]
+            rmac, _ = _take2(rauth, off + 1)
+            rp = hashlib.sha256(struct.pack(">II", 0, cc) + rparams).digest()
+            want = hmac.new(session.key, rp + nonce_tpm + session.nonce_caller + bytes([rattrs]),
+                            hashlib.sha256).digest()
+            if not hmac.compare_digest(rmac, want):
+                raise TPMError(-1, "response HMAC does not match")
+            session.nonce_tpm = nonce_tpm
+            if attrs & ATTR_ENCRYPT:
+                body, rest = _take2(rparams, 0)
+                mask = kdfa(session.key, b"XOR", nonce_tpm, session.nonce_caller, len(body) * 8)
+                rparams = _b2(_xor(body, mask)) + rparams[rest:]
+        return rh, rparams
+
+    def flush(self, handle: int) -> None:
+        self.run(CC_FLUSH, [], struct.pack(">I", handle))
+        if handle in self.loaded:
+            self.loaded.remove(handle)
+
+    def create_primary(self) -> tuple[int, bytes, bytes]:
+        """(manejador, TPMT_PUBLIC, nombre) de la llave primaria de almacenamiento, siempre recién creada."""
+        sens = _b2(_b2(b"") + _b2(b""))
+        params = sens + _b2(srk_template()) + _b2(b"") + struct.pack(">I", 0)
+        (h,), out = self.run(CC_CREATE_PRIMARY, [TPM_RH_OWNER], params, pw=True, out_handles=1)
+        self.loaded.append(h)
+        pub, _ = _take2(out, 0)
+        return h, pub, name_of(pub)
+
+    def start_session(self, salt_key: int, salt_pub: bytes, policy: bool) -> _Session:
+        salt, enc = ecdh_salt(ecc_point(salt_pub))
+        nonce = secrets.token_bytes(32)
+        params = _b2(nonce) + enc + bytes([TPM_SE_POLICY if policy else TPM_SE_HMAC]) + \
+            struct.pack(">HHH", TPM_ALG_XOR, TPM_ALG_SHA256, TPM_ALG_SHA256)
+        (h,), out = self.run(CC_START_AUTH, [salt_key, TPM_RH_NULL], params, out_handles=1)
+        self.loaded.append(h)
+        nonce_tpm, _ = _take2(out, 0)
+        key = kdfa(salt, b"ATH", nonce_tpm, nonce, 256)
+        return _Session(h, nonce_tpm, key, policy)
+
+    def pcr_read(self, pcrs: list[int]) -> tuple[int, list[bytes]]:
+        """(banco, valores) de esos PCR: SHA-256 si el TPM lo tiene, si no SHA-1."""
+        for bank in (TPM_ALG_SHA256, TPM_ALG_SHA1):
+            _rh, out = self.run(CC_PCR_READ, [], _pcr_select(bank, pcrs))
+            count = struct.unpack(">I", out[4:8])[0]
+            off = 8 + count * 6
+            n = struct.unpack(">I", out[off:off + 4])[0]
+            off += 4
+            vals = []
+            for _ in range(n):
+                v, off = _take2(out, off)
+                vals.append(v)
+            if len(vals) == len(pcrs):
+                return bank, vals
+        raise TPMError(-1, "no PCR bank")
+
+
+def pcr_policy(bank: int, pcrs: list[int], values: list[bytes]) -> bytes:
+    """El resumen de política de TPM2_PolicyPCR sobre esos valores (parte 3, 23.7). Sin PCR, el de una sesión de política
+    sin nada (32 ceros): atado solo al TPM."""
+    if not pcrs:
+        return b"\0" * 32
+    digest = hashlib.sha256(b"".join(values)).digest()
+    return hashlib.sha256(b"\0" * 32 + struct.pack(">I", CC_POLICY_PCR) + _pcr_select(bank, pcrs) + digest).digest()
+
+
+def _stream(key: bytes, n: int) -> bytes:
+    out, i = b"", 0
+    while len(out) < n:
+        out += hmac.new(key, b"arx-seal-stream|" + struct.pack(">Q", i), hashlib.sha256).digest()
+        i += 1
+    return out[:n]
+
+
+def _seal_tpm(name: str, data: bytes, pcrs: list[int]) -> bytes:
+    k = secrets.token_bytes(32)
+    inner = name.encode("ascii") + b"\0" + k
+    if len(inner) > MAX_SEALED:
+        raise ValueError("name too long")
+    with _Tpm(_device()) as t:
+        primary, ppub, pname = t.create_primary()
+        bank, values = t.pcr_read(pcrs) if pcrs else (TPM_ALG_SHA256, [])
+        policy = pcr_policy(bank, pcrs, values)
+        s = t.start_session(primary, ppub, policy=False)
+        params = _b2(_b2(b"") + _b2(inner)) + _b2(sealed_template(policy)) + _b2(b"") + struct.pack(">I", 0)
+        _rh, out = t.run(CC_CREATE, [primary], params, names=[pname], session=s, attrs=ATTR_CONTINUE | ATTR_DECRYPT)
+        priv, off = _take2(out, 0)
+        pub, _off = _take2(out, off)
+    enc_key, mac_key = kdfa(k, b"arx-seal-enc", b"", b"", 256), kdfa(k, b"arx-seal-mac", b"", b"", 256)
+    ct = _xor(data, _stream(enc_key, len(data)))
+    env = {"v": 2, "srk": pname.hex(), "pub": pub.hex(), "priv": priv.hex(), "pcrs": pcrs, "bank": bank,
+           "ct": ct.hex(), "tag": hmac.new(mac_key, name.encode() + b"\0" + ct, hashlib.sha256).hexdigest()}
+    return HEADER2 + b" tpm2\n" + json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _unseal_tpm(name: str, body: bytes) -> bytes:
+    env = json.loads(body.decode("ascii"))
+    pcrs = [int(x) for x in env.get("pcrs") or []]
+    if any(not 0 <= p < 24 for p in pcrs) or len(pcrs) > 8:
+        raise ValueError("bad pcr list")
+    bank = int(env.get("bank") or TPM_ALG_SHA256)
+    pub, priv = bytes.fromhex(env["pub"]), bytes.fromhex(env["priv"])
+    with _Tpm(_device()) as t:
+        primary, ppub, pname = t.create_primary()
+        if not hmac.compare_digest(pname, bytes.fromhex(env["srk"])):
+            raise TPMError(-1, "another storage key (TPM cleared, or another machine)")
+        (item,), out = t.run(CC_LOAD, [primary], _b2(priv) + _b2(pub), pw=True, out_handles=1)
+        t.loaded.append(item)
+        s = t.start_session(primary, ppub, policy=True)
+        if pcrs:
+            t.run(CC_POLICY_PCR, [s.handle], _b2(b"") + _pcr_select(bank, pcrs))
+        _rh, out = t.run(CC_UNSEAL, [item], b"", names=[name_of(pub)], session=s, attrs=ATTR_ENCRYPT)
+        if s.handle in t.loaded:
+            t.loaded.remove(s.handle)      # sin continueSession: el TPM ya la cerró
+        inner, _ = _take2(out, 0)
+    want = name.encode("ascii") + b"\0"
+    if not inner.startswith(want) or len(inner) != len(want) + 32:
+        raise ValueError("sealed for another name")
+    k = inner[len(want):]
+    ct = bytes.fromhex(env["ct"])
+    enc_key, mac_key = kdfa(k, b"arx-seal-enc", b"", b"", 256), kdfa(k, b"arx-seal-mac", b"", b"", 256)
+    if not hmac.compare_digest(hmac.new(mac_key, name.encode() + b"\0" + ct, hashlib.sha256).hexdigest(),
+                               str(env.get("tag") or "")):
+        raise ValueError("sealed data does not authenticate")
+    return _xor(ct, _stream(enc_key, len(ct)))
+
+
+# ── el contador monotónico en la NVRAM del TPM (TPM 2.0, parte 3), en Python puro ──────────────────────────────────
 CC_NV_DEFINE = 0x0000012A
 CC_NV_INCREMENT = 0x00000134
 CC_NV_READ = 0x0000014E
@@ -143,13 +478,6 @@ RC_NV_UNINITIALIZED = 0x014A
 # TPMA_NV: OWNERWRITE | AUTHWRITE | TPM_NT_COUNTER (1 << 4) | OWNERREAD | AUTHREAD | NO_DA
 NV_COUNTER_ATTRS = 0x00000002 | 0x00000004 | 0x00000010 | 0x00020000 | 0x00040000 | 0x02000000
 NV_INDEX = 0x01005258           # rango del propietario (0x01000000-0x013FFFFF); 5258 = «RX»
-DEVICES = ("/dev/tpmrm0", "/dev/tpm0")
-
-
-class TPMError(Exception):
-    def __init__(self, rc: int, what: str = ""):
-        super().__init__(f"TPM rc=0x{rc:x} {what}".strip())
-        self.rc = rc
 
 
 def _pw_auth() -> bytes:

@@ -3220,6 +3220,17 @@ An intruder with root stops the guard first. With self-protection on, three wall
   swept for 14 minutes (its watchdog must be able to restart it). `arx-gate` loads and keeps these programs.
 
 Every attempt is a critical alert naming who tried (its name and account, taken by the kernel at that moment).
+
+**The TPM.** Where there is a TPM2, the gate seals its state (used-code counters, waits) with a key that lives in the
+TPM, bound to the measured boot (PCR 7), and a counter that only goes up: an older copy restored or a rewritten state
+is a critical alert, and then every remote channel waits the maximum before accepting a code (the local one does not).
+Arx talks to the TPM itself, over encrypted sessions: the secret never crosses the bus in clear. The kernel leaves the
+TPM to Arx and to its known legitimate users (systemd opening encrypted credentials, `/etc/crypttab` volumes with
+`tpm2-device`, tpm2-abrmd, systemd-pcrphase, keylime); anyone else who opens it is a high alert. With
+`arx config set protect.tpm_strict true` (hardening: no account needed) the kernel also denies it. `arx doctor` and
+`arx service install` tell which other TPM users the server has, and the gate warns at start about whoever already had
+it open. Limit: someone who is root and also reboots the server (or boots another system with the same measured boot)
+before Arx is back can open what is sealed; the witness and the alert on a state that does not add up tell it.
 Removing the package also needs an account: without a removal permit (`sudo arx authorize-upgrade --remove`, section
 7.12), `apt remove arx` or `dnf remove arx` stops with a message and Arx stays. The permit lives in the gate's memory,
 and deleting the accounts file does not make Arx forget it is governed by accounts. Updates go through: the package lifts the drop-in, the guard sees the update of `arx` and

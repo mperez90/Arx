@@ -175,6 +175,7 @@ class T4_SnapshotCacheChecksTheSignedSums(unittest.TestCase):
         import tempfile
         from unittest import mock
         self.tmp = tempfile.mkdtemp(prefix="arx-t4-")
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
         p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.tmp})
         p.start()
         self.addCleanup(p.stop)
@@ -318,6 +319,7 @@ class T5_LaunchpadOverArxsOwnTLS(unittest.TestCase):
         from unittest import mock
         from arx import tlspin
         d = tempfile.mkdtemp(prefix="arx-t5-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
         got = _openssl_ca_and_leaf(d, "api.launchpad.net")
         if got is None:
             self.skipTest("sin openssl")
@@ -496,7 +498,9 @@ class T3_Kd2IsNegotiatedWithTheWitnesses(unittest.TestCase):
         from arx.modules import witness_server
         self.assertIn("kd2", witness_server.CAPS)
         from pathlib import Path
-        w = witness_server.Witness(Path(tempfile.mkdtemp(prefix="arx-t3w-")), quiet=True)
+        base = tempfile.mkdtemp(prefix="arx-t3w-")
+        self.addCleanup(__import__("shutil").rmtree, base, True)
+        w = witness_server.Witness(Path(base), quiet=True)
         self.assertIn("kd2", w.beat({"agent": "00" * 16})[1]["caps"])
         self.assertIn("kd2", w.pair({"code": "x"}, "127.0.0.1")[1]["caps"])
 
@@ -532,6 +536,256 @@ class T3_Kd2IsNegotiatedWithTheWitnesses(unittest.TestCase):
         with mock.patch.object(w, "post", lambda *a, **k: {**reply, "caps": ["kd2"]}):
             r = w.pair("https://nuevo.test:8445", "ef" * 32, "123456")
         self.assertNotIn("warning", r)
+
+
+class T6_ArxSealsWithTheTpmItself(unittest.TestCase):
+    """tpmseal ya no llama a systemd-creds (del PATH): habla con el TPM con sesiones saladas y cifrado de parámetros.
+    Contra un TPM de mentira con la criptografía del TPM hecha de verdad (_tpm2fake; lo real, contra swtpm en la VM)."""
+
+    def setUp(self):
+        from unittest import mock
+        from _tpm2fake import FakeTPM2
+        from arx import tpmseal
+        self.T = tpmseal
+        self.fake = FakeTPM2()
+        for p in (mock.patch.object(tpmseal, "_device", lambda: "/dev/fake-tpmrm0"),
+                  mock.patch.object(tpmseal._Tpm, "__enter__", lambda s: s),
+                  mock.patch.object(tpmseal._Tpm, "_raw", lambda s, cmd: self.fake.raw(cmd)),
+                  mock.patch.dict(tpmseal._state, {"available": True, "why": None}),
+                  mock.patch("subprocess.run", side_effect=AssertionError("no external programs")),
+                  mock.patch("shutil.which", side_effect=AssertionError("no PATH lookups"))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_seal_and_unseal_bound_to_name_pcr_and_this_tpm(self):
+        T = self.T
+        blob = T.seal("arx-gate-auth", b"la llave del estado", pcrs="7")
+        self.assertEqual(T.sealed_kind(blob), "tpm2")
+        self.assertTrue(blob.startswith(b"arx-sealed-v2 tpm2\n"))
+        self.assertEqual(T.unseal("arx-gate-auth", blob), b"la llave del estado")
+        with self.assertRaises(ValueError):
+            T.unseal("arx-canary-key", blob)                       # otro nombre
+        with T._Tpm("/dev/fake-tpmrm0") as t:                     # otro arranque medido: el PCR 7 cambia
+            t.run(0x182, [7], struct.pack(">IH", 1, T.TPM_ALG_SHA256) + b"\x11" * 32, pw=True)
+        with self.assertRaises(ValueError):
+            T.unseal("arx-gate-auth", blob)
+        b2 = T.seal("arx-gate-auth", b"otra", pcrs="7")
+        self.assertEqual(T.unseal("arx-gate-auth", b2), b"otra")
+        from _tpm2fake import FakeTPM2
+        self.fake.__init__()                                       # el TPM borrado (otra semilla del propietario)
+        with self.assertRaises(ValueError):
+            T.unseal("arx-gate-auth", b2)
+
+    def test_nothing_secret_crosses_the_bus_in_clear(self):
+        T = self.T
+        secret = b"S3CRETO-QUE-NO-SE-VE"
+        blob = T.seal("arx-bus-test", secret, pcrs="7")
+        self.assertEqual(T.unseal("arx-bus-test", blob), secret)
+        wire = b"".join(self.fake.wire)
+        self.assertNotIn(b"arx-bus-test\x00", wire)              # lo sellado va cifrado al crearlo y al abrirlo
+        self.assertNotIn(secret, wire)
+        # nunca una llave persistente (root podría poner ahí una importada): la primaria se crea cada vez
+        cmds = self.fake.wire[0::2]
+        ccs = [struct.unpack(">I", c[6:10])[0] for c in cmds]
+        self.assertEqual(ccs.count(T.CC_CREATE_PRIMARY), 2)
+        for c, cc in zip(cmds, ccs):
+            if cc in (T.CC_CREATE, T.CC_LOAD):
+                self.assertEqual(struct.unpack(">I", c[10:14])[0] >> 24, 0x80)   # transitoria, no 0x81
+
+    def test_a_changed_unseal_answer_is_refused(self):
+        T = self.T
+        blob = T.seal("arx-gate-auth", b"x", pcrs="7")
+        self.fake.tamper_unseal = True
+        with self.assertRaises(ValueError):
+            T.unseal("arx-gate-auth", blob)
+
+    def test_large_data_and_no_pcr(self):
+        T = self.T
+        big = os.urandom(4000)
+        self.assertEqual(T.unseal("arx-big", T.seal("arx-big", big, pcrs="7")), big)
+        self.assertEqual(T.unseal("arx-nopcr", T.seal("arx-nopcr", b"solo este TPM")), b"solo este TPM")
+
+    def test_kdfa_and_kdfe_shape(self):
+        T = self.T
+        self.assertEqual(len(T.kdfa(b"k", b"XOR", b"a", b"b", 8 * 100)), 100)
+        self.assertNotEqual(T.kdfa(b"k", b"XOR", b"a", b"b", 256), T.kdfa(b"k", b"XOR", b"b", b"a", 256))
+        self.assertEqual(len(T.kdfe(b"z", b"SECRET", b"u", b"v", 256)), 32)
+
+
+class T1_TheTpmLsmLetsLegitimateUsersThrough(unittest.TestCase):
+    """El LSM de R6 negaba el TPM a todo lo que no fuera Arx y rompía usos legítimos. Probado de verdad en la VM Debian 13
+    propia (6.12, LSM bpf, swtpm por vtpm proxy, systemd 257): con el gate cargado y protect.tpm_strict, una unidad con
+    LoadCredentialEncrypted lee su credencial (systemd-executor y su hijo «(sd-mkdcreds)»), un volumen de crypttab con
+    tpm2-device se abre tarde (systemd-cryptsetup), tpm2-abrmd rearranca; un root ajeno (systemd-run bash) recibe EPERM
+    y queda anotado. Sin modo estricto, ese root abre y se avisa. Al arrancar, tpm2-abrmd (que lo tenía abierto) sale
+    como usuario conocido y un `sleep` con el descriptor abierto, como sospechoso."""
+
+    OFF = {"f_inode": 32, "i_rdev": 76, "real_parent": 1400, "tgid": 2000, "mm": 900, "exe_file": 1000,
+           "i_ino": 64, "i_sb": 40, "s_dev": 16}
+
+    def test_the_program_assembles_with_and_without_the_exe_check(self):
+        from arx.modules import bpflsm
+        with_exe = bpflsm.devfile_program(self.OFF, 3, 4, 5, 6, 7)
+        without = bpflsm.devfile_program({k: v for k, v in self.OFF.items() if k not in ("mm", "s_dev")}, 3, 4, 5, 6, 7)
+        self.assertEqual(len(with_exe) % 8, 0)
+        self.assertGreater(len(with_exe), len(without))
+        # la rama del modo estricto: 2 instrucciones más que sin él (leer el bit y saltar a permitir)
+        tail_soft = bpflsm.assemble(bpflsm._self_tail(3, 4, 5, False, False, strict_slot=-40))
+        tail_hard = bpflsm.assemble(bpflsm._self_tail(3, 4, 5, False, False))
+        self.assertEqual(len(tail_soft) - len(tail_hard), 16)
+
+    def test_strict_is_a_bit_of_the_device_value_and_exes_are_inode_and_device(self):
+        from unittest import mock
+        from arx.modules import bpflsm
+        sg = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
+        sg.tpm_guarded, sg.devs_fd, sg.exes_fd, sg.tpm_exes, sg.tpm_strict = True, 9, 10, {}, False
+        seen = []
+        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: seen.append((fd, k, v))), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: seen.append((fd, k, None))), \
+                mock.patch("os.stat", lambda p: os.stat_result((0o20660, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                           if p.startswith("/dev/tpm") else (_ for _ in ()).throw(OSError())), \
+                mock.patch("os.major", lambda d: 253), mock.patch("os.minor", lambda d: 65536):
+            sg.protect_devices(strict=False)
+            self.assertEqual(struct.unpack("<I", seen[-1][2])[0], bpflsm.ROLE_CHILD)
+            sg.protect_devices(strict=True)
+            self.assertEqual(struct.unpack("<I", seen[-1][2])[0], bpflsm.ROLE_CHILD | bpflsm.DEV_STRICT)
+            seen.clear()
+            sg.allow_tpm_exes({(1234, (8 << 20) | 1): "systemd-executor"})
+            self.assertEqual(seen[0][1], struct.pack("<QII", 1234, (8 << 20) | 1, 0))
+            sg.allow_tpm_exes({})
+            self.assertIsNone(seen[-1][2])                  # lo que ya no está, se quita
+
+    def test_soft_and_strict_are_said_differently(self):
+        from arx.modules import selfprotect
+        base = {"action": "self_denied", "sender": 4242, "comm": "tpm2_unseal", "uid": 0, "sig": 253, "n": 1,
+                "exe": "/usr/bin/tpm2_unseal"}
+        soft = selfprotect.findings([{**base, "soft": True}])[0]
+        hard = selfprotect.findings([base])[0]
+        self.assertEqual(soft["sev"], "high")
+        self.assertIn("abrió", soft["detail"])
+        self.assertEqual(hard["sev"], "crit")
+        held = selfprotect.findings([{"action": "self_tpm_held", "holders": [{"pid": 7, "comm": "sleep"}]}])[0]
+        self.assertIn("sleep (pid 7)", held["detail"])
+
+    def test_detect_the_other_tpm_users(self):
+        import tempfile
+        from unittest import mock
+        from arx.modules import tpmusers
+        d = tempfile.mkdtemp(prefix="arx-t1-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        with open(os.path.join(d, "crypttab"), "w") as f:
+            f.write("# nada\ndatos /dev/sdb1 none tpm2-device=auto,discard\notro /dev/sdc1 /etc/key luks\n")
+        os.makedirs(os.path.join(d, "units", "web.service.d"))
+        with open(os.path.join(d, "units", "db.service"), "w") as f:
+            f.write("[Service]\nLoadCredentialEncrypted=pw:/etc/creds/pw.cred\n")
+        with open(os.path.join(d, "units", "web.service.d", "creds.conf"), "w") as f:
+            f.write("[Service]\nSetCredentialEncrypted=k: AAAA\n")
+        with mock.patch.object(tpmusers, "CRYPTTAB", os.path.join(d, "crypttab")), \
+                mock.patch.object(tpmusers, "UNIT_DIRS", (os.path.join(d, "units"),)), \
+                mock.patch.object(tpmusers, "EXES", ()), mock.patch.object(tpmusers, "holders", lambda skip=None: []):
+            got = {(u["what"], u["detail"], u["excepted"]) for u in tpmusers.detect()}
+        self.assertEqual(got, {("crypttab", "datos", True), ("credentials", "db.service", True),
+                               ("credentials", "web.service", True)})
+
+    def test_the_kernel_dev_comes_from_mountinfo(self):
+        import tempfile
+        from arx.modules import tpmusers
+        d = tempfile.mkdtemp(prefix="arx-t1m-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        mi = os.path.join(d, "mountinfo")
+        with open(mi, "w") as f:
+            f.write("22 1 0:31 / / rw,relatime shared:1 - btrfs /dev/vda2 rw\n"
+                    "40 22 8:1 / /boot rw shared:2 - ext4 /dev/sda1 rw\n")
+        mounts = tpmusers._mounts(mi)
+        self.assertEqual(mounts[0], ("/boot", (8 << 20) | 1))
+        self.assertEqual(tpmusers.kernel_dev_of("/boot/vmlinuz", mounts), (8 << 20) | 1)
+        self.assertEqual(tpmusers.kernel_dev_of("/usr/lib/systemd/systemd-executor", mounts), 31)
+
+    def test_doctor_asks_the_gate_and_lists_the_users(self):
+        from unittest import mock
+        from arx.modules import doctor, selfprotect, tpmusers
+        gate = {"tpm": {"tpm2": True, "nv": True, "secure_boot": True, "strict": False}}
+        users = [{"what": "crypttab", "detail": "datos", "excepted": True},
+                 {"what": "clevis", "detail": "clevis (tpm2)", "excepted": False}]
+        with mock.patch.object(selfprotect, "ask_gate", lambda req: gate), \
+                mock.patch.object(tpmusers, "detect", lambda: users), \
+                mock.patch("arx.tpmseal.status", side_effect=AssertionError("doctor must not open the TPM")):
+            got = doctor.check_tpm({})
+        self.assertIn("datos", got["detail"])
+        self.assertIn("clevis (tpm2)", got["detail"])
+        self.assertIn("protect.tpm_strict", got["detail"])
+
+
+class T9_PrudentWaitForEveryRemoteChannel(unittest.TestCase):
+    """Con el estado del gate que no se puede comprobar (reescrito, de antes, o la llave del TPM perdida sin re-sellado
+    preparado), solo esperaban los canales con fallos anotados: uno que nunca falló (otro dispositivo de arx remote, la
+    consola) probaba al momento. Ahora todos los remotos esperan lo máximo; el local no."""
+
+    def setUp(self):
+        from unittest import mock
+        from test_0112_lim_confianza_tpm import FakeTPM
+        from test_0112_cuentas_gate import _Gate
+        from arx import tpmseal
+        self.g = type("G", (_Gate,), {"runTest": lambda s: None})()
+        self.g.setUp()
+        self.addCleanup(self.g.doCleanups)
+        tpm = FakeTPM()
+        counter = tpmseal.NVCounter(device="/dev/fake-tpm")
+        counter._xfer = tpm.xfer
+        for p in (mock.patch.dict(tpmseal._state, {"available": True}),
+                  mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None}),
+                  mock.patch.dict(tpmseal._keys, {}, clear=True),
+                  mock.patch.object(tpmseal, "sealed_kind", lambda blob: "tpm2")):
+            p.start()
+            self.addCleanup(p.stop)
+        counter.ensure()
+
+    def _verify(self, k, channel):
+        from arx import accounts
+        return accounts.verify_request(k.accts, k.auth, {"account": "mperez", "perm": "read", "channel": channel,
+                                                         "code": "000000", "mode": "code"})[0]
+
+    def _restore_old(self):
+        from arx import accounts, config
+        path = config.state_dir() / accounts.GATE_STATE
+        k = self.g.start()
+        old = path.read_bytes()
+        k.close()
+        path.write_bytes(old)
+        return self.g.start()
+
+    def test_an_unverifiable_state_makes_every_remote_channel_wait(self):
+        k = self._restore_old()
+        self.assertEqual(k.auth_seal, "rolled_back")
+        self.assertIn("prudent", k.auth)
+        for ch in ("telegram", "console", "remote:abc123", "remote:nuevo"):
+            self.assertEqual(self._verify(k, ch), "locked", ch)
+        self.assertNotEqual(self._verify(k, "local"), "locked")     # la terminal del servidor, no
+        # y sobrevive a otro reinicio (el gate lo guarda en su estado sellado)
+        k.close()
+        k2 = self.g.start()
+        self.assertEqual(k2.auth_seal, "ok")
+        self.assertEqual(self._verify(k2, "remote:otro"), "locked")
+
+    def test_a_prepared_reseal_does_not_impose_it(self):
+        from unittest import mock
+        from arx import tpmseal
+        from arx.modules import selfprotect
+        k = self.g.start()
+        k.close()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("key_lost", {k: v for k, v in d.items()
+                                                                                    if k != "tpm"})), \
+                mock.patch.object(selfprotect, "_reseal_prepared", lambda now=None: True):
+            k2 = self.g.start()
+        self.assertNotIn("prudent", k2.auth)
+        self.assertNotEqual(self._verify(k2, "telegram"), "locked")
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("key_lost", {k: v for k, v in d.items()
+                                                                                    if k != "tpm"})), \
+                mock.patch.object(selfprotect, "_reseal_prepared", lambda now=None: False):
+            k2.close()
+            k3 = self.g.start()
+        self.assertIn("prudent", k3.auth)
+        self.assertEqual(self._verify(k3, "telegram"), "locked")
 
 
 if __name__ == "__main__":

@@ -1990,6 +1990,11 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
         if a is not None:
             _box, e = entry(a)
             block = throttle.blocked(e, now, hard=channel != LOCAL)
+            prudent = float((state.get("prudent") or {}).get("until") or 0) if channel != LOCAL else 0.0
+            if not block and now < prudent:
+                # tercera revisión de L3 (T9): el gate arrancó con un estado que no se pudo comprobar (reescrito, de
+                # antes o con la llave del TPM perdida sin re-sellado preparado): todo canal remoto espera lo máximo
+                block = ("wait", int(prudent - now) + 1)
             if block:
                 return ("closed" if block[0] == "closed" else "locked"), {"wait": block[1]}
         if perm != "self":

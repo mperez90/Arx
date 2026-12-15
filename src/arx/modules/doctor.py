@@ -912,22 +912,43 @@ def check_packages(c: dict) -> dict:
 
 
 def check_tpm(c: dict) -> dict:
-    """Revisión de L3 (R6): el estado del gate, sellado al TPM; y si el arranque lo ata (Secure Boot)."""
+    """Revisión de L3 (R6): el estado del gate, sellado al TPM; y si el arranque lo ata (Secure Boot). Tercera revisión
+    (T1): lo pregunta al gate (arx doctor abriendo el TPM sería, para el LSM, alguien de fuera) y dice qué otros
+    usuarios del TPM hay aquí y si el LSM los deja pasar."""
     from arx import tpmseal
-    st = tpmseal.status()
+    from arx.modules import selfprotect, tpmusers
+    gate = (selfprotect.ask_gate({"op": "status"}) or {}).get("tpm")
+    st = gate if isinstance(gate, dict) and "tpm2" in gate else tpmseal.status()
     if not st["tpm2"]:   # es el hardware, no una configuración: se dice sin pedir nada
         return _check("tpm", OK, tr("no TPM2 here: the gate state is not sealed to this machine (a restored copy of "
                                      "it is not detected); with or without it, no code from before the gate started "
                                      "is accepted"))
+    try:
+        users = tpmusers.detect()
+    except Exception:  # noqa: BLE001
+        users = []
+    extra = ""
+    if users:
+        names = ", ".join(sorted({u["detail"] for u in users}))[:300]
+        extra = " · " + tr("other TPM users here: {names}", names=names)
+        if any(u["detail"] == "tpm2-abrmd" for u in users):
+            extra += " · " + tr("tpm2-abrmd shares the TPM with whoever talks to it over D-Bus: the kernel sees only "
+                                "tpm2-abrmd")
+        left = sorted({u["detail"] for u in users if not u.get("excepted")})
+        if left:
+            extra += " · " + (tr("protect.tpm_strict DENIES them: {names}", names=", ".join(left)[:200])
+                              if st.get("strict") else
+                              tr("Arx warns when they open it (with protect.tpm_strict it would deny them): {names}",
+                                 names=", ".join(left)[:200]))
     if not st["nv"]:
         return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): a restored copy of the gate "
-                                     "state is not detected", why=st.get("nv_why") or "?"))
+                                     "state is not detected", why=st.get("nv_why") or "?") + extra)
     if st.get("secure_boot") is not True:
         return _check("tpm", WARN, tr("gate state sealed to the TPM, but with no boot binding: Secure Boot is off, so "
-                                     "PCR 7 does not tell a trusted boot from another"),
+                                     "PCR 7 does not tell a trusted boot from another") + extra,
                       tr("turn Secure Boot on in the firmware (before:  sudo arx protect reseal)"))
     return _check("tpm", OK, tr("gate state sealed to the TPM and to the measured boot (Secure Boot, PCR 7), with a "
-                                "monotonic counter"))
+                                "monotonic counter") + extra)
 
 
 def check_log_anchor(c: dict) -> dict:

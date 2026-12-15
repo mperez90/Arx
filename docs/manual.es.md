@@ -3273,6 +3273,17 @@ Un intruso con root para primero al guardián. Con la autoprotección encendida,
   mantiene `arx-gate`.
 
 Cada intento es una alerta crítica con quién lo intentó (su nombre y su cuenta, tomados por el núcleo en ese momento).
+
+**El TPM.** Donde hay TPM2, el gate sella su estado (contadores de códigos usados, esperas) con una llave que vive en
+el TPM, atada al arranque medido (PCR 7), y un contador que solo sube: una copia de antes restaurada o un estado
+reescrito es un aviso crítico, y entonces todo canal remoto espera lo máximo antes de aceptar un código (el local, no).
+Arx habla con el TPM él mismo, con sesiones cifradas: el secreto no cruza el bus en claro. El núcleo deja el TPM a
+Arx y a sus usuarios legítimos conocidos (systemd al abrir credenciales cifradas, los volúmenes de `/etc/crypttab` con
+`tpm2-device`, tpm2-abrmd, systemd-pcrphase, keylime); de cualquier otro que lo abra, avisa en alto. Con
+`arx config set protect.tpm_strict true` (endurecer: no pide cuenta) el núcleo además se lo niega. `arx doctor` y
+`arx service install` dicen qué otros usuarios del TPM hay en el servidor, y el gate avisa al arrancar de quien ya lo
+tenía abierto. Límite: quien es root y además reinicia el servidor (o arranca otro sistema con el mismo arranque
+medido) antes de que vuelva Arx puede abrir lo sellado; eso lo cuentan el testigo y el aviso de un estado que no cuadra.
 Quitar el paquete también pide una cuenta: sin un permiso de desinstalación (`sudo arx authorize-upgrade --remove`,
 sección 7.12), `apt remove arx` o `dnf remove arx` se detiene con un mensaje y Arx se queda. El permiso vive en la
 memoria del gate, y borrar el fichero de cuentas no hace que Arx olvide que se gobierna con cuentas. Las actualizaciones pasan: el paquete quita el drop-in, el guardián ve la actualización de

@@ -403,6 +403,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         (config.state_dir() / "arx-maintenance.slice").write_text(maintenance_slice_text())
         _manual_instructions(dest)
         return 0
+    _say_tpm_users()
     Path(UNIT_PATH).write_text(text)
     Path(EARLY_UNIT_PATH).write_text(early_unit_text(exec_start or _default_exec()))
     Path(DOWN_UNIT_PATH).write_text(down_unit_text(exec_start or _default_exec()))
@@ -445,6 +446,27 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         return 0
     print(tr("Unit written, but systemctl failed. Check:  systemctl status arx"))
     return 1
+
+
+def _say_tpm_users() -> None:
+    """Tercera revisión de L3 (T1): al instalar, qué otros usuarios del TPM hay aquí. El gate deja el TPM a Arx y a los
+    conocidos (systemd, crypttab, tpm2-abrmd…); del resto avisa (o, con protect.tpm_strict, lo niega)."""
+    try:
+        from arx.modules import tpmusers
+        if not any(os.path.exists(d) for d in tpmusers.DEVICES):
+            return
+        users = tpmusers.detect()
+    except Exception:  # noqa: BLE001 - informar nunca impide instalar
+        return
+    if not users:
+        return
+    known = sorted({u["detail"] for u in users if u.get("excepted")})
+    other = sorted({u["detail"] for u in users if not u.get("excepted")})
+    if known:
+        print(tr("ℹ TPM: Arx leaves it to these users of this server too: {names}", names=", ".join(known)[:300]))
+    if other:
+        print(tr("ℹ TPM: these also use it; Arx will warn when they open it (protect.tpm_strict would deny them): "
+                 "{names}", names=", ".join(other)[:300]))
 
 
 def _persist_audit_rules() -> None:

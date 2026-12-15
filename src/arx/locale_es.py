@@ -8825,6 +8825,36 @@ ES = {
         "activa Secure Boot en el firmware (antes:  sudo arx protect reseal)",
     "use the TPM that seals Arx's state":
         "usar el TPM que sella el estado de Arx",
+    "{comm} (pid {pid}, uid {uid}) opened the TPM that seals Arx's state ({n} time(s)); it is neither Arx nor a known "
+    "TPM user":
+        "{comm} (pid {pid}, uid {uid}) abrió el TPM que sella el estado de Arx ({n} vez/veces); no es Arx ni un usuario "
+        "conocido del TPM",
+    "whoever talks to the TPM can ask it what Arx asks (open the sealed gate state). If it is yours, nothing to do; "
+    "protect.tpm_strict makes the kernel deny it":
+        "quien habla con el TPM puede pedirle lo mismo que Arx (abrir el estado sellado del gate). Si es tuyo, no hay "
+        "nada que hacer; con protect.tpm_strict el núcleo lo niega",
+    "when the gate started, these processes already had the TPM open: {who}":
+        "al arrancar el gate, estos procesos ya tenían el TPM abierto: {who}",
+    "an open TPM descriptor from before Arx protected it lets that process ask the TPM what Arx asks; if it is a TPM "
+    "service of yours, nothing to do":
+        "un descriptor del TPM abierto antes de que Arx lo protegiera deja a ese proceso pedirle al TPM lo mismo que "
+        "Arx; si es un servicio tuyo del TPM, no hay nada que hacer",
+    "ℹ TPM: Arx leaves it to these users of this server too: {names}":
+        "ℹ TPM: Arx también se lo deja a estos usuarios de este servidor: {names}",
+    "ℹ TPM: these also use it; Arx will warn when they open it (protect.tpm_strict would deny them): {names}":
+        "ℹ TPM: estos también lo usan; Arx avisará cuando lo abran (protect.tpm_strict los negaría): {names}",
+    "tpm2-abrmd shares the TPM with whoever talks to it over D-Bus: the kernel sees only tpm2-abrmd":
+        "tpm2-abrmd comparte el TPM con quien le hable por D-Bus: el núcleo solo ve a tpm2-abrmd",
+    "other TPM users here: {names}":
+        "otros usuarios del TPM aquí: {names}",
+    "protect.tpm_strict DENIES them: {names}":
+        "protect.tpm_strict los NIEGA: {names}",
+    "Arx warns when they open it (with protect.tpm_strict it would deny them): {names}":
+        "Arx avisa cuando lo abren (con protect.tpm_strict los negaría): {names}",
+    "the kernel denies the TPM to whatever is neither Arx nor a known TPM user (systemd, crypttab, tpm2-abrmd…); off, "
+    "it is only warned (arx doctor lists the other TPM users here)":
+        "el núcleo niega el TPM a lo que no es Arx ni un usuario conocido del TPM (systemd, crypttab, tpm2-abrmd…); "
+        "apagado, solo se avisa (arx doctor lista los otros usuarios del TPM de aquí)",
     "this witness runs an Arx older than 0.1.2: it cannot follow this server's log key and would report every new "
     "line as forged. Update Arx on the witness first (witnesses before servers); it follows the log from its next beat "
     "on":

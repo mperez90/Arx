@@ -150,6 +150,10 @@ def _schema() -> dict[str, dict]:
                                 "default": _d("logchain", "COMPACT_KEEP_BYTES", 256 << 20) // (1 << 20),
                                 "doc": tr("MiB of compacted incident log files kept (the serious incidents of old "
                                           "files); 0 removes old files whole, as before 0.1.2")},
+        "protect.tpm_strict": {"type": "bool", "default": False, "harden": [True],   # tercera revisión de L3 (T1)
+                               "doc": tr("the kernel denies the TPM to whatever is neither Arx nor a known TPM user "
+                                         "(systemd, crypttab, tpm2-abrmd…); off, it is only warned (arx doctor lists "
+                                         "the other TPM users here)")},
         "pkgseal.snapshot": {"type": "bool", "default": False,   # revisión de L3 (R9): opción explícita (privacidad)
                              "doc": tr("check package versions that no signed index keeps any more against the "
                                        "distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com); "
