@@ -561,7 +561,13 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         rec = dict(pkgs[key])
         rec["tried"] = int(now)
         changed = rec.pop("changed", None)
-        if lvl in ("signed", "launchpad"):
+        if lvl == "launchpad" and changed:
+            # tercera revisión de L3 (T5): un manifiesto que cambió tras sellarse, sin cambiar de versión, solo se da
+            # por bueno si es una reinstalación del .deb FIRMADO (lo que apt puede volver a bajar de un índice). Lo que
+            # solo Launchpad conoce (una versión que ningún índice sirve) no se reinstala con apt: que hoy case con lo
+            # de Launchpad no blanquea el cambio (sería lo que hace quien rehízo el .md5sums para esconder un binario)
+            rec["bad"] = {"kind": "tamper", "md5": changed["md5"], "via": "launchpad", "at": int(now)}
+        elif lvl in ("signed", "launchpad"):
             if changed:
                 rec.update(md5=changed["md5"], cf=changed["cf"])
             rec.update(lvl=lvl, deb=deb, at=int(now))

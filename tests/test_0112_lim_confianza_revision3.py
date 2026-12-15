@@ -243,5 +243,198 @@ class T4_SnapshotCacheChecksTheSignedSums(unittest.TestCase):
             self.assertIsNone(self.snapshot._signed_record(*args))
 
 
+def _openssl_ca_and_leaf(d: str, host: str):
+    """Una CA «del sistema» puesta por root y un certificado de `host` firmado por ella (con el openssl del sistema).
+    None si no hay openssl."""
+    import shutil
+    import subprocess
+    if not shutil.which("openssl"):
+        return None
+    cnf = os.path.join(d, "leaf.cnf")
+    with open(cnf, "w") as f:
+        f.write(f"[req]\ndistinguished_name=dn\n[dn]\n[ext]\nsubjectAltName=DNS:{host}\n"
+                "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+                "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n"
+                "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier=hash\n")
+
+    def run(*a):
+        subprocess.run(["openssl", *a], cwd=d, check=True, capture_output=True, timeout=60)
+    try:
+        run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
+            "-subj", "/CN=Root CA puesta por root", "-config", cnf, "-extensions", "ca")
+        run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", f"/CN={host}",
+            "-config", cnf)
+        run("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out",
+            "leaf.pem", "-days", "2", "-extfile", cnf, "-extensions", "ext")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return os.path.join(d, "ca.pem"), os.path.join(d, "leaf.pem"), os.path.join(d, "leaf.key")
+
+
+class T5_LaunchpadOverArxsOwnTLS(unittest.TestCase):
+    def test_the_embedded_roots_are_the_pinned_ones_and_nothing_else(self):
+        from arx import tlspin
+        roots = tlspin.roots()
+        self.assertEqual(len(roots), 5)
+        self.assertEqual({tlspin.spki_pin(d) for d in roots}, set(tlspin.PINS))
+        names = {dict(x[0] for x in c["subject"])["commonName"] for c in tlspin.context().get_ca_certs()}
+        self.assertEqual(names, {"ISRG Root X1", "ISRG Root X2", "Root YR", "Root YE", "DigiCert Global Root G2"})
+        # una raíz cambiada en el código no carga
+        from unittest import mock
+        with mock.patch.object(tlspin, "PINS", frozenset(list(tlspin.PINS)[1:])):
+            with self.assertRaises(tlspin.PinError):
+                tlspin.roots()
+
+    def test_the_spki_pin_is_openssls(self):
+        from arx import tlspin
+        # ISRG Root X1: openssl x509 -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+        x1 = [d for d in tlspin.roots() if b"ISRG Root X1" in d][0]
+        self.assertEqual(tlspin.spki_pin(x1), "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=")
+
+    def test_the_verified_chain_must_pass_through_a_pinned_key(self):
+        from arx import tlspin
+
+        class Sock:
+            def __init__(self, chain):
+                self.chain = chain
+
+            def get_verified_chain(self):
+                return self.chain
+        x1 = tlspin.roots()[0]
+        self.assertTrue(tlspin.chain_pinned(Sock([b"\x30\x00", x1])))
+        self.assertFalse(tlspin.chain_pinned(Sock([b"\x30\x03\x02\x01\x00"])))
+        self.assertFalse(tlspin.chain_pinned(Sock([])))
+
+    def test_a_ca_added_to_the_system_store_does_not_bless_a_mitm(self):
+        """root añade su CA al almacén del sistema (aquí, SSL_CERT_FILE) y se pone en medio de api.launchpad.net: con
+        urllib (lo de antes) la API «de Canonical» contesta lo que él quiera; con tlspin, no hay conexión."""
+        import http.server
+        import socket
+        import ssl
+        import tempfile
+        import threading
+        import urllib.request
+        from unittest import mock
+        from arx import tlspin
+        d = tempfile.mkdtemp(prefix="arx-t5-")
+        got = _openssl_ca_and_leaf(d, "api.launchpad.net")
+        if got is None:
+            self.skipTest("sin openssl")
+        ca, leaf, key = got
+        body = b'{"entries": [{"lie": true}]}'
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(leaf, key)
+        srv.socket = sctx.wrap_socket(srv.socket, server_side=True)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.shutdown)
+        real = socket.create_connection
+
+        def to_mitm(addr, *a, **k):
+            return real(("127.0.0.1", port), *a, **k) if addr[0] == "api.launchpad.net" else real(addr, *a, **k)
+        url = "https://api.launchpad.net/devel/ubuntu/+archive/primary?ws.op=getPublishedBinaries"
+        with mock.patch("socket.create_connection", to_mitm), mock.patch.dict(os.environ, {"no_proxy": "*"}):
+            ctx = ssl.create_default_context(cafile=ca)      # lo que vería urllib con la CA de root en el almacén
+            with urllib.request.urlopen(url, context=ctx, timeout=10) as r:
+                self.assertEqual(r.read(), body)             # el ataque, sin tlspin
+            self.assertIsNone(tlspin.get(url, 1 << 20))       # con tlspin: no
+            from arx.modules import snapshot
+            with mock.patch.object(snapshot, "MIN_GAP_S", 0):
+                self.assertIsNone(snapshot._get(url, 1 << 20))   # y snapshot pasa por tlspin
+
+    def test_snapshot_uses_tlspin_only_for_launchpad(self):
+        from unittest import mock
+        from arx import tlspin
+        from arx.modules import snapshot
+        calls = []
+        with mock.patch.object(tlspin, "get", lambda url, limit, which="launchpad": calls.append(url) or b"{}"), \
+                mock.patch.object(snapshot, "MIN_GAP_S", 0), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no urllib for Launchpad")):
+            self.assertEqual(snapshot._get("https://api.launchpad.net/devel/x", 10), b"{}")
+        self.assertEqual(calls, ["https://api.launchpad.net/devel/x"])
+
+
+class T5_LaunchpadDoesNotWhitewashAChangedManifest(unittest.TestCase):
+    """Sellado con un .md5sums (el de un binario con puerta trasera, de antes de Arx) y reescrito después, sin cambiar
+    de versión, con el del .deb de Launchpad: que case con Launchpad no hace bueno el cambio (apt no puede reinstalar
+    una versión que ningún índice sirve; quien reescribe el .md5sums, sí)."""
+
+    def test_a_changed_manifest_stays_tampered(self):
+        import hashlib
+        import json
+        from unittest import mock
+        import test_0112_lim_confianza_revision as rv
+        from arx import config
+        from arx.modules import aptchain, pkgseal, snapshot
+
+        class B(rv.Base):
+            def runTest(self):
+                pass
+        b = B()
+        b.setUp()
+        self.addCleanup(b.doCleanups)
+        old = "1:9.2p1-1ubuntu0.1"
+        deb = rv.make_deb("openssh-server", old, "amd64", rv.SSHD)
+        evil = rv.make_deb("openssh-server", old, "amd64", {**rv.SSHD, "usr/sbin/sshd": rv.EVIL})
+        lp = {"sha256": hashlib.sha256(deb).hexdigest(), "size": len(deb),
+              "url": "https://launchpad.net/ubuntu/+archive/primary/+files/openssh-server_9.2p1-1ubuntu0.1_amd64.deb"}
+
+        def fake_download(urls, filename, sha, size, dest, left=None):
+            if urls[0] + "/" + filename != lp["url"] or sha != lp["sha256"]:
+                return None
+            with open(dest, "wb") as f:
+                f.write(deb)
+            return dest
+        osr = {"ID": "ubuntu", "VERSION_CODENAME": "jammy"}
+        patches = [mock.patch.object(pkgseal, "snapshot_enabled", lambda: True),
+                   mock.patch.object(snapshot, "os_release", lambda: osr),
+                   mock.patch.object(snapshot, "_get", lambda *a, **k: None),
+                   mock.patch.object(snapshot, "launchpad_record", lambda *a, **k: lp),
+                   mock.patch.object(aptchain, "download", fake_download)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        b.r.install(deb, "openssh-server", old, "amd64")
+        pkgseal._mem.update(sig=None, store=None)
+        pkgseal.update(record=lambda e: None, download=True)
+        pkgseal._mem.update(sig=None, store=None)
+        self.assertEqual(pkgseal.origin("openssh-server"), "launchpad")
+        # el sello tenía el manifiesto de otro contenido (el del binario troyano): se simula sellado así
+        store = json.loads((config.state_dir() / "pkgseal.json").read_text())
+        rec = store["pkgs"]["openssh-server:amd64"]
+        with open(os.path.join(b.r.d, "info", "openssh-server.md5sums"), "rb") as f:
+            legit = f.read()
+        b.r.install(evil, "openssh-server", old, "amd64")
+        evil_md5, _p = aptchain.installed_md5sums("openssh-server", "amd64")
+        rec.update(md5=pkgseal._digest(evil_md5), lvl="tofu")
+        store["root"] = pkgseal.root_of(store)
+        pkgseal._save(store)
+        pkgseal._remember_seal({"root": store["root"], "prev": None, "anchors": sorted(store["anchors"])}, saved=True)
+        # y ahora el .md5sums se reescribe con el de Launchpad, sin cambiar de versión
+        with open(os.path.join(b.r.d, "info", "openssh-server.md5sums"), "wb") as f:
+            f.write(legit)
+        pkgseal._mem.update(sig=None, store=None)
+        pkgseal.update(record=lambda e: None, download=True)
+        pkgseal._mem.update(sig=None, store=None)
+        after = json.loads((config.state_dir() / "pkgseal.json").read_text())["pkgs"]["openssh-server:amd64"]
+        self.assertEqual((after.get("bad") or {}).get("kind"), "tamper", after)
+        self.assertNotEqual(after.get("lvl"), "launchpad")
+        kinds = {f["kind"] for f in pkgseal.findings(set())}
+        self.assertIn("manifest_tamper", kinds)
+
+
 if __name__ == "__main__":
     unittest.main()
