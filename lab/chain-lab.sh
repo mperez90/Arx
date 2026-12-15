@@ -207,7 +207,22 @@ if [ -n "${CHAIN_LAB_BUILD_ONLY:-}" ]; then   # en una máquina sin docker: solo
 python3 -m http.server "$PORT" --bind 0.0.0.0 --directory "$W/www" >/dev/null 2>&1 &
 SRV=$!
 sleep 1
-serve() { rm -rf "$W/www/cur" && cp -r "$W/www/$1" "$W/www/cur"; }   # la misma URL, otro contenido (como Pages)
+# serve NOMBRE: la misma URL, otro contenido (como Pages), y SIEMPRE más nuevo que lo servido antes. apt pide el
+# InRelease con If-Modified-Since (la fecha que dio el servidor, en segundos) y http.server contesta 304 si el fichero no
+# es de un segundo posterior: con `cp -r` la copia tomaba la hora de copiar, y si el paso anterior duraba menos de un
+# segundo (Debian 12 en un runner rápido), apt se quedaba con el índice de antes y no veía 9.0.2 (chain debian12 de
+# feat/0.1.2-lim-red, run 49512504516, intento 1). Cada publicación lleva su hora: la del arranque más 10 s por vez.
+SERVE_T0=$(date +%s) SERVED=0
+serve() {
+  rm -rf "$W/www/cur" && cp -r "$W/www/$1" "$W/www/cur" || return 1
+  SERVED=$((SERVED + 1))
+  python3 -c 'import os, sys
+t = float(sys.argv[2])
+for d, dirs, files in os.walk(sys.argv[1]):
+    for n in files + dirs:
+        os.utime(os.path.join(d, n), (t, t), follow_symlinks=False)
+os.utime(sys.argv[1], (t, t))' "$W/www/cur" "$((SERVE_T0 + SERVED * 10))"
+}
 
 # Reintentos contra los mirrors (revisión de operación, pregunta 3): cada job hace varias transacciones de apt o dnf y un
 # mirror que falla una vez no puede dar un rojo. En la configuración del sistema del contenedor, así valen también para

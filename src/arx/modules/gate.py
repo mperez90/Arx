@@ -252,7 +252,22 @@ def _sigstop(pid: int, birth: int | None = None) -> bool:
     con su nacimiento (el que trae quien llama, o el de ahora). Sin nacimiento legible ya no existe: nada."""
     from arx.modules import procsig
     birth = _start_of(pid) if birth is None else birth
-    return birth is not None and procsig.send(pid, signal.SIGSTOP, birth=birth)
+    if birth is None:
+        return False
+    tok = None
+    try:   # 0.1.2 · estado (revisión): la intención antes de la señal (si el gate muere, el guardián la encuentra)
+        from arx.modules import response
+        tok = response.hot_stop_intent(pid, birth, None, "gate")
+    except Exception:  # noqa: BLE001 - anotar nunca impide parar
+        pass
+    if procsig.send(pid, signal.SIGSTOP, birth=birth):
+        return True
+    if tok:
+        try:
+            response._drop_intent(tok)
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def _sigcont(pid: int, birth: int | None = None) -> None:
@@ -260,6 +275,11 @@ def _sigcont(pid: int, birth: int | None = None) -> None:
     birth = _start_of(pid) if birth is None else birth
     if birth is not None:
         procsig.send(pid, signal.SIGCONT, birth=birth)
+        try:   # 0.1.2 · estado: soltado, fuera su intención
+            from arx.modules import response
+            response.drop_stop_intents({pid: birth})
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def who(pid: int) -> dict:

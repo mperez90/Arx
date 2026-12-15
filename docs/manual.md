@@ -994,13 +994,14 @@ sudo arx unblock               # temporary blocks in force and when they expire
 sudo arx unblock <ip|id>       # lift one now (asks for your account)
 ```
 
-Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30
-for a flood. A source that comes back is blocked again on its own, for longer each time: 1 hour, 6 hours, 24 hours,
-then 7 days (the count is per address and is forgotten after 30 days without it). When three addresses of the same
-network (/24 in IPv4, /64 in IPv6) are blocked within 24 hours, the whole network is blocked: 24 hours the first time,
-7 days after that. A network is never blocked whole if it is private, holds an address of this server or of your
-session, is out of bounds, or someone this server knows logged in from it. Use this for a false positive you do not
-want to wait for. To stop it coming back, `arx accept <id>`.
+Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30 for a flood. A
+source that comes back is blocked again on its own, for longer each time: 1 hour, 6 hours, 24 hours, then 7 days (the
+count is per address and is forgotten after 30 days without it; failures that keep arriving while the address is still
+blocked are the same attack, not a return, and do not climb the ladder). When three addresses of the same network (/24
+in IPv4, /64 in IPv6) are blocked within 24 hours, the whole network is blocked: 24 hours the first time, 7 days after
+that. A network is never blocked whole if it is private, holds an address of this server or of your session, is out of
+bounds, or someone this server knows logged in from it. Use this for a false positive you do not want to wait for. To
+stop it coming back, `arx accept <id>`.
 
 ### 7.6 `arx unlock`: locked accounts
 
@@ -1467,8 +1468,8 @@ everything else leave a trace and an alert.
 - **Handing over.** `arx account transfer ana` (the superadmin, with key and code) offers the role. Ana accepts it with
   `arx account accept` and her own key and code. Without both, nothing changes. The old superadmin stays as an admin.
 - **Emergency.** If the superadmin is gone and nobody has their words, two admins run `arx account claim`. After
-  72 hours, with alerts on every channel, the role passes to the first one, unless the superadmin vetoes it with
-  `arx account veto`.
+  72 hours (72 hours that really passed with the server on: a clock jump does not shorten them), with alerts on every
+  channel, the role passes to the first one, unless the superadmin vetoes it with `arx account veto`.
 - If only one account exists, `arx account` and the daily summary remind you: if that person loses their phone and
   their words, nobody can govern Arx here. Invite an admin.
 
@@ -2750,7 +2751,23 @@ the full disk): if the service restarts it picks it up again, and the `arx` comm
 memory-only state files go there; anything else found there is discarded and reported). Filling the disk does not
 switch off containment: an account is still locked, with its record written first to `/run/arx` and to disk as soon as
 there is room. Because that lock outlives a reboot and the copy in `/run` does not, at start Arx reports any account
-locked the way it locks accounts but without a record, with the command to open it.
+locked the way it locks accounts but without a record, with the command to open it. Every action (a firewall element, a
+suspension, also the instant ones of the exec, gate and ransomware watchers, a confinement, a ufw rule, a CPU limit, a
+package update) is written down **before** it is done, as a small file of its own in `/run/arx/intents` (and also on
+disk when the action outlives a reboot), and removed once the action is registered. If Arx stops in between, it checks
+what is really there (the firewall, the account, the stopped process, the confinement, the frozen container, the CPU
+limit, the ufw rule, the package version): what is there is registered as a normal block (`intent_adopted`), what is not
+is forgotten (`intent_dropped`), and only what cannot be checked is kept so that you can undo it (`intent_unconfirmed`,
+`arx blocks` / `arx undo`). A note of something not yet done never counts as a block. With nowhere to write at all (the
+disk full and `/run` too) Arx only does what the kernel undoes by itself: a firewall element of at most 60 minutes; it
+does not suspend, confine or add ufw rules without a record, and says so (a small reserve in `/run/arx` and on the state
+disk is kept for these notes). At start, what Arx left in the system without any record (its confinement drop-ins, an
+`NFTSet=` of one of its sets, ufw rules with the comment `arx`, which its rules now carry) is removed and reported. Time
+limits (when a block ends, the safety brake, repeat offenders, what was seen, the 72 hours of an emergency succession,
+how long a learned exception lasts) are measured in **observed time**, the kernel's monotonic clock carried across
+reboots, so no clock jump (NTP correcting it at once, a first sync after booting with the clock months behind, a virtual
+machine restored from a snapshot) ends a block early, makes it last longer or completes a succession; when the wall
+clock drifts away from it, Arx says so (`clock_jump`).
 
 A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as `<file>.corrupt-<date>`, goes
 back to the previous copy (`.bak`, kept for the baseline, the active blocks, the findings and the configuration) and
