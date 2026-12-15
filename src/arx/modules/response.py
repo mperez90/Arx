@@ -1753,6 +1753,48 @@ class _write_ahead:
         return False
 
 
+# Revisión independiente (baja; mejor que matizar las notas): los SIGSTOP «en caliente» (el vigía de exec, el gate y
+# el de ransomware paran al instante y el barrido registra después) también llevan su intención antes de la señal. Si
+# el vigía muere antes de que el barrido lo registre, reconcile_intents la encuentra (proceso parado → bloqueo con su
+# plazo; ya no está → fuera). Al registrarlo el barrido, o si el vigía lo suelta, la intención se retira (por pid y
+# nacimiento, sin pasar marcas de un proceso a otro).
+def hot_stop_intent(pid: int, birth: int | None, exe: str | None, why: str) -> str | None:
+    """La intención de un SIGSTOP en caliente, en /run/arx/intents (unos 50 µs: es el instante de la decisión)."""
+    if not isinstance(pid, int) or pid <= 1:
+        return None
+    exe = exe or procsig.exe_of(pid) or ""
+    rv = {"tool": "sigstop", "exe": exe, "pids": [pid], "pid_only": True,
+          **({"births": {str(pid): birth}} if isinstance(birth, int) else {})}
+    try:
+        return _write_intent({"kind": "hot_stop", "sev": "high", "detail": f"{why}: pid {pid} ({exe})",
+                              "fp_key": f"hot_stop|{pid}|{birth}"}, rv, DEFAULT_TTL_MIN, None, None)
+    except Exception:  # noqa: BLE001 - anotar nunca impide parar
+        return None
+
+
+def _stopped_of(rv) -> dict:
+    """{pid: nacimiento o None} de lo que una reversión deja parado (una suspensión o un confinamiento)."""
+    if not isinstance(rv, dict):
+        return {}
+    births = rv.get("births") if isinstance(rv.get("births"), dict) else {}
+    pids = rv.get("pids") if rv.get("tool") == "sigstop" else rv.get("stopped") if rv.get("tool") == "confine" else []
+    return {p: births.get(str(p)) for p in pids or [] if isinstance(p, int)}
+
+
+def drop_stop_intents(stopped: dict) -> None:
+    """Retira las intenciones de SIGSTOP en caliente de esos procesos (registrados ya, o soltados)."""
+    if not stopped:
+        return
+    for it in _load_intents():
+        rv = it.get("revert") if isinstance(it.get("revert"), dict) else {}
+        if (it.get("kind") == "hot_stop" or str(it.get("fp_key") or "").startswith("hot_stop|")) \
+                and rv.get("tool") == "sigstop":
+            mine = _stopped_of(rv)
+            if mine and all(p in stopped and (stopped[p] is None or b is None or stopped[p] == b)
+                            for p, b in mine.items()):
+                _drop_intent(it.get("intent"))
+
+
 def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None,
                    decision: str | None = None, group: str | None = None, replaces: str | None = None) -> None:
     """`decision`="pending": un bloqueo sin plazo que espera a una persona (mantener, permanente, levantar); `group`
@@ -1768,6 +1810,8 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
         _save_blocks(blocks)
     if replaces:
         _drop_intent(replaces)   # la intención es un fichero suelto (revisión E/F)
+    if (st := _stopped_of(revert)):
+        drop_stop_intents(st)    # lo que un vigía paró en caliente ya está registrado
 
 
 def _obs_for(dt) -> dict | None:
@@ -6602,9 +6646,14 @@ def reconcile_intents(now=None) -> list[dict]:
         return []
     view = _NftView()
     out = []
+    registered = [x.get("revert") for x in _load_blocks() if isinstance(x, dict)]
+    covered = {p for rv0 in registered for p in _stopped_of(rv0)}
     for b in stale:
         applied, rv = _intent_applied(b, view)
         nb = {k: v for k, v in b.items() if k not in ("intent", "intent_pid", "intent_birth", "intent_boot")}
+        if rv in registered or (_stopped_of(rv) and set(_stopped_of(rv)) <= covered):
+            _drop_intent(b["intent"])   # ya está registrado (el barrido llegó antes): nada que adoptar ni que decir
+            continue
         if applied is False:
             _drop_intent(b["intent"])
             out.append({"what": "dropped", "block": nb})

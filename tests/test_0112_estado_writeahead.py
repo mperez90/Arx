@@ -489,5 +489,41 @@ class Orphans(Base):
         self.assertEqual(sorted(o["what"] for o in out), ["dropin", "nftset", "ufw", "ufw"])
 
 
+class HotStops(Base):
+    """Revisión (baja): los SIGSTOP en caliente (vigía de exec, gate, ransomware) llevan su intención antes de la señal;
+    el barrido que lo registra, o el vigía que lo suelta, la retira; si el vigía muere antes, reconcile la encuentra."""
+
+    def test_the_gate_writes_it_down_before_stopping_and_releasing_drops_it(self):
+        from arx.modules import gate, procsig
+        seen = []
+        self.patch(procsig, "send", lambda pid, sig, **k: seen.append(len(response._load_intents())) or True)
+        self.patch(procsig, "exe_of", lambda pid: "/tmp/.x/cifra")
+        self.assertTrue(gate._sigstop(4301, birth=77))
+        self.assertEqual(seen, [1])                         # en /run antes de la señal
+        gate._sigcont(4301, birth=77)
+        self.assertEqual(response._load_intents(), [])
+
+    def test_the_sweep_registering_it_drops_the_hot_intent(self):
+        tok = response.hot_stop_intent(4302, 78, "/tmp/.x/m", "exec")
+        self.assertTrue(tok)
+        response.register_block({"kind": "unexpected_exec", "detail": "x", "fp_key": "x"},
+                                {"tool": "confine", "exe": "/tmp/.x/m", "pid_only": True, "units": [], "scopes": [],
+                                 "stopped": [4302]}, ttl_min=None)
+        self.assertEqual(response._load_intents(), [])
+
+    def test_if_the_watcher_died_the_stopped_process_is_adopted(self):
+        tok = response.hot_stop_intent(4303, 79, "/tmp/.x/m", "exec")
+        for d in response._intent_dirs():
+            f = d / f"{tok}.json"
+            if f.exists():
+                rec = json.loads(f.read_text())
+                rec["intent_pid"] = DEAD_PID
+                f.write_text(json.dumps(rec))
+        self.patch(response, "_held_alive", lambda b: [(4303, True)])
+        out = response.reconcile_intents()
+        self.assertEqual([e["what"] for e in out], ["adopted"])
+        self.assertEqual(response._load_blocks()[0]["revert"]["pids"], [4303])
+
+
 if __name__ == "__main__":
     unittest.main()
