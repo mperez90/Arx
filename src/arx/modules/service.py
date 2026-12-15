@@ -873,6 +873,11 @@ def uninstall() -> int:
                  "off), then uninstall."))
         return UNINSTALL_PROTECTED
     selfprotect.remove_dropin()
+    try:   # 0.1.2 · lim-red (revisión #7): ninguna regla de auditoría temporal de una prueba de Landlock interrumpida
+        from arx.modules import auditnl, landlock
+        auditnl.remove_key(landlock.TRIAL_KEY)
+    except Exception:  # noqa: BLE001
+        pass
     try:  # la parada que viene es la de su propia desinstalación: no es un ataque
         os.makedirs(os.path.dirname(PLANNED_STOP), exist_ok=True)
         Path(PLANNED_STOP).touch()

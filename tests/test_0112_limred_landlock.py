@@ -192,7 +192,71 @@ class Trial(unittest.TestCase):
         self.assertIn("/srv/loot/x", f["detail"])
 
 
+class TrialOnce(unittest.TestCase):
+    """Revisión #5: la prueba no se repite en cada barrido (cada reinicio de la prueba es otra invocación)."""
+
+    def test_four_sweeps_one_trial(self):
+        import time as _t
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        env = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
+        os.environ["ARX_STATE_DIR"] = os.environ["ARX_CONFIG_DIR"] = d
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in env.items()])
+        inv, trials = {"n": 1}, []
+
+        def fake_show(unit, keys=()):
+            mono = _t.monotonic()
+            return {"ActiveState": "failed", "SubState": "failed", "Result": "exit-code", "NRestarts": "0",
+                    "InvocationID": f"inv{inv['n']}", "ExecMainCode": "1", "ExecMainPID": "0", "MainPID": "0",
+                    "ExecMainStartTimestampMonotonic": str(int((mono - 5) * 1e6)),
+                    "ExecMainExitTimestampMonotonic": str(int((mono - 4) * 1e6)), "ActiveEnterTimestampMonotonic": "0",
+                    "Type": "simple"}
+
+        def fake_trial(unit, show):
+            trials.append(show["InvocationID"])
+            inv["n"] += 1
+            return {"kind": "landlock_suspect", "sev": "high"}
+        with mock.patch.object(landlock, "applied", lambda: ["landlock:app.service"]), \
+                mock.patch.object(landlock, "_show", fake_show), mock.patch.object(landlock, "available", lambda: 6), \
+                mock.patch.object(landlock, "landlock_evidence", lambda *a, **k: False), \
+                mock.patch.object(landlock, "_follow_exec_start", lambda unit, mark, text=None: False), \
+                mock.patch.object(landlock, "_stale_binary", lambda pid: False), \
+                mock.patch.object(landlock, "_quiet_trial", fake_trial), \
+                mock.patch.object(landlock, "filter_sweep", lambda *a, **k: []):
+            for _ in range(4):
+                landlock._check["at"] = -1e9
+                inv["n"] += 1   # cada barrido, el servicio vuelve a fallar con otra invocación
+                landlock.sweep(now=_t.monotonic())
+        self.assertEqual(len(trials), 1, trials)
+
+
+class HealOnlyWhatIsLegit(unittest.TestCase):
+    def test_widened_is_old_plus_exactly_the_covering_rules(self):
+        old = {"paths": [["/var/log/nginx", int(W)]], "bind": [80], "connect": [443]}
+        learned = {"paths": [["/var/log/nginx", int(W)], ["/var/log/nginx-lr", int(W)],
+                             ["/var/www/html/uploads/evil", int(W)]], "bind": [], "connect": [443]}
+        d = {"op": "write", "path": "/var/log/nginx-lr/error.log", "create": False}
+        out = landlock._widened(old, [d], learned)
+        self.assertIn(["/var/log/nginx-lr", int(W)], out["paths"])
+        self.assertNotIn(["/var/www/html/uploads/evil", int(W)], out["paths"])   # lo sembrable no entra
+        self.assertEqual(out["bind"], [80])                                        # nada se pierde
+
+
 class AuditNetlink(unittest.TestCase):
+
+    def test_task_never_rule_is_found_and_prepended_against(self):
+        import struct
+        never = auditnl._pack(auditnl.AUDIT_FILTER_TASK, auditnl.AUDIT_NEVER, [])
+        keyed = auditnl.rule_data(0, "arx-lltrial", machine="aarch64")
+        msgs = b"".join(struct.pack("=IHHII", 16 + len(b), auditnl.AUDIT_LIST_RULES, 2, 1, 0) + b for b in (never, keyed))
+        rules = auditnl.parse_rules(msgs)
+        self.assertTrue(auditnl.has_task_never(rules))
+        self.assertEqual([r["key"] for r in rules], [None, "arx-lltrial"])
+        t = auditnl.task_always_data("arx-lltrial")
+        self.assertEqual(struct.unpack_from("=II", t, 0), (auditnl.AUDIT_FILTER_TASK | auditnl.AUDIT_FILTER_PREPEND,
+                                                            auditnl.AUDIT_ALWAYS))
+
     """Sin auditd: la regla y el multicast de la auditoría del núcleo, por netlink."""
 
     def test_the_rule_is_what_auditctl_would_send(self):

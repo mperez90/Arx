@@ -36,6 +36,21 @@ def _msg(typ: int, payload: bytes, seq: int = 1, flags: int = NLM_F_REQUEST | NL
     return struct.pack("=IHHII", 16 + len(payload), typ, flags, seq, 0) + payload
 
 
+AUDIT_FILTER_TASK, AUDIT_FILTER_PREPEND, AUDIT_NEVER = 0x01, 0x10, 0
+AUDIT_LIST_RULES = 1013
+NLMSG_DONE = 3
+
+
+def _pack(flags: int, action: int, fields: list, buf: bytes = b"", mask_all: bool = True) -> bytes:
+    f = [x[0] for x in fields] + [0] * (AUDIT_MAX_FIELDS - len(fields))
+    v = [x[1] for x in fields] + [0] * (AUDIT_MAX_FIELDS - len(fields))
+    ff = [AUDIT_EQUAL] * len(fields) + [0] * (AUDIT_MAX_FIELDS - len(fields))
+    return struct.pack("=III", flags, action, len(fields)) + \
+        struct.pack(f"={AUDIT_BITMASK_SIZE}I", *([0xFFFFFFFF if mask_all else 0] * AUDIT_BITMASK_SIZE)) + \
+        struct.pack(f"={AUDIT_MAX_FIELDS}I", *f) + struct.pack(f"={AUDIT_MAX_FIELDS}I", *v) + \
+        struct.pack(f"={AUDIT_MAX_FIELDS}I", *ff) + struct.pack("=I", len(buf)) + buf
+
+
 def rule_data(uid: int, key: str, errno_exit: int = -13, machine: str | None = None) -> bytes:
     """struct audit_rule_data de «-a always,exit -F arch=<esta> -S all -F exit=<errno> -F uid=<uid> -k <clave>»."""
     arch = ARCH.get(machine or platform.machine())
@@ -44,13 +59,89 @@ def rule_data(uid: int, key: str, errno_exit: int = -13, machine: str | None = N
         fields.insert(0, (AUDIT_ARCH, arch))
     kb = key.encode()
     fields.append((AUDIT_FILTERKEY, len(kb)))
-    f = [x[0] for x in fields] + [0] * (AUDIT_MAX_FIELDS - len(fields))
-    v = [x[1] for x in fields] + [0] * (AUDIT_MAX_FIELDS - len(fields))
-    ff = [AUDIT_EQUAL] * len(fields) + [0] * (AUDIT_MAX_FIELDS - len(fields))
-    return struct.pack("=III", AUDIT_FILTER_EXIT, AUDIT_ALWAYS, len(fields)) + \
-        struct.pack(f"={AUDIT_BITMASK_SIZE}I", *([0xFFFFFFFF] * AUDIT_BITMASK_SIZE)) + \
-        struct.pack(f"={AUDIT_MAX_FIELDS}I", *f) + struct.pack(f"={AUDIT_MAX_FIELDS}I", *v) + \
-        struct.pack(f"={AUDIT_MAX_FIELDS}I", *ff) + struct.pack("=I", len(kb)) + kb
+    return _pack(AUDIT_FILTER_EXIT, AUDIT_ALWAYS, fields, kb)
+
+
+def task_always_data(key: str) -> bytes:
+    """«-A task,always -k <clave>»: ANTEPUESTA a un «-a task,never» (Fedora, Amazon Linux 2023): sin ella ninguna
+    tarea tiene contexto de auditoría y no hay ni un registro de llamada (revisión #7)."""
+    kb = key.encode()
+    return _pack(AUDIT_FILTER_TASK | AUDIT_FILTER_PREPEND, AUDIT_ALWAYS, [(AUDIT_FILTERKEY, len(kb))], kb)
+
+
+def parse_rules(data: bytes) -> list[dict]:
+    """Las reglas de un volcado AUDIT_LIST_RULES: {flags, action, fields, key, raw}."""
+    out, off = [], 0
+    head = 12 + 4 * AUDIT_BITMASK_SIZE + 3 * 4 * AUDIT_MAX_FIELDS + 4
+    while off + 16 <= len(data):
+        ln, typ = struct.unpack_from("=IH", data, off)
+        if ln < 16 or off + ln > len(data):
+            break
+        body = data[off + 16:off + ln]
+        off += (ln + 3) & ~3
+        if typ != AUDIT_LIST_RULES or len(body) < head:
+            continue
+        flags, action, count = struct.unpack_from("=III", body, 0)
+        fields = struct.unpack_from(f"={AUDIT_MAX_FIELDS}I", body, 12 + 4 * AUDIT_BITMASK_SIZE)
+        values = struct.unpack_from(f"={AUDIT_MAX_FIELDS}I", body, 12 + 4 * AUDIT_BITMASK_SIZE + 4 * AUDIT_MAX_FIELDS)
+        buflen = struct.unpack_from("=I", body, head - 4)[0]
+        buf = body[head:head + buflen]
+        key, pos = None, 0
+        for i in range(min(count, AUDIT_MAX_FIELDS)):
+            if fields[i] in (AUDIT_FILTERKEY, 9, 10, 13, 14, 15, 16, 17, 18, 19, 105, 106, 112, 113):   # con texto en buf
+                txt = buf[pos:pos + values[i]]
+                pos += values[i]
+                if fields[i] == AUDIT_FILTERKEY:
+                    key = txt.decode("utf-8", "replace")
+        out.append({"flags": flags, "action": action, "fields": list(fields[:count]), "key": key,
+                    "raw": bytes(body[:head + buflen])})
+    return out
+
+
+def list_rules() -> list[dict] | None:
+    try:
+        s = _open()
+    except OSError:
+        return None
+    out: list[dict] = []
+    try:
+        s.send(_msg(AUDIT_LIST_RULES, b"", flags=NLM_F_REQUEST))
+        while True:
+            data = s.recv(1 << 17)
+            out += parse_rules(data)
+            if not data or any(struct.unpack_from("=IH", data, o)[1] in (NLMSG_DONE, NLMSG_ERROR)
+                               for o in _offsets(data)):
+                break
+    except OSError:
+        return out or None
+    finally:
+        s.close()
+    return out
+
+
+def _offsets(data: bytes):
+    off = 0
+    while off + 16 <= len(data):
+        ln = struct.unpack_from("=I", data, off)[0]
+        if ln < 16:
+            return
+        yield off
+        off += (ln + 3) & ~3
+
+
+def has_task_never(rules=None) -> bool:
+    rules = list_rules() if rules is None else rules
+    return any((r["flags"] & 0x0F) == AUDIT_FILTER_TASK and r["action"] == AUDIT_NEVER for r in rules or [])
+
+
+def remove_key(key: str, rules=None) -> int:
+    """Quita las reglas con esa clave (lo que quedara de una prueba interrumpida). Devuelve cuántas."""
+    rules = list_rules() if rules is None else rules
+    n = 0
+    for r in rules or []:
+        if r.get("key") == key and rule(False, r["raw"]):
+            n += 1
+    return n
 
 
 def parse_record(typ: int, payload: bytes) -> tuple[str, str, str] | None:

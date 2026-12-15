@@ -237,6 +237,32 @@ def ll_which(prog, path=("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr
     return prog
 
 
+def ll_udp_selftest(policy, libc=None):
+    """Revisión de lim-red: antes de confinar UDP (ABI 10+), un hijo se confina con la misma política y prueba a mandar
+    un datagrama a un puerto permitido. Si eso falla, este núcleo no entiende los derechos UDP como se esperan: se
+    confina sin ellos (nunca un servicio roto por eso)."""
+    import socket as _s
+    port = next((int(p) for p in policy.get("udp_connect") or [] if int(p) > 0), 53)
+    try:
+        pid = os.fork()
+    except OSError:
+        return False
+    if pid == 0:   # pragma: no cover - en el hijo
+        try:
+            ok, _why = ll_restrict(dict(policy, handled_fs=0), libc)
+            if not ok:
+                os._exit(3)
+            u = _s.socket(_s.AF_INET, _s.SOCK_DGRAM)
+            u.sendto(b"\0", ("127.0.0.1", port))
+            os._exit(0)
+        except PermissionError:
+            os._exit(1)
+        except BaseException:  # noqa: BLE001
+            os._exit(2)
+    _p, status = os.waitpid(pid, 0)
+    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
 def ll_main(policy, argv):
     """El lanzador: `… -- programa args`. Confina y ejecuta; sin Landlock, avisa y ejecuta igual."""
     if "--" in argv:
@@ -244,6 +270,10 @@ def ll_main(policy, argv):
     if not argv:
         sys.stderr.write("arx-landlock: no program to run\n")
         return 2
+    if policy.get("udp_connect") is not None and ll_abi() >= 10 and not ll_udp_selftest(policy):
+        sys.stderr.write("arx-landlock: %s: UDP rights did not pass the self-test; confining without them\n"
+                         % policy.get("unit", "?"))
+        policy = dict(policy, _no_udp=True)
     ok, why = ll_restrict(policy)
     if ok:
         sys.stderr.write("arx-landlock: %s confined by Landlock (ABI %d)\n" % (policy.get("unit", "?"), why))
@@ -1374,7 +1404,8 @@ def trial_denials(records, main_pid, machine: str | None = None, exes=()) -> lis
     for e in by.values():
         sc = e.get("sc") or {}
         main = str(sc.get("pid")) == str(main_pid) or (str(sc.get("ppid")) == "1" and sc.get("exe") in set(exes))
-        if not main or sc.get("exit") not in ("-13", "EACCES(Permission", "EACCES") or e["avc"]:
+        if not main or sc.get("exit") not in ("-13", "-1", "-18", "EACCES(Permission", "EACCES", "EPERM(Operation",
+                                              "EXDEV(Invalid") or e["avc"]:
             continue
         try:
             op = table.get(int(sc.get("syscall", "-1")), "other")
@@ -1435,7 +1466,8 @@ def _landlock_records(records, exes=()) -> list[dict]:
         op = next((o for prefix, o in _BLOCKER_OP if blocker.startswith(prefix)), None)
         if op in ("bind", "connect"):
             try:
-                out.append({"op": op, "port": int(kv.get("dest") or kv.get("src") or 0) or None, "landlock": True})
+                out.append({"op": op, "port": int(kv.get("dest") or kv.get("src") or 0) or None, "landlock": True,
+                            **({"proto": "udp"} if "udp" in blocker else {})})
             except ValueError:
                 continue
         elif op and kv.get("path", "").startswith("/"):
@@ -1473,8 +1505,9 @@ def dac_allows(path: str, op: str, uid: int, gid: int, groups=()) -> bool | None
 
 def _covers(policy: dict, d: dict) -> bool:
     """¿Lo cubre esta política? (una ruta con ese derecho, o un puerto)"""
-    if d["op"] in ("bind", "connect"):
-        return d.get("port") in (policy.get("bind") if d["op"] == "bind" else policy.get("connect") or [])
+    if d["op"] in ("bind", "connect"):   # revisión: TCP y UDP por separado (nginx con QUIC escucha el 443 en los dos)
+        key = ("udp_" if d.get("proto") == "udp" else "") + d["op"]
+        return d.get("port") in (policy.get(key) or [])
     right = {"write": FS_WRITE_FILE | FS_MAKE_REG, "exec": FS_EXECUTE, "read": FS_READ_FILE}.get(d["op"], 0)
     path = d["path"]
     for p, access in policy.get("paths") or []:
@@ -1530,11 +1563,33 @@ def _merged(old: dict, new: dict) -> dict:
     return out
 
 
-def _widened(new: dict, legit: list[dict]) -> dict:
-    """La política nueva con lo que el paquete declara y la política aprendida no cubría."""
+def _covering(policy: dict, d: dict) -> list | None:
+    """La regla de `policy` que cubre esa negación (la más estrecha), o None."""
+    right = {"write": FS_WRITE_FILE | FS_MAKE_REG, "exec": FS_EXECUTE, "read": FS_READ_FILE}.get(d.get("op"), 0)
+    best = None
+    for p, access in policy.get("paths") or []:
+        if int(access) & right and (d.get("path") == p or str(d.get("path", "")).startswith(p.rstrip("/") + "/")):
+            if best is None or len(p) > len(best[0]):
+                best = [p, int(access)]
+    return best
+
+
+def _widened(new: dict, legit: list[dict], learned: dict | None = None) -> dict:
+    """Revisión #6: la política de ANTES (`new`) más exactamente lo legitimado: la regla de la política vuelta a
+    aprender (`learned`) que cubre cada negación, o el fichero o el directorio del paquete. Lo demás que se aprendió de
+    nuevo (las escrituras en las raíces web, que el atacante puede sembrar) no entra."""
     out = dict(new, paths=[list(p) for p in new.get("paths") or []])
     for d in legit:
         if _covers(out, d):
+            continue
+        if d["op"] in ("bind", "connect"):
+            key = ("udp_" if d.get("proto") == "udp" else "") + d["op"]
+            if d.get("port"):
+                out[key] = sorted(set(out.get(key) or []) | {int(d["port"])})
+            continue
+        rule = _covering(learned, d) if learned else None
+        if rule:
+            out["paths"].append(rule)
             continue
         if d["op"] == "exec":
             out["paths"].append([d["path"], int(FS_EXECUTE)])
@@ -1561,24 +1616,33 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
     from arx.modules import auditnl
     via_nl = records is None and run is None and auditnl.available()
     was, data, reader = None, None, None
+    datas: list = []
     if via_nl:
         st0 = auditnl.status() or {}
         was = st0.get("enabled")
-        data = auditnl.rule_data(uid, TRIAL_KEY)
+        auditnl.remove_key(TRIAL_KEY)   # lo que quedara de una prueba interrumpida
+        # EACCES (lo de Landlock y del permiso normal), EPERM y EXDEV (REFER de Landlock); y con «-a task,never»
+        # (Fedora, Amazon Linux 2023), una regla de tarea antepuesta: sin ella no hay ni un registro de llamada (#7)
+        datas = ([auditnl.task_always_data(TRIAL_KEY)] if auditnl.has_task_never() else []) + \
+            [auditnl.rule_data(uid, TRIAL_KEY, e) for e in (-13, -1, -18)]
         if not was:
             auditnl.set_enabled(1)
-        if not auditnl.rule(True, data):
+        added = [d for d in datas if auditnl.rule(True, d)]
+        if len(added) < len(datas):
+            for d in added:
+                auditnl.rule(False, d)
             if not was:
                 auditnl.set_enabled(0)
             via_nl = False
         else:
+            data = datas
             reader = auditnl.Reader(TRIAL_KEY).__enter__()
     if not via_nl and records is None and not _auditctl(["-a", "always,exit", *rule], run):
         return None
     from arx.modules import noexec
     start = time.time()
     try:
-        noexec._systemctl("reset-failed", unit)
+        # revisión #5: sin reset-failed (anularía StartLimitBurst: un bucle de reinicios con la venia de Arx)
         noexec._systemctl("restart", unit)
         for _ in range(int(TRIAL_WAIT_S / 0.5)):
             st = _show(unit, ("ActiveState", "SubState", "ExecMainPID", "ExecMainCode"))
@@ -1589,7 +1653,8 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
     finally:
         if via_nl:
             reader.__exit__(None, None, None)
-            auditnl.rule(False, data)
+            for d in data:
+                auditnl.rule(False, d)
             if not was:
                 auditnl.set_enabled(0)
         elif records is None:
@@ -1709,12 +1774,13 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
                     landlock_evidence([show.get("ExecMainPID") or show.get("MainPID")], wall_start - 2,
                                       wall_start + max(ran, 0) + 5, abi, records=journal))
         if not landlock and exited and quick and not mark.get("proven") and not mark.get("listened") \
-                and mark.get("trial") != inv:
+                and _trial_due(unit, mark, inv):
             # 0.1.2 · lim-red (L2-4): sin la auditoría de Landlock (ABI < 7, o con ella pero la auditoría del núcleo
             # apagada: entonces no hay registros), el arranque de prueba controlado por Arx, que la enciende un momento
-            mark["trial"] = inv
+            mark.update(trial=inv, trial_key=_policy_key(unit), trial_at=int(time.time()))
             dirty = True
             healed = _quiet_trial(unit, show)
+            mark["trial_inv"] = _show(unit, ("InvocationID",)).get("InvocationID", "")   # la de la propia prueba
             if healed is not None:
                 out.append(healed)
                 if healed.get("kind") == "landlock_healed":
@@ -1763,6 +1829,27 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
     return out
 
 
+def _policy_key(unit: str) -> str:
+    import hashlib
+    try:
+        with open(os.path.join(dropin_dir(unit), LAUNCHER), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def _trial_due(unit: str, mark: dict, inv: str) -> bool:
+    """Revisión #5: una prueba por unidad y versión de política (y como mucho una al día); nunca por la invocación que
+    abrió la propia prueba, ni para un servicio de un solo disparo (se volvería a ejecutar)."""
+    if inv and inv in (mark.get("trial"), mark.get("trial_inv")):
+        return False
+    if mark.get("trial_key") == _policy_key(unit) and time.time() - float(mark.get("trial_at") or 0) < 86400:
+        return False
+    if _show(unit, ("Type",)).get("Type") == "oneshot":
+        return False
+    return True
+
+
 def _quiet_trial(unit: str, show: dict) -> dict | None:
     try:
         return trial_and_heal(unit, show)
@@ -1801,10 +1888,9 @@ def trial_and_heal(unit: str, show: dict, run=None, records=None, dac=None, pack
     legit, rest = heal_plan(denials, old, new, main_exe, dac, package_of)
     shown = ", ".join(f"{d['op']} {d.get('path') or d.get('port')}" for d in (legit + rest)[:6])
     if legit and new:
-        policy = _widened(new, legit)
+        policy = _widened(old or new, legit, new)
         if not _apply_policy(unit, policy):
             return None
-        noexec._systemctl("reset-failed", unit)
         started = noexec._systemctl("restart", unit)
         for _round in range(TRIAL_ROUNDS - 1 if records is None else 0):
             # lo siguiente que necesite (un servicio se para en la primera negación): otra prueba, otra ampliación
@@ -1818,10 +1904,9 @@ def trial_and_heal(unit: str, show: dict, run=None, records=None, dac=None, pack
                 rest += more_rest
                 break
             legit += more_legit
-            policy = _widened(policy, more_legit)
+            policy = _widened(policy, more_legit, new)
             if not _apply_policy(unit, policy):
                 break
-            noexec._systemctl("reset-failed", unit)
             started = noexec._systemctl("restart", unit)
         shown = ", ".join(f"{d['op']} {d.get('path') or d.get('port')}" for d in legit[:6])
         response.record({"kind": "landlock_healed", "detail": unit, "result": shown[:300]})

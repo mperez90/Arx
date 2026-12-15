@@ -2819,6 +2819,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(selfnet.mark_own_sockets, False)
         # la exención va atada al cgroup de ESTE arranque del servicio (su id cambia en cada uno): se repone
         _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
+        from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
+        _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
         _quietly(response.load_net_memory, 0)
         _quietly(_netnew.load_memory, 0)
