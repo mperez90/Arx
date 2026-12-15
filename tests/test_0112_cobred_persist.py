@@ -272,7 +272,7 @@ class Review(unittest.TestCase):
                                                     ("postgres", "x", 116, 116, "", pg, "/bin/bash"),
                                                     ("www-data", "x", 33, 33, "", nobody, "/usr/sbin/nologin"),
                                                     ("ana", "x", 1000, 1000, "", "/home/ana", "/bin/bash"))]
-        with mock.patch("pwd.getpwall", return_value=accounts):
+        with mock.patch.object(integrity, "local_accounts", lambda path=None: accounts):
             self.assertEqual(integrity._service_homes(), sorted([gitea, pg]))
         opt = os.path.join(self.tmp, "opt")
         for d in ("app/venv/lib/python3.12/site-packages", "miniconda3/lib/python3.11/site-packages",
@@ -281,6 +281,7 @@ class Review(unittest.TestCase):
         real = integrity._VENV_BASES
         integrity._VENV_BASES = (opt,)
         self.addCleanup(setattr, integrity, "_VENV_BASES", real)
+        integrity._venv_cache.update(key=None, at=0.0, dirs=[])
         got = integrity._venv_site_dirs([])
         for d in ("app/venv/lib/python3.12/site-packages", "miniconda3/lib/python3.11/site-packages",
                   "miniconda3/envs/ml/lib/python3.11/site-packages"):
@@ -289,6 +290,23 @@ class Review(unittest.TestCase):
         with open(cfg, "w") as f:
             f.write("[include]\n\tpath = ~/.gitconfig.extra\n[includeIf \"gitdir:/srv/\"]\n\tpath = /srv/x.cfg\n")
         self.assertEqual(integrity._git_includes([cfg]), [os.path.join(gitea, ".gitconfig.extra"), "/srv/x.cfg"])
+
+    def test_local_accounts_and_the_venv_search_are_cached(self):
+        """Ronda 3 (O-N5, O-N9): sin getpwall en cada barrido (SSSD en modo enumerate) y sin recorrer las casas cada vez."""
+        from unittest import mock
+        pw = os.path.join(self.tmp, "passwd")
+        with open(pw, "w") as f:
+            f.write("root:x:0:0:root:/root:/bin/bash\npostgres:x:116:116::/var/lib/postgresql:/bin/bash\n")
+        rows = integrity.local_accounts(pw)
+        self.assertEqual([(r.pw_name, r.pw_uid, r.pw_dir) for r in rows],
+                         [("root", 0, "/root"), ("postgres", 116, "/var/lib/postgresql")])
+        self.assertIs(integrity.local_accounts(pw), rows)   # el mismo fichero: la misma lista, sin leerlo otra vez
+        calls = []
+        integrity._venv_cache.update(key=None, at=0.0, dirs=[])
+        with mock.patch.object(integrity, "_venv_scan", lambda homes: calls.append(1) or ["/opt/a/lib/python3/x"]):
+            integrity._venv_site_dirs(["/home/a"])
+            integrity._venv_site_dirs(["/home/a"])
+        self.assertEqual(len(calls), 1)
 
     def test_package_polkit_rules_are_left_to_verify_disk(self):
         self.assertFalse(any(p.startswith("/usr/share/polkit-1") for p in integrity._groups_0_1_2()["polkit"]))

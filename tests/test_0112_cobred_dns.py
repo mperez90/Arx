@@ -165,7 +165,8 @@ class Tunnel(unittest.TestCase):
         self.assertTrue({"mailnull", "zimbra", "mail"} <= dnstunnel.MAIL_USERS)
         users = [pwd.struct_passwd((n, "x", u, u, "", "/", "/bin/false")) for n, u in
                  (("root", 0), ("mailnull", 47), ("systemd-resolve", 101), ("ana", 1000), ("zimbra", 990))]
-        with mock.patch("pwd.getpwall", return_value=users):
+        from arx.modules import integrity
+        with mock.patch.object(integrity, "local_accounts", lambda path=None: users):
             self.assertEqual(dnstunnel.quiet_uids(), [47, 101, 990])
 
     def test_mail_and_resolvers_are_judged_by_the_shape_of_the_domain(self):

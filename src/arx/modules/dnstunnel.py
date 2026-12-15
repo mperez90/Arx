@@ -284,12 +284,9 @@ def special(name: str) -> bool:
 
 def quiet_uids() -> list[int]:
     """Los uid de los resolutores y del correo que existen: sus consultas no se registran en el núcleo (O11)."""
-    import pwd
+    from arx.modules import integrity   # ronda 3 (O-N9): las cuentas locales, sin getpwall en cada barrido
     names = RESOLVER_USERS | MAIL_USERS
-    try:
-        return sorted({p.pw_uid for p in pwd.getpwall() if p.pw_name in names and p.pw_uid != 0})
-    except OSError:
-        return []
+    return sorted({p.pw_uid for p in integrity.local_accounts() if p.pw_name in names and p.pw_uid != 0})
 
 
 def _user(uid) -> str | None:

@@ -357,15 +357,40 @@ _NOLOGIN = ("nologin", "false", "sync", "shutdown", "halt", "true")
 _NOT_HOMES = ("/", "/nonexistent", "/dev/null", "/var/empty", "/root", "/bin", "/sbin", "/usr/bin", "/usr/sbin")
 
 
+PASSWD = "/etc/passwd"
+_local_cache: dict = {"sig": None, "rows": []}
+
+
+def local_accounts(path: str = PASSWD) -> list:
+    """Las cuentas LOCALES de /etc/passwd, en caché mientras el fichero no cambie. Ronda 3 (O-N9): `getpwall()` en cada
+    barrido es caro con SSSD en modo enumerate, y las cuentas de sistema que importan aquí son locales."""
+    import pwd
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if _local_cache["sig"] == sig:
+        return _local_cache["rows"]
+    rows = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.rstrip("\n").split(":")
+                if len(p) >= 7 and p[2].isdigit():
+                    rows.append(pwd.struct_passwd((p[0], "x", int(p[2]), int(p[3]) if p[3].isdigit() else 0,
+                                                   p[4], p[5], p[6])))
+    except OSError:
+        return []
+    _local_cache.update(sig=sig, rows=rows)
+    return rows
+
+
 def _service_homes() -> list[str]:
     """Revisión S12: las cuentas de sistema con una shell de verdad o un ~/.ssh (el git de Gitea en /var/lib/gitea,
     postgres): su ~/.ssh/rc, su .local de Python o su .gitconfig también corren solos. Fuera de /home y de /root."""
-    import pwd
     out = []
-    try:
-        accounts = pwd.getpwall()
-    except OSError:
-        return []
+    accounts = local_accounts()
     for p in accounts:
         h = os.path.normpath(p.pw_dir or "/")
         if h in _NOT_HOMES or h.startswith("/home/") or h.startswith(("/proc", "/sys", "/dev", "/run")):
@@ -381,9 +406,24 @@ _VENV_BASES = ("/opt", "/srv", "/usr/local")
 _CONDA = ("miniconda3", "anaconda3", "miniforge3", "mambaforge", "conda")
 
 
+_venv_cache: dict = {"key": None, "at": 0.0, "dirs": []}
+VENV_EVERY_S = 600
+
+
 def _venv_site_dirs(homes: list[str]) -> list[str]:
     """Revisión S12: los site-packages de los virtualenv y de conda (acotado): un .pth ahí corre con cada Python de esa
-    aplicación."""
+    aplicación. Ronda 3 (O-N5): en caché 10 min (recorrer dos niveles de cada casa en cada barrido costaba segundos
+    en un hosting con miles de cuentas)."""
+    key = tuple(homes)
+    now = time.monotonic()
+    if _venv_cache["key"] == key and now - _venv_cache["at"] < VENV_EVERY_S:
+        return list(_venv_cache["dirs"])
+    dirs = _venv_scan(homes)
+    _venv_cache.update(key=key, at=now, dirs=dirs)
+    return list(dirs)
+
+
+def _venv_scan(homes: list[str]) -> list[str]:
     pats = []
     for b in (*_VENV_BASES, *homes):
         pats += [f"{b}/*/lib/python3*/site-packages", f"{b}/*/*/lib/python3*/site-packages",
