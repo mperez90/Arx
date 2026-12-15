@@ -37,6 +37,7 @@ import select
 import signal
 import stat
 import struct
+import threading
 import time
 
 from arx.i18n import tr
@@ -768,17 +769,46 @@ class SessionMaps:
 
 
 class Accounts:
-    """Quién administra, comprobado por el gate (admins.account_is_admin) para cada uid con una user-<uid>.slice y para
-    cada loginuid que aparece en un registro. Se repite cuando cambian passwd, group, sudoers, doas.conf o la regla de
-    pam_wheel de su; nunca con una caché por tiempo (revisión 0.1.2, O1)."""
+    """Quién administra (admins.account_is_admin) para cada uid con una user-<uid>.slice y para cada loginuid que
+    aparece en un registro. Se repite cuando cambian passwd, group, sudoers, doas.conf o la regla de pam_wheel de su;
+    nunca con una caché por tiempo (revisión 0.1.2, O1).
+
+    En el guardián, completo (con `sudo -n -l -U`, en segundo plano). En el gate (`local_only`, revisión 0.1.2,
+    gatefix) sin lanzar ningún proceso: el gate no puede preguntar a sudo (sin CAP_SETUID, ver admins) y lanzaba uno cada
+    2 s que fallaba siempre, nunca se guardaba (None) y abría /etc/sudoers, que el propio gate retiene con
+    FAN_OPEN_PERM. Allí manda lo que calcula el guardián y le pasa por su socket (`tell`); por su cuenta solo lo
+    inmediato (uid 0, grupos, doas, pam_wheel), para que la primera orden de una sesión nueva de administración no
+    espere al guardián. Lo que siga sin saberse no se vuelve a preguntar por tiempo: solo cuando cambia algo de lo que
+    lo decide o llega lo del guardián."""
     SOURCES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d", "/etc/doas.conf", "/etc/pam.d/su")
 
-    def __init__(self, cgroup_root: str = b.CGROUP_ROOT, judge=None):
+    def __init__(self, cgroup_root: str = b.CGROUP_ROOT, judge=None, local_only: bool = False):
         self.root = cgroup_root
         self.judge = judge or _account_is_admin
+        self.local_only = local_only
         self.known: dict[int, bool | None] = {}
         self.sig = None
         self.seen: set[int] = set()
+        self.told: dict[int, bool] = {}           # lo que dijo el guardián: uid → administra
+        self._told_next: dict[int, bool] | None = None
+        self._told_lock = threading.Lock()
+
+    def tell(self, admins, nonadmins) -> bool:
+        """Lo que calculó el guardián (con sudo, grupos, doas y pam_wheel). Lo toma la siguiente vuelta de `refresh`
+        (otro hilo: aquí solo se deja). ¿Es distinto de lo último?"""
+        told: dict[int, bool] = {}
+        for u in list(nonadmins or ())[:MAX_ADMINS]:
+            if _uid_ok(u):
+                told[int(u)] = False
+        for u in list(admins or ())[:MAX_ADMINS]:
+            if _uid_ok(u):
+                told[int(u)] = True   # si viniera en las dos, administra (nunca negar a quien quizá administra)
+        told.pop(0, None)             # root administra siempre
+        with self._told_lock:
+            if told == (self._told_next if self._told_next is not None else self.told):
+                return False
+            self._told_next = told
+        return True
 
     def _signature(self) -> tuple:
         out = []
@@ -814,23 +844,34 @@ class Accounts:
                 admins.invalidate()
             except Exception:  # noqa: BLE001
                 pass
+        with self._told_lock:
+            told, self._told_next = self._told_next, None
+        if told is not None and told != self.told:
+            self.told = told
+            self.known.clear()   # lo que dice el guardián manda: se vuelve a decidir todo (barato: lo guardado)
         slices = self.slices()
         changed = slices != getattr(self, "last_slices", None)
         self.last_slices = slices
         asked = self.__dict__.setdefault("asked", {})
         now = time.monotonic()
         asig = None
-        for uid in set(slices) | {int(u) for u in extra if u is not None} | self.seen:
-            if uid in self.known and (self.known[uid] is not None or now - asked.get(uid, -1e9) < UNKNOWN_RETRY_S):
+        retry = None if self.local_only else UNKNOWN_RETRY_S
+        for uid in set(slices) | {int(u) for u in extra if u is not None} | self.seen | set(self.told):
+            if uid in self.known and (self.known[uid] is not None or retry is None
+                                      or now - asked.get(uid, -1e9) < retry):
                 continue
             asked[uid] = now
-            if self.judge is _account_is_admin:
+            if uid in self.told:
+                value = self.told[uid]
+            elif self.judge is _account_is_admin:
                 # admins.py de contención-identidad: sin esperar a sudo (block=False: lo guardado, o lo pregunta en
-                # segundo plano y contesta None mientras tanto); la firma de sudoers & co., una vez por vuelta
+                # segundo plano y contesta None mientras tanto); la firma de sudoers & co., una vez por vuelta. En el
+                # gate (local_only), sin sudo y sin hilo: nada que esperar
                 if asig is None:
                     from arx.modules import admins
                     asig = admins.signature()
-                value = _account_is_admin(uid, sig=asig, block=False)
+                value = (_account_is_admin(uid, sig=asig, block=True, use_sudo=False) if self.local_only
+                         else _account_is_admin(uid, sig=asig, block=False))
             else:
                 value = self.judge(uid)
             if uid not in self.known or self.known[uid] != value:
@@ -901,7 +942,7 @@ class SliceWatch:
 UNKNOWN_RETRY_S = 2.0   # lo que aún no se sabe se vuelve a mirar (en la caché de admins: sin coste)
 
 
-def _account_is_admin(uid: int, sig: tuple | None = None, block: bool = True) -> bool | None:
+def _account_is_admin(uid: int, sig: tuple | None = None, block: bool = True, use_sudo: bool = True) -> bool | None:
     """admins.account_is_admin (contención-identidad: grupos por NSS también de sssd/LDAP, pam_wheel, doas y
     `sudo -n -l -U`, y solo concesiones equivalentes a root: ALL o una shell). None: no se puede decidir."""
     import pwd
@@ -911,9 +952,13 @@ def _account_is_admin(uid: int, sig: tuple | None = None, block: bool = True) ->
         return None
     try:
         from arx.modules import admins
-        return admins.account_is_admin(name, uid, block=block, sig=sig)
+        return admins.account_is_admin(name, uid, block=block, sig=sig, use_sudo=use_sudo)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _uid_ok(u) -> bool:
+    return isinstance(u, int) and not isinstance(u, bool) and 0 <= u < UNSET
 
 
 class KernelCover:

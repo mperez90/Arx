@@ -367,7 +367,7 @@ class ForgeableEvidenceStaysHome(ScanOnlyCutsNewConnections):
                                                           "state": "ESTABLISHED"}])
         response._inbound.clear()
         self.addCleanup(response._inbound.clear)
-        t0 = time.time()
+        t0 = time.monotonic()   # 0.1.2 · estado (04-M7): memoria del proceso, con el reloj monotónico
         response.note_inbound_peers(now=t0 - 900)
         # verificación S-N5/O-N3: una sola vista (un GET, esperar diez minutos y escanear) ya no exime
         self.assertIsNone(response.protected_reason(self.scan("198.51.100.80"), {}))
@@ -396,7 +396,7 @@ class ForgeableEvidenceStaysHome(ScanOnlyCutsNewConnections):
         self.patch(recon, "collect_connections", lambda: list(conns))
         response._inbound.clear()
         self.addCleanup(response._inbound.clear)
-        t0 = time.time()
+        t0 = time.monotonic()   # 0.1.2 · estado (04-M7): memoria del proceso, con el reloj monotónico
         response.note_inbound_peers(now=t0 - 1800)
         response.note_inbound_peers(now=t0 - 900)
         self.assertIn("antes", response.protected_reason(self.scan("198.51.100.80"), {}))

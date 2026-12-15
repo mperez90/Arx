@@ -1579,14 +1579,15 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sweepcache.end_sweep()  # las respuestas (bloquear, cerrar una sesión) preguntan de nuevo, no leen lo del barrido
     _quietly(lambda: intel.prefetch(findings), None)  # W11: la reputación de las IP, ya, en otro hilo
     outcomes = []
-    for f in findings:
-        try:
-            with selfprofile.section("guard:response.handle (each finding)"):
-                outcomes.append(response.handle(f, enforce=acts_on(f, enforce, protect), cfg=cfg))
-        except Exception as e:  # un hallazgo hostil no puede dejar el host sin guardia
-            outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
-                             "status": tr("error processing the finding ({name})",
-                                          name=type(e).__name__)})
+    with response.findings_batch():   # 04-M3: findings.json se escribe una vez por barrido, no una por hallazgo
+        for f in findings:
+            try:
+                with selfprofile.section("guard:response.handle (each finding)"):
+                    outcomes.append(response.handle(f, enforce=acts_on(f, enforce, protect), cfg=cfg))
+            except Exception as e:  # un hallazgo hostil no puede dejar el host sin guardia
+                outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
+                                 "status": tr("error processing the finding ({name})",
+                                              name=type(e).__name__)})
     if scopes:  # después de registrar lo de ahora: lo que se va hoy y vuelve mañana avisa otra vez
         _quietly(lambda: response.settle_state(
             present | {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}, scopes), 0)
@@ -2833,6 +2834,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         config.degrade_when_unwritable(True)
         from arx.modules import service
         _quietly(service.clear_upgrade_mark, False)
+        # 03-H8: lo que quedó anotado como intención sin confirmar (el servicio murió entre actuar y registrar), y lo
+        # que Arx dejó en el sistema sin registro alguno (revisión 7d: drop-ins, NFTSet=, reglas de ufw «arx»)
+        _quietly(response.reconcile_intents, [])
+        _quietly(response.sweep_orphans, [])
         if response._is_linux_root():   # N3: una cuenta cerrada por Arx cuyo registro se perdió (disco lleno + reinicio)
             for f in _quietly(response.orphan_account_locks, []) or []:
                 vitals.report(f)
@@ -2969,6 +2974,14 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import dnstunnel as _dnstunnel
         atexit.register(lambda: (_quietly(response.save_net_memory, False), _quietly(_netnew.save_memory, False),
                                  _quietly(_dnstunnel.save_long, False)))
+        # 0.1.2 · estado (revisión N11): lo observado, guardado también al parar (si no, hasta 5 min por parada); con el
+        # SIGTERM por defecto el proceso moría sin pasar por atexit: sin la autoprotección, sale como un exit normal
+        from arx import obstime
+        atexit.register(lambda: _quietly(obstime.save_now, None))
+        import signal as _signal
+        if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
+                _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
+            _signal.signal(_signal.SIGTERM, lambda *_a: sys.exit(0))
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
     while True:
@@ -3004,6 +3017,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: remote.run_due(cfg_now), [])
                 from arx import accounts   # rc14: una sucesión de emergencia que cumplió sus 72 h sin veto
                 _quietly(accounts.process_claims, None)
+            _quietly(response.note_clock, None)   # 04-M7: un salto del reloj mueve los plazos, no los vence de golpe
+            _quietly(response.reconcile_intents, [])   # 03-H8: intenciones de un proceso que murió (la CLI, otro hilo)
             expired = _quietly(response.expire_blocks, [])  # auto-expira bloqueos Tier 1 vencidos
             if expired:
                 print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))

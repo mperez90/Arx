@@ -982,10 +982,30 @@ def freeze_family(pid: int) -> list[dict]:
                 continue
             # por pidfd y con el nacimiento que acabamos de leer: si murió y su número lo heredó otro, no le llega
             # (sin nacimiento, con el ejecutable: este proceso aún puede hacer exec y seguir siendo el mismo)
+            tok = _hot_intent(c, st[1] if st else None, exe)   # 0.1.2 · estado: la intención antes de la señal
             if not procsig.send(c, signal.SIGSTOP, **({"birth": st[1]} if st else {"exe": exe})):
+                _drop_hot(tok)
                 continue
             family.append({"pid": c, "exe": exe, "start": st[1] if st else None})
     return family
+
+
+def _hot_intent(pid: int, birth, exe: str):
+    """0.1.2 · estado (revisión): un SIGSTOP en caliente también se anota antes (response.hot_stop_intent)."""
+    try:
+        from arx.modules import response
+        return response.hot_stop_intent(pid, birth, exe, "exec")
+    except Exception:  # noqa: BLE001 - anotar nunca impide parar
+        return None
+
+
+def _drop_hot(tok) -> None:
+    if tok:
+        try:
+            from arx.modules import response
+            response._drop_intent(tok)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def freeze(ev: dict) -> bool:
@@ -1003,8 +1023,11 @@ def _freeze(ev: dict) -> bool:
             return False
         ev["execed_to"] = current  # hizo exec antes del SIGSTOP: se congela lo que corre ahora
     # por pidfd, con el nacimiento (el mismo proceso aunque haga exec): lo que murió y vio su número reutilizado no recibe nada
+    tok = _hot_intent(ev["pid"], ev.get("start") if isinstance(ev.get("start"), int) else None,
+                      ev.get("execed_to") or ev["exe"])   # 0.1.2 · estado: la intención antes de la señal
     if not procsig.send(ev["pid"], signal.SIGSTOP,
                         **({"birth": ev["start"]} if isinstance(ev.get("start"), int) else {"exe": ev["exe"]})):
+        _drop_hot(tok)
         return False
     if ev.get("ts"):  # el kernel fecha el exec con el mismo reloj monotónico: lo que tardó el SIGSTOP
         ev["latency_ms"] = max(0, (time.monotonic_ns() - ev["ts"]) // 1_000_000)

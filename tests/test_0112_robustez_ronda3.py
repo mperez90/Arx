@@ -716,14 +716,16 @@ class AccountLockIntent(Base):
 
         def check_then_run(argv, **kw):
             if argv and argv[0] == "usermod":
-                with open(response._blocks_path()) as fh:
-                    seen.append([b.get("intent") for b in json.load(fh)])
+                # 0.1.2 · estado (revisión E/F): la intención es un fichero suelto; la de una cuenta, también en disco
+                disk = config.state_dir() / "intents"
+                seen.append([json.loads(f.read_text()).get("intent") for f in sorted(disk.glob("*.json"))])
             return real(argv, **kw)
         with mock.patch.object(response.subprocess, "run", check_then_run):
             ok, msg = response._lock_account("ana", {"kind": "login_users", "detail": "x"})
         self.assertTrue(ok, msg)
         self.assertEqual(len(seen), 1)
         self.assertTrue(seen[0][0])   # la intención ya estaba en disco
+        self.assertEqual(response._load_intents(), [])   # y se fue al quedar registrado
         blocks = response._load_blocks()
         self.assertEqual(len(blocks), 1)
         self.assertNotIn("intent", blocks[0])

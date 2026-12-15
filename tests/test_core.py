@@ -425,7 +425,7 @@ class ResponseSafetyTests(unittest.TestCase):
     def test_same_finding_blocks_once_and_records_once(self):
         f = self._port(4444)
         outs = [self.r.handle(f, enforce=True, cfg={}) for _ in range(3)]
-        self.assertEqual(self.calls, ["ufw prepend deny 4444/tcp"])
+        self.assertEqual(self.calls, ["ufw prepend deny 4444/tcp comment arx"])   # 0.1.2 · estado: «arx» (7d)
         self.assertEqual([o["new"] for o in outs], [True, False, False])
         self.assertIn("ya contenido", outs[-1]["status"])
         inc = (self.r.config.state_dir() / "incidents.jsonl").read_text().splitlines()
@@ -2354,7 +2354,7 @@ class FirewallOrderTests(unittest.TestCase):
     def test_only_ufw_goes_first_and_says_what_it_does_not_cut(self):
         self._tools("ufw")
         o = self.r.handle(self._ip(), enforce=True, cfg={})
-        self.assertIn("ufw prepend deny from 203.0.113.7", self.calls)
+        self.assertIn("ufw prepend deny from 203.0.113.7 comment arx", self.calls)   # 0.1.2 · estado: «arx» (7d)
         self.assertIn("solo para conexiones nuevas", o["status"])
 
     def test_only_ufw_never_overwrites_a_rule_of_the_admin(self):
@@ -8519,6 +8519,13 @@ class ConfinementTests(unittest.TestCase):
         self._patch(response.subprocess, "run", fake_run)
         self._patch(response.os, "kill", lambda pid, sig: self.kills.append((pid, sig)))
         self._patch(response.time, "sleep", lambda s: None)
+        # 0.1.2 · estado (revisión N2): el NFTSet= de Arx va en un drop-in propio; aquí, en un directorio de la prueba
+        self.sysd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.sysd, True)
+        self._patch(response, "_SYSTEMD_DIR", self.sysd)
+
+    def _nftset_dropin(self, unit):
+        return os.path.join(self.sysd, f"{unit}.d", self.r._NFTSET_DROPIN)
 
     def _patch(self, obj, name, value):
         p = mock.patch.object(obj, name, value)
@@ -8538,8 +8545,9 @@ class ConfinementTests(unittest.TestCase):
         self._live([300], {300: ("system.slice/app.service", "app.service")})
         o = self.r.handle(self._exe("/opt/app/server"), enforce=True, cfg={})
         self.assertIn(["nft", "add", "element", "inet", "arx", "confined2", '{ "system.slice/app.service" }'], self.calls)
-        self.assertIn(["systemctl", "set-property", "app.service",
-                       "NFTSet=cgroup:inet:arx:confined2"], self.calls)
+        with open(self._nftset_dropin("app.service")) as f:   # 0.1.2 · estado (N2): su propio drop-in
+            self.assertIn("NFTSet=cgroup:inet:arx:confined2", f.read())
+        self.assertFalse([c for c in self.calls if c[:2] == ["systemctl", "set-property"]])
         self.assertEqual(self.kills, [])  # sigue funcionando
         self.assertIn("app.service", o["status"])
         self.assertIsNone(self.r._load_blocks()[0]["expires_at"])  # no caduca: decides tú
@@ -8553,7 +8561,8 @@ class ConfinementTests(unittest.TestCase):
         self._live([1, 2, 3])  # todos los `sh` del host: no se tocan
         o = self.r.handle(self._update(), enforce=True, cfg={})
         self.assertIn(["nft", "add", "element", "inet", "arx", "confined2", '{ "system.slice/app.service" }'], self.calls)
-        self.assertIn(["systemctl", "set-property", "app.service", "NFTSet=cgroup:inet:arx:confined2"], self.calls)
+        with open(self._nftset_dropin("app.service")) as f:   # 0.1.2 · estado (N2): su propio drop-in
+            self.assertIn("NFTSet=cgroup:inet:arx:confined2", f.read())
         self.assertEqual(self.kills, [])
         self.assertIn("app.service", o["status"])
         blk = self.r._load_blocks()[0]
@@ -8678,14 +8687,15 @@ class ConfinementTests(unittest.TestCase):
         with open(os.path.join(control, "other.service.d", "50-NFTSet.conf"), "w") as f:
             f.write("[Service]\nNFTSet=cgroup:inet:mine:allowed\n")  # del admin: no se toca
         self._patch(self.r, "_SYSTEMD_CONTROL_DIR", control)
-        sysd = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, sysd, True)
-        self._patch(self.r, "_SYSTEMD_DIR", sysd)
         self.assertEqual(self.r.release_all_confinements(), 2)
         self.assertEqual(self.r._load_blocks(), [])
-        self.assertIn(["systemctl", "set-property", "app.service", "NFTSet="], self.calls)
-        self.assertIn(["systemctl", "set-property", "lost.service", "NFTSet="], self.calls)
-        self.assertNotIn(["systemctl", "set-property", "other.service", "NFTSet="], self.calls)
+        # 0.1.2 · estado (revisión N2): sin `set-property … NFTSet=` (vaciaba también lo del administrador): el
+        # drop-in de Arx fuera, la entrada de Arx fuera del control y lo del administrador intacto
+        self.assertFalse(os.path.exists(self._nftset_dropin("app.service")))
+        self.assertFalse(os.path.exists(os.path.join(control, "lost.service.d", "50-NFTSet.conf")))
+        with open(os.path.join(control, "other.service.d", "50-NFTSet.conf")) as f:
+            self.assertEqual(f.read(), "[Service]\nNFTSet=cgroup:inet:mine:allowed\n")
+        self.assertFalse([c for c in self.calls if c[:2] == ["systemctl", "set-property"]])
 
     def test_a_loose_process_is_adopted_into_its_own_scope(self):
         self._live([4242])
@@ -8749,7 +8759,8 @@ class ConfinementTests(unittest.TestCase):
         self.calls.clear()
         self.assertIn("lifted", self.r.accept(o["fp"]))
         self.assertIn(["nft", "delete", "element", "inet", "arx", "confined2", '{ "system.slice/app.service" }'], self.calls)
-        self.assertIn(["systemctl", "set-property", "app.service", "NFTSet="], self.calls)
+        self.assertFalse(os.path.exists(self._nftset_dropin("app.service")))   # 0.1.2 · estado (N2)
+        self.assertFalse([c for c in self.calls if c[:2] == ["systemctl", "set-property"]])
         self.assertEqual(self.r._load_blocks(), [])
 
     def test_a_new_process_of_the_same_program_is_contained_too(self):
