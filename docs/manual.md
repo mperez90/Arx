@@ -2076,12 +2076,17 @@ and closes that session. The account itself stays open.
 - "Administration account" is decided per account, also for directory accounts (sssd, FreeIPA, Active Directory):
   uid 0, the sudo, wheel and admin groups, the group `pam_wheel` requires for `su`, a doas rule that lets it run
   anything as root (the last rule that names it decides, so a later `deny` wins), or a sudo or doas grant
-  equivalent to root, also for system accounts. Equivalent to root means what the grant really allows, judged with
-  the GTFOBins list that ships with Arx (no network): `ALL` or a shell; any program with a way to root when the rule
-  leaves its arguments free (`sudo vim`, `sudo find`, `sudo docker`, or a wildcard in the arguments); with fixed
-  arguments, an editor or a pager (`sudo less /var/log/syslog`), an interactive client, a systemd tool on a verb that
-  pages (`systemctl status`, `journalctl`) and a tool that reads the current directory (git, make, npm); and a program
-  or script the account itself can rewrite. `NOEXEC` takes away what needs to run another program (a pager's `!sh`)
+  equivalent to root, also for system accounts. Equivalent to root means what the grant really allows, judged from
+  what this host says about each program, with no third-party list and no network: what the binary imports (running
+  other programs, loading libraries, writing files) and what its manual page documents (a shell escape, a pager, an
+  editor, recipes read from the current directory). `ALL` or a shell; any program with a way out when the rule leaves
+  its arguments free (or a wildcard in the arguments, or in the program path: `/usr/bin/*`, `/bin/*sh`); with fixed
+  arguments, an editor, a pager (except systemd tools from 247 on, which page securely under sudo, unless `SETENV` or
+  `env_keep` undo it), an interactive program, and a tool that reads its recipe from the current directory (`make`
+  without `-C`); an interpreter with code fixed in the rule (`python3 -c …`, an awk program) only says what that code
+  does; `sudoedit` only counts on a file that gives root; `env_keep` of `LD_PRELOAD`, `LD_LIBRARY_PATH` or
+  `PYTHONPATH` (and doas `keepenv` or `setenv`) is root; and so is a program or script that someone other than root
+  can rewrite, through any directory above it. `NOEXEC` takes away what needs to run another program (a pager's `!sh`)
   but not an editor's `:w`; `SETENV` adds the ways through environment variables. A single bounded command (restarting
   a service, a backup with its arguments fixed) still does not make an account an administrator.
 - The main sshd is the one started by PID 1, by the init of a child PID namespace or by a known supervisor

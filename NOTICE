@@ -9,7 +9,3 @@ licencias): osquery, auditd/ausearch, Falco, ufw, nftables, systemd, iproute2 (s
 
 Si en el futuro Arx incorpora o redistribuye código de terceros, su aviso de copyright
 y licencia se añadirán aquí.
-
-Datos de referencia: la lista de nombres de programas de src/arx/modules/gtfobins_data.py (qué programas tienen
-una vía a root con sudo) se deriva de GTFOBins (https://gtfobins.github.io, © sus autores, GPL-3.0). Arx solo
-incluye nombres de programas y categorías (hechos), no su texto ni su código; tools/gtfobins/refresh.py la regenera.

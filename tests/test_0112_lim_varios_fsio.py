@@ -31,7 +31,8 @@ RAW = {"open", "io.open", "os.open", "os.stat", "os.lstat", "os.listdir", "os.sc
        "os.readlink", "os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.islink", "os.path.getsize",
        "os.path.getmtime", "os.path.realpath", "glob.glob", "shutil.copy", "shutil.copy2", "shutil.copyfile",
        "pathlib.Path"}
-GUARDED = ("ai/fingerprint.py", "ai/tools.py", "modules/provenance.py", "modules/sandbox.py")
+GUARDED = ("ai/fingerprint.py", "ai/tools.py", "modules/provenance.py", "modules/sandbox.py", "modules/admins.py",
+           "modules/execcaps.py")
 # (módulo, función) → por qué puede leer directamente: /proc del proceso (sin enlaces mágicos que se sigan) o ficheros
 # del sistema que solo escribe root. Cualquier otra llamada directa hace fallar la prueba.
 ALLOWED = {
@@ -55,6 +56,12 @@ ALLOWED = {
     ("modules/provenance.py", "_user_of"): "stat de /proc/<pid> (procfs)",
     ("modules/provenance.py", "_ppid"): "/proc/<pid>/stat",
     ("modules/provenance.py", "_login_user"): "/proc/<pid>/loginuid",
+    ("modules/admins.py", "_stat_sig"): "sudoers, doas.conf, PAM (root)",
+    ("modules/admins.py", "signature"): "sudoers.d (root)",
+    ("modules/admins.py", "pam_wheel_groups"): "/etc/pam.d (root)",
+    ("modules/admins.py", "_doas_rules"): "doas.conf (root)",
+    ("modules/execcaps.py", "_man_text"): "páginas de manual del sistema (root)",
+    ("modules/execcaps.py", "systemd_version"): "bibliotecas de systemd (root)",
 }
 
 
@@ -190,13 +197,14 @@ class SafeOpenTests(unittest.TestCase):
         self.assertIsNone(fusefence.safe_open("/dev/null"))
 
     def test_callers_through_the_worker_answer_unknown(self):
-        from arx.modules import sandbox
+        from arx.modules import admins, sandbox
         lnk = os.path.join(self.tmp, "evil")
         os.symlink(os.path.join(self.fuse, "d", "payload"), lnk)
         with mock.patch.object(fsworker, "INPROC", True):
             self.assertIsNone(fsworker.stat(lnk))
             self.assertIsNone(fsworker.file_hash(lnk))
             self.assertEqual(sandbox.analyze(lnk).get("verdict"), "unknown")
+            self.assertTrue(admins._others_can_write(lnk))   # no se puede probar que no: cuenta como reescribible
 
 
 FAKE = textwrap.dedent("""

@@ -2102,14 +2102,19 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
   uid 0, los grupos sudo, wheel y admin, el grupo que exige `pam_wheel` para `su`, una regla de doas que le deja
   ejecutar cualquier cosa como root (manda la última regla que la nombra, así que un `deny` posterior gana), o una
   concesión de sudo o doas que equivale a root, también en cuentas de sistema. Equivale a root lo que la concesión
-  permite de verdad, juzgado con la lista de GTFOBins que trae Arx (sin red): `ALL` o una shell; cualquier programa con
-  una vía a root cuando la regla deja libres sus argumentos (`sudo vim`, `sudo find`, `sudo docker`, o un comodín en
-  los argumentos); con los argumentos fijados, un editor o un paginador (`sudo less /var/log/syslog`), un cliente
-  interactivo, una herramienta de systemd en un verbo que pagina (`systemctl status`, `journalctl`) y una que lee el
-  directorio actual (git, make, npm); y un programa o un script que la propia cuenta puede reescribir. `NOEXEC` quita
-  lo que necesita ejecutar otro programa (el `!sh` de un paginador) pero no el `:w` de un editor; `SETENV` suma las
-  vías por variables de entorno. Un solo comando acotado (reiniciar un servicio, una copia de seguridad con sus
-  argumentos fijados) sigue sin hacer administradora a una cuenta.
+  permite de verdad, juzgado por lo que este equipo dice de cada programa, sin listas de terceros y sin red: lo que
+  importa el binario (ejecutar otros programas, cargar bibliotecas, escribir ficheros) y lo que documenta su página de
+  manual (un escape a la shell, un paginador, un editor, recetas leídas del directorio actual). `ALL` o una shell;
+  cualquier programa con una salida cuando la regla deja libres sus argumentos (o un comodín en los argumentos, o en la
+  ruta del programa: `/usr/bin/*`, `/bin/*sh`); con los argumentos fijados, un editor, un paginador (salvo las
+  herramientas de systemd desde la 247, que bajo sudo paginan en modo seguro, si `SETENV` o `env_keep` no lo deshacen),
+  un programa interactivo y una herramienta que lee su receta del directorio actual (`make` sin `-C`); un intérprete
+  con el código fijado en la regla (`python3 -c …`, un programa de awk) solo dice lo que hace ese código; `sudoedit`
+  solo cuenta sobre un fichero que da root; `env_keep` de `LD_PRELOAD`, `LD_LIBRARY_PATH` o `PYTHONPATH` (y `keepenv`
+  o `setenv` de doas) es root; y también un programa o un script que puede reescribir alguien que no es root, por
+  cualquier directorio por encima. `NOEXEC` quita lo que necesita ejecutar otro programa (el `!sh` de un paginador)
+  pero no el `:w` de un editor; `SETENV` suma las vías por variables de entorno. Un solo comando acotado (reiniciar un
+  servicio, una copia de seguridad con sus argumentos fijados) sigue sin hacer administradora a una cuenta.
 - El sshd principal es el que arranca el PID 1, el init de un espacio de pids hijo o un supervisor conocido
   (supervisord, s6, runit, tini, dumb-init), y que ve los mismos ficheros que el PID 1 (el mismo espacio de montaje: el
   root de un contenedor con el sshd del host montado no lo es); lo que escucha una sesión SSH (`ssh -R`, X11) nunca dice

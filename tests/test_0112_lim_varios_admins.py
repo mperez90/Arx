@@ -1,9 +1,10 @@
-"""0.1.2 · límites · L4-5: una concesión de sudo o doas que es un escape a shell (GTFOBins) cuenta como administración.
+"""0.1.2 · límites · L4-5 (y revisión L4: licencia, M4, M5): una concesión de sudo o doas que equivale a root cuenta como
+administración, decidido por lo que el HOST dice del programa (sus importaciones ELF y su página de manual), sin
+ninguna lista de terceros.
 
-Antes solo contaban ALL y una shell: quien administraba con `sudo vim`, `sudo less` o `sudo find` no era «operador» y su
-sesión no protegía su IP. Ahora se decide por lo que permite la concesión, con la lista de GTFOBins empaquetada y las
-reglas de sudoers(5) para los argumentos (fijos, ninguno, comodines) y las etiquetas (NOEXEC, SETENV). La salida de
-`sudo -l` es la de verdad (su formato); lo que se prueba es la decisión.
+El host de estas pruebas es de verdad en lo que importa: programas ELF construidos aquí con las importaciones que
+tendrían (execvp, dlopen…) y páginas de manual con las frases que documentan un escape, un paginador o un editor. Se
+prueba la decisión con la salida real de `sudo -l` y de doas.conf.
 
 Corre con:  python -m unittest discover -s tests
 """
@@ -12,133 +13,196 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import shutil  # noqa: E402
+import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import admins, gtfobins_data  # noqa: E402
+from arx.modules import admins, execcaps  # noqa: E402
 
 HEAD = "User x may run the following commands on h:\n"
-# Los programas de las reglas, en una ruta que no existe: si existieran en la máquina que corre las pruebas, su dueño
-# real contaría (un programa que su cuenta puede reescribir es root, y así debe ser) y la prueba dependería del host
 
 
-def sudo_l(*cmds: str, defaults: str = "env_reset, mail_badpass") -> str:
-    return (f"Matching Defaults entries for x on h:\n    {defaults}\n\n" + HEAD
-            + "".join(f"    {c}\n" for c in cmds))
+def elf(path: str, imports=()) -> str:
+    """Un ELF64 mínimo cuya tabla .dynsym importa `imports` (lo que lee execcaps; nunca se ejecuta)."""
+    dynstr = b"\0" + b"".join(n.encode() + b"\0" for n in imports)
+    syms, off = [bytes(24)], 1
+    for n in imports:
+        syms.append(struct.pack("<IBBHQQ", off, 0x12, 0, 0, 0, 0))
+        off += len(n) + 1
+    dynsym = b"".join(syms)
+    shstr = b"\0.dynstr\0.dynsym\0.shstrtab\0"
+    o1, o2 = 64, 64 + len(dynstr)
+    o3 = o2 + len(dynsym)
+    osh = o3 + len(shstr)
+    hdr = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8) + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, osh, 0, 64, 0, 0,
+                                                                     64, 4, 3)
+
+    def sh(name, typ, o, size, link, ent):
+        return struct.pack("<IIQQQQIIQQ", name, typ, 0, 0, o, size, link, 0, 1, ent)
+    with open(path, "wb") as f:
+        f.write(hdr + dynstr + dynsym + shstr + sh(0, 0, 0, 0, 0, 0) + sh(1, 3, o1, len(dynstr), 0, 0)
+                + sh(9, 11, o2, len(dynsym), 1, 24) + sh(17, 3, o3, len(shstr), 0, 0))
+    os.chmod(path, 0o755)
+    return path
+
+
+MAN = {   # frases como las de las páginas de manual de verdad
+    "fakeless": ".SH COMMANDS\n.TP\n!command\nInvokes a shell to run command.\n",
+    "fakevim": ".SH DESCRIPTION\nVim is a text editor that is upwards compatible to Vi.\n",
+    "fakefind": ".TP\n.BI \"-exec \" command\nExecute command; true if 0 status is returned.\n",
+    "faketee": ".SH DESCRIPTION\nCopy standard input to each FILE, and also to standard output.\n",
+    "fakectl": ".SH ENVIRONMENT\n$SYSTEMD_PAGER\nPager to use when --no-pager is not given.\n"
+               "$SYSTEMD_PAGERSECURE\nTakes a boolean argument.\n",
+    "fakeid": ".SH DESCRIPTION\nPrint user and group information.\n",
+    "fakekeygen": ".SH DESCRIPTION\nGenerates keys.\n",
+    "fakemake": ".SH DESCRIPTION\nmake will look for the makefiles GNUmakefile, makefile and Makefile, in that order.\n",
+}
+IMPORTS = {"fakeless": ("execv",), "fakevim": ("execvp",), "fakefind": ("execvp",), "faketee": (),
+           "fakectl": ("execvp",), "fakeid": (), "fakekeygen": ("dlopen",), "fakemake": ("execvp",)}
 
 
 class GrantIsRoot(unittest.TestCase):
     def setUp(self):
-        self.d = tempfile.mkdtemp()
+        old = os.umask(0o022)   # con umask 002 (lo habitual en una cuenta normal) el grupo podría reescribirlos
+        self.addCleanup(os.umask, old)
+        self.d = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.d, "c")
+        self.bin = os.path.join(self.d, "bin")
+        man1 = os.path.join(self.d, "man", "man1")
+        os.makedirs(self.bin)
+        os.makedirs(man1)
+        for name, text in MAN.items():
+            elf(os.path.join(self.bin, name), IMPORTS[name])
+            with open(os.path.join(man1, f"{name}.1"), "w") as f:
+                f.write(text)
+        for obj, attr, value in ((execcaps, "MAN_DIRS", (os.path.join(self.d, "man"),)),
+                                 (admins, "TRUSTED_OWNERS", frozenset({0, os.getuid()})),   # el «root» de este host
+                                 (execcaps, "systemd_version", lambda: 252)):
+            p = mock.patch.object(obj, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+        execcaps._cache.clear()
 
-    def root(self, *cmds, **kw):
-        return admins._sudo_root(sudo_l(*cmds, **kw))
+    def b(self, name: str) -> str:
+        return os.path.join(self.bin, name)
 
-    def test_the_classic_escapes_are_root(self):
-        for c in ("(root) NOPASSWD: /nonexistent-arx/bin/vim", "(ALL) /nonexistent-arx/bin/less", "(root) /nonexistent-arx/bin/find",
-                  "(root) /nonexistent-arx/bin/awk", "(ALL : ALL) NOPASSWD: /nonexistent-arx/bin/python3.11", "(root) /nonexistent-arx/bin/tee",
-                  "(root) /nonexistent-arx/bin/apt-get", "(root) /nonexistent-arx/bin/docker", "(root) /nonexistent-arx/bin/rsync",
-                  "(root) /nonexistent-arx/bin/vim.basic", "(root) /nonexistent-arx/bin/perl5.36"):
-            self.assertTrue(self.root(c), c)
+    def root(self, *cmds, defaults="env_reset, mail_badpass"):
+        out = f"Matching Defaults entries for x on h:\n    {defaults}\n\n" + HEAD + "".join(f"    {c}\n" for c in cmds)
+        return admins._sudo_root(out)
 
-    def test_an_editor_or_a_pager_with_fixed_arguments_is_still_root(self):
-        """El escape se teclea dentro (`:!sh`, `!sh`): fijar el fichero no lo cierra."""
-        for c in ("(root) /nonexistent-arx/bin/vim /etc/hosts", "(root) NOPASSWD: /nonexistent-arx/bin/less /var/log/syslog",
-                  "(root) /nonexistent-arx/bin/man ls", "(root) /nonexistent-arx/bin/nano /etc/motd", "(root) /nonexistent-arx/bin/more /var/log/x",
-                  "(root) /nonexistent-arx/bin/crontab -e", "(root) /nonexistent-arx/bin/mysql", "(root) /nonexistent-arx/bin/psql -U app app",
-                  "(root) /nonexistent-arx/bin/less \"\""):   # sin argumentos lee de una tubería y las órdenes de la terminal
-            self.assertTrue(self.root(c), c)
+    def test_the_host_says_what_a_program_can_do(self):
+        self.assertTrue({"exec", "interactive"} <= execcaps.caps(self.b("fakeless")))
+        self.assertIn("editor", execcaps.caps(self.b("fakevim")))
+        self.assertIn("write", execcaps.caps(self.b("faketee")))
+        self.assertIn("load", execcaps.caps(self.b("fakekeygen")))
+        self.assertIn("pagersecure", execcaps.caps(self.b("fakectl")))
+        self.assertEqual(execcaps.caps(self.b("fakeid")), set())
 
-    def test_fixed_arguments_that_are_not_interactive_are_not_root(self):
-        for c in ("(root) /nonexistent-arx/bin/systemctl restart nginx", "(root) /nonexistent-arx/bin/find /var/log -name old.log -delete",
-                  "(root) /nonexistent-arx/bin/tee /etc/motd", "(root) /nonexistent-arx/bin/rsync -a /srv/ /backup/",
-                  "(root) /nonexistent-arx/bin/apt-get update", "(root) /nonexistent-arx/bin/crontab -l", "(root) /nonexistent-arx/bin/mysql -e status",
-                  "(root) /nonexistent-arx/bin/psql -c select\\ 1", "(root) /nonexistent-arx/bin/man -k nginx",
-                  "(root) /nonexistent-arx/bin/journalctl --no-pager -u nginx", "(root) /nonexistent-arx/bin/systemctl --no-pager status x",
-                  "(root) /nonexistent-arx/bin/make -C /opt/app install", "(root) /nonexistent-arx/bin/visudo -c"):
-            self.assertFalse(self.root(c), c)
+    def test_free_arguments_with_a_way_out_are_root(self):
+        for n in ("fakeless", "fakevim", "fakefind", "faketee", "fakekeygen"):
+            self.assertTrue(self.root(f"(root) NOPASSWD: {self.b(n)}"), n)
+        self.assertFalse(self.root(f"(root) {self.b('fakeid')}"), "sin ninguna salida")
 
-    def test_wildcards_in_the_arguments_let_anything_through(self):
-        """sudoers(5): un comodín casa con cualquier carácter, también con espacios: `-exec sh \\;` cabe."""
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/find /var/log -name *.gz -delete"))
+    def test_fixed_arguments_only_what_escapes_without_choosing_them(self):
+        self.assertTrue(self.root(f"(root) {self.b('fakeless')} /var/log/syslog"), "!orden dentro")
+        self.assertTrue(self.root(f"(root) {self.b('fakevim')} /etc/hosts"), ":w y :! dentro")
+        self.assertFalse(self.root(f"(root) {self.b('fakefind')} /var/log -name old.log -delete"))
+        self.assertFalse(self.root(f"(root) {self.b('faketee')} /etc/motd"))
+        self.assertTrue(self.root(f"(root) {self.b('fakefind')} /var/log -name *.gz -delete"),
+                        "un comodín casa con cualquier cosa, espacios incluidos")
 
-    def test_systemd_tools_page_on_the_verbs_that_list(self):
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/systemctl status nginx"))
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/systemctl"))
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/systemctl edit nginx"), "abre un editor")
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/journalctl -u nginx"))
-        self.assertFalse(self.root("(root) /nonexistent-arx/bin/journalctl -f -u nginx"), "seguir no pagina")
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/apt-get changelog nginx"))
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/dmesg -H"))
-        self.assertFalse(self.root("(root) /nonexistent-arx/bin/dmesg -T"))
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/dmesg"), "sin argumentos en la regla: también `dmesg -H`")
+    def test_systemd_pager_is_secure_under_sudo_since_247(self):
+        """Revisión L4 (M4): bajo sudo, systemd ≥ 247 abre less con LESSSECURE=1: `systemctl status` ya no escapa."""
+        self.assertFalse(self.root(f"(root) {self.b('fakectl')} status nginx"))
+        self.assertFalse(self.root(f"(root) {self.b('fakectl')} restart nginx"))
+        self.assertTrue(self.root(f"(root) SETENV: {self.b('fakectl')} status nginx"), "SYSTEMD_PAGERSECURE=0")
+        self.assertTrue(self.root(f"(root) {self.b('fakectl')} status nginx",
+                                  defaults="env_reset, env_keep+=SYSTEMD_PAGERSECURE"))
+        with mock.patch.object(execcaps, "systemd_version", lambda: 219):
+            self.assertTrue(self.root(f"(root) {self.b('fakectl')} status nginx"), "antes de 247, less escapa")
+            self.assertFalse(self.root(f"(root) {self.b('fakectl')} restart nginx"), "restart no pagina")
 
-    def test_tools_that_read_the_working_directory_are_root(self):
-        """sudo conserva el directorio de la cuenta: sus ganchos de git, su Makefile, su package.json."""
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/git pull"))
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/make install"))
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/npm install"))
-        self.assertFalse(self.root("(root) /nonexistent-arx/bin/npm --prefix /opt/app install"))
+    def test_what_reads_its_recipe_from_the_current_directory_is_root_even_with_fixed_arguments(self):
+        """`sudo make install`: el Makefile lo elige quien ejecuta (sudo deja su directorio actual). Con el directorio
+        o el fichero fijados en la regla (-C, -f), no."""
+        self.assertIn("cwd", execcaps.caps(self.b("fakemake")))
+        self.assertTrue(self.root(f"(root) {self.b('fakemake')} install"))
+        self.assertFalse(self.root(f"(root) {self.b('fakemake')} -C /srv/app install"))
 
-    def test_noexec_closes_what_needs_another_program_but_not_writing_files(self):
-        self.assertFalse(self.root("(root) NOEXEC: /nonexistent-arx/bin/less /var/log/syslog"))
-        self.assertFalse(self.root("(root) NOEXEC: /nonexistent-arx/bin/systemctl status nginx"), "el paginador es otro programa")
-        self.assertTrue(self.root("(root) NOEXEC: /nonexistent-arx/bin/vim /etc/hosts"), "`:w /etc/sudoers.d/x` no ejecuta nada")
-        self.assertTrue(self.root("(root) NOEXEC: /nonexistent-arx/bin/tee"), "tee escribe lo que quiera donde quiera")
-        self.assertFalse(self.root("(root) /nonexistent-arx/bin/less /var/log/syslog", defaults="env_reset, noexec"))
-        self.assertTrue(self.root("(root) NOEXEC: /nonexistent-arx/bin/less /var/log/x, EXEC: /nonexistent-arx/bin/more /var/log/y"),
-                        "EXEC: devuelve la ejecución a los que siguen")
-        self.assertFalse(self.root("(root) /nonexistent-arx/bin/less /var/log/syslog",
-                                   defaults="env_reset\n\nRunas and Command-specific defaults for x:\n"
-                                            "    Defaults!/nonexistent-arx/bin/less noexec"))
+    def test_noexec_closes_exec_but_not_an_editor(self):
+        self.assertFalse(self.root(f"(root) NOEXEC: {self.b('fakeless')} /var/log/syslog"))
+        self.assertTrue(self.root(f"(root) NOEXEC: {self.b('fakevim')} /etc/hosts"))
+        self.assertTrue(self.root(f"(root) NOEXEC: {self.b('fakeless')} /var/log/x, EXEC: {self.b('fakeless')} /y"))
 
-    def test_setenv_opens_the_environment_ways(self):
-        self.assertIn("perl", gtfobins_data.SUDO_ENV)
-        self.assertFalse(self.root("(root) /nonexistent-arx/bin/perl /etc/hosts"), "un script de root, sin entorno")
-        self.assertTrue(self.root("(root) SETENV: /nonexistent-arx/bin/perl /etc/hosts"), "PERL5OPT y compañía")
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/perl /etc/hosts", defaults="!env_reset"))
+    def test_dangerous_environment_makes_any_program_root(self):
+        """Revisión L4 (M5): con LD_PRELOAD (o PYTHONPATH…) en env_keep, hasta `id` ejecuta lo que se le pase."""
+        self.assertTrue(self.root(f"(root) {self.b('fakeid')}", defaults="env_reset, env_keep+=LD_PRELOAD"))
+        self.assertTrue(self.root(f"(root) {self.b('fakeid')}", defaults='env_reset, env_keep+="LANG PYTHONPATH"'))
 
-    def test_a_program_or_script_the_account_can_rewrite_is_root(self):
-        mine = os.path.join(self.d, "deploy.sh")
-        with open(mine, "w") as f:
-            f.write("#!/bin/sh\n")
-        os.chmod(mine, 0o755)
-        if os.geteuid() == 0:   # como root: el script es de la cuenta
-            os.chown(mine, 65534, 65534)
-        self.assertTrue(self.root(f"(root) NOPASSWD: {mine}"), "lo reescribe y es root")
-        self.assertTrue(self.root(f"(root) /nonexistent-arx/bin/python3 {mine}"), "su script")
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/python3 tool.py"), "un script del directorio actual")
-        self.assertTrue(self.root("(root) /nonexistent-arx/bin/python3 -m http.server"), "-m busca en el directorio actual")
-        self.assertFalse(self.root("(root) /nonexistent-arx/bin/python3 /etc/hosts"), "un script de root en un sitio de root")
+    def test_globs_in_the_program_path_count_what_they_can_match(self):
+        self.assertTrue(self.root("(root) /usr/bin/*"))
+        self.assertTrue(self.root("(root) /bin/*sh"))
+        self.assertTrue(self.root(f"(root) {self.bin}/fakev*"), "casa con fakevim")
+        self.assertFalse(self.root(f"(root) {self.bin}/fakei*"), "solo casa con fakeid")
 
-    def test_negations_and_other_accounts_do_not_count(self):
-        self.assertFalse(self.root("(postgres) /nonexistent-arx/bin/vim"))
-        self.assertFalse(self.root("(root) !/nonexistent-arx/bin/vim"))
-        self.assertTrue(self.root("(root) ALL, !/nonexistent-arx/bin/su"))
+    def test_sudoedit_is_root_only_on_files_that_give_root(self):
+        self.assertFalse(self.root("(root) sudoedit /etc/motd"))
+        self.assertTrue(self.root("(root) sudoedit /etc/sudoers.d/x"))
+        self.assertTrue(self.root("(root) sudoedit"), "sin argumentos: cualquier fichero")
 
-    def test_doas_args_fix_the_arguments(self):
+    def test_interpreters_with_fixed_code_are_not_root(self):
+        py = elf(self.b("python3"), ("execv",))
+        awk = elf(self.b("awk"), ("system",))
+        self.assertFalse(self.root(f"(root) {py} -c print(1)"))
+        self.assertFalse(self.root(f"(root) {awk} {{print}} /var/log/syslog"))
+        self.assertFalse(self.root(f"(root) {py} /etc/hosts"), "un script de root en un sitio de root")
+        self.assertTrue(self.root(f"(root) {py}"), "libre: una shell")
+        self.assertTrue(self.root(f"(root) {py} tool.py"), "del directorio actual")
+        self.assertTrue(self.root(f"(root) {py} -m http.server"))
+
+    def test_what_someone_else_can_rewrite_is_root_through_any_ancestor(self):
+        """Revisión L4 (M5): no solo el fichero y su directorio: cualquier directorio por encima."""
+        open_dir = os.path.join(self.d, "open")
+        deep = os.path.join(open_dir, "a", "b")
+        os.makedirs(deep)
+        prog = elf(os.path.join(deep, "tool"))
+        self.assertFalse(self.root(f"(root) {prog} --run"))
+        os.chmod(open_dir, 0o777)   # cualquiera puede renombrar «a» y poner otro árbol en su sitio
+        self.addCleanup(os.chmod, open_dir, 0o755)
+        self.assertTrue(self.root(f"(root) {prog} --run"))
+
+    def test_runas_without_root_and_negations_do_not_count(self):
+        self.assertFalse(self.root("(ALL, !root) /bin/bash"))
+        self.assertFalse(self.root(f"(postgres) {self.b('fakevim')}"))
+        self.assertFalse(self.root(f"(root) !{self.b('fakevim')}"))
+        self.assertTrue(self.root("(root) ALL, !/usr/bin/su"))
+
+    def test_doas_args_keepenv_and_setenv(self):
         doas = os.path.join(self.d, "doas.conf")
         with open(doas, "w") as f:
-            f.write("permit bob cmd /nonexistent-arx/bin/vim args /etc/hosts\n"
-                    "permit carl cmd /nonexistent-arx/bin/systemctl args restart nginx\n"
-                    "permit dani cmd /nonexistent-arx/bin/less\n"
-                    "permit keepenv eva cmd /nonexistent-arx/bin/perl args /etc/hosts\n"
-                    "permit fran cmd /nonexistent-arx/bin/perl args /etc/hosts\n"
-                    "permit gil cmd /nonexistent-arx/bin/less args\n")
+            f.write(f"permit bob cmd {self.b('fakevim')} args /etc/hosts\n"
+                    f"permit carl cmd {self.b('fakectl')} args restart nginx\n"
+                    f"permit dani cmd {self.b('fakeless')}\n"
+                    f"permit setenv {{ LD_PRELOAD }} eva cmd {self.b('fakeid')}\n"
+                    f"permit fran cmd {self.b('fakeid')}\n"
+                    f"permit keepenv gil cmd {self.b('fakeid')}\n")
         rules = {ident: root for _act, ident, root in admins._doas_rules([doas])}
-        # gil: `args` sin nada es «sin argumentos»; less lee entonces de una tubería y `!sh` sigue ahí
         self.assertEqual(rules, {"bob": True, "carl": False, "dani": True, "eva": True, "fran": False, "gil": True})
 
-    def test_the_bundled_list_is_there_and_has_the_usual_suspects(self):
-        for n in ("vim", "less", "find", "awk", "python", "tar", "zip", "git", "docker", "systemctl", "journalctl"):
-            self.assertIn(n, gtfobins_data.SUDO_ROOT, n)
-        for n in ("cat", "grep", "head", "wc"):
-            self.assertNotIn(n, gtfobins_data.SUDO_ROOT, n)
-        self.assertGreater(len(gtfobins_data.SUDO_ROOT), 300)
+    def test_no_third_party_list_ships_with_arx(self):
+        """Revisión L4 (licencia): ninguna lista derivada de GTFOBins; solo, si existe, la curada en sala limpia."""
+        import importlib.util
+        self.assertIsNone(importlib.util.find_spec("arx.modules.gtfobins_data"))
+        import re
+        src = open(admins.__file__, encoding="utf-8").read()
+        for name in ("CLIENTS", "EDITORS", "PAGERS", "NONINTERACTIVE", "CWD_TOOLS", "gtfobins"):
+            self.assertIsNone(re.search(rf"\b{name}\b", src), name)
 
 
 if __name__ == "__main__":

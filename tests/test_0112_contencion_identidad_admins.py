@@ -112,13 +112,15 @@ class Accounts(unittest.TestCase):
         acotado no hacen administradora a una cuenta; ALL o una shell, sí. Y en doas manda la última regla."""
         self.assertTrue(admins._sudo_root("User x may run the following commands on h:\n    (ALL : ALL) ALL\n"))
         self.assertTrue(admins._sudo_root("User x may run the following commands on h:\n    (root) NOPASSWD: /bin/bash\n"))
-        # 0.1.2 · límites (L4-5): `rsync` sin argumentos fijados SÍ es root (GTFOBins: `rsync -e 'sh …'`); con los
+        # 0.1.2 · límites (L4-5): `rsync` sin argumentos fijados SÍ es root (`rsync -e 'sh …'`); con los
         # argumentos de la copia de seguridad fijados, no
         self.assertFalse(admins._sudo_root("User x may run the following commands on h:\n"
                                            "    (root) NOPASSWD: /usr/bin/systemctl restart nginx, "
                                            "/usr/bin/rsync -a /srv/ /backup/\n"))
-        self.assertTrue(admins._sudo_root("User x may run the following commands on h:\n"
-                                          "    (root) NOPASSWD: /usr/bin/systemctl restart nginx, /usr/bin/rsync\n"))
+        from arx.modules import execcaps   # lo que el host diría de rsync (ejecuta otros: -e), sin depender de este host
+        with mock.patch.object(execcaps, "caps", lambda p, n=None: {"exec"} if p.endswith("rsync") else set()):
+            self.assertTrue(admins._sudo_root("User x may run the following commands on h:\n"
+                                              "    (root) NOPASSWD: /usr/bin/systemctl restart nginx, /usr/bin/rsync\n"))
         self.assertFalse(admins._sudo_root("User x may run the following commands on h:\n    (postgres) ALL\n"))
         with open(self.doas, "w") as f:
             f.write("permit nopass bob cmd /usr/bin/systemctl args restart nginx\n"
