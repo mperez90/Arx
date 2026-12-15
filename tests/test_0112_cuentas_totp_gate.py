@@ -928,3 +928,10 @@ class Merge466_TheGateNeverStartsTheFileWorker(unittest.TestCase):
         with mock.patch.object(pkgdb, "NO_PROCESSES", True), \
                 mock.patch("arx.modules.fsworker.realpath", side_effect=AssertionError("lanzaría un proceso")):
             self.assertEqual(gate._real_safe("/proc/4242/root"), "/proc/4242/root")
+
+    def test_nor_any_other_file_worker_call(self):
+        from arx.modules import fsworker, pkgdb
+        with mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch.object(fsworker, "INPROC", False), \
+                mock.patch.object(fsworker, "_spawn", side_effect=AssertionError("lanzaría un proceso")), \
+                mock.patch.object(fsworker.sys, "platform", "linux"):
+            self.assertIsNone(fsworker.call({"op": "stat", "path": "/etc/hostname"}))

@@ -359,6 +359,11 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
     if INPROC or (not anyos and not sys.platform.startswith("linux") and os.environ.get("ARX_FSWORKER") != "1"):
         meta, data = _do(req)   # fuera de Linux no hay FUSE de usuarios que esperar: en el propio proceso
         return meta, data
+    from arx.modules import pkgdb
+    if pkgdb.NO_PROCESSES:
+        # en arx-gate (gatefix3/4) no se lanza el trabajador, que es un proceso, ni se hace la E/S en sus hilos (el que
+        # contesta al núcleo no espera a un montaje): «no se sabe», como cuando vence el plazo
+        return None
     deadline = time.monotonic() + deadline_s
     path = req.get("path")
     if req.get("op") not in ("resolve", "fqdn"):
