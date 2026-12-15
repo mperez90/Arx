@@ -7446,4 +7446,12 @@ ES = {
         'quien lo llama no se bloquea: alguien que este servidor conoce entra desde esa dirección, y la línea viene de un registro que la cuenta web puede escribir',
     '{n} different random-looking names':
         '{n} nombres distintos de aspecto aleatorio',
+    'done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first start fails and the kernel shows the filter stopped it, Arx removes it; otherwise it tells you. Undo with:  arx proposals revert {pid}':
+        'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla y el núcleo muestra que lo paró el filtro, Arx lo quita; si no, te avisa. Deshacer:  arx proposals revert {pid}',
+    "a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails because of it (the kernel's audit says so), Arx removes it once":
+        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla por su culpa (lo dice la auditoría del núcleo), Arx lo quita una vez',
+    '{unit} is failing with the memfd filter, with nothing showing that the filter caused it: the filter stays':
+        '{unit} está fallando con el filtro de memfd, sin nada que muestre que lo causa el filtro: el filtro se queda',
+    'a kill -9 or a failure an intruder provokes would otherwise remove it. If the service needs memfd_create:  arx proposals revert memfd-filter:{unit}':
+        'si no, un kill -9 o un fallo que provoque un intruso lo quitarían. Si el servicio necesita memfd_create:  arx proposals revert memfd-filter:{unit}',
 }

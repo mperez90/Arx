@@ -731,7 +731,7 @@ def filter_proposals(units) -> list[dict]:
                               "kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container "
                               "runtime). It only covers this service and only memfd_create: code the intruder maps "
                               "into memory by other means, or another service, are not covered. If its first start "
-                              "after applying fails, Arx removes it once and tells you")})
+                              "after applying fails because of it (the kernel's audit says so), Arx removes it once")})
     return out
 
 
@@ -913,8 +913,8 @@ def _filter(unit: str, on: bool, auto: bool = False) -> str:
         config.write_json(_state_path(), st)
         response.record({"kind": "proposal_applied", "detail": pid, "result": path})
         return tr("done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first "
-                  "start fails, Arx removes it and tells you. Undo with:  arx proposals revert {pid}", unit=unit,
-                  pid=pid)
+                  "start fails and the kernel shows the filter stopped it, Arx removes it; otherwise it tells you. Undo "
+                  "with:  arx proposals revert {pid}", unit=unit, pid=pid)
     if not os.path.exists(path):
         return tr("proposal {pid} is not applied", pid=pid)
     integrity.retire_own(path)
@@ -931,9 +931,32 @@ def _filter(unit: str, on: bool, auto: bool = False) -> str:
     return tr("undone: {pid} (from its next restart)", pid=pid)
 
 
-def filter_sweep(now_mono: float | None = None) -> list[dict]:
-    """El primer arranque tras aplicar el filtro: si falla deprisa, se quita una vez (falla abierto, con aviso); una vez
-    que funcionó PROVEN_AFTER_S, ya no se quita solo."""
+_MEMFD_NR = {"x86_64": 319, "aarch64": 279, "arm64": 279, "i686": 356, "i386": 356, "armv7l": 385, "ppc64le": 360, "s390x": 350}
+_SECCOMP_TYPES = ("SECCOMP", "1326", "UNKNOWN[1326]")
+
+
+def seccomp_evidence(pids, start: float, end: float, records=None) -> bool:
+    """¿Mató el filtro de seccomp a ESE proceso por memfd_create? El registro de auditoría SECCOMP (tipo 1326, solo lo
+    emite el núcleo) con su pid y la llamada memfd_create, en su ventana. Verificación final (nuevo 5): ni un `kill -9`
+    ni un fallo sin esa evidencia quitan el filtro (el mismo patrón que S1)."""
+    import platform
+    nr = _MEMFD_NR.get(platform.machine())
+    pids = {str(int(p)) for p in pids if _int(p) > 1}
+    if not nr or not pids:
+        return False
+    recs = audit_records(start, end) if records is None else records
+    for t, _serial, body in recs:
+        if t in _SECCOMP_TYPES:
+            m, sc = re.search(r"\bpid=(\d+)", body), re.search(r"\bsyscall=(\d+)", body)
+            if m and sc and m.group(1) in pids and int(sc.group(1)) == nr:
+                return True
+    return False
+
+
+def filter_sweep(now_mono: float | None = None, records=None) -> list[dict]:
+    """El primer arranque tras aplicar el filtro: si falla deprisa y el núcleo registró que el filtro mató a su proceso
+    por memfd_create, se quita una vez (falla abierto, con aviso); sin esa evidencia, se avisa y decide el operador. Una
+    vez que funcionó PROVEN_AFTER_S, ya no se quita solo."""
     from arx import config
     from arx.i18n import tr
     from arx.modules import noexec
@@ -943,7 +966,8 @@ def filter_sweep(now_mono: float | None = None) -> list[dict]:
         if mark.get("proven"):
             continue
         show = _show(unit, ("ActiveState", "SubState", "InvocationID", "NRestarts", "ExecMainStartTimestampMonotonic",
-                            "ExecMainExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"))
+                            "ExecMainExitTimestampMonotonic", "ActiveEnterTimestampMonotonic", "ExecMainPID",
+                            "ExecMainCode", "ExecMainStatus"))
         if not show:
             continue
         mono = time.monotonic() if now_mono is None else now_mono
@@ -957,6 +981,22 @@ def filter_sweep(now_mono: float | None = None) -> list[dict]:
             continue
         ran = (_int(show.get("ExecMainExitTimestampMonotonic")) - _int(show.get("ExecMainStartTimestampMonotonic"))) / 1e6
         if state == "failed" or (sub == "auto-restart" and 0 <= ran <= REVERT_WINDOW_S):
+            wall = time.time() - (mono - _int(show.get("ExecMainStartTimestampMonotonic")) / 1e6)
+            evidence = 0 <= ran <= REVERT_WINDOW_S and seccomp_evidence(
+                [show.get("ExecMainPID")], wall - 2, wall + max(ran, 0) + 5, records)
+            if not evidence:
+                inv = show.get("InvocationID", "")
+                if mark.get("told") != inv:
+                    mark["told"] = inv
+                    config.write_json(_state_path(), st)
+                    out.append({"sev": "med", "kind": "landlock_suspect", "fp_key": f"memfd_filter_suspect|{unit}|{inv}",
+                                "detail": tr("{unit} is failing with the memfd filter, with nothing showing that the "
+                                             "filter caused it: the filter stays", unit=unit),
+                                "why": tr("a kill -9 or a failure an intruder provokes would otherwise remove it. If the "
+                                          "service needs memfd_create:  arx proposals revert memfd-filter:{unit}",
+                                          unit=unit),
+                                "target": {"unit": unit}})
+                continue
             _filter(unit, False, auto=True)
             noexec._systemctl("reset-failed", unit)
             noexec._systemctl("restart", unit)

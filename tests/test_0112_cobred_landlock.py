@@ -234,7 +234,16 @@ class MemfdFilter(_Units):
         self.show.update(InvocationID="", ActiveState="active", SubState="running")
         self.assertEqual(landlock.filter_sweep(), [])            # aún no reinició: no está en vigor
         self._failed(inv="Z")
-        (f,) = landlock.filter_sweep()
+        # verificación final (nuevo 5): sin la evidencia del núcleo (un kill -9, un fallo cualquiera) el filtro se queda
+        (f,) = landlock.filter_sweep(records=[])
+        self.assertEqual(f["kind"], "landlock_suspect")
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(landlock.filter_sweep(records=[]), [])   # una vez por invocación
+        self._failed(inv="Z2")
+        nr = landlock._MEMFD_NR["x86_64"]
+        with mock.patch("platform.machine", lambda: "x86_64"):
+            (f,) = landlock.filter_sweep(records=[("SECCOMP", "70", f"auid=0 uid=33 pid=4242 comm=\"app\" "
+                                                                   f"sig=31 arch=c000003e syscall={nr} code=0x80000000")])
         self.assertEqual(f["kind"], "landlock_reverted")
         self.assertFalse(os.path.exists(path))
         self.assertTrue(os.path.exists(os.path.join(self.units, f"{UNIT}.d", landlock.DROPIN)))   # Landlock se queda
