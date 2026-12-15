@@ -276,13 +276,15 @@ class PersistentFlows(unittest.TestCase):
         self.assertEqual(len(flowwatch.netns_targets(root, limit=1)), 1)
 
     def test_the_kernel_filter_rejects_only_listening_ports(self):
-        bc = flowwatch.bytecode_not([443, 20000])
-        ops = [struct.unpack_from("=BBH", bc, o) for o in range(0, len(bc), 4)]
-        self.assertEqual(ops[0], (flowwatch.INET_DIAG_BC_S_GE, 8, 16))
-        self.assertEqual(ops[1][2], 443)
-        self.assertEqual(ops[2], (flowwatch.INET_DIAG_BC_S_LE, 32 - 8 + 4, 8))   # ==443: más allá del final, rechazo
-        self.assertEqual(ops[6], (flowwatch.INET_DIAG_BC_S_LE, 16 - 8 + 4, 8))   # el último: «no» cae justo al final
-        self.assertEqual(len(bc), 32)
+        # el mismo examen que hace el núcleo (inet_diag_bc_audit) y la misma ejecución (inet_diag_bc_run)
+        for listening in ([443, 20000], [22], [1, 80, 443, 8080, 65535], list(range(1000, 1256))):
+            bc = flowwatch.bytecode_not(listening)
+            self.assertTrue(_bc_audit(bc), listening)
+            for port in (1, 22, 80, 443, 444, 8080, 20000, 20001, 33000, 65534, 65535):
+                self.assertEqual(_bc_run(bc, port), port not in listening, (listening, port))
+        self.assertTrue(_bc_audit(flowwatch.bytecode(32768, 60999)))
+        self.assertTrue(_bc_run(flowwatch.bytecode(32768, 60999), 40000))
+        self.assertFalse(_bc_run(flowwatch.bytecode(32768, 60999), 443))
 
     def test_filler_connections_do_not_evict_the_c2(self):
         # la prueba del revisor (p_flow_evict): 2100 conexiones de relleno de la misma cuenta, el C2 al final
@@ -317,6 +319,46 @@ class PersistentFlows(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("QUIC", found[0]["detail"])
 
+
+
+def _bc_ops(bc: bytes, off: int):
+    code, yes, no = struct.unpack_from("=BBH", bc, off)
+    port = struct.unpack_from("=BBH", bc, off + 4)[2] if code in (2, 3, 4, 5, 6, 7) else None
+    return code, yes, no, port
+
+
+def _bc_audit(bc: bytes) -> bool:
+    """inet_diag_bc_audit (net/ipv4/inet_diag.c): la cadena de «yes» recorre todo y acaba justo al final; cada «no»
+    cae en una prueba de esa cadena, al final o 4 bytes después."""
+    chain, off = set(), 0
+    while off < len(bc):
+        chain.add(off)
+        code, yes, no, _p = _bc_ops(bc, off)
+        min_len = 8 if code in (2, 3, 4, 5, 6, 7) else 4
+        length = len(bc) - off
+        if no < min_len or no > length + 4 or no & 3 or yes < min_len or yes > length + 4 or yes & 3:
+            return False
+        if no < length and off + no not in _yes_chain(bc):
+            return False
+        off += yes
+    return off == len(bc)
+
+
+def _yes_chain(bc: bytes) -> set:
+    out, off = set(), 0
+    while 0 <= off < len(bc):
+        out.add(off)
+        off += _bc_ops(bc, off)[1]
+    return out
+
+
+def _bc_run(bc: bytes, sport: int) -> bool:
+    off = 0
+    while off < len(bc):
+        code, yes, no, port = _bc_ops(bc, off)
+        ok = {2: sport >= port, 3: sport <= port}.get(code, True)
+        off += yes if ok else no
+    return off == len(bc)
 
 
 class CommandArrival(unittest.TestCase):

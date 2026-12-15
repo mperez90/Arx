@@ -62,13 +62,6 @@ def rule_data(uid: int, key: str, errno_exit: int = -13, machine: str | None = N
     return _pack(AUDIT_FILTER_EXIT, AUDIT_ALWAYS, fields, kb)
 
 
-def task_always_data(key: str) -> bytes:
-    """«-A task,always -k <clave>»: ANTEPUESTA a un «-a task,never» (Fedora, Amazon Linux 2023): sin ella ninguna
-    tarea tiene contexto de auditoría y no hay ni un registro de llamada (revisión #7)."""
-    kb = key.encode()
-    return _pack(AUDIT_FILTER_TASK | AUDIT_FILTER_PREPEND, AUDIT_ALWAYS, [(AUDIT_FILTERKEY, len(kb))], kb)
-
-
 def parse_rules(data: bytes) -> list[dict]:
     """Las reglas de un volcado AUDIT_LIST_RULES: {flags, action, fields, key, raw}."""
     out, off = [], 0
@@ -132,6 +125,63 @@ def _offsets(data: bytes):
 def has_task_never(rules=None) -> bool:
     rules = list_rules() if rules is None else rules
     return any((r["flags"] & 0x0F) == AUDIT_FILTER_TASK and r["action"] == AUDIT_NEVER for r in rules or [])
+
+
+# Revisión #7: con «-a task,never» (Fedora, Amazon Linux 2023) ninguna tarea nueva tiene contexto de auditoría y la
+# prueba no ve ni una llamada. Anteponer «-a task,always» NO sirve: deja cada llamada de cada tarea nueva en un registro
+# (una avalancha que llena la cola y frena el sistema entero; visto en el lab). Lo que sirve: quitar el «never» mientras
+# dura la prueba y reponerlo después, tal cual (con lo listado: el mismo sitio si estaba antepuesto). Antes de quitarlo
+# se apunta en disco: si Arx cae a mitad, lo repone al arrancar (y al desinstalarse).
+def task_never_rules(rules=None) -> list[bytes]:
+    rules = list_rules() if rules is None else rules
+    return [r["raw"] for r in rules or [] if (r["flags"] & 0x0F) == AUDIT_FILTER_TASK and r["action"] == AUDIT_NEVER]
+
+
+def _held_path():
+    from arx import config
+    return config.state_dir() / "audit-held.json"
+
+
+def hold_task_never(rules=None) -> list[bytes]:
+    """Quita los «-a task,never» para la prueba (apuntados antes en disco). Devuelve los que quitó."""
+    import base64
+
+    from arx import config
+    raws = task_never_rules(rules)
+    if not raws:
+        return []
+    if config.write_json(_held_path(), {"v": 1, "rules": [base64.b64encode(r).decode() for r in raws]},
+                         soft=True) is False:
+        return []   # sin apunte no se quita nada: si Arx cayera, no sabría reponerlo
+    return [r for r in raws if rule(False, r)]
+
+
+def release_task_never(raws) -> int:
+    """Repone lo quitado por hold_task_never y borra el apunte. Devuelve cuántas repuso."""
+    n = sum(1 for r in raws or () if rule(True, r))
+    try:
+        os.unlink(_held_path())
+    except OSError:
+        pass
+    return n
+
+
+def restore_held() -> int:
+    """Al arrancar o al desinstalar: lo que una prueba cortada dejó quitado vuelve a su sitio."""
+    import base64
+
+    from arx import config
+    data = config.read_json(_held_path(), {}) or {}
+    saved = []
+    for x in (data.get("rules") or [])[:16] if isinstance(data, dict) else []:
+        try:
+            saved.append(base64.b64decode(str(x), validate=True))
+        except ValueError:
+            continue
+    if not saved:
+        return 0
+    now = set(task_never_rules() or [])
+    return release_task_never([r for r in saved if r not in now])
 
 
 def remove_key(key: str, rules=None) -> int:

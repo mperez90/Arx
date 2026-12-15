@@ -80,14 +80,17 @@ def bytecode(lo: int, hi: int) -> bytes:
 def bytecode_not(ports) -> bytes:
     """Revisión #8: el filtro por NEGACIÓN de los puertos en escucha (con el rango efímero, un implante que hace bind a
     un puerto bajo, el 20000, no se volcaba): un socket cuyo puerto local es uno en escucha es de entrada y se rechaza;
-    todo lo demás, de salida, pasa. Por puerto, dos pruebas: ≥p (si no, al siguiente) y ≤p (si sí: es p, se rechaza)."""
+    todo lo demás, de salida, pasa. El núcleo (inet_diag_bc_audit) solo admite «yes» hacia la prueba siguiente y «no»
+    hacia una prueba de esa cadena, al final (acepta) o 4 bytes más allá (rechaza). Por puerto p, dos pruebas: ≥p (si
+    no, al bloque siguiente) y ≥p+1 (si no, es p: rechazo); para 65535, ≤65534 (tras ≥65535, nunca: rechazo)."""
     ports = sorted({int(p) for p in ports if 0 < int(p) < 65536})[:256]
     n = len(ports)
     out = b""
     for i, p in enumerate(ports):
-        remaining = 16 * (n - i)
+        remaining = 16 * (n - i)   # lo que queda desde este bloque hasta el final
         out += struct.pack("=BBH", INET_DIAG_BC_S_GE, 8, 16) + struct.pack("=BBH", 0, 0, p)
-        out += struct.pack("=BBH", INET_DIAG_BC_S_LE, remaining - 8 + 4, 8) + struct.pack("=BBH", 0, 0, p)
+        second = (INET_DIAG_BC_S_GE, p + 1) if p < 65535 else (INET_DIAG_BC_S_LE, 65534)
+        out += struct.pack("=BBH", second[0], 8, remaining - 8 + 4) + struct.pack("=BBH", 0, 0, second[1])
     return out
 
 

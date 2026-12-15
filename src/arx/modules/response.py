@@ -6534,17 +6534,19 @@ def ensure_own_exemption(ruleset: str | None = None, fresh: bool = False) -> boo
     if ruleset is None:
         return False
     cgroup = selfnet.own_cgroup()
-    needs = fresh or not cgroup or f'cgroupv2 level 2 "{cgroup}"' not in ruleset or \
-        f"mark 0x{selfnet.OWN_MARK:08x}" not in ruleset
-    handled = None
-    if needs or "crowdsec" in ruleset:
-        try:   # con handles: lo de antes se quita por su handle y se comprueba que siga en cabeza (CrowdSec inserta)
-            handled = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True,
-                                     text=True, timeout=15).stdout + \
-                subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "output"], capture_output=True,
-                               text=True, timeout=15).stdout
-        except (OSError, subprocess.TimeoutExpired):
-            handled = None
+    present = f"mark 0x{selfnet.OWN_MARK:08x}" in ruleset
+    current = bool(cgroup) and present and f'cgroupv2 level 2 "{cgroup}"' in ruleset
+    if not fresh and (current or (not cgroup and not present)):
+        # ya está (o no puede estar y no queda nada de antes): sin listar nada. Lo que se inserta en cabeza son
+        # aceptaciones o cortes de otros cgroups; CrowdSec va detrás de la exención (revisión #13)
+        return True
+    try:   # con handles: lo de antes se quita por su handle y se pone en cabeza
+        handled = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True,
+                                 text=True, timeout=15).stdout + \
+            subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "output"], capture_output=True,
+                           text=True, timeout=15).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        handled = None
     cmds = selfnet.mark_rules(ruleset, cgroup, handled, fresh)
     return _run_nft_cmds(cmds) if cmds else True
 

@@ -876,6 +876,7 @@ def uninstall() -> int:
     try:   # 0.1.2 · lim-red (revisión #7): ninguna regla de auditoría temporal de una prueba de Landlock interrumpida
         from arx.modules import auditnl, landlock
         auditnl.remove_key(landlock.TRIAL_KEY)
+        auditnl.restore_held()
     except Exception:  # noqa: BLE001
         pass
     try:  # la parada que viene es la de su propia desinstalación: no es un ataque

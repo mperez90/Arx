@@ -245,17 +245,40 @@ class HealOnlyWhatIsLegit(unittest.TestCase):
 
 class AuditNetlink(unittest.TestCase):
 
-    def test_task_never_rule_is_found_and_prepended_against(self):
+    def test_task_never_is_held_during_the_trial_and_put_back(self):
+        # revisión #7: nunca «-a task,always» (registraría cada llamada de cada tarea); el «never» se quita y se repone
+        import shutil
         import struct
+        import tempfile
+        self.assertFalse(hasattr(auditnl, "task_always_data"))
         never = auditnl._pack(auditnl.AUDIT_FILTER_TASK, auditnl.AUDIT_NEVER, [])
         keyed = auditnl.rule_data(0, "arx-lltrial", machine="aarch64")
         msgs = b"".join(struct.pack("=IHHII", 16 + len(b), auditnl.AUDIT_LIST_RULES, 2, 1, 0) + b for b in (never, keyed))
         rules = auditnl.parse_rules(msgs)
         self.assertTrue(auditnl.has_task_never(rules))
         self.assertEqual([r["key"] for r in rules], [None, "arx-lltrial"])
-        t = auditnl.task_always_data("arx-lltrial")
-        self.assertEqual(struct.unpack_from("=II", t, 0), (auditnl.AUDIT_FILTER_TASK | auditnl.AUDIT_FILTER_PREPEND,
-                                                            auditnl.AUDIT_ALWAYS))
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        kernel = {never}
+        calls = []
+
+        def fake_rule(add, data):
+            calls.append((add, data))
+            (kernel.add if add else kernel.discard)(data)
+            return True
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}), mock.patch.object(auditnl, "rule", fake_rule), \
+                mock.patch.object(auditnl, "list_rules",
+                                  lambda: auditnl.parse_rules(b"".join(struct.pack("=IHHII", 16 + len(b),
+                                                                                    auditnl.AUDIT_LIST_RULES, 2, 1, 0)
+                                                                       + b for b in kernel))):
+            held = auditnl.hold_task_never()
+            self.assertEqual(held, [never])
+            self.assertEqual(kernel, set())
+            self.assertTrue(os.path.exists(auditnl._held_path()))       # apuntado antes de quitarlo
+            self.assertEqual(auditnl.restore_held(), 1)                  # Arx cayó a mitad: al arrancar, de vuelta
+            self.assertEqual(kernel, {never})
+            self.assertFalse(os.path.exists(auditnl._held_path()))
+            self.assertEqual(auditnl.restore_held(), 0)
 
     """Sin auditd: la regla y el multicast de la auditoría del núcleo, por netlink."""
 

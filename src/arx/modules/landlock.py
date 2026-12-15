@@ -1615,22 +1615,24 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
     # ficheros quedan como otra vía, no como requisito
     from arx.modules import auditnl
     via_nl = records is None and run is None and auditnl.available()
-    was, data, reader = None, None, None
+    was, data, reader, held = None, None, None, []
     datas: list = []
     if via_nl:
         st0 = auditnl.status() or {}
         was = st0.get("enabled")
         auditnl.remove_key(TRIAL_KEY)   # lo que quedara de una prueba interrumpida
+        auditnl.restore_held()
         # EACCES (lo de Landlock y del permiso normal), EPERM y EXDEV (REFER de Landlock); y con «-a task,never»
-        # (Fedora, Amazon Linux 2023), una regla de tarea antepuesta: sin ella no hay ni un registro de llamada (#7)
-        datas = ([auditnl.task_always_data(TRIAL_KEY)] if auditnl.has_task_never() else []) + \
-            [auditnl.rule_data(uid, TRIAL_KEY, e) for e in (-13, -1, -18)]
+        # (Fedora, Amazon Linux 2023), ese «never» fuera mientras dura la prueba: sin contexto no hay registros (#7)
+        datas = [auditnl.rule_data(uid, TRIAL_KEY, e) for e in (-13, -1, -18)]
+        held = auditnl.hold_task_never()
         if not was:
             auditnl.set_enabled(1)
         added = [d for d in datas if auditnl.rule(True, d)]
         if len(added) < len(datas):
             for d in added:
                 auditnl.rule(False, d)
+            auditnl.release_task_never(held)
             if not was:
                 auditnl.set_enabled(0)
             via_nl = False
@@ -1655,6 +1657,7 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
             reader.__exit__(None, None, None)
             for d in data:
                 auditnl.rule(False, d)
+            auditnl.release_task_never(held)
             if not was:
                 auditnl.set_enabled(0)
         elif records is None:

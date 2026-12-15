@@ -91,10 +91,16 @@ def serve_in(ns: str, ip: str, port: int) -> subprocess.Popen:
     return p
 
 
-def try_connect(ip: str, port: int, uid: int | None = None, mark: bool = False, timeout: float = 2.0) -> bool:
-    """Conecta y lee el saludo, en un proceso aparte (como `uid` y, con `mark`, con los sockets de Arx marcados)."""
+ARX_CG = "system.slice/lr-arx.service"   # el servicio de «Arx» del lab (revisión #1: la exención exige su cgroup)
+
+
+def try_connect(ip: str, port: int, uid: int | None = None, mark: bool = False, timeout: float = 2.0,
+                cgroup: str | None = None) -> bool:
+    """Conecta y lee el saludo, en un proceso aparte (como `uid` y, con `mark`, con los sockets de Arx marcados; con
+    `cgroup`, desde dentro de ese cgroup)."""
     code = ("import os,socket,sys\n"
-            f"sys.path.insert(0,{os.path.join(REPO, 'src')!r})\n"
+            + (f"open('/sys/fs/cgroup/{cgroup}/cgroup.procs','w').write(str(os.getpid()))\n" if cgroup else "")
+            + f"sys.path.insert(0,{os.path.join(REPO, 'src')!r})\n"
             + ("from arx.modules import selfnet\nselfnet.mark_own_sockets(force=True)\n" if mark else "")
             + (f"os.setgid({uid});os.setuid({uid})\n" if uid is not None else "")
             + f"s=socket.create_connection(({ip!r},{port}),timeout={timeout})\n"
@@ -110,21 +116,32 @@ def part_ownmark() -> None:
     sh("nft delete table inet arx")
     netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
     srv = serve_in("lrpeer", "10.77.0.2", 8443)
+    sh("systemctl stop lr-arx 2>/dev/null")
+    holder = sh("systemd-run --quiet --unit=lr-arx sleep 600")   # el cgroup del «servicio de Arx»
     try:
         check("antes de bloquear, todos conectan", try_connect("10.77.0.2", 8443))
-        check("la tabla de Arx se monta (con la marca en cabeza)", response._nft_setup())
+        check("la tabla de Arx se monta", response._nft_setup())
         listing = sh("nft -a list table inet arx").stdout
         mark = f"0x{selfnet.OWN_MARK:08x}"
-        check("salida: «meta mark … accept» es la primera regla", _first_rule(listing, "output") ==
-              f"meta mark {mark} accept", _first_rule(listing, "output"))
-        check("entrada: «socket mark … accept» es la primera regla", _first_rule(listing, "input") ==
-              f"socket mark {mark} accept", _first_rule(listing, "input"))
+        check("fuera de una unidad propia (a mano, en una sesión) no hay exención: falla cerrado",
+              mark not in listing, _first_rule(listing, "output"))
+        check("el «servicio de Arx» del lab corre", holder.returncode == 0, holder.stderr)
+        handled = sh("nft -a list chain inet arx input").stdout + sh("nft -a list chain inet arx output").stdout
+        check("la exención con el cgroup del servicio se pone",
+              response._run_nft_cmds(selfnet.mark_rules(listing, ARX_CG, handled, fresh=True)))
+        listing = sh("nft -a list table inet arx").stdout
+        check("salida: «socket cgroupv2 … meta mark … accept» es la primera regla", _first_rule(listing, "output") ==
+              f'socket cgroupv2 level 2 "{ARX_CG}" meta mark {mark} accept', _first_rule(listing, "output"))
+        check("entrada: «socket cgroupv2 … socket mark … accept» es la primera regla", _first_rule(listing, "input") ==
+              f'socket cgroupv2 level 2 "{ARX_CG}" socket mark {mark} accept', _first_rule(listing, "input"))
         sh("nft add element inet arx block_ipv4 '{ 10.77.0.2 }'", True)
         sh("nft add element inet arx c2_out4 '{ 10.77.0.2 . 8443 }'", True)
         check("IP bloqueada y C2 cortado: un proceso cualquiera (root) no conecta", not try_connect("10.77.0.2", 8443))
-        check("…y un socket de Arx (marcado) SÍ conecta, sin saber que esa IP es suya",
-              try_connect("10.77.0.2", 8443, mark=True))
-        check("un proceso sin CAP_NET_ADMIN no puede marcar su socket (sigue cortado)",
+        check("…y un socket de Arx (marcado, en su cgroup) SÍ conecta, sin saber que esa IP es suya",
+              try_connect("10.77.0.2", 8443, mark=True, cgroup=ARX_CG))
+        check("revisión #1: la marca de Arx desde fuera de su cgroup (root, CAP_NET_RAW) no pasa",
+              not try_connect("10.77.0.2", 8443, mark=True))
+        check("un proceso sin privilegios no puede marcar su socket (sigue cortado)",
               not try_connect("10.77.0.2", 8443, uid=65534, mark=True))
         sh("nft flush set inet arx block_ipv4")
         sh("nft flush set inet arx c2_out4")
@@ -132,7 +149,7 @@ def part_ownmark() -> None:
         sh("nft add element inet arx c2u_out4 '{ 65534 . 10.77.0.2 . 8443 }'", True)
         check("corte por cuenta: la cuenta del actor no conecta", not try_connect("10.77.0.2", 8443, uid=65534))
         check("corte por cuenta: otra cuenta sí", try_connect("10.77.0.2", 8443, uid=65533))
-        check("corte por cuenta: Arx sí", try_connect("10.77.0.2", 8443, mark=True))
+        check("corte por cuenta: Arx sí", try_connect("10.77.0.2", 8443, mark=True, cgroup=ARX_CG))
         # un canal YA abierto de esa cuenta (una reverse shell): tras el corte no recibe más órdenes (la entrada se
         # tira por la marca de conntrack que pone el primer paquete de salida cortado)
         sh("nft flush set inet arx c2u_out4")
@@ -160,6 +177,7 @@ def part_ownmark() -> None:
         check("el plazo del corte por cuenta se cambia en una transacción (_nft_put)", r.returncode == 0, r.stderr)
     finally:
         srv.kill()
+        sh("systemctl stop lr-arx 2>/dev/null")
         sh("ip netns del lrpeer")
         sh("ip link del lrv0")
         sh("nft delete table inet arx")
@@ -229,13 +247,13 @@ def part_scanpass() -> None:
     sh("nft add table ip limrednat")
     sh("nft 'add chain ip limrednat pre { type nat hook prerouting priority -100; }'")
     sh("nft add rule ip limrednat pre ip daddr 10.77.0.1 tcp dport 8088 dnat to 10.78.0.2:80")
-    servers = [_host_server(8080), _host_server(2222), _udp_server(5353), _udp_server(5354)]
+    servers = [_host_server(8080), _host_server(2222), _udp_server(15353), _udp_server(15354)]
     peer_srv = serve_in("lrpeer", "10.77.0.2", 8443)
     ctr_srv = serve_in("lrctr", "10.78.0.2", 80)
     try:
         check("el set de escaneo se monta (con pub_ports y pub_udp)", response._nft_setup_scan())
         check("los puertos públicos llegan al núcleo",
-              response.sync_public_ports({"public_ports": [8080, 8088, 5353]}))
+              response.sync_public_ports({"public_ports": [8080, 8088, 15353]}))
         r = response._nft_put("scan_block4", "10.77.0.2", 60)
         check("la IP del «escáner» entra en el set", r.returncode == 0, r.stderr)
         check("desde esa IP, lo nuevo hacia un puerto público (8080) pasa: el visitante real sigue entrando",
@@ -244,8 +262,8 @@ def part_scanpass() -> None:
         check("las respuestas a lo que inicia el host hacia esa IP pasan", try_connect("10.77.0.2", 8443))
         check("un puerto publicado por DNAT (8088 → contenedor:80) pasa por su puerto original",
               _peer_connects(8088))
-        check("un servicio UDP público (5353) contesta a esa IP", _peer_udp(5353))
-        check("un UDP no público (5354) se corta", not _peer_udp(5354))
+        check("un servicio UDP público (15353) contesta a esa IP", _peer_udp(15353))
+        check("un UDP no público (15354) se corta", not _peer_udp(15354))
         sh("nft flush set inet arx scan_block4")
         flows = [f for f in __import__("arx.modules.ctdump", fromlist=["x"]).flows()
                  if f.get("dport") == 8088 and f.get("assured")]
@@ -357,12 +375,21 @@ def part_flows() -> None:
         check("tcpi_bytes_acked cuenta lo que salió", acked and acked[-1] >= 900, str(acked))
         check("con root, el núcleo da la marca del socket (INET_DIAG_MARK)", seen and seen[0]["mark"] == 0,
               str(seen[:1]))
+        low = subprocess.Popen([sys.executable, "-c",   # revisión #8: un implante con bind a un puerto bajo
+                                "import socket,time\ns=socket.socket();s.bind(('10.77.0.1',20000))\n"
+                                "s.connect(('10.77.0.2',8443))\ntime.sleep(20)\n"])
+        time.sleep(0.6)
         out_only = flowwatch.dump_tcp(outbound_only=True) or []
         everything = flowwatch.dump_tcp() or []
-        check("el filtro del núcleo (puerto local efímero) deja la salida y quita lo de entrada",
+        listening = flowwatch.listen_ports_here()
+        check("el filtro del núcleo (por negación de lo que escucha) deja la salida y quita lo de entrada",
               any(x["dst"] == "10.77.0.2" for x in out_only) and
-              all(flowwatch._ephemeral()[0] <= x["sport"] <= flowwatch._ephemeral()[1] for x in out_only) and
+              not any(x["sport"] in listening for x in out_only) and
               len(out_only) <= len(everything), f"{len(out_only)} de {len(everything)}")
+        check("también la salida desde un puerto bajo (bind a 20000)",
+              any(x["sport"] == 20000 and x["dst"] == "10.77.0.2" for x in out_only),
+              str([(x["sport"], x["dst"]) for x in out_only]))
+        low.kill()
         # un C2 persistente desde DENTRO del espacio de red propio de un «contenedor» (L2-1, resto cerrado)
         netns_pair("lrctr", "lrv2", "lrv3", "10.78.0.1", "10.78.0.2")
         sh("sysctl -qw net.ipv4.ip_forward=1")
@@ -865,7 +892,8 @@ def part_cmdarrival() -> None:
                     hits.append(hit)
             time.sleep(0.05)
         check("el núcleo dice que acaba de llegar algo al socket del dueño (tcpi_last_data_recv) cuando arranca la shell",
-              len(hits) == 2 and all(h["dst"] == "10.77.0.2" and h["shell"] == "sh" for h in hits), str(hits))
+              len(hits) == 2 and all(h["dst"] == "10.77.0.2" and h["shell"] in ("sh", "bash", "dash") for h in hits),
+              str(hits))
         found, _ = flowwatch.command_findings(False, (), time.time())
         check("dos órdenes hacia una IP sin DNS: c2_command alto, del programa que tiene el socket",
               [(f["kind"], f["sev"]) for f in found] == [("c2_command", "high")] and
