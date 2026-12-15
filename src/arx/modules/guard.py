@@ -359,6 +359,12 @@ def _await_authors(found: list[dict], sealed: dict) -> None:
     _wake_in("author", wait)
 
 
+def _proposal_change(group: str, added, removed) -> bool:
+    """Decisión 0.1.2: el cambio de la línea de arranque que hace una propuesta aprobada (lockdown=integrity)."""
+    from arx.modules import bootlock
+    return bootlock.expected_boot_change(group, added, removed)
+
+
 def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     """Ficheros críticos contra la base sellada, fichero a fichero (B77).
 
@@ -432,13 +438,14 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote, package_enabled=_package_enabled,
-                                   package_content=_package_content)
+                                   package_content=_package_content, expected=_proposal_change)
     _quietly(lambda: _await_authors(found, files), None)
     if adopt:
         baseline.adopt_integrity_files(adopt)
         files.update(adopt)
         for path, st in adopt.items():
-            response.record({"kind": "package_update_adopted" if st.get("by_package") else "own_artifact_adopted",
+            response.record({"kind": "package_update_adopted" if st.get("by_package") else
+                             "proposal_change_adopted" if st.get("by_proposal") else "own_artifact_adopted",
                              "detail": path})
     findings += burst.coalesce(found)  # los cambios seguidos de un mismo fichero son UN incidente (rc4)
     known_suid = (base.get("sets") or {}).get("suid_binaries")

@@ -2253,12 +2253,13 @@ Cuando el núcleo miente, el aviso lo dice (crítico): aísla el servidor y rein
 Desde un sistema de rescate, `arx verify-disk` enseña qué se cambió en el disco antes de reinstalar (sección 11.18).
 
 Mejor que cazar un rootkit es que no entre. La puntuación de seguridad (`arx proposals`, `arx doctor`) comprueba los
-tres ajustes del núcleo que cierran esa puerta, y dice por qué y cómo; Arx nunca los aplica por su cuenta, porque
-ninguno se deshace sin reiniciar:
+tres ajustes del núcleo que cierran esa puerta, y dice por qué y cómo. Arx nunca los activa por su cuenta, porque
+ninguno se deshace sin reiniciar; el lockdown es una propuesta que aplicas tú (sección 11.5):
 
 - **Lockdown (`lockdown=integrity` en el arranque):** ni root puede escribir en la memoria del núcleo, cargar código
   sin firmar ni usar `bpf_probe_write_user`, con lo que los rootkits eBPF les mienten a los programas. Antes comprueba
-  que tus módulos están firmados.
+  que tus módulos están firmados. Donde Arx sabe escribir la línea de arranque, lo hace
+  `sudo arx proposals apply boot:lockdown-integrity`.
 - **Ningún módulo nuevo (`kernel.modules_disabled=1`):** con todo cargado, nadie puede cargar un módulo hasta el
   próximo arranque: ningún rootkit de núcleo, y tampoco un driver nuevo. Ponlo en una unidad que corra después de
   `systemd-modules-load`.
@@ -2709,6 +2710,22 @@ sudo arx proposals revert <id>     # deshacer una aplicada
 Dos tipos: normalizar lo que se ha visto durante días sin que nadie objete (nunca de severidad alta),
 y cerrar lo que un ataque demostró que estaba abierto (hoy, ajustes de SSH). Nada se aplica solo, y
 nunca se ofrece un cambio de SSH que pudiera dejarte fuera.
+
+**Lockdown del núcleo (0.1.2).** Arx no activa el lockdown del núcleo de serie; ofrece `boot:lockdown-integrity`
+cuando el núcleo tiene lockdown y está apagado, y el servidor arranca con un GRUB que Arx sabe actualizar
+(`update-grub` en Debian y Ubuntu, `grubby` en la familia RHEL). La propuesta dice qué cambia, qué deja de funcionar y
+cómo deshacerla:
+
+- **Qué cambia:** se añade `lockdown=integrity` a la línea de arranque del núcleo (en Debian y Ubuntu, en un fichero
+  propio de Arx, `/etc/default/grub.d/90-arx-lockdown.cfg`). Entra en vigor en el próximo reinicio; desde entonces ni
+  root cambia el núcleo en marcha: solo cargan módulos y núcleos firmados. `arx proposals` dice si ya está en marcha.
+- **Qué deja de funcionar:** hibernar, los ajustes de tuned en el procesador (escrituras MSR) y los módulos del núcleo
+  sin firma (los de DKMS que no firmaste, como ZFS o VirtualBox). La propuesta dice si aquí se usa hibernar o tuned, y
+  no se puede aplicar mientras haya cargado un módulo sin firma.
+- **Cómo se deshace:** `sudo arx proposals revert boot:lockdown-integrity` y reiniciar.
+
+El cambio que hace en la línea de arranque (y el `/proc/cmdline` nuevo tras reiniciar) no es un aviso de integridad;
+cualquier otro cambio en esas mismas líneas, sí.
 
 **Landlock (0.1.2).** Para cada servicio que escucha en la red y que Arx ha observado lo bastante, Arx propone
 `landlock:<unidad>`: el kernel confina ese servicio a lo que se le vio hacer (ejecutar solo sus programas, escribir

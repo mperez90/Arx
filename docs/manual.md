@@ -2224,11 +2224,12 @@ From a rescue system, `arx verify-disk` shows what was changed on the disk befor
 To accept a legitimate tool that hooks one of these functions: `sudo arx accept <id>`.
 
 Better than catching a rootkit is not letting it in. The security score (`arx proposals`, `arx doctor`) checks the
-three kernel settings that close that door, and says why and how; Arx never applies them itself, because none can
-be undone without a reboot:
+three kernel settings that close that door, and says why and how. Arx never switches them on by itself, because none
+can be undone without a reboot; lockdown is a proposal you apply (section 11.5):
 
 - **Lockdown (`lockdown=integrity` at boot):** not even root can write kernel memory, load unsigned code or use
   `bpf_probe_write_user`, the helper eBPF rootkits use to lie to programs. Check that your modules are signed first.
+  Where Arx can write the boot line, `sudo arx proposals apply boot:lockdown-integrity` does it for you.
 - **No new modules (`kernel.modules_disabled=1`):** once everything is loaded, nobody can load a module until the
   next boot: no kernel rootkit, and no new driver either. Put it in a unit that runs after `systemd-modules-load`.
 - **The bpf LSM (`bpf` in the kernel's `lsm=` list):** what lets Arx brake in the kernel what it stopped for
@@ -2672,6 +2673,22 @@ sudo arx proposals revert <id>     # undo an applied one
 Two kinds: normalizing what has been seen for days without anyone objecting (never high severity),
 and closing what an attack showed was open (today, SSH settings). Nothing applies on its own, and an
 SSH change is never offered if it could lock you out.
+
+**Kernel lockdown (0.1.2).** Arx does not switch the kernel's lockdown on by default; it offers
+`boot:lockdown-integrity` when the kernel has lockdown and it is off, and the server boots with GRUB that Arx can
+update (`update-grub` on Debian and Ubuntu, `grubby` on the RHEL family). The proposal says what changes, what stops
+working and how to undo it:
+
+- **What changes:** `lockdown=integrity` is added to the kernel command line (on Debian and Ubuntu, in Arx's own file
+  `/etc/default/grub.d/90-arx-lockdown.cfg`). It takes effect after the next reboot; from then on, not even root can
+  change the running kernel: only signed modules and kernels load. `arx proposals` shows whether it is active.
+- **What stops working:** hibernation, tuned's processor tuning (MSR writes) and kernel modules without a signature
+  (DKMS modules you did not sign, such as ZFS or VirtualBox). The proposal says if hibernation or tuned is in use here,
+  and it cannot be applied while a module without a signature is loaded.
+- **How to undo it:** `sudo arx proposals revert boot:lockdown-integrity`, then reboot.
+
+The change to the boot line it makes (and the new `/proc/cmdline` after the reboot) is not an integrity alert; any
+other change to the same lines is.
 
 **Landlock (0.1.2).** For each service that listens on the network and that Arx has observed long enough, Arx
 proposes `landlock:<unit>`: the kernel confines that service to what it was seen doing (run only its own programs,

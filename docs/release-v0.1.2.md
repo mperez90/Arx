@@ -504,6 +504,10 @@ every Arx.
 - `arx proposals` can propose turning io_uring off (never with PostgreSQL 18 on `io_method = io_uring`), closing user
   namespaces and `AllowAgentForwarding no`, only after 14 days of watching (30 to close user namespaces altogether) and
   only if nothing here used them.
+- **Kernel lockdown, your choice.** It stays off by default; `arx proposals` now offers `boot:lockdown-integrity`
+  where the boot line is GRUB that Arx can update (`update-grub` or `grubby`): it says what changes (`lockdown=integrity`
+  from the next reboot), what stops working here (hibernation, tuned's processor tuning, unsigned modules; never applied
+  while one is loaded) and how to undo it (`arx proposals revert` and a reboot).
 - Smaller fixes: a file capability exemption can no longer be inherited by another file with the same inode number on
   btrfs, and it is in place from the first boot; transient units are counted with those of whoever asked for them; an
   administrator's root `strace` no longer removes an SSH session's protection; `systemctl stop '<pattern>'` is expanded
