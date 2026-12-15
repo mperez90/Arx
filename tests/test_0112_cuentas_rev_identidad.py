@@ -588,6 +588,16 @@ class VF_N3_ForeignLinesInArxUnits(unittest.TestCase):
         self.k._audit_units(now=1000.0 + selfprotect.UNIT_CHECK_S + 1)
         self.assertEqual(len([e for e in self.k.events if e["action"] == "self_unit_foreign"]), 1)   # una vez
 
+    def test_a_drop_in_for_every_service_is_not_against_arx(self):
+        """Fedora pone /usr/lib/systemd/system/service.d/10-timeout-abort.conf para todos los servicios."""
+        self.show["arx.service"] = {"DropInPaths": "/usr/lib/systemd/system/service.d/10-timeout-abort.conf "
+                                                   + selfprotect.DROPIN}
+        self.show["arx-gate.service"] = {"DropInPaths": "/etc/systemd/system/arx-.service.d/x.conf"}
+        self.k._audit_units(now=1000.0)
+        ev = [e for e in self.k.events if e["action"] == "self_unit_foreign"]
+        self.assertEqual([(e["unit"], e["dropins"]) for e in ev],
+                         [("arx-gate.service", ["/etc/systemd/system/arx-.service.d/x.conf"])])
+
     def test_a_limit_changed_with_set_property_is_high(self):
         self.show["arx.service"] = {"DropInPaths": "/run/systemd/system.control/arx.service.d/50-MemoryMax.conf"}
         self.k._audit_units(now=1000.0)

@@ -780,7 +780,10 @@ def unit_foreign(unit: str) -> tuple[list[str], list[str]]:
     """(drop-ins, órdenes Exec*) de una unidad de Arx que Arx no puso (verificación final N3)."""
     sh = _systemd_show(unit, ("DropInPaths",) + UNIT_EXEC_PROPS)
     own = (DROPIN,) if unit == "arx.service" else ()
-    dropins = [d for d in (sh.get("DropInPaths") or "").split() if d and d not in own]
+    # solo los de la unidad o de un prefijo de ella (arx.service.d, arx-.service.d): los de todo servicio (service.d,
+    # p. ej. el 10-timeout-abort.conf de Fedora) no son contra Arx; si meten una orden Exec*, se ve abajo igual
+    dropins = [d for d in (sh.get("DropInPaths") or "").split()
+               if d and d not in own and os.path.basename(os.path.dirname(d)).startswith("arx")]
     execs = []
     for k in UNIT_EXEC_PROPS:
         v = (sh.get(k) or "").strip()
