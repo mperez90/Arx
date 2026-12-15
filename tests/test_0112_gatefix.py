@@ -27,7 +27,7 @@ os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
 os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import gate  # noqa: E402
+from arx.modules import admins, gate, kcover, kguard, selfprotect  # noqa: E402
 
 
 def _event(mask: int, efd: int, pid: int) -> bytes:
@@ -192,6 +192,159 @@ class StopSignal(unittest.TestCase):
         caps = next(line for line in u.splitlines() if line.startswith("CapabilityBoundingSet="))
         self.assertNotIn("CAP_SETUID", caps)
         self.assertNotIn("CAP_SETGID", caps)
+
+
+class NoSudoInTheGate(unittest.TestCase):
+    """El gate no lanza `sudo -n -l -U` (fallaba siempre, cada 2 s): lo de sudoers lo dice el guardián."""
+
+    def setUp(self):
+        admins.invalidate()
+        self.addCleanup(admins.invalidate)
+        self.root = tempfile.mkdtemp(dir=_TMP)
+        for uid in (1000, 1001):
+            os.makedirs(os.path.join(self.root, "user.slice", f"user-{uid}.slice"))
+        p = mock.patch.object(admins.subprocess, "run", side_effect=AssertionError("el gate lanzó un proceso"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_without_sudo_only_what_is_certain(self):
+        with mock.patch.object(admins, "_by_groups", lambda name, gid: True):
+            self.assertIs(admins.account_is_admin("ana", 1000, use_sudo=False), True)
+        admins.invalidate()
+        with mock.patch.object(admins, "_by_groups", lambda name, gid: False), \
+                mock.patch.object(admins, "_by_doas", lambda name, groups: None):
+            self.assertIsNone(admins.account_is_admin("luis", 1001, use_sudo=False))   # solo sudo lo sabría
+
+    def test_the_gate_accounts_never_ask_sudo_and_never_poll(self):
+        calls = []
+
+        def judge(uid, sig=None, block=True, use_sudo=True):
+            calls.append((uid, block, use_sudo))
+            return None
+        with mock.patch.object(kguard, "_account_is_admin", judge):
+            acc = kguard.Accounts(cgroup_root=self.root, local_only=True)
+            acc.judge = judge
+            acc.refresh()
+            with mock.patch.object(kguard.time, "monotonic", lambda: 10 ** 9):   # mucho después: nada por tiempo
+                acc.refresh()
+                acc.refresh()
+        self.assertEqual(sorted(calls), [(1000, True, False), (1001, True, False)])
+
+    def test_the_guard_verdicts_rule_and_arrive_on_the_next_round(self):
+        acc = kguard.Accounts(cgroup_root=self.root, judge=lambda uid: None, local_only=True)
+        self.assertEqual(acc.refresh()[:2], ({}, set()))
+        self.assertTrue(acc.tell([1000], [1001, 0, -5, True, "x", 2 ** 32]))
+        self.assertFalse(acc.tell([1000], [1001]))   # lo mismo otra vez: nada nuevo
+        admins_, nonadmins, changed = acc.refresh()
+        self.assertTrue(changed)
+        self.assertEqual(set(admins_), {1000})
+        self.assertEqual(nonadmins, {1001})            # ni root, ni uids que no lo son
+        self.assertFalse(acc.refresh()[2])
+        acc.tell([1000, 1001], [])                     # el guardián cambia de opinión (una regla nueva en sudoers)
+        self.assertEqual((set(acc.refresh()[0]), acc.refresh()[1]), ({1000, 1001}, set()))
+
+    def test_a_verdict_in_both_lists_is_admin(self):
+        acc = kguard.Accounts(cgroup_root=self.root, judge=lambda uid: None, local_only=True)
+        acc.tell([1001], [1001])
+        self.assertEqual(set(acc.refresh()[0]), {1001})
+
+    def test_the_guard_side_keeps_asking_unknowns(self):
+        """En el guardián (no local_only) lo desconocido se vuelve a mirar: allí sudo sí contesta (en segundo plano)."""
+        n = []
+        acc = kguard.Accounts(cgroup_root=self.root, judge=lambda uid: n.append(uid))
+        acc.refresh()
+        with mock.patch.object(kguard.time, "monotonic", lambda: 10 ** 9):
+            acc.refresh()
+        self.assertEqual(len(n), 4)
+
+
+class GuardToGate(unittest.TestCase):
+    def setUp(self):
+        self.st = dict(kcover._state)
+        self.addCleanup(lambda: (kcover._state.clear(), kcover._state.update(self.st)))
+
+    def test_the_guard_sends_who_administers(self):
+        sent = []
+        kcover._state.update(admins={0, 1000}, nonadmins={1001}, sent=None, sent_at=None)
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: sent.append(req) or {"ok": True}), \
+                mock.patch.object(kcover, "_state", kcover._state):
+            from arx.modules import privwatch
+            with mock.patch.object(privwatch, "kernel_state", lambda: {"sessions": [], "marked": [], "fcaps": []}):
+                kcover._send_state(100.0)
+                kcover._send_state(101.0)      # sin cambios y antes del minuto: no se repite
+                kcover._state["nonadmins"] = {1001, 1002}
+                kcover._send_state(102.0)      # cambió: va al momento
+        self.assertEqual(len(sent), 2)
+        self.assertEqual((sent[0]["admins"], sent[0]["nonadmins"]), ([1000], [1001]))
+        self.assertEqual(sent[1]["nonadmins"], [1001, 1002])
+
+    def test_nothing_about_accounts_before_they_are_computed(self):
+        sent = []
+        kcover._state.update(admins=None, nonadmins=None, sent=None, sent_at=None)
+        from arx.modules import privwatch
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: sent.append(req) or {"ok": True}), \
+                mock.patch.object(privwatch, "kernel_state", lambda: {"sessions": [], "marked": [], "fcaps": []}):
+            kcover._send_state(100.0)
+        self.assertNotIn("admins", sent[0])
+
+    def _keeper(self):
+        k = selfprotect.Keeper({})
+        told = []
+
+        class Acc:
+            known = {1000: True, 1001: False, 1002: None}
+            told = {1000: True, 1001: False}
+
+            def tell(self, a, n):
+                told.append((a, n))
+        k.accounts = Acc()
+
+        class Maps:
+            def set_sessions(self, ids):
+                pass
+
+            def set_marked(self, tgids):
+                pass
+
+            def set_fcaps(self, keys):
+                pass
+        k.maps = Maps()
+        return k, told
+
+    def _ask(self, k, req: bytes, peer: int):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        t = threading.Thread(target=b.sendall, args=(req,))   # más de lo que cabe en el búfer: a la vez que se lee
+        t.start()
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer), \
+                mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [77] if unit == "arx.service"
+                                  else []):
+            k._handle(a)
+        t.join(5)
+        return b.recv(65536)
+
+    def test_only_the_guard_can_say_who_administers(self):
+        import json
+        k, told = self._keeper()
+        req = (json.dumps({"op": "kcover_state", "sessions": [], "marked": [], "fcaps": [], "admins": [1000],
+                           "nonadmins": [1001]}) + "\n").encode()
+        self._ask(k, req, peer=77)
+        self.assertEqual(told, [([1000], [1001])])
+        reply = json.loads(self._ask(k, req, peer=999))   # otro proceso de root: no; recibe solo el estado
+        self.assertEqual(len(told), 1)
+        self.assertEqual(reply["kcover_accounts"], {"admins": 1, "nonadmins": 1, "unknown": 1, "from_guard": 2})
+
+    def test_the_guard_state_fits_even_when_large(self):
+        """Antes se leían 4 KiB: con cientos de pids escalados o de cuentas, la petición llegaba cortada."""
+        import json
+        k, told = self._keeper()
+        req = (json.dumps({"op": "kcover_state", "sessions": [], "marked": list(range(1, 4000)), "fcaps": [],
+                           "admins": list(range(1000, 3000)), "nonadmins": []}) + "\n").encode()
+        self.assertGreater(len(req), 4096)
+        self._ask(k, req, peer=77)
+        self.assertEqual(len(told), 1)
+        self.assertEqual(len(told[0][0]), 2000)
 
 
 if __name__ == "__main__":

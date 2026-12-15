@@ -18,7 +18,8 @@ comunicación. Por eso:
     (WatchdogSec=10s) mata un gate congelado: al morir, el kernel libera todo lo pendiente;
   · al parar nunca deja un permiso sin respuesta ni se cuelga (revisión 0.1.2, gatefix): con SIGTERM contesta
     «permitir» a lo pendiente y suelta primero el grupo de permiso; si muere de golpe, ese grupo tiene el número de
-    descriptor más alto y el núcleo lo suelta el primero (ver Gate.open).
+    descriptor más alto y el núcleo lo suelta el primero (ver Gate.open). Y no lanza procesos: quién administra según
+    sudoers se lo dice el guardián.
 
 Qué se deniega (solo en modo «prevent»):
   · ejecutar desde una zona escribible un fichero lanzado por un SERVICIO (system.slice) o un CONTENEDOR, salvo lo que
