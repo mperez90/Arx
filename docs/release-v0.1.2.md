@@ -504,6 +504,11 @@ every Arx.
 - `arx proposals` can propose turning io_uring off (never with PostgreSQL 18 on `io_method = io_uring`), closing user
   namespaces and `AllowAgentForwarding no`, only after 14 days of watching (30 to close user namespaces altogether) and
   only if nothing here used them.
+- **Kernel lockdown, your choice.** It stays off by default; `arx proposals` now offers `boot:lockdown-integrity`
+  where the boot line is GRUB that Arx can update (`update-grub` or `grubby`): it says what changes (`lockdown=integrity`
+  from the next reboot), what stops working here (hibernation, kdump, tuned's processor tuning, tools that use
+  `/dev/mem`, I/O ports or PCI registers, unsigned modules; never applied while one is loaded, and a high alert if one
+  is installed for the next boot) and how to undo it (`arx proposals revert` and a reboot).
 - Smaller fixes: a file capability exemption can no longer be inherited by another file with the same inode number on
   btrfs, and it is in place from the first boot; transient units are counted with those of whoever asked for them; an
   administrator's root `strace` no longer removes an SSH session's protection; `systemctl stop '<pattern>'` is expanded
@@ -559,8 +564,9 @@ every Arx.
   local file); `ARX_FROM=release` installs the release package after its signed `SHA256SUMS.asc` verifies (`gpgv`, or
   `sqv` on Debian 13), and the `.rpm` signature is checked with `rpmkeys`. It never installs a release older than
   itself. Get it from the release (`releases/latest/download/install.sh`); it carries signed build provenance.
-- **The APT repository cannot be frozen**: its `Release` expires (`Valid-Until`) and is signed again before then. dnf
-  clients look for news every 6 hours and skip the repository with a warning if it does not answer.
+- **The APT repository cannot be frozen**: its `Release` expires after 60 days (`Valid-Until`) and is signed again
+  when fewer than 30 are left. dnf clients look for news every 6 hours and skip the repository with a warning if it
+  does not answer.
 - **Only `arx` comes from Arx's repository** (apt pinning, dnf `includepkgs=arx`).
 - **The signing key leaves GitHub.** The repository key is now an offline primary key with one signing subkey per year,
   all published from the start; the build service holds only the current subkey, behind a mandatory human approval.

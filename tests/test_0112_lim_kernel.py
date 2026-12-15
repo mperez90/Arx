@@ -207,6 +207,64 @@ class Decode(unittest.TestCase):
         self.assertTrue(kguard.should_stop({**self.ev(kshield.KIND["memexec"]), "pid": PID}))
         self.assertFalse(kguard.should_stop({**self.ev(kshield.KIND["suidmap"], cls=kguard.CLS_ADMIN), "pid": PID}))
 
+    def test_protected_daemon_asks_procid_for_the_process_identity(self):
+        """Decisión 0.1.2: credforge niega también en sesiones de administración, pero a sshd, systemd o journald no se
+        les para nunca. La excepción pregunta a procid.protected por el PROCESO (sin la prueba del paquete: decide el
+        gate); antes preguntaba por funciones que procid no tiene y nunca protegía a nadie salvo al pid 1."""
+        calls = []
+        exes = {PID: "/usr/sbin/sshd", PID + 1: "/lib/systemd/systemd-journald"}   # sin /usr fusionado: /lib
+
+        def fake(exe, pid, **kw):
+            calls.append((exe, pid, kw))
+            return {PID: "sshd", PID + 1: "systemd-journald"}.get(pid)
+        with mock.patch.object(procid, "protected", side_effect=fake), \
+                mock.patch.object(procid, "running_exe", side_effect=exes.get):
+            self.assertTrue(kshield.protected_daemon(PID))
+            self.assertTrue(kshield.protected_daemon(PID + 1))
+            self.assertFalse(kshield.protected_daemon(PID + 2))
+            ev = {**self.ev(kshield.KIND["credforge"], cls=kguard.CLS_SERVICE), "pid": PID}
+            self.assertTrue(ev.get("denied"))
+            self.assertFalse(kguard.should_stop(ev))                       # sshd: negado, nunca parado
+            self.assertFalse(kguard.should_stop({**ev, "pid": PID + 1}))    # journald, igual
+            self.assertTrue(kguard.should_stop({**ev, "pid": PID + 2}))     # otro servicio: se para
+        self.assertEqual(calls[0], (None, PID, {"verify_package": False}))
+        self.assertTrue(kshield.protected_daemon(1))
+        self.assertFalse(kshield.protected_daemon(True))
+        with mock.patch.object(procid, "protected", side_effect=OSError):
+            self.assertTrue(kshield.protected_daemon(PID), "sin poder saberlo, no se para")
+
+    def test_a_protected_name_outside_its_package_path_is_not_protected(self):
+        """Revisión de las decisiones: el gate decide sin la prueba del paquete, así que el demonio protegido ha de
+        correr desde la ruta donde lo instala su paquete; con su nombre en otra ruta, no se le exceptúa."""
+        cases = {"/usr/sbin/sshd": True, "/sbin/sshd": True, "/usr/bin/sshd": True,
+                 "/usr/lib/openssh/sshd-session": True, "/usr/libexec/openssh/sshd-session": True,
+                 "/usr/lib/systemd/systemd-journald": True, "/usr/bin/dbus-daemon": True,
+                 "/usr/local/sbin/sshd": False, "/usr/sbin/sshd-session": False, "/opt/x/systemd-journald": False,
+                 "/usr/sbin/sshd (deleted)": True}
+        for exe, want in cases.items():
+            name = os.path.basename(exe.removesuffix(" (deleted)"))
+            with mock.patch.object(procid, "protected", return_value=name), \
+                    mock.patch.object(procid, "running_exe", return_value=exe):
+                self.assertIs(kshield.protected_daemon(PID), want, exe)
+        self.assertNotIn("arx", kshield.DAEMON_PATHS)   # Arx se reconoce por su pid y su cgroup, no por un nombre
+        self.assertLessEqual(set(kshield.DAEMON_PATHS), set(procid.DAEMON_NAMES))
+
+    def test_credforge_is_refused_to_every_class_admin_included(self):
+        """Decisión 0.1.2: lo que credforge niega, lo niega a toda clase, administración incluida (C_ALL), en los dos
+        programas que lo miran (credexec y memopen)."""
+        seen = []
+        real = kshield._policy
+
+        def spy(fds, flag, mask, tag, extra=()):
+            seen.append((flag, mask))
+            return real(fds, flag, mask, tag, extra)
+        with mock.patch.object(kshield, "_policy", side_effect=spy):
+            for hook in ("credexec", "memopen"):
+                kguard.program(hook, OFF, FDS)
+        self.assertEqual({m for f, m in seen if f == kshield.F_CREDFORGE}, {kshield.C_ALL})
+        self.assertEqual(sum(f == kshield.F_CREDFORGE for f, _m in seen), 2)
+        self.assertTrue(kshield.C_ALL & kshield.C_ADMIN)
+
     def test_policy(self):
         st = kguard.settings({})
         self.assertTrue(set(kguard.SHIELD_HOOKS) <= set(st["enforce_hooks"]))

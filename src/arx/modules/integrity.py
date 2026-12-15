@@ -878,7 +878,7 @@ def pip_template(path: str, data: bytes | None = None) -> bool:
 
 def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | None = None,
           vault_read=None, skip=(), writers=None, package_wrote=None,
-          package_enabled=None, package_content=None) -> tuple[list[dict], dict[str, dict]]:
+          package_enabled=None, package_content=None, expected=None) -> tuple[list[dict], dict[str, dict]]:
     """(hallazgos, adopciones) del estado actual contra el sellado, fichero a fichero.
 
     `adopciones` son lo que se incorpora a la base sin alertar: piezas propias de Arx que coinciden con lo
@@ -889,7 +889,10 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     el fichero según auditd, y eso viaja en la alerta.
     Revisión O5: en los grupos de 0.1.2 (sin autoría de auditd en muchos hosts), `package_content(path)` dice si el
     contenido es el que registró el paquete (md5sums, conffiles, rpm -V) o pip (RECORD): True se adopta; «user» (el
-    RECORD de un virtualenv de otra cuenta) se dice en bajo."""
+    RECORD de un virtualenv de otra cuenta) se dice en bajo.
+    `expected(path, group, before, after, added, removed) -> bool` dice si el cambio es exactamente el que dejó una
+    propuesta que aprobó el operador (decisión 0.1.2: `lockdown=integrity` en la línea de arranque, una sola vez); se
+    adopta sin aviso."""
     own = own or {}
     skip = set(skip)
     findings, adopt = [], {}
@@ -941,6 +944,14 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                                                   why=a.get("reason", "?")))
             else:
                 continue  # mismo significado: formato, comentarios, un fichero vacío
+        if expected is not None and a is not None and change.added + change.removed:
+            try:
+                mine = bool(expected(path, group, b, a, change.added, change.removed))
+            except Exception:  # noqa: BLE001 - sin poder saberlo, se avisa como siempre
+                mine = False
+            if mine:
+                adopt[path] = {**a, "by_proposal": True}   # lo que aprobó el operador (arx proposals)
+                continue
         ws = writers(path, (b or {}).get("at")) if writers else []
         if ws and package_wrote and a is not None and all(w.get("exe") == DPKG for w in ws) and package_wrote(path):
             adopt[path] = {**a, "by_package": True}  # una actualización de paquete firmada y verificada

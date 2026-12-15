@@ -382,6 +382,9 @@ _PLAN.update({
                         tr("an account's FUSE filesystem that root can enter may answer anything, or never answer")),
     "sensor_hung": (0, tr("log and alert; the filesystem that left Arx waiting is no longer read"), True,
                     tr("Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again")),
+    # decisión 0.1.2: con lockdown=integrity aprobado, lo que no cargaría tras reiniciar
+    "boot_module_unsigned": (0, tr("log and alert"), True,
+                             tr("signing the module or undoing the proposal before rebooting is your call")),
 })
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego). Revisión 0.1.2, 03-H1:
