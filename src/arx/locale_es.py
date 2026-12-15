@@ -8764,4 +8764,20 @@ ES = {
         "arx: {d}. Si de verdad lo quieres, como root (15 min):  sudo arx authorize-upgrade --to {to}",
     "an Arx {to} that the maintainer did not sign is being installed with the permit root gave":
         "se está instalando un Arx {to} que el mantenedor no firmó, con el permiso que dio root",
+    "the arx remote devices (remote.json)":
+        "los equipos de arx remote (remote.json)",
+    "the package manifest seal (pkgseal.json)":
+        "el sello de los manifiestos de paquete (pkgseal.json)",
+    "the pinned repository keys (pkgseal-keys.gpg)":
+        "las llaves fijadas de los repositorios (pkgseal-keys.gpg)",
+    "the trusted time (trusttime.json)":
+        "la hora de confianza (trusttime.json)",
+    "the pinned maintainer keys (maintainers.pinned)":
+        "las llaves fijadas del mantenedor (maintainers.pinned)",
+    "the gate state (gate-auth.json)":
+        "el estado del gate (gate-auth.json)",
+    "the key that seals the gate state in the TPM no longer opens (another measured boot: a firmware or Secure Boot change, a different kernel, or the TPM was cleared): the gate starts a new one and accepts no code from before":
+        "la llave que sella el estado del gate en el TPM ya no abre (otro arranque medido: un cambio de firmware o de Secure Boot, otro núcleo, o se borró el TPM): el gate empieza una nueva y no acepta ningún código de antes",
+    "after a firmware update this is expected; otherwise someone may have booted this server differently to reset Arx":
+        "tras una actualización de firmware es lo esperable; si no, alguien pudo arrancar este servidor de otra forma para reiniciar Arx",
 }

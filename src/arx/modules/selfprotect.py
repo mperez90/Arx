@@ -68,6 +68,7 @@ WATCHED = ("accounts", "config", "mode", "pause", "remote", "pkgseal", "pkgseal-
 # Revisión C2 de L3: el sello de los manifiestos de paquete, la copia de las llaves fijadas y la hora de confianza solo
 # los escribe el guardián (que lo anuncia); cualquier otro cambio es un aviso crítico. Nadie con cuenta los cambia.
 SERVICE_ONLY = ("pkgseal", "pkgseal-keys", "trusttime", "maintainers")
+GATE_SEAL = "arx-gate-auth"   # revisión de L3: el nombre del sello TPM del estado del gate
 
 
 def settings(cfg: dict | None) -> dict:
@@ -787,7 +788,7 @@ class Keeper:
         self.last_window = 0.0                 # cuándo se cerró (o se cierra) la última ventana
         self.shutdown = False
         self.watch_path = watch_path
-        self.events: list[dict] = []
+        self.events: list[dict] = list(getattr(self, "_early_events", []))   # lo que vio _load_auth al arrancar
         self.lock = threading.Lock()
         self._server: socket.socket | None = None
         self.mg = None                          # rc10: el guardián de módulos (modguard), con su propia ventana
@@ -1505,17 +1506,39 @@ class Keeper:
     def _load_auth(self) -> None:
         """Los contadores de códigos usados, las esperas y los contadores de las llaves sk- de antes de reiniciarse
         (revisión 0.1.2: un reinicio no deja reutilizar un código ni borra una espera)."""
-        from arx import accounts
+        from arx import accounts, totp, tpmseal
         d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
         if not isinstance(d, dict):
-            return
+            d = {}
+        # revisión de L3 («reiniciar el gate»): con TPM2, el estado lleva un MAC con una llave sellada al TPM (y a los
+        # PCR) y el valor de un contador monotónico de su NVRAM. Un estado reescrito o restaurado de una copia anterior
+        # (para volver a poner a cero las esperas) se dice en crítico; sin TPM, se dice en arx doctor
+        verdict, d = tpmseal.state_open(GATE_SEAL, d) if d else ("empty", {})
+        self.auth_seal = verdict
+        early = self.__dict__.setdefault("_early_events", [])   # aún no hay self.events (el arranque va por aquí)
+        if verdict in ("forged", "rolled_back"):
+            early.append({"at": time.time(), "action": "self_state_tampered", "file": "gate-auth.json",
+                          "what": [verdict], "by": None})
+        elif verdict == "key_lost":
+            early.append({"at": time.time(), "action": "self_state_key_lost", "file": "gate-auth.json"})
         known = set(self.accts.get("accounts") or {})
         for k in ("counters", "fails", "sk_counters"):
             v = d.get(k)
             if isinstance(v, dict):
                 self.auth[k] = {n: x for n, x in v.items() if k == "sk_counters" or n in known}
-        if known:
+        # y, con o sin TPM: tras arrancar el gate no vale ningún código de antes (si el estado se perdió o se volvió
+        # atrás, un código ya usado y visto no se puede repetir; el titular espera como mucho 30 s)
+        step = int(accounts._now() // totp.STEP_S) - 1    # los de la ventana en curso aún valen (≤ 30 s de espera)
+        counters = self.auth.setdefault("counters", {})
+        for n in known:
+            if int(counters.get(n, -1)) < step:
+                counters[n] = step
+        cur = tpmseal.nv_read()
+        self._auth_nv = cur + 1 if cur is not None else None    # una época nueva del contador por arranque
+        if known or self._auth_nv is not None:
             self._persist_auth()
+            if self._auth_nv is not None:
+                tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
 
     def _auth_summary(self) -> dict:
         """Para el testigo (verificación S-N9): lo que no debe bajar entre un arranque del gate y el siguiente, sin
@@ -1550,9 +1573,11 @@ class Keeper:
         que este servidor se gobierna con cuentas: el prerm, otro proceso, la mira si el gate no contesta (S4)."""
         from arx import accounts
         try:
+            from arx import tpmseal
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
                 d = {"governs": bool(self.accts.get("accounts")),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")}}
+            d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
             path = config.state_dir() / accounts.GATE_STATE
             config.write_json(path, d)
             self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -2001,6 +2026,15 @@ class Keeper:
         return {"ok": True, "until": until}
 
     def close(self) -> None:
+        if getattr(self, "_auth_nv", None) is not None:
+            # parada en orden: otra época del contador, así una copia del estado de esta vida ya no vale al volver
+            try:
+                from arx import tpmseal
+                self._auth_nv += 1
+                self._persist_auth()
+                tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
+            except Exception:  # noqa: BLE001 - pararse nunca falla por esto
+                pass
         if self.kc is not None:
             kc, self.kc = self.kc, None
             kc.close()
@@ -2352,7 +2386,13 @@ def findings(events: list[dict]) -> list[dict]:
         elif a == "self_state_tampered":   # 0.1.2 (01-H2)
             names = {"accounts": tr("the Arx accounts (accounts.json, secrets.json)"),
                      "config": tr("Arx's configuration (config.json)"), "mode": tr("Arx's mode (mode.json)"),
-                     "pause": tr("the maintenance pause (pause.json)")}
+                     "pause": tr("the maintenance pause (pause.json)"),
+                     "remote": tr("the arx remote devices (remote.json)"),
+                     "pkgseal": tr("the package manifest seal (pkgseal.json)"),
+                     "pkgseal-keys": tr("the pinned repository keys (pkgseal-keys.gpg)"),
+                     "trusttime": tr("the trusted time (trusttime.json)"),
+                     "maintainers": tr("the pinned maintainer keys (maintainers.pinned)"),
+                     "gate-auth.json": tr("the gate state (gate-auth.json)")}
             what = ", ".join(str(x) for x in e.get("what") or []) or "—"
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("{file} changed without an Arx account behind the change ({what}): "
@@ -2364,6 +2404,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("writing Arx's files by hand is how someone with root would loosen it or give "
                                   "themselves an account. If it was you, make it yours:  sudo arx protect adopt"),
                         "fp_key": f"self_tamper|state|{e.get('file')}|{what}|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_state_key_lost":   # revisión de L3: la llave sellada al TPM ya no abre
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("the key that seals the gate state in the TPM no longer opens (another measured "
+                                     "boot: a firmware or Secure Boot change, a different kernel, or the TPM was "
+                                     "cleared): the gate starts a new one and accepts no code from before"),
+                        "why": tr("after a firmware update this is expected; otherwise someone may have booted "
+                                  "this server differently to reset Arx"),
+                        "fp_key": f"self_tamper|tpmkey|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_auth_refused":
             if e.get("why") in ("locked", "closed"):
                 continue                              # ya se avisó al empezar la espera
