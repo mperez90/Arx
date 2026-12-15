@@ -159,6 +159,8 @@ def _lines_from(path, start: int = 0):
 
 
 class Witness:
+    anchor_fetch = None   # L3-2: quién pregunta al relevo por el ancla de una cadena (las pruebas lo sustituyen)
+
     def __init__(self, base: Path | None = None, notify_fn=None, now_fn=None, quiet: bool = False):
         self.base = base or base_dir()
         (self.base / "agents").mkdir(parents=True, exist_ok=True)
@@ -258,6 +260,7 @@ class Witness:
             interval = max(15, min(600, int(body.get("interval") or 60)))
         except (TypeError, ValueError):
             interval = 60
+        public = self._public_history(body)   # 0.1.2 · lim-confianza (L3-2)
         with self.lock:
             old = self.agents.get(aid)
             a = {"id": aid, "pub": pub, "host": host[:128], "paired": _iso(now), "interval": interval,
@@ -267,12 +270,38 @@ class Witness:
                 a["copy_lines"] = old.get("copy_lines", 0)
             if self.console is not None:
                 a["console"] = True
+            if public:
+                a["public"] = public
             self.agents[aid] = a
             self._save()
             self.alert(a, "med", None, tr("now under this witness (paired{again})",
                                           again=tr(" again") if old else ""))
+            if public and not public.get("ok"):
+                self.alert(a, "crit", "public_history", tr("its incident log before this pairing does not match the "
+                                                           "public seal it started with: that history was rewritten"))
+            elif public and public.get("published") is False:
+                self.alert(a, "crit", "public_anchor", tr("the public key of its incident log is not the one the Arx "
+                                                          "network relay received when the log started: the log was "
+                                                          "replaced before this pairing"))
         return 200, {"ok": True, "agent": aid, "witness": os.uname().nodename if hasattr(os, "uname") else "witness",
                      **({"console": True} if self.console is not None else {})}
+
+    def _public_history(self, body: dict) -> dict | None:
+        """L3-2: lo anterior a emparejarse. Con la pública inicial del sello público (`public`) y sus certificados de
+        época (`certs`), comprueba que esa historia es la que se firmó entonces; y, si el relevo de la red de Arx tiene
+        el ancla de esa cadena, que la pública es la que recibió él al empezar. None si el servidor no lo trae."""
+        pub, certs = body.get("public"), body.get("certs")
+        if not isinstance(pub, dict) or not _hex(pub.get("id"), 32) or not _hex(pub.get("pk0"), 64):
+            return None
+        rep = logchain.verify_skeleton(certs if isinstance(certs, list) else [], pub["pk0"], pub["id"],
+                                       truncated=body.get("certs_truncated") is True)
+        out = {"id": pub["id"], "pk0": pub["pk0"], "ok": bool(rep.get("ok")), "certified_to": rep.get("certified_to"),
+               "from_start": rep.get("from_start"), "restarts": rep.get("restarts", 0), "checked": _iso(self.now())}
+        got = self.anchor_fetch(pub["id"]) if self.anchor_fetch else None   # el servicio (serve) pregunta al relevo
+        if isinstance(got, dict) and _hex(got.get("pk0"), 64):
+            out["published"] = got["pk0"] == pub["pk0"]
+            out["published_at"] = got.get("rx_at")
+        return out
 
     # latido
     def beat(self, body: dict, ip: str | None = None) -> tuple[int, dict]:
@@ -821,6 +850,21 @@ TIER_TTL_S = 15 * 86400          # lo que root dijo vale como la gracia de la li
 
 # los puertos que contestan desde fuera y son tuyos (un reenvío que el servidor no ve): en su propio fichero, porque los
 # escribe la CLI mientras el servicio guarda agents.json
+ANCHOR_URL = "https://telemetry.adsyslabs.com/network/v1/anchor/"
+
+
+def _fetch_anchor(chain_id: str) -> dict | None:
+    """El ancla de esa cadena en el relevo de la red de Arx (L3-2), o None (sin red, sin ancla). Nunca lanza."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(ANCHOR_URL + chain_id, headers={"User-Agent": "arx-witness"})
+        with urllib.request.urlopen(req, timeout=5) as r:   # https fijo; lo que diga solo se compara
+            data = json.loads(r.read(1 << 20) or b"{}")
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def ports_ok(base: Path, aid: str) -> set[int]:
     d = config.read_json(base / "ports_ok.json", {})
     v = d.get(aid) if isinstance(d, dict) else None
@@ -1075,6 +1119,7 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
     base = base or base_dir()
     pin = ensure_cert(base)
     w = Witness(base)
+    w.anchor_fetch = _fetch_anchor   # L3-2: el servicio compara la pública inicial con la que recibió el relevo
     host, port = parse_listen(listen)
     cls = Server
     if ":" in host:

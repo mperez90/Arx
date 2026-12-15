@@ -880,6 +880,51 @@ def check_repo_keys(c: dict) -> dict:
     return _check("repo_keys", OK if status == "ok" else WARN, detail, fix)
 
 
+def check_packages(c: dict) -> dict:
+    """0.1.2 · lim-confianza (L3-1, L3-4): los manifiestos de paquete contra lo que firmó la distribución, y las llaves y
+    fuentes de apt/dnf que Arx no reconoce."""
+    from arx.modules import pkgseal
+    st = pkgseal.load()
+    pkgs = st.get("pkgs") or {}
+    if not st.get("sealed"):
+        return _check("packages", OK, tr("package manifests not sealed yet (the guard does it in the background)"))
+    levels: dict[str, int] = {}
+    for r in pkgs.values():
+        levels[r.get("lvl") or "?"] = levels.get(r.get("lvl") or "?", 0) + 1
+    bad = pkgseal.findings()
+    detail = tr("{s} package(s) verified against the distribution's signature · {t} sealed, still to verify · "
+                "{l} not from a signed repository · {k} pinned repository key(s)", s=levels.get("signed", 0),
+                t=levels.get("tofu", 0) + levels.get("pending", 0), l=levels.get("local", 0),
+                k=len(st.get("anchors") or {}))
+    if bad:
+        return _check("packages", FAIL if any(b["sev"] == "crit" for b in bad) else WARN,
+                      detail + " · " + "; ".join(b["detail"] for b in bad[:3]),
+                      tr("look at it:  sudo arx status  (if it is yours:  sudo arx accept)"))
+    return _check("packages", OK, detail)
+
+
+def check_log_anchor(c: dict) -> dict:
+    """0.1.2 · lim-confianza (L3-2): la pública del sello del registro está fuera del servidor desde el principio."""
+    from arx.modules import extanchor
+    st = extanchor.status()
+    if not st.get("public"):
+        return _check("log_anchor", OK, tr("the incident log's public seal starts with the next incident"))
+    if st.get("conflict"):
+        return _check("log_anchor", FAIL, tr("the Arx network relay already has another public key for this log's "
+                                            "chain: someone registered it first"),
+                      tr("compare  arx log anchor --public  with what you noted; ask for help if they differ"))
+    if st.get("anchored"):
+        return _check("log_anchor", OK, tr("the public key of the incident log is anchored off this server"))
+    if not st.get("enabled"):
+        return _check("log_anchor", WARN, tr("the public anchor is off: only a witness or what you note protects the "
+                                            "log written before it"),
+                      tr("sudo arx config set log.public_anchor true  (or note  arx log anchor --public  off the "
+                         "server)"))
+    return _check("log_anchor", WARN, tr("the public key of the incident log is not anchored off this server yet "
+                                        "({e})", e=st.get("last_error") or tr("no answer yet")),
+                  tr("note it yourself meanwhile:  arx log anchor --public"))
+
+
 def check_blocks(c: dict) -> dict:
     """0.1.2 (contención-identidad, revisión O9): con ufw (sin nftables), un bloqueo «sin plazo» (el origen de una
     intrusión que espera tu decisión) es una regla de ufw sin caducidad: si Arx deja de funcionar, se queda para
@@ -901,7 +946,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("exec_watch",
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
-          ("blocks", check_blocks))
+          ("blocks", check_blocks), ("packages", check_packages), ("log_anchor", check_log_anchor))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

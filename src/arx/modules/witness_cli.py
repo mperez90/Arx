@@ -23,6 +23,7 @@ El registro:
 from __future__ import annotations
 
 import argparse
+import time
 import json
 import re
 
@@ -87,7 +88,11 @@ def register(sub) -> None:
     lv = ls.add_parser("verify", help=tr("check the chain and the seals of incidents.jsonl"))
     lv.add_argument("--anchor", default=None, help="ID:EPOCH:KEY (arx log anchor)")
     lv.add_argument("--file", default=None)
-    ls.add_parser("anchor", help=tr("the current key with its epoch: write it down off this server"))
+    lv.add_argument("--public", default=None, metavar="ID:PUBKEY",
+                    help=tr("check the public seal from the start of the chain, with its published public key"))
+    la = ls.add_parser("anchor", help=tr("the current key with its epoch: write it down off this server"))
+    la.add_argument("--public", action="store_true",
+                    help=tr("the public key the chain started with (safe to share) and where it is anchored"))
 
 
 def _isolate(ws, args) -> int:
@@ -314,6 +319,8 @@ def run_log(args: argparse.Namespace) -> int:
 
     from arx.modules import logchain, response
     cmd = getattr(args, "log_cmd", None) or "verify"
+    if cmd == "anchor" and getattr(args, "public", False) is True:
+        return _public_anchor()
     if cmd == "anchor":
         a = logchain.anchor()
         if not a:
@@ -335,6 +342,54 @@ def run_log(args: argparse.Namespace) -> int:
             print(tr("The anchor is ID:EPOCH:KEY (as printed by arx log anchor)."))
             return 1
     path = Path(file_arg) if file_arg else response._incidents_path()
+    pub_arg = getattr(args, "public", None)
+    if isinstance(pub_arg, str) and pub_arg:
+        return _verify_public(path, pub_arg)
     # 0.1.2 (04-M9): el registro de este servidor, con los ficheros apartados por la rotación, como una sola cadena
     rep = logchain.verify(path, anchor_key=anchor, local=not file_arg, history=not file_arg)
     return _print_verify(rep)
+
+
+def _public_anchor() -> int:
+    """0.1.2 · lim-confianza (L3-2): la pública con la que empezó el sello público, para apuntarla o compartirla."""
+    from arx.modules import extanchor, logchain
+    a = logchain.public_anchor()
+    if not a:
+        print(tr("The incident log has no public seal yet (it starts with the next incident, or within the hour)."))
+        return 1
+    print(tr("Public seal of the incident log (since line {seq}):", seq=a.get("pk0_seq")))
+    print(f"  {a['id']}:{a['pk0']}")
+    st = extanchor.status()
+    if st.get("anchored"):
+        print(tr("  ✓ anchored off this server by the Arx network relay (received {t})",
+                 t=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(st.get("rx_at") or 0)))))
+    elif not st.get("enabled"):
+        print(tr("  ⓘ the public anchor is off (log.public_anchor): keep this line off the server yourself"))
+    else:
+        print(tr("  ⓘ not anchored off this server yet: Arx keeps trying"))
+    print(tr("It is safe to share: it lets anyone check the log, it does not let anyone write it. With it:  "
+             "arx log verify --public ID:KEY"))
+    return 0
+
+
+def _verify_public(path, arg: str) -> int:
+    from arx.modules import logchain
+    chain_id, _, pk = str(arg).partition(":")
+    if len(chain_id) != 32 or len(pk) != 64:
+        print(tr("The public anchor is ID:KEY (as printed by arx log anchor --public)."))
+        return 1
+    rep = logchain.verify_public(path, pk0=pk.lower(), chain_id=chain_id.lower())
+    print(tr("\n▸ Arx: public seal of the incident log"))
+    if rep.get("id") and rep["id"] != chain_id.lower():
+        print(tr("  ✗ this log is another chain ({id}): it started over after that key was published",
+                 id=rep["id"]))
+        return 1
+    if not rep.get("ok"):
+        print(tr("  ✗ line {seq}: {why}", seq=rep.get("broken"), why=printable(rep.get("why") or "")))
+        return 1
+    print(tr("  ✓ certified from line {a} to line {b}; {n} newer line(s) wait for the hour to close",
+             a=rep.get("from_seq"), b=rep.get("certified_to"), n=rep.get("after", 0)))
+    if rep.get("restarts"):
+        print(tr("  ⚠ the seal key was lost {n} time(s): from each of those points only Arx's word backs it",
+                 n=rep["restarts"]))
+    return 0

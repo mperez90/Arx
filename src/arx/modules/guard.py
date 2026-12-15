@@ -2960,6 +2960,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 from arx.modules import pkgseal
                 if _quietly(pkgseal.due, False):
                     _spawn(pkgseal.update_safely, "arx-pkgseal")
+                from arx.modules import extanchor   # L3-2: la pública del sello del registro, fuera desde el minuto 1
+                if _quietly(lambda: extanchor.due(cfg_now), False):
+                    _spawn(extanchor.publish_safely, "arx-extanchor")
             if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
                 _spawn(telemetry.send_safely, "arx-telemetry")
             if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo

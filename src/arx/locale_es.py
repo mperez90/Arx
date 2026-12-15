@@ -8027,4 +8027,68 @@ ES = {
         "verificado contra la firma de la distribución",
     "what is installed is not what the distribution signed for that version":
         "lo instalado no es lo que la distribución firmó para esa versión",
+    "Public seal of the incident log (since line {seq}):":
+        "Sello público del registro de incidentes (desde la línea {seq}):",
+    "It is safe to share: it lets anyone check the log, it does not let anyone write it. With it:  arx log verify --public ID:KEY":
+        "Se puede compartir: deja a cualquiera comprobar el registro, no escribirlo. Con ella:  arx log verify --public ID:LLAVE",
+    "\n▸ Arx: public seal of the incident log":
+        "\n▸ Arx: sello público del registro de incidentes",
+    "  ✓ certified from line {a} to line {b}; {n} newer line(s) wait for the hour to close":
+        "  ✓ certificado de la línea {a} a la {b}; {n} línea(s) más nueva(s) esperan a que cierre la hora",
+    "check the public seal from the start of the chain, with its published public key":
+        "comprobar el sello público desde el principio de la cadena, con su llave pública publicada",
+    "the public key the chain started with (safe to share) and where it is anchored":
+        "la llave pública con la que empezó la cadena (se puede compartir) y dónde está anclada",
+    "The incident log has no public seal yet (it starts with the next incident, or within the hour).":
+        "El registro de incidentes aún no tiene sello público (empieza con el próximo incidente, o antes de una hora).",
+    "  ✓ anchored off this server by the Arx network relay (received {t})":
+        "  ✓ anclada fuera de este servidor por el relevo de la red de Arx (recibida {t})",
+    "The public anchor is ID:KEY (as printed by arx log anchor --public).":
+        "El ancla pública es ID:LLAVE (como la muestra arx log anchor --public).",
+    "  ✗ this log is another chain ({id}): it started over after that key was published":
+        "  ✗ este registro es otra cadena ({id}): empezó de nuevo después de publicarse esa llave",
+    "  ✗ line {seq}: {why}":
+        "  ✗ línea {seq}: {why}",
+    "  ⚠ the seal key was lost {n} time(s): from each of those points only Arx's word backs it":
+        "  ⚠ la llave del sello se perdió {n} vez/veces: desde cada uno de esos puntos solo lo respalda la palabra de Arx",
+    "  ⓘ the public anchor is off (log.public_anchor): keep this line off the server yourself":
+        "  ⓘ el ancla pública está apagada (log.public_anchor): guarda tú esta línea fuera del servidor",
+    "  ⓘ not anchored off this server yet: Arx keeps trying":
+        "  ⓘ aún no está anclada fuera de este servidor: Arx lo sigue intentando",
+    "the public seal of the incident log closed an epoch: up to line {seq}":
+        "el sello público del registro de incidentes cerró una época: hasta la línea {seq}",
+    "the incident log now has a public seal: whoever holds its public key can check it without any secret":
+        "el registro de incidentes ya tiene sello público: quien tenga su llave pública lo comprueba sin ningún secreto",
+    "the key of the incident log's public seal disappeared: from here on a new seal starts (someone may be covering their tracks)":
+        "desapareció la llave del sello público del registro de incidentes: desde aquí empieza un sello nuevo (alguien puede estar borrando su rastro)",
+    "its incident log before this pairing does not match the public seal it started with: that history was rewritten":
+        "su registro de incidentes de antes de este emparejamiento no casa con el sello público con el que empezó: esa historia se reescribió",
+    "the public key of its incident log is not the one the Arx network relay received when the log started: the log was replaced before this pairing":
+        "la llave pública de su registro de incidentes no es la que recibió el relevo de la red de Arx cuando empezó: el registro se sustituyó antes de este emparejamiento",
+    "{s} package(s) verified against the distribution's signature · {t} sealed, still to verify · {l} not from a signed repository · {k} pinned repository key(s)":
+        "{s} paquete(s) verificado(s) contra la firma de la distribución · {t} sellado(s), por verificar · {l} que no viene(n) de un repositorio firmado · {k} llave(s) de repositorio fijada(s)",
+    "the public key of the incident log is not anchored off this server yet ({e})":
+        "la llave pública del registro de incidentes aún no está anclada fuera de este servidor ({e})",
+    "note it yourself meanwhile:  arx log anchor --public":
+        "mientras tanto, apúntala tú:  arx log anchor --public",
+    "package manifests not sealed yet (the guard does it in the background)":
+        "los manifiestos de paquetes aún no están sellados (lo hace el guardián en segundo plano)",
+    "look at it:  sudo arx status  (if it is yours:  sudo arx accept)":
+        "míralo:  sudo arx status  (si es tuyo:  sudo arx accept)",
+    "the incident log's public seal starts with the next incident":
+        "el sello público del registro de incidentes empieza con el próximo incidente",
+    "the Arx network relay already has another public key for this log's chain: someone registered it first":
+        "el relevo de la red de Arx ya tiene otra llave pública para la cadena de este registro: alguien la registró antes",
+    "compare  arx log anchor --public  with what you noted; ask for help if they differ":
+        "compara  arx log anchor --public  con lo que apuntaste; pide ayuda si no coinciden",
+    "the public key of the incident log is anchored off this server":
+        "la llave pública del registro de incidentes está anclada fuera de este servidor",
+    "the public anchor is off: only a witness or what you note protects the log written before it":
+        "el ancla pública está apagada: solo un testigo o lo que apuntes protege el registro escrito antes de él",
+    "sudo arx config set log.public_anchor true  (or note  arx log anchor --public  off the server)":
+        "sudo arx config set log.public_anchor true  (o apunta  arx log anchor --public  fuera del servidor)",
+    "no answer yet":
+        "aún sin respuesta",
+    "anchor the public key of the incident log's seal off this server, at the Arx network relay (only hashes leave; whoever takes this server later cannot rewrite what was certified)":
+        "anclar la llave pública del sello del registro de incidentes fuera de este servidor, en el relevo de la red de Arx (solo salen resúmenes; quien tome este servidor después no puede reescribir lo certificado)",
 }

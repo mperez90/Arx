@@ -44,8 +44,10 @@ class Base(unittest.TestCase):
         self.addCleanup(logchain._queue.clear)
 
     def rows(self, path=None):
+        # 0.1.2 · lim-confianza (L3-2): los cierres de época del sello público (`log_epoch`) son líneas de la cadena que
+        # no son de estas pruebas (aparecen cuando el reloj de la prueba salta más de una hora)
         with open(path or self.log, "rb") as f:
-            return [json.loads(x) for x in f.read().splitlines()]
+            return [r for r in (json.loads(x) for x in f.read().splitlines()) if r.get("kind") != "log_epoch"]
 
     def add(self, detail, now=T0, **kw):
         return logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": detail, **kw}, now=now)
@@ -327,6 +329,13 @@ class Rotation(Base):
     def test_the_month_sets_aside_only_a_log_that_weighs_something(self):
         later = T0 + 40 * 86400
         self.add("pequeño", now=T0)
+        # 0.1.2 · lim-confianza (L3-2): la primera escritura del mes siguiente cierra la época con su certificado
+        # (`log_epoch`); se cierra aquí, y el umbral cuenta esa línea, para que la prueba siga midiendo lo mismo
+        size0 = os.path.getsize(self.log)
+        logchain.tick(T0 + logchain.EPOCH_S + 1, self.log)
+        pt = mock.patch.object(logchain, "ROTATE_MIN_BYTES", 1000 + os.path.getsize(self.log) - size0)
+        pt.start()
+        self.addCleanup(pt.stop)
         for i in range(3):      # otro mes, pero el fichero aún pesa menos que ROTATE_MIN_BYTES
             self.add(f"otro mes {i}", now=later + i)
         self.assertEqual(logchain.rotated_files(self.log), [])

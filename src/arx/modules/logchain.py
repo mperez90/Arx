@@ -41,7 +41,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import config
+from arx import config, ed25519
 from arx.i18n import tr
 
 FIELD = "logchain"
@@ -61,6 +61,13 @@ QUEUE_MAX = 256                      # incidentes que esperan en memoria con el 
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 written = threading.Event()          # algo grave se acaba de escribir: el latido (witness) lo envía ya
+# 0.1.2 · lim-confianza (L3-2): el sello PÚBLICO. Una llave Ed25519 que avanza con las épocas activas: al cerrar una
+# época con líneas nuevas, la llave de esa época firma (id, seq, cabeza, siguiente pública) y se borra en su sitio.
+# Quien tenga la pública de la primera línea (genesis) verifica TODO lo cerrado, sin secreto y sin haberse emparejado
+# antes; quien sea root en T no puede reescribir lo certificado antes de T (sus llaves ya no existen).
+SIGN_MAGIC = b"ARXS"
+SIGN_LEN = 4 + 8 + 32 + 32           # marca, época, semilla de ahora y la siguiente (ceros si no hay)
+EPOCH_CTX = "arx-log-epoch-v1"
 
 
 class Pulse:
@@ -214,6 +221,112 @@ def _write_key(ep: int, key: bytes) -> None:
         os.close(fd)
 
 
+# ── el sello público (L3-2) ──────────────────────────────────────────────────
+def _sign_path() -> Path:
+    return config.state_dir() / "logchain.sign"
+
+
+def _read_sign() -> tuple[int, bytes, bytes | None] | None:
+    """(época, semilla de ahora, semilla siguiente o None) o None si no hay sello público (cadena de antes de 0.1.2)."""
+    try:
+        fd = os.open(_sign_path(), os.O_RDONLY | NOFOLLOW | CLOEXEC)
+    except OSError:
+        return None
+    try:
+        raw = os.read(fd, SIGN_LEN + 1)
+    finally:
+        os.close(fd)
+    if len(raw) != SIGN_LEN or raw[:4] != SIGN_MAGIC:
+        return None
+    nxt = raw[44:76]
+    return int.from_bytes(raw[4:12], "big"), raw[12:44], (nxt if any(nxt) else None)
+
+
+def _write_sign(ep: int, seed: bytes, nxt: bytes | None = None) -> None:
+    """En su sitio, como la llave del sello: lo anterior queda sobrescrito (una sola escritura de 76 bytes)."""
+    fd = os.open(_sign_path(), os.O_RDWR | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.pwrite(fd, SIGN_MAGIC + ep.to_bytes(8, "big") + seed + (nxt or bytes(32)), 0)
+        os.ftruncate(fd, SIGN_LEN)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def public_of(seed: bytes) -> str:
+    return ed25519.public_key(seed).hex()
+
+
+def epoch_statement(chain_id: str, seq: int, head: str, ep: int, nxt: str) -> bytes:
+    """Lo que firma la llave de una época al cerrarla: hasta qué línea (seq, cabeza) y cuál es la siguiente."""
+    return json.dumps({"ctx": EPOCH_CTX, "id": chain_id, "seq": int(seq), "head": head, "ep": int(ep), "next": nxt},
+                      sort_keys=True, separators=(",", ":")).encode()
+
+
+def _reconcile_sign(fd: int, size: int) -> None:
+    """Un corte entre anunciar la llave siguiente y borrar la de antes: si la última línea anuncia la siguiente, se
+    promueve; si no llegó a escribirse, se descarta (la de ahora sigue)."""
+    s = _read_sign()
+    if s is None or s[2] is None:
+        return
+    ep, seed, nxt = s
+    last = parse(_last_line(fd, size) or b"") if size else None
+    cert = (last or {}).get("cert") if isinstance(last, dict) and last.get("kind") == "log_epoch" else None
+    if isinstance(cert, dict) and cert.get("next") == public_of(nxt):
+        _write_sign(int(cert.get("ep") or ep + 1), nxt)
+    else:
+        _write_sign(ep, seed)
+
+
+def _epoch_cert(st: dict, new_ep: int) -> dict | None:
+    """La línea `log_epoch` que cierra la época activa (o abre el sello público en una cadena de antes), o None si no
+    hubo líneas desde el último certificado (época sin actividad: la llave no cambia)."""
+    s = _read_sign()
+    if s is None:
+        seed = secrets.token_bytes(32)
+        _write_sign(new_ep, seed)
+        st["cert_seq"] = st["seq"] + 1
+        cert = {"start": True, "ep": new_ep, "seq": st["seq"], "head": st["head"], "next": public_of(seed)}
+        if st.get("pk0"):
+            # la llave del sello público desapareció (alguien la borró): lo certificado antes sigue valiendo con la
+            # pública de siempre; desde aquí empieza un tramo nuevo, y se dice en crítico
+            cert["restart"] = True
+            return {"at": _now_iso(), "kind": "log_epoch", "sev": "crit", "cert": cert, "fp_key": "log_seal_restart",
+                    "detail": tr("the key of the incident log's public seal disappeared: from here on a new seal "
+                                 "starts (someone may be covering their tracks)")}
+        return {"at": _now_iso(), "kind": "log_epoch", "sev": "info", "cert": cert, "fp_key": "log_seal_start",
+                "detail": tr("the incident log now has a public seal: whoever holds its public key can check it "
+                             "without any secret")}
+    if st.get("seq", -1) <= st.get("cert_seq", -1):
+        return None
+    _ep, seed, _nxt = s
+    new_seed = secrets.token_bytes(32)
+    nxt = public_of(new_seed)
+    sig = ed25519.sign(seed, epoch_statement(st["id"], st["seq"], st["head"], new_ep, nxt)).hex()
+    _write_sign(_ep, seed, new_seed)          # la siguiente, guardada antes de anunciarla (corte: _reconcile_sign)
+    st["cert_seq"] = st["seq"] + 1            # la propia línea del certificado cuenta como cubierta
+    return {"at": _now_iso(), "kind": "log_epoch", "sev": "info",
+            "cert": {"ep": new_ep, "seq": st["seq"], "head": st["head"], "next": nxt, "sig": sig}, "fp_key": "log_epoch",
+            "detail": tr("the public seal of the incident log closed an epoch: up to line {seq}", seq=st["seq"])}
+
+
+def _promote_sign(entry_lines: list[dict]) -> None:
+    """Tras escribir un certificado: la llave anunciada pasa a ser la de ahora y la vieja se borra en su sitio."""
+    s = _read_sign()
+    for e in entry_lines:
+        cert = e.get("cert") or {}
+        if s and s[2] is not None and cert.get("next") == public_of(s[2]):
+            _write_sign(int(cert["ep"]), s[2])
+
+
+def public_anchor() -> dict:
+    """Lo que se puede publicar sin riesgo: el id de la cadena y la pública con la que empezó su sello público (la
+    de la línea genesis, o la del primer `log_epoch` de inicio en una cadena de antes de 0.1.2)."""
+    st = _load_state()
+    return {k: st.get(k) for k in ("id", "pk0", "pk0_seq", "pk0_head")} if st.get("pk0") else {}
+
+
 def _load_state() -> dict:
     st = config.read_json(_state_path(), {})
     return st if isinstance(st, dict) and st.get("id") and isinstance(st.get("seq"), int) else {}
@@ -337,8 +450,11 @@ def _genesis(fd: int, size: int, prior: dict, now: float) -> tuple[list[bytes], 
     chain_id = secrets.token_hex(16)
     k = (0, secrets.token_bytes(32))
     _write_key(*k)
-    st = {"v": 1, "id": chain_id, "seq": -1, "head": genesis_prev(chain_id), "ep_at": now}
-    first = {"id": chain_id, "legacy_bytes": off, "legacy_sha256": h.hexdigest()}
+    seed = secrets.token_bytes(32)          # L3-2: el sello público empieza con la cadena
+    _write_sign(0, seed)
+    st = {"v": 1, "id": chain_id, "seq": -1, "head": genesis_prev(chain_id), "ep_at": now, "cert_seq": -1,
+          "pk0": public_of(seed), "pk0_seq": 0, "pk0_head": genesis_prev(chain_id)}
+    first = {"id": chain_id, "legacy_bytes": off, "legacy_sha256": h.hexdigest(), "pk": public_of(seed)}
     out = [b"\n"] if nl else []
     last = parse(_last_line(fd, size) or b"") if size else None
     previous = (last or {}).get(FIELD) if isinstance((last or {}).get(FIELD), dict) else None
@@ -417,11 +533,14 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
             tampers: list[dict] = []
             extra = None
             restarted = False
+            certs: list[dict] = []  # L3-2: certificados de época por escribir antes que nada
             clean = False          # el fichero es exactamente lo que Arx dejó: se puede avanzar la llave y rotar
             if entry is None and (not st or k is None):
                 return {}            # sin cadena todavía: la primera línea la empieza
             if st and k is not None and st.get("rotating"):
                 st = _finish_rotation(st, fst, path)
+            if st and k is not None:
+                _reconcile_sign(fd, size)
             if not st or k is None:
                 lines, st, k, extra = _genesis(fd, size, st, now)
                 out += lines
@@ -456,13 +575,26 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 # sin líneas selladas propias por anotar (04-A1): si se acaban de adoptar, la llave avanzaría desde una
                 # cabeza que el estado del disco aún no tiene, y si el estado no cabe, la siguiente escritura las haría
                 # pasar por ajenas. Las sin sellar no cuentan (no llevan sello; las ata la siguiente sellada)
+                ep_before = k[0]
                 k = _maybe_evolve(st, k, now)
+                if k[0] != ep_before and clean and not tampers:   # L3-2: cerrar la época activa con su certificado
+                    cert = _epoch_cert(st, k[0])
+                    if cert is not None:
+                        certs.append(cert)
+                        if cert["cert"].get("start") and not st.get("pk0"):
+                            st.update(pk0=cert["cert"]["next"], pk0_seq=st["seq"] + 1, pk0_head=st["head"])
             st.setdefault("month", time.strftime("%Y-%m", time.gmtime(now)))
             if (entry is not None and clean and not out and extra is None and not tampers
                     and _rotation_due(st, size, now)):
-                info = _rotate(path, fd, st, k, entry, now)
+                # L3-2: un cierre de época pendiente va delante de la entrada, ya en el fichero nuevo
+                info = _rotate(path, fd, st, k, entry, now, pre=[normalize(c) for c in certs])
                 if info is not None:
+                    if certs:
+                        _promote_sign(certs)
                     return info
+            for c in certs:
+                out.append(_seal(normalize(c), st, k, extra))
+                extra = None
             for t in tampers:
                 out.append(_seal(t, st, k, extra))
                 extra = None
@@ -498,6 +630,8 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                     pass
                 raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends"))
             config._note_written(path)   # el registro vuelve a caber (para «disco lleno», por ruta)
+            if certs:
+                _promote_sign(certs)
             appended.notify()
             return {"seq": st["seq"], "head": st["head"], "ep": k[0], "id": st["id"],
                     "tamper": bool(tampers) or restarted}
@@ -856,7 +990,8 @@ def _file_ident(p: Path) -> dict | None:
     return {"name": p.name, "ino": st.st_ino, "size": st.st_size}
 
 
-def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, now: float) -> dict | None:
+def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, now: float,
+            pre: list | None = None) -> dict | None:
     """Aparta el fichero de ahora y empieza uno nuevo cuya primera línea es `entry`, la siguiente de la cadena, con
     `cont` en el sello. None si no se pudo (se sigue escribiendo en el de ahora, como si no tocara).
 
@@ -872,7 +1007,8 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
     rotated = _next_rotated_name(path, draft, now)
     tmp = path.with_name(f".{path.name}.rot.{os.getpid()}.{secrets.token_hex(4)}")
     cont = {"id": st["id"], "file": rotated.name, "bytes": size, "sha256": _sha_of(fd, size)}
-    line = _seal(entry, draft, k, {"cont": cont})
+    todo = [*(pre or []), entry]   # L3-2: los cierres de época pendientes, delante (el primero lleva `cont`)
+    line = _seal(todo[0], draft, k, {"cont": cont}) + b"".join(_seal(e, draft, k) for e in todo[1:])
     linked = False
     try:
         tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
@@ -1151,7 +1287,7 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
             append(path, _tamper(tr("a set-aside incident log file was changed before the retention removed it: the "
                                     "chain breaks at line {seq} ({files}); the witness copy keeps the original",
                                     seq=rng["broken"], files=", ".join(names)), st0,
-                                 {"files": names, "seq": rng["broken"]}))
+                                 {"files": names, "seq": rng["broken"]}), now)
         except Exception:  # noqa: BLE001 - sin poder sellarlo no se borra nada
             return []
     entry = {"at": _now_iso(), "kind": "log_rotated", "sev": "med" if early else "info", "removed": names,
@@ -1167,13 +1303,15 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
     if early:
         entry["early"] = early
     try:
-        append(path, entry)
+        append(path, entry, now)   # el mismo reloj que la rotación que la provoca (L3-2: sin cierres de época espurios)
     except Exception:  # noqa: BLE001 - sin el registro sellado no se borra nada (se reintenta en la próxima rotación)
         return []
     with config.locked("logchain"):   # la intención, antes de borrar (R-N4)
         st = _load_state()
         if st:
-            st["removing"] = names
+            # se suma a la que quedara de un corte anterior (dos cortes seguidos no convierten el primer borrado en un
+            # «desapareció sin la retención»: lo vio la verificación de 0.1.2 · lim-confianza)
+            st["removing"] = sorted(set(st.get("removing") or []) | set(names))
             _save_quietly(st)
     removed = []
     for p in gone:
@@ -1626,6 +1764,124 @@ def _starts_mid_chain(opened: list[tuple[str, int]]) -> bool:
         return False
     chain = (parse(first) or {}).get(FIELD)
     return isinstance(chain, dict) and isinstance(chain.get("cont"), dict)
+
+
+def verify_public(path: Path, pk0: str | None = None, chain_id: str | None = None) -> dict:
+    """L3-2: comprueba el sello público de todo el registro (apartados y actual) sin ningún secreto. Con `pk0` (la
+    pública que se publicó al empezar la cadena: ancla externa, testigo, lo que apuntaste), lo certificado desde el
+    principio; sin ella, desde el primer certificado que se encuentre (lo de antes lo quitó la retención o la cadena
+    es de antes de 0.1.2). Devuelve {ok, from_seq, certified_to, after, broken, why, pk0, id, restarts}."""
+    files = [*rotated_files(path), Path(path)]
+    pk: str | None = None
+    first_pk: str | None = None
+    prev_seq, prev_head = None, None
+    out = {"ok": True, "from_seq": None, "certified_to": None, "after": 0, "broken": None, "why": None,
+           "pk0": None, "id": chain_id, "restarts": 0}
+
+    def broken(seq, why):
+        out.update(ok=False, broken=seq, why=why)
+        return out
+
+    for f in files:
+        try:
+            it = list(lines_of(f))
+        except OSError:
+            continue
+        for _n, raw in it:
+            body = parse(raw)
+            chain = (body or {}).get(FIELD) if isinstance(body, dict) else None
+            if not isinstance(chain, dict) or "seq" not in chain:
+                continue
+            seq = chain["seq"]
+            if out["id"] is None and chain.get("id"):
+                out["id"] = chain["id"]
+            if chain.get("pk") and pk is None:                     # la línea genesis lleva la primera pública
+                pk = first_pk = chain["pk"]
+                out["from_seq"] = seq
+            cert = body.get("cert") if body.get("kind") == "log_epoch" else None
+            if isinstance(cert, dict):
+                if cert.get("start"):
+                    if pk is not None:   # un tramo nuevo a media cadena: la llave se perdió (o la borraron)
+                        out["restarts"] += 1
+                    pk = cert.get("next")
+                    first_pk = first_pk or pk
+                    out["from_seq"] = out["from_seq"] if out["from_seq"] is not None else seq
+                elif pk is None:
+                    pk = cert.get("next")   # a media cadena: desde aquí (no se puede comprobar el primero)
+                    out["from_seq"] = seq
+                else:
+                    if cert.get("seq") != prev_seq or cert.get("head") != prev_head:
+                        return broken(seq, "certificate does not close the line before it")
+                    try:
+                        ok = ed25519.verify(bytes.fromhex(pk), epoch_statement(
+                            out["id"] or "", cert["seq"], cert["head"], int(cert["ep"]), str(cert["next"])),
+                            bytes.fromhex(str(cert.get("sig") or "")))
+                    except (ValueError, KeyError, TypeError):
+                        ok = False
+                    if not ok:
+                        return broken(seq, "epoch certificate signature does not verify")
+                    pk = cert["next"]
+                out["certified_to"] = seq
+                out["after"] = 0
+            elif out["certified_to"] is not None or pk is not None:
+                out["after"] += 1
+            prev_seq, prev_head = seq, head_of(body)
+    out["pk0"] = first_pk
+    if pk0 and first_pk != pk0:
+        return broken(out["from_seq"], "the log does not start with that public key")
+    return out
+
+
+def cert_skeleton(path: Path | None = None, max_items: int = 4000) -> list[dict]:
+    """L3-2: los certificados de época de todo el registro (con el seq de su línea), los más nuevos si son muchos.
+    Es el esqueleto que se le da a un testigo al emparejar: con la pública inicial verifica que la historia de antes
+    de conocerle es la que se firmó entonces, sin necesitar las líneas."""
+    if path is None:
+        from arx.modules import response
+        path = response._incidents_path()
+    out: list[dict] = []
+    for f in [*rotated_files(path), Path(path)]:
+        try:
+            for _n, raw in lines_of(f):
+                if b'"log_epoch"' not in raw:
+                    continue
+                body = parse(raw)
+                if isinstance(body, dict) and body.get("kind") == "log_epoch" and isinstance(body.get("cert"), dict):
+                    out.append({**body["cert"], "line": (body.get(FIELD) or {}).get("seq")})
+        except OSError:
+            continue
+    return out[-max_items:]
+
+
+def verify_skeleton(certs: list, pk0: str, chain_id: str, truncated: bool = False) -> dict:
+    """{ok, certified_to, from_start, restarts, why}: los certificados encadenados desde `pk0`. Solo si quien los da
+    DECLARA que vienen recortados (`truncated`: más de los que caben) se empieza por el primero sin comprobarlo, y
+    entonces from_start es False: lo de antes queda sin probar, dicho, nunca dado por bueno."""
+    out = {"ok": True, "certified_to": None, "from_start": True, "restarts": 0, "why": None}
+    pk = pk0
+    for i, c in enumerate(certs if isinstance(certs, list) else []):
+        if not isinstance(c, dict):
+            return {**out, "ok": False, "why": "malformed"}
+        if c.get("start"):
+            if i:
+                out["restarts"] += 1
+            pk = c.get("next")
+            continue
+        try:
+            ok = ed25519.verify(bytes.fromhex(str(pk)), epoch_statement(chain_id, int(c["seq"]), str(c["head"]),
+                                                                        int(c["ep"]), str(c["next"])),
+                                bytes.fromhex(str(c.get("sig") or "")))
+        except (ValueError, KeyError, TypeError):
+            ok = False
+        if not ok and i == 0 and truncated:
+            out["from_start"] = False      # recortado: lo de antes no viene; se comprueba de aquí en adelante
+            pk = c.get("next")
+            continue
+        if not ok:
+            return {**out, "ok": False, "why": "epoch certificate signature does not verify", "at": c.get("line")}
+        pk = c["next"]
+        out["certified_to"] = c.get("seq")
+    return out
 
 
 def format_anchor(a: dict) -> str:

@@ -22,7 +22,7 @@ const ATTEST_B64 = /^[A-Za-z0-9+/]{4,11996}={0,2}$/;
 // Topes por prefijo y día (una red no da de alta un enjambre de llaves ni llena D1) y globales por día (vars)
 // 0.1.2 (02-H12, OWASP API4): también los votos, por prefijo y día; un voto exige además un latido previo del jurado
 const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100 };
-const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300 };
+const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300, MAX_ANCHORS_DAY: 5000 };
 const TABLES = {
   nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq",
   reports: "case_id, node, payload, sig, rx_at, asn, country, prefix_h, seq",
@@ -426,6 +426,80 @@ async function stats(env, now) {
   return json(200, body, headers);
 }
 
+// ── POST /network/v1/anchor y GET /network/v1/anchor/<cadena> (0.1.2 · lim-confianza, L3-2) ─────────────────
+// El ancla externa del registro de incidentes de cada Arx, desde el primer minuto. «genesis»: la pública con la que
+// empieza el sello público de una cadena (pk0), la primera vez que llega y nunca más otra (409 si otra pk0 para la
+// misma cadena). «checkpoint»: (seq, cabeza) de esa cadena, solo del nodo que la registró y solo hacia delante. El
+// Worker no firma nada: lo que vale es la hora a la que llegó (rx_at) y que no se puede reescribir desde el servidor.
+const CHAIN = /^[0-9a-f]{32}$/;
+const ANCHOR_CHAINS_PER_DAY = { node: 10, prefix: 40 };
+const ANCHOR_POINT_GAP_S = 600;
+const ANCHOR_POINTS_SHOWN = 500;
+const ANCHOR_POINTS_TTL_S = 400 * DAY;
+
+async function anchor({ env, now, e, a }) {
+  const o = e.obj;
+  if (!CHAIN.test(o.chain || "") || !Number.isSafeInteger(o.seq) || o.seq < 0 || !HEX64.test(o.head || "") ||
+      !["genesis", "checkpoint"].includes(o.kind)) throw bad("payload");
+  if (o.kind === "genesis") {
+    if (!HEX64.test(o.pk || "")) throw bad("payload");
+    const cur = await env.DB.prepare("SELECT node, pk0, seq0, head0, rx_at FROM anchor_chains WHERE chain = ?1")
+      .bind(o.chain).first();
+    if (cur) {
+      if (cur.pk0 === o.pk && cur.node === e.node && cur.seq0 === o.seq && cur.head0 === o.head) {
+        return json(200, { ok: true, dup: true, rx_at: cur.rx_at });
+      }
+      throw new HttpError(409, { error: "conflict" });   // primero que escribe, gana
+    }
+    const r = await env.DB.prepare(
+      "INSERT INTO anchor_chains (chain, node, pk0, seq0, head0, rx_at, prefix_h) " +
+      "SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE " +
+      `(SELECT COUNT(*) FROM anchor_chains WHERE node = ?2 AND rx_at > ?6 - ${DAY}) < ${ANCHOR_CHAINS_PER_DAY.node} ` +
+      `AND (SELECT COUNT(*) FROM anchor_chains WHERE prefix_h IS ?7 AND rx_at > ?6 - ${DAY}) < ` +
+      `${ANCHOR_CHAINS_PER_DAY.prefix} ` +
+      `AND (SELECT COUNT(*) FROM anchor_chains WHERE rx_at > ?6 - ${DAY}) < ?8 ON CONFLICT(chain) DO NOTHING`,
+    ).bind(o.chain, e.node, o.pk, o.seq, o.head, now, a.prefix_h, globalCap(env, "MAX_ANCHORS_DAY")).run();
+    if (!r.meta.changes) {
+      const again = await env.DB.prepare("SELECT 1 AS x FROM anchor_chains WHERE chain = ?1").bind(o.chain).first();
+      throw again ? new HttpError(409, { error: "conflict" }) : quota("anchor");
+    }
+    return json(200, { ok: true, rx_at: now });
+  }
+  const owner = await env.DB.prepare("SELECT node, seq0 FROM anchor_chains WHERE chain = ?1").bind(o.chain).first();
+  if (!owner) throw new HttpError(404, { error: "chain" });
+  if (owner.node !== e.node) throw new HttpError(403, { error: "forbidden" });
+  const last = await env.DB.prepare("SELECT seq, rx_at FROM anchor_points WHERE chain = ?1 ORDER BY seq DESC LIMIT 1")
+    .bind(o.chain).first();
+  if (o.seq < owner.seq0 || (last && o.seq <= last.seq)) throw new HttpError(409, { error: "stale" });
+  if (last && now - last.rx_at < ANCHOR_POINT_GAP_S) throw new HttpError(429, { error: "too soon" });
+  const r = await env.DB.prepare(
+    "INSERT INTO anchor_points (chain, seq, head, rx_at) SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS " +
+    "(SELECT 1 FROM anchor_points WHERE chain = ?1 AND seq >= ?2) ON CONFLICT(chain, seq) DO NOTHING",
+  ).bind(o.chain, o.seq, o.head, now).run();
+  if (!r.meta.changes) throw new HttpError(409, { error: "stale" });
+  return json(200, { ok: true, rx_at: now });
+}
+
+const ANCHOR_GET = /^\/network\/v1\/anchor\/([0-9a-f]{32})$/;
+const ANCHOR_NODE = /^\/network\/v1\/anchor\/node\/([0-9a-f]{64})$/;
+
+async function anchorGet(env, chain) {
+  const c = await env.DB.prepare("SELECT chain, node, pk0, seq0, head0, rx_at FROM anchor_chains WHERE chain = ?1")
+    .bind(chain).first();
+  if (!c) return json(404, { error: "not found" });
+  const pts = await env.DB.prepare(
+    `SELECT seq, head, rx_at FROM anchor_points WHERE chain = ?1 ORDER BY seq DESC LIMIT ${ANCHOR_POINTS_SHOWN}`,
+  ).bind(chain).all();
+  return json(200, { ...c, points: (pts.results || []).reverse() }, { "cache-control": "public, max-age=60" });
+}
+
+async function anchorNode(env, node) {
+  const rows = await env.DB.prepare(
+    "SELECT chain, pk0, seq0, head0, rx_at FROM anchor_chains WHERE node = ?1 ORDER BY rx_at LIMIT 200",
+  ).bind(node).all();
+  return json(200, { node, chains: rows.results || [] }, { "cache-control": "public, max-age=60" });
+}
+
 // ── cron diario ──────────────────────────────────────────────────────────────
 export async function purge(env, now) {
   const floors = Object.keys(TABLES).map((t) => env.DB.prepare(
@@ -437,6 +511,8 @@ export async function purge(env, now) {
     env.DB.prepare("DELETE FROM reports WHERE rx_at < ?1").bind(now - 30 * DAY),
     env.DB.prepare("DELETE FROM votes WHERE rx_at < ?1").bind(now - 30 * DAY),
     env.DB.prepare("DELETE FROM nodes WHERE rx_at < ?1").bind(now - 90 * DAY),
+    // L3-2: los puntos de control viejos se van; las cadenas (su pk0 y su hora) se quedan siempre
+    env.DB.prepare("DELETE FROM anchor_points WHERE rx_at < ?1").bind(now - ANCHOR_POINTS_TTL_S),
     // solo páginas (un índice viejo no se borra nunca); GLOB distingue mayúsculas y no tiene comodines en «-» ni «_»
     env.DB.prepare("DELETE FROM published WHERE at < ?1 AND (name GLOB 'network-panels-[1-9]*.json' " +
       "OR name GLOB 'network-pool-[1-9]*.json')").bind(now - PAGE_TTL_S),
@@ -452,6 +528,7 @@ const ROUTES = {
   "/network/v1/vote": { ctx: "arx-vote-v1", fn: vote, signer: "juror" },
   "/network/v1/export": { ctx: "arx-req-v1", fn: exportRows, req: true, nas: true },
   "/network/v1/publish": { ctx: "arx-publish-v1", fn: publish, max: MAX_PUBLISH_BODY, nas: true },
+  "/network/v1/anchor": { ctx: "arx-anchor-v1", fn: anchor },
 };
 const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 
@@ -460,6 +537,12 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
   try {
     if (path === "/reports" || path.startsWith("/reports/")) return json(410, { error: "gone: update Arx" });
     if (path === "/network/v1/stats" && request.method === "GET") return await stats(env, now);
+    if (request.method === "GET") {
+      const an = ANCHOR_GET.exec(path);
+      if (an) return await anchorGet(env, an[1]);
+      const nn = ANCHOR_NODE.exec(path);
+      if (nn) return await anchorNode(env, nn[1]);
+    }
     const pub = VACCINES.exec(path);
     if (pub && request.method === "GET" && isPublished(pub[1])) return await served(env, pub[1], now);
     const route = ROUTES[path];

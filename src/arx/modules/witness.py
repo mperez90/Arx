@@ -758,6 +758,13 @@ def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
     pub = public_hex(sec)
     body = {"code": str(code).strip(), "pub": pub, "host": socket.gethostname()[:128], "version": __version__,
             "anchor": logchain.anchor(), "interval": settings()["interval_s"], "boot_id": _boot_id()}
+    # 0.1.2 · lim-confianza (L3-2): la pública con la que empezó el sello público y los certificados de época: con
+    # ellos el testigo comprueba que lo anterior a emparejarse es lo que se firmó entonces
+    pub_anchor = logchain.public_anchor()
+    if pub_anchor:
+        body["public"] = pub_anchor
+        certs = logchain.cert_skeleton(max_items=3001)
+        body["certs"], body["certs_truncated"] = certs[-3000:], len(certs) > 3000
     # prueba de que tenemos la llave privada: con solo la pública de otro servidor no se suplanta su registro
     body["proof"] = ed25519.sign(sec, pair_message(body["code"], pub)).hex()
     try:
