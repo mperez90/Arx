@@ -642,12 +642,17 @@ export async function purge(env, now) {
     env.DB.prepare("DELETE FROM reports WHERE rx_at < ?1").bind(now - 30 * DAY),
     env.DB.prepare("DELETE FROM votes WHERE rx_at < ?1").bind(now - 30 * DAY),
     env.DB.prepare("DELETE FROM nodes WHERE rx_at < ?1").bind(now - 90 * DAY),
-    // L3-2: los puntos de control viejos se van; las cadenas (su pk0 y su hora) se quedan siempre
-    env.DB.prepare("DELETE FROM anchor_points WHERE rx_at < ?1").bind(now - ANCHOR_POINTS_TTL_S),
     // solo páginas (un índice viejo no se borra nunca); GLOB distingue mayúsculas y no tiene comodines en «-» ni «_»
     env.DB.prepare("DELETE FROM published WHERE at < ?1 AND (name GLOB 'network-panels-[1-9]*.json' " +
       "OR name GLOB 'network-pool-[1-9]*.json')").bind(now - PAGE_TTL_S),
   ]);
+  try {
+    // L3-2: los puntos de control viejos se van (las cadenas, su pk0 y su hora, se quedan siempre). En su lote: sin la
+    // migración 0003 la tabla no existe, y eso no rompe la purga de lo demás
+    await env.DB.batch([env.DB.prepare("DELETE FROM anchor_points WHERE rx_at < ?1").bind(now - ANCHOR_POINTS_TTL_S)]);
+  } catch (_e) {
+    // sin la migración 0003 todavía: nada que purgar
+  }
   await purgeCanaries(env, now, PAGE_TTL_S); // 0.1.2 · canarios: en su lote (sin la migración 0003, no rompe esta)
 }
 
