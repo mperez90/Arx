@@ -355,6 +355,95 @@ except b.BpfError as e:
         finally:
             os.unlink(suid)
 
+    def test_setuid_programs_run_during_the_load_are_not_forged(self):
+        """Revisión de L1 (#1): set-uid lanzados mientras cargan el linaje y la cobertura (el hueco entre el fork y los
+        rastreadores) no quedan con una identidad legítima no root: credforge no se arma hasta tener sus rastreadores."""
+        suid = "/usr/local/bin/arx-limk-winsuid"
+        out = tempfile.mkdtemp(dir="/var/tmp")
+        os.chmod(out, 0o777)
+        shutil.copy(sys.executable, suid)
+        os.chmod(suid, 0o4755)
+        child = os.path.join(out, "child.py")
+        with open(child, "w") as f:
+            f.write("import os, time\ntime.sleep(4)\ntry:\n    open('/etc/hostname').read(); r = 'ok'\n"
+                    "except OSError as e:\n    r = 'err%d' % e.errno\n"
+                    f"open('{out}/r%d' % os.getpid(), 'w').write(r)\n")
+        os.chmod(child, 0o644)
+        self.as_admin(True)   # cargar programas que leen el núcleo: la sesión de la prueba administra (memdev)
+        try:
+            loop = subprocess.Popen(["su", USER, "-s", "/bin/sh", "-c",
+                                     f"for i in $(seq 1 150); do {suid} {child} & sleep 0.01; done; wait"])
+            time.sleep(0.3)
+            lin = self.ks.Lineage()
+            kc = self.kguard.KernelCover(lineage=lin)
+            kc.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.SHIELD_HOOKS)
+            loop.wait(120)
+            time.sleep(5)
+            res = [open(os.path.join(out, f)).read() for f in os.listdir(out) if f.startswith("r")]
+            forged = [e for e in kc.drain() if e["hook"] == "credforge"]
+            kc.close()
+            lin.close()
+            self.assertTrue(res and set(res) == {"ok"}, res)
+            self.assertEqual(forged, [])
+        finally:
+            os.unlink(suid)
+            shutil.rmtree(out, True)
+
+    def test_without_its_trackers_credforge_is_not_armed(self):
+        """Revisión de L1 (#2): si el seguimiento del exec no carga, credforge no se arma (y lo dice): un set-uid
+        legítimo (passwd -S) no se niega."""
+        from unittest import mock
+        self.as_admin(True)   # cargar programas que leen el núcleo: la sesión de la prueba administra (memdev)
+        lin = self.ks.Lineage()
+        with mock.patch.object(self.ks, "track_exec_program", lambda off, fds: b"\xff" + b"\0" * 7):
+            kc = self.kguard.KernelCover(lineage=lin)
+        try:
+            kc.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.SHIELD_HOOKS)
+            self.assertNotIn("trk_exec", kc.loaded)
+            self.assertIn("trk_exec", kc.why.get("credforge", ""))
+            self.assertEqual(lin.load_ns, 0)
+            self.assertEqual(sh(f"su {USER} -s /bin/sh -c 'passwd -S {USER}'")[0], 0)
+            time.sleep(0.2)
+            self.assertEqual([e for e in kc.drain() if e["hook"] == "credforge"], [])
+        finally:
+            kc.close()
+            lin.close()
+
+    def test_memopen_loads_without_the_lineage(self):
+        """Revisión de L1 (#5): sin linaje, memopen carga sin credforge (antes: «unreachable insn»)."""
+        self.as_admin(True)
+        kc = self.kguard.KernelCover(hooks=["memopen"])
+        try:
+            self.assertIn("memopen", kc.loaded, kc.why)
+        finally:
+            kc.close()
+
+    def test_memory_of_a_victim_launched_from_a_parent_with_a_longer_name(self):
+        """Revisión de L1 (punto 6): en 5.14 el nombre del proceso no se rellena de ceros tras el exec; una víctima
+        lanzada desde un padre de nombre más largo dejaba restos tras el NUL y su clave no casaba."""
+        d = tempfile.mkdtemp(prefix="arx-limk-long-")
+        self.addCleanup(shutil.rmtree, d, True)
+        vault = os.path.join(d, "vault")
+        parent = os.path.join(d, "averylongparent")
+        shutil.copy(sys.executable, vault)
+        shutil.copy(sys.executable, parent)
+        code = "import time; time.sleep(60)"
+        p = subprocess.Popen([parent, "-c", f"import os; os.execv({vault!r}, [{vault!r}, '-c', {code!r}])"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        time.sleep(0.5)
+        with open(f"/proc/{p.pid}/comm") as f:
+            self.assertEqual(f.read().strip(), "vault")
+        self.as_admin(False)
+        self.kc.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.SHIELD_HOOKS + self.kguard.STRICT_HOOKS)
+        try:
+            rc, out = sh(f"{sys.executable} -c \"open('/proc/{p.pid}/mem','rb')\"")
+            self.assertNotEqual(rc, 0, out)
+            ev = [e for e in self.events() if e["hook"] == "ptrace"]
+            self.assertTrue(ev and ev[0]["denied"] and ev[0]["comm2"] == "vault", ev)
+        finally:
+            self.kc.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.SHIELD_HOOKS)
+
     # ── L1-5 ─────────────────────────────────────────────────────────────────
     def test_agent_with_any_path_is_recognised(self):
         d = tempfile.mkdtemp(dir=self.tmp)

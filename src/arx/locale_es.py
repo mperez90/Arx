@@ -8310,4 +8310,6 @@ ES = {
         "el núcleo lo paró antes de que ejecutara nada con ello",
     "without the task_fix_setgroups hook on this kernel: watched at commit_creds, it stops the process before it uses the group instead of refusing it":
         "sin el gancho task_fix_setgroups en este núcleo: se mira en commit_creds y, en vez de negarlo, para el proceso antes de que use el grupo",
+    "not armed: its trackers did not load ({missing})":
+        "sin armar: no cargaron sus rastreadores ({missing})",
 }

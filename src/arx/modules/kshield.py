@@ -366,6 +366,10 @@ def _credforge(off: dict, fds: dict, ok: str, tag: str) -> list:
     if "credexp" not in fds or "shield_state" not in fds:
         return [("ja", ok)]
     return [
+        # revisión de L1 (#1, #2): solo armado. Lo arma KernelCover cuando el seguimiento del exec y el de setuid ya están
+        # enganchados (shield_state[0] = el instante de armar); antes, ni veredicto ni siembra
+        b.st_w(10, CV, 0), b.ld_map_fd(1, fds["shield_state"]), b.mov_reg(2, 10), b.add_imm(2, CV),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, ok), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, ok),
         b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, ok), b.mov_reg(7, 0),
         b.ldx_dw(8, 7, off["real_cred"]), ("jeq_imm", 8, 0, ok),
         *_rootish(8, off, f"{tag}_root"), ("ja", ok),
@@ -460,15 +464,13 @@ def filter_mmapx(off: dict, fds: dict, sleepable: bool = False) -> list:
 
 def filter_memopen(off: dict, fds: dict, sleepable: bool = False) -> list:
     arg = off["arg"]["memopen"]
-    lp = off.get("lockdown") or {}
-    _ = lp
     return [
         *_zero_out(), *_kind(KIND["credforge"]), b.st_dw(10, P, 0),
         b.ldx_dw(7, 6, 8 * arg["file"]), ("jeq_imm", 7, 0, "allow"),
-        # credforge primero (sale enseguida si la cred no tiene ningún uid 0)
-        *_credforge(off, fds, "mo_files", "mo"),
-        *_policy(fds, F_CREDFORGE, C_ALL, "mc"),
-        ("ja", "mo_end"),
+        # credforge primero (sale enseguida si la cred no tiene ningún uid 0); sin linaje no hay credforge (revisión de L1,
+        # #5: antes quedaba código inalcanzable y memopen no cargaba)
+        *([*_credforge(off, fds, "mo_files", "mo"), *_policy(fds, F_CREDFORGE, C_ALL, "mc"), ("ja", "mo_end")]
+          if "credexp" in fds and "shield_state" in fds else []),
         "mo_files",
         b.ldx_dw(7, 6, 8 * arg["file"]), ("jeq_imm", 7, 0, "allow"),
         b.ldx_dw(8, 7, off["f_inode"]), ("jeq_imm", 8, 0, "allow"),
@@ -719,9 +721,15 @@ def fork_program(off: dict, fds: dict) -> bytes:
            *_pr(L_CPID, 4, 8, off["task_pid"]), *_pr(L_CTGID, 4, 8, off["tgid"]),
            *_pr(L_PPID, 4, 7, off["task_pid"]), *_pr(L_PTGID, 4, 7, off["tgid"])]
     if "credexp" in fds:
-        out += [b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, L_PPID), b.call(b.HELPER_MAP_LOOKUP),
+        out += [b.st_w(10, L_TMP, 0), b.ld_map_fd(1, fds["shield_state"]), b.mov_reg(2, 10), b.add_imm(2, L_TMP),
+                b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "f_marks"), b.ldx_dw(1, 0, 0),
+                ("jeq_imm", 1, 0, "f_marks"),                                # sin armar: ni entradas (revisión, #1)
+                b.stx_dw(10, 1, L_BIRTH),                                    # [L_BIRTH] = el instante de armar
+                b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, L_PPID), b.call(b.HELPER_MAP_LOOKUP),
                 ("jeq_imm", 0, 0, "f_tofu"), b.ldx_dw(1, 0, 0), b.stx_dw(10, 1, L_CRED), ("ja", "f_child"),
-                "f_tofu",                                                    # el padre no tenía: lo que tiene ahora
+                "f_tofu",                                                    # el padre no tenía: lo que tiene ahora,
+                b.st_dw(10, L_TMP, 0), *_pr(L_TMP, 8, 7, off["start_boottime"]),   # solo si nació antes de armar (#12)
+                b.ldx_dw(1, 10, L_TMP), b.ldx_dw(2, 10, L_BIRTH), ("jgt_reg", 1, 2, "f_marks"),
                 b.st_dw(10, L_PTR, 0), *_pr(L_PTR, 8, 7, off["real_cred"]), ("jne_imm", 0, 0, "f_marks"),
                 *_cred_val(L_PTR, off, "fc"),
                 b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, L_PPID), b.mov_reg(3, 10),
@@ -770,7 +778,20 @@ def exec_program(off: dict, fds: dict) -> bytes:
     proceso que lanza el núcleo (release_agent, core_pattern), que no hereda nada y ve ctrescape. Se apunta (mapa
     `escapes`, con su contador y el nivel): eso no espera al barrido."""
     st = fds["lineage_state"]
-    out = [b.mov_reg(6, 1), b.call(HELPER_CURRENT_TASK), b.mov_reg(7, 0),
+    move = []
+    if "credexp" in fds:
+        # revisión de L1 (#14): exec desde un hilo que no lidera: de_thread le da el pid del líder (old_pid = el suyo de
+        # antes). Su identidad legítima pasa a la entrada de su pid nuevo y la vieja se quita (no queda huérfana)
+        move = [b.ldx_dw(2, 6, 8), _lsh(2, 32), b.rsh_imm(2, 32), b.stx_w(10, 2, L_PPID),
+                b.call(b.HELPER_PID_TGID), _lsh(0, 32), b.rsh_imm(0, 32), b.stx_w(10, 0, L_CPID),
+                b.ldx_w(1, 10, L_PPID), b.ldx_w(2, 10, L_CPID), ("jeq_reg", 1, 2, "x_moved"),
+                b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, L_PPID), b.call(b.HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, "x_moved"), b.ldx_dw(1, 0, 0), b.stx_dw(10, 1, L_CRED),
+                b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, L_CPID), b.mov_reg(3, 10),
+                b.add_imm(3, L_CRED), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+                b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, L_PPID), b.call(3),
+                "x_moved"]
+    out = [b.mov_reg(6, 1), *move, b.call(HELPER_CURRENT_TASK), b.mov_reg(7, 0),
            b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, L_CTGID),
            # nivel del espacio de pids: task->thread_pid->level
            b.st_dw(10, L_PTR, 0), *_pr(L_PTR, 8, 7, off["thread_pid"]), b.ldx_dw(4, 10, L_PTR),
@@ -890,9 +911,9 @@ class Lineage:
                     self.why[name] = str(e)[:300]
             if not self.loaded.get("fork"):
                 raise b.BpfError(0, tr("the lineage could not load: {why}", why=self.why.get("fork", "?")[:200]))
-            # el instante de la carga, DESPUÉS de enganchar el fork: todo lo que nazca después pasa por él
-            self.load_ns = boottime_ns()
-            b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", self.load_ns))
+            # revisión de L1 (#1): ya no se arma aquí. Lo arma KernelCover (arm) cuando el seguimiento del exec y el de
+            # setuid están enganchados; hasta entonces el fork no crea identidades ni credforge juzga nada
+            self.load_ns = 0
         except BaseException:
             self.close()
             raise
@@ -905,6 +926,24 @@ class Lineage:
         fd = b._sys(b.BPF_MAP_CREATE, bytes(a))
         self.fds.append(fd)
         return fd
+
+    def arm(self) -> int:
+        """credforge en marcha desde YA (después de enganchar todos sus rastreadores): lo que nazca después pasa por el
+        fork; lo de antes se siembra la primera vez que se vea. Devuelve el instante (CLOCK_BOOTTIME, ns)."""
+        self.load_ns = boottime_ns()
+        b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", self.load_ns))
+        return self.load_ns
+
+    def disarm(self) -> None:
+        """Sin rastreadores (la cobertura del núcleo se cierra o se recarga): credforge se apaga y las identidades se
+        borran. Lo que cambie de cuenta mientras tanto no queda con una identidad vieja; al volver a armar, TOFU."""
+        self.load_ns = 0
+        try:
+            b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", 0))
+            for k in list(b.map_items(self.credexp_fd, 4, 8, limit=CREDEXP_MAX_CAP))[:CREDEXP_MAX_CAP]:
+                b.map_delete(self.credexp_fd, k)
+        except (b.BpfError, OSError):
+            pass
 
     def fds_dict(self) -> dict:
         return {"credexp": self.credexp_fd, "holds": self.holds_fd, "ctrs": self.ctrs_fd,

@@ -1074,6 +1074,7 @@ class KernelCover:
                 except b.BpfError as e:
                     self.why[hook] = str(e)[:300]
             self._load_trackers(fds)
+            self._arm_credforge()
             if not self.loaded:
                 raise b.BpfError(0, tr("no kernel-cover program could load: {why}",
                                        why="; ".join(f"{k}: {v[:80]}" for k, v in self.why.items()) or "?"))
@@ -1172,6 +1173,24 @@ class KernelCover:
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
 
+    def _arm_credforge(self) -> None:
+        """Revisión de L1 (#1, #2): credforge solo se arma con todo lo que lleva la identidad legítima enganchado: el
+        programa que la comprueba (credexec), el seguimiento del exec (trk_exec) y el de setuid (en el programa de
+        setuid de kguard o el suelto). Si falta algo, no se arma y se dice qué."""
+        lin = self.lineage
+        if lin is None or "credexec" not in self.loaded:
+            return
+        missing = [n for n, ok in (("trk_exec", "trk_exec" in self.loaded),
+                                   ("setuid", "setuid" in self.loaded or "trk_setuid" in self.loaded)) if not ok]
+        if missing:
+            self.why["credforge"] = tr("not armed: its trackers did not load ({missing})", missing=", ".join(missing))
+            return
+        try:
+            lin.arm()
+            self.armed = True
+        except (b.BpfError, OSError) as e:
+            self.why["credforge"] = str(e)[:200]
+
     def set_shield_flags(self, strict_services: bool, devmem_services: bool) -> None:
         """Lo que kshield niega además a los servicios: con --enforce y la base madura, BPF que lee el núcleo y el swap
         a lo no aprendido; sin CONFIG_STRICT_DEVMEM, /dev/mem."""
@@ -1242,6 +1261,9 @@ class KernelCover:
         return out
 
     def close(self) -> None:
+        if getattr(self, "armed", False) and self.lineage is not None:
+            self.lineage.disarm()   # sin sus rastreadores, credforge no puede seguir juzgando (revisión de L1, #1)
+            self.armed = False
         for fd in reversed(self.fds):
             try:
                 os.close(fd)
