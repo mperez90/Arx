@@ -1578,6 +1578,20 @@ resumen:
 | «/var/log/… se borró / se vació (sin rotación)» (alto) | Avisó | Alguien está borrando huellas: guarda la evidencia (`arx forensics`) antes que nada |
 | «Se borró el diario del sistema …» o «se borraron de golpe N de M ficheros archivados del diario …» (alto) | Avisó. La rotación de journald y su poda de los más viejos, no | Lo mismo: primero guarda la evidencia |
 | «journald ya no guarda los registros en disco (Storage=none)» (alto) | Avisó: un reinicio borraría el diario | Vuelve a poner `Storage=` (o quita el drop-in que lo cambió); si fuiste tú, `sudo arx accept <id>` |
+| «… pasó de la cuenta X a root sin ninguna razón del sistema» (crítico) (desde 0.1.2) | Congeló ese proceso en el instante en que el núcleo avisó del cambio (menos de un milisegundo), lo que lanzó y su scope, también sin `--enforce`; la historia de la cuenta lo cuenta como de X (no pasa a ser «de root»), así que con una señal más X queda contenida | Un exploit local: trata el servidor como comprometido (`arx explain <id>`). `sudo arx undo <id>` lo suelta |
+| «… pidió hacerse root con setuid()…» o «… tomó el grupo shadow/disk/docker…» (crítico) (desde 0.1.2) | El núcleo lo negó (a un servicio o a una sesión que no administra) y Arx paró el proceso. Un programa cuya capacidad de fichero se aprendió en la base (el `selinux_child` de SSSD) pasa y solo se apunta | Un programa con una capacidad que no debería tener (`getcap -r /`): quítasela con `setcap -r` |
+| «… lanzó sudo con --chroot (-R) sin administrar» (crítico) (desde 0.1.2) | Congeló ese sudo y lo que lanzó | El exploit de CVE-2025-32463: actualiza sudo a 1.9.17p1 o posterior |
+| «… dio root a una cuenta y es un programa set-uid que no instaló ningún paquete …» (alto) (desde 0.1.2) | Avisó, sin parar nada: un set-uid de root fuera de las carpetas del sistema (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) que solo root puede cambiar pasa y se comprueba contra su paquete | Si es tuyo: `sudo arx accept <id>`. Si no lo instalaste, alguien con root plantó una puerta trasera |
+| «… abrió la memoria de sshd/sudo/ssh-agent…» o «… se enganchó a …» (crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; alto desde un servicio de paquete o una sesión que no administra; informativo desde la sesión de un administrador; medio desde una cuenta aún sin comprobar) (desde 0.1.2) | Crítico: suspendió al lector (o lo terminó, si dejó parada a su víctima: sshd sigue atendiendo). Alto (un EDR, KernelCare, CRIU): solo aviso. El núcleo solo lo niega con `kernel.strict: true` | Alguien robando contraseñas o llaves de la memoria: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
+| «… se conectó al agente de SSH de …» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; informativo desde la sesión de un administrador) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde /tmp o /dev/shm. Con `kernel.strict: true` el núcleo lo niega a una sesión que no administra | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
+| «… abrió para escribir un disco montado», «… cambió las particiones de un disco montado con BLKPG» o «… abrió para escribir el dispositivo de paso directo de un disco montado» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; bajo para las herramientas de discos y las transacciones de paquetes) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal. Con `kernel.strict: true` el núcleo lo niega antes del primer byte a una sesión que no administra | Un borrador: guarda la evidencia y reconstruye. grub-install desde una actualización o un administrador ampliando un disco: nada parado |
+| «… borró N ficheros en M directorios en 20 s escribiendo poco o nada» o «… machacó ficheros del sistema con datos al azar o ceros, o los vació» (crítico; alto desde root o un servicio; medio desde una cuenta aún sin comprobar; informativo desde la sesión de un administrador) (desde 0.1.2) | Crítico: lo congeló, con lo que lanzó y su scope, también sin `--enforce`. Eso es una sesión que no administra, o root o un servicio cuando algo más lo respalda: un cebo tocado, un programa desde /tmp, /dev/shm o que cualquiera puede cambiar, o ficheros del sistema destruidos a la vez (un programa de ningún paquete solo cuenta en la sesión de una cuenta normal: restic o rclone lanzados por root, no). Root o un servicio solos (rsnapshot, `doveadm expunge`, la purga de Puppet): solo aviso. Se cuenta por proceso y también por sesión, persona y cuenta (`xargs -n39 rm` no se escapa). Borrar tu propio proyecto con `rm -rf` no cuenta, ni las carpetas compartidas (Samba, NFS, escribibles por el grupo), ni los objetos de git bajo /etc (etckeeper), las llaves de LUKS o las credenciales de systemd | Un borrador: recupera de la copia. Una herramienta de copias podando su repositorio: `sudo arx accept <id>` (acepta ese programa en esa carpeta, nunca `rm` o `find` en general) |
+| «… paró o desactivó N servicios en un minuto» (alto) (desde 0.1.2) | Avisó, con el script que lo hizo (un patrón como `'*.service'` cuenta lo que alcanza; `isolate rescue.target` o `emergency` cuentan como pararlo todo; pasar por `service`, `xargs` o `bash -c` no lo excusa) | Si no fuiste tú: así se prepara el malware para borrar o cifrar |
+| «… puso a mano las fechas de … (touch -r/-d)» (medio), o «sus fechas son falsas» añadido a otra alerta (un nivel más, como mucho alto) cuando se vio touch sobre ese mismo fichero (desde 0.1.2) | Avisó. Un fichero nuevo que solo está modificado antes de crearse (copiado con `tar`, `rsync -a`, `cp -p`) lleva una línea de texto, nada más | Un fichero plantado escondiéndose entre sus vecinos: mira qué más hizo esa cuenta |
+| «hay algo montado sobre /proc/N» (crítico) o «/proc esconde ahora los procesos de las demás cuentas» (alto) (desde 0.1.2) | Avisó | Guarda la evidencia y desmóntalo (`umount`): alguien con root está escondiendo un proceso |
+| «un programa BPF … desde una sesión de X, que no administra» (crítico si se negó) (desde 0.1.2) | El núcleo lo negó; lo que llama el programa se mira al momento | Un rootkit eBPF instalándose: trata el servidor como comprometido |
+| «… ya no es lo que instaló su paquete» (crítico) (desde 0.1.2) | Avisó (comprueba cada hora ~50 programas y bibliotecas críticos contra su paquete) | Reinstala ese paquete desde tu distribución y trata el servidor como comprometido |
+| «… usa io_uring y no es de un paquete» (medio) (desde 0.1.2) | Avisó | Si es tuyo (una base de datos, un agente): `sudo arx accept <id>` |
 | «… pidió al servicio de metadatos de la nube (169.254.169.254) las credenciales de nube de la máquina» (alto; solo datos de la instancia, o un administrador: medio) | Lo apuntó como un paso de robo de credenciales en la historia de esa cuenta; con un webshell o una reverse shell en la misma historia, la cuenta se contiene. Desde una unidad de servicio o cualquier otro principal de una cuenta de sistema (un SDK, un cron de WP-CLI) es un paso débil que necesita otro grave; desde una sesión nunca se aprende en silencio. Lo que lo usó mientras la base maduraba (agentes del proveedor, servicios, imágenes) es lo normal, aprendido por quién y qué: leer el id de la instancia no autoriza a pedir credenciales | Si no es tuyo: rota las credenciales de ese rol y busca cómo entró. Si es tuyo: `sudo arx accept <id>` |
 | «Esta instancia contesta a peticiones de metadatos sin token de sesión (IMDSv1)» (medio) | Nada: es un ajuste de la instancia en la nube. Solo se dice si contesta AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack o Linode contestan sin token por diseño | Exige IMDSv2 con la orden `aws ec2 modify-instance-metadata-options` del aviso |
 | «… conecta con IP:puerto cada N s más o menos» (medio; alto si nadie resolvió esa IP por DNS, tiene mala reputación o las llamadas rotan entre varias IP a pelo) | Nada por sí solo: llamar a casa con regularidad es un paso de mando y control en la historia de esa cuenta. El DNS de un contenedor no se ve (sale por FORWARD), así que sus latidos nunca son «una IP a pelo» (medio) ni rotan; las direcciones de CDN tampoco rotan. Un latido a una IP a pelo nunca se aprende en silencio, ni aprendiendo. Si el servidor participa en la red de Arx, un latido a una IP a pelo puede volverse un informe que corroboren otros hosts (nunca de un contenedor ni hacia una CDN). No se ve: un jitter del 70-90 %, un latido que además rota de puerto o de nombres DNS, ni una sola conexión persistente | Un agente tuyo: `sudo arx accept <id>` (acepta esa cuenta, ese destino, por su dominio si lo tiene, y ese puerto; no cualquier destino por ese puerto). Si no, busca el proceso (`arx explain <id>`) |
@@ -2234,6 +2248,71 @@ ninguno se deshace sin reiniciar:
   `systemd-modules-load`.
 - **El LSM bpf (`bpf` en la lista `lsm=` del núcleo):** lo que permite a Arx frenar en el núcleo lo que paró por
   ransomware y que no se le pueda matar sin tu cuenta. Debian 13 y Rocky 9 lo traen activo; Ubuntu no.
+
+### 10.6 La cobertura del núcleo: escaladas, memoria, borradores (desde 0.1.2)
+
+Arx ya escuchaba el conector de procesos del núcleo por cada programa que arranca; ahora escucha además cada cambio de
+cuenta (`setuid`, un programa set-uid, o el fallo del núcleo que usa un exploit) y sabe **por qué** cada proceso es
+root: un programa set-uid de un paquete (sudo, su, pkexec, passwd…) o uno aprendido en la base, un padre que era root,
+un servicio que vuelve al root que ya tenía, o que arrancó antes que Arx. Un paso a root sin ninguna de esas razones
+es un exploit local: el proceso se para en menos de un milisegundo y se congela con lo que lanzó, y la historia de la
+intrusión lo sigue contando como la cuenta de la que vino. Un proceso root en la sesión de quien no administra del que
+el núcleo nunca avisó (credenciales escritas en memoria) se encuentra cada minuto. Un set-uid de root fuera de las
+carpetas del sistema (Oracle, SAP, PBS en /opt) que solo root puede cambiar también es una razón, y se comprueba
+después contra su paquete: si no lo instaló ninguno, llega un aviso alto y no se para nada.
+
+**Qué niega el núcleo y qué solo apunta.** Con el LSM bpf (sección 10.5) y `kernel.guard: enforce` (lo de fábrica):
+
+| | Sesión de quien no administra | Servicio (sin sesión de inicio) | Sesión de un administrador |
+|---|---|---|---|
+| Hacerse root con una capacidad abusada (`setuid`) | **Se niega** y se para | **Se niega** y se para | Se apunta (informativo) |
+| Tomar un grupo sensible (0, disk, docker, shadow, sudo, wheel, adm) con `setgid`/`setgroups`, desde el espacio de nombres de usuario del host | **Se niega** y se para | Se apunta | Se apunta (informativo) |
+| Cargar un programa BPF (modguard) | **Se niega** | Se apunta | Se apunta |
+| Abrir la memoria de sshd, sudo o un agente de claves | Se apunta (alto) | Se apunta (alto si su programa es de un paquete; crítico, y se suspende al lector, si no) | Se apunta (informativo) |
+| Escribir un disco montado, BLKPG, su dispositivo de paso directo | Se apunta (alto) | Se apunta; se para solo desde un sitio temporal o un programa de ningún paquete | Se apunta (informativo) |
+| Conectarse al agente de SSH de otra persona | Se apunta (alto) | Se apunta; se para solo desde un sitio temporal o un programa de ningún paquete | Se apunta (informativo) |
+| Crear un espacio de nombres de usuario | Se apunta por cuenta (explica una escalada que le siga) | Se apunta | Se apunta |
+
+Los grupos dentro de un contenedor con su propio espacio de nombres de usuario (LXC, Incus, los CT de Proxmox, Podman o
+Docker sin root) no se miran nunca, y pasar a un grupo corriente (mpm-itk cambiando de vhost, el `krb5_child` de SSSD)
+tampoco. Una transacción de paquetes (los binarios de verdad de dpkg/rpm/apt/dnf, por su inodo) es baja la lance quien
+la lance y nunca se para. `sudo arx config set kernel.strict true` niega además las filas de memoria, discos y agentes
+a las sesiones de quien no administra. Un programa con `cap_setuid`/`cap_setgid` aprendido en la base, o instalado por
+un paquete y que sigue siendo el fichero que instaló (el `selinux_child` de SSSD desde la 2.10, también si se instala
+después), pasa: el gate comprueba él mismo la capacidad en el fichero, el núcleo reconoce el fichero por su inodo y,
+tras cada transacción de paquetes, el inodo nuevo entra en menos de un segundo. En un núcleo sin
+`bpf_get_current_task_btf` (antes de 5.11) los ganchos cargan sin la sesión de inicio y solo apuntan; si el verificador
+rechaza la excepción, los ganchos de credenciales cargan sin ella y siguen negando. `arx protect modules status` dice
+en cada gancho qué niega y qué solo apunta.
+
+**Quién cuenta como administrador.** Cada cuenta se comprueba por sí misma (el uid 0, los grupos de administración,
+los derechos de sudo; con la pista de identidad, también pam_wheel, doas y los grupos de LDAP); «no administra» es que
+la comprobación dijo que no, y una cuenta que no se puede comprobar es desconocida. Una sesión que se hizo root con un
+`su`, `doas` o `pkexec` (con un programa que lanzar) autenticado, o con la orden que se le pidió a `sudo`, es de un
+administrador antes que nada: un Debian sin sudo se administra con `su -`. Una copia de su, un proceso que escaló sin
+razón o un ayudante de PAM que sudo lanza antes de autorizar nunca promocionan una sesión. Una cuenta desconocida solo
+lo es dentro de su propia sesión (su user-<uid>.slice); un servicio que escribe un uid de inicio de sesión sigue siendo
+un servicio. A una cuenta desconocida el núcleo nunca le niega nada, y sus avisos son medios salvo que algo más los
+respalde.
+
+**Salida de emergencia.** Si el núcleo niega algo legítimo, abre la ventana con una cuenta de Arx y aflójalo:
+`sudo arx protect modules unlock` y después `sudo arx config set kernel.guard observe` (lo apunta todo y no niega
+nada) u `off`. Editar config.json como root no lo afloja: el gate mantiene el modo más duro y avisa del intento.
+`sudo arx config set kernel.strict false` va por el mismo camino.
+
+Cada hora se vuelven a comprobar, sin caché, contra el resumen de su paquete ~50 programas y bibliotecas que un intruso
+troyaniza (sshd, sudo, su, login, bash, ps, ls, ss, cron, systemd, PAM, libc, libssl, liblzma, libkeyutils…).
+
+`arx proposals` añade, solo tras 14 días mirando (30 para cerrar del todo los espacios de nombres de usuario) y si nada
+los usó: `kernel.io_uring_disabled` (nunca con PostgreSQL 18 configurado con `io_method = io_uring`), cerrar los
+espacios de nombres de usuario a las cuentas normales (nunca mientras una unidad, también de usuario, tenga
+`PrivateUsers=` o `DynamicUser=`) y `AllowAgentForwarding no` en sshd.
+
+**Lo que no cubre.** Quien ya es root tiene otras vías a la memoria (`/proc/kcore`, el swap, un programa BPF desde un
+servicio) y puede quitarle a Arx la vista de un proceso con su propio código de núcleo; eso lo cierran lockdown y
+`kernel.modules_disabled` (sección 10.5). Un borrador que borra despacio (menos de 40 ficheros en 20 s) o solo los
+datos de su propia cuenta no es cosa de esta regla: lo son las copias. Los programas con una capacidad aprendida en la
+base se dan por buenos tal como están.
 
 ## 11. Herramientas
 
