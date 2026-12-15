@@ -157,17 +157,58 @@ def _drop(src: str, nodes: list[ast.AST]) -> str:
     return "".join(lines)
 
 
+_NOQA = re.compile(r"#\s*noqa(?::\s*([A-Z0-9, ]+))?", re.I)
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _local_imports(fn: ast.AST) -> set[str]:
+    """Los nombres que una función importa en su propio cuerpo (sin entrar en funciones o clases anidadas)."""
+    out, todo = set(), list(ast.iter_child_nodes(fn))
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (*_SCOPES, ast.ClassDef)):
+            continue
+        if isinstance(n, ast.Import):
+            out |= {a.asname or a.name.split(".")[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            out |= {a.asname or a.name for a in n.names}
+        todo.extend(ast.iter_child_nodes(n))
+    return out
+
+
+def _module_uses(tree: ast.Module) -> set[str]:
+    """Los nombres que se leen del módulo: un nombre que una función importa ella misma no cuenta."""
+    used: set[str] = set()
+
+    def visit(node, shadow):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, _SCOPES):
+                visit(child, shadow | _local_imports(child))
+            elif isinstance(child, ast.Name):
+                if child.id not in shadow:
+                    used.add(child.id)
+            else:
+                visit(child, shadow)
+    visit(tree, frozenset())
+    return used
+
+
+def _keeps_f401(seg: str) -> bool:
+    m = _NOQA.search(seg)
+    return bool(m) and (not m.group(1) or "F401" in m.group(1).upper())
+
+
 def prune_imports(src: str) -> str:
-    """Quita de las importaciones de primer nivel los nombres que ya no se usan (no toca las que llevan noqa)."""
+    """Quita de las importaciones de primer nivel los nombres que ya no se usan (no las que llevan noqa de F401)."""
     tree = ast.parse(src)
-    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    used = _module_uses(tree)
     lines = src.splitlines(keepends=True)
     edits = []
     for node in tree.body:
         if not isinstance(node, (ast.Import, ast.ImportFrom)):
             continue
         seg = "".join(lines[node.lineno - 1:node.end_lineno])
-        if "noqa" in seg or (isinstance(node, ast.ImportFrom) and node.module == "__future__"):
+        if _keeps_f401(seg) or (isinstance(node, ast.ImportFrom) and node.module == "__future__"):
             continue
         keep = []
         for a in node.names:
@@ -180,8 +221,10 @@ def prune_imports(src: str) -> str:
             new = ""
         else:
             names = ", ".join(a.name + (f" as {a.asname}" if a.asname else "") for a in keep)
-            new = (f"import {names}\n" if isinstance(node, ast.Import)
-                   else f"from {'.' * node.level}{node.module or ''} import {names}\n")
+            m = _NOQA.search(seg)
+            tail = f"  {m.group(0)}" if m else ""
+            new = (f"import {names}{tail}\n" if isinstance(node, ast.Import)
+                   else f"from {'.' * node.level}{node.module or ''} import {names}{tail}\n")
         edits.append((node.lineno - 1, node.end_lineno, new))
     for s, e, new in sorted(edits, reverse=True):
         lines[s:e] = [new] if new else []
@@ -415,7 +458,7 @@ def main(argv=None) -> int:
             print(f"{'quitaría' if a.dry_run else 'quitada'} (ya estaba en {target}): {path}::{c}")
     if not (moves or drops or class_ops):
         print("nada que mover: ya está partido")
-    if a.dry_run:
+    if a.dry_run or not (moves or drops or class_ops):
         return 0
     try:
         apply(root, priv, moves, drops, class_ops)

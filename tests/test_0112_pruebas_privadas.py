@@ -267,6 +267,30 @@ class TheSplit(Base):
         put(self.pub, "lab/pub-lab.sh", "# antes: one-lab.sh\necho pub\n")      # nombrarlo en un comentario, sí
         self.assertEqual(self.run_split(self.lines)[0], 0)
 
+    def test_imports_follow_their_users_and_keep_their_other_noqa(self):
+        put(self.pub, "tests/test_mixed.py", BOOT + """\
+    import io
+    from _fix import helper  # noqa: E402
+
+
+    class Stays(unittest.TestCase):
+        def test_a(self):
+            import io
+            self.assertEqual(io.StringIO("a").read(), "a")
+
+
+    class Leaves(unittest.TestCase):
+        def test_b(self):
+            self.assertEqual((io.StringIO("b").read(), helper()), ("b", "fix"))
+    """)
+        self.assertEqual(self.run_split(self.lines)[0], 0)
+        pub = read(os.path.join(self.pub, "tests", "test_mixed.py"))
+        priv = read(os.path.join(self.priv, "tests", "test_mixed_priv.py"))
+        self.assertNotIn("\nimport io", pub)           # Stays importa el suyo: el del módulo ya no lo usa nadie
+        self.assertNotIn("from _fix", pub)              # un noqa de otra regla no lo retiene
+        self.assertIn("\nimport io", priv)
+        self.assertIn("from _fix import helper  # noqa: E402", priv)
+
     def test_a_moved_class_cannot_lean_on_one_that_stays(self):
         put(self.pub, "tests/test_mixed.py", BOOT + """\
     class Stays(unittest.TestCase):
