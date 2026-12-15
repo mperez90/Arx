@@ -38,7 +38,7 @@ class AdminStory(unittest.TestCase):
         from arx.modules import intrusion, response
         got = []
         sigs = [{"cls": intrusion.PRIVESC, "sev": 4, "kind": "integrity", "detail": "sudoers.d/80-super"},
-                {"cls": intrusion.PERSIST, "sev": 4, "kind": "integrity", "detail": "htv-egress.service"}]
+                {"cls": intrusion.PERSIST, "sev": 4, "kind": "integrity", "detail": "lab-egress.service"}]
         with mock.patch.object(response, "record", side_effect=got.append), \
                 mock.patch.object(intrusion, "story_lines", return_value=["x"]), \
                 mock.patch.object(intrusion, "graph", return_value={}):

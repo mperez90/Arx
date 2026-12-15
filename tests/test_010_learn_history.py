@@ -1,6 +1,6 @@
 """v0.1.0 · W0 · M01: el aprendizaje no sella como normales los accesos SSH anteriores a empezar a aprender.
 
-En el señuelo HTV-FS01, `arx learn` aprendió `test@127.0.0.1` y `root@<Mac>` del montaje porque leía 30 días del
+En un servidor de pruebas, `arx learn` aprendió `test@127.0.0.1` y `root@<Mac>` del montaje porque leía 30 días del
 journal. Lo anterior al aprendizaje puede ser la puesta en marcha o alguien que ya estaba dentro antes de instalar Arx:
 ahora solo se aprende desde el inicio del aprendizaje, `learn --status` dice qué quedó fuera, y
 `arx learn --include-history` lo incluye cuando el dueño lo pide (automatizaciones que corren de tarde en tarde).

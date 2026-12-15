@@ -168,8 +168,8 @@ class Page(Base):
             self.assertIn(f".{w}{{", css)
 
     def test_numbers_and_names_are_there(self):
-        page = self.page("HTV-FS01 · señuelo")
-        self.assertIn("HTV-FS01 · señuelo", page)
+        page = self.page("lab-01 · pruebas")
+        self.assertIn("lab-01 · pruebas", page)
         self.assertIn("orígenes atacantes bloqueados", page)
         self.assertIn("2026-12-09", page)
 

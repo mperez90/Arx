@@ -1,4 +1,4 @@
-"""Lo que destapó el soak de 0.1.0rc4 (Ubuntu 24.04, Debian 13, Rocky 9, Hetzner): los systemd-run de mantenimiento
+"""Lo que destapó el soak de 0.1.0rc4 (Ubuntu 24.04, Debian 13, Rocky 9): los systemd-run de mantenimiento
 hablaban a systemd en nombre de arx.service (ruido en el diario a cada actualización)."""
 import os
 
@@ -128,7 +128,7 @@ class RoleModels(unittest.TestCase):
 
 
 class AuditdBlindByDisk(unittest.TestCase):
-    """B100 (ATT&CK en Hetzner): una prueba llenó el disco y auditd dejó de escribir 45 min sin que Arx lo notara."""
+    """B100 (ATT&CK): una prueba llenó el disco y auditd dejó de escribir 45 min sin que Arx lo notara."""
 
     def tearDown(self):
         from arx.modules import sensors

@@ -9,8 +9,8 @@ a prerelease: `install.sh` keeps installing v0.0.9.2.
 On December 8 a bot logged into our decoy server through a weak password (on purpose), dropped its program in
 `/var/tmp/.update-logs`, and left persistence in cron: two scripts that restart it if it is not running, and
 `curl … | bash` every 30 minutes. Arx 0.0.9.2 saw all of it and suspended the program within 38 seconds. Sixty minutes
-later the suspension expired by design, Arx escalated to "your call", and, with nobody there to decide, the bot ran
-for 19 hours (the decoy's firewall kept it from reaching anything).
+later the suspension expired by design, Arx escalated to "your call", and, with nobody there to decide, the bot went
+on running (the decoy's firewall kept it from reaching anything).
 
 - **A program suspended with clear signs of harm stays suspended until you decide.** That covers programs running from
   memory or after deleting their file, miners, `ptrace`, reverse shells, and droppers in a temporary or hidden place

@@ -27,7 +27,7 @@ def ts(s):
 EVENTS = (
     [(ts("2026-12-08T13:05:00") + i, "sshd", f"Failed password for backup from 77.239.124.220 port {i} ssh2")
      for i in range(6)] +
-    [(ts("2026-12-08T01:14:05"), "sshd", "Accepted password for backup from 10.20.0.15 port 40100 ssh2"),
+    [(ts("2026-12-08T01:14:05"), "sshd", "Accepted password for backup from 10.0.0.15 port 40100 ssh2"),
      (ts("2026-12-08T13:07:04"), "sshd", "Accepted password for backup from 77.239.124.220 port 54656 ssh2"),
      (ts("2026-12-08T13:09:24"), "sudo",
       "  backup : user NOT in sudoers ; PWD=/var/tmp ; USER=root ; COMMAND=/var/tmp/KTdZQwaa")])
@@ -53,7 +53,7 @@ class Hunter(unittest.TestCase):
             self.addCleanup(lambda k=k, old=old: os.environ.__setitem__(k, old) if old is not None
                             else os.environ.pop(k, None))
         for p in (mock.patch.object(intrusion, "privilege", lambda u: "service"),
-                  mock.patch.object(sensors, "_own_addresses", lambda: {"10.20.0.15", "127.0.0.1"})):
+                  mock.patch.object(sensors, "_own_addresses", lambda: {"10.0.0.15", "127.0.0.1"})):
             p.start()
             self.addCleanup(p.stop)
 

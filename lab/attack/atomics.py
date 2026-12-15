@@ -159,7 +159,7 @@ def attempt(tech: str, ex: dict, args: dict, wait: int, context: str) -> dict:
             "incidents": (hit or got)[:3], "output": out[-400:] if result == "missed" else ""}
 
 
-# Lo que reinicia o apaga la máquina no mide a Arx: corta el laboratorio (por SSH, la sesión; medido en Hetzner con
+# Lo que reinicia o apaga la máquina no mide a Arx: corta el laboratorio (por SSH, la sesión; medido en un lab con
 # «Reboot Linux Host via Kernel System Request», T1685: los dos servidores reiniciados y los resultados perdidos)
 # Y lo que escribe sin fin en un fichero («Delete log files via cat utility»: `cat /dev/zero > /var/log/messages`, 36 GB de
 # ceros en sus 90 s; el servidor de Ubuntu se quedó sin disco y la medición se cortó)

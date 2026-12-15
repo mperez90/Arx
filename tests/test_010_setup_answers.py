@@ -1,6 +1,6 @@
 """v0.1.0 · W0 · M02: `arx setup --answers FICHERO [--word-stdin]` instala sin terminal (flotas, automatización).
 
-Hallazgo M02 del señuelo HTV-FS01: el asistente lee claves y palabra con getpass y solo se pudo conducir con un
+Hallazgo M02 de un servidor de pruebas: el asistente lee claves y palabra con getpass y solo se pudo conducir con un
 pseudo-terminal. Ahora cada pregunta tiene un id estable y las respuestas pueden venir de un JSON. Reglas:
 un fichero con secretos literales debe ser 0600; «env:NOMBRE» toma el valor de una variable de entorno; la palabra
 puede llegar por la entrada estándar; Telegram no espera 90 s a un mensaje (el chat_id va en las respuestas).

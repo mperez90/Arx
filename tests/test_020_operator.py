@@ -462,12 +462,12 @@ class Flood(_Op):
 class Privacy(unittest.TestCase):
     def test_internal_names_go_out_as_tokens_and_come_back(self):
         a = privacy.Anonymizer(True)
-        a._users, a._hosts = ["mauricio"], ["htv-fs01"]
-        out = a.text("mauricio logged in to htv-fs01 from 10.0.0.7; attacker 203.0.113.5")
+        a._users, a._hosts = ["mauricio"], ["web-01"]
+        out = a.text("mauricio logged in to web-01 from 10.0.0.7; attacker 203.0.113.5")
         self.assertNotIn("mauricio", out)
         self.assertNotIn("10.0.0.7", out)
         self.assertIn("203.0.113.5", out)  # la IP pública del atacante se queda
-        self.assertEqual(a.restore(out), "mauricio logged in to htv-fs01 from 10.0.0.7; attacker 203.0.113.5")
+        self.assertEqual(a.restore(out), "mauricio logged in to web-01 from 10.0.0.7; attacker 203.0.113.5")
         self.assertEqual(a.restore({"user": "user-1"}), {"user": "mauricio"})
 
     def test_off_by_default(self):

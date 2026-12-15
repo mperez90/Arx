@@ -139,7 +139,7 @@ def remember(uid: int | None, daddr: str | None, port: int | None, now: float | 
 
 
 # ── explorar desde dentro (rc9): una cuenta que abre conexiones nuevas a muchas máquinas, o a muchos puertos de una
-# misma máquina, en poco tiempo, está buscando a quién saltar (señuelo HTV-FS01: el bot de `test` probaba contraseñas
+# misma máquina, en poco tiempo, está buscando a quién saltar (en pruebas: el bot de `test` probaba contraseñas
 # contra la red privada y llevaba una lista de 89.856 IP). Solo cuentas con shell de entrada, nunca root ni un servicio
 # sin shell (un Prometheus raspa muchos destinos): lo decide la historia de la cuenta (intrusion.py), no esto solo.
 SWEEP_WINDOW_S = 120

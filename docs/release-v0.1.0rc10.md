@@ -21,7 +21,7 @@ A rootkit has to lie the same way through every path at once. rc10 adds paths a 
 - **Ports through two kernel paths:** sock_diag against `/proc/net`, every 5 minutes.
 - **Hidden processes contained:** moved to their own scope, cut from the network and frozen.
 
-Measured on Hetzner lab servers: no false alarm on clean Ubuntu 24.04 (6.8), Debian 13 (6.12) and Rocky 9 (5.14),
+Measured on lab servers: no false alarm on clean Ubuntu 24.04 (6.8), Debian 13 (6.12) and Rocky 9 (5.14),
 also with legitimate ftrace tracing on; Diamorphine on Rocky 9: the system call table names the three calls it
 replaced (62, 78, 217) and the disk read finds the files it hides; **Singularity on Debian 13: five critical alerts
 through four independent channels in 10 seconds** (the hidden process, its hidden port, two hidden files, kcore
@@ -56,7 +56,7 @@ The server does not take its witness's calls for a scan.
 **Isolation from the provider.** With the provider's token kept on the witness, never on the watched server, a
 critical kernel rootkit reported through the sealed log can be answered with a cloud firewall that only lets your SSH
 in, and a forensic snapshot. It asks first by default (`arx witness isolate <server> --now`), or does it on its own
-with `--auto`. Hetzner Cloud: isolated in 13 s, undone in 10 s, each provider action waited for so the server is
+with `--auto`. Measured: isolated in 13 s, undone in 10 s, each provider action waited for so the server is
 never left without a firewall.
 
 ## `arx verify-disk`

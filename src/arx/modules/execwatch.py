@@ -860,7 +860,7 @@ def writable_script(ev: dict) -> str | None:
     return path
 
 
-# B101 (ATT&CK en Hetzner, «Linux Download File and Run»): `curl -sO …/atomic.sh; bash atomic.sh` desde un servicio, en
+# B101 (ATT&CK, «Linux Download File and Run»): `curl -sO …/atomic.sh; bash atomic.sh` desde un servicio, en
 # su directorio de trabajo (no en /tmp), no se veía. Un script que ningún paquete instaló y que se escribió hace unos
 # minutos es lo que deja quien baja y ejecuta. Lo que un servicio hace así a diario (un agente de configuración) lo
 # aprende su perfil como los scripts de /tmp.
