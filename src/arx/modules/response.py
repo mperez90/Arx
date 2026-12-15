@@ -52,7 +52,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config
+from arx import config, obstime
 from arx.i18n import tr
 from arx.modules import admins, procid, procsig, recon, selfnet
 from arx.redact import printable
@@ -1622,8 +1622,28 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
         _save_blocks(blocks)
 
 
+def _obs_for(dt) -> dict | None:
+    """La marca de tiempo observado de una hora de pared `dt` (04-M7: el plazo, además, en tiempo observado)."""
+    if dt is None:
+        return None
+    t = dt.timestamp() if isinstance(dt, datetime) else float(dt)
+    try:
+        return obstime.mark_at(t)
+    except Exception:  # noqa: BLE001 - sin tiempo observado, la pared de siempre
+        return None
+
+
 def _block_record(finding: dict, revert: dict, ttl_min: int | None, now, decision: str | None,
                   group: str | None) -> dict:
+    rec = _block_record_wall(finding, revert, ttl_min, now, decision, group)
+    for k, mk in (("expires_at", "exp_o"), ("native_until", "nat_o")):
+        if rec.get(k) and (m := _obs_for(_parse_dt(rec[k]))) is not None:
+            rec[mk] = m
+    return rec
+
+
+def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, decision: str | None,
+                       group: str | None) -> dict:
     return (
         {
             **({"decision": decision} if decision in BLOCK_DECISIONS else {}),
@@ -1692,7 +1712,8 @@ def _strike(ip: str, now) -> dict:
         st = config.read_json(_strikes_path(), {}) or {}
         ips = _fresh(st.get("ip"), t, REPEAT_MEMORY_S)
         e = ips.pop(str(ip), None) or {"n": 0}
-        ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t}   # al final: lo más antiguo es lo que se poda
+        ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t,   # al final: lo más antiguo es lo que se poda
+                        **({"lo": m} if (m := _obs_for(t)) else {})}
         st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, REPEAT_MEMORY_S)}
         config.write_json(_strikes_path(), st, soft=True)
     return st
@@ -1918,7 +1939,8 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
     with config.locked():   # 03-H7: lo de ahora, no lo que se leyó antes del bloqueo
         cur = config.read_json(_strikes_path(), {}) or {}
         nets = cur.setdefault("net", {})
-        nets[net] = {"n": int((nets.get(net) or e).get("n") or 0) + 1, "last": t}
+        nets[net] = {"n": int((nets.get(net) or e).get("n") or 0) + 1, "last": t,
+                     **({"lo": m} if (m := _obs_for(t)) else {})}
         config.write_json(_strikes_path(), cur, soft=True)
     record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": net, "ttl_min": ttl})
     return tr("its whole network {net} blocked too: {n} addresses in 24 h ({d})", net=net, n=len(members),
@@ -2225,104 +2247,111 @@ def _until(block: dict) -> str:
     return tr("until {v} UTC", v=str(block.get('expires_at'))[11:16])
 
 
-# ── saltos del reloj de pared (revisión 0.1.2, 04-M7) ──────────────────────────────────────────────────────────
+# ── saltos del reloj de pared (revisión 0.1.2, 04-M7; revisión independiente B, A, C, R y 7c) ───────────────────
 # Los plazos de Arx que deben sobrevivir a un reinicio (cuándo vence un bloqueo, cuándo renovar el plazo largo en el
-# kernel, la hora del freno y de la reincidencia) son de PARED: van en el estado, los lee la CLI y valen tras reiniciar
-# el servicio. Un salto del reloj (NTP que corrige de golpe, una VM restaurada de una instantánea, alguien con
-# `date -s`) los movía todos a la vez: hacia delante, TODOS los bloqueos vencían y se revertían en el mismo barrido
-# y el freno se vaciaba; hacia atrás, duraban de más y el freno quedaba disparado horas. El kernel no salta: los plazos
-# de nftables van por su reloj monotónico.
-# Criterio:
-#   · lo que vive en memoria de un proceso (esperas, reintentos, cachés, ventanas propias): reloj monotónico;
-#   · lo persistido: reloj de pared, y en cada vuelta del guardián se compara cuánto avanzó la pared con cuánto avanzó
-#     CLOCK_BOOTTIME (monotónico que cuenta también la suspensión) desde la vuelta anterior; si difieren más de
-#     CLOCK_JUMP_S (y de la deriva posible de un reloj, 1000 ppm), se mueven esos plazos lo mismo que saltó la pared y
-#     se dice (`clock_jump`). La referencia vive en /run/arx (muere con el arranque, como el monotónico) y lleva el
-#     boot_id: tras un reinicio no hay con qué comparar y manda la pared (el kernel ya perdió esos bloqueos y se
-#     reponen con lo que les quede según ella).
-CLOCK_JUMP_S = 300.0
-CLOCK_DRIFT_PPM = 1000.0
+# kernel, la hora del freno, de la reincidencia y lo visto de cada hallazgo) se guardan con la hora de PARED (la leen la
+# CLI y las pruebas) y además con una marca de TIEMPO OBSERVADO (`arx.obstime`: CLOCK_BOOTTIME acumulado entre
+# arranques; no la mueve ningún salto de la pared). En cada vuelta del guardián, `note_clock` vuelve a calcular la pared
+# de cada plazo desde su marca y la reescribe si se ha ido (idempotente: da igual el tamaño del salto, si llega troceado
+# o si dos procesos lo hacen a la vez). Así:
+#   · NTP adelanta dos días: los bloqueos no vencen todos a la vez; atrás: no duran de más;
+#   · arrancar sin RTC (la pared meses atrás) y sincronizar después: lo de antes del reinicio sigue con lo que le quedaba
+#     de tiempo observado, y lo creado con el reloj mal se corrige al sincronizar (no se «desplaza todo»);
+#   · tras un reinicio el plazo continúa desde lo observado antes (el tiempo apagado no cuenta: un bloqueo dura lo
+#     decidido de tiempo encendido; a favor de la contención).
+# Un plazo de antes de este mecanismo (sin marca) se ancla solo con el reloj sincronizado y por encima del suelo
+# (obstime.trustworthy_wall). Si la pared se va más de 5 min de lo observado (acumulado en el arranque), se dice
+# (`clock_jump`). Lo que vive en memoria de un proceso va por el monotónico.
+REANCHOR_TOLERANCE_S = 2.0
 
 
-def _clock_path():
-    d = config.run_dir()
-    return (d if d is not None else config.state_dir()) / "clock.json"
+def _implied(m, n, wall: float) -> float | None:
+    """La pared que corresponde ahora a la marca `m` (n = obstime.now()), o None si no es de esta época."""
+    if not isinstance(m, dict) or n is None or m.get("e") != n[0] or not isinstance(m.get("o"), (int, float)):
+        return None
+    return wall - (n[1] - float(m["o"]))
 
 
-def _clock_readings() -> tuple[float, float, str]:
-    """(pared, CLOCK_BOOTTIME o el monotónico, boot_id)."""
-    boot_clock = getattr(time, "CLOCK_BOOTTIME", None)
-    try:
-        boot = time.clock_gettime(boot_clock) if boot_clock is not None else time.monotonic()
-    except OSError:
-        boot = time.monotonic()
-    try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
-            boot_id = f.read().strip()
-    except OSError:
-        boot_id = ""
-    return time.time(), boot, boot_id
+def _reanchor_iso(e: dict, key: str, mkey: str, n, wall: float, trust: bool) -> bool:
+    """Reescribe `e[key]` (ISO) desde su marca `e[mkey]`; sin marca de esta época, la crea si la pared es de fiar."""
+    cur = _parse_dt(e.get(key))
+    if cur is None:
+        return False
+    implied = _implied(e.get(mkey), n, wall)
+    if implied is None:
+        if trust and n is not None:
+            e[mkey] = {"e": n[0], "o": round(n[1] + (cur.timestamp() - wall), 3)}
+            return True
+        return False
+    if abs(implied - cur.timestamp()) <= REANCHOR_TOLERANCE_S:
+        return False
+    e[key] = _iso(datetime.fromtimestamp(implied, timezone.utc))
+    return True
 
 
-def note_clock(wall: float | None = None, boot: float | None = None, boot_id: str | None = None) -> float | None:
-    """04-M7: compara la pared con el monotónico desde la vuelta anterior; con un salto, mueve los plazos persistidos lo
-    mismo. Devuelve el salto en segundos, o None."""
-    w, b, bid = _clock_readings()
-    wall, boot, boot_id = (w if wall is None else wall), (b if boot is None else boot), (bid if boot_id is None
-                                                                                      else boot_id)
-    path = _clock_path()
-    a = config.read_json(path, {}) or {}
-    jump = None
-    if isinstance(a, dict) and a.get("boot_id") == boot_id and isinstance(a.get("wall"), (int, float)) \
-            and isinstance(a.get("boot"), (int, float)) and boot >= a["boot"]:
-        elapsed = boot - a["boot"]
-        d = (wall - a["wall"]) - elapsed
-        if abs(d) >= max(CLOCK_JUMP_S, elapsed * CLOCK_DRIFT_PPM / 1e6):
-            jump = d
-            _shift_deadlines(d)
-            record({"kind": "clock_jump", "sev": "med", "seconds": round(d),
-                    "detail": tr("the system clock jumped by {s} s (NTP or a restored virtual machine): Arx moved its "
-                                 "time limits by the same amount, so no block ends early or lasts longer than "
-                                 "decided", s=round(d))})
-    try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        config.write_json(path, {"boot_id": boot_id, "wall": wall, "boot": boot}, soft=True)
-    except OSError:
-        pass   # sin referencia la próxima vez: no se mueve nada (como tras un reinicio)
-    return jump
-
-
-def _shift_deadlines(delta_s: float) -> None:
-    """Mueve `delta_s` los plazos persistidos de pared: el vencimiento de los bloqueos y su plazo largo en el kernel,
-    la hora de las acciones del freno y la de la reincidencia. Bajo el cerrojo y releyendo."""
-    td = timedelta(seconds=delta_s)
-    with config.locked():
+def note_clock(wall: float | None = None) -> float | None:
+    """En cada vuelta del guardián: reancla los plazos persistidos a su tiempo observado. Devuelve el desvío de la pared
+    que se dijo (`clock_jump`), o None."""
+    w = obstime.wall_now() if wall is None else wall
+    info = obstime.observe(w)
+    n = obstime.now()
+    if n is None:
+        return None
+    trust = obstime.trustworthy_wall(w)
+    with config.locked():   # revisión C: dentro del cerrojo (y además es idempotente)
         blocks = _load_blocks()
         changed = False
         for b in blocks if isinstance(blocks, list) else []:
-            for k in ("expires_at", "native_until"):
-                if isinstance(b, dict) and (dt := _parse_dt(b.get(k))) is not None:
-                    b[k] = _iso(dt + td)
-                    changed = True
+            if isinstance(b, dict):
+                changed |= _reanchor_iso(b, "expires_at", "exp_o", n, w, trust)
+                changed |= _reanchor_iso(b, "native_until", "nat_o", n, w, trust)
         if changed:
             _save_blocks(blocks)
         for budget in ("", *sorted(set(OWN_BUDGET.values()))):
             entries = config.read_json(_actions_path(budget), []) or []
-            moved = []
+            moved = False
+            out = []
             for e in entries if isinstance(entries, list) else []:
-                e = e if isinstance(e, dict) else {"at": e, "cls": "other", "origin": ""}
-                if (dt := _parse_dt(e.get("at"))) is not None:
-                    e = {**e, "at": _iso(dt + td)}
-                moved.append(e)
+                e = dict(e) if isinstance(e, dict) else {"at": e, "cls": "other", "origin": ""}
+                moved |= _reanchor_iso(e, "at", "o", n, w, trust)
+                out.append(e)
             if moved:
-                config.write_json(_actions_path(budget), moved, soft=True)
+                config.write_json(_actions_path(budget), out, soft=True)
         st = config.read_json(_strikes_path(), {}) or {}
-        if isinstance(st, dict) and st:
-            for part in ("ip", "net"):
-                for v in (st.get(part) or {}).values():
-                    if isinstance(v, dict) and isinstance(v.get("last"), (int, float)):
-                        v["last"] = float(v["last"]) + delta_s
+        moved = False
+        for part in ("ip", "net"):
+            for v in (st.get(part) or {}).values() if isinstance(st, dict) else ():
+                if not isinstance(v, dict) or not isinstance(v.get("last"), (int, float)):
+                    continue
+                implied = _implied(v.get("lo"), n, w)
+                if implied is None:
+                    if trust:
+                        v["lo"] = {"e": n[0], "o": round(n[1] + (float(v["last"]) - w), 3)}
+                        moved = True
+                elif abs(implied - float(v["last"])) > REANCHOR_TOLERANCE_S:
+                    v["last"] = implied
+                    moved = True
+        if moved:
             config.write_json(_strikes_path(), st, soft=True)
+        fst = _read_findings()
+        moved = False
+        for fp, e in list(fst.items()):
+            if not isinstance(e, dict):
+                continue
+            e2 = dict(e)
+            c = _reanchor_iso(e2, "last_seen", "seen_o", n, w, trust)
+            c |= _reanchor_iso(e2, "gone_at", "gone_o", n, w, trust)
+            if c:
+                fst[fp] = e2
+                moved = True
+        if moved:
+            _save_findings(fst)
+    if info.get("drift"):
+        record({"kind": "clock_jump", "sev": "med", "seconds": round(info["drift"]),
+                "detail": tr("the system clock jumped by {s} s (NTP or a restored virtual machine): Arx moved its "
+                             "time limits by the same amount, so no block ends early or lasts longer than "
+                             "decided", s=round(info["drift"]))})
+    return info.get("drift")
 
 
 def expire_blocks(now=None) -> list[dict]:
@@ -2341,6 +2370,7 @@ def expire_blocks(now=None) -> list[dict]:
             exp = _parse_dt(b.get("expires_at"))
             if exp and exp <= now and not _holds_until_human(b) and b.get("hold") and _still_held(b):
                 b["expires_at"], b["held_at"] = None, _iso(now)   # retenido: ya no caduca, decide una persona
+                b.pop("exp_o", None)
                 keep.append(b)
                 held.append(b)
                 continue
@@ -2526,7 +2556,8 @@ def ensure_permanent(now=None) -> int:
         have = {repr(b.get("revert")) for b in blocks}
         back = [e for e in perm if repr(e["revert"]) not in have]
         for e in back:
-            blocks.append({**e, "decision": "permanent", "applied_at": _iso(now), "expires_at": None,
+            blocks.append({**{k: v for k, v in e.items() if k != "exp_o"}, "decision": "permanent",
+                           "applied_at": _iso(now), "expires_at": None,
                            "restored_from": "permanent"})
         if back:
             _save_blocks(blocks)
@@ -2570,7 +2601,9 @@ def upgrade_blocks(now=None) -> dict:
             else:
                 continue
             b["decision"], b["expires_at"], b["made_indefinite_at"] = "pending", None, _iso(now)
+            b.pop("exp_o", None)
             b["native_until"] = _iso(now + timedelta(minutes=LONG_NATIVE_MIN))
+            b["nat_o"] = _obs_for(now + timedelta(minutes=LONG_NATIVE_MIN))
             changed.append(b)
         if changed:
             _save_blocks(blocks)
@@ -2925,7 +2958,7 @@ def breaker_tripped(now=None, sev: str | None = None, finding: dict | None = Non
 def _note_action(now=None, budget: str = "", finding: dict | None = None) -> None:
     now = now or _now()
     entry = {"at": _iso(now), "cls": brake_class(finding) if finding else "other",
-             "origin": brake_origin(finding) if finding else ""}
+             "origin": brake_origin(finding) if finding else "", **({"o": m} if (m := _obs_for(now)) else {})}
     with config.locked():   # 03-H7: el origen de una intrusión (sin cerrojo) y el barrido a la vez se comían acciones
         config.write_json(_actions_path(budget), _action_entries(now, budget) + [entry], soft=True)
 
@@ -6033,6 +6066,7 @@ def renew_native(now=None) -> int:
             for b in blocks:
                 if (b.get("fp"), repr(b.get("revert"))) in done and due(b):
                     b["native_until"] = _iso(now + timedelta(minutes=LONG_NATIVE_MIN))
+                    b["nat_o"] = _obs_for(now + timedelta(minutes=LONG_NATIVE_MIN))
                     renewed += 1
             if renewed:
                 _save_blocks(blocks)
@@ -6391,6 +6425,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
                 for x in fresh:
                     if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert"):
                         x["native_until"] = _iso(now + timedelta(minutes=LONG_NATIVE_MIN))
+                        x["nat_o"] = _obs_for(now + timedelta(minutes=LONG_NATIVE_MIN))
                 _save_blocks(fresh)
     if gen is not None and restored == missing and not report["failed"]:  # todo en su sitio: la generación de después
         _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
@@ -8652,7 +8687,7 @@ def settle_state(present: set, scopes: set, now=None) -> int:
         gone = [fp for fp, e in st.items() if isinstance(e, dict) and not e.get("gone_at") and fp not in present
                 and state_scope(e) in scopes]
         for fp in gone:
-            st[fp] = {**st[fp], "gone_at": _iso(now)}   # una copia (ver `_read_findings`)
+            st[fp] = {**st[fp], "gone_at": _iso(now), **({"gone_o": m} if (m := _obs_for(now)) else {})}
         pruned = False
         if _mono() - _pruned_at[0] >= PRUNE_EVERY_S:
             _pruned_at[0] = _mono()
@@ -8718,6 +8753,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         outcome["new"] = entry is None or back or again or recheck
         if back:
             outcome["reappeared"] = entry.pop("gone_at")
+            entry.pop("gone_o", None)
         elif again:
             outcome["reappeared"] = entry.get("last_seen")
         entry = entry or {"first_seen": _iso(now), "seen": 0, "kind": finding.get("kind"),
@@ -8727,6 +8763,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                           **({"human_cleared": True} if finding.get("kind") == "login_users" and _was_cleared(fp) else {})}
         entry["seen"] += 1
         entry["last_seen"] = _iso(now)
+        if (m := _obs_for(now)) is not None:
+            entry["seen_o"] = m
         if plan.get("recheck_tx") and not entry.get("recheck_tx"):
             entry["recheck_tx"] = now.timestamp()
         if act:
@@ -8812,6 +8850,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 for b in (blocks := _load_blocks()):
                     if b.get("fp") == fp and b.get("revert") == revert:   # retenido ya: no espera a otra hora
                         b["expires_at"], b["held_at"] = None, _iso(now)
+                        b.pop("exp_o", None)
                 _save_blocks(blocks)
                 outcome["revert"] = revert
                 status = tr("came back after its block expired, with clear signs of harm: {done} · arx authorize "

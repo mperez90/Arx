@@ -1,0 +1,247 @@
+"""Arx · tiempo observado: los plazos de seguridad, medidos con el tiempo que Arx ha visto pasar (revisión 0.1.2,
+pista estado: 04-M7 y la revisión independiente B, A, R y el punto 7c).
+
+El reloj de pared lo mueve cualquiera: NTP que lo corrige de golpe (también la PRIMERA sincronización tras arrancar sin
+RTC, con el reloj meses atrás o con un RTC en hora local), una VM restaurada de una instantánea, `date -s`. Y un plazo
+de seguridad que se cumple antes de tiempo afloja la defensa: un bloqueo que vence, una sucesión de emergencia que pasa
+sin veto, una excepción aprendida que dura de más.
+
+El TIEMPO OBSERVADO es un reloj propio de Arx que solo avanza mientras la máquina está encendida: CLOCK_BOOTTIME (el
+monotónico del kernel que cuenta también la suspensión) más lo acumulado en arranques anteriores, guardado en el
+estado cada PERSIST_EVERY_S. Tras un reinicio continúa desde lo guardado (el tiempo apagado no cuenta: un plazo «de 72 h
+vistas» no pasa por estar apagada la máquina tres días, y un bloqueo dura lo que se decidió de tiempo encendido). No
+depende de la pared, así que ningún salto la mueve, ni troceado (20 pasos de 250 s), ni a la vez en dos procesos.
+
+Uso:
+  m = obstime.mark()                       # ahora (None si no se sabe: sin estado escribible)
+  obstime.elapsed(m)                       # segundos observados desde m (None si m es de otra época)
+  obstime.deadline(3600)                   # dentro de una hora observada
+  obstime.wall_of(m)                       # la hora de pared que corresponde hoy a esa marca (para reanclar)
+  obstime.elapsed_for(m, wall_s, ends_loosening=...)   # lo que cuenta para decidir, con las dos medidas
+  obstime.observe()                        # en cada vuelta del guardián: guarda, y dice cuánto se ha ido la pared
+
+Lo que se reancla con esto (los campos de pared se reescriben desde su marca en cada vuelta, idempotente): los
+vencimientos de los bloqueos y su plazo largo en el kernel, el freno, la reincidencia y lo visto de cada hallazgo (la
+poda). Lo que decide con `elapsed_for`: la sucesión de emergencia (cuentas) y las excepciones aprendidas.
+
+Una marca de antes de este mecanismo (sin «o») se ancla solo con el reloj sincronizado (adjtimex: no TIME_ERROR) y por
+encima del suelo (la última pared guardada, y trusttime.mark() si existe): con el reloj sin sincronizar, la pared de
+ahora no vale para medir nada.
+"""
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import secrets
+import threading
+import time
+
+from arx import config
+
+STATE = "obstime.json"
+PERSIST_EVERY_S = 300.0      # lo que se puede perder de tiempo observado si se va la luz (va a favor: plazos más largos)
+JUMP_REPORT_S = 300.0        # cuánto tiene que irse la pared (acumulado en el arranque) para decirlo
+_lock = threading.Lock()
+_cache: dict = {}            # {"boot", "base", "epoch", "saved_at"} de este proceso
+
+
+def _readings() -> tuple[float, float, str]:
+    """(pared, CLOCK_BOOTTIME o el monotónico, identificador del arranque)."""
+    clk = getattr(time, "CLOCK_BOOTTIME", None)
+    try:
+        boot = time.clock_gettime(clk) if clk is not None else time.monotonic()
+    except OSError:
+        boot = time.monotonic()
+    wall = time.time()
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            boot_id = f.read().strip()
+    except OSError:
+        boot_id = ""
+    if not boot_id:   # sin /proc (otro sistema): el instante del arranque, que cambia con cada uno
+        boot_id = "t%d" % round((wall - boot) / 60)
+    return wall, boot, boot_id
+
+
+def _path():
+    return config.state_dir() / STATE
+
+
+def _load() -> dict:
+    d = config.read_json(_path(), {}) or {}
+    return d if isinstance(d, dict) else {}
+
+
+def _state(boot: float, boot_id: str) -> dict:
+    """La base de este arranque (observado = base + BOOTTIME). La fija el primero que mira tras arrancar."""
+    c = _cache
+    if c.get("boot") == boot_id and c.get("dir") == str(config.state_dir()):
+        return c
+    with _lock:
+        try:
+            with config.locked("obstime"):
+                d = _load()
+                if d.get("boot") != boot_id or not isinstance(d.get("base"), (int, float)) or not d.get("epoch"):
+                    last = float(d.get("last_o") or 0.0) if d.get("epoch") else 0.0
+                    d = {"epoch": d.get("epoch") or secrets.token_hex(6), "boot": boot_id, "base": last - boot,
+                         "last_o": last, "last_wall": float(d.get("last_wall") or 0.0), "ref": None}
+                    config.write_json(_path(), d, soft=True)
+        except OSError:
+            return {}
+        c.clear()
+        c.update(boot=boot_id, base=float(d["base"]), epoch=str(d["epoch"]), dir=str(config.state_dir()),
+                 saved_at=None)
+    return c
+
+
+def now(boot: float | None = None, boot_id: str | None = None) -> tuple[str, float] | None:
+    """(época, segundos observados ahora), o None si no se puede saber."""
+    if boot is None or boot_id is None:
+        _w, b, bid = _readings()
+        boot = b if boot is None else boot
+        boot_id = bid if boot_id is None else boot_id
+    st = _state(boot, boot_id)
+    if not st:
+        return None
+    return st["epoch"], st["base"] + boot
+
+
+def mark(offset: float = 0.0) -> dict | None:
+    """Una marca de ahora (`offset` segundos observados más tarde: un plazo)."""
+    n = now()
+    return None if n is None else {"e": n[0], "o": round(n[1] + float(offset), 3)}
+
+
+def deadline(seconds: float) -> dict | None:
+    return mark(seconds)
+
+
+def mark_at(wall_ts: float) -> dict | None:
+    """La marca de la hora de pared `wall_ts` (respecto a la pared de ahora: lo que falta o lo que pasó)."""
+    w, b, bid = _readings()
+    n = now(b, bid)
+    return None if n is None else {"e": n[0], "o": round(n[1] + (float(wall_ts) - w), 3)}
+
+
+def wall_now() -> float:
+    return _readings()[0]
+
+
+def elapsed(m) -> float | None:
+    """Segundos observados desde la marca (negativo si es un plazo por venir); None si no es de esta época."""
+    if not isinstance(m, dict) or not isinstance(m.get("o"), (int, float)):
+        return None
+    n = now()
+    if n is None or m.get("e") != n[0]:
+        return None
+    return n[1] - float(m["o"])
+
+
+def remaining(m) -> float | None:
+    e = elapsed(m)
+    return None if e is None else -e
+
+
+def wall_of(m, wall: float | None = None) -> float | None:
+    """La hora de pared que corresponde AHORA a esa marca (pared de ahora menos lo observado desde ella)."""
+    e = elapsed(m)
+    if e is None:
+        return None
+    return (time.time() if wall is None else wall) - e
+
+
+def elapsed_for(m, wall_elapsed: float, ends_loosening: bool = False) -> float:
+    """Lo que cuenta para decidir con las dos medidas. Un plazo que AFLOJA al cumplirse (una sucesión de emergencia, un
+    bloqueo que vence) se cumple cuando las dos lo dicen (el mínimo: un salto de la pared no lo adelanta). Un plazo que
+    TERMINA un aflojamiento (una excepción aprendida que caduca) se cumple cuando cualquiera lo dice (el máximo: un
+    salto hacia atrás no la alarga). Sin marca de esta época, la pared."""
+    e = elapsed(m)
+    if e is None:
+        return float(wall_elapsed)
+    return max(e, float(wall_elapsed)) if ends_loosening else min(e, float(wall_elapsed))
+
+
+# ── el reloj del sistema: ¿sincronizado? ¿por encima de lo ya visto? ─────────────────────────────────────────────
+TIME_ERROR = 5
+
+
+def synced() -> bool:
+    """adjtimex(2) con modes=0 solo lee: TIME_ERROR (5) = reloj sin sincronizar (STA_UNSYNC). Fuera de Linux, o si no se
+    puede preguntar, se da por bueno (lo que importa ya va por tiempo observado)."""
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        fn = libc.adjtimex
+    except (OSError, AttributeError):
+        return True
+    buf = ctypes.create_string_buffer(512)   # struct timex (208 bytes en 64 bits) con modes = 0
+    try:
+        rc = fn(buf)
+    except OSError:
+        return True
+    return rc != TIME_ERROR and rc >= 0
+
+
+def floor() -> float:
+    """La pared por debajo de la cual el reloj está mal seguro: la última guardada y, si existe, la del tiempo de
+    confianza (trusttime, pista L3)."""
+    f = float(_load().get("last_wall") or 0.0)
+    try:
+        from arx.modules import trusttime   # noqa: PLC0415 - llega con la pista L3; sin ella, el gancho no hace nada
+        t = trusttime.mark()
+        if isinstance(t, (int, float)):
+            f = max(f, float(t))
+    except Exception:  # noqa: BLE001
+        pass
+    return f
+
+
+def trustworthy_wall(wall: float | None = None) -> bool:
+    """¿Vale la pared de ahora para anclar algo que no tenía marca? Sincronizada y por encima del suelo."""
+    w = time.time() if wall is None else wall
+    return synced() and w >= floor() - 1.0
+
+
+def observe(wall: float | None = None, boot: float | None = None, boot_id: str | None = None) -> dict:
+    """En cada vuelta del guardián. Guarda lo observado (cada PERSIST_EVERY_S) y la última pared buena; devuelve
+    {"o", "drift"}: `drift` (segundos) cuando la pared se ha ido más de JUMP_REPORT_S de lo observado, acumulado desde
+    la última vez que se dijo en este arranque (pasos pequeños seguidos también suman)."""
+    w, b, bid = _readings()
+    wall, boot, boot_id = (w if wall is None else wall), (b if boot is None else boot), (bid if boot_id is None
+                                                                                      else boot_id)
+    st = _state(boot, boot_id)
+    if not st:
+        return {"o": None, "drift": None}
+    o = st["base"] + boot
+    out = {"o": o, "drift": None}
+    with _lock:
+        try:
+            with config.locked("obstime"):
+                d = _load()
+                if d.get("boot") != boot_id or d.get("epoch") != st["epoch"]:
+                    return out
+                ref = d.get("ref") if isinstance(d.get("ref"), dict) else None
+                off = wall - o
+                if ref is None or ref.get("boot") != boot_id:
+                    d["ref"] = {"boot": boot_id, "off": off}
+                elif abs(off - float(ref.get("off") or 0.0)) >= JUMP_REPORT_S:
+                    out["drift"] = off - float(ref["off"])
+                    d["ref"] = {"boot": boot_id, "off": off}
+                due = st.get("saved_at") is None or boot - float(st["saved_at"]) >= PERSIST_EVERY_S or out["drift"]
+                if due or d.get("ref") != ref:
+                    d["last_o"] = max(float(d.get("last_o") or 0.0), o)
+                    if trustworthy_wall_against(wall, d):
+                        d["last_wall"] = max(float(d.get("last_wall") or 0.0), wall)
+                    config.write_json(_path(), d, soft=True)
+                    st["saved_at"] = boot
+        except OSError:
+            pass
+    return out
+
+
+def trustworthy_wall_against(wall: float, d: dict) -> bool:
+    return synced() and wall >= float(d.get("last_wall") or 0.0) - 1.0
+
+
+def reset_cache() -> None:
+    """Para las pruebas (otro directorio de estado, otro «arranque»)."""
+    _cache.clear()

@@ -715,9 +715,10 @@ SOFT_CALLS = {
     "notify.py:defer_findings", "notify.py:_record_results", "notify.py:take_deferred",
     "telemetry.py:due", "telemetry.py:send", "export/prom.py:deliver", "export/runner.py:update_state",
     "modules/baseline.py:_maturation_hwm", "modules/baseline.py:auto_start",
-    # 0.1.2 · estado (04-M7): la referencia del reloj en /run (caché: sin ella, no se mueve nada) y mover los plazos del
-    # freno y de la reincidencia tras un salto (los mismos ficheros que ya eran soft en _note_action y _strike)
-    "modules/response.py:note_clock", "modules/response.py:_shift_deadlines",
+    # 0.1.2 · estado (04-M7): reanclar los plazos del freno y de la reincidencia a su tiempo observado (los mismos
+    # ficheros que ya eran soft en _note_action y _strike) y el propio tiempo observado (obstime: lo perdido se rehace
+    # desde lo último guardado, a favor de plazos más largos)
+    "modules/response.py:note_clock", "obstime.py:_state", "obstime.py:observe",
 }
 
 
