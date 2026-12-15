@@ -223,6 +223,23 @@ check "lo que se resolvió por DNS antes del guardián no sale como «sin DNS»"
 check "y el guardián sabe que $OK salió de una respuesta DNS (la vio el vigía)" vpy "
 from arx.modules import dnsearly
 assert dnsearly.resolved_at('$OK') is not None"
+# una respuesta DNS que nadie de este host pidió (origen 53, hacia un puerto UDP abierto) no se adopta: ni el vigía ni
+# el guardián la toman como «resuelto»
+vsh "timeout 12 python3 -c \"import socket; u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('0.0.0.0', 9999)); u.settimeout(10); u.recvfrom(2048)\" >/dev/null 2>&1 &"
+sleep 1
+limactl shell "$VM" sudo ip netns exec labc2 python3 -c "
+import socket, struct
+name = b''.join(bytes([len(x)]) + x for x in b'wordpress.org'.split(b'.')) + b'\0'
+msg = struct.pack('!HHHHHH', 0x1234, 0x8180, 1, 1, 0, 0) + name + struct.pack('!HH', 1, 1)
+msg += b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 300, 4) + socket.inet_aton('45.9.148.77')
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('10.99.0.2', 53)); s.sendto(msg, ('10.99.0.1', 9999))"
+sleep 12   # lo del guardián se guarda cada 10 s
+check "una respuesta forjada desde la red no es «resuelto» (ni para el vigía ni para el guardián)" vpy "
+import json
+e = json.load(open('/var/lib/arx/dns_early.json')).get('resolved') or {}
+g = json.load(open('/var/lib/arx/dns_seen.json')).get('resolved') or {}
+print('   vigía:', e.get('45.9.148.77'), '· guardián:', g.get('45.9.148.77'))
+assert '45.9.148.77' not in e and '45.9.148.77' not in g"
 check "doctor: dns_boot ✓" vsh "arx doctor --json | python3 -c 'import json,sys; c={x[\"id\"]: x for x in json.load(sys.stdin)[\"checks\"]}[\"dns_boot\"]; print(\"  \", c[\"status\"], c[\"detail\"]); sys.exit(c[\"status\"] != \"ok\")'"
 check "endurecido: sin procesos (seccomp), sin volcados, solo CAP_NET_ADMIN" vsh "p=\$(systemctl show -p MainPID --value arx-dnsearly); \
   grep -q '^Seccomp:[[:space:]]*2' /proc/\$p/status && grep -q '^NoNewPrivs:[[:space:]]*1' /proc/\$p/status \
