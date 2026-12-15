@@ -242,10 +242,11 @@ def _hardens(spec: dict, new) -> bool:
     return new in (spec.get("harden") or [])
 
 
-def _word_ok(cfg: dict) -> bool:
-    """rc14: una cuenta con «configure», su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+def _word_ok(cfg: dict, key: str = "", value=None) -> bool:
+    """rc14: una cuenta con «configure», su clave y su código (sin cuentas todavía, la palabra de siempre). Verificación
+    S5/C7: la acción nombra la clave y el valor; el gate solo da por buena la configuración que cambia eso."""
     from arx import accounts
-    return accounts.authorize("configure", "config") is not None
+    return accounts.authorize("configure", f"config set {key} {_show(value)}" if key else "config") is not None
 
 
 def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bool, str]:
@@ -266,7 +267,7 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
     old, present = _get(cfg, key)
     if present and old == new and raw is not None:
         return True, tr("{key} was already {v}", key=key, v=_show(new))
-    if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg)))():
+    if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
     cfg = config.load_config()   # tras la palabra: otro pudo cambiarla mientras tanto
     if raw is None:

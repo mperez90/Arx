@@ -649,7 +649,7 @@ class RemovingArx(_Gate):
 
     def test_the_accounts_of_the_gate_still_give_the_permit_after_the_wipe(self):
         self.wipe()
-        creds = self.login("mperez", KEY, "configure", "authorize-upgrade", creds=True)
+        creds = self.login("mperez", KEY, "configure", "authorize-upgrade --remove", creds=True)
         self.assertIsNotNone(creds, "el gate comprueba con SU foto: borrar el fichero no borra las cuentas")
         ok, msg = up.issue("remove", None, creds)
         self.assertTrue(ok, msg)
@@ -664,7 +664,7 @@ class RemovingArx(_Gate):
         self.assertIsNone(up.permitted("remove"))
 
     def test_the_permit_is_for_that_and_is_told_once(self):
-        creds = self.login("mperez", KEY, "configure", "authorize-upgrade", creds=True)
+        creds = self.login("mperez", KEY, "configure", "authorize-upgrade --to 0.0.9", creds=True)
         self.assertTrue(up.issue("downgrade", "0.0.9", creds)[0])
         self.assertIsNone(up.permitted("remove"))
         self.assertIsNone(up.permitted("downgrade", "0.0.8"))
@@ -698,7 +698,7 @@ class RemovingArx(_Gate):
         self.assertIsNone(self.decide([])[0])
 
     def test_with_the_permit_it_does(self):
-        creds = self.login("mperez", KEY, "configure", "authorize-upgrade", creds=True)
+        creds = self.login("mperez", KEY, "configure", "authorize-upgrade --remove", creds=True)
         self.assertTrue(up.issue("remove", None, creds)[0])
         self.assertIn(self.decide([])[0], ("package", "unlocked"))
 

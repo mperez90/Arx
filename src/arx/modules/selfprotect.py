@@ -153,6 +153,28 @@ def _free_change(key: str, old, new, present: bool, schema: dict) -> bool:
     return False
 
 
+# Lo que el gate hace cumplir desde la configuración que da por buena: cambiarlo hace falta un pase que lo nombre
+# (`config set <clave> …`), o setup, o protect adopt (verificación S5/C7)
+GATE_ENFORCED = ("channels.loosen", "accounts.require_key", "protect.", "modules.")
+WHOLE_CONFIG_OPS = ("setup", "protect-adopt")
+OP_KEYS = {"protect-off": ("protect.",), "protect-modules": ("modules.",)}   # su propia orden, con su ventana
+
+
+def config_outside_op(op: str, old: dict | None, new: dict | None) -> list[str]:
+    """Las claves que cambiaron pidiendo cuenta y que el pase (su acción, `op`) no cubre."""
+    from arx import accounts
+    sus = config_suspicious(old, new)
+    op = str(op or "")
+    if op in WHOLE_CONFIG_OPS or op.startswith(tuple(o + "-" for o in WHOLE_CONFIG_OPS)):
+        return []
+    if op.startswith("config-set-"):
+        return [k for k in sus if not (op == accounts._slug("config set " + k)
+                                       or op.startswith(accounts._slug("config set " + k) + "-"))]
+    own = next((keys for o, keys in OP_KEYS.items() if op == o or op.startswith(o + "-")), ())
+    return [k for k in sus if (k in GATE_ENFORCED[:2] or k.startswith(GATE_ENFORCED[2:]))
+            and not (own and k.startswith(own))]
+
+
 def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
     """Las claves de config.json que cambiaron de una forma que pide cuenta (vacío: todo endurece o es contabilidad)."""
     try:
@@ -1291,6 +1313,10 @@ class Keeper:
         # lo que afloja un canal lo hace el guardián tras la confirmación
         need = {"config": ("configure", "maintain"), "mode": ("decide",), "pause": ("maintain",)}[key]
         ok = service or bool(g and g["full"] and g["perm"] in need)
+        if ok and not service and key == "config":
+            # verificación S5/C7: el pase vale para lo que nombra su acción. La firma de «config set lang» no atestigua
+            # channels.loosen = code
+            ok = not config_outside_op(g["op"], self.files.get("config"), cur)
         if ok:
             self.files[key] = cur
             w.update(sig=_watch_sig(key), since=0.0, told=None)
@@ -1389,9 +1415,14 @@ class Keeper:
     def _permit(self, req: dict, pid) -> dict:
         """01-H3: el permiso de quitar Arx o bajarlo de versión lo guarda el gate, 15 min, para eso y nada más. Antes
         era un fichero firmado con un HMAC cuya llave estaba en secrets.json: root lo falsificaba."""
+        from arx import accounts
         g = self._grant(req.get("grant"), pid, use="permit")
         what = str(req.get("what") or "")
         if not g or not g["full"] or g["perm"] != "configure" or what not in ("remove", "downgrade"):
+            return {"ok": False, "why": "grant"}
+        # verificación S5/C7: la acción que se firmó dice qué se permite (quitar, o a qué versión volver)
+        want = "authorize-upgrade --remove" if what == "remove" else f"authorize-upgrade --to {req.get('to') or ''}"
+        if g["op"] != accounts._slug(want):
             return {"ok": False, "why": "grant"}
         until = time.time() + PERMIT_TTL_S
         self.permits[what] = {"what": what, "to": str(req.get("to") or "")[:48] or None, "by": g["account"],

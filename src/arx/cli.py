@@ -211,7 +211,9 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     if not accounts.governed():
         print(tr("Without Arx accounts no permit is needed (create the superadmin:  sudo arx account init <name>)."))
         return 0
-    creds = accounts.authorize_creds("configure", "authorize-upgrade")
+    # verificación S5/C7: quien firma ve si permite quitar Arx o a qué versión volver, y el gate lo compara
+    creds = accounts.authorize_creds("configure", "authorize-upgrade --remove" if args.remove
+                                     else f"authorize-upgrade --to {args.to}")
     if creds is None:
         return 1
     ok, msg = up.issue("remove" if args.remove else "downgrade", args.to, creds)

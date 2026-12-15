@@ -1,0 +1,123 @@
+"""0.1.2 · pista «cuentas» · verificación S5/C7: lo que un pase atestigua.
+
+  · `wrote` aceptaba cualquier contenido de config.json con un pase completo de «configure» durante 120 s: la firma de
+    «config set lang» atestiguaba `channels.loosen = code`. Ahora la acción nombra la clave y el valor, y el gate solo
+    da por buena una configuración cuyos cambios que piden cuenta son los de esa clave (setup y protect adopt, todos;
+    cualquier otra orden, ninguno de los que el gate hace cumplir).
+  · `arx authorize-upgrade` firmaba «authorize-upgrade» para --remove y para --to X: quien firmaba no veía si
+    autorizaba quitar Arx. Ahora la acción lo dice y el gate lo compara.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import sys  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx import accounts, config  # noqa: E402
+from arx.modules import selfprotect  # noqa: E402
+from test_0112_cuentas_gate import KEY, _Gate  # noqa: E402
+
+
+class S5_ConfigPassesNameTheirKey(_Gate):
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def write_config(self, action, change):
+        self.assertEqual(self.login("mperez", KEY, "configure", action), "mperez")
+        cfg = config.load_config()
+        change(cfg)
+        config.save_config(cfg)
+        return accounts.announce("config")
+
+    def test_a_pass_for_lang_does_not_attest_loosen_code(self):
+        r = self.write_config("config set lang en",
+                              lambda c: (c.__setitem__("lang", "en"), c.setdefault("channels", {}).update(loosen="code")))
+        self.assertFalse(r["ok"])
+        self.assertFalse(accounts.attested("config"))
+
+    def test_a_pass_for_loosen_does(self):
+        r = self.write_config("config set channels.loosen code",
+                              lambda c: c.setdefault("channels", {}).update(loosen="code"))
+        self.assertTrue(r["ok"], r)
+
+    def test_a_key_with_underscores_is_matched(self):
+        r = self.write_config("config set autonomy.decide_after_s 120",
+                              lambda c: c.setdefault("autonomy", {}).update(decide_after_s=120))
+        self.assertTrue(r["ok"], r)
+
+    def test_another_order_with_configure_cannot_loosen_what_the_gate_enforces(self):
+        r = self.write_config("witness add https://w:8445",
+                              lambda c: c.setdefault("channels", {}).update(loosen="code"))
+        self.assertFalse(r["ok"])
+
+    def test_protect_off_and_modules_write_their_own_keys(self):
+        self.assertEqual(selfprotect.config_outside_op("protect-off", {"protect": {"enabled": True}},
+                                                       {"protect": {"enabled": False}}), [])
+        self.assertEqual(selfprotect.config_outside_op("protect-modules-guard-observe", {"modules": {"guard": "enforce"}},
+                                                       {"modules": {"guard": "observe"}}), [])
+        self.assertEqual(selfprotect.config_outside_op("protect-off", {}, {"channels": {"loosen": "code"}}),
+                         ["channels.loosen"])
+
+    def test_setup_may_write_it_all(self):
+        r = self.write_config("setup", lambda c: c.setdefault("channels", {}).update(loosen="code"))
+        self.assertTrue(r["ok"], r)
+
+    def test_config_set_signs_the_key_and_the_value(self):
+        from arx.modules import config_cli
+        seen = []
+        with mock.patch.object(accounts, "authorize", lambda perm, action, **k: seen.append(action) or "mperez"), \
+                mock.patch("arx.modules.response.record", lambda e: None):
+            ok, _msg = config_cli.change("channels.loosen", "code")
+        self.assertTrue(ok)
+        self.assertEqual(seen, ["config set channels.loosen code"])
+
+
+class C7_TheUpgradePermitSaysWhatItAllows(_Gate):
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def grant(self, action):
+        creds = self.login("mperez", KEY, "configure", action, creds=True)
+        self.assertIsNotNone(creds)
+        return creds.gate["grant"]
+
+    def test_a_pass_to_go_back_does_not_allow_removing(self):
+        r = self.ask({"op": "permit", "grant": self.grant("authorize-upgrade --to 0.1.0"), "what": "remove"})
+        self.assertFalse(r["ok"])
+
+    def test_nor_to_another_version(self):
+        r = self.ask({"op": "permit", "grant": self.grant("authorize-upgrade --to 0.1.0"), "what": "downgrade",
+                      "to": "0.0.9"})
+        self.assertFalse(r["ok"])
+
+    def test_each_one_for_what_it_says(self):
+        self.assertTrue(self.ask({"op": "permit", "grant": self.grant("authorize-upgrade --to 0.1.0"),
+                                  "what": "downgrade", "to": "0.1.0"})["ok"])
+        self.assertTrue(self.ask({"op": "permit", "grant": self.grant("authorize-upgrade --remove"),
+                                  "what": "remove"})["ok"])
+
+    def test_the_cli_signs_what_it_allows(self):
+        from arx import cli
+        seen = []
+
+        class Creds(tuple):
+            gate = {"grant": "x"}
+        args = mock.Mock(remove=True, to=None, check=None)
+        with mock.patch.object(cli, "_is_root", lambda: True), \
+                mock.patch.object(accounts, "governed", lambda: True), \
+                mock.patch.object(accounts, "authorize_creds",
+                                  lambda perm, action, **k: seen.append(action) or None):
+            cli.cmd_authorize_upgrade(args)
+        self.assertEqual(seen, ["authorize-upgrade --remove"])
+
+
+if __name__ == "__main__":
+    unittest.main()
