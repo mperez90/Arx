@@ -300,7 +300,7 @@ def _status_data() -> dict:
             "baseline": {"sealed": bool(base and base["meta"].get("sealed")),
                          "samples": base["meta"].get("samples", 0) if base else 0},
             "service": svc, "alerts": notify.channels(cfg),
-            "canaries": {"active": len(canaries._load().get("canaries", [])), "fired": len(canaries.check())},
+            "canaries": {"active": len(canaries._load().get("canaries", [])), "fired": canaries.fired()},
             "ransom_baits": ransomcanary.summary(),
             "blocks": len(response._load_blocks()), "breaker_tripped": response.breaker_tripped(),
             "findings": len(response.load_findings()), "enforce": guard.mode_seen(),
@@ -374,7 +374,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print(tr("  service        (systemd not available here)"))
     cs = canaries._load().get("canaries", [])
-    print(tr("  canaries       {n} active, {n2} triggered", n=len(cs), n2=len(canaries.check())))
+    print(tr("  canaries       {n} active, {n2} triggered", n=len(cs), n2=canaries.fired()))
     from arx.modules import ransomcanary
     rb = ransomcanary.summary()
     if rb["baits"] or not rb["enabled"]:
@@ -1230,6 +1230,9 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
+    if args.cmd != "guard":   # 0.1.2 · canarios (X1): fuera del guardián, la llave de los cebos solo en su ventana
+        from arx.modules import canaryops
+        canaryops.mark_cli()
     if not _machine_output(args, argv):
         term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
     handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,

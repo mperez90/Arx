@@ -470,12 +470,22 @@ def _by_classes(signals: list[dict], priv: str) -> bool:
     return any(_unambiguous(s) for s in signals) or (len(classes) >= 2 and bool(serious))
 
 
+def _canary_linked(signals: list[dict]) -> list[dict]:
+    """0.1.2 · canarios (verificación final, X2): la señal de un cebo leído aquí y usado fuera es grave solo si la sesión
+    que lo leyó vino del MISMO origen que un acceso sospechoso de esa cuenta en la ventana. Si no (alice lee su cebo
+    desde casa; el fichero sale por otro lado; alice entra desde un hotel), es evidencia: no confirma con ese acceso."""
+    access = {s.get("origin") for s in signals if s.get("cls") == ACCESS and s.get("origin")}
+    return [{**s, "sev": 2} if s.get("cls") == CANARY and int(s.get("sev") or 0) >= 3
+            and not (s.get("origin") and s["origin"] in access) else s for s in signals]
+
+
 def confirmed(signals: list[dict], priv: str) -> bool:
     """¿Esto es una intrusión? La regla de las clases, y además la puntuación por tácticas de su historia (solo
     señales del propio actor, en la ventana). La puntuación nunca confirma con UNA sola clase de actividad (dos
     escáneres, o un sudo fallido y una lectura denegada, no son una historia): para eso hace falta algo inequívoco."""
     if priv in ("root", "unknown") or not signals:
         return False
+    signals = _canary_linked(signals)
     det = _deterministic(signals)
     if not det:
         return False   # 02-H4: el cazador solo nunca confirma
@@ -747,7 +757,12 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
             a["signals"] = [x for x in a["signals"] if x.get("cls") != AI and x.get("kind") != "ai_hunt"]
         chain = _proc_chain(_recorded_pids(t)) if sig[0] in (EXEC, IMPACT) or f.get("kind") in (
             "attack_tool", "reverse_shell", "fileless_exec", "sensitive_denied") else []
+        # X2: de dónde vino (el origen de un acceso; el de la sesión que leyó un cebo): la señal del cebo solo es grave
+        # con un acceso del mismo origen
+        origin = t.get("session_origin") if f.get("kind") in _CANARY_KINDS else (ips[0] if sig[0] == ACCESS and ips
+                                                                                  else None)
         a["signals"].append({"cls": sig[0], "sev": sig[1], "kind": f.get("kind"), "fp": fp, "at": at.isoformat(),
+                             **({"origin": str(origin)} if origin else {}),
                              **({"u": True} if f.get("kind") == "attack_tool" and t.get("unambiguous") else {}),
                              **({"internal": True} if t.get("internal") else {}),
                              **({"category": t.get("category")} if f.get("kind") == "attack_tool" else {}),

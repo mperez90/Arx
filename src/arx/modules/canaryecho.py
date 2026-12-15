@@ -307,19 +307,32 @@ _load_cache: dict = {"stamp": None, "data": None}
 
 
 def load() -> dict:
-    """El estado del eco. En memoria mientras el fichero no cambie (cada escritura es un rename: inodo nuevo): el
-    guardián lo mira en cada vuelta, y la regla de auditd del registro (R5) no tiene por qué ver una lectura por vuelta."""
+    """El estado del eco. En memoria mientras no cambien ni el fichero ni el llavero (cada escritura es un rename: inodo
+    nuevo): el guardián lo mira en cada vuelta. X4: la ruta de los pendientes y los retirados va cifrada en disco; aquí
+    se abre (en la CLI fuera de su ventana, no: quedan `sealed`, sin ruta)."""
+    from arx.modules import canaryops
     stamp = _stamp(_path())
-    if stamp is not None and _load_cache["stamp"] == stamp:
+    key = (stamp, _stamp(_keys_path()), canaryops.may_open())
+    if stamp is not None and _load_cache["stamp"] == key:
         return copy.deepcopy(_load_cache["data"])
     st = config.read_json(_path(), {})
     data = st if isinstance(st, dict) else {}
-    _load_cache["stamp"], _load_cache["data"] = (stamp, copy.deepcopy(data)) if stamp else (None, None)
+    for field in ("pending", "retired"):
+        if isinstance(data.get(field), list):
+            data[field] = [_open_entry(x) if isinstance(x, dict) else x for x in data[field]]
+    _load_cache["stamp"], _load_cache["data"] = (key, copy.deepcopy(data)) if stamp else (None, None)
     return data
 
 
 def _save(st: dict) -> None:
-    config.write_json(_path(), st)   # estricta: lo visto (hid) es la antirrepetición
+    out = dict(st)
+    for field in ("pending", "retired"):
+        if isinstance(out.get(field), list):
+            out[field] = [_seal_entry(x) if isinstance(x, dict) else x for x in out[field]]
+    for field in ("hits", "hijacked"):   # X4: de un uso o una toma, solo el pubid (la ruta sale del registro)
+        if isinstance(out.get(field), list):
+            out[field] = [{k: v for k, v in x.items() if k != "path"} if isinstance(x, dict) else x for x in out[field]]
+    config.write_json(_path(), out)   # estricta: lo visto (hid) es la antirrepetición
 
 
 def _machine() -> str:
@@ -480,34 +493,83 @@ def _paths_key(kid: str | None) -> bytes | None:
     return hmac.new(k, b"arx-canary-paths-v1", hashlib.sha256).digest() if k else None
 
 
-def seal_record(c: dict) -> dict:
-    """Un cebo de eco para canaries.json: su ruta y su hogar, cifrados (ChaCha20-Poly1305, llave derivada de la de su
-    época, nonce aleatorio, AAD = su pubid). El resto (pubid, caja, stat) no dice dónde está."""
-    e = c.get("echo") or {}
-    kid = e.get("kid")
-    pk = _paths_key(kid)
-    if pk is None or not c.get("path"):
-        return {k: v for k, v in c.items() if k != "locked"}
+_MARKS = ("locked", "sealed")
+
+
+def _seal(pk: bytes, body: dict, pubid) -> str:
     nonce = os.urandom(12)
-    blob = sealbox.aead_encrypt(pk, nonce, json.dumps({"path": c["path"], "home": c.get("home")}).encode(),
-                                str(e.get("pubid")).encode())
-    return {**{k: v for k, v in c.items() if k not in ("path", "home", "locked")},
-            "enc": base64.b64encode(nonce + blob).decode()}
+    return base64.b64encode(nonce + sealbox.aead_encrypt(pk, nonce, json.dumps(body, sort_keys=True).encode(),
+                                                         str(pubid).encode())).decode()
+
+
+def _unseal(pk: bytes | None, enc, pubid) -> dict | None:
+    if pk is None:
+        return None
+    try:
+        raw = base64.b64decode(enc or "", validate=True)
+        d = json.loads(sealbox.aead_decrypt(pk, raw[:12], raw[12:], str(pubid).encode()))
+    except (ValueError, TypeError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def seal_record(c: dict) -> dict:
+    """Un cebo de eco para canaries.json (B4 y X4): todo lo suyo cifrado (ChaCha20-Poly1305, llave derivada de la de su
+    época, nonce aleatorio, AAD = su pubid): ruta, hogar, inodo, huella, fechas y lo visto en local. Fuera, solo su
+    pubid y el id de su llave. Uno que este proceso no abrió (sin llave, o la CLI) se guarda tal como estaba."""
+    e = c.get("echo") or {}
+    if "enc" in c and not c.get("path"):
+        return {k: v for k, v in c.items() if k not in _MARKS}
+    pk = _paths_key(e.get("kid"))
+    body = {k: v for k, v in c.items() if k not in _MARKS + ("enc",)}
+    if pk is None or not c.get("path"):
+        return {"echo": {"pubid": e.get("pubid"), "kid": e.get("kid")}, "path": "", "locked": True}
+    return {"echo": {"pubid": e.get("pubid"), "kid": e.get("kid")}, "enc": _seal(pk, body, e.get("pubid"))}
 
 
 def open_record(c: dict) -> dict:
     """Lo contrario de seal_record. Sin su llave (borrada, otro TPM): `path` vacío y `locked` (H6 lo avisa)."""
     e = c.get("echo") or {}
-    pk = _paths_key(e.get("kid"))
-    try:
-        raw = base64.b64decode(c.get("enc") or "", validate=True)
-        d = json.loads(sealbox.aead_decrypt(pk, raw[:12], raw[12:], str(e.get("pubid")).encode())) if pk else None
-    except (ValueError, TypeError):
-        d = None
-    out = {k: v for k, v in c.items() if k != "enc"}
-    if not isinstance(d, dict) or not isinstance(d.get("path"), str):
-        return {**out, "path": "", "home": None, "locked": True, "enc": c.get("enc")}
-    return {**out, "path": d["path"], "home": d.get("home")}
+    d = _unseal(_paths_key(e.get("kid")), c.get("enc"), e.get("pubid"))
+    if d is None or not isinstance(d.get("path"), str):
+        return {**c, "path": "", "home": None, "locked": True}
+    if not isinstance(d.get("echo"), dict):   # el formato de la primera pasada (B4): solo ruta y hogar
+        return {**{k: v for k, v in c.items() if k != "enc"}, "path": d["path"], "home": d.get("home")}
+    return d
+
+
+def sealed_record(c: dict) -> dict:
+    """El registro sin abrir (X1: la CLI fuera de su ventana): sin ruta; se guarda tal como estaba."""
+    return {**c, "path": "", "home": None, "sealed": True}
+
+
+def _seal_entry(p: dict) -> dict:
+    """Un pendiente o un retirado (X4): su ruta y su hogar, cifrados con la llave con que nació su cebo."""
+    if "enc" in p and not p.get("path"):
+        return {k: v for k, v in p.items() if k not in _MARKS}
+    rest = {k: v for k, v in p.items() if k not in ("path", "home", "enc") + _MARKS}
+    pk = _paths_key(p.get("kid"))
+    if pk is None or not p.get("path"):
+        return rest
+    return {**rest, "enc": _seal(pk, {"path": p["path"], "home": p.get("home")}, p.get("pubid"))}
+
+
+def _open_entry(p: dict) -> dict:
+    from arx.modules import canaryops
+    if "enc" not in p:
+        return p
+    if not canaryops.may_open():
+        return {**p, "path": "", "home": None, "sealed": True}
+    d = _unseal(_paths_key(p.get("kid")), p.get("enc"), p.get("pubid"))
+    if d is None or not isinstance(d.get("path"), str):
+        return {**p, "path": "", "home": None, "locked": True}
+    return {**{k: v for k, v in p.items() if k != "enc"}, "path": d["path"], "home": d.get("home")}
+
+
+def label(e: dict) -> str:
+    """Cómo se nombra un cebo de eco en avisos y en el registro de eventos (X4): su id (el inicio de su pubid, el de
+    `arx canaries list`) y su tipo, nunca su ruta."""
+    return tr("echo bait {id} ({kind})", id=str(e.get("pubid") or "?")[:16], kind=str(e.get("kind") or "?"))
 
 
 # ── transporte (con la familia de direcciones elegida: H11, alternar IPv4/IPv6) ──
@@ -799,8 +861,39 @@ def open_index(raw: bytes, s: dict, master: str, now: float, st: dict) -> tuple[
     zones = [z for z in doc.get("zones") or [] if valid_zone(z)][:16] if isinstance(doc.get("zones"), list) else []
     bits = doc.get("pow_bits") if type(doc.get("pow_bits")) is int and 0 <= doc["pow_bits"] <= POW_MAX_BITS \
         else POW_DEFAULT_BITS
+    relay = relay_ok(doc.get("relay"), s["net"], zones + list(s.get("zones") or []))
     return {**doc, "_delegation_serial": d["serial"], "_issued": issued.timestamp(), "zones": zones,
-            "pow_bits": bits, "ticket_pk": _jwk_pk(doc.get("ticket_jwk"))}, ""
+            "pow_bits": bits, "ticket_pk": _jwk_pk(doc.get("ticket_jwk")), "relay": relay}, ""
+
+
+def relay_ok(v, net: str, zones: list[str]) -> str | None:
+    """X3: el relevo del eco que trae el índice firmado (puede ser otro Worker, en otra cuenta: W2). Solo un origen
+    https (http solo a 127.0.0.1 en un laboratorio), sin usuario, ruta ni consulta, y fuera de las zonas del eco (un
+    nombre ahí sería un disparo). Lo que no cumple, se ignora: se sigue con la dirección de arranque."""
+    if not isinstance(v, str) or len(v) > 200:
+        return None
+    try:
+        u = urllib.parse.urlsplit(v)
+        host, _port = (u.hostname or "").lower(), u.port   # el puerto, solo para validarlo (ValueError)
+    except ValueError:
+        return None
+    if not host or u.username is not None or u.password is not None or u.query or u.fragment \
+            or u.path not in ("", "/"):
+        return None
+    loop = host in ("127.0.0.1", "::1", "localhost")
+    if not (u.scheme == "https" or (u.scheme == "http" and loop and net != "prod")):
+        return None
+    if any(host == z or host.endswith("." + z) for z in zones if isinstance(z, str) and z):
+        return None
+    return f"{u.scheme}://{u.netloc.lower()}"
+
+
+def relay_url(cfg: dict | None = None) -> str:
+    """X3: dónde dar de alta, bajar las páginas y recoger los tickets: el relevo del último índice firmado; sin él, la
+    dirección de arranque (la de la red, o `canaries.echo_url` en un laboratorio)."""
+    s = settings(cfg if cfg is not None else config.load_config())
+    r = load().get("relay")
+    return r if isinstance(r, str) and relay_ok(r, s["net"], []) == r else s["url"]
 
 
 def _jwk_pk(j) -> dict | None:
@@ -1034,7 +1127,7 @@ def process(entries: list, tracked: dict, net: str, issued: float, now: float, s
             continue
         if plain["at"] < now - HIT_MAX_AGE_S or plain["at"] > issued + CLOCK_SKEW_S:
             continue
-        hit = {"pubid": pubid, "hid": hid, "rx": now, "path": tracked[pubid].get("path"), **_clean(plain)}
+        hit = {"pubid": pubid, "hid": hid, "rx": now, **_clean(plain)}
         hit["origin"] = origin_of(hit, own, trust)
         new.append(hit)
     if len(seen) > SEEN_MAX or any(now - float(v) > SEEN_KEEP_S for v in seen.values()):
@@ -1204,6 +1297,9 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
             if doc.get("ticket_pk"):
                 st["ticket_pk"] = doc["ticket_pk"]
             st["dropped_24h"] = doc.get("dropped_24h") if type(doc.get("dropped_24h")) is int else 0
+            st["relay"] = doc.get("relay") or s["url"]   # X3: el del índice firmado, o el de arranque
+        relay = st.get("relay") if isinstance(st.get("relay"), str) and relay_ok(st["relay"], s["net"], []) \
+            else s["url"]
         _save(st)
         cs = canaries._load()
         zones = _zones(s, st)
@@ -1223,7 +1319,8 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
         st2["tickets"] = stock
         _save(st2)
     items += renew
-    status = _register(s, items, post, st, now) if items else {}
+    sr = {**s, "url": relay}   # X3: alta, páginas y tickets, en el relevo del índice
+    status = _register(sr, items, post, st, now) if items else {}
     with config.locked(canaries.LOCK):
         fresh = load()
         if "egress" in st:
@@ -1259,7 +1356,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
                 e["registered_at"], e["renew_at"] = now, now + random.uniform(RENEW_MIN_S, RENEW_MAX_S)
             elif res == "conflict" and not any(h.get("pubid") == e["pubid"] for h in st.get("hijacked") or []):
                 # solo quien sabe el r llega a registrarlo: el estado de este host se filtró
-                st.setdefault("hijacked", []).append({"pubid": e["pubid"], "path": e.get("path") or "", "at": now})
+                st.setdefault("hijacked", []).append({"pubid": e["pubid"], "kind": e.get("kind"), "at": now})
         out["registered"] = sum(1 for v in status.values() if v == "ok")
         canaries._save(cs)
         if out["planted"]:
@@ -1274,7 +1371,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
             st = load()
             tracked = _tracked(st, canaries._load(), now)
             cache = dict(st.get("page_cache") or {})
-        entries, drops, why = open_pages(doc, set(tracked), s, fetch, cache) if tracked else ([], [], "")
+        entries, drops, why = open_pages(doc, set(tracked), sr, fetch, cache) if tracked else ([], [], "")
         if entries is None:
             out["why"].append(why)
         else:
@@ -1330,6 +1427,18 @@ def _live_count() -> int:
     return _live_memo["n"]
 
 
+def sync_now(cfg: dict | None = None) -> dict:
+    """Una vuelta pedida por la CLI (en el guardián o en su ventana): espera a la del hilo del eco si la hay."""
+    if not _lock.acquire(timeout=120):
+        return {"ok": False, "why": ["busy"]}
+    _running.set()
+    try:
+        return sync(cfg)
+    finally:
+        _running.clear()
+        _lock.release()
+
+
 def sync_safely(cfg: dict | None) -> None:
     """Para el hilo de guardia: nada de esto tumba la defensa local; nunca dos a la vez."""
     if not _lock.acquire(blocking=False):
@@ -1372,37 +1481,47 @@ def note_key_read(events: list[list[str]], now: float | None = None) -> list[dic
             st = load()
             readers = st.setdefault("key_readers", {})
             r = readers.get(rkey)
-            known = r is not None and r.get("known") or str(a.get("exe")) in (st.get("known_readers") or [])
+            # X1: los conocidos, en la configuración (con cuenta), no en el estado: escribir canary_echo.json a mano no
+            # hace conocido a nadie
+            known = str(a.get("exe")) in _known_readers()
             first = r is None
             episode = first or now - float(r.get("last") or 0) > EPISODE_GAP_S
-            readers[rkey] = {"first": (r or {}).get("first", now), "last": now, **({"known": True} if known else {})}
+            readers[rkey] = {"first": (r or {}).get("first", now), "last": now}
             st["key_readers"] = dict(sorted(readers.items(), key=lambda kv: kv[1]["last"])[-64:])
             last_rot = float(st.get("key_rotated_at") or 0)
             _save(st)
         if known or not episode:
             continue
-        action = ""
+        action, failed = "", False
         if ok and first and mode == "plain" and now - last_rot >= KEY_ROTATE_MIN_S:
-            rotate(new_key=True, now=now)
+            failed = not rotate(new_key=True, now=now)["new_key"]
             with config.locked(canaries.LOCK):
                 st = load()
                 st["key_rotated_at"] = now
                 _save(st)
-            action = tr("the echo baits were rotated with a new key on their own")
+            action = tr("the echo baits were rotated with a new key on their own") if not failed else \
+                tr("no new key could be sealed: the baits were rotated with the key that was read")
         elif not ok:
             action = tr("the read was denied")
         elif mode == "tpm2":
             action = tr("no rotation: the key is sealed with this machine's TPM")
         elif not first:
             action = tr("no rotation: this reader was seen before ({when} UTC); if it is your backup, exclude "
-                        "canary.keys and canaries*.json from it, or mark it:  sudo arx canaries known-reader {exe}",
+                        "canary.keys from it, or mark it:  sudo arx canaries known-reader {exe}",
                         when=_when(float(readers[rkey]["first"])), exe=a.get("exe") or "?")
         else:
             action = tr("no rotation: it was already rotated less than a week ago")
         sev = "high" if ok and first and (mode == "plain" or registry) else "med"
         if mode == "tpm2" and not registry and sev == "high":
             sev = "med"
-        out.append({"sev": sev, "kind": "canary_key_read", "target": {"path": (a.get("names") or [""])[0], "by": who},
+        if failed:   # X5: dicho y avisado, no callado
+            out.append({"sev": "high", "kind": "canary_echo_key", "target": {"rotation": "failed"},
+                        "detail": tr("could not rotate the canary echo key: no new key could be sealed"),
+                        "why": tr("the baits keep the key they had (if it was read, whoever read it can still compute "
+                                  "their tokens). Check the TPM and try again:  sudo arx canaries rotate --new-key"),
+                        "fp_key": f"canary_echo_key|rotate_failed|{int(now // 86400)}"})
+        out.append({"sev": sev, "kind": "canary_key_read", "target": {"path": (a.get("names") or [""])[0], "by": who,
+                                                                      **({"rotate_failed": True} if failed else {})},
                     "detail": tr("Arx's canary registry was read by {who}", who=who) if registry else
                     tr("the canary key was read by {who}", who=who),
                     "why": tr("whoever reads it knows which files are baits and can compute their tokens; a backup of "
@@ -1413,22 +1532,30 @@ def note_key_read(events: list[list[str]], now: float | None = None) -> list[dic
 
 
 def known_reader(exe: str) -> bool:
-    """T4: da por conocido un lector (un respaldo tuyo) de la llave y el registro de los cebos: sus lecturas no avisan."""
-    if not isinstance(exe, str) or not exe.startswith("/") or len(exe) > 4096:
+    """T4: da por conocido un lector (un respaldo tuyo) de la llave de los cebos: sus lecturas no avisan. En la
+    configuración (`canaries.known_readers`), como `trust`: lo escribe la CLI con cuenta (X1)."""
+    if not isinstance(exe, str) or not exe.startswith("/") or len(exe) > 4096 or "\n" in exe:
         return False
-    with config.locked(_canaries().LOCK):
-        st = load()
-        st["known_readers"] = sorted(set(st.get("known_readers") or []) | {exe})[-64:]
-        for k, r in (st.get("key_readers") or {}).items():
-            if k.split("|", 1)[0] == exe:
-                r["known"] = True
-        _save(st)
+    cfg = config.load_config() or {}
+    if not isinstance(cfg.get("canaries"), dict):
+        cfg["canaries"] = {}
+    lst = [x for x in cfg["canaries"].get("known_readers") or [] if isinstance(x, str)]
+    if exe not in lst:
+        lst.append(exe)
+    cfg["canaries"]["known_readers"] = lst[-64:]
+    config.save_config(cfg)
     return True
 
 
+def _known_readers() -> set[str]:
+    c = (config.load_config() or {}).get("canaries")
+    return {x for x in (c.get("known_readers") or []) if isinstance(x, str)} if isinstance(c, dict) else set()
+
+
 def key_paths() -> list[str]:
-    """Lo que vigila la regla `arx_canarykey`: la llave y el registro de los cebos (R5)."""
-    return [str(_keys_path()), str(_path()), str(config.state_dir() / "canaries.json")]
+    """Lo que vigila la regla `arx_canarykey`: la llave (R5). El registro ya no dice dónde están los cebos (B4, X4):
+    leerlo no es leer un secreto, y `arx status` o `arx doctor` lo leen."""
+    return [str(_keys_path())]
 
 
 # ── hallazgos: un aviso por episodio, con la historia ────────────────────────
@@ -1518,6 +1645,13 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
         # H6: la llave de algún cebo ya no está o ya no es la suya; o llegan sobres nuestros que no abren. Se recalcula
         # solo si cambió el llavero o los cebos (X25519 en Python: unos ms por cebo, en cada barrido no)
         broken = _broken_keys(tracked)
+        failed = st.get("rotate_failed_at")
+        if failed and now - float(failed) <= ECHO_LIVE_S:   # X5: se pidió una llave nueva y no se pudo sellar
+            out.append({"sev": "high", "kind": "canary_echo_key", "target": {"rotation": "failed"},
+                        "detail": tr("could not rotate the canary echo key: no new key could be sealed"),
+                        "why": tr("the baits keep the key they had (if it was read, whoever read it can still compute "
+                                  "their tokens). Check the TPM and try again:  sudo arx canaries rotate --new-key"),
+                        "fp_key": f"canary_echo_key|rotate_failed|{int(float(failed) // 86400)}"})
         if _plain_with_tpm():   # T1: la llave en claro en una máquina con TPM (se selló antes, o el TPM falló al crearla)
             out.append({"sev": "high", "kind": "canary_echo_key", "target": {"mode": "plain"},
                         "detail": tr("canary echo key on disk in clear although this machine has a TPM"),
@@ -1525,7 +1659,7 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
                                   "key:  sudo arx canaries rotate --new-key"),
                         "fp_key": "canary_echo_key|plain_with_tpm"})
         if broken or (int(st.get("rejected") or 0) > 0 and now - float(st.get("rejected_at") or 0) <= ECHO_LIVE_S):
-            out.append({"sev": "high", "kind": "canary_echo_key", "target": {"paths": broken[:8],
+            out.append({"sev": "high", "kind": "canary_echo_key", "target": {"canaries": broken[:8],
                                                                               "rejected": int(st.get("rejected") or 0)},
                         "detail": tr("canary echo key missing or changed: {n} bait(s) cannot open their echo",
                                      n=len(broken) or int(st.get("rejected") or 0)),
@@ -1536,16 +1670,17 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
                         "fp_key": f"canary_echo_key|{len(broken)}|{int(st.get('rejected') or 0)}"})
     for k, d in (st.get("drops") or {}).items():   # H2: usos que el relevo no guardó (inundado)
         if d.get("pubid") in tracked and now - float(d.get("at") or 0) <= ECHO_LIVE_S and int(d.get("n") or 0) > 0:
-            path = tracked[d["pubid"]].get("path") or "?"
-            out.append({"sev": "high", "kind": "canary_echo_flooded", "target": {"path": path, "dropped": d["n"]},
-                        "detail": tr("relay flooded: {n} use(s) of {path} were not recorded", n=d["n"], path=path),
+            name = label({"pubid": d["pubid"], "kind": tracked[d["pubid"]].get("kind")})
+            out.append({"sev": "high", "kind": "canary_echo_flooded",
+                        "target": {"canary": d["pubid"][:16], "dropped": d["n"]},
+                        "detail": tr("relay flooded: {n} use(s) of {path} were not recorded", n=d["n"], path=name),
                         "why": tr("the first uses of a bait always arrive; these came after them, while someone was "
                                   "flooding the relay's limits. The bait is in use: treat it as an intrusion"),
                         "fp_key": f"canary_echo_flooded|{d['pubid'][:16]}|{d.get('day')}"})
     for h in st.get("hijacked") or []:
         if now - float(h.get("at") or 0) <= ECHO_LIVE_S:
-            out.append({"sev": "high", "kind": "canary_echo_hijack", "target": {"path": h.get("path")},
-                        "detail": tr("canary echo taken over: {path}", path=h.get("path")),
+            out.append({"sev": "high", "kind": "canary_echo_hijack", "target": {"canary": str(h.get("pubid"))[:16]},
+                        "detail": tr("canary echo taken over: {path}", path=label(h)),
                         "why": tr("someone registered this bait with another key: that needs the bait's secret, which "
                                   "only this server's state holds, so the state left this server. Rotate with a new "
                                   "key:  sudo arx canaries rotate --new-key"),
@@ -1583,7 +1718,7 @@ def _broken_keys(tracked: dict) -> list[str]:
         for pubid, t in tracked.items():
             kr = _rec_r(t)
             if kr is None or (t.get("box") and box_public(kr[0], kr[1]) != t["box"]):
-                broken.append(t.get("path") or pubid[:16])
+                broken.append(pubid[:16])
         _broken_memo["sig"], _broken_memo["broken"] = sig, broken
     return list(_broken_memo["broken"])
 
@@ -1596,13 +1731,13 @@ _LOCAL_TEXT = {"read": lambda: tr("read on {when} UTC"), "touched": lambda: tr("
 
 def _echo_finding(pubid: str, origin: str, net, hs: list[dict], rec: dict) -> dict:
     first, last = hs[0], hs[-1]
-    path = rec.get("path") or last.get("path") or "?"
+    path = label({"pubid": pubid, "kind": rec.get("kind")})   # X4: nunca la ruta en el registro de eventos
     where = _where(last)
     client = last.get("client") or "other"
     ua = f" · {last['ua']}" if last.get("ua") else ""
     local = [e for e in rec.get("local") or [] if isinstance(e, dict)]
     reads = [e for e in local if e.get("what") in _LOCAL_TEXT]
-    story = [tr("bait planted on {when} at {path}", when=str(rec.get("planted_at") or "?")[:10], path=path)]
+    story = [tr("{bait} planted on {when}", bait=path, when=str(rec.get("planted_at") or "?")[:10])]
     if reads:
         story.append(tr("seen here before: {events}", events="; ".join(
             _LOCAL_TEXT[e["what"]]().format(when=_when(float(e.get("at") or 0)))
@@ -1655,7 +1790,7 @@ def _echo_finding(pubid: str, origin: str, net, hs: list[dict], rec: dict) -> di
     if origin in ("outside", "scanner", "dns") or (origin == "self" and not read_near):
         story.append(tr("change the real credentials of that account and find how the file left; then:  "
                         "sudo arx canaries rotate"))
-    target = {"path": path, "canary": pubid[:16], "origin": origin, "uses": len(hs)}
+    target = {"canary": pubid[:16], "kind": rec.get("kind"), "origin": origin, "uses": len(hs)}
     for f, v in (("from_ip", ip), ("asn", last.get("asn")), ("country", last.get("country"))):
         if v is not None:
             target[f] = v   # `from_ip`, no `ip`: nada automático bloquea ni comparte por un eco (doctrina)
@@ -1700,7 +1835,7 @@ def rotate(new_key: bool = False, now: float | None = None) -> dict:
                 continue
             rotated += 1
             homes.append(c.get("home") or os.path.dirname(c["path"]))
-            e = c["echo"]
+            e = c["echo"]   # X4: su ruta va cifrada en disco (_save)
             st.setdefault("retired", []).append({
                 "kid": e.get("kid"), "epoch": e.get("epoch"), "slot": e.get("slot"), "tid": e.get("tid"),
                 "pubid": e.get("pubid"), "box": e.get("box"), "path": c["path"], "kind": e.get("kind"),
@@ -1713,10 +1848,16 @@ def rotate(new_key: bool = False, now: float | None = None) -> dict:
         st["epoch"], st["next_slot"] = int(st.get("epoch") or 0) + 1, 0
         canaries._save(cs)
         _save(st)
-        if new_key:
-            _new_key()
+        fresh = _new_key() if new_key else None
+        if new_key:   # X5: sin llave nueva se dice y se avisa (canary_echo_key) hasta que la haya
+            st = load()
+            if fresh is None:
+                st["rotate_failed_at"] = now
+            else:
+                st.pop("rotate_failed_at", None)
+            _save(st)
     plan(sorted({h for h in homes if h}), now)
-    return {"rotated": rotated, "kept": kept, "homes": len(set(homes))}
+    return {"rotated": rotated, "kept": kept, "homes": len(set(homes)), "new_key": fresh is not None}
 
 
 def trust(item: str) -> bool:

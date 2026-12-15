@@ -62,6 +62,8 @@ class Base(unittest.TestCase):
         self.echoes: list[dict] = []
         self.drops: list[dict] = []
         self.fetched: list[str] = []
+        self.urls: list[str] = []
+        self.relay = None
         tpmseal._state["available"] = False
         for p in (mock.patch.object(ce, "_machine", return_value="m1"),
                   mock.patch("arx.modules.sensors.ensure_audit_rules", return_value=True),
@@ -92,6 +94,7 @@ class Base(unittest.TestCase):
     def fetch(self, url):
         name = url.rsplit("/", 1)[-1]
         self.fetched.append(name)
+        self.urls.append(url)
         if name not in self.files:
             raise OSError("404")
         return self.files[name]
@@ -115,6 +118,8 @@ class Base(unittest.TestCase):
                "pages": [hashlib.sha256(p).hexdigest() for p in pages], "pow_bits": BITS}
         if zones:
             idx["zones"] = self.zones if zones == "__default__" else zones
+        if self.relay:
+            idx["relay"] = self.relay
         self.files = {"canary.json": json.dumps({"delegation": self.delegation(net),
                                                   "canary": consensus.seal(idx, signer or self.net_sec)}).encode()}
         for b, p in enumerate(pages):
@@ -407,19 +412,19 @@ class Severity(Base):
             self.assertTrue(ce.trust(good), good)
         self.assertEqual(len(ce._trust_list({"trust": ["10.0.0.0/8", "203.0.113.0/24", "AS1"]})), 2)
 
-    def test_t2_cli_operations_are_not_accesses(self):
-        """PoC T2: plantar o rotar desde la CLI de Arx (otro pid) no es un acceso de nadie: ni historia ni aviso."""
+    def test_x1_a_root_python_named_arx_is_not_arx(self):
+        """PoC X1 (verificación final): un proceso root que se llama «arx» bajo python (prctl o un enlace) NO es Arx: su
+        lectura de un cebo cuenta y su lectura de la llave avisa. Lo propio es solo el pid del guardián."""
         t = int(self.now)
-        ev = [f'type=SYSCALL msg=audit({t}.0:9): arch=c000003e syscall=257 success=yes a2=241 pid={os.getpid() + 1} '
-              f'auid=1000 uid=0 ses=3 comm="arx" exe="/usr/bin/python3.12" key="arx_canary"',
-              f'type=PATH msg=audit({t}.0:9): item=1 name="{self.c["path"]}" nametype=CREATE']
-        self.assertTrue(canaries.own_event(canaries.audit_fields(ev)))
-        canaries.note_audit([ev])
-        self.assertIsNone(self.echo_canaries()[0].get("local"))
-        from arx.modules import sensors
-        with mock.patch.object(sensors, "_audit_new", side_effect=lambda k: [ev] if k == "arx_canary" else []), \
-                mock.patch.object(sensors, "_audit_text_raw", side_effect=lambda evs: ["x"] * len(evs)):
-            self.assertEqual([x for x in sensors.read_auditd_events() if x.get("kind") == "canary"], [])
+        spoof = [f'type=SYSCALL msg=audit({t}.0:9): arch=c000003e syscall=257 success=yes a2=241 pid={os.getpid() + 1} '
+                 f'auid=1000 uid=0 ses=3 comm="arx" exe="/usr/bin/python3.12" key="arx_canary"',
+                 f'type=PATH msg=audit({t}.0:9): item=1 name="{self.c["path"]}" nametype=CREATE']
+        self.assertFalse(canaries.own_event(canaries.audit_fields(spoof)))
+        canaries.note_audit([spoof])
+        self.assertEqual(self.echo_canaries()[0]["local"][-1]["what"], "modified")
+        key = [spoof[0].replace('key="arx_canary"', 'key="arx_canarykey"').replace("a2=241", "a2=0"),
+               f'type=PATH msg=audit({t}.0:9): item=0 name="{ce._keys_path()}" nametype=NORMAL']
+        self.assertEqual([f["kind"] for f in ce.note_key_read([key], now=self.now)], ["canary_key_read"])
 
     def test_h16_a_scanner_is_critical_unless_trusted(self):
         self.echo(self.c, ip="203.0.113.50", client="scanner", ua="TruffleHog", asn=64512)
@@ -675,13 +680,8 @@ class Keys(Base):
         self.assertEqual(ce.current_key()[0], k1)    # no otra vez en la misma semana
         own = [ev[0].replace("pid=31337", f"pid={os.getpid()}"), ev[1]]
         self.assertEqual(ce.note_key_read([own], now=self.now + 9 * 86400), [])   # el propio Arx: nada
-        cli = [ev[0].replace('comm="cp" exe="/usr/bin/cp"', 'comm="arx" exe="/usr/bin/python3.12"'), ev[1]]
-        self.assertEqual(ce.note_key_read([cli], now=self.now + 9 * 86400), [])   # sudo arx canaries echo: nada
-        reg = [ev[0].replace('exe="/usr/bin/cp"', 'exe="/usr/bin/scp"'), ev[1].replace(str(ce._keys_path()),
-                                                                                      str(canaries._path()))]
-        f = ce.note_key_read([reg], now=self.now + 20 * 86400)   # el registro de los cebos, por otro lector: alto
-        self.assertEqual((f[0]["sev"], f[0]["target"]["path"]), ("high", str(canaries._path())))
-        self.assertIn(str(canaries._path()), ce.key_paths())
+        # X4: el registro ya no dice dónde están los cebos (todo cifrado): solo la llave se vigila
+        self.assertEqual(ce.key_paths(), [str(ce._keys_path())])
 
     def test_t4_a_nightly_backup_is_one_high_then_medium_episodes_and_can_be_known(self):
         """PoC T4: 14 noches de un respaldo que lee la llave: un alto y una rotación la primera; después, un medio por
@@ -869,6 +869,141 @@ class Tickets(Base):
                                             self.now), 0)
 
 
+class Final(Base):
+    """Verificación final de la pista (2120c99): X1 (Arx no se reconoce por su nombre: la CLI delega en el guardián, o
+    apunta su ventana si no corre), X2 (la señal grave exige el mismo origen que el acceso), X3 (el relevo del eco viene
+    en el índice firmado), X4 (ninguna ruta de cebo de eco en claro en disco ni en los hallazgos), X5 (rotar sin llave
+    nueva se dice y se avisa)."""
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import canaryops
+        self.ops = canaryops
+        self.addCleanup(canaryops._reset_for_tests)
+        self.plant()
+        self.c = self.echo_canaries()[0]
+
+    # ── X1 ──
+    def test_x1_windows_count_only_before_the_guardian_started(self):
+        ops, t = self.ops, self.now
+        ops._add_window(4242, t - 100, t - 90)
+        self.assertTrue(ops.own(4242, t - 95))          # sin guardián en este proceso (sus eventos se leen después)
+        self.assertFalse(ops.own(4242, t - 80))         # fuera de su ventana
+        self.assertFalse(ops.own(4243, t - 95))         # otro pid
+        ops._role.update(since=t - 50, pid=os.getpid())   # este proceso es ya el guardián, desde t - 50
+        self.assertTrue(ops.own(4242, t - 95))          # lo atrasado, de antes de su arranque: sí
+        ops._add_window(4242, t - 10, t + 100)          # una ventana escrita con el guardián en marcha: no esconde nada
+        self.assertFalse(ops.own(4242, t))
+        self.assertTrue(ops.own(os.getpid(), t))        # el guardián mismo
+
+    def test_x1_the_cli_delegates_to_the_guardian_and_nothing_is_left_in_clear(self):
+        ops = self.ops
+        stop = ops.serve(canaries.serve_op, _stop_for_tests=True)
+        self.addCleanup(stop)
+        rc, lines = ops.request("list", {})                               # la CLI (otro proceso) pide; el guardián hace
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(self.c["path"] in line for line in lines))   # el guardián la abrió para quien la pidió
+        raw = open(ops._path()).read()
+        self.assertNotIn("credentials.bak", raw)                          # ni la petición ni el resultado, en claro
+
+    def test_x1_without_a_guardian_the_cli_does_it_in_its_own_window(self):
+        ops = self.ops
+        ops.mark_cli()
+        self.assertEqual(canaries._load()["canaries"][-1]["path"], "")   # la CLI fuera de su ventana no abre la llave
+        with mock.patch.object(ce, "key_for", side_effect=AssertionError("la CLI abrió la llave")):
+            canaries._load()
+        rc, lines = ops.run("list", {}, lambda: canaries.run_op("list"))
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(self.c["path"] in line for line in lines))
+        w = [x for x in ops._read().get("windows") or [] if x.get("pid") == os.getpid()]
+        self.assertEqual(len(w), 1)
+        self.assertLessEqual(w[0]["to"], time.time())                      # cerrada al acabar
+
+    # ── X2 ──
+    def test_x2_the_canary_is_serious_only_with_the_same_origin_as_an_access(self):
+        from arx.modules import intrusion
+        canary = {"kind": "canary_echo", "sev": "crit", "target": {"user": "alice", "session_origin": "198.51.100.10",
+                                                                    "canary": "ab" * 8}}
+        cls, sev = intrusion.signal_of(canary)
+        other = [{"cls": cls, "sev": sev, "kind": "canary_echo", "origin": "198.51.100.10"},
+                 {"cls": intrusion.ACCESS, "sev": 2, "kind": "login_users", "origin": "203.0.113.77"}]
+        self.assertFalse(intrusion.confirmed(other, "user"))                # la PoC: otro origen, solo evidencia
+        self.assertFalse(intrusion.confirmed([dict(other[0], origin=None), other[1]], "user"))
+        same = [other[0], dict(other[1], origin="198.51.100.10")]
+        self.assertTrue(intrusion.confirmed(same, "user"))
+
+    def test_x2_note_keeps_the_origins_of_the_signals(self):
+        from arx.modules import intrusion
+        canary = {"kind": "canary_echo", "sev": "crit", "fp_key": "canary_echo|x",
+                  "target": {"user": "alice", "session_origin": "198.51.100.10", "canary": "ab" * 8}}
+        with mock.patch.object(intrusion, "_verified_origins", return_value=["198.51.100.10"]):
+            d = intrusion.note([canary, {"kind": "login_users", "sev": "high", "fp_key": "login|x",
+                                         "target": {"user": "alice@198.51.100.10"}}],
+                               d=intrusion.load())
+        sigs = d["actors"]["alice"]["signals"]
+        self.assertEqual(sorted(str(s.get("origin")) for s in sigs), ["198.51.100.10", "198.51.100.10"])
+
+    # ── X3 ──
+    def test_x3_the_relay_comes_in_the_signed_index(self):
+        self.relay = "https://eco.example"
+        self.plant([self.home2])
+        self.assertTrue(any(p["url"].startswith("https://eco.example/canary/v1/register") for p in self.posts[-2:]))
+        self.assertEqual(ce.relay_url(self.cfg), "https://eco.example")
+        self.echo(self.c, ip="203.0.113.9", asn=64500)
+        self.run_echoes()
+        self.assertTrue(any(u.startswith("https://eco.example/vaccines/canary-1.json") for u in self.urls))
+        self.assertTrue(all(u.startswith(URL) for u in self.urls if u.endswith("/canary.json")))
+
+    def test_x3_a_relay_out_of_rules_is_ignored(self):
+        for bad in ("http://eco.example", "https://x." + ZONE, "https://eco.example/path", "https://u@eco.example",
+                    "ftp://eco.example", 7):
+            self.relay = bad
+            self.serial += 1
+            self.publish()
+            self.sync()
+            self.assertEqual(ce.relay_url(self.cfg), URL, bad)
+
+    # ── X4 ──
+    def test_x4_no_echo_bait_path_in_clear_anywhere(self):
+        ce.plan([self.home2])                               # pendiente
+        ce.rotate()                                         # retirados
+        self.publish()
+        self.sync()
+        self.echo(self.c, ip="203.0.113.9", asn=64500)      # un eco de un retirado
+        f = self.run_echoes()
+        self.assertTrue(f)
+        ce.findings(now=self.now)
+        st_raw = open(ce._path()).read() + open(canaries._path()).read()
+        for leak in ("credentials.bak", ".env.production", self.home2, ".aws/"):   # el señuelo local de siempre, sí
+            self.assertNotIn(leak, st_raw, leak)
+        on_disk = [c for c in json.loads(open(canaries._path()).read())["canaries"] if "echo" in c]
+        self.assertTrue(on_disk)
+        self.assertTrue(all(set(c) == {"echo", "enc"} and set(c["echo"]) == {"pubid", "kid"} for c in on_disk))
+        text = json.dumps(f + ce.findings(now=self.now))
+        for leak in ("credentials.bak", self.home):
+            self.assertNotIn(leak, text, leak)
+        self.assertEqual(f[0]["target"]["canary"], self.c["echo"]["pubid"][:16])
+
+    # ── X5 ──
+    def test_x5_a_rotation_without_a_new_key_is_said_and_reported(self):
+        with mock.patch.object(ce, "_new_key", return_value=None):
+            r = ce.rotate(new_key=True, now=self.now)
+        self.assertFalse(r["new_key"])
+        kinds = [x["fp_key"] for x in ce.findings(now=self.now)]
+        self.assertTrue(any(k.startswith("canary_echo_key|rotate_failed") for k in kinds), kinds)
+        t = int(self.now)
+        ev = [f'type=SYSCALL msg=audit({t}.0:7): arch=c000003e syscall=257 success=yes a2=0 pid=31337 auid=1000 '
+              f'uid=0 comm="cp" exe="/usr/bin/cp" key="arx_canarykey"',
+              f'type=PATH msg=audit({t}.0:7): item=0 name="{ce._keys_path()}" nametype=NORMAL']
+        k0 = ce.current_key()[0]
+        with mock.patch.object(ce, "_new_key", return_value=None):
+            out = ce.note_key_read([ev], now=self.now + 8 * 86400)
+        self.assertEqual(ce.current_key()[0], k0)
+        self.assertIn("canary_echo_key", [x["kind"] for x in out])
+        read = [x for x in out if x["kind"] == "canary_key_read"][0]
+        self.assertTrue(read["target"].get("rotate_failed"))
+
+
 class Policy(unittest.TestCase):
     def test_nobody_acts_alone_on_an_echo(self):
         from arx.ai import decisions, verdict
@@ -883,9 +1018,10 @@ class Policy(unittest.TestCase):
             self.assertNotEqual(response.classify({"kind": kind, "sev": "high"})["why"],
                                 response.classify({"kind": "no-such-kind", "sev": "high"})["why"])   # no «señal débil»
         # decisión 5: el eco con su cuenta es una clase propia que sola no confirma
-        sig = [{"kind": "canary_echo", "cls": "canary", "sev": 3}]
+        sig = [{"kind": "canary_echo", "cls": "canary", "sev": 3, "origin": "198.51.100.10"}]
         self.assertFalse(intrusion.confirmed(sig, "user"))
-        self.assertTrue(intrusion.confirmed(sig + [{"kind": "login_users", "cls": "access", "sev": 3}], "user"))
+        self.assertTrue(intrusion.confirmed(sig + [{"kind": "login_users", "cls": "access", "sev": 3,
+                                                    "origin": "198.51.100.10"}], "user"))   # X2: el mismo origen
 
 
 if __name__ == "__main__":

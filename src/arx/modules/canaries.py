@@ -39,14 +39,16 @@ def _path():
 
 
 def _load() -> dict:
-    """El registro de los señuelos. Los de eco van cifrados en disco (verificación de la pista, B4): sus rutas se abren
-    aquí con la llave del llavero (sellado con el TPM donde lo hay), así que una copia de /var/lib/arx no dice qué
-    ficheros son cebos. Uno cuya llave ya no está queda con `path` vacío y `locked`: nadie lo toca."""
+    """El registro de los señuelos. Los de eco van cifrados en disco (verificación de la pista, B4 y X4): todo lo suyo
+    (ruta, hogar, inodo, huella, lo visto en local) se abre aquí con la llave del llavero (sellado con el TPM donde lo
+    hay), así que una copia de /var/lib/arx no dice qué ficheros son cebos. Uno cuya llave ya no está queda con `path`
+    vacío y `locked`: nadie lo toca. La CLI fuera de su ventana no abre nada (X1): `sealed`, también sin ruta."""
     d = config.read_json(_path())
     recs = d.get("canaries") if isinstance(d, dict) else None
     if isinstance(recs, list) and any(isinstance(c, dict) and "enc" in c for c in recs):
-        from arx.modules import canaryecho
-        d["canaries"] = [canaryecho.open_record(c) if isinstance(c, dict) and "enc" in c else c for c in recs]
+        from arx.modules import canaryecho, canaryops
+        opener = canaryecho.open_record if canaryops.may_open() else canaryecho.sealed_record
+        d["canaries"] = [opener(c) if isinstance(c, dict) and "enc" in c else c for c in recs]
     return d
 
 
@@ -62,6 +64,16 @@ def _save(d: dict) -> None:
 def paths() -> list[str]:
     """Las rutas de los señuelos (abiertas), para las reglas de auditd."""
     return [c["path"] for c in _load().get("canaries", []) if isinstance(c, dict) and c.get("path")]
+
+
+def redact(text: str) -> str:
+    """X4: en un aviso de auditd sobre un cebo de eco (su línea trae la ruta), la ruta se cambia por su id y su tipo:
+    el registro de eventos no dice dónde están los cebos."""
+    from arx.modules import canaryecho
+    for c in _load().get("canaries", []):
+        if isinstance(c, dict) and isinstance(c.get("echo"), dict) and c.get("path") and c["path"] in text:
+            text = text.replace(c["path"], canaryecho.label(c["echo"]))
+    return text
 
 
 def private_paths() -> set[str]:
@@ -286,13 +298,11 @@ def _session_origin(auid, ses) -> str | None:
 
 
 def own_event(a: dict) -> bool:
-    """H13/T2: lo que hace el propio Arx no es un acceso de nadie: este proceso (el guardián comprueba sus cebos) o la
-    CLI de Arx como root (plant, rotate, echo: comm «arx» bajo un intérprete de Python). Root puede fingir lo segundo,
-    pero root vivo ya lo puede todo (diseño §14)."""
-    if str(a.get("pid")) == str(os.getpid()):
-        return True
-    return a.get("comm") == "arx" and os.path.basename(str(a.get("exe") or "")).startswith("python") \
-        and str(a.get("uid")) == "0"
+    """H13 y X1 (verificación final): lo que hace el propio Arx no es un acceso de nadie. Arx no se reconoce por su
+    nombre (cualquier root se llama «arx» con prctl o un enlace): solo el pid del guardián, o el de una CLI que se hizo
+    cargo sin él, en su ventana y para lo de antes de que el guardián arrancara (canaryops)."""
+    from arx.modules import canaryops
+    return canaryops.own(a.get("pid"), a.get("ts"))
 
 
 def who_of(a: dict) -> str:
@@ -345,24 +355,40 @@ def _account(uid) -> str:
         return f"uid {uid}" if uid not in (None, "") else "?"
 
 
-def _finding(sev: str, detail: str, why: str, path: str, seed: str) -> dict:
-    """`seed`: semilla histórica de la huella; no es texto y no cambia con el idioma."""
+def _finding(sev: str, detail: str, why: str, path: str, seed: str, c: dict | None = None) -> dict:
+    """`seed`: semilla histórica de la huella; no es texto y no cambia con el idioma. X4: de un cebo de eco, ni su ruta
+    ni su semilla con ruta: su id (el inicio de su pubid), que `arx canaries list` relaciona con el fichero."""
+    e = (c or {}).get("echo")
+    if isinstance(e, dict):
+        cid = str(e.get("pubid") or "")[:16]
+        return {"sev": sev, "kind": "canary", "detail": detail, "why": why, "target": {"canary": cid},
+                "fp_key": f"canary|{seed.replace(path, cid) if path else seed}"}
     return {"sev": sev, "kind": "canary", "detail": detail, "why": why, "target": {"path": path},
             "fp_key": f"canary|{seed}"}
 
 
+def _name(c: dict) -> str:
+    """Cómo se nombra un señuelo en un aviso: su ruta; un cebo de eco, su id y su tipo (X4)."""
+    if isinstance(c.get("echo"), dict):
+        from arx.modules import canaryecho
+        return canaryecho.label(c["echo"])
+    return c["path"]
+
+
 def _read_finding(c: dict, cur: dict) -> dict:
     when = datetime.fromtimestamp(cur["atime_ns"] / 1e9, timezone.utc).strftime("%Y-%m-%d %H:%M")
-    return _finding("high", tr("canary READ: {path} ({when} UTC)", path=c['path'], when=when),
+    return _finding("high", tr("canary READ: {path} ({when} UTC)", path=_name(c), when=when),
                     tr("someone opened a honeytoken (possible credential "
                        "hunting). Note: a backup that reads the whole disk "
                        "triggers it too."),
-                    c["path"], f"señuelo LEÍDO: {c['path']} ({when} UTC)")
+                    c["path"], f"señuelo LEÍDO: {c['path']} ({when} UTC)", c)
 
 
-def check() -> list[dict]:
+def check(persist: bool = True) -> list[dict]:
+    """Los hallazgos de los señuelos. `persist=False` (lo que pide la CLI): mira sin apuntar nada, para que su vistazo
+    no se coma la lectura que el barrido del guardián tiene que avisar."""
     with config.locked(LOCK):
-        findings = _check_local()
+        findings = _check_local(persist)
     try:   # 0.1.2 · canarios: los ecos externos que llegaron por el canal (canaryecho.sync), con su historia
         from arx.modules import canaryecho
         findings += canaryecho.findings()
@@ -371,7 +397,7 @@ def check() -> list[dict]:
     return findings
 
 
-def _check_local() -> list[dict]:
+def _check_local(persist: bool = True) -> list[dict]:
     findings: list[dict] = []
     st = _load()
     dirty = False
@@ -382,10 +408,10 @@ def _check_local() -> list[dict]:
         try:
             cur = _stat_record(p)
         except FileNotFoundError:
-            findings.append(_finding("high", tr("canary GONE: {path}", path=c['path']),
+            findings.append(_finding("high", tr("canary GONE: {path}", path=_name(c)),
                                      tr("a deleted honeytoken points to tampering or an intruder's "
                                         "cleanup"),
-                                     c["path"], f"señuelo DESAPARECIDO: {c['path']}"))
+                                     c["path"], f"señuelo DESAPARECIDO: {c['path']}", c))
             dirty = _note_local(c, "gone") or dirty
             continue
         except OSError:
@@ -393,33 +419,33 @@ def _check_local() -> list[dict]:
         if "size" not in c:  # señuelo plantado por una versión antigua: solo hash de contenido
             try:
                 if hashlib.sha256(p.read_bytes()).hexdigest() != c["sha256"]:
-                    findings.append(_finding("high", tr("canary MODIFIED: {path}", path=c['path']),
+                    findings.append(_finding("high", tr("canary MODIFIED: {path}", path=_name(c)),
                                              tr("nobody legitimate edits a honeytoken → attacker "
                                                 "access"),
-                                             c["path"], f"señuelo MODIFICADO: {c['path']}"))
+                                             c["path"], f"señuelo MODIFICADO: {c['path']}", c))
             except OSError:
                 pass
             continue
         read_before = int(c.get("atime_ns") or 0)  # antes de que la verificación de Arx pueda absorber su lectura
         if cur["inode"] != c["inode"]:
-            findings.append(_finding("med", tr("canary RECREATED: {path}", path=c['path']),
+            findings.append(_finding("med", tr("canary RECREATED: {path}", path=_name(c)),
                                      tr("the bait file was replaced (different inode)"), c["path"],
-                                     f"señuelo RECREADO: {c['path']}"))
+                                     f"señuelo RECREADO: {c['path']}", c))
             dirty = _note_local(c, "modified", cur["ctime_ns"]) or dirty
         elif cur["size"] != c["size"] or cur["mtime_ns"] != c["mtime_ns"] or (
                 "ctime_ns" in c and cur["ctime_ns"] != c["ctime_ns"] and not _same_content(p, c)):
             # el ctime no se devuelve: quien reescribe con el mismo tamaño y `touch -d` el mtime también se ve
-            findings.append(_finding("high", tr("canary MODIFIED: {path}", path=c['path']),
+            findings.append(_finding("high", tr("canary MODIFIED: {path}", path=_name(c)),
                                      tr("nobody legitimate edits a honeytoken → attacker access"), c["path"],
-                                     f"señuelo MODIFICADO: {c['path']}"))
+                                     f"señuelo MODIFICADO: {c['path']}", c))
             dirty = _note_local(c, "modified", cur["mtime_ns"]) or dirty
         elif "ctime_ns" in c and cur["ctime_ns"] != c["ctime_ns"]:
             # mismo contenido, otros metadatos: permisos o fechas tocados (un `touch -a` que borra la huella de una
             # lectura también cambia el ctime). Un respaldo que conserva las fechas hace lo mismo
-            findings.append(_finding("med", tr("canary TOUCHED: {path}", path=c['path']),
+            findings.append(_finding("med", tr("canary TOUCHED: {path}", path=_name(c)),
                                      tr("its permissions or times were changed (resetting the access time hides a "
                                         "read). A backup that preserves times does this too."), c["path"],
-                                     f"señuelo TOCADO: {c['path']}"))
+                                     f"señuelo TOCADO: {c['path']}", c))
             if cur["atime_ns"] > read_before:  # leído Y tocado (un `cat` y luego un `chmod`): la lectura cuenta
                 findings.append(_read_finding(c, cur))
                 _note_local(c, "read", cur["atime_ns"])
@@ -434,56 +460,90 @@ def _check_local() -> list[dict]:
         if "ctime_ns" not in c and cur["inode"] == c["inode"] and _same_content(p, c):
             c["ctime_ns"] = cur["ctime_ns"]  # plantado por una versión sin ctime: se adopta, con el contenido probado
             dirty = True
-    if dirty:
+    if dirty and persist:
         _save(st)
     return findings
 
 
 def run(action: str, locations: list[str] | None = None, new_key: bool = False) -> int:
+    """`arx canaries …`: al guardián si corre (X1: lo que toca los cebos y su llave lo hace él); si no, aquí, en una
+    ventana propia."""
+    from arx.modules import canaryops
+    args = {"locations": list(locations or []), "new_key": bool(new_key)}
+    rc, lines = canaryops.run(action, args, lambda: run_op(action, args["locations"], args["new_key"]))
+    for line in lines:
+        print(line)
+    return rc
+
+
+def fired() -> int:
+    """Cuántos señuelos avisan ahora (`arx status`): lo mira el guardián (X1); sin él, la CLI en su ventana."""
+    from arx.modules import canaryops
+    rc, lines = canaryops.run("count", {}, lambda: run_op("count", persist=False))
+    try:
+        return int(lines[0]) if rc == 0 and lines else 0
+    except ValueError:
+        return 0
+
+
+def serve_op(op: str, args: dict) -> tuple[int, list[str]]:
+    """Lo que el guardián hace por la CLI (canaryops.serve)."""
+    locs = [str(x) for x in args.get("locations") or [] if isinstance(x, str)][:256]
+    return run_op(op, locs, bool(args.get("new_key")), persist=False)
+
+
+def run_op(action: str, locations: list[str] | None = None, new_key: bool = False,
+           persist: bool = True) -> tuple[int, list[str]]:
+    from arx.modules import canaryecho
+    out: list[str] = []
     if action == "plant":
         locs = locations or default_locations()
         if not locs:
-            print(tr("No valid places to plant. Use: arx canaries plant --in <DIR>"))
-            return 1
+            return 1, [tr("No valid places to plant. Use: arx canaries plant --in <DIR>")]
         plant(locs)
-        from arx.modules import canaryecho
-        echo = canaryecho.sync() if canaryecho.settings(config.load_config())["enabled"] else None
+        echo = canaryecho.sync_now() if canaryecho.settings(config.load_config())["enabled"] else None
         planted = _load().get("canaries", [])
-        print(tr("✓ {n} active canary(ies):", n=len(planted)))
-        for c in planted:
-            print("   ", c["path"])
+        out.append(tr("✓ {n} active canary(ies):", n=len(planted)))
+        out += ["    " + _listed(c) for c in planted]
         waiting = len(canaryecho.load().get("pending") or [])
         if echo is not None and waiting:
-            print(tr("  {n} bait(s) with external echo wait for the echo channel; the guard plants them when it "
-                     "confirms their registration", n=waiting))
-        return 0
+            out.append(tr("  {n} bait(s) with external echo wait for the echo channel; the guard plants them when it "
+                          "confirms their registration", n=waiting))
+        return 0, out
     if action == "list":
         cs = _load().get("canaries", [])
-        print(tr("▸ {n} canary(ies):", n=len(cs)))
+        out.append(tr("▸ {n} canary(ies):", n=len(cs)))
         for c in cs:
-            print(tr("   {path}  (planted {v})", path=c['path'], v=c.get('planted_at', '?')[:10])
-                  + (tr("  · external echo") if isinstance(c.get("echo"), dict) else ""))
-        return 0
+            out.append(tr("   {path}  (planted {v})", path=_listed(c), v=str(c.get('planted_at') or '?')[:10])
+                       + (tr("  · external echo") if isinstance(c.get("echo"), dict) else ""))
+        return 0, out
     if action == "echo":   # 0.1.2 · canarios: una vuelta ahora (registrar, plantar lo confirmado, recoger ecos)
-        from arx.modules import canaryecho
-        r = canaryecho.sync()
-        for line in canaryecho.status_lines():
-            print(line)
-        for why in r.get("why") or []:
-            print("  · " + str(why))
-        return 0
+        r = canaryecho.sync_now()
+        out += canaryecho.status_lines()
+        out += ["  · " + str(why) for why in r.get("why") or []]
+        return 0, out
     if action == "rotate":
-        from arx.modules import canaryecho
         r = canaryecho.rotate(new_key=bool(new_key))
-        canaryecho.sync()
-        print(tr("✓ {n} echo bait(s) rotated ({k} left as they were: changed or missing)", n=r["rotated"], k=r["kept"]))
-        return 0
+        canaryecho.sync_now()
+        out.append(tr("✓ {n} echo bait(s) rotated ({k} left as they were: changed or missing)", n=r["rotated"],
+                      k=r["kept"]))
+        if new_key and not r.get("new_key"):   # X5: dicho, no callado (y el barrido lo avisa: canary_echo_key)
+            out.append(tr("  ⚠ no new key could be sealed: the baits were rotated with the key they had"))
+        return 0, out
+    if action == "count":
+        return 0, [str(len(check(persist)))]
     if action == "check":
-        f = check()
+        f = check(persist)
         if not f:
-            print(tr("✓ All canaries intact."))
-            return 0
-        for x in f:
-            print(f"  [{x['sev']}] {x['detail']}")
-        return 0
-    return 1
+            return 0, [tr("✓ All canaries intact.")]
+        return 0, [f"  [{x['sev']}] {x['detail']}" for x in f]
+    return 1, out
+
+
+def _listed(c: dict) -> str:
+    """La línea de un señuelo en `list`: su ruta; un cebo de eco, con su id (el de sus avisos). Sin poder abrirlo (sin
+    su llave), solo su id."""
+    if isinstance(c.get("echo"), dict):
+        from arx.modules import canaryecho
+        return f"{c.get('path') or '?'}  [{canaryecho.label(c['echo'])}]"
+    return c["path"]

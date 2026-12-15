@@ -756,8 +756,8 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
     if force or now - float(st.get("last_beat_try") or 0) >= BEAT_EVERY_S:
         out["beat"] = beat(cfg, post, now, ai=has_ai)
         try:   # 0.1.2 · canarios (R1): las firmas ciegas que la autoridad dejó para este nodo, en el relevo DEL ECO
-            from arx.modules import canaryecho   # (W2: puede ir en otra cuenta; es donde este host da de alta sus cebos)
-            canaryecho.collect_tickets(ident, s["net"], canaryecho.settings(cfg)["url"], post, now)
+            from arx.modules import canaryecho   # (W2/X3: el del índice firmado; ahí da de alta sus cebos)
+            canaryecho.collect_tickets(ident, s["net"], canaryecho.relay_url(cfg), post, now)
         except Exception:  # noqa: BLE001
             pass
         fresh = _load()   # beat() apuntó su hora en el fichero: que el volcado final no la pise con la vieja

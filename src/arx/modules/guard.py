@@ -1014,6 +1014,14 @@ def _outbound_sweeps(sets: dict | None = None) -> list[dict]:
     return [f for f in netnew.sweeps() if f.get("item") not in known]
 
 
+def _canary_ops_start() -> None:
+    """0.1.2 · canarios (X1): el guardián apunta su pid y su arranque y hace por la CLI lo que toca los cebos y su llave
+    (plantar, listar, comprobar, el eco, rotar): Arx no se reconoce por su nombre, solo por el pid del guardián."""
+    from arx.modules import canaryops
+    if not canaryops.is_guardian() and sensors._is_root():
+        canaryops.serve(canaries.serve_op)
+
+
 def _canary_echo_due(cfg: dict | None) -> bool:
     """0.1.2 · canarios (idea A): ¿toca mirar el canal de los ecos? Solo con cebos de eco (vivos, pendientes o rotados
     que aún avisan): sin ellos, ni una petición."""
@@ -2926,6 +2934,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once:
         _register_sensors(_wakeup)
         _quietly(persist_watch_status, None)
+        _quietly(_canary_ops_start, None)   # 0.1.2 · canarios (X1): lo de la CLI con los cebos, aquí; su pid, apuntado
     if not once and telegram.enabled(cfg):  # en un hilo: el chat nunca retrasa la defensa
         threading.Thread(target=telegram.loop, args=(cfg,), daemon=True).start()
     if not once and response._is_linux_root():  # W8: latido a los testigos, la llave del registro avanza, flota y

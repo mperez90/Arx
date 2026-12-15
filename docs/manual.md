@@ -1325,6 +1325,7 @@ The keys:
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | at most this many directories get a bait file |
 | `canaries.echo` | true / false | true | canaries with an external echo (11.1.1) |
 | `canaries.trust` | list of `AS…` / networks | [] | sources of yours whose canary echoes are medium (`arx canaries trust`) |
+| `canaries.known_readers` | list of program paths | [] | programs of yours (a backup) whose reads of the canary key do not alert (`arx canaries known-reader`) |
 | `ransomware.kernel_brake` | auto / off | auto | the kernel brake that denies an encryptor any write (bpf-lsm) |
 | `ransomware.roots` | /path, /path… | — | extra data folders to watch against ransomware (comma-separated) |
 | `recovery.copies` | true / false | true | protected copies where the filesystem has no snapshots |
@@ -2375,9 +2376,11 @@ key its echoes are sealed for (one per bait); the token in the file is derived f
 back into it, so whoever holds the file can neither register the bait nor recognise its echo in the channel. Not your
 server's identity, name or address, nor which baits belong together. A new bait costs a little work (or a blind ticket,
 if the server takes part in the Arx network: the authority signs it without seeing it, so nobody can tell which server
-used it). The key the baits come from never leaves the server, and where the machine has a TPM it is sealed with it; the list of echo baits is
-encrypted with it too (and kept out of the audit rules file in /etc): a copy of the disk or a backup does not say which
-files are baits elsewhere (the bait files themselves are in it, like any file). An echo carries the time, the network (AS number and name), the
+used it). The key the baits come from never leaves the server, and where the machine has a TPM it is sealed with it.
+Everything Arx keeps about an echo bait (its place, its inode, its fingerprint, what was seen of it) is encrypted with
+that key, kept out of the audit rules file in /etc, and alerts name a bait by its id (`echo bait 1a2b…`), never by its
+path: a copy of the disk, a backup or the event log does not say which files are baits (the bait files themselves are in
+the copy, like any file). `sudo arx canaries list` shows which file each id is. An echo carries the time, the network (AS number and name), the
 country and the IP address of whoever used the credential, the kind of client, its user agent (100 characters) and the
 method; nothing else. It is sealed on arrival: neither the relay's database nor the authority ever holds it in clear.
 
@@ -2395,23 +2398,29 @@ One use is one alert: echoes of the same bait, origin and network are grouped in
 another one). If that address has a connection open to this server right now, the story says so and proposes
 `sudo arx block <ip>`; Arx never blocks it by itself (it may be you, testing the bait from your laptop). If auditd saw
 which account read the bait from a login session, that account's intrusion story gets the echo as a signal of its own;
-it is a serious one only when that session is tied to its SSH origin, and it never confirms an intrusion alone. A
-service's reads are never pinned on an account.
+it is a serious one only when that session came from the same address as a suspicious access of that account, and it
+never confirms an intrusion alone. A service's reads are never pinned on an account.
 
 **Arx tells you when the echo cannot work.** No fresh signed channel for 6 hours (medium) or 24 (high); a key that is
 missing, replaced or does not open on this machine (high); the relay flooded past a bait's first three uses (high: the
-bait is in use); a bait registered by someone else (high: the state left the server); and a read of the key or of the baits' registry by anything
-that is not Arx: high the first time a program does it (and, with the key on disk, the baits are rotated with a new key
-on their own); medium once per episode if the same program comes back, such as a nightly backup (exclude `canary.keys`
-and `canaries*.json` from it, or `sudo arx canaries known-reader <program>`). A key on disk on a machine with a TPM is
-reported too.
+bait is in use); a bait registered by someone else (high: the state left the server); a new key that could not be sealed
+when rotating (high); and a read of the key by anything that is not Arx: high the first time a program does it (and,
+with the key on disk, the baits are rotated with a new key on their own); medium once per episode if the same program
+comes back, such as a nightly backup (exclude `canary.keys` from it, or `sudo arx canaries known-reader <program>`). A
+key on disk on a machine with a TPM is reported too.
+
+**Arx is Arx by its process, not by its name.** Any root process can call itself `arx`. What the command line does with
+the baits and their key (plant, list, check, echo, rotate) is done by the guard, whose process is the only one Arx
+trusts; the answer comes back sealed for that command. Without the guard running, the command does it itself and notes
+its process and a short window, which the guard honours only for what it reads late, from before it started. Outside
+that, `arx status` and `arx doctor` count echo baits without opening the key.
 
 **What it does not see.** An intruder who never uses what they took, or who tries it against the real service instead
 of the address in the file. The echo zones are public (they are in the signed channel): an attacker who knows them can
 avoid these baits, but not the local detection when opening them. The relay keeps echoes for 7 days.
 
 Configuration: `canaries.echo` (true/false, default true) turns it off; `canaries.trust` (list of `AS…` or networks no
-wider than a /16 or an IPv6 /32);
+wider than a /16 or an IPv6 /32); `canaries.known_readers` (programs, by full path: `arx canaries known-reader`);
 `canaries.echo_zone`, `canaries.echo_url` and `canaries.echo_pow_bits` are for a lab only.
 
 ### 11.2 `arx scan`: is this file malicious?

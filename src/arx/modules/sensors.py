@@ -1257,6 +1257,11 @@ def read_auditd_events() -> list[dict]:
         except Exception:  # noqa: BLE001
             pass
     for line in _audit_text(canary_events):
+        try:   # 0.1.2 · canarios (X4): la ruta de un cebo de eco, por su id
+            from arx.modules import canaries
+            line = canaries.redact(line)
+        except Exception:  # noqa: BLE001
+            pass
         events.append({"sev": "high", "kind": "canary", "detail": tr("canary accessed · {line}",
                                                                      line=line)[:400],
                        "fp_key": "canary|" + f"señuelo accedido · {line}"[:400],

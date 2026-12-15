@@ -8242,8 +8242,8 @@ ES = {
         'llave del eco de los canarios en claro en disco aunque esta máquina tiene TPM',
     'a copy of /var/lib/arx would carry it: seal it with the TPM by rotating with a new key:  sudo arx canaries rotate --new-key':
         'una copia de /var/lib/arx se la llevaría: séllala con el TPM rotando con llave nueva:  sudo arx canaries rotate --new-key',
-    'no rotation: this reader was seen before ({when} UTC); if it is your backup, exclude canary.keys and canaries*.json from it, or mark it:  sudo arx canaries known-reader {exe}':
-        'sin rotar: este lector ya se vio antes ({when} UTC); si es tu respaldo, excluye de él canary.keys y canaries*.json, o márcalo:  sudo arx canaries known-reader {exe}',
+    'no rotation: this reader was seen before ({when} UTC); if it is your backup, exclude canary.keys from it, or mark it:  sudo arx canaries known-reader {exe}':
+        'sin rotar: este lector ya se vio antes ({when} UTC); si es tu respaldo, excluye de él canary.keys, o márcalo:  sudo arx canaries known-reader {exe}',
     '✓ reads of the canary key by {v} will not alert (exclude canary.keys from its backups anyway)':
         '✓ las lecturas de la llave de los canarios por {v} no avisarán (excluye igualmente canary.keys de sus respaldos)',
     'a program of yours (a backup) that reads the canary key: no alert (account)':
@@ -8314,8 +8314,6 @@ ES = {
         'modificado el {when} UTC',
     'deleted on {when} UTC':
         'borrado el {when} UTC',
-    'bait planted on {when} at {path}':
-        'cebo plantado el {when} en {path}',
     'used {n} time(s) from {where} between {first} and {last} UTC, with {client}{ua}':
         'usado {n} vez/veces desde {where} entre el {first} y el {last} UTC, con {client}{ua}',
     'canary used from this server: {path}':
@@ -8390,4 +8388,23 @@ ES = {
         'registrar y avisar; con la llave en disco, rotar los cebos con eco con llave nueva',
     'whoever read it knows which files are baits':
         'quien lo leyó sabe qué ficheros son cebos',
+    # verificación final (X1-X5)
+    'echo bait {id} ({kind})':
+        'cebo con eco {id} ({kind})',
+    'could not rotate the canary echo key: no new key could be sealed':
+        'no se pudo rotar la llave del eco de los canarios: no se pudo sellar una llave nueva',
+    'the baits keep the key they had (if it was read, whoever read it can still compute their tokens). Check the TPM and try again:  sudo arx canaries rotate --new-key':
+        'los cebos siguen con la llave que tenían (si se leyó, quien la leyó aún puede calcular sus tokens). Revisa el TPM y vuelve a probar:  sudo arx canaries rotate --new-key',
+    'no new key could be sealed: the baits were rotated with the key that was read':
+        'no se pudo sellar una llave nueva: los cebos se rotaron con la llave que se leyó',
+    '  ⚠ no new key could be sealed: the baits were rotated with the key they had':
+        '  ⚠ no se pudo sellar una llave nueva: los cebos se rotaron con la llave que tenían',
+    "arx: the guard's answer could not be opened":
+        'arx: la respuesta del guardián no se pudo abrir',
+    'arx: the request to the guard was lost':
+        'arx: la petición al guardián se perdió',
+    'arx: the guard took the request but did not answer in time':
+        'arx: el guardián recogió la petición pero no respondió a tiempo',
+    '{bait} planted on {when}':
+        '{bait} plantado el {when}',
 }
