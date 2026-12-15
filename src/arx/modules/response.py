@@ -1373,6 +1373,20 @@ _COMPLETED = ("ESTABLISHED", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE_WAIT"
 _inbound: dict[str, dict] = {}   # ip → {"first", "last", "sweeps"}
 
 
+def _inbound_key(ip: str | None) -> str | None:
+    """La clave de _inbound: la IPv4 tal cual; una IPv6, su /64 (verificación final D: un atacante tiene millones de
+    direcciones en su /64 y con ellas vaciaba la memoria; un /64 es de un mismo sitio)."""
+    c = selfnet.canon(ip)
+    if c is None or ":" not in c:
+        return c
+    return str(ipaddress.ip_network(f"{c}/64", strict=False))
+
+
+def _long_peer(e: dict) -> bool:
+    """Trato largo: visto en al menos dos barridos a lo largo de al menos HANDSHAKE_BEFORE_S."""
+    return int(e.get("sweeps") or 0) >= 2 and float(e.get("last") or 0) - float(e.get("first") or 0) >= HANDSHAKE_BEFORE_S
+
+
 def note_inbound_peers(now: float | None = None) -> int:
     """Anota las IP con conexiones entrantes ya completadas a un puerto en escucha (la primera vez que se ven)."""
     now = time.time() if now is None else now
@@ -1387,30 +1401,35 @@ def note_inbound_peers(now: float | None = None) -> int:
     seen = set()
     for c in conns:
         if c.get("state") in _COMPLETED and c.get("local_port") in listening:
-            ip = selfnet.canon(c.get("remote_ip"))
-            if not ip or ip in seen:
+            key = _inbound_key(c.get("remote_ip"))
+            if not key or key in seen:
                 continue
-            seen.add(ip)
-            e = _inbound.pop(ip, None) or {"first": now, "last": now, "sweeps": 0}
+            seen.add(key)
+            e = _inbound.pop(key, None) or {"first": now, "last": now, "sweeps": 0}
             e["last"], e["sweeps"] = now, int(e.get("sweeps") or 0) + 1   # una vista por barrido
-            _inbound[ip] = e          # al final: lo más viejo es lo que se poda
+            _inbound[key] = e
             n += 1
-    for ip in [k for k, e in _inbound.items() if now - float(e.get("last") or 0) > INBOUND_KEEP_S]:
-        _inbound.pop(ip, None)
-    while len(_inbound) > INBOUND_MAX:
-        _inbound.pop(next(iter(_inbound)))
+    for key in [k for k, e in _inbound.items() if now - float(e.get("last") or 0) > INBOUND_KEEP_S]:
+        _inbound.pop(key, None)
+    if len(_inbound) > INBOUND_MAX:
+        # verificación final D: se desaloja antes lo que tiene menos barridos (lo que acaba de aparecer), y lo de trato
+        # largo solo si no queda otra cosa; antes, por orden de llegada, una avalancha de un barrido echaba al
+        # balanceador legítimo
+        order = sorted(_inbound.items(), key=lambda kv: (_long_peer(kv[1]), int(kv[1].get("sweeps") or 0),
+                                                         float(kv[1].get("last") or 0)))
+        for key, _e in order[:len(_inbound) - INBOUND_MAX]:
+            _inbound.pop(key, None)
     return n
 
 
 def _handshaked_before(ip: str, now: float | None = None) -> bool:
     """¿Tráfico SOSTENIDO desde esa IP antes de estos SYN? Vista en al menos dos barridos, a lo largo de al menos
     HANDSHAKE_BEFORE_S, y la primera hace más de eso."""
-    e = _inbound.get(selfnet.canon(ip) or ip)
+    e = _inbound.get(_inbound_key(ip) or ip)
     now = time.time() if now is None else now
     if not e:
         return False
-    first, last = float(e.get("first") or now), float(e.get("last") or 0)
-    return int(e.get("sweeps") or 0) >= 2 and last - first >= HANDSHAKE_BEFORE_S and first <= now - HANDSHAKE_BEFORE_S
+    return _long_peer(e) and float(e.get("first") or now) <= now - HANDSHAKE_BEFORE_S
 
 
 def _load_balancer(ip: str, cfg: dict | None) -> bool:

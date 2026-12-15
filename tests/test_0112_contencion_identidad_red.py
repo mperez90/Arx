@@ -384,6 +384,32 @@ class ForgeableEvidenceStaysHome(ScanOnlyCutsNewConnections):
         self.assertEqual(config_cli.parse(spec, "198.51.100.64/26, 2001:db8::/48"), ["198.51.100.64/26", "2001:db8::/48"])
         self.assertFalse(config_cli._hardens(spec, ["198.51.100.64/26"]))
 
+    def test_a_flood_of_new_addresses_cannot_push_out_a_long_standing_peer(self):
+        """Verificación final D: _inbound desalojaba por orden de llegada; con miles de direcciones IPv6 de su /64 en un
+        barrido se echaba al balanceador legítimo y volvía la ventana de diez minutos. Ahora IPv6 va por /64, se
+        desaloja antes lo que tiene menos barridos y lo de trato largo no se desaloja."""
+        self.patch(recon, "collect_ports", lambda: [{"proto": "tcp", "local": "0.0.0.0:443", "process": ""}])
+        conns = [{"remote_ip": "198.51.100.80", "local_port": 443, "state": "ESTABLISHED"},
+                 {"remote_ip": "2001:db8:aa::10", "local_port": 443, "state": "ESTABLISHED"}]
+        self.patch(recon, "collect_connections", lambda: list(conns))
+        response._inbound.clear()
+        self.addCleanup(response._inbound.clear)
+        t0 = time.time()
+        response.note_inbound_peers(now=t0 - 1800)
+        response.note_inbound_peers(now=t0 - 900)
+        self.assertIn("antes", response.protected_reason(self.scan("198.51.100.80"), {}))
+        self.assertIn("antes", response.protected_reason(self.scan("2001:db8:aa::99"), {}))   # su /64
+        # en un barrido: miles de direcciones de un /64 del atacante y miles de IPv4 sueltas
+        conns[:] = [{"remote_ip": f"2001:db8:bad:1::{i:x}", "local_port": 443, "state": "ESTABLISHED"}
+                    for i in range(1, 3000)] + \
+                   [{"remote_ip": f"203.0.{i // 250}.{i % 250 + 1}", "local_port": 443, "state": "ESTABLISHED"}
+                    for i in range(response.INBOUND_MAX + 500)]
+        response.note_inbound_peers(now=t0 - 60)
+        self.assertLessEqual(len(response._inbound), response.INBOUND_MAX)
+        self.assertLessEqual(len([k for k in response._inbound if k.startswith("2001:db8:bad:1:")]), 1)   # un /64, uno
+        self.assertIn("antes", response.protected_reason(self.scan("198.51.100.80"), {}))
+        self.assertIn("antes", response.protected_reason(self.scan("2001:db8:aa::10"), {}))
+
     def test_a_vaccine_seen_only_by_syn_is_treated_as_a_scan_and_never_escalates(self):
         f = {"kind": "intel_ip", "sev": "high", "target": {"ip": "185.220.101.50", "syn_only": True},
              "fp_key": "intel_ip|185.220.101.50", "detail": "vacuna"}
