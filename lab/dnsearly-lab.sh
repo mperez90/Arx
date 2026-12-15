@@ -271,10 +271,12 @@ from arx.modules import dnsearly
 d = dnsearly.store(force=True); assert d['same_boot'] and d['listening'] and d['net_up'] is False"
 
 step "F · desinstalar: no queda nada del vigía"
-acct protect off 2>&1 | tail -1
+# como lo haría quien administra con la protección puesta: la ventana de una cuenta y el permiso para quitarlo
 v systemctl disable --now lab-implant lab-resolved lab-c2srv lab-c2net >/dev/null 2>&1
-printf '%s\n%s\n' "$KEY" "$(acode)" | limactl shell "$VM" sudo env ARX_ACCOUNT="$ACCT" arx authorize-upgrade --remove >/dev/null 2>&1
-v env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq arx >/dev/null 2>&1
+acct protect unlock 2>&1 | tail -1 | sed 's/^/  /'
+acct authorize-upgrade --remove 2>&1 | tail -1 | sed 's/^/  /'
+v env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq arx 2>&1 | grep -iE "arx:|error" | sed 's/^/  /'
+check "el paquete, fuera" bash -c "! limactl shell $VM dpkg-query -W -f='\${Status}' arx 2>/dev/null | grep -q installed"
 check "sin la unidad del vigía" bash -c "! limactl shell $VM sudo test -e /etc/systemd/system/arx-dnsearly.service"
 check "sin su proceso" bash -c "! limactl shell $VM sudo systemctl is-active -q arx-dnsearly"
 check "sin su drop-in" bash -c "! limactl shell $VM sudo test -e /etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf"

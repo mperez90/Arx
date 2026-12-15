@@ -573,6 +573,43 @@ class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
         self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))
 
 
+class CommandArrivalTwoAtOnce(unittest.TestCase):
+    """Dos órdenes a dos programas en los mismos milisegundos: el volcado de la tanda se hizo para el primero; lo que le
+    llegó al segundo justo después se lee otra vez del núcleo (lab de dnstemprano, con las dos órdenes a la vez)."""
+
+    def setUp(self):
+        reset(self)
+        flowwatch._cmd.clear()
+        self.addCleanup(flowwatch._cmd.clear)
+        flowwatch._cmd_budget.update(t=0.0, n=0, by={})
+        flowwatch._cmd_socks.update(at=-1e9, socks=None)
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for name, value in (("_foreign_program", lambda pid, exe, proc="/proc": False), ("_sealed_at", lambda: None),
+                            ("_unpackaged_path", lambda path, packaged=None: False)):
+            p = mock.patch.object(flowwatch, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _proc(self, pid, ppid, exe, sockets=()):
+        CommandArrival._proc(self, pid, ppid, exe, sockets)
+
+    def test_the_second_one_is_not_lost_in_the_first_dump(self):
+        self._proc(2001, 1, "/opt/a/client", sockets=(701,))
+        self._proc(2002, 1, "/opt/b/client", sockets=(702,))
+        self._proc(3001, 2001, "/bin/sh")
+        self._proc(3002, 2002, "/bin/sh")
+        sock = lambda ino, dst, recv: {"inode": ino, "uid": 1001, "dst": dst, "dport": 4444, "sport": 40000 + ino,
+                                       "cookie": ino, "mark": None, "last_data_recv": recv, "last_data_sent": 4000}
+        dumps = [[sock(701, C2, 100), sock(702, "45.9.148.96", 9900)],     # a la segunda aún no le había llegado
+                 [sock(701, C2, 150), sock(702, "45.9.148.96", 40)]]
+        with mock.patch.object(flowwatch, "dump_tcp", lambda **k: dumps.pop(0)):
+            a = flowwatch.note_exec(3001, proc=self.root, now=NOW)
+            b = flowwatch.note_exec(3002, proc=self.root, now=NOW)
+        self.assertEqual((a["dst"], b["dst"]), (C2, "45.9.148.96"))
+        self.assertEqual(dumps, [])                                         # una sola lectura más, la que hacía falta
+
+
 class CommandArrivalFromBoot(CommandArrivalAndTheDnsThatWasSeen):
     """0.1.2 (dnstemprano): una conexión abierta al arrancar el host, antes de que arrancara el guardián, se juzga con lo
     que vio el vigía del DNS desde antes de la red (arx-dnsearly, otro proceso)."""

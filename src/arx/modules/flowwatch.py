@@ -797,10 +797,44 @@ def _socket_inodes(pid: int, proc: str) -> list[int]:
     return out
 
 
+def _note_arrivals(socks, owners: dict, base: str, now: float, proc: str) -> dict | None:
+    """De un volcado, los sockets de los antecesores que acaban de recibir algo: se anotan. El primero, o None."""
+    from arx.modules import selfnet
+    hit = None
+    for s in socks:
+        owner = owners.get(s.get("inode"))
+        recv = s.get("last_data_recv")
+        if owner is None or recv is None or recv > CMD_RECV_MS:
+            continue
+        if s.get("mark") == selfnet.OWN_MARK or _skip(s["dst"], s["dport"]):
+            continue
+        try:
+            owner_exe = os.readlink(f"{proc}/{owner}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+        key = (s["uid"], owner_exe, s["dst"], s["dport"])
+        unit = _unit_name(owner, proc)
+        with _lock:
+            known_entry = key in _cmd
+        foreign = None if known_entry else _foreign_program(owner, owner_exe, proc)
+        with _lock:
+            e = _cmd.pop(key, None) or {"n": 0, "first": now, "shells": [], "cookies": [], "unit": unit,
+                                        "unpackaged": foreign}
+            e.update(n=e["n"] + 1, last=now, pid=owner)
+            if base not in e["shells"] and len(e["shells"]) < 4:
+                e["shells"].append(base)
+            if s.get("cookie") not in e["cookies"] and len(e["cookies"]) < 8:
+                e["cookies"].append(s.get("cookie"))
+            _cmd[key] = e
+            while len(_cmd) > CMD_KEYS_MAX:
+                _cmd.popitem(last=False)
+        hit = hit or {"owner": owner, "exe": owner_exe, "dst": s["dst"], "port": s["dport"], "shell": base}
+    return hit
+
+
 def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=None) -> dict | None:
     """Del hilo de exec: si `pid` es una shell o un intérprete y a un antecesor suyo acaba de llegarle algo por un socket
     de salida, se anota (sin juzgar: lo juzga el barrido). Acotado por segundo."""
-    from arx.modules import selfnet
     try:
         base = os.path.basename(os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)"))
     except OSError:
@@ -834,41 +868,21 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
             owners.setdefault(ino, cur)
     if not owners:
         return None
+    reused = False
     if socks is None:
         # el volcado tiene que ser de DESPUÉS de este exec (si no, una orden que llegó después del volcado anterior no
         # se vería): solo se reutiliza dentro de una tanda de avisos (50 ms)
         if mono - _cmd_socks["at"] > CMD_DUMP_REUSE_S or _cmd_socks["socks"] is None:
             _cmd_socks.update(at=mono, socks=dump_tcp(outbound_only=True) or [])
+        else:
+            reused = True
         socks = _cmd_socks["socks"]
-    hit = None
-    for s in socks:
-        owner = owners.get(s.get("inode"))
-        recv = s.get("last_data_recv")
-        if owner is None or recv is None or recv > CMD_RECV_MS:
-            continue
-        if s.get("mark") == selfnet.OWN_MARK or _skip(s["dst"], s["dport"]):
-            continue
-        try:
-            owner_exe = os.readlink(f"{proc}/{owner}/exe").removesuffix(" (deleted)")
-        except OSError:
-            continue
-        key = (s["uid"], owner_exe, s["dst"], s["dport"])
-        unit = _unit_name(owner, proc)
-        with _lock:
-            known_entry = key in _cmd
-        foreign = None if known_entry else _foreign_program(owner, owner_exe, proc)
-        with _lock:
-            e = _cmd.pop(key, None) or {"n": 0, "first": now, "shells": [], "cookies": [], "unit": unit,
-                                        "unpackaged": foreign}
-            e.update(n=e["n"] + 1, last=now, pid=owner)
-            if base not in e["shells"] and len(e["shells"]) < 4:
-                e["shells"].append(base)
-            if s.get("cookie") not in e["cookies"] and len(e["cookies"]) < 8:
-                e["cookies"].append(s.get("cookie"))
-            _cmd[key] = e
-            while len(_cmd) > CMD_KEYS_MAX:
-                _cmd.popitem(last=False)
-        hit = hit or {"owner": owner, "exe": owner_exe, "dst": s["dst"], "port": s["dport"], "shell": base}
+    hit = _note_arrivals(socks, owners, base, now, proc)
+    if hit is None and reused:
+        # el volcado de la tanda se hizo para otro exec de esos mismos milisegundos: lo que le llegó a ESTE pudo llegar
+        # justo después. Sin nada en él, se vuelve a mirar el núcleo una vez
+        _cmd_socks.update(at=time.monotonic(), socks=dump_tcp(outbound_only=True) or [])
+        hit = _note_arrivals(_cmd_socks["socks"], owners, base, now, proc)
     return hit
 
 
