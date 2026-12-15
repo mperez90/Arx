@@ -7703,16 +7703,6 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
     return None, rv
 
 
-def _cgroup_frozen(path: str) -> bool | None:
-    if not _CGROUP_PATH_RE.match(path) or ".." in path:
-        return None
-    try:
-        with open(f"/sys/fs/cgroup/{path}/cgroup.freeze", encoding="ascii") as f:
-            return f.read().strip() == "1"
-    except OSError:
-        return False
-
-
 def reconcile_intents(now=None) -> list[dict]:
     """03-H8: las intenciones de procesos que ya no existen (otro arranque, otro pid, o más viejas que
     INTENT_STALE_S). Lo que el sistema confirma se registra (con lo que de verdad está); lo que no está se retira; lo
@@ -9554,7 +9544,17 @@ def _ours_frozen_path(path: str) -> bool:
         return False
 
 
+_CGROUP_REL_RE = re.compile(r"[A-Za-z0-9@_.:/\\-]{1,512}")
+
+
 def _cgroup_frozen(path: str) -> bool:
+    """¿Está congelado este cgroup (su cgroup.freeze dice 1)? Revisión 0.1.2, 05-B P1: había dos definiciones con este
+    nombre; valía la segunda (la última que se carga), sin comprobar la ruta, y la primera, con la comprobación, no la
+    usaba nadie. Queda una sola: solo rutas relativas al árbol de cgroups (las mismas que aceptan `_freeze_container` y
+    `_freeze_cgroup`), nunca un segmento «..»; lo que no es una ruta así no está congelado por Arx (False), igual que
+    una ruta que no existe o no se puede leer."""
+    if not isinstance(path, str) or not _CGROUP_REL_RE.fullmatch(path) or ".." in path.split("/"):
+        return False
     try:
         with open(f"{CGROUP_FS}/{path}/cgroup.freeze", encoding="ascii") as f:
             return f.read().strip() == "1"
