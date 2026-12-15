@@ -44,6 +44,8 @@ import time
 from arx.modules import dnswatch
 
 PREFIX_Q, PREFIX_R = "arxdnsq:", "arxdnsr:"
+PREFIX_M = "arxdnsm:"   # ronda 3 (S-N5): las consultas de los resolutores y del correo, con su propio límite
+RATE_QUIET = "50/second burst 100 packets"
 RATE = "100/second burst 200 packets"             # sin cgroup (antes de 5.13): común para las respuestas
 RATE_EACH = "100/second burst 200 packets"        # por cuenta (consultas) o por cgroup (respuestas)
 QUIET_SET, RL_SET, RLR_SET = "dns_quiet", "dns_rl", "dns_rlr"
@@ -298,8 +300,9 @@ def _user(uid) -> str | None:
         return None
 
 
-def note_query(uid, packet: bytes, now: float | None = None) -> tuple | None:
-    """Una consulta del NFLOG: se cuenta por (cuenta, dominio registrable) en su ventana."""
+def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False) -> tuple | None:
+    """Una consulta del NFLOG: se cuenta por (cuenta, dominio registrable) en su ventana. `quiet`: de un resolutor o del
+    correo (se juzga solo por la forma del dominio)."""
     q = query_of(packet)
     if not q:
         return None
@@ -317,7 +320,7 @@ def note_query(uid, packet: bytes, now: float | None = None) -> tuple | None:
             if p is None and len(_pairs) >= PAIRS_MAX:
                 _pairs.popitem(last=False)
             p = {"start": now, "n": 0, "names": set(), "len": 0, "ent": 0.0, "txt": 0, "nx": 0, "answered": 0,
-                 "sample": [], "ex": set()}
+                 "sample": [], "ex": set(), "quiet": quiet}
             _pairs[key] = p
             _pairs.move_to_end(key)
         if special(name):   # un reto ACME, DMARC o DKIM: no cuenta, hasta los que tendría un certificado de 100 nombres
@@ -396,12 +399,19 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
         for k in [k for k, v in _pairs.items() if now - v["start"] > 2 * WINDOW_S]:
             _pairs.pop(k, None)
     out, learn = [], []
+    loud_domains = {d for (u, d), p in pairs if p["names"] >= UNIQUE_MIN and not p.get("quiet")
+                    and (_user(u) or str(u)) not in RESOLVER_USERS | MAIL_USERS}
     for (uid, domain), p in pairs:
         uniq = p["names"]
         if uniq < UNIQUE_MIN:
             continue
         user = _user(uid) or str(uid)
-        if user in RESOLVER_USERS or user in MAIL_USERS:
+        # ronda 3 (S-N5): un resolutor o el correo ya no se saltan (con `mail()` a x@<datos>.evil.com, postfix resolvía el
+        # MX y los datos salían sin registro). Se juzgan solo por la forma del dominio (nombres largos y aleatorios): sus
+        # TXT (SPF) y NXDOMAIN (spam con dominios falsos) son lo normal. Lo de un cliente que el resolutor repite ya lo
+        # dice la cuenta del cliente.
+        quiet = bool(p.get("quiet")) or user in RESOLVER_USERS or user in MAIL_USERS
+        if quiet and domain in loud_domains:
             continue
         item = f"{user}|{domain}"
         if item in known or f"*|{domain}" in known:
@@ -409,8 +419,8 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
         mean_len = p["len"] / uniq
         mean_ent = p["ent"] / uniq
         encoded = mean_len >= LONG_NAME and mean_ent >= ENTROPY_MIN
-        txt = p["txt"] / max(1, p["n"]) >= TXT_SHARE
-        nx = p["answered"] >= 10 and p["nx"] / p["answered"] >= NX_SHARE
+        txt = p["txt"] / max(1, p["n"]) >= TXT_SHARE and not quiet
+        nx = p["answered"] >= 10 and p["nx"] / p["answered"] >= NX_SHARE and not quiet
         if not (encoded or txt or nx):
             continue
         if learning and not (encoded or txt):   # ronda 3 (S-N3): un túnel codificado o por TXT nunca en silencio
@@ -533,10 +543,12 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
     cuenta una vez, la del cliente); las respuestas con un límite por cgroup del socket que las recibe (5.13+). Si las
     reglas de antes no son estas, se quitan por su handle y se ponen enteras."""
     from arx.modules.netcover import rule_handles
-    rules = rule_handles(present, lambda t: f'"{PREFIX_Q}"' in t or f'"{PREFIX_R}"' in t)
+    rules = rule_handles(present, lambda t: any(f'"{x}"' in t for x in (PREFIX_Q, PREFIX_R, PREFIX_M)))
     q = [t for _c, _h, t in rules if PREFIX_Q in t]
+    m = [t for _c, _h, t in rules if PREFIX_M in t]
     r = [t for _c, _h, t in rules if PREFIX_R in t]
     ok = (len(q) == 2 and all(f"@{RL_SET} " in t and f"@{QUIET_SET}" in t for t in q)
+          and len(m) == 2 and all(f"@{QUIET_SET}" in t and "limit rate" in t for t in m)
           and len(r) == 2 and all((f"@{RLR_SET} " in t) == bool(cgroup_key) for t in r))
     lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
     if f"set {QUIET_SET} " not in present:
@@ -554,6 +566,8 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
                  else f"limit rate {RATE}")
         for match in ("udp dport 53", "tcp dport 53 tcp flags & psh == psh"):
             lines.append(f"add rule inet arx output {match} {lim_q} log prefix \"{PREFIX_Q}\" group {group}")
+            lines.append(f"add rule inet arx output {match} meta skuid @{QUIET_SET} limit rate {RATE_QUIET} "
+                         f"log prefix \"{PREFIX_M}\" group {group}")
         for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):
             lines.append(f"add rule inet arx input {match} {lim_r} log prefix \"{PREFIX_R}\" group {group}")
     return "\n".join(lines) + ("\n" if lines else "")

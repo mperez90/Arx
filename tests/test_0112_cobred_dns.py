@@ -168,6 +168,32 @@ class Tunnel(unittest.TestCase):
         with mock.patch("pwd.getpwall", return_value=users):
             self.assertEqual(dnstunnel.quiet_uids(), [47, 101, 990])
 
+    def test_mail_and_resolvers_are_judged_by_the_shape_of_the_domain(self):
+        """Ronda 3 (S-N5): `mail()` a x@<datos>.evil.com hacía que postfix (excluido en el núcleo) resolviera el MX y los
+        datos salían sin registro. Ahora se registran con su propio límite y cuentan los nombres codificados; sus TXT y
+        NXDOMAIN, no."""
+        self.assertIn('meta skuid @dns_quiet limit rate 50/second burst 100 packets log prefix "arxdnsm:"',
+                      dnstunnel.rules_text("", 9))
+        rng = random.Random(8)
+        for i in range(70):
+            data = "".join(rng.choice(string.ascii_lowercase + "234567") for _ in range(56))
+            dnstunnel.note_query(110, query(f"{data}.evil-mx.com", 15, qid=i), NOW + i, quiet=True)
+            dnstunnel.note_query(110, query(f"spf{i}.senders.example", 16, qid=500 + i), NOW + i, quiet=True)
+            name = f"nx{i}.spammy.example"
+            dnstunnel.note_query(110, query(name, 15, qid=900 + i), NOW + i, quiet=True)
+            dnstunnel.note_response(response(name, qid=900 + i, rcode=3), NOW + i)
+        found = dnstunnel.judge(False, now=NOW + 100)[0]
+        self.assertEqual([(f["item"], f["sev"]) for f in found], [("postfix|evil-mx.com", "high")])
+
+    def test_what_the_resolver_repeats_is_said_once_by_the_client(self):
+        rng = random.Random(9)
+        for i in range(70):
+            data = "".join(rng.choice(string.ascii_lowercase + "234567") for _ in range(56))
+            dnstunnel.note_query(1001, query(f"{data}.t.evil-tunnel.com", 16, qid=i), NOW + i)
+            dnstunnel.note_query(101, query(f"{data}.t.evil-tunnel.com", 16, qid=i), NOW + i, quiet=True)
+        found = dnstunnel.judge(False, now=NOW + 100)[0]
+        self.assertEqual([f["item"] for f in found], ["test|evil-tunnel.com"])
+
     def test_resolved_addresses_feed_the_beacon_check(self):
         dnstunnel.note_query(1001, query("api.example.com", qid=9), NOW)
         dnstunnel.note_response(response("api.example.com", qid=9, ips=("198.51.100.7",)), NOW)
@@ -199,7 +225,10 @@ class Tunnel(unittest.TestCase):
         self.assertIn("input udp sport 53 limit rate 100/second", dnstunnel.rules_text("", 9, cgroup_key=False))
         self.assertNotIn("cgroupv2", dnstunnel.rules_text("", 9, cgroup_key=False))
         present = ("set dns_quiet {\nset dns_rl {\nset dns_rlr {\ntable inet arx {\n\tchain output {\n"
-                   f'\t\tudp dport 53 {q} # handle 5\n\t\ttcp dport 53 {q} # handle 6\n\t}}\n\tchain input {{\n'
+                   f'\t\tudp dport 53 {q} # handle 5\n\t\ttcp dport 53 {q} # handle 6\n'
+                   '\t\tudp dport 53 meta skuid @dns_quiet limit rate 50/second log prefix "arxdnsm:" # handle 9\n'
+                   '\t\ttcp dport 53 meta skuid @dns_quiet limit rate 50/second log prefix "arxdnsm:" # handle 10\n'
+                   '\t}\n\tchain input {\n'
                    '\t\tudp sport 53 update @dns_rlr { x } log prefix "arxdnsr:" # handle 7\n'
                    '\t\ttcp sport 53 update @dns_rlr { x } log prefix "arxdnsr:" # handle 8\n\t}\n}\n')
         self.assertEqual(dnstunnel.rules_text(present, 9), "")

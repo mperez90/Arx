@@ -71,6 +71,8 @@ def dispatch(items: list[tuple[str, int | None, bytes]], now: float | None = Non
                 urgent = imds.urgent(imds.note(prefix, uid, payload, now)) or urgent
             elif prefix == dnstunnel.PREFIX_Q:
                 dnstunnel.note_query(uid, payload, now)
+            elif prefix == dnstunnel.PREFIX_M:   # un resolutor o el correo (ronda 3, S-N5)
+                dnstunnel.note_query(uid, payload, now, quiet=True)
             elif prefix == dnstunnel.PREFIX_R:
                 dnstunnel.note_response(payload, now)
         except Exception:  # noqa: BLE001 - un paquete hostil no para la escucha
