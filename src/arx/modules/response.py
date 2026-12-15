@@ -3322,22 +3322,146 @@ def _mount_quarantine_dir(point: str) -> int | None:
         os.close(rfd)
 
 
-def _ficlone_into(src_fd: int, vdir: int, name: str) -> bool:
+MOVED_MAX = 512   # revisión L4 (B2): lo apartado sin copiar, como mucho (después, neutralizado en su sitio)
+VOLATILE_FS = ("tmpfs", "ramfs", "devtmpfs")
+
+
+def _copy_xattrs(src_fd: int, dst_fd: int) -> int:
+    """Revisión L4 (B2): FICLONE copia los datos, no los atributos: ACL (system.posix_acl_*), capacidades
+    (security.capability), etiquetas y user.*. Se copian todos los que se puedan leer. Devuelve cuántos."""
+    if not hasattr(os, "listxattr"):
+        return 0
+    n = 0
+    try:
+        names = os.listxattr(src_fd)
+    except OSError:
+        return 0
+    for name in names:
+        try:
+            os.setxattr(dst_fd, name, os.getxattr(src_fd, name))
+            n += 1
+        except OSError:
+            continue
+    return n
+
+
+def _ficlone_into(src_fd: int, vdir: int, name: str) -> tuple[int, int] | None:
+    """La copia por reflink en `vdir/name`, con sus atributos: su (dev, ino), o None si no se pudo."""
     import fcntl
     try:
         out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=vdir)
     except OSError:
-        return False
+        return None
     try:
         fcntl.ioctl(out, FICLONE, src_fd)
+        _copy_xattrs(src_fd, out)
         os.fsync(out)
-        return True
+        st = os.fstat(out)
+        return (st.st_dev, st.st_ino)
     except OSError:
         with contextlib.suppress(OSError):
             os.unlink(name, dir_fd=vdir)
-        return False
+        return None
     finally:
         os.close(out)
+
+
+def _handle_of(dirfd: int, name: str) -> dict | None:
+    """Revisión L4 (punto 9 de L4-6): el file handle del inodo apartado (name_to_handle_at): con él, `arx restore` lo
+    encuentra aunque su nombre en la carpeta de root haya desaparecido. None fuera de Linux o si el sistema de ficheros
+    no los da."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = ctypes.create_string_buffer(8 + 128)
+        ctypes.memmove(buf, (128).to_bytes(4, sys.byteorder), 4)
+        mnt = ctypes.c_int()
+        if libc.name_to_handle_at(dirfd, os.fsencode(name), buf, ctypes.byref(mnt), 0) != 0:
+            return None
+        size = int.from_bytes(buf.raw[:4], sys.byteorder)
+        htype = int.from_bytes(buf.raw[4:8], sys.byteorder, signed=True)
+        return {"type": htype, "bytes": buf.raw[8:8 + size].hex()}
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _open_by_handle(mount_fd: int, handle: dict) -> int | None:
+    """El inodo de un file handle (open_by_handle_at, O_PATH), o None."""
+    if not (sys.platform.startswith("linux") and isinstance(handle, dict)):
+        return None
+    import ctypes
+    try:
+        raw = bytes.fromhex(str(handle.get("bytes")))
+        buf = ctypes.create_string_buffer(len(raw).to_bytes(4, sys.byteorder)
+                                          + int(handle.get("type")).to_bytes(4, sys.byteorder, signed=True) + raw)
+        fd = ctypes.CDLL(None, use_errno=True).open_by_handle_at(mount_fd, buf, getattr(os, "O_PATH", 0))
+        return fd if fd >= 0 else None
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def _relink_by_handle(dirfd: int, name: str, handle: dict, expect: tuple[int, int]) -> bool:
+    """Le vuelve a dar `name` (en `dirfd`) al inodo del handle, si es `expect` (linkat con AT_EMPTY_PATH)."""
+    fd = _open_by_handle(dirfd, handle)
+    if fd is None:
+        return False
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        import ctypes
+        at_empty_path = 0x1000
+        return ctypes.CDLL(None, use_errno=True).linkat(fd, b"", dirfd, os.fsencode(name), at_empty_path) == 0
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+_EMPTY = "vault-empty"
+
+
+def _overmount(path: str, st: os.stat_result) -> bool:
+    """Revisión L4 (punto 9 de L4-6): lo que no se puede mover ni cambiar (un sistema de ficheros de solo lectura) se
+    tapa sin copiar: se monta encima, en solo lectura, un fichero vacío de root sin permisos. Quien abra esa ruta ve
+    eso; el original sigue intacto debajo (evidencia) y `arx restore` lo destapa (umount). Solo root y en Linux."""
+    if not (sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0):
+        return False
+    import ctypes
+    run = config.run_dir()
+    if run is None:
+        return False
+    try:
+        os.makedirs(run, mode=0o700, exist_ok=True)
+        empty = os.path.join(run, _EMPTY)
+        fd = os.open(empty, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0)
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0)
+        os.close(fd)
+        libc = ctypes.CDLL(None, use_errno=True)
+        ms_rdonly, ms_remount, ms_bind = 1, 32, 4096
+        target = os.fsencode(path)
+        if libc.mount(os.fsencode(empty), target, None, ms_bind, None) != 0:
+            return False
+        if libc.mount(None, target, None, ms_bind | ms_remount | ms_rdonly, None) != 0:
+            libc.umount2(target, 2)
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _unovermount(path: str) -> bool:
+    """Quita lo que `_overmount` puso encima de `path` (solo si lo que hay montado ahí es el fichero vacío de Arx)."""
+    import ctypes
+    from arx.modules import fusefence
+    fusefence.invalidate()
+    m = fusefence.mount_for(path)
+    if not m or m.get("point") != os.path.normpath(path) or not str(m.get("root", "")).endswith(_EMPTY):
+        return False
+    return ctypes.CDLL(None, use_errno=True).umount2(os.fsencode(path), 0) == 0
 
 
 def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: str, stamp: str,
@@ -3350,6 +3474,9 @@ def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: 
         return None
     if st.st_nlink > 1 and st.st_uid == 0:
         return None   # de root con otros nombres: puede ser de otro (la regla de `_keep_without_copy`)
+    if sum(1 for e in (config.read_json(_vault_manifest_path(), {}) or {}).values()
+           if isinstance(e, dict) and e.get("moved")) >= MOVED_MAX:
+        return None   # revisión L4 (B2): con tope; lo que pase, neutralizado en su sitio
     expect = (st.st_dev, st.st_ino)
     entry = {**meta, **_hash_only(fd, st.st_size, hash_budget), "moved": True, "why": why, "dev": st.st_dev,
              "ino": st.st_ino}
@@ -3360,13 +3487,20 @@ def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: 
     try:
         how = safepath.move_out(path, expect, vdir, name)
         where = str(_vault_dir() / name)
+        clone = _ficlone_into(fd, vdir, name) if how == "xdev" else None
         if how == "ok":
             entry["move"] = "rename"
-        elif how == "xdev" and _ficlone_into(fd, vdir, name):
+            entry["handle"] = _handle_of(vdir, name)
+        elif clone:
             entry["move"] = "reflink"
+            entry["copy_dev"], entry["copy_ino"] = clone
             if not safepath.unlink(path, expect=expect):
                 entry["copy"] = True   # la copia (sin coste) queda; el original no se pudo quitar
         elif how == "xdev":
+            from arx.modules import fusefence
+            m = fusefence.mount_of_fd(fd)
+            if m is None or m.get("fstype") in VOLATILE_FS:
+                return None   # revisión L4 (B2): en un tmpfs se perdería con el arranque (y ocupa memoria)
             point = _mount_point_of(fd)
             qfd = _mount_quarantine_dir(point) if point else None
             if qfd is None:
@@ -3374,6 +3508,7 @@ def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: 
             try:
                 if safepath.move_out(path, expect, qfd, name) != "ok":
                     return None
+                entry["handle"] = _handle_of(qfd, name)
             finally:
                 os.close(qfd)
             entry["move"] = "mount"
@@ -3426,11 +3561,17 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
                     raise
             os.fchmod(fd, 0)
             neutralized = True
-        except OSError:
+        except OSError as e:
             neutralized = False
-        if neutralized and st.st_nlink > 1 and safepath.unlink(path, expect=(st.st_dev, st.st_ino)):
+            # revisión L4 (punto 9 de L4-6): en un sistema de ficheros de solo lectura ni se mueve ni se cambia: se
+            # tapa montando encima un fichero vacío de root, en solo lectura; el original queda intacto debajo
+            if e.errno == errno.EROFS and _overmount(path, st):
+                neutralized = True
+                entry["overmounted"] = True
+        if neutralized and not entry.get("overmounted") and st.st_nlink > 1 \
+                and safepath.unlink(path, expect=(st.st_dev, st.st_ino)):
             entry["unlinked"] = True
-        elif neutralized and (persistence or st.st_uid == 0):
+        elif neutralized and not entry.get("overmounted") and (persistence or st.st_uid == 0):
             # Tercera ronda (O-N1): el modo 0 no detiene a root, y root es quien lee cron, systemd, sudoers.d o
             # profile.d. Se aparta en su mismo directorio a un nombre que esos lectores ignoran (empieza por «.»,
             # lleva «.» y acaba en «~»: cron, sudo, *.sh y los sufijos de systemd lo descartan) y se comprueba
@@ -3593,7 +3734,10 @@ def restore_quarantined(qid: str) -> str | None:
             return None
         meta = manifest[q]
         dest = meta["quarantined_from"]
-        if meta.get("neutralized"):   # se quedó en su sitio sin permisos: se le devuelven su modo y su dueño
+        if meta.get("overmounted"):   # tapado con un montaje encima (solo lectura): se destapa
+            if not _unovermount(dest):
+                return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+        elif meta.get("neutralized"):   # se quedó en su sitio sin permisos: se le devuelven su modo y su dueño
             done = _unneutralize(dest, meta)
             if done is not None:
                 return done
@@ -3641,42 +3785,86 @@ def restore_quarantined(qid: str) -> str | None:
 
 def _move_back(dest: str, meta: dict) -> str | None:
     """Devuelve a su sitio lo que `_move_without_copy` apartó (un rename si es del mismo montaje; si no, lo que hay en el
-    vault se escribe en su sitio y se quita). None si se hizo; si no, el porqué."""
+    vault se escribe en su sitio, con sus atributos, y se quita). None si se hizo; si no, el porqué.
+
+    Revisión L4 (B1): lo apartado se comprueba ANTES de moverlo (su dev e inodo, los anotados al apartarlo, no los que
+    tenga hoy), por descriptores y sin pisar nunca el destino; si su nombre en la carpeta de root ya no está, se le
+    vuelve a dar por su file handle. Al vaciarse, la carpeta de cuarentena de su montaje se quita."""
     from arx.modules import safepath
     src = str(meta.get("moved_to") or "")
+    gone = tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
     try:
         expect = (int(meta["dev"]), int(meta["ino"]))
         owner, mode = (int(meta.get("uid", 0)), int(meta.get("gid", 0))), int(meta.get("mode", 0o600))
     except (KeyError, TypeError, ValueError):
-        return tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
+        return gone
     if os.path.lexists(dest):
         return tr("{dest} already exists: not overwritten. Move it first if you want this one back",
                   dest=printable(dest))
+    sdir = safepath.open_dir(os.path.dirname(src)) if src.startswith("/") else None
+    if sdir is None:
+        return gone
+    sname = os.path.basename(src)
     try:
-        sdir = os.open(os.path.dirname(src), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
-        return tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
-    try:
-        sst = os.stat(os.path.basename(src), dir_fd=sdir, follow_symlinks=False)
-        if meta.get("move") == "reflink":   # la copia es otro inodo: se escribe en su sitio y se quita
-            with open(src, "rb") as fh:
-                ok = safepath.write_file(dest, fh, mode, exclusive=True, owner=_restore_owner(dest, meta),
-                                         label=_restore_label(dest, meta, mode), caps=_caps_bytes(meta))
-            if not ok:
-                return tr("could not restore {dest} ({strerror})", dest=printable(dest),
-                          strerror=tr("the path goes through a link someone else controls"))
-            os.unlink(os.path.basename(src), dir_fd=sdir)
+        if meta.get("move") == "reflink":   # la copia es otro inodo: se escribe en su sitio (con sus atributos)
+            try:
+                cfd = os.open(sname, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=sdir)
+            except OSError:
+                return gone
+            try:
+                cst = os.fstat(cfd)
+                if meta.get("copy_ino") is not None and (cst.st_dev, cst.st_ino) != (int(meta.get("copy_dev")),
+                                                                                    int(meta["copy_ino"])):
+                    return gone
+                with os.fdopen(os.dup(cfd), "rb") as fh:
+                    ok = safepath.write_file(dest, fh, mode, exclusive=True, owner=_restore_owner(dest, meta),
+                                             label=_restore_label(dest, meta, mode), caps=_caps_bytes(meta))
+                if not ok:
+                    return tr("could not restore {dest} ({strerror})", dest=printable(dest),
+                              strerror=tr("the path goes through a link someone else controls"))
+                hit = safepath.open_parent(dest)
+                if hit is not None:
+                    dfd, dname = hit
+                    try:
+                        out = os.open(dname, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+                        try:
+                            _copy_xattrs(cfd, out)   # ACL, etiquetas, user.* (las capacidades, también)
+                        finally:
+                            os.close(out)
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(dfd)
+            finally:
+                os.close(cfd)
+            os.unlink(sname, dir_fd=sdir)
+            _drop_empty_quarantine(src)
             return None
-        if not safepath.move_back(sdir, os.path.basename(src), dest, (sst.st_dev, sst.st_ino)) \
-                or (sst.st_dev, sst.st_ino) != expect:
-            return tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
+        try:
+            cur = os.stat(sname, dir_fd=sdir, follow_symlinks=False)
+            here = (cur.st_dev, cur.st_ino) == expect
+        except FileNotFoundError:
+            here = False
+        if not here and not (meta.get("handle") and _relink_by_handle(sdir, sname, meta["handle"], expect)):
+            return gone
+        if not safepath.move_back(sdir, sname, dest, expect):
+            return gone
     except OSError as e:
         return tr("could not restore {dest} ({strerror})", dest=printable(dest), strerror=e.strerror)
     finally:
         os.close(sdir)
+    _drop_empty_quarantine(src)
     if not safepath.chmod_inode(dest, expect, mode, owner=owner, caps=_caps_bytes(meta)):
         return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
     return None
+
+
+def _drop_empty_quarantine(src: str) -> None:
+    """Revisión L4 (B2): la carpeta de cuarentena de un montaje, cuando ya no guarda nada, no se queda huérfana."""
+    d = os.path.dirname(src)
+    if os.path.basename(d) == QUARANTINE_DIR:
+        with contextlib.suppress(OSError):
+            os.rmdir(d)
 
 
 def _unneutralize(dest: str, meta: dict) -> str | None:

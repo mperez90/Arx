@@ -132,5 +132,70 @@ class MovedNotNeutralized(_Vault):
         self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0)
 
 
+class ReviewL4Vault(_Vault):
+    """Revisión L4 (B1, B2 y punto 9 de L4-6)."""
+
+    def test_b1_restore_checks_the_recorded_inode_before_moving_anything_back(self):
+        """Alguien (con acceso al vault) cambia lo apartado por otro fichero: no vuelve NADA a su sitio."""
+        p = self.big("tmp/.x/kworker")
+        q = response.quarantine_file(p)
+        moved = response.list_quarantine()[0]["moved_to"]
+        os.rename(moved, moved + ".orig")
+        with open(moved, "w") as f:
+            f.write("otro")
+        err = response.restore_quarantined(os.path.basename(q))
+        self.assertTrue(err, "no se devolvió")
+        self.assertFalse(os.path.exists(p), "ni lo de otro ni nada: el destino sigue libre")
+
+    def test_b2_moves_never_overwrite_what_is_at_the_destination(self):
+        d = os.open(self.d, os.O_RDONLY)
+        try:
+            for name, text in (("a", "uno"), ("b", "dos")):
+                with open(os.path.join(self.d, name), "w") as f:
+                    f.write(text)
+            with self.assertRaises(FileExistsError):
+                safepath.rename_noreplace(d, "a", d, "b")
+            self.assertEqual(open(os.path.join(self.d, "b")).read(), "dos")
+            safepath.rename_noreplace(d, "a", d, "c")
+            self.assertEqual(open(os.path.join(self.d, "c")).read(), "uno")
+            self.assertFalse(os.path.exists(os.path.join(self.d, "a")))
+        finally:
+            os.close(d)
+
+    def test_b2_a_volatile_mount_is_not_a_quarantine_and_the_moved_count_is_capped(self):
+        from arx.modules import fusefence
+        p = self.big("tmp/.x/kworker")
+        with mock.patch.object(safepath, "move_out", lambda *a, **k: "xdev"), \
+                mock.patch.object(response, "_ficlone_into", lambda *a, **k: None), \
+                mock.patch.object(fusefence, "mount_of_fd", lambda fd, pid=None: {"fstype": "tmpfs", "point": "/t"}):
+            self.assertEqual(response.quarantine_file(p).how, "neutralized")
+        p2 = self.big("tmp/.y/kworker")
+        with mock.patch.object(response, "MOVED_MAX", 0):
+            self.assertEqual(response.quarantine_file(p2).how, "neutralized")
+
+    def test_b2_the_mount_quarantine_folder_does_not_stay_orphaned(self):
+        src = os.path.join(self.d, response.QUARANTINE_DIR, "m-1")
+        os.makedirs(os.path.dirname(src))
+        response._drop_empty_quarantine(src)
+        self.assertFalse(os.path.exists(os.path.dirname(src)))
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "xattrs (Linux)")
+    def test_b2_attributes_travel_with_a_reflink_copy_and_come_back(self):
+        a, b = os.path.join(self.d, "a"), os.path.join(self.d, "b")
+        for x in (a, b):
+            open(x, "w").close()
+        try:
+            os.setxattr(a, "user.arx-test", b"valor")
+        except OSError:
+            self.skipTest("este sistema de ficheros no guarda user.*")
+        fa, fb = os.open(a, os.O_RDONLY), os.open(b, os.O_RDONLY)
+        try:
+            self.assertGreaterEqual(response._copy_xattrs(fa, fb), 1)
+        finally:
+            os.close(fa)
+            os.close(fb)
+        self.assertEqual(os.getxattr(b, "user.arx-test"), b"valor")
+
+
 if __name__ == "__main__":
     unittest.main()

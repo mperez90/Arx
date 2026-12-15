@@ -17,6 +17,7 @@ Uso:  sudo python3 lab/lim-varios/vault_lab.py /ruta/al/repo        Debe salir: 
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -73,9 +74,14 @@ def main() -> int:
         os.makedirs(base)
         use_state(base)
 
-        print("A · tmpfs: a la cuarentena de su montaje")
-        t = os.path.join(WORK, "tmpfs")
-        mount("-t", "tmpfs", "-o", "size=16m,mode=0755", "tmpfs", at=t)
+        print("A · otro montaje (ext4): a la cuarentena de su montaje")
+        eimg = os.path.join(WORK, "e4.img")
+        with open(eimg, "wb") as f:
+            f.truncate(48 << 20)
+        sh("mkfs.ext4", "-q", "-F", eimg)
+        t = os.path.join(WORK, "ext4")
+        mount("-o", "loop", eimg, at=t)
+        os.chmod(t, 0o755)
         fusefence.invalidate()
         p = big(os.path.join(t, "u", "kworker"))
         ino = os.stat(p).st_ino
@@ -83,7 +89,7 @@ def main() -> int:
         entry = response.list_quarantine()[-1]
         where = entry.get("moved_to") or ""
         check("movido (no neutralizado)", getattr(q, "how", None) == "moved" and not os.path.exists(p), str(q))
-        check("a <tmpfs>/.arx-quarantine, el mismo inodo", where.startswith(os.path.join(t, ".arx-quarantine"))
+        check("a <ext4>/.arx-quarantine, el mismo inodo", where.startswith(os.path.join(t, ".arx-quarantine"))
               and os.stat(where).st_ino == ino, where)
         qd = os.stat(os.path.join(t, ".arx-quarantine"))
         check("la carpeta es de root y 0700", qd.st_uid == 0 and stat.S_IMODE(qd.st_mode) == 0o700)
@@ -91,6 +97,22 @@ def main() -> int:
         st = os.stat(p) if os.path.exists(p) else None
         check("arx restore lo devuelve con su dueño y su modo", st is not None and st.st_uid == 1000
               and stat.S_IMODE(st.st_mode) == 0o755, out)
+        check("y la carpeta de cuarentena, vacía, no se queda huérfana",
+              not os.path.exists(os.path.join(t, ".arx-quarantine")))
+        # revisión L4 (punto 9): el nombre en la carpeta de root desaparece; el inodo se recupera por su file handle
+        p = big(os.path.join(t, "u", "kworker2"))
+        q = response.quarantine_file(p)
+        where = response.list_quarantine()[-1].get("moved_to") or ""
+        os.rename(where, where + ".otro-nombre")
+        out = response.restore_quarantined(os.path.basename(q))
+        check("perdido su nombre en la cuarentena, vuelve por su file handle", os.path.exists(p)
+              and os.stat(p).st_uid == 1000, out)
+        tv = os.path.join(WORK, "tmpfs")
+        mount("-t", "tmpfs", "-o", "size=16m,mode=0755", "tmpfs", at=tv)
+        fusefence.invalidate()
+        q = response.quarantine_file(big(os.path.join(tv, "u", "k")))
+        check("en un tmpfs no se aparta (se perdería al arrancar): neutralizado en su sitio",
+              getattr(q, "how", None) == "neutralized" and not os.path.exists(os.path.join(tv, ".arx-quarantine")))
 
         print("B · Btrfs por otro montaje: FICLONE")
         img = os.path.join(WORK, "bt.img")
@@ -105,6 +127,13 @@ def main() -> int:
         use_state(os.path.join(bt, "arx"))
         fusefence.invalidate()
         p = big(os.path.join(btb, "drop"), mb=3)
+        # ACL (u:1000:r), un atributo de usuario y una capacidad: viajan con la copia por reflink y vuelven
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, uid) for tag, perm, uid in (
+            (1, 6, 0xFFFFFFFF), (2, 4, 1000), (4, 4, 0xFFFFFFFF), (0x10, 4, 0xFFFFFFFF), (0x20, 4, 0xFFFFFFFF)))
+        os.setxattr(p, "system.posix_acl_access", acl)
+        os.setxattr(p, "user.arx-lab", b"valor")
+        sh("setcap", "cap_net_raw+ep", p)
+        attrs0 = {n: os.getxattr(p, n) for n in ("system.posix_acl_access", "user.arx-lab", "security.capability")}
         sh("sync")
         free0 = shutil.disk_usage(bt).free
         q = response.quarantine_file(p)
@@ -117,6 +146,14 @@ def main() -> int:
               f"{(free0 - free1) >> 10} KiB")
         out = response.restore_quarantined(os.path.basename(q))
         check("arx restore lo devuelve", os.path.exists(p) and os.stat(p).st_uid == 1000, out)
+        attrs1 = {}
+        for n in attrs0:
+            try:
+                attrs1[n] = os.getxattr(p, n)
+            except OSError:
+                attrs1[n] = None
+        check("con su ACL, sus atributos y su capacidad", attrs1 == attrs0,
+              ", ".join(n for n in attrs0 if attrs1[n] != attrs0[n]) or "iguales")
 
         print("C · el mismo montaje que el vault: rename al vault")
         p = big(os.path.join(bt, "arx", "home", "x"))
@@ -131,8 +168,12 @@ def main() -> int:
         sh("mount", "-o", "remount,ro", rot)
         fusefence.invalidate()
         q = response.quarantine_file(p0)
-        check("otro sistema de ficheros de solo lectura: ni se mueve ni se toca (queda el hash)",
-              q is None and os.path.exists(p0))
+        st0 = os.stat(p0)
+        check("solo lectura: ni se mueve ni se cambia, se TAPA montando encima un vacío de root sin permisos",
+              getattr(q, "how", None) == "neutralized" and st0.st_size == 0 and stat.S_IMODE(st0.st_mode) == 0
+              and st0.st_uid == 0, str(getattr(q, "how", q)))
+        out = response.restore_quarantined(os.path.basename(str(q)))
+        check("arx restore lo destapa: el original, intacto", os.path.getsize(p0) == (2 << 20) + 4, out)
         ro = os.path.join(WORK, "ro")
         src = os.path.join(bt, "rosrc")
         p1 = big(os.path.join(src, "y"))

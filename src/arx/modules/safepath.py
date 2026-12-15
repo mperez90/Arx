@@ -839,6 +839,29 @@ def rename_back(hidden: str, path: str, expect: tuple[int, int]) -> bool:
         os.close(dfd)
 
 
+_RENAME_NOREPLACE = 1
+_libc = {"h": None}
+
+
+def rename_noreplace(src_dirfd: int, src_name: str, dst_dirfd: int, dst_name: str) -> None:
+    """Revisión L4 (B2): un `rename` que NUNCA pisa lo que haya en el destino (renameat2 con RENAME_NOREPLACE; sin él,
+    link + unlink, que tampoco pisa). Lanza OSError (EEXIST si ya hay algo; EXDEV entre montajes)."""
+    import ctypes
+    import ctypes.util
+    if sys.platform.startswith("linux"):
+        if _libc["h"] is None:
+            _libc["h"] = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
+        fn = getattr(_libc["h"], "renameat2", None)
+        if fn is not None:
+            if fn(src_dirfd, os.fsencode(src_name), dst_dirfd, os.fsencode(dst_name), _RENAME_NOREPLACE) == 0:
+                return
+            err = ctypes.get_errno()
+            if err not in (errno.ENOSYS, errno.EINVAL):
+                raise OSError(err, os.strerror(err))
+    os.link(src_name, dst_name, src_dir_fd=src_dirfd, dst_dir_fd=dst_dirfd, follow_symlinks=False)
+    os.unlink(src_name, dir_fd=src_dirfd)
+
+
 def move_out(path: str, expect: tuple[int, int], dst_dirfd: int, dst_name: str) -> str:
     """Mueve el nombre `path` (sin enlaces de usuario por el camino) a `dst_dirfd/dst_name`, solo si es el inodo
     `expect`, con un `rename` (mismo montaje: sin copiar nada). «ok», «xdev» (otro montaje: hay que probar otra cosa) o
@@ -853,7 +876,7 @@ def move_out(path: str, expect: tuple[int, int], dst_dirfd: int, dst_name: str) 
         if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != tuple(expect):
             return "fail"
         try:
-            os.rename(name, dst_name, src_dir_fd=dfd, dst_dir_fd=dst_dirfd)
+            rename_noreplace(dfd, name, dst_dirfd, dst_name)
         except OSError as e:
             return "xdev" if e.errno == errno.EXDEV else "fail"
         got = os.stat(dst_name, dir_fd=dst_dirfd, follow_symlinks=False)
@@ -881,12 +904,7 @@ def move_back(src_dirfd: int, src_name: str, path: str, expect: tuple[int, int])
         st = os.stat(src_name, dir_fd=src_dirfd, follow_symlinks=False)
         if (st.st_dev, st.st_ino) != tuple(expect):
             return False
-        try:
-            os.stat(name, dir_fd=dfd, follow_symlinks=False)
-            return False   # alguien ocupó ese nombre: no se pisa
-        except FileNotFoundError:
-            pass
-        os.rename(src_name, name, src_dir_fd=src_dirfd, dst_dir_fd=dfd)
+        rename_noreplace(src_dirfd, src_name, dfd, name)   # si alguien ocupó ese nombre, EEXIST: no se pisa
         return True
     except OSError:
         return False
