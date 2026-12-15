@@ -1018,5 +1018,57 @@ class A_Snapshot(Base):
                 mock.patch.object(aptchain, "download", fake_download):
             self.assertIsNone(snapshot.fetch_seen("openssh-server", V, "amd64", rec["seen"], [10 ** 9], self.r.d))
 
+class A_Launchpad(Base):
+    """Ubuntu (sobre todo ports) de antes de Arx, sin índice firmado que lo conserve: Launchpad por TLS es el ancla de
+    Canonical, en OTRO nivel («launchpad», no «signed»), y doctor lo dice aparte."""
+
+    def test_a_superseded_ubuntu_version_is_verified_by_launchpad_not_signed(self):
+        from arx.modules import doctor, snapshot
+        old = "1:9.2p1-1ubuntu0.1"
+        deb = make_deb("openssh-server", old, "amd64", SSHD)
+        self.r.install(deb, "openssh-server", old, "amd64")
+        lp = {"sha256": hashlib.sha256(deb).hexdigest(), "size": len(deb),
+              "url": "https://launchpad.net/ubuntu/+archive/primary/+files/openssh-server_9.2p1-1ubuntu0.1_amd64.deb"}
+        seen_args = []
+
+        def fake_record(pkg, version, arch, series, budget):
+            seen_args.append((pkg, version, arch, series))
+            return lp
+
+        def fake_download(urls, filename, sha, size, dest, left=None):
+            if urls[0] + "/" + filename != lp["url"] or sha != lp["sha256"]:
+                return None
+            with open(dest, "wb") as f:
+                f.write(deb)
+            return dest
+        osr = {"ID": "ubuntu", "VERSION_CODENAME": "jammy"}
+        with mock.patch.object(snapshot, "os_release", lambda: osr), \
+                mock.patch.object(snapshot, "_get", lambda *a, **k: None), \
+                mock.patch.object(snapshot, "launchpad_record", fake_record), \
+                mock.patch.object(aptchain, "download", fake_download):
+            pkgseal._mem.update(sig=None, store=None)
+            pkgseal.update(record=lambda e: None, download=True)
+        pkgseal._mem.update(sig=None, store=None)
+        self.assertEqual(seen_args[0], ("openssh-server", old, "amd64", "jammy"))
+        self.assertEqual(pkgseal.origin("openssh-server"), "launchpad")
+        self.assertNotEqual(pkgseal.origin("openssh-server"), "signed")
+        ok, why = provenance.signed_origin("openssh-server")
+        self.assertTrue(ok)
+        self.assertIn("Launchpad", why)
+        self.assertIn("Launchpad", doctor.check_packages({})["detail"])
+        # y si lo instalado no es lo que publica Launchpad, es un desajuste, nunca «launchpad»
+        other = make_deb("openssh-server", old, "amd64", {**SSHD, "usr/sbin/sshd": EVIL})
+        lp.update(sha256=hashlib.sha256(other).hexdigest(), size=len(other))
+        deb = other
+        st = pkgseal.read_status()["openssh-server:amd64"]
+        pkgseal._snap_left[0] = 1
+        with mock.patch.object(snapshot, "os_release", lambda: osr), \
+                mock.patch.object(snapshot, "_get", lambda *a, **k: None), \
+                mock.patch.object(snapshot, "launchpad_record", fake_record), \
+                mock.patch.object(aptchain, "download", fake_download):
+            got = pkgseal._from_snapshot(st, True, [0, 10 ** 9])
+        self.assertEqual(got[0], "mismatch")
+
+
 if __name__ == "__main__":
     unittest.main()

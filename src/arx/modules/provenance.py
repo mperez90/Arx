@@ -374,6 +374,8 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
         sealed = None
     if sealed == "signed":
         return True, tr("verified against the distribution's signature")
+    if sealed == "launchpad":   # Ubuntu de antes de Arx que ningún índice firmado conserva: Canonical por TLS
+        return True, tr("verified against the checksum Launchpad (Canonical) publishes over TLS")
     if sealed == "mismatch":
         return False, tr("what is installed is not what the distribution signed for that version")
     if sealed == "local" and installed_only:

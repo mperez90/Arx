@@ -257,6 +257,61 @@ def fetch_seen(pkg: str, version: str, arch: str, seen: dict, budget: list | Non
     return None
 
 
+# ── Ubuntu: Launchpad sobre TLS como ancla de Canonical (lo que snapshot.ubuntu.com no sirve) ─────────────────────
+# Para una versión de Ubuntu (sobre todo de ubuntu-ports, que snapshot.ubuntu.com no sirve) que ya no está en ningún
+# índice y que Arx no llegó a ver firmada: la API de Launchpad, por https a launchpad.net, publica cada binario con su
+# sha256 y su tamaño (binaryFileUrls con include_meta). No es una firma OpenPGP de Canonical: es Canonical diciéndolo
+# por TLS. Por eso queda en otro nivel («launchpad», no «signed»), y lo dice arx doctor.
+def launchpad_record(pkg: str, version: str, arch: str, series: str, budget: list | None) -> dict | None:
+    """{sha256, size, url} del .deb de esa versión publicada en el archivo primario de Ubuntu para ESA serie, según
+    Launchpad (TLS), o None."""
+    if not (_SAFE.match(pkg) and _SAFE.match(version) and _SAFE.match(arch) and _SAFE.match(series or "")):
+        return None
+    q = urllib.parse.urlencode({"ws.op": "getPublishedBinaries", "binary_name": pkg, "version": version,
+                                "exact_match": "true"})
+    want = f"{pkg}_{version.split(':', 1)[-1]}_"
+    for e in ((_json(f"{LAUNCHPAD_DEVEL}?{q}", budget) or {}).get("entries") or [])[:40]:
+        if not isinstance(e, dict) or e.get("binary_package_name") != pkg or e.get("binary_package_version") != version:
+            continue
+        das = str(e.get("distro_arch_series_link") or "").rstrip("/").split("/")
+        if len(das) < 2 or das[-2] != series or (e.get("architecture_specific") and das[-1] != arch):
+            continue
+        if not e.get("date_published"):
+            continue   # nunca llegó a publicarse
+        link = str(e.get("self_link") or "")
+        if not link.startswith(LAUNCHPAD_DEVEL + "/+binarypub/"):
+            continue
+        raw = _get(link + "?ws.op=binaryFileUrls&include_meta=true", MAX_META, budget)
+        try:
+            files = json.loads(raw or b"[]")
+        except ValueError:
+            continue
+        for f in files if isinstance(files, list) else []:
+            url = str((f or {}).get("url") or "")
+            name = url.rsplit("/", 1)[-1]
+            if url.startswith("https://launchpad.net/") and name.startswith(want) and name.endswith(".deb") \
+                    and re.fullmatch(r"[0-9a-f]{64}", str(f.get("sha256") or "")) and int(f.get("size") or 0) > 0:
+                return {"sha256": f["sha256"], "size": int(f["size"]), "url": url}
+    return None
+
+
+def verify_launchpad(pkg: str, version: str, arch: str, budget: list | None, dest_dir: str,
+                     osr: dict | None = None) -> tuple[str, str] | None:
+    """(ruta del .deb bajado de Launchpad con el sha256 que publica Launchpad, ese sha256) o None. Solo Ubuntu."""
+    from arx.modules import aptchain
+    osr = os_release() if osr is None else osr
+    if osr.get("ID") != "ubuntu" or not osr.get("VERSION_CODENAME"):
+        return None
+    rec = launchpad_record(pkg, version, arch, osr["VERSION_CODENAME"], budget)
+    if not rec:
+        return None
+    base, _, name = rec["url"].rpartition("/")
+    dest = os.path.join(dest_dir, f"{rec['sha256']}.deb")
+    left = budget if budget is not None else [aptchain.MAX_DEB]
+    got = aptchain.download([base], name, rec["sha256"], rec["size"], dest, left)
+    return (got, rec["sha256"]) if got else None
+
+
 def clear() -> None:
     """Fin de una pasada: fuera los índices bajados."""
     for path in list(_index_cache.values()):

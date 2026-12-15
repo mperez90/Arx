@@ -500,7 +500,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                 rec = dict(rec)
                 rec.pop("bad", None)
                 pkgs[key] = rec
-            if rec.get("lvl") in ("tofu", "pending") or (relook and rec.get("lvl") == "local"):
+            if rec.get("lvl") in ("tofu", "pending") or (relook and rec.get("lvl") in ("local", "launchpad")):
                 todo.append(key)
         elif rec.get("ver") == s["version"]:
             # el manifiesto cambió sin cambiar la versión: solo vale si es el del .deb firmado (una reinstalación)
@@ -546,10 +546,10 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         rec = dict(pkgs[key])
         rec["tried"] = int(now)
         changed = rec.pop("changed", None)
-        if lvl == "signed":
+        if lvl in ("signed", "launchpad"):
             if changed:
                 rec.update(md5=changed["md5"], cf=changed["cf"])
-            rec.update(lvl="signed", deb=deb, at=int(now))
+            rec.update(lvl=lvl, deb=deb, at=int(now))
             rec.pop("bad", None)
             rec.pop("txn", None)
             verified += 1
@@ -688,6 +688,7 @@ def _from_snapshot(s: dict, download: bool, budget: list[int], seen: dict | None
         return None
     left = [budget[1]]
     got = None
+    launchpad = False
     try:
         if seen and seen.get("ver") == s["version"]:
             # lo VIO firmado: basta con el .deb de donde siga (snapshot.debian.org, la biblioteca de Launchpad)
@@ -695,6 +696,12 @@ def _from_snapshot(s: dict, download: bool, budget: list[int], seen: dict | None
             got = (path, seen["sha256"]) if path else None
         if got is None:
             got = snapshot.verify(s["name"], s["version"], s["arch"], _snap_certs[0] or [], left, str(tmpdir))
+        if got is None:
+            # Ubuntu, sobre todo ubuntu-ports (que snapshot.ubuntu.com no sirve): Launchpad por TLS, el ancla de
+            # Canonical. Otro nivel: «launchpad», no «signed»
+            lp = snapshot.verify_launchpad(s["name"], s["version"], s["arch"], left, str(tmpdir))
+            if lp is not None:
+                got, launchpad = lp, True
     except Exception:  # noqa: BLE001 - la red o un archivo histórico raro no tumban la pasada
         got = None
     budget[1] = left[0]
@@ -704,7 +711,8 @@ def _from_snapshot(s: dict, download: bool, budget: list[int], seen: dict | None
     try:
         m = aptchain.deb_manifest(path)
         if m and m["sha256"] == sha:
-            return aptchain.compare(m, data, s["conffiles"]), sha
+            lvl = aptchain.compare(m, data, s["conffiles"])
+            return ("launchpad" if launchpad and lvl == "signed" else lvl), sha
     finally:
         try:
             os.unlink(path)
@@ -735,6 +743,8 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
     if not recs:
         # revisión de L3 (punto 7 a): una versión que ya no está en los índices de hoy (instalada antes de Arx, o
         # superada), contra el índice firmado de SU momento (snapshot.debian.org; Launchpad + snapshot.ubuntu.com)
+        if download and certs is not None and snapshot_enabled() and _snap_left[0] <= 0:
+            return None, None   # los archivos históricos, en la pasada siguiente (no «local» por falta de turno)
         got = _from_snapshot(s, download, budget, seen) if certs is not None else None
         if got is not None:
             return got
@@ -899,7 +909,7 @@ def origin(pkg: str) -> str | None:
     if (rec.get("bad") or {}).get("kind") in ("mismatch", "unverified"):
         return "mismatch" if rec["bad"]["kind"] == "mismatch" else None
     lvl = rec.get("lvl")
-    return lvl if lvl in ("signed", "local", "mismatch") else None
+    return lvl if lvl in ("signed", "launchpad", "local", "mismatch") else None
 
 
 def findings(known=None) -> list[dict]:

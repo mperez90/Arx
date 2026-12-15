@@ -8799,4 +8799,8 @@ ES = {
         "la llave que sella el estado del gate en el TPM ya no abre (otro arranque medido: un cambio de firmware o de Secure Boot, otro núcleo, o se borró el TPM): el gate empieza una nueva y no acepta ningún código de antes",
     "after a firmware update this is expected; otherwise someone may have booted this server differently to reset Arx":
         "tras una actualización de firmware es lo esperable; si no, alguien pudo arrancar este servidor de otra forma para reiniciar Arx",
+    "verified against the checksum Launchpad (Canonical) publishes over TLS":
+        "verificado contra la suma que publica Launchpad (Canonical) por TLS",
+    "{n} verified only against Launchpad over TLS (Ubuntu versions from before Arx that no signed index keeps)":
+        "{n} verificado(s) solo contra Launchpad por TLS (versiones de Ubuntu de antes de Arx que ningún índice firmado conserva)",
 }

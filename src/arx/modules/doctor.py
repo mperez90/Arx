@@ -896,6 +896,10 @@ def check_packages(c: dict) -> dict:
                 "{l} not from a signed repository · {k} pinned repository key(s)", s=levels.get("signed", 0),
                 t=levels.get("tofu", 0) + levels.get("pending", 0), l=levels.get("local", 0),
                 k=len(st.get("anchors") or {}))
+    if levels.get("launchpad"):
+        # revisión de L3: otro nivel, dicho aparte: no lo firmó la distribución con OpenPGP, lo publica Launchpad por TLS
+        detail += " · " + tr("{n} verified only against Launchpad over TLS (Ubuntu versions from before Arx that no "
+                             "signed index keeps)", n=levels["launchpad"])
     if bad:
         return _check("packages", FAIL if any(b["sev"] == "crit" for b in bad) else WARN,
                       detail + " · " + "; ".join(b["detail"] for b in bad[:3]),
