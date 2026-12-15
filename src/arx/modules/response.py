@@ -1378,8 +1378,10 @@ def _apply_revert(revert) -> str | None:
             # con nacimiento, el mismo proceso aunque haya cambiado de programa (B52); sin él (anti reutilización de
             # PID), solo si sigue siendo el mismo binario. Y por pidfd: lo que muera entre medias no recibe nada
             done += _signal(pid, signal.SIGCONT, **({"birth": start} if isinstance(start, int) else {"exe": exe}))
-        return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe) + (
-            tr(" · {n} ended: their service or session no longer exists", n=len(ended)) if ended else "")
+        gone = tr("{n} ended: their service or session no longer exists", n=len(ended))
+        if ended and all(p in ended for p in pids):   # verificación final (N4): la causa, no «SIGCONT a 0»
+            return f"{exe}: {gone}"
+        return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe) + (f" · {gone}" if ended else "")
     if isinstance(revert, dict) and revert.get("tool") == "confine":
         return _release_confinement(revert)
     if isinstance(revert, dict) and revert.get("tool") == "ctr_freeze":
@@ -2476,13 +2478,17 @@ class Kept(str):
       · "copy": solo se copió, nada salió de su sitio (lo que corre desde memoria; o no se pudo quitar);
       · "link": era un enlace y salió él mismo (su destino ni se abrió);
       · "neutralized": no cabía en el vault y había que retirarlo: se quedó en su sitio sin permisos y de root
-        (`arx restore` le devuelve su modo y su dueño). Nunca queda vivo y ejecutable."""
+        (`arx restore` le devuelve su modo y su dueño). Nunca queda vivo y ejecutable. Con `unlinked`, el inodo tenía
+        otros nombres (enlaces duros) y ESE nombre se quitó;
+      · "renamed": además se apartó en su sitio a un nombre que su lector ignora."""
 
     how = "moved"
+    unlinked = False
 
-    def __new__(cls, value: str, how: str = "moved"):
+    def __new__(cls, value: str, how: str = "moved", unlinked: bool = False):
         obj = str.__new__(cls, value)
         obj.how = how
+        obj.unlinked = unlinked
         return obj
 
 
@@ -2490,6 +2496,10 @@ def kept_text(q, path: str) -> str:
     """Lo que se dice de una entrada según cómo quedó (`Kept.how`)."""
     how = getattr(q, "how", "moved")
     name = os.path.basename(str(q))
+    if how == "neutralized" and getattr(q, "unlinked", False):   # verificación final (N4): ese nombre ya no está
+        return tr("{path} could not be kept in the vault: that name was removed, and the file (it has other names) was "
+                  "left with no permissions and owned by root (arx restore {q} puts it back)", path=printable(path),
+                  q=name)
     if how == "neutralized":
         return tr("{path} could not be kept in the vault: left where it is with no permissions and owned by root, so "
                   "its account can neither run nor read it (arx restore {q} gives them back)", path=printable(path),
@@ -2758,10 +2768,13 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
         return Kept(str(q), "renamed")
     if neutralized:
         record({"kind": "evidence_neutralized", "sev": "high", "detail": path,
-                "result": tr("it did not fit in the vault ({why}): left where it is with no permissions and owned by "
-                             "root, so its account can neither run nor read it; arx restore {q} gives them back",
-                             why=why, q=os.path.basename(str(q)))})
-        return Kept(str(q), "neutralized")
+                "result": tr("it did not fit in the vault ({why}): that name was removed, and the file (it has other "
+                             "names) was left with no permissions and owned by root; arx restore {q} puts it back",
+                             why=why, q=os.path.basename(str(q))) if entry.get("unlinked") else
+                tr("it did not fit in the vault ({why}): left where it is with no permissions and owned by "
+                   "root, so its account can neither run nor read it; arx restore {q} gives them back",
+                   why=why, q=os.path.basename(str(q)))})
+        return Kept(str(q), "neutralized", unlinked=bool(entry.get("unlinked")))
     record({"kind": "evidence_hash_only", "sev": "high" if remove else "med", "detail": path,
             "result": tr("only its hash and metadata were kept ({why}); the file was not moved", why=why)})
     return None
@@ -2844,6 +2857,8 @@ def list_quarantine() -> list[dict]:
             item["neutralized"] = True
             if m.get("renamed_to"):
                 item["renamed_to"] = m["renamed_to"]
+            if m.get("unlinked"):
+                item["unlinked"] = True
         elif m.get("hash_only"):
             item.update(hash_only=True, size=m.get("size"))
         out.append(item)

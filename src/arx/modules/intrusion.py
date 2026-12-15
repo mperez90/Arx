@@ -876,12 +876,13 @@ def _sweep_drops(user: str, ran=()) -> list[str]:
         out.append(tr("{n} file(s) it left in shared places moved to quarantine: {paths}", n=len(moved),
                       paths=", ".join(moved[:6]) + (" …" if len(moved) > 6 else "")))
     if neutralized:
-        out.append(tr("{n} file(s) it left did not fit in the vault and were neutralized where they are (no permissions, "
-                      "owned by root; their hash is kept and arx restore gives them back): {paths}", n=len(neutralized),
+        out.append(tr("{n} file(s) it left did not fit in the vault and were neutralized (no permissions and owned by "
+                      "root; renamed or with that name removed where needed; their hash is kept and arx restore gives "
+                      "them back): {paths}", n=len(neutralized),
                       paths=", ".join(neutralized[:6]) + (" …" if len(neutralized) > 6 else "")))
     if failed:
-        out.append(tr("{n} file(s) it left could NOT be removed nor neutralized (they changed, or have other names): "
-                      "{paths}", n=len(failed), paths=", ".join(failed[:6]) + (" …" if len(failed) > 6 else "")))
+        out.append(tr("{n} file(s) it left could NOT be removed nor neutralized (they changed, or are root's with other "
+                      "names): {paths}", n=len(failed), paths=", ".join(failed[:6]) + (" …" if len(failed) > 6 else "")))
         response.record({"kind": "evidence_hash_only", "sev": "high", "detail": tr("files left by {user}", user=user),
                          "result": failed[:50]})
     return out

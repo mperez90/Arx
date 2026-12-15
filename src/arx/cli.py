@@ -584,6 +584,9 @@ def cmd_restore(args: argparse.Namespace) -> int:
             if q.get("renamed_to"):   # 0.1.2: no cupo: apartado en su sitio con un nombre que su lector ignora
                 print(tr("      did not fit in the vault: renamed in place to {v}, with no permissions and owned by "
                          "root (restore puts it back)", v=printable(str(q["renamed_to"]).rsplit("/", 1)[-1])))
+            elif q.get("unlinked"):   # 0.1.2: no cupo, tenía otros nombres: este se quitó y el inodo, inerte
+                print(tr("      did not fit in the vault: that name was removed, and the file (it has other names) was "
+                         "left with no permissions and owned by root (restore puts it back)"))
             elif q.get("neutralized"):   # 0.1.2: no cupo y había que retirarlo: sin permisos y de root, en su sitio
                 print(tr("      did not fit in the vault: left where it is with no permissions and owned by root "
                          "(restore gives them back)"))

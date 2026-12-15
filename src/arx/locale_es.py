@@ -7120,8 +7120,14 @@ ES = {
         'su raíz es desconocida (el proceso ya terminó y no veía lo mismo que el host): sin copia',
     'released, but its service or session ({origin}) no longer exists: ended instead of resuming it outside any unit':
         'soltado, pero su servicio o su sesión ({origin}) ya no existe: terminado en vez de reanudarlo fuera de toda unidad',
-    ' · {n} ended: their service or session no longer exists':
-        ' · {n} terminado(s): su servicio o su sesión ya no existe',
+    '{n} ended: their service or session no longer exists':
+        '{n} terminado(s): su servicio o su sesión ya no existe',
+    '{path} could not be kept in the vault: that name was removed, and the file (it has other names) was left with no permissions and owned by root (arx restore {q} puts it back)':
+        '{path} no cabía en el vault: ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root (arx restore {q} lo devuelve)',
+    'it did not fit in the vault ({why}): that name was removed, and the file (it has other names) was left with no permissions and owned by root; arx restore {q} puts it back':
+        'no cabía en el vault ({why}): ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root; arx restore {q} lo devuelve',
+    '      did not fit in the vault: that name was removed, and the file (it has other names) was left with no permissions and owned by root (restore puts it back)':
+        '      no cabía en el vault: ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root (restore lo devuelve)',
     '      did not fit in the vault: renamed in place to {v}, with no permissions and owned by root (restore puts it back)':
         '      no cabía en el vault: apartado en su sitio como {v}, sin permisos y de root (restore lo devuelve)',
     '{path} could not be kept in the vault: left where it is with no permissions and owned by root, so its account can neither run nor read it (arx restore {q} gives them back)':
@@ -7152,10 +7158,10 @@ ES = {
         'sin hash completo (demasiado grande)',
     '      did not fit in the vault: left where it is with no permissions and owned by root (restore gives them back)':
         '      no cabía en el vault: se quedó en su sitio sin permisos y de root (restore se los devuelve)',
-    '{n} file(s) it left did not fit in the vault and were neutralized where they are (no permissions, owned by root; their hash is kept and arx restore gives them back): {paths}':
-        '{n} fichero(s) que dejó no cabían en el vault y se neutralizaron en su sitio (sin permisos y de root; su hash queda guardado y arx restore se los devuelve): {paths}',
-    '{n} file(s) it left could NOT be removed nor neutralized (they changed, or have other names): {paths}':
-        '{n} fichero(s) que dejó NO se pudieron quitar ni neutralizar (cambiaron, o tienen otros nombres): {paths}',
+    "{n} file(s) it left did not fit in the vault and were neutralized (no permissions and owned by root; renamed or with that name removed where needed; their hash is kept and arx restore gives them back): {paths}":
+        '{n} fichero(s) que dejó no cabían en el vault y se neutralizaron (sin permisos y de root; apartados o sin ese nombre donde hacía falta; su hash queda guardado y arx restore se los devuelve): {paths}',
+    "{n} file(s) it left could NOT be removed nor neutralized (they changed, or are root's with other names): {paths}":
+        '{n} fichero(s) que dejó NO se pudieron quitar ni neutralizar (cambiaron, o son de root con otros nombres): {paths}',
     '{path} moved to quarantine (arx restore {q} puts it back)':
         '{path} en cuarentena (arx restore {q} lo devuelve)',
     '{q} forgotten: it is no longer in the vault':
