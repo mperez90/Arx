@@ -32,6 +32,9 @@ ADMIN_IP, BOT_IP, ME = "203.0.113.50", "198.51.100.9", pwd.getpwuid(os.getuid())
 
 class Host(unittest.TestCase):
     def setUp(self):
+        # la umask 0002 de Debian y Ubuntu (pam_umask): lo que modela un fichero de root lleva su modo explícito, y la
+        # prueba vale con cualquier umask (con la 0022 del runner y de macOS, un fichero de sesión sin modo pasaba)
+        self.addCleanup(os.umask, os.umask(0o002))
         self.d = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d, True)
         os.chmod(self.d, 0o755)
@@ -96,6 +99,7 @@ class Host(unittest.TestCase):
             f.write(f"# This is private data. Do not parse.\nUID={uid}\nUSER=x\nACTIVE=1\nSTATE={state}\nREMOTE=1\n"
                     f"TYPE=tty\nCLASS=user\nSCOPE=session-{sid}.scope\nSERVICE={service}\nREMOTE_HOST={host}\n"
                     f"LEADER={leader}\n" + (f"AUDIT={audit}\n" if audit is not None else ""))
+        os.chmod(os.path.join(self.sessions, str(sid)), 0o644)   # como lo deja logind (root, 0644)
 
 
 class UtmpIsNotProof(Host):

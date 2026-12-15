@@ -30,6 +30,10 @@ class FakeHost(unittest.TestCase):
     con los ejecutables que corre cada pid."""
 
     def setUp(self):
+        # La umask más abierta que se ve en Linux: 0002 (pam_umask con grupos privados, Debian y Ubuntu). Con ella, lo que
+        # no lleve su modo explícito sale escribible por el grupo y procid no se fía, con razón; en la umask 0022 del
+        # runner de la CI y de macOS pasaba igual. Así lo que modela un fichero de root lleva su modo, en cualquier host.
+        self.addCleanup(os.umask, os.umask(0o002))
         self.d = os.path.realpath(tempfile.mkdtemp())   # sin enlaces (macOS: /var → /private/var)
         self.addCleanup(shutil.rmtree, self.d, True)
         for k, sub in (("ARX_CONFIG_DIR", "cfg"), ("ARX_STATE_DIR", "state")):
@@ -61,7 +65,13 @@ class FakeHost(unittest.TestCase):
 
     def binary(self, where: str, name: str, mode=0o755) -> str:
         path = os.path.join(where, name)
+        new, d = [], os.path.dirname(path)
+        while not os.path.exists(d):
+            new.append(d)
+            d = os.path.dirname(d)
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        for d in new:   # los directorios que crea, 0755 como los de un paquete (sin depender de la umask)
+            os.chmod(d, 0o755)
         with open(path, "wb") as f:
             f.write(b"\x7fELF" + name.encode())
         os.chmod(path, mode)
