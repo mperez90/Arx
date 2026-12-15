@@ -1056,20 +1056,31 @@ def landlock_evidence(pids, start: float, end: float, abi: int | None = None, re
     if not pids:
         return False
     recs = audit_records(start, end) if records is None else records
-    domains, syscall_pid, accesses = set(), {}, []
+    syscall_pid, accesses = {}, []
     for t, serial, body in recs:
-        if t in _DOMAIN_TYPES and "status=allocated" in body:
-            m, d = re.search(r"\bpid=(\d+)", body), re.search(r"\bdomain=([0-9a-fx]+)", body)
-            if m and d and m.group(1) in pids:
-                domains.add(d.group(1))
-        elif t in ("SYSCALL", "1300"):
+        if t in ("SYSCALL", "1300"):
             m = re.search(r"\bpid=(\d+)", body)
             if m:
                 syscall_pid[serial] = m.group(1)
-        elif t in _ACCESS_TYPES:
-            d = re.search(r"\bdomain=([0-9a-fx]+)", body)
-            accesses.append((serial, d.group(1) if d else None))
-    return any(syscall_pid.get(serial) in pids or (dom and dom in domains) for serial, dom in accesses)
+        elif t in _ACCESS_TYPES and not _attacker_like(body):
+            accesses.append(serial)
+    # verificación final (nuevo 1): solo la llamada del PROPIO proceso principal. El dominio lo comparten los workers y
+    # un webshell: cualquiera de ellos fabricaba el registro con un `exec /bin/sh` negado
+    return any(syscall_pid.get(serial) in pids for serial in accesses)
+
+
+_TEMP_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/")
+
+
+def _attacker_like(body: str) -> bool:
+    """Una negación de ejecución de una shell, un intérprete o algo de un temporal: lo que intenta un intruso, no lo que
+    necesita el servicio para arrancar. No cuenta como evidencia."""
+    if "fs.execute" not in body:
+        return False
+    m = re.search(r'\bpath="?([^"\s]+)', body)
+    path = m.group(1) if m else ""
+    base = os.path.basename(path)
+    return path.startswith(_TEMP_PREFIXES) or base in SHELLS or bool(INTERPRETERS.match(base))
 
 
 def _journal_json(args: list[str]) -> list[dict]:
@@ -1126,6 +1137,9 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
         if state == "active" and sub == "running" and since_active >= PROVEN_AFTER_S and not mark.get("proven"):
             mark["proven"] = int(time.time())
             dirty = True
+        if state == "active" and sub == "running" and not mark.get("listened") and _listen_ports(unit):
+            mark["listened"] = int(time.time())   # nuevo 1: una invocación confinada llegó a escuchar: arrancó sana
+            dirty = True
         stale = _stale_binary(show.get("MainPID"))
         if stale and mark.get("stale_told") != show.get("InvocationID"):
             mark["stale_told"] = show.get("InvocationID")
@@ -1150,7 +1164,7 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
         exited = show.get("ExecMainCode") == "1"
         abi = available()
         wall_start = time.time() - (mono - _int(show.get("ExecMainStartTimestampMonotonic")) / 1e6)
-        landlock = (not mark.get("proven") and exited and quick and
+        landlock = (not mark.get("proven") and not mark.get("listened") and exited and quick and
                     landlock_evidence([show.get("ExecMainPID") or show.get("MainPID")], wall_start - 2,
                                       wall_start + max(ran, 0) + 5, abi, records=journal))
         if not landlock:

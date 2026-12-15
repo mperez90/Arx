@@ -34,10 +34,12 @@ class _Units(unittest.TestCase):
             f.write("[Service]\nExecStart=\nExecStart=/usr/bin/python3 -I x -- /usr/bin/app\n")
         self.show = {}
         self.calls = []
+        self.listening = []
         for p in (mock.patch.object(landlock, "UNITS_DIR", self.units),
                   mock.patch.object(landlock, "_show", lambda unit, props: dict(self.show)),
                   mock.patch.object(landlock, "package_exec_start", lambda unit, text=None: None),
-                  mock.patch.object(noexec, "_systemctl", self._systemctl)):
+                  mock.patch.object(noexec, "_systemctl", self._systemctl),
+                  mock.patch.object(landlock, "_listen_ports", lambda unit: list(self.listening))):
             p.start()
             self.addCleanup(p.stop)
         from arx import config
@@ -60,7 +62,7 @@ class _Units(unittest.TestCase):
     # la auditoría del núcleo con ABI 7+: el dominio lo creó el proceso principal de esa invocación (el lanzador)
     OWN = [("LANDLOCK_ACCESS", "30", "domain=1a6f blockers=fs.write_file path=\"/var/lib/app/x\""),
            ("LANDLOCK_DOMAIN", "30", "domain=1a6f status=allocated mode=enforcing pid=4242 uid=33 exe=\"/usr/bin/app\""),
-           ("SYSCALL", "30", "arch=c00000b7 syscall=56 success=no exit=-13 pid=4250 comm=\"app\"")]
+           ("SYSCALL", "30", "arch=c00000b7 syscall=56 success=no exit=-13 pid=4242 comm=\"app\"")]
 
     def _run(self, evidence=True, abi=7, records=None):
         landlock._check["at"] = -1e9
@@ -112,7 +114,17 @@ class Sweep(_Units):
                  ("SYSCALL", "40", "arch=c00000b7 syscall=56 success=no exit=-13 pid=777")]
         self.assertFalse(landlock.landlock_evidence([4242], 0, 2e9, abi=7, records=other))
         self.assertTrue(landlock.landlock_evidence([4242], 0, 2e9, abi=7, records=self.OWN))
-        direct = [("1423", "50", "domain=aaaa blockers=fs.execute path=\"/bin/sh\""),
+        # verificación final (nuevo 1): el dominio es de todos los procesos del servicio; un worker (o un webshell) con
+        # su propia negación no es el proceso principal
+        worker = [r if r[0] != "SYSCALL" else ("SYSCALL", "30", "arch=c00000b7 syscall=56 exit=-13 pid=4250")
+                  for r in self.OWN]
+        self.assertFalse(landlock.landlock_evidence([4242], 0, 2e9, abi=7, records=worker))
+        # y una negación de ejecutar una shell, un intérprete o algo de un temporal es lo que intenta un intruso
+        for path in ("/bin/sh", "/usr/bin/python3.12", "/tmp/x"):
+            shell = [("LANDLOCK_ACCESS", "60", f'domain=1a6f blockers=fs.execute path="{path}"'),
+                     ("SYSCALL", "60", "arch=c00000b7 syscall=221 exit=-13 pid=4242")]
+            self.assertFalse(landlock.landlock_evidence([4242], 0, 2e9, abi=7, records=shell), path)
+        direct = [("1423", "50", "domain=aaaa blockers=fs.write_file path=\"/var/lib/app/state\""),
                   ("1300", "50", "arch=c00000b7 syscall=221 success=no exit=-13 pid=4242")]
         self.assertTrue(landlock.landlock_evidence([4242], 0, 2e9, abi=7, records=direct))
         self.assertFalse(landlock.landlock_evidence([4242], 0, 2e9, abi=6, records=direct))
@@ -122,10 +134,23 @@ class Sweep(_Units):
         with open(log, "w") as f:
             f.write("type=LANDLOCK_ACCESS msg=audit(1700000000.268:30): domain=1a6f blockers=fs.write_file\n"
                     "type=LANDLOCK_DOMAIN msg=audit(1700000000.268:30): domain=1a6f status=allocated mode=enforcing "
-                    "pid=4242 uid=33\ntype=UNKNOWN[1423] msg=audit(1600000000.1:9): domain=1 blockers=fs.execute\n")
+                    "pid=4242 uid=33\ntype=SYSCALL msg=audit(1700000000.268:30): arch=c00000b7 syscall=56 pid=4242\n"
+                    "type=UNKNOWN[1423] msg=audit(1600000000.1:9): domain=1 blockers=fs.execute\n")
         recs = landlock.audit_records(1699999990, 1700000010, journal=lambda args: [], log=log)
-        self.assertEqual([r[0] for r in recs], ["LANDLOCK_ACCESS", "LANDLOCK_DOMAIN"])
+        self.assertEqual([r[0] for r in recs], ["LANDLOCK_ACCESS", "LANDLOCK_DOMAIN", "SYSCALL"])
         self.assertTrue(landlock.landlock_evidence([4242], 0, 0, abi=7, records=recs))
+
+    def test_once_a_confined_invocation_listened_on_its_port_it_is_never_reverted(self):
+        """Verificación final (nuevo 1): un servicio que llegó a escuchar arrancó sano; lo que falle después (un webshell
+        que provoca una negación y hace salir al maestro) no es «no arranca por Landlock»."""
+        self.listening = [8080]
+        self.show.update(ActiveState="active", SubState="running", ActiveEnterTimestampMonotonic=str(int(self.mono * 1e6)),
+                         NRestarts="0", InvocationID="A", MainPID="4242")
+        self.assertEqual(self._run(), [])
+        self.listening = []
+        self._failed()
+        self.assertEqual(self._run()[0]["kind"], "landlock_suspect")
+        self.assertTrue(landlock.applied())
 
     def test_a_late_failure_is_not_landlock(self):
         self._failed(ran=landlock.REVERT_WINDOW_S + 60)
