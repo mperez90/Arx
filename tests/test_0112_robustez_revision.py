@@ -717,6 +717,7 @@ SOFT_CALLS = {
     "modules/baseline.py:_maturation_hwm", "modules/baseline.py:auto_start",
     # 0.1.2 · límites (L4-3): la medida de una regla de vacuna sobre el host es una caché (se vuelve a medir si falta)
     "modules/vaccines.py:_note_bench",
+    "modules/vaccines.py:_quarantine",   # revisión L4 (A3): con el disco lleno vale en memoria; nunca «limpio» por error
 }
 
 

@@ -26,10 +26,24 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
-from arx.modules import linre, sandbox, vaccines  # noqa: E402
+from arx.modules import linre, sandbox, statsig, vaccines  # noqa: E402
 
 SLOW = r"\w{0,31}\w{0,31}Q"                  # retroceso polinómico (coste 1024): segundos en `re` sobre MiB de «a»
-EXPLODES = r"[ab]{0,20}a[ab]{0,20}c"          # lenta en `re` Y con un DFA que crece sin fin sobre a/b al azar
+# lenta en `re` Y con un DFA que crece sin fin sobre a/b al azar. Revisión L4 (M1): el motor de bits (autómata con
+# contadores) ya la resuelve exacta y al momento; las pruebas del DFA lo apagan (`dfa_only`) para seguir probando el
+# camino de las reglas que ese motor no hace
+EXPLODES = r"[ab]{0,20}a[ab]{0,20}c"
+COUNTED = EXPLODES
+
+
+def dfa_only(test):
+    """Sin el motor de bits (en este proceso y en el subproceso de las reglas): el DFA y su «no se sabe»."""
+    for obj, name, value in ((linre, "COUNT_DISABLED", True), (vaccines, "_CHILD_PLAN", {"nocount": True})):
+        p = mock.patch.object(obj, name, value)
+        p.start()
+        test.addCleanup(p.stop)
+    linre._cache.clear()
+    test.addCleanup(linre._cache.clear)
 
 
 def _random_ab(n: int, seed: int = 7) -> bytes:
@@ -90,8 +104,36 @@ class LinearMatcher(unittest.TestCase):
             self.assertLess(time.process_time() - t, 5, pattern)
 
     def test_a_dfa_that_grows_without_end_says_it_does_not_know(self):
-        self.assertIsNone(linre.search(EXPLODES, _random_ab(400_000), budget_s=20), "«no se sabe», nunca «no casa»")
+        dfa_only(self)
+        m = linre.compile(EXPLODES)
+        self.assertIsNone(m.search(_random_ab(400_000), budget_s=20), "«no se sabe», nunca «no casa»")
+        # revisión L4 (M1): lo decide el TRABAJO (igual en cualquier máquina), no el reloj
+        self.assertEqual(m.why, "states")
         self.assertTrue(linre.search(EXPLODES, b"xx" + b"a" * 30 + b"c"))
+
+    def test_bounded_repetitions_go_through_the_counting_automaton(self):
+        """Revisión L4 (M1, punto 9 de L4-3): lo que hace explotar al DFA (`a.{1000}b.{1000}c` sobre 6 MiB escritos
+        para ello) se resuelve exacto, sin estados, en una fracción de segundo; y da lo mismo que `re`."""
+        import re
+        import time
+        rnd = random.Random(5)
+        for rule, dens in ((r"a.{1000}b.{1000}c", 0.5), (r"a.{0,200}b", 0.01), (COUNTED, 0.5)):
+            data = bytes(rnd.choice(b"ab") if rnd.random() < dens else 120 for _ in range(6 << 20))
+            m = linre.compile(rule)
+            self.assertIsNotNone(m.counting, rule)
+            t0 = time.process_time()
+            got = m.search(data + b"zzz", budget_s=5)
+            self.assertLess(time.process_time() - t0, 3.0, rule)
+            self.assertEqual(got, re.search(rule, (data + b"zzz").decode("latin-1")) is not None, rule)
+        # exacto contra `re` en miles de casos con anclas, clases, \s, cotas, perezosas y grupos sin ramas
+        units = ["a", "b", ".", "[ab]", "[^a]", "\\s", "\\w", "x", "\n"]
+        for _ in range(1500):
+            parts = (["^"] if rnd.random() < .15 else []) + [
+                rnd.choice(units) + rnd.choice(["", "*", "+", "?", "{2,13}", "{0,14}?", "{12}"]) for _ in range(3)]
+            rule = "".join(parts) + (rnd.choice(["$", "\\Z"]) if rnd.random() < .15 else "")
+            text = bytes(rnd.choice(b"aabbx \n") for _ in range(rnd.randint(0, 90)))
+            want = re.search(rule, text.decode("latin-1")) is not None
+            self.assertEqual(linre.search(rule, text), want, (rule, text))
 
     def test_what_is_not_regular_is_refused(self):
         for p in (r"(a)\1", r"(?=a)b", r"(?i)abc", r"(?m)^a"):
@@ -152,6 +194,7 @@ class SlowRules(_Vaccines):
     def test_a_file_crafted_against_a_rule_measured_fast_is_suspicious_by_evasion(self):
         """Ni `re` ni el autómata la resuelven sobre ese fichero; sobre los binarios del host la regla va rápida: el
         fichero está hecho para evadirla. «sospechoso», no «sin veredicto»."""
+        dfa_only(self)
         self.apply({"v.x": [("x", EXPLODES, "malicious")]})
         bench = vaccines._measure(EXPLODES)   # sobre los binarios de verdad de este host
         self.assertIsNotNone(bench)
@@ -163,6 +206,7 @@ class SlowRules(_Vaccines):
 
     def test_a_rule_slow_on_ordinary_files_too_is_quarantined(self):
         """Si también es lenta sobre lo normal del host, la culpa es de la regla: deja de aplicarse y se avisa."""
+        dfa_only(self)
         self.apply({"v.x": [("x", EXPLODES, "malicious")], "v.ok": [("ok", "evil-marker", "suspicious")]})
         ordinary = [("/usr/bin/odd", _random_ab(1 << 20, seed=9), "ab" * 32)]   # un host cuyos binarios la disparan
         with mock.patch.object(vaccines, "_host_samples", lambda: ordinary):
@@ -177,7 +221,8 @@ class SlowRules(_Vaccines):
         # 25 reglas lentas: con un tope total de 1 s de CPU no caben en un barrido en ninguna máquina
         self.apply({f"v.{c}": [(c, SLOW.replace("Q", c.upper()), "malicious")] for c in "bcdefghijklmnoprstuvwxyz0"})
         path = self.file(b"a" * (3 << 20))
-        with mock.patch.object(vaccines, "RULES_HIT_CPU_S", 1):
+        dfa_only(self)   # y sin el motor de bits, que las resolvería todas de una vez
+        with mock.patch.object(vaccines, "RULES_HIT_CPU_S", 1), mock.patch.object(vaccines, "RULE_RE_S", 0.05):
             first = self.off_main(lambda: sandbox._analyze_cached(path))
             self.assertEqual(first["verdict"], "unknown", first)
             self.assertTrue(first.get("rules_pending"))
@@ -198,6 +243,143 @@ class SlowRules(_Vaccines):
         self.assertIsNotNone(b)
         self.assertGreater(b["bytes"], 200_000)
         self.assertFalse(b["unresolved"])
+
+
+class ReviewL4(_Vaccines):
+    """Revisión independiente de L4 (A2, A3, M2, M3, B7), con las pruebas del revisor convertidas en regresiones."""
+
+    def setUp(self):
+        super().setUp()
+        self.rules = [(re.compile("AAA"), {"id": "r-susp", "regex": "AAA", "verdict": "suspicious"}, "v1"),
+                      (re.compile("MALWARE"), {"id": "r-mal", "regex": "MALWARE", "verdict": "malicious"}, "v1")]
+        p = mock.patch.object(vaccines, "_active", lambda: {"ips": {}, "nets": [], "sha": {}, "rules": self.rules})
+        p.start()
+        self.addCleanup(p.stop)
+        self.calls = []
+        sandbox._CACHE.clear()
+        self.addCleanup(sandbox._CACHE.clear)
+
+    def test_a2_a_hit_with_rules_left_unchecked_is_not_complete(self):
+        """El tope total llega tras la regla «sospechosa» que casa: la «maliciosa» no se miró. Antes se guardaba como
+        completo y quedaba en «sospechoso» para siempre; ahora sigue pendiente y el barrido siguiente la mira."""
+        def fake(patterns, texts, cpu_s=5, re_s=None, dfa_s=None):
+            self.calls.append(list(patterns))
+            run = vaccines.RuleRun(len(patterns))
+            run.done[0], run.cpu[0] = True, 0.01
+            run.hits[0] = [0] if re.search(patterns[0], texts[0].decode("latin-1")) else []
+            run.budget_hit = len(patterns) > 1
+            return run
+        path = self.file(b"#!/bin/sh\necho AAA MALWARE\n")
+        os.utime(path, (time.time() - 60, time.time() - 60))
+        with mock.patch.object(vaccines, "match_rules", side_effect=fake), mock.patch.object(statsig, "RACY_NS", 0):
+            first = sandbox._analyze_cached(path)
+            self.assertEqual(first["verdict"], "suspicious")
+            self.assertTrue(first.get("rules_pending"))
+            second = sandbox._analyze_cached(path)
+        self.assertEqual(second["verdict"], "malicious", second)
+        self.assertFalse(second.get("rules_pending"))
+        self.assertEqual(self.calls, [["AAA", "MALWARE"], ["MALWARE"]])
+
+    def test_a3_any_failure_checking_the_rules_is_unknown_never_clean(self):
+        path = self.file(b"#!/bin/sh\necho hola\n")
+        with mock.patch.object(vaccines, "static_hits", side_effect=OSError(28, "No space left on device")):
+            rep = sandbox.analyze(path)
+            self.assertEqual(rep["verdict"], "unknown", rep)
+            self.assertTrue(rep.get("rules_pending"))
+            self.assertEqual(sandbox.analyze_bytes(b"echo hola")["verdict"], "unknown")
+
+    def test_a3_quarantine_with_a_full_disk_does_not_hide_the_rule_that_matched(self):
+        import errno
+        self.rules = [(re.compile("MALWARE"), {"id": "r-mal", "regex": "MALWARE", "verdict": "malicious"}, "v1"),
+                      (re.compile("x{0,9}y"), {"id": "r-slow", "regex": "x{0,9}y", "verdict": "suspicious"}, "v1")]
+
+        def fake(patterns, texts, cpu_s=5, re_s=None, dfa_s=None):
+            run = vaccines.RuleRun(len(patterns))
+            for j, pat in enumerate(patterns):
+                run.done[j], run.cpu[j] = True, 0.01
+                if pat == "MALWARE":
+                    run.hits[j] = [0]
+                else:
+                    run.slow[j] = run.unresolved[j] = [0]
+            return run
+        real = config.write_json
+
+        def full(path, *a, **k):
+            if str(path).endswith("vaccine-rules.json") and not k.get("soft"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(path, *a, **k)
+        with mock.patch.object(vaccines, "match_rules", side_effect=fake), \
+                mock.patch.object(vaccines, "_health", return_value="slow"), \
+                mock.patch.object(config, "write_json", side_effect=full):
+            rep = sandbox.analyze(self.file(b"#!/bin/sh\necho MALWARE\n"))
+        self.assertEqual(rep["verdict"], "malicious", rep)
+
+    def test_m3_each_rule_has_a_capped_number_of_tries_then_a_definitive_answer(self):
+        def fake(patterns, texts, cpu_s=5, re_s=None, dfa_s=None):
+            self.calls.append((list(patterns), re_s))
+            run = vaccines.RuleRun(len(patterns))
+            for j, pat in enumerate(patterns):
+                run.done[j], run.cpu[j] = True, 0.01
+                if pat == "MALWARE":
+                    run.timeout[j] = [0]   # al autómata le falta tiempo, siempre
+            return run
+        path = self.file(b"#!/bin/sh\necho nada\n")
+        os.utime(path, (time.time() - 60, time.time() - 60))
+        with mock.patch.object(vaccines, "match_rules", side_effect=fake), mock.patch.object(statsig, "RACY_NS", 0):
+            reps = [sandbox._analyze_cached(path) for _ in range(vaccines.RETRY_MAX + 2)]
+        self.assertTrue(all(r.get("rules_pending") for r in reps[:vaccines.RETRY_MAX - 1]))
+        last = reps[-1]
+        self.assertFalse(last.get("rules_pending"), "definitivo: deja de gastar presupuesto")
+        self.assertTrue(last.get("rules_incomplete"))
+        self.assertEqual(last["verdict"], "unknown")
+        self.assertEqual(len(self.calls), vaccines.RETRY_MAX, "ni un intento más")
+        self.assertEqual(self.calls[0][0], ["AAA", "MALWARE"])
+        self.assertEqual([c[0] for c in self.calls[1:]], [["MALWARE"]] * (vaccines.RETRY_MAX - 1))
+        self.assertIsNone(self.calls[0][1], "cada regla con su presupuesto propio (no una parte del total)")
+
+    def test_m3_new_rules_go_before_continuations(self):
+        """El tope total corta en la regla 1 (gasta un intento) y la 2 ni empezó: el barrido siguiente mira primero la 2
+        (nueva) y después, aparte y con más presupuesto para el autómata, la 1 (continuación)."""
+        self.rules.append((re.compile("NEW"), {"id": "r-new", "regex": "NEW", "verdict": "malicious"}, "v2"))
+        order = []
+
+        def fake(patterns, texts, cpu_s=5, re_s=None, dfa_s=None):
+            order.append((list(patterns), dfa_s))
+            run = vaccines.RuleRun(len(patterns))
+            if len(order) == 1:
+                run.done[0], run.cpu[0], run.budget_hit = True, 0.01, True
+                return run
+            for j in range(len(patterns)):
+                run.done[j], run.cpu[j] = True, 0.01
+            return run
+        import contextlib
+        with mock.patch.object(vaccines, "match_rules", side_effect=fake):
+            for _ in range(2):
+                with contextlib.suppress(vaccines.RulesUnchecked):
+                    vaccines.static_hits("nada", "ab" * 32)
+        self.assertEqual(order[0], (["AAA", "MALWARE", "NEW"], None))
+        self.assertEqual(order[1], (["NEW"], None), "la nueva, primero")
+        self.assertEqual(order[2][0], ["MALWARE"], "la continuación, después")
+        self.assertGreater(order[2][1], 1.0, "con casi todo el presupuesto del autómata")
+
+    def test_m2_the_parent_watches_each_rule_where_re_cannot_be_interrupted(self):
+        """El camino de Python 3.10 (se prueba en cualquier versión): `re` sin plazo en el hijo, el padre lo mata si
+        una regla no acaba a tiempo y la relanza por el autómata; las demás reglas, con `re`."""
+        dfa_only(self)
+        data = b"a" * (1 << 20) + b" evil-marker"
+        run = vaccines._match_watched([SLOW, "evil-marker"], [data], 10, 0.05, 2.0, vaccines.RuleRun(2))
+        self.assertIsNotNone(run)
+        self.assertEqual(run.done, [True, True])
+        self.assertEqual(run.slow[0], [0], "la lenta se relanzó por el autómata")
+        self.assertEqual(run.hits, [[], [0]])
+        self.assertEqual(run.slow[1], [])
+
+    def test_b7_a_last_line_cut_by_the_cpu_limit_is_a_rule_that_did_not_finish(self):
+        run = vaccines.RuleRun(2)
+        out = b'{"i": 0, "hits": [0], "slow": [], "unresolved": [], "timeout": [], "cpu": 0.1}\n{"i": 1, "hi'
+        self.assertTrue(vaccines._parse_lines(out, run, [0, 1], 1))
+        self.assertEqual(run.done, [True, False])
+        self.assertFalse(vaccines._parse_lines(b'{"i": 0, "hi\n{"i": 1}\n', vaccines.RuleRun(2), [0, 1], 1))
 
 
 if __name__ == "__main__":

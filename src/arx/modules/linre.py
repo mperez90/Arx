@@ -26,6 +26,8 @@ No importa nada de Arx: lo carga también el subproceso que prueba las reglas (`
 """
 from __future__ import annotations
 
+import functools
+import operator
 import re
 import time
 
@@ -40,6 +42,12 @@ MAX_STATES = 4096        # estados del DFA en caché antes de vaciarla
 MAX_RESETS = 8           # vaciados SEGUIDOS sin apenas avanzar entre uno y otro: el texto hace crecer el autómata sin fin
 MIN_BYTES_PER_STATE = 8  # «apenas se avanza»: menos bytes leídos que esto por estado construido
 CHUNK = 1 << 16          # cada cuánto se mira el reloj
+# Revisión L4 (M1): presupuesto DETERMINISTA por unidades de trabajo. Construir un estado del DFA cuesta lo que su
+# clausura (estados del NFA visitados); el total permitido depende solo del patrón y del tamaño del texto, no de la
+# máquina: «no se sabe» por trabajo es igual en cualquier equipo (`why` = «states»). El reloj queda como red («time»).
+WORK_BASE = 1_500_000
+WORK_PER_BYTE = 0.25
+COUNT_DISABLED = False   # solo pruebas: forzar el DFA
 
 _CHAR, _SPLIT, _COND, _MATCH = 0, 1, 2, 3
 _BEG, _END_STR, _END, _BOUND, _NBOUND, _NOTIN = range(6)
@@ -80,6 +88,10 @@ class Matcher:
         self.dotall = bool(flags & re.DOTALL)
         self.cats = _cat_sets(flags)
         self.word = self.cats[_c.CATEGORY_WORD]
+        self.why = None
+        self.counting = self._counting_items(list(tree))
+        if self.counting is not None:
+            return   # revisión L4 (M1, punto 9): autómata con contadores; sin NFA ni DFA (ver `_count_search`)
         self.kind: list[int] = []
         self.arg: list = []
         self.out: list[list[int]] = []
@@ -93,6 +105,146 @@ class Matcher:
             raise Unsupported("too deep") from None
         self._classes()
         self._reset()
+
+    # ── autómata con contadores (revisión L4, M1 y punto 9 de L4-3) ───────────────────────────────────────────────
+    # Una repetición acotada (`a.{0,200}b`, `a.{1000}b.{1000}c`) hace al DFA recordar en qué posición de la cuenta va
+    # cada comienzo posible: hasta 2^n estados, y con texto escrito para ello la caché se vacía sin fin. Los autómatas
+    # con contadores (Turoňová, Holík, Lengál et al., «Counting in Regexes Considered Harmful», OOPSLA 2020; Holík et
+    # al., «Effective Matching of Regular Expressions with Lookarounds and Counting», USENIX Security 2023) guardan, en
+    # vez de un estado por cuenta, un CONJUNTO de cuentas por contador, que avanzan todas a la vez: como todas suben de
+    # uno en uno, basta guardar dónde empezó cada una (una cola) y la cuenta es «posición actual − comienzo». Aquí, para
+    # la forma más común en reglas de firmas, una secuencia de elementos de un carácter con su repetición (C{m,n},
+    # literales, clases, `.`, `\s+`… con ^ y $ opcionales), sin ramas: cada elemento i tiene la cola de los sitios
+    # donde terminó lo anterior; un carácter fuera de su clase la vacía; se quitan del frente los que pasan de n; y el
+    # elemento termina aquí si el más antiguo que queda lleva ≥ m. Lineal en el texto y en memoria acotada por las cotas,
+    # con salto en C (re) cuando no hay nada en curso. Exacto: misma respuesta que `re`.
+    def _counting_items(self, seq: list):
+        """El árbol para el motor de bits, o None si tiene algo que ese motor no hace en tiempo lineal (una repetición
+        de un grupo, una posesiva): entonces, el DFA."""
+        if COUNT_DISABLED:
+            return None
+        out = []
+        for op, av in seq:
+            unit = self._unit_set(op, av)
+            if unit is not None:
+                out.append(("rep", unit, 1, 1))
+            elif op == _c.SUBPATTERN:
+                if len(av) >= 3 and (av[1] or av[2]):
+                    return None
+                sub = self._counting_items(list(av[-1]))
+                if sub is None:
+                    return None
+                out += sub
+            elif op == _c.BRANCH:
+                alts = [self._counting_items(list(alt)) for alt in av[1]]
+                if any(x is None for x in alts):
+                    return None
+                out.append(("alt", alts))
+            elif op in (_c.MAX_REPEAT, _c.MIN_REPEAT):
+                lo, hi, sub = av
+                sub = list(sub)
+                unit = self._unit_set(*sub[0]) if len(sub) == 1 else None
+                if unit is None:
+                    return None
+                out.append(("rep", unit, lo, None if hi == _c.MAXREPEAT else hi))
+            elif op == _c.AT:
+                code = {_c.AT_BEGINNING: "beg", _c.AT_BEGINNING_STRING: "beg", _c.AT_END: "end", _c.AT_END_STRING:
+                        "endZ", _c.AT_BOUNDARY: "b", _c.AT_NON_BOUNDARY: "B"}.get(av)
+                if code is None:
+                    return None
+                out.append(("at", code))
+            else:
+                return None
+        return out
+
+    def _count_search(self, data: bytes, budget_s: float | None) -> bool | None:
+        """Los conjuntos de cuentas como conjuntos de BITS (un entero de Python por conjunto: el bit t es la frontera t
+        del texto) y todas las cuentas avanzando a la vez con un desplazamiento: un paso de la cuenta para todos los
+        comienzos es `(S & K) << 1`, con K = «el byte que sigue es de la clase». Para recorrer de m a n pasos se dobla
+        (1, 2, 4… pasos, con K_2d = K_d & (K_d >> d)): O(log n) operaciones sobre el texto entero, cada una en C. Una
+        rama es la unión de lo que deja cada alternativa; un ancla o \\b, una máscara de fronteras. Exacto y sin
+        estados: lo que hace explotar al DFA (n grande, texto escrito para ello) aquí cuesta lo mismo que nada."""
+        n = len(data)
+        full = (1 << (n + 1)) - 1
+        deadline = None if budget_s is None else time.process_time() + budget_s
+        masks: dict = {}
+        runs_cache: dict = {}
+
+        def mask(u) -> int:   # bit q: el byte q es de la clase
+            got = masks.get(u)
+            if got is None:
+                tbl = bytes(49 if c in u else 48 for c in range(256))
+                got = masks[u] = int(data.translate(tbl)[::-1] or b"0", 2)
+            return got
+
+        def runs(u, steps: int) -> int:   # bit q: los `steps` bytes desde q son de la clase
+            key = (u, steps)
+            got = runs_cache.get(key)
+            if got is None:
+                if steps == 1:
+                    got = mask(u)
+                else:
+                    half = steps // 2
+                    got = runs(u, half) & (runs(u, steps - half) >> half)
+                runs_cache[key] = got
+            return got
+
+        def anchor(code: str) -> int:
+            got = masks.get(code)
+            if got is None:
+                if code == "beg":
+                    got = 1
+                elif code == "endZ":
+                    got = 1 << n
+                elif code == "end":
+                    got = (1 << n) | ((1 << (n - 1)) if data.endswith(b"\n") else 0)
+                else:
+                    w = mask(self.word)
+                    bound = ((w << 1) ^ w) & full   # la frontera t separa una letra de lo que no lo es
+                    if code == "b":
+                        got = bound
+                    else:
+                        got = (~bound & full) if (n or _NB_EMPTY) else 0
+                masks[code] = got
+            return got
+
+        def apply(nodes, cur: int) -> int:
+            for node in nodes:
+                if not cur:
+                    return 0
+                if node[0] == "at":
+                    cur &= anchor(node[1])
+                    continue
+                if node[0] == "alt":
+                    cur = functools.reduce(operator.or_, (apply(alt, cur) for alt in node[1]), 0)
+                    continue
+                _k, u, m, hi = node
+                step, left = 1, m
+                while left and cur:   # exactamente m pasos (por potencias de dos)
+                    if left & 1:
+                        cur = (cur & runs(u, step)) << step
+                    left >>= 1
+                    step <<= 1
+                span = n if hi is None else hi - m
+                done, p = 0, 1
+                while done < span and cur:   # y de 0 a (hi − m) más: Y ∪ avanza_P(Y), P = 1, 2, 4… (cubre [0, D+P])
+                    p = min(p, span - done, done + 1)
+                    nxt = cur | ((cur & runs(u, p)) << p)
+                    done += p
+                    p <<= 1
+                    if nxt == cur:
+                        break   # ya no crece: lo que queda tampoco lo hará
+                    cur = nxt
+                cur &= full
+                if deadline is not None and time.process_time() > deadline:
+                    raise _Expired
+            return cur
+
+        try:
+            return bool(apply(self.counting, full))
+        except _Expired:
+            self.why = "time"
+            return None
 
     # ── el NFA (Thompson, de derecha a izquierda: cada trozo sabe ya a dónde sigue) ────────────────────────────
     def _state(self, kind: int, arg, out: list[int]) -> int:
@@ -268,7 +420,10 @@ class Matcher:
         «states» (este texto hace crecer el autómata sin fin: algo de la entrada, igual en cualquier máquina) o «time»
         (no le dio tiempo: depende de la máquina, y con más tiempo acabaría)."""
         self.why = None
+        if self.counting is not None:
+            return self._count_search(data, budget_s)
         deadline = None if budget_s is None else time.process_time() + budget_s
+        work, work_max = 0, WORK_BASE + WORK_PER_BYTE * len(data)
         last_nl = self.has_dollar and data.endswith(b"\n")
         body = data[:-1] if last_nl else data
         classes = memoryview(body.translate(self.table))
@@ -279,23 +434,31 @@ class Matcher:
         pos = 0
         while pos < n:
             end = min(n, pos + CHUNK)
-            for c in classes[pos:end]:
+            for at, c in enumerate(classes[pos:end], pos):
                 t = trans[s][c]
                 if t < 0:
                     if t == _MATCHED:
                         return True
-                    nxt = self._step(self.keys[s], c)
+                    key = self.keys[s]
+                    nxt = self._step(key, c)
                     if nxt == _MATCHED:
                         trans[s][c] = _MATCHED
                         return True
+                    # revisión L4 (M1): el trabajo de construir el estado (su clausura) cuenta contra un presupuesto que
+                    # solo depende del patrón y del texto: «crece sin fin» es lo mismo en cualquier máquina
+                    work += len(key[0]) + len(nxt[0])
+                    if work > work_max:
+                        self.why = "states"
+                        return None
                     if len(self.keys) >= MAX_STATES:
                         # RE2: la caché llena se vacía y se sigue desde donde se está; si se vacía una y otra vez sin
-                        # avanzar, este texto hace crecer el autómata sin fin: «no se sabe»
-                        resets = resets + 1 if (pos - read_at_reset) < MIN_BYTES_PER_STATE * MAX_STATES else 0
+                        # avanzar (medido en la posición REAL, no en el inicio del trozo), este texto hace crecer el
+                        # autómata sin fin: «no se sabe»
+                        resets = resets + 1 if (at - read_at_reset) < MIN_BYTES_PER_STATE * MAX_STATES else 0
                         if resets >= MAX_RESETS:
                             self.why = "states"
                             return None
-                        read_at_reset = pos
+                        read_at_reset = at
                         cur = self.keys[s]
                         self._reset()
                         trans = self.trans
@@ -347,12 +510,24 @@ def search_why(pattern: str, data: bytes, budget_s: float | None = None) -> tupl
     return got, (m.why if got is None else None)
 
 
+def _repeats(nodes) -> bool:
+    """¿Hay en el árbol del motor de bits alguna repetición (algo que haría retroceder a `re`)?"""
+    if not nodes:
+        return False
+    for node in nodes:
+        if node[0] == "rep" and (node[2], node[3]) != (1, 1):
+            return True
+        if node[0] == "alt" and any(_repeats(a) for a in node[1]):
+            return True
+    return False
+
+
 # ── el subproceso que prueba las reglas (lo lanza vaccines.match_rules) ──────────────────────────────────────────
 class _Expired(Exception):
     pass
 
 
-def _child(cpu_s: float, mem: int, re_s: float, dfa_s: float) -> None:
+def _child(cpu_s: float, mem: int, re_s: float, dfa_s: float, plan: str = "") -> None:
     """Primero los límites; después leer. Cada regla, con el motor `re` y su presupuesto de CPU (ITIMER_VIRTUAL: solo
     cuenta lo que trabaja este proceso); si lo agota, con el autómata lineal y el suyo. Escribe una línea JSON por regla
     en cuanto termina (si el núcleo lo mata por el tope total, lo hecho ya salió): {"i", "hits", "slow", "unresolved"
@@ -384,28 +559,47 @@ def _child(cpu_s: float, mem: int, re_s: float, dfa_s: float) -> None:
         off += n
     decoded = [t.decode("latin-1") for t in texts]
     # El motor `re` atiende las señales a mitad de una búsqueda solo desde Python 3.11 (comprobado: en 3.10 la señal se
-    # atiende al terminar, y una búsqueda que retrocede dura lo que dure). Ahí no hay presupuesto por regla posible con
-    # `re`: se usa directamente el autómata, que mira el reloj cada 64 KiB
-    use_re = sys.version_info >= (3, 11)
+    # atiende al terminar, y una búsqueda que retrocede dura lo que dure). Revisión L4 (M2): en 3.10, el padre vigila
+    # regla a regla (`plan` = {"watch": true, "force": [...]}): antes de cada regla se dice «S i»; si `re` no termina a
+    # tiempo, el padre mata este proceso y lanza otro desde esa regla, que va ya por el autómata («force»).
+    # Revisión L4 (M1): una regla con repeticiones que el motor de bits resuelve (casi todas las de las vacunas) va
+    # DIRECTAMENTE por él: exacto, lineal, sin retroceso que medir ni evadir. `re` queda para las literales (más rápido
+    # en C) y para lo que el motor de bits no hace (el DFA detrás).
+    opts = json.loads(plan) if plan else {}
+    watch, force = bool(opts.get("watch")), set(opts.get("force") or ())
+    if opts.get("nocount"):
+        globals()["COUNT_DISABLED"] = True
+    use_re = sys.version_info >= (3, 11) or watch
     for i, rx in enumerate(h["rules"]):
         t0 = time.process_time()
         hits, slow, unresolved, timeout = [], [], [], []
+        if watch:
+            sys.stdout.write(f"S {i}\n")
+            sys.stdout.flush()
         try:
-            p = re.compile(rx) if use_re else None
+            bits = _repeats(compile(rx).counting)
+        except Unsupported:
+            bits = False
+        try:
+            p = re.compile(rx) if use_re and i not in force and not bits else None
         except re.error:
             p = None
+        if i in force:
+            slow = list(range(len(decoded)))   # el padre ya vio que `re` no acababa con ella
         for k, text in enumerate(decoded):
             found = None
             if p is not None:
                 try:
-                    signal.setitimer(signal.ITIMER_VIRTUAL, re_s)
+                    if not watch:
+                        signal.setitimer(signal.ITIMER_VIRTUAL, re_s)
                     found = p.search(text) is not None
                 except _Expired:
                     found = None
                 finally:
-                    signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+                    if not watch:
+                        signal.setitimer(signal.ITIMER_VIRTUAL, 0)
             if found is None:
-                if use_re:
+                if use_re and i not in force and not bits:
                     slow.append(k)
                 found, why = search_why(rx, texts[k], dfa_s)
                 if found is None:

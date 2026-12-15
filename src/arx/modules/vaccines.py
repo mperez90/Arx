@@ -251,7 +251,8 @@ def _unsafe_regex(pattern: str) -> str | None:
 #   · lo que no llegó a comprobarse porque el presupuesto total se gastó en otras reglas sigue «sin veredicto», pero el
 #     siguiente barrido continúa por donde se quedó (`_progress`): unos barridos después, todas están comprobadas.
 _RULES_CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import linre; "
-                "linre._child(float(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]))")
+                "linre._child(float(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]), "
+                "sys.argv[6] if len(sys.argv) > 6 else '')")
 RULE_RE_S = 0.5          # cada regla y texto, con `re`, como mucho esto de CPU antes de pasar al autómata
 RULE_DFA_S = 2.0         # y el autómata, como mucho esto (pasa unos 6 MiB en ~0,2 s)
 EVASION_RATIO = 4        # «evasión»: sobre texto normal de ese tamaño habría tardado ≤ 1/4 de su presupuesto
@@ -274,6 +275,17 @@ class RulesUnchecked(Exception):
         self.pending = pending
 
 
+class Hits(list):
+    """Lo que devuelve `static_hits`: las coincidencias y, revisión L4 (A2), si quedan reglas sin comprobar aunque ya
+    haya coincidencias (`pending`: el barrido siguiente sigue; `incomplete`: alguna no se podrá comprobar aquí). Una
+    coincidencia «sospechosa» no puede tapar una regla «maliciosa» que no llegó a mirarse."""
+
+    def __init__(self, items=(), pending: bool = False, incomplete: bool = False):
+        super().__init__(items)
+        self.pending = pending
+        self.incomplete = incomplete
+
+
 class RuleRun:
     """Lo que dijo el subproceso, regla a regla: `hits`, `slow` (agotó `re`), `unresolved` (tampoco el autómata) y
     `cpu` por regla; `done[i]` es False si la regla no llegó a terminar (el tope total se gastó antes)."""
@@ -291,46 +303,150 @@ class RuleRun:
 def match_rules(patterns: list[str], texts: list[bytes], cpu_s: float = RULES_CPU_S, re_s: float | None = None,
                 dfa_s: float | None = None) -> RuleRun | None:
     """Cada regla sobre cada texto, en un subproceso con límites (L4-3: por regla, con el autómata lineal detrás). None
-    si el subproceso no pudo arrancar o terminó de una forma rara (memoria, un SIGKILL): «sin veredicto»."""
+    si el subproceso no pudo arrancar o terminó de una forma rara (memoria, un SIGKILL): «sin veredicto».
+
+    Revisión L4 (M3): cada regla tiene su propio presupuesto (`RULE_RE_S`), no una parte del total: con muchas reglas,
+    repartir dejaba a todas sin tiempo, todas al autómata y el fichero pendiente para siempre."""
     run = RuleRun(len(patterns))
     if not patterns:
         return run
-    n = max(1, len(patterns) * max(1, len(texts)))
-    if re_s is None:   # el presupuesto se reparte: lo normal acaba muy por debajo; lo lento pasa al autómata
-        re_s = max(0.02, min(RULE_RE_S, cpu_s / (4 * n)))
+    if re_s is None:
+        re_s = RULE_RE_S
     if dfa_s is None:   # el autómata pasa ~35 ns por byte; decidir que crece sin fin le lleva ~0,5 s: hasta RULE_DFA_S
         biggest = max((len(t) for t in texts), default=0)
         dfa_s = max(1.0, min(RULE_DFA_S, 1.5e-7 * biggest + 0.5))
-    import arx
-    root = os.path.dirname(os.path.dirname(os.path.abspath(arx.__file__)))
+    if sys.version_info < (3, 11):
+        return _match_watched(patterns, texts, cpu_s, re_s, dfa_s, run)
     head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
     try:
-        r = subprocess.run([sys.executable, "-I", "-S", "-c", _RULES_CHILD, root, str(float(cpu_s)),
-                            str(RULES_MEM_MB * 1024 * 1024), str(float(re_s)), str(float(dfa_s))],
-                           input=head + b"\n" + b"".join(texts), capture_output=True, timeout=cpu_s * 5 + 10, cwd="/",
-                           env={}, check=False)
+        r = subprocess.run(_child_argv(cpu_s, re_s, dfa_s), input=head + b"\n" + b"".join(texts), capture_output=True,
+                           timeout=cpu_s * 5 + 10, cwd="/", env={}, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode not in (0, -signal.SIGXCPU):
         return None
-    for line in r.stdout[:1 << 22].splitlines():
-        try:
-            out = json.loads(line)
-            i = out["i"]
-            if not (type(i) is int and 0 <= i < len(patterns)):
-                return None
-            for key in ("hits", "slow", "unresolved", "timeout"):
-                vals = out.get(key, [])
-                if not (isinstance(vals, list) and all(type(k) is int and 0 <= k < len(texts) for k in vals)):
-                    return None
-                getattr(run, key)[i] = vals
-            run.cpu[i] = float(out["cpu"])
-            run.done[i] = True
-        except (ValueError, KeyError, TypeError):
-            return None
+    if not _parse_lines(r.stdout, run, list(range(len(patterns))), len(texts)):
+        return None
     run.budget_hit = r.returncode == -signal.SIGXCPU
     if not run.budget_hit and not all(run.done):
         return None   # salió bien pero no contó todas: no se fía
+    return run
+
+
+_CHILD_PLAN: dict = {}   # solo pruebas: opciones para el subproceso (p. ej. {"nocount": True}, forzar el DFA)
+
+
+def _child_argv(cpu_s: float, re_s: float, dfa_s: float, plan: str = "") -> list[str]:
+    if _CHILD_PLAN:
+        plan = json.dumps({**(json.loads(plan) if plan else {}), **_CHILD_PLAN})
+    import arx
+    root = os.path.dirname(os.path.dirname(os.path.abspath(arx.__file__)))
+    return [sys.executable, "-I", "-S", "-c", _RULES_CHILD, root, str(float(cpu_s)), str(RULES_MEM_MB * 1024 * 1024),
+            str(float(re_s)), str(float(dfa_s)), *([plan] if plan else [])]
+
+
+def _parse_lines(out: bytes, run: RuleRun, index: list[int], ntexts: int) -> bool:
+    """Las líneas JSON del subproceso, a `run` (índice local → global). Revisión L4 (B7): una ÚLTIMA línea cortada (el
+    tope total llegó a mitad de escribirla) es una regla que no terminó, no un subproceso que miente; cualquier otra
+    línea rota, sí."""
+    lines = out[:1 << 22].split(b"\n")
+    tail_cut = not out.endswith(b"\n")
+    for n, line in enumerate(lines):
+        if not line or line.startswith(b"S "):
+            continue
+        try:
+            got = json.loads(line)
+            j = got["i"]
+            if not (type(j) is int and 0 <= j < len(index)):
+                return False
+            i = index[j]
+            for key in ("hits", "slow", "unresolved", "timeout"):
+                vals = got.get(key, [])
+                if not (isinstance(vals, list) and all(type(k) is int and 0 <= k < ntexts for k in vals)):
+                    return False
+                getattr(run, key)[i] = vals
+            run.cpu[i] = float(got["cpu"])
+            run.done[i] = True
+        except (ValueError, KeyError, TypeError):
+            if tail_cut and n == len(lines) - 1:
+                continue
+            return False
+    return True
+
+
+def _match_watched(patterns, texts, cpu_s, re_s, dfa_s, run: RuleRun) -> RuleRun | None:
+    """Revisión L4 (M2), Python 3.10: `re` no atiende señales a mitad de una búsqueda, así que el presupuesto de cada
+    regla lo vigila el padre: el hijo dice «S i» al empezar cada regla; si no acaba en su plazo, el padre lo mata y
+    lanza otro desde esa regla, que va por el autómata. El autómata solo corre para las lentas."""
+    import select
+    head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
+    body = b"".join(texts)
+    force: set[int] = set()
+    start = 0
+    t_end = time.monotonic() + cpu_s * 2 + 5
+    while start < len(patterns):
+        index = list(range(start, len(patterns)))
+        sub = [patterns[i] for i in index]
+        plan = json.dumps({"watch": True, "force": [j for j, i in enumerate(index) if i in force]})
+        try:
+            proc = subprocess.Popen(_child_argv(cpu_s, re_s, dfa_s, plan), stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/", env={})
+        except OSError:
+            return None
+        hsub = json.dumps({"rules": sub, "sizes": [len(t) for t in texts]}).encode() if start else head
+
+        def feed(p=proc, data=hsub + b"\n" + body):
+            try:
+                p.stdin.write(data)
+                p.stdin.close()
+            except OSError:
+                pass
+        threading.Thread(target=feed, daemon=True).start()
+        buf, current, deadline, restart = b"", None, None, False
+        fd = proc.stdout.fileno()
+        while True:
+            now = time.monotonic()
+            limit = min(t_end, deadline) if deadline else t_end
+            ready = select.select([fd], [], [], max(0.0, limit - now))[0]
+            if not ready:
+                if current is not None and time.monotonic() < t_end and current not in force:
+                    force.add(current)        # `re` no acabó a tiempo: esta regla, por el autómata
+                    start, restart = current, True
+                elif current is not None and time.monotonic() < t_end:
+                    run.timeout[current] = list(range(len(texts)))   # ni el autómata: le faltó tiempo
+                    run.done[current] = True
+                    start, restart = current + 1, True
+                else:
+                    run.budget_hit = True
+                proc.kill()
+                break
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            buf += chunk
+            *lines, buf = buf.split(b"\n")
+            for line in lines:
+                if line.startswith(b"S "):
+                    current = index[int(line[2:])]
+                    deadline = time.monotonic() + (dfa_s * 2 + 1 if current in force else re_s * len(texts) * 2
+                                                   + 0.25)
+                elif line:
+                    if not _parse_lines(line + b"\n", run, index, len(texts)):
+                        proc.kill()
+                        proc.wait()
+                        return None
+                    current, deadline = None, None
+        rc = proc.wait()
+        proc.stdout.close()
+        if run.budget_hit:
+            return run
+        if not restart:
+            if rc not in (0, -signal.SIGXCPU):
+                return None
+            run.budget_hit = rc == -signal.SIGXCPU
+            if not run.budget_hit and not all(run.done):
+                return None
+            return run
     return run
 
 
@@ -423,7 +539,9 @@ def _quarantine(vid: str, rule: dict, why: str) -> None:
         if key in q:
             return
         q[key] = {"vaccine": vid, "rule": str(rule.get("id")), "why": why, "at": int(time.time())}
-        config.write_json(_bench_path(), st)
+        # revisión L4 (A3): escritura blanda. Con el disco lleno la cuarentena vale igual en este proceso (read_json
+        # devuelve lo que quedó en memoria) y se guarda en cuanto quepa: nunca una excepción que deje el fichero «limpio»
+        config.write_json(_bench_path(), st, soft=True)
     _reset_index()
     try:
         response.record({"kind": "vaccine_rule_quarantined", "sev": "med", "vaccine": vid, "rule": str(rule.get("id")),
@@ -1250,7 +1368,7 @@ def static_hits(text: str, sha256: str) -> list[dict]:
     normal del host, o va a cuarentena si también es lenta ahí. Lo que no llegó a comprobarse (el tope total se gastó)
     se continúa en el barrido siguiente: solo entonces, si no hay nada más, el fichero queda sin veredicto."""
     active = _active()
-    hits = []
+    hits = Hits()
     if sha256 in active["sha"]:
         vid = active["sha"][sha256]
         hits.append({"rule": f"vaccine-{vid}", "sev": "malicious", "vaccine": vid,
@@ -1260,42 +1378,57 @@ def static_hits(text: str, sha256: str) -> list[dict]:
     rules = active["rules"]
     pkey = (sha256, tuple(_rule_key(r["regex"]) + str(r.get("id")) + vid for _p, r, vid in rules))
     known = _progress.get(pkey) or {}
-    todo = [i for i in range(len(rules)) if i not in known]
+    tries = known.setdefault("__tries", {})   # revisión L4 (M3): intentos de CADA regla, con tope y final definitivo
+    # nuevas antes que continuaciones: una regla que ya se intentó no puede comerse, barrido tras barrido, el
+    # presupuesto de las que aún no se miraron
+    todo = sorted((i for i in range(len(rules)) if i not in known), key=lambda i: (tries.get(i, 0), i))
     data = text.encode("latin-1", "replace")
     unchecked: list[int] = []
-    if todo:
-        # a una regla a la que le faltó tiempo para el autómata (una máquina lenta, no la entrada) se le da en el barrido
-        # siguiente casi todo el presupuesto: el autómata es lineal y con tiempo acaba
-        retry = int(known.get("__retry") or 0)
-        dfa_s = max(0.25, RULES_HIT_CPU_S * 0.8) if retry else None
-        run = match_rules([rules[i][1]["regex"] for i in todo], [data], cpu_s=RULES_HIT_CPU_S, dfa_s=dfa_s)
+    t0 = time.monotonic()
+    fresh = [i for i in todo if not tries.get(i)]
+    again = [i for i in todo if tries.get(i)]
+    for group in (fresh, again):
+        if not group:
+            continue
+        left = RULES_HIT_CPU_S - (time.monotonic() - t0)
+        if group is again and fresh and left < RULES_HIT_CPU_S / 4:
+            unchecked += group   # sin presupuesto para continuar: el barrido siguiente, con las nuevas ya miradas
+            continue
+        # a una regla que ya se intentó (le faltó tiempo, o al autómata) se le da casi todo el presupuesto del autómata:
+        # es lineal y con tiempo acaba; si tras RETRY_MAX intentos no, su resultado es definitivo («no se sabe aquí»)
+        dfa_s = max(0.25, RULES_HIT_CPU_S * 0.8) if group is again else None
+        run = match_rules([rules[i][1]["regex"] for i in group], [data], cpu_s=RULES_HIT_CPU_S, dfa_s=dfa_s)
         if run is None:
             raise RulesUnchecked(tr("the vaccine rules could not be checked on this file"))
-        re_s = max(0.02, min(RULE_RE_S, RULES_HIT_CPU_S / (4 * len(todo))))
-        for j, i in enumerate(todo):
+        first_open = next((j for j in range(len(group)) if not run.done[j]), None)
+        for j, i in enumerate(group):
             _pattern, rule, vid = rules[i]
+            state = None
             if not run.done[j]:
-                unchecked.append(i)
+                state = "tried" if j == first_open else "wait"   # la que estaba en marcha gasta un intento
             elif run.hits[j]:
                 known[i] = "hit"
             elif run.timeout[j]:
-                if retry >= RETRY_MAX:   # ni con casi todo el presupuesto, varias veces: esta máquina no llega
-                    known[i] = "unknown"
-                else:
-                    unchecked.append(i)
+                state = "tried"
             elif not run.unresolved[j]:
                 known[i] = "miss"
             else:
-                health = _health(rule["regex"], len(data), re_s)
+                health = _health(rule["regex"], len(data), RULE_RE_S)
                 if health == "fast":
                     known[i] = "evasion"
                 elif health == "slow":
                     _quarantine(vid, rule, tr("it did not finish on ordinary files either"))
                     known[i] = "miss"
                 else:
-                    unchecked.append(i)
-        if any(run.timeout[j] for j in range(len(todo))):
-            known["__retry"] = retry + 1
+                    state = "tried"
+            if state == "tried":
+                tries[i] = tries.get(i, 0) + 1
+                if tries[i] >= RETRY_MAX:
+                    known[i] = "unknown"   # definitivo: esta máquina no llega con esta regla y este fichero
+                    continue
+            if state is not None:
+                unchecked.append(i)
+    if todo:
         if len(_progress) >= PROGRESS_MAX and pkey not in _progress:
             _progress.pop(next(iter(_progress)))
         _progress[pkey] = known
@@ -1313,6 +1446,8 @@ def static_hits(text: str, sha256: str) -> list[dict]:
         raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file"), pending=bool(unchecked))
     if not unchecked:
         _progress.pop(pkey, None)   # completo: lo recuerda la caché del análisis, no esto
+    # revisión L4 (A2): con coincidencias y reglas aún sin mirar, el análisis tampoco está completo
+    hits.pending, hits.incomplete = bool(unchecked), bool(unchecked or final_unknown)
     return hits
 
 
