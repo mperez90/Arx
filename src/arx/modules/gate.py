@@ -16,8 +16,8 @@ comunicación. Por eso:
   · tres maneras de quedar ABIERTO ante un fallo: cada decisión tiene un plazo y cualquier error permite; un vigía
     interno suelta el grupo si una respuesta tarda más de 2 s (el kernel contesta «permitir» por nosotros); y systemd
     (WatchdogSec=10s) mata un gate congelado: al morir, el kernel libera todo lo pendiente;
-  · al parar nunca deja un permiso sin respuesta ni se cuelga (revisión 0.1.2, gatefix): con SIGTERM contesta
-    «permitir» a lo pendiente y suelta primero el grupo de permiso; si muere de golpe, ese grupo tiene el número de
+  · al parar nunca deja un permiso sin respuesta ni se cuelga (revisión 0.1.2, gatefix): con SIGTERM contesta lo
+    pendiente y suelta primero el grupo de permiso; si muere de golpe, ese grupo tiene el número de
     descriptor más alto y el núcleo lo suelta el primero (ver Gate.open). Y no lanza procesos: quién administra según
     sudoers se lo dice el guardián.
 
@@ -1346,8 +1346,8 @@ class Gate:
         /etc/shadow mientras el gate responde fija la marca de sistema de ficheros de los datos (mark_data, en el grupo
         de notificación). Con el de permiso en el número más bajo, se soltaba el ÚLTIMO: nadie contestaba ya a esa
         apertura, la de notificación no terminaba de soltarse y el gate quedaba en D para siempre, y con él sudo,
-        systemctl y todo lo que abriera un fichero marcado. Soltado el primero, el núcleo contesta «permitir» a todo
-        lo pendiente y los demás grupos ya no esperan a nadie. Vale también si systemd lo mata (SIGKILL, vigía): el
+        systemctl y todo lo que abriera un fichero marcado. Soltado el primero, nada queda pendiente y los demás
+        grupos ya no esperan a nadie. Vale también si systemd lo mata (SIGKILL, vigía): el
         orden lo pone el número, no el código de salida (`release` lo hace igual a mano)."""
         _no_gil_holding_spawn()
         dfd = self.libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_DFID_NAME,
@@ -1369,9 +1369,9 @@ class Gate:
 
     def release(self) -> None:
         """Soltar los grupos sin dejar a nadie esperando y sin poder colgarse (al parar, al reiniciarse, ante un error).
-        Primero el de permiso: sin marcas (no entra ningún permiso nuevo), «permitir» a lo que ya estaba en su cola y
-        soltarlo (el núcleo contesta «permitir» a lo que quedara). Después los de notificación, que ya no tienen a
-        nadie esperando un permiso nuestro con una marca suya fijada."""
+        Primero el de permiso: sin marcas (no entra ningún permiso nuevo), contestar lo que ya estaba en su cola y
+        soltarlo. Después los de notificación, que ya no tienen a nadie esperando un permiso nuestro con una marca suya
+        fijada."""
         self.release_begun.set()
         fd, self.fd = self.fd, -1
         self.releasing = fd     # para el vigía (run_service): si esto no acaba, lo suelta él
@@ -1858,6 +1858,7 @@ def _save_status(g: Gate) -> None:
                   "denied": getattr(g, "brake_denied", 0)},
         # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
         "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
+                         "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
                          "refused": sorted(_refused_where)[:20]}})
     config.write_json(_state_path(), st)
 
@@ -2160,7 +2161,7 @@ def run_service(cfg: dict | None = None) -> int:
 
 def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     """El vigía, ya pedido parar: True si el bucle empezó a soltar los grupos en STOP_BUDGET_S y acabó en
-    RELEASE_BUDGET_S. Si no, suelta él el grupo de permiso (el núcleo contesta «permitir» a lo pendiente) y sale: con 0
+    RELEASE_BUDGET_S. Si no, suelta él el grupo de permiso (nada queda pendiente) y sale: con 0
     si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
     if g.release_begun.wait(STOP_BUDGET_S) and g.released.wait(RELEASE_BUDGET_S):
         return True
@@ -2182,11 +2183,13 @@ def _forbid_processes() -> None:
     necesita de fuera (quién administra según sudo, los discos de ZFS) se lo pasa el guardián; el dueño de un
     programa lo lee de las listas de dpkg (pkgdb.NO_PROCESSES). Aquí, la red de seguridad: crear un proceso por
     cualquier camino (subprocess, os.fork, posix_spawn, os.system) falla con EPERM y se dice una vez por sitio, en el
-    diario, para arreglarlo."""
+    diario, para arreglarlo. gatefix5: la E/S con plazo de fsworker, en un hilo (fsworker.forbid_processes); y el
+    diario dice también quién llamó (los dos tramos anteriores), no solo la línea que iba a lanzar el proceso."""
     import traceback
 
-    from arx.modules import pkgdb
+    from arx.modules import fsworker, pkgdb
     pkgdb.NO_PROCESSES = True
+    fsworker.forbid_processes()
 
     def refuse(what: str):
         frames = [f for f in traceback.extract_stack()[:-2]
@@ -2194,8 +2197,9 @@ def _forbid_processes() -> None:
         where = f"{os.path.basename(frames[-1].filename)}:{frames[-1].lineno}" if frames else "?"
         if where not in _refused_where and len(_refused_where) < 64:
             _refused_where.add(where)
-            print(tr("⚠ gate: {where} tried to run {what}; the gate never runs processes", where=where,
-                     what=what[:120]), flush=True)
+            via = " ← ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in reversed(frames[-3:-1]))
+            print(tr("⚠ gate: {where} tried to run {what}; the gate never runs processes", where=where + (
+                f" ← {via}" if via else ""), what=what[:120]), flush=True)
         raise PermissionError(errno.EPERM, "arx-gate never runs processes")
 
     def execute_child(self, args, *a, **k):
@@ -2212,33 +2216,79 @@ def _forbid_processes() -> None:
 
 
 # ── la barrera del núcleo: seccomp ───────────────────────────────────────────
-# Revisión de gatefix3: lo de Python dice desde dónde, pero no para a ctypes (libc.system) ni a nada que no pase por
-# esos nombres. El filtro, sí: con TSYNC en todos los hilos del gate, fork, vfork, execve y execveat devuelven EPERM;
+# Revisión de gatefix3: lo de Python dice desde dónde; el filtro del núcleo lo para todo, también lo que no pasa por
+# esos nombres (ctypes): con TSYNC en todos los hilos del gate, fork, vfork, execve y execveat devuelven EPERM;
 # clone, solo con CLONE_THREAD (un hilo; sin él, un proceso: EPERM); clone3 devuelve ENOSYS (sus flags van en una
 # estructura que seccomp no puede leer): glibc ≥ 2.34 lo intenta primero y, con ENOSYS, crea el hilo con clone.
-SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC = 1, 1
+# gatefix5: también ptrace, process_vm_readv y process_vm_writev (el gate no los usa: nadie se engancha a otro proceso
+# desde él); con SECCOMP_FILTER_FLAG_LOG, cada negativa queda en el registro de auditoría del núcleo; y la ABI es la
+# del INTÉRPRETE (su cabecera ELF), no la del núcleo: un Python de 32 bits sobre un núcleo de 64 llama con los números
+# de su ABI, y un filtro de la otra se lo negaría todo.
+SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_LOG = 1, 1, 2
 PR_SET_NO_NEW_PRIVS = 38
 SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO = 0x7FFF0000, 0x00050000
 CLONE_THREAD = 0x00010000
 X32_BIT = 0x40000000
-# arquitectura: (AUDIT_ARCH, número de seccomp(2), {llamada: número}); en aarch64 no hay fork ni vfork (van por clone)
-SECCOMP_ARCHES = {
+# ABI: (AUDIT_ARCH, número de seccomp(2), {llamada: número}); en aarch64 no hay fork ni vfork (van por clone). Las de 32
+# bits (i386 y ARM EABI), para un intérprete de 32 bits (también sobre un núcleo de 64, en compatibilidad)
+SECCOMP_ABIS = {
     "x86_64": (0xC000003E, 317, {"fork": 57, "vfork": 58, "execve": 59, "execveat": 322, "clone": 56,
-                                 "clone3": 435}),
-    "aarch64": (0xC00000B7, 277, {"execve": 221, "execveat": 281, "clone": 220, "clone3": 435}),
+                                 "clone3": 435, "ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311}),
+    "aarch64": (0xC00000B7, 277, {"execve": 221, "execveat": 281, "clone": 220, "clone3": 435, "ptrace": 117,
+                                  "process_vm_readv": 270, "process_vm_writev": 271}),
+    "i386": (0x40000003, 354, {"fork": 2, "vfork": 190, "execve": 11, "execveat": 358, "clone": 120, "clone3": 435,
+                               "ptrace": 26, "process_vm_readv": 347, "process_vm_writev": 348}),
+    "arm": (0x40000028, 383, {"fork": 2, "vfork": 190, "execve": 11, "execveat": 387, "clone": 120, "clone3": 435,
+                              "ptrace": 26, "process_vm_readv": 376, "process_vm_writev": 377}),
 }
-_seccomp_state: dict = {"on": False, "why": None}
+SECCOMP_ARCHES = SECCOMP_ABIS   # el nombre de gatefix4
+DENIED_CALLS = ("fork", "vfork", "execve", "execveat", "ptrace", "process_vm_readv", "process_vm_writev")
+# (bits, e_machine del ELF) → ABI; y los núcleos donde puede correr
+_ELF_ABI = {(64, 62): "x86_64", (64, 183): "aarch64", (32, 3): "i386", (32, 40): "arm"}
+_KERNELS = {"x86_64": ("x86_64", "amd64"), "aarch64": ("aarch64", "arm64"),
+            "i386": ("i386", "i486", "i586", "i686", "x86_64", "amd64"),
+            "arm": ("armv6l", "armv7l", "armv8l", "arm", "aarch64", "arm64")}
+_seccomp_state: dict = {"on": False, "why": None, "abi": None, "log": False}
+
+
+def interpreter_abi(exe: str = "/proc/self/exe", maxsize: int | None = None,
+                    machine: str | None = None) -> tuple[str | None, str | None]:
+    """(ABI del intérprete que corre, None) o (None, por qué no). De la cabecera ELF del propio ejecutable (clase y
+    máquina), contrastada con sys.maxsize (¿Python de 64 bits?) y con platform.machine() (el núcleo)."""
+    import platform
+    maxsize = sys.maxsize if maxsize is None else maxsize
+    machine = platform.machine() if machine is None else machine
+    try:
+        with open(exe, "rb") as f:
+            hdr = f.read(20)
+    except OSError as e:
+        return None, f"{exe}: {e.strerror}"
+    if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+        return None, "the interpreter is not an ELF file"
+    bits = {1: 32, 2: 64}.get(hdr[4])
+    e_machine = struct.unpack("<H" if hdr[5] == 1 else ">H", hdr[18:20])[0]
+    if (bits, e_machine) == (32, 62):
+        return None, "x32 ABI"
+    abi = _ELF_ABI.get((bits, e_machine))
+    if abi is None:
+        return None, f"ELF class {bits} machine {e_machine}"
+    if (maxsize > 2 ** 32) != (bits == 64):
+        return None, f"a {bits}-bit ELF but sys.maxsize says otherwise"
+    if machine not in _KERNELS[abi]:
+        return None, f"a {abi} interpreter on a {machine} kernel"
+    return abi, None
 
 
 def seccomp_program(machine: str) -> bytes | None:
-    """El programa BPF clásico del filtro (struct sock_filter[]), o None si no se conoce la arquitectura."""
-    spec = SECCOMP_ARCHES.get(machine)
+    """El programa BPF clásico del filtro (struct sock_filter[]) para una ABI de SECCOMP_ABIS, o None si no se
+    conoce."""
+    spec = SECCOMP_ABIS.get(machine)
     if spec is None:
         return None
     arch, _nr, calls = spec
     ld, jeq, jset, ret = 0x20, 0x15, 0x45, 0x06     # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_JMP|JSET|K, BPF_RET|K
     eperm, enosys = SECCOMP_RET_ERRNO | 1, SECCOMP_RET_ERRNO | 38     # EPERM y ENOSYS de Linux (no los del host)
-    deny = [calls[n] for n in ("fork", "vfork", "execve", "execveat") if n in calls]
+    deny = [calls[n] for n in DENIED_CALLS if n in calls]
     # (instrucción, objetivo si se cumple, objetivo si no): objetivos por nombre, resueltos abajo
     prog: list = [("ld", 4), ("jeq", arch, None, "eperm"), ("ld", 0)]
     if machine == "x86_64":
@@ -2276,13 +2326,13 @@ def seccomp_program(machine: str) -> bytes | None:
 
 
 def _seccomp_no_processes() -> bool:
-    """Pone el filtro en todos los hilos del proceso (TSYNC). ¿Quedó puesto? Sin él (otra arquitectura, un núcleo
-    sin seccomp), queda la red de Python y se dice."""
-    import platform
-    machine = platform.machine()
-    prog = seccomp_program(machine)
+    """Pone el filtro en todos los hilos del proceso (TSYNC, y LOG: cada negativa al registro de auditoría). ¿Quedó
+    puesto? Sin él (una ABI que no se conoce o que no casa con el núcleo, un núcleo sin seccomp), queda la red de
+    Python y se dice."""
+    abi, why = interpreter_abi()
+    prog = seccomp_program(abi) if abi else None
     if prog is None:
-        _seccomp_state.update(on=False, why=f"unknown architecture {machine}")
+        _seccomp_state.update(on=False, why=why or f"unknown ABI {abi}", abi=abi)
         return False
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
@@ -2294,13 +2344,18 @@ def _seccomp_no_processes() -> bool:
     class SockFprog(ctypes.Structure):
         _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
     fprog = SockFprog(len(prog) // 8, ctypes.cast(buf, ctypes.c_void_p))
-    rc = libc.syscall(SECCOMP_ARCHES[machine][1], SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC,
+    nr = SECCOMP_ABIS[abi][1]
+    log = True
+    rc = libc.syscall(nr, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_LOG,
                       ctypes.byref(fprog))
+    if rc < 0 and ctypes.get_errno() == errno.EINVAL:   # un núcleo sin FLAG_LOG (< 4.14): sin registro, pero con filtro
+        log = False
+        rc = libc.syscall(nr, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, ctypes.byref(fprog))
     if rc != 0:   # > 0: el hilo que no se pudo sincronizar; < 0: errno
         why = f"thread {rc} could not be synchronized" if rc > 0 else os.strerror(ctypes.get_errno())
-        _seccomp_state.update(on=False, why=why)
+        _seccomp_state.update(on=False, why=why, abi=abi, log=False)
         return False
-    _seccomp_state.update(on=True, why=None)
+    _seccomp_state.update(on=True, why=None, abi=abi, log=log)
     return True
 
 
@@ -2337,8 +2392,8 @@ RestartSec=2
 TimeoutStartSec=30
 # Frozen or hung, systemd restarts it within 10 s.
 WatchdogSec=10s
-# SIGTERM: it answers «allow» to everything pending and lets go of its groups in a safe order, in well under a second;
-# its own watchdog leaves after 4 s at most, and dying any other way is safe too (the permission group goes first).
+# SIGTERM: it answers everything pending and lets go of its groups in a safe order, in well under a second; its own
+# watchdog makes sure it is gone within 4 s, and any other way of ending is just as clean (the permission group first).
 TimeoutStopSec=5s
 WatchdogSignal=SIGKILL
 # A pending exec waits for this process: no CPU cap, the highest weight, never the OOM killer's pick.
@@ -2354,6 +2409,12 @@ TasksMax=16
 # that a restart or an update of the gate leaves no gap. What ProtectKernelTunables=true does, written out: with it, /sys
 # stays read-only even under ReadWritePaths (measured, systemd 252 and 257), and nothing could be pinned.
 ProtectSystem=strict
+# /run/arx is writable: the self-protection socket (your word, and what the guard tells the gate) and the stop intents
+# live there. strict leaves /run read-only; ProtectKernelTunables= and ProtectControlGroups= used to leave it writable
+# as a side effect (measured, systemd 257). Preserved: the guard shares it, and stopping the gate must not empty it.
+RuntimeDirectory=arx
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ReadOnlyPaths=/sys /proc/sys /proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs
 ReadOnlyPaths=-/proc/irq -/proc/apm -/proc/asound -/proc/bus -/proc/mtrr -/proc/scsi
 # Each mount under /sys also on its own. No ProtectControlGroups: on systemd 257 it mounts /sys again and leaves it, debugfs
