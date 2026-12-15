@@ -834,7 +834,7 @@ class Authority:
     def _beacon_group(self, target: str) -> tuple | None:
         """(caso que se sortea, miembros) del primer quórum de ese objetivo, en orden de case_id: cada caso en espera,
         por turno, reúne los compatibles con él (jury.beacon_compatible), uno por prefijo de red. Hay quórum con
-        BEACON_MIN_REPORTERS de sistemas autónomos distintos o BEACON_MIN_REPORTERS_ANY_ASN de prefijos distintos (en el
+        BEACON_MIN_REPORTERS de sistemas autónomos distintos (en el
         laboratorio, nodos distintos). Así todo nodo honesto llega al mismo, y uno raro no bloquea a los demás."""
         rows = self.store.all("SELECT * FROM cases WHERE target = ? AND kind = 'beacon' AND status = 'waiting' "
                               "AND report IS NOT NULL ORDER BY case_id", target)
@@ -851,9 +851,9 @@ class Authority:
                 prefixes.add(key)
                 members.append(r)
             asns = {json.loads(m["reporter"] or "{}").get("asn") for m in members}
+            # ronda 3 (S2): sistemas autónomos distintos, siempre (cinco prefijos de un mismo proveedor no bastan)
             if (self.net == "lab" and len(members) >= jury.BEACON_MIN_REPORTERS) or \
-                    len(asns - {None, ""}) >= jury.BEACON_MIN_REPORTERS or \
-                    len(members) >= jury.BEACON_MIN_REPORTERS_ANY_ASN:
+                    len(asns - {None, ""}) >= jury.BEACON_MIN_REPORTERS:
                 return lead, members
         return None
 
@@ -964,6 +964,14 @@ class Authority:
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": int(self.clock()), **entry}, sort_keys=True) + "\n")
 
+    @staticmethod
+    def _period(case) -> int | None:
+        """El periodo del informe de un caso «beacon» (para comprobar las estadísticas de los `beacon_here`)."""
+        try:
+            return int(((json.loads(case["report"] or "{}") or {}).get("beacon") or {}).get("period") or 0) or None
+        except (ValueError, TypeError, KeyError, IndexError):
+            return None
+
     def close_due(self) -> None:
         for row in self.store.all("SELECT case_id FROM cases WHERE status = 'drawn' ORDER BY case_id"):
             with self.store.tx():
@@ -975,7 +983,7 @@ class Authority:
                 votes = {k: v for k, v in self._votes(case["case_id"]).items() if k in keys}
                 if int(self.clock()) < case["deadline"] and len(votes) < len(keys):
                     continue
-                result = jury.tally(keys, votes, case["n"], self.net, case["kind"])
+                result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case))
                 veto_networks = {p["asn"] for p in panel if p["node"] in result["vetoes"]}
                 if len(veto_networks) >= 2:
                     self._close(case["case_id"], "rejected", "veto")
@@ -1029,7 +1037,7 @@ class Authority:
                 raise ValueError("no escalated case with that id")
             keys = [p["node"] for p in json.loads(case["panel"])]
             votes = {k: v for k, v in self._votes(case_id).items() if k in keys}
-            result = jury.tally(keys, votes, case["n"], self.net, case["kind"])
+            result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case))
             if result["confirms"] < result["need"]:
                 raise ValueError(f"only {result['confirms']} of {result['need']} confirmations: every Arx would reject it")
             self._close(case_id, "approved", f"review: {case['reason']}")

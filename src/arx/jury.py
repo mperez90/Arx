@@ -57,9 +57,10 @@ BEACON_VETO = frozenset({"legit_service_dest", "legit_established_login"})
 # confirma un caso normal (intentos de acceso, un bloqueo, una intrusión desde esa IP).
 BEACON_OWN = frozenset({"beacon_here"}) | CONFIRMING
 BEACON_MIN_OWN = 2
-# quórum de informantes (decisión para Mauricio): 3 de sistemas autónomos distintos, o 5 de prefijos distintos
+# quórum de informantes (decisión para Mauricio, aceptada): 3 de sistemas autónomos distintos (ronda 3: ya no basta con
+# 5 prefijos de cualquier ASN: un solo proveedor los da)
 BEACON_MIN_REPORTERS = 3
-BEACON_MIN_REPORTERS_ANY_ASN = 5
+BEACON_EVIDENCE_FIELDS = {"period", "beats", "coherence", "madm"}
 BEACON_PERIOD_TOL = 0.25       # periodos compatibles: a ±25 % del de quien abre el caso
 BEACON_WINDOW_S = 72 * 3600    # los informes de un mismo latido, en tres días
 BEACON_ITEM_TTL_S = 72 * 3600  # lo aprobado se corta tres días (un C2 que cambia de IP no merece una semana)
@@ -292,10 +293,31 @@ def report_problem(obj, net: str) -> str | None:
                 or not _int(b["period"], 60, 86400) or not _int(b["beats"], 12, 1_000_000) \
                 or not _int(b["tests"], 2, 3) or obj["samples"]:
             return "beacon"
+        from arx.modules import cdn
+        if cdn.is_cdn(str((obj.get("target") or {}).get("value") or "")):
+            return "cdn"   # ronda 3 (S2): nunca hacia una CDN, lo compruebe quien lo compruebe
         base = base | {"beacon"}
     if set(obj) != base:
         return "fields"
     return None
+
+
+def beacon_evidence_ok(ev, period: int | None = None) -> bool:
+    """Ronda 3 (S2): el `beacon_here` de un jurado lleva las estadísticas de SU serie, y tienen que tener sentido: un
+    periodo de 1 min a 1 día, al menos 12 latidos, y o bien coherencia ≥ 0,9 o bien dispersión (MAD/mediana) ≤ 0,3; si
+    se conoce el periodo del caso, compatible con él. Un jurado que solo dice «yo también» no aporta nada."""
+    if not isinstance(ev, dict) or set(ev) != BEACON_EVIDENCE_FIELDS:
+        return False
+    if not _int(ev.get("period"), 60, 86400) or not _int(ev.get("beats"), 12, 1_000_000):
+        return False
+    coh, madm = ev.get("coherence"), ev.get("madm")
+    if coh is not None and not (isinstance(coh, (int, float)) and 0 <= coh <= 1):
+        return False
+    if madm is not None and not (isinstance(madm, (int, float)) and 0 <= madm <= 5):
+        return False
+    if not ((coh is not None and coh >= 0.9) or (madm is not None and madm <= 0.3)):
+        return False
+    return period is None or abs(int(ev["period"]) - int(period)) <= BEACON_PERIOD_TOL * int(period)
 
 
 def beacon_compatible(lead: dict, other: dict) -> bool:
@@ -327,10 +349,13 @@ def beacon_quorum(lead: dict, sealed: list, net: str, unseal) -> int:
 
 # ── el voto ──────────────────────────────────────────────────────────────────
 def vote_body(net: str, cid: str, round_: int, root: str, target: dict, juror: str, verdict: str, signals: list,
-              sandbox: list, llm: str, at: int) -> dict:
-    return {"ctx": "arx-vote-v1", "net": net, "case_id": cid, "round": int(round_), "pool_root": root,
-            "target": target, "juror": juror, "verdict": verdict, "signals": sorted(set(signals)),
-            "sandbox": sandbox, "llm": llm, "at": int(at)}
+              sandbox: list, llm: str, at: int, evidence: dict | None = None) -> dict:
+    out = {"ctx": "arx-vote-v1", "net": net, "case_id": cid, "round": int(round_), "pool_root": root,
+           "target": target, "juror": juror, "verdict": verdict, "signals": sorted(set(signals)),
+           "sandbox": sandbox, "llm": llm, "at": int(at)}
+    if evidence is not None:
+        out["evidence"] = evidence
+    return out
 
 
 def vote_problem(body, net: str, cid: str, round_: int, root: str, target: dict, juror: str,
@@ -360,22 +385,30 @@ def vote_problem(body, net: str, cid: str, round_: int, root: str, target: dict,
         return "confirm without the model's agreement"   # y sin su modelo tampoco: el modelo solo puede frenar
     if body["verdict"] == "veto" and not (set(sig) & veto):
         return "veto without evidence"
+    if "evidence" in body and (kind != "beacon" or not beacon_evidence_ok(body["evidence"])):
+        return "evidence"
+    if kind == "beacon" and "beacon_here" in sig and not beacon_evidence_ok(body.get("evidence")):
+        return "beacon_here without its intervals"
     if not _int(body.get("at"), 1_600_000_000, 4_000_000_000):
         return "time"
     return None
 
 
-def tally(panel: list[str], votes: dict[str, dict], n: int, net: str = "prod", kind: str | None = None) -> dict:
+def tally(panel: list[str], votes: dict[str, dict], n: int, net: str = "prod", kind: str | None = None,
+          period: int | None = None) -> dict:
     """El recuento de un caso. `panel`: las llaves del jurado (sin recusados); `votes`: llave → cuerpo de voto ya
     abierto y comprobado (vote_problem). Quien no votó no confirma. Un caso «beacon» además necesita BEACON_MIN_OWN
-    confirmaciones con evidencia del propio host del jurado (S2)."""
+    confirmaciones con evidencia del propio host del jurado (S2); un `beacon_here` cuenta solo con sus estadísticas, y
+    con `period` (la autoridad, que tiene el informe) compatibles con el del caso."""
     confirms = sum(1 for k in panel if (votes.get(k) or {}).get("verdict") == "confirm")
     vetoes = [k for k in panel if (votes.get(k) or {}).get("verdict") == "veto"]
     approved = confirms >= need(n, net) and not vetoes
     out = {"confirms": confirms, "vetoes": vetoes, "voted": sum(1 for k in panel if k in votes), "need": need(n, net)}
     if kind == "beacon":
-        own = sum(1 for k in panel if (votes.get(k) or {}).get("verdict") == "confirm"
-                  and set((votes.get(k) or {}).get("signals") or ()) & BEACON_OWN)
+        def has_own(v: dict) -> bool:
+            sig = set(v.get("signals") or ())
+            return bool(sig & CONFIRMING) or ("beacon_here" in sig and beacon_evidence_ok(v.get("evidence"), period))
+        own = sum(1 for k in panel if (votes.get(k) or {}).get("verdict") == "confirm" and has_own(votes.get(k) or {}))
         out["own"] = own
         approved = approved and own >= (1 if net == "lab" else BEACON_MIN_OWN)
     out["approved"] = approved
@@ -410,6 +443,10 @@ def verify_item(item, net: str, issued: int, unseal, bodies: dict | None = None)
         return None, "target"
     if item.get("kind") not in KINDS or not _hex64(item.get("case_id")):
         return None, "malformed item"
+    if item.get("kind") == "beacon":
+        from arx.modules import cdn
+        if cdn.is_cdn(ip):
+            return None, "cdn"   # ronda 3 (S2): el receptor de vacunas tampoco corta una IP de CDN por un latido
     ttl = BEACON_ITEM_TTL_S if item.get("kind") == "beacon" else ITEM_MAX_TTL_S
     if not _int(item.get("expires"), 0, int(issued) + ttl):
         return None, "expiry beyond the channel limit"

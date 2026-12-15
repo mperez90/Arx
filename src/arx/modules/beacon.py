@@ -537,16 +537,42 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r):
         "fp_key": fp}
 
 
-def seen_here(ip: str, port: int, period: int, tolerance: float = 0.25) -> bool:
-    """¿Late este host al mismo IP:puerto con un periodo compatible? (lo que aporta un jurado: idea C)"""
+def seen_here(ip: str, port: int, period: int, tolerance: float = 0.25, known=None, cgroup_path=None,
+              image_of=None) -> tuple[str | None, dict | None]:
+    """(«seen» | «accepted» | None, estadísticas) de lo que ve este host hacia ese IP:puerto con un periodo compatible
+    (lo que aporta un jurado: idea C). Ronda 3 (S2): una serie de una unidad no cuenta (su perfil la mira), y una
+    aprendida o aceptada aquí es un destino de este host: «accepted» (veto), nunca confirmación."""
     now_min = int(time.time() // 60)
+    if known is None:
+        try:
+            from arx.modules import baseline
+            known = set(((baseline.load() or {}).get("sets") or {}).get(SET_KEY) or ())
+        except Exception:  # noqa: BLE001
+            known = set()
+    if cgroup_path is None:
+        try:
+            from arx.modules import netcover
+            cgroup_path = netcover.cgroup_path
+        except Exception:  # noqa: BLE001
+            cgroup_path = None
     with _lock:
-        series = [s for k, s in _series.items() if k[-2] == ip and k[-1] == port]
-    for s in series:
+        series = [(k, s) for k, s in _series.items() if k[-2] == ip and k[-1] == port]
+    found = None
+    for key, s in series:
         r = tests(s, now_min)
-        if r["timing"] and abs(r["period"] - period) <= tolerance * max(period, 60):
-            return True
-    return False
+        if not (r["timing"] and abs(r["period"] - period) <= tolerance * max(period, 60)):
+            continue
+        who = principal(key, cgroup_path, image_of)[0]
+        if who.startswith("unit:"):
+            continue
+        if _item(who, ip, port) in known:
+            return "accepted", None
+        found = found or {"period": int(r["period"]), "beats": int(r["beats"]),
+                          "coherence": None if r["coherence"] is None else round(float(r["coherence"]), 3),
+                          "madm": r.get("madm")}
+    if found and found["beats"] >= MIN_BEATS:
+        return "seen", found
+    return None, None
 
 
 # ── las reglas ───────────────────────────────────────────────────────────────
@@ -740,20 +766,28 @@ def prepare_report(cfg, entry: dict, ident: dict, now: float, judge) -> tuple[di
     return (None, [], f"malformed: {why}") if why else (obj, [], "")
 
 
-def juror_signals(body: dict, corroboration: list[dict], net: str, unseal, legit=None) -> set[str]:
+def juror_signals(body: dict, corroboration: list[dict], net: str, unseal, legit=None, out_stats=None) -> set[str]:
     """Las señales de este jurado en un caso «beacon»: `beacon_corroborated` si las firmas de los demás informes del
     panel cuadran (jury.beacon_quorum), `beacon_here` si este host late también a ese IP:puerto con un periodo
     compatible, y `legit_service_dest` (veto) si un servicio de este host tiene ese destino aprendido."""
     from arx import jury
     out: set[str] = set()
+    out_stats = out_stats if out_stats is not None else []
     ev = body.get("beacon") or {}
     ip = body.get("target", {}).get("value")
     if jury.beacon_quorum(body, corroboration, net, unseal) >= jury.BEACON_MIN_REPORTERS:
         out.add("beacon_corroborated")
-    if ip and seen_here(ip, int(ev.get("port") or 0), int(ev.get("period") or 0)):
+    from arx.modules import cdn
+    if ip and cdn.is_cdn(ip):
+        out.discard("beacon_corroborated")   # ronda 3 (S2): una IP de CDN la comparten miles de sitios
+        return out
+    here, stats = seen_here(ip, int(ev.get("port") or 0), int(ev.get("period") or 0)) if ip else (None, None)
+    if here == "seen":
         out.add("beacon_here")
-    if ip and (legit or legit_destination)(ip, int(ev.get("port") or 0)):
+        out_stats[:] = [stats]
+    if here == "accepted" or (ip and (legit or legit_destination)(ip, int(ev.get("port") or 0))):
         out.add("legit_service_dest")
+        out.discard("beacon_here")
     return out
 
 
@@ -801,7 +835,8 @@ def review(s: dict, ident: dict, panel: dict, body: dict, post, now: float, judg
         if jury.case_id(payload) != cid or hashlib.sha256(payload).hexdigest() != rh:
             continue   # el relevo no puede cambiar un informe: lo atan el case_id y el hash que firmó la autoridad
         sealed.append(rep)
-    signals = juror_signals(body, sealed, s["net"], consensus.unseal)
+    stats: list = []
+    signals = juror_signals(body, sealed, s["net"], consensus.unseal, out_stats=stats)
     # lo que sabe ESTE host de esa IP, como en cualquier caso (S2): su propia evidencia, y el veto de quien entra de
     # verdad desde ahí hace tiempo
     ip = body["target"]["value"]
@@ -830,7 +865,8 @@ def review(s: dict, ident: dict, panel: dict, body: dict, post, now: float, judg
     else:
         verdict = "insufficient"
     vote = jury.vote_body(s["net"], panel["case_id"], panel["round"], panel["pool_root"], panel["target"],
-                          ident["node"], verdict, sorted(signals), [], llm, int(now))
+                          ident["node"], verdict, sorted(signals), [], llm, int(now),
+                          evidence=stats[0] if "beacon_here" in signals and stats else None)
     if jury.vote_problem(vote, s["net"], panel["case_id"], panel["round"], panel["pool_root"], panel["target"],
                          ident["node"], "beacon"):
         return None

@@ -19,6 +19,7 @@ from arx.modules import attack, beacon, intrusion, nftnl  # noqa: E402
 
 NOW = 1_765_400_000.0
 C2 = "45.9.148.99"
+EV = {"period": 300, "beats": 40, "coherence": 0.95, "madm": 0.1}   # las estadísticas de un «beacon_here»
 
 
 def reset():
@@ -401,7 +402,7 @@ class OwnEvidence(unittest.TestCase):
     def test_a_beacon_case_needs_two_jurors_with_evidence_of_their_own(self):
         panel = [f"{i:064x}" for i in range(7)]
         corr = {"verdict": "confirm", "signals": ["beacon_corroborated"]}
-        own = {"verdict": "confirm", "signals": ["beacon_corroborated", "beacon_here"]}
+        own = {"verdict": "confirm", "signals": ["beacon_corroborated", "beacon_here"], "evidence": EV}
         votes = {k: corr for k in panel}
         self.assertFalse(jury.tally(panel, votes, 7, "prod", "beacon")["approved"])
         votes[panel[0]] = own
@@ -409,6 +410,41 @@ class OwnEvidence(unittest.TestCase):
         votes[panel[1]] = {"verdict": "confirm", "signals": ["beacon_corroborated", "blocked_here"]}
         self.assertTrue(jury.tally(panel, votes, 7, "prod", "beacon")["approved"])
         self.assertTrue(jury.tally(panel, {k: corr for k in panel}, 7, "prod", "c2")["approved"])
+        # ronda 3: un «beacon_here» sin sus estadísticas, o con un periodo que no es el del caso, no cuenta
+        votes[panel[1]] = {"verdict": "confirm", "signals": ["beacon_corroborated", "beacon_here"]}
+        self.assertFalse(jury.tally(panel, votes, 7, "prod", "beacon")["approved"])
+        votes[panel[1]] = {**own, "evidence": {**EV, "period": 900}}
+        self.assertTrue(jury.tally(panel, votes, 7, "prod", "beacon")["approved"])
+        self.assertFalse(jury.tally(panel, votes, 7, "prod", "beacon", period=300)["approved"])
+        self.assertFalse(jury.beacon_evidence_ok({**EV, "coherence": 0.4, "madm": 0.6}))
+        self.assertFalse(jury.beacon_evidence_ok({**EV, "beats": 3}))
+
+    def test_a_juror_that_accepted_the_destination_vetoes_and_a_unit_is_not_evidence(self):
+        """Ronda 3 (S2): seen_here contaba cualquier serie, también las aprendidas o aceptadas y las de unidades."""
+        reset()
+        feed(("out", 1001, None, C2, 443), range(0, 300, 5))
+        known = {f"uid:{beacon.principal(('out', 1001, None, C2, 443))[2]}|{C2}|443"}
+        self.assertEqual(beacon.seen_here(C2, 443, 300, known=known, cgroup_path=lambda cg: None)[0], "accepted")
+        here, stats = beacon.seen_here(C2, 443, 300, known=set(), cgroup_path=lambda cg: None)
+        self.assertEqual(here, "seen")
+        self.assertTrue(jury.beacon_evidence_ok(stats, 300))
+        reset()
+        feed(("out", 33, 7, C2, 443), range(0, 300, 5))
+        self.assertEqual(beacon.seen_here(C2, 443, 300, known=set(), cgroup_path=lambda cg: "system.slice/x.service"),
+                         (None, None))
+
+    def test_never_towards_a_cdn_for_the_authority_the_jurors_and_the_vaccines(self):
+        _env, body = _seal(7, report(1_766_000_000, target="104.16.248.249"))
+        self.assertEqual(jury.report_problem(body, "prod"), "cdn")
+        _env, ok = _seal(7, report(1_766_000_000))
+        self.assertIsNone(jury.report_problem(ok, "prod"))
+        item = {k: None for k in jury.ITEM_FIELDS}
+        item.update(ctx="arx-network-item-v1", net="prod", kind="beacon", case_id="a" * 64,
+                    target={"type": "ip", "value": "104.16.248.249"})
+        self.assertEqual(jury.verify_item(item, "prod", 1_766_000_000, lambda env, node: None), (None, "cdn"))
+        signals = beacon.juror_signals(body, [], "prod", lambda env, node: None, legit=lambda ip, port: False)
+        self.assertNotIn("beacon_here", signals)
+        self.assertNotIn("beacon_corroborated", signals)
 
     def test_corroborators_and_their_networks_are_never_jurors(self):
         pool = [{"node": f"{i:064x}", "x25519": "0" * 64, "asn": 100 + i, "country": f"C{i}", "prefix_h": f"p{i}"}
@@ -504,7 +540,8 @@ class AuthorityQuorum(unittest.TestCase):
         panel = w.panel(lead)
         for i, member in enumerate(panel["panel"]):
             w.vote(lead, member["node"], "confirm", panel=panel,
-                   signals=["beacon_corroborated", "beacon_here"] if i < 2 else ["beacon_corroborated"])
+                   signals=["beacon_corroborated", "beacon_here"] if i < 2 else ["beacon_corroborated"],
+                   **({"evidence": EV} if i < 2 else {}))
         w.cycle()
         self.assertEqual(w.case(lead)["status"], "escalated")             # arranque: revisión humana
         w.authority.approve(lead)
