@@ -7334,6 +7334,8 @@ ES = {
         "{h} (apunta)",
     "enforce configured, observe in effect":
         "«enforce» en la configuración, «observe» en la práctica",
+    "loaded without the exemption for learned file capabilities (this kernel's verifier refused it): {e}":
+        "cargado sin la excepción de las capacidades de fichero aprendidas (el verificador de este núcleo la rechazó): {e}",
     "io_uring off":
         "io_uring apagado",
     "io_uring only for root":

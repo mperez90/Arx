@@ -164,6 +164,7 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
 
 
 # ── en el gate ───────────────────────────────────────────────────────────────
+FCAPS_STATE = "kcover-fcaps.json"
 class Backoff:
     """Reintentar una carga con espera creciente (revisión 0.1.2, S25: kguard, modguard y bindtrace se reintentaban cada
     2 s con un parseo de BTF de 0,13 s de CPU): 2 s, 4 s, 8 s… hasta una hora; un acierto lo deja a cero."""
@@ -315,6 +316,12 @@ class Keeper:
         except (OSError, ValueError):
             self.maps = None
             return None
+        try:   # O7: las fcaps de la vez anterior, desde el minuto 0 (cada fichero se comprueba otra vez aquí)
+            self.fcap_paths = [p for p in (config.read_json(config.state_dir() / FCAPS_STATE, {}) or {}).get("paths")
+                               or [] if isinstance(p, str)][:kguard.FCAPS_MAX]
+            self.maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
+        except (OSError, ValueError, AttributeError):
+            self.fcap_paths = []
         self._start_fast()
         return self.maps
 
@@ -400,7 +407,14 @@ class Keeper:
             maps.set_marked(int(p) for p in list(marked or [])[:4096] if isinstance(p, int))
             if fcaps is not None:
                 from arx.modules import kguard
-                maps.set_fcaps(kguard.fcap_keys(fcaps))
+                paths = [p for p in list(fcaps)[:kguard.FCAPS_MAX] if isinstance(p, str)]
+                maps.set_fcaps(kguard.fcap_keys(paths))
+                if paths != getattr(self, "fcap_paths", None):
+                    self.fcap_paths = paths
+                    try:   # para el minuto 0 del próximo arranque: el gate vuelve a comprobar cada fichero al leerlo
+                        config.write_json(config.state_dir() / FCAPS_STATE, {"paths": paths})
+                    except OSError:
+                        pass
         except OSError:
             pass
 
@@ -421,6 +435,13 @@ class Keeper:
                 at, maps, kc = self._kc_at, self.maps, self.kc
                 if maps is not None and now - at["accounts"] >= 1.0:
                     at["accounts"] = now
+                    from arx.modules import kcover
+                    sig = kcover.pkgdb_signature()
+                    if sig != at.get("pkgdb") and getattr(self, "fcap_paths", None):
+                        # O7: al terminar una transacción de dpkg/rpm, el inodo nuevo de cada fcap entra ya, no a los
+                        # 60-90 s del barrido del guardián
+                        maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
+                    at["pkgdb"] = sig
                     admins_, nonadmins, changed = self.accounts.refresh()
                     if changed or not getattr(self, "_accounts_set", False):
                         maps.set_accounts(admins_, nonadmins, getattr(self.accounts, "last_slices", None))

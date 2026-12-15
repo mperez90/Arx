@@ -873,12 +873,26 @@ class KernelCover:
                     except b.BpfError as first:
                         if not self.task_btf:
                             raise
+                        fd, first_err = None, first
+                        if hook in CREDENTIAL_HOOKS:
+                            # tercera ronda (O7): si lo que falla es la exención de fcaps (mm->exe_file en este
+                            # núcleo), se carga sin ella y con la sesión de inicio, y el estado dice la causa de verdad
+                            try:
+                                bare = {k: v for k, v in fds.items() if k != "fcaps"}
+                                fd, _log = b.prog_load(program(hook, self.off, bare, True), self.off["hooks"][hook],
+                                                       f"arx_kc_{hook}"[:15].encode())
+                                self.modes[hook] = "full"
+                                self.why[hook] = tr("loaded without the exemption for learned file capabilities "
+                                                    "(this kernel's verifier refused it): {e}", e=str(first_err)[:160])
+                            except b.BpfError:
+                                fd = None
+                    if fd is None:
                         # sin bpf_get_current_task_btf (< 5.11): sin loginuid ni clase, solo apunta (bloque 10)
                         fd, _log = b.prog_load(program(hook, self.off, fds, False), self.off["hooks"][hook],
                                                f"arx_kc_{hook}"[:15].encode())
                         self.modes[hook] = "nolu"
                         self.why[hook] = tr("loaded without the login session (only records): {e}",
-                                            e=str(first)[:160])
+                                            e=str(first_err)[:160])
                     self.fds.append(fd)
                     self.fds.append(b.attach(fd))
                     self.loaded[hook] = True

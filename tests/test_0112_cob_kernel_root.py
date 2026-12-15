@@ -269,6 +269,24 @@ class KernelCover(unittest.TestCase):
         ev = [e for e in self.events() if e["hook"] == "ptrace"]
         self.assertTrue(ev and ev[0]["denied"] and ev[0]["comm2"] == "vault", ev)
 
+    def test_if_the_verifier_refuses_the_fcap_exemption_it_loads_without_it(self):
+        """Punto 10 (O7): si el verificador rechaza mm->exe_file, los ganchos de credenciales cargan con la sesión de
+        inicio y sin la exención (siguen negando), y el estado dice esa causa, no «sin sesión de inicio»."""
+        real = self.kguard.offsets
+
+        def broken(btf):
+            off = real(btf)
+            off["exe_file"] = 3   # un desplazamiento que el verificador no acepta
+            return off
+        from unittest import mock
+        with mock.patch.object(self.kguard, "offsets", broken):
+            kc = self.kguard.KernelCover(hooks=["setuid"])
+        self.addCleanup(kc.close)
+        self.assertEqual(kc.modes.get("setuid"), "full")
+        self.assertIn("capacidades de fichero", kc.why.get("setuid", ""))
+        kc.set_policy(self.kguard.CREDENTIAL_HOOKS)
+        self.assertEqual(kc.enforcing, {"setuid"})
+
     def test_memory_of_sshd(self):
         rc, pid = sh("pgrep -o -x sshd || pgrep -o sshd")
         if rc != 0:

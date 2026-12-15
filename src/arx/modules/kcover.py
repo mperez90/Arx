@@ -126,9 +126,9 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     sets = sets or {}
     out: list[dict] = []
     admins = _quiet(lambda: _admins(now), None)
+    learned = [str(it).partition("|")[0] for it in sets.get("file_caps") or () if re.search(r"cap_set[ug]id", str(it))]
     privwatch.set_known(suid=list(sets.get("suid_binaries") or ()) + list(sets.get("sgid_binaries") or ()),
-                        fcaps=[str(it).partition("|")[0] for it in sets.get("file_caps") or ()
-                               if re.search(r"cap_set[ug]id", str(it))])
+                        fcaps=sorted(set(learned) | set(_quiet(packaged_fcaps, []))))
     _quiet(lambda: _send_state(now), None)   # después de lo aprendido: el gate pone las fcaps en el núcleo (bloque 7)
     out += _quiet(login_records, [])
     out += _quiet(lambda: audit_events(admins), [])
@@ -210,6 +210,75 @@ def _send_state(now: float) -> None:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
         _state.update(sent=sig, sent_at=now)
+
+
+# ── O7: las capacidades de fichero de un paquete verificado ─────────────────
+FCAP_SCAN = (("/usr/bin", 1), ("/usr/sbin", 1), ("/usr/libexec", 2), ("/usr/lib/apache2", 1), ("/usr/lib/sssd", 1))
+PKGDB_FILES = ("/var/lib/dpkg/status", "/var/lib/rpm/rpmdb.sqlite", "/var/lib/rpm/Packages",
+               "/usr/lib/sysimage/rpm/rpmdb.sqlite")
+FCAP_RESCAN_S = 6 * 3600
+
+
+def pkgdb_signature(files=PKGDB_FILES) -> tuple:
+    out = []
+    for f in files:
+        try:
+            st = os.stat(f)
+            out.append((f, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    return tuple(out)
+
+
+def _walk_caps(scan=FCAP_SCAN) -> list[str]:
+    """Los ficheros con cap_setuid o cap_setgid en esos directorios (también un nivel por debajo de /usr/libexec:
+    /usr/libexec/sssd/selinux_child, que la base no recorre)."""
+    from arx.modules import kguard
+    out: list[str] = []
+    todo = [(d, depth) for d, depth in scan]
+    while todo and len(out) < 256:
+        d, depth = todo.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if depth > 1:
+                        todo.append((e.path, depth - 1))
+                    continue
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                raw = os.getxattr(e.path, "security.capability", follow_symlinks=False)
+            except (OSError, AttributeError):
+                continue
+            if kguard.fcap_setid(raw):
+                out.append(e.path)
+    return sorted(out)
+
+
+def packaged_fcaps(now: float | None = None, scan=FCAP_SCAN) -> list[str]:
+    """Tercera ronda (punto 10, O7): las capacidades de fichero (cap_setuid/cap_setgid) de un fichero que instaló un
+    paquete y que es el que instaló (su resumen cuadra con el del paquete): cuentan como aprendidas, en privwatch y en
+    la exención del núcleo, aunque se instalaran después del sellado (un ipa-client-install posterior). Se rehace cuando
+    cambia la base de paquetes, y cada 6 h."""
+    from arx.modules import provenance
+    now = time.monotonic() if now is None else now
+    sig = pkgdb_signature()
+    hit = _state.get("pkg_fcaps")
+    if hit and hit[0] == sig and now - hit[1] < FCAP_RESCAN_S:
+        return hit[2]
+    out = []
+    for path in _walk_caps(scan):
+        try:
+            pkg = provenance.package_of(path)
+            if pkg and provenance.intact(path, pkg) is True:
+                out.append(path)
+        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, no cuenta
+            continue
+    _state["pkg_fcaps"] = (sig, now, out)
+    return out
 
 
 # ── S5: quién cambia un loginuid ─────────────────────────────────────────────

@@ -10,6 +10,7 @@ import tempfile
 
 os.environ["ARX_LANG"] = "es"
 _TMP = tempfile.mkdtemp(prefix="arx-cobk-")
+__import__("atexit").register(__import__("shutil").rmtree, _TMP, True)   # nada se queda en el disco
 os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
 os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
 
@@ -838,6 +839,61 @@ class KernelPrograms(unittest.TestCase):
         self.assertEqual((ev["hook"], ev["denied"], ev.get("fcap"), ev["class"]), ("setuid", False, True, "service"))
         self.assertFalse(kguard.should_stop(ev))
         self.assertEqual(kguard.findings([{**ev, "action": "kcover", "exe": "/usr/libexec/sssd/selinux_child"}]), [])
+
+    def test_file_capabilities_of_a_verified_package_count_as_learned(self):
+        """Punto 10 (O7): el selinux_child de SSSD vive en /usr/libexec/sssd (la base no baja ahí) o se instala después
+        del sellado: si su paquete lo instaló y su resumen cuadra, cuenta como aprendido; se rehace al cambiar la base
+        de paquetes."""
+        from arx.modules import provenance
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "libexec", "sssd"))
+        child = os.path.join(d, "libexec", "sssd", "selinux_child")
+        planted = os.path.join(d, "libexec", "sssd", "planted")
+        plain = os.path.join(d, "libexec", "sssd", "ldap_child")
+        for f in (child, planted, plain):
+            open(f, "w").close()
+        v2 = struct.pack("<IIIII", 0x02000001, 1 << kguard.CAP_SETUID | 1 << kguard.CAP_SETGID, 0, 0, 0)
+        dac = struct.pack("<IIIII", 0x02000001, 1 << 2, 0, 0, 0)
+        caps = {child: v2, planted: v2, plain: dac}
+        kcover._state.pop("pkg_fcaps", None)
+        self.addCleanup(kcover._state.pop, "pkg_fcaps", None)
+        with mock.patch.object(kcover.os, "getxattr", lambda p, n, follow_symlinks=True: caps[p], create=True), \
+                mock.patch.object(provenance, "package_of", lambda p: "sssd-ipa" if p != planted else None), \
+                mock.patch.object(provenance, "intact", lambda p, pkg: True), \
+                mock.patch.object(kcover, "pkgdb_signature", lambda files=None: ("s1",)):
+            got = kcover.packaged_fcaps(0.0, scan=((os.path.join(d, "libexec"), 2),))
+            self.assertEqual(got, [child])
+            caps[child] = dac                                              # en caché mientras no cambie la base
+            self.assertEqual(kcover.packaged_fcaps(1.0, scan=((os.path.join(d, "libexec"), 2),)), [child])
+        with mock.patch.object(kcover.os, "getxattr", lambda p, n, follow_symlinks=True: caps[p], create=True), \
+                mock.patch.object(provenance, "package_of", lambda p: "sssd-ipa"), \
+                mock.patch.object(provenance, "intact", lambda p, pkg: True), \
+                mock.patch.object(kcover, "pkgdb_signature", lambda files=None: ("s2",)):
+            self.assertEqual(kcover.packaged_fcaps(2.0, scan=((os.path.join(d, "libexec"), 2),)), [planted])
+
+    def test_the_gate_keeps_the_fcap_paths_for_minute_zero(self):
+        from arx import config
+        from arx.modules import selfprotect
+
+        class Maps:
+            def __init__(self):
+                self.fcaps = None
+
+            def set_sessions(self, ids):
+                pass
+
+            def set_marked(self, tgids):
+                pass
+
+            def set_fcaps(self, keys):
+                self.fcaps = keys
+        k = selfprotect.Keeper({})
+        k.maps = Maps()
+        k.set_kernel_state([], [], ["/usr/libexec/sssd/selinux_child"])
+        saved = config.read_json(config.state_dir() / selfprotect.FCAPS_STATE, {})
+        self.assertEqual(saved["paths"], ["/usr/libexec/sssd/selinux_child"])
+        self.assertEqual(k.fcap_paths, ["/usr/libexec/sssd/selinux_child"])
 
     def test_the_gate_checks_the_capability_itself(self):
         v2 = struct.pack("<IIIII", 0x02000001, 1 << kguard.CAP_SETUID | 1 << kguard.CAP_SETGID, 0, 0, 0)
