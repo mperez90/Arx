@@ -273,6 +273,9 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "profile_doc": (0, tr("log and alert"), True, tr("the model compared what it did with its documentation")),
     "log_injection": (0, tr("log and alert: nothing in those lines is acted upon"), True,
                       tr("fake log lines are an attempt to steer the defense: you decide")),
+    # 0.1.2 · lim-red (L2-3): alguien que no es el servidor web escribió en su registro de acceso
+    "web_log_forged": (0, tr("log and alert: nothing in those lines is acted upon"), True,
+                       tr("fake log lines are an attempt to steer the defense: you decide")),
     "firewall_reset": (0, tr("log and alert: active containment was already put back"), True,
                        tr("it may be a legitimate reboot: your call")),
     "protected_modified": (0, tr("log and alert: it stays protected"), True,

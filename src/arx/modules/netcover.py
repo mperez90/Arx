@@ -199,6 +199,12 @@ def _listen(sock: socket.socket) -> None:
                 flowwatch.sample()
             except Exception:  # noqa: BLE001
                 pass
+        try:   # 0.1.2 · lim-red (L2-3): los avisos del registro web, cada segundo (quien escribió aún vive)
+            from arx.modules import weblog
+            if weblog._state["fd"] >= 0:
+                weblog.drain()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             data = sock.recv(1 << 16)
         except socket.timeout:
@@ -335,6 +341,8 @@ def start(wake=None) -> str:
     threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()
     from arx.modules import webrce
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)
+    from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): quién escribe de verdad el registro de acceso
+    _quiet(weblog.start, False)
     parts = [name for name, on in (("IMDS", got["imds"]), ("DNS", got["dns"]), (tr("beacons"), got["beacon"]),
                                    (tr("web writes"), web)) if on]
     return tr("on ({parts})", parts=", ".join(parts)) if parts else tr("not available here")
@@ -642,6 +650,8 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
         _quiet(lambda key=key, items=items: _learn(key, items), None)
     # H10 · la web
     out += _quiet(lambda: webrce.sweep(learning, sets, now), [])
+    from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): alguien que no es el servidor escribió en su registro
+    out += _quiet(lambda: weblog.findings(now), [])
     return out
 
 

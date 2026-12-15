@@ -8029,4 +8029,12 @@ ES = {
         "habla con {n} destinos además de su servidor SSH (reenvía)",
     "an SSH client (by its protocol on the wire) that tunnels: {what}":
         "un cliente SSH (por su protocolo en el cable) que hace de túnel: {what}",
+    "a short-lived process (pid {pid}) wrote into the web server's access log {path} and exited before it could be identified":
+        "un proceso efímero (pid {pid}) escribió en el registro de acceso del servidor web {path} y salió antes de poder identificarlo",
+    "only the web server writes its access log; nothing from that part of the log is acted upon":
+        "solo el servidor web escribe su registro de acceso; nada de ese tramo del registro se usa para actuar",
+    "{exe} (pid {pid}, account {user}) wrote into the web server's access log {path}":
+        "{exe} (pid {pid}, cuenta {user}) escribió en el registro de acceso del servidor web {path}",
+    "only the web server writes its access log; someone else writing in it is making up lines (to get a visitor blocked or to hide its own requests). Nothing from that part of the log is acted upon":
+        "solo el servidor web escribe su registro de acceso; que otro escriba en él es inventar líneas (para que se bloquee a un visitante o para esconder sus propias peticiones). Nada de ese tramo del registro se usa para actuar",
 }

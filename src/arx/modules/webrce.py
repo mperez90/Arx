@@ -515,12 +515,32 @@ def block_reason(ip: str, log: str | None, status: int | None = 200, share: floa
         return "cdn"
     if trusted_proxy(ip):
         return "proxy"
+    # 0.1.2 · lim-red (L2-3): quién escribió de verdad el tramo del registro, según el núcleo (fanotify). Si escribió
+    # alguien que no es root ni el servidor web, ninguna línea de ese tramo bloquea a nadie
+    from arx.modules import weblog
+    if weblog.trusted(log) is False:
+        return "another process wrote into the log"
     # ronda 3 (S-N2): con el log escribible por la cuenta web (nginx en Debian, Ubuntu y RHEL tras logrotate) ya no se
     # renuncia a bloquear: se exige más al núcleo (conexiones TCP establecidas de esa IP a la web)
-    need = SEEN_WEB_LOG if log_writable_by_web(log) else SEEN_TRUSTED_LOG
+    need = SEEN_WEB_LOG if forgeable_log(log) else SEEN_TRUSTED_LOG
     if not (saw(ip) if saw else kernel_saw(ip, need)):
         return "not seen by the kernel"
     return None
+
+
+def forgeable_log(path: str | None) -> bool:
+    """0.1.2 · lim-red (L2-3): ¿puede una línea de este registro estar inventada por alguien que no es el servidor web?
+    No, si el núcleo vigila quién lo escribe y en este tramo solo escribieron root o el servidor (weblog), salvo que el
+    servidor ejecute código en su propio proceso (mod_php, lua, njs: imposible de separar; se trata como escribible).
+    Sin esa vigilancia, lo de antes: si la cuenta web puede escribirlo. Con True, un bloqueo que sale de él es de 60 min
+    fijos, sin reincidencia, sin red y nunca contra un origen de inicio de sesión conocido."""
+    from arx.modules import weblog
+    if weblog.inprocess():
+        return True
+    t = weblog.trusted(path)
+    if t is True:
+        return False
+    return t is False or log_writable_by_web(path)
 
 
 def proxy_like(ip: str) -> bool:
@@ -635,7 +655,7 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
             "target": {"path": h["path"], "root": h["root"], "url": h["url"], "user": h.get("user"),
                        "status": h.get("status"),
                        **({"ip": h["ip"]} if not internal else {"via": h["ip"], "not_blocked": why_not}),
-                       **({"web_log": True} if not internal and log_writable_by_web(h.get("log")) else {})},
+                       **({"web_log": True} if not internal and forgeable_log(h.get("log")) else {})},
             **({} if risky else {"set": "webshell_invoked", "item": h["path"]}),   # un plugin tuyo: arx accept
             "fp_key": f"webshell_invoked|{h['path']}"})
     # ráfagas de 404 y patrones de ataque, por IP

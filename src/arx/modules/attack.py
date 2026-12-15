@@ -106,6 +106,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "credential_guessed": ("T1110", "T1078"),
     "outbound_sweep": ("T1046", "T1021"),
     "log_injection": ("T1685",),
+    "web_log_forged": ("T1685",),   # 0.1.2 · lim-red (L2-3): líneas inventadas en el registro de acceso web
     "service_login_new": ("T1078",),
     "local_auth_failure": ("T1110",),
     "login_known": ("T1078",),

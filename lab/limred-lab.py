@@ -389,8 +389,60 @@ def part_sshwire() -> None:
         sh("nft delete table inet arx")
 
 
+# ── L2-3: el núcleo dice quién escribió el registro de acceso (nginx de verdad + un «webshell» como su cuenta) ──
+def part_weblog() -> None:
+    from arx.modules import weblog
+    print("── weblog (L2-3)")
+    log = "/var/log/nginx/access.log"
+    if not shutil.which("nginx"):
+        ko("weblog: sin nginx en esta máquina")
+        return
+    user = "nginx" if sh("id -u nginx").returncode == 0 else "www-data"
+    was_active = sh("systemctl is-active --quiet nginx").returncode == 0
+    sh("systemctl start nginx", True)
+    sh(f"touch {log}; chown {user} {log}")   # como en Debian: el registro es de la cuenta web
+    try:
+        check("el grupo fanotify arranca", weblog.start())
+        check("el registro queda vigilado", weblog.watch([log]) == 1 and weblog.watched(log))
+        weblog.drain()
+        weblog.note_read(log)
+        time.sleep(0.4)
+        sh("curl -s -o /dev/null http://127.0.0.1/ || true")
+        time.sleep(0.5)
+        weblog.note_read(log)
+        check("lo que escribe el propio nginx es de fiar", weblog.trusted(log) is True, str(weblog._foreign))
+        r = sh(f"systemd-run --quiet --wait --collect --uid={user} --unit=lr-webshell "
+               f"/bin/sh -c 'echo \"203.0.114.9 - - [15/Dec/2026:00:00:00 +0000] \\\"POST /wp-login.php HTTP/1.1\\\" "
+               f"401 0\" >> {log}'")
+        time.sleep(0.4)
+        weblog.note_read(log)
+        check("una línea añadida por otro proceso de la cuenta web deja el tramo sin confianza",
+              weblog.trusted(log) is False, r.stderr)
+        f = weblog.findings()
+        check("un escritor efímero (echo >>) que ya salió: web_log_forged medio, sin cuenta",
+              bool(f) and f[0]["kind"] == "web_log_forged" and f[0]["sev"] == "med", str(f))
+        # un webshell de verdad escribe desde su proceso (el worker de php-fpm vive): se le atribuye
+        weblog.note_read(log)
+        p = subprocess.Popen(["systemd-run", "--quiet", "--wait", "--collect", f"--uid={user}", "--unit=lr-webshell2",
+                              sys.executable, "-c",
+                              f"import time\nf=open({log!r},'a');f.write('203.0.114.9 - - [x] \"GET / HTTP/1.1\" 401 0\\n')"
+                              "\nf.flush();time.sleep(3)"])
+        time.sleep(1.0)
+        weblog.drain()
+        weblog.note_read(log)
+        check("el tramo de un escritor vivo tampoco es de fiar", weblog.trusted(log) is False)
+        f = weblog.findings()
+        check("y da web_log_forged alto con su programa y su cuenta",
+              bool(f) and f[0]["sev"] == "high" and f[0]["target"]["user"] == user, str(f))
+        p.wait(timeout=10)
+    finally:
+        sh("systemctl stop lr-webshell lr-webshell2 2>/dev/null")
+        if not was_active:
+            sh("systemctl stop nginx")
+
+
 PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows,
-             "sshwire": part_sshwire}
+             "sshwire": part_sshwire, "weblog": part_weblog}
 
 
 def main() -> int:
