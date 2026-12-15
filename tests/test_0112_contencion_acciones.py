@@ -37,10 +37,23 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
 from arx.i18n import tr  # noqa: E402
-from arx.modules import (baseline, containers, gate, integrity, intrusion, procsig, response,  # noqa: E402
+from arx.modules import (baseline, containers, gate, integrity, intrusion, procid, procsig, response,  # noqa: E402
                          safepath, service)
 
 LINUX = sys.platform.startswith("linux")
+_REAL_TRUSTED = procid.trusted_file
+
+
+def _system_binary_is_trusted(path):
+    """Fusión con contención-identidad: shared_exe es procid.shared, que pide que el binario lo pusiera root donde solo
+    root escribe (procid.trusted_file). Los binarios del sistema de estas pruebas (/usr/bin/bash, sshd-session…) no
+    tienen por qué existir en la máquina que las corre: se dan por puestos por root; lo demás, como de verdad."""
+    path = str(path)
+    if path.startswith(procid.SYSTEM_DIRS) and not path.endswith(" (deleted)"):
+        return os.stat("/")
+    return _REAL_TRUSTED(path)
+
+
 # como root, los ficheros «de la cuenta» de las pruebas son de nobody (los de root se apartan, no solo se neutralizan)
 ACCOUNT = 65534 if hasattr(os, "geteuid") and os.geteuid() == 0 else None
 
@@ -628,7 +641,10 @@ class ConcreteProcesses(Isolated):
         for obj, name, value in ((response, "_is_linux_root", lambda: True),
                                  (response, "_can_confine", lambda: False),
                                  (response, "_can_freeze", lambda: False),
-                                 (response, "_signal", lambda pid, sig, **k: self.sent.append((pid, sig, k)) or True)):
+                                 (response, "_signal", lambda pid, sig, **k: self.sent.append((pid, sig, k)) or True),
+                                 # fusión con contención-identidad: shared_exe es procid.shared (lo puso root donde solo
+                                 # root escribe); aquí los binarios del sistema de la prueba no existen en el disco
+                                 (procid, "trusted_file", _system_binary_is_trusted)):
             p = mock.patch.object(obj, name, value, create=True)
             p.start()
             self.addCleanup(p.stop)
@@ -644,7 +660,9 @@ class ConcreteProcesses(Isolated):
             with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [4194407, 4194408]):
                 status, revert = response._execute_tier1(self.exe(exe))
             self.assertIsNone(revert, exe)
-            self.assertIn("programa compartido", status)
+            # fusión con contención-identidad: sshd-session del sistema es ya un demonio protegido por su identidad
+            # («proceso crítico»); bash y python3.12, programas compartidos. Ninguno se suspende por su nombre
+            self.assertRegex(status, "programa compartido|proceso crítico", exe)
         self.assertEqual(self.sent, [])
 
     def test_arx_itself_is_never_among_them(self):

@@ -7113,6 +7113,79 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · contención-identidad
+    "addresses named in the files it left, not cut (the kernel never saw it connect to them; for your review): {list}":
+        "direcciones que nombran los ficheros que dejó, sin cortar (el kernel nunca la vio conectarse a ellas; para que las revises): {list}",
+    "a destination Arx itself needs ({what}: {host})":
+        "un destino que el propio Arx necesita ({what}: {host})",
+    "an address of this host": "una dirección de este servidor",
+    "a default gateway of this host": "una pasarela por defecto de este servidor",
+    "a DNS resolver of this host": "un resolutor DNS de este servidor",
+    "alert webhook": "webhook de avisos",
+    "AI provider": "proveedor de IA",
+    "external witness": "testigo externo",
+    "Arx network": "red de Arx",
+    "license": "licencia",
+    "event export": "exportación de eventos",
+    "package mirror": "espejo de paquetes",
+    "untouchable IP: {why}": "IP intocable: {why}",
+    "an address of this host, of the operator or one Arx itself needs is in it":
+        "contiene una dirección de este servidor, del operador o una que el propio Arx necesita",
+    "not an IP address": "no es una dirección IP",
+    "the channel to {ip}:{port} is not cut: {why}": "el canal hacia {ip}:{port} no se corta: {why}",
+    "IP {ip}: new connections from it dropped in nftables for {n} min (a scan is made of SYNs anyone can forge: replies to this server's own traffic and connections already open are never cut)":
+        "IP {ip}: sus conexiones nuevas se descartan en nftables durante {n} min (un escaneo son SYN que cualquiera puede falsificar: las respuestas al tráfico de este servidor y las conexiones ya abiertas nunca se cortan)",
+    "the peer is untouchable: {why}": "el otro extremo es intocable: {why}",
+    "another account or a system service also has a connection to it now: cutting it would cut it for them too":
+        "otra cuenta o un servicio del sistema también tiene ahora una conexión con él: cortarlo se lo cortaría también",
+    "another account or a system service talked to it recently: cutting it would cut it for them too":
+        "otra cuenta o un servicio del sistema habló con él hace poco: cortarlo se lo cortaría también",
+    "the scan set could not be prepared in nftables: {ip} is not blocked (a scan is only SYNs, and anyone can forge them with another's address)":
+        "no se pudo preparar el set de escaneos en nftables: {ip} no se bloquea (un escaneo son solo SYN, y cualquiera los falsifica con la dirección de otro)",
+    "someone this server knows logged in from that IP: a vaccine never blocks it":
+        "alguien que este servidor conoce entró desde esa IP: una vacuna nunca la bloquea",
+    "an address this host trusts (its own networks, sessions or learned logins): a vaccine never blocks it":
+        "una dirección de confianza para este servidor (sus redes, sesiones o accesos aprendidos): una vacuna nunca la bloquea",
+    # 0.1.2 · contención-identidad (revisión)
+    "log and alert: it stays protected": "registrar y avisar: sigue protegido",
+    "a protected daemon whose binary differs from its package: you decide":
+        "un demonio protegido cuyo binario no es el de su paquete: decides tú",
+    "{name} runs a binary that differs from its package ({path}): it stays protected so you are never locked out; check it":
+        "{name} corre un binario distinto del de su paquete ({path}): sigue protegido para no dejarte nunca fuera; revísalo",
+    "a patched build or a trojan: only a person can tell (debsums / rpm -V)":
+        "una compilación con parches o un troyano: solo una persona puede saberlo (debsums / rpm -V)",
+    "an address this host trusts (its own networks, sessions or learned logins), and a scan can be forged: alert only":
+        "una dirección de confianza para este servidor (sus redes, sesiones o accesos aprendidos), y un escaneo se puede falsificar: solo se avisa",
+    "that address completed connections with this server before these SYN packets, and a scan can be forged: alert only":
+        "esa dirección completó conexiones con este servidor antes de estos SYN, y un escaneo se puede falsificar: solo se avisa",
+    "lifted: it is a destination Arx itself needs (or this host's own address)":
+        "levantado: es un destino que el propio Arx necesita (o una dirección de este servidor)",
+    "Arx could not renew this block in the firewall {n} times in a row: if it is not fixed before {until} UTC, the kernel will drop it":
+        "Arx no pudo renovar este bloqueo en el cortafuegos {n} veces seguidas: si no se arregla antes del {until} UTC, el kernel lo quitará",
+    "no block that would outlive Arx": "ningún bloqueo que sobreviva a Arx",
+    "{n} ufw block(s) with no time limit: they stay even if Arx stops ({ips})":
+        "{n} bloqueo(s) de ufw sin plazo: se quedan aunque Arx se pare ({ips})",
+    "decide on them:  sudo arx blocks  (or install nftables: there they expire 7 days after Arx stops)":
+        "decide sobre ellos:  sudo arx blocks  (o instala nftables: allí caducan 7 días después de que Arx se pare)",
+    # 0.1.2 · contención-identidad (verificación)
+    "something unusual in a protected root daemon: you decide": "algo raro en un demonio de root protegido: decides tú",
+    "{name} runs code that is not backed by a file (a JIT, an executable stack): it stays protected; if you do not expect it, look at it":
+        "{name} ejecuta código que no viene de ningún fichero (un JIT, una pila ejecutable): sigue protegido; si no lo esperas, míralo",
+    "{name} loads a library from a directory its group can write: it stays protected; check that agent":
+        "{name} carga una biblioteca de un directorio que su grupo puede escribir: sigue protegido; revisa ese agente",
+    "{name} is being traced by root (strace, gdb): it stays protected":
+        "{name} está siendo depurado por root (strace, gdb): sigue protegido",
+    "a root process that only root can change: accepted, so you are never locked out":
+        "un proceso de root que solo root puede cambiar: se acepta, para no dejarte nunca fuera",
+    "destinations it already used before the first signal, or that no process of the attacker holds, not cut (for your review): {list}":
+        "destinos que ya usaba antes de la primera señal, o que no tiene ningún proceso del atacante, sin cortar (para que los revises): {list}",
+    "block lifted: {ip} is also {why}": "bloqueo levantado: {ip} es también {why}",
+    "kept, decide yourself: the blocked address {ip} is also {why} (a shared address: anycast, a CDN)":
+        "se mantiene, decide tú: la dirección bloqueada {ip} es también {why} (una dirección compartida: anycast, un CDN)",
+    "load balancer or proxy networks: a scan from them is only reported (comma-separated CIDRs)":
+        "redes de balanceadores o proxies: un escaneo que llega de ellas solo se avisa (CIDR separados por comas)",
+    "a load balancer or proxy network you configured (load_balancers), and a scan can be forged: alert only":
+        "una red de balanceadores o proxies que configuraste (load_balancers), y un escaneo se puede falsificar: solo se avisa",
     # 0.1.2 · ia
     'local_url must not carry credentials':
         'local_url no puede llevar credenciales',

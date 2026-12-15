@@ -35,13 +35,21 @@ class Isolated(unittest.TestCase):
             os.environ[k] = os.path.join(self.tmp, sub)
             self.addCleanup(lambda k=k, old=old: os.environ.__setitem__(k, old) if old is not None
                             else os.environ.pop(k, None))
-        self.calls = []
+        self.calls, self.scripts = [], []
+        self.present = False   # ¿el elemento que se pregunta con `nft get` ya está en el kernel?
 
         class R:
             returncode, stderr, stdout = 0, "", ""
 
+        class Absent(R):
+            returncode = 1
+
         def fake_run(argv, **kw):
             self.calls.append(list(argv))
+            if list(argv[:2]) == ["nft", "-f"]:
+                self.scripts.append(kw.get("input") or "")
+            if list(argv[:3]) == ["nft", "get", "element"] and not self.present:
+                return Absent()
             return R()
         self.patch(response.subprocess, "run", fake_run)
         self.patch(response, "_is_linux_root", lambda: True)
@@ -162,6 +170,7 @@ class UpgradeFromRc6(Isolated):
 
     def test_the_c2_cut_for_seven_days_becomes_indefinite_waiting_for_you(self):
         now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+        self.present = True
         response._save_blocks([
             {"fp": "a", "kind": "c2_contact", "detail": "C2 de la intrusión en test: 195.24.237.240:80",
              "revert": {"tool": "nft_c2", "ip": "195.24.237.240", "port": 80},
@@ -170,9 +179,13 @@ class UpgradeFromRc6(Isolated):
         self.assertEqual(out["c2"], 1)
         b = response._load_blocks()[0]
         self.assertEqual((b["decision"], b["expires_at"], b["group"]), ("pending", None, "intrusion:test"))
-        adds = self.nft_adds()
-        self.assertEqual(adds[-1], "nft add element inet arx c2_out4 { 195.24.237.240 . 80 }")   # sin plazo
-        self.assertTrue(any(c[:3] == ["nft", "delete", "element"] for c in self.calls))
+        self.assertIsNotNone(b.get("native_until"))
+        # 0.1.2, 03-H5: el elemento de 7 días (ya en el kernel) pasa al plazo largo que Arx renueva, en UNA
+        # transacción (añadir, quitar, volver a poner): sin plazo para Arx, nunca sin timeout en el kernel
+        self.assertEqual(self.scripts[-1], "add element inet arx c2_out4 { 195.24.237.240 . 80 }\n"
+                                           "delete element inet arx c2_out4 { 195.24.237.240 . 80 }\n"
+                                           f"add element inet arx c2_out4 {{ 195.24.237.240 . 80 timeout "
+                                           f"{response.LONG_NATIVE_MIN}m }}\n")
         self.assertEqual(response.upgrade_blocks(now), {"c2": 0, "origins": 0, "pending": 0})   # una vez
 
     def test_the_origin_of_a_still_locked_account_too(self):
@@ -445,11 +458,14 @@ class ReviewFixes(Isolated):
         self.assertEqual(response.active_blocks(), [])   # `arx unblock` no los levanta: van por `arx blocks`
 
     def test_an_existing_element_is_replaced_so_its_timeout_changes(self):
-        r = response._nft_put("block_ipv4", "203.0.113.9", None)   # fake: `nft get` dice que ya estaba
+        self.present = True                                       # fake: `nft get` dice que ya estaba
+        r = response._nft_put("block_ipv4", "203.0.113.9", None)
         self.assertEqual(r.returncode, 0)
         verbs = [c[1] for c in self.calls]
-        self.assertEqual(verbs, ["get", "delete", "add"])
-        self.assertEqual(self.calls[-1][-1], "{ 203.0.113.9 }")   # sin plazo
+        # 0.1.2: en una sola transacción, sin el instante en que el elemento no estaba
+        self.assertEqual(verbs, ["get", "-f"])
+        self.assertTrue(self.scripts[-1].endswith(
+            f"add element inet arx block_ipv4 {{ 203.0.113.9 timeout {response.LONG_NATIVE_MIN}m }}\n"))
 
     def test_a_block_is_never_shortened(self):
         response._save_blocks([{"fp": "o", "origin_of": "test", "decision": "pending", "expires_at": None,

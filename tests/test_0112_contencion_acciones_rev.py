@@ -36,9 +36,21 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
 from arx.i18n import tr  # noqa: E402
-from arx.modules import baseline, integrity, response, safepath  # noqa: E402
+from arx.modules import baseline, integrity, procid, response, safepath  # noqa: E402
 
 LINUX = sys.platform.startswith("linux")
+_REAL_TRUSTED = procid.trusted_file
+
+
+def _system_binary_is_trusted(path):
+    """Fusión con contención-identidad: shared_exe es procid.shared, que pide que el binario lo pusiera root donde solo
+    root escribe (procid.trusted_file). Los binarios del sistema de estas pruebas (/usr/bin/bash, sshd-session…) no
+    tienen por qué existir en la máquina que las corre: se dan por puestos por root; lo demás, como de verdad."""
+    path = str(path)
+    if path.startswith(procid.SYSTEM_DIRS) and not path.endswith(" (deleted)"):
+        return os.stat("/")
+    return _REAL_TRUSTED(path)
+
 # como root, los ficheros «de la cuenta» de las pruebas son de nobody (los de root se apartan, no solo se neutralizan)
 ACCOUNT = 65534 if hasattr(os, "geteuid") and os.geteuid() == 0 else None
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
@@ -212,7 +224,9 @@ class SharedOnlyInSystemDirs(Isolated):
                                  (response, "_can_freeze", lambda: False),
                                  (response, "_signal", lambda pid, sig, **k: self.sent.append((pid, sig)) or True),
                                  (response, "_pids_for_exe", lambda e, births=None: [4194405]),
-                                 (response, "quarantine_file", lambda *a, **k: None)):
+                                 (response, "quarantine_file", lambda *a, **k: None),
+                                 # fusión con contención-identidad: shared_exe es procid.shared (dueño root)
+                                 (procid, "trusted_file", _system_binary_is_trusted)):
             p = mock.patch.object(obj, name, value, create=True)
             p.start()
             self.addCleanup(p.stop)
@@ -353,7 +367,9 @@ class InTheProcessRoot(Isolated):
         got = safepath.open_in_root(r, "/tmp/x/marca")
         self.assertIsNotNone(got)
         os.close(got[0])
-        self.assertEqual(safepath.read_fd(safepath.open_in_root(r, "/tmp/x/marca")[0], 100), b"CONTENEDOR\n")
+        fd = safepath.open_in_root(r, "/tmp/x/marca")[0]
+        self.addCleanup(os.close, fd)   # sin cerrarlo, otra prueba veía este descriptor (ya borrado) por su número
+        self.assertEqual(safepath.read_fd(fd, 100), b"CONTENEDOR\n")
         with mock.patch.dict(os.environ, {"ARX_OPENAT2": "0"}), \
                 mock.patch.dict(safepath._openat2, {"call": None, "why": None}):
             self.assertIsNone(safepath.open_in_root(r, "/tmp/x/marca"))   # sin openat2, ningún enlace

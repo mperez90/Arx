@@ -51,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import procsig, recon
+from arx.modules import admins, procid, procsig, recon, selfnet
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
@@ -63,6 +63,14 @@ DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctri
 # está a punto de irse por las dos vías (también los que puso una versión anterior, con los dos plazos iguales).
 NATIVE_MARGIN_MIN = 1
 KERNEL_GRACE_S = 120
+# Revisión 0.1.2, 03-H5: lo que Arx deja «sin plazo» (el C2 y el origen de una intrusión, el canal de una reverse shell,
+# lo que alguien mantiene o hace permanente) ya no va al kernel sin timeout: si Arx deja de correr (lo desinstalan, lo
+# paran, se rompe), un elemento sin plazo se quedaba para siempre sin nadie que lo recordara. Va con un plazo nativo
+# largo que Arx renueva mientras siga vigente la decisión, cambiándolo en UNA transacción de nftables (añadir, quitar y
+# volver a añadir con el plazo nuevo: el elemento nunca falta; nftables no cambia el plazo de un elemento que ya está
+# hasta Linux 6.12). Para Arx sigue sin plazo: lo levanta una persona.
+LONG_NATIVE_MIN = 7 * 24 * 60
+RENEW_AFTER_MIN = 24 * 60      # se renueva cuando ha pasado un día: siempre quedan ≥ 6 días por delante
 # B105 (señuelo HTV-FS01, 2026-12-13): tres atacantes probaban 2-3 contraseñas por conexión cada 45-90 min durante un
 # día entero y nunca llegaron a 6 fallos en 10 min. A quien ataca despacio, un bloqueo de 60 min no le hace nada: vuelve
 # a los 88 y ni lo nota. El primer bloqueo de un origen lento dura SLOW_TTL_MIN; después, la escalera de reincidencia.
@@ -267,6 +275,10 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                       tr("fake log lines are an attempt to steer the defense: you decide")),
     "firewall_reset": (0, tr("log and alert: active containment was already put back"), True,
                        tr("it may be a legitimate reboot: your call")),
+    "protected_modified": (0, tr("log and alert: it stays protected"), True,
+                           tr("a protected daemon whose binary differs from its package: you decide")),
+    "protected_unusual": (0, tr("log and alert: it stays protected"), True,
+                          tr("something unusual in a protected root daemon: you decide")),
     "block_decisions": (0, tr("remind you: they stay blocked until you decide"), True,
                         tr("an attacker's server cut for a week would be back after it: you decide when it ends")),
 }
@@ -309,14 +321,89 @@ _PLAN.update({
 })
 BRAKE_CLASS.update({"container_escape": "proc", "webshell_invoked": "svc"})
 
-# Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego).
-_PROTECTED_EXES = {"sshd", "systemd", "init", "dbus-daemon", "journald", "systemd-journald",
-                   "auditd", "falco", "osqueryd", "python3", "arx"}
+# Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego). Revisión 0.1.2, 03-H1:
+# estos NOMBRES solo dicen qué se protegería; que un proceso lo sea lo dice su identidad (procid.protected: el PID 1, o
+# un binario del sistema, de root, intacto según su paquete y que es el mismo fichero que corre). `cp cifrador
+# /tmp/.x/sshd` ya no queda intocable por llamarse así.
+_PROTECTED_EXES = set(procid.DAEMON_NAMES) | {"python3"}
 
 # W3 (0.1.0): para las reverse shells, «python3» no protege por su nombre: Arx ya reconoce las escritas en Python, y
 # un atacante que llamara python3 a su shell remota no puede quedar intocable. Al propio Arx se le reconoce por su pid
 # y por el cgroup de su servicio, no por el intérprete.
-_PROTECTED_DAEMONS = _PROTECTED_EXES - {"python3"}
+_PROTECTED_DAEMONS = set(procid.DAEMON_NAMES)
+
+
+try:
+    _OWN_EXE = os.path.realpath(sys.executable)   # el intérprete de Arx, resuelto una vez: lo que da /proc/<pid>/exe
+except (OSError, ValueError):
+    _OWN_EXE = sys.executable
+
+
+def protected_daemon(exe, pid=None) -> str | None:
+    """El nombre del demonio protegido si este proceso (o este ejecutable) lo es DE VERDAD; None si no (03-H1)."""
+    try:
+        return procid.protected(str(exe or "") or None, pid)
+    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se protege por un nombre
+        return None
+
+
+def protected_target(exe: str, given: list[int] | None, pids=()) -> str | None:
+    """Fusión de contención-identidad con contención-acciones: si la acción va sobre los procesos CONCRETOS del hallazgo
+    (`given`, de _given_pids), cada uno se juzga por su identidad (protected_daemon), nunca el programa entero: con
+    protected_program volvería S4 (un proceso de Python suelto quedaría protegido por ser un intérprete). Solo cuando no
+    trae procesos y se actuaría sobre todos los de ese ejecutable (_pids_for_exe), protected_program."""
+    if given is not None:
+        return next((b for p in given if (b := protected_daemon(exe, p))), None)
+    return protected_program(exe, pids)
+
+
+def protected_program(exe, pids=()) -> str | None:
+    """Lo mismo para las acciones sobre un programa ENTERO (suspender o terminar todos sus procesos): también el
+    intérprete del sistema (python3, python3.12…), el de Arx y el de media distribución, y el propio ejecutable de Arx.
+    Lo que se juzga es el PROGRAMA (la ruta: se actuaría sobre todos sus procesos, también los legítimos) y, además, el
+    proceso que trae el hallazgo: basta con uno de los dos (revisión O4)."""
+    exe = str(exe or "")
+    if exe and exe in (sys.executable, _OWN_EXE):
+        return os.path.basename(exe)
+    pid = next((p for p in pids or () if isinstance(p, int) and not isinstance(p, bool) and p > 0), None)
+    try:
+        return (procid.protected(exe or None, None, interpreters=True) if exe else None) or \
+            (procid.protected(exe or None, pid) if pid else None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def protected_notices(now: float | None = None) -> list[dict]:
+    """Revisión O3: un demonio protegido cuyo binario está MODIFICADO respecto a su paquete (un sshd con parches, o un
+    troyano) sigue protegido dentro de su unidad (nunca dejar fuera al operador), y se avisa alto para que lo mire una
+    persona. Un aviso por binario y día mientras se siga viendo."""
+    now = time.time() if now is None else now
+    out = []
+    for key, e in list(procid.MODIFIED_SEEN.items()):
+        if now - float(e.get("seen") or 0) > 24 * 3600:
+            procid.MODIFIED_SEEN.pop(key, None)
+            continue
+        path, what = str(e.get("path") or key), e.get("what") or "modified"
+        if what == "modified":
+            out.append({"kind": "protected_modified", "sev": "high",
+                        "detail": tr("{name} runs a binary that differs from its package ({path}): it stays protected "
+                                     "so you are never locked out; check it", name=e.get("name"), path=printable(path)),
+                        "why": tr("a patched build or a trojan: only a person can tell (debsums / rpm -V)"),
+                        "target": {"path": path, "name": e.get("name")},
+                        "fp_key": f"protected_modified|{path}|{int(now // 86400)}"})
+            continue
+        # revisión S-N3/O-N1: lo raro pero legítimo en un demonio de root se acepta (no deja fuera a nadie) y se cuenta
+        texts = {"anon_exec": tr("{name} runs code that is not backed by a file (a JIT, an executable stack): it stays "
+                                 "protected; if you do not expect it, look at it", name=e.get("name")),
+                 "group_writable": tr("{name} loads a library from a directory its group can write: it stays protected; "
+                                      "check that agent", name=e.get("name")),
+                 "root_tracer": tr("{name} is being traced by root (strace, gdb): it stays protected", name=e.get("name"))}
+        out.append({"kind": "protected_unusual", "sev": "med" if what != "root_tracer" else "low",
+                    "detail": texts.get(what, str(what)),
+                    "why": tr("a root process that only root can change: accepted, so you are never locked out"),
+                    "target": {"path": path, "name": e.get("name"), "what": what},
+                    "fp_key": f"protected_unusual|{path}|{what}|{int(now // 86400)}"})
+    return out
 # Solo las unidades del SISTEMA: sin anclar, `systemd-run --user --unit=arx-minero` (de cualquier usuario, sin root)
 # casaba y su proceso pasaba por el propio Arx (revisión de la fase 1). Relativo al contenedor del propio Arx.
 _OWN_CGROUP_RE = re.compile(r"^(?:system\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
@@ -327,7 +414,7 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
     del atacante) y quarantine_file lo movería; aquí solo se para el proceso, con su identidad comprobada."""
     pid, exe = target.get("pid"), str(target.get("exe") or "")
     base = exe.rsplit("/", 1)[-1]
-    if not isinstance(pid, int) or pid <= 1 or _is_own_process(pid) or base in _PROTECTED_DAEMONS:
+    if not isinstance(pid, int) or pid <= 1 or _is_own_process(pid) or protected_daemon(exe, pid):
         return tr("critical process ({base}): observed only", base=base or "?"), None
     birth = procsig.birth_of(pid)   # con su nacimiento: retenerlo después (03-H10) es a ESE proceso
     _prepare_hold(finding)
@@ -448,8 +535,8 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
                 "why": tr("the address comes from a log line the client can influence")}
     if kind == "ransomware" and not (finding.get("target") or {}).get("stopped"):
         t = finding.get("target") or {}
-        base = str(t.get("exe") or "").rsplit("/", 1)[-1]
-        if base in _PROTECTED_DAEMONS:
+        base = protected_daemon(t.get("exe"), t.get("pid"))
+        if base:
             return {"tier": 0, "action": tr("log and alert: {base} is never frozen automatically (the host would be "
                                             "left deaf or unreachable)", base=base), "reversible": True,
                     "why": str(t.get("attribution") or "")}
@@ -743,10 +830,101 @@ atexit.register(flush_seen)
 
 # ── intocables ───────────────────────────────────────────────────────────────
 def ssh_ports() -> set[int]:
+    """Los puertos de SSH de este host: los de la configuración EFECTIVA de sshd (`sshd -T`, con sus Include; 07-#1) y
+    los que escucha de verdad un sshd del sistema que corre como root (el kernel: una unidad de socket o un `-p` en la
+    línea de órdenes no salen en la configuración). La unión: proteger un puerto de más no deja a nadie fuera."""
     from arx.modules import recon
 
     ports = {int(p) for p in ((recon.collect_ssh() or {}).get("ports") or []) if str(p).isdigit()}
-    return ports or {22}
+    return ports | _sshd_listen_ports() | _ssh_socket_ports() or {22}
+
+
+_LISTEN_RE = re.compile(r"^Listen=(?:\S*:)?(\d{1,5}) \(Stream\)\s*$", re.M)
+_ssh_socket_cache: dict = {"at": None, "v": frozenset()}
+
+
+def _ssh_socket_ports() -> set[int]:
+    """Revisión S9: con ssh.socket (Ubuntu ≥ 22.10) quien escucha es el PID 1 y el puerto lo dice la unidad de socket
+    (`ListenStream=`), que puede no coincidir con sshd_config. Lo que systemd dice que escucha para ssh.socket o
+    sshd.socket."""
+    now = time.monotonic()
+    at = _ssh_socket_cache["at"]
+    if at is not None and 0 <= now - at < SSHD_LISTEN_TTL_S:
+        return set(_ssh_socket_cache["v"])
+    out = recon._run(["systemctl", "show", "-p", "Listen", "ssh.socket", "sshd.socket"]) or ""
+    ports = {int(p) for p in _LISTEN_RE.findall(out) if 0 < int(p) < 65536}
+    _ssh_socket_cache.update(at=now, v=frozenset(ports))
+    return ports
+
+
+_SSHD_LISTENER_RE = re.compile(r'\("(sshd|sshd-session)",pid=(\d+),')
+SSHD_LISTEN_TTL_S = 10.0   # lo piden muchas decisiones seguidas: lo que escucha sshd no cambia de un segundo a otro
+_sshd_listen_cache: dict = {"at": None, "v": frozenset()}
+
+
+def _sshd_listen_ports() -> set[int]:
+    """Puertos TCP en escucha de un proceso sshd que es el del sistema (identidad verificable) y corre como root: un
+    usuario puede lanzar el sshd del sistema en un puerto alto, pero no como root."""
+    now = time.monotonic()
+    at = _sshd_listen_cache["at"]
+    if at is not None and 0 <= now - at < SSHD_LISTEN_TTL_S:
+        return set(_sshd_listen_cache["v"])
+    out = _sshd_listen_ports_now()
+    _sshd_listen_cache.update(at=now, v=frozenset(out))
+    return out
+
+
+def _ppid_of(pid: int) -> int | None:
+    st = procid._status(pid)
+    return st["ppid"] if st else None
+
+
+# Verificación O-O11: en un contenedor (o con runit, s6, supervisord) el sshd principal no es hijo de pid 1 sino de su
+# supervisor. Por el ejecutable que da el kernel (`exec -a` no lo cambia); supervisord es un script de Python.
+SSHD_SUPERVISORS = frozenset({"s6-supervise", "s6-svscan", "runsv", "runsvdir", "runit", "supervise",
+                              "supervise-daemon", "tini", "tini-static", "dumb-init", "catatonit", "docker-init"})
+
+
+def _main_sshd_parent(ppid) -> bool:
+    """¿El padre de un sshd de root que escucha es quien arranca servicios? pid 1, el init de un contenedor (pid 1 de
+    su espacio de pids) o un supervisor conocido de root. Una sesión de sshd (el padre de un `ssh -R`) nunca lo es."""
+    if ppid == 1:
+        return True
+    if not isinstance(ppid, int) or isinstance(ppid, bool) or ppid <= 1 or _proc_uid(ppid) != 0:
+        return False
+    if procid.namespace_init(ppid):
+        return True
+    base = (procid.running_exe(ppid) or "").removesuffix(" (deleted)").rsplit("/", 1)[-1]
+    if base in SSHD_SUPERVISORS:
+        return True
+    argv = _proc_title(ppid).split()
+    return base.startswith("python") and any(a.rsplit("/", 1)[-1] == "supervisord" for a in argv[:3])
+
+
+def _sshd_listen_ports_now() -> set[int]:
+    out: set[int] = set()
+    try:
+        listening = recon.collect_ports()
+    except Exception:  # noqa: BLE001
+        return out
+    for p in listening:
+        if not str(p.get("proto") or "").startswith("tcp"):
+            continue
+        try:
+            port = int(str(p.get("local") or "").rsplit(":", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        for _name, pid in _SSHD_LISTENER_RE.findall(str(p.get("process") or "")):
+            pid = int(pid)
+            # revisión O11: solo el sshd PRINCIPAL (el que arrancó el init o un supervisor), no el X11 ni un `ssh -R`
+            # de una sesión de root
+            # verificación final E: y en el mismo espacio de montaje que el pid 1 (un root de contenedor con el sshd
+            # del host montado no es el sshd principal del host)
+            if _proc_uid(pid) == 0 and procid.same_mount_ns(pid) and _main_sshd_parent(_ppid_of(pid)) \
+                    and procid.protected(None, pid, verify_package=False):
+                out.add(port)
+                break
+    return out
 
 
 def _out_of_bounds(cfg: dict) -> list[str]:
@@ -756,26 +934,79 @@ def _out_of_bounds(cfg: dict) -> list[str]:
     return [t.strip() for t in re.split(r"[,\s]+", raw) if t.strip()]
 
 
+def _sshd_session_conns(ssh: set[int] | None = None) -> list[dict]:
+    """Las conexiones ESTABLECIDAS a un puerto de SSH cuyo dueño es un proceso de sesión de sshd ya autenticada (un
+    `nc host 22` sin autenticar no cuenta: B29) y es el sshd del sistema (03-H1: un programa llamado sshd no basta), con
+    su IP ya normalizada (03-H6) y el uid al que sirve."""
+    ssh = ssh_ports() if ssh is None else ssh
+    out = []
+    for c in recon.connection_owners():
+        pid = c.get("pid")
+        if c.get("state") != "ESTABLISHED" or c.get("local_port") not in ssh or not isinstance(pid, int) \
+                or (c.get("exe") or "").rsplit("/", 1)[-1] not in _SSHD_EXES or not _is_ssh_session(pid):
+            continue
+        ip = selfnet.canon(c.get("remote_ip"))
+        if ip and _verified_sshd_memo(pid, c.get("exe")):
+            out.append({**c, "remote_ip": ip, "uid": _proc_uid(pid)})
+    return out
+
+
+def _verified_sshd_memo(pid: int, exe: str | None) -> bool:
+    """`_verified_sshd` una vez por (pid, arranque) dentro de un barrido (verificación O-N6: leer los maps de cada
+    sesión y de su padre en cada decisión eran cientos de ms en un bastión con 200 sesiones)."""
+    from arx.modules import sweepcache
+    return bool(sweepcache.memo(("verified_sshd", pid, procid.started_at(pid), exe),
+                                lambda: _verified_sshd(pid, exe)))
+
+
+def _verified_sshd(pid: int, exe: str | None = None) -> bool:
+    """¿Es el sshd del sistema (03-H1)? `exe`: el que vio quien listó el socket, por si el proceso ya no se puede leer."""
+    try:
+        return procid.protected(exe, pid, verify_package=False) in ("sshd", "sshd-session")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def ssh_session_peers() -> set[str]:
-    """Las IP de las sesiones SSH ya autenticadas ahora mismo (un `nc host 22` sin autenticar no cuenta: B29). Sin
-    efectos: lo lee también el freno de inundaciones para no frenar nunca a quien administra."""
-    ssh = ssh_ports()
-    return {c["remote_ip"] for c in recon.connection_owners()
-            if c.get("state") == "ESTABLISHED" and c.get("local_port") in ssh
-            and (c.get("exe") or "").rsplit("/", 1)[-1] in _SSHD_EXES
-            and isinstance(c.get("pid"), int) and _is_ssh_session(c["pid"])}
+    """Las IP de las sesiones SSH autenticadas de una cuenta ADMINISTRADORA ahora mismo. Sin efectos: lo lee también el
+    freno de inundaciones para no frenar nunca a quien administra.
+
+    Revisión 0.1.2, 03-H9: antes valía cualquier sesión autenticada. El bot que entra como `backup` con una contraseña
+    débil y mantiene la sesión dos barridos se volvía «operador»: su IP ya no se bloqueaba ni por fuerza bruta ni por
+    escaneo y su /24 quedaba protegida. «Operador» es una sesión cuyo uid es una cuenta que administra (uid 0, grupos
+    de administración o lo que conceda sudoers); las demás no protegen nada."""
+    conns = _sshd_session_conns()
+    if not conns:
+        return set()
+    import pwd
+    out = set()
+    sig = admins.signature()   # una sola firma por llamada (O-N6)
+    for c in conns:
+        uid = c.get("uid")
+        try:
+            name = pwd.getpwuid(uid).pw_name if isinstance(uid, int) else None
+        except KeyError:
+            name = None
+        # revisión O2: por la cuenta de ESA sesión (también de directorio: sssd, FreeIPA, AD), sin esperar a sudo en
+        # esta ruta caliente: lo que aún no se sabe se pregunta en segundo plano y cuenta en la siguiente decisión
+        if uid == 0 or (name and admins.account_is_admin(name, uid, block=False, sig=sig)):
+            out.add(c["remote_ip"])
+    return out
 
 
 def _never_block_ips() -> set[str]:
-    """IPs que JAMÁS reciben un bloqueo automático.
+    """IPs que JAMÁS reciben un bloqueo automático (canónicas: una IPv4 mapeada sale como IPv4).
 
-    · Las propias del host (bloquear tu interfaz es un auto-daño absurdo).
-    · Las del OPERADOR: una sesión SSH AUTENTICADA y PERSISTENTE (vista en ≥2 decisiones).
-      Proteger "cualquiera conectado al 22" sería un interruptor de evasión: bastaba un
+    · Las de `selfnet` (revisión 0.1.2, 03-H2/H14): las propias del host (IPv4 e IPv6), las pasarelas, los resolvers de
+      DNS y los destinos que el propio Arx necesita (Telegram, la IA, los testigos, la red de Arx, los espejos de
+      paquetes): un SYN falsificado o una línea en un script no pueden dejar a Arx sin alertas, sin IA ni sin
+      actualizaciones.
+    · Las del OPERADOR: una sesión SSH AUTENTICADA y PERSISTENTE (vista en ≥2 decisiones) de una cuenta que
+      administra (03-H9). Proteger "cualquiera conectado al 22" sería un interruptor de evasión: bastaba un
       `nc host 22` sin autenticar, que sshd mantiene vivo 2 minutos, para volverse intocable
       y seguir con la fuerza bruta (B29). Solo cuenta el proceso de una sesión ya abierta.
     """
-    out = set(recon.local_ips())
+    out = selfnet.raw()
     current = ssh_session_peers()
     path = config.state_dir() / "ssh-peers.json"
     peers = config.read_json(path, {})
@@ -882,18 +1113,39 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
         if str(port) in oob:
             return tr("port marked out-of-bounds")
     if kind in ("port_scan", "auth_bruteforce", "intel_ip", "credential_guessed", "flood") and target.get("ip"):
-        ip = str(target["ip"])
-        if ip in _never_block_ips():
-            return tr("untouchable IP (the host's own or with an active operator session)")
+        ip = selfnet.canon(target["ip"]) or str(target["ip"])
+        if (why := _untouchable_reason(ip)):
+            return why
         if _link_local(ip):   # 0.1.2 · cobertura-red (S4): 169.254/16 (los metadatos, su DNS y NTP en GCP) y fe80::/10
             return tr("link-local address (the cloud metadata service lives there): never blocked")
-        if ip in oob:
+        if ip in oob or str(target["ip"]) in oob:
             return tr("IP marked out-of-bounds")
         if kind == "port_scan" and ip in _known_origins():   # un SYN se falsifica: nunca a quien entra de verdad
             return tr("someone this server knows logged in from that IP, and a scan can be forged: alert only")
-        if target.get("web_log") and ip in _known_origins():   # verificación final (nuevo 3)
+        if target.get("web_log") and ip in _known_origins():   # cobertura-red, verificación final (nuevo 3)
             return tr("someone this server knows logged in from that IP, and the line comes from a log the web "
                       "account can write: alert only")
+        if kind == "port_scan" or (kind == "intel_ip" and target.get("syn_only")):
+            # revisión S6: un SYN falsificado con la IP de un proxy inverso, un balanceador, un CDN, un healthcheck o
+            # un socio cortaría sus conexiones nuevas; lo legítimo de este host, y quien ya completó conexiones con
+            # él ANTES de esos SYN, solo se avisa
+            if _legit_source(ip):
+                return tr("an address this host trusts (its own networks, sessions or learned logins), and a scan "
+                          "can be forged: alert only")
+            if _handshaked_before(ip):
+                return tr("that address completed connections with this server before these SYN packets, and a "
+                          "scan can be forged: alert only")
+            if _load_balancer(ip, cfg):
+                return tr("a load balancer or proxy network you configured (load_balancers), and a scan can be "
+                          "forged: alert only")
+        if kind == "intel_ip":
+            # 02-H7: una vacuna también puede venir de un SYN falsificado (la pista de escaneo) o equivocarse: nunca
+            # contra quien entra de verdad ni contra lo que este host tiene por legítimo
+            if ip in _known_origins():
+                return tr("someone this server knows logged in from that IP: a vaccine never blocks it")
+            if _legit_source(ip):
+                return tr("an address this host trusts (its own networks, sessions or learned logins): a vaccine "
+                          "never blocks it")
         if kind == "auth_bruteforce" and target.get("slow") and (target.get("known") or ip in _baseline_origins()):
             # B105: la fuerza bruta lenta desde una dirección por la que alguien entra de verdad es, casi siempre, un
             # programa suyo con una contraseña vieja (o su equipo tomado): se avisa, no se le cierra la puerta sola.
@@ -901,23 +1153,27 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("someone this server knows logs in from that IP: a slow stream of failures there is usually a "
                       "stale password in a script, or their machine compromised; alert only, check that machine")
     if kind == "reverse_shell":
-        ip = str(target.get("ip") or "")
-        if ip and ip in _never_block_ips():
-            return tr("the peer is untouchable (the host's own or an operator session)")
+        ip = selfnet.canon(target.get("ip")) or str(target.get("ip") or "")
+        if ip and (why := _untouchable_peer(ip)):
+            return why
         if ip in oob:
             return tr("IP marked out-of-bounds")
         exe = str(target.get("exe") or "")
-        base = exe.rsplit("/", 1)[-1]
-        if base in _PROTECTED_DAEMONS:
+        pid = next((p for p in target.get("pids") or [] if isinstance(p, int)), None)
+        base = protected_daemon(exe, pid)
+        if base:
             return tr("critical process ({base}): observed only", base=base)
         if any(_is_own_process(p) for p in target.get("pids") or []):
             return tr("Arx itself: observed only")
     if kind == "attack_tool":
         if target.get("alert_only"):
             return str(target.get("alert_reason") or "") or tr("alert only")
-        base = str(target.get("exe") or "").rsplit("/", 1)[-1]
-        if base in _PROTECTED_EXES or any(_is_own_process(p) for p in target.get("pids") or []):
-            return tr("critical process ({base})", base=base)
+        # revisión S4: se actúa sobre SUS procesos, no sobre un programa entero: el demonio, por su identidad, y nunca un
+        # intérprete por llamarse python3 (una herramienta de ataque en Python se contiene)
+        pid = next((p for p in target.get("pids") or [] if isinstance(p, int)), None)
+        base = protected_daemon(target.get("exe"), pid)
+        if base or any(_is_own_process(p) for p in target.get("pids") or []):
+            return tr("critical process ({base})", base=base or str(target.get("exe") or "").rsplit("/", 1)[-1])
     if kind == "unexpected_exec" and target.get("alert_only") and not target.get("stopped"):
         return str(target.get("alert_reason") or "") or \
             tr("sshd's configuration could not be read with certainty: alert only, nothing frozen")
@@ -931,8 +1187,9 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("service marked out-of-bounds")
     if kind in ("executables", "processes"):
         name = str(target.get("exe") or target.get("process") or "")
-        base = name.rsplit("/", 1)[-1]
-        if base in _PROTECTED_EXES or name == sys.executable:
+        base = protected_target(name, _given_pids(target, name, {}), target.get("pids") or ()) \
+            if name.startswith("/") else None
+        if base:
             return tr("critical process ({base})", base=base)
         if any(t and t in name for t in oob):
             return tr("process marked out-of-bounds")
@@ -1116,6 +1373,10 @@ def _block_record(finding: dict, revert: dict, ttl_min: int | None, now, decisio
                if finding.get("set") and finding.get("item") is not None else {}),
             "applied_at": _iso(now),
             "expires_at": None if ttl_min is None else _iso(now + timedelta(minutes=ttl_min)),
+            # 03-H5: hasta cuándo lo guarda el kernel por su cuenta (Arx lo renueva mientras siga vigente)
+            **({"native_until": _iso(now + timedelta(minutes=LONG_NATIVE_MIN))}
+               if ttl_min is None and isinstance(revert, dict) and revert.get("tool") in _NFT_ELEMENT
+               and revert.get("tool") != "nft_flood" else {}),
         }
     )
 
@@ -1169,17 +1430,151 @@ def _strike(ip: str, now) -> dict:
 
 
 def _known_origins() -> set:
-    """IP desde las que alguien entró con éxito y la base lo conoce (`cuenta@IP`): su red nunca se bloquea entera."""
+    """IP desde las que alguien entró con éxito y la base lo conoce (`cuenta@IP`), y las de las sesiones de
+    administración vistas en los últimos 15 min (ssh-peers.json: desde 03-H9, solo las de cuentas que administran):
+    su red nunca se bloquea entera. Canónicas (03-H6)."""
     out = set()
     try:
         from arx.modules import baseline
         b = baseline.load() or {}
         for item in (b.get("sets") or {}).get("login_users") or []:
-            out.add(str(item).rpartition("@")[2])
+            origin = str(item).rpartition("@")[2]
+            out.add(selfnet.canon(origin) or origin)
     except Exception:  # noqa: BLE001
         pass
-    out.update((config.read_json(config.state_dir() / "ssh-peers.json", {}) or {}).keys())
+    for ip in (config.read_json(config.state_dir() / "ssh-peers.json", {}) or {}).keys():
+        out.add(selfnet.canon(ip) or ip)
     return out
+
+
+def _untouchable_reason(ip: str) -> str | None:
+    """Por qué esta IP nunca recibe un bloqueo automático (selfnet o una sesión de administración), o None."""
+    why = selfnet.untouchable(ip)
+    if why:
+        return tr("untouchable IP: {why}", why=why)
+    if (selfnet.canon(ip) or ip) in _never_block_ips():
+        return tr("untouchable IP (the host's own or with an active operator session)")
+    return None
+
+
+def _untouchable_peer(ip: str) -> str | None:
+    """Lo mismo, dicho del otro extremo de un canal (una reverse shell, un C2)."""
+    why = selfnet.untouchable(ip)
+    if why:
+        return tr("the peer is untouchable: {why}", why=why)
+    if (selfnet.canon(ip) or ip) in _never_block_ips():
+        return tr("the peer is untouchable (the host's own or an operator session)")
+    return None
+
+
+def _legit_source(ip: str) -> bool:
+    """¿Lo tiene este host por legítimo (sus IP, sesiones de administración, pasarelas, accesos aprendidos y las redes
+    de los servicios que lo usan)? Lo mismo que las vacunas consultan para no bloquear nunca a los de casa."""
+    try:
+        from arx.modules import vaccines
+        ips, nets = vaccines._legit_sources()
+    except Exception:  # noqa: BLE001
+        return False
+    c = selfnet.canon(ip)
+    if c is None:
+        return False
+    if c in {selfnet.canon(x) or x for x in ips}:
+        return True
+    a = ipaddress.ip_address(c)
+    return any(a.version == n.version and a in n for n in nets)
+
+
+def syn_only(finding: dict) -> bool:
+    """¿Su única evidencia son paquetes SYN (que cualquiera manda con la IP de otro)? Un escaneo, o una vacuna vista
+    solo en la pista de SYN. Eso se frena (conexiones nuevas) y nunca sale de este host (revisión D2/S7)."""
+    t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    return finding.get("kind") == "port_scan" or (finding.get("kind") == "intel_ip" and bool(t.get("syn_only")))
+
+
+# Quién completó conexiones ENTRANTES con este servidor (un SYN falsificado no completa ninguna), en memoria: lo anota
+# cada barrido (note_inbound_peers). Revisión S6: lo que ya hablaba con el servidor antes de unos SYN sueltos (un proxy,
+# un balanceador, un healthcheck) no se frena por ellos. Verificación S-N5/O-N3: no basta un GET, esperar diez minutos
+# y escanear: hace falta tráfico SOSTENIDO (visto en barridos distintos a lo largo de al menos HANDSHAKE_BEFORE_S), y la
+# última vista se renueva (un balanceador que sigue hablando no caduca a las 24 h de la primera).
+INBOUND_MAX, INBOUND_KEEP_S, HANDSHAKE_BEFORE_S = 4096, 24 * 3600, 600
+_COMPLETED = ("ESTABLISHED", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE_WAIT", "LAST_ACK", "CLOSING")
+_inbound: dict[str, dict] = {}   # ip → {"first", "last", "sweeps"}
+
+
+def _inbound_key(ip: str | None) -> str | None:
+    """La clave de _inbound: la IPv4 tal cual; una IPv6, su /64 (verificación final D: un atacante tiene millones de
+    direcciones en su /64 y con ellas vaciaba la memoria; un /64 es de un mismo sitio)."""
+    c = selfnet.canon(ip)
+    if c is None or ":" not in c:
+        return c
+    return str(ipaddress.ip_network(f"{c}/64", strict=False))
+
+
+def _long_peer(e: dict) -> bool:
+    """Trato largo: visto en al menos dos barridos a lo largo de al menos HANDSHAKE_BEFORE_S."""
+    return int(e.get("sweeps") or 0) >= 2 and float(e.get("last") or 0) - float(e.get("first") or 0) >= HANDSHAKE_BEFORE_S
+
+
+def note_inbound_peers(now: float | None = None) -> int:
+    """Anota las IP con conexiones entrantes ya completadas a un puerto en escucha (la primera vez que se ven)."""
+    now = time.time() if now is None else now
+    try:
+        listening = {int(str(p.get("local") or "").rsplit(":", 1)[-1]) for p in recon.collect_ports()
+                     if str(p.get("proto") or "").startswith("tcp")
+                     and str(p.get("local") or "").rsplit(":", 1)[-1].isdigit()}
+        conns = recon.collect_connections()
+    except Exception:  # noqa: BLE001
+        return 0
+    n = 0
+    seen = set()
+    for c in conns:
+        if c.get("state") in _COMPLETED and c.get("local_port") in listening:
+            key = _inbound_key(c.get("remote_ip"))
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            e = _inbound.pop(key, None) or {"first": now, "last": now, "sweeps": 0}
+            e["last"], e["sweeps"] = now, int(e.get("sweeps") or 0) + 1   # una vista por barrido
+            _inbound[key] = e
+            n += 1
+    for key in [k for k, e in _inbound.items() if now - float(e.get("last") or 0) > INBOUND_KEEP_S]:
+        _inbound.pop(key, None)
+    if len(_inbound) > INBOUND_MAX:
+        # verificación final D: se desaloja antes lo que tiene menos barridos (lo que acaba de aparecer), y lo de trato
+        # largo solo si no queda otra cosa; antes, por orden de llegada, una avalancha de un barrido echaba al
+        # balanceador legítimo
+        order = sorted(_inbound.items(), key=lambda kv: (_long_peer(kv[1]), int(kv[1].get("sweeps") or 0),
+                                                         float(kv[1].get("last") or 0)))
+        for key, _e in order[:len(_inbound) - INBOUND_MAX]:
+            _inbound.pop(key, None)
+    return n
+
+
+def _handshaked_before(ip: str, now: float | None = None) -> bool:
+    """¿Tráfico SOSTENIDO desde esa IP antes de estos SYN? Vista en al menos dos barridos, a lo largo de al menos
+    HANDSHAKE_BEFORE_S, y la primera hace más de eso."""
+    e = _inbound.get(_inbound_key(ip) or ip)
+    now = time.time() if now is None else now
+    if not e:
+        return False
+    return _long_peer(e) and float(e.get("first") or now) <= now - HANDSHAKE_BEFORE_S
+
+
+def _load_balancer(ip: str, cfg: dict | None) -> bool:
+    """¿Está en una de las redes de balanceadores o proxies que configuraste (`load_balancers`: lista de redes)?"""
+    nets = (cfg or {}).get("load_balancers") or []
+    c = selfnet.canon(ip)
+    if c is None or not isinstance(nets, list):
+        return False
+    a = ipaddress.ip_address(c)
+    for n in nets[:256]:
+        try:
+            net = ipaddress.ip_network(str(n), strict=False)
+        except ValueError:
+            continue
+        if a.version == net.version and a in net:
+            return True
+    return False
 
 
 def _baseline_origins() -> set[str]:
@@ -1210,7 +1605,7 @@ def _net_protected(net: str, cfg: dict | None) -> str | None:
                 return False
 
     if any(inside(ip) for ip in _never_block_ips()):
-        return tr("an address of this host or of the operator is in it")
+        return tr("an address of this host, of the operator or one Arx itself needs is in it")
     if any(inside(x) for x in _out_of_bounds(cfg if cfg is not None else config.load_config())):
         return tr("it is marked out-of-bounds")
     if any(inside(ip) for ip in _known_origins()):
@@ -1265,7 +1660,7 @@ def _span_text(minutes: int) -> str:
 def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tuple[str, dict | None]:
     """Bloquea un origen de red con el plazo que le toca por reincidencia, y su red si ataca desde varias direcciones."""
     ip = str((finding.get("target") or {}).get("ip") or "")
-    if finding.get("kind") not in ESCALATE_KINDS:
+    if finding.get("kind") not in ESCALATE_KINDS or syn_only(finding):
         return _execute_tier1(finding, cfg, ttl_min=DEFAULT_TTL_MIN)
     if (finding.get("target") or {}).get("web_log"):
         # verificación final (nuevo 3): lo que sale de un registro que la cuenta web puede escribir lo puede inventar un
@@ -1312,6 +1707,12 @@ def _revert_argv(revert) -> list[str] | None:
             return None
         return ["nft", "delete", "element", "inet", "arx", f"block_ipv{fam}",
                 f"{{ {revert['ip']} }}"]
+    if isinstance(revert, dict) and revert.get("tool") == "nft_scan":   # 03-H2: solo conexiones nuevas
+        try:
+            addr = ipaddress.ip_address(str(revert.get("ip", "")))
+        except ValueError:
+            return None
+        return ["nft", "delete", "element", "inet", "arx", f"scan_block{addr.version}", f"{{ {addr} }}"]
     if isinstance(revert, dict) and revert.get("tool") == "nft_net":
         try:
             net = _net_of(revert)
@@ -1840,20 +2241,19 @@ def upgrade_blocks(now=None) -> dict:
             else:
                 continue
             b["decision"], b["expires_at"], b["made_indefinite_at"] = "pending", None, _iso(now)
+            b["native_until"] = _iso(now + timedelta(minutes=LONG_NATIVE_MIN))
             changed.append(b)
         if changed:
             _save_blocks(blocks)
-    # en el kernel: el elemento con plazo se cambia por uno sin plazo (nft no cambia el plazo de uno que ya está)
+    # en el kernel: el elemento con plazo se cambia por uno con el plazo largo que Arx renueva (03-H5), en una sola
+    # transacción (nft no cambia el plazo de uno que ya está)
     if changed and _is_linux_root() and _nft_available() and _nft_setup():
         for b in changed:
             try:
                 name, element = _NFT_ELEMENT[b["revert"]["tool"]](b["revert"])
             except (KeyError, ValueError):
                 continue
-            subprocess.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"],
-                           capture_output=True, text=True, timeout=15)
-            subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element} }}"],
-                           capture_output=True, text=True, timeout=15)
+            _nft_put(name, element, None)
     for b in changed:
         record({"kind": "block_made_indefinite", "sev": "info", "detail": b.get("detail"), "group": b.get("group")})
     if _is_linux_root() and (_nft_available() or (shutil.which("ufw") and _ufw_active())):   # si aquí se puede bloquear
@@ -3083,11 +3483,12 @@ def _kill_and_quarantine(finding: dict) -> str:
     exe = str(target.get("exe") or target.get("process") or "")
     if not exe.startswith("/"):
         return tr("no resolved executable path: nothing is killed by name")
-    base = exe.rsplit("/", 1)[-1]
-    if base in _PROTECTED_EXES or exe == sys.executable:
-        return tr("critical process ({base}): never killed", base=base)
     births: dict = {}
     given = _given_pids(target, exe, births)
+    base = protected_target(exe, given)
+    if base:
+        return tr("critical process ({base}): never killed", base=base)
+    base = exe.rsplit("/", 1)[-1]
     system = exe.startswith(baseline._SYSTEM_DIRS)
     if given is None and (shared_exe(exe) or system):
         return tr("{base} is a shared or system program: nothing is ended by its name, only the concrete processes "
@@ -3468,30 +3869,9 @@ def _admin_accounts() -> set[str]:
 
 
 def _admin_accounts_now() -> set[str]:
-    import grp
-    import pwd
-
-    every = pwd.getpwall()
-    admins = {p.pw_name for p in every if p.pw_uid == 0}
-    for group in ("sudo", "wheel", "admin"):
-        try:
-            g = grp.getgrnam(group)
-        except KeyError:
-            continue
-        admins.update(g.gr_mem)
-        admins.update(p.pw_name for p in every if p.pw_gid == g.gr_gid)
-    if shutil.which("sudo"):
-        for p in every:
-            if p.pw_uid < 1000 or p.pw_name in admins or not _USERNAME_RE.fullmatch(p.pw_name):
-                continue
-            try:
-                r = subprocess.run(["sudo", "-n", "-l", "-U", p.pw_name], capture_output=True, text=True,
-                                   timeout=5, env={**os.environ, "LC_ALL": "C"})
-            except (OSError, subprocess.TimeoutExpired):
-                continue
-            if "may run the following" in (r.stdout or ""):
-                admins.add(p.pw_name)
-    return admins
+    """Las cuentas locales que administran: lo decide `admins` (revisión O2, una sola implementación: grupos con
+    NSS, pam_wheel, doas y sudo sin filtro de uid)."""
+    return admins.admin_names()
 
 
 def _leaves_no_admin(user: str) -> bool:
@@ -3775,9 +4155,8 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True,
     cuenta. Respeta a quien nunca se bloquea. Con `indefinite` (una intrusión CONFIRMADA) no caduca: espera a que una
     persona lo mantenga, lo haga permanente o lo levante (una IP cambia de manos, por eso decide alguien y no el reloj).
     `locked` False: la cuenta no se bloqueó (root, última de administración), solo se cerró esa sesión."""
-    try:
-        ipaddress.ip_address(origin)
-    except ValueError:
+    origin = selfnet.canon(origin)
+    if origin is None:
         return None
     f = {"kind": "auth_bruteforce", "sev": "high", "target": {"ip": origin}, "origin_of": user,
          "fp_key": f"auth_bruteforce|origen de la cuenta bloqueada {user}: {origin}",
@@ -3801,15 +4180,155 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True,
 C2_TTL_MIN = None
 
 
-def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN) -> str | None:
-    """Corta la salida hacia un C2 de una intrusión confirmada (dirección . puerto, en salida y reenvío), con su
-    reversión registrada. Nunca una dirección no pública ni una de las intocables (las del host, la del operador)."""
+def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: float | None = None,
+                   proven: bool = True) -> str | None:
+    """Por qué NO se corta el par (dirección . puerto) aunque lo use el atacante, o None (revisión 0.1.2, 03-H5).
+
+    · Lo intocable (selfnet: el host, sus pasarelas y resolvers, lo que el propio Arx necesita; el operador).
+    · Que otra cuenta o un servicio del sistema (root incluido) tenga AHORA un flujo con ese mismo par (los sockets del
+      kernel, con su dueño): cortar el par es cortarlo para todo el host. Un flujo es DEL ACTOR si lo tiene uno de sus
+      procesos o de sus descendientes, o comparte el socket (el inodo) con ellos (un hijo con otro programa que heredó el
+      descriptor); o si es de su misma cuenta y: fuera de una unidad del sistema (su sesión), o dentro de la misma
+      unidad que sus procesos y nacido después de `since` (la primera señal). Revisión de la pista: con un webshell todo
+      es www-data dentro de php-fpm.service, y tratar «la misma cuenta en una unidad» como ajena dejaba el C2 sin cortar
+      nunca; un flujo de servicio de esa cuenta anterior a la primera señal sí se respeta. Root nunca es del actor salvo
+      por sus procesos.
+    · Que otra cuenta lo haya usado según la memoria de conexiones nuevas del kernel (netnew)."""
+    c = selfnet.canon(ip)
+    if c is None:
+        return tr("not an IP address")
+    if (why := _untouchable_peer(c)):
+        return why
+    mine, inodes, units = _actor_tree(pids)
     try:
-        addr = ipaddress.ip_address(str(ip))
-    except ValueError:
+        flows = recon.connection_owners()
+    except Exception:  # noqa: BLE001
+        flows = []
+    for f in flows:
+        if f.get("state") not in ("ESTABLISHED", "SYN_SENT") or f.get("remote_port") != port \
+                or selfnet.canon(f.get("remote_ip")) != c:
+            continue
+        pid = f.get("pid")
+        if (isinstance(pid, int) and pid in mine) or (f.get("inode") and str(f.get("inode")) in inodes):
+            continue
+        if not _actors_flow(pid, uid, units, since, c, port, proven):
+            return tr("another account or a system service also has a connection to it now: cutting it would cut "
+                      "it for them too")
+    if uid is not None:
+        from arx.modules import netnew
+        window = time.time() - netnew.KEEP_S   # revisión S5: todo lo que se recuerda, no solo desde la primera señal
+        if netnew.shared(c, port, uid, min(since, window) if since is not None else window):
+            return tr("another account or a system service talked to it recently: cutting it would cut it for them "
+                      "too")
+    return None
+
+
+def _actor_tree(pids) -> tuple[set[int], set[str], set[str]]:
+    """(procesos del actor con sus descendientes, inodos de los sockets que tienen, unidades del sistema en que
+    corren)."""
+    roots = {p for p in pids or () if isinstance(p, int) and not isinstance(p, bool) and p > 1}
+    if not roots:
+        return set(), set(), set()
+    tree = _tree(roots) | roots
+    inodes: set[str] = set()
+    units: set[str] = set()
+    for p in tree:
+        inodes |= recon._socket_inodes(p) or set()
+        if (u := _unit_name(p)):
+            units.add(u)
+    return tree, inodes, units
+
+
+def _actors_flow(pid, uid: int | None, units: set[str], since: float | None, ip: str = "", port: int = 0,
+                 proven: bool = True) -> bool:
+    """¿Es del actor un flujo que no tienen sus procesos ni sus descendientes? Solo si es de su misma cuenta (nunca
+    root): en su sesión, sí. En una unidad del sistema (una cuenta de servicio, que se comparte):
+      · con un C2 probado, si ese destino es NUEVO para la cuenta desde `since` (la primera señal): el worker de php-fpm
+        que nació antes del ataque y abre el canal es del atacante; lo que ya estaba en el historial de conexiones nuevas
+        de esa cuenta antes de la primera señal es de la aplicación (verificación S-S1/O-O6). El nacimiento del proceso
+        ya no cuenta: lo controla el atacante;
+      · sin prueba de C2, nunca (verificación O-N2: compartir la unidad no basta; lo prueba descender del actor)."""
+    owner = _proc_uid(pid) if isinstance(pid, int) else None
+    if uid is None or owner is None or owner != uid or owner == 0:
+        return False
+    unit = _unit_name(pid)
+    if unit is None:
+        return True
+    if not proven or (units and unit not in units):
+        return False
+    from arx.modules import netnew
+    first = netnew.first_seen(uid, ip, port) if ip and port else None
+    return first is None or (since is not None and first >= since)
+
+
+def attack_since(uid: int | None, ip: str = "", port: int = 0) -> float | None:
+    """El comienzo del ataque para una cuenta (verificación S-S1): su primera señal en la historia de intrusiones, o la
+    primera vez que esa cuenta habló con ese destino según netnew; lo más antiguo de los dos. Nunca el nacimiento del
+    proceso, que elige el atacante."""
+    import pwd
+    found = []
+    try:
+        from arx.modules import intrusion
+        name = pwd.getpwuid(uid).pw_name if isinstance(uid, int) else None
+        actor = (intrusion.load().get("actors") or {}).get(name) if name else None
+        for sig in (actor or {}).get("signals") or []:
+            try:
+                found.append(datetime.fromisoformat(str(sig.get("at"))).timestamp())
+            except ValueError:
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from arx.modules import netnew
+        if isinstance(uid, int) and ip and port and (t := netnew.first_seen(uid, ip, port)) is not None:
+            found.append(t)
+    except Exception:  # noqa: BLE001
+        pass
+    return min(found) if found else None
+
+
+def flow_of_actor(ip: str, port: int, pids) -> bool:
+    """¿Tiene AHORA un proceso del actor (o un descendiente, o un socket compartido con ellos) un flujo con ese par?"""
+    c = selfnet.canon(ip)
+    mine, inodes, _units = _actor_tree(pids)
+    if not mine:
+        return False
+    try:
+        flows = recon.connection_owners()
+    except Exception:  # noqa: BLE001
+        return False
+    return any(f.get("state") in ("ESTABLISHED", "SYN_SENT") and f.get("remote_port") == port
+               and selfnet.canon(f.get("remote_ip")) == c
+               and ((isinstance(f.get("pid"), int) and f["pid"] in mine) or str(f.get("inode") or "") in inodes)
+               for f in flows)
+
+
+def _unit_name(pid) -> str | None:
+    try:
+        from arx.modules import provenance
+        u = provenance.unit_of(pid)
+    except Exception:  # noqa: BLE001
         return None
-    if not addr.is_global or not (isinstance(port, int) and 0 < port < 65536) or str(addr) in _never_block_ips():
+    return u[1] if u else None
+
+
+def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid: int | None = None,
+           since: float | None = None, pids=(), proven: bool | None = None) -> str | None:
+    """Corta la salida hacia un C2 de una intrusión confirmada (dirección . puerto, en salida y reenvío), con su
+    reversión registrada. Nunca una dirección no pública, una intocable (selfnet, el operador) ni un par que use otra
+    cuenta o un servicio (`c2_keep_reason`: con `uid`, lo de esa cuenta es del actor). En el kernel lleva el plazo
+    largo que Arx renueva (03-H5); para Arx, sin plazo hasta que decida una persona."""
+    c = selfnet.canon(ip)
+    if c is None:
         return None
+    addr = ipaddress.ip_address(c)
+    if not addr.is_global or not (isinstance(port, int) and 0 < port < 65536):
+        return None
+    proven = ttl_min is None if proven is None else proven
+    if (why := c2_keep_reason(c, port, uid, pids, since=since, proven=proven)):
+        record({"kind": "c2_not_cut", "sev": "info", "detail": tr("C2 of the intrusion on {user}: {ip}:{port}",
+                                                                   user=user, ip=c, port=port), "why": why})
+        return tr("the channel to {ip}:{port} is not cut: {why}", ip=c, port=port, why=why)
     if not (_nft_available() and _nft_setup()):
         return tr("the channel to {ip}:{port} is STILL OPEN (no usable nftables)", ip=ip, port=port)
     r = _nft_put(f"c2_out{addr.version}", f"{addr} . {port}", ttl_min)
@@ -3925,10 +4444,11 @@ def _pid_alive(pid: int) -> bool:
 def _ssh_session_pids(user: str, uid: int, origin: str) -> set[int]:
     """Los procesos de sshd que sostienen una conexión ESTABLECIDA de esa cuenta desde ese origen. Nunca el que
     escucha (no es dueño de ninguna conexión establecida) ni las sesiones de otro origen u otra cuenta."""
+    origin = selfnet.canon(origin) or ""
     if not origin:
         return set()
     return {c["pid"] for c in recon.connection_owners()
-            if c.get("remote_ip") == origin and c.get("state") == "ESTABLISHED"
+            if selfnet.canon(c.get("remote_ip")) == origin and c.get("state") == "ESTABLISHED"
             and (c.get("exe") or "").rsplit("/", 1)[-1] in _SSHD_EXES
             and isinstance(c.get("pid"), int) and _sshd_serves(c["pid"], user, uid)}
 
@@ -4031,28 +4551,170 @@ def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None
     return rep
 
 
+LOGIND_SESSIONS = "/run/systemd/sessions"
+
+
+def _kv_file(path: str) -> dict[str, str] | None:
+    """Un fichero «CLAVE=valor» de logind, solo si lo escribió root (fichero y directorio de root, regular, sin
+    enlaces). Los valores pueden ir entre comillas con escapes de shell (env_file_fputs_assignment)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in procid.TRUSTED_UIDS or st.st_mode & 0o022:
+            return None
+        data = os.read(fd, 65536).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    out: dict[str, str] = {}
+    for line in data.splitlines():
+        key, sep, val = line.partition("=")
+        if not sep or not re.fullmatch(r"[A-Z_]{1,40}", key):
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        out[key] = re.sub(r"\\(.)", r"\1", val)
+    return out
+
+
+def _proc_int(pid: int, name: str) -> int | None:
+    try:
+        with open(f"{procid.PROC}/{pid}/{name}", encoding="ascii", errors="replace") as f:
+            return int(f.read(32).strip())
+    except (OSError, ValueError):
+        return None
+
+
+def logind_sessions(uid: int | None = None, root: str | None = None) -> list[dict]:
+    """Las sesiones de logind (revisión 0.1.2, 03-H3) que se pueden creer: el fichero lo escribe logind (root) desde
+    PAM (pam_systemd, que corre en sshd o login, nunca en algo que maneje un usuario), y se cruza con el kernel: el
+    proceso líder vive, su `loginuid` es el uid de la sesión y su `sessionid` de auditoría es el de la sesión (sin
+    auditoría, basta el loginuid). [{"id", "uid", "service", "remote", "remote_host", "leader", "state"}]."""
+    root = root or LOGIND_SESSIONS
+    try:
+        dst = os.stat(root)
+        names = sorted(os.listdir(root))[:512] if dst.st_uid in procid.TRUSTED_UIDS and not dst.st_mode & 0o022 \
+            else []
+    except OSError:
+        names = []
+    out = []
+    for name in names:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            continue
+        kv = _kv_file(os.path.join(root, name))
+        if not kv or not kv.get("UID", "").isdigit() or not kv.get("LEADER", "").isdigit():
+            continue
+        suid, leader = int(kv["UID"]), int(kv["LEADER"])
+        if uid is not None and suid != uid:
+            continue
+        if kv.get("STATE") not in ("active", "online") or leader <= 1:
+            continue
+        if _proc_int(leader, "loginuid") != suid:
+            continue
+        audit = kv.get("AUDIT")
+        if audit and audit.isdigit() and _proc_int(leader, "sessionid") != int(audit):
+            continue
+        out.append({"id": name, "uid": suid, "service": kv.get("SERVICE", ""), "remote": kv.get("REMOTE") == "1",
+                    "audit": int(audit) if audit and audit.isdigit() else None,
+                    "remote_host": selfnet.canon(kv.get("REMOTE_HOST")) or kv.get("REMOTE_HOST", ""),
+                    "leader": leader, "state": kv.get("STATE")})
+    return out
+
+
+def _sshd_session_from(uid: int, user: str, origin: str) -> bool:
+    """El kernel: una conexión ESTABLECIDA a un puerto de SSH desde ese origen, cuyo dueño es el sshd del sistema
+    (identidad verificable, 03-H1) sirviendo a esa cuenta."""
+    ssh = ssh_ports()
+    for c in recon.connection_owners():
+        pid = c.get("pid")
+        if c.get("state") != "ESTABLISHED" or c.get("local_port") not in ssh or not isinstance(pid, int) \
+                or selfnet.canon(c.get("remote_ip")) != origin \
+                or (c.get("exe") or "").rsplit("/", 1)[-1] not in _SSHD_EXES:
+            continue
+        if _sshd_serves(pid, user, uid) and _verified_sshd(pid, c.get("exe")):
+            return True
+    return False
+
+
+def _logind_session_from(uid: int, origin: str) -> bool:
+    """logind: una sesión de sshd de esa cuenta cuyo origen remoto es ese, con su líder (el sshd de la sesión) vivo y
+    siendo el sshd del sistema. Sin origen: cualquier sesión viva de la cuenta (la consola)."""
+    for sess in logind_sessions(uid):
+        if not origin:
+            return True
+        if sess["remote"] and sess["service"] == "sshd" and sess["remote_host"] == origin \
+                and _verified_sshd(sess["leader"]):
+            return True
+    return False
+
+
 def has_live_session(user: str, origin: str = "") -> bool:
     """¿Existe de verdad una sesión de esta cuenta desde ese origen?
 
     Cualquier usuario local puede escribir en auth.log con `logger`, así que una línea no basta
-    para cerrarle el paso a nadie. `who` (utmp) solo lo escribe root, y un proceso sshd de la
-    cuenta conectado a ese origen no lo puede fabricar quien no sea ya esa cuenta.
+    para cerrarle el paso a nadie. Revisión 0.1.2, 03-H3: utmp (`who`) TAMPOCO es prueba: con utempter (sgid utmp,
+    estándar en RHEL/Fedora, presente en Debian con libutempter0) un usuario con un pty escribe `x pts/1 (IP_DEL_ADMIN)`
+    y Arx bloqueaba esa IP (incluso sin plazo, por la intrusión). Ahora solo cuentan el kernel (el sshd del sistema con
+    una conexión ESTABLECIDA desde ese origen sirviendo a esa cuenta) o logind (su sesión, cruzada con el loginuid y el
+    sessionid del kernel). `who` queda como pista de novedad, nunca como autoridad.
     """
     import pwd
 
-    from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
-
-    if (f"{user}@{origin}" if origin else user) in baseline._login_users():
-        return True
     try:
         uid = pwd.getpwnam(user).pw_uid
     except KeyError:
         return False
-    return bool(origin) and any(
-        c.get("remote_ip") == origin and c.get("state") == "ESTABLISHED"
-        and (c.get("exe") or "").rsplit("/", 1)[-1] in _SSHD_EXES
-        and isinstance(c.get("pid"), int) and _sshd_serves(c["pid"], user, uid)
-        for c in recon.connection_owners())
+    if origin:
+        origin = selfnet.canon(origin) or ""
+        if not origin:
+            return False   # «mosh», «local»… no es una IP que se pueda comprobar
+        return _sshd_session_from(uid, user, origin) or _logind_session_from(uid, origin)
+    return _logind_session_from(uid, "")
+
+
+def session_origin_of_pid(pid, uid: int | None = None) -> str | None:
+    """El origen de la sesión de ESTE proceso (revisión O5): su `sessionid` y `loginuid` del kernel llevan a la sesión
+    de logind de sshd que los tiene, con su líder (el sshd de la sesión) vivo y verificado. None si no se puede ligar.
+
+    Verificación S-N2/O-N7: solo si el `loginuid` es la cuenta del actor (`uid`). Un servicio que otra persona lanzó
+    desde su sesión (tmux, pm2, `sudo -u app …`) hereda su loginuid y su sessionid: si ese servicio se compromete, su
+    IP no es el origen de la intrusión. El caso de quien entra con su cuenta y hace `sudo -u <cuenta comprometida>`
+    queda igual: sus procesos llevan SU loginuid, no el de la cuenta, y no se toma su IP.
+
+    Verificación final F: sin `uid` (la cuenta del actor no se resolvió) no hay con qué comparar el loginuid: None."""
+    if not isinstance(pid, int) or pid <= 1 or not isinstance(uid, int):
+        return None
+    sid, luid = _proc_int(pid, "sessionid"), _proc_int(pid, "loginuid")
+    if sid is None or luid is None or 4294967295 in (sid, luid) or luid != uid:
+        return None
+    for sess in logind_sessions(luid):
+        if sess.get("audit") == sid and sess["remote"] and sess["service"] == "sshd" \
+                and selfnet.canon(sess["remote_host"]) and _verified_sshd(sess["leader"]):
+            return selfnet.canon(sess["remote_host"])
+    return None
+
+
+def session_origins(user: str) -> set[str]:
+    """Las IP desde las que la cuenta tiene AHORA una sesión que se puede creer (kernel o logind; 03-H3): lo que vale
+    como origen de un acceso, nunca lo que diga utmp."""
+    import pwd
+
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return set()
+    out = {c["remote_ip"] for c in _sshd_session_conns()
+           if isinstance(c.get("pid"), int) and _sshd_serves(c["pid"], user, uid)}
+    for sess in logind_sessions(uid):
+        if sess["remote"] and sess["service"] == "sshd" and selfnet.canon(sess["remote_host"]) \
+                and _verified_sshd(sess["leader"]):
+            out.add(sess["remote_host"])
+    return out
 
 
 def _sshd_serves(pid: int, user: str, uid: int) -> bool:
@@ -4325,8 +4987,8 @@ def _execute_tier2(finding: dict) -> str:
             register_block(finding, revert, ttl_min=None)
         return status
     if kind == "ransomware":   # W6: la atribución era dudosa y lo confirmaste tú; un demonio crítico, nunca
-        base = str(target.get("exe") or "").rsplit("/", 1)[-1]
-        if base in _PROTECTED_DAEMONS:
+        base = protected_daemon(target.get("exe"), target.get("pid"))
+        if base:
             return tr("protected ({reason}): no action taken", reason=tr("critical process ({base})", base=base))
         return _contain_process(target, {**finding, "harm": True})[0]
     if kind == "suid_new" and target.get("path"):
@@ -4799,15 +5461,32 @@ def ensure_nft_tracking() -> bool:
     return ok
 
 
-_NFT_ELEMENT = {"nft": lambda r: (f"block_{r.get('proto')}", str(r.get("port"))),
-                "nft_ip": lambda r: (f"block_ipv{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
-                "nft_c2": lambda r: (f"c2_out{ipaddress.ip_address(str(r.get('ip'))).version}",
-                                     f"{r.get('ip')} . {r.get('port')}"),
-                "nft_tarpit": lambda r: (f"tarpit{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
-                "nft_flood": lambda r: (f"{_flood_set(r)}{ipaddress.ip_address(str(r.get('ip'))).version}",
-                                        str(r.get("ip"))),
-                "nft_ctr_iso": lambda r: (f"ctr_iso{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
-                "nft_net": lambda r: (f"block_net{_net_of(r).version}", str(_net_of(r)))}
+def _ip_of(r: dict):
+    """La IP de una reversión, validada y canónica (revisión S11: lo que va a `nft -f` nunca es texto libre)."""
+    return ipaddress.ip_address(str(r.get("ip")))
+
+
+def _port_of(r: dict) -> int:
+    port = r.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
+        raise ValueError("port")
+    return port
+
+
+def _proto_of(r: dict) -> str:
+    if r.get("proto") not in ("tcp", "udp"):
+        raise ValueError("proto")
+    return str(r["proto"])
+
+
+_NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
+                "nft_ip": lambda r: (f"block_ipv{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_c2": lambda r: (f"c2_out{_ip_of(r).version}", f"{_ip_of(r)} . {_port_of(r)}"),
+                "nft_tarpit": lambda r: (f"tarpit{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_flood": lambda r: (f"{_flood_set(r)}{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_ctr_iso": lambda r: (f"ctr_iso{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_net": lambda r: (f"block_net{_net_of(r).version}", str(_net_of(r))),
+                "nft_scan": lambda r: (f"scan_block{_ip_of(r).version}", str(_ip_of(r)))}
 
 
 def _net_of(r: dict):
@@ -4826,28 +5505,189 @@ def _flood_set(r: dict) -> str:
 
 def _native_timeout(ttl_min: int | None) -> str:
     """El plazo que se le da al kernel por un bloqueo que Arx levanta a los `ttl_min`: NATIVE_MARGIN_MIN más (B104). Es
-    la red de seguridad por si Arx muere, nunca quien lo levanta primero. Vacío sin plazo."""
-    return f" timeout {int(ttl_min) + NATIVE_MARGIN_MIN}m" if ttl_min else ""
+    la red de seguridad por si Arx muere, nunca quien lo levanta primero. Sin plazo de Arx (una decisión que espera a
+    una persona), el largo que Arx renueva (03-H5): nunca un elemento sin timeout en el kernel."""
+    return f" timeout {int(ttl_min) + NATIVE_MARGIN_MIN}m" if ttl_min else f" timeout {LONG_NATIVE_MIN}m"
+
+
+def _nft_replace(name: str, element: str, timeout: str):
+    """Cambia el plazo de un elemento en UNA transacción (`nft -f`, todo o nada, y el paquete ve el antes o el después,
+    nunca un hueco): añadirlo (por si ya no estaba: quitar lo que no existe es un error), quitarlo y volver a ponerlo con
+    el plazo nuevo. nftables no cambia el plazo de un elemento que ya está hasta Linux 6.12."""
+    script = (f"add element inet arx {name} {{ {element} }}\n"
+              f"delete element inet arx {name} {{ {element} }}\n"
+              f"add element inet arx {name} {{ {element}{timeout} }}\n")
+    try:
+        return subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(["nft", "-f", "-"], 1, "", str(e))
 
 
 def _nft_put(name: str, element: str, timeout_min: int | None):
-    """Añade un elemento a un set de Arx con su plazo (o sin él). Si ya estaba, `nft add` no le cambia el plazo: se
-    quita y se vuelve a poner (un bloqueo sin plazo sobre uno de 60 min caducaría a los 60 min con el viejo)."""
+    """Añade un elemento a un set de Arx con su plazo. Si ya estaba, `nft add` no le cambia el plazo: se cambia en una
+    sola transacción (un bloqueo largo sobre uno de 60 min caducaría a los 60 min con el viejo; quitarlo y ponerlo en
+    dos órdenes dejaba un instante sin él). Los sets de redes (intervalos) siguen con las dos órdenes: los kernels
+    antiguos no aceptan quitar y poner el mismo intervalo en una transacción."""
+    timeout = _native_timeout(timeout_min)
     if _nft_has(name, element):
+        if not name.startswith("block_net"):
+            r = _nft_replace(name, element, timeout)
+            if r.returncode == 0:
+                return r
         subprocess.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"],
                        capture_output=True, text=True, timeout=15)
-    return subprocess.run(["nft", "add", "element", "inet", "arx", name,
-                           f"{{ {element}{_native_timeout(timeout_min)} }}"],
+    return subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
                           capture_output=True, text=True, timeout=15)
 
 
-def _ip_blocked_until(ip: str, now=None):
-    """Hasta cuándo está ya bloqueada esta IP según el registro: None (no lo está), «forever» (sin plazo) o la fecha."""
+_LIFTABLE_TOOLS = ("nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net")
+
+
+def _untouchable_inside(rv: dict, min_seen: int = 1) -> tuple[str | None, str | None]:
+    """(la IP intocable que toca este bloqueo, por qué) o (None, None)."""
+    if rv.get("tool") == "nft_net":
+        try:
+            net = _net_of(rv)
+        except ValueError:
+            return None, None
+        for ip in sorted(selfnet.raw()):
+            if ipaddress.ip_address(ip) in net and (why := selfnet.untouchable(ip, min_seen)):
+                return ip, why
+        return None, None
+    ip = rv.get("ip")
+    why = selfnet.untouchable(ip, min_seen) if ip else None
+    return (str(ip), why) if why else (None, None)
+
+
+def _never_lift(b: dict) -> bool:
+    """Un corte de C2, el origen de una intrusión o un bloqueo permanente: nunca se levantan solos (verificación
+    S-N4/O-N4). Un C2 comparte a menudo IP anycast con un destino de Arx (Cloudflare, donde está también el Worker de la
+    red de Arx); un DNS controlado podría hacerlo coincidir a propósito. Verificación final C: el permanente se dejaba en
+    suspenso solo, y quien controlara la resolución de un nombre configurado (un repositorio de terceros, un webhook)
+    sacaba del kernel su propio bloqueo permanente. Se avisa y decide una persona."""
+    rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+    return rv.get("tool") == "nft_c2" or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:") \
+        or b.get("decision") == "permanent"
+
+
+def lift_untouchable(now=None) -> list[dict]:
+    """Revisión S8: lo intocable solo se comprobaba al bloquear. Un bloqueo que ya estaba sobre una IP que ahora resuelve
+    a un destino de Arx (el proveedor de IA cambió de dirección, un espejo nuevo) seguía cortando, renovado.
+
+    Verificación S-N4/O-N4: solo cuenta una IP que ha salido en al menos dos resoluciones; un corte de C2, el origen de
+    una intrusión o un bloqueo permanente no se levantan nunca solos (_never_lift: se avisa, una vez al día). El aviso es
+    medio y nombra el destino de Arx y la IP compartida."""
+    now = now or _now()
+    blocks = _load_blocks()
+    hits = []
+    for b in blocks:
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        if rv.get("tool") not in _LIFTABLE_TOOLS:
+            continue
+        ip, why = _untouchable_inside(rv, min_seen=2)
+        if why:
+            hits.append((b, ip, why))
+    if not hits:
+        return []
+    lifted, notices = [], []
+    with config.locked():
+        blocks = _load_blocks()
+        for b, ip, why in hits:
+            cur = next((x for x in blocks if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert")), None)
+            if cur is None:
+                continue
+            if _never_lift(cur):
+                if cur.get("shared_notice") != _iso(now)[:10]:
+                    cur["shared_notice"] = _iso(now)[:10]   # un aviso al día, no uno por barrido
+                    notices.append(("kept", cur, ip, why))
+                continue
+            if _is_linux_root() and _apply_revert(cur.get("revert")) is None:
+                continue   # no se pudo quitar del kernel: sigue y se reintenta en el barrido siguiente
+            blocks.remove(cur)
+            lifted.append(cur)
+            notices.append(("lifted", cur, ip, why))
+        if notices:
+            _save_blocks(blocks)
+    for what, b, ip, why in notices:
+        ip, why = str(ip or ""), str(why or "")
+        if what == "lifted":
+            text = tr("block lifted: {ip} is also {why}", ip=ip, why=why)
+        else:
+            text = tr("kept, decide yourself: the blocked address {ip} is also {why} (a shared address: anycast, a CDN)",
+                      ip=ip, why=why)
+        record({"kind": "block_untouchable", "sev": "med", "detail": b.get("detail"), "what": what, "result": text,
+                "reverted": b.get("revert") if what == "lifted" else None})
+    return lifted
+
+
+def renew_native(now=None) -> int:
+    """03-H5: renueva en el kernel el plazo largo de lo que sigue «sin plazo» para Arx (lo que espera, se mantiene o es
+    permanente), cuando ha pasado RENEW_AFTER_MIN desde la última vez; y lo que una versión anterior dejó SIN timeout
+    pasa a tenerlo. Lo que falta del kernel no se toca aquí: lo repone (y lo dice) restore_kernel_blocks. Devuelve
+    cuántos se renovaron."""
+    if not (_is_linux_root() and _nft_available()):
+        return 0
+    now = now or _now()
+
+    def due(b: dict) -> bool:
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        if b.get("expires_at") is not None or rv.get("tool") not in _NFT_ELEMENT or rv.get("tool") == "nft_flood":
+            return False
+        until = _parse_dt(b.get("native_until"))
+        return until is None or until - now <= timedelta(minutes=LONG_NATIVE_MIN - RENEW_AFTER_MIN)
+
+    if not any(due(b) for b in _load_blocks()):
+        return 0
+    renewed, failed = 0, []
+    mono = time.monotonic()
+    with config.locked():
+        blocks = _load_blocks()
+        for b in blocks:
+            if not due(b):
+                continue
+            try:
+                name, element = _NFT_ELEMENT[b["revert"]["tool"]](b["revert"])
+            except (KeyError, ValueError):
+                continue
+            key = f"{name} {element}"
+            st = _renew_fail.get(key)
+            if st and mono < st["next"]:
+                continue   # revisión O7: tras un fallo, se espera cada vez más antes de reintentar
+            if not _nft_has(name, element):
+                continue
+            if _nft_replace(name, element, _native_timeout(None)).returncode == 0:
+                b["native_until"] = _iso(now + timedelta(minutes=LONG_NATIVE_MIN))
+                renewed += 1
+                _renew_fail.pop(key, None)
+                continue
+            n = (st or {}).get("n", 0) + 1
+            _renew_fail[key] = {"n": n, "next": mono + min(RENEW_RETRY_MAX_S, RENEW_RETRY_S * 2 ** (n - 1))}
+            if n == RENEW_ALERT_AFTER:
+                failed.append(b)
+        if renewed:
+            _save_blocks(blocks)
+    for b in failed:
+        record({"kind": "renew_failed", "sev": "high", "detail": b.get("detail"), "reverted": b.get("revert"),
+                "result": tr("Arx could not renew this block in the firewall {n} times in a row: if it is not fixed "
+                             "before {until} UTC, the kernel will drop it", n=RENEW_ALERT_AFTER,
+                             until=str(b.get("native_until") or "?")[:16])})
+    return renewed
+
+
+# Revisión O7: reintentos de renovación con espera creciente, y aviso tras RENEW_ALERT_AFTER fallos seguidos
+RENEW_RETRY_S, RENEW_RETRY_MAX_S, RENEW_ALERT_AFTER = 60.0, 6 * 3600.0, 3
+_renew_fail: dict[str, dict] = {}
+
+
+def _ip_blocked_until(ip: str, now=None, tools=("nft_ip", "ufw_ip")):
+    """Hasta cuándo está ya bloqueada esta IP según el registro: None (no lo está), «forever» (sin plazo) o la fecha.
+    `tools`: qué cuenta como bloqueada (a un escaneo le vale también su set de conexiones nuevas; a la fuerza bruta,
+    solo el bloqueo pleno)."""
     now = now or _now()
     best = None
     for b in _load_blocks():
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-        if rv.get("tool") not in ("nft_ip", "ufw_ip") or str(rv.get("ip")) != str(ip):
+        if rv.get("tool") not in tools or str(rv.get("ip")) != str(ip):
             continue
         exp = _parse_dt(b.get("expires_at"))
         if exp is None:
@@ -4911,6 +5751,12 @@ def restore_kernel_blocks(now=None) -> dict | None:
     now = now or _now()
     ensure_permanent(now)
     upgrade_blocks(now)
+    renew_native(now)   # 03-H5: lo que sigue sin plazo para Arx, renovado en el kernel antes de que caduque allí
+    try:
+        selfnet.destinations()   # 03-H2: los destinos de Arx, resueltos al arrancar y cada hora (en segundo plano)
+        lift_untouchable(now)    # revisión S8: lo que se bloqueó antes de saber que Arx lo necesita
+    except Exception:  # noqa: BLE001
+        pass
     blocks = _load_blocks()
     confines = [b for b in blocks if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"]
     # lo que caduca y aún no caducó, y lo que espera una decisión sin plazo (el C2 y el origen de una intrusión): un
@@ -4963,6 +5809,8 @@ def restore_kernel_blocks(now=None) -> dict | None:
     v["epoch"] = _tracking["epoch"]
     if any(b["revert"].get("tool") == "nft_net" for b, _exp in active):
         _nft_setup_net()
+    if any(b["revert"].get("tool") == "nft_scan" for b, _exp in active):
+        _nft_setup_scan()
     missing, restored = 0, 0
     for b, exp in active:
         try:
@@ -4979,14 +5827,25 @@ def restore_kernel_blocks(now=None) -> dict | None:
                 continue
             if _nft_has(name, element):
                 continue
-            missing += 1
-            timeout = _native_timeout(max(1, int((exp - now).total_seconds() // 60) + 1)) if exp else ""
+            # 03-H5: lo que espera una decisión lleva el plazo largo en el kernel; si se fue porque ese plazo venció
+            # (Arx estuvo parado más de una semana), faltar es lo esperado: se repone sin anunciar un firewall vaciado
+            until = _parse_dt(b.get("native_until")) if exp is None else None
+            expected = until is not None and until <= now + timedelta(seconds=KERNEL_GRACE_S)
+            missing += not expected
+            timeout = _native_timeout(max(1, int((exp - now).total_seconds() // 60) + 1)) if exp else \
+                _native_timeout(None)
             try:
                 r = subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
                                    capture_output=True, text=True, timeout=15)
             except (OSError, subprocess.TimeoutExpired):
                 continue
-            restored += r.returncode == 0
+            restored += r.returncode == 0 and not expected
+            if r.returncode == 0 and exp is None:
+                fresh = _load_blocks()
+                for x in fresh:
+                    if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert"):
+                        x["native_until"] = _iso(now + timedelta(minutes=LONG_NATIVE_MIN))
+                _save_blocks(fresh)
     if gen is not None and restored == missing and not report["failed"]:  # todo en su sitio: la generación de después
         _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
     if not missing:
@@ -5206,14 +6065,33 @@ def _nft_setup() -> bool:
             ["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip6",
              "saddr", "@tarpit6", "meter", "arx_tpn6", "{", "ip6", "saddr", "limit", "rate",
              "over", "2/second", "burst", "2", "packets", "}", "drop"],
-            # caudal por IP: ~50 paquetes/s → throughput ahogado sin cortar del todo
-            ["nft", "add", "rule", "inet", "arx", "input", "ip", "saddr", "@tarpit4",
-             "meter", "arx_tpp4", "{", "ip", "saddr", "limit", "rate", "over", "50/second",
-             "}", "drop"],
-            ["nft", "add", "rule", "inet", "arx", "input", "ip6", "saddr", "@tarpit6",
-             "meter", "arx_tpp6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second",
-             "}", "drop"]]
+        ]
+    # Revisión S7: el caudal por IP (~50 paquetes/s) solo sobre lo NUEVO que llega de ella. Sin `ct state new` frenaba
+    # también las respuestas a lo que inicia este servidor: un SYN falsificado con la IP de un servicio que usa el
+    # servidor lo dejaba a 50 paquetes por segundo. Las reglas de antes (meter arx_tpp) se cambian por estas.
+    if "arx_tpq4" not in ruleset:
+        cmds += [["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip", "saddr", "@tarpit4",
+                  "meter", "arx_tpq4", "{", "ip", "saddr", "limit", "rate", "over", "50/second", "}", "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip6", "saddr", "@tarpit6",
+                  "meter", "arx_tpq6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second", "}", "drop"]]
+    if "arx_tpp4" in ruleset or "arx_tpp6" in ruleset:
+        cmds += _old_tarpit_rules()
     return _run_nft_cmds(cmds)
+
+
+def _old_tarpit_rules() -> list[list[str]]:
+    """Las órdenes que quitan el caudal de tarpit de antes (sin `ct state new`), por su handle."""
+    try:
+        out = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True, text=True,
+                             timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    cmds = []
+    for line in out.splitlines():
+        m = re.search(r"# handle (\d+)\s*$", line)
+        if m and re.search(r"\barx_tpp[46]\b", line):
+            cmds.append(["nft", "delete", "rule", "inet", "arx", "input", "handle", m.group(1)])
+    return cmds
 
 
 def _run_nft_cmds(cmds: list[list[str]], own: bool = False) -> bool:
@@ -5749,6 +6627,64 @@ def _nft_setup_net() -> bool:
     return _run_nft_cmds(cmds)
 
 
+def _nft_setup_scan() -> bool:
+    """Revisión 0.1.2, 03-H2: el set de lo que SOLO tiene evidencia de SYN (un escaneo: SYN sueltos, que cualquiera
+    manda con la IP de otro) y sus reglas, que solo cortan conexiones NUEVAS que llegan desde esa IP:
+
+      · TCP: un SYN puro (sin ACK) en una conexión que conntrack ve nacer (`ct state new`). Los dos requisitos: un
+        `ct state new` solo también casa con el primer paquete de un flujo que conntrack recoge a mitad de camino
+        (nf_conntrack_tcp_loose=1, por defecto: un ACK tras un `conntrack -F` o con el módulo cargado tarde), y
+        tirarlo mataría una sesión abierta; un SYN solo, sin `ct state new`, casaría con el SYN de una apertura
+        simultánea en sentido de respuesta. Las respuestas a lo que inicia este servidor (SYN-ACK, datos) van en
+        sentido de respuesta, nunca «new»: un SYN falsificado con la IP del DNS, de Telegram o del proveedor de IA ya
+        no deja a Arx sin ellos.
+      · Lo que no es TCP: solo lo «new» (lo que no responde a nada de este servidor); una respuesta de DNS o un ICMP
+        de error de un flujo propio son «established»/«related» y pasan.
+
+    Aparte de _nft_setup, como el de redes: un kernel o un nft que no lo acepten dejan el escaneo sin bloquear (con
+    aviso), nunca al host sin el resto de la contención ni con un bloqueo pleno por SYN."""
+    if not _nft_setup():
+        return False
+    listing = _table_listing()
+    if listing is None:
+        return False
+    cmds = []
+    if "set scan_block4 " not in listing:
+        cmds += [["nft", "add", "set", "inet", "arx", "scan_block4", "{", "type", "ipv4_addr;", "flags", "timeout;",
+                  "}"],
+                 ["nft", "add", "set", "inet", "arx", "scan_block6", "{", "type", "ipv6_addr;", "flags", "timeout;",
+                  "}"]]
+    for chain in ("input", "forward"):
+        if "@scan_block4" not in _nft_chain(listing, chain):
+            for fam, sset in (("ip", "scan_block4"), ("ip6", "scan_block6")):
+                cmds += [["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "tcp", "flags", "&",
+                          "(", "syn", "|", "ack", ")", "==", "syn", "ct", "state", "new", "drop"],
+                         ["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta", "l4proto",
+                          "!=", "tcp", "ct", "state", "new", "drop"]]
+    return _run_nft_cmds(cmds)
+
+
+def _scan_block(finding: dict, ip: str, fam: int, ttl_min: int) -> tuple[str, dict | None]:
+    """03-H2: un escaneo (solo SYN) se frena en su set: conexiones nuevas desde esa IP, nada más. Sin el set (un kernel
+    sin conntrack, un nft viejo), no se bloquea: un bloqueo pleno por SYN es lo que deja a otro elegir a quién cortas."""
+    cur = _ip_blocked_until(ip, tools=("nft_ip", "ufw_ip", "nft_scan"))
+    if cur == "forever" or (cur is not None and cur >= _now() + timedelta(minutes=ttl_min)):
+        return (tr("IP {ip} was already blocked with no time limit", ip=ip) if cur == "forever" else
+                tr("IP {ip} was already blocked until {v} UTC", ip=ip, v=cur.strftime("%Y-%m-%d %H:%M"))), \
+            {"tool": "nft_scan", "ip": ip, "existing": True}
+    if not _nft_setup_scan():
+        return tr("the scan set could not be prepared in nftables: {ip} is not blocked (a scan is only SYNs, and "
+                  "anyone can forge them with another's address)", ip=ip), None
+    r = _nft_put(f"scan_block{fam}", ip, ttl_min)
+    if r.returncode != 0:
+        return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
+    revert = {"tool": "nft_scan", "ip": ip}
+    register_block(finding, revert, ttl_min=ttl_min)
+    return tr("IP {ip}: new connections from it dropped in nftables for {n} min (a scan is made of SYNs anyone can "
+              "forge: replies to this server's own traffic and connections already open are never cut)",
+              ip=ip, n=ttl_min), revert
+
+
 def _nft_setup_confine() -> bool:
     """Sets y reglas del confinamiento. Aparte de _nft_setup: un kernel o un nft sin `socket
     cgroupv2` no debe dejar al host sin el resto de la contención."""
@@ -5968,15 +6904,14 @@ _SHARED_EXE_RE = re.compile(r"^(?:(?:ba|da|z|k|c|tc|fi|a|mk|yash|r)?sh|busybox|t
 
 
 def shared_exe(exe: str) -> bool:
-    """¿Un programa que usan todos (una shell, un intérprete, un demonio del sistema)? Solo si vive en un directorio del
-    sistema (revisión de la pista 0.1.2, regresión de 03-H12): por el nombre a secas, un dropper en /tmp/.x/bash,
-    /dev/shm/sleep o /tmp/.x/node quedaba intocable (ni se suspendía ni se terminaba). Fuera de los directorios del
-    sistema, todos los procesos de ese fichero son del dropper. (Lo que se protege por identidad verificable lo decide
-    `_PROTECTED_EXES` y su sustituto de la pista contención-identidad.)"""
-    exe = str(exe or "")
-    base = os.path.basename(exe)
-    from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
-    return exe.startswith(baseline._SYSTEM_DIRS) and (base in _PROTECTED_EXES or bool(_SHARED_EXE_RE.match(base)))
+    """¿Un programa que usan todos (una shell, un intérprete, un demonio del sistema)? Por su nombre Y porque lo puso root
+    donde solo root escribe (procid.shared: dueño root, su ruta real, sin FUSE ni sitios de usuario; revisión 0.1.2,
+    03-H1, y regresión de 03-H12 en contención-acciones): un dropper en /tmp/.x/bash, /dev/shm/sleep, /tmp/.x/node o
+    ~/.cache/python3 no se comparte con nadie, así que se copia como evidencia, va a la cuarentena y la contención alcanza
+    a todos sus procesos. Los nombres: la lista amplia de contención-acciones (_SHARED_EXE_RE), los demonios protegidos
+    (procid.DAEMON_NAMES) y los intérpretes de Python (procid.INTERPRETER_RE). Fusión de las dos pistas."""
+    return procid.shared(exe, lambda base: base in procid.DAEMON_NAMES or bool(_SHARED_EXE_RE.match(base))
+                         or bool(procid.INTERPRETER_RE.match(base)))
 
 
 def _extend_containment(blk: dict) -> int:
@@ -6836,16 +7771,18 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         if not exe.startswith("/"):
             # suspender por NOMBRE es inseguro (match erróneo) → se propone, no se auto-ejecuta
             return tr("no resolved executable path: nothing is suspended by name"), None
-        base = exe.rsplit("/", 1)[-1]
-        if base in _PROTECTED_EXES:
-            return tr("critical process ({base}): never suspended", base=base), None
         # Revisión 0.1.2, 03-H12: antes se suspendían TODOS los procesos de ese ejecutable, sin excluir a Arx ni a un
-        # programa compartido (`sshd-session` o `python3.12` no están en _PROTECTED_EXES: todas las sesiones SSH, o el
+        # programa compartido (`sshd-session` o `python3.12` no son demonios protegidos: todas las sesiones SSH, o el
         # propio Arx, parados). Ahora: los procesos concretos del hallazgo si los trae (pid + nacimiento + ejecutable);
         # «todos los de ese programa» solo para uno que no es compartido; nunca un proceso de Arx; y de un programa de
         # un directorio del sistema, nunca la suspensión de todos (como mucho, sin red: sigue funcionando).
         births: dict = {}
         given = _given_pids(target, exe, births)
+        # con procesos dados, su identidad; sin ellos (todos los de ese programa), el programa entero (protected_target)
+        base = protected_target(exe, given, target.get("pids") or ())
+        if base:
+            return tr("critical process ({base}): never suspended", base=base), None
+        base = exe.rsplit("/", 1)[-1]
         if given is None and shared_exe(exe):
             return tr("{base} is a shared program (a shell, an interpreter, a system service): nothing is contained "
                       "by its name, only a concrete process", base=base), None
@@ -6900,11 +7837,10 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
     if kind == "flood":
         return _flood_response(finding, target, cfg)
     if kind in ("port_scan", "auth_bruteforce", "intel_ip", "credential_guessed") and target.get("ip"):
-        ip = str(target["ip"])
-        try:
-            fam = ipaddress.ip_address(ip).version
-        except ValueError:
-            return tr("invalid IP ({ip}): not blocked", ip=ip), None
+        ip = selfnet.canon(target["ip"])   # 03-H6: una IPv4 mapeada va al set de IPv4, el que casa en el cable
+        if ip is None:
+            return tr("invalid IP ({ip}): not blocked", ip=printable(str(target["ip"]))), None
+        fam = ipaddress.ip_address(ip).version
         # Política de respuesta (Core): "tarpit" estrangula per-IP en vez de bloquear. Solo a
         # escaneos: 2 conexiones/s apenas frenan una fuerza bruta SSH (medido: de 56 a 34
         # contraseñas en 20 s), así que esa se sigue bloqueando.
@@ -6925,6 +7861,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                                ip=ip, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)), revert
                 return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
             # sin nft no hay tarpit posible → se sigue por la rama de bloqueo (honesto)
+        if syn_only(finding) and _nft_available():   # un escaneo, o una vacuna vista solo por SYN (S7)
+            return _scan_block(finding, ip, fam, ttl_min or DEFAULT_TTL_MIN)
         cur = _ip_blocked_until(ip)
         if cur == "forever" or (cur is not None and ttl_min and cur >= _now() + timedelta(minutes=ttl_min)):
             # ya bloqueada al menos hasta entonces (un reincidente, el origen de una intrusión): nunca se acorta
@@ -6965,24 +7903,31 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             return tr("ufw is INACTIVE: a block would have no effect (enable it or decide yourself)"), None
         return tr("no ufw or nftables: no safe block executor on this host"), None
     if kind == "reverse_shell" and target.get("ip"):
-        ip = str(target["ip"])
-        try:
-            fam = ipaddress.ip_address(ip).version
-        except ValueError:
-            return tr("invalid IP ({ip}): no action taken", ip=ip), None
+        ip = selfnet.canon(target["ip"])   # 03-H6: `::ffff:C2` de un socket AF_INET6 es IPv4 en el cable
+        if ip is None:
+            return tr("invalid IP ({ip}): no action taken", ip=printable(str(target["ip"]))), None
+        fam = ipaddress.ip_address(ip).version
         port, exe = target.get("port"), str(target.get("exe") or "")
         actions, reverts = [], []
+        own_pids = [p for p in target.get("pids") or [] if isinstance(p, int)]
+        owner = next((u for p in own_pids if (u := _proc_uid(p)) is not None), None)
+        # el comienzo del ataque (su primera señal, o la primera vez que la cuenta habló con ese destino), nunca el
+        # nacimiento de la shell, que elige el atacante (verificación S-S1)
+        keep = c2_keep_reason(ip, port, owner, own_pids, since=attack_since(owner, ip, port), proven=True) \
+            if isinstance(port, int) else None
         # 1) cortar el canal: el rc de `nft add element` es fiable; el de `ss -K` no lo es
         #    (devuelve 0 sin cortar nada si el kernel no trae INET_DIAG_DESTROY).
-        if isinstance(port, int) and 0 < port < 65536 and _nft_available() and _nft_setup():
-            # sin plazo, como el C2 de una intrusión: lo que vuelve a llamar a casa a la hora no ha terminado
-            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"c2_out{fam}", f"{{ {ip} . {port} }}"],
-                               capture_output=True, text=True, timeout=15)
+        if keep:
+            actions.append(tr("the channel to {ip}:{port} is not cut: {why}", ip=ip, port=port, why=keep))
+        elif isinstance(port, int) and 0 < port < 65536 and _nft_available() and _nft_setup():
+            # sin plazo para Arx, como el C2 de una intrusión: lo que vuelve a llamar a casa a la hora no ha terminado
+            # (en el kernel, el plazo largo que Arx renueva: 03-H5)
+            r = _nft_put(f"c2_out{fam}", f"{ip} . {port}", None)
             if r.returncode == 0:
                 reverts.append({"tool": "nft_c2", "ip": ip, "port": port})
                 actions.append(tr("C2 channel cut in nftables ({ip}:{port}) with no time limit, until you decide "
                                   "(arx blocks)", ip=ip, port=port))
-        if not reverts:
+        if not reverts and not keep:
             actions.append(tr("the C2 channel IS STILL OPEN (no usable nftables)"))
         # 2) suspender SOLO el proceso dueño, nunca por nombre. Con su nacimiento (pid, inicio) es el mismo
         #    proceso aunque ya haya hecho exec a otro programa conservando el socket (B52); sin él (un target
@@ -7240,7 +8185,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 outcome["revert"] = revert
                 try:   # W11: a AbuseIPDB, solo si lo activaste (en otro hilo; nunca espera)
                     from arx.modules import intel
-                    intel.queue_report(finding)
+                    if not syn_only(finding):   # revisión D2: lo que solo tiene SYN es falsificable: no sale
+                        intel.queue_report(finding)
                 except Exception:  # noqa: BLE001
                     pass
                 # lo que el vigilante ya congeló no gasta el freno: en una cadena de ataque, el cupo

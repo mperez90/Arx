@@ -573,8 +573,17 @@ quien nunca ha usado Telegram.
    ¿Permitirlo? (s/n) [s]:
 ```
 
-- **Ante un escaneo**: `block` corta la IP que escanea durante una hora; `tarpit` la frena en su
-  lugar, más prudente si la dirección puede ser compartida (una oficina, un operador móvil).
+- **Ante un escaneo**: `block` descarta las conexiones nuevas de la IP que escanea durante una hora; `tarpit` la
+  frena en su lugar, más prudente si la dirección puede ser compartida (una oficina, un operador móvil). Un escaneo
+  son solo paquetes SYN, que cualquiera puede mandar con la dirección de otro, así que nunca corta más que eso: las
+  respuestas al tráfico de este servidor y las conexiones ya abiertas desde esa IP siguen pasando (la fuerza bruta,
+  que necesita una conexión completa, se sigue cortando entera). Un escaneo desde una dirección de confianza para
+  este servidor, desde una que ya tenía tráfico real con él antes de esos SYN (conexiones completas vistas en al menos
+  dos barridos distintos, con diez minutos o más entre ellas: un balanceador, un proxy, un healthcheck; un handshake
+  suelto no basta), o desde una red que pongas con
+  `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, solo se avisa. Lo que solo tiene SYN como
+  prueba nunca sale del servidor: ni a AbuseIPDB, ni a
+  CrowdSec, ni en `arx forensics --indicators`.
 - **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-una-excepción-anterior).
 
 **Paso 8: programa de mejora** (opcional, por defecto no). Sección 12.
@@ -964,7 +973,22 @@ sudo arx blocks lift <ref>               # levantarlo (pide tu cuenta)
 
 Cuando se confirma una intrusión, el canal con su servidor de control, su dirección de origen y el canal de una reverse
 shell se bloquean **sin plazo**: cortado una semana, el mismo servidor volvería al terminarla, muchas veces con algo
-peor. Siguen hasta que decidas: mantenerlos, hacerlos permanentes o levantarlos. `<ref>` es el id, la IP, `IP:puerto`,
+peor. Solo se corta aquello con lo que el kernel vio conectarse a la cuenta, y solo un servidor de control probado va
+sin plazo (el canal de una reverse shell, el pool de un minero, una dirección de control conocida o una dirección de
+una vacuna); lo demás con lo que solo habló desde que empezó el ataque se corta un día, también si lo nombran sus
+propios ficheros (esos ficheros también los escribe el atacante). Sin esa prueba, Arx no corta lo que la cuenta ya
+usaba antes de la primera señal del ataque (su relé de correo, su pasarela de pago, su almacenamiento) ni, en una cuenta
+de servicio, un destino que no tiene ningún proceso del atacante: van a la lista para que los revises. Las direcciones
+que solo aparecen escritas en los ficheros que dejó van al informe para que las revises, y nunca se corta un destino
+que también usa otra cuenta o un servicio del sistema.
+
+Si la dirección de un bloqueo resulta ser después uno de los destinos del propio Arx (sale en al menos dos
+resoluciones: una dirección compartida de una CDN, por ejemplo), el bloqueo de un servidor de control, el del origen
+de una intrusión o un bloqueo permanente nunca se levantan ni se suspenden solos: Arx te avisa (media, una vez al día)
+con el destino y la dirección compartida, y decides tú. Los demás bloqueos de esa dirección se levantan, con aviso. En el cortafuegos cada uno lleva un plazo de 7 días que Arx renueva cada día mientras
+siga en vigor, también si lo mantienes o lo haces permanente: si Arx deja de funcionar, salen del cortafuegos como
+mucho 7 días después. Si una renovación falla una y otra vez, Arx te avisa. Con ufw en lugar de nftables no hay ese
+plazo: un bloqueo sin plazo se queda en ufw aunque Arx se pare, y `arx doctor` los lista (comprobación `blocks`). Siguen hasta que decidas: mantenerlos, hacerlos permanentes o levantarlos. `<ref>` es el id, la IP, `IP:puerto`,
 o `intrusion:<cuenta>` para todo lo que dejó una intrusión. El aviso lleva los tres botones (Telegram, webhook,
 consola); mantener y hacer permanente endurecen, así que no piden código; levantar afloja y pide tu cuenta. Mientras algo espere, `arx status` lo dice y Arx te lo recuerda una vez por semana. Un reinicio o un vaciado
 del cortafuegos no le devuelve el canal: Arx lo repone. El origen de una fuerza bruta es distinto: su bloqueo sigue
@@ -2044,8 +2068,50 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
 
 ### 10.3 Salvaguardas
 
-- Arx nunca actúa sobre tu puerto SSH, el PID 1, sí mismo, las IPs del propio host, ni una sesión SSH
-  autenticada que ha visto mantenerse.
+- Arx nunca actúa sobre tu puerto SSH, el PID 1, sí mismo, las IPs del propio host (IPv4 e IPv6), sus pasarelas y
+  resolutores DNS, los destinos que el propio Arx necesita (Telegram, tu proveedor de IA, tus testigos, la red de Arx,
+  tus espejos de paquetes, resueltos al arrancar y cada hora), ni una sesión SSH autenticada de una cuenta de
+  administración que ha visto mantenerse (la sesión de cualquier otra cuenta no protege nada).
+- «Cuenta de administración» se decide por cuenta, también para las de directorio (sssd, FreeIPA, Active Directory):
+  uid 0, los grupos sudo, wheel y admin, el grupo que exige `pam_wheel` para `su`, una regla de doas que le deja
+  ejecutar cualquier cosa como root (manda la última regla que la nombra, así que un `deny` posterior gana), o una
+  concesión de sudoers que equivale a root (`ALL`, o una shell), también en cuentas de sistema. Nada más cuenta: un
+  solo comando, aunque sea con `NOPASSWD` (reiniciar un servicio, una copia de seguridad), no hace administradora a una
+  cuenta, y tampoco `sudo docker`, `sudo systemctl` o `sudo vim`, aunque con cada uno se pueda llegar a root. Esa
+  sesión no protege su dirección; es la dirección segura (un atacante con esa concesión no gana nada con ella), y si
+  administras el servidor así, date `ALL` o usa una cuenta del grupo sudo o wheel.
+- El sshd principal es el que arranca el PID 1, el init de un espacio de pids hijo o un supervisor conocido
+  (supervisord, s6, runit, tini, dumb-init), y que ve los mismos ficheros que el PID 1 (el mismo espacio de montaje: el
+  root de un contenedor con el sshd del host montado no lo es); lo que escucha una sesión SSH (`ssh -R`, X11) nunca dice
+  cuál es el puerto de SSH.
+- Tu puerto SSH sale de la configuración efectiva de sshd (`sshd -T`, con `sshd_config.d`), más lo que escucha de
+  verdad el sshd principal y lo que systemd escucha para `ssh.socket`. Si la configuración no se puede leer, Arx dice
+  que no lo sabe en lugar de suponer los valores por defecto.
+- Un demonio protegido (sshd, systemd, journald, dbus, auditd…) se reconoce por su identidad, no por su nombre: el
+  binario del propio sistema (o uno que corre en su propia unidad de systemd, como un sshd compilado en
+  `/usr/local/sbin` u osqueryd en `/opt`), de root y fuera de un sistema de ficheros FUSE, que es el mismo fichero que
+  corre ahora mismo, y el propio proceso: como root o como la cuenta de sistema del demonio, sin que lo rastree nadie salvo
+  root y sin código de un sitio que escribe un usuario sin privilegios ni de ficheros solo en memoria (memfd). Lo raro
+  pero legítimo en un demonio de root (memoria anónima ejecutable de un JIT, una pila ejecutable, una biblioteca en un
+  directorio con escritura de grupo) lo deja protegido, con un aviso para que lo revises. Un demonio que sigue con su
+  binario anterior tras actualizar el paquete («(deleted)») sigue protegido. Un demonio cuyo binario no es el de su
+  paquete sigue protegido dentro de su unidad, para no dejarte nunca fuera, y Arx da un aviso alto para que lo revises.
+- Depurar: `strace` o `gdb` sobre un demonio como root (para depurar un acceso, por ejemplo) lo deja protegido y Arx te
+  avisa (baja). Una sesión SSH que corre con su usuario es más estricta: solo cuenta como hija directa del sshd de root,
+  sin ningún rastreador y solo con código de fiar cargado; mientras alguien la rastrea (`strace -p` sobre
+  `sshd: ana@pts/0`, aunque sea root) no es una sesión de operador y no protege su dirección. Vuelve a contar cuando el
+  rastreador se suelta.
+- No se protege, se llame como se llame: una copia en `/tmp`, `/dev/shm` o una carpeta personal, un binario modificado
+  fuera de su unidad, un proceso con código cargado desde un sitio que escribe un usuario sin privilegios o rastreado por
+  una cuenta que no es root, un programa en FUSE, ni `systemd --user`.
+- Las shells e intérpretes que un usuario instala en un sitio que él escribe (conda, pyenv, nvm) no son «programas
+  compartidos»: si uno forma parte de una intrusión va a la cuarentena y la contención alcanza a todos sus procesos.
+- Un acceso lo prueban el kernel (la conexión de sshd desde esa dirección) o logind, nunca `who`: en muchos sistemas
+  las cuentas locales pueden escribir en utmp. El origen de una intrusión es la dirección que escribió el sshd de root,
+  o la de la sesión de sus propios procesos, y solo si el uid de acceso de esa sesión (`loginuid`) es el de la propia
+  cuenta; nunca las demás sesiones de la misma cuenta. Un proceso que un administrador arrancó con
+  `sudo -u <cuenta>` conserva el uid de acceso del administrador, así que la dirección del administrador nunca se toma
+  como origen de la intrusión de esa cuenta: Arx deja el origen sin saber antes que bloquear a quien ejecutó `sudo`.
 - El freno de seguridad limita las acciones automáticas por hora en tres niveles; al pasar el límite, Arx
   solo observa:
   - por origen: como mucho 3 para la misma unidad, programa o cuenta (no para la IP de un atacante: volver a
@@ -2838,7 +2904,7 @@ sudo arx intel crowdsec --off                                                # p
 
 Como **bouncer**, Arx aplica las decisiones `ban` de CrowdSec en conjuntos propios de nftables (`cs_block4`,
 `cs_block6`, con rangos y caducidad), aparte de lo que Arx bloquea por su cuenta. Son datos de fuera: nunca un rango
-más ancho que /16 (IPv4) o /32 (IPv6), nunca una IP que Arx no bloquea nunca (las del host, tu sesión SSH de gestión,
+más ancho que /16 (IPv4) o /32 (IPv6), nunca una IP que Arx no bloquea nunca (las del host, sus pasarelas y resolutores, los destinos que Arx necesita, tu sesión SSH de gestión,
 la lista fuera de límites), como mucho 7 días. Como **watcher** (destino de exportación `crowdsec`, con una máquina de
 `cscli machines add`), la fuerza bruta, los escaneos, las contraseñas adivinadas y las reverse shells que detecta Arx
 llegan a CrowdSec como alertas. La LAPI guarda las alertas tal cual llegan (los perfiles de CrowdSec se aplican en su

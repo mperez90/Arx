@@ -49,9 +49,14 @@ def getpwuid(uid):
     raise KeyError(uid)
 
 
-def login(user="test", ip=DECOY_IP):
-    return {"kind": "login_users", "sev": "high", "detail": f"nuevo en login_users: {user}@{ip}",
-            "fp_key": f"login_users|nuevo en login_users: {user}@{ip}", "target": {"user": f"{user}@{ip}"}}
+def login(user="test", ip=DECOY_IP, access=True):
+    """El acceso del bot, como lo ve Arx: el `Accepted password` de sshd en su journal (0.1.2, 03-H3: la IP de `who`
+    sola no se cree; con `access=False` es solo utmp)."""
+    f = {"kind": "login_users", "sev": "high", "detail": f"nuevo en login_users: {user}@{ip}",
+         "fp_key": f"login_users|nuevo en login_users: {user}@{ip}", "target": {"user": f"{user}@{ip}"}}
+    if access:
+        f["access"] = {"user": user, "origin": ip, "port": 40022, "method": "password", "vouched": True}
+    return f
 
 
 def bot(pid=44232, harm=None, exe="/var/tmp/.update-logs/Update"):
@@ -98,6 +103,9 @@ class Base(unittest.TestCase):
                               or f"/var/lib/arx/vault/quarantine/{os.path.basename(path)}.q"),
             mock.patch.object(response, "_pids_for_exe", lambda exe, births=None: []),
             mock.patch.object(notify, "channels", lambda cfg=None: []),
+            # 03-H3: sin sesiones vivas que el kernel o logind confirmen (lo de verdad, en test_0112_cont_identity)
+            mock.patch.object(response, "has_live_session", lambda user, origin="": False),
+            mock.patch.object(response, "session_origins", lambda user: set()),
             # lo que recorre el sistema de verdad, aparte (el runner de la CI es el uid 1001, el «test» de aquí)
             mock.patch.object(intrusion, "_cut_c2", lambda user, actor, extra=None: []),
             mock.patch.object(intrusion, "_artifact_c2", lambda user: []),
@@ -287,7 +295,11 @@ class UnambiguousOnItsOwn(Base):
               "fp_key": "attack_tool|cred_theft|/usr/bin/python3.12",
               "target": {"exe": "/usr/bin/python3.12", "pids": [5150], "births": {"5150": 4242}, "user": "www-data",
                          "category": "cred_theft", "unambiguous": True}}
-        self.assertEqual(len(self.step([py])), 1)
+        # 0.1.2, 03-H1: «compartido» exige que lo pusiera root en un directorio del sistema (aquí, como en un servidor)
+        from arx.modules import procid
+        with mock.patch.object(procid, "trusted_file",
+                               lambda p: os.stat("/") if p.startswith(procid.SYSTEM_DIRS) else None):
+            self.assertEqual(len(self.step([py])), 1)
         self.assertEqual(self.killed, [(5150, {"birth": 4242})])
         self.assertEqual(self.kept, [])                                            # ni copia ni cuarentena
 
@@ -677,6 +689,7 @@ class Eradication(unittest.TestCase):
     def test_its_c2_is_cut_and_shared_infrastructure_is_not(self):
         from arx.modules import netnew
         netnew._recent.clear()
+        netnew._first.clear()
         self.addCleanup(netnew._recent.clear)
         now = __import__("time").time()
         netnew.remember(self.uid, "195.24.237.240", 80, now)        # el C2 del bot
@@ -685,7 +698,9 @@ class Eradication(unittest.TestCase):
         netnew.remember(self.uid, "10.0.0.5", 8080, now)            # privada
         netnew.remember(self.uid, "8.8.8.8", 53, now)               # DNS
         cut = []
-        with mock.patch.object(response, "cut_c2", lambda ip, port, user: cut.append((ip, port)) or f"{ip}:{port}"):
+        with mock.patch.object(response, "cut_c2",
+                               lambda ip, port, user, **k: cut.append((ip, port)) or f"{ip}:{port}"), \
+                mock.patch.object(intrusion, "_live_destinations", lambda uid: []):   # los sockets de la CI, no
             out = intrusion._cut_c2(self.user, {"signals": [{"at": response._now().isoformat()}]})
         self.assertEqual(cut, [("195.24.237.240", 80)])
         self.assertEqual(out, ["195.24.237.240:80"])
@@ -734,6 +749,7 @@ class SeedFromKernel(unittest.TestCase):
     def test_after_an_upgrade_the_last_ten_minutes_are_known(self):
         from arx.modules import netnew
         netnew._recent.clear()
+        netnew._first.clear()
         self.addCleanup(netnew._recent.clear)
         listing = {"nftables": [{"metainfo": {}}, {"set": {"name": "seen_new4", "elem": [
             {"elem": {"val": {"concat": [1013, "195.24.237.240", 80]}, "timeout": 600, "expires": 420}},

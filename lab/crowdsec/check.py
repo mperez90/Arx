@@ -50,14 +50,18 @@ ok("la baja llega y se quita", "delete element inet arx cs_block4 { 185.220.101.
 
 s = sinks.build({"name": "cs", "type": "crowdsec", "machine_id": machine, "lapi": "http://127.0.0.1:8080"})
 now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-# 185.220.101.99: Arx la bloqueó aquí (action.applied) → decisión para toda la flota; 185.220.101.98: solo un aviso
+# 185.220.101.99: Arx la bloqueó aquí (action.applied) → decisión para toda la flota; 185.220.101.98: solo un aviso.
+# 0.1.2 (contención-identidad, revisión D2): un escaneo es solo SYN, que cualquiera falsifica: no sale a CrowdSec
 s.deliver([{"kind": "auth_bruteforce", "sev": "high", "at": now, "id": "ci:1", "target": {"ip": "185.220.101.99"},
             "detail": "30 failed logins to SSH from 185.220.101.99", "action": {"tier": 1, "applied": True}},
-           {"kind": "port_scan", "sev": "high", "at": now, "id": "ci:2", "target": {"ip": "185.220.101.98"},
-            "detail": "port scan from 185.220.101.98", "action": {"tier": 0}}])
+           {"kind": "credential_guessed", "sev": "high", "at": now, "id": "ci:2", "target": {"ip": "185.220.101.98"},
+            "detail": "password guessed from 185.220.101.98", "action": {"tier": 0}},
+           {"kind": "port_scan", "sev": "high", "at": now, "id": "ci:3", "target": {"ip": "185.220.101.97"},
+            "detail": "port scan from 185.220.101.97", "action": {"tier": 1, "applied": True}}])
 alerts = json.loads(cscli("alerts", "list", "-o", "json") or "[]")
-ok("las alertas de Arx están en CrowdSec", {"arx/auth_bruteforce", "arx/port_scan"} <=
-   {a.get("scenario") for a in alerts or []})
+scenarios = {a.get("scenario") for a in alerts or []}
+ok("las alertas de Arx están en CrowdSec", {"arx/auth_bruteforce", "arx/credential_guessed"} <= scenarios)
+ok("pero no un escaneo (solo SYN, falsificable)", "arx/port_scan" not in scenarios, scenarios)
 decs = cscli("decisions", "list", "-o", "json")
 ok("y CrowdSec bloquea la IP que Arx bloqueó", "185.220.101.99" in decs, decs[:300])
 ok("pero no la que Arx solo avisó", "185.220.101.98" not in decs)

@@ -397,6 +397,8 @@ class ReverseShellOwner(SiteCase):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
+        from _system_fake import host_network   # 0.1.2: la red del runner (su DNS puede ser 10.0.0.2), fuera
+        host_network(self, own=("127.0.0.1",))
 
     def finding(self, births=None):
         target = {"ip": "10.0.0.2", "port": 4444, "exe": "/bin/bash", "pids": [4242, 5151]}

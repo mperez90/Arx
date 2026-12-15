@@ -1525,6 +1525,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings.append(reset)
     if remind:
         findings.append(remind)
+    findings += _quietly(response.protected_notices, []) or []   # 0.1.2 (O3): un demonio protegido modificado
+    _quietly(response.note_inbound_peers, 0)   # 0.1.2 (S6): quién ya completó conexiones con el servidor
     # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
     scopes = {"files", *(["suid"] if include_suid else [])} if full and drift is not None else set()
     if any(str(f.get("fp_key", "")).startswith("integrity|overflow|") for f in findings):
@@ -1606,6 +1608,9 @@ def _access_note(access: dict, keys: set, cas: set) -> dict:
     ok = sensors.access_severity(access, keys, cas) == "low"
     return {"method": access.get("method"), "key_type": access.get("key_type"),
             "fingerprint": access.get("fingerprint"), "known": ok,
+            # 0.1.2 (contención-identidad, S3): el origen que escribió sshd y si lo avala el journal (root, su unidad)
+            **({"origin": access["origin"]} if access.get("origin") else {}),
+            **({"vouched": True} if access.get("vouched") else {}),
             **({"cert": {"id": cert["id"], "ca_fingerprint": cert["ca_fingerprint"]}} if cert else {})}
 
 

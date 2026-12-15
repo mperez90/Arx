@@ -18,6 +18,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import attack, ransomware, response  # noqa: E402
+from _system_fake import system_binaries  # noqa: E402
 
 TEXT = ("Informe trimestral de ventas. Clientes, importes y notas del equipo comercial. " * 80).encode()
 
@@ -37,6 +38,7 @@ class Base(unittest.TestCase):
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
         self.data = Path(self.tmp) / "srv"
+        system_binaries(self)   # 0.1.2, 03-H1: journald es el del sistema por su identidad, como en un servidor
 
     def files(self, n, dirs, content, ext=""):
         out = []

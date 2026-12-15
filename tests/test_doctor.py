@@ -24,7 +24,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
-       "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys"]
+       "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
+       "blocks"]   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
 
 
 def _isolate():

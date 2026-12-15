@@ -2082,6 +2082,17 @@ _LOCAL_AUTH_MAX = 2000
 _local_auth: list[tuple[str, str]] = []   # (comm, mensaje) pendientes para el barrido
 
 
+# 0.1.2 (contención-identidad, revisión S3): los «Accepted …» que escribió el sshd de ROOT desde su propia unidad
+# (`_UID=0` y `_SYSTEMD_UNIT` de ssh): solo esos valen como origen verificado de un acceso (la IP que se bloquea al
+# confirmarse una intrusión). Un `_EXE` de sshd lo tiene también un sshd lanzado por un usuario.
+_VOUCHED: dict[str, None] = {}
+_SSH_UNIT_RE = re.compile(r"^(?:ssh|sshd)(?:@[^/]*)?\.service$")
+
+
+def vouched(line: str) -> bool:
+    return line in _VOUCHED
+
+
 def _sshd_entries(out: str, stamped: bool = False) -> list:
     """Los mensajes de sshd de una salida `journalctl -o json`, decidiendo por entrada con su `_EXE`.
 
@@ -2131,6 +2142,11 @@ def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
             continue  # nunca como línea de sshd
         if exes is not None and exe not in exes:
             continue
+        if msg.startswith("Accepted ") and str(e.get("_UID")) == "0" \
+                and _SSH_UNIT_RE.match(str(e.get("_SYSTEMD_UNIT") or "")):
+            _VOUCHED[msg] = None
+            while len(_VOUCHED) > 256:
+                _VOUCHED.pop(next(iter(_VOUCHED)))
         lines.append((_journal_time(e), msg) if stamped else msg)
     return lines
 
@@ -2485,6 +2501,8 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             access = parse_accepted(line)
             if not access or (access["user"], access["origin"]) != (ok.group(1), ok.group(2)):
                 access = {}  # casó con «Accepted» pero no es la línea entera de sshd de esa cuenta: sin identidad
+            elif vouched(line):
+                access["vouched"] = True   # 0.1.2 (S3): del sshd de root en su unidad, según el journal
             events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}", access=access))
             # B105: la dirección queda como «conocida» para el detector lento si la base SELLADA conoce ese
             # cuenta@origen, o si entró con LLAVE (una llave no se adivina; una oficina nueva entra con llave desde el
