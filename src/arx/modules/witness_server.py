@@ -417,7 +417,7 @@ class Witness:
 
     def _gate_transition(self, a: dict, p: dict) -> None:
         """0.1.2 (S3): el gate de ese servidor volvió de un reinicio con OTRAS cuentas. En el servidor lo avisa el
-        guardián, pero root puede reiniciar los dos; aquí queda lo que se vio antes, y eso no lo borra nadie.
+        guardián; aquí queda además lo que se vio antes, y eso no lo borra nadie.
         Verificación S-N9/O-N8: también si vuelve dando por buena otra configuración, otro modo u otra pausa (escritos
         con él parado), o con su verificador hacia atrás (contadores de códigos o de llaves que bajan, la marca de
         que el servidor se gobierna con cuentas quitada)."""

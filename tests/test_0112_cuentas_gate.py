@@ -584,7 +584,7 @@ class FilesWrittenByHand(_Gate):
 
 
 class TheGateRestarted(_Gate):
-    """El límite declarado (root puede reiniciar el gate, que arranca con lo que haya en disco) deja de ser silencioso."""
+    """Un reinicio del gate (arranca con lo que haya en disco) se ve y se avisa."""
 
     def setUp(self):
         super().setUp()

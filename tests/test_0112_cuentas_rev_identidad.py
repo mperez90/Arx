@@ -555,9 +555,8 @@ class VF_N1_TheSweepNeverKillsTheGuardian(_SweepBase):
         self.assertEqual(self.killed, [])
 
 
-class VF_N3_TheExemptionsHaveLimits(_SweepBase):
-    """Verificación final N3 (vm_sn3b.py): un drop-in con `ExecReload=/bin/sleep infinity` y `TimeoutSec=infinity` dejaba
-    la unidad recargando para siempre, y el barrido no actuaba."""
+class VF_N3_TheExemptionsAreBounded(_SweepBase):
+    """Verificación final N3 (vm_sn3b.py): una unidad que se queda «recargando» solo exime lo suyo TRANSIENT_MAX_S."""
 
     def reload_forever(self, age_s):
         import time as _t

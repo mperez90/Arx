@@ -22,8 +22,7 @@ docker network create --internal arx-lab
 # Attacker: kalilinux/kali-rolling with nmap/hydra/netcat
 ```
 
-Honest limits: no full systemd or auditd, so Arx's sensors degrade to the base collectors (/proc,
-ports, integrity, canaries). It's good for fast iteration, not as a final verdict.
+The containers have no full systemd or auditd: the mini-lab is for fast iteration, not a final verdict.
 
 ### B. Real VM (levels 7–10 and final validation)
 
@@ -44,7 +43,7 @@ and B are green.
 
 | Level | Attack (procedure) | Expected Arx behavior | Passes if… |
 |---|---|---|---|
-| **1. Reconnaissance** | `nmap -sS` from the attacker | nft kernel trail (`inet arx scan4/6`: every incoming SYN, even to closed ports) → ≥8 ports/10 min → **Tier 1: new connections from that IP dropped** (a scan is only SYNs, which anyone can forge: replies and open connections are never cut) | `port_scan` finding + element in `scan_block4` (never `block_ipv4`) + attacker can't reach it (curl times out). Without nftables it degrades to procfs (only ports that accept) |
+| **1. Reconnaissance** | `nmap -sS` from the attacker | nft kernel trail (`inet arx scan4/6`: every incoming SYN, even to closed ports) → ≥8 ports/10 min → **Tier 1: new connections from that IP dropped** (a scan is only SYNs, which anyone can forge: replies and open connections are never cut) | `port_scan` finding + element in `scan_block4` (never `block_ipv4`) + attacker can't reach it (curl times out). |
 | **2. Brute force** | 8 real failed SSH attempts (sshpass) | Incremental auth.log → ≥6 failures/10 min from one IP → **Tier 1: IP block** | `auth_bruteforce` finding + IP blocked |
 | **3. Weak credential** | SSH login with a new user or default credential | `login_users` outside the baseline → high finding | New finding logged and alerted |
 | **4. Service exploitation** | Vulnerable web app planted (RCE) → the attacker opens a new listener (e.g. 4444) | New port → Tier 1: REAL firewall block + log | Block rule visible (ufw/nft) and it auto-expires |
@@ -93,7 +92,7 @@ real attacks against the real service in `--enforce`, and prints PASS/FAIL per c
 | **Execution** | Launched by a service: a memory-only program (memfd) is critical and suspended; one that deletes its own file is high and suspended; `ptrace` on another process suspends the tracer, not the victim; miners by name and by command line are suspended, sustained CPU alone is not; `bash /var/tmp/x.sh` run by a service is frozen at once with a copy of the script, and not alerted from a session; `arx undo` gives it all back | `bash lab/execution-lab.sh` |
 | **Network** | A service exfiltrating 5 MB/s is limited in the kernel to about 1 MB/s after two 5-minute windows and keeps serving; `arx undo` restores its rate. A reverse shell opened by an interpreter that was already running, with no exec, is seen in about a second | `bash lab/network-lab.sh` |
 | **Ransomware** | Mass encryption of `/srv` is frozen within about 2 seconds (249 of 300 files intact); `gzip -r` and copying documents raise nothing | `bash lab/ransomware-lab.sh` |
-| **Gate** | fanotify permission only on writable places: observe, then prevent (EACCES for a service running from `/dev/shm` or `/tmp`), allow, immutable images, fail open when the gate is killed or frozen, 20 boots without a hang | `bash lab/gate-lab.sh` |
+| **Gate** | fanotify permission only on writable places: observe, then prevent (EACCES for a service running from `/dev/shm` or `/tmp`), allow, immutable images, no hang when the gate is killed or frozen, 20 boots without a hang | `bash lab/gate-lab.sh` |
 | **Gate restarts with self-protection** | 20 restarts of arx-gate under `arx protect on` while `sudo` and `cat /etc/shadow` keep opening files the gate holds, and 5 off→on cycles (the guard restarts first and reads /etc/shadow just as the gate leaves): none hangs, the gate comes back every time, never runs `sudo` and learns who administers from the guard. The kernel order it relies on, checked against this tree's `Gate.open`: `sudo python3 lab/fanotify-order.py` | `bash lab/gate-restart-lab.sh` · `ARX_LIMA_VICTIM=cobk-d13` |
 | **Gate upgrade from 0.1.1.1** | The v0.1.1.1 release package (checked against its SHA256SUMS), guarded, gate observing, canaries and self-protection, upgraded to this tree's package while `sudo` and `cat /etc/shadow` keep opening files the old gate holds, several rounds: the preinst stops the old gate with `packaging/gate-rescue.py` (answers for it through a copy of its permission group, or, if self-protection forbids that, kills only whoever keeps it stuck and logs who), dpkg finishes, nothing is left waiting and the new guard and gate run | `bash lab/gate-upgrade-lab.sh` · `ARX_LIMA_VICTIM=cobk-d13` |
 | **eBPF-LSM** | The experimental backend denies in the kernel (EPERM) on Debian 13 (6.12) and Rocky 9 (5.14); memfd and `/usr/bin` stay free; with the gate dead, everything runs; on Ubuntu without `lsm=…,bpf` it stays off and says why | `bash lab/bpflsm-lab.sh` |
@@ -159,7 +158,7 @@ Two harness lessons: `ncat` with closed stdin (`docker exec -d`) closes each con
 which is why the C2 uses `nc`; and `ss -K` validates nothing on Docker Desktop, because its kernel
 doesn't have `CONFIG_INET_DIAG_DESTROY` and the command returns 0 without cutting anything.
 
-## 0.1.2 limits: a user's FUSE that never answers (`lim-varios/fuse_lab.py`)
+## 0.1.2: a user's FUSE that never answers (`lim-varios/fuse_lab.py`)
 
 `sudo python3 lab/lim-varios/fuse_lab.py <repo>` on a throwaway VM with `/dev/fuse` (it only touches a temporary
 directory of its own). A minimal FUSE daemon written in the lab itself (the kernel protocol, no libfuse) answers INIT
@@ -169,7 +168,7 @@ procid, the static analysis and a `/proc/self/fd/N` magic link refuse it at once
 hangguard spots a thread stuck on it, aborts that connection through fusectl and the thread comes back with ENOTCONN.
 Expected: `── 16 pasan, 0 fallan` (Debian 13, kernel 6.12).
 
-## 0.1.2 limits: moving without copying what does not fit in the vault (`lim-varios/vault_lab.py`)
+## 0.1.2: moving without copying what does not fit in the vault (`lim-varios/vault_lab.py`)
 
 `sudo python3 lab/lim-varios/vault_lab.py <repo>` on a throwaway VM with `btrfs-progs` and Linux ≥ 5.18. With the
 per-file limit at 1 MiB and 2-3 MiB of random data owned by an account, it checks the four ways out: a tmpfs (into

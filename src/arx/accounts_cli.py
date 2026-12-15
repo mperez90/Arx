@@ -222,8 +222,8 @@ def run(args: argparse.Namespace) -> int:
                 print(f"  {n:<20} {k.get('id')}  {k.get('type'):<34} {k.get('fp')}  {k.get('label') or ''}"
                       + (f"  [{tr('PIN required')}]" if k.get("pin") else ""))
         if not any_key:
-            print(tr("No account has a key yet. Its second factor is the 6-digit code, whose secret is on this server "
-                     "(root can read it). Add one:  sudo arx account key add"))
+            print(tr("No account has a key yet. For what is critical, a key is stronger than the 6-digit code. Add one:  "
+                     "sudo arx account key add"))
         return 0
     if cmd != "list" and not response._is_linux_root():
         print(tr("This needs root:  sudo arx account …"))

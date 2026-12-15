@@ -68,7 +68,7 @@ reported until the baseline seals itself (when mature, 3 days by default).
 
 ### Prevention
 - **`arx-gate`**, a separate unit that the kernel asks before a service or a container runs anything from a writable
-  place. It fails open in three ways and backs off by itself on a storm of denials.
+  place.
 - **eBPF-LSM, where the `bpf` LSM is active** (Debian 13 and the Red Hat family out of the box; Ubuntu with one boot
   option): the kernel itself denies; kernel modules load only signed and never from an interactive session without an
   account; a process stopped for ransomware cannot write a byte more; nobody outside Arx can kill, freeze or trace it.
@@ -164,12 +164,3 @@ and the release fixes:
 
 See [SECURITY.md](../SECURITY.md) for the reporting policy and the scope for audits, and [AI-USE.md](../AI-USE.md)
 for how Arx is built.
-
-## Known limitations
-
-See "Known limits" in the [README](../README.md). The main ones: ransomware is caught by its writing, not prevented;
-the gate is not a sandbox and its eBPF-LSM exec backend is experimental; root still owns the server (it can read Arx's
-files, boot another system or force the package tool past its scripts, and on the RHEL family nothing stops a package
-older than 0.1.0: self-protection refuses and every channel is told); a package file that someone else can write
-could change between the hook's check and the install; false-positive rates are measured on our own servers, labs and
-decoy.

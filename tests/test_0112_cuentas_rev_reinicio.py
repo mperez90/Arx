@@ -267,8 +267,8 @@ class VF_N2_OnlyAnAccountFromBeforeVouches(_RootsGate):
         self.assertEqual(self.ask({"op": "trust", **creds.gate}), {"ok": False, "why": "account"})
 
     def test_restarting_the_guardian_does_not_clear_it(self):
-        """Root puede reiniciar al guardián (p. ej. con MemoryMax= el núcleo lo mata por memoria). Lo que el guardián
-        dejó dicho vive en la memoria del gate; el fichero de estado lo escribe root y no basta para fiarse."""
+        """Un reinicio del guardián no lo borra: lo que el guardián dejó dicho vive en la memoria del gate, y el fichero
+        de estado no basta para fiarse."""
         self.roots_gate()
         with self.as_guardian():
             self.sweep()

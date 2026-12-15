@@ -116,8 +116,7 @@ def content(ext: str, seed: int) -> bytes:
 
 # ── dónde y con qué nombre ───────────────────────────────────────────────────
 # Sistemas de ficheros locales: los datos de un servidor suelen estar en un disco aparte montado bajo /srv o /home
-# (XFS en RHEL, ext4, btrfs). Ahí también van cebos. Nunca en red (nfs, cifs: el que cifra está en otra máquina y el
-# gate no lo ve), FUSE, overlay de contenedores ni pseudo-sistemas.
+# (XFS en RHEL, ext4, btrfs). Ahí también van cebos. Nunca en red (nfs, cifs: el que cifra está en otra máquina), FUSE, overlay de contenedores ni pseudo-sistemas.
 LOCAL_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", "jfs", "reiserfs", "bcachefs", "nilfs2",
                       "tmpfs"})
 SUBVOL_FS = frozenset({"btrfs", "zfs", "bcachefs"})   # subvolúmenes: otro st_dev sin ser un punto de montaje
@@ -126,7 +125,7 @@ REMOTE_FS = frozenset({"nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "gl
 
 
 def _remote(kind: str | None) -> bool:
-    """En red o FUSE: lo que se escribe ahí lo escribe otra máquina (o un proceso de usuario), el gate no lo ve."""
+    """En red o FUSE: lo que se escribe ahí lo escribe otra máquina (o un proceso de usuario)."""
     return bool(kind) and (kind in REMOTE_FS or kind.startswith("fuse"))
 
 

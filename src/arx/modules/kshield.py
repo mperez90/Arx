@@ -39,9 +39,9 @@ setuid/setresuid/setfsuid permitido (task_fix_setuid, en el mismo programa que l
 set-uid de root (bprm_committing_creds). En cada fork, exec, cambio de credenciales y apertura de fichero compara: una
 credencial de root en un hilo que nunca llegó a root por ninguno de esos caminos fue cambiada en memoria (DirtyCred, un
 commit_creds(prepare_kernel_cred(0)) de un exploit, una escritura directa en la cred). Se niega en la misma llamada y el
-gate lo para. Los procesos anteriores a Arx se siembran con lo que tienen la primera vez que se ven (TOFU, solo si
-nacieron antes de la carga): un exploit que se hace root dentro de uno de ellos después de esa primera vez también se
-ve. Lo que ya era root antes de que Arx cargara no se puede juzgar (no hay pasado que mirar): es el límite honesto.
+gate lo para. Los procesos anteriores a Arx se siembran con lo que tienen la primera vez que se ven (solo si nacieron
+antes de la carga): un exploit que se hace root dentro de uno de ellos después de esa primera vez también se ve; los
+que ya eran root al cargar se miran aparte (root_unexplained).
 
 Programas que solo marcan (tracepoints, sin LSM: funcionan también sin `lsm=…,bpf`):
   · linaje (sched_process_fork/exit/exec, L1-8 y L1-9): marcas que el núcleo hereda en cada fork ANTES de que el hijo

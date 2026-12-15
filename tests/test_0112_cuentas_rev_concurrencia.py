@@ -1,4 +1,4 @@
-"""0.1.2 · pista «cuentas» · revisión, bloques 4 y 5: revocar falla abierto (S6) y el gate atiende de uno en uno y la
+"""0.1.2 · pista «cuentas» · revisión, bloques 4 y 5: revocar lo confirma el gate (S6) y el gate atiende de uno en uno y la
 CLI vuelve en silencio al disco (O5).
 Corre con:  python -m unittest discover -s tests
 """
@@ -26,7 +26,7 @@ from test_0112_cuentas_gate import KEY, LKEY, _Gate  # noqa: E402
 
 
 # ── bloque 4 ─────────────────────────────────────────────────────────────────
-class S6_RevokingFailsOpen(_Gate):
+class S6_RevokingIsConfirmedByTheGate(_Gate):
     """La CLI decía «cuenta borrada» o «clave cambiada» aunque el gate no lo tomara: seguía aceptando lo de antes."""
 
     def setUp(self):

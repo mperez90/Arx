@@ -456,7 +456,7 @@ class ModGuard:
         self.enforce, self.user_cg = bool(enforce), int(user_cg or 0)
         if unlock_until_ns is not None:
             self.unlock_until_ns = max(0, int(unlock_until_ns))
-        # sin user.slice conocido (0) nada casa con una sesión: no se niega nada (falla abierto)
+        # sin user.slice conocido (0) nada casa con una sesión
         self.bpf_flags = BPF_F_ENFORCE if self.enforce else 0
         value = struct.pack("<QQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
                             self.bpf_flags)

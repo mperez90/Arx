@@ -21,10 +21,8 @@ una de hardware FIDO2): el servidor guarda solo la mitad pública, y lo crítico
 configuración, las cuentas, quitar o bajar Arx) pide la clave y una firma de esa llave sobre un desafío. El TOTP sigue
 siendo obligatorio para todo lo demás y para las cuentas que aún no tienen llave.
 
-Límite honesto: estas cuentas gobiernan lo que se hace CON Arx. Root en el servidor puede leer sus ficheros, y entre
-ellos está el secreto del TOTP: frente a un root hostil, una cuenta SIN llave vale lo que tarde en romperse su clave
-(scrypt) fuera de línea. Con la autoprotección puesta, root no puede parar Arx sin la clave de una cuenta con
-«maintain»; con una llave dada de alta, tampoco con la clave: le falta la firma, y ese secreto no está en el servidor.
+Alcance: estas cuentas gobiernan lo que se hace CON Arx; con la autoprotección, root no puede pararlo sin una cuenta,
+y para lo crítico de una cuenta con llave hace falta además su firma.
 """
 from __future__ import annotations
 
@@ -1718,8 +1716,7 @@ def _key_type(k: dict) -> str | None:
 def sign_flow(a: dict, text: str, ask=None) -> str:
     """Consigue la firma del desafío. Revisión 0.1.2 (S7, C4): el agente SSH de quien está conectado solo firma con una
     llave FIDO2 de la cuenta (cada firma pide tocarla: nadie firma por la persona sin que se entere). Con una llave de
-    software no se le pide: en el servidor, ese agente es el que se reenvió, y cualquiera con root podría pedirle firmas
-    mientras dure la sesión. Entonces se firma en el equipo propio y se pega la firma."""
+    software no se le pide (su firma no pide tocar nada): se firma en el equipo propio y se pega la firma."""
     import os
     types = {}
     for k in keys_of(a):

@@ -38,7 +38,7 @@ test("ratelimit: 60 POST por minuto y prefijo, antes de leer el cuerpo; otro pre
   assert.ok([...RL.seen.keys()].every((k) => /^[0-9a-f]{64}$/.test(k)));
 });
 
-test("ratelimit: un limitador que falla deja pasar (los topes diarios siguen)", async () => {
+test("ratelimit: un limitador que falla no tumba la red (los topes diarios siguen)", async () => {
   const env = makeEnv({ RL: { limit: async () => { throw new Error("binding caído"); } } });
   const kp = await keypair();
   assert.equal((await post(env, "/network/v1/beat", bodies.beat(kp), kp)).status, 200);

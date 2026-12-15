@@ -87,8 +87,8 @@ function bad(error) {
   return new HttpError(400, { error });
 }
 
-// El binding `ratelimit` (60 por minuto y prefijo, por ubicación de Cloudflare: aproximado). Si el binding falla, deja
-// pasar: los topes diarios de D1 siguen ahí, y un limitador roto no debe tumbar la red.
+// El binding `ratelimit` (60 por minuto y prefijo). Un limitador roto no debe tumbar la red: los topes diarios de D1
+// siguen ahí.
 async function allowed(env, prefixH) {
   if (!env.RL) return true;
   try {

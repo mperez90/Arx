@@ -3866,8 +3866,8 @@ ES = {
         'el servicio (lo lanza systemd)',
     '✓ Gate observing: it records what it WOULD deny and denies nothing. After {d} days, review arx gate log and, if all is in order, arx gate prevent.':
         '✓ Gate observando: anota lo que DENEGARÍA y no deniega nada. Pasados {d} días, revisa arx gate log y, si todo está en orden, arx gate prevent.',
-    '✓ Gate in prevent mode: services, containers and accounts without administration can no longer run files from writable places (what you allowed still runs; root and administrators, always). A storm of denials puts it back to observing and tells you.':
-        '✓ Gate en modo prevenir: servicios, contenedores y cuentas sin administración ya no pueden ejecutar ficheros desde sitios escribibles (lo que permitiste sigue corriendo; root y quien administra, siempre). Una tormenta de denegaciones lo devuelve a observar y te avisa.',
+    '✓ Gate in prevent mode: services, containers and accounts without administration can no longer run files from writable places (what you allowed still runs; root and administrators, always).':
+        '✓ Gate en modo prevenir: servicios, contenedores y cuentas sin administración ya no pueden ejecutar ficheros desde sitios escribibles (lo que permitiste sigue corriendo; root y quien administra, siempre).',
     '✓ Allowed ({n}). The gate applies it within 15 s.':
         '✓ Permitido ({n}). El gate lo aplica en 15 s.',
     '✓ That file is denied in every marked place (applies within 15 s).':
@@ -7184,8 +7184,8 @@ ES = {
         'esa firma no es de esa llave para este desafío ({why}): no se dio de alta nada',
     'say which key:  arx account key remove <id>  (arx account key lists them)':
         'di qué llave:  arx account key remove <id>  (arx account key las lista)',
-    'No account has a key yet. Its second factor is the 6-digit code, whose secret is on this server (root can read it). Add one:  sudo arx account key add':
-        'Ninguna cuenta tiene llave todavía. Su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor (root puede leerlo). Añade una:  sudo arx account key add',
+    'No account has a key yet. For what is critical, a key is stronger than the 6-digit code. Add one:  sudo arx account key add':
+        'Ninguna cuenta tiene llave todavía. Para lo crítico, una llave es más fuerte que el código de 6 dígitos. Añade una:  sudo arx account key add',
     'PIN required':
         'pide PIN',
     "⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code; a key is stronger. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)":
@@ -7448,8 +7448,8 @@ ES = {
         'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva ({cmd})',
     "Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} (pids {pids})":
         'el gate de Arx mató {n} proceso(s) que no eran de Arx dentro del cgroup de {unit} (pids {pids})',
-    "putting processes in Arx's cgroup is how someone with root would use up its tasks and CPU (a fork bomb) so that it cannot contain anything":
-        'meter procesos en el cgroup de Arx es como alguien con root le gastaría las tareas y la CPU (una bomba de fork) para que no pueda contener nada',
+    "only Arx runs in Arx's cgroups: anything else there uses up the tasks and CPU it keeps for containing an attack":
+        'en los cgroups de Arx solo corre Arx: cualquier otra cosa ahí gasta las tareas y la CPU que guarda para contener un ataque',
     'accounts.require_key is on: what is critical needs a key, and {name} has none. Enroll the first one (it accepts your 6-digit code for that):  sudo arx account key add':
         'accounts.require_key está activo: lo crítico pide una llave, y {name} no tiene ninguna. Da de alta la primera (para eso vale tu código de 6 dígitos):  sudo arx account key add',
     'accounts.require_key cannot be turned on while {names} have no key: each of them first:  sudo arx account key add':
@@ -7485,8 +7485,8 @@ ES = {
         'una orden añadida a la unidad de Arx (ExecReload=, ExecStartPre=…) es como alguien con root mantendría ahí un proceso. Mira:  systemctl cat {unit}',
     '{unit} carries what Arx did not put there: {what}':
         '{unit} lleva lo que Arx no puso: {what}',
-    "a drop-in or an Exec*= line in Arx's own unit (ExecReload=/bin/sleep infinity, TimeoutSec=infinity, other limits) is how someone with root would keep a process in its cgroup or starve it. If it was not you, remove it and run  sudo systemctl daemon-reload":
-        'un drop-in o una línea Exec*= en la propia unidad de Arx (ExecReload=/bin/sleep infinity, TimeoutSec=infinity, otros límites) es como alguien con root mantendría un proceso en su cgroup o lo dejaría sin recursos. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
+    "a drop-in or an Exec*= line in Arx's own unit changes how systemd runs Arx, and Arx did not put it there. If it was not you, remove it and run  sudo systemctl daemon-reload":
+        'un drop-in o una línea Exec*= en la propia unidad de Arx cambia cómo la ejecuta systemd, y no lo puso Arx. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
     "{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian did not know that account from before the restart: refused":
         '{a} respondió del gate de Arx tras su reinicio con otras cuentas, y el guardián de Arx no conocía esa cuenta de antes del reinicio: rechazado',
     'only an account the guardian saw in the gate before the restart, with the same key or security key, can vouch for it; one written in after the restart is how someone with root would get Arx to stop. If none is left, restart the server':
@@ -8302,12 +8302,12 @@ ES = {
         'Las lecturas no se limitan. Tiene efecto en su próximo reinicio; si entonces no arranca por culpa de Landlock, Arx lo deja como estaba una vez y te avisa',
     'no program can run code from an anonymous memory file (vm.memfd_noexec = 2)':
         'ningún programa puede ejecutar código desde un fichero anónimo en memoria (vm.memfd_noexec = 2)',
-    'Landlock decides which files a service may run, but a program copied into memory (memfd) and run from there escapes it. No container runtime is installed here (they need it). If something of yours stops starting, undo it':
-        'Landlock decide qué ficheros puede ejecutar un servicio, pero un programa copiado a memoria (memfd) y ejecutado desde ahí se le escapa. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
-    'It uses a shell (PHP mail() does), so a web shell could still start one.':
-        'Usa una shell (mail() de PHP la usa), así que un webshell aún podría abrirla.',
-    'It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.':
-        'Es un intérprete: el código cargado en memoria (memfd) aún puede ejecutarse; mira la propuesta de memfd.',
+    'running code from anonymous memory files is not something a server needs, and this closes it for the whole host. No container runtime is installed here (they need it). If something of yours stops starting, undo it':
+        'ejecutar código desde ficheros anónimos en memoria no lo necesita un servidor, y esto lo cierra para todo el host. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
+    'It uses a shell (PHP mail() does): the confinement allows one.':
+        'Usa una shell (mail() de PHP la usa): el confinamiento la permite.',
+    'It is an interpreter: see the memfd proposal too.':
+        'Es un intérprete: mira también la propuesta de memfd.',
     '{unit} runs a program that was replaced on disk: its Landlock rules still point to the old one, so a hot upgrade (USR2) would be denied':
         '{unit} ejecuta un programa que se sustituyó en el disco: sus reglas de Landlock siguen apuntando al viejo, así que una actualización en caliente (USR2) se negaría',
     'restart it so the confinement follows the new program:  systemctl restart {unit}':
@@ -8364,8 +8364,6 @@ ES = {
         'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla, Arx lo quita y te avisa. Deshacer:  arx proposals revert {pid}',
     '{unit} may not create anonymous memory files (SystemCallFilter=~memfd_create)':
         '{unit} no podrá crear ficheros anónimos en memoria (SystemCallFilter=~memfd_create)',
-    'a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails, Arx removes it once and tells you':
-        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla, Arx lo quita una vez y te avisa',
     '{unit} did not start with the memfd filter: Arx removed the filter and started it again (its Landlock confinement stays)':
         '{unit} no arrancó con el filtro de memfd: Arx quitó el filtro y lo volvió a arrancar (su confinamiento Landlock se queda)',
     'the service needs memfd_create; the filter is not proposed again for it':
@@ -8402,8 +8400,8 @@ ES = {
         '{n} nombres distintos de aspecto aleatorio',
     'done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first start fails and the kernel shows the filter stopped it, Arx removes it; otherwise it tells you. Undo with:  arx proposals revert {pid}':
         'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla y el núcleo muestra que lo paró el filtro, Arx lo quita; si no, te avisa. Deshacer:  arx proposals revert {pid}',
-    "a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails because of it (the kernel's audit says so), Arx removes it once":
-        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla por su culpa (lo dice la auditoría del núcleo), Arx lo quita una vez',
+    "running code from anonymous memory files is not something this service needs; this kernel cannot close it for the whole host (it needs Linux 6.3 and no container runtime), so Arx proposes it per service. If its first start after applying fails because of it (the kernel's audit says so), Arx removes it once":
+        'ejecutar código desde ficheros anónimos en memoria no lo necesita este servicio; este núcleo no puede cerrarlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores), así que Arx lo propone por servicio. Si su primer arranque tras aplicarlo falla por su culpa (lo dice la auditoría del núcleo), Arx lo quita una vez',
     '{unit} is failing with the memfd filter, with nothing showing that the filter caused it: the filter stays':
         '{unit} está fallando con el filtro de memfd, sin nada que muestre que lo causa el filtro: el filtro se queda',
     'a kill -9 or a failure an intruder provokes would otherwise remove it. If the service needs memfd_create:  arx proposals revert memfd-filter:{unit}':

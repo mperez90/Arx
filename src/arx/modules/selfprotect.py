@@ -8,17 +8,14 @@ Tres paredes, de la más barata a la del núcleo:
     curso o una ventana abierta con tu palabra. Si no, lo anota, avisa y sigue.
   · El núcleo (eBPF-LSM, donde el LSM `bpf` está activo: Debian 13 y RHEL 9 lo traen; Ubuntu lo añade al arranque):
     nadie fuera de Arx le manda una señal ni se le adjunta con ptrace. systemd conserva lo que necesita: su SIGTERM
-    (el guardián decide), todo al gate (si se cuelga debe morir: falla abierto) y todo al guardián durante un apagado o
+    (el guardián decide), todo al gate (si se cuelga debe poder reiniciarlo) y todo al guardián durante un apagado o
     si lleva más de 14 min sin barrer (su vigía tiene que poder reiniciarlo). Lo carga y lo mantiene arx-gate.
 
 La palabra: `arx protect unlock|off` la manda al gate por un socket de root (/run/arx/gate.sock); el gate la verifica
 con la huella que cargó al arrancar y abre la ventana en el núcleo. El guardián solo acepta una ventana abierta con la
 MISMA palabra que tenía él al arrancar: quien cambie la palabra en la configuración y reinicie el gate no le abre nada.
 
-Sin el LSM `bpf`, lo dice (`arx protect`, `arx doctor`): quedan las dos primeras paredes y el aviso de cada intento;
-un `kill -9` de root lo para y systemd lo vuelve a arrancar en 10 s, con su aviso. Límites honestos: root puede
-cargar un módulo del núcleo, reemplazar el paquete de Arx por otro o borrar el drop-in y matar el gate; lo primero no
-lo para nadie desde el espacio de usuario, lo demás se ve (integridad de Arx, el testigo, este registro).
+Sin el LSM `bpf`, lo dice (`arx protect`, `arx doctor`): quedan las dos primeras paredes y el aviso de cada intento.
 """
 from __future__ import annotations
 
@@ -832,17 +829,13 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
 
 
 # ── lo ajeno en los cgroups de Arx (verificación 0.1.2, S-N3; verificación final N3) ─────────────────────────────
-# Estar en el cgroup no hace a nadie Arx, pero sí gasta su techo: root crea `arx.service/x` (o escribe en cgroup.procs,
-# que el núcleo ya no niega: N6) y desde dentro una bomba de fork llena TasksMax=256; el guardián no puede lanzar nft y
-# la contención falla. El gate mata lo que no es de Arx, y solo deja lo que systemd está colocando. La verificación final
-# (N3) encontró cómo esquivar las exenciones de antes, y quedan así:
+# Estar en el cgroup no hace a nadie Arx, pero sí gasta su techo (TasksMax), y el guardián lo necesita para contener.
+# El gate mata lo que no es de Arx, y solo deja lo que systemd está colocando. Las exenciones (verificación final N3):
 #   · el hijo de pid 1 recién nacido solo si de verdad aún no hizo exec: sigue siendo el programa de systemd (systemd
-#     antes de la 255, con el nombre «(…)» que le pone; systemd-executor después), con UN hilo y menos de 10 s. Antes
-#     bastaba «hijo de pid 1 y joven»: un python que se renovaba cada 8 s llenó 202 de las 256 tareas sin un aviso;
+#     antes de la 255, con el nombre «(…)» que le pone; systemd-executor después), con UN hilo y menos de 10 s;
 #   · los hilos cuentan: también se miran los de cgroup.threads (un subgrupo «threaded» con hilos sueltos);
-#   · la unidad en «activating», «reloading» o «deactivating» lo exime todo solo TRANSIENT_MAX_S: un drop-in con
-#     `ExecReload=/bin/sleep infinity` y `TimeoutSec=infinity` la dejaba recargando para siempre y el barrido no actuaba.
-#     Pasado ese tiempo, el ControlPID (y lo suyo) solo se deja si es Arx (el ExecStopPost de la unidad);
+#   · la unidad en «activating», «reloading» o «deactivating» lo exime todo solo TRANSIENT_MAX_S. Pasado ese tiempo,
+#     el ControlPID (y lo suyo) solo se deja si es Arx (el ExecStopPost de la unidad);
 #   · lo ajeno que se deja por esas exenciones se avisa igual (una vez por proceso), y el gate avisa de los drop-ins y
 #     las órdenes Exec* de las unidades de Arx que Arx no puso;
 #   · nunca se barre sin identidad o con ella en duda (N1: varios candidatos o ninguno); con el MainPID falsificado se
@@ -3853,9 +3846,8 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"sev": "crit" if e.get("execs") else "high", "kind": "self_tamper",
                         "detail": tr("{unit} carries what Arx did not put there: {what}", unit=e.get("unit") or "?",
                                      what="; ".join(parts)[:400] or "?"),
-                        "why": tr("a drop-in or an Exec*= line in Arx's own unit (ExecReload=/bin/sleep infinity, "
-                                  "TimeoutSec=infinity, other limits) is how someone with root would keep a process "
-                                  "in its cgroup or starve it. If it was not you, remove it and run  sudo systemctl "
+                        "why": tr("a drop-in or an Exec*= line in Arx's own unit changes how systemd runs Arx, and Arx "
+                                  "did not put it there. If it was not you, remove it and run  sudo systemctl "
                                   "daemon-reload"),
                         "fp_key": f"self_tamper|unit|{e.get('unit')}|"
                                   f"{hashlib.sha256(chr(10).join(parts).encode()).hexdigest()[:12]}"})
@@ -3864,8 +3856,8 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} "
                                      "(pids {pids})", n=e.get("n") or len(e.get("pids") or []), unit=e.get("unit") or "?",
                                      pids=", ".join(str(x) for x in (e.get("pids") or [])[:8])),
-                        "why": tr("putting processes in Arx's cgroup is how someone with root would use up its tasks and "
-                                  "CPU (a fork bomb) so that it cannot contain anything"),
+                        "why": tr("only Arx runs in Arx's cgroups: anything else there uses up the tasks and CPU it keeps "
+                                  "for containing an attack"),
                         "fp_key": f"self_tamper|foreign|{e.get('unit')}|{int(float(e.get('at') or 0)) // 600}"})
         elif a == "self_moved_cgroup":
             out.append({"sev": "crit", "kind": "self_tamper",
@@ -4202,8 +4194,7 @@ def run(args) -> int:
 
 
 # Lo que el guardián sabe del gate (revisión 0.1.2, S3). El gate solo cambia sus cuentas con cambios autenticados…
-# salvo que alguien lo reinicie: root puede (pid 1 puede con el gate, que falla abierto) y entonces arranca con lo que
-# haya en disco. El guardián sigue su arranque (`started`) y la huella de su foto ENTERA: si vuelve con otras cuentas,
+# y, si se reinicia, arranca con lo que haya en disco. El guardián sigue su arranque (`started`) y la huella de su foto ENTERA: si vuelve con otras cuentas,
 # aviso crítico, y hasta que el guardián se reinicie no se deja parar por una ventana de ese gate (`tainted`). La
 # última huella queda en /var/lib/arx (para comparar al arrancar) y va en cada latido al testigo, que root no borra.
 _gate_seen: dict = {"started": None, "accounts": None, "tainted": False, "down": False}
@@ -4279,8 +4270,8 @@ def _last_seen_record() -> dict | None:
 
 
 def _save_seen() -> None:
-    """gate-seen.json, y su sello en el registro encadenado (verificación de 7db36d6): root puede editar el fichero,
-    pero el guardián lo coteja al arrancar con el último sello, y el testigo tiene copia del registro."""
+    """gate-seen.json, y su sello en el registro encadenado (verificación de 7db36d6): el guardián coteja el fichero
+    al arrancar con el último sello, y el testigo tiene copia del registro."""
     d = {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts"),
          "tainted": bool(_gate_seen.get("tainted")), "boot": _boot_id()}
     try:

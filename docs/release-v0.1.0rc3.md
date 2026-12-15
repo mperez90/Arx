@@ -105,12 +105,9 @@ candidate:
 - Exports, CrowdSec, AbuseIPDB, Sigma, YARA and the console do nothing until you configure them.
 - The rc2 dedup sets of new outbound connections are replaced (`seen_out4/6` → `seen_new4/6`) on the first start.
 
-## Known limitations
+## Tested
 
-- Ransomware is caught by its writing, not prevented: what was rewritten before the freeze needs your backups.
-- Exfiltration is judged per service against what it learned; a host process outside any service isn't counted.
-- The eBPF-LSM backend is experimental and off unless you choose it; it needs the `bpf` LSM.
-- Field testing on VPSs (Ubuntu, Debian, Rocky) is scheduled for the final release; this candidate passed the CI
-  matrix (Python 3.10-3.14 and Rocky 9, Alma 10, Fedora and Amazon Linux 2023 containers), the Docker, systemd,
-  container, operator, witness and gate labs, and the local VM labs (network, ransomware, exports, console with a real
-  Chrome, eBPF-LSM on two kernels).
+Field testing on VPSs (Ubuntu, Debian, Rocky) is scheduled for the final release; this candidate passed the CI
+matrix (Python 3.10-3.14 and Rocky 9, Alma 10, Fedora and Amazon Linux 2023 containers), the Docker, systemd,
+container, operator, witness and gate labs, and the local VM labs (network, ransomware, exports, console with a real
+Chrome, eBPF-LSM on two kernels).

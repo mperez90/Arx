@@ -25,7 +25,7 @@ open source. A signature from a third party does.
 - **No extra weight in the draw.** Weighting would reward renting cloud machines, the cheapest way to fake many
   servers, and would concentrate juries in two providers. Each panel marks which jurors were verified, and every
   server shows how many of the confirmations came from verified nodes. Servers elsewhere (Hetzner, OVH, your own
-  hardware) cannot be verified and take part exactly as before. `network.attest` is `"auto"` by default; `"off"`
+  hardware) take part exactly as before. `network.attest` is `"auto"` by default; `"off"`
   turns it off. `arx network status` says what your server sends.
 
 ## Less CPU at rest

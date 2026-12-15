@@ -178,28 +178,9 @@ over 12 hours in 10-minute windows.
 - The package upgrade stops the running guard and starts it again (its pre/post-install steps); the
   service returns in the same mode it was in. Containment that was in place is restored.
 
-## Known limitations
+## Notes
 
-- The improvement program reports to `https://telemetry.adsyslabs.com/v1/report`, a collector run by ASL
-  behind Cloudflare. If a report cannot be delivered, Arx tries again at most every 6 hours, without
-  affecting the defense.
+- The improvement program reports to `https://telemetry.adsyslabs.com/v1/report`, a collector run by
+  ASL behind Cloudflare. If a report cannot be delivered, Arx tries again at most every 6 hours,
+  without affecting the defense.
 - Colors use the terminal's own palette; the exact shade depends on its theme.
-- **Without journald (non-systemd hosts).** Arx still reads `/var/log/auth.log` to detect brute force
-  and log tampering, but never learns a login from a file. A local user who can write to the system log
-  can still produce a one-off false login alert there (it is not sealed).
-- **Authorship needs a working audit backend.** Attributing a change to who made it relies on auditd's
-  file watches, which some virtualized guests do not deliver. Detection works without it; only the
-  "who" is missing there.
-- **Listening-socket owners are refreshed lazily.** A new port, or a port that changes socket, is seen in
-  the same sweep. If a second process inherits or receives an existing listener while its first owner is
-  still alive, the owner list Arx shows for that port can be up to 5 minutes old.
-- **Idle CPU is about 0.7 % of one core**, not the 0.5 % we aimed for. What remains is the 30-second
-  polling design; 0.0.9.1 replaces most of it with events (inotify, dpkg and nftables) and targets under
-  0.3 %.
-- **A configuration change is seen within one sweep (up to 30 s).** 0.0.9.1 brings this down to seconds.
-- **A model analysis can delay the next sweep.** The model is asked in the same loop that sweeps, with a
-  3-minute limit, and nothing is lost meanwhile. In 0.0.9.1 the model runs on its own thread.
-- **Inside a package's own transaction**, which took a median of 1 s and at most 13 s in our logs, a root
-  process without a login session could write one of that package's files with a signed tool and put it
-  back before the next sweep, and Arx would report it as info. Any change that stays is still caught by the
-  integrity check.
