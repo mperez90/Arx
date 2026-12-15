@@ -2682,17 +2682,45 @@ class ShieldMaps:
 MEMORY_REASONS = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER")
 
 
+# Revisión de las decisiones de 0.1.2: dónde instalan sus paquetes cada demonio que el gate nunca para (Debian, Ubuntu,
+# la familia RHEL, Fedora, Amazon Linux y Arch). Con /usr fusionado, /sbin/x y /lib/x se ven por /proc/<pid>/exe como
+# /usr/sbin/x y /usr/lib/x. Un demonio con ese nombre en cualquier otra ruta no es el que se protege.
+DAEMON_PATHS = {
+    "sshd": ("/usr/sbin/sshd", "/usr/bin/sshd"),
+    "sshd-session": ("/usr/lib/openssh/sshd-session", "/usr/libexec/openssh/sshd-session", "/usr/lib/ssh/sshd-session"),
+    "sshd-auth": ("/usr/lib/openssh/sshd-auth", "/usr/libexec/openssh/sshd-auth", "/usr/lib/ssh/sshd-auth"),
+    "systemd-journald": ("/usr/lib/systemd/systemd-journald",),
+    "dbus-daemon": ("/usr/bin/dbus-daemon",),
+    "dbus-broker": ("/usr/bin/dbus-broker", "/usr/bin/dbus-broker-launch"),
+    "auditd": ("/usr/sbin/auditd",),
+    "falco": ("/usr/bin/falco",),
+    "osqueryd": ("/usr/bin/osqueryd", "/opt/osquery/bin/osqueryd"),
+}
+
+
+def _canonical(path: str) -> str:
+    """La ruta tal como la da el núcleo en un sistema sin /usr fusionado: /sbin/x, /bin/x y /lib/x cuentan como /usr/…"""
+    for old, new in (("/sbin/", "/usr/sbin/"), ("/bin/", "/usr/bin/"), ("/lib/", "/usr/lib/")):
+        if path.startswith(old):
+            return new + path[len(old):]
+    return path
+
+
 def protected_daemon(pid) -> bool:
-    """¿Es un demonio que Arx nunca para (sshd, systemd, journald, auditd…) por su identidad de verdad (procid)?"""
+    """¿Es un demonio que Arx nunca para (sshd, systemd, journald, auditd…) por su identidad de verdad? procid juzga el
+    proceso (binario de root en su sitio, el mismo inodo, sus mapas) sin la prueba del paquete, que no cabe en el camino
+    rápido del gate; por eso además su ejecutable ha de estar en la ruta de su paquete (DAEMON_PATHS)."""
     if isinstance(pid, bool) or not isinstance(pid, int):
         return False
     if pid <= 1:
         return pid == 1
     try:
         from arx.modules import procid
-        # el proceso por su identidad (binario de fiar, mismo inodo, sus mapas), sin la prueba del paquete: el gate
-        # decide en el momento
-        return procid.protected(None, pid, verify_package=False) is not None
+        name = procid.protected(None, pid, verify_package=False)
+        if name is None:
+            return False
+        exe = _canonical((procid.running_exe(pid) or "").removesuffix(" (deleted)"))
+        return exe in DAEMON_PATHS.get(name, ())
     except Exception:  # noqa: BLE001 - sin poder saberlo, no se para (el núcleo ya negó)
         return True
 

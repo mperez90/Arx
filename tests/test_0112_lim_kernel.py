@@ -212,11 +212,13 @@ class Decode(unittest.TestCase):
         les para nunca. La excepción pregunta a procid.protected por el PROCESO (sin la prueba del paquete: decide el
         gate); antes preguntaba por funciones que procid no tiene y nunca protegía a nadie salvo al pid 1."""
         calls = []
+        exes = {PID: "/usr/sbin/sshd", PID + 1: "/lib/systemd/systemd-journald"}   # sin /usr fusionado: /lib
 
         def fake(exe, pid, **kw):
             calls.append((exe, pid, kw))
             return {PID: "sshd", PID + 1: "systemd-journald"}.get(pid)
-        with mock.patch.object(procid, "protected", side_effect=fake):
+        with mock.patch.object(procid, "protected", side_effect=fake), \
+                mock.patch.object(procid, "running_exe", side_effect=exes.get):
             self.assertTrue(kshield.protected_daemon(PID))
             self.assertTrue(kshield.protected_daemon(PID + 1))
             self.assertFalse(kshield.protected_daemon(PID + 2))
@@ -230,6 +232,22 @@ class Decode(unittest.TestCase):
         self.assertFalse(kshield.protected_daemon(True))
         with mock.patch.object(procid, "protected", side_effect=OSError):
             self.assertTrue(kshield.protected_daemon(PID), "sin poder saberlo, no se para")
+
+    def test_a_protected_name_outside_its_package_path_is_not_protected(self):
+        """Revisión de las decisiones: el gate decide sin la prueba del paquete, así que el demonio protegido ha de
+        correr desde la ruta donde lo instala su paquete; con su nombre en otra ruta, no se le exceptúa."""
+        cases = {"/usr/sbin/sshd": True, "/sbin/sshd": True, "/usr/bin/sshd": True,
+                 "/usr/lib/openssh/sshd-session": True, "/usr/libexec/openssh/sshd-session": True,
+                 "/usr/lib/systemd/systemd-journald": True, "/usr/bin/dbus-daemon": True,
+                 "/usr/local/sbin/sshd": False, "/usr/sbin/sshd-session": False, "/opt/x/systemd-journald": False,
+                 "/usr/sbin/sshd (deleted)": True}
+        for exe, want in cases.items():
+            name = os.path.basename(exe.removesuffix(" (deleted)"))
+            with mock.patch.object(procid, "protected", return_value=name), \
+                    mock.patch.object(procid, "running_exe", return_value=exe):
+                self.assertIs(kshield.protected_daemon(PID), want, exe)
+        self.assertNotIn("arx", kshield.DAEMON_PATHS)   # Arx se reconoce por su pid y su cgroup, no por un nombre
+        self.assertLessEqual(set(kshield.DAEMON_PATHS), set(procid.DAEMON_NAMES))
 
     def test_credforge_is_refused_to_every_class_admin_included(self):
         """Decisión 0.1.2: lo que credforge niega, lo niega a toda clase, administración incluida (C_ALL), en los dos
