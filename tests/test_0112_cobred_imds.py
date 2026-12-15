@@ -118,8 +118,9 @@ class Judge(unittest.TestCase):
         self.assertEqual(attack.technique_ids("imds_access"), ["T1552.005"])
         # desde una unidad de servicio (un SDK lo hace por diseño): fuerza 2 en la historia (O4)
         self.assertEqual(intrusion.signal_of(f), ("cred", 2))
-        session = {**f, "target": {**f["target"], "principal": "session:www-data"}}
-        self.assertEqual(intrusion.signal_of(session), ("cred", 3))
+        session = {**f, "target": {**f["target"], "principal": "session:ana", "user": "ana"}}   # una persona
+        with mock.patch.object(intrusion, "privilege", lambda user: "user"):
+            self.assertEqual(intrusion.signal_of(session), ("cred", 3))
         self.assertEqual(intrusion.actor_of(f)[0], "www-data")
         self.assertEqual(response.classify(f)["tier"], 0)
         # con un webshell en la misma historia: dos clases, una grave → intrusión
