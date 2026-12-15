@@ -28,6 +28,12 @@ _lock = threading.Lock()
 _seen: dict[str, collections.deque] = {w: collections.deque(maxlen=MAX) for w in WATCHED}
 _state = {"execs": 0, "kept": 0, "dropped": 0}
 _enforce: list = [None]   # si se puede actuar ahora (lo pone execwatch al arrancar)
+# 0.1.2 · lim-kernel (L1-6): quién lanzó cada unidad transitoria. systemd crea `run-uN.service` desde pid 1 y no guarda
+# a quien la pidió; el `systemd-run` que la pide sí se ve aquí, en su exec (cuenta, sesión, cgroup). ransomware lo cruza
+# con el momento en que nace el cgroup de la unidad. Sin ese cruce (otro cliente de D-Bus, varias peticiones a la vez de
+# sesiones distintas), se sigue sumando por cuenta: repartir el borrado en unidades no escapa.
+RUNS_MAX = 256
+_runs: collections.deque = collections.deque(maxlen=RUNS_MAX)
 
 
 def set_enforce(fn) -> None:
@@ -55,6 +61,9 @@ def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dic
     except OSError:
         return None
     base = os.path.basename(exe)
+    if base == "systemd-run":
+        _note_run(pid, proc, now)
+        return None
     if base not in WATCHED and base not in SUDO:
         from arx.modules import privwatch
         if privwatch._sudo_root:   # 0.1.2 (S6): mientras viva un sudo ya root, ¿es este su orden autorizada?
@@ -117,6 +126,44 @@ def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dic
         q.append(rec)
     _state["kept"] += 1
     return rec
+
+
+def _note_run(pid: int, proc: str, now: float | None) -> None:
+    argv = _read(f"{proc}/{pid}/cmdline", 2048).decode("utf-8", "replace").rstrip("\0").split("\0")[:32]
+    unit = None
+    for i, a in enumerate(argv[1:], 1):
+        if a.startswith("--unit="):
+            unit = a.split("=", 1)[1]
+        elif a in ("-u", "--unit") and i + 1 < len(argv):
+            unit = argv[i + 1]
+    try:
+        lu = int(_read(f"{proc}/{pid}/loginuid", 32).strip() or b"-1")
+    except ValueError:
+        lu = -1
+    cg = next((ln[3:].strip().strip("/") for ln in _read(f"{proc}/{pid}/cgroup").decode("utf-8", "replace")
+               .splitlines() if ln.startswith("0::")), "")
+    try:
+        uid = os.stat(f"{proc}/{pid}").st_uid
+    except OSError:
+        uid = None
+    with _lock:
+        _runs.append({"at": time.time() if now is None else now, "pid": pid, "unit": unit, "uid": uid,
+                      "loginuid": None if lu in (-1, 0xFFFFFFFF) else lu, "cgroup": cg})
+
+
+def requester_of(unit: str, born: float | None, slack: float = 3.0) -> dict | None:
+    """Quién pidió la unidad transitoria `unit` (nacida en `born`, reloj de pared): el systemd-run que la nombró con
+    --unit, o el único (o todos de la misma sesión) que corrió en los `slack` segundos de antes. None si no se sabe."""
+    with _lock:
+        runs = list(_runs)
+    named = [r for r in runs if r.get("unit") and (r["unit"] == unit or f"{r['unit']}.service" == unit)]
+    if named:
+        return named[-1]
+    if born is None:
+        return None
+    near = [r for r in runs if not r.get("unit") and born - slack <= r["at"] <= born + 0.5]
+    who = {(r.get("loginuid"), r.get("cgroup"), r.get("uid")) for r in near}
+    return near[-1] if len(who) == 1 else None
 
 
 def drain() -> list[dict]:

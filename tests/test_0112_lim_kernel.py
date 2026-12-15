@@ -418,6 +418,84 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class Wipers(unittest.TestCase):
+    """L1-6."""
+
+    def test_slow_wiper_crosses_the_long_budget(self):
+        from arx.modules import ransomware
+        t = [0.0]
+        d = ransomware.Deletes(now=lambda: t[0])
+        hit = None
+        for i in range(ransomware.SLOW_MIN + 40):      # uno cada 3 s: nunca 40 en 20 s (y decae un poco)
+            t[0] += 3.0
+            hit = d.add(("p:9", "u:1001"), ransomware.FAN_DELETE, b"dir%d" % (i % 4)) or hit
+        self.assertIsNotNone(hit)
+        self.assertEqual(len(hit), 3)                   # (clave, directorios, «lento»)
+
+    def test_slow_budget_decays(self):
+        from arx.modules import ransomware
+        t = [0.0]
+        d = ransomware.Deletes(now=lambda: t[0])
+        for i in range(ransomware.SLOW_MIN - 20):
+            t[0] += 3.0
+            self.assertIsNone(d.add(("p:9",), ransomware.FAN_DELETE, b"dir%d" % (i % 4)))
+        t[0] += ransomware.SLOW_HALF_S * 4              # cuatro horas sin borrar: casi nada queda
+        for i in range(30):
+            t[0] += 3.0
+            self.assertIsNone(d.add(("p:9",), ransomware.FAN_DELETE, b"dir%d" % (i % 4)))
+
+    def test_moving_inside_the_roots_offsets_the_slow_budget_too(self):
+        from arx.modules import ransomware
+        t = [0.0]
+        d = ransomware.Deletes(now=lambda: t[0])
+        for i in range(ransomware.SLOW_MIN * 2):
+            t[0] += 3.0
+            self.assertIsNone(d.add(("p:9",), ransomware.FAN_MOVED_FROM, b"dir%d" % (i % 4)))
+            self.assertIsNone(d.add(("p:9",), ransomware.FAN_MOVED_TO, b"dst"))
+
+    def test_short_signatures_no_longer_disguise_destruction(self):
+        """DER, lzma, TZif, cpio, JKS… delante de bytes al azar ya no avalan nada; los de verdad, sí."""
+        import secrets
+        from arx.modules import ransomware
+        rnd = secrets.token_bytes(4096)
+        for magic in ransomware.SYSTEM_MAGIC:
+            head = magic + rnd[len(magic):]
+            self.assertTrue(ransomware.destroyed_system("/etc/passwd", head), magic)
+        # un TZif de verdad (UTC, como lo trae tzdata) y un DER bien formado del tamaño del fichero
+        tz = b"TZif2" + b"\0" * 15 + struct.pack(">6I", 0, 0, 0, 0, 1, 4) + b"\0\0\0\0\0\0" + b"UTC\0"
+        self.assertTrue(ransomware.system_magic_ok(tz, "/etc/localtime", len(tz)))
+        der = b"\x30\x82\x01\x00" + b"\x30\x81\xfc" + b"\x02\x01\x00" + bytes(range(256))[:250]
+        self.assertTrue(ransomware.system_magic_ok(der, "/etc/ssl/x.der", len(der)))
+        self.assertFalse(ransomware.system_magic_ok(der, "/etc/ssl/x.der", len(der) + 7))
+        cpio = b"070701" + b"0" * 104 + rnd[:600]
+        self.assertTrue(ransomware.system_magic_ok(cpio, "/boot/x", 4096))
+
+    def test_who_launched_a_transient_unit(self):
+        from arx.modules import kexec
+        kexec._runs.clear()
+        kexec._runs.append({"at": 100.0, "pid": 5, "unit": None, "uid": 0, "loginuid": 1000,
+                            "cgroup": "user.slice/user-1000.slice/session-3.scope"})
+        self.assertEqual(kexec.requester_of("run-u77.service", 101.0)["pid"], 5)
+        self.assertIsNone(kexec.requester_of("run-u77.service", 200.0))          # nada cerca: no se sabe
+        kexec._runs.append({"at": 100.5, "pid": 6, "unit": None, "uid": 0, "loginuid": 1001,
+                            "cgroup": "user.slice/user-1001.slice/session-9.scope"})
+        self.assertIsNone(kexec.requester_of("run-u78.service", 101.0))          # dos sesiones: no se sabe
+        kexec._runs.append({"at": 50.0, "pid": 7, "unit": "limpia", "uid": 0, "loginuid": None, "cgroup": "x"})
+        self.assertEqual(kexec.requester_of("limpia.service", None)["pid"], 7)   # --unit lo nombra
+        kexec._runs.clear()
+
+    def test_transient_units_of_one_requester_count_together(self):
+        from arx.modules import kexec, ransomware
+        w = ransomware.Watch(["/home"], enforce=lambda: False)
+        with mock.patch.object(kexec, "requester_of", return_value={"loginuid": 1000, "cgroup": "s3", "uid": 0}):
+            keys = w._keys_of(41, lambda pid: {"pid": pid, "uid": 0, "cgroup": "/system.slice/run-u812.service"})
+        self.assertIn("t:1000|s3|0", keys)
+        w2 = ransomware.Watch(["/home"], enforce=lambda: False)
+        with mock.patch.object(kexec, "requester_of", return_value=None):
+            keys = w2._keys_of(42, lambda pid: {"pid": pid, "uid": 0, "cgroup": "/system.slice/run-u813.service"})
+        self.assertIn("t:0", keys)                                              # sin saberlo: por cuenta, como antes
+
+
 class FileCapabilities(unittest.TestCase):
     """L1-7: el primer arranque, sin barrido aún, ya no deja vacío el mapa de fcaps."""
 
