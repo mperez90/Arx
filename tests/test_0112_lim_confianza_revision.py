@@ -918,5 +918,105 @@ class B_OpenPGPv6AndRpmTag(unittest.TestCase):
         self.assertEqual(hdr.signer(), _pgptest.Key(b"\x22" * 32).fpr[-16:].lower())
 
 
+class A_Snapshot(Base):
+    """Punto 7 (a): una versión que ya no está en el índice de hoy se prueba contra el índice firmado de su momento
+    (snapshot.debian.org), sin creer a la API (solo dice dónde mirar)."""
+
+    def _archive(self, key, deb, version):
+        import gzip
+        pkgs = (f"Package: openssh-server\nVersion: {version}\nArchitecture: amd64\n"
+                f"Filename: pool/main/o/openssh/openssh-server_{version}_amd64.deb\nSize: {len(deb)}\n"
+                f"SHA256: {hashlib.sha256(deb).hexdigest()}\n\n").encode()
+        gz = gzip.compress(pkgs)
+        rel = (f"Origin: Debian\nSuite: stable\nCodename: bookworm\nSHA256:\n"
+               f" {hashlib.sha256(gz).hexdigest()} {len(gz)} main/binary-amd64/Packages.gz\n")
+        base = "https://snapshot.debian.org/archive/debian/20240101T000000Z"
+        files = {
+            f"https://snapshot.debian.org/mr/binary/openssh-server/{version.replace(':', '%3A')}/binfiles?fileinfo=1":
+                json.dumps({"result": [{"architecture": "amd64", "hash": "ab" * 20}],
+                            "fileinfo": {"ab" * 20: [{"archive_name": "debian", "first_seen": "20240101T000000Z",
+                                                      "path": "/pool/main/o/openssh", "name": "x.deb"}]}}).encode(),
+            f"{base}/dists/bookworm-updates/InRelease": None,
+            f"{base}/dists/bookworm/InRelease": key.clearsign(rel),
+            f"{base}/dists/bookworm/main/binary-amd64/Packages.gz": gz,
+        }
+        return files, f"{base}/pool/main/o/openssh/openssh-server_{version}_amd64.deb"
+
+    def test_an_older_version_is_verified_against_the_index_of_its_time(self):
+        from arx.modules import snapshot
+        old = "1:9.2p1-1"
+        deb = make_deb("openssh-server", old, "amd64", SSHD)
+        files, deb_url = self._archive(self.key, deb, old)
+        files[deb_url] = deb
+        self.r.install(deb, "openssh-server", old, "amd64")
+        os.unlink(os.path.join(self.r.d, "cache", aptchain.deb_filename("openssh-server", V, "amd64")))
+
+        def fake_get(url, limit, budget=None):
+            return files.get(url)
+
+        def fake_download(urls, filename, sha, size, dest, left=None):
+            data = files.get(urls[0].rstrip("/") + "/" + filename)
+            if data is None or hashlib.sha256(data).hexdigest() != sha:
+                return None
+            with open(dest, "wb") as f:
+                f.write(data)
+            return dest
+        with mock.patch.object(snapshot, "_get", fake_get), \
+                mock.patch.object(snapshot, "os_release", lambda: {"ID": "debian", "VERSION_CODENAME": "bookworm"}), \
+                mock.patch.object(aptchain, "download", fake_download):
+            pkgseal._mem.update(sig=None, store=None)
+            pkgseal.update(record=lambda e: None, download=True)
+        pkgseal._mem.update(sig=None, store=None)
+        self.assertEqual(pkgseal.origin("openssh-server"), "signed")
+        # y un .deb fabricado con esa versión, que la API «dice» que existe, no pasa: no está en el índice firmado
+        forged = make_deb("openssh-server", "1:9.2p1-0", "amd64", {**SSHD, "usr/sbin/sshd": EVIL})
+        files2, url2 = self._archive(_pgptest.Key(b"\x31" * 32), forged, "1:9.2p1-0")   # índice de otra llave
+        files2[url2] = forged
+        got = None
+        with mock.patch.object(snapshot, "_get", lambda url, limit, budget=None: files2.get(url)), \
+                mock.patch.object(aptchain, "download", fake_download):
+            snapshot.clear()
+            got = snapshot.verify("openssh-server", "1:9.2p1-0", "amd64", pkgseal.anchor_certs(pkgseal.load()),
+                                  [10 ** 9], self.r.d, {"ID": "debian", "VERSION_CODENAME": "bookworm"})
+        self.assertIsNone(got)
+
+
+    def test_what_arx_saw_signed_is_fetched_from_where_it_still_is(self):
+        """Lo que Arx VIO en un índice firmado (sha256 anotado), cuando el espejo ya lo borró: el .deb de la biblioteca
+        de Launchpad o de snapshot.debian.org vale solo si su sha256 es el visto."""
+        from arx.modules import snapshot
+        store = json.loads((config.state_dir() / "pkgseal.json").read_text())
+        rec = store["pkgs"]["openssh-server:amd64"]
+        self.assertEqual(rec["seen"]["sha256"], hashlib.sha256(self.deb).hexdigest())   # anotado al verlo
+        # el índice de hoy ya no lo trae (salió otra) y el .deb no está en ninguna caché
+        self.r.packages = []
+        newer = make_deb("openssh-server", "1:9.2p1-9", "amd64", SSHD)
+        self.r.publish(newer, "openssh-server", "1:9.2p1-9", "amd64", cache=False)
+        os.unlink(os.path.join(self.r.d, "cache", aptchain.deb_filename("openssh-server", V, "amd64")))
+        store["pkgs"]["openssh-server:amd64"]["lvl"] = "tofu"
+        store["root"] = pkgseal.root_of(store)
+        pkgseal._save(store)
+        pkgseal._remember_seal({"root": store["root"], "prev": None, "anchors": sorted(store["anchors"])}, saved=True)
+        served = {"https://lp.test/+files/x.deb": self.deb}
+
+        def fake_download(urls, filename, sha, size, dest, left=None):
+            data = served.get(urls[0] + "/" + filename)
+            if data is None or hashlib.sha256(data).hexdigest() != sha:
+                return None
+            with open(dest, "wb") as f:
+                f.write(data)
+            return dest
+        with mock.patch.object(snapshot, "file_urls", lambda *a, **k: ["https://lp.test/+files/x.deb"]), \
+                mock.patch.object(aptchain, "download", fake_download):
+            pkgseal._mem.update(sig=None, store=None)
+            pkgseal.update(record=lambda e: None, download=True)
+        pkgseal._mem.update(sig=None, store=None)
+        self.assertEqual(pkgseal.origin("openssh-server"), "signed")
+        # un .deb distinto en ese sitio no vale: no es el sha256 visto
+        served["https://lp.test/+files/x.deb"] = make_deb("openssh-server", V, "amd64", {**SSHD, "usr/sbin/sshd": EVIL})
+        with mock.patch.object(snapshot, "file_urls", lambda *a, **k: ["https://lp.test/+files/x.deb"]), \
+                mock.patch.object(aptchain, "download", fake_download):
+            self.assertIsNone(snapshot.fetch_seen("openssh-server", V, "amd64", rec["seen"], [10 ** 9], self.r.d))
+
 if __name__ == "__main__":
     unittest.main()

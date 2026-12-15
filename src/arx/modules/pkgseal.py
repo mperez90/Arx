@@ -524,10 +524,16 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         hot = 0 if (r.get("changed") or r.get("lvl") == "pending") else 1
         local = 0 if aptchain.local_debs(s["name"], s["version"], s["arch"]) else 1
         return (hot, local, prio.get(k.split(":", 1)[0], len(prio)), r.get("tried") or 0)
+    if relook or first or state == "tampered":
+        # punto 7 (a): lo que hoy está en un índice firmado se anota (sha256, tamaño): cuando el espejo lo borre (salió
+        # otra versión), el .deb se puede buscar en los archivos históricos y probar con lo que Arx VIO firmado
+        _witness(pkgs, inst, anchor_certs(store, set(anchors)), now)
     todo.sort(key=order)
     left = sum(1 for k in todo[VERIFY_PER_RUN:] if pkgs[k].get("txn") or pkgs[k].get("changed"))
     todo = todo[:VERIFY_PER_RUN]
     certs = anchor_certs(store, set(anchors))   # las de esta pasada (ya atadas: fijadas, selladas o aceptadas)
+    _snap_certs[0] = certs
+    _snap_left[0] = SNAPSHOT_PER_RUN
     wanted = {(inst[k]["name"], inst[k]["arch"], inst[k]["version"]) for k in todo}
     known: set = set()
     records = aptchain.signed_records(certs, wanted, known) if todo and certs else {}
@@ -536,7 +542,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     for key in todo:
         s = inst[key]
         lvl, deb = _verify_one(s, records.get((s["name"], s["arch"], s["version"])), download, budget,
-                               s["name"] in known)
+                               s["name"] in known, certs, pkgs[key].get("seen"))
         rec = dict(pkgs[key])
         rec["tried"] = int(now)
         changed = rec.pop("changed", None)
@@ -605,6 +611,11 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         _save(store)
     _clean_spool(now, set(_used_debs))
     _used_debs.clear()
+    try:
+        from arx.modules import snapshot
+        snapshot.clear()
+    except Exception:  # noqa: BLE001
+        pass
     return {"packages": len(pkgs), "verified": verified, "mismatch": mismatched, "anchors": len(anchors),
             "untrusted_keys": len(untrusted), "left": left}
 
@@ -619,6 +630,24 @@ def _lists_sig() -> str:
         except OSError:
             continue
     return h.hexdigest()
+
+
+def _witness(pkgs: dict, inst: dict, certs: list, now: float) -> None:
+    from arx.modules import aptchain
+    if not certs:
+        return
+    wanted = {(v["name"], v["arch"], v["version"]) for v in inst.values()}
+    try:
+        recs = aptchain.signed_records(certs, wanted)
+    except Exception:  # noqa: BLE001
+        return
+    for key, s in inst.items():
+        rec = pkgs.get(key)
+        hits = recs.get((s["name"], s["arch"], s["version"])) or []
+        if rec is None or not hits or (rec.get("seen") or {}).get("ver") == s["version"]:
+            continue
+        r = hits[0]
+        pkgs[key] = {**rec, "seen": {"ver": s["version"], "sha256": r["sha256"], "size": r["size"], "at": int(now)}}
 
 
 def _accepted() -> set[str]:
@@ -642,13 +671,73 @@ def _budget(store: dict, now: float) -> list[int]:
     return b
 
 
+SNAPSHOT_PER_RUN = 8          # paquetes por pasada que se buscan en los archivos históricos (red: lo sensible antes)
+_snap_left = [SNAPSHOT_PER_RUN]
+
+
+def _from_snapshot(s: dict, download: bool, budget: list[int], seen: dict | None = None) -> tuple[str, str] | None:
+    from arx.modules import aptchain, snapshot
+    if not download or _snap_left[0] <= 0 or not snapshot_enabled():
+        return None
+    _snap_left[0] -= 1
+    data, _p = aptchain.installed_md5sums(s["name"], s["arch"])
+    tmpdir = config.state_dir() / "pkgdebs-dl"
+    try:
+        os.makedirs(tmpdir, mode=0o700, exist_ok=True)
+    except OSError:
+        return None
+    left = [budget[1]]
+    got = None
+    try:
+        if seen and seen.get("ver") == s["version"]:
+            # lo VIO firmado: basta con el .deb de donde siga (snapshot.debian.org, la biblioteca de Launchpad)
+            path = snapshot.fetch_seen(s["name"], s["version"], s["arch"], seen, left, str(tmpdir))
+            got = (path, seen["sha256"]) if path else None
+        if got is None:
+            got = snapshot.verify(s["name"], s["version"], s["arch"], _snap_certs[0] or [], left, str(tmpdir))
+    except Exception:  # noqa: BLE001 - la red o un archivo histórico raro no tumban la pasada
+        got = None
+    budget[1] = left[0]
+    if not got:
+        return None
+    path, sha = got
+    try:
+        m = aptchain.deb_manifest(path)
+        if m and m["sha256"] == sha:
+            return aptchain.compare(m, data, s["conffiles"]), sha
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return None
+
+
+_snap_certs: list = [None]
+
+
+def snapshot_enabled() -> bool:
+    """`pkgseal.snapshot` (por omisión, sí): sin red hacia fuera se puede apagar."""
+    try:
+        v = ((config.load_config() or {}).get("pkgseal") or {}).get("snapshot", True)
+    except Exception:  # noqa: BLE001
+        v = True
+    return v is not False
+
+
 def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
-                known: bool = True) -> tuple[str | None, str | None]:
+                known: bool = True, certs: list | None = None, seen: dict | None = None) -> tuple[str | None,
+                                                                                               str | None]:
     """(nivel, sha256 del .deb) de un paquete instalado contra lo firmado: signed, mismatch, local (los índices firmados
     traen el paquete, pero no esta versión), unavailable (esta versión está firmada pero su .deb no está a mano ni se
     pudo bajar) o None (no se sabe: su repositorio no está entre los índices que se pueden comprobar)."""
     from arx.modules import aptchain
     if not recs:
+        # revisión de L3 (punto 7 a): una versión que ya no está en los índices de hoy (instalada antes de Arx, o
+        # superada), contra el índice firmado de SU momento (snapshot.debian.org; Launchpad + snapshot.ubuntu.com)
+        got = _from_snapshot(s, download, budget, seen) if certs is not None else None
+        if got is not None:
+            return got
         # (lo vio el laboratorio de CI) sin índices comprobables para su repositorio, «local» lo dejaba todo suelto
         # (openssh-server incluido, y sus sesiones confinadas): solo se dice si el paquete está en un índice firmado
         return ("local" if known else None), None

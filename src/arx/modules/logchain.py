@@ -1589,14 +1589,19 @@ def _compact_one(path: Path, p: Path, files: list[Path], now: float) -> bool:
         orig = _digest_fd(fd, p.name)
         kept, dropped, first = [], 0, True
         seqs = []
+        by_kind: dict = {}      # punto 7 (d): lo que se quita no desaparece del todo: cuántas de cada tipo
         for _n, raw in _lines_of_fd(fd):
-            c = (parse(raw) or {}).get(FIELD)
+            obj = parse(raw) or {}
+            c = obj.get(FIELD) if isinstance(obj, dict) else None
             if isinstance(c, dict) and isinstance(c.get("seq"), int):
                 seqs.append(c["seq"])
             if _keep_line(raw, first):
                 kept.append(raw + b"\n")
             else:
                 dropped += 1
+                k = str(obj.get("fp_key") or obj.get("kind") or "?")[:80] if isinstance(obj, dict) else "?"
+                if k in by_kind or len(by_kind) < 200:
+                    by_kind[k] = by_kind.get(k, 0) + 1
             first = False
     finally:
         os.close(fd)
@@ -1623,6 +1628,8 @@ def _compact_one(path: Path, p: Path, files: list[Path], now: float) -> bool:
             "kept_sha256": hashlib.sha256(data).hexdigest(), "kept_lines": len(kept), "dropped": dropped}
     if seqs:   # revisión C4: qué tramo de la cadena, para que el testigo lo recalcule con su copia
         meta.update(seq_from=min(seqs), seq_to=max(seqs))
+    if by_kind:
+        meta["dropped_kinds"] = dict(sorted(by_kind.items(), key=lambda kv: -kv[1])[:50])
     if dropped == 0:   # nada que quitar (o cambiado: entero): se anota como compactado tal cual, sin reescribirlo
         if not kept:
             meta.update(kept_bytes=orig["bytes"], kept_sha256=orig["sha256"], kept_lines=None, intact=True,
