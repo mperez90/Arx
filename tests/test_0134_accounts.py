@@ -152,7 +152,14 @@ class Succession(_Base):
         self.assertNotIn("claims", accounts.load())
         accounts.claim("ana", now=t0)
         accounts.claim("luis", now=t0 + 10)
-        self.assertEqual(accounts.process_claims(now=t0 + 10 + 72 * 3600), "ana")
+        # 0.1.2 · estado (revisión R): las 72 h tienen que pasar también en tiempo observado (CLOCK_BOOTTIME): se
+        # simulan los dos relojes del kernel, no solo la pared
+        from arx import obstime
+        real = obstime._readings
+        w0, b0, bid = real()
+        later = t0 + 10 + 72 * 3600
+        with mock.patch.object(obstime, "_readings", lambda: (later, b0 + (later - w0) + 60, bid)):
+            self.assertEqual(accounts.process_claims(now=later), "ana")
         self.assertEqual(accounts.owner(), "ana")
 
 

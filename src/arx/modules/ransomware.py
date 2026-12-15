@@ -1747,6 +1747,8 @@ class Watch:
                 from arx.modules import kbrake      # primero fuera del freno del núcleo
                 kbrake.request_thaw([pid])
                 _signal(pid, signal.SIGCONT)
+                from arx.modules import response
+                response.drop_stop_intents({pid: None})   # 0.1.2 · estado: soltado, fuera su intención
         return True
 
     def _early_stop(self, pid: int, paths: list[str]) -> bool:
@@ -1773,9 +1775,14 @@ class Watch:
                 continue
         if not owners or not owners <= {int(u) for u in uids if u.isdigit()}:
             return False
+        from arx.modules import procsig
+        birth = procsig.birth_of(pid)
+        tok = response.hot_stop_intent(pid, birth, exe.removesuffix(" (deleted)"), "ransomware")   # 0.1.2 · estado
         if _signal(pid, signal.SIGSTOP):
             _state["early"] = _state.get("early", 0) + 1
             return True
+        if tok:
+            response._drop_intent(tok)
         return False
 
     def analyze(self, pid: int, info: dict, paths: list[str], judged: dict | None = None) -> None:
