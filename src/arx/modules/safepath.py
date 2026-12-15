@@ -23,6 +23,7 @@ import errno
 import os
 import platform
 import stat
+import struct
 import sys
 
 MAX_LINKS = 40
@@ -609,12 +610,33 @@ _VIRTUAL_MAGIC = frozenset({
     0x65735543,    # fusectl
     0x6E736673,    # nsfs
     0x00001CD1,    # devpts
+    # verificación final (N3), comprobados en las fuentes del núcleo: include/uapi/linux/magic.h (autofs, xenfs,
+    # resctrl, apparmorfs), fs/nfsd/nfsctl.c, net/sunrpc/rpc_pipe.c, drivers/usb/gadget/function/f_fs.c y
+    # fs/ocfs2/dlmfs/userdlm.h
+    0x6E667364,    # nfsd (/proc/fs/nfsd)
+    0x67596969,    # rpc_pipefs (RPCAUTH_GSSMAGIC)
+    0x5A3C69F0,    # apparmorfs (AAFS_MAGIC)
+    0x07655821,    # resctrl (RDTGROUP_SUPER_MAGIC)
+    0x00000187,    # autofs (AUTOFS_SUPER_MAGIC)
+    0xABBA1974,    # xenfs (XENFS_SUPER_MAGIC)
+    0x0A647361,    # functionfs (FUNCTIONFS_MAGIC)
+    0x76A9F425,    # ocfs2_dlmfs (DLMFS_MAGIC)
 })
+
+
+def _f_type_from(raw: bytes, machine: str, order: str = sys.byteorder, long_size: int | None = None) -> int:
+    """f_type de una `struct statfs` en bruto. Es el primer campo en todas las arquitecturas de Linux, pero no siempre
+    del mismo tipo: un long casi en todas (4 u 8 bytes), y un unsigned int en s390 y s390x (big-endian: leído como
+    long daba f_bsize y /proc nunca se reconocía). Se lee con su anchura y el orden de bytes de la máquina."""
+    if long_size is None:
+        long_size = struct.calcsize("l")
+    width = 4 if machine.startswith("s390") else long_size
+    return int.from_bytes(raw[:width], order) & 0xFFFFFFFF
 
 
 def _fs_type(fd: int) -> int | None:
     """El f_type de fstatfs(2) de `fd` (por ctypes: os.fstatvfs no lo da), o None fuera de Linux o si falla. Es el
-    primer campo de struct statfs en todas las arquitecturas de Linux (un long; se queda en 32 bits)."""
+    primer campo de struct statfs en todas las arquitecturas de Linux; su tipo, en `_f_type_from`."""
     if not sys.platform.startswith("linux"):
         return None
     fn = _virtual["fstatfs"]
@@ -626,11 +648,13 @@ def _fs_type(fd: int) -> int | None:
             raw.argtypes = [ctypes.c_int, ctypes.c_void_p]
             raw.restype = ctypes.c_int
 
+            machine = platform.machine()
+
             def fn(fd_: int) -> int | None:
                 buf = ctypes.create_string_buffer(512)
                 if raw(fd_, buf) != 0:
                     return None
-                return ctypes.c_long.from_buffer(buf).value & 0xFFFFFFFF
+                return _f_type_from(buf.raw, machine)
         except (OSError, AttributeError, ImportError):
             fn = False
         _virtual["fstatfs"] = fn
