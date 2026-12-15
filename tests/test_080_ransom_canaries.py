@@ -40,7 +40,7 @@ class Base(unittest.TestCase):
 
 
 class Ext4Hash(unittest.TestCase):
-    """Comprobado contra `debugfs dx_hash` de e2fsprogs en un ext4 real (Ubuntu 24.04, Hetzner, 10-dic-2026): la
+    """Comprobado contra `debugfs dx_hash` de e2fsprogs en un ext4 real (Ubuntu 24.04, un VPS, 10-dic-2026): la
     semilla y la variante con signo del superbloque de ese disco."""
     SEED = (620123620, 357491868, 1018165419, 1624569083)
 

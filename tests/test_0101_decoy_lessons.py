@@ -1,4 +1,4 @@
-"""rc8 · lo que enseñó el señuelo HTV-FS01 el 2026-12-10 (validación antes de etiquetar):
+"""rc8 · lo que enseñó un servidor de pruebas el 2026-12-10 (validación antes de etiquetar):
 · quien vuelve tras caducar su bloqueo se bloquea otra vez y más tiempo (antes: Tier 2 pendiente y sin bloqueo);
 · una red que ataca desde varias direcciones se bloquea entera;
 · el corte del C2 que puso rc6 (7 días) pasa a sin plazo al actualizar;
@@ -144,7 +144,7 @@ class WholeNetworks(Isolated):
         self.assertIn("no se bloquea entera", out["status"])
 
     def test_never_a_private_network(self):
-        self.assertIsNone(response._net_key("10.20.0.15"))
+        self.assertIsNone(response._net_key("10.0.0.15"))
         self.assertIsNone(response._net_key("192.168.1.9"))
         self.assertEqual(response._net_key("2001:db8::1"), None)   # documentación: no es pública
         self.assertEqual(response._net_key("2a01:4f8:1:2::9"), "2a01:4f8:1:2::/64")
@@ -245,9 +245,9 @@ class SystemAccountsWithAShell(Isolated):
 class GuessedFromInside(Isolated):
     def test_success_after_a_burst_by_password_is_a_guessed_password(self):
         w = {"fails": 40, "users": {"backup": 5, "root": 35}}
-        self.patch(sensors, "_own_addresses", lambda: {"10.20.0.15", "127.0.0.1"})
+        self.patch(sensors, "_own_addresses", lambda: {"10.0.0.15", "127.0.0.1"})
         self.patch(sensors, "local_ssh_proxies", lambda: [])
-        f = sensors._ssh_guessed("backup", "10.20.0.15", w)
+        f = sensors._ssh_guessed("backup", "10.0.0.15", w)
         self.assertEqual((f["kind"], f["sev"]), ("credential_guessed", "crit"))
         self.assertTrue(f["target"]["internal"])
         sig = {"kind": "credential_guessed", "cls": intrusion.ACCESS, "sev": 4, "internal": True}
@@ -262,7 +262,7 @@ class GuessedFromInside(Isolated):
         self.patch(sensors.os, "readlink", lambda p: "/var/tmp/.update-logs/Update")
         self.patch(sensors, "_tool_context", lambda pid, tool, svc: {**tool, "context": "session", "user": "test",
                                                                       "who": "sesión de test"})
-        out = sensors.internal_bruteforce("10.20.0.15", {"fails": 45, "conns": {"49116": "try", "49128": "pre"}},
+        out = sensors.internal_bruteforce("10.0.0.15", {"fails": 45, "conns": {"49116": "try", "49128": "pre"}},
                                           "root")
         self.assertEqual(len(out), 1)
         f = out[0]
@@ -275,7 +275,7 @@ class GuessedFromInside(Isolated):
     def test_without_the_process_it_is_still_critical(self):
         self.patch(sensors, "self_ssh_clients", lambda: {})
         self.patch(sensors, "local_ssh_proxies", lambda: [])
-        out = sensors.internal_bruteforce("10.20.0.15", {"fails": 45}, "root")
+        out = sensors.internal_bruteforce("10.0.0.15", {"fails": 45}, "root")
         self.assertEqual((out[0]["kind"], out[0]["sev"]), ("auth_bruteforce", "crit"))
         self.assertTrue(out[0]["target"]["internal"])
 
@@ -287,7 +287,7 @@ class GuessedLive(Isolated):
         self.batches = []
         self.patch(sensors, "_journal_sshd_lines", lambda: self.batches.pop(0) if self.batches else [])
         self.patch(sensors, "AUTH_LOGS", ())
-        self.patch(sensors, "_own_addresses", lambda: {"10.20.0.15", "127.0.0.1"})
+        self.patch(sensors, "_own_addresses", lambda: {"10.0.0.15", "127.0.0.1"})
         self.patch(sensors, "internal_bruteforce", lambda ip, e, user: [])
         self.patch(sensors, "local_ssh_proxies", lambda: [])
 
@@ -295,9 +295,9 @@ class GuessedLive(Isolated):
         return [f for f in out if f["kind"] == "credential_guessed"]
 
     def test_failures_written_after_the_success_count(self):
-        fail = "Failed password for {u} from 10.20.0.15 port {p} ssh2"
+        fail = "Failed password for {u} from 10.0.0.15 port {p} ssh2"
         self.batches = [[fail.format(u="root", p=4000 + i) for i in range(3)] +
-                        ["Accepted password for labbk from 10.20.0.15 port 5000 ssh2"] +
+                        ["Accepted password for labbk from 10.0.0.15 port 5000 ssh2"] +
                         [fail.format(u="labbk", p=4100 + i) for i in range(3)]]
         g = self.guessed(sensors.read_auth_log(now=1000.0))
         self.assertEqual(len(g), 1)
@@ -336,9 +336,9 @@ DECOY = (
     [(ts("2026-12-08T01:05:00") + i * 20, "sshd", f"Failed password for root from 77.239.124.217 port {40000 + i} ssh2")
      for i in range(6)] +
     [(ts("2026-12-08T01:11:07"), "sshd", "Accepted password for test from 77.239.124.217 port 55042 ssh2")] +
-    [(ts("2026-12-08T01:13:00") + i, "sshd", f"Failed password for root from 10.20.0.15 port {49116 + i} ssh2")
+    [(ts("2026-12-08T01:13:00") + i, "sshd", f"Failed password for root from 10.0.0.15 port {49116 + i} ssh2")
      for i in range(40)] +
-    [(ts("2026-12-08T01:14:05"), "sshd", "Accepted password for backup from 10.20.0.15 port 56064 ssh2"),
+    [(ts("2026-12-08T01:14:05"), "sshd", "Accepted password for backup from 10.0.0.15 port 56064 ssh2"),
      (ts("2026-12-08T13:07:04"), "sshd", "Accepted password for backup from 77.239.124.220 port 54656 ssh2"),
      (ts("2026-12-08T13:09:24"), "sudo",
       "  backup : user NOT in sudoers ; PWD=/var/tmp ; USER=root ; COMMAND=/var/tmp/KTdZQwaa"),
@@ -355,15 +355,15 @@ class History(Isolated):
         super().setUp()
         privs = {"test": "user", "backup": "service", "ana": "user", "administrador": "admin"}
         self.patch(intrusion, "privilege", lambda u: privs.get(u, "unknown"))
-        self.patch(sensors, "_own_addresses", lambda: {"10.20.0.15", "127.0.0.1", "::1"})
+        self.patch(sensors, "_own_addresses", lambda: {"10.0.0.15", "127.0.0.1", "::1"})
 
     def test_the_journal_tells_the_backup_story(self):
-        actors = intrusion.history_signals(DECOY, set(), {"10.20.0.15", "127.0.0.1"})
+        actors = intrusion.history_signals(DECOY, set(), {"10.0.0.15", "127.0.0.1"})
         backup = actors["backup"]
         kinds = sorted((s["kind"], s["sev"], bool(s.get("internal"))) for s in backup["signals"])
         self.assertIn(("credential_guessed", 4, True), kinds)   # adivinada desde dentro
         self.assertIn(("local_auth_failure", 4, False), kinds)  # sudo de un programa de /var/tmp
-        self.assertEqual(backup["ips"], ["10.20.0.15", "77.239.124.220"])
+        self.assertEqual(backup["ips"], ["10.0.0.15", "77.239.124.220"])
         self.assertNotIn("administrador", actors)               # con llave no es señal
         ana = actors["ana"]
         self.assertEqual(max(s["sev"] for s in ana["signals"] if s["cls"] == intrusion.PRIVESC), 2)   # un despiste

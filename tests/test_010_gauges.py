@@ -1,4 +1,4 @@
-"""v0.1.0 · M03 (señuelo HTV-FS01): los indicadores aprendidos en 24 h de un servidor tranquilo tenían rangos
+"""v0.1.0 · M03 (servidor de pruebas): los indicadores aprendidos en 24 h de un servidor tranquilo tenían rangos
 estrechísimos (load1 [0,0-0,1], memoria [12,9-13,7] %, disco [8,6-8,9] %) y cualquier variación normal salía como
 anomalía. Ahora hay un margen mínimo, y lo que de verdad se sale sigue saliendo.
 Corre con:  python -m unittest discover -s tests

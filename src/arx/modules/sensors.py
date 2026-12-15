@@ -1047,8 +1047,8 @@ def read_auditd_events() -> list[dict]:
             plain.append(ev)
     pkgtx.save_deferred()
     # Un mismo acto (quien, con qué programa, sobre qué fichero) son varias llamadas: `install` borra, abre, cambia
-    # dueño, permisos y atributos. Eran seis avisos altos por un solo cambio legítimo (señuelo HTV-FS01, despliegue de
-    # D2): ahora es uno, con las acciones en su detalle.
+    # dueño, permisos y atributos. Eran seis avisos altos por un solo cambio legítimo (servidor de pruebas, despliegue
+    # de D2): ahora es uno, con las acciones en su detalle.
     acts: dict[tuple, dict] = {}
     for line, ev in zip(_audit_text(plain), plain):
         try:
@@ -1371,7 +1371,7 @@ AUTH_PREAUTH_RES = (
 AUTH_CONNS_MAX = 64     # conexiones recordadas por IP (para no contar dos veces la misma)
 AUTH_WINDOW_S = 600     # 10 min de memoria
 AUTH_THRESHOLD = 6      # fallos desde una misma IP dentro de la ventana
-# B105 (señuelo HTV-FS01, 2026-12-13): los tres mayores atacantes de SSH del día probaban 2-3 contraseñas por conexión,
+# B105 (en pruebas, 2026-12-13): los tres mayores atacantes de SSH del día probaban 2-3 contraseñas por conexión,
 # una conexión cada 45-90 min, durante un día entero (85, 48 y 15 fallos; 17, 8 y 1 nombres de cuenta) y nunca llegaron
 # a 6 fallos en 10 min: la ventana corta ve ráfagas, no paciencia. Esta memoria de 24 h por IP, en cubos de una hora,
 # cuenta tres cosas que una persona que se equivoca no acumula: credenciales rechazadas, conexiones que acaban sin
@@ -1804,7 +1804,7 @@ _SSHD_COMM_ALL = ["_COMM=sshd", "+", "_COMM=sshd-session", "+", "_COMM=sshd-auth
 # W7 (0.1.0): sudo y su van por el mismo seguidor (un solo journalctl). `_COMM` se imita: solo cuenta lo que lleva el
 # `_EXE` del binario de verdad; sin journald (auth.log, que escribe cualquiera con `logger`) no se leen.
 _LOCAL_AUTH_COMM = ["_COMM=sudo", "_COMM=su"]
-# B100 (ATT&CK en Hetzner): con el disco lleno, auditd deja de escribir y lo dice una vez («suspending logging»); Arx
+# B100 (ATT&CK): con el disco lleno, auditd deja de escribir y lo dice una vez («suspending logging»); Arx
 # seguía viendo el proceso y sus reglas, y la autoría quedaba ciega 45 min. Llenar el disco es una forma de cegarlo.
 _AUDITD_COMM = ["_COMM=auditd"]
 _AUDITD_EXES = {"/usr/sbin/auditd", "/sbin/auditd"}
@@ -2112,7 +2112,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             if access.get("port"):
                 _discount_key_fails(win, slow, ok.group(2), str(access["port"]), now)
             # Una contraseña que entra justo después de una ráfaga de fallos desde el mismo sitio es una contraseña
-            # adivinada (señuelo HTV-FS01: `test` desde 77.239.124.217 tras 6 fallos; `backup` desde la IP del propio
+            # adivinada (servidor de pruebas: `test` desde una IP externa tras 6 fallos; `backup` desde la IP del propio
             # servidor tras ~40). Con llave no: una llave no se adivina.
             # sshd escribe cada fallo tras su retardo (~2 s): con la ráfaga en curso, fallos que empezaron antes
             # llegan DESPUÉS del acceso bueno. Por eso el acceso con contraseña queda anotado en la ventana y se juzga
@@ -2314,8 +2314,8 @@ def local_ssh_proxies() -> list[int]:
 
 
 def internal_bruteforce(ip: str, e: dict, user: str) -> list[dict]:
-    """Fuerza bruta contra el SSH de este servidor DESDE este servidor (señuelo HTV-FS01, 8-dic: el bot, corriendo como
-    `test`, probó ~70 contraseñas contra 10.20.0.15, la IP privada del propio servidor, y entró como `backup`). Bloquear
+    """Fuerza bruta contra el SSH de este servidor DESDE este servidor (servidor de pruebas, 8-dic: el bot, corriendo
+    como `test`, probó ~70 contraseñas contra la IP privada del propio servidor y entró como `backup`). Bloquear
     la IP sería bloquearse a sí mismo; lo que hay que parar es el proceso que ataca. Se busca por sus conexiones a
     nuestro sshd (las de la ráfaga siguen abiertas mientras prueba) y se atribuye a la cuenta con la que se ENTRÓ.
     Sin el proceso (ya terminó), se avisa crítico igualmente: alguien de dentro está probando contraseñas."""

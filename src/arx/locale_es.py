@@ -7046,7 +7046,7 @@ ES = {
         'La autoprotección de Arx la abrió la cuenta {a} hasta las {t} UTC',
     '{fp} accepted by {by}: it no longer counts in the attack story of {user}':
         '{fp} aceptado por {by}: deja de contar en la historia de ataque de {user}',
-    # 0.1.1.1 · B104, B105 y B106 (señuelo HTV-FS01, 2026-12-13)
+    # 0.1.1.1 · B104, B105 y B106 (servidor de pruebas, 2026-12-13)
     "  AI provider    ✗ {v}":
         "  proveedor IA   ✗ {v}",
     "  AI             ✗ no provider answers: no hunts, verdicts or pending decisions (rules go on)  ⚠ arx doctor":
