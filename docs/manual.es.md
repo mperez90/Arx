@@ -885,10 +885,9 @@ que solo aparecen escritas en los ficheros que dejó van al informe para que las
 que también usa otra cuenta o un servicio del sistema.
 
 Si la dirección de un bloqueo resulta ser después uno de los destinos del propio Arx (sale en al menos dos
-resoluciones: una dirección compartida de una CDN, por ejemplo), el bloqueo de un servidor de control o del origen de
-una intrusión nunca se levanta solo: Arx te avisa (media) con el destino y la dirección compartida, y decides tú. Un
-bloqueo permanente queda en suspenso mientras coincida, no se borra, y vuelve cuando la dirección deja de resolver a
-Arx. Los demás bloqueos de esa dirección se levantan, con aviso. En el cortafuegos cada uno lleva un plazo de 7 días que Arx renueva cada día mientras
+resoluciones: una dirección compartida de una CDN, por ejemplo), el bloqueo de un servidor de control, el del origen
+de una intrusión o un bloqueo permanente nunca se levantan ni se suspenden solos: Arx te avisa (media, una vez al día)
+con el destino y la dirección compartida, y decides tú. Los demás bloqueos de esa dirección se levantan, con aviso. En el cortafuegos cada uno lleva un plazo de 7 días que Arx renueva cada día mientras
 siga en vigor, también si lo mantienes o lo haces permanente: si Arx deja de funcionar, salen del cortafuegos como
 mucho 7 días después. Si una renovación falla una y otra vez, Arx te avisa. Con ufw en lugar de nftables no hay ese
 plazo: un bloqueo sin plazo se queda en ufw aunque Arx se pare, y `arx doctor` los lista (comprobación `blocks`). Siguen hasta que decidas: mantenerlos, hacerlos permanentes o levantarlos. `<ref>` es el id, la IP, `IP:puerto`,

@@ -196,20 +196,20 @@ class UntouchableAfterTheFact(Isolated):
         (lifted,) = response.lift_untouchable()
         self.assertEqual(lifted["fp"], "a")
         left = {b["fp"]: b for b in response._load_blocks()}
-        self.assertEqual(sorted(left), ["b", "c", "p"])                   # el C2 y el permanente siguen en el registro
-        self.assertTrue(left["p"].get("suspended_at"))                    # el permanente, en suspenso
-        self.assertFalse(left["c"].get("suspended_at"))                   # el C2, ni eso: decide una persona
+        self.assertEqual(sorted(left), ["b", "c", "p"])                   # el C2 y el permanente siguen
+        # verificación final C: el permanente tampoco se deja en suspenso solo (quien controle la resolución de un
+        # nombre configurado lo sacaría del kernel): se avisa y decide una persona, como con el C2
+        self.assertFalse(any(b.get("suspended_at") for b in left.values()))
+        kept = [r for r in records if r.get("kind") == "block_untouchable" and r["what"] == "kept"]
+        self.assertEqual(sorted(r["detail"] for r in kept), ["C2", "permanente"])
         whats = {r["what"]: r for r in records if r.get("kind") == "block_untouchable"}
-        self.assertEqual(set(whats), {"lifted", "suspended", "kept"})
+        self.assertEqual(set(whats), {"lifted", "kept"})
         self.assertTrue(all(r["sev"] == "med" for r in whats.values()))
-        self.assertIn("160.79.104.10", whats["kept"]["result"])
+        self.assertTrue(all(r.get("reverted") is None for r in kept))     # nada de lo avisado sale del kernel
+        self.assertIn("160.79.104.10", whats["kept"]["result"] + kept[0]["result"])
         self.assertIn("api.anthropic.com", whats["kept"]["result"])
-        # deja de coincidir (24 h sin salir en ninguna resolución): el permanente vuelve
-        later = time.time() + 25 * 3600
-        selfnet.refresh(wait=True, resolver=lambda h: [], now=later)
-        with mock.patch.object(selfnet.time, "time", lambda: later + 5):
-            response.lift_untouchable()
-        self.assertFalse({b["fp"]: b for b in response._load_blocks()}["p"].get("suspended_at"))
+        self.assertEqual(response.lift_untouchable(), [])                 # un aviso al día, no uno por barrido
+        self.assertEqual(len([r for r in records if r.get("what") == "kept"]), 2)
 
     def test_the_first_resolution_of_a_new_install_is_waited_for(self):
         calls = []

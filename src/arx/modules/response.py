@@ -4453,24 +4453,26 @@ def _untouchable_inside(rv: dict, min_seen: int = 1) -> tuple[str | None, str | 
 
 
 def _never_lift(b: dict) -> bool:
-    """Un corte de C2 o el origen de una intrusión: nunca se levantan solos (verificación S-N4/O-N4). Un C2 comparte a
-    menudo IP anycast con un destino de Arx (Cloudflare, donde está también el Worker de la red de Arx); un DNS
-    controlado podría hacerlo coincidir a propósito. Se avisa y decide una persona."""
+    """Un corte de C2, el origen de una intrusión o un bloqueo permanente: nunca se levantan solos (verificación
+    S-N4/O-N4). Un C2 comparte a menudo IP anycast con un destino de Arx (Cloudflare, donde está también el Worker de la
+    red de Arx); un DNS controlado podría hacerlo coincidir a propósito. Verificación final C: el permanente se dejaba en
+    suspenso solo, y quien controlara la resolución de un nombre configurado (un repositorio de terceros, un webhook)
+    sacaba del kernel su propio bloqueo permanente. Se avisa y decide una persona."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-    return rv.get("tool") == "nft_c2" or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:")
+    return rv.get("tool") == "nft_c2" or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:") \
+        or b.get("decision") == "permanent"
 
 
 def lift_untouchable(now=None) -> list[dict]:
     """Revisión S8: lo intocable solo se comprobaba al bloquear. Un bloqueo que ya estaba sobre una IP que ahora resuelve
     a un destino de Arx (el proveedor de IA cambió de dirección, un espejo nuevo) seguía cortando, renovado.
 
-    Verificación S-N4/O-N4: solo cuenta una IP que ha salido en al menos dos resoluciones; un corte de C2 o el origen de
-    una intrusión no se levantan nunca solos (se avisa); un bloqueo permanente no se borra: queda en suspenso (fuera del
-    kernel, con su decisión intacta) y vuelve a aplicarse si deja de coincidir. El aviso es medio y nombra el destino de
-    Arx y la IP compartida."""
+    Verificación S-N4/O-N4: solo cuenta una IP que ha salido en al menos dos resoluciones; un corte de C2, el origen de
+    una intrusión o un bloqueo permanente no se levantan nunca solos (_never_lift: se avisa, una vez al día). El aviso es
+    medio y nombra el destino de Arx y la IP compartida."""
     now = now or _now()
     blocks = _load_blocks()
-    hits, resumed = [], []
+    hits = []
     for b in blocks:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         if rv.get("tool") not in _LIFTABLE_TOOLS:
@@ -4478,19 +4480,11 @@ def lift_untouchable(now=None) -> list[dict]:
         ip, why = _untouchable_inside(rv, min_seen=2)
         if why:
             hits.append((b, ip, why))
-        elif b.get("suspended_at"):
-            resumed.append(b)
-    if not hits and not resumed:
+    if not hits:
         return []
     lifted, notices = [], []
     with config.locked():
         blocks = _load_blocks()
-        for b in resumed:   # ya no coincide: vuelve (restore_kernel_blocks lo pone en el kernel)
-            for x in blocks:
-                if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert"):
-                    x.pop("suspended_at", None)
-                    x.pop("suspended_why", None)
-            notices.append(("resumed", b, None, None))
         for b, ip, why in hits:
             cur = next((x for x in blocks if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert")), None)
             if cur is None:
@@ -4499,14 +4493,6 @@ def lift_untouchable(now=None) -> list[dict]:
                 if cur.get("shared_notice") != _iso(now)[:10]:
                     cur["shared_notice"] = _iso(now)[:10]   # un aviso al día, no uno por barrido
                     notices.append(("kept", cur, ip, why))
-                continue
-            if cur.get("decision") == "permanent":
-                if cur.get("suspended_at"):
-                    continue
-                if _is_linux_root() and _apply_revert(cur.get("revert")) is None:
-                    continue
-                cur["suspended_at"], cur["suspended_why"] = _iso(now), str(why)[:200]
-                notices.append(("suspended", cur, ip, why))
                 continue
             if _is_linux_root() and _apply_revert(cur.get("revert")) is None:
                 continue   # no se pudo quitar del kernel: sigue y se reintenta en el barrido siguiente
@@ -4519,16 +4505,11 @@ def lift_untouchable(now=None) -> list[dict]:
         ip, why = str(ip or ""), str(why or "")
         if what == "lifted":
             text = tr("block lifted: {ip} is also {why}", ip=ip, why=why)
-        elif what == "suspended":
-            text = tr("permanent block suspended (not deleted): {ip} is also {why}; it comes back if that stops being "
-                      "true", ip=ip, why=why)
-        elif what == "kept":
+        else:
             text = tr("kept, decide yourself: the blocked address {ip} is also {why} (a shared address: anycast, a CDN)",
                       ip=ip, why=why)
-        else:
-            text = tr("permanent block put back: its address is no longer a destination Arx needs")
         record({"kind": "block_untouchable", "sev": "med", "detail": b.get("detail"), "what": what, "result": text,
-                "reverted": b.get("revert") if what in ("lifted", "suspended") else None})
+                "reverted": b.get("revert") if what == "lifted" else None})
     return lifted
 
 
@@ -4543,8 +4524,7 @@ def renew_native(now=None) -> int:
 
     def due(b: dict) -> bool:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-        if b.get("expires_at") is not None or rv.get("tool") not in _NFT_ELEMENT or rv.get("tool") == "nft_flood" \
-                or b.get("suspended_at"):
+        if b.get("expires_at") is not None or rv.get("tool") not in _NFT_ELEMENT or rv.get("tool") == "nft_flood":
             return False
         until = _parse_dt(b.get("native_until"))
         return until is None or until - now <= timedelta(minutes=LONG_NATIVE_MIN - RENEW_AFTER_MIN)
@@ -4686,8 +4666,6 @@ def restore_kernel_blocks(now=None) -> dict | None:
         exp = _parse_dt(b.get("expires_at"))
         # B104: lo que está a punto de caducar no se repone ni cuenta como «falta»: el kernel pudo soltarlo ya (su plazo
         # iba a la par en versiones anteriores) y Arx lo expira en el próximo paso; reponerlo sería alargarlo
-        if b.get("suspended_at"):
-            continue   # en suspenso: su dirección es ahora un destino de Arx (lift_untouchable, S-N4)
         if (exp and (exp - now).total_seconds() > KERNEL_GRACE_S) or (exp is None and b.get("decision") in BLOCK_DECISIONS):
             active.append((b, exp))
     # M5.3: un bloqueo solo sale del kernel por una transacción de nftables (un flush, un `delete element`), y cada

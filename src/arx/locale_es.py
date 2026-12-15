@@ -7182,12 +7182,8 @@ ES = {
     "destinations it already used before the first signal, or that no process of the attacker holds, not cut (for your review): {list}":
         "destinos que ya usaba antes de la primera señal, o que no tiene ningún proceso del atacante, sin cortar (para que los revises): {list}",
     "block lifted: {ip} is also {why}": "bloqueo levantado: {ip} es también {why}",
-    "permanent block suspended (not deleted): {ip} is also {why}; it comes back if that stops being true":
-        "bloqueo permanente en suspenso (no borrado): {ip} es también {why}; vuelve si eso deja de ser así",
     "kept, decide yourself: the blocked address {ip} is also {why} (a shared address: anycast, a CDN)":
         "se mantiene, decide tú: la dirección bloqueada {ip} es también {why} (una dirección compartida: anycast, un CDN)",
-    "permanent block put back: its address is no longer a destination Arx needs":
-        "bloqueo permanente repuesto: su dirección ya no es un destino que Arx necesite",
     "load balancer or proxy networks: a scan from them is only reported (comma-separated CIDRs)":
         "redes de balanceadores o proxies: un escaneo que llega de ellas solo se avisa (CIDR separados por comas)",
     "a load balancer or proxy network you configured (load_balancers), and a scan can be forged: alert only":

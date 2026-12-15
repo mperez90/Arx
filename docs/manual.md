@@ -875,10 +875,9 @@ appear written in the files it left are listed in the report for you, and a dest
 service also uses is never cut.
 
 If the address of a block later turns out to be one of Arx's own destinations (it shows up in at least two
-resolutions: a shared address of a CDN, for instance), the block of a command-and-control server or of an
-intrusion's origin is never lifted by itself: Arx tells you (medium), naming the destination and the shared address,
-and you decide. A permanent block is suspended while it matches, not deleted, and comes back when the address no
-longer resolves to Arx. Other blocks on that address are lifted, with a notice. In the firewall each of these carries a 7-day timeout that Arx renews every day while
+resolutions: a shared address of a CDN, for instance), the block of a command-and-control server, of an intrusion's
+origin or a permanent block is never lifted or suspended by itself: Arx tells you (medium, once a day), naming the
+destination and the shared address, and you decide. Other blocks on that address are lifted, with a notice. In the firewall each of these carries a 7-day timeout that Arx renews every day while
 it is in force, also once you keep it or make it permanent: if Arx stops running, they leave the firewall at most 7
 days later. If a renewal keeps failing, Arx tells you. With ufw instead of nftables there is no such timeout: a block
 with no time limit stays in ufw even if Arx stops, and `arx doctor` lists them (check `blocks`). They stay until you decide: keep them, make them permanent or lift them. `<ref>` is the id, the IP,
