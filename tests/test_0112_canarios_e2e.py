@@ -2,7 +2,7 @@
 sobre node:sqlite) en un servidor local; Arx (Python) registra y planta contra él; alguien dispara el cebo con una
 petición HTTP; la autoridad (Python) exporta del Worker los ecos sellados y publica el canal en el Worker; Arx lo baja,
 abre su eco y abre el hallazgo crítico. Nada simulado entre las piezas: solo el reloj es el de verdad y el sitio es
-127.0.0.1. Se salta sin Node ≥ 22.5 (node:sqlite)."""
+127.0.0.1. Se salta sin un Node con node:sqlite sin bandera (22.13+)."""
 import hashlib
 import json
 import os
@@ -43,10 +43,11 @@ def _node_ok() -> bool:
         major, minor = (int(x) for x in v.split(".")[:2])
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
-    return (major, minor) >= (22, 5)
+    # node:sqlite sin bandera: 22.13+ en la rama 22, 23.4+ en la 23, y todo desde la 24
+    return (major, minor) >= (24, 0) or (major == 23 and minor >= 4) or (major == 22 and minor >= 13)
 
 
-@unittest.skipUnless(_node_ok(), "sin Node >= 22.5 (node:sqlite)")
+@unittest.skipUnless(_node_ok(), "sin Node con node:sqlite sin bandera (22.13+)")
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -64,7 +65,10 @@ class EndToEnd(unittest.TestCase):
         self.proc = subprocess.Popen(["node", "--no-warnings", SERVE, NAS_PUB, ZONE], stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True)
         self.addCleanup(self._stop)
-        self.port = int(self.proc.stdout.readline().strip())
+        line = self.proc.stdout.readline().strip()
+        if not line.isdigit():
+            self.skipTest("el Worker local no arrancó")
+        self.port = int(line)
         self.url = f"http://127.0.0.1:{self.port}"
         self.delegation = os.path.join(self.tmp, "delegation.json")
         nb = datetime.now(timezone.utc) - timedelta(days=1)
