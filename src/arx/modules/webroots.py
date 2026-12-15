@@ -61,8 +61,11 @@ SIGNATURES = (
 #     SetHandler de PHP sin restringir a qué ficheros;
 #   · AddHandler cgi-script (S7): ejecutar como CGI lo que se sube.
 CONFIG_NAMES = re.compile(r"(?:^|/)(?:\.user\.ini|\.htaccess)$", re.I)
-KNOWN_WAF = re.compile(r"(?:^|/)(?:wordfence-waf\.php|\.htninja|ninjafirewall/lib/firewall\.php|"
-                       r"nfwlog/ninjafirewall\.php)$", re.I)
+# verificación final (nuevo 4): el WAF por su ruta exacta bajo la raíz del sitio, no solo por su nombre (un
+# /tmp/wordfence-waf.php o uno con ese nombre en las subidas quedaban exentos)
+KNOWN_WAF_PATHS = frozenset({"wordfence-waf.php", ".htninja", "wp-content/plugins/ninjafirewall/lib/firewall.php",
+                             "wp-content/nfwlog/ninjafirewall.php"})
+_INCLUDE_PATH = re.compile(r"^\s*(?:php_(?:admin_)?value\s+)?include_path\s*[=\s]\s*[\"']?([^\"'\n;]*)", re.I | re.M)
 _PHP_EXT = re.compile(r"^\.?(?:php\d*|phtml|pht|phar)$", re.I)
 _PREPEND = re.compile(r"^\s*(?:php_(?:admin_)?value\s+)?auto_(?:prepend|append)_file\s*[=\s]\s*[\"']?([^\"'\s;]*)",
                       re.I | re.M)
@@ -74,14 +77,22 @@ def config_signature(path: str, data: bytes, root: str | None = None) -> bool:
     """¿Este .user.ini o .htaccess hace que el servidor ejecute lo que no debe? (ver arriba)"""
     text = data.decode("utf-8", "replace")
     root = (root or os.path.dirname(path)).rstrip("/")
+    here = os.path.dirname(path)
+    # un auto_prepend_file relativo PHP lo busca en include_path (el de este mismo fichero, si lo pone; si no, «.»)
+    inc = [x.strip() for m in _INCLUDE_PATH.finditer(text) for x in m.group(1).split(":") if x.strip()] or ["."]
     for m in _PREPEND.finditer(text):
         target = m.group(1).strip()
-        if not target or target.lower() == "none" or KNOWN_WAF.search(target):
+        if not target or target.lower() == "none":
             continue
-        full = target if target.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(path), target))
-        rel = full[len(root):] if full.startswith(root + "/") else None
-        if rel is None or full.startswith(("/tmp/", "/var/tmp/", "/dev/shm/")) or UPLOAD_DIRS.match(rel or ""):
-            return True
+        cands = [target] if target.startswith("/") else \
+            [os.path.normpath(os.path.join(here if d == "." else d if d.startswith("/") else os.path.join(here, d),
+                                           target)) for d in inc]
+        for full in cands:
+            rel = full[len(root):] if full.startswith(root + "/") else None
+            if rel is not None and rel.lstrip("/") in KNOWN_WAF_PATHS:
+                continue
+            if rel is None or full.startswith(("/tmp/", "/var/tmp/", "/dev/shm/")) or UPLOAD_DIRS.match(rel or ""):
+                return True
     context = None
     for line in text.splitlines():
         fm = _FILESMATCH.search(line)

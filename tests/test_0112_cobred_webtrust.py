@@ -174,7 +174,7 @@ class WebLogBlocks(Base):
         f = {"kind": "auth_bruteforce", "target": {"ip": "198.51.100.21", "web_log": True}}
         with mock.patch.object(response, "_known_origins", lambda: {"198.51.100.21"}), \
                 mock.patch.object(response, "_never_block_ips", lambda: set()):
-            self.assertIn("log the web", response.protected_reason(f, {}) or "")
+            self.assertIn("cuenta web", response.protected_reason(f, {}) or "")   # ARX_LANG=es
             self.assertIsNone(response.protected_reason({**f, "target": {"ip": "198.51.100.21"}}, {}))
 
     def test_the_findings_say_when_the_log_is_writable_by_the_web_account(self):
@@ -245,6 +245,21 @@ class Evasions(Base):
         for path, data in bad:
             self.assertTrue(webroots.has_signature(path, data, root), data)
         self.assertTrue(webroots.has_signature("/var/www/html/x.php", b"<?php eval(base64_decode($_POST[x]));", root))
+
+    def test_the_waf_by_its_exact_path_and_a_relative_prepend_through_include_path(self):
+        """Verificación final (nuevo 4, poc5.py)."""
+        root, p = "/var/www/html", "/var/www/html/.user.ini"
+        self.assertTrue(webroots.config_signature(p, b"auto_prepend_file=/tmp/wordfence-waf.php\n", root))
+        self.assertTrue(webroots.config_signature(
+            p, b"auto_prepend_file=/var/www/html/wp-content/uploads/2026/wordfence-waf.php\n", root))
+        self.assertTrue(webroots.config_signature(
+            p, b"include_path=/var/www/html/wp-content/uploads/2026\nauto_prepend_file=x.png\n", root))
+        self.assertFalse(webroots.config_signature(p, b"auto_prepend_file='/var/www/html/wordfence-waf.php'\n", root))
+        self.assertFalse(webroots.config_signature(p, b"auto_prepend_file=wordfence-waf.php\n", root))
+        self.assertFalse(webroots.config_signature(
+            p, b"auto_prepend_file=/var/www/html/wp-content/plugins/ninjafirewall/lib/firewall.php\n", root))
+        self.assertFalse(webroots.config_signature(p, b"include_path=.:/var/www/html/inc\nauto_prepend_file=boot.php\n",
+                                                   root))
 
     def test_a_rewritten_htaccess_without_danger_is_not_even_a_medium(self):
         webrce._events.clear()
