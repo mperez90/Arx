@@ -116,7 +116,7 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
   # 0.1.2 (gatefix): un arx-gate anterior a 0.1.2 podía quedarse colgado al pararlo (un hilo en D en
   # fsnotify_destroy_group, y detrás sudo y systemctl) si alguien esperaba su respuesta a una apertura. Desde esas
   # versiones lo para packaging/gate-rescue.py (aquí en base64: el paquete nuevo aún no está en el disco), que contesta
-  # por él o, si no puede, mata solo a quien lo retiene y lo anota. Si el auxiliar falla, como siempre.
+  # por él o, si no puede, mata solo a quien lo retiene y lo anota.
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.1.2 2>/dev/null && command -v python3 >/dev/null 2>&1 \
      && $TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'

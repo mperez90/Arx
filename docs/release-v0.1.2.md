@@ -31,7 +31,7 @@ taken further, to its root. Everything in the [0.1.0](release-v0.1.0.md), [0.1.1
 - **New coverage**: who asks the cloud metadata service for credentials, command-and-control beacons even with a 90 %
   jitter or over one long connection, slow DNS tunnels, container escapes, webshells in use, SSH tunnels by their
   protocol, more persistence places, a learned Landlock confinement as a proposal, and canaries whose use somewhere else
-  comes back to you through the Arx network even if Arx was blinded.
+  comes back to you through the Arx network, from outside the server.
 - **The guard no longer goes blind in silence**: a full disk, a dead or hung sensor thread or a broken detector is an
   alert, and the incident log rotates itself, sealed.
 - **What you install is what we signed**: the installer verifies with Arx's key, the repositories cannot be frozen,
@@ -106,13 +106,6 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
 
 The upgrade itself is the usual one: `sudo apt upgrade` / `sudo dnf upgrade` from the signed repository, or
 `sudo sh install.sh`. It needs no permit.
-
-Stopping the 0.1.1.1 gate during the upgrade is done with care: an older gate could stay stuck letting go of its
-kernel hooks if someone was waiting for its answer at that moment (and `sudo` and `systemctl` with it). For the few
-seconds of that stop, whatever the old gate was still deciding is **allowed**: the
-package answers "allow" for it. If 0.1.1.1's self-protection forbids that and the old gate stays stuck, only the
-processes waiting for that gate's answer are stopped, never one waiting for another security product; their process
-name, pid and cgroup are logged in `/var/lib/arx/gate-upgrade.jsonl`.
 
 <!-- TODO-0.1.2 pending merge: dev/0.1.2-cuentas. Check every item against the merged code. -->
 ## Accounts and access: what root can no longer do quietly
@@ -369,7 +362,7 @@ every Arx.
 
 ## Canaries with an external echo
 
-- **A decoy now tells you when it is used somewhere else, even if Arx was blinded.** Until now a decoy only helped if
+- **A decoy now tells you when it is used somewhere else, from outside the server.** Until now a decoy only helped if
   Arx saw someone open it: an intruder who stopped auditd, reset access times or read a copy of the disk took it
   silently. Each place where `arx canaries plant` puts decoys now also gets one *echo bait*: S3-compatible storage
   credentials with their endpoint, a production `.env`, a Kubernetes config, an npm token or Git credentials, whose

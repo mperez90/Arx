@@ -1119,8 +1119,8 @@ about the incident's own process, program, file, account or address, and if its 
 harm signals, no package or a modified one, a suspicious static analysis of that same file, its own outbound
 connections to a vaccine or bad-reputation address or outside its service's learned egress profile (only for a process
 that serves no requests: a webhook or an SSRF could open them), an attack story the rules confirmed, the rule the sensor
-caught it with, and, for a change to a watched file, who made it as audit saw it (or that nobody could see it while
-audit was blind). Knowing who something is (its process id, user id or address) proves nothing, and neither does
+caught it with, and, for a change to a watched file, who made it as audit saw it (or that audit was not
+recording then). Knowing who something is (its process id, user id or address) proves nothing, and neither does
 having connections or an account that never logs in. The incident is about its lead: what another of its members did does not count
 against it. Each kind of evidence counts once, and evidence against the verdict lowers the certainty even if the model
 does not cite it; a static analysis that found nothing, or an intact package behind a reverse shell, a miner or ptrace
@@ -2148,8 +2148,8 @@ and closes that session. The account itself stays open.
 
 ### 10.4 Floods and saturation
 
-An attacker may try to blind Arx by exhausting the server: thousands of new programs per second,
-the CPU or the disk at 100 %. Arx is built to stay up and say so:
+With the server exhausted (thousands of new programs per second, the CPU or the disk at 100 %), Arx stays up and says
+so:
 
 - **If any sensor loses events, Arx raises a high alert** ("Arx is losing events"), with which
   sensors, how many, who was using the CPU and who was starting the most programs. In normal use no
@@ -2182,7 +2182,7 @@ the CPU or the disk at 100 %. Arx is built to stay up and say so:
   else), goes to the tarpit (about 2 new connections and 50 packets per second, one hour). A varied
   crawler without errors is only reported.
 
-Measured on Hetzner (Ubuntu 24.04, nginx, `--enforce`): a connection flood was held to 5 per second from the second
+Measured on a cloud server (Ubuntu 24.04, nginx, `--enforce`): a connection flood was held to 5 per second from the second
 second; 450 held connections were capped; an HTTP flood at 21,000 requests per second dropped to 22 in about a minute.
 A legitimate client on another address got every answer, at its usual speed, through all three.
 
@@ -2262,7 +2262,7 @@ default):
 
 Groups inside a container with its own user namespace (LXC, Incus, Proxmox CTs, Podman or Docker rootless) are never
 looked at, and changing to an ordinary group (mpm-itk switching vhosts, SSSD's `krb5_child`) is not either. A package
-transaction (the real dpkg/rpm/apt/dnf binaries, by inode) is low whoever runs it and is never stopped.
+transaction (the real dpkg/rpm/apt/dnf binaries, by inode) is low whoever runs it.
 `sudo arx config set kernel.strict true` also refuses the memory, disk and agent rows to sessions that do not
 administer. A program with `cap_setuid`/`cap_setgid` learned in the baseline, or installed by a package and still the
 file it installed (SSSD's `selinux_child` since 2.10, also when installed later), is let through: the gate checks the
@@ -2311,16 +2311,14 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | Recorded |
 | MSR, I/O ports, PCI, hibernation, kexec (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
-Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only if it
-is byte for byte a verified runtime (the kernel hashes it) or, on kernels that cannot hash from BPF (before 5.18), if a
-verified runtime runs it; a runtime in another place (k3s, rke2, a snap, /opt) is found next to the running container
-engine or in its configuration, and one nobody knew is learned the first time it runs its own sealed copy. JIT compilers
-(.NET, libffi) keep working. Falco, Tetragon, bpftrace and systemd installed
-as packages may load BPF that reads kernel memory, and so may Arx: an exemption by name holds only for a file of a
-package that is as the package installed it (a copy with the same name does not inherit it), and no exemption ever
-helps a session that does not administer. Any other service that does it is learned while the
-baseline matures (a program of the system's folders) or with `arx accept`; the same for a set-uid program and a library
-it must load.
+Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only once
+Arx has verified it as a runtime; a runtime in another place (k3s, rke2, a snap, /opt) is found next to the running
+container engine or in its configuration, and one nobody knew is learned the first time it runs its own sealed copy.
+JIT compilers (.NET, libffi) keep working. Falco, Tetragon, bpftrace and systemd installed as packages may load BPF
+that reads kernel memory, and so may Arx: an exemption by name holds only for a file of a package that is as the
+package installed it (a copy with the same name does not inherit it), and no exemption ever helps a session that does
+not administer. Any other service that does it is learned while the baseline matures (a program of the system's
+folders) or with `arx accept`; the same for a set-uid program and a library it must load.
 
 **Lineage.** Two marks the kernel passes to every child before it runs, without the bpf LSM (BTF is enough): a process
 Arx is about to hold, so what it launches in the microsecond before its frozen cell (a double fork included) goes into
@@ -2617,9 +2615,9 @@ AI can only hold back. A juror for which that exact address is a login origin it
 
 **Publication.** The network authority (run by ASL) checks everything again (signatures, the draw, the count, a
 never-block list) and signs the network channel; your host counts the signed votes again before applying. While the
-network is small (fewer than 200 eligible hosts or 15 providers), a person at ASL reviews what a jury approved
-before it is published. An address that attacks only your server cannot be validated by peers and is not
-published: your host protects you from it as always.
+network is small (fewer than 200 eligible hosts or 15 providers), a person at ASL reviews what a jury approved before
+it is published. The network publishes what peers confirm with their own evidence; from an address only your server
+has seen, your host protects you as always.
 
 **Samples.** `share_samples`: `"elf"` (default: only ELF binaries from the quarantine of that intrusion that your
 sandbox finds malicious), `"all"` (scripts too; a script can carry your credentials) or `"off"`. At most 1 MiB and
@@ -2857,22 +2855,20 @@ the service calls it on every healthy beat, and that service tells you when the 
 What already reached the witness cannot be erased from it, and a takeover always leaves a signal: a missing beat, a
 stopped guard, a chain that does not follow.
 
-**The view from outside.** A rootkit can make the server lie about its ports to everything that runs inside,
-Arx included; it cannot lie to a connection that comes from another machine. Each beat declares the TCP ports the
-server listens on (and those it forwards to containers), and every 6 hours or so, at a random time, the witness
-calls all 65,535 from outside. A port that answers and is not declared is checked again after the next beat; if it
-still answers and the server still does not list it, the witness alerts (high): a backdoor hidden from inside, or a
-port forwarded elsewhere. If it is yours: `arx witness port-ok <server> <port>` on the witness.
-`arx witness agents` shows the last count. The server does not take its witness's calls for a scan. Only the
+**The view from outside.** A connection from another machine sees the ports a rootkit would hide inside the server.
+Each beat declares the TCP ports the server listens on (and those it forwards to containers), and every 6 hours or so,
+at a random time, the witness calls all 65,535 from outside. A port that answers and is not declared is checked again
+after the next beat; if it still answers and the server still does not list it, the witness alerts (high): a backdoor
+hidden from inside, or a port forwarded elsewhere. If it is yours: `arx witness port-ok <server> <port>` on the
+witness. `arx witness agents` shows the last count. The server does not take its witness's calls for a scan. Only the
 address the beat comes from is scanned, and only if the server has it on an interface. UDP ports are checked by the
 cross-view inside (section 10.5).
 
-**Isolation from the provider.** A rootkit can undo Arx's nftables; it cannot undo the cloud firewall, which is not
-on its machine. With the provider's token kept on the witness (never on the watched server), when a server reports a
-critical kernel rootkit through its sealed log, the witness can put a cloud firewall on it that only lets your SSH
-in and its beat and DNS out, remove its other firewalls (on Hetzner the rules of several firewalls add up), and take
-a forensic snapshot. By default it asks you, with the exact command; with `--auto` it does it on its own. Hetzner
-Cloud for now:
+**Isolation from the provider.** The cloud firewall is not on the server's machine: nothing on the server can undo it.
+With the provider's token kept on the witness (never on the watched server), when a server reports a critical kernel
+rootkit through its sealed log, the witness can put a cloud firewall on it that only lets your SSH in and its beat and
+DNS out, remove its other firewalls (on Hetzner the rules of several firewalls add up), and take a forensic snapshot.
+By default it asks you, with the exact command; with `--auto` it does it on its own. Hetzner Cloud for now:
 
 ```bash
 sudo arx witness isolate <server> --token-stdin < hetzner-token        # on the witness: the provider token
@@ -2880,7 +2876,7 @@ sudo arx witness isolate <server> --hetzner <server-id> --keep <your-network>/24
 sudo arx witness isolate <server> --now        # isolate it now · --undo puts its firewalls back · --off forgets it
 ```
 
-Measured on a Hetzner lab server: isolated in 13 s (SSH from the kept network still worked, nothing else came in,
+Measured on a lab server: isolated in 13 s (SSH from the kept network still worked, nothing else came in,
 nothing went out), undone in 10 s with its own firewall back. Each provider action is waited for before the next,
 so the server is never left without a firewall.
 
@@ -3000,7 +2996,7 @@ to fanotify (an account with its own allows, `--user`, too); with allows that ha
 it does not start. `arx gate` says whether it loaded, how many cgroups it protects and what it denied; a denial is
 the same high finding, marked "denied in the kernel".
 
-Measured on Hetzner with the gate in prevent mode (Ubuntu 24.04, Debian 13, Rocky 9): a service and an account
+Measured on cloud servers with the gate in prevent mode (Ubuntu 24.04, Debian 13, Rocky 9): a service and an account
 without administration that write a script to `/tmp` and run it get "Operation not permitted" and the script never
 runs; root's session runs it as always.
 
@@ -3215,16 +3211,15 @@ An intruder with root stops the guard first. With self-protection on, three wall
   added or changed behind its back opens nothing until a valid account has opened a window. Otherwise it records the attempt, tells you and keeps guarding.
 - **The kernel**, where the `bpf` LSM is active (Debian 13 and RHEL 9 have it; on Ubuntu add it at boot, `lsm=…,bpf`):
   nobody outside Arx can send it a signal, attach to it (`ptrace`, `/proc/<pid>/mem`) or freeze or kill it through its
-  cgroup (`cgroup.kill`, `cgroup.freeze`). systemd keeps what it needs: its polite SIGTERM (the guard decides), all of
-  the gate, and all of the guard during a shutdown or if the guard has not
-  swept for 14 minutes (its watchdog must be able to restart it). `arx-gate` loads and keeps these programs.
+  cgroup (`cgroup.kill`, `cgroup.freeze`). systemd keeps what it needs to run Arx's
+  units, and the guard decides its own SIGTERM. `arx-gate` loads and keeps these programs.
 
 Every attempt is a critical alert naming who tried (its name and account, taken by the kernel at that moment).
 Removing the package also needs an account: without a removal permit (`sudo arx authorize-upgrade --remove`, section
 7.12), `apt remove arx` or `dnf remove arx` stops with a message and Arx stays. Updates go through: the package lifts the drop-in, the guard sees the update of `arx` and
 stops, and the new version puts the drop-in back.
 
-Measured on Hetzner (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` against the guard and the gate,
+Measured on a cloud server (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` against the guard and the gate,
 `systemctl stop`, `systemctl kill -s KILL` and `-s TERM`, writing to `cgroup.kill` and `cgroup.freeze`, and opening
 `/proc/<pid>/mem` all failed, the guard kept its pid and every attempt reached the incident log.
 

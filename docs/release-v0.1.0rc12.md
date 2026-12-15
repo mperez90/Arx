@@ -61,9 +61,9 @@ Where it went, measured with the new `arx profile` (exact CPU per section, not s
 which state files were written and from where, measures marked sections exactly, costs half as much while it runs,
 and `arx profile --gate` profiles the gate.
 
-## Found on the decoy: the same evidence contained an account again a day later
+## The same evidence contained an account again a day later
 
-On the public decoy, Arx contained an account whose employee (simulated) touched a ransomware bait over Samba; a
+Arx contained an account that touched a ransomware bait over Samba; a
 person unlocked it the same evening. Exactly 24 hours after the first containment, with nothing new, Arx contained it
 again with the same evidence, and it would have done so every day. After a containment the sweep kept seeing the
 same finding (the same process) and took it as a new signal; while the account was contained that did nothing, but

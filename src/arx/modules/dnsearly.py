@@ -667,9 +667,9 @@ def _close_quiet(s) -> None:
 # todo lo que usa el bucle, cargado antes de empezar: el código instalado puede cambiar bajo este proceso (una
 # actualización) y lo que se cargara después vendría de otra versión
 PRELOAD = ("fcntl", "termios", "arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch",
-           "arx.modules.netcover", "arx.modules.dnstunnel", "arx.modules.selfnet", "arx.modules.flowwatch", "arx.modules.selfprotect",
-           "arx.modules.upgrade_permit", "arx.modules.gate", "arx.modules.pkgdb", "arx.modules.safepath",
-           "arx.modules.response")
+           "arx.modules.netcover", "arx.modules.dnstunnel", "arx.modules.selfnet", "arx.modules.flowwatch",
+           "arx.modules.selfprotect", "arx.modules.upgrade_permit", "arx.modules.gate", "arx.modules.pkgdb",
+           "arx.modules.fsworker", "arx.modules.safepath", "arx.modules.response")
 
 
 def _preload() -> None:

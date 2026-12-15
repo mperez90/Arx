@@ -119,7 +119,7 @@ class OpenOrder(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
-    """Soltar los grupos: el de permiso primero, sin marcas, con «permitir» a todo lo que esperaba en su cola."""
+    """Soltar los grupos: el de permiso primero, sin marcas, contestando todo lo que esperaba en su cola."""
 
     def setUp(self):
         with mock.patch.object(gate, "_libc", lambda: None):

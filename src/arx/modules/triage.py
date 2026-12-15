@@ -293,7 +293,7 @@ def rootkits(guard_up=None) -> list[dict]:
 
 def history() -> list[dict]:
     """Las intrusiones que ya están en el registro de accesos (14 días): una contraseña adivinada, la escalada que
-    siguió, y las cuentas hermanas que entraron desde el mismo origen (señuelo HTV-FS01: `backup`). El guardián las
+    siguió, y las cuentas hermanas que entraron desde el mismo origen (servidor de pruebas: `backup`). El guardián las
     contiene al arrancar; aquí se enseñan."""
     from arx.modules import intrusion
     out = []

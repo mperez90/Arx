@@ -65,7 +65,7 @@ seen by the port watcher a few milliseconds later, looked like a new root listen
 
 ## Measured
 
-End to end on Hetzner lab servers (Ubuntu 24.04, Debian 13 and Rocky 9, each with its own AI provider) against a real
+End to end on cloud lab servers (Ubuntu 24.04, Debian 13 and Rocky 9, each with its own AI provider) against a real
 attacker server: it guessed SSH passwords on two of them and logged into the third with a weak password, dropped a
 binary in `/var/tmp` and added a cron entry.
 

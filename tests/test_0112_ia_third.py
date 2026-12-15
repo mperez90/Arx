@@ -669,7 +669,7 @@ class PendingsAndRevocations(_State):
         pub = feed.ed25519.public_key(master).hex()
         t0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
         first = feed.revocations(master, decoy_revoked=["aa" * 32], revoked=["net.0123456789abcdef",
-                                                                             "decoy.htv.20261201", "asl.rule.1"],
+                                                                             "decoy.d1.20261201", "asl.rule.1"],
                                  now=t0)
         later = feed.revocations(master, first, network_revoked=["bb" * 32], now=t0 + timedelta(days=36))
         body = consensus.unseal(later, pub)
