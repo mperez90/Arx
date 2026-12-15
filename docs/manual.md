@@ -2048,12 +2048,15 @@ and closes that session. The account itself stays open.
   has seen persist (a session of any other account protects nothing).
 - "Administration account" is decided per account, also for directory accounts (sssd, FreeIPA, Active Directory):
   uid 0, the sudo, wheel and admin groups, the group `pam_wheel` requires for `su`, a doas rule that lets it run
-  anything as root (the last rule that names it decides, so a later `deny` wins), or a sudoers grant equivalent to
-  root (`ALL`, or a shell), also for system accounts. Nothing else counts: a single command, even with `NOPASSWD`
-  (restarting a service, a backup), does not make an account an administrator, and neither does `sudo docker`,
-  `sudo systemctl` or `sudo vim`, although each of them can be turned into root. Such a session does not protect its
-  address; that is the safe direction (an attacker with that grant gains nothing from it), and if you administer the
-  server that way, grant yourself `ALL` or use an account in the sudo or wheel group.
+  anything as root (the last rule that names it decides, so a later `deny` wins), or a sudo or doas grant
+  equivalent to root, also for system accounts. Equivalent to root means what the grant really allows, judged with
+  the GTFOBins list that ships with Arx (no network): `ALL` or a shell; any program with a way to root when the rule
+  leaves its arguments free (`sudo vim`, `sudo find`, `sudo docker`, or a wildcard in the arguments); with fixed
+  arguments, an editor or a pager (`sudo less /var/log/syslog`), an interactive client, a systemd tool on a verb that
+  pages (`systemctl status`, `journalctl`) and a tool that reads the current directory (git, make, npm); and a program
+  or script the account itself can rewrite. `NOEXEC` takes away what needs to run another program (a pager's `!sh`)
+  but not an editor's `:w`; `SETENV` adds the ways through environment variables. A single bounded command (restarting
+  a service, a backup with its arguments fixed) still does not make an account an administrator.
 - The main sshd is the one started by PID 1, by the init of a child PID namespace or by a known supervisor
   (supervisord, s6, runit, tini, dumb-init), and that sees the same files as PID 1 (the same mount namespace: a
   container's root with the host's sshd mounted is not it); a listener of an SSH session (`ssh -R`, X11) never says

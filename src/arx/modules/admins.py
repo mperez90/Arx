@@ -26,6 +26,7 @@ import glob
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -98,13 +99,181 @@ def pam_wheel_groups(paths=None) -> set[str]:
 SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "busybox", "su",
                     "sudo", "sudoedit", "env"})
 
+# ── ¿equivale a root? (0.1.2 · límites, L4-5) ────────────────────────────────
+# Antes solo contaban ALL y una shell: quien administraba con `sudo vim`, `sudo less` o `sudo find` (un escape a shell
+# de GTFOBins) no contaba como operador, y su sesión no protegía su IP. Pero esas concesiones SON root. Ahora se decide
+# por lo que la concesión permite de verdad, con la lista de GTFOBins empaquetada (`gtfobins_data`, sin red) y las
+# reglas de sudoers(5) para los argumentos y las etiquetas:
+#   · sin argumentos en la regla (o con comodines, que casan con cualquier cosa, espacios incluidos), cualquier programa
+#     con una vía a root en el contexto sudo de GTFOBins;
+#   · con los argumentos fijados (o `""`, ninguno), solo lo que escapa sin elegir argumentos: un editor o un paginador
+#     (el escape se teclea dentro: `:!sh`, `!sh`), un cliente con «!orden» en su modo interactivo, una herramienta de
+#     systemd con paginador en un verbo que pagina (`systemctl status`, `journalctl`), o una que lee su configuración
+#     del directorio actual (git, make, npm, cargo: sudo conserva el directorio de la cuenta);
+#   · NOEXEC (en Linux, un filtro seccomp: sudoers(5)) cierra lo que necesita ejecutar otro programa, también heredar un
+#     paginador; lo que escribe ficheros por sí mismo (un editor, tee, dd, un intérprete) sigue siendo root;
+#   · SETENV o `!env_reset`: las vías por variables de entorno (LESSOPEN, PAGER, EDITOR…) también valen con argumentos fijos;
+#   · un programa o un script que la propia cuenta puede reescribir (fuera de root, o en un directorio escribible) es
+#     root se llame como se llame.
+# Dirección de los errores: lo dudoso (expresiones regulares en los argumentos, un directorio entero) cuenta como root,
+# porque es lo que de verdad podría ser; un comando acotado y conocido (reiniciar un servicio) no.
+EDITORS = frozenset({"vi", "vim", "view", "vimdiff", "rvim", "rview", "nvim", "ex", "ed", "red", "nano", "rnano",
+                     "pico", "emacs", "joe", "jed", "mg", "vipw", "vigr", "visudo"})
+PAGERS = frozenset({"less", "more", "pg", "most", "zless", "zmore", "man", "batcat"})
+CLIENTS = frozenset({"ftp", "sftp", "ncftp", "psftp", "smbclient", "telnet", "mail", "mailx", "mysql", "mariadb", "psql",
+                     "sqlite3", "gdb", "iftop", "ncdu", "ranger", "debugfs", "tdbtool", "ginsh", "tasksh", "bconsole",
+                     "hping3", "scanmem", "jjs", "jshell", "ghci", "irb", "pry", "ispell", "crontab", "zathura"})
+# con estas opciones el programa no entra en su modo interactivo (o no abre el paginador)
+NONINTERACTIVE = {
+    "mysql": {"-e", "--execute"}, "mariadb": {"-e", "--execute"},
+    "psql": {"-c", "--command", "-f", "--file", "-l", "--list"}, "smbclient": {"-c", "--command", "-L", "--list"},
+    "sftp": {"-b"}, "gdb": {"-batch", "--batch"}, "visudo": {"-c", "--check"},
+    "man": {"-w", "--where", "--path", "-k", "--apropos", "-f", "--whatis"}, "batcat": {"--paging=never", "-P"},
+}
+INTERACTIVE_ONLY_WITH = {"crontab": {"-e"}, "batcat": {"--paging=always"}}
+# systemd y compañía: paginan (less, y desde less `!sh`) salvo con --no-pager; solo en los verbos que muestran listas
+PAGING_VERBS = {
+    "systemctl": {"", "status", "show", "cat", "help", "list-units", "list-unit-files", "list-sockets", "list-timers",
+                  "list-jobs", "list-dependencies", "list-machines", "list-automounts", "list-paths",
+                  "show-environment", "edit"},
+    "loginctl": {"", "user-status", "session-status", "seat-status", "list-sessions", "list-users", "list-seats",
+                 "show-session", "show-user", "show-seat"},
+    "timedatectl": {"list-timezones"}, "localectl": {"list-locales", "list-keymaps", "list-x11-keymap-models",
+                                                     "list-x11-keymap-layouts"},
+    "journalctl": None, "busctl": None, "systemd-resolve": None, "resolvectl": None, "coredumpctl": None,
+    "dpkg": {"-l", "--list"}, "apt": {"changelog"}, "apt-get": {"changelog"}, "aptitude": {"changelog"},
+    "dmesg": {"-H", "--human"},
+}
+_NO_PAGER = {"--no-pager", "-P", "--nopager", "-f", "--follow"}
+# leen su configuración (o sus ganchos) del directorio actual, que en sudo sigue siendo el de la cuenta; salvo que la
+# regla fije uno absoluto con estas opciones
+CWD_TOOLS = {"git": None, "make": {"-C", "--directory", "-f", "--file", "--makefile"},
+             "gmake": {"-C", "--directory", "-f", "--file", "--makefile"}, "npm": {"--prefix", "-C"},
+             "npx": {"--prefix"}, "yarn": {"--cwd"}, "pnpm": {"-C", "--dir"}, "cargo": {"--manifest-path"},
+             "composer": {"-d", "--working-dir"}, "rake": {"-f", "--rakefile"}, "bundle": None, "bundler": None,
+             "vagrant": None, "poetry": {"-C", "--directory"}, "tox": {"-c"}}
+INTERPRETERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "lua", "luajit", "tclsh", "wish", "Rscript",
+                          "julia", "pwsh", "deno", "bun", "guile", "clisp", "gawk", "awk", "mawk", "nawk", "expect"})
+_WILDCARD = re.compile(r"(?<!\\)[*?\[]")
 
-def _root_command(cmd: str) -> bool:
-    cmd = cmd.strip()
-    if not cmd:
+
+def _words(cmd: str) -> list[str]:
+    """Los argumentos de un comando tal como los escribe sudoers (y `sudo -l`): separados por blancos sin escapar, con
+    `\\,` `\\:` `\\=` `\\\\` y `\\ ` como caracteres."""
+    out, cur, esc, any_ = [], [], False, False
+    for ch in cmd:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc, any_ = True, True
+        elif ch.isspace():
+            if cur or any_:
+                out.append("".join(cur))
+            cur, any_ = [], False
+        else:
+            cur.append(ch)
+            any_ = True
+    if cur or any_:
+        out.append("".join(cur))
+    return out
+
+
+def _program_name(path: str) -> str:
+    """El nombre con el que GTFOBins conoce al programa: python3.11 → python, vim.basic → vim, perl5.36 → perl."""
+    base = os.path.basename(path)
+    from arx.modules import gtfobins_data as g
+    known = g.SUDO_ROOT | SHELLS | EDITORS | PAGERS | CLIENTS | INTERPRETERS | set(PAGING_VERBS) | set(CWD_TOOLS)
+    for cand in (base, base.split(".")[0], re.sub(r"[0-9.]+$", "", base), re.sub(r"[0-9.]+$", "", base.split(".")[0])):
+        if cand in known:
+            return cand
+    return base
+
+
+def _others_can_write(path: str) -> bool:
+    """¿Puede reescribir este fichero (o el directorio que lo contiene) alguien que no es root? Entonces la concesión es
+    de lo que esa persona quiera poner ahí."""
+    for p in (path, os.path.dirname(path) or "/"):
+        try:
+            st = os.stat(p)
+        except OSError:
+            return False   # no existe (o no se ve): no hay nada que reescribir
+        if st.st_uid != 0 or (st.st_mode & 0o022 and not (p != path and st.st_mode & stat.S_ISVTX)):
+            return True
+    return False
+
+
+def _verb(args: list[str]) -> str:
+    return next((a for a in args if not a.startswith("-")), "")
+
+
+def grant_is_root(cmd: str, *, noexec: bool = False, setenv: bool = False) -> bool:
+    """¿La concesión `cmd` (ruta y argumentos, como en sudoers o en `sudo -l`) equivale a root? Ver arriba."""
+    words = _words(cmd.strip())
+    if not words:
         return False
-    first = cmd.split()[0]
-    return first == "ALL" or os.path.basename(first) in SHELLS
+    first, args = words[0], words[1:]
+    if first == "ALL":
+        return True
+    if first.endswith("/"):   # un directorio entero: cualquier programa de dentro
+        try:
+            return any(_program_name(n) in SHELLS or _program_name(n) in _gtfo_root() for n in os.listdir(first))
+        except OSError:
+            return True
+    name = _program_name(first)
+    if name in SHELLS:
+        return True
+    if first.startswith("/") and _others_can_write(first):
+        return True
+    free = not args or any(_WILDCARD.search(a) for a in args) or any(a.startswith("^") and a.endswith("$")
+                                                                     for a in args)
+    if args == ['""']:
+        args, free = [], False
+    if name in INTERPRETERS or name == "python":
+        script = next((a for a in args if not a.startswith("-")), None)
+        if "-m" in args or (script and (not script.startswith("/") or _others_can_write(script))):
+            return True   # un módulo o un script que elige (o reescribe) la cuenta
+    from arx.modules import gtfobins_data as g
+    if free:
+        if noexec:
+            return name in g.SUDO_NOEXEC or name in EDITORS or name in INTERPRETERS
+        return name in g.SUDO_ROOT or name in EDITORS
+    # argumentos fijos
+    if name in EDITORS:
+        return not (set(args) & NONINTERACTIVE.get(name, set()))   # escribir otro fichero no necesita exec: NOEXEC no lo frena
+    if setenv and name in g.SUDO_ENV and not noexec:
+        return True
+    if noexec:
+        return False   # paginadores, clientes y herederos necesitan ejecutar otro programa
+    if name in PAGERS or name in CLIENTS:
+        need = INTERACTIVE_ONLY_WITH.get(name)
+        if need is not None and not (set(args) & need):
+            return False
+        return not (set(args) & NONINTERACTIVE.get(name, set()))
+    if name in PAGING_VERBS:
+        verbs = PAGING_VERBS[name]
+        if set(args) & _NO_PAGER and not (name == "systemctl" and _verb(args) == "edit"):
+            return False
+        if verbs is None:
+            return True
+        return _verb(args) in verbs or bool(set(args) & verbs)
+    if name in CWD_TOOLS:
+        pins = CWD_TOOLS[name]
+        if pins is None:
+            return True
+        pinned = any(a in pins and i + 1 < len(args) and args[i + 1].startswith("/") for i, a in enumerate(args)) or \
+            any(a.split("=", 1)[0] in pins and a.partition("=")[2].startswith("/") for a in args)
+        return not pinned
+    return False
+
+
+def _gtfo_root() -> frozenset:
+    from arx.modules import gtfobins_data as g
+    return g.SUDO_ROOT
+
+
+def _root_command(cmd: str, noexec: bool = False, setenv: bool = False) -> bool:
+    return grant_is_root(cmd, noexec=noexec, setenv=setenv)
 
 
 def _doas_rules(paths=None) -> list[tuple[str, str, bool]]:
@@ -130,12 +299,14 @@ def _doas_rules(paths=None) -> list[tuple[str, str, bool]]:
                 i += 1
             if i >= len(words):
                 continue
+            opts = set(words[1:i])
             ident, rest = words[i], words[i + 1:]
             target = rest[rest.index("as") + 1] if "as" in rest and rest.index("as") + 1 < len(rest) else "root"
             cmd = " ".join(rest[rest.index("cmd") + 1:]) if "cmd" in rest else "ALL"
-            if "args" in cmd.split():
-                cmd = cmd.split(" args")[0]
-            out.append((words[0], ident, target == "root" and _root_command(cmd)))
+            if "args" in cmd.split():   # L4-5: «args» fija los argumentos (sin nada detrás: ninguno), no los quita
+                prog, _sep, fixed = cmd.partition(" args")
+                cmd = f"{prog} {fixed.strip() or chr(34) * 2}"
+            out.append((words[0], ident, target == "root" and grant_is_root(cmd, setenv="keepenv" in opts)))
     return out
 
 
@@ -179,9 +350,52 @@ def _by_groups(name: str, gid: int | None) -> bool | None:
     return bool(groups & wanted)
 
 
+_SUDO_TAGS = re.compile(r"^(NO)?(PASSWD|EXEC|SETENV|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT|NOINTERCEPT|CWD|CHROOT"
+                        r"|ROLE|TYPE|APPARMOR_PROFILE|PRIVS|LIMITPRIVS|TIMEOUT|NOTBEFORE|NOTAFTER)(?:=\S*)?:\s*")
+
+
+def _split_cmds(text: str) -> list[str]:
+    """Los comandos de una lista de sudoers separados por comas sin escapar (`\\,` es parte del argumento)."""
+    out, cur, esc = [], [], False
+    for ch in text:
+        if esc:
+            cur += ["\\", ch]
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ",":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+def _sudo_defaults(output: str) -> tuple[bool, bool, dict]:
+    """(noexec global, entorno controlable global, {comando: (noexec, entorno)}) de lo que `sudo -l` cuenta de los
+    Defaults: `noexec`, `!env_reset` o `setenv`, y los `Defaults!<comando> …` por comando."""
+    noexec = env = False
+    per: dict = {}
+    head = output.split("may run the following commands", 1)[0]
+    for line in head.splitlines():
+        line = line.strip()
+        if line.startswith("Defaults!"):
+            cmd, _sp, opts = line[len("Defaults!"):].partition(" ")
+            words = {w.strip() for w in opts.split(",")}
+            per[cmd.strip()] = ("noexec" in words, "!env_reset" in words or "setenv" in words)
+            continue
+        words = {w.strip() for w in line.split(",")}
+        noexec = noexec or "noexec" in words
+        env = env or "!env_reset" in words or "setenv" in words
+    return noexec, env, per
+
+
 def _sudo_root(output: str) -> bool:
-    """¿Le concede `sudo -l` algo equivalente a root? Una entrada «(ALL…|root) [ETIQUETAS:] ALL» o una shell."""
+    """¿Le concede `sudo -l` algo equivalente a root (L4-5: `grant_is_root`)? Las etiquetas (NOEXEC, SETENV) pasan a los
+    comandos que siguen en la misma lista hasta que otra las cambia, como en sudoers."""
     body = output.split("may run the following commands", 1)[-1] if "may run the following" in output else ""
+    g_noexec, g_env, per = _sudo_defaults(output)
     for line in body.splitlines()[1:]:
         m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
         if not m:
@@ -189,10 +403,24 @@ def _sudo_root(output: str) -> bool:
         runas = m.group(1).split(":")[0].replace(" ", "").split(",")
         if not ({"ALL", "root"} & set(runas)):
             continue
-        cmds = re.sub(r"\b(?:NO)?(?:PASSWD|EXEC|SETENV|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT|NOINTERCEPT):\s*",
-                      "", m.group(2))
-        if any(_root_command(c.lstrip("!").strip()) for c in cmds.split(",") if not c.strip().startswith("!")):
-            return True
+        noexec, setenv = g_noexec, g_env
+        for raw in _split_cmds(m.group(2)):
+            c = raw.strip()
+            while True:
+                t = _SUDO_TAGS.match(c)
+                if not t:
+                    break
+                if t.group(2) == "EXEC":
+                    noexec = bool(t.group(1))
+                elif t.group(2) == "SETENV":
+                    setenv = not t.group(1)
+                c = c[t.end():]
+            if not c or c.startswith("!"):
+                continue
+            prog = _words(c)[0] if _words(c) else ""
+            p_noexec, p_env = per.get(prog, (False, False))
+            if grant_is_root(c, noexec=noexec or p_noexec, setenv=(setenv or p_env or prog == "ALL")):
+                return True
     return False
 
 

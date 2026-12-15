@@ -2075,11 +2075,15 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
 - «Cuenta de administración» se decide por cuenta, también para las de directorio (sssd, FreeIPA, Active Directory):
   uid 0, los grupos sudo, wheel y admin, el grupo que exige `pam_wheel` para `su`, una regla de doas que le deja
   ejecutar cualquier cosa como root (manda la última regla que la nombra, así que un `deny` posterior gana), o una
-  concesión de sudoers que equivale a root (`ALL`, o una shell), también en cuentas de sistema. Nada más cuenta: un
-  solo comando, aunque sea con `NOPASSWD` (reiniciar un servicio, una copia de seguridad), no hace administradora a una
-  cuenta, y tampoco `sudo docker`, `sudo systemctl` o `sudo vim`, aunque con cada uno se pueda llegar a root. Esa
-  sesión no protege su dirección; es la dirección segura (un atacante con esa concesión no gana nada con ella), y si
-  administras el servidor así, date `ALL` o usa una cuenta del grupo sudo o wheel.
+  concesión de sudo o doas que equivale a root, también en cuentas de sistema. Equivale a root lo que la concesión
+  permite de verdad, juzgado con la lista de GTFOBins que trae Arx (sin red): `ALL` o una shell; cualquier programa con
+  una vía a root cuando la regla deja libres sus argumentos (`sudo vim`, `sudo find`, `sudo docker`, o un comodín en
+  los argumentos); con los argumentos fijados, un editor o un paginador (`sudo less /var/log/syslog`), un cliente
+  interactivo, una herramienta de systemd en un verbo que pagina (`systemctl status`, `journalctl`) y una que lee el
+  directorio actual (git, make, npm); y un programa o un script que la propia cuenta puede reescribir. `NOEXEC` quita
+  lo que necesita ejecutar otro programa (el `!sh` de un paginador) pero no el `:w` de un editor; `SETENV` suma las
+  vías por variables de entorno. Un solo comando acotado (reiniciar un servicio, una copia de seguridad con sus
+  argumentos fijados) sigue sin hacer administradora a una cuenta.
 - El sshd principal es el que arranca el PID 1, el init de un espacio de pids hijo o un supervisor conocido
   (supervisord, s6, runit, tini, dumb-init), y que ve los mismos ficheros que el PID 1 (el mismo espacio de montaje: el
   root de un contenedor con el sshd del host montado no lo es); lo que escucha una sesión SSH (`ssh -R`, X11) nunca dice
