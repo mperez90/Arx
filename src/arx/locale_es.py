@@ -8823,4 +8823,6 @@ ES = {
         "estado del gate sellado al TPM, pero sin atadura de arranque: Secure Boot está apagado y el PCR 7 no distingue un arranque de confianza de otro",
     "turn Secure Boot on in the firmware (before:  sudo arx protect reseal)":
         "activa Secure Boot en el firmware (antes:  sudo arx protect reseal)",
+    "use the TPM that seals Arx's state":
+        "usar el TPM que sella el estado de Arx",
 }

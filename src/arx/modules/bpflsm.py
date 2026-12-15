@@ -49,6 +49,7 @@ BPF_ANY = 0
 BPF_PSEUDO_MAP_FD = 1
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
+HELPER_CURRENT_TASK_BTF = 158
 UNIT_LEVELS = (2, 3)      # system.slice/x.service (nivel 2) o system.slice/y.slice/x.service (nivel 3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
@@ -580,6 +581,9 @@ def self_offsets(btf: BTF) -> dict | None:
     if not all(v is not None for v in out.values()):
         return None
     out["mkdir"] = btf.find(BTF.KIND_FUNC, MKDIR_HOOK)   # L3-6: opcional (un núcleo sin él sigue con el repaso de 2 s)
+    # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
+    out["i_rdev"] = btf.member("inode", "i_rdev")
+    out["real_parent"] = btf.member("task_struct", "real_parent")
     return out
 
 
@@ -735,6 +739,46 @@ def mkdir_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
     ])
 
 
+# Revisión de L3 (R6): el TPM (/dev/tpmrm0, /dev/tpm0) solo para Arx. Quien sea root podía pedirle al TPM lo mismo que
+# el gate (abrir la llave sellada del estado del gate, subir el contador hasta dejar inservible el estado guardado).
+# file_open de un dispositivo de caracteres cuyo número (i_rdev, en el formato del núcleo) está en `devs`: solo Arx, sus
+# hijos (con rol) y lo que lanza Arx aunque el gate aún no lo haya anotado (su padre es Arx: systemd-creds). Lo demás
+# se niega y se anota (DEV_MARK). Opcional: si el núcleo no lo admite, el TPM queda como estaba.
+DEV_MARK = 253
+
+
+def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, devs_fd: int) -> bytes:
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_dw(2, 1, off["f_inode"]),
+        ldx_w(3, 2, off["i_rdev"]),
+        ("jeq_imm", 3, 0, "allow"),
+        stx_w(10, 3, -36),
+        ld_map_fd(1, devs_fd),
+        mov_reg(2, 10), add_imm(2, -36),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),                      # el rol del dispositivo (ROLE_CHILD: los hijos de Arx también)
+        call(HELPER_CURRENT_TASK_BTF),
+        ldx_dw(1, 0, off["real_parent"]),
+        ("jeq_imm", 1, 0, "own"),
+        ldx_w(2, 1, off["tgid"]),
+        stx_w(10, 2, -44),
+        ld_map_fd(1, protect_fd),
+        mov_reg(2, 10), add_imm(2, -44),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "own"),
+        ldx_w(5, 0, 0),
+        ("jne_imm", 5, ROLE_CHILD, "allow"),   # lo lanzó el guardián o el gate
+        "own",
+        ldx_w(8, 10, -36),                     # «destino»: el número del dispositivo
+        mov_imm(7, DEV_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False),
+    ])
+
+
 def kill_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int) -> bytes:
     harmless = [("jeq_imm", 7, s, "allow") for s in HARMLESS_SIGNALS]
     return assemble([mov_reg(6, 1), ldx_dw(7, 6, 16), *harmless, *_target(off, protect_fd),
@@ -774,6 +818,19 @@ class SelfGuard:
                 fd, _log = prog_load(prog(*args), self.off[hook], name)
                 self.fds.append(fd)
                 self.fds.append(attach(fd))
+            self.devs_fd = None
+            self.tpm_guarded = False
+            if self.off.get("i_rdev") is not None and self.off.get("real_parent") is not None:
+                try:   # R6: opcional
+                    self.devs_fd = map_create(4, 4, 8, b"arx_self_devs")
+                    self.fds.append(self.devs_fd)
+                    fd, _log = prog_load(devfile_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                         self.devs_fd), self.off["open"], b"arx_self_tpm")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.tpm_guarded = True
+                except BpfError:
+                    self.tpm_guarded = False
             self.mkdir_guarded = False
             if self.off.get("mkdir") is not None:
                 try:   # L3-6: si este núcleo no lo admite, sigue lo demás (y el repaso de 2 s del gate)
@@ -814,6 +871,23 @@ class SelfGuard:
             if self.cgfiles.get(i) != role:
                 map_update(self.files_fd, struct.pack("<Q", i), struct.pack("<I", role))
             self.cgfiles[i] = role
+
+    def protect_devices(self, paths=("/dev/tpmrm0", "/dev/tpm0")) -> list[str]:
+        """R6: esos dispositivos solo para Arx. El número va en el formato del núcleo (MKDEV: mayor << 20 | menor), no
+        en el de stat. Devuelve los que quedaron protegidos."""
+        out = []
+        if not self.tpm_guarded or self.devs_fd is None:
+            return out
+        import os as _os
+        for p in paths:
+            try:
+                st = _os.stat(p)
+            except OSError:
+                continue
+            kdev = (_os.major(st.st_rdev) << 20) | _os.minor(st.st_rdev)
+            map_update(self.devs_fd, struct.pack("<I", kdev), struct.pack("<I", ROLE_CHILD))
+            out.append(p)
+        return out
 
     def _state(self) -> None:
         map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<QQ", self.unlock_until_ns, int(self.pid1_ok)))

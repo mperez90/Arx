@@ -1190,6 +1190,8 @@ class Keeper:
                 self.sg.protect(procs)
             with section("keeper.cgfiles"):
                 self.sg.protect_files(arx_cgfiles())
+                if getattr(self.sg, "tpm_guarded", False):
+                    self.sg.protect_devices()   # revisión de L3 (R6): el TPM, solo para Arx
             with section("keeper.allow_systemd"):
                 self.sg.allow_systemd(self.shutdown or self._guard_stale())
         except OSError as e:
@@ -2707,7 +2709,8 @@ def findings(events: list[dict]) -> list[dict]:
         a = e.get("action")
         if a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze or kill Arx through its cgroup") \
-                if e.get("sig") == 254 else tr("send signal {s} to Arx", s=e.get("sig"))
+                if e.get("sig") == 254 else tr("use the TPM that seals Arx's state") if e.get("sig") == 253 \
+                else tr("send signal {s} to Arx", s=e.get("sig"))
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
