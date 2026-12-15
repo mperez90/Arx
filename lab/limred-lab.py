@@ -317,6 +317,39 @@ def part_flows() -> None:
               any(x["dst"] == "10.77.0.2" for x in out_only) and
               all(flowwatch._ephemeral()[0] <= x["sport"] <= flowwatch._ephemeral()[1] for x in out_only) and
               len(out_only) <= len(everything), f"{len(out_only)} de {len(everything)}")
+        # un C2 persistente desde DENTRO del espacio de red propio de un «contenedor» (L2-1, resto cerrado)
+        netns_pair("lrctr", "lrv2", "lrv3", "10.78.0.1", "10.78.0.2")
+        sh("sysctl -qw net.ipv4.ip_forward=1")
+        sh("ip netns exec lrctr ip route add default via 10.78.0.1")
+        sh("ip netns exec lrpeer ip route add 10.78.0.0/24 via 10.77.0.1")
+        sink2 = subprocess.Popen(["ip", "netns", "exec", "lrpeer", sys.executable, "-c",
+                                  "import socket\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)"
+                                  "\ns.bind(('10.77.0.2',8445));s.listen(4)\nc,_=s.accept()\nwhile c.recv(4096): pass\n"])
+        time.sleep(0.4)
+        inner = subprocess.Popen(["ip", "netns", "exec", "lrctr", sys.executable, "-c",
+                                  "import socket,time\ns=socket.create_connection(('10.77.0.2',8445))\n"
+                                  "for i in range(8):\n  s.sendall(b'y'*200);time.sleep(1.1)\n"])
+        try:
+            time.sleep(0.8)
+            ns = os.readlink(f"/proc/{inner.pid}/ns/net")
+            check("el «contenedor» tiene su propio espacio de red", ns != os.readlink("/proc/1/ns/net"))
+            targets = flowwatch.netns_targets()
+            check("ese espacio está entre los que se muestrean", ns in targets, str(targets))
+            seen2 = []
+            for _ in range(3):
+                got = flowwatch.dump_tcp_in(targets.get(ns, inner.pid)) or []
+                seen2 += [x for x in got if x["dst"] == "10.77.0.2" and x["dport"] == 8445]
+                time.sleep(1.2)
+            segs2 = [x["data_segs_out"] for x in seen2]
+            check("sock_diag desde un hilo que entra en ese espacio ve su flujo de salida y sus datos crecer",
+                  len(segs2) >= 2 and segs2[-1] > segs2[0], str(segs2))
+            check("y el espacio de red del host (y del resto de Arx) no cambió",
+                  os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net"))
+        finally:
+            inner.kill()
+            sink2.kill()
+            sh("ip netns del lrctr")
+            sh("ip link del lrv2")
         # el set de QUIC carga en este núcleo y cuenta paquetes UDP/443 de salida
         response._nft_setup()
         check("las reglas de QUIC cargan", netcover._nft_text(flowwatch.rules_text(netcover._present() or "")))
@@ -503,9 +536,9 @@ def part_landlock() -> None:
             f2.write("import sys,time\ntry:\n    open('/var/lib/lr-loot/x','w').write('x')\nexcept OSError:\n"
                      "    sys.exit(1)\ntime.sleep(3600)\n")
         with open(f"/etc/systemd/system/{app_unit}", "w") as f3:
-            f3.write(f"[Service]\nUser=nobody\nExecStart=/usr/bin/python3.12 {app_dir}/run.py\n")
+            f3.write(f"[Service]\nUser=nobody\nExecStart={os.path.realpath(sys.executable)} {app_dir}/run.py\n")
         sh("systemctl daemon-reload")
-        _seed_profile(app_unit, ["/usr/bin/python3.12"])
+        _seed_profile(app_unit, [os.path.realpath(sys.executable)])
         with mock_exposed():
             res = landlock.apply(f"landlock:{app_unit}")
         sh(f"systemctl restart {app_unit}")
@@ -599,6 +632,95 @@ def part_lineage() -> None:
         born._alive.clear()
 
 
+# ── L2-4: UDP de Landlock con ABI ≥ 10, de verdad ───────────────────────────────────────────────────────────────
+def part_landlock_udp() -> None:
+    from arx.modules import landlock
+    print("── landlock-udp (L2-4, ABI ≥ 10)")
+    abi = landlock.available()
+    if abi < 10:
+        print(f"(este núcleo tiene Landlock ABI {abi}: la parte UDP necesita la 10; se prueba que se recorta)")
+        _hfs, hn, _s, _r = landlock.ll_plan({"net": True, "udp_connect": [53], "paths": []}, abi)
+        check("con ABI < 10 los derechos UDP se recortan", not hn & (landlock.NET_BIND_UDP |
+                                                                      landlock.NET_CONNECT_SEND_UDP))
+        return
+    code = ("import os,socket,sys\n"
+            f"sys.path.insert(0,{os.path.join(REPO, 'src')!r})\n"
+            "from arx.modules import landlock\n"
+            "pol={'net':True,'bind':[],'connect':[443],'udp_connect':[53],'udp_bind':[],'paths':[],'handled_fs':0,"
+            "'nnp':True}\n"
+            "ok,why=landlock.ll_restrict(pol)\nprint('restrict',ok,why)\n"
+            "def tryit(f):\n  try:\n    f();return 'ok'\n  except PermissionError:\n    return 'EACCES'\n"
+            "  except OSError as e:\n    return 'err%d'%e.errno\n"
+            "u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+            "print('send53',tryit(lambda:u.sendto(b'x',('127.0.0.1',53))))\n"
+            "print('send9999',tryit(lambda:u.sendto(b'x',('127.0.0.1',9999))))\n"
+            "b=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+            "print('bind5000',tryit(lambda:b.bind(('127.0.0.1',5000))))\n"
+            "t=socket.socket()\n"
+            "print('tcp8080',tryit(lambda:t.connect(('127.0.0.1',8080))))\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    out = dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line)
+    check(f"el lanzador confina con ABI {abi}, UDP incluido", out.get("restrict", "").startswith("True"),
+          r.stdout + r.stderr)
+    check("UDP al 53 (aprendido) sale", out.get("send53") == "ok", str(out))
+    check("UDP a un puerto no aprendido (9999) se niega: EACCES", out.get("send9999") == "EACCES", str(out))
+    check("bind UDP a un puerto no aprendido se niega (el efímero sí: lo usó el envío al 53)",
+          out.get("bind5000") == "EACCES", str(out))
+    check("TCP sigue como antes (connect a un puerto no aprendido: EACCES)", out.get("tcp8080") == "EACCES",
+          str(out))
+
+
+# ── L2-4: el arranque de prueba SIN auditd (auditoría del núcleo por netlink) ─────────────────────────────────
+def part_landlock_noauditd() -> None:
+    from arx.modules import auditnl, landlock
+    print("── landlock-noauditd (L2-4)")
+    if landlock.available() < 1 or not shutil.which("nginx"):
+        ko("landlock-noauditd: hace falta Landlock y nginx")
+        return
+    unit, conf, newdir = "nginx.service", "/etc/nginx/conf.d/lr-landlock.conf", "/var/log/nginx-lr"
+    auditd_was = sh("systemctl is-active --quiet auditd").returncode == 0
+    st0 = auditnl.status() or {}
+    try:
+        sh("service auditd stop || systemctl stop auditd")
+        auditnl.set_enabled(0)                    # como en Debian o Ubuntu sin auditd: la auditoría apagada
+        st = auditnl.status() or {}
+        check("auditd parado y la auditoría del núcleo apagada", not st.get("pid") and not st.get("enabled"), str(st))
+        sh("systemctl start nginx", True)
+        _seed_profile(unit, ["/usr/sbin/nginx"])
+        landlock.apply(f"landlock:{unit}")
+        sh("systemctl restart nginx")
+        os.makedirs(newdir, exist_ok=True)
+        with open(conf, "w") as f:
+            f.write(f"error_log {newdir}/error.log;\n")
+        sh("systemctl restart nginx")
+        time.sleep(1.5)
+        check("con la configuración nueva no arranca", sh("systemctl is-active nginx").stdout.strip() != "active")
+        f = landlock.trial_and_heal(unit, landlock._show(unit, ("User",)))
+        check("sin auditd, la prueba (netlink) lo ve y lo AMPLÍA", bool(f) and f.get("kind") == "landlock_healed",
+              str(f))
+        time.sleep(1.5)
+        check("nginx arranca, sigue confinado", sh("systemctl is-active nginx").stdout.strip() == "active")
+        st = auditnl.status() or {}
+        check("la auditoría vuelve a quedar como estaba (apagada) y sin la regla temporal",
+              not st.get("enabled") and landlock.TRIAL_KEY not in sh("auditctl -l 2>/dev/null").stdout, str(st))
+    finally:
+        try:
+            landlock.revert(f"landlock:{unit}")
+        except Exception:  # noqa: BLE001
+            pass
+        for path in (conf,):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        shutil.rmtree(newdir, True)
+        sh("systemctl daemon-reload")
+        sh("systemctl restart nginx; systemctl stop nginx")
+        auditnl.set_enabled(int(st0.get("enabled") or 0))
+        if auditd_was:
+            sh("service auditd start || systemctl start auditd")
+
+
 class mock_exposed:   # noqa: N801 - el servicio del lab no escucha: apply no lo necesita
     def __enter__(self):
         return self
@@ -608,7 +730,8 @@ class mock_exposed:   # noqa: N801 - el servicio del lab no escucha: apply no lo
 
 
 PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows,
-             "sshwire": part_sshwire, "weblog": part_weblog, "landlock": part_landlock, "lineage": part_lineage}
+             "sshwire": part_sshwire, "weblog": part_weblog, "landlock": part_landlock, "lineage": part_lineage,
+             "landlock-udp": part_landlock_udp, "landlock-noauditd": part_landlock_noauditd}
 
 
 def main() -> int:
