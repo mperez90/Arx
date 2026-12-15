@@ -907,9 +907,12 @@ container, a miner. Arx copied it without removing anything, so there is nothing
 
 Evidence never fills the disk. What counts is the space a file really takes (a 65 MB file that is one big hole takes a
 few KB and is moved as usual), and its full SHA-256 is still computed for reports and vaccines. Small persistence (a
-cron file, a unit, a sudoers drop-in of up to 1 MB) is always copied; anything else leaves an eighth of the quota free
-for it, and the sweep after an intrusion copies up to half the quota. A file that takes more than 64 MB, or one that no
-longer fits, keeps **only its hash and metadata**. If it had to be removed:
+cron file, a unit, a sudoers drop-in of up to 1 MB) is always copied, **even past the quota**, so that nothing root
+would run is left in place. That is bounded: per containment, the account's crontab and at most 500 `at` jobs, plus what
+was planted or changed among the files Arx watches (cron, units, `sudoers.d`, `profile.d`). While the quota stays
+exceeded, later evidence-only copies (a miner, a program running from memory) keep only their hash. Anything else leaves
+an eighth of the quota free for persistence, and the sweep after an intrusion copies up to half the quota. A file that
+takes more than 64 MB, or one that no longer fits, keeps **only its hash and metadata**. If it had to be removed:
 
 - a dropper or a webshell is **neutralized where it is**: no permissions at all and owned by root, so its account can
   neither run nor read it (root still can); a hard link of the same account gets the same treatment and that name is
@@ -1861,14 +1864,15 @@ and closes that session. The account itself stays open.
 - An account cannot be locked if that would leave nobody able to administer the server.
 - A network source that returns after its block expires is blocked again for longer (up to 7 days); any other threat
   that returns is escalated to you, not re-blocked in a loop, and one with clear signs of harm is suspended again and
-  held. A held process sits in a frozen cgroup of its own: `kill -CONT` does not resume it, and neither does killing
-  one of its siblings or ending its main thread. These cells live in `arxhold.service` (under `arxconfine.slice`), a
-  transient unit systemd starts with a `sleep infinity` that keeps it in place; **stopping `arxhold.service` or
-  `arxconfine.slice` ends every held process**. `arx undo` thaws it and puts it back in its own cgroup (its service,
-  its session); if that service or session no longer exists, it is ended instead, as stopping the service would have
-  done. Held processes do not expire, and uninstalling Arx releases them. Where there is no cgroup freezer (in a
-  container, without systemd, or a kernel older than 5.2), a held process that someone resumes is suspended again on
-  the next sweep. An account Arx locked that someone opens outside `arx unlock` is locked again.
+  held. A held process sits in a frozen cgroup of its own: `kill -CONT` does not resume it, and neither does killing one
+  of its siblings or ending its main thread. These cells live in `arxhold.service` (under `arxconfine.slice`), a
+  transient unit systemd starts with a `sleep infinity` that keeps it in place. If that `sleep` dies, even with
+  `kill -9` or at the hands of the OOM killer, the unit stays active and nothing held is lost; **stopping
+  `arxhold.service` or `arxconfine.slice` ends every held process**. `arx undo` thaws it and puts it back in its own
+  cgroup (its service, its session); if that service or session no longer exists, it is ended instead, as stopping the
+  service would have done. Held processes do not expire, and uninstalling Arx releases them. Where there is no cgroup
+  freezer (in a container, without systemd, or a kernel older than 5.2), a held process that someone resumes is
+  suspended again on the next sweep. An account Arx locked that someone opens outside `arx unlock` is locked again.
 - Losing contact with our servers never disarms Arx: licensing fails open, at worst to Core.
 
 ### 10.4 Floods and saturation

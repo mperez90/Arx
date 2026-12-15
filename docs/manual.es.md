@@ -913,10 +913,14 @@ dentro de un contenedor, un minero. Arx lo copió sin quitar nada, así que no h
 `restore` se niega. En un contenedor, la ruta es la de dentro del contenedor, no la de tu host.
 
 La evidencia nunca llena el disco. Cuenta lo que un fichero ocupa de verdad (uno de 65 MB que es un gran hueco ocupa
-unos KB y se mueve como siempre), y aun así se calcula su SHA-256 entero para los informes y las vacunas. La persistencia
-pequeña (un cron, una unidad, un sudoers de hasta 1 MB) se copia siempre; lo demás le deja libre una octava parte de la
-cuota, y el barrido tras una intrusión copia hasta la mitad de la cuota. Un fichero que ocupa más de 64 MB, o uno que ya
-no cabe, guarda **solo su hash y sus metadatos**. Si había que retirarlo:
+unos KB y se mueve como siempre), y aun así se calcula su SHA-256 entero para los informes y las vacunas. La
+persistencia pequeña (un cron, una unidad, un sudoers de hasta 1 MB) se copia siempre, **aunque pase de la cuota**, para
+que nada que ejecutaría root se quede en su sitio. Está acotado: en cada contención, la crontab de la cuenta y como
+mucho 500 tareas de `at`, más lo plantado o cambiado entre los ficheros que Arx vigila (cron, unidades, `sudoers.d`,
+`profile.d`). Mientras la cuota siga superada, las copias de solo evidencia que vengan después (un minero, un programa
+que corre desde memoria) guardan solo su hash. Lo demás le deja libre a la persistencia una octava parte de la cuota, y
+el barrido tras una intrusión copia hasta la mitad de la cuota. Un fichero que ocupa más de 64 MB, o uno que ya no cabe,
+guarda **solo su hash y sus metadatos**. Si había que retirarlo:
 
 - un dropper o una webshell se **neutraliza en su sitio**: sin ningún permiso y de root, su cuenta ya no lo puede
   ejecutar ni leer (root sí); un enlace duro de la misma cuenta recibe lo mismo y ese nombre se quita;
@@ -1882,10 +1886,11 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
   freno de seguridad con acciones baratas.
 - Una cuenta no se puede bloquear si eso dejara el servidor sin nadie que pueda administrarlo.
 - Un origen de red que vuelve tras caducar su bloqueo se bloquea otra vez y más tiempo (hasta 7 días); cualquier otra
-  amenaza que vuelve se escala a ti, no se vuelve a bloquear en bucle, y una con señales claras de daño se suspende
-  otra vez y queda retenida. Un proceso retenido está en un cgroup congelado propio: `kill -CONT` no lo reanuda, ni
-  matar a uno de sus hermanos, ni terminar su hilo principal. Esas celdas viven en `arxhold.service` (bajo
-  `arxconfine.slice`), una unidad transitoria que arranca systemd con un `sleep infinity` que la mantiene; **parar
+  amenaza que vuelve se escala a ti, no se vuelve a bloquear en bucle, y una con señales claras de daño se suspende otra
+  vez y queda retenida. Un proceso retenido está en un cgroup congelado propio: `kill -CONT` no lo reanuda, ni matar a
+  uno de sus hermanos, ni terminar su hilo principal. Esas celdas viven en `arxhold.service` (bajo `arxconfine.slice`),
+  una unidad transitoria que arranca systemd con un `sleep infinity` que la mantiene. Si ese `sleep` muere, aunque sea
+  con `kill -9` o a manos del OOM killer, la unidad sigue activa y no se pierde nada de lo retenido; **parar
   `arxhold.service` o `arxconfine.slice` termina todo lo retenido**. `arx undo` lo descongela y lo devuelve a su propio
   cgroup (su servicio, su sesión); si ese servicio o esa sesión ya no existe, lo termina, como habría hecho parar el
   servicio. Lo retenido no caduca, y desinstalar Arx lo suelta. Donde no hay congelador de cgroup (en un contenedor, sin
