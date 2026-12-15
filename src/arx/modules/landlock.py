@@ -828,10 +828,10 @@ MEMFD_SHIELD_HOOKS = ("memexec", "mmapx")   # kshield: ejecutar un fichero anón
 
 
 def memfd_shield(status: dict | None = None, lsms=None) -> str | None:
-    """¿Qué hace aquí el escudo del núcleo (kshield, LSM bpf) con el código que se carga en memoria (memfd)? «armed»: sus
-    dos programas cargados y decidiendo, se niega a un servicio; «observe»: cargados, solo se apunta; «off»: el núcleo
-    tiene LSM bpf pero el escudo no está cargado (o el gate no contesta); None: sin LSM bpf, no puede haberlo. En los
-    dos últimos, sigue siendo posible. `status`: el del gate (si no, se le pregunta); `lsms`: los LSM activos."""
+    """El estado del escudo del núcleo (kshield, LSM bpf) para el código que se carga en memoria (memfd): «armed», sus
+    dos programas cargados y decidiendo; «observe», cargados y apuntando; «off», el núcleo tiene LSM bpf y el escudo no
+    está cargado (o el gate no contesta); None, sin LSM bpf. `status`: el del gate (si no, se le pregunta); `lsms`: los
+    LSM activos."""
     if lsms is None:
         from arx.modules import bpflsm
         lsms = bpflsm.lsm_list()
@@ -850,10 +850,8 @@ def memfd_shield(status: dict | None = None, lsms=None) -> str | None:
 
 
 def proposal_text(unit: str, policy: dict, ports, abi: int, shield: str | None = None) -> tuple[str, str]:
-    """(título, porqué) de una propuesta, sin prometer lo que no hace (revisión 0.1.2, O6/S6): si el servicio usa una
-    shell (mail() de PHP la usa siempre), un webshell también podrá abrirla; un intérprete puede ejecutar código desde
-    memoria (memfd) aunque no pueda ejecutar ficheros, salvo donde el escudo del núcleo está armado (`shield`, de
-    memfd_shield: lo niega); las lecturas no se limitan."""
+    """(título, porqué) de una propuesta: lo que hace (revisión 0.1.2, O6/S6). `shield` (de memfd_shield): con un
+    intérprete, lo que hace aquí el escudo del núcleo con el código cargado en memoria."""
     from arx.i18n import tr
     nexec = sum(1 for p in policy["paths"] if p[1] == FS_EXECUTE)
     net = tr("listen only on {b} and connect only to ports {c}", b=", ".join(map(str, policy["bind"])) or "—",
@@ -868,18 +866,18 @@ def proposal_text(unit: str, policy: dict, ports, abi: int, shield: str | None =
     if policy.get("shell"):
         why += " " + tr("It uses a shell (PHP mail() does), so a web shell could still start one.")
     if policy.get("interpreter"):
-        if shield == "armed":   # 0.1.2 · lim-kernel (L1-1): memexec y memmap niegan el memfd a un servicio
-            why += " " + tr("It is an interpreter: code loaded into memory (memfd) cannot run, Arx's kernel shield "
-                            "refuses it on this server.")
+        if shield == "armed":   # 0.1.2 · lim-kernel (L1-1): memexec y memmap
+            why += " " + tr("It is an interpreter: Arx's kernel shield refuses to run code it loads into memory "
+                            "(memfd) on this server.")
         elif shield == "observe":
-            why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run (Arx's kernel shield "
-                            "only records it here, in observe mode); see the memfd proposal.")
+            why += " " + tr("It is an interpreter: Arx's kernel shield records code it loads into memory (memfd), in "
+                            "observe mode on this server; the memfd proposal covers it too.")
         elif shield == "off":
-            why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run (Arx's kernel shield "
-                            "is not loaded here: see arx doctor); see the memfd proposal.")
-        else:   # sin LSM bpf: el escudo no puede estar
-            why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run (this kernel has no "
-                            "BPF LSM for Arx's kernel shield); see the memfd proposal.")
+            why += " " + tr("It is an interpreter: code it loads into memory (memfd) is covered by the memfd proposal "
+                            "and by Arx's kernel shield once it is loaded (arx doctor).")
+        else:
+            why += " " + tr("It is an interpreter: code it loads into memory (memfd) is covered by the memfd "
+                            "proposal.")
     if policy.get("reads") is not None:   # 0.1.2 · lim-red (L2-4)
         why += " " + tr("Reads: everything except the homes of people (/home, /root), other than the ones it uses.")
     else:
