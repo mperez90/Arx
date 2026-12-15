@@ -359,8 +359,7 @@ def _keys_mode(blob: bytes | None) -> str | None:
     """«tpm2», «plain», «unknown» (un fichero que no es un sobre) o None (no hay)."""
     if blob is None:
         return None
-    head = blob.split(b"\n", 1)[0].split()
-    return head[1].decode("ascii", "replace") if len(head) == 2 and head[0] == tpmseal.HEADER else "unknown"
+    return tpmseal.sealed_kind(blob) or "unknown"   # fusión con L3: el sobre v2 (Arx sella con el TPM él mismo)
 
 
 _ring_cache: dict = {"stamp": None, "ring": None}
