@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
@@ -163,7 +164,7 @@ def _plan_echo(locations: list[str]) -> None:
         pass
 
 
-def _note_local(c: dict, what: str, at_ns: int | None = None) -> bool:
+def _note_local(c: dict, what: str, at_ns: int | None = None, by: str | None = None) -> bool:
     """Lo que se vio en local de un cebo con eco (las 5 últimas): la historia del eco lo cita, y así la detección local
     y la externa se refuerzan en vez de avisar dos veces por lo mismo."""
     if not isinstance(c.get("echo"), dict):
@@ -172,10 +173,61 @@ def _note_local(c: dict, what: str, at_ns: int | None = None) -> bool:
     if what == "gone" and local and local[-1].get("what") == "gone":
         return False
     at = int((at_ns / 1e9) if at_ns else datetime.now(timezone.utc).timestamp())
-    if any(e.get("what") == what and e.get("at") == at for e in local):
-        return False   # lo mismo visto otra vez en otro barrido
-    c["local"] = (local + [{"what": what, "at": at}])[-5:]
+    same = [e for e in local if e.get("what") == what and abs(int(e.get("at") or 0) - at) <= 1]
+    if same:   # lo mismo visto otra vez (otro barrido, o auditd y el atime de la misma lectura): se completa, no se repite
+        if by and not same[-1].get("by"):
+            same[-1]["by"] = by
+            return True
+        return False
+    c["local"] = (local + [{"what": what, "at": at, **({"by": by} if by else {})}])[-5:]
     return True
+
+
+_AUDIT_TS = re.compile(r"msg=audit\(([\d.]+):")
+
+
+def note_audit(events: list[list[str]]) -> None:
+    """0.1.2 · canarios: auditd (regla arx_canary) dice QUIÉN abrió un cebo con eco: la cuenta con la que se entró (auid,
+    sobrevive a sudo) y el programa. Va a lo visto en local de ese cebo, y la historia del eco lo cita («leído el … por
+    test (/usr/bin/cat)»): la detección local y la externa cuentan una sola historia."""
+    from arx.modules import sensors
+    with config.locked(LOCK):
+        st = _load()
+        by_path = {c["path"]: c for c in st.get("canaries", []) if isinstance(c, dict) and isinstance(c.get("echo"), dict)}
+        if not by_path:
+            return
+        dirty = False
+        for ev in events:
+            sc, cwd, names, ts = {}, "/", [], None
+            for line in ev:
+                m = _AUDIT_TS.search(line)
+                if m and ts is None:
+                    ts = float(m.group(1))
+                fields = {k: sensors._audit_value(k, v) for k, v in sensors._AUDIT_FIELD.findall(line)}
+                if line.startswith("type=SYSCALL"):
+                    sc = fields
+                elif line.startswith("type=CWD"):
+                    cwd = fields.get("cwd") or "/"
+                elif line.startswith("type=PATH") and fields.get("name") and fields.get("nametype") != "PARENT":
+                    names.append(fields["name"])
+            if ts is None:
+                continue
+            uid = sc.get("auid") if sc.get("auid") not in (None, "", "4294967295", "-1") else sc.get("uid")
+            who = _account(uid) + (f" ({sc['exe']})" if sc.get("exe") else "")
+            for name in names:
+                c = by_path.get(name if name.startswith("/") else os.path.normpath(os.path.join(cwd, name)))
+                if c is not None:
+                    dirty = _note_local(c, "read", int(ts * 1e9), by=who) or dirty
+        if dirty:
+            _save(st)
+
+
+def _account(uid) -> str:
+    import pwd
+    try:
+        return pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, TypeError, ValueError):
+        return f"uid {uid}" if uid not in (None, "") else "?"
 
 
 def _finding(sev: str, detail: str, why: str, path: str, seed: str) -> dict:

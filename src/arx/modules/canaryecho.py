@@ -908,7 +908,8 @@ def _echo_finding(tid: str, origin: str, net, hs: list[dict], rec: dict) -> dict
     story = [tr("bait planted on {when} at {path}", when=str(rec.get("planted_at") or "?")[:10], path=path)]
     if reads:
         story.append(tr("seen here before: {events}", events="; ".join(
-            _LOCAL_TEXT[e["what"]]().format(when=_when(float(e.get("at") or 0))) for e in reads[-3:])))
+            _LOCAL_TEXT[e["what"]]().format(when=_when(float(e.get("at") or 0)))
+            + (tr(" by {who}", who=_printable(e["by"], 80)) if e.get("by") else "") for e in reads[-3:])))
     else:
         story.append(tr("no access to it was seen here: Arx may have been blinded, or the file left in a copy of the "
                         "disk or a backup"))

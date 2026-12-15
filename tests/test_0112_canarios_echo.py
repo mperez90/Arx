@@ -353,6 +353,25 @@ class Severity(Base):
         self.assertIn("visto aquí antes", f["why"])            # …y la historia del eco la cita
         self.assertEqual(f["sev"], "crit")
 
+    def test_auditd_names_who_read_it(self):
+        """La lectura que vio auditd (regla arx_canary) entra en la historia con la cuenta de la sesión y el programa;
+        la misma lectura vista también por el atime no se repite."""
+        import pwd
+        me = pwd.getpwuid(os.getuid()).pw_name
+        rel = os.path.relpath(self.c["path"], self.home)
+        t = int(self.now) - 300
+        a = f"msg=audit({t}.123:9001)"
+        ev = [f'type=SYSCALL {a}: arch=c000003e syscall=257 success=yes exit=3 auid={os.getuid()} uid=0 '
+              f'comm="cat" exe="/usr/bin/cat" key="arx_canary"', f'type=CWD {a}: cwd="{self.home}"',
+              f'type=PATH {a}: item=0 name="{rel}" inode=1 dev=08:01 mode=0100600 nametype=NORMAL']
+        canaries.note_audit([ev])
+        canaries.note_audit([ev])                                 # el mismo evento otra vez: nada nuevo
+        rec = self.echo_canaries()[0]
+        self.assertEqual(rec["local"], [{"what": "read", "at": t, "by": f"{me} (/usr/bin/cat)"}])
+        self.echo(self.c, ip="203.0.113.9", asn=64500)
+        f = self.run_echoes()[0]
+        self.assertIn(f"por {me} (/usr/bin/cat)", f["why"])
+
     def test_findings_fade_after_three_days(self):
         self.echo(self.c, ip="203.0.113.9", at=self.now - 3600)
         self.run_echoes()

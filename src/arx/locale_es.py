@@ -8079,6 +8079,8 @@ ES = {
         'registrar y avisar fuera del host, con la historia del cebo',
     'credentials taken from this server were used elsewhere: change the real ones of that account; blocking the address is your call (it may be yours testing the bait)':
         'se usaron en otro sitio credenciales sacadas de este servidor: cambia las reales de esa cuenta; bloquear la dirección lo decides tú (puede ser la tuya probando el cebo)',
+    ' by {who}':
+        ' por {who}',
     'only a copy of the bait knows its token: the file left this server':
         'solo una copia del cebo conoce su token: el fichero salió de este servidor',
 }

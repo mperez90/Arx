@@ -1202,7 +1202,14 @@ def read_auditd_events() -> list[dict]:
                        "target": {"package": u["package"], "version": u["version"], "files": u["files"],
                                   "writers": u["writers"], "events": u["n"]},
                        "fp_key": f"auditd|package|{u['key']}"})
-    for line in _audit_text(_audit_new("arx_canary")[-MAX_EVENTS:]):
+    canary_events = _audit_new("arx_canary")[-MAX_EVENTS:]
+    if canary_events:   # 0.1.2 · canarios: quién abrió un cebo con eco, para la historia de su eco externo
+        try:
+            from arx.modules import canaries
+            canaries.note_audit(canary_events)
+        except Exception:  # noqa: BLE001 - la historia suma; el aviso de abajo sale igual
+            pass
+    for line in _audit_text(canary_events):
         events.append({"sev": "high", "kind": "canary", "detail": tr("canary accessed · {line}",
                                                                      line=line)[:400],
                        "fp_key": "canary|" + f"señuelo accedido · {line}"[:400],
