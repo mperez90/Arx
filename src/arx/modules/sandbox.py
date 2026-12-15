@@ -282,6 +282,8 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         "type": ftype, "shebang": _shebang(head), "entropy": entropy,
         "strings": extract_strings(data),
         "hits": hits, "reasons": reasons, "verdict": verdict, "rules_version": RULES_VERSION,
+        # L4-3: quedan reglas de vacunas por comprobar; el barrido siguiente sigue por donde se quedó (no se guarda)
+        **({"rules_pending": True} if unchecked else {}),
     }
 
 
@@ -409,9 +411,12 @@ def _analyze_cached(exe: str) -> dict:
     if statsig.racy(key):
         return analyze(exe, budget=ENRICH_BUDGET_S)
     if key not in _CACHE:
+        rep = analyze(exe, budget=ENRICH_BUDGET_S)
+        if rep.get("rules_pending"):
+            return rep   # L4-3: a medias; el próximo barrido lo completa (vaccines._progress)
         if len(_CACHE) >= 256:
             _CACHE.clear()
-        _CACHE[key] = analyze(exe, budget=ENRICH_BUDGET_S)
+        _CACHE[key] = rep
     return _CACHE[key]
 
 

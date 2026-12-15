@@ -236,35 +236,30 @@ def _unsafe_regex(pattern: str) -> str | None:
 # ── las reglas, con un presupuesto de verdad (02-H10) ────────────────────────
 # El motor `re` atiende señales, pero `sandbox._time_budget` (SIGALRM) solo actúa en el hilo principal: la validación
 # de las vacunas corre en su hilo y el análisis que pide el operador IA en el del modelo, y ahí una regla lenta sobre un
-# fichero del atacante no tenía freno. Las reglas se prueban en un subproceso mínimo (sin importar Arx: solo `re`) que se
-# pone sus límites ANTES de leer nada: CPU, memoria, ficheros y descriptores. Si se agota, no hay veredicto.
-_RULES_CHILD = """
-import json, re, resource, sys
-cpu, mem = int(sys.argv[1]), int(sys.argv[2])
-for lim, val in ((resource.RLIMIT_CPU, (cpu, cpu + 1)), (getattr(resource, "RLIMIT_AS", None), (mem, mem)),
-                 (resource.RLIMIT_FSIZE, (0, 0)), (resource.RLIMIT_NOFILE, (16, 16)), (resource.RLIMIT_CORE, (0, 0))):
-    if lim is None:
-        continue
-    try:
-        resource.setrlimit(lim, val)
-    except (ValueError, OSError):
-        pass
-data = sys.stdin.buffer.read()
-head, _, body = data.partition(b"\\n")
-h = json.loads(head)
-texts, off = [], 0
-for n in h["sizes"]:
-    texts.append(body[off:off + n].decode("latin-1"))
-    off += n
-out = []
-for rx in h["rules"]:
-    p = re.compile(rx)
-    out.append([i for i, t in enumerate(texts) if p.search(t)])
-sys.stdout.write(json.dumps(out))
-"""
+# fichero del atacante no tenía freno. Las reglas se prueban en un subproceso mínimo que se pone sus límites ANTES de
+# leer nada: CPU, memoria, ficheros y descriptores.
+#
+# 0.1.2 · límites (L4-3): una regla lenta dejaba el fichero entero «sin veredicto», y con él las demás reglas. Ahora:
+#   · cada regla tiene su presupuesto (ITIMER_VIRTUAL en el subproceso) y su resultado sale en cuanto termina: una regla
+#     lenta solo responde por sí misma;
+#   · si `re` agota el suyo, la misma regla se resuelve con un autómata LINEAL (`linre`: DFA perezoso, sin retroceso):
+#     la respuesta exacta en una pasada, también para lo que hace retroceder a `re`;
+#   · lo que tampoco el autómata resuelve (un DFA que crece sin fin sobre ese texto) es «sospechoso por evasión» si la
+#     regla está medida como rápida sobre los binarios del host (un corpus que el atacante no escribe sin ser root):
+#     con ese tamaño, sobre texto normal, habría terminado en la cuarta parte de su presupuesto. Si la regla también es
+#     lenta sobre el corpus normal, la culpa es de la regla: queda en cuarentena (deja de aplicarse, aviso medio);
+#   · lo que no llegó a comprobarse porque el presupuesto total se gastó en otras reglas sigue «sin veredicto», pero el
+#     siguiente barrido continúa por donde se quedó (`_progress`): unos barridos después, todas están comprobadas.
+_RULES_CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import linre; "
+                "linre._child(float(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]))")
+RULE_RE_S = 0.5          # cada regla y texto, con `re`, como mucho esto de CPU antes de pasar al autómata
+RULE_DFA_S = 2.0         # y el autómata, como mucho esto (pasa unos 6 MiB en ~0,2 s)
+EVASION_RATIO = 4        # «evasión»: sobre texto normal de ese tamaño habría tardado ≤ 1/4 de su presupuesto
+BENCH_TTL_S = 7 * 86400  # una medida de una regla sobre el host vale una semana
+BENCH_BYTES = 2 << 20    # lo que se usa del corpus del host para medir una regla (si no se midió al validarla)
+PROGRESS_MAX = 128       # ficheros cuyo análisis de reglas a medias se recuerda (de un barrido al siguiente)
 
-
-BUDGET = "budget"   # lo que devuelve `match_isolated` cuando el subproceso agotó su CPU
+BUDGET = "budget"   # lo que devuelve `match_isolated` cuando no todas las reglas se pudieron resolver
 
 
 class RulesUnchecked(Exception):
@@ -273,36 +268,161 @@ class RulesUnchecked(Exception):
     come el presupuesto no puede marcar «posible fichero trampa» a un fichero legítimo; ni puede salir «limpio»."""
 
 
-def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_CPU_S):
-    """Para cada regla, los índices de los textos donde casa. BUDGET si el subproceso agotó SU límite de CPU (SIGXCPU:
-    el hijo no atiende esa señal, así que muere con ella al llegar al límite blando). None si no terminó por otra cosa
-    (no arrancó, memoria, un SIGKILL del OOM killer o de otro, una salida rara): «sin veredicto», nunca «no casa»."""
+class RuleRun:
+    """Lo que dijo el subproceso, regla a regla: `hits`, `slow` (agotó `re`), `unresolved` (tampoco el autómata) y
+    `cpu` por regla; `done[i]` es False si la regla no llegó a terminar (el tope total se gastó antes)."""
+
+    def __init__(self, n: int):
+        self.hits = [[] for _ in range(n)]
+        self.slow = [[] for _ in range(n)]
+        self.unresolved = [[] for _ in range(n)]
+        self.cpu: list = [None] * n
+        self.done = [False] * n
+        self.budget_hit = False
+
+
+def match_rules(patterns: list[str], texts: list[bytes], cpu_s: float = RULES_CPU_S, re_s: float | None = None,
+                dfa_s: float | None = None) -> RuleRun | None:
+    """Cada regla sobre cada texto, en un subproceso con límites (L4-3: por regla, con el autómata lineal detrás). None
+    si el subproceso no pudo arrancar o terminó de una forma rara (memoria, un SIGKILL): «sin veredicto»."""
+    run = RuleRun(len(patterns))
     if not patterns:
-        return []
+        return run
+    n = max(1, len(patterns) * max(1, len(texts)))
+    if re_s is None:   # el presupuesto se reparte: lo normal acaba muy por debajo; lo lento pasa al autómata
+        re_s = max(0.02, min(RULE_RE_S, cpu_s / (4 * n)))
+    if dfa_s is None:
+        biggest = max((len(t) for t in texts), default=0)
+        dfa_s = max(0.25, min(RULE_DFA_S, 1.5e-7 * biggest + 0.1))
+    import arx
+    root = os.path.dirname(os.path.dirname(os.path.abspath(arx.__file__)))
     head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
     try:
-        r = subprocess.run([sys.executable, "-I", "-S", "-c", _RULES_CHILD, str(int(cpu_s)),
-                            str(RULES_MEM_MB * 1024 * 1024)], input=head + b"\n" + b"".join(texts),
-                           capture_output=True, timeout=cpu_s * 5 + 10, cwd="/", env={}, check=False)
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", _RULES_CHILD, root, str(float(cpu_s)),
+                            str(RULES_MEM_MB * 1024 * 1024), str(float(re_s)), str(float(dfa_s))],
+                           input=head + b"\n" + b"".join(texts), capture_output=True, timeout=cpu_s * 5 + 10, cwd="/",
+                           env={}, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if r.returncode == -signal.SIGXCPU:
+    if r.returncode not in (0, -signal.SIGXCPU):
+        return None
+    for line in r.stdout[:1 << 22].splitlines():
+        try:
+            out = json.loads(line)
+            i = out["i"]
+            if not (type(i) is int and 0 <= i < len(patterns)):
+                return None
+            for key in ("hits", "slow", "unresolved"):
+                vals = out[key]
+                if not (isinstance(vals, list) and all(type(k) is int and 0 <= k < len(texts) for k in vals)):
+                    return None
+                getattr(run, key)[i] = vals
+            run.cpu[i] = float(out["cpu"])
+            run.done[i] = True
+        except (ValueError, KeyError, TypeError):
+            return None
+    run.budget_hit = r.returncode == -signal.SIGXCPU
+    if not run.budget_hit and not all(run.done):
+        return None   # salió bien pero no contó todas: no se fía
+    return run
+
+
+def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_CPU_S):
+    """Para cada regla, los índices de los textos donde casa. BUDGET si alguna regla no se pudo resolver (ni con `re` ni
+    con el autómata, o el tope total llegó antes). None si el subproceso no terminó bien: «sin veredicto», nunca «no
+    casa»."""
+    if not patterns:
+        return []
+    run = match_rules(patterns, texts, cpu_s)
+    if run is None:
+        return None
+    if run.budget_hit or not all(run.done) or any(run.unresolved):
         return BUDGET
-    if r.returncode != 0:
+    return run.hits
+
+
+# ── la salud de cada regla sobre lo normal del host (L4-3) ───────────────────
+def _bench_path():
+    return config.state_dir() / "vaccine-rules.json"
+
+
+def _rule_key(regex: str) -> str:
+    return hashlib.sha256(regex.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+
+def _note_bench(regex: str, nbytes: int, cpu: float | None, unresolved: bool) -> None:
+    """Lo que tardó una regla sobre un corpus que el atacante no escribe (sus muestras y los binarios del host)."""
+    with config.locked("vaccine-rules"):
+        st = config.read_json(_bench_path(), {}) or {}
+        bench = st.setdefault("bench", {})
+        bench[_rule_key(regex)] = {"bytes": int(nbytes), "cpu": None if cpu is None else round(float(cpu), 4),
+                                   "unresolved": bool(unresolved), "at": int(time.time())}
+        while len(bench) > 4096:
+            bench.pop(next(iter(bench)))
+        config.write_json(_bench_path(), st, soft=True)
+
+
+def _bench(regex: str) -> dict | None:
+    b = ((config.read_json(_bench_path(), {}) or {}).get("bench") or {}).get(_rule_key(regex))
+    if not isinstance(b, dict) or not isinstance(b.get("at"), int) or time.time() - b["at"] > BENCH_TTL_S:
         return None
+    return b
+
+
+def _measure(regex: str) -> dict | None:
+    """Mide la regla ahora sobre el corpus del host (hasta BENCH_BYTES), si no hay una medida reciente."""
+    corpus, total = [], 0
+    for _p, data, _s in _host_samples():
+        corpus.append(data)
+        total += len(data)
+        if total >= BENCH_BYTES:
+            break
+    if not corpus:
+        return None
+    run = match_rules([regex], corpus, cpu_s=RULES_HIT_CPU_S, re_s=RULE_RE_S)
+    if run is None or not run.done[0]:
+        return None
+    _note_bench(regex, total, run.cpu[0], bool(run.unresolved[0]) or bool(run.slow[0]))
+    return _bench(regex)
+
+
+def _health(regex: str, size: int, re_s: float) -> str:
+    """«fast»: sobre texto normal de este tamaño habría acabado con holgura (≤ 1/EVASION_RATIO de su presupuesto);
+    «slow»: también es lenta sobre lo normal (la culpa es de la regla); «unknown»: no se pudo medir."""
+    b = _bench(regex) or _measure(regex)
+    if not b:
+        return "unknown"
+    if b.get("unresolved"):
+        return "slow"
+    cpu, nbytes = b.get("cpu"), b.get("bytes") or 0
+    if cpu is None or nbytes <= 0:
+        return "unknown"
+    predicted = max(cpu, 1e-4) * size / nbytes
+    return "fast" if predicted <= re_s / EVASION_RATIO else "unknown"
+
+
+def _quarantined() -> dict:
+    return (config.read_json(_bench_path(), {}) or {}).get("quarantine") or {}
+
+
+def _quarantine(vid: str, rule: dict, why: str) -> None:
+    """La regla sale del índice (en este host) y se avisa una vez. Una versión nueva de la vacuna es otra regla."""
+    key = f"{vid}:{rule.get('id')}:{_rule_key(rule.get('regex') or '')}"
+    with config.locked("vaccine-rules"):
+        st = config.read_json(_bench_path(), {}) or {}
+        q = st.setdefault("quarantine", {})
+        if key in q:
+            return
+        q[key] = {"vaccine": vid, "rule": str(rule.get("id")), "why": why, "at": int(time.time())}
+        config.write_json(_bench_path(), st)
+    _reset_index()
     try:
-        out = json.loads(r.stdout[:1 << 20] or b"null")
-    except ValueError:
-        return None
-    if not (isinstance(out, list) and len(out) == len(patterns)
-            and all(isinstance(x, list) and all(type(i) is int and 0 <= i < len(texts) for i in x) for x in out)):
-        return None
-    return out
-
-
-def _budgeted_here() -> bool:
-    """¿Aquí actúa el presupuesto de `sandbox._time_budget` (el hilo principal, con SIGALRM)?"""
-    return threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGALRM")
+        response.record({"kind": "vaccine_rule_quarantined", "sev": "med", "vaccine": vid, "rule": str(rule.get("id")),
+                         "detail": tr("rule {id} of vaccine {vid} is also slow on this server's ordinary files: it "
+                                      "stopped applying here ({why})", id=printable(str(rule.get("id"))), vid=vid,
+                                      why=why)})
+    except Exception:  # noqa: BLE001 - avisar nunca rompe el análisis
+        pass
 
 
 _samples_cache: dict[str, tuple] = {}
@@ -420,11 +540,18 @@ def validate(v: dict, samples: list | None = None) -> tuple[str, str]:
         # con límites: aquí no hay `_time_budget` (hilo de las vacunas) y el host tiene 25 MB de binarios
         texts = [x.encode("latin-1", "replace") for r in rules for x in r["must_match"] + r["must_not_match"]]
         texts += [data for _p, data, _s in samples or []]
-        hits = match_isolated([r["regex"] for r in rules], texts)
-        if hits == BUDGET:
-            return "insufficient", tr("its rules ran out of their time budget on this host")
-        if hits is None:
+        run = match_rules([r["regex"] for r in rules], texts, re_s=RULE_RE_S)
+        if run is None:
             return "insufficient", tr("its rules could not be checked on this host")
+        if run.budget_hit or not all(run.done) or any(run.unresolved) or any(run.slow):
+            return "insufficient", tr("its rules ran out of their time budget on this host")
+        hits = run.hits
+        # L4-3: lo que tardó cada regla sobre un corpus que no escribe el atacante, para juzgar después si un fichero
+        # que la hace trabajar de más la está evadiendo
+        if samples:
+            nbytes = sum(len(t) for t in texts)
+            for rule, cpu in zip(rules, run.cpu):
+                _note_bench(rule["regex"], nbytes, cpu, False)
         off = 0
         for rule, got in zip(rules, hits):
             got = set(got)
@@ -1041,16 +1168,22 @@ def _reset_index() -> None:
 
 
 def _active() -> dict:
-    """Vacunas vigentes, con sus indicadores listos para buscar. Se reconstruye si cambió el fichero."""
+    """Vacunas vigentes, con sus indicadores listos para buscar. Se reconstruye si cambió el fichero (o la cuarentena
+    de reglas, L4-3)."""
     try:
         mtime = statsig.sig(os.stat(_path()))
     except OSError:
         return {"ips": {}, "nets": [], "sha": {}, "rules": []}
+    try:
+        mtime = (mtime, statsig.sig(os.stat(_bench_path())))
+    except OSError:
+        mtime = (mtime, None)
     if _index["mtime"] == mtime:
         return _index["data"]
     ips, nets, sha, rules = {}, [], {}, []
     now = _now()
     st = _load()
+    quarantined = _quarantined()
     retired = set(st.get("revoked_ids") or [])
     for vid, v in (st.get("applied") or {}).items():
         if vid in retired:
@@ -1072,6 +1205,8 @@ def _active() -> dict:
             for r in v.get("rules") or []:
                 if _unsafe_regex(r["regex"]):
                     continue   # aplicada con la cota de antes (65 536): al actualizar, esa regla ya no cuenta
+                if f"{vid}:{r.get('id')}:{_rule_key(r['regex'])}" in quarantined:
+                    continue   # L4-3: lenta también sobre lo normal del host: en cuarentena
                 v_rules.append((re.compile(r["regex"]), r, vid))
         except (TypeError, ValueError, AttributeError, KeyError, re.error):
             continue
@@ -1095,8 +1230,16 @@ def _vaccine_for_ip(ip: str, active: dict) -> str | None:
     return next((vid for net, vid in active["nets"] if addr.version == net.version and addr in net), None)
 
 
+_progress: dict = {}   # (sha256 del texto, reglas) → {índice de regla: «hit»|«miss»|«evasion»} de barridos anteriores
+
+
 def static_hits(text: str, sha256: str) -> list[dict]:
-    """Coincidencias para el análisis estático, con la misma forma que las reglas propias."""
+    """Coincidencias para el análisis estático, con la misma forma que las reglas propias.
+
+    0.1.2 · límites (L4-3): las reglas se prueban siempre en el subproceso, cada una con su presupuesto y el autómata
+    lineal detrás (`match_rules`); una regla que ni así se resuelve es «evasión» si está medida como rápida sobre lo
+    normal del host, o va a cuarentena si también es lenta ahí. Lo que no llegó a comprobarse (el tope total se gastó)
+    se continúa en el barrido siguiente: solo entonces, si no hay nada más, el fichero queda sin veredicto."""
     active = _active()
     hits = []
     if sha256 in active["sha"]:
@@ -1105,24 +1248,50 @@ def static_hits(text: str, sha256: str) -> list[dict]:
                      "why": tr("its sha256 is that of a known sample (vaccine {vid})", vid=vid)})
     if not active["rules"]:
         return hits
-    if _budgeted_here():
-        from arx.modules import sandbox
-        try:
-            matched = [i for i, (pattern, _r, _v) in enumerate(active["rules"]) if pattern.search(text)]
-        except sandbox._BudgetExceeded:   # el presupuesto se agotó DENTRO de una regla de vacuna: sin veredicto
-            raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file")) from None
-    else:   # 02-H10: fuera del hilo principal, con presupuesto de verdad
-        got = match_isolated([r["regex"] for _p, r, _v in active["rules"]], [text.encode("latin-1", "replace")],
-                             cpu_s=RULES_HIT_CPU_S)
-        if got == BUDGET:
-            raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file"))
-        if got is None:
+    rules = active["rules"]
+    pkey = (sha256, tuple(_rule_key(r["regex"]) + str(r.get("id")) + vid for _p, r, vid in rules))
+    known = _progress.get(pkey) or {}
+    todo = [i for i in range(len(rules)) if i not in known]
+    data = text.encode("latin-1", "replace")
+    unchecked: list[int] = []
+    if todo:
+        run = match_rules([rules[i][1]["regex"] for i in todo], [data], cpu_s=RULES_HIT_CPU_S)
+        if run is None:
             raise RulesUnchecked(tr("the vaccine rules could not be checked on this file"))
-        matched = [i for i, x in enumerate(got) if x]
-    for i in matched:
-        _pattern, rule, vid = active["rules"][i]
-        hits.append({"rule": f"vaccine-{vid}-{rule['id']}", "sev": rule["verdict"], "vaccine": vid,
-                     "why": tr("rule of vaccine {vid}: {v}", vid=vid, v=printable(rule['id']))})
+        re_s = max(0.02, min(RULE_RE_S, RULES_HIT_CPU_S / (4 * len(todo))))
+        for j, i in enumerate(todo):
+            _pattern, rule, vid = rules[i]
+            if not run.done[j]:
+                unchecked.append(i)
+            elif run.hits[j]:
+                known[i] = "hit"
+            elif not run.unresolved[j]:
+                known[i] = "miss"
+            else:
+                health = _health(rule["regex"], len(data), re_s)
+                if health == "fast":
+                    known[i] = "evasion"
+                elif health == "slow":
+                    _quarantine(vid, rule, tr("it did not finish on ordinary files either"))
+                    known[i] = "miss"
+                else:
+                    unchecked.append(i)
+        if len(_progress) >= PROGRESS_MAX and pkey not in _progress:
+            _progress.pop(next(iter(_progress)))
+        _progress[pkey] = known
+    for i, state in sorted(known.items()):
+        _pattern, rule, vid = rules[i]
+        if state == "hit":
+            hits.append({"rule": f"vaccine-{vid}-{rule['id']}", "sev": rule["verdict"], "vaccine": vid,
+                         "why": tr("rule of vaccine {vid}: {v}", vid=vid, v=printable(rule['id']))})
+        elif state == "evasion":
+            hits.append({"rule": f"vaccine-{vid}-{rule['id']}-evasion", "sev": "suspicious", "vaccine": vid,
+                         "why": tr("the file makes rule {v} of vaccine {vid} work pathologically, far beyond what it "
+                                   "takes on ordinary files: crafted to evade it", vid=vid, v=printable(rule['id']))})
+    if unchecked and not hits:
+        raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file"))
+    if not unchecked:
+        _progress.pop(pkey, None)   # completo: lo recuerda la caché del análisis, no esto
     return hits
 
 

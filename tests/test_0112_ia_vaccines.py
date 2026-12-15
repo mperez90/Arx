@@ -309,7 +309,9 @@ class Regex(_Base):
         started = time.monotonic()
         rep = sandbox.analyze(path, budget=1.0)
         self.assertLess(time.monotonic() - started, 30)
-        self.assertEqual(rep["verdict"], "unknown")
+        # 0.1.2 · límites (L4-3): la regla que hace retroceder a `re` la resuelve el autómata lineal; sin «Q» no casa,
+        # y el fichero queda comprobado del todo (antes, «sin veredicto»)
+        self.assertEqual(rep["verdict"], "clean")
         self.assertEqual(rep["hits"], [])
 
     def test_a_failed_subprocess_is_unknown_not_a_trap(self):
@@ -346,7 +348,9 @@ class Regex(_Base):
     def test_the_isolated_matcher_has_a_real_cpu_budget(self):
         """Fuera del hilo principal `_time_budget` no actúa; el subproceso con RLIMIT_CPU sí corta un retroceso."""
         started = time.monotonic()
-        self.assertEqual(vaccines.match_isolated(["(a+)+$"], [b"a" * 40 + b"!"], cpu_s=1), vaccines.BUDGET)
+        # 0.1.2 · límites (L4-3): el retroceso exponencial de `re` agota su presupuesto y la regla la resuelve el
+        # autómata lineal, con la respuesta exacta (no casa)
+        self.assertEqual(vaccines.match_isolated(["(a+)+$"], [b"a" * 40 + b"!"], cpu_s=1), [[]])
         self.assertLess(time.monotonic() - started, 20)
         self.assertEqual(vaccines.match_isolated(["b.d", "zz"], [b"abcde", b"xx", b"bxd"]), [[0, 2], []])
 
@@ -372,7 +376,7 @@ class Regex(_Base):
         t.start()
         t.join(60)
         self.assertFalse(t.is_alive(), "un hilo no puede quedarse colgado en una regla")
-        self.assertEqual(out["slow"], "unchecked")
+        self.assertEqual(out["slow"], [], "L4-3: resuelta por el autómata lineal: comprobada, y no casa")
         self.assertEqual([h["rule"] for h in out["fast"]], ["vaccine-v.ok-ok"])
 
     def test_validate_checks_rules_in_the_isolated_process(self):
@@ -387,7 +391,7 @@ class Regex(_Base):
         status, why = vaccines.validate(v, host)
         self.assertEqual(status, "insufficient")
         self.assertIn("/usr/bin/tool", why)
-        with mock.patch.object(vaccines, "match_isolated", lambda *a, **k: None):
+        with mock.patch.object(vaccines, "match_rules", lambda *a, **k: None):   # L4-3: el subproceso, por regla
             self.assertEqual(vaccines.validate(v, [])[0], "insufficient", "sin veredicto, nunca «vale»")
 
 

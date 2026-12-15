@@ -8003,4 +8003,10 @@ ES = {
         "la cuenta de gasto de la IA la tiene otro proceso de Arx; esta consulta no salió",
     "this AI query could not be written to the spending account (is the disk full?), so it did not go out: every query is counted before it leaves":
         "esta consulta a la IA no se pudo apuntar en la cuenta de gasto (¿disco lleno?), así que no salió: toda consulta se cuenta antes de salir",
+    "the file makes rule {v} of vaccine {vid} work pathologically, far beyond what it takes on ordinary files: crafted to evade it":
+        "el fichero hace trabajar a la regla {v} de la vacuna {vid} de forma patológica, muy por encima de lo que tarda con ficheros normales: está hecho para evadirla",
+    "rule {id} of vaccine {vid} is also slow on this server's ordinary files: it stopped applying here ({why})":
+        "la regla {id} de la vacuna {vid} también es lenta con los ficheros normales de este servidor: deja de aplicarse aquí ({why})",
+    "it did not finish on ordinary files either":
+        "tampoco terminó con ficheros normales",
 }

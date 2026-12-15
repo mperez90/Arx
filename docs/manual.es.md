@@ -2368,8 +2368,12 @@ En todos los canales, **nunca se actúa contra una dirección que tu servidor ti
 pasarelas, una sesión SSH abierta, un origen desde el que iniciaste sesión), también si pasó a serlo después de
 llegar la vacuna. Una vacuna nunca cubre una red mayor que una /24 (IPv4) o una /48 (IPv6). Las reglas se comprueban
 en tu host en un proceso aparte con límite de CPU, y se rechaza la regla cuyo retroceso podría colgar a Arx (desde
-0.1.2, con un coste acotado a 1024). Una regla que agota su tiempo con un fichero deja ese fichero sin veredicto, nunca
-«posible fichero trampa». Si la maestra retira una llave delegada, la retirada viaja dentro de cada paquete de los
+0.1.2, con un coste acotado a 1024). Cada regla tiene su tiempo: la que hace retroceder a las expresiones regulares
+de Python la responde un autómata de tiempo lineal que trae Arx (una pasada, sin retroceso), así que una regla lenta
+nunca tapa a las demás y el fichero recibe su veredicto de verdad. Un fichero que derrota a los dos, frente a una regla
+que va rápida con los programas de tu servidor, es «sospechoso» (está hecho para evadirla); una regla que también es
+lenta con tus ficheros normales deja de aplicarse en tu servidor (aviso medio). Lo que no alcanzó el tiempo de un
+barrido sigue en los siguientes. Si la maestra retira una llave delegada, la retirada viaja dentro de cada paquete de los
 canales delegados: llega a tu servidor en 15 a 30 minutos, no al día siguiente.
 
 `"vaccines_decoy": false` en `/etc/arx/config.json` apaga el segundo; `"network": {"feed": false}`, el tercero;

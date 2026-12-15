@@ -571,14 +571,15 @@ class VaccineRules(_State):
         t = threading.Thread(target=worker)
         t.start()
         t.join(60)
-        self.assertEqual(out["r"]["verdict"], "unknown", out["r"])
+        # 0.1.2 · límites (L4-3): la regla lenta la resuelve el autómata lineal: comprobada (no casa), sin «trampa»
+        self.assertEqual(out["r"]["verdict"], "clean", out["r"])
         self.assertFalse([h for h in out["r"]["hits"] if h["sev"] == "suspicious"], out["r"]["hits"])
 
     def test_a_vaccine_rule_out_of_budget_gives_no_verdict_on_the_main_thread(self):
         from arx.modules import sandbox
         self.apply(self.SLOW)
         r = sandbox.analyze(self.big(), budget=1.0)
-        self.assertEqual(r["verdict"], "unknown", r)
+        self.assertEqual(r["verdict"], "clean", r)   # L4-3: resuelta por el autómata lineal
         self.assertFalse([h for h in r["hits"] if h["sev"] == "suspicious"], r["hits"])
 
     def test_only_the_cpu_limit_is_a_budget_not_any_sigkill(self):

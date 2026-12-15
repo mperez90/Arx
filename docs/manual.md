@@ -2329,8 +2329,12 @@ server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
 In every channel, **an address your server knows as legitimate is never acted on** (its own, its gateways, an open
 SSH session, an origin you logged in from), also when it became legitimate after the vaccine arrived. A vaccine never
 covers a network wider than a /24 (IPv4) or a /48 (IPv6). Rules are checked on your host in a separate process with
-a CPU limit, and a rule whose backtracking could hang Arx is refused (since 0.1.2, a bounded cost of 1024). A rule
-that runs out of its time on a file leaves that file without a verdict, never «possible trap». If the master key
+a CPU limit, and a rule whose backtracking could hang Arx is refused (since 0.1.2, a bounded cost of 1024). Each
+rule has its own time: one that makes Python's regular expressions backtrack is answered by a linear-time automaton
+Arx carries (one pass, no backtracking), so a slow rule never hides the others and the file gets its real verdict. A
+file that defeats both, against a rule that runs fast on your server's own programs, is «suspicious» (crafted to
+evade it); a rule that is slow on your ordinary files too stops applying on your server (medium alert). What the time
+of one sweep did not reach is continued in the next ones. If the master key
 withdraws a delegated key, the withdrawal travels inside every package of the delegated channels: it reaches your
 server within 15 to 30 minutes, not the next day.
 
