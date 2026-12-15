@@ -994,7 +994,7 @@ sudo arx unblock <ip|id>       # lift one now (asks for your account)
 
 Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30
 for a flood. A source that comes back is blocked again on its own, for longer each time: 1 hour, 6 hours, 24 hours,
-then 7 days (the count is per address and is forgotten after 30 days without it). When three addresses of the same
+then 7 days (the count is per address and is forgotten after 30 days without it; failures that keep arriving while the address is still blocked are the same attack, not a return, and do not climb the ladder). When three addresses of the same
 network (/24 in IPv4, /64 in IPv6) are blocked within 24 hours, the whole network is blocked: 24 hours the first time,
 7 days after that. A network is never blocked whole if it is private, holds an address of this server or of your
 session, is out of bounds, or someone this server knows logged in from it. Use this for a false positive you do not
@@ -2670,7 +2670,15 @@ the full disk): if the service restarts it picks it up again, and the `arx` comm
 memory-only state files go there; anything else found there is discarded and reported). Filling the disk does not
 switch off containment: an account is still locked, with its record written first to `/run/arx` and to disk as soon as
 there is room. Because that lock outlives a reboot and the copy in `/run` does not, at start Arx reports any account
-locked the way it locks accounts but without a record, with the command to open it. A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as
+locked the way it locks accounts but without a record, with the command to open it. Every action (a firewall element, a
+suspension, a confinement, a ufw rule, a CPU limit) is written down **before** it is done and marked as done after; if
+Arx stops in between, at the next start it checks the kernel: what is there is registered as a normal block
+(`intent_adopted`), what is not is forgotten (`intent_dropped`), and what cannot be checked is kept so that you can undo
+it (`intent_unconfirmed`, `arx blocks` / `arx undo`). With nowhere to write at all (the disk full and `/run` too) Arx
+only does what the kernel undoes by itself: a firewall element of at most 60 minutes; it does not suspend, confine or
+add ufw rules without a record, and says so. If the system clock jumps (NTP correcting it at once, a virtual machine
+restored from a snapshot), Arx moves its time limits by the same amount and says so (`clock_jump`): no block ends early
+or lasts longer than decided. A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as
 `<file>.corrupt-<date>`, goes back to the previous copy (`.bak`, kept for the baseline, the active blocks, the
 findings, the accounts and the configuration) and tells you (`state_corrupt`, high).
 

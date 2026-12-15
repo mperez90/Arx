@@ -1003,7 +1003,7 @@ sudo arx unblock <ip|id>       # levantar uno ya (pide tu cuenta)
 
 Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los
 60 minutos, o a los 30 si es una inundación. Un origen que vuelve se bloquea otra vez solo, cada vez más tiempo: 1 hora,
-6 horas, 24 horas y después 7 días (la cuenta es por dirección y se olvida a los 30 días sin volver). Cuando tres
+6 horas, 24 horas y después 7 días (la cuenta es por dirección y se olvida a los 30 días sin volver; los fallos que siguen llegando mientras la dirección está bloqueada son el mismo ataque, no una vuelta, y no suben la escalera). Cuando tres
 direcciones de la misma red (/24 en IPv4, /64 en IPv6) quedan bloqueadas en 24 horas, se bloquea la red entera: 24
 horas la primera vez, 7 días después. Una red nunca se bloquea entera si es privada, contiene una dirección de este
 servidor o de tu sesión, está fuera de límites, o desde ella entró alguien que este servidor conoce. Úsalo con un falso
@@ -2713,7 +2713,15 @@ poco sitio (`disk_low`). El estado que no se puede escribir espera en memoria co
 ficheros de estado de Arx que esperan en memoria; cualquier otra cosa que aparezca se descarta y se avisa). Llenar el
 disco no desactiva la contención: una cuenta se bloquea igual, con su registro primero en `/run/arx` y en el disco en
 cuanto hay sitio. Como ese bloqueo sobrevive a un reinicio y la copia de `/run` no, al arrancar Arx avisa de las
-cuentas cerradas como las cierra él pero sin registro, con el comando para abrirlas. Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como
+cuentas cerradas como las cierra él pero sin registro, con el comando para abrirlas. Cada acción (un elemento del
+cortafuegos, una suspensión, un confinamiento, una regla de ufw, un límite de CPU) se anota **antes** de hacerla y se
+marca como hecha después; si Arx se detiene entre medias, al arrancar mira el kernel: lo que está queda registrado como
+un bloqueo normal (`intent_adopted`), lo que no está se olvida (`intent_dropped`) y lo que no se puede comprobar se
+conserva para que puedas deshacerlo (`intent_unconfirmed`, `arx blocks` / `arx undo`). Sin ningún sitio donde escribir
+(el disco lleno y `/run` también) Arx solo hace lo que el kernel deshace solo: un elemento del cortafuegos de 60 minutos
+como mucho; no suspende, no confina ni añade reglas de ufw sin registro, y lo dice. Si el reloj del sistema salta (NTP
+que lo corrige de golpe, una máquina virtual restaurada de una instantánea), Arx mueve sus plazos lo mismo y lo dice
+(`clock_jump`): ningún bloqueo acaba antes ni dura más de lo decidido. Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como
 `<fichero>.corrupt-<fecha>`, vuelve a la copia anterior (`.bak`, que se guarda de la línea base, los bloqueos activos,
 los hallazgos, las cuentas y la configuración) y te avisa (`state_corrupt`, alto).
 
