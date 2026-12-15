@@ -554,6 +554,74 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
     return out
 
 
+# ── lo ajeno en los cgroups de Arx (verificación 0.1.2, S-N3) ─────────────────
+# Estar en el cgroup no hace a nadie Arx, pero sí gasta su techo: root crea `arx.service/x` (o escribe en cgroup.procs,
+# que el núcleo ya no niega: N6) y desde dentro una bomba de fork llena TasksMax=256; el guardián no puede lanzar nft y
+# la contención falla. El gate mata lo que no es de Arx, salvo lo que systemd está colocando: el MainPID que dice
+# systemd y su linaje (aunque el gate no lo dé por Arx), el ControlPID (ExecStartPre, ExecStopPost, ExecReload) y su
+# linaje, un hijo de pid 1 recién nacido (aún no hizo exec) y todo mientras la unidad arranca, recarga o para. Un cgroup
+# dentro de una unidad sin Delegate= no lo crea systemd: se mata entero (cgroup.kill) y se quita.
+NEWBORN_S = 10.0
+TRANSIENT_STATES = ("activating", "reloading", "deactivating")
+FOREIGN_PASSES = 5
+
+
+def _cgroup_tree(unit: str, root: str = CGROUP) -> dict[str, list[int]]:
+    """{directorio: pids} del cgroup de la unidad y de los de dentro."""
+    out: dict[str, list[int]] = {}
+    stack = [os.path.join(root, unit)]
+    while stack:
+        d = stack.pop()
+        try:
+            with open(os.path.join(d, "cgroup.procs")) as f:
+                out[d] = [int(x) for x in f.read().split() if x.isdigit()]
+        except OSError:
+            continue
+        if _descendants(d) == 0:
+            continue
+        try:
+            with os.scandir(d) as it:
+                stack += [e.path for e in it if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+    return out
+
+
+def _age(pid: int) -> float:
+    """Segundos de vida de un proceso (los dos relojes cuentan desde el arranque, con la suspensión)."""
+    st = _stat(pid)
+    try:
+        with open("/proc/uptime") as f:
+            up = float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+    return max(0.0, up - st[1] / _clk_tck()) if st else 0.0
+
+
+def _kill(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _cgroup_kill(d: str) -> bool:
+    """Mata de golpe todo lo de un cgroup (cgroup.kill, núcleo ≥ 5.14; una bomba de fork no se escapa)."""
+    try:
+        with open(os.path.join(d, "cgroup.kill"), "w") as f:
+            f.write("1")
+        return True
+    except OSError:
+        return False
+
+
+def _int(v) -> int:
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 # ── en el gate ───────────────────────────────────────────────────────────────
 SCRYPT_MIB = 144      # una comprobación con scrypt 2^17 (128 MiB) y lo que la rodea
 BASE_MIB = 96         # el gate sin comprobar nada
@@ -658,6 +726,59 @@ class Keeper:
                     self.events.append({"at": time.time(), "action": "self_moved_cgroup", "unit": unit, "pid": pid,
                                         "cgroup": cg})
 
+    def _sweep_foreign(self, procs: dict[int, int]) -> None:
+        """Verificación S-N3: mata lo que no es de Arx en sus cgroups (ver arriba). Solo con la autoprotección puesta."""
+        if not settings(self.cfg)["enabled"]:
+            return
+        for unit in ("arx.service", "arx-gate.service"):
+            done: list[int] = []
+            gone_dirs: set[str] = set()
+            for _ in range(FOREIGN_PASSES):
+                tree = _cgroup_tree(unit)
+                if not tree:
+                    break
+                top = min(tree, key=len)            # el de la unidad; los demás cuelgan de él
+                foreign = {d: [p for p in pids if p not in procs and p not in done] for d, pids in tree.items()
+                           if d not in gone_dirs}
+                if not any(foreign.values()):
+                    break
+                state = _systemd_show(unit, ("ActiveState", "ControlPID", "MainPID"))
+                if state.get("ActiveState") in TRANSIENT_STATES:
+                    break
+                keep: set[int] = set()
+                for anchor in (_int(state.get("MainPID")), _int(state.get("ControlPID"))):
+                    if anchor > 0:
+                        keep.update(_lineage(anchor))
+                acted = False
+                for d, pids in foreign.items():
+                    mixed = any(x in procs or x in keep for x in tree.get(d, []))
+                    if d != top and not mixed:     # un cgroup que systemd no crea: entero
+                        if pids and (_cgroup_kill(d) or [_kill(p) for p in pids]):
+                            done += [p for p in pids if p not in done]
+                            acted = True
+                        gone_dirs.add(d)
+                        try:
+                            os.rmdir(d)
+                        except OSError:
+                            pass
+                        continue
+                    for pid in pids:
+                        if pid in keep:
+                            continue
+                        st = _stat(pid)
+                        if st and st[0] == 1 and _age(pid) < NEWBORN_S:
+                            continue                # systemd lo está colocando (aún no hizo exec)
+                        _kill(pid)
+                        if pid not in done:
+                            done.append(pid)
+                        acted = True
+                if not acted:
+                    break
+            if done:
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_foreign_killed", "unit": unit,
+                                        "pids": done[:20], "n": len(done)})
+
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
         from arx.modules import bpflsm
@@ -669,6 +790,7 @@ class Keeper:
         with section("keeper.identity"):
             try:
                 self._identity_events(procs)
+                self._sweep_foreign(procs)
             except Exception:  # noqa: BLE001 - mirar la identidad nunca tumba al gate
                 pass
         with section("keeper.binds"):
@@ -1890,6 +2012,14 @@ def findings(events: list[dict]) -> list[dict]:
                                   "for Arx before its gate. Find and stop that process"),
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_foreign_killed":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} "
+                                     "(pids {pids})", n=e.get("n") or len(e.get("pids") or []), unit=e.get("unit") or "?",
+                                     pids=", ".join(str(x) for x in (e.get("pids") or [])[:8])),
+                        "why": tr("putting processes in Arx's cgroup is how someone with root would use up its tasks and "
+                                  "CPU (a fork bomb) so that it cannot contain anything"),
+                        "fp_key": f"self_tamper|foreign|{e.get('unit')}|{int(float(e.get('at') or 0)) // 600}"})
         elif a == "self_moved_cgroup":
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("a process of Arx ({unit}, pid {pid}) was moved out of its cgroup, to {cg}",

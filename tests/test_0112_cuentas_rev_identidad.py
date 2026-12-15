@@ -228,6 +228,105 @@ class N4_ChildrenAreProtectedButNotTheService(_Base):
         _jumps_in_range(self, code)
 
 
+class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_Base):
+    """Verificación S-N3: root crea `arx.service/x` (o mete un pid en cgroup.procs) y desde dentro una bomba de fork
+    llena TasksMax=256: el guardián ya no puede lanzar nft. El gate mata a los miembros que no son de Arx, salvo lo que
+    systemd está colocando: el hijo de pid 1 que aún no hizo exec, ExecStartPre/ExecStopPost/ExecReload (ControlPID) y
+    todo mientras la unidad arranca, recarga o para."""
+
+    def setUp(self):
+        super().setUp()
+        self.killed, self.cgkill, self.removed = [], [], []
+        self.tree = {"arx.service": {"/cg/arx.service": [500, 501]}, "arx-gate.service": {"/cg/arx-gate.service": [600]}}
+        self.unit = {"arx.service": {"ActiveState": "active", "ControlPID": "0", "MainPID": "500"},
+                     "arx-gate.service": {"ActiveState": "active", "ControlPID": "0", "MainPID": "600"}}
+        self.age = {}
+        for p in (mock.patch.object(selfprotect, "_cgroup_tree", lambda unit, root=None: dict(self.tree[unit])),
+                  mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: dict(self.unit[unit])),
+                  mock.patch.object(selfprotect, "_age", lambda pid: self.age.get(pid, 3600.0)),
+                  mock.patch.object(selfprotect, "_kill", self.killed.append),
+                  mock.patch.object(selfprotect, "_cgroup_kill", lambda d: self.cgkill.append(d) or True),
+                  mock.patch.object(selfprotect.os, "rmdir", self.removed.append)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.k = selfprotect.Keeper({"protect": {"enabled": True}})
+
+    def sweep(self):
+        self.k._sweep_foreign(selfprotect.arx_procs())
+
+    def test_a_pid_written_into_cgroup_procs(self):
+        self.f.add(777, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"]["/cg/arx.service"].append(777)
+        self.sweep()
+        self.assertEqual(self.killed, [777])
+        ev = [e for e in self.k.events if e["action"] == "self_foreign_killed"]
+        self.assertEqual(ev[0]["pids"], [777])
+        self.assertTrue(selfprotect.findings(ev))
+
+    def test_a_subcgroup_is_killed_whole_and_removed(self):
+        self.f.add(778, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"]["/cg/arx.service/x"] = [778]
+        self.sweep()
+        self.assertEqual(self.cgkill, ["/cg/arx.service/x"])
+        self.assertEqual(self.removed, ["/cg/arx.service/x"])
+
+    def test_restart_after_the_guardian_died_does_not_kill_the_new_one(self):
+        """Restart=always: el guardián murió y systemd lanza otro. Su hijo aún no hizo exec (no parece Arx), es hijo
+        directo de pid 1 y recién nacido, y la unidad está «activating»."""
+        del self.f.procs[500], self.f.procs[501]
+        self.f.add(950, 1, exe="/usr/lib/systemd/systemd-executor", argv=["(python3)"], start=70000)
+        self.tree["arx.service"]["/cg/arx.service"] = [950]
+        self.f.main["arx.service"] = 950
+        self.unit["arx.service"].update(ActiveState="activating", MainPID="950")
+        self.age[950] = 0.3
+        self.sweep()
+        self.assertEqual(self.killed, [])
+        self.unit["arx.service"]["ActiveState"] = "active"      # aunque ya diga «active», es su MainPID
+        self.sweep()
+        self.assertEqual(self.killed, [])
+
+    def test_a_subcgroup_with_the_guardian_inside_is_not_killed_whole(self):
+        self.f.add(779, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"] = {"/cg/arx.service": [501], "/cg/arx.service/x": [500, 779]}
+        self.sweep()
+        self.assertEqual(self.cgkill, [])
+        self.assertEqual(self.killed, [779])
+
+    def test_a_newborn_child_of_pid_1_is_left_alone(self):
+        self.f.add(951, 1, exe="/usr/bin/bash", argv=["/bin/sh", "-c", "x"], start=80000)
+        self.tree["arx.service"]["/cg/arx.service"].append(951)
+        self.age[951] = 2.0
+        self.sweep()
+        self.assertEqual(self.killed, [])
+        self.age[951] = 60.0                                     # pasada la ventana, ya no
+        self.sweep()
+        self.assertEqual(self.killed, [951])
+
+    def test_exec_stop_post_and_friends_are_left_alone(self):
+        self.f.add(960, 1, exe="/usr/bin/python3.12", argv=["python3", "/usr/bin/arx", "service", "stopped"])
+        self.f.add(961, 960, exe="/usr/bin/systemctl", argv=["systemctl", "show"])
+        self.tree["arx.service"]["/cg/arx.service"] += [960, 961]
+        self.unit["arx.service"]["ControlPID"] = "960"
+        self.sweep()
+        self.assertEqual(self.killed, [])
+        self.unit["arx.service"].update(ControlPID="0", ActiveState="deactivating")
+        self.sweep()
+        self.assertEqual(self.killed, [])
+
+    def test_systemds_main_pid_is_never_killed_even_if_the_gate_does_not_take_it(self):
+        self.f.started["arx.service"] = 9999.0                    # el arranque no cuadra: el gate no lo da por Arx
+        selfprotect._main_cache.clear()
+        self.sweep()
+        self.assertEqual(self.killed, [])
+
+    def test_nothing_with_self_protection_off(self):
+        self.k = selfprotect.Keeper({"protect": {"enabled": False}})
+        self.f.add(777, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"]["/cg/arx.service"].append(777)
+        self.sweep()
+        self.assertEqual(self.killed, [])
+
+
 def _jumps_in_range(tc, code):
     n = len(code) // 8
     for i in range(n):

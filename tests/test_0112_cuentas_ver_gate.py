@@ -14,7 +14,6 @@ import socket  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
-import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
