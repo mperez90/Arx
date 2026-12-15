@@ -7342,6 +7342,28 @@ def _freeze_held(revert: dict) -> list[str]:
                 held.append(c)
                 births[str(c)] = b
                 revert["pids"] = list(revert.get("pids") or []) + [c]
+    # 0.1.2 · lim-kernel (L1-8): lo que el núcleo marcó al nacer (hijos y nietos de lo marcado antes del SIGSTOP, aunque
+    # hayan quedado huérfanos) y, para el resto del hueco, los huérfanos nacidos después de la marca en ese cgroup
+    mark = revert.get("hold_mark")
+    extra: list[tuple[int, int | None]] = []
+    if isinstance(mark, int):
+        extra += _hold_marked(mark)
+        extra += _presumed_orphans(origins, held, revert.get("hold_marked_at"))
+    for c, b in extra:
+        if not isinstance(c, int) or c in held or c <= 1 or _is_own_process(c):
+            continue
+        b = b if isinstance(b, int) else procsig.birth_of(c)
+        if not isinstance(b, int) or procsig.birth_of(c) != b:
+            continue
+        if not procsig.send(c, signal.SIGSTOP, birth=b):
+            continue
+        if (origin := _move_into(cell, c, b)):
+            origins[str(c)] = origin
+            held.append(c)
+            births[str(c)] = b
+            revert["pids"] = list(revert.get("pids") or []) + [c]
+    if isinstance(mark, int):
+        _hold_unmark(mark)
     if not held:
         _drop_cell(cell)
         return []
@@ -7411,14 +7433,143 @@ def _hold(finding: dict, revert: dict) -> str:
     """Si esta suspensión se retiene (`_hold_worthy`), al congelador. Lo que añadir al estado («y congelado»)."""
     if not _hold_worthy(finding, revert):
         return ""
+    if isinstance(finding.get("_hold_mark"), int):   # 0.1.2 · lim-kernel (L1-8): la marca del núcleo
+        revert["hold_mark"] = finding["_hold_mark"]
+        revert["hold_marked_at"] = finding.get("_hold_marked_at")
     return tr(" · frozen in its cgroup: a kill -CONT does not resume it") if _freeze_held(revert) else ""
 
 
 def _prepare_hold(finding: dict) -> None:
     """Antes del SIGSTOP de algo que se va a retener: la zona de retención ya creada (la primera vez tarda lo que
-    systemd), para que entre el SIGSTOP y la celda congelada pasen microsegundos."""
-    if _hold_worthy(finding, {"tool": "sigstop"}) and _can_freeze():
+    systemd), para que entre el SIGSTOP y la celda congelada pasen microsegundos.
+
+    0.1.2 · lim-kernel (L1-8): y la MARCA de retención en el núcleo (el linaje del gate: tracepoint sched_process_fork).
+    Desde este instante, todo lo que lancen esos procesos la hereda ANTES de correr: un hijo que haga doble fork y quede
+    huérfano en el microsegundo entre el SIGSTOP y la celda sigue siendo de la familia, aunque el conector de procesos
+    no haya contado aún su fork. Sin linaje (sin BTF), queda lo de siempre (padre de nacimiento y /proc)."""
+    if not _hold_worthy(finding, {"tool": "sigstop"}):
+        return
+    if _can_freeze():
         _hold_area()
+    target = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    pids = [p for p in (target.get("pids") or [target.get("pid")]) if isinstance(p, int) and not isinstance(p, bool)
+            and p > 1 and p != os.getpid()]
+    if pids:
+        mark = _hold_mark(pids)
+        if mark is not None:
+            finding["_hold_mark"] = mark
+            finding["_hold_marked_at"] = _boot_ticks()
+
+
+def _hold_mark(pids) -> int | None:
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "hold_mark", "pids": list(pids)[:4096]}, timeout=1.0) or {}
+    except Exception:  # noqa: BLE001 - sin gate: lo de siempre
+        return None
+    return r.get("id") if r.get("ok") and isinstance(r.get("id"), int) else None
+
+
+def _hold_marked(mark: int) -> list[tuple[int, int | None]]:
+    """[(pid, nacimiento en ticks o None)] de lo que el núcleo marcó con ese id (los marcados y lo que lanzaron)."""
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "hold_family", "id": mark}, timeout=1.0) or {}
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    hz = _clk_tck()
+    for item in list(r.get("family") or [])[:4096] if r.get("ok") else []:
+        if isinstance(item, list) and len(item) == 2 and all(isinstance(x, int) for x in item):
+            out.append((item[0], item[1] * hz // 1_000_000_000 if item[1] else None))
+    return out
+
+
+def _hold_unmark(mark: int) -> None:
+    try:
+        from arx.modules import selfprotect
+        selfprotect.ask_gate({"op": "hold_clear", "id": mark}, timeout=1.0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _clk_tck() -> int:
+    try:
+        return os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, AttributeError):
+        return 100
+
+
+def _boot_ticks() -> int | None:
+    """Ahora, en ticks desde el arranque (la misma escala que el nacimiento de /proc/<pid>/stat)."""
+    try:
+        return int(time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", 7)) * _clk_tck())
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _presumed_orphans(origins: dict, held: list[int], since: int | None) -> list[tuple[int, int]]:
+    """El resto del hueco que la marca no cubre (un hijo que ya existía antes de marcar y que, en esos microsegundos,
+    lanza otro y muere): huérfanos (su padre es 1 o un subreaper que no es de la familia) que nacieron DESPUÉS de la
+    marca, en el mismo cgroup de origen y con la misma cuenta que lo retenido. [(pid, nacimiento)]."""
+    if since is None or not held:
+        return []
+    cgs = {o for o in origins.values() if isinstance(o, str)}
+    uids = set()
+    for p in held:
+        st = _proc_status_uid(p)
+        if st is not None:
+            uids.add(st)
+    out = []
+    for cg in cgs:
+        for pid in _cgroup_procs(cg)[:4096]:
+            if pid in held or pid <= 1 or _is_own_process(pid):
+                continue
+            birth = procsig.birth_of(pid)
+            if not isinstance(birth, int) or birth < since:
+                continue
+            try:
+                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+                    ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            if ppid != 1 and ppid in held:
+                continue   # un hijo directo ya lo recoge la familia
+            if ppid != 1 and not _subreaper(ppid):
+                continue
+            if _proc_status_uid(pid) in uids:
+                out.append((pid, birth))
+    return out
+
+
+def _proc_status_uid(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    return int(line.split()[2])   # el efectivo
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _subreaper(pid: int) -> bool:
+    """¿Recoge huérfanos ese proceso? (systemd --user y los gestores de sesión lo son: PR_SET_CHILD_SUBREAPER). No hay
+    campo en /proc: se juzga por su nombre de proceso de sesión (systemd, init de un contenedor)."""
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+            comm = f.read().strip()
+    except OSError:
+        return False
+    return comm in ("systemd", "init", "tini", "dumb-init", "catatonit", "s6-svscan", "runit", "supervisord")
+
+
+def _cgroup_procs(cg: str) -> list[int]:
+    try:
+        with open(f"{CGROUP_FS}/{cg}/cgroup.procs", encoding="ascii") as f:
+            return [int(x) for x in f.read().split()]
+    except (OSError, ValueError):
+        return []
 
 
 def _pid_held(pid: int, revert: dict) -> bool:

@@ -374,6 +374,21 @@ except b.BpfError as e:
             sh(f"pkill -u {USER} ssh-agent")
 
     # ── L1-8 / L1-9 ─────────────────────────────────────────────────────────
+    def test_hold_mark_inherited_by_a_double_fork(self):
+        p = subprocess.Popen(["sh", "-c", "read x; (sleep 30 &) ; sleep 30"], stdin=subprocess.PIPE)
+        try:
+            time.sleep(0.2)
+            hid = self.lin.hold_mark([(p.pid, 0)])
+            p.stdin.write(b"go\n")
+            p.stdin.flush()
+            time.sleep(0.5)
+            fam = {pid for pid, _b in self.lin.hold_family(hid)}
+            orphans = [int(x) for x in sh("pgrep -P 1 -x sleep")[1].split()]
+            self.assertTrue(p.pid in fam and any(o in fam for o in orphans), (fam, orphans))
+        finally:
+            p.kill()
+            sh("pkill -f 'sleep 30'")
+
 
 
 if __name__ == "__main__":

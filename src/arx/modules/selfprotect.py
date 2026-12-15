@@ -759,6 +759,8 @@ class Keeper:
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("exempt"),
                                   req.get("strict_services"))
             reply = {"ok": True}
+        elif op in ("hold_mark", "hold_family", "hold_clear") and pid in _procs_of("arx.service"):
+            reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":

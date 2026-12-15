@@ -291,6 +291,28 @@ class ProcessIdentity(unittest.TestCase):
 
 
 
+class Holding(unittest.TestCase):
+    def test_the_mark_goes_before_the_sigstop(self):
+        asked = []
+
+        def gate(req, timeout=3.0):
+            asked.append(req)
+            return {"ok": True, "id": 5} if req["op"] == "hold_mark" else {"ok": True, "family": [[4001, 2 * 10**9]]}
+        finding = {"kind": "fileless_exec", "sev": "crit", "target": {"pids": [4000]}}
+        with mock.patch.object(selfprotect, "ask_gate", side_effect=gate), \
+                mock.patch.object(response, "_can_freeze", return_value=False):
+            response._prepare_hold(finding)
+            self.assertEqual(finding["_hold_mark"], 5)
+            self.assertEqual(asked[0], {"op": "hold_mark", "pids": [4000]})
+            fam = response._hold_marked(5)
+        self.assertEqual(fam, [(4001, 2 * response._clk_tck())])   # ns → ticks, como /proc/<pid>/stat
+
+    def test_a_weak_finding_is_not_marked(self):
+        with mock.patch.object(selfprotect, "ask_gate") as gate:
+            response._prepare_hold({"kind": "executables", "sev": "med", "target": {"pids": [4000]}})
+            gate.assert_not_called()
+
+
 class GateOps(unittest.TestCase):
     class Lin:
         def __init__(self):
@@ -312,6 +334,16 @@ class GateOps(unittest.TestCase):
 
         def prune(self):
             return 0
+
+    def test_hold_ops(self):
+        k = selfprotect.Keeper({})
+        k.lin = self.Lin()
+        self.assertEqual(k._hold_op({"op": "hold_mark", "pids": [10, 1, "x", 11]}), {"ok": True, "id": 7})
+        self.assertEqual(sorted(p for p, _b in k._hold_op({"op": "hold_family", "id": 7})["family"]), [10, 11])
+        self.assertEqual(k._hold_op({"op": "hold_clear", "id": 7}), {"ok": True})
+        self.assertFalse(k._hold_op({"op": "hold_family", "id": "7"})["ok"])
+        k.lin = None
+        self.assertFalse(k._hold_op({"op": "hold_mark", "pids": [10]})["ok"])
 
     def test_learned_exemptions_reach_the_shield(self):
         k = selfprotect.Keeper({})
