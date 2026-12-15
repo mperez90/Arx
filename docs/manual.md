@@ -2186,6 +2186,16 @@ containerd installed) it proposes `memfd-filter:<unit>` for services that are no
 `SystemCallFilter=~memfd_create` in the drop-in, removed once if its first start fails. It only covers that service and
 only memfd_create; code mapped into memory by other means, and interpreters, are not covered.
 
+**Known limits of the 0.1.2 coverage.** What it does not see or stop, on purpose or for now:
+- memfd in interpreters (PHP, Python, Node, Java) on Linux before 6.3 or with Docker or containerd installed;
+- a process that enters all of the host's namespaces, moves out of its container's cgroup and double-forks;
+- a beacon with a jitter of 70-90 %, one that also rotates its port or its DNS names, and a single persistent
+  connection;
+- dpkg.log or dpkg's status rewritten by root (the package-transaction check reads them; it needs root to fool);
+- a Sybil juror of the Arx network that invents the statistics of its beacon_here, as in the other kinds of case;
+- with Linux before 6.15, a service that Landlock breaks after an unattended update stays down until a person acts
+  (Arx alerts; it never removes the confinement by itself there).
+
 ### 11.6 `arx metrics`: how much noise
 
 ```bash

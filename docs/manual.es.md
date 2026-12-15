@@ -2217,6 +2217,17 @@ intérprete: un `SystemCallFilter=~memfd_create` en el drop-in, que se quita una
 cubre ese servicio y solo memfd_create; el código cargado en memoria por otros medios, y los intérpretes, no quedan
 cubiertos.
 
+**Límites conocidos de la cobertura de 0.1.2.** Lo que no ve o no para, a propósito o de momento:
+- memfd en intérpretes (PHP, Python, Node, Java) con Linux anterior a 6.3 o con Docker o containerd instalados;
+- un proceso que entra en todos los espacios de nombres del host, sale del cgroup de su contenedor y hace doble fork;
+- un latido con un jitter del 70-90 %, uno que además rota de puerto o de nombres DNS, y una sola conexión
+  persistente;
+- dpkg.log o el estado de dpkg reescritos por root (la comprobación de la transacción del paquete los lee; engañarla
+  exige root);
+- un jurado Sybil de la red de Arx que se inventa las estadísticas de su beacon_here, como en los demás tipos de caso;
+- con Linux anterior a 6.15, un servicio que Landlock rompe tras una actualización desatendida queda caído hasta que
+  actúe una persona (Arx avisa; ahí nunca quita el confinamiento por su cuenta).
+
 ### 11.6 `arx metrics`: cuánto ruido hace
 
 ```bash
