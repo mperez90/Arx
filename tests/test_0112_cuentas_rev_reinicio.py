@@ -141,6 +141,53 @@ class S3_TheGuardianRemembersAcrossRestarts(_Restart):
         self.assertEqual(alerts, [])
 
 
+class ON3_ATaintedGate(_Restart):
+    """Verificación O-N3: tras un reinicio del gate con otras cuentas (también el camino documentado: recrear las cuentas
+    perdidas y reiniciarlo), el guardián no acepta sus ventanas hasta reiniciarse, y con el bpf eso es un reinicio del
+    servidor. Mientras, `protect unlock` decía «✓ Open… you can stop or restart Arx now»."""
+
+    def taint(self):
+        self.start()
+        self.sweep()
+        self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["luis"], "name": "intruso"}))
+        self.restart_gate()
+        self.assertTrue(self.sweep())
+        self.assertTrue(selfprotect._gate_seen["tainted"])
+
+    def decide(self, policy):
+        with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
+                mock.patch.object(selfprotect.os.path, "exists", lambda p: False):
+            return policy.decide()
+
+    def test_the_cli_says_so(self):
+        self.taint()
+        self.assertTrue(selfprotect.gate_tainted())
+        self.assertIn("arx protect trust", selfprotect.tainted_text())
+
+    def test_an_account_with_the_accounts_permission_trusts_it_again(self):
+        self.taint()
+        policy = selfprotect.StopPolicy(config.load_config())
+        creds = self.login("mperez", KEY, "accounts", "protect trust", creds=True)
+        self.assertTrue(self.ask({"op": "trust", **creds.gate})["ok"])
+        f = self.sweep()
+        self.assertEqual([x["sev"] for x in f], ["high"])
+        self.assertIn("mperez", f[0]["detail"])
+        self.assertFalse(selfprotect._gate_seen["tainted"])
+        self.assertFalse(selfprotect.gate_tainted())
+        creds = self.login("mperez", KEY, "maintain", "protect unlock", creds=True)
+        self.assertTrue(self.ask({"op": "unlock", **creds.gate})["ok"])
+        self.assertEqual(self.decide(policy), "unlocked")
+
+    def test_not_with_a_pass_for_something_else(self):
+        self.taint()
+        creds = self.login("mperez", KEY, "maintain", "protect unlock", creds=True)
+        self.assertFalse(self.ask({"op": "trust", **creds.gate})["ok"])
+        creds = self.login("mperez", KEY, "accounts", "account passwd", creds=True)
+        self.assertFalse(self.ask({"op": "trust", **creds.gate})["ok"])
+        self.sweep()
+        self.assertTrue(selfprotect._gate_seen["tainted"])
+
+
 class N1_EveryUnexplainedRestartOfTheGateIsTold(_Restart):
     """Verificación S-N1: reiniciar el gate es el primer paso para hacerse pasar por el guardián (sin gate no hay bpf).
     Con las mismas cuentas no avisaba nada. Un reinicio que no explica un arranque del guardián (el servidor, una

@@ -1240,8 +1240,12 @@ segundos, para ese proceso y para esa acción (con una llave, la acción que se 
 cuentas gobiernan este servidor, aunque sus otras tareas estén apagadas. Si deja de contestar después de haber mandado,
 toda orden que afloja se niega («El gate de Arx no contesta…») en vez de volver a los ficheros, una pausa o un modo
 «observar» nuevos no se aplican hasta que vuelve, y Arx avisa. Si se reinicia y vuelve con otras cuentas que las que
-tenía, es un aviso **crítico**, y los testigos también lo ven (sección 11.9). En el primer arranque tras actualizar a
-esta versión, Arx enumera las cuentas que el gate tomó de `/etc/arx`: si alguna no es tuya, quítala.
+tenía, es un aviso **crítico**, y los testigos también lo ven (sección 11.9); desde entonces Arx no se para por las
+ventanas de ese gate (`arx protect unlock` lo dice) hasta que el guardián se reinicie o una cuenta con el permiso
+`accounts` responda del gate: `sudo arx protect trust` (su clave, y su firma si tiene llave; se avisa por todos los
+canales). Es el paso que sigue a recrear unas cuentas perdidas y reiniciar el gate. Un reinicio del gate con el
+guardián en marcha, aunque sea con las mismas cuentas, es un aviso alto. En el primer arranque tras actualizar a esta
+versión, Arx enumera las cuentas que el gate tomó de `/etc/arx`: si alguna no es tuya, quítala.
 
 **Memoria.** Cada clave se comprueba con scrypt a 128 MiB por intento (el mínimo de OWASP), en el gate, al que systemd
 aparta del OOM killer (`OOMScoreAdjust=-1000`). Da a un servidor con cuentas al menos **1 GB de RAM**: en un VPS de
@@ -2738,6 +2742,7 @@ sudo arx protect on              # encenderla (endurecer: no pide nada)
 sudo arx protect unlock [--minutes N]   # abrirla un rato para parar o reiniciar Arx (cuenta con maintain; 5 min, como mucho 30)
 sudo arx protect lock            # cerrar la ventana ya
 sudo arx protect adopt           # hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)
+sudo arx protect trust           # responder del gate cuando volvió con otras cuentas (una cuenta con accounts)
 sudo arx protect off             # apagarla (cuenta)
 ```
 

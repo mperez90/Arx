@@ -225,14 +225,16 @@ and
 .B undo
 change one of them, checking the service and undoing it if it fails. off, apply and undo ask for an account.
 .TP
-.BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | adopt | modules ]"
+.BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | adopt | trust | modules ]"
 Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or a window opened with an account, and
 where the bpf LSM is active nobody outside Arx can signal, trace, freeze or kill it. off and unlock ask for an account.
 A change to the accounts, the configuration, the mode or the pause with no account behind it is a critical alert, and
 a pause or observe mode nobody with an account set is ignored;
 .B adopt
 shows what was changed by hand in Arx's files and, with an account with configure (and, for the accounts, one with
-the accounts permission), makes it yours.
+the accounts permission), makes it yours. If the gate is restarted with other accounts, Arx no longer stops for its
+windows until it restarts or an account with the accounts permission vouches for the gate with
+.BR trust .
 .B "protect modules"
 [ status | unlock | lock | signed " auto|on|off" | guard " enforce|observe|off" ]
 is the module guard: only signed kernel modules (switched on at runtime when nothing needs unsigned ones; Docker and

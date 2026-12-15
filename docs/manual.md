@@ -1228,9 +1228,13 @@ that one process and for that one action (with a key, the action that was signed
 accounts govern this server, even if its other duties are switched off. If it stops answering after having been in
 charge, every command that loosens refuses ("Arx's gate is not answering…") instead of falling back to the files, a
 new pause or "observe" mode is ignored until it is back, and Arx raises an alert. If it is restarted and comes back
-with different accounts than it held, that is a **critical** alert, and the witnesses see it too (section 11.9). On
-the first start after upgrading to this version, Arx lists the accounts the gate took from `/etc/arx`: if one is not
-yours, remove it.
+with different accounts than it held, that is a **critical** alert, and the witnesses see it too (section 11.9);
+from then on Arx does not stop for that gate's windows (`arx protect unlock` says so) until the guardian restarts or
+an account with the `accounts` permission vouches for the gate: `sudo arx protect trust` (its key, and its signature
+if it has one; every channel is told). That is the step after recreating lost accounts and restarting the gate. A
+restart of the gate while the guardian keeps running, even with the same accounts, is a high alert. On the first
+start after upgrading to this version, Arx lists the accounts the gate took from `/etc/arx`: if one is not yours,
+remove it.
 
 **Memory.** Every key is checked with scrypt at 128 MiB per try (the OWASP minimum), in the gate, which systemd keeps
 out of the OOM killer's way (`OOMScoreAdjust=-1000`). Give a server with accounts at least **1 GB of RAM**: on a
@@ -2699,6 +2703,7 @@ sudo arx protect on              # turn it on (hardening: asks nothing)
 sudo arx protect unlock [--minutes N]   # open it for a while to stop or restart Arx (account with maintain; 5 min, at most 30)
 sudo arx protect lock            # close the window now
 sudo arx protect adopt           # make yours what was changed by hand in Arx's files (an account with configure)
+sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts)
 sudo arx protect off             # turn it off (account)
 ```
 

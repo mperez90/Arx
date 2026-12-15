@@ -55,7 +55,8 @@ GRANT_TTL_S = 120          # un pase del gate: lo justo para la orden que lo pid
 # el permiso de quitar Arx. Se gasta en el primer uso de estos; lo que la orden escribe después (`wrote`) se acepta
 # mientras el pase viva.
 USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect-modules",),
-        "permit": ("authorize-upgrade",), "diff": ("protect-adopt",), "reopen": ("account-reopen",)}
+        "permit": ("authorize-upgrade",), "diff": ("protect-adopt",), "reopen": ("account-reopen",),
+        "trust": ("protect-trust",)}
 GRANTS_MAX = 64
 PERMIT_TTL_S = 15 * 60
 WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
@@ -1114,6 +1115,8 @@ class Keeper:
             reply = self._permit(req, pid)
         elif op == "permit_check":
             reply = self._permit_check(str(req.get("what") or ""), req.get("to"))
+        elif op == "trust" and has_accounts:
+            reply = self._trust(req, pid)
         elif op == "reopen" and has_accounts:
             reply = self._reopen(req, pid)
         elif op == "names":
@@ -1150,6 +1153,7 @@ class Keeper:
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
                      "last_window": self.last_window, "word": word_print(self.word),
                      "accounts": _accounts_print(self.accts), "started": self.started,
+                     "trusted": getattr(self, "trusted", None),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
@@ -1469,6 +1473,17 @@ class Keeper:
         if p and not p.get("used_at"):
             p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
         return out
+
+    def _trust(self, req: dict, pid) -> dict:
+        """Verificación O-N3: una cuenta con el permiso «accounts» (su clave, y su firma si tiene llave) responde de este
+        gate tras un reinicio con otras cuentas; el guardián vuelve a aceptar sus ventanas y lo avisa por los canales."""
+        g = self._grant(req.get("grant"), pid, use="trust")
+        if not g or not g["full"] or g["perm"] != "accounts":
+            return {"ok": False, "why": "grant"}
+        self.trusted = {"account": g["account"], "at": time.time(), "started": self.started,
+                        "accounts": _accounts_print(self.accts)}
+        self._event("self_gate_trusted", account=g["account"])
+        return {"ok": True}
 
     def _reopen(self, req: dict, pid) -> dict:
         from arx import accounts
@@ -2134,6 +2149,8 @@ def register(sub) -> None:
     pu.add_argument("--minutes", type=int, default=5)
     s.add_parser("lock", help=tr("close the window now"))
     s.add_parser("adopt", help=tr("make yours what was changed by hand in Arx's files (an account with configure)"))
+    s.add_parser("trust", help=tr("vouch for the gate after a restart with other accounts, so that Arx accepts its "
+                                  "windows again (an account with the accounts permission)"))
 
 
 def modules_cmd(cfg: dict, args) -> int:
@@ -2197,6 +2214,23 @@ def modules_cmd(cfg: dict, args) -> int:
     config.save_config(cfg)
     print(tr("✓ {k}: {v}.", k=key, v=val) + (tr(" «Only signed» stays on until the next boot.") if act == "signed" and
                                           modguard.sig_enforced() else ""))
+    return 0
+
+
+def trust_cmd() -> int:
+    """`arx protect trust` (verificación O-N3)."""
+    from arx import accounts
+    if not gate_tainted():
+        print(tr("Arx's guardian trusts the gate: nothing to do."))
+        return 0
+    creds = accounts.authorize_creds("accounts", "protect trust")
+    if creds is None:
+        return 1
+    r = ask_gate({"op": "trust", **creds.gate}) or {}
+    if not r.get("ok"):
+        print(tr("The gate did not take it ({why}): nothing changed.", why=r.get("why") or "?"))
+        return 1
+    print(tr("✓ Done: within a sweep (30 s) the guardian trusts the gate again, and every channel is told."))
     return 0
 
 
@@ -2298,6 +2332,8 @@ def run(args) -> int:
         return 0 if ok else 1
     if cmd == "adopt":
         return adopt_cmd()
+    if cmd == "trust":
+        return trust_cmd()
     if cmd == "lock":
         r = ask_gate({"op": "lock"})
         print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
@@ -2328,6 +2364,9 @@ def run(args) -> int:
             print(tr("The gate did not open the window (is arx-gate running?)."))
             return 1
         remove_dropin()   # la ventana deja parar con systemctl; al cerrarla, se vuelve a poner
+        if gate_tainted():   # verificación O-N3: el guardián no acepta las ventanas de este gate
+            print(tainted_text())
+            return 1
         print(tr("✓ Open for {m} min: you can stop or restart Arx now (systemctl stop|restart arx). It closes by "
                  "itself; to close it now:  arx protect lock", m=minutes))
         return 0
@@ -2355,9 +2394,22 @@ def _load_seen() -> dict | None:
 def _save_seen() -> None:
     try:
         config.write_json(config.state_dir() / GATE_SEEN,
-                          {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts")})
+                          {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts"),
+                           "tainted": bool(_gate_seen.get("tainted"))})
     except OSError:
         pass
+
+
+def gate_tainted() -> bool:
+    """Para la CLI (verificación O-N3): ¿el guardián dejó de fiarse de este gate? (lo guarda en gate-seen.json)"""
+    d = config.read_json(config.state_dir() / GATE_SEEN, {})
+    return isinstance(d, dict) and d.get("tainted") is True
+
+
+def tainted_text() -> str:
+    return tr("⚠ The gate opened the window, but Arx's guardian does not trust this gate since it was restarted with "
+              "other Arx accounts: Arx will not stop. If that restart was yours (for example, after recreating lost "
+              "accounts), vouch for the gate with an account with the «accounts» permission:  sudo arx protect trust")
 
 
 def gate_beat() -> dict:
@@ -2385,6 +2437,18 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if st.get("accounts"):
         accounts._see_gate()
     _gate_seen["down"] = False
+    t = st.get("trusted") if isinstance(st.get("trusted"), dict) else None
+    if _gate_seen.get("tainted") and t and t.get("started") == st.get("started") \
+            and t.get("accounts") == st.get("accounts"):
+        # verificación O-N3: alguien con el permiso «accounts» respondió de este gate
+        _gate_seen.update(tainted=False, started=st.get("started"), accounts=st.get("accounts"))
+        _save_seen()
+        return [{"sev": "high", "kind": "self_accounts",
+                 "detail": tr("Arx's guardian trusts the gate again: {a} vouched for it after its restart with other "
+                              "accounts", a=t.get("account") or "?"),
+                 "why": tr("its windows can stop Arx again. If {a} did not do it, the accounts in the gate are not "
+                           "yours", a=t.get("account") or "?"),
+                 "fp_key": f"self_accounts|trusted|{st.get('started')}"}]
     prev_started, prev_accounts = _gate_seen.get("started"), _gate_seen.get("accounts")
     out: list[dict] = []
     if prev_started is None:      # el guardián acaba de arrancar

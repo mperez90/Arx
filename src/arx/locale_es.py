@@ -7448,4 +7448,18 @@ ES = {
         'accounts.require_key está activo: lo crítico pide una llave, y {name} no tiene ninguna. Da de alta la primera (para eso vale tu código de 6 dígitos):  sudo arx account key add',
     'accounts.require_key cannot be turned on while {names} have no key: each of them first:  sudo arx account key add':
         'accounts.require_key no se puede activar mientras {names} no tengan llave: antes, cada una:  sudo arx account key add',
+    "⚠ The gate opened the window, but Arx's guardian does not trust this gate since it was restarted with other Arx accounts: Arx will not stop. If that restart was yours (for example, after recreating lost accounts), vouch for the gate with an account with the «accounts» permission:  sudo arx protect trust":
+        '⚠ El gate abrió la ventana, pero el guardián de Arx no se fía de este gate desde que se reinició con otras cuentas de Arx: Arx no se parará. Si ese reinicio fue tuyo (por ejemplo, tras recrear unas cuentas perdidas), responde del gate con una cuenta con el permiso «accounts»:  sudo arx protect trust',
+    '✓ Done: within a sweep (30 s) the guardian trusts the gate again, and every channel is told.':
+        '✓ Hecho: en un barrido (30 s) el guardián vuelve a fiarse del gate, y se avisa por todos los canales.',
+    'vouch for the gate after a restart with other accounts, so that Arx accepts its windows again (an account with the accounts permission)':
+        'responder del gate tras un reinicio con otras cuentas, para que Arx vuelva a aceptar sus ventanas (una cuenta con el permiso accounts)',
+    "Arx's guardian trusts the gate: nothing to do.":
+        'El guardián de Arx se fía del gate: nada que hacer.',
+    'The gate did not take it ({why}): nothing changed.':
+        'El gate no lo tomó ({why}): no cambió nada.',
+    "Arx's guardian trusts the gate again: {a} vouched for it after its restart with other accounts":
+        'el guardián de Arx vuelve a fiarse del gate: {a} respondió de él tras su reinicio con otras cuentas',
+    'its windows can stop Arx again. If {a} did not do it, the accounts in the gate are not yours':
+        'sus ventanas vuelven a poder parar a Arx. Si no fue {a}, las cuentas del gate no son las tuyas',
 }
