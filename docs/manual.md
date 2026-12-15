@@ -215,14 +215,16 @@ sudo dnf install arx
 with that local key file (dnf never takes the key from where the packages come from), and only for the `arx` package
 (`includepkgs=arx`), ahead of any other repository that offered one (`priority=10`, like apt's 990). dnf shows a fingerprint the first time it imports the key: on EL9 and Amazon Linux 2023 it is the
 fingerprint of the signing subkey, which is listed above too. dnf has no expiry like apt's: it looks for news every 6
-hours (`metadata_expire`) and, if the repository does not answer, goes on with the others and warns.
+hours (`metadata_expire`) and, if the repository does not answer or its signature does not verify, goes on with the
+others and only warns (`skip_if_unavailable=1`): nothing unverified is installed, but nothing stops either, so that
+warning matters.
 
 To see where Arx comes from: `apt-cache policy arx`, or `rpm -q --qf '%{RSAHEADER:pgpsig}\n' arx` for the key that
 signed the installed package. The signing key has one subkey per year, all published from the start. With apt, the
 `arx` package renews the keyring above in an update apt verified with the key you already have. With dnf, rpm on EL9,
-EL10 and Amazon Linux never learns a new subkey or a revocation of a key it imported, so the Arx service brings the
-key in the rpm database in line with the one the package carries, and empties dnf's key cache for Arx's repository,
-every 6 hours; `arx doctor` (the `repo_keys` line) says when the keyring or the key is not the one of your version.
+EL10 and Amazon Linux never learns a new subkey or a revocation of a key it imported, so the Arx service (when it is
+installed and running: `sudo arx service install`) brings the key in the rpm database in line with the one the package
+carries, and empties dnf's key cache for Arx's repository, every 6 hours; `arx doctor` (the `repo_keys` line) says when the keyring or the key is not the one of your version.
 `apt purge arx` and `dnf remove arx` remove these files when they carry the installer's header (the same header as
 the ones on the site).
 

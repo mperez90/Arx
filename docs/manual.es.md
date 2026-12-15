@@ -219,14 +219,15 @@ sudo dnf install arx
 con ese fichero local (dnf nunca toma la llave de donde vienen los paquetes), y solo para el paquete `arx`
 (`includepkgs=arx`), por delante de cualquier otro repositorio que ofreciera uno (`priority=10`, como el 990 de apt). dnf enseña una huella la primera vez que importa la llave: en EL9 y Amazon Linux 2023 es la de la
 subclave de firma, que también está arriba. dnf no tiene una caducidad como la de apt: busca novedades cada 6 horas
-(`metadata_expire`) y, si el repositorio no contesta, sigue con los demás y avisa.
+(`metadata_expire`) y, si el repositorio no contesta o su firma no verifica, sigue con los demás y solo avisa
+(`skip_if_unavailable=1`): no se instala nada sin verificar, pero tampoco se para nada, así que ese aviso importa.
 
 Para ver de dónde viene Arx: `apt-cache policy arx`, o `rpm -q --qf '%{RSAHEADER:pgpsig}\n' arx` para la llave que
 firmó el paquete instalado. La llave de firma tiene una subclave por año, todas publicadas desde el principio. Con apt,
 el paquete `arx` renueva el llavero de arriba en una actualización que apt verificó con la llave que ya tienes. Con
 dnf, rpm en EL9, EL10 y Amazon Linux nunca aprende una subclave nueva ni una revocación de una llave importada, así
-que el servicio de Arx pone la llave de la base de rpm de acuerdo con la que trae el paquete, y vacía la caché de
-llaves de dnf del repositorio de Arx, cada 6 horas; `arx doctor` (la línea `repo_keys`) avisa si el llavero o la llave
+que el servicio de Arx (si está instalado y en marcha: `sudo arx service install`) pone la llave de la base de rpm de
+acuerdo con la que trae el paquete, y vacía la caché de llaves de dnf del repositorio de Arx, cada 6 horas; `arx doctor` (la línea `repo_keys`) avisa si el llavero o la llave
 no son los de tu versión. `apt purge arx` y `dnf remove arx` quitan estos ficheros si llevan la cabecera del instalador
 (la misma que los del sitio).
 
