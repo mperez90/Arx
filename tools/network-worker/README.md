@@ -50,7 +50,10 @@ the network relay down with it. The echo is therefore served only when `CANARY_I
 `"paid"` (Workers Paid: the network and the echo may share this Worker) or `"own-account"` (a Worker of its own, in
 another account with its own D1: that Worker serves only the echo; network routes answer 404). Without it a request to
 an echo zone gets the same believable answer and nothing is stored, and `/canary/v1/*` answers `503 deploy condition`.
-The authority takes the echo relay's URL with `--canary-worker` (default: `--worker`).
+The authority takes the echo relay's URL with `--canary-worker` (default: `--worker`). Hosts talk to the echo relay
+only (registration, `canary*.json`, blind tickets): with `"own-account"`, its address (a `workers.dev` name or a host
+outside the echo zones) becomes Arx's default echo URL (`ECHO_URL` in `src/arx/modules/canaryecho.py`, or
+`canaries.echo_url`) before the release that turns the echo on.
 
 An Arx canary with an echo carries an address that exists only for it (`https://<token>.<zone>`, `db-<token>.<zone>`,
 …). When someone tries the credential from their own machine, the request reaches this Worker through a proxied

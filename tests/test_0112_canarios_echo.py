@@ -849,6 +849,19 @@ class Tickets(Base):
         # lo que vio la autoridad (cegado) no es lo que se presentó (el mensaje): no se enlazan
         self.assertNotIn(self.seen_msgs[0], [base64.b64decode(b) for b in blinded])
 
+    def test_w2_tickets_come_from_the_echo_relay_not_the_network(self):
+        """W2 «own-account»: el eco puede ir en otra cuenta; la autoridad deja las firmas ciegas en ESE relevo, así que
+        el host las recoge donde da de alta sus cebos (canaries.echo_url), no en el relevo de la red."""
+        from arx.modules import peers
+        cfg = {"network": {"participate": True, "worker_url": "https://red.example/network/v1"},
+               "canaries": {"echo_url": "https://eco.example"}, "providers": {"kimi": "kimi-k3"}}
+        seen = []
+        with mock.patch.object(ce, "collect_tickets", lambda ident, net, url, post, now: seen.append(url) or 0), \
+                mock.patch.object(peers, "beat", lambda *a, **k: {"ok": True}):
+            peers.participate(cfg, post=lambda url, body: (200, {"ok": True}), fetch=lambda url: b"{}",
+                              now=self.now, judge=lambda *a, **k: None, master="")
+        self.assertEqual(seen, ["https://eco.example"])
+
     def test_no_key_no_requests(self):
         self.assertEqual(ce.ticket_requests(self.now), [])
         self.assertEqual(ce.collect_tickets({"node": "ab" * 32, "secret": b"\x01" * 32}, "lab", URL,
