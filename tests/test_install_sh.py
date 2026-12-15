@@ -676,6 +676,9 @@ class RepoModeTests(unittest.TestCase):
 
 DNF_REPO = r"""#!/bin/sh
 echo "dnf $*" >> "$FAKE_LOG"
+for d in "$ARX_SYSROOT"/var/cache/dnf/* "$ARX_SYSROOT"/var/cache/libdnf5/*; do
+  [ -e "$d" ] && echo "cache ${d#"$ARX_SYSROOT"}" >> "$FAKE_LOG"
+done
 [ -n "${FAKE_DNF_FAIL:-}" ] && { echo "Error: Failed to download metadata for repo 'arx': repomd.xml GPG signature verification error" >&2; exit 1; }
 printf '%s' "${FAKE_NEW_VERSION:-0.1.2-1}" > "$FAKE_LOG.version"
 exit 0
@@ -772,6 +775,66 @@ class RpmRepoModeTests(unittest.TestCase):
         r = self.run_install()
         self.assertEqual(r.returncode, 1)
         self.assertIn("already configured in: /etc/yum.repos.d/asl.repo", r.stdout)
+        self.assertEqual(self.dnf(), [])
+
+    PAGES = ("[arx]\nname=Arx\nbaseurl=https://mperez90.github.io/Arx/rpm\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\n"
+             "gpgkey=https://mperez90.github.io/Arx/arx-archive-keyring.asc\n")
+
+    def caches(self, *names):
+        for n in names:
+            os.makedirs(self.p("/var/cache/" + n + "/pubring"), exist_ok=True)
+
+    def cached(self):
+        return [c[6:] for c in _lines(self.log) if c.startswith("cache ")]
+
+    def test_a_new_key_or_arx_repo_empties_dnf_s_cache_for_arx_only(self):
+        """O-N2: el llavero de repo_gpgcheck de la caché de dnf es de la llave anterior; con otra llave o otro arx.repo
+        y la caché vieja, dnf --refresh da «Bad GPG signature» y el deshacer dejaba el servidor sin repositorio. Se
+        vacía antes de llamar a dnf, solo la de Arx, y solo si algo cambió."""
+        self.caches("dnf/arx-1a2b3c", "libdnf5/arx-4d5e6f", "dnf/fedora-777")
+        r = self.run_install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.cached(), ["/var/cache/dnf/fedora-777"])
+        open(self.log, "w").close()
+        self.caches("dnf/arx-9f9f9f")
+        r = self.run_install(installed="arx")                      # nada cambió: la caché se queda
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("/var/cache/dnf/arx-9f9f9f", self.cached())
+
+    def test_the_arx_repo_from_the_site_is_switched_to_the_local_key(self):
+        """O-N2: el arx.repo que se descargaba del sitio (0.1.0-0.1.1.1: gpgkey=https://…) se cambia por el de
+        install.sh: copia para deshacer, la caché de dnf de Arx vacía y dnf --refresh."""
+        os.makedirs(self.p("/etc/yum.repos.d"))
+        with open(self.p("/etc/yum.repos.d/arx.repo"), "w") as f:
+            f.write(self.PAGES)
+        self.caches("dnf/arx-1a2b3c")
+        r = self.run_install(installed="arx")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("from the site", r.stdout)
+        with open(self.p("/etc/yum.repos.d/arx.repo")) as f:
+            repo = f.read()
+        self.assertIn("gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx\n", repo)
+        self.assertNotIn("gpgkey=http", repo)
+        self.assertEqual(self.cached(), [])
+        self.assertEqual(self.dnf(), ["dnf -y -q --refresh --setopt=arx.skip_if_unavailable=0 upgrade arx"])
+
+    def test_if_dnf_cannot_use_the_switched_repo_the_old_one_comes_back(self):
+        os.makedirs(self.p("/etc/yum.repos.d"))
+        with open(self.p("/etc/yum.repos.d/arx.repo"), "w") as f:
+            f.write(self.PAGES)
+        r = self.run_install(installed="arx", FAKE_DNF_FAIL="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        with open(self.p("/etc/yum.repos.d/arx.repo")) as f:
+            self.assertEqual(f.read(), self.PAGES)
+        self.assertFalse(os.path.exists(self.p("/etc/pki/rpm-gpg/RPM-GPG-KEY-arx")))
+
+    def test_an_arx_repo_from_the_site_edited_by_hand_is_respected(self):
+        os.makedirs(self.p("/etc/yum.repos.d"))
+        with open(self.p("/etc/yum.repos.d/arx.repo"), "w") as f:
+            f.write(self.PAGES + "exclude=arx-0.1.0*\n")
+        r = self.run_install(installed="arx")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("already configured in: /etc/yum.repos.d/arx.repo", r.stdout)
         self.assertEqual(self.dnf(), [])
 
     def test_a_repository_dnf_cannot_verify_installs_nothing_and_leaves_nothing(self):

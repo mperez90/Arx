@@ -7142,6 +7142,6 @@ ES = {
         "las llaves del repositorio de Arx son las de esta versión ({where})",
     "{path} takes Arx's key from the network: whoever controls that site could slip in another one":
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
-    "switch it to the local key file (manual, 3.2): remove it, sudo dnf clean all, and run sudo ARX_FROM=repo sh install.sh":
-        "pásalo al fichero local de la llave (manual, 3.2): bórralo, sudo dnf clean all y ejecuta sudo ARX_FROM=repo sh install.sh",
+    "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
+        "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
 }

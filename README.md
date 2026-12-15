@@ -49,6 +49,10 @@ The installer carries Arx's signing key and installs nothing it downloads until 
 on `apt` or `dnf` verify every update from Arx's [signed repository](docs/manual.md#32-signed-repository). Key
 fingerprint: <!-- arx-key -->`BE32 13E2 D5C9 AF81 6C30  283C D944 3626 F449 916A`<!-- /arx-key -->
 
+If you update from 0.1.1.1 with dnf and added Arx's repository by hand (`/etc/yum.repos.d/arx.repo` from the site),
+run the installer once: dnf alone may not move to the new key (on Fedora it skips the repository without a word), and
+the installer switches that file to the local key file ([manual, 3.2](docs/manual.md#32-signed-repository)).
+
 When you trust what it reports, let it act on anomalies too: `sudo arx service install --enforce`. To try it with
 nothing automatic at all, set `"observe_only": true` in its configuration. On other distros, download `arx.pyz` from
 [Releases](https://github.com/mperez90/Arx/releases) and run it with Python 3.10 or newer.

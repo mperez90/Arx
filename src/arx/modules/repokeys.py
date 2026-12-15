@@ -188,7 +188,7 @@ def status(run=subprocess.run, apt_keyring: str = APT_KEYRING, apt_pkg: str = AP
         seen.append("dnf")
         problems.append(tr("{path} takes Arx's key from the network: whoever controls that site could slip in "
                            "another one", path=dnf_repofile))
-        fixes.append(tr("switch it to the local key file (manual, 3.2): remove it, sudo dnf clean all, and run "
+        fixes.append(tr("run install.sh again: it switches it to the local key file (manual, 3.2): "
                         "sudo ARX_FROM=repo sh install.sh"))
     if os.path.isfile(apt_keyring):
         seen.append("apt")

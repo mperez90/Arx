@@ -229,13 +229,15 @@ the ones on the site).
 **An `arx.repo` from before 0.1.2** (the one from the site, which takes the key from the site: `gpgkey=https://…`)
 keeps trusting whatever key the site serves, and does not move to the new key reliably: in our tests dnf skipped
 Arx's repository without a word on Fedora and Amazon Linux, and rewriting the file during an update left dnf without
-the repository on EL9 and EL10. Switch it once, by hand; the installer then writes the `arx.repo` above with the local
-key file (`arx doctor` warns while the old one is there):
+the repository on EL9 and EL10. Run the installer once: it recognises that file, replaces it with the `arx.repo` above
+(local key file), empties dnf's cache for Arx's repository, and puts the old file back if dnf cannot use the new one
+(`arx doctor` warns while the old one is there):
 
 ```bash
-sudo rm /etc/yum.repos.d/arx.repo && sudo dnf clean all
 curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh && sudo ARX_FROM=repo sh install.sh
 ```
+
+If you edited that file, the installer leaves it alone and says so: remove it and run the installer again.
 
 ### 3.3 With the package
 

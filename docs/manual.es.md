@@ -233,13 +233,15 @@ no son los de tu versión. `apt purge arx` y `dnf remove arx` quitan estos fiche
 **Un `arx.repo` de antes de 0.1.2** (el del sitio, que toma la llave del sitio: `gpgkey=https://…`)
 sigue fiándose de la llave que sirva el sitio, y no pasa a la llave nueva de forma fiable: en nuestras pruebas dnf se
 saltó el repositorio de Arx sin decir nada en Fedora y Amazon Linux, y reescribir el fichero durante una actualización
-dejó dnf sin el repositorio en EL9 y EL10. Cámbialo una vez, a mano; el instalador escribe entonces el `arx.repo` de
-arriba con el fichero local de la llave (`arx doctor` avisa mientras siga el antiguo):
+dejó dnf sin el repositorio en EL9 y EL10. Ejecuta el instalador una vez: reconoce ese fichero, lo cambia por el
+`arx.repo` de arriba (fichero local de la llave), vacía la caché de dnf del repositorio de Arx y deja el fichero de
+antes si dnf no puede usar el nuevo (`arx doctor` avisa mientras siga el antiguo):
 
 ```bash
-sudo rm /etc/yum.repos.d/arx.repo && sudo dnf clean all
 curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh && sudo ARX_FROM=repo sh install.sh
 ```
+
+Si retocaste ese fichero, el instalador no lo toca y lo dice: bórralo y vuelve a ejecutar el instalador.
 
 ### 3.3 Con el paquete
 

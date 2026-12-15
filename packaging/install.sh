@@ -212,7 +212,24 @@ foreign_sources() {
     if [ "$f" = "$R$SOURCES" ] || [ "$f" = "$R$REPOFILE" ]; then
       head -n 1 "$f" | grep -q "^$MARK" && continue
     fi
+    [ "$f" = "$R$REPOFILE" ] && pages_repo && continue
     echo "${f#"$R"}"
+  done
+}
+# El arx.repo que se descargaba del sitio en 0.1.0-0.1.1.1, tal cual: sin la marca y con la llave tomada del sitio
+# (gpgkey=https://…). install.sh lo cambia por el suyo (O-N2): put guarda la copia para deshacer, setup_dnf vacía la
+# caché de dnf de Arx y, si dnf no puede usar el nuevo, fail_repo deja el de antes. Uno retocado a mano no se toca.
+pages_repo() {
+  [ "$KIND" = rpm ] && [ -f "$R$REPOFILE" ] || return 1
+  want=$(printf '[arx]\nname=Arx\nbaseurl=%s/rpm\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=%s/arx-archive-keyring.asc' "$REPO" "$REPO")
+  have=$(sed 's/[[:space:]]*$//' "$R$REPOFILE" | grep -v '^$') || have=""
+  [ "$have" = "$want" ]
+}
+# La caché de dnf del repositorio de Arx, con el llavero de repo_gpgcheck de la llave de antes: con otra llave u otro
+# arx.repo y esa caché, dnf --refresh da «Bad GPG signature» (O-N2). Se rehace sola en la siguiente llamada.
+clear_dnf_cache() {
+  for d in "$R"/var/cache/dnf/arx-* "$R"/var/cache/libdnf5/arx-*; do
+    if [ -d "$d" ] && [ ! -L "$d" ]; then rm -rf "$d"; fi
   done
 }
 repo_configured() {
@@ -346,8 +363,13 @@ includepkgs=arx
 metadata_expire=6h
 skip_if_unavailable=1
 EOF
+  if pages_repo; then
+    echo "  $REPOFILE comes from the site and takes Arx's key from it: switching it to the local key file (it is put back if dnf cannot use it)."
+  fi
+  before=$WROTE
   put "$TMP/RPM-GPG-KEY-arx" "$RPMKEY"
   put "$TMP/arx.repo" "$REPOFILE"
+  if [ "$WROTE" != "$before" ]; then clear_dnf_cache; fi
 }
 
 main() {

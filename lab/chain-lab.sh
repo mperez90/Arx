@@ -308,23 +308,26 @@ else
       [ -e /etc/yum.repos.d/arx.repo ] && rc=22
       echo RESULT=\$rc"
   done
-  # El arx.repo de Pages de antes (gpgkey remoto): la actualización avisa y no lo toca (S-H6: migrarlo solo dejaba dnf
-  # sin repositorio en EL9/EL10; el arreglo es a mano, manual 3.2).
-  run "un arx.repo antiguo (gpgkey remoto): la actualización avisa y no lo toca; el arreglo del manual funciona" 0 "$GET
-    printf '[arx]\nname=Arx\nbaseurl=%s/old/rpm\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=%s/old/arx-archive-keyring.asc\n' \$BASE \$BASE > /etc/yum.repos.d/arx.repo
+  # El arx.repo del sitio de 0.1.0-0.1.1.1 (gpgkey remoto), con la caché de dnf de la llave de antes. El %post avisa y
+  # no lo toca (S-H6: migrarlo dentro de la transacción dejaba dnf sin repositorio en EL9/EL10); el sitio cambia de
+  # llave y install.sh lo cambia fuera de la transacción: copia, caché de Arx vacía, --refresh (O-N2, manual 3.2).
+  serve old
+  C=$(start rpm-pages)
+  cx "$C" "un arx.repo del sitio antiguo (gpgkey remoto) en 9.0.0; el %post avisa y no lo toca" 0 "$GET
+    printf '[arx]\nname=Arx\nbaseurl=%s/cur/rpm\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=%s/cur/arx-archive-keyring.asc\n' \$BASE \$BASE > /etc/yum.repos.d/arx.repo
     cp /etc/yum.repos.d/arx.repo /before.repo
-    rc=0; dnf -y -q install arx >/dev/null 2>&1 || rc=90
-    # la versión nueva llega por otro camino (rpm 6 no instala un paquete de una llave que no conoce: se importa antes)
-    curl -fsS \$BASE/good/rpm/arx.noarch.rpm -o /tmp/new.rpm && curl -fsS \$BASE/good/RPM-GPG-KEY-arx -o /tmp/k.asc
-    rpm --import /tmp/k.asc || rc=97
-    dnf -y install /tmp/new.rpm > /u 2>&1 || { cat /u; rc=91; }
+    rc=0; dnf -y --setopt=retries=10 install arx > /u 2>&1 || { cat /u; rc=90; }
+    rpm -q arx | grep -q 9.0.0 || rc=91
     grep -q \"takes Arx's key from the network\" /u || { cat /u; rc=92; }
-    cmp -s /etc/yum.repos.d/arx.repo /before.repo 2>/dev/null || [ \"\$(cat /etc/yum.repos.d/arx.repo)\" = \"\$(cat /before.repo)\" ] || rc=93
-    # el arreglo de 3.2: fuera el arx.repo antiguo, dnf clean all e install.sh
-    rm /etc/yum.repos.d/arx.repo && dnf -q clean all >/dev/null 2>&1
-    ARX_FROM=repo ARX_REPO_URL=\$BASE/good ARX_REPO_INSECURE_URL=1 sh /i.sh > /out 2>&1 || { cat /out; rc=94; }
-    grep -q '^gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx' /etc/yum.repos.d/arx.repo || rc=95
-    dnf -y -q --refresh makecache --repo arx > /u 2>&1 || { cat /u; rc=96; }
+    [ \"\$(cat /etc/yum.repos.d/arx.repo)\" = \"\$(cat /before.repo)\" ] || rc=93
+    echo RESULT=\$rc"
+  serve good
+  cx "$C" "… el sitio cambia de llave: install.sh cambia el arx.repo a la llave local, vacía la caché y actualiza a 9.0.1" 0 "
+    rc=0; ARX_FROM=repo ARX_REPO_URL=\$BASE/cur ARX_REPO_INSECURE_URL=1 sh /i.sh > /out 2>&1 || { cat /out; rc=94; }
+    grep -q 'comes from the site' /out || { cat /out; rc=95; }
+    rpm -q arx | grep -q 9.0.1 || rc=96
+    grep -q '^gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx' /etc/yum.repos.d/arx.repo || rc=97
+    dnf -y -q --setopt=retries=10 --refresh makecache --repo arx > /u 2>&1 || { cat /u; rc=98; }
     echo RESULT=\$rc"
   # Lo que importa desde 0.1.2: un cliente de install.sh (llave local) pasa por una revocación.
   serve good
