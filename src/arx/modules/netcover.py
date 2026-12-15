@@ -203,9 +203,14 @@ def install() -> dict:
     got["dns"] = ok
     if ok:
         _quiet(lambda: _dns_quiet_sync(force=True), None)
-    ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=cg))
+    kube = beacon.kube_root() if cg else None
+    ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=cg, kube=kube))
+    if not ok and kube:   # la regla del nivel 3 de los pods, si no carga, no tumba lo demás
+        kube = None
+        ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=cg))
     if not ok and cg:
         ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=False))
+    beacon._state["kube"] = bool(ok and kube)
     got["beacon"] = ok
     got["cgroup"] = cg
     _state["cgroup"] = cg
@@ -315,13 +320,21 @@ def image_of(what) -> str | None:
         name = containers.image_name(what)
         if name:
             return name
+        pod = containers.pod_of(str(what.get("cgroup") or ""))
+        if pod and not pod.startswith(("qos:", "pod-")):
+            return f"pod:{pod}"
         if what.get("runtime") == "docker":
             img = containers._docker_image_id(str(what.get("id") or ""))
             s = containers._summary(str(what.get("id") or ""))
             return containers.repository((s or {}).get("image") or "") or img
         return None
     s = containers.by_ip(str(what or ""))
-    return (containers.repository(s.get("image") or "") or None) if s else None
+    if not s:
+        return None
+    pod = s.get("pod")
+    if pod and not str(pod).startswith(("qos:", "pod-")):
+        return f"pod:{pod}"   # ronda 3 (O13): el pod antes que la imagen (estable entre reinicios y por carga)
+    return containers.repository(s.get("image") or "") or (str(s.get("key") or "") or None)
 
 
 _fresh_seen: dict[str, str] = {}

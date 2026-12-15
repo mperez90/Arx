@@ -1278,13 +1278,73 @@ def _container_scan_now(proc_root: str) -> list[dict]:
     # S10: tras `setns` al host, escribir el propio pid en el cgroup.procs de una unidad del host antes del exec dejaba
     # el proceso fuera de todo contenedor. Su padre sigue dentro: un proceso fuera de los contenedores cuyo padre está
     # en uno ha salido de él (nada legítimo lo hace: `docker exec` entra, no sale)
-    _moved[:] = [{"pid": pid, "exe": exe, "box": pid_box[parent]["box"], "image": pid_box[parent]["image"],
-                  "start": start, "parent": parent}
-                 for pid, parent, start, exe in outside if parent in pid_box][:64]
+    moved = [{"pid": pid, "exe": exe, "box": pid_box[parent]["box"], "image": pid_box[parent]["image"],
+              "start": start, "parent": parent}
+             for pid, parent, start, exe in outside if parent in pid_box]
+    # ronda 3 (S10): con un doble fork o setsid el padre pasa a ser el shim o systemd y lo de arriba no lo ve. Un proceso
+    # fuera de todo cgroup de contenedor que comparte un espacio de nombres PROPIO de un contenedor (no el del host:
+    # montajes, pids, red, uts, ipc o cgroup) es de ese contenedor y ha salido de él. Con todos los del host (un
+    # contenedor privilegiado con pid, red, ipc y uts del host que además entró en los montajes del host), no se ve.
+    seen = {m["pid"] for m in moved}
+    owners = _container_namespaces(proc_root, pid_box)
+    for pid, parent, start, exe in outside:
+        if pid in seen or not owners or not _adopted_parent(proc_root, parent):
+            continue   # un administrador que entra con nsenter desde su sesión, o un plugin CNI: su padre es del host
+        key = (pid, start, exe)
+        if key not in _ns_seen:
+            _ns_seen[key] = next((owners[ns] for ns in _namespaces(proc_root, pid) if ns in owners), None)
+        hit = _ns_seen.get(key)
+        if hit:
+            moved.append({"pid": pid, "exe": exe, "box": hit["box"], "image": hit["image"], "start": start,
+                          "parent": parent, "by": "namespace"})
+    for key in set(_ns_seen) - alive:
+        _ns_seen.pop(key, None)
+    _moved[:] = moved[:64]
     return out
 
 
 _moved: list[dict] = []
+_ns_seen: dict = {}
+_NS_KINDS = ("mnt", "pid", "net", "uts", "ipc", "cgroup")
+
+
+_SUBREAPERS = re.compile(r"^(?:containerd-shim[\w-]*|conmon|runc|crun|youki|docker-containerd-shim|tini|catatonit)$")
+
+
+def _adopted_parent(proc_root: str, parent) -> bool:
+    """¿Su padre es quien adopta a los huérfanos (systemd, o el shim del runtime, que es subreaper)? Lo que sale de un
+    contenedor con doble fork o setsid acaba ahí; lo que entra desde el host tiene por padre una sesión o un servicio."""
+    if parent in (None, 0, 1):
+        return parent == 1
+    try:
+        return bool(_SUBREAPERS.match(os.path.basename(os.readlink(f"{proc_root}/{parent}/exe"))))
+    except OSError:
+        return False
+
+
+def _namespaces(proc_root: str, pid) -> list[str]:
+    out = []
+    for kind in _NS_KINDS:
+        try:
+            out.append(os.readlink(f"{proc_root}/{pid}/ns/{kind}"))
+        except OSError:
+            continue
+    return out
+
+
+def _container_namespaces(proc_root: str, pid_box: dict) -> dict:
+    """{espacio de nombres: contenedor} de los espacios propios de cada contenedor (los que no son del host)."""
+    host = set(_namespaces(proc_root, 1))
+    out, done = {}, set()
+    for pid, info in pid_box.items():
+        cid = str(info["box"].get("id"))
+        if cid in done:
+            continue
+        done.add(cid)
+        for ns in _namespaces(proc_root, pid):
+            if ns not in host:
+                out.setdefault(ns, info)
+    return out
 
 
 def moved_out_of_containers(proc_root: str = "/proc") -> list[dict]:

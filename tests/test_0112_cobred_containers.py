@@ -53,6 +53,7 @@ class FakeProc:
 
 
 CTR_NS = {"mnt": "4026532500", "pid": "4026532501", "net": "4026532502", "ipc": "4026532503"}
+HOST_NS = {"mnt": "4026531840", "pid": "4026531836", "net": "4026531992", "ipc": "4026531839"}
 CTR_MOUNTS = "500 400 0:50 / / rw - overlay overlay rw,lowerdir=/x,upperdir=/y\n" \
              "501 500 0:51 / /proc rw - proc proc rw\n502 500 0:52 / /sys ro - sysfs sysfs ro\n"
 
@@ -142,7 +143,7 @@ class Escape(Base):
     def test_the_exec_thread_notes_breakout_tools_inside_a_container(self):
         self.fp.pid(220, ns=CTR_NS, cgroup=CG, exe="/usr/bin/nsenter", cmdline=b"nsenter\0-t\0" b"1\0-m\0sh\0")
         self.fp.pid(221, ns=CTR_NS, cgroup=CG, exe="/usr/sbin/nginx")
-        self.fp.pid(222, ns=CTR_NS, cgroup="0::/user.slice/user-1000.slice/session-3.scope\n", exe="/usr/bin/nsenter")
+        self.fp.pid(222, ns=HOST_NS, cgroup="0::/user.slice/user-1000.slice/session-3.scope\n", exe="/usr/bin/nsenter")
         ev = ctrescape.on_exec(220, self.proc)
         self.assertEqual((ev["tool"], ev["escaped"], ev["argv"][:2]), (True, None, ["nsenter", "-t"]))
         self.assertIsNone(ctrescape.on_exec(221, self.proc))
@@ -341,6 +342,28 @@ class Review(Base):
         sensors._container_scan_now(self.proc)
         self.assertEqual([(m["pid"], m["parent"], m["box"]["id"]) for m in sensors._moved], [(331, 330, CID)])
 
+    def test_after_a_double_fork_its_own_namespaces_still_say_which_container_it_left(self):
+        """Ronda 3 (S10): con doble fork o setsid el padre es el shim o systemd; los espacios de nombres propios del
+        contenedor (aquí el de pids y el de red) siguen diciendo de cuál salió."""
+        from arx.modules import sensors
+        self.fp.pid(360, ns=CTR_NS, cgroup=CG, exe="/usr/sbin/nginx")
+        self.fp.pid(361, ns=dict(CTR_NS, mnt=HOST_NS["mnt"]), cgroup="0::/system.slice/cron.service\n",
+                    exe="/bin/bash")
+        self.fp.pid(362, ns=HOST_NS, cgroup="0::/system.slice/ssh.service\n", exe="/usr/sbin/sshd")
+        # un administrador que entra en la red del contenedor desde su sesión (nsenter -t … -n tcpdump): no ha salido
+        self.fp.pid(363, ns=dict(HOST_NS, net=CTR_NS["net"]), cgroup="0::/user.slice/user-0.slice/session-1.scope\n",
+                    exe="/usr/bin/tcpdump")
+        for n, parent in ((360, 1), (361, 1), (362, 1), (363, 362)):
+            with open(os.path.join(self.proc, str(n), "stat"), "w") as f:
+                f.write(f"{n} (x) S {parent} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {n * 10} 0\n")
+        real = containers.verify
+        containers.verify = lambda pid, box, proc_root=None: box
+        self.addCleanup(setattr, containers, "verify", real)
+        sensors._drift_seen.clear()
+        sensors._ns_seen.clear()
+        sensors._container_scan_now(self.proc)
+        self.assertEqual([(m["pid"], m.get("by"), m["box"]["id"]) for m in sensors._moved], [(361, "namespace", CID)])
+
     def test_release_agent_of_a_cgroup_v1_mounted_in_a_privileged_container(self):
         root = os.path.join(self.tmp, "ctr340")
         os.makedirs(os.path.join(root, "tmp", "cg"))
@@ -378,6 +401,45 @@ class Review(Base):
                          ([], ["kernel.hotplug="], []))
         found, adopt, _ = tamper.sysctl_check(["kernel.hotplug="], ["kernel.hotplug=/tmp/pwn"])
         self.assertEqual(([f["sev"] for f in found], adopt), (["crit"], []))
+
+
+class Round3(unittest.TestCase):
+    """Ronda 3 (O-N3, O13)."""
+
+    def test_fallback_keys_are_not_repositories(self):
+        self.assertEqual(containers.repository("lower:0123456789ab"), "")
+        self.assertEqual(containers.repository("sha256:" + "a" * 12), "")
+        self.assertEqual(containers.repository("traefik:v3.1"), "traefik")
+
+    def test_a_pod_ip_prefers_the_pod_over_the_image(self):
+        from arx.modules import imds, netcover
+        box = {"runtime": "kubepods", "id": "c" * 64, "cgroup": "kubepods/besteffort/pod1234abcd-12ab-34cd-56ef-"
+                                                                "1234567890ab/" + "c" * 64}
+        real_addr, real_name, real_pod = containers.addresses, containers.image_name, containers.pod_of
+        containers.addresses = lambda pid: ["10.244.1.8"]
+        containers.image_name = lambda b: None
+        containers.pod_of = lambda cg, logs=None: "web/shop"
+        self.addCleanup(setattr, containers, "addresses", real_addr)
+        self.addCleanup(setattr, containers, "image_name", real_name)
+        self.addCleanup(setattr, containers, "pod_of", real_pod)
+        containers._cri_by_ip("10.244.1.8", procs=[{"pid": 5, "box": box, "image": "lower:0123456789ab"}])
+        self.assertEqual(netcover.image_of("10.244.1.8"), "pod:web/shop")
+        who, _label = imds.principal({"uid": None, "via": "container", "src": "10.244.1.8"}, None,
+                                     image_of=netcover.image_of)
+        self.assertEqual(who, "pod:web/shop")
+        containers.pod_of = lambda cg, logs=None: None
+        containers._cri_by_ip("10.244.1.8", procs=[{"pid": 5, "box": box, "image": "lower:0123456789ab"}])
+        self.assertEqual(netcover.image_of("10.244.1.8"), "lower:0123456789ab")   # nunca «image:lower»
+
+    def test_beacons_of_host_network_pods_use_the_level_3_cgroup(self):
+        from arx.modules import beacon
+        text = beacon.rules_text("", cgroup_key=True, kube="kubepods.slice")
+        self.assertIn('socket cgroupv2 level 1 "kubepods.slice" update @beaconk4 { meta skuid . socket cgroupv2 '
+                      'level 3 . ip daddr . tcp dport counter }', text)
+        self.assertNotIn("beaconk4", beacon.rules_text("", cgroup_key=True))
+        import struct as _s
+        key = _s.pack("=I", 0) + _s.pack("=Q", 99) + bytes([45, 9, 148, 99]) + _s.pack("!H", 443) + b"\0\0"
+        self.assertEqual(beacon.decode("beaconk4", key), ("out", 0, 99, "45.9.148.99", 443))
 
 
 class Kubernetes(unittest.TestCase):

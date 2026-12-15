@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import os
 import socket
 import struct
 import threading
@@ -52,6 +53,7 @@ SETS_OUT = ("beacon4", "beacon6")
 SETS_FWD = ("beaconf4", "beaconf6")
 SETS_WATCH = ("beaconw4", "beaconw6")
 SETS_BYTES = ("beaconb4", "beaconb6")
+SETS_KUBE = ("beaconk4", "beaconk6")   # ronda 3 (O13): los pods con hostNetwork, con el nivel 3 del cgroup (su pod)
 SET_TIMEOUT = "20m"
 SET_SIZE = 16384
 SKIP_PORTS = frozenset({53, 67, 68, 123, 137, 138, 853, 1900, 5353, 5355})
@@ -111,6 +113,10 @@ def _decode(set_name: str, key: bytes) -> tuple | None:
     """La clave de un elemento como («out», uid, cgroup|None, destino, puerto) o («fwd», origen, destino, puerto)."""
     v6 = set_name.endswith("6")
     a = 16 if v6 else 4
+    if set_name in SETS_KUBE:
+        f = nftnl._fields(key, (4, 8, a, 2))
+        return ("out", struct.unpack("=I", f[0])[0], struct.unpack("=Q", f[1])[0], _addr(f[2]),
+                struct.unpack("!H", f[3])[0]) if f else None
     if set_name in SETS_FWD:
         f = nftnl._fields(key, (a, a, 2))
         return ("fwd", _addr(f[0]), _addr(f[1]), struct.unpack("!H", f[2])[0]) if f else None
@@ -441,6 +447,8 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         else:
             who = principal(key, cgroup_path, image_of)
         names[key] = who
+        if who[0].startswith("pod:qos:") and _state.get("kube"):
+            continue   # ronda 3 (O13): con el nivel 3, el pod; el nivel 2 de su clase sería un duplicado sin dueño
         if not who[0].startswith("unit:"):   # S11: una unidad no cuenta para «lo comparten varios» (se descarta antes)
             by_dest.setdefault((key[-2], key[-1]), set()).add(_account(key, who[0], who[2]))
     own = _own_destinations()
@@ -448,7 +456,8 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
     for key, s in snapshot.items():
         who, label, user = names[key]
         dst, port = key[-2], key[-1]
-        if who.startswith("unit:") or dst in own or len(by_dest.get((dst, port), ())) >= SHARED_PRINCIPALS:
+        if who.startswith("unit:") or dst in own or len(by_dest.get((dst, port), ())) >= SHARED_PRINCIPALS or \
+                (who.startswith("pod:qos:") and _state.get("kube")):
             continue
         r = results[key]
         if not r["timing"]:
@@ -576,7 +585,15 @@ def seen_here(ip: str, port: int, period: int, tolerance: float = 0.25, known=No
 
 
 # ── las reglas ───────────────────────────────────────────────────────────────
-def rules_text(present: str, cgroup_key: bool = True) -> str:
+def kube_root(root: str = "/sys/fs/cgroup") -> str | None:
+    """El cgroup de los pods de Kubernetes en este nodo (driver systemd o cgroupfs), o None."""
+    for name in ("kubepods.slice", "kubepods"):
+        if os.path.isdir(os.path.join(root, name)):
+            return name
+    return None
+
+
+def rules_text(present: str, cgroup_key: bool = True, kube: str | None = None) -> str:
     """Los sets y reglas que faltan (idempotente; `present` con handles). `cgroup_key`: la clave lleva el cgroup del
     socket (Linux 5.13+). Revisión 0.1.2 (O10, S11): solo destinos de Internet (lo local, y en FORWARD el DNAT entrante a
     un contenedor publicado, llenaba el set y dejaba de verse la salida), y también UDP (QUIC) menos DNS, NTP y los
@@ -609,6 +626,15 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
                              f"update @{out_set} {{ meta skuid{cg} . {fam} daddr . {proto} dport counter }}")
                 lines.append(f"add rule inet arx forward ct state new meta l4proto {proto} {fam} daddr != @{ng} "
                              f"{extra}update @{fwd_set} {{ {fam} saddr . {fam} daddr . {proto} dport counter }}")
+        k_set = SETS_KUBE[fam == "ip6"]
+        if kube and cgroup_key and f"set {k_set} " not in present:
+            lines.append(f"add set inet arx {k_set} {{ typeof meta skuid . socket cgroupv2 level 3 . {fam} daddr . "
+                         f"tcp dport; flags dynamic, timeout; timeout {SET_TIMEOUT}; size {SET_SIZE}; }}")
+        if kube and cgroup_key and f"@{k_set} " not in present:
+            # el nivel 2 de un pod Burstable o BestEffort es su clase (todos iguales); el 3, el pod
+            lines.append(f"add rule inet arx output ct state new meta l4proto tcp {fam} daddr != @{ng} "
+                         f"socket cgroupv2 level 1 \"{kube}\" "
+                         f"update @{k_set} {{ meta skuid . socket cgroupv2 level 3 . {fam} daddr . tcp dport counter }}")
         if f"set {w_set} " not in present:
             lines.append(f"add set inet arx {w_set} {{ typeof meta skuid . {fam} daddr . tcp dport; "
                          f"flags timeout; timeout 2h; size {WATCH_MAX * 4}; }}")
@@ -626,7 +652,7 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
 def read_kernel(now: float | None = None) -> bool:
     """Una lectura de los sets (por netlink). False si no se pudo."""
     got_any, found = False, []
-    for name in (*SETS_OUT, *SETS_FWD):
+    for name in (*SETS_OUT, *SETS_FWD, *SETS_KUBE):
         elems = nftnl.set_elements(name)
         if elems is None or elems is nftnl.ABSENT:
             continue

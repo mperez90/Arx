@@ -425,7 +425,7 @@ def _cri_by_ip(ip: str, procs=None, now: float | None = None) -> dict | None:
                 continue
             seen.add(cid)
             for a in addresses(int(d["pid"])):
-                found[a] = {"id": cid[:12], "image": image_name(box) or d.get("image") or "",
+                found[a] = {"id": cid[:12], "image": image_name(box) or "", "key": d.get("image") or "",
                             "pod": pod_of(str(box.get("cgroup") or "")), "ips": [a]}
             if len(seen) >= CONTAINERS_MAX:
                 break
@@ -483,9 +483,17 @@ PODS_LOG = "/var/log/pods"
 _repo_cache: dict[str, str | None] = {}
 
 
+_FALLBACK = re.compile(r"^(?:sha256|lower|docker|podman|containerd|crio|nerdctl|kubepods):[0-9a-f]{6,64}$")
+
+
 def repository(name: str) -> str:
-    """`registry:5000/org/app:1.2@sha256:…` → `registry:5000/org/app`; `docker.io/library/nginx:1` → `nginx`."""
-    n = str(name or "").strip().split("@", 1)[0]
+    """`registry:5000/org/app:1.2@sha256:…` → `registry:5000/org/app`; `docker.io/library/nginx:1` → `nginx`. Ronda 3
+    (O-N3): una clave de reserva (`lower:<hash>`, `sha256:<id>`) no es un repositorio: «» (antes daba «lower» y todos
+    los pods sin anotación compartían el principal `image:lower`)."""
+    n = str(name or "").strip()
+    if _FALLBACK.match(n):
+        return ""
+    n = n.split("@", 1)[0]
     if n.rfind(":") > n.rfind("/"):
         n = n[:n.rfind(":")]
     for prefix in ("docker.io/library/", "index.docker.io/library/", "docker.io/", "index.docker.io/"):

@@ -219,6 +219,8 @@ def principal(ev: dict, cgroup: str | None = None, image_of=None) -> tuple[str, 
         user = None
     if ev.get("via") == "container":
         img = image_of(ev.get("src")) if image_of else None
+        if img and img.startswith("pod:"):
+            return img, f"Kubernetes pod {img[4:]}"
         return (f"image:{img}", f"container image {img}") if img else \
             (f"container:{ev.get('src')}", f"container at {ev.get('src')}")
     cg = str(cgroup or "")
@@ -227,6 +229,8 @@ def principal(ev: dict, cgroup: str | None = None, image_of=None) -> tuple[str, 
         box = containers.identify(cg)
         if box:
             img = image_of(box) if image_of else None
+            if img and img.startswith("pod:"):
+                return img, f"Kubernetes pod {img[4:]}"
             return (f"image:{img}", f"container image {img}") if img else \
                 (f"container:{box['runtime']}", f"container {box['runtime']} {box['id'][:12]}")
         pod = containers.pod_of(cg)   # revisión O13: un pod con hostNetwork no es «uid:root»
