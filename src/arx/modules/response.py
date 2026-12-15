@@ -1575,7 +1575,11 @@ def _freeze_again(block: dict) -> bool:
 
 def _held_alive(block: dict) -> list[tuple[int, bool]]:
     """(pid, ¿sigue retenido?) de los procesos de esta suspensión que siguen vivos (los mismos: por su nacimiento).
-    Retenido: parado por SIGSTOP o en su cgroup de Arx congelado (03-H10)."""
+    Retenido: parado por SIGSTOP o en su cgroup de Arx congelado (03-H10).
+
+    Verificación final (N2): un zombi sin hilos vivos ya terminó. Antes contaba como vivo y no retenido: tras
+    «terminar» (o el OOM) con un padre que no lo recoge, cada barrido avisaba de que «alguien lo reanudó», abría una
+    celda nueva para nada y la suya, vacía, nunca se quitaba (hold_ended no llegaba)."""
     from arx.modules import execwatch
     revert = block.get("revert") or {}
     births = revert.get("births") or {}
@@ -1584,7 +1588,7 @@ def _held_alive(block: dict) -> list[tuple[int, bool]]:
         if not isinstance(pid, int) or pid <= 1:
             continue
         st = execwatch._stat(pid)
-        if not st or (str(pid) in births and st[1] != births[str(pid)]):
+        if not st or (str(pid) in births and st[1] != births[str(pid)]) or not _live_tasks(pid):
             continue
         out.append((pid, _pid_held(pid, revert)))
     return out
