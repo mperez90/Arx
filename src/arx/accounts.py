@@ -1189,7 +1189,7 @@ def gate_fix() -> str:
     `apt remove` sin purge), instalar el servicio; parado, arrancarlo."""
     load, active = _gate_unit_state()
     if load == "not-found":
-        return "sudo arx service install"
+        return "sudo arx service install  (arx-gate.service is not installed)"
     if active in ("active", "activating", "reloading"):
         return "sudo systemctl restart arx-gate"
     return "sudo systemctl start arx-gate"

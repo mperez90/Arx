@@ -197,11 +197,20 @@ class N2_TheGuardianMovedOutOfItsCgroup(_Base):
         self.assertEqual([e["pid"] for e in ev], [500])
         self.assertTrue(any(x["sev"] == "crit" for x in selfprotect.findings(ev)))
 
+    def test_another_units_process_is_not_checked(self):
+        """CI: el runner de GitHub es un servicio de systemd y sus procesos heredan INVOCATION_ID. Solo es el
+        guardián quien tiene el InvocationID de arx.service."""
+        selfprotect._identity_seen.clear()
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"InvocationID": "otra"}), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/runner.service"):
+            self.assertEqual(selfprotect.self_identity_findings({"INVOCATION_ID": "abc"}), [])
+
     def test_the_guardian_checks_itself_every_sweep(self):
         env = {"INVOCATION_ID": "abc"}
         selfprotect._identity_seen.clear()
         self.f.main["arx.service"] = 900
         with mock.patch.object(os, "getpid", lambda: 500), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"InvocationID": "abc"}), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/user.slice/x"):
             out = selfprotect.self_identity_findings(env)
             self.assertEqual(len(out), 2)

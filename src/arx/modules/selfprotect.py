@@ -479,7 +479,10 @@ def self_identity_findings(env=None) -> list[dict]:
     """En cada barrido del guardián que corre como servicio (N1, N2): ¿systemd dice que el proceso principal de
     arx.service es él? ¿sigue en su cgroup? Si no, crítico (una vez por valor)."""
     env = os.environ if env is None else env
-    if not env.get("INVOCATION_ID"):
+    inv = env.get("INVOCATION_ID")
+    # solo el guardián de arx.service: cualquier proceso lanzado desde otra unidad hereda su INVOCATION_ID (el runner
+    # de CI, un `arx guard` desde un timer), y movido o con el MainPID falsificado el InvocationID de la unidad no cambia
+    if not inv or _systemd_show("arx.service", ("InvocationID",)).get("InvocationID") != inv:
         return []
     me = os.getpid()
     out: list[dict] = []
