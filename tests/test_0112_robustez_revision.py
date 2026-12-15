@@ -715,6 +715,8 @@ SOFT_CALLS = {
     "notify.py:defer_findings", "notify.py:_record_results", "notify.py:take_deferred",
     "telemetry.py:due", "telemetry.py:send", "export/prom.py:deliver", "export/runner.py:update_state",
     "modules/baseline.py:_maturation_hwm", "modules/baseline.py:auto_start",
+    # 0.1.2 · límites (L4-3): la medida de una regla de vacuna sobre el host es una caché (se vuelve a medir si falta)
+    "modules/vaccines.py:_note_bench",
 }
 
 
