@@ -85,7 +85,12 @@ check "la cuenta queda bloqueada" bash -c "docker exec $VIC arx status | grep -q
 check "nada de bob sigue vivo" bash -c "! docker exec $VIC pgrep -u bob >/dev/null"
 # journald puede escribir la línea un instante después de que la cuenta ya esté bloqueada
 journal_story() { docker exec "$VIC" journalctl -u arx --no-pager -q | grep -qE 'intrusion on account bob|intrusión en la cuenta bob'; }
-check "el dueño lo lee en el journal, con la historia" wait_for 15 journal_story
+if wait_for 15 journal_story; then pass "el dueño lo lee en el journal, con la historia"; else
+  fail "el dueño lo lee en el journal, con la historia"
+  # sin contexto no se puede diagnosticar: lo último del servicio y del registro de incidentes
+  v journalctl -u arx --no-pager -q -n 25 2>&1 | cut -c1-300 | sed 's/^/  · journal: /'
+  v sh -c 'grep -E "intrusion|bob" /var/lib/arx/incidents.jsonl | tail -4 | cut -c1-400' 2>&1 | sed 's/^/  · incidente: /'
+fi
 word unlock bob | sed 's/^/  /'
 slate
 
@@ -230,6 +235,39 @@ ARX_VER=$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' src/arx/__init__.py)   # la
 check "Arx sigue en su versión ($ARX_VER)" bash -c "docker exec $VIC dpkg -l arx | grep -q '^ii .*${ARX_VER}'"
 check "el intento queda en el registro" v bash -c "grep -q 'without a permit' /var/lib/arx/incidents.jsonl"
 
+step "zona de retención con el systemd de Ubuntu 22.04: el guardián puede morir, y desinstalar no se cuelga"
+# 0.1.2: lo retenido vive en celdas congeladas de arxhold.service, que arranca systemd con SuccessExitStatus (verificación
+# final, N1: un kill -9 al guardián no puede parar la zona y llevarse lo retenido). Y un retenido sin bloqueo (un estado
+# perdido; aquí, como deja slate) seguía congelado al desinstalar: el SIGTERM de systemctl stop no le llega, systemd 249
+# esperaba 90 s y el TimeoutExpired tumbaba `arx service uninstall` (CI de release/0.1.2, 15-dic)
+v systemd-run --quiet --unit=lab-held sleep 900
+LH=$(v systemctl show -p MainPID --value lab-held)
+HELD=$(vpy "import os, signal
+from arx.modules import response as r, procsig
+pid = $LH
+b = procsig.birth_of(pid)
+if r._can_freeze() and b:
+    os.kill(pid, signal.SIGSTOP)
+    rv = {'tool': 'sigstop', 'exe': os.readlink(f'/proc/{pid}/exe'), 'pids': [pid], 'pid_only': True,
+          'births': {str(pid): b}}
+    print('si' if r._freeze_held(rv) else 'no')
+else:
+    print('no')" 2>&1 | tail -1)
+in_cell() { docker exec "$VIC" grep -q 'arxhold.service/h-' "/proc/$LH/cgroup"; }
+if [ "$HELD" = si ]; then
+  echo "  retenido sin bloqueo: pid $LH · $(v systemctl --version | head -1)"
+  check "la zona de retención acepta SuccessExitStatus con señales" \
+    bash -c "docker exec $VIC systemctl show -p SuccessExitStatus --value arxhold.service | grep -q KILL"
+  GUARD=$(v systemctl show -p MainPID --value arxhold.service)
+  v kill -9 "$GUARD"
+  sleep 3
+  check "matar al guardián con kill -9 no para la zona" \
+    bash -c "[ \"\$(docker exec $VIC systemctl show -p ActiveState --value arxhold.service)\" = active ]"
+  check "y lo retenido sigue en su celda" in_cell
+else
+  echo "  (sin congelador de cgroup aquí: la zona de retención no se prueba: $HELD)"
+fi
+
 step "desinstalación (rc14: solo con el permiso de una cuenta)"
 check "sin permiso, apt no puede quitar Arx" bash -c "! docker exec $VIC apt-get remove -y -qq arx >/dev/null 2>&1"
 check "y Arx sigue instalado" v which arx
@@ -237,6 +275,10 @@ check "el intento queda en el registro" v bash -c "grep -q upgrade_refused /var/
 acct authorize-upgrade --remove | tail -1
 check "con el permiso, quitar el servicio no vuelve a preguntar" bash -c "docker exec -i $VIC arx service uninstall </dev/null >/dev/null"
 check "sin unit" bash -c "! docker exec $VIC test -e /etc/systemd/system/arx.service"
+check "ni zona de retención" bash -c "! docker exec $VIC systemctl is-active -q arxhold.service"
+if [ "$HELD" = si ]; then
+  check "y lo retenido sin bloqueo, terminado (no queda congelado)" bash -c "! docker exec $VIC test -d /proc/$LH"
+fi
 v apt-get remove -y -qq arx >/dev/null 2>&1
 check "paquete retirado" bash -c "! docker exec $VIC which arx >/dev/null"
 

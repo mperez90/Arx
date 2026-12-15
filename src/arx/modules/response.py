@@ -5630,13 +5630,15 @@ def release_all_confinements() -> int:
             elif isinstance(revert, dict) and revert.get("tool") == "sigstop":
                 # tercera ronda (O-N3): lo retenido, igual: sin Arx nadie lo soltaría (las celdas solo se descongelan
                 # escribiendo a mano en cgroup.freeze, y parar la zona lo mata). Vuelve a su cgroup y sigue
-                _apply_revert(revert)
+                try:
+                    _apply_revert(revert)
+                except Exception:  # noqa: BLE001 - una reversión que falla no puede dejar a medias la desinstalación
+                    pass
                 n += 1
             else:
                 keep.append(b)
         _save_blocks(keep)
-    if os.path.isdir(f"{CGROUP_FS}/{_confine_root()}{_HOLD_UNIT}"):
-        subprocess.run(["systemctl", "stop", _HOLD_UNIT], capture_output=True, timeout=30)   # y la zona, con su guardián
+    _stop_hold_area()   # y la zona, con su guardián
     for unit in _pinned_units():  # huérfanos: un estado borrado no puede dejar servicios sin red para siempre
         _unpin_confinement(unit)
         n += 1
@@ -5647,8 +5649,83 @@ def release_all_confinements() -> int:
     for d in leftovers:
         os.unlink(os.path.join(_SYSTEMD_DIR, d, _ALLOW_DROPIN))
     if leftovers:
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+        try:
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     return n
+
+
+HOLD_STOP_S = 20   # lo que se espera a que systemd pare la zona antes de matarla
+
+
+def _stop_hold_area() -> None:
+    """Para la zona de retención al desinstalar, sin colgarse nunca (lab systemd, release/0.1.2 con systemd 249).
+
+    Una celda sin bloqueo que la nombre (un estado borrado o perdido: el lab lo vacía entre escenarios) seguía congelada:
+    el SIGTERM de `systemctl stop` no llega a un proceso congelado, systemd esperaba su TimeoutStopSec (90 s) y el
+    TimeoutExpired de los 30 s tumbaba `arx service uninstall`. Ahora, antes de parar: cada celda se descongela; lo que
+    queda dentro (sin bloqueo no se sabe su origen) se termina por pidfd y nacimiento, como habría hecho parar la zona;
+    las celdas vacías se quitan; y la parada tiene plazo: si no basta, `systemctl kill --signal=SIGKILL`. Un plazo
+    vencido se dice, nunca lanza."""
+    area = _confine_root() + _HOLD_UNIT
+    base = f"{CGROUP_FS}/{area}"
+    if not os.path.isdir(base):
+        return
+    try:
+        cells = sorted(f"{area}/{d}" for d in os.listdir(base) if d.startswith("h-") and os.path.isdir(f"{base}/{d}"))
+    except OSError:
+        cells = []
+    for cell in cells:
+        _freeze_cgroup(cell, False)
+    ended = []
+    for cell in cells:
+        for pid in _cell_procs(cell):
+            b = procsig.birth_of(pid)
+            proc = procsig.acquire(pid, birth=b) if isinstance(b, int) else None
+            if proc is None:
+                continue
+            try:
+                inside = (_cgroup_of(pid) or "") == cell or any(_task_cgroup(pid, t) == cell for t in _live_tasks(pid))
+                if inside and proc.send(signal.SIGKILL):
+                    ended.append(pid)
+            finally:
+                proc.close()
+    deadline = time.monotonic() + 3
+    for cell in cells:
+        while _cell_procs(cell) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        _drop_cell(cell)
+    if ended:
+        record({"kind": "hold_ended_orphan", "sev": "med", "detail": _HOLD_UNIT,
+                "result": tr("{n} held process(es) with no block left (the state was lost or emptied): ended when "
+                             "uninstalling, as stopping the holding area would have done", n=len(ended))})
+    try:
+        ok = subprocess.run(["systemctl", "stop", _HOLD_UNIT], capture_output=True,
+                            timeout=HOLD_STOP_S).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    if not ok:
+        for argv in (["systemctl", "kill", "--signal=SIGKILL", _HOLD_UNIT], ["systemctl", "stop", _HOLD_UNIT]):
+            try:
+                subprocess.run(argv, capture_output=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        record({"kind": "hold_area_stop_slow", "sev": "high", "detail": _HOLD_UNIT,
+                "result": tr("the holding area did not stop within {s} s: everything in it was ended with SIGKILL",
+                             s=HOLD_STOP_S)})
+    try:
+        subprocess.run(["systemctl", "reset-failed", _HOLD_UNIT], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _cell_procs(cell: str) -> list[int]:
+    try:
+        with open(f"{CGROUP_FS}/{cell}/cgroup.procs", encoding="ascii") as f:
+            return [int(p) for p in f.read().split() if p.isdigit()]
+    except OSError:
+        return []
 
 
 def _nft_setup_net() -> bool:

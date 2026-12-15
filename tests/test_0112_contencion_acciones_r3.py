@@ -305,7 +305,8 @@ class Uninstall(Isolated):
                 mock.patch.object(response, "_apply_revert", lambda rv: reverted.append(rv) or "ok"), \
                 mock.patch.object(response, "_pinned_units", lambda: []), \
                 mock.patch.object(response, "_SYSTEMD_DIR", os.path.join(self.d, "systemd")), \
-                mock.patch.object(response.subprocess, "run", lambda argv, **k: ran.append(argv)):
+                mock.patch.object(response.subprocess, "run",
+                                  lambda argv, **k: ran.append(argv) or mock.Mock(returncode=0)):
             self.assertEqual(response.release_all_confinements(), 1)
         self.assertEqual(reverted, [held])
         self.assertIn(["systemctl", "stop", "arxhold.service"], ran)

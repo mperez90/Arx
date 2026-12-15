@@ -9,6 +9,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import shutil  # noqa: E402
 import signal  # noqa: E402
 import struct  # noqa: E402
 import subprocess  # noqa: E402
@@ -222,6 +223,84 @@ class TruthfulTexts(Isolated):
             out = response._apply_revert(rv2)
         self.assertIn("SIGCONT a 1", out)                                # el que sigue, reanudado
         self.assertIn("1 terminado", out)
+
+
+
+# ── Lab systemd (release/0.1.2, systemd 249): desinstalar con celdas huérfanas congeladas ──────────────────────────
+class UninstallWithOrphanCells(Isolated):
+    """Una celda sin bloqueo (un estado borrado: el lab lo hace entre escenarios) seguía congelada al desinstalar; el
+    SIGTERM de `systemctl stop` no llega a un congelado, stop esperaba TimeoutStopSec y el TimeoutExpired tumbaba
+    `arx service uninstall`."""
+    AREA = "arxconfine.slice/arxhold.service"
+
+    def setUp(self):
+        super().setUp()
+        self.cg = os.path.join(self.d, "cgroup")
+        self.cell = f"{self.AREA}/h-{NOPID}-7-ab"
+        os.makedirs(os.path.join(self.cg, self.cell))
+        os.makedirs(os.path.join(self.cg, self.AREA, "keep"))
+        for name, value in (("cgroup.freeze", "1"), ("cgroup.procs", f"{NOPID}\n")):
+            with open(os.path.join(self.cg, self.cell, name), "w") as f:
+                f.write(value)
+        self.ran, self.sent = [], []
+        world = self
+
+        class P:
+            fd = None
+
+            def __init__(self, pid):
+                self.pid = pid
+
+            def send(self, sig):
+                world.sent.append((self.pid, sig))
+                with open(os.path.join(world.cg, world.cell, "cgroup.procs"), "w"):
+                    pass                                                # muere: la celda se vacía
+                return True
+
+            def close(self):
+                pass
+        for obj, name, value in ((response, "CGROUP_FS", self.cg),
+                                 (response, "_confine_root", lambda: "arxconfine.slice/"),
+                                 (response, "_cgroup_of", lambda pid: self.cell),
+                                 (response, "_pinned_units", lambda: []),
+                                 (response, "_SYSTEMD_DIR", os.path.join(self.d, "systemd")),
+                                 (procsig, "birth_of", lambda pid: 7),
+                                 (procsig, "acquire", lambda pid, **k: P(pid)),
+                                 # un cgroup vacío se quita con rmdir aunque tenga sus ficheros; aquí son de verdad
+                                 (response, "_drop_cell", lambda c: shutil.rmtree(os.path.join(self.cg, c), True))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_(self, hang_stop):
+        def run(argv, **k):
+            self.ran.append((list(argv), k.get("timeout")))
+            if hang_stop and argv[:2] == ["systemctl", "stop"] and len([a for a, _t in self.ran
+                                                                         if a[:2] == ["systemctl", "stop"]]) == 1:
+                raise subprocess.TimeoutExpired(argv, k.get("timeout") or 0)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        return run
+
+    def test_orphan_cells_are_thawed_emptied_and_removed_before_stopping(self):
+        order = []
+        real_freeze = response._freeze_cgroup
+        with mock.patch.object(response, "_freeze_cgroup", lambda p, on: order.append(("freeze", p, on))
+                               or real_freeze(p, on)), \
+                mock.patch.object(response.subprocess, "run", self.run_(False)):
+            response.release_all_confinements()
+        self.assertIn(("freeze", self.cell, False), order)              # descongelada
+        self.assertEqual(self.sent, [(NOPID, signal.SIGKILL)])           # sin bloqueo no hay origen: terminado
+        self.assertFalse(os.path.isdir(os.path.join(self.cg, self.cell)))   # y la celda, fuera
+        stops = [t for a, t in self.ran if a == ["systemctl", "stop", "arxhold.service"]]
+        self.assertTrue(stops and all(t and t <= 30 for t in stops))     # con plazo
+        self.assertTrue(any(r.get("kind") == "hold_ended_orphan" for r in self.records))
+
+    def test_a_stop_that_times_out_never_brings_the_uninstall_down(self):
+        with mock.patch.object(response.subprocess, "run", self.run_(True)):
+            response.release_all_confinements()                         # no lanza
+        argvs = [a for a, _t in self.ran]
+        self.assertIn(["systemctl", "kill", "--signal=SIGKILL", "arxhold.service"], argvs)
+        self.assertTrue(any(r.get("kind") == "hold_area_stop_slow" for r in self.records))
 
 
 if __name__ == "__main__":
