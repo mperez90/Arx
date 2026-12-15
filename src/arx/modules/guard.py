@@ -2814,8 +2814,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         config.degrade_when_unwritable(True)
         from arx.modules import service
         _quietly(service.clear_upgrade_mark, False)
-        # 03-H8: lo que quedó anotado como intención sin confirmar (el servicio murió entre actuar y registrar)
+        # 03-H8: lo que quedó anotado como intención sin confirmar (el servicio murió entre actuar y registrar), y lo
+        # que Arx dejó en el sistema sin registro alguno (revisión 7d: drop-ins, NFTSet=, reglas de ufw «arx»)
         _quietly(response.reconcile_intents, [])
+        _quietly(response.sweep_orphans, [])
         if response._is_linux_root():   # N3: una cuenta cerrada por Arx cuyo registro se perdió (disco lleno + reinicio)
             for f in _quietly(response.orphan_account_locks, []) or []:
                 vitals.report(f)

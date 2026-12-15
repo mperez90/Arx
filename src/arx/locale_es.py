@@ -8260,4 +8260,10 @@ ES = {
     "amount, so no block ends early or lasts longer than decided":
         "el reloj del sistema saltó {s} s (NTP o una máquina virtual restaurada): Arx movió sus plazos lo mismo, así "
         "que ningún bloqueo acaba antes ni dura más de lo decidido",
+    "the limit was no longer in the kernel":
+        "el límite ya no estaba en el kernel",
+    "something Arx had left in the system without a record was removed ({what}: {who}); if it was needed, Arx will see "
+    "the attack again":
+        "se quitó algo que Arx había dejado en el sistema sin registro ({what}: {who}); si hacía falta, Arx volverá a "
+        "ver el ataque",
 }

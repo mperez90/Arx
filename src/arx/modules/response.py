@@ -1529,21 +1529,136 @@ def _own_birth() -> int | None:
     return _own_births[pid]
 
 
+# Revisión independiente (E, F, 7d): las intenciones eran entradas de active_blocks.json escritas con el cerrojo de
+# estado y, con el disco lleno, en la capa de /run/arx/overlay. Un cerrojo ocupado (un `arx` parado con Ctrl+Z) se
+# tomaba por «disco lleno» y no se actuaba; con el disco lleno la intención competía con las cachés por los 16 MiB de
+# la capa; y una intención contaba como bloqueo vigente (revisión D). Ahora cada intención es un FICHERO SUELTO, creado
+# con O_EXCL, sin cerrojo y fuera de la capa:
+#   · /run/arx/intents/<marca>.json, siempre (tmpfs: sobrevive a la muerte del servicio, no a un reinicio);
+#   · y, si la acción sobrevive a un reinicio (una cuenta, un confinamiento con sus drop-ins, una regla de ufw, un
+#     paquete), también <estado>/intents/<marca>.json (verificación final N3: en disco, o al menos en /run).
+# Cada uno de los dos sistemas de ficheros guarda una reserva (`.reserve`, posix_fallocate: 256 KiB en /run, 1 MiB en
+# el disco de estado) que se suelta para escribir una intención cuando no cabe, y se repone en la vuelta siguiente.
+# Una intención nunca cuenta como bloqueo: lo que evita que dos procesos actúen a la vez es la reserva por huella
+# (revisión H, `_reserve_fp`).
+_PERSISTENT_TOOLS = frozenset({"usermod", "confine", "ufw", "ufw_ip", "pkg_rollback"})
+RESERVE_BYTES = {"run": 256 << 10, "disk": 1 << 20}
+
+
+def _intent_dirs(revert=None) -> list:
+    """Dónde va (o se busca) una intención: /run/arx/intents y, si sobrevive a un reinicio, el disco de estado."""
+    out = []
+    rd = config.run_dir()
+    if rd is not None:
+        out.append(rd / "intents")
+    if revert is None or (isinstance(revert, dict) and revert.get("tool") in _PERSISTENT_TOOLS) or rd is None:
+        out.append(config.state_dir() / "intents")
+    return out
+
+
+def _reserve_path(d):
+    return d.parent / ".reserve"
+
+
+def ensure_reserves() -> None:
+    """Repone las reservas (posix_fallocate: espacio de verdad, no un fichero disperso) si faltan."""
+    if not hasattr(os, "posix_fallocate"):
+        return
+    rd = config.run_dir()
+    for kind, base in (("run", rd), ("disk", config.state_dir())):
+        if base is None:
+            continue
+        f = base / ".reserve"
+        try:
+            if f.exists() and f.stat().st_size >= RESERVE_BYTES[kind]:
+                continue
+            base.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.posix_fallocate(fd, 0, RESERVE_BYTES[kind])
+            finally:
+                os.close(fd)
+        except OSError:
+            with contextlib.suppress(OSError):
+                if f.exists() and f.stat().st_size < RESERVE_BYTES[kind]:
+                    f.unlink()
+
+
+def _write_excl(d, name: str, raw: bytes, durable: bool) -> bool:
+    """Crea `d/name` con O_EXCL (nunca pisa otro), 0600 y sin seguir enlaces. Si no cabe, suelta la reserva de ese
+    sistema de ficheros y lo intenta otra vez."""
+    for attempt in (0, 1):
+        try:
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(d / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                view = memoryview(raw)
+                while view:
+                    view = view[os.write(fd, view):]
+                if durable:
+                    os.fsync(fd)
+            except BaseException:
+                os.close(fd)
+                with contextlib.suppress(OSError):
+                    os.unlink(d / name)
+                raise
+            os.close(fd)
+            if durable:
+                config._fsync_dir(d)
+            return True
+        except OSError as e:
+            if attempt or e.errno not in config.UNWRITABLE_ERRNOS:
+                return False
+            with contextlib.suppress(OSError):
+                _reserve_path(d).unlink()   # la reserva existe para esto
+    return False
+
+
 def _write_intent(finding: dict, revert, ttl_min: int | None, decision: str | None, group: str | None) -> str | None:
-    """Anota la intención (03-H8), estricta en disco o en /run. Devuelve su marca, o None si no cupo en ninguno."""
+    """Anota la intención (03-H8) en su fichero suelto. Devuelve su marca, o None si no cupo en ningún sitio."""
     token = secrets.token_hex(8)
     rec = _block_record(finding, revert, ttl_min, _now(), decision, group)
-    rec.update(intent=token, intent_pid=os.getpid())
+    rec.update(intent=token, intent_pid=os.getpid(), intent_boot=obstime._readings()[2])
     if (birth := _own_birth()) is not None:
         rec["intent_birth"] = birth
-    try:
-        # verificación final N3: con el disco lleno, estricta en /run/arx (memoria) y al disco en cuanto quepa:
-        # llenar el disco no desactiva la contención. Al arrancar, orphan_account_locks avisa de lo que se perdiera
-        with config.locked():   # 03-H7
-            config.write_json_or_run(_blocks_path(), [*_load_blocks(), rec])
-    except OSError:
-        return None
-    return token
+    raw = json.dumps(rec, ensure_ascii=False).encode("utf-8", "backslashreplace")
+    wrote = [_write_excl(d, f"{token}.json", raw, durable=not str(d).startswith(str(config.run_dir() or "\0")))
+             for d in _intent_dirs(revert)]
+    return token if any(wrote) else None
+
+
+def _drop_intent(token: str) -> None:
+    """La acción no se hizo (o ya está registrada): fuera su intención."""
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{16}", token):
+        return
+    for d in _intent_dirs():
+        with contextlib.suppress(OSError):
+            os.unlink(d / f"{token}.json")
+
+
+def _load_intents() -> list[dict]:
+    """Las intenciones que hay (de los dos sitios, sin repetir): solo ficheros normales de este dueño."""
+    out, seen = [], set()
+    for d in _intent_dirs():
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if not re.fullmatch(r"[0-9a-f]{16}\.json", name) or name in seen:
+                continue
+            try:
+                st = os.lstat(d / name)
+                if not stat.S_ISREG(st.st_mode) or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
+                    continue
+                with open(d / name, encoding="utf-8") as fh:
+                    rec = json.loads(fh.read(1 << 20))
+            except (OSError, ValueError):
+                continue
+            if isinstance(rec, dict) and rec.get("intent") == name[:-5]:
+                seen.add(name)
+                out.append(rec)
+    return out
 
 
 def _self_expiring(revert) -> bool:
@@ -1589,24 +1704,27 @@ class _WriteAhead:
                   n=self.ttl_min)
 
     def commit(self, revert=None, ttl_min=_KEEP, decision=_KEEP, group=_KEEP, now=None) -> None:
-        """Hecho: el registro aplicado sustituye a la intención."""
+        """Hecho: el registro aplicado, y fuera la intención."""
         rv = self.revert if revert is None else revert
         ttl = self.ttl_min if ttl_min is _KEEP or self.degraded else ttl_min
         dec = self.decision if decision is _KEEP or self.degraded else decision
         grp = self.group if group is _KEEP else group
         try:
-            register_block(self.finding, rv, ttl_min=ttl, now=now, decision=dec, group=grp, replaces=self.token)
+            register_block(self.finding, rv, ttl_min=ttl, now=now, decision=dec, group=grp)
         except OSError:
             if self.recorded:
                 raise   # la intención sigue en su sitio: la reconcilia reconcile_intents
             # sin registro posible (la CLI con el disco lleno): lo hecho caduca solo en el kernel
+        if self.token:
+            _drop_intent(self.token)
         self.done = True
 
 
 class _write_ahead:
     """Contexto de una acción con write-ahead: intención antes, `w.commit(...)` después. Salir sin commit (la acción no
-    se hizo, o se vuelve antes) retira la intención; una excepción la deja (pudo hacerse: la reconcilia
-    `reconcile_intents`)."""
+    se hizo, o se vuelve antes) retira la intención. Revisión D: si algo lanza a mitad, se COMPRUEBA en el momento si
+    llegó a hacerse: hecho, se registra; no hecho, se retira; sin forma de saberlo, la intención se queda para
+    `reconcile_intents` (sin contar como bloqueo)."""
 
     def __init__(self, finding: dict, revert, ttl_min: int | None = DEFAULT_TTL_MIN, decision: str | None = None,
                  group: str | None = None):
@@ -1618,18 +1736,21 @@ class _write_ahead:
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         w = self.w
-        if exc_type is None and not w.done and w.token:
-            try:
+        if w.done or not w.token:
+            return False
+        if exc_type is None:
+            _drop_intent(w.token)
+            return False
+        try:
+            rec = {**_block_record(w.finding, w.revert, w.ttl_min, _now(), w.decision, w.group), "intent": w.token}
+            applied, rv = _intent_applied(rec)
+            if applied is True:
+                w.commit(rv)
+            elif applied is False:
                 _drop_intent(w.token)
-            except OSError:
-                pass   # se queda como intención: la reconcilia reconcile_intents
+        except Exception:  # noqa: BLE001 - comprobar nunca tapa la excepción de la acción
+            pass
         return False
-
-
-def _drop_intent(token: str) -> None:
-    """La acción no se hizo: fuera su intención."""
-    with config.locked():   # 03-H7
-        _save_blocks([b for b in _load_blocks() if b.get("intent") != token])
 
 
 def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None,
@@ -1645,6 +1766,8 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
             blocks = [b for b in blocks if b.get("intent") != replaces]
         blocks.append(rec)
         _save_blocks(blocks)
+    if replaces:
+        _drop_intent(replaces)   # la intención es un fichero suelto (revisión E/F)
 
 
 def _obs_for(dt) -> dict | None:
@@ -2127,11 +2250,72 @@ def _births_json(births: dict, pids) -> dict:
 _GONE_RE = re.compile(r"No such file or directory|does not exist|non-existent|Could not find", re.I)
 
 
+UFW_COMMENT = "arx"
+
+
+def _revert_exfil(revert: dict) -> str | None:
+    """Revisión G: el límite de exfiltración se quita por su comentario (validado: el de ESE servicio), no por un
+    handle guardado (que falta si se adoptó tras morir Arx, y cambia si la cadena se rehace). Si la regla ya no está,
+    está deshecho."""
+    from arx.modules import exfil
+    path = str(revert.get("path") or "")
+    h = None
+    if exfil._PATH_RE.match(path) and revert.get("tag") == exfil.tag_of(path):
+        h = exfil.handle_of(revert["tag"])
+        if h is None:
+            return tr("the limit was no longer in the kernel")
+    elif isinstance(revert.get("handle"), int) and revert["handle"] > 0:
+        h = revert["handle"]   # una versión anterior sin comentario: el handle que guardó
+    if h is None:
+        return None
+    argv = ["nft", "delete", "rule", "inet", "arx", exfil.CHAIN, "handle", str(int(h))]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0 and not _GONE_RE.search(r.stderr or ""):
+        return None
+    return " ".join(argv)
+
+
+def _ufw_has_rule(rv: dict) -> bool | None:
+    """¿Está la regla de ufw de esta reversión? (`ufw status`; None si no se puede preguntar)."""
+    if not shutil.which("ufw"):
+        return None
+    try:
+        out = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if rv.get("tool") == "ufw_ip":
+        try:
+            ip = str(_strict_ip(rv.get("ip")))
+        except ValueError:
+            return False
+        return any("DENY" in ln and re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) for ln in out.splitlines())
+    port, proto = rv.get("port"), rv.get("proto")
+    return any("DENY" in ln and ln.split()[0] == f"{port}/{proto}" for ln in out.splitlines() if ln.split())
+
+
 def _apply_revert(revert) -> str | None:
     """Ejecuta una reversión y la describe. Solo formas conocidas: nunca texto libre. None si NO se pudo deshacer:
     sigue en vigor y se dice (antes se daba por levantado aunque la orden fallara, y el registro y el núcleo
     dejaban de coincidir). Lo que ya no estaba (caducó, un flush) cuenta como deshecho."""
+    if isinstance(revert, dict) and revert.get("tool") == "nft_exfil":
+        return _revert_exfil(revert)
     argv = _revert_argv(revert)
+    if argv and isinstance(revert, dict) and revert.get("tool") in ("ufw", "ufw_ip"):
+        # revisión 7d: las reglas de Arx llevan el comentario «arx» (el barrido de huérfanos las reconoce así); se quita
+        # la que lo lleva y, si no está, la de una versión anterior sin él
+        tried = []
+        for alt in (argv + ["comment", UFW_COMMENT], argv):
+            try:
+                r = subprocess.run(alt, capture_output=True, text=True, timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            if getattr(r, "returncode", 1) == 0:
+                return " ".join(alt)
+            tried.append(bool(_GONE_RE.search(getattr(r, "stderr", "") or "")))
+        return " ".join(argv) if all(tried) else None
     if argv:
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
@@ -4169,6 +4353,94 @@ def _shadow_entry(user: str) -> list[str] | None:
     return None
 
 
+# Revisión independiente (7d): lo que Arx deja en el sistema y sobrevive a un reinicio, sin registro (el servicio murió
+# entre actuar y registrar, o el registro se perdió): los drop-ins de confinamiento (`90-arx-confine.conf`), el
+# `NFTSet=` de un set de Arx (systemd ≥ 254) y las reglas de ufw que llevan el comentario «arx». Al arrancar se
+# quitan los que ningún bloqueo ni intención pendiente nombra, y se dice (alto): dejar un servicio sin red o un origen
+# bloqueado para siempre sin que nadie lo decidiera es peor que soltarlo; si el ataque sigue, se vuelve a ver.
+SYSTEMD_CONTROL_DIR = "/etc/systemd/system.control"
+
+
+def sweep_orphans() -> list[dict]:
+    if not _is_linux_root():
+        return []
+    blocks = [b for b in _load_blocks() if isinstance(b, dict)] + _load_intents()
+    units, ufw_refs = set(), set()
+    for b in blocks:
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        if rv.get("tool") == "confine":
+            units |= {str(u.get("unit")) for u in rv.get("units") or [] if isinstance(u, dict)}
+            units |= {f"{t.get('template')}@.service" for t in rv.get("templates") or [] if isinstance(t, dict)}
+        elif rv.get("tool") == "ufw_ip":
+            ufw_refs.add(("ip", str(rv.get("ip"))))
+        elif rv.get("tool") == "ufw":
+            ufw_refs.add(("port", f"{rv.get('port')}/{rv.get('proto')}"))
+    out = []
+    for path in sorted(glob.glob(os.path.join(_SYSTEMD_DIR, "*.d", _CONFINE_DROPIN))):
+        unit = os.path.basename(os.path.dirname(path))[:-2]
+        if unit in units or not _UNIT_NAME_RE.match(unit):
+            continue
+        with contextlib.suppress(OSError):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read(65536)
+            m = re.search(r"add element inet arx (confined\d) '\{ \"([^\"]+)\" \}'", text)
+            if m:
+                _nft_cgroup("delete", m.group(1), m.group(2).replace("\\\\", "\\").replace("%%", "%"))
+            from arx.modules import integrity
+            integrity.retire_own(path)
+            os.unlink(path)
+            out.append({"what": "dropin", "unit": unit})
+    for path in sorted(glob.glob(os.path.join(SYSTEMD_CONTROL_DIR, "*.d", "*.conf"))):
+        unit = os.path.basename(os.path.dirname(path))[:-2]
+        if unit in units or not _UNIT_NAME_RE.match(unit):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read(65536)
+        except OSError:
+            continue
+        if re.search(r"^NFTSet=.*inet:arx:confined\d", text, re.M):
+            subprocess.run(["systemctl", "set-property", unit, "NFTSet="], capture_output=True, timeout=15)
+            out.append({"what": "nftset", "unit": unit})
+    if any(o["what"] == "dropin" for o in out):
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+    out += _sweep_ufw(ufw_refs)
+    for o in out:
+        record({"kind": "orphan_released", "sev": "high", "detail": tr(
+            "something Arx had left in the system without a record was removed ({what}: {who}); if it was needed, "
+            "Arx will see the attack again", what=o["what"], who=o.get("unit") or o.get("rule") or "?")})
+    return out
+
+
+_UFW_ARX = re.compile(r"^\[\s*(\d+)\]\s+(\S+)(?:\s+\(v6\))?\s+DENY(?:\s+IN)?\s+(\S+)(?:\s+\(v6\))?\s+#\s*arx\s*$")
+
+
+def _sweep_ufw(refs: set) -> list[dict]:
+    """Las reglas de ufw con el comentario «arx» que ningún bloqueo nombra, de la última a la primera (borrar por número
+    corre los números de las siguientes)."""
+    if not shutil.which("ufw"):
+        return []
+    try:
+        listing = subprocess.run(["ufw", "status", "numbered"], capture_output=True, text=True, timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    gone = []
+    for line in listing.splitlines():
+        m = _UFW_ARX.match(line.strip())
+        if not m:
+            continue
+        num, to, frm = int(m.group(1)), m.group(2), m.group(3)
+        ref = ("ip", frm) if to == "Anywhere" else ("port", to)
+        if ref not in refs:
+            gone.append((num, f"{to} ← {frm}"))
+    out = []
+    for num, rule in sorted(gone, reverse=True):
+        r = subprocess.run(["ufw", "--force", "delete", str(num)], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            out.append({"what": "ufw", "rule": rule})
+    return out
+
+
 def orphan_account_locks() -> list[dict]:
     """Verificación final N3: al arrancar, las cuentas cerradas como las cierra Arx (`usermod -L -e 1`: un hash con «!»
     delante y caducidad 1) sin un bloqueo suyo registrado. Pasa si Arx la cerró con el disco lleno y el servidor se
@@ -5375,9 +5647,9 @@ def _execute_tier2(finding: dict) -> str:
         return _quarantine_webshell({**target, "bfp": _bfp(finding)})[0]
     if kind == "vuln_fixable":   # C1: actualizar el paquete vulnerable (lo autorizaste tú)
         from arx.modules import vulns
-        status, revert = vulns.upgrade(target)
-        if revert:
-            register_block(finding, revert, ttl_min=None)
+        # revisión b: la vuelta atrás, anotada antes de tocar el gestor de paquetes (write-ahead); el registro lo hace
+        # el contexto cuando la actualización quedó hecha y comprobada
+        status, _revert = vulns.upgrade(target, guard=lambda plan: _write_ahead(finding, plan, None))
         return status
     if kind == "ransomware":   # W6: la atribución era dudosa y lo confirmaste tú; un demonio crítico, nunca
         base = protected_daemon(target.get("exe"), target.get("pid"))
@@ -5620,7 +5892,28 @@ def authorize_pending(pid: str, fp: str | None = None) -> dict | None:
             return None
         if fp and item.get("fp") != fp:   # sin huella (prefijo ambiguo), tampoco: solo tú, por su id (C-10)
             return None
-        _save_pending([p for p in pend if p["id"] != pid])
+        # revisión b: el pendiente se marca «ejecutándose» (quién, en qué arranque) en vez de borrarse antes: si Arx
+        # muere a mitad, sigue en la lista; y si otro proceso vivo ya lo ejecuta, no se ejecuta dos veces
+        ex = item.get("executing") if isinstance(item.get("executing"), dict) else None
+        if ex and _intent_writer_alive({"intent_pid": ex.get("pid"), "intent_birth": ex.get("birth"),
+                                        "intent_boot": ex.get("boot")}):
+            return None
+        item["executing"] = {"at": _iso(_now()), "pid": os.getpid(), "birth": _own_birth(),
+                             "boot": obstime._readings()[2]}
+        _save_pending(pend)
+    try:
+        return _authorized_run(pid, item)
+    except BaseException:
+        with config.locked():   # falló a mitad: vuelve a la cola sin la marca (se puede autorizar otra vez)
+            pend = _load_pending()
+            for p in pend:
+                if p.get("id") == pid:
+                    p.pop("executing", None)
+            _save_pending(pend)
+        raise
+
+
+def _authorized_run(pid: str, item: dict) -> dict:
     record({"kind": "tier2_authorized", "detail": item["detail"], "remediation": item["remediation"]})
     finding = {"kind": item.get("kind"), "target": item.get("target"), "fp_key": item.get("fp_key"),
                "detail": item.get("detail"), "sev": item.get("sev")}
@@ -5635,6 +5928,9 @@ def authorize_pending(pid: str, fp: str | None = None) -> dict | None:
             corpus.label(item["ai_incident"], "tp", by="authorize")
     else:
         item["executed"] = _execute_tier2(finding)
+    with config.locked():   # ejecutado: fuera de la cola
+        _save_pending([p for p in _load_pending() if p.get("id") != pid])
+    item.pop("executing", None)
     record({"kind": "tier2_executed", "detail": item["detail"], "result": item["executed"]})
     return item
 
@@ -6157,10 +6453,12 @@ def _already_blocked(ip: str, ttl_min: int | None, tools=("nft_ip", "ufw_ip"), n
 
 
 def _intent_writer_alive(b: dict) -> bool:
-    """¿Sigue vivo el proceso que anotó esta intención (el mismo: por su nacimiento en /proc, sin señales)?"""
+    """¿Sigue vivo el proceso que anotó esta intención (el mismo arranque, el mismo pid y su nacimiento en /proc)?"""
     pid = b.get("intent_pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
+    if b.get("intent_boot") and b.get("intent_boot") != obstime._readings()[2]:
+        return False   # de un arranque anterior: ese pid ya es otro proceso (revisión: intención con boot_id)
     want = b.get("intent_birth")
     if pid == os.getpid():
         return want is None or want == _own_birth()
@@ -6173,63 +6471,146 @@ def _intent_stale(b: dict, now) -> bool:
     return not _intent_writer_alive(b) or (at is not None and (now - at).total_seconds() > INTENT_STALE_S)
 
 
-def _intent_applied(b: dict, view=None) -> bool | None:
-    """¿Se hizo lo que anunciaba esta intención? True (el kernel lo confirma), False (no está) o None (no se puede
-    saber: se adopta, porque deshacer lo que no se hizo no hace nada)."""
+def _cgroup_in_set(set_name: str, path: str) -> bool | None:
+    """¿Está el cgroup `path` en el set de confinamiento (por netlink: sus claves son ids de cgroup)? None si no se
+    sabe."""
+    from arx.modules import nftnl
+    if set_name not in _CONFINE_SETS.values() or not _CGROUP_PATH_RE.match(path) or ".." in path:
+        return None
+    try:
+        ino = os.stat(f"/sys/fs/cgroup/{path}").st_ino
+    except OSError:
+        return False
+    els = nftnl.set_elements(set_name)
+    if els is nftnl.ABSENT:
+        return False
+    if els is None:
+        return None
+    return any(nftnl.cgroup_key(e.get("key") or b"") == ino for e in els)
+
+
+def _unit_pinned(unit: str) -> bool:
+    """¿Lleva la unidad el confinamiento persistente de Arx (su drop-in o NFTSet= con un set de Arx)?"""
+    if not re.fullmatch(r"[A-Za-z0-9@_.:\\-]{1,200}\.(?:service|scope|slice)", unit):
+        return False
+    if os.path.exists(os.path.join(_SYSTEMD_DIR, f"{unit}.d", _CONFINE_DROPIN)):
+        return True
+    try:
+        out = subprocess.run(["systemctl", "show", "-p", "NFTSet", "--value", unit], capture_output=True, text=True,
+                             timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "inet:arx:confined" in out
+
+
+def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
+    """¿Se hizo lo que anunciaba esta intención? (True, la reversión de lo que de verdad está) si el sistema lo
+    confirma; (False, …) si no está; (None, …) si no se puede saber (sin root, sin la herramienta). Decisión 2 de la
+    revisión: COMPROBAR cada clase (nft, la regla de exfil por su comentario, /etc/shadow, los procesos parados, el
+    confinamiento por netlink y su drop-in o NFTSet=, cgroup.freeze, CPUQuota, ufw, la versión del paquete) en vez de
+    adoptar a ciegas."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
     tool = rv.get("tool")
     if tool in _NFT_ELEMENT:
         try:
             name, element = _element_of(rv)
         except ValueError:
-            return False   # un elemento que no valida nunca llegó al kernel
+            return False, rv   # un elemento que no valida nunca llegó al kernel
         if not (_is_linux_root() and _nft_available()):
-            return None
-        return (view or _NftView()).has(name, element)
+            return None, rv
+        return (view or _NftView()).has(name, element), rv
+    if tool == "nft_exfil":   # revisión G: la regla, por su comentario (el handle no se sabía al anotar)
+        from arx.modules import exfil
+        path = str(rv.get("path") or "")
+        if not exfil._PATH_RE.match(path) or rv.get("tag") != exfil.tag_of(path):
+            return False, rv
+        if not _is_linux_root():
+            return None, rv
+        h = exfil.handle_of(rv["tag"])
+        return (True, {**rv, "handle": h}) if h else (False, rv)
     if tool == "usermod":
         st = _shadow_state(str(rv.get("user") or ""))
         if st is None:
-            return None
+            return None, rv
         if not st[0]:
-            return False
-        return None if rv.get("was_locked") else True   # ya estaba cerrada antes: no se sabe quién
+            return False, rv
+        return (None if rv.get("was_locked") else True), rv   # ya estaba cerrada antes: no se sabe quién
     if tool == "sigstop":
         if not _is_linux_root():
-            return None
-        return any(held for _pid, held in _held_alive(b))
-    return None
+            return None, rv
+        held = [p for p, h in _held_alive(b) if h]
+        return (True, {**rv, "pids": held}) if held else (False, rv)
+    if tool == "confine":
+        if not _is_linux_root():
+            return None, rv
+        units = [u for u in rv.get("units") or [] if isinstance(u, dict)
+                 and (_cgroup_in_set(str(u.get("set")), str(u.get("path") or "")) or _unit_pinned(str(u.get("unit"))))]
+        scopes = [sc for sc in rv.get("scopes") or [] if isinstance(sc, dict)
+                  and _cgroup_in_set(str(sc.get("set")), str(sc.get("path") or ""))]
+        held = [p for p, h in _held_alive({"revert": {"pids": rv.get("stopped") or [], "births": {}}}) if h]
+        frozen = [c for c in rv.get("frozen_cgroups") or [] if isinstance(c, str) and _cgroup_frozen(c)]
+        if not (units or scopes or held or frozen):
+            return False, rv
+        return True, {**rv, "units": units, "scopes": scopes, "stopped": held, "frozen_cgroups": frozen}
+    if tool == "ctr_freeze":
+        got = _cgroup_frozen(str(rv.get("cgroup") or ""))
+        return got, rv
+    if tool == "cpuquota":
+        unit = str(rv.get("unit") or "")
+        if not _UNIT_NAME_RE.match(unit) or not _is_linux_root():
+            return None, rv
+        try:
+            out = (subprocess.run(["systemctl", "show", "-p", "CPUQuotaPerSecUSec", "--value", unit],
+                                  capture_output=True, text=True, timeout=15).stdout or "").strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None, rv
+        return (out not in ("", "infinity")), rv
+    if tool in ("ufw", "ufw_ip"):
+        return _ufw_has_rule(rv), rv
+    if tool == "pkg_rollback":
+        from arx.modules import vulns
+        return vulns.upgrade_applied(rv), rv
+    return None, rv
+
+
+def _cgroup_frozen(path: str) -> bool | None:
+    if not _CGROUP_PATH_RE.match(path) or ".." in path:
+        return None
+    try:
+        with open(f"/sys/fs/cgroup/{path}/cgroup.freeze", encoding="ascii") as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
 
 
 def reconcile_intents(now=None) -> list[dict]:
-    """03-H8: las intenciones de procesos que ya no existen (o de hace más de INTENT_STALE_S). Lo que el kernel
-    confirma se adopta como bloqueo; lo que no está se retira; lo que no se puede comprobar se adopta con
-    `unconfirmed` (lo deshace `arx undo`/`arx unblock` como cualquier otro). Las comprobaciones (nft, shadow, /proc),
-    fuera del cerrojo; el cambio, dentro y releyendo. Devuelve [{"what": adopted|unconfirmed|dropped, "block"}]."""
+    """03-H8: las intenciones de procesos que ya no existen (otro arranque, otro pid, o más viejas que
+    INTENT_STALE_S). Lo que el sistema confirma se registra (con lo que de verdad está); lo que no está se retira; lo
+    que no se puede comprobar se registra con `unconfirmed`. Comprobar, fuera del cerrojo; registrar, dentro.
+    Devuelve [{"what": adopted|unconfirmed|dropped, "block"}]."""
     now = now or _now()
-    stale = [b for b in _load_blocks() if isinstance(b, dict) and b.get("intent") and _intent_stale(b, now)]
+    ensure_reserves()
+    stale = [b for b in _load_intents() if _intent_stale(b, now)]
     if not stale:
         return []
-    view = _NftView()   # 04-M1: una lectura de la tabla para todas
-    verdicts = {b["intent"]: _intent_applied(b, view) for b in stale}
+    view = _NftView()
     out = []
-    with config.locked():
-        keep = []
-        for b in _load_blocks():
-            tok = b.get("intent") if isinstance(b, dict) else None
-            if tok not in verdicts:
-                keep.append(b)
-                continue
-            applied = verdicts[tok]
-            if applied is False:
-                out.append({"what": "dropped", "block": b})
-                continue
-            nb = {k: v for k, v in b.items() if k not in ("intent", "intent_pid", "intent_birth")}
-            if applied is None:
-                nb["unconfirmed"] = True
-            keep.append(nb)
-            out.append({"what": "adopted" if applied else "unconfirmed", "block": nb})
-        if out:
-            _save_blocks(keep)
+    for b in stale:
+        applied, rv = _intent_applied(b, view)
+        nb = {k: v for k, v in b.items() if k not in ("intent", "intent_pid", "intent_birth", "intent_boot")}
+        if applied is False:
+            _drop_intent(b["intent"])
+            out.append({"what": "dropped", "block": nb})
+            continue
+        nb["revert"] = rv
+        if applied is None:
+            nb["unconfirmed"] = True
+        with config.locked():
+            blocks = _load_blocks()
+            blocks.append(nb)
+            _save_blocks(blocks)
+        _drop_intent(b["intent"])
+        out.append({"what": "adopted" if applied else "unconfirmed", "block": nb})
     for e in out:
         b = e["block"]
         text = {"adopted": tr("Arx stopped between doing this and writing it down: it is in the kernel, so it is "
@@ -8478,7 +8859,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             with _write_ahead(finding, revert) as w:   # 03-H8: una regla de ufw sobrevive a un reinicio
                 if not w.ok:
                     return w.refusal, None
-                r = subprocess.run(["ufw", "prepend", "deny", f"{port}/{proto}"],
+                r = subprocess.run(["ufw", "prepend", "deny", f"{port}/{proto}", "comment", UFW_COMMENT],
                                    capture_output=True, text=True, timeout=15)
                 if r.returncode == 0:
                     w.commit()
@@ -8670,7 +9051,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                               group=None if ttl_min else finding.get("group")) as w:   # 03-H8: ufw sobrevive a reinicios
                 if not w.ok:
                     return w.refusal, None
-                r = subprocess.run(["ufw", "prepend", "deny", "from", ip],
+                r = subprocess.run(["ufw", "prepend", "deny", "from", ip, "comment", UFW_COMMENT],
                                    capture_output=True, text=True, timeout=15)
                 if r.returncode == 0:
                     w.commit()
