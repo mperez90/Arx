@@ -91,6 +91,12 @@ class Programs(unittest.TestCase):
             self.assertEqual(len(code) % 8, 0)
         kshield.agent_free_program(FDS)
 
+    def test_exec_of_a_setuid_binary_under_binfmt_misc_credentials(self):
+        """Con binfmt_misc «C» (qemu-user), la cred sale de bprm->executable: también se mira su set-uid."""
+        short = kshield.track_exec_program(OFF, FDS)
+        full = kshield.track_exec_program({**OFF, "bprm_executable": 48}, FDS)
+        self.assertGreater(len(full), len(short))
+
     def test_setuid_carries_the_legitimate_identity(self):
         """credforge: el programa de setuid de kguard escribe la nueva identidad legítima en su salida «allow»."""
         self.assertIn(FDS["credexp"], maps_loaded(kguard.program("setuid", OFF, FDS)))

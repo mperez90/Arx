@@ -169,6 +169,7 @@ def offsets(btf: b.BTF) -> dict:
     """Lo que estos programas necesitan de ESTE núcleo (None donde falta)."""
     m = btf.member
     out = {"bprm_file": m("linux_binprm", "file"), "bprm_cred": m("linux_binprm", "cred"),
+           "bprm_executable": m("linux_binprm", "executable"),
            "f_path": m("file", "f_path"), "path_mnt": m("path", "mnt"), "mnt_flags": m("vfsmount", "mnt_flags"),
            "i_nlink": m("inode", "i_nlink") if m("inode", "i_nlink") is not None else m("inode", "__i_nlink"),
            "i_flags": m("inode", "i_flags"), "i_size": m("inode", "i_size"),
@@ -586,7 +587,10 @@ def setuid_track(off: dict, fds: dict) -> list:
 def track_exec_program(off: dict, fds: dict) -> bytes:
     """bprm_committing_creds(bprm): la cred que el exec va a aplicar. Bajar es legítimo siempre; subir a root solo con
     un set-uid de root (el núcleo ya no lo eleva en un montaje nosuid ni con no_new_privs). Lo demás no se legitima
-    (credforge lo verá en la siguiente comprobación)."""
+    (credforge lo verá en la siguiente comprobación). Con binfmt_misc y la marca «C» (qemu-user para binarios de otra
+    arquitectura), la cred sale del binario original (bprm->executable, bprm_creds_from_file con execfd_creds) y no del
+    intérprete: vale el set-uid de cualquiera de los dos."""
+    exe = off.get("bprm_executable")
     return b.assemble([
         b.mov_reg(6, 1), b.ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "out"),
         b.ldx_dw(8, 7, off["bprm_cred"]), ("jeq_imm", 8, 0, "out"),
@@ -598,10 +602,16 @@ def track_exec_program(off: dict, fds: dict) -> bytes:
         b.ld_map_fd(1, fds["credexp"]), b.mov_reg(2, 10), b.add_imm(2, CK), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "grant"),                                            # sin entrada: la siembra el exec
         b.ldx_w(1, 0, 0), b.and_imm(1, 1), ("jne_imm", 1, 0, "grant"),          # ya era root
-        b.ldx_dw(2, 7, off["bprm_file"]), ("jeq_imm", 2, 0, "out"),
-        b.ldx_dw(2, 2, off["f_inode"]), ("jeq_imm", 2, 0, "out"),
-        _ldx_h(3, 2, off["i_mode"]), b.and_imm(3, S_ISUID), ("jeq_imm", 3, 0, "out"),
-        b.ldx_w(3, 2, off["i_uid"]), ("jne_imm", 3, 0, "out"),
+        b.ldx_dw(2, 7, off["bprm_file"]), ("jeq_imm", 2, 0, "try_exe"),
+        b.ldx_dw(2, 2, off["f_inode"]), ("jeq_imm", 2, 0, "try_exe"),
+        _ldx_h(3, 2, off["i_mode"]), b.and_imm(3, S_ISUID), ("jeq_imm", 3, 0, "try_exe"),
+        b.ldx_w(3, 2, off["i_uid"]), ("jeq_imm", 3, 0, "grant"),
+        "try_exe",
+        *([b.ldx_dw(2, 7, exe), ("jeq_imm", 2, 0, "out"),
+           b.ldx_dw(2, 2, off["f_inode"]), ("jeq_imm", 2, 0, "out"),
+           _ldx_h(3, 2, off["i_mode"]), b.and_imm(3, S_ISUID), ("jeq_imm", 3, 0, "out"),
+           b.ldx_w(3, 2, off["i_uid"]), ("jeq_imm", 3, 0, "grant")] if exe is not None else []),
+        ("ja", "out"),
         "grant",
         b.ldx_dw(2, 10, CV), _or_imm(2, 1), b.stx_dw(10, 2, CV),
         "store",
