@@ -472,8 +472,10 @@ by step for someone who has never used Telegram.
   which is kinder if the address may be shared (an office, a mobile carrier). A scan is only SYN packets, which
   anyone can send with someone else's address, so it never cuts more than that: replies to this server's own
   traffic and connections already open from that IP keep flowing (brute force, which needs a full connection, is
-  still cut whole). A scan from an address this server trusts, or from one that already completed connections with
-  it before those SYN packets (a load balancer, a proxy, a health check), is only reported. What only has SYN
+  still cut whole). A scan from an address this server trusts, from one that kept real traffic with it before those
+  SYN packets (completed connections seen in at least two different sweeps, ten minutes or more apart: a load
+  balancer, a proxy, a health check; one handshake is not enough), or from a network you list with
+  `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, is only reported. What only has SYN
   evidence is never sent out: not to AbuseIPDB, not to CrowdSec, not in `arx forensics --indicators`.
 - **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-one-older-exception).
 
@@ -864,10 +866,19 @@ sudo arx blocks lift <ref>               # lift it (asks for your account)
 When an intrusion is confirmed, the channel to its command-and-control server, its origin address and the channel of
 a reverse shell are blocked **with no time limit**: cut for a week, the same server would be back after it, often with
 something worse. Only what the kernel saw the account connect to is cut, and only a proven command-and-control
-server has no time limit (the channel of a reverse shell, a miner's pool, an address of a vaccine, or one it
-connected to that its own files name); anything else it merely talked to is cut for one day. Addresses that only
+server has no time limit (the channel of a reverse shell, a miner's pool, a known command-and-control address or an
+address of a vaccine); anything else it merely talked to since the attack began is cut for one day, also when its
+own files name it (the attacker writes those files too). Without that proof Arx does not cut what the account
+already used before the first sign of the attack (its mail relay, its payment gateway, its storage), nor, in a
+service account, a destination no process of the attacker holds: those are listed for you. Addresses that only
 appear written in the files it left are listed in the report for you, and a destination another account or a system
-service also uses is never cut. In the firewall each of these carries a 7-day timeout that Arx renews every day while
+service also uses is never cut.
+
+If the address of a block later turns out to be one of Arx's own destinations (it shows up in at least two
+resolutions: a shared address of a CDN, for instance), the block of a command-and-control server or of an
+intrusion's origin is never lifted by itself: Arx tells you (medium), naming the destination and the shared address,
+and you decide. A permanent block is suspended while it matches, not deleted, and comes back when the address no
+longer resolves to Arx. Other blocks on that address are lifted, with a notice. In the firewall each of these carries a 7-day timeout that Arx renews every day while
 it is in force, also once you keep it or make it permanent: if Arx stops running, they leave the firewall at most 7
 days later. If a renewal keeps failing, Arx tells you. With ufw instead of nftables there is no such timeout: a block
 with no time limit stays in ufw even if Arx stops, and `arx doctor` lists them (check `blocks`). They stay until you decide: keep them, make them permanent or lift them. `<ref>` is the id, the IP,
@@ -1827,25 +1838,39 @@ and closes that session. The account itself stays open.
   package mirrors, resolved at start and every hour), or an authenticated SSH session of an administration account it
   has seen persist (a session of any other account protects nothing).
 - "Administration account" is decided per account, also for directory accounts (sssd, FreeIPA, Active Directory):
-  uid 0, the sudo, wheel and admin groups, the group `pam_wheel` requires for `su`, doas, or anything sudoers grants
-  it (including system accounts with sudo rules).
+  uid 0, the sudo, wheel and admin groups, the group `pam_wheel` requires for `su`, a doas rule that lets it run
+  anything as root (the last rule that names it decides, so a later `deny` wins), or a sudoers grant equivalent to
+  root (`ALL`, or a shell), also for system accounts. A single command, even with `NOPASSWD` (restarting a service,
+  a backup), does not make an account an administrator.
+- The main sshd is the one started by PID 1, by the init of a container or by a known supervisor (supervisord, s6,
+  runit, tini, dumb-init); a listener of an SSH session (`ssh -R`, X11) never says which port is SSH.
 - Your SSH port is read from sshd's effective configuration (`sshd -T`, including `sshd_config.d`), plus what the main
   sshd actually listens on and what systemd listens on for `ssh.socket`. If the configuration cannot be read, Arx says
   it does not know instead of assuming the defaults.
 - A protected daemon (sshd, systemd, journald, dbus, auditd…) is recognized by its identity, not its name: the system's
   own binary (or one that runs in its own systemd unit, like an sshd built into `/usr/local/sbin` or osqueryd in
-  `/opt`), owned by root, the very file that runs, and the process itself: running as root or as the daemon's system
-  account, not under a debugger, and with only trusted code loaded. An SSH session running as its user counts through
-  its chain of parents up to the root sshd. A daemon still running its old binary after a package update (shown as
-  "(deleted)") stays protected. A daemon whose binary differs from its package stays protected inside its unit, so you
-  are never locked out, and Arx raises a high alert for you to check it.
+  `/opt`), owned by root and not on a FUSE filesystem, the very file that runs right now, and the process itself:
+  running as root or as the daemon's system account, traced by nobody but root, and with no code from a place an
+  unprivileged user writes or from memory-only files (memfd). What is odd but legitimate in a root daemon (executable
+  anonymous memory from a JIT, an executable stack, a library in a group-writable directory) keeps it protected with a
+  notice for you to review. A daemon still running its old binary after a package update (shown as "(deleted)") stays
+  protected. A daemon whose binary differs from its package stays protected inside its unit, so you are never locked
+  out, and Arx raises a high alert for you to check it.
+- Debugging: `strace` or `gdb` on a daemon as root (debugging a login, say) keeps it protected and Arx tells you
+  (low). An SSH session running as its user is stricter: it counts only as the direct child of the root sshd, with no
+  tracer at all and only trusted code loaded, so while anyone traces it (`strace -p` on `sshd: ana@pts/0`, even as
+  root) it is not an operator session and does not protect its address. It counts again once the tracer detaches.
 - Not protected, whatever its name: a copy in `/tmp`, `/dev/shm` or a home directory, a modified binary outside its
-  unit, a process with code loaded from a place a user writes or under a debugger, and `systemd --user`.
+  unit, a process with code loaded from a place an unprivileged user writes or traced by an account other than root, a
+  program on FUSE, and `systemd --user`.
 - Shells and interpreters a user installed in a place they write (conda, pyenv, nvm) are not "shared programs": if one
   is part of an intrusion it goes to quarantine and the containment reaches all of its processes.
 - A login is proven by the kernel (sshd's connection from that address) or by logind, never by `who`: utmp can be
   written by local users on many systems. The origin of an intrusion is the address the root sshd logged, or the one
-  of the session its own processes belong to; never the other sessions of the same account.
+  of the session its own processes belong to, and only if that session's login uid (`loginuid`) is the account's own;
+  never the other sessions of the same account. A process an administrator started with `sudo -u <account>` keeps the
+  administrator's login uid, so the administrator's address is never taken as the origin of that account's intrusion:
+  Arx leaves the origin unknown rather than block whoever ran `sudo`.
 - The safety brake caps automatic actions per hour at three levels, and past the cap Arx only observes:
   - per origin: at most 3 for the same unit, program or account (not for an attacker's IP: cutting it again
     adds no risk, and every step of an attack from one IP is contained);

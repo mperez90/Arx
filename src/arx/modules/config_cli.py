@@ -58,6 +58,10 @@ def _schema() -> dict[str, dict]:
                           "doc": tr("protection against connection floods")},
         "flood.allow": {"type": "cidrs", "default": [], "harden": [],
                         "doc": tr("networks the flood protection never limits (comma-separated CIDRs)")},
+        # 0.1.2 · contención-identidad (verificación S-N5, O-N3): redes de balanceadores o proxies; un escaneo que
+        # llega de ellas solo se avisa. Añadir afloja: pide tu cuenta
+        "load_balancers": {"type": "cidrs", "default": [], "harden": [],
+                           "doc": tr("load balancer or proxy networks: a scan from them is only reported (comma-separated CIDRs)")},
         "ransomware.kernel_brake": {"type": "choice", "choices": ["auto", "off"], "default": "auto", "harden": ["auto"],
                                     "doc": tr("the kernel brake that denies an encryptor any write (bpf-lsm)")},
         "ransomware.canaries": {"type": "bool", "default": True, "harden": [True],

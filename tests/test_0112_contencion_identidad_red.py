@@ -372,6 +372,11 @@ class ForgeableEvidenceStaysHome(ScanOnlyCutsNewConnections):
         # y las redes de balanceadores que configures
         self.assertIn("load_balancers", response.protected_reason(self.scan("198.51.100.83"),
                                                                   {"load_balancers": ["198.51.100.64/26"]}))
+        # se configura con una orden, como todo (arx config set load_balancers …), y añadir afloja: pide tu cuenta
+        from arx.modules import config_cli
+        spec = config_cli._schema()["load_balancers"]
+        self.assertEqual(config_cli.parse(spec, "198.51.100.64/26, 2001:db8::/48"), ["198.51.100.64/26", "2001:db8::/48"])
+        self.assertFalse(config_cli._hardens(spec, ["198.51.100.64/26"]))
 
     def test_a_vaccine_seen_only_by_syn_is_treated_as_a_scan_and_never_escalates(self):
         f = {"kind": "intel_ip", "sev": "high", "target": {"ip": "185.220.101.50", "syn_only": True},

@@ -7188,6 +7188,8 @@ ES = {
         "se mantiene, decide tú: la dirección bloqueada {ip} es también {why} (una dirección compartida: anycast, un CDN)",
     "permanent block put back: its address is no longer a destination Arx needs":
         "bloqueo permanente repuesto: su dirección ya no es un destino que Arx necesite",
+    "load balancer or proxy networks: a scan from them is only reported (comma-separated CIDRs)":
+        "redes de balanceadores o proxies: un escaneo que llega de ellas solo se avisa (CIDR separados por comas)",
     "a load balancer or proxy network you configured (load_balancers), and a scan can be forged: alert only":
         "una red de balanceadores o proxies que configuraste (load_balancers), y un escaneo se puede falsificar: solo se avisa",
 }
