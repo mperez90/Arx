@@ -48,7 +48,7 @@ another signal. Mapped to ATT&CK by category.
 - A held process that someone resumes with `kill -CONT` is suspended again; a held one that no longer exists closes
   its block. The alert no longer promises an automatic `SIGCONT` for a program it is going to hold.
 
-## From a 24-hour soak of rc4 on Hetzner servers
+## From a 24-hour soak of rc4 on cloud servers
 
 - **A critical false positive is gone:** an automatic upgrade of `libc6` on Debian 13 raised "SUID set on ? by
   /usr/bin/dpkg". dpkg sets the bit with `fchmod` on its `.dpkg-new` file, which auditd reports without a path. The

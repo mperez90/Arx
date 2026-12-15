@@ -2181,7 +2181,7 @@ so:
   else), goes to the tarpit (about 2 new connections and 50 packets per second, one hour). A varied
   crawler without errors is only reported.
 
-Measured on Hetzner (Ubuntu 24.04, nginx, `--enforce`): a connection flood was held to 5 per second from the second
+Measured on a cloud server (Ubuntu 24.04, nginx, `--enforce`): a connection flood was held to 5 per second from the second
 second; 450 held connections were capped; an HTTP flood at 21,000 requests per second dropped to 22 in about a minute.
 A legitimate client on another address got every answer, at its usual speed, through all three.
 
@@ -2875,7 +2875,7 @@ sudo arx witness isolate <server> --hetzner <server-id> --keep <your-network>/24
 sudo arx witness isolate <server> --now        # isolate it now · --undo puts its firewalls back · --off forgets it
 ```
 
-Measured on a Hetzner lab server: isolated in 13 s (SSH from the kept network still worked, nothing else came in,
+Measured on a lab server: isolated in 13 s (SSH from the kept network still worked, nothing else came in,
 nothing went out), undone in 10 s with its own firewall back. Each provider action is waited for before the next,
 so the server is never left without a firewall.
 
@@ -2995,7 +2995,7 @@ to fanotify (an account with its own allows, `--user`, too); with allows that ha
 it does not start. `arx gate` says whether it loaded, how many cgroups it protects and what it denied; a denial is
 the same high finding, marked "denied in the kernel".
 
-Measured on Hetzner with the gate in prevent mode (Ubuntu 24.04, Debian 13, Rocky 9): a service and an account
+Measured on cloud servers with the gate in prevent mode (Ubuntu 24.04, Debian 13, Rocky 9): a service and an account
 without administration that write a script to `/tmp` and run it get "Operation not permitted" and the script never
 runs; root's session runs it as always.
 
@@ -3218,7 +3218,7 @@ Removing the package also needs an account: without a removal permit (`sudo arx 
 7.12), `apt remove arx` or `dnf remove arx` stops with a message and Arx stays. Updates go through: the package lifts the drop-in, the guard sees the update of `arx` and
 stops, and the new version puts the drop-in back.
 
-Measured on Hetzner (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` against the guard and the gate,
+Measured on a cloud server (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` against the guard and the gate,
 `systemctl stop`, `systemctl kill -s KILL` and `-s TERM`, writing to `cgroup.kill` and `cgroup.freeze`, and opening
 `/proc/<pid>/mem` all failed, the guard kept its pid and every attempt reached the incident log.
 

@@ -7,7 +7,7 @@
 # deshacerlo. Después, dos herramientas de intruso desde otra cuenta normal: un túnel con los argumentos de chisel
 # (binario renombrado) y un kit de escalada (linpeas).
 #
-# Dos servidores de pruebas (p. ej. VPS de Hetzner): la VÍCTIMA, limpia, y un ATACANTE con otra IP pública que pueda
+# Dos servidores de pruebas (p. ej. dos VPS en la nube): la VÍCTIMA, limpia, y un ATACANTE con otra IP pública que pueda
 # entrar por SSH a la víctima (si el atacante fuera tu máquina, Arx bloquearía tu IP: por eso otro servidor).
 #   ARX_VICTIM="-F cfg victima" ARX_ATTACKER="-F cfg atacante" ARX_PACKAGE=dist/arx_0.1.0~rc5_all.deb \
 #     bash lab/intrusion-lab.sh  < palabra
