@@ -59,6 +59,21 @@ def _isolate():
     return d
 
 
+def _undo_service_switches(test):
+    """`guard.run(once=False)` arranca el servicio y cambia el proceso entero: escrituras que degradan en vez de lanzar,
+    ventanas de autenticación a disco cada minuto, el turno del intérprete a 1 ms. En la suite, eso pasaba a las
+    pruebas siguientes; se deshace al acabar la que lo llamó."""
+    from arx import config
+    from arx.modules import guard
+    saved = (config._degrade[0], _sensors._win_defer[0], sys.getswitchinterval(), guard._gate_admins_bg[0],
+             guard._protect_cfg[0])
+
+    def undo():
+        config._degrade[0], _sensors._win_defer[0], _, guard._gate_admins_bg[0], guard._protect_cfg[0] = saved
+        sys.setswitchinterval(saved[2])
+    test.addCleanup(undo)
+
+
 class LicenseTests(unittest.TestCase):
     def setUp(self):
         _isolate()
@@ -3716,17 +3731,28 @@ class AcceptFlowTests(unittest.TestCase):
             seen.append(dict(b["sets"]["login_users"]))
             if len(seen) == 1:
                 self.b.accept("login_users", "ana@1.2.3.4")
+            if len(seen) == 2:
+                raise KeyboardInterrupt   # el segundo barrido ya vio lo aceptado: fin del guardián
             return [], []
         self.r.config.save_config({"x": 1})
-        ticks = iter([None, KeyboardInterrupt()])
+        # `time.sleep` parcheado es el de todo el proceso: antes se contaban sus llamadas (la 2.ª paraba al guardián) y
+        # cualquier otro hilo vivo que durmiera se comía una (en la CI, StopIteration). Ahora el guardián no duerme y
+        # los demás hilos duermen de verdad
+        import threading
+        guard_thread, real_sleep = threading.get_ident(), time.sleep
 
-        def fake_sleep(_):
-            t = next(ticks)
-            if t:
-                raise t
+        def fake_sleep(s):
+            if threading.get_ident() != guard_thread:
+                real_sleep(s)
+        _undo_service_switches(self)
+        # el guardián, sin ser root: como root arrancaba de verdad los vigilantes del kernel (el conector de procesos
+        # admite a un usuario normal en los núcleos de ahora: 6.12, el del runner de la CI) y seguían vivos el resto de
+        # la suite. El de exec llamaba a los parse_all/_observe/handle_pid que parchea test_fp_ancestry (intermitencia
+        # de TheListenerFeedsTheRing). Lo que se prueba aquí, que `arx accept` vale sin reiniciar, no necesita root.
         with mock.patch.object(self.g, "sweep", fake_sweep), mock.patch.object(self.g.time, "sleep", fake_sleep), \
              mock.patch.object(self.g.lic, "validate", lambda: None), mock.patch("sys.stdout"), \
              mock.patch("arx.modules.vaccines.update_safely", lambda: None), \
+             mock.patch.object(self.r, "_is_linux_root", lambda: False), \
              self.assertRaises(KeyboardInterrupt):   # las vacunas: sin salir a internet desde una prueba
             self.g.run(interval=0)
         self.assertEqual(seen[1], {"ana@1.2.3.4": 1})
@@ -7751,6 +7777,7 @@ class UpgradeMarkTests(unittest.TestCase):
             with self.assertRaises(Stop):
                 guard.run(once=True)
             self.assertEqual(seen, [])  # un barrido suelto no es el servicio
+            _undo_service_switches(self)
             with self.assertRaises(Stop):
                 guard.run(once=False)
         self.assertEqual(seen, ["cleared"])
