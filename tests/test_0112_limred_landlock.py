@@ -313,10 +313,12 @@ class AuditNetlink(unittest.TestCase):
     def test_stopping_the_service_puts_the_audit_back(self):
         from arx.modules import service
         seen = []
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         with mock.patch.object(auditnl, "restore_held", lambda: seen.append("held") or 0), \
                 mock.patch.object(auditnl, "remove_key", lambda key: seen.append(key) or 0), \
                 mock.patch.object(service, "_final_beat", lambda *a: None), \
-                mock.patch.object(service, "PLANNED_STOP", os.path.join(tempfile.mkdtemp(), "planned")):
+                mock.patch.object(service, "PLANNED_STOP", os.path.join(d, "planned")):
             open(service.PLANNED_STOP, "w").close()
             service.stopped(env={})
         self.assertEqual(seen, [landlock.TRIAL_KEY, "held"])
