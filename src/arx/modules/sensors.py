@@ -308,6 +308,11 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
     watches = [(p, "wa", "arx_ident") for p in IDENT_WATCH if os.path.exists(p)]
     watches += [(p, "wa", CFG_KEY) for p in CFG_WATCH + glob.glob("/home/*/.ssh") if os.path.exists(p)]
     watches += [(p, "rwa", "arx_canary") for p in (canary_paths or []) if os.path.exists(p)]
+    try:   # 0.1.2 · canarios (R5): la llave de los cebos con eco; su lectura por otro que Arx avisa (y la rota)
+        from arx.modules import canaryecho
+        watches += [(p, "rwa", CANARYKEY_KEY) for p in canaryecho.key_paths() if os.path.exists(p)]
+    except Exception:  # noqa: BLE001
+        pass
     rules += [["-w", path, "-p", perm, "-k", key] for path, perm, key in watches]
     for arch in sorted({_audit_arch(), "b32"}):  # una llamada de 32 bits en un host de 64 no pasa por la regla b64
         rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", "ptrace", "-F", f"a0={req}", "-k", PTRACE_KEY]
@@ -422,6 +427,12 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
     if not create and not os.path.exists(ARX_AUDIT_RULES):
         return False
     rules = _wanted_rules(canary_paths) if wanted is None else wanted
+    try:   # 0.1.2 · canarios (B4): las rutas de los cebos con eco van al núcleo, nunca al fichero de reglas de /etc
+        from arx.modules import canaries
+        private = canaries.private_paths()
+        rules = [r for r in rules if not (len(r) > 1 and r[0] == "-w" and r[1] in private)]
+    except Exception:  # noqa: BLE001
+        pass
     if current is None:
         current = recon._run(["auditctl", "-l"]) or ""
     loaded = [r for r in rules if _rule_present(r, current)]
@@ -628,6 +639,7 @@ AUDIT_LOG = "/var/log/audit/audit.log"
 AUDIT_TAIL_STATE = "audit-tail.json"
 AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBIT_KEY,
               "arx_procmem", "arx_userns")   # 0.1.2 · cobertura-kernel (kcover)
+CANARYKEY_KEY = "arx_canarykey"   # 0.1.2 · canarios (R5): quién lee la llave de los cebos con eco (no la exige doctor)
 _WRITER_KEYS = ("arx_ident", CFG_KEY)  # las que dicen quién escribió un fichero vigilado
 AUDIT_READ_MAX = 8 << 20   # por barrido: un atasco se drena en varios barridos, no se salta
 AUDIT_QUEUE_MAX = 200      # eventos pendientes por clave
@@ -728,7 +740,7 @@ def _audit_poll(now: float | None = None) -> None:
     for text in lines:
         if text.startswith("type=SYSCALL") and ' key="arx_' in text:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
-            if k and e and k.group(1) in AUDIT_KEYS:
+            if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) == CANARYKEY_KEY):
                 keyed[e.group(0)] = k.group(1)
         elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
             queue = _audit_pending.setdefault("arx_login", [])
@@ -1227,7 +1239,29 @@ def read_auditd_events() -> list[dict]:
                        "target": {"package": u["package"], "version": u["version"], "files": u["files"],
                                   "writers": u["writers"], "events": u["n"]},
                        "fp_key": f"auditd|package|{u['key']}"})
-    for line in _audit_text(_audit_new("arx_canary")[-MAX_EVENTS:]):
+    canary_events = _audit_new("arx_canary")[-MAX_EVENTS:]
+    if canary_events:   # 0.1.2 · canarios: quién abrió un cebo con eco, para la historia de su eco externo
+        try:
+            from arx.modules import canaries
+            canaries.note_audit(canary_events)
+            # H13: lo que hace el propio Arx (el guardián comprueba sus cebos) no es un acceso de nadie
+            canary_events = [ev for ev in canary_events
+                             if not ((a := canaries.audit_fields(ev)) is not None and canaries.own_event(a))]
+        except Exception:  # noqa: BLE001 - la historia suma; el aviso de abajo sale igual
+            pass
+    key_events = _audit_new(CANARYKEY_KEY)[-MAX_EVENTS:]
+    if key_events:   # 0.1.2 · canarios (R5): una lectura ajena de la llave de los cebos con eco
+        try:
+            from arx.modules import canaryecho
+            events += canaryecho.note_key_read(key_events)
+        except Exception:  # noqa: BLE001
+            pass
+    for line in _audit_text(canary_events):
+        try:   # 0.1.2 · canarios (X4): la ruta de un cebo de eco, por su id
+            from arx.modules import canaries
+            line = canaries.redact(line)
+        except Exception:  # noqa: BLE001
+            pass
         events.append({"sev": "high", "kind": "canary", "detail": tr("canary accessed · {line}",
                                                                      line=line)[:400],
                        "fp_key": "canary|" + f"señuelo accedido · {line}"[:400],

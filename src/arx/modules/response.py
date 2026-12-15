@@ -192,6 +192,22 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "canary": (1, tr("raise the alert level and capture the context of the canary access"), True,
                tr("a touched canary is a strong sign of an intruder; raising and capturing is "
                   "reversible")),
+    # 0.1.2 · canarios (idea A): el eco externo de un cebo. Nada se bloquea solo: la IP de quien lo usó pudo ser la del
+    # administrador probando el cebo desde su portátil (doctrina: nunca dejarlo fuera); la historia propone el bloqueo
+    "canary_echo": (0, tr("log and alert outside the host, with the bait's story"), True,
+                    tr("credentials taken from this server were used elsewhere: change the real ones of that account; "
+                       "blocking the address is your call (it may be yours testing the bait)")),
+    "canary_echo_hijack": (0, tr("log and alert"), True,
+                           tr("only this server's state knows the bait's secret: the state left this server")),
+    # revisión de la pista: los avisos de que el eco no puede funcionar, y la lectura ajena de su llave o su registro
+    "canary_echo_stale": (0, tr("log and alert"), True,
+                          tr("without a fresh signed channel, a use of a bait would not reach this server")),
+    "canary_echo_key": (0, tr("log and alert"), True,
+                        tr("without its key, a bait's echo cannot be opened: plant new ones with a new key")),
+    "canary_echo_flooded": (0, tr("log and alert outside the host, with the bait's story"), True,
+                            tr("the bait is in use: someone flooded the relay after its first uses")),
+    "canary_key_read": (0, tr("log and alert; with the key on disk, rotate the echo baits with a new key"), True,
+                        tr("whoever read it knows which files are baits")),
     "intel_ip": (1, tr("block the IP in the firewall (temporary, auto-expires)"), True,
                  tr("it comes from a vaccine validated on this host: blocking it is reversible")),
     # B1: con --enforce el núcleo ya la frena en el instante; aquí se registra (arx unblock) y se asegura

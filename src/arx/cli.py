@@ -103,7 +103,30 @@ def cmd_canaries(args: argparse.Namespace) -> int:
             if not _authorized("configure", "canaries baits remove"):
                 return 1
         return ransomcanary.run_cli(args.bait_action)
-    return canaries.run(args.caction, locations=getattr(args, "in_dirs", None))
+    if args.caction in ("echo", "rotate", "trust", "known-reader") and not _is_root():   # 0.1.2 · canarios: de root
+        print(tr("This needs root:  sudo arx canaries {a}", a=args.caction))
+        return 1
+    if args.caction == "trust":   # H16: rebaja de crítico a medio lo que venga de ese origen: aflojar, con tu palabra
+        if not _authorized("configure", "canaries trust"):
+            return 1
+        from arx.modules import canaryecho
+        if not canaryecho.trust(args.source):
+            print(tr("Not an AS number (AS123) or a network (203.0.113.0/24): {v}", v=args.source))
+            return 1
+        print(tr("✓ echoes from {v} will be medium, not critical (a scanner of yours)", v=args.source))
+        return 0
+    if args.caction == "known-reader":   # T4: un respaldo tuyo que lee la llave de los cebos: deja de avisar (aflojar)
+        if not _authorized("configure", "canaries known-reader"):
+            return 1
+        from arx.modules import canaryecho
+        if not canaryecho.known_reader(args.program):
+            print(tr("Give the program's full path:  sudo arx canaries known-reader /usr/bin/restic"))
+            return 1
+        print(tr("✓ reads of the canary key by {v} will not alert (exclude canary.keys from its backups anyway)",
+                 v=args.program))
+        return 0
+    return canaries.run(args.caction, locations=getattr(args, "in_dirs", None),
+                        new_key=bool(getattr(args, "new_key", False)))
 
 
 def _is_root() -> bool:
@@ -277,7 +300,7 @@ def _status_data() -> dict:
             "baseline": {"sealed": bool(base and base["meta"].get("sealed")),
                          "samples": base["meta"].get("samples", 0) if base else 0},
             "service": svc, "alerts": notify.channels(cfg),
-            "canaries": {"active": len(canaries._load().get("canaries", [])), "fired": len(canaries.check())},
+            "canaries": {"active": len(canaries._load().get("canaries", [])), "fired": canaries.fired()},
             "ransom_baits": ransomcanary.summary(),
             "blocks": len(response._load_blocks()), "breaker_tripped": response.breaker_tripped(),
             "findings": len(response.load_findings()), "enforce": guard.mode_seen(),
@@ -351,7 +374,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print(tr("  service        (systemd not available here)"))
     cs = canaries._load().get("canaries", [])
-    print(tr("  canaries       {n} active, {n2} triggered", n=len(cs), n2=len(canaries.check())))
+    print(tr("  canaries       {n} active, {n2} triggered", n=len(cs), n2=canaries.fired()))
     from arx.modules import ransomcanary
     rb = ransomcanary.summary()
     if rb["baits"] or not rb["enabled"]:
@@ -1121,6 +1144,15 @@ def build_parser() -> argparse.ArgumentParser:
                       help=tr("where to plant (repeatable)"))
     csub.add_parser("list", help=tr("list active canaries"))
     csub.add_parser("check", help=tr("check canary integrity"))
+    csub.add_parser("echo", help=tr("external echo: check now and show what arrived"))   # 0.1.2 · canarios
+    p_cr = csub.add_parser("rotate", help=tr("replace the echo baits with new tokens (the old ones keep listening)"))
+    p_cr.add_argument("--new-key", action="store_true", dest="new_key",
+                      help=tr("also a new key (if the state may have been read); the old baits keep listening"))
+    p_ct = csub.add_parser("trust", help=tr("a source of yours (a secret scanner): its echoes are medium (account)"))
+    p_ct.add_argument("source", metavar="AS|CIDR")
+    p_ck = csub.add_parser("known-reader", help=tr("a program of yours (a backup) that reads the canary key: no alert "
+                                                   "(account)"))
+    p_ck.add_argument("program", metavar="PATH")
     p_cb = csub.add_parser("baits", help=tr("ransomware baits: list, place now, or remove them (word)"))
     p_cb.add_argument("bait_action", nargs="?", choices=["list", "place", "remove"], default="list")
     p_svc = sub.add_parser("service", help=tr("install/remove Arx as a systemd service (24/7)"))
@@ -1198,6 +1230,9 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
+    if args.cmd != "guard":   # 0.1.2 · canarios (X1): fuera del guardián, la llave de los cebos solo en su ventana
+        from arx.modules import canaryops
+        canaryops.mark_cli()
     if not _machine_output(args, argv):
         term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
     handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,

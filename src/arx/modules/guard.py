@@ -107,7 +107,11 @@ LEARNING_KINDS = frozenset({
     "hidden_mount", "system_binary_modified", "bpf_load",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
-    "kernel_shield_degraded"})   # revisión de L1 (#7): el escudo del núcleo incompleto se avisa también al aprender
+    # revisión de L1 (#7): el escudo del núcleo incompleto se avisa también al aprender
+    "kernel_shield_degraded",
+    # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
+    "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
+    "canary_key_read"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -1034,6 +1038,21 @@ def _outbound_sweeps(sets: dict | None = None) -> list[dict]:
     from arx.modules import netnew
     known = set((sets or {}).get("outbound_sweepers") or ())
     return [f for f in netnew.sweeps() if f.get("item") not in known]
+
+
+def _canary_ops_start() -> None:
+    """0.1.2 · canarios (X1): el guardián apunta su pid y su arranque y hace por la CLI lo que toca los cebos y su llave
+    (plantar, listar, comprobar, el eco, rotar): Arx no se reconoce por su nombre, solo por el pid del guardián."""
+    from arx.modules import canaryops
+    if not canaryops.is_guardian() and sensors._is_root():
+        canaryops.serve(canaries.serve_op)
+
+
+def _canary_echo_due(cfg: dict | None) -> bool:
+    """0.1.2 · canarios (idea A): ¿toca mirar el canal de los ecos? Solo con cebos de eco (vivos, pendientes o rotados
+    que aún avisan): sin ellos, ni una petición."""
+    from arx.modules import canaryecho
+    return canaryecho.due(cfg)
 
 
 def _coverage_012(base: dict, sets: dict) -> list[dict]:
@@ -2952,6 +2971,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once:
         _register_sensors(_wakeup)
         _quietly(persist_watch_status, None)
+        _quietly(_canary_ops_start, None)   # 0.1.2 · canarios (X1): lo de la CLI con los cebos, aquí; su pid, apuntado
     if not once and telegram.enabled(cfg):  # en un hilo: el chat nunca retrasa la defensa
         threading.Thread(target=telegram.loop, args=(cfg,), daemon=True).start()
     if not once and response._is_linux_root():  # W8: latido a los testigos, la llave del registro avanza, flota y
@@ -3011,6 +3031,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _spawn(vaccines.update_safely, "arx-vaccines")          # la capa rápida no espera a la red
             if not once and _quietly(lambda: peers.due(cfg_now), False):   # rc11: red por pares
                 _spawn(peers.participate_safely, "arx-peers", cfg)
+            if not once and _quietly(lambda: _canary_echo_due(cfg_now), False):   # 0.1.2 · canarios: el eco externo
+                from arx.modules import canaryecho
+                _spawn(canaryecho.sync_safely, "arx-canary-echo", cfg_now)
             if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
                 _spawn(telemetry.send_safely, "arx-telemetry")
             if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
