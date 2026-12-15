@@ -37,15 +37,18 @@ INPROCESS = re.compile(r"(?:libphp[0-9.]*\.so|mod_php[0-9]*\.so|mod_perl\.so|mod
                        r"mod_python\.so|ngx_http_lua_module\.so|ngx_http_js_module\.so|ngx_stream_js_module\.so|"
                        r"ngx_http_perl_module\.so|libluajit[^/]*\.so|mod_ruby\.so|mod_passenger\.so)")
 WEB_PORTS = (80, 443, 8080, 8443)
-FAN_MODIFY, FAN_CLOSE_WRITE, FAN_Q_OVERFLOW = 0x2, 0x8, 0x4000
-FAN_MARK_ADD, FAN_MARK_DONT_FOLLOW = 0x1, 0x4
+FAN_MODIFY, FAN_CLOSE_WRITE, FAN_OPEN, FAN_Q_OVERFLOW = 0x2, 0x8, 0x20, 0x4000
+FAN_EVENT_ON_CHILD = 0x08000000
+FAN_MARK_ADD, FAN_MARK_DONT_FOLLOW, FAN_MARK_ONLYDIR = 0x1, 0x4, 0x8
+WRITE_ACCMODE = os.O_WRONLY | os.O_RDWR
 SETTLE_S = 0.3          # lo escrito justo antes de leer: su aviso ya está en la cola tras esto
 FOREIGN_KEEP_S = 3600
 MARKS_MAX = 256
 TELL_EVERY_S = 3600
 
 _lock = threading.Lock()
-_state = {"mode": "off", "fd": -1, "marked": {}, "overflow": 0, "told": {}, "inproc": (0.0, False, [])}
+_state = {"mode": "off", "fd": -1, "marked": {}, "dirs": {}, "overflow": 0, "told": {}, "inproc": (0.0, False, []),
+          "verdicts": {}}
 _reads: dict[str, list[float]] = {}     # registro → [lectura anterior, última lectura]
 _foreign: dict[str, list[float]] = {}   # registro → cuándo escribió alguien que no es de confianza
 _pending: list[dict] = []               # los avisos que aún no ha recogido el barrido
@@ -67,35 +70,46 @@ def start(libc=None) -> bool:
     if fd < 0:
         _state["mode"] = "unavailable"
         return False
-    _state.update(fd=fd, mode="on", marked={})
+    _state.update(fd=fd, mode="on", marked={}, dirs={})
     return True
 
 
-def watch(paths, libc=None) -> int:
-    """Marca los registros que aún no lo estén (por inodo: tras logrotate, el fichero nuevo es otro)."""
+def watch(paths, libc=None, now: float | None = None) -> int:
+    """Marca el DIRECTORIO de cada registro (revisión #3: con la marca en el fichero, tras logrotate el fichero nuevo
+    quedaba sin vigilar hasta la siguiente lectura y lo escrito ahí salía «de fiar»). Con FAN_EVENT_ON_CHILD, cualquier
+    fichero nuevo del directorio está cubierto desde que nace. Y FAN_OPEN: abrir el registro para escribir, aunque luego
+    se escriba por mmap (que no da FAN_MODIFY), se ve al abrirlo."""
     if _state["mode"] != "on":
         return 0
     from arx.modules import webrce
     libc = libc or webrce._libc()
+    now = time.time() if now is None else now
     n = 0
     for path in paths:
-        try:
-            st = os.stat(path)
-        except OSError:
+        d = os.path.dirname(path)
+        if path not in _state["marked"]:
+            _state["marked"][path] = _state["dirs"].get(d, {}).get("since")
+        if d in _state["dirs"] or len(_state["dirs"]) >= MARKS_MAX:
             continue
-        ino = (st.st_dev, st.st_ino)
-        if _state["marked"].get(path) == ino or len(_state["marked"]) >= MARKS_MAX:
-            continue
-        rc = libc.fanotify_mark(_state["fd"], FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW, FAN_MODIFY | FAN_CLOSE_WRITE,
-                                webrce.AT_FDCWD, path.encode())
+        rc = libc.fanotify_mark(_state["fd"], FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
+                                FAN_MODIFY | FAN_CLOSE_WRITE | FAN_OPEN | FAN_EVENT_ON_CHILD, webrce.AT_FDCWD, d.encode())
         if rc == 0:
-            _state["marked"][path] = ino
+            _state["dirs"][d] = {"since": now}
             n += 1
+    for path in paths:
+        d = os.path.dirname(path)
+        if _state["dirs"].get(d) and _state["marked"].get(path) is None:
+            _state["marked"][path] = _state["dirs"][d]["since"]
     return n
 
 
 def watched(path: str | None) -> bool:
-    return bool(path) and _state["mode"] == "on" and path in _state["marked"]
+    return bool(path) and _state["mode"] == "on" and _state["marked"].get(path) is not None
+
+
+def watched_since(path: str | None) -> float | None:
+    """Desde cuándo lo escrito en ese registro tiene autor (lo anterior a marcar su directorio no lo tiene)."""
+    return _state["marked"].get(path) if path and _state["mode"] == "on" else None
 
 
 # ── quién escribió ───────────────────────────────────────────────────────────
@@ -142,11 +156,43 @@ def _listener_cgroups(proc: str = "/proc", owners=None) -> set[str]:
     return out
 
 
+def _ppid_start(pid: int, proc: str) -> tuple[int | None, int | None]:
+    stat = _read(f"{proc}/{pid}/stat", 1024)
+    try:
+        rest = stat.rsplit(")", 1)[1].split()
+        return int(rest[1]), int(rest[19])
+    except (IndexError, ValueError):
+        return None, None
+
+
+def _server_binary(pid: int, proc: str, exe_stat=None) -> bool:
+    """¿Corre el programa de sistema de un servidor web (de root, no escribible por otros, no borrado)?"""
+    try:
+        exe = os.readlink(f"{proc}/{pid}/exe")
+    except OSError:
+        return False
+    real = exe.removesuffix(" (deleted)")
+    if exe.endswith(" (deleted)") or not WEB_SERVERS.match(os.path.basename(real)) or not real.startswith(SYSTEM_DIRS):
+        return False
+    try:   # el fichero que corre de verdad (/proc/<pid>/exe), no lo que diga su ruta
+        st = (exe_stat or os.stat)(f"{proc}/{pid}/exe")
+    except OSError:
+        return False
+    return st.st_uid == 0 and not st.st_mode & 0o022
+
+
 def writer(pid: int, proc: str = "/proc", listeners=None, exe_stat=None) -> tuple[str, dict]:
-    """(«trusted» | «foreign» | «unknown», datos del escritor)."""
+    """(«trusted» | «foreign» | «unknown», datos del escritor). Revisión #4: el servidor web por su IDENTIDAD, no por
+    los puertos en que escucha (otro puerto, un socket unix o un contenedor dejaban su propio registro «forjado»): su
+    programa de sistema, y o es su maestro (root) o es hijo de un maestro con ese mismo programa, en el MISMO cgroup.
+    Un nginx que lanza un webshell con su configuración es hijo de php-fpm: no lo es. En caché por (pid, arranque)."""
     info: dict = {"pid": pid}
     if not isinstance(pid, int) or pid <= 0:
         return "unknown", info
+    ppid, start = _ppid_start(pid, proc)
+    cached = _state["verdicts"].get((pid, start)) if start is not None else None
+    if cached:
+        return cached
     uid = _uid(pid, proc)
     try:
         exe = os.readlink(f"{proc}/{pid}/exe")
@@ -155,27 +201,58 @@ def writer(pid: int, proc: str = "/proc", listeners=None, exe_stat=None) -> tupl
     info.update(uid=uid, exe=exe, cgroup=_cgroup(pid, proc))
     if uid is None or exe is None:
         return "unknown", info   # ya no existe: no se sabe quién fue (no se fía el tramo)
+    verdict = "foreign"
     if uid == 0:
-        return "trusted", info
-    real = exe.removesuffix(" (deleted)")
-    base = os.path.basename(real)
-    if WEB_SERVERS.match(base) and real.startswith(SYSTEM_DIRS) and not exe.endswith(" (deleted)"):
-        try:   # el fichero que corre de verdad (/proc/<pid>/exe), no lo que diga su ruta
-            st = (exe_stat or os.stat)(f"{proc}/{pid}/exe")
-            safe = st.st_uid == 0 and not st.st_mode & 0o022
-        except OSError:
-            safe = False
-        cgs = _listener_cgroups(proc) if listeners is None else set(listeners)
-        if safe and info["cgroup"] and info["cgroup"] in cgs:
-            return "trusted", info
-    return "foreign", info
+        verdict = "trusted"
+    elif _server_binary(pid, proc, exe_stat) and ppid and _server_binary(ppid, proc, exe_stat) and \
+            _uid(ppid, proc) == 0 and _cgroup(ppid, proc) == info["cgroup"]:
+        verdict = "trusted"
+    elif listeners is not None and _server_binary(pid, proc, exe_stat) and info["cgroup"] in set(listeners):
+        verdict = "trusted"   # (pruebas y compatibilidad: el cgroup de quien escucha)
+    if start is not None:
+        if len(_state["verdicts"]) > 2048:
+            _state["verdicts"].clear()
+        _state["verdicts"][(pid, start)] = (verdict, info)
+    return verdict, info
+
+
+def _opened_for_write(pid: int, path: str, proc: str = "/proc") -> bool | None:
+    """¿Tiene ESE proceso el registro abierto para escribir o mapeado compartido y escribible? (FAN_OPEN no dice el
+    modo). None si ya no existe."""
+    try:
+        fds = os.listdir(f"{proc}/{pid}/fd")
+    except OSError:
+        return None
+    for fd in fds[:4096]:
+        try:
+            if os.readlink(f"{proc}/{pid}/fd/{fd}").removesuffix(" (deleted)") != path:
+                continue
+            flags = next((int(ln.split()[1], 8) for ln in _read(f"{proc}/{pid}/fdinfo/{fd}", 512).splitlines()
+                          if ln.startswith("flags:")), 0)
+        except (OSError, ValueError):
+            continue
+        if flags & WRITE_ACCMODE:
+            return True
+    for line in _read(f"{proc}/{pid}/maps", 1 << 20).splitlines():
+        part = line.split(None, 5)
+        if len(part) == 6 and part[5].removesuffix(" (deleted)") == path and part[1][1] == "w" and part[1][3] == "s":
+            return True
+    return False
 
 
 def note_event(pid: int, path: str, now: float | None = None, proc: str = "/proc", listeners=None,
-               exe_stat=None) -> str:
-    """Un aviso de escritura en un registro. Devuelve el veredicto."""
+               exe_stat=None, opened: bool = False) -> str:
+    """Un aviso de escritura (o de apertura, `opened`) en un registro. Devuelve el veredicto."""
     now = time.time() if now is None else now
+    if pid == os.getpid():
+        return "trusted"   # Arx leyendo
     verdict, info = writer(pid, proc, listeners, exe_stat)
+    if opened and verdict != "trusted":
+        w = _opened_for_write(pid, path, proc)
+        if w is False:
+            return "reader"   # lo abrió para leer: no cambia nada
+        if w is None:
+            verdict = "unknown"
     if verdict == "trusted":
         _trusted_pids[pid] = now   # un worker que luego sale (una recarga de nginx) sigue siendo de fiar
         while len(_trusted_pids) > 512:
@@ -239,9 +316,10 @@ def drain(now: float | None = None) -> int:
                     os.close(efd)
                 except OSError:
                     pass
-            for p, ino in list(_state["marked"].items()):
-                if path == p or path.startswith(p + ".") or path.removesuffix(" (deleted)") == p:
-                    note_event(pid, p, now)
+            real = path.removesuffix(" (deleted)")
+            for p in list(_state["marked"]):
+                if real == p or real.startswith(p + "."):   # también el rotado (access.log.1) mientras se escribe
+                    note_event(pid, p, now, opened=bool(mask & FAN_OPEN) and not mask & (FAN_MODIFY | FAN_CLOSE_WRITE))
                     break
     return n
 
@@ -266,6 +344,9 @@ def trusted(path: str | None, now: float | None = None, sleep=time.sleep) -> boo
         span = _reads.get(path)
     if span is None:
         return None
+    since = watched_since(path)
+    if since is None or since > span[0]:
+        return None   # revisión #3: lo escrito antes de vigilar su directorio no tiene autor: no se fía ni se acusa
     wait = span[1] + SETTLE_S - time.time()
     if wait > 0:
         sleep(min(wait, SETTLE_S))

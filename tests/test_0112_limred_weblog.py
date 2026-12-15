@@ -28,9 +28,16 @@ class FakeProc:
         self.root = tempfile.mkdtemp()
         test.addCleanup(shutil.rmtree, self.root, True)
 
-    def add(self, pid, uid, exe, cgroup, maps=""):
+    def add(self, pid, uid, exe, cgroup, maps="", ppid=1, fds=()):
         d = os.path.join(self.root, str(pid))
-        os.makedirs(d)
+        os.makedirs(os.path.join(d, "fd"))
+        os.makedirs(os.path.join(d, "fdinfo"))
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write(f"{pid} (x) S {ppid} {pid} {pid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 {100 + pid} 0 0\n")
+        for n, (target, flags) in enumerate(fds):
+            os.symlink(target, os.path.join(d, "fd", str(10 + n)))
+            with open(os.path.join(d, "fdinfo", str(10 + n)), "w") as f:
+                f.write(f"pos:\t0\nflags:\t{flags:o}\n")
         with open(os.path.join(d, "status"), "w") as f:
             f.write(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
         with open(os.path.join(d, "cgroup"), "w") as f:
@@ -44,7 +51,8 @@ def _reset():
     weblog._reads.clear()
     weblog._foreign.clear()
     weblog._pending.clear()
-    weblog._state.update(mode="on", fd=-1, marked={LOG: (1, 2)}, told={}, inproc=(0.0, False, []))
+    weblog._state.update(mode="on", fd=-1, marked={LOG: 1.0}, dirs={"/var/log/nginx": {"since": 1.0}}, told={},
+                         inproc=(0.0, False, []), verdicts={})
 
 
 class Writers(unittest.TestCase):
@@ -104,6 +112,31 @@ class Writers(unittest.TestCase):
         with mock.patch.object(webrce, "log_writable_by_web", lambda p, uids=None: True), \
                 mock.patch.object(weblog, "inprocess", lambda proc="/proc", now=None: False):
             self.assertTrue(webrce.forgeable_log(LOG))
+
+    def test_the_web_server_by_its_master_and_cgroup_not_by_its_ports(self):
+        p = FakeProc(self)
+        p.add(40, 0, "/usr/sbin/nginx", "/system.slice/nginx.service")                      # el maestro
+        p.add(41, 33, "/usr/sbin/nginx", "/system.slice/nginx.service", ppid=40)            # su worker
+        p.add(42, 33, "/usr/sbin/php-fpm8.2", PHP_CG, ppid=1)
+        p.add(43, 33, "/usr/sbin/nginx", PHP_CG, ppid=42)                                   # un nginx del webshell
+        v = {pid: weblog.writer(pid, p.root, exe_stat=ROOT_STAT)[0] for pid in (41, 43)}
+        self.assertEqual(v, {41: "trusted", 43: "foreign"})
+
+    def test_opening_for_write_or_mapping_shared_is_seen_at_open(self):
+        p = FakeProc(self)
+        p.add(50, 33, "/usr/sbin/php-fpm8.2", PHP_CG, fds=((LOG, os.O_RDWR),))               # para mmap
+        p.add(51, 33, "/usr/bin/tail", "/user.slice/x.scope", fds=((LOG, os.O_RDONLY),))      # para leer
+        p.add(52, 33, "/usr/bin/python3", PHP_CG, maps=f"7f00-7f10 rw-s 0 08:01 99 {LOG}\n")
+        self.assertEqual(weblog.note_event(50, LOG, time.time(), p.root, exe_stat=ROOT_STAT, opened=True), "foreign")
+        self.assertEqual(weblog.note_event(51, LOG, time.time(), p.root, exe_stat=ROOT_STAT, opened=True), "reader")
+        self.assertEqual(weblog.note_event(52, LOG, time.time(), p.root, exe_stat=ROOT_STAT, opened=True), "foreign")
+
+    def test_what_was_written_before_its_directory_was_watched_has_no_author(self):
+        t0 = time.time() - 5
+        weblog._state["marked"][LOG] = t0 + 2          # vigilado (tras una rotación) a mitad del tramo
+        weblog.note_read(LOG, t0)
+        weblog.note_read(LOG, t0 + 4)
+        self.assertIsNone(weblog.trusted(LOG, sleep=lambda s: None))
 
     def test_code_inside_the_server_process_makes_its_log_forgeable(self):
         p = FakeProc(self)
