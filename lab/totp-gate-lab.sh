@@ -153,7 +153,10 @@ check "el código del superadmin vale tras la actualización" bash -c "echo \"$R
 check "root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
 
 step "8. matar a los dos a la fuerza: nadie lee los secretos hasta reiniciar (falla cerrado)"
-on "systemctl kill -s KILL arx-gate; sleep 0.5; kill -KILL \$(systemctl show -p MainPID --value arx) 2>/dev/null; true"
+# el guardián solo se deja matar cuando el gate de antes ha terminado de salir (sus enlaces del núcleo se sueltan al
+# cerrarse) y antes de que systemd lo rearranque (RestartSec=2): se intenta cada 50 ms en esa ventana
+check "matar al gate y, en cuanto se puede, al guardián" on "G=\$(systemctl show -p MainPID --value arx); \
+    systemctl kill -s KILL arx-gate; for i in \$(seq 200); do kill -KILL \$G 2>/dev/null && exit 0; sleep 0.05; done; exit 1"
 check "vuelven los dos (systemd)" waitfor 90 on "systemctl is-active -q arx && systemctl is-active -q arx-gate"
 check "el gate nuevo espera: el núcleo guarda los secretos para el que murió" waitfor 60 on \
     "arx protect | grep -q 'waits for the guardian'"
