@@ -1,0 +1,586 @@
+"""Arx · openpgp: comprobar firmas OpenPGP en Python puro (0.1.2 · lim-confianza, L3-1 y L3-4).
+
+Hasta 0.1.1.1 Arx leía la estructura de las llaves (pgpkeys) y dejaba la criptografía a gpgv, sqv, apt, dnf y rpm.
+Para juzgar lo que root puede reescribir (los manifiestos de dpkg, la base de rpm, los llaveros de apt) eso no basta:
+esos binarios y sus llaveros son de root. Aquí se comprueba en proceso, con la biblioteca estándar, contra las llaves
+que Arx fijó (sus huellas, selladas), y nada más:
+
+  · firmas v4 (RFC 4880 §5.2.4, RFC 9580 §5.2.4): RSA PKCS#1 v1.5 (1, 3), EdDSA «legacy» con Ed25519 (22) y Ed25519
+    (27, RFC 9580 sobre una llave v4); resúmenes SHA-224/256/384/512. MD5, SHA-1 y RIPEMD-160 no valen (apt los
+    rechaza desde 2.x; una colisión elegida de SHA-1 cuesta poco). RSA de menos de 2048 bits tampoco;
+  · la cadena de cada llave: la autofirma de identidad (capacidades y caducidad de la primaria), la vinculación de cada
+    subclave (0x18) y, para una subclave que firma, su firma cruzada (0x19 incrustada; sin ella cualquiera podría
+    adjuntar una subclave ajena y hacerla pasar por suya: lo exigen gpg y sqv). Revocaciones (0x20, 0x28) solo si las
+    firma la primaria y la firma vale; «comprometida» (o sin motivo) anula también lo firmado antes, «sustituida» y
+    «retirada» solo lo firmado después;
+  · el texto firmado en claro (InRelease): estricto como apt desde 2.0 (nada antes del encabezado ni después del
+    final), sin guiones de escape y con los finales de línea canónicos (§7.1).
+
+Lo que no se entiende (un subpaquete crítico desconocido, un algoritmo que no está aquí, una llave v5/v6) no se adivina:
+la firma no vale (None). Quien llama decide qué hacer con «no se puede probar»: nunca es «firmado».
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import re
+import time
+from dataclasses import dataclass, field
+
+from arx import ed25519
+
+HASHES = {8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224"}
+_DIGESTINFO = {"sha224": bytes.fromhex("302d300d06096086480165030402040500041c"),
+               "sha256": bytes.fromhex("3031300d060960864801650304020105000420"),
+               "sha384": bytes.fromhex("3041300d060960864801650304020205000430"),
+               "sha512": bytes.fromhex("3051300d060960864801650304020305000440")}
+ED25519_OID = bytes.fromhex("2b06010401da470f01")
+RSA_MIN_BITS = 2048
+FLAG_CERTIFY, FLAG_SIGN = 0x01, 0x02
+REASON_SOFT = (1, 3)        # sustituida, retirada: lo firmado antes de la revocación sigue valiendo
+CLOCK_SKEW_S = 300
+MAX_INPUT = 64 * 1024 * 1024
+# subpaquetes que se entienden; un crítico fuera de esta lista invalida la firma (RFC 4880 §5.2.3.1)
+_KNOWN_SUB = {2, 3, 4, 9, 11, 12, 16, 20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 38, 39}
+
+
+class Error(ValueError):
+    pass
+
+
+# ── armadura y paquetes ─────────────────────────────────────────────────────
+def _crc24(data: bytes) -> int:
+    crc = 0xB704CE
+    for b in data:
+        crc ^= b << 16
+        for _ in range(8):
+            crc <<= 1
+            if crc & 0x1000000:
+                crc ^= 0x1864CFB
+    return crc & 0xFFFFFF
+
+
+def dearmor(text: str, kind: str | None = None) -> bytes:
+    """El contenido de un bloque «-----BEGIN PGP <kind>-----» (el primero, o el de ese tipo). Comprueba la suma CRC-24
+    si la trae (RFC 9580 la hace opcional)."""
+    pat = r"-----BEGIN PGP (%s)-----\r?\n(.*?)-----END PGP \1-----" % (re.escape(kind) if kind else "[A-Z ]+")
+    m = re.search(pat, text, re.S)
+    if not m:
+        raise Error("no armor")
+    body = m.group(2)
+    head, sep, rest = body.partition("\n\n")
+    if not sep:
+        head, sep, rest = body.partition("\r\n\r\n")
+    data = rest if sep and ":" in head.split("\n", 1)[0] else body
+    lines, crc = [], None
+    for ln in data.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("=") and len(ln) == 5:
+            crc = ln[1:]
+            continue
+        lines.append(ln)
+    try:
+        raw = base64.b64decode("".join(lines), validate=True)
+    except (ValueError, TypeError) as e:
+        raise Error("bad base64") from e
+    if crc is not None:
+        try:
+            if int.from_bytes(base64.b64decode(crc), "big") != _crc24(raw):
+                raise Error("armor checksum")
+        except (ValueError, TypeError) as e:
+            raise Error("armor checksum") from e
+    return raw
+
+
+def packets(data: bytes):
+    """(etiqueta, cuerpo) de cada paquete, formato nuevo y antiguo; sin longitudes parciales (no hay en llaves ni
+    firmas sueltas)."""
+    i, n = 0, len(data)
+    while i < n:
+        h = data[i]
+        if not h & 0x80:
+            raise Error(f"not a packet at byte {i}")
+        if h & 0x40:
+            tag = h & 0x3F
+            if i + 1 >= n:
+                raise Error("truncated header")
+            o = data[i + 1]
+            if o < 192:
+                ln, i = o, i + 2
+            elif o < 224:
+                if i + 2 >= n:
+                    raise Error("truncated header")
+                ln, i = ((o - 192) << 8) + data[i + 2] + 192, i + 3
+            elif o == 255:
+                ln, i = int.from_bytes(data[i + 2:i + 6], "big"), i + 6
+            else:
+                raise Error("partial body length")
+        else:
+            tag, lt = (h >> 2) & 0x0F, h & 0x03
+            if lt == 3:
+                raise Error("indeterminate length")
+            size = (1, 2, 4)[lt]
+            ln, i = int.from_bytes(data[i + 1:i + 1 + size], "big"), i + 1 + size
+        if i + ln > n:
+            raise Error("truncated packet")
+        yield tag, data[i:i + ln]
+        i += ln
+
+
+def _mpi(body: bytes, off: int) -> tuple[int, int]:
+    """(valor, siguiente desplazamiento) de un MPI."""
+    if off + 2 > len(body):
+        raise Error("truncated mpi")
+    bits = int.from_bytes(body[off:off + 2], "big")
+    nbytes = (bits + 7) // 8
+    if off + 2 + nbytes > len(body):
+        raise Error("truncated mpi")
+    return int.from_bytes(body[off + 2:off + 2 + nbytes], "big"), off + 2 + nbytes
+
+
+def _subpackets(area: bytes):
+    i = 0
+    while i < len(area):
+        o = area[i]
+        if o < 192:
+            ln, i = o, i + 1
+        elif o < 255:
+            if i + 1 >= len(area):
+                raise Error("truncated subpacket")
+            ln, i = ((o - 192) << 8) + area[i + 1] + 192, i + 2
+        else:
+            ln, i = int.from_bytes(area[i + 1:i + 5], "big"), i + 5
+        if ln < 1 or i + ln > len(area):
+            raise Error("bad subpacket")
+        yield area[i] & 0x7F, bool(area[i] & 0x80), area[i + 1:i + ln]
+        i += ln
+
+
+# ── llaves públicas ─────────────────────────────────────────────────────────
+@dataclass
+class PubKey:
+    body: bytes
+    fpr: str
+    algo: int
+    created: int
+    material: tuple
+
+    @property
+    def keyid(self) -> str:
+        return self.fpr[-16:]
+
+
+def _pubkey(body: bytes) -> PubKey:
+    if not body or body[0] != 4:
+        raise Error("only v4 keys")
+    created, algo = int.from_bytes(body[1:5], "big"), body[5]
+    fpr = hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big") + body).hexdigest().upper()
+    if algo in (1, 3):
+        n, off = _mpi(body, 6)
+        e, _ = _mpi(body, off)
+        material = ("rsa", n, e)
+    elif algo == 22:
+        olen = body[6]
+        oid = body[7:7 + olen]
+        q, _ = _mpi(body, 7 + olen)
+        raw = q.to_bytes((q.bit_length() + 7) // 8, "big")
+        material = ("ed25519", raw[1:]) if oid == ED25519_OID and len(raw) == 33 and raw[0] == 0x40 else ("?",)
+    elif algo == 27:
+        material = ("ed25519", body[6:38]) if len(body) >= 38 else ("?",)
+    else:
+        material = ("?",)
+    return PubKey(body, fpr, algo, created, material)
+
+
+@dataclass
+class Signature:
+    body: bytes
+    version: int
+    type: int
+    algo: int
+    hash: str | None
+    hashed_len: int
+    created: int = 0
+    expires_after: int | None = None       # de la firma (subpaquete 3)
+    key_expires_after: int | None = None   # de la llave (9)
+    flags: int | None = None
+    reason: int | None = None
+    issuer_fpr: str = ""
+    issuer_id: str = ""
+    embedded: list = field(default_factory=list)
+    critical_unknown: bool = False
+    left16: bytes = b""
+    mpis: tuple = ()
+
+
+def parse_signature(body: bytes) -> Signature:
+    if not body or body[0] != 4:
+        raise Error("only v4 signatures")
+    if len(body) < 6:
+        raise Error("short signature")
+    stype, algo, halgo = body[1], body[2], body[3]
+    hlen = int.from_bytes(body[4:6], "big")
+    hashed = body[6:6 + hlen]
+    ulen = int.from_bytes(body[6 + hlen:8 + hlen], "big")
+    unhashed = body[8 + hlen:8 + hlen + ulen]
+    rest = body[8 + hlen + ulen:]
+    if len(hashed) != hlen or len(unhashed) != ulen or len(rest) < 2:
+        raise Error("truncated signature")
+    sig = Signature(body, 4, stype, algo, HASHES.get(halgo), 6 + hlen, left16=rest[:2])
+    for area, trusted in ((hashed, True), (unhashed, False)):
+        for t, crit, v in _subpackets(area):
+            if trusted and crit and t not in _KNOWN_SUB:
+                sig.critical_unknown = True
+            if not trusted and t not in (16, 32, 33):
+                continue
+            if t == 2 and len(v) == 4:
+                sig.created = int.from_bytes(v, "big")
+            elif t == 3 and len(v) == 4:
+                sig.expires_after = int.from_bytes(v, "big") or None
+            elif t == 9 and len(v) == 4:
+                sig.key_expires_after = int.from_bytes(v, "big") or None
+            elif t == 27 and v:
+                sig.flags = v[0]
+            elif t == 29 and v:
+                sig.reason = v[0]
+            elif t == 33 and len(v) == 21 and v[0] == 4:
+                sig.issuer_fpr = v[1:].hex().upper()
+            elif t == 16 and len(v) == 8 and not sig.issuer_id:
+                sig.issuer_id = v.hex().upper()
+            elif t == 32:
+                sig.embedded.append(v)
+    if sig.issuer_fpr and not sig.issuer_id:
+        sig.issuer_id = sig.issuer_fpr[-16:]
+    off = 2 + len(body) - len(rest)
+    try:
+        if algo in (1, 3):
+            s, _ = _mpi(body, off)
+            sig.mpis = (s,)
+        elif algo == 22:
+            r, o2 = _mpi(body, off)
+            s, _ = _mpi(body, o2)
+            sig.mpis = (r, s)
+        elif algo == 27:
+            sig.mpis = (body[off:off + 64],)
+    except Error:
+        sig.mpis = ()
+    return sig
+
+
+def _digest(sig: Signature, data: bytes):
+    h = hashlib.new(sig.hash)
+    h.update(data)
+    h.update(sig.body[:sig.hashed_len])
+    h.update(b"\x04\xff" + sig.hashed_len.to_bytes(4, "big"))
+    return h.digest()
+
+
+def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
+    """La matemática de la firma (y nada más: ni tiempos ni capacidades)."""
+    if sig.hash is None or sig.critical_unknown or not sig.mpis:
+        return False
+    digest = _digest(sig, data)
+    if not hmac.compare_digest(digest[:2], sig.left16):
+        return False
+    kind = key.material[0]
+    if kind == "rsa" and sig.algo in (1, 3):
+        _, n, e = key.material
+        k = (n.bit_length() + 7) // 8
+        if n.bit_length() < RSA_MIN_BITS or e < 3 or sig.mpis[0] >= n:
+            return False
+        em = pow(sig.mpis[0], e, n).to_bytes(k, "big")
+        t = _DIGESTINFO[sig.hash] + digest
+        if k < len(t) + 11:
+            return False
+        return hmac.compare_digest(em, b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t)
+    if kind == "ed25519" and sig.algo in (22, 27):
+        if sig.algo == 22:
+            r, s = sig.mpis
+            if r.bit_length() > 256 or s.bit_length() > 256:
+                return False
+            raw = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+        else:
+            raw = sig.mpis[0]
+        if len(raw) != 64:
+            return False
+        return ed25519.verify(key.material[1], digest, raw)
+    return False
+
+
+def _key_blob(k: PubKey) -> bytes:
+    return b"\x99" + len(k.body).to_bytes(2, "big") + k.body
+
+
+# ── llaveros ────────────────────────────────────────────────────────────────
+@dataclass
+class Subkey:
+    key: PubKey
+    flags: int = 0
+    expires: int | None = None
+    revoked_at: int | None = None
+    revoked_soft: bool = False
+
+
+@dataclass
+class Cert:
+    """Una llave primaria con lo que de verdad firmó ella misma."""
+    key: PubKey
+    flags: int = FLAG_CERTIFY | FLAG_SIGN
+    expires: int | None = None
+    revoked_at: int | None = None
+    revoked_soft: bool = False
+    subkeys: list[Subkey] = field(default_factory=list)
+    uids: list[str] = field(default_factory=list)
+
+    @property
+    def fpr(self) -> str:
+        return self.key.fpr
+
+
+def _valid_at(created: int, expires: int | None, revoked_at: int | None, soft: bool, when: int) -> bool:
+    if when < created - CLOCK_SKEW_S or (expires is not None and when > expires):
+        return False
+    if revoked_at is not None and (not soft or when >= revoked_at):
+        return False
+    return True
+
+
+def read_keyring(data: bytes | str) -> list[Cert]:
+    """Las llaves de un llavero (binario o armado). Solo cuenta lo que firmó cada primaria: capacidades, caducidad,
+    subclaves (con su firma cruzada si firman) y revocaciones. Lo que no se entiende se salta; una primaria sin ninguna
+    autofirma válida no sale."""
+    if isinstance(data, str) or data[:5] == b"-----":
+        text = data if isinstance(data, str) else data.decode("ascii", "replace")
+        raw = b"".join(dearmor(m.group(0)) for m in re.finditer(
+            r"-----BEGIN PGP PUBLIC KEY BLOCK-----.*?-----END PGP PUBLIC KEY BLOCK-----", text, re.S))
+        if not raw:
+            raise Error("no key block")
+        data = raw
+    if len(data) > MAX_INPUT:
+        raise Error("keyring too large")
+    certs: list[Cert] = []
+    groups: list[list] = []
+    for tag, body in packets(data):
+        if tag == 6:
+            groups.append([(tag, body)])
+        elif groups:
+            groups[-1].append((tag, body))
+    for g in groups:
+        try:
+            c = _cert(g)
+        except Error:
+            c = None
+        if c is not None:
+            certs.append(c)
+    return certs
+
+
+def _cert(group: list) -> Cert | None:
+    primary = _pubkey(group[0][1])
+    cert = Cert(primary)
+    best_uid = None
+    sub: Subkey | None = None
+    uid_blob = b""
+    sub_states: list[tuple[Subkey, list[Signature]]] = []
+    for tag, body in group[1:]:
+        if tag in (13, 17):   # identidad (o atributo): sus firmas vienen detrás
+            prefix = b"\xb4" if tag == 13 else b"\xd1"
+            uid_blob = prefix + len(body).to_bytes(4, "big") + body
+            if tag == 13:
+                cert.uids.append(body.decode("utf-8", "replace"))
+            sub = None
+        elif tag == 14:
+            try:
+                sub = Subkey(_pubkey(body))
+            except Error:
+                sub = None
+                uid_blob = b""
+                continue
+            sub_states.append((sub, []))
+            uid_blob = b""
+        elif tag == 2:
+            try:
+                sig = parse_signature(body)
+            except Error:
+                continue
+            if not _by_primary(sig, primary):
+                continue
+            if sig.type == 0x20:
+                if _check_math(sig, primary, _key_blob(primary)):
+                    _revoke(cert, sig)
+            elif sub is not None and sig.type in (0x18, 0x28):
+                sub_states[-1][1].append(sig)
+            elif uid_blob and 0x10 <= sig.type <= 0x13:
+                if _check_math(sig, primary, _key_blob(primary) + uid_blob) and \
+                        (best_uid is None or sig.created >= best_uid.created):
+                    best_uid = sig
+            elif sig.type == 0x1F and _check_math(sig, primary, _key_blob(primary)):
+                if best_uid is None or sig.created >= best_uid.created:
+                    best_uid = sig
+    if best_uid is None:
+        return None
+    if best_uid.flags is not None:
+        cert.flags = best_uid.flags
+    if best_uid.key_expires_after:
+        cert.expires = primary.created + best_uid.key_expires_after
+    for s, sigs in sub_states:
+        blob = _key_blob(primary) + _key_blob(s.key)
+        binds = [g for g in sigs if g.type == 0x18 and _check_math(g, primary, blob)]
+        if not binds:
+            continue
+        last = max(binds, key=lambda g: g.created)
+        s.flags = last.flags or 0
+        s.expires = s.key.created + last.key_expires_after if last.key_expires_after else None
+        if s.flags & FLAG_SIGN and not _backsig_ok(last, primary, s.key, blob):
+            s.flags &= ~FLAG_SIGN      # sin firma cruzada no firma por la primaria (ataque de subclave ajena)
+        for g in sigs:
+            if g.type == 0x28 and _check_math(g, primary, blob):
+                soft = g.reason in REASON_SOFT
+                if s.revoked_at is None or not soft or g.created < s.revoked_at:
+                    s.revoked_at = g.created if soft else 0
+                    s.revoked_soft = soft
+        cert.subkeys.append(s)
+    return cert
+
+
+def _revoke(cert: Cert, sig: Signature) -> None:
+    soft = sig.reason in REASON_SOFT
+    if cert.revoked_at is None or not soft or sig.created < cert.revoked_at:
+        cert.revoked_at = sig.created if soft else 0
+        cert.revoked_soft = soft
+
+
+def _by_primary(sig: Signature, primary: PubKey) -> bool:
+    if sig.issuer_fpr:
+        return sig.issuer_fpr == primary.fpr
+    return not sig.issuer_id or sig.issuer_id == primary.keyid
+
+
+def _backsig_ok(bind: Signature, primary: PubKey, subkey: PubKey, blob: bytes) -> bool:
+    for raw in bind.embedded:
+        try:
+            emb = parse_signature(raw)
+        except Error:
+            continue
+        if emb.type == 0x19 and _check_math(emb, subkey, blob):
+            return True
+    return False
+
+
+# ── comprobar ───────────────────────────────────────────────────────────────
+@dataclass
+class Verified:
+    primary: str        # huella de la primaria (40 hex, mayúsculas)
+    signer: str         # huella de la llave que firmó (la primaria o una subclave)
+    created: int
+
+
+def _signers(certs: list[Cert], sig: Signature):
+    """(cert, llave, capacidades, caducidad, revocada_en, blanda, creada) que podrían haber firmado."""
+    want_fpr, want_id = sig.issuer_fpr, sig.issuer_id
+    for c in certs:
+        for k, flags, exp, rev, soft in [(c.key, c.flags, c.expires, c.revoked_at, c.revoked_soft)] + \
+                [(s.key, s.flags, s.expires, s.revoked_at, s.revoked_soft) for s in c.subkeys]:
+            if want_fpr and k.fpr != want_fpr:
+                continue
+            if not want_fpr and want_id and k.keyid != want_id:
+                continue
+            yield c, k, flags, exp, rev, soft
+
+
+def verify_bytes(sig_packets: bytes, data: bytes, certs: list[Cert], now: float | None = None,
+                 text: bool = False) -> Verified | None:
+    """La primera firma de `sig_packets` que una llave de `certs` hizo sobre `data`, válida en el momento en que se
+    firmó (llave viva, sin revocar, con capacidad de firma) y no del futuro; None si ninguna. `text`: firma en modo
+    texto (0x01) sobre el texto ya canónico."""
+    now = time.time() if now is None else now
+    try:
+        sigs = [parse_signature(b) for t, b in packets(sig_packets) if t == 2]
+    except Error:
+        return None
+    for sig in sigs:
+        if sig.type != (0x01 if text else 0x00) or not sig.created or sig.created > now + CLOCK_SKEW_S:
+            continue
+        if sig.expires_after and now > sig.created + sig.expires_after:
+            continue
+        for c, k, flags, exp, rev, soft in _signers(certs, sig):
+            if not flags & FLAG_SIGN:
+                continue
+            if not _valid_at(c.key.created, c.expires, c.revoked_at, c.revoked_soft, sig.created):
+                continue
+            if not _valid_at(k.created, exp, rev, soft, sig.created):
+                continue
+            if _check_math(sig, k, data):
+                return Verified(c.fpr, k.fpr, sig.created)
+    return None
+
+
+def verify_detached(sig: bytes | str, data: bytes, certs: list[Cert], now: float | None = None) -> Verified | None:
+    """Una firma separada (Release.gpg, una firma binaria) sobre `data`."""
+    try:
+        raw = dearmor(sig if isinstance(sig, str) else sig.decode("ascii"), "SIGNATURE") \
+            if (isinstance(sig, str) or sig[:5] == b"-----") else sig
+    except (Error, UnicodeDecodeError):
+        return None
+    return verify_bytes(raw, data, certs, now)
+
+
+def canonical_text(text: str) -> bytes:
+    """El texto como se firma en modo texto: cada línea sin espacios ni tabuladores al final y unidas con CRLF."""
+    return "\r\n".join(ln.rstrip(" \t\r") for ln in text.split("\n")).encode("utf-8")
+
+
+_CLEAR_BEGIN = "-----BEGIN PGP SIGNED MESSAGE-----"
+_SIG_BEGIN = "-----BEGIN PGP SIGNATURE-----"
+_SIG_END = "-----END PGP SIGNATURE-----"
+
+
+def split_cleartext(raw: bytes) -> tuple[str, bytes]:
+    """(texto firmado, paquetes de firma) de un mensaje firmado en claro, con las reglas estrictas de apt 2.x: nada
+    antes del encabezado, solo cabeceras «Hash:» antes de la línea en blanco, ni nada que no sea blanco tras el final."""
+    if len(raw) > MAX_INPUT:
+        raise Error("too large")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise Error("not utf-8") from e
+    lines = text.split("\n")
+    if not lines or lines[0].rstrip("\r") != _CLEAR_BEGIN:
+        raise Error("data before the signed message")
+    i = 1
+    while i < len(lines) and lines[i].rstrip("\r"):
+        if not lines[i].startswith("Hash:"):
+            raise Error("unexpected armor header")
+        i += 1
+    i += 1
+    body: list[str] = []
+    while i < len(lines) and lines[i].rstrip("\r") != _SIG_BEGIN:
+        ln = lines[i].rstrip("\r")
+        if ln.startswith("-"):
+            if not ln.startswith("- "):
+                raise Error("bad dash escape")
+            ln = ln[2:]
+        body.append(ln)
+        i += 1
+    if i >= len(lines):
+        raise Error("no signature")
+    j = i
+    while j < len(lines) and lines[j].rstrip("\r") != _SIG_END:
+        j += 1
+    if j >= len(lines) or any(x.strip() for x in lines[j + 1:]):
+        raise Error("data after the signature")
+    sig = dearmor("\n".join(lines[i:j + 1]), "SIGNATURE")
+    return "\n".join(body), sig
+
+
+def verify_cleartext(raw: bytes, certs: list[Cert], now: float | None = None) -> tuple[str, Verified] | None:
+    """(texto firmado, quién) de un fichero firmado en claro (InRelease), o None si no lo firmó nadie de `certs`."""
+    try:
+        text, sig = split_cleartext(raw)
+    except Error:
+        return None
+    v = verify_bytes(sig, canonical_text(text), certs, now, text=True)
+    return (text, v) if v else None

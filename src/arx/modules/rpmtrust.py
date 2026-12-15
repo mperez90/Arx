@@ -184,6 +184,64 @@ def repo_keys() -> dict[str, list[str]]:
     return out
 
 
+def repo_key_files() -> list[str]:
+    """Los ficheros de llave (`gpgkey=file://…`) de los repositorios habilitados con gpgcheck=1."""
+    default_gpgcheck = "1"
+    for conf in DNF_CONF:
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
+        try:
+            cp.read(conf)
+        except configparser.Error:
+            continue
+        if cp.has_section("main") and cp.has_option("main", "gpgcheck"):
+            default_gpgcheck = cp.get("main", "gpgcheck").strip()
+            break
+    out: list[str] = []
+    variables = dnf_vars()
+    for d in REPO_DIRS:
+        for path in sorted(glob.glob(os.path.join(d, "*.repo"))):
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                cp.read(path)
+            except configparser.Error:
+                continue
+            for section in cp.sections():
+                enabled = cp.get(section, "enabled", fallback="1").strip()
+                gpgcheck = cp.get(section, "gpgcheck", fallback=default_gpgcheck).strip()
+                if enabled in ("1", "true", "yes") and gpgcheck in ("1", "true", "yes"):
+                    out += [f for f in _key_files(cp.get(section, "gpgkey", fallback=""), variables)
+                            if f not in out and os.path.isfile(f)]
+    return out
+
+
+def unsigned_repos() -> list[dict]:
+    """Los repositorios habilitados sin gpgcheck (L3-4): lo que venga de ellos se instala sin comprobar firma."""
+    default_gpgcheck = "1"
+    for conf in DNF_CONF:
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
+        try:
+            cp.read(conf)
+        except configparser.Error:
+            continue
+        if cp.has_section("main") and cp.has_option("main", "gpgcheck"):
+            default_gpgcheck = cp.get("main", "gpgcheck").strip()
+            break
+    out = []
+    for d in REPO_DIRS:
+        for path in sorted(glob.glob(os.path.join(d, "*.repo"))):
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                cp.read(path)
+            except configparser.Error:
+                continue
+            for section in cp.sections():
+                enabled = cp.get(section, "enabled", fallback="1").strip()
+                gpgcheck = cp.get(section, "gpgcheck", fallback=default_gpgcheck).strip()
+                if enabled in ("1", "true", "yes") and gpgcheck not in ("1", "true", "yes"):
+                    out.append({"what": f"[{section}] gpgcheck={gpgcheck}", "where": path})
+    return out
+
+
 def imported_keys(db: rpmdb.Db | None = None) -> set[str]:
     """Las llaves importadas en la base de rpm (`gpg-pubkey-<id corto>`): los 8 últimos hex de su id."""
     db = db or rpmdb.db()
@@ -236,10 +294,51 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     return next((v for v in verdicts if not v[0]), verdicts[0])
 
 
+# ── la firma de la cabecera, comprobada (0.1.2 · lim-confianza, L3-1) ─────────
+# Hasta 0.1.1.1 se miraba solo el id de la llave que dice la firma (un subpaquete que cualquiera copia) y los digests de
+# la base, que root reescribe: una cabecera fabricada con el id de la llave de Rocky y los digests de su sshd pasaba por
+# firmada e intacta. Ahora la firma se comprueba sobre la región inmutable con las llaves de los repositorios FIJADAS
+# (pkgseal), y solo los digests de una cabecera verificada dicen si un fichero es el que instaló rpm.
+_verified_cache: dict = {}
+VERIFIED_CACHE_MAX = 8192
+
+
+def repo_certs() -> list:
+    """Las llaves de los ficheros `gpgkey=file://` de los repositorios habilitados con gpgcheck, que Arx fijó."""
+    from arx.modules import pkgseal
+    return pkgseal.anchor_certs(pkgseal.load())
+
+
+def header_verified(h, certs: list | None = None):
+    """La firma de la cabecera instalada (RSAHEADER, o EdDSA en el mismo sitio), comprobada: openpgp.Verified o None
+    (sin firma, sin región, firmada por una llave no fijada o que no cuadra)."""
+    from arx import openpgp
+    region = h.signed_region()
+    sig = h.bin("RSAHEADER") or h.bin("DSAHEADER")
+    if region is None or not sig:
+        return None
+    digest = hashlib.sha256(region).hexdigest()
+    certs = repo_certs() if certs is None else certs
+    key = (digest, hashlib.sha256(bytes(sig)).hexdigest(), tuple(sorted(c.fpr for c in certs)))
+    if key in _verified_cache:
+        return _verified_cache[key]
+    stored = h.str("SHA256HEADER")
+    v = None
+    if not stored or stored == digest:   # el resumen que guardó rpm, si lo hay, tiene que ser el de esta región
+        v = openpgp.verify_bytes(bytes(sig), region, certs)
+    if len(_verified_cache) >= VERIFIED_CACHE_MAX:
+        _verified_cache.clear()
+    _verified_cache[key] = v
+    return v
+
+
 def _signed_header(h, repos: dict, imported: set) -> tuple[bool, str]:
     signer = h.signer()
     if not signer:
         return False, tr("the installed package carries no signature (a local build, or installed with --nosignature)")
+    if signer in repos and header_verified(h) is None:
+        return False, tr("its signature claims key {k} but does not verify: the installed header was forged or "
+                         "changed", k=signer)
     if signer in repos and signer[-8:] in imported:
         return True, tr("signed with key {k} ({repos})", k=signer, repos=", ".join(sorted(set(repos[signer]))[:3]))
     if signer[-8:] in imported:
@@ -250,8 +349,8 @@ def _signed_header(h, repos: dict, imported: set) -> tuple[bool, str]:
 def verify_package(pkg: str, root: str = "") -> tuple[list[str], list[str]] | None:
     """(cambiados, que faltan) de todas sus versiones instaladas; None si no se puede saber."""
     headers = _headers(pkg)
-    if not headers:
-        return None
+    if not headers or any(header_verified(h) is None for h in headers):
+        return None   # una cabecera sin firma comprobada no prueba nada (sus digests los escribe root)
     changed, missing = [], []
     try:
         for h in headers:
@@ -272,6 +371,8 @@ def intact(path: str, pkg: str, variants=None) -> bool | None:
             algo = h.digest_algo()
             for f in h.files():
                 if f.path in wanted and f.digest:
+                    if header_verified(h) is None:
+                        return None   # 0.1.2 (L3-1): digests sin firma comprobada no prueban nada
                     if not f.vflags & rpmdb.VERIFY_DIGEST:
                         return None  # %verify(not md5): el paquete no promete su contenido
                     current = rpmdb._digest(path, algo)

@@ -43,6 +43,7 @@ NULL, CHAR, INT8, INT16, INT32, INT64, STRING, BIN, STRING_ARRAY, I18NSTRING = r
 FILE_CONFIG, FILE_DOC, FILE_GHOST = 1, 2, 64
 DIGEST_ALGOS = {1: "md5", 2: "sha1", 8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224"}
 HEADER_MAX = 64 * 1024 * 1024
+HEADER_MAGIC = b"\x8e\xad\xe8\x01\x00\x00\x00\x00"
 CACHE_MAX = 4096
 
 
@@ -189,6 +190,27 @@ class Header:
                 if kid:
                     return kid
         return None
+
+    def signed_region(self) -> bytes | None:
+        """Los bytes que firma la distribución (0.1.2 · lim-confianza, L3-1): la región inmutable de la cabecera tal
+        como la reconstruye rpm (lib/package.c, updateHdrDigests): la marca de cabecera, (ril, rdl) y las ril
+        entradas y rdl bytes de datos de la región (etiqueta 63; su remolque, con desplazamiento negativo, dice su
+        tamaño). La base de rpm conserva la región intacta para poder volver a comprobar la firma (hregions); lo que
+        rpm añade al instalar (INSTALLTIME, FILESTATES…) va fuera. None si no hay región o no cuadra."""
+        blob = self._blob
+        il, dl = struct.unpack_from(">ii", blob, 0)
+        if il < 1:
+            return None
+        tag, typ, off, count = struct.unpack_from(">iiii", blob, 8)
+        if tag != 63 or typ != BIN or count != 16 or off < 0 or off + 16 > dl:
+            return None
+        ttag, ttyp, toff, tcount = struct.unpack_from(">iiii", blob, self._data + off)
+        if ttag != 63 or ttyp != BIN or tcount != 16 or toff >= 0 or (-toff) % 16:
+            return None
+        ril, rdl = -toff // 16, off + 16
+        if not 1 <= ril <= il:
+            return None
+        return HEADER_MAGIC + struct.pack(">ii", ril, rdl) + blob[8:8 + ril * 16] + blob[self._data:self._data + rdl]
 
     def scripts(self) -> dict[str, str]:
         out = {}

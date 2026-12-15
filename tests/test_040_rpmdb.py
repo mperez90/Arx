@@ -241,6 +241,12 @@ class ReviewOfW9(Base):
         self.install("kernel-core", "5.14.0-2", [("/lib/modules/5.14.0-2/vmlinuz", b"new")], installtime=2000)
         self.db()
         variants = lambda p: [self.root + p, p]  # noqa: E731
+        # 0.1.2 · lim-confianza (L3-1): solo se creen los digests de una cabecera con la firma comprobada; esta prueba
+        # es de los digests por versión (las cabeceras de prueba no van firmadas: la firma se prueba en
+        # test_0112_lim_confianza_manifiestos)
+        signed = self.mock.patch.object(self.rt, "header_verified", lambda h, certs=None: True)
+        signed.start()
+        self.addCleanup(signed.stop)
         with self.mock.patch.object(rpmdb, "_digest", lambda path, algo: rpmdb.hashlib.sha256(
                 open(self.root + path if not path.startswith(self.root) else path, "rb").read()).hexdigest()):
             self.assertTrue(self.rt.intact("/lib/modules/5.14.0-2/vmlinuz", "kernel-core", variants))

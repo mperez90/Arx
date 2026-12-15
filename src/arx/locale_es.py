@@ -7996,4 +7996,35 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · lim-confianza
+    "its signature claims key {k} but does not verify: the installed header was forged or changed":
+        "su firma dice ser de la llave {k} pero no cuadra: la cabecera instalada se fabricó o se cambió",
+    "a new key in apt's trusted keyrings that no verified package brought: {fpr} ({files})":
+        "una llave nueva en los llaveros de confianza de apt que no trajo ningún paquete verificado: {fpr} ({files})",
+    "whoever adds a key there can sign packages apt will install; Arx does not use it to verify anything until you accept it":
+        "quien añade ahí una llave puede firmar paquetes que apt instalará; Arx no la usa para verificar nada hasta que la aceptes",
+    "apt accepts what nobody signed: {what} in {where}":
+        "apt acepta lo que nadie firmó: {what} en {where}",
+    "packages from there install without a signature check":
+        "lo que venga de ahí se instala sin comprobar ninguna firma",
+    "key {fpr} added by the verified package {pkg}":
+        "llave {fpr} añadida por el paquete verificado {pkg}",
+    "package {pkg} came from the distribution's signed repository and is now {ver}, a version no signed repository offers":
+        "el paquete {pkg} venía del repositorio firmado de la distribución y ahora es {ver}, una versión que no ofrece ningún repositorio firmado",
+    "a signed package swapped for an unsigned one is how a backdoored build gets in; if you built it yourself: arx accept":
+        "cambiar un paquete firmado por uno sin firma es como entra una compilación con puerta trasera; si lo compilaste tú: arx accept",
+    "package {pkg} {ver}: what is installed is not what the distribution signed for that version (a forged package or an edited checksum list)":
+        "paquete {pkg} {ver}: lo instalado no es lo que la distribución firmó para esa versión (un paquete fabricado o una lista de sumas editada)",
+    "its checksums differ from those of the .deb whose hash the signed index lists (T1554: a replaced program that hides behind its package)":
+        "sus sumas no son las del .deb cuyo hash da el índice firmado (T1554: un programa sustituido que se esconde tras su paquete)",
+    "package manifests sealed: {n} packages, {s} verified against the distribution's signature":
+        "manifiestos de paquetes sellados: {n} paquetes, {s} verificados contra la firma de la distribución",
+    "package {pkg}: its checksum list or its configuration file hashes changed without the package changing version":
+        "paquete {pkg}: su lista de sumas o los resúmenes de sus ficheros de configuración cambiaron sin que el paquete cambiara de versión",
+    "dpkg rewrites them only when it unpacks the package again; by hand, it is how a replaced program hides (T1554)":
+        "dpkg solo los reescribe al volver a desempaquetar el paquete; a mano, es como se esconde un programa sustituido (T1554)",
+    "verified against the distribution's signature":
+        "verificado contra la firma de la distribución",
+    "what is installed is not what the distribution signed for that version":
+        "lo instalado no es lo que la distribución firmó para esa versión",
 }

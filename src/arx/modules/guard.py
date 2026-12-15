@@ -1515,6 +1515,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: sensors.audit_rules_check(
         lambda: [c["path"] for c in canaries._load().get("canaries", [])]), [])
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
+    from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
+    findings += _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
     findings += _quietly(lambda: flood.sweep(bool(protect), cfg), [])   # B1: inundaciones (inequívoco: sin --enforce)
     _quietly(lambda: _gate_admins(None), None)   # B2: quién administra (el modo del gate, del disco: cambia en marcha)
@@ -2954,6 +2956,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _spawn(vaccines.update_safely, "arx-vaccines")          # la capa rápida no espera a la red
             if not once and _quietly(lambda: peers.due(cfg_now), False):   # rc11: red por pares
                 _spawn(peers.participate_safely, "arx-peers", cfg)
+            if not once and response._is_linux_root():   # 0.1.2 · lim-confianza (L3-1): manifiestos contra lo firmado
+                from arx.modules import pkgseal
+                if _quietly(pkgseal.due, False):
+                    _spawn(pkgseal.update_safely, "arx-pkgseal")
             if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
                 _spawn(telemetry.send_safely, "arx-telemetry")
             if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
