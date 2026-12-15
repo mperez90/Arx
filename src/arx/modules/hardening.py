@@ -204,19 +204,24 @@ def _sysctls() -> list[dict]:
     for key, (want, op, weight, title, why) in SYSCTLS.items():
         out.append(_item(f"sysctl:{key}", weight, _good(sysctl(key), want, op), tr(title), tr(why),
                          f"arx proposals apply sysctl:{key}", f"sysctl:{key}", "kernel"))
+    from arx.modules import bootlock
     sig = _read("/sys/module/module/parameters/sig_enforce")
-    lock = _read("/sys/kernel/security/lockdown") or ""
+    lock = _read(bootlock.LOCKDOWN) or ""
     signed = None if sig is None and not lock else (sig == "Y" or "[integrity]" in lock or "[confidentiality]" in lock)
     out.append(_item("module-signatures", 2, signed, tr("only signed kernel modules load"),
                      tr("a rootkit usually arrives as a kernel module"),
                      tr("boot with module.sig_enforce=1 (or lockdown=integrity)"), group="kernel"))
-    # rc10: lo que cierra la puerta a un rootkit de núcleo, con su porqué (Arx no lo aplica: no tiene vuelta atrás sin
-    # reiniciar, o es del arranque)
+    # rc10: lo que cierra la puerta a un rootkit de núcleo, con su porqué. Decisión 0.1.2: Arx no lo activa de serie
+    # (es del arranque y algo deja de funcionar); donde sabe escribir la línea de arranque, es una propuesta (bootlock)
     locked = None if not lock else ("[integrity]" in lock or "[confidentiality]" in lock)
+    offered = locked is False and any(p["id"] == bootlock.PID for p in _quiet_list(bootlock.proposals))
     out.append(_item("kernel-lockdown", 2, locked, tr("kernel lockdown (integrity)"),
                      tr("even root cannot write kernel memory, load unsigned code or use bpf_probe_write_user (what "
                         "eBPF rootkits use to lie to programs)"),
-                     tr("boot with lockdown=integrity (check that your modules are signed first)"), group="kernel"))
+                     tr("arx proposals apply {pid} (read first what it changes in: arx proposals; it takes effect "
+                        "after a reboot)", pid=bootlock.PID) if offered else
+                     tr("boot with lockdown=integrity (check that your modules are signed first)"),
+                     bootlock.PID if offered else None, group="kernel"))
     mods = sysctl("kernel.modules_disabled")
     out.append(_item("modules-disabled", 1, None if mods is None else mods == "1",
                      tr("no new kernel modules until the next boot"),
@@ -231,6 +236,13 @@ def _sysctls() -> list[dict]:
                      tr("add bpf to the lsm= list on the kernel command line (Debian 13 and Rocky 9 have it on)"),
                      group="kernel"))
     return out
+
+
+def _quiet_list(fn) -> list:
+    try:
+        return fn() or []
+    except Exception:  # noqa: BLE001 - una propuesta que no se puede calcular no tumba la puntuación
+        return []
 
 
 # ── montajes ─────────────────────────────────────────────────────────────────

@@ -8752,4 +8752,67 @@ ES = {
         "BAJO",
     "INFO":
         "INFO",
+    # decisión 0.1.2: el lockdown del núcleo como propuesta al operador (bootlock)
+    "active since this boot":
+        "en marcha desde este arranque",
+    "takes effect after the next reboot":
+        "entra en vigor en el próximo reinicio",
+    "this boot did not take it: check that the server boots with the GRUB that Arx updated":
+        "este arranque no lo tomó: comprueba que el servidor arranca con el GRUB que Arx actualizó",
+    "these loaded modules have no signature and would not load after a reboot: {mods}":
+        "estos módulos cargados no tienen firma y no cargarían tras reiniciar: {mods}",
+    "what changes: {param} is added to the kernel command line ({how}); it takes effect after a reboot":
+        "qué cambia: {param} se añade a la línea de arranque del núcleo ({how}); entra en vigor al reiniciar",
+    "what stops working: hibernation, kdump crash dumps, tuned's processor tuning (MSR writes), tools that use /dev/mem, I/O ports or PCI registers directly, and kernel modules without a signature":
+        "qué deja de funcionar: hibernar, los volcados de kdump, los ajustes de tuned en el procesador (escrituras "
+        "MSR), las herramientas que usan /dev/mem, los puertos de E/S o los registros PCI directamente, y los "
+        "módulos del núcleo sin firma",
+    "in use here: kdump":
+        "en uso aquí: kdump",
+    "installed without a signature (they would not load after the reboot): {mods}":
+        "instalados sin firma (no cargarían tras reiniciar): {mods}",
+    "kernel {ver} has modules without a signature ({mods}): with {param} they will not load after the next reboot":
+        "el núcleo {ver} tiene módulos sin firma ({mods}): con {param} no cargarán tras el próximo reinicio",
+    "the boot line approved in arx proposals only loads signed modules; if one of these is needed to boot (a ZFS root, a storage or network driver), sign it or undo the proposal (arx proposals revert {pid}) before rebooting":
+        "la línea de arranque aprobada en arx proposals solo carga módulos firmados; si alguno de estos hace falta "
+        "para arrancar (una raíz en ZFS, un controlador de disco o de red), fírmalo o deshaz la propuesta "
+        "(arx proposals revert {pid}) antes de reiniciar",
+    "signing the module or undoing the proposal before rebooting is your call":
+        "firmar el módulo o deshacer la propuesta antes de reiniciar lo decides tú",
+    "in use here: hibernation (resume= is set)":
+        "en uso aquí: hibernar (resume= está puesto)",
+    "in use here: tuned":
+        "en uso aquí: tuned",
+    "undo: arx proposals revert {pid}, then reboot":
+        "deshacer: arx proposals revert {pid} y reiniciar",
+    "kernel lockdown in integrity mode (boot parameter {param})":
+        "lockdown del núcleo en modo integrity (parámetro de arranque {param})",
+    "from the next boot not even root can change the running kernel: only signed modules and kernels load, and kernel memory cannot be written from user space":
+        "desde el próximo arranque ni root cambia el núcleo en marcha: solo cargan módulos y núcleos firmados, y la "
+        "memoria del núcleo no se escribe desde el espacio de usuario",
+    "proposal {pid} is already applied":
+        "la propuesta {pid} ya está aplicada",
+    "not applied: this kernel has no lockdown":
+        "no aplicada: este núcleo no tiene lockdown",
+    "not applied: the kernel already runs in lockdown ({mode})":
+        "no aplicada: el núcleo ya corre con lockdown ({mode})",
+    "not applied: this is a container; the host decides how the kernel boots":
+        "no aplicada: esto es un contenedor; cómo arranca el núcleo lo decide el anfitrión",
+    "not applied: Arx writes the boot line only with GRUB (update-grub or grubby)":
+        "no aplicada: Arx solo escribe la línea de arranque con GRUB (update-grub o grubby)",
+    "not applied: the boot loader did not take {param}. It was left as it was":
+        "no aplicada: el cargador de arranque no tomó {param}. Se dejó como estaba",
+    "done: {param} is on the kernel command line and takes effect after the next reboot. Undo with:  arx proposals revert {pid}":
+        "hecho: {param} está en la línea de arranque del núcleo y entra en vigor en el próximo reinicio. Deshazlo "
+        "con:  arx proposals revert {pid}",
+    "could not undo {pid}: the boot loader did not take the change. Remove {param} from the kernel command line by hand":
+        "no se pudo deshacer {pid}: el cargador de arranque no tomó el cambio. Quita {param} de la línea de arranque "
+        "del núcleo a mano",
+    "undone: {param} is off the kernel command line; the running kernel keeps it until the next reboot":
+        "deshecho: {param} ya no está en la línea de arranque; el núcleo en marcha lo mantiene hasta el próximo "
+        "reinicio",
+    "      ⚠ not possible today: {why}":
+        "      ⚠ hoy no se puede: {why}",
+    "arx proposals apply {pid} (read first what it changes in: arx proposals; it takes effect after a reboot)":
+        "arx proposals apply {pid} (antes lee qué cambia en: arx proposals; entra en vigor al reiniciar)",
 }

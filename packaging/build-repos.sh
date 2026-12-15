@@ -14,9 +14,10 @@
 #   ARX_REPO_KEYRING      el llavero público que se publica y contra el que se verifica todo (por defecto, lo que
 #                         exporte este gpg de las llaves firmantes). En la CI, packaging/arx-archive-keyring.asc: así
 #                         una llave de la CI que no sea la publicada no llega a firmar nada que verifique.
-#   ARX_REPO_VALID_DAYS   días de validez del Release de APT (Valid-Until; 30 por defecto, 05-A5): pasado ese plazo sin
+#   ARX_REPO_VALID_DAYS   días de validez del Release de APT (Valid-Until; 60 por defecto, 05-A5): pasado ese plazo sin
 #                         una firma nueva, apt lo rechaza. Una congelación (servir para siempre un Release viejo) deja
-#                         de funcionar; a cambio, hay que volver a firmar antes (.github/workflows/repo-refresh.yml).
+#                         de funcionar; a cambio, hay que volver a firmar cuando le quedan menos de 30 días
+#                         (.github/workflows/repo-refresh.yml).
 #   ARX_REPO_SIGNED_BY    huellas de las primarias para el campo Signed-By del Release (por defecto, las de las firmantes)
 #
 # Salida (en out/):
@@ -35,7 +36,7 @@ RPM=${2:?usage: build-repos.sh ARX_DEB ARX_RPM OUTDIR}
 OUT=${3:?usage: build-repos.sh ARX_DEB ARX_RPM OUTDIR}
 KEYS=${ARX_REPO_KEY:?set ARX_REPO_KEY to the fingerprint(s) of the signing key(s)}
 URL=${ARX_REPO_URL:?set ARX_REPO_URL to where the repositories will be served from}
-VALID_DAYS=${ARX_REPO_VALID_DAYS:-30}
+VALID_DAYS=${ARX_REPO_VALID_DAYS:-60}
 case "$URL" in https://*) ;; *) [ "${ARX_REPO_INSECURE_URL:-}" = 1 ] || { echo "ARX_REPO_URL must be https://"; exit 1; } ;; esac
 case "$VALID_DAYS" in ''|*[!0-9]*) echo "ARX_REPO_VALID_DAYS must be a number of days"; exit 1 ;; esac
 for tool in gpg gpgv apt-ftparchive dpkg-deb rpmsign rpmkeys createrepo_c; do
