@@ -906,10 +906,11 @@ def _save_findings(st: dict) -> None:
         config.write_json(_findings_path(), st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
-    try:
-        link_unknown_pendings(st)   # revisión L4 (punto 9 de L4-4): al reaparecer el hallazgo, su pendiente se enlaza
-    except Exception:  # noqa: BLE001 - enlazar nunca impide guardar
-        pass
+    if _unknown_pending["v"]:   # solo si se cargó alguno sin huella probada (sin candado de más en lo normal)
+        try:
+            link_unknown_pendings(st)   # revisión L4 (punto 9 de L4-4): al reaparecer el hallazgo, se enlaza
+        except Exception:  # noqa: BLE001 - enlazar nunca impide guardar
+            pass
 
 
 # Revisión 0.1.2, 04-M3: cada hallazgo nuevo reescribía findings.json entero con fsync (con 10.000 entradas, 25 ms por
@@ -4029,24 +4030,32 @@ _EMPTY = "vault-empty"
 _HOST_NS = r"""
 import ctypes, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
-op, src, target, other = sys.argv[1], sys.argv[2], os.fsencode(sys.argv[3]), sys.argv[4] == "1"
+op, src, target, other = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+dev, ino = int(sys.argv[5]), int(sys.argv[6])
 if other:   # el espacio de montajes de PID 1: lo que se monta ahí lo ve todo el sistema (y llega al del servicio)
     fd = os.open("/proc/1/ns/mnt", os.O_RDONLY)
     if libc.setns(fd, 0x20000) != 0:
         sys.exit(3)
     os.chdir("/")
+t = os.fsencode(target)
 if op == "mount":
-    if libc.mount(os.fsencode(src), target, None, 4096, None) != 0:
+    # por el inodo, no por el texto: O_PATH sin seguir enlaces, se comprueba que es ESE fichero y se monta encima de
+    # su descriptor (/proc/self/fd/N); un enlace o un cambio de nombre en medio no lleva el tapado a otro sitio
+    fd = os.open(target, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    st = os.fstat(fd)
+    if (st.st_dev, st.st_ino) != (dev, ino):
+        sys.exit(7)
+    if libc.mount(os.fsencode(src), os.fsencode(f"/proc/self/fd/{fd}"), None, 4096, None) != 0:
         sys.exit(4)
-    if libc.mount(None, target, None, 4096 | 32 | 1, None) != 0:
-        libc.umount2(target, 2)
+    if libc.mount(None, t, None, 4096 | 32 | 1, None) != 0:
+        libc.umount2(t, 2 | 8)
         sys.exit(5)
-elif libc.umount2(target, 0) != 0:
+elif libc.umount2(t, 8) != 0:   # UMOUNT_NOFOLLOW
     sys.exit(6)
 """
 
 
-def _host_mount(op: str, target: str, src: str = "") -> bool:
+def _host_mount(op: str, target: str, src: str = "", expect: tuple[int, int] = (0, 0)) -> bool:
     """Revisión L4 ronda 2 (N3): montar (o desmontar) en el espacio de montajes de PID 1, no en el del servicio. Con
     ReadOnlyPaths=, systemd da al servicio su propio espacio en propagación «slave»: lo montado ahí no lo veía nadie
     más, y fuera el fichero seguía ejecutándose. Un proceso auxiliar de un solo hilo entra (setns) y lo hace; lo que se
@@ -4056,7 +4065,8 @@ def _host_mount(op: str, target: str, src: str = "") -> bool:
     except OSError:
         other = False
     try:
-        r = subprocess.run([sys.executable, "-I", "-S", "-c", _HOST_NS, op, src, target, "1" if other else "0"],
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", _HOST_NS, op, src, target, "1" if other else "0",
+                            str(int(expect[0])), str(int(expect[1]))],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=15, check=False)
     except (OSError, subprocess.TimeoutExpired):
@@ -4090,7 +4100,33 @@ def _overmount(path: str, st: os.stat_result) -> bool:
         os.close(fd)
     except OSError:
         return False
-    return _host_mount("mount", path, empty)
+    return _host_mount("mount", path, empty, (st.st_dev, st.st_ino))
+
+
+def reapply_overmounts() -> int:
+    """Al arrancar el servicio (revisión L4 ronda 3): lo que el vault dice «tapado» y ya no lo está (un reinicio del
+    equipo deshace los montajes) se vuelve a tapar si sigue siendo ESE fichero (dev e inodo); si no, se avisa."""
+    from arx.modules import fsworker, fusefence
+    n = 0
+    fusefence.invalidate()
+    for _q, meta in (config.read_json(_vault_manifest_path(), {}) or {}).items():
+        if not (isinstance(meta, dict) and meta.get("overmounted") and meta.get("quarantined_from")):
+            continue
+        dest = str(meta["quarantined_from"])
+        m = fusefence.mount_for(dest)
+        if m and m.get("point") == os.path.normpath(dest) and str(m.get("root", "")).endswith(_EMPTY):
+            continue
+        st = fsworker.stat(dest, follow=False)
+        same = st is not None and (st["dev"], st["ino"]) == (meta.get("dev"), meta.get("ino"))
+        if same and _overmount(dest, os.stat_result((st["mode"], st["ino"], st["dev"], st["nlink"], st["uid"],
+                                                     st["gid"], st["size"], 0, 0, 0))):
+            n += 1
+            continue
+        record({"kind": "evidence_overmount_lost", "sev": "high", "detail": dest,
+                "result": tr("what Arx had covered on a read-only filesystem is no longer covered and could not be "
+                             "covered again ({why}): review it", why=tr("it is no longer the same file") if not same
+                             else tr("the mount failed"))})
+    return n
 
 
 def _unovermount(path: str) -> bool:
@@ -6211,8 +6247,13 @@ def _pending_path():
 _migrated: dict = {"sig": None, "data": None}   # lo migrado, por la firma del fichero de pendientes
 
 
+_unknown_pending = {"v": False}   # ¿hay pendientes antiguos sin huella probada? (los enlaza `link_unknown_pendings`)
+
+
 def _load_pending() -> list[dict]:
     pend = config.read_json(_pending_path(), [])
+    if isinstance(pend, list) and any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
+        _unknown_pending["v"] = True
     if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp")
                                       and (not p.get("fp_unknown") or p.get("fp_checked") != FP_CHECK)
                                       for p in pend):
@@ -6272,6 +6313,7 @@ def _migrate_pending(pend: list[dict]) -> list[dict]:
             else:
                 p.pop("fp", None)
                 p.update(fp_unknown=True, fp_checked=FP_CHECK)   # lo que no se pudo probar no se vuelve a buscar
+                _unknown_pending["v"] = True
         if str(p.get("id")) in used and p.get("fp"):
             p["id"] = pending_id_for(p["fp"], out, prefix="ai" if p.get("ai_action") else "")
         used.add(str(p.get("id")))
@@ -6368,25 +6410,29 @@ def _same_finding(p: dict, f) -> bool:
 def link_unknown_pendings(st: dict) -> int:
     """Punto 9 de la revisión (L4-4): un pendiente antiguo sin huella probada se enlaza SOLO cuando su hallazgo vuelve:
     uno (y solo uno) con el prefijo de su id, el mismo tipo y el mismo objetivo estable. Lo llama quien guarda los
-    hallazgos; no hace nada si no hay pendientes así. Devuelve cuántos enlazó."""
-    pend = config.read_json(_pending_path(), [])
-    if not isinstance(pend, list) or not any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
-        return 0
+    hallazgos; no hace nada si no hay pendientes así. Devuelve cuántos enlazó. Leer y escribir, bajo el candado de
+    estado (reentrante: quien guarda los hallazgos suele tenerlo ya)."""
     linked = 0
-    for p in pend:
-        if not (isinstance(p, dict) and p.get("fp_unknown") and not p.get("fp")):
-            continue
-        prefix = _legacy_prefix(p)
-        if prefix is None:
-            continue
-        hits = [k for k, f in st.items() if isinstance(k, str) and k.startswith(prefix) and _same_finding(p, f)]
-        if len(hits) == 1:
-            p["fp"] = hits[0]
-            p.pop("fp_unknown", None)
-            p.pop("fp_checked", None)
-            linked += 1
+    with config.locked():
+        pend = config.read_json(_pending_path(), [])
+        if not isinstance(pend, list) or not any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
+            _unknown_pending["v"] = False
+            return 0
+        for p in pend:
+            if not (isinstance(p, dict) and p.get("fp_unknown") and not p.get("fp")):
+                continue
+            prefix = _legacy_prefix(p)
+            if prefix is None:
+                continue
+            hits = [k for k, f in st.items() if isinstance(k, str) and k.startswith(prefix) and _same_finding(p, f)]
+            if len(hits) == 1:
+                p["fp"] = hits[0]
+                p.pop("fp_unknown", None)
+                p.pop("fp_checked", None)
+                linked += 1
+        if linked:
+            _save_pending(pend)
     if linked:
-        _save_pending(pend)
         record({"kind": "pending_linked", "detail": tr("{n} pending action(s) from before 0.1.2 found their finding "
                                                       "again and were linked to it", n=linked)})
     return linked
