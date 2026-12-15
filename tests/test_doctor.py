@@ -26,7 +26,8 @@ NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
        "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
-       "packages", "log_anchor"]   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
+       "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
+       "tpm"]                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
 
 
 def _isolate():

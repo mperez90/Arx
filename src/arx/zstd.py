@@ -372,7 +372,7 @@ def _need(fobj, n: int) -> bytes:
     return b
 
 
-def iter_decompress(fobj, max_out: int = 256 * 1024 * 1024, window_max: int = 256 * 1024 * 1024):
+def iter_decompress(fobj, max_out: int = 256 * 1024 * 1024, window_max: int = 1 << 25):
     """Descomprime en flujo lo que se lee de `fobj` (bloque a bloque, ≤128 KiB cada uno), guardando solo la ventana
     de la trama (lo que puede volver a citar una secuencia). Da trozos de bytes. Error si algo no cuadra, si la ventana
     pasa de `window_max` o la salida de `max_out`."""
@@ -450,16 +450,17 @@ def iter_decompress(fobj, max_out: int = 256 * 1024 * 1024, window_max: int = 25
         total += produced + len(out)
 
 
-def decompress(data: bytes, max_out: int = 256 * 1024 * 1024) -> bytes:
-    """Todas las tramas de `data` (las «skippable» se saltan). Error si algo no cuadra o pasa de max_out."""
+def decompress(data: bytes, max_out: int = 256 * 1024 * 1024, window_max: int = 1 << 25) -> bytes:
+    """Todas las tramas de `data` (las «skippable» se saltan). Error si algo no cuadra, si la ventana pasa de
+    `window_max` (32 MiB por omisión) o la salida de max_out."""
     import io
-    return b"".join(iter_decompress(io.BytesIO(data), max_out=max_out, window_max=MAX_WINDOW))
+    return b"".join(iter_decompress(io.BytesIO(data), max_out=max_out, window_max=window_max))
 
 
 class Reader:
     """Un objeto de fichero de solo lectura (para tarfile «r|»): la salida de iter_decompress, en orden."""
 
-    def __init__(self, fobj, max_out: int = 256 * 1024 * 1024, window_max: int = 256 * 1024 * 1024):
+    def __init__(self, fobj, max_out: int = 256 * 1024 * 1024, window_max: int = 1 << 25):
         self._it = iter_decompress(fobj, max_out=max_out, window_max=window_max)
         self._buf, self._off = b"", 0
 

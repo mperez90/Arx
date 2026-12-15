@@ -182,7 +182,7 @@ class ForwardSecure(Base):
         ep, key = logchain._read_key()
         self.assertEqual(ep, 1)
         self.assertNotEqual(key.hex(), anchor["key"])
-        self.assertEqual(logchain.evolve(bytes.fromhex(anchor["key"]), anchor["head"]), key)
+        self.assertEqual(logchain.step_key(bytes.fromhex(anchor["key"]), 0, logchain._load_state().get("kd2"), anchor["head"]), key)
         # un root de ahora (la llave de la época 1) reescribe una línea de la época 0: sin ancla solo la cadena lo ve…
         rows = self.lines()
         forged = dict(rows[0], detail="nada")

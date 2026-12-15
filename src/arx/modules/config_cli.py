@@ -150,6 +150,10 @@ def _schema() -> dict[str, dict]:
                                 "default": _d("logchain", "COMPACT_KEEP_BYTES", 256 << 20) // (1 << 20),
                                 "doc": tr("MiB of compacted incident log files kept (the serious incidents of old "
                                           "files); 0 removes old files whole, as before 0.1.2")},
+        "pkgseal.snapshot": {"type": "bool", "default": False,   # revisión de L3 (R9): opción explícita (privacidad)
+                             "doc": tr("check package versions that no signed index keeps any more against the "
+                                       "distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com); "
+                                       "those services learn which versions this server runs")},
         "log.public_anchor": {"type": "bool", "default": True, "harden": [True],   # 0.1.2 · lim-confianza (L3-2)
                               "doc": tr("anchor the public key of the incident log's seal off this server, at the Arx "
                                         "network relay (only hashes leave; whoever takes this server later cannot "

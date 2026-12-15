@@ -896,6 +896,10 @@ def check_packages(c: dict) -> dict:
                 "{l} not from a signed repository · {k} pinned repository key(s)", s=levels.get("signed", 0),
                 t=levels.get("tofu", 0) + levels.get("pending", 0), l=levels.get("local", 0),
                 k=len(st.get("anchors") or {}))
+    if levels.get("tofu") and not pkgseal.snapshot_enabled():
+        detail += " · " + tr("versions no signed index keeps any more stay sealed on first use; to check them against "
+                             "the distribution's archives (it tells those services which versions you run):  sudo arx "
+                             "config set pkgseal.snapshot true")
     if levels.get("launchpad"):
         # revisión de L3: otro nivel, dicho aparte: no lo firmó la distribución con OpenPGP, lo publica Launchpad por TLS
         detail += " · " + tr("{n} verified only against Launchpad over TLS (Ubuntu versions from before Arx that no "
@@ -905,6 +909,25 @@ def check_packages(c: dict) -> dict:
                       detail + " · " + "; ".join(b["detail"] for b in bad[:3]),
                       tr("look at it:  sudo arx status  (if it is yours:  sudo arx accept)"))
     return _check("packages", OK, detail)
+
+
+def check_tpm(c: dict) -> dict:
+    """Revisión de L3 (R6): el estado del gate, sellado al TPM; y si el arranque lo ata (Secure Boot)."""
+    from arx import tpmseal
+    st = tpmseal.status()
+    if not st["tpm2"]:   # es el hardware, no una configuración: se dice sin pedir nada
+        return _check("tpm", OK, tr("no TPM2 here: the gate state is not sealed to this machine (a restored copy of "
+                                     "it is not detected); with or without it, no code from before the gate started "
+                                     "is accepted"))
+    if not st["nv"]:
+        return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): a restored copy of the gate "
+                                     "state is not detected", why=st.get("nv_why") or "?"))
+    if st.get("secure_boot") is not True:
+        return _check("tpm", WARN, tr("gate state sealed to the TPM, but with no boot binding: Secure Boot is off, so "
+                                     "PCR 7 does not tell a trusted boot from another"),
+                      tr("turn Secure Boot on in the firmware (before:  sudo arx protect reseal)"))
+    return _check("tpm", OK, tr("gate state sealed to the TPM and to the measured boot (Secure Boot, PCR 7), with a "
+                                "monotonic counter"))
 
 
 def check_log_anchor(c: dict) -> dict:
@@ -950,7 +973,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("exec_watch",
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
-          ("blocks", check_blocks), ("packages", check_packages), ("log_anchor", check_log_anchor))
+          ("blocks", check_blocks), ("packages", check_packages), ("log_anchor", check_log_anchor), ("tpm", check_tpm))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

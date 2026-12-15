@@ -165,6 +165,7 @@ class Retention(LogBase):
         self.assertTrue(rep["anchored"])
         self.assertEqual(rep["mac_ok"], rep["sealed"])
 
+    @mock.patch.object(logchain, "KD2", False)   # cadena v1 (pasos de llave): lo de antes de R3
     def test_rn1_an_anchor_that_cannot_be_applied_is_not_ok_and_never_forged(self):
         """Verificación R-N1: sin sus pasos de llave el ancla no se puede aplicar; antes salía ✓ con salida 0. Ahora
         ok=False con el motivo, y nunca «esta línea se falsificó»."""

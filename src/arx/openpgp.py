@@ -418,7 +418,7 @@ def _valid_at(created: int, expires: int | None, revoked_at: int | None, soft: b
 
 MAX_KEYRING = 8 * 1024 * 1024    # revisión M4: un llavero de verdad mide KiB; uno inflado era media hora de CPU
 MAX_CERTS = 64                     # por llavero
-MAX_SIGS_PER_CERT = 32             # autofirmas que se comprueban por llave (las de terceros ni se miran)
+MAX_SIGS_PER_CERT = 64             # autofirmas por llave; más, y la llave no vale (las de terceros ni se miran)
 
 
 def keyring_fprs(data: bytes | str) -> list[str]:
@@ -481,9 +481,35 @@ def read_keyring(data: bytes | str, want: set | None = None) -> list[Cert]:
     return certs
 
 
+MAX_REVOCATIONS = 1024     # R5: revocaciones de la primaria que se comprueban (antes que nada, y aparte del tope)
+
+
 def _cert(group: list) -> Cert | None:
     primary = _pubkey(group[0][1])
     cert = Cert(primary)
+    # revisión de L3 (R5): los paquetes repetidos (la misma llave del disco y de la copia sellada) cuentan una vez; las
+    # revocaciones de la primaria se miran ANTES y fuera del tope (unas firmas basura delante ya no las esconden); y una
+    # llave con más autofirmas que el tope no vale (se falla cerrado, no se miran «las primeras»)
+    seen: set = set()
+    group = [g for g in group if not (g in seen or seen.add(g))]
+    revs = claimed = 0
+    for tag, body in group[1:]:
+        if tag != 2:
+            continue
+        try:
+            sig = parse_signature(body)
+        except Error:
+            continue
+        if not _by_primary(sig, primary):
+            continue
+        if sig.type == 0x20:
+            revs += 1
+            if revs <= MAX_REVOCATIONS and _check_math(sig, primary, _key_blob(primary)):
+                _revoke(cert, sig)
+        else:
+            claimed += 1
+    if claimed > MAX_SIGS_PER_CERT:
+        return None
     checked = 0
     best_uid = None
     sub: Subkey | None = None
@@ -513,12 +539,9 @@ def _cert(group: list) -> Cert | None:
             if not _by_primary(sig, primary):
                 continue
             checked += 1
-            if checked > MAX_SIGS_PER_CERT:   # revisión M4: un llavero inflado no compra CPU sin fin
-                continue
             if sig.type == 0x20:
-                if _check_math(sig, primary, _key_blob(primary)):
-                    _revoke(cert, sig)
-            elif sub is not None and sig.type in (0x18, 0x28):
+                continue   # ya miradas arriba
+            if sub is not None and sig.type in (0x18, 0x28):
                 sub_states[-1][1].append(sig)
             elif uid_blob and 0x10 <= sig.type <= 0x13:
                 if _check_math(sig, primary, _key_blob(primary) + uid_blob) and \

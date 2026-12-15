@@ -38,13 +38,17 @@ def _path():
 
 
 def _logged_mark() -> float:
+    # revisión de L3 (R1): el MÁXIMO de todas las marcas, no la última (una línea añadida después con una hora menor no
+    # baja nada); una «del futuro» respecto a este reloj no cuenta
     try:
         from arx.modules import logchain, response
-        obj = logchain.last_record(response._incidents_path(), "trusttime_mark", 16 * 1024 * 1024)
+        objs = logchain.records(response._incidents_path(), ("trusttime_mark",), 16 * 1024 * 1024)
     except Exception:  # noqa: BLE001 - sin registro legible, solo el fichero
         return 0.0
-    t = (obj or {}).get("t")
-    return float(t) if isinstance(t, (int, float)) and t > 0 else 0.0
+    import time as _time
+    limit = _time.time() + FUTURE_MAX_S
+    ts = [float(o["t"]) for o in objs if isinstance(o.get("t"), (int, float)) and 0 < o["t"] <= limit]
+    return max(ts) if ts else 0.0
 
 
 def mark() -> float:

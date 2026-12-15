@@ -919,6 +919,15 @@ class B_OpenPGPv6AndRpmTag(unittest.TestCase):
 
 
 class A_Snapshot(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(pkgseal, "snapshot_enabled", lambda: True)   # R9: opción explícita
+        p.start()
+        self.addCleanup(p.stop)
+        q = mock.patch("arx.modules.snapshot.MIN_GAP_S", 0)
+        q.start()
+        self.addCleanup(q.stop)
+
     """Punto 7 (a): una versión que ya no está en el índice de hoy se prueba contra el índice firmado de su momento
     (snapshot.debian.org), sin creer a la API (solo dice dónde mirar)."""
 
@@ -1019,6 +1028,12 @@ class A_Snapshot(Base):
             self.assertIsNone(snapshot.fetch_seen("openssh-server", V, "amd64", rec["seen"], [10 ** 9], self.r.d))
 
 class A_Launchpad(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(pkgseal, "snapshot_enabled", lambda: True)   # R9: opción explícita
+        p.start()
+        self.addCleanup(p.stop)
+
     """Ubuntu (sobre todo ports) de antes de Arx, sin índice firmado que lo conserve: Launchpad por TLS es el ancla de
     Canonical, en OTRO nivel («launchpad», no «signed»), y doctor lo dice aparte."""
 

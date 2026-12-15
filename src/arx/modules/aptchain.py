@@ -51,6 +51,8 @@ MAX_INDEX = 512 * 1024 * 1024
 MAX_DEB = 1024 * 1024 * 1024        # se lee por trozos: solo acota el tiempo
 MAX_CONTROL = 16 * 1024 * 1024
 MAX_DATA_UNPACKED = 1024 * 1024 * 1024   # lo que se descomprime de un data.tar para hashear (sin md5sums o conffiles)
+ZSTD_WINDOW_LOG = 25    # revisión de L3 (R4): ventana zstd de 32 MiB como mucho (dpkg-deb usa 8 MiB); una «bomba» de
+                        # 18 KB con ventana de 256 MiB se llevaba 1,1 GB de memoria
 DOWNLOAD_TIMEOUT_S = 60
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _lock = threading.Lock()
@@ -475,7 +477,8 @@ def _decompress(name: str, blob: bytes, limit: int) -> bytes | None:
         elif name.endswith(".zst"):
             czstd = _stdlib_zstd()
             if czstd is not None:
-                out = czstd.ZstdDecompressor().decompress(blob, max_length=limit + 1)
+                out = czstd.ZstdDecompressor(options={czstd.DecompressionParameter.window_log_max: ZSTD_WINDOW_LOG}) \
+                    .decompress(blob, max_length=limit + 1)
             else:
                 from arx import zstd
                 out = zstd.decompress(blob, max_out=limit)
@@ -637,10 +640,11 @@ def _hash_data(name: str, mem: _Member, only: set | None) -> dict | None:
         if name.endswith(".zst"):
             czstd = _stdlib_zstd()
             if czstd is not None:
-                fobj = czstd.ZstdFile(io.BufferedReader(mem))
+                fobj = czstd.ZstdFile(io.BufferedReader(mem),
+                                      options={czstd.DecompressionParameter.window_log_max: ZSTD_WINDOW_LOG})
             else:   # en flujo, con solo la ventana en memoria (arx.zstd)
                 from arx import zstd
-                fobj = zstd.Reader(io.BufferedReader(mem), max_out=MAX_DATA_UNPACKED)
+                fobj = zstd.Reader(io.BufferedReader(mem), max_out=MAX_DATA_UNPACKED, window_max=1 << ZSTD_WINDOW_LOG)
             mode = "r|"
         else:
             fobj = io.BufferedReader(mem)
@@ -663,6 +667,8 @@ def _hash_data(name: str, mem: _Member, only: set | None) -> dict | None:
                 while f and (chunk := f.read(1 << 20)):
                     h.update(chunk)
                 out[nm] = h.hexdigest()
+                if only is not None and len(out) >= len(only):
+                    break   # R4: ya están los conffiles: el resto pasa en crudo por el sha256, sin descomprimir
         return out
     except (OSError, EOFError, lzma.LZMAError, zlib.error, tarfile.TarError, ValueError):
         return None

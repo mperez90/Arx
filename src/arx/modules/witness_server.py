@@ -363,7 +363,8 @@ class Witness:
         head_seq = anchor.get("seq") if isinstance(anchor.get("seq"), int) else None
         got = self.anchor_fetch(pub["id"]) if self.anchor_fetch else None   # el servicio (serve) pregunta al relevo
         points = [p for p in (got or {}).get("points") or [] if isinstance(p, dict)] if isinstance(got, dict) else []
-        rep = logchain.verify_skeleton(certs, pub["pk0"], pub["id"], points=points, head_seq=head_seq)
+        rep = logchain.verify_skeleton(certs, pub["pk0"], pub["id"], points=points, head_seq=head_seq,
+                                       complete=len(certs) >= total)
         out = {"id": pub["id"], "pk0": pub["pk0"], "ok": bool(rep.get("ok")), "why": rep.get("why"),
                "certified_to": rep.get("certified_to"), "from_start": True, "restarts": rep.get("restarts", 0),
                "checked": _iso(self.now()), "total": total, "checked_n": len(certs),
@@ -376,7 +377,12 @@ class Witness:
         if isinstance(got, dict) and _hex(got.get("pk0"), 64):
             out["published"] = got["pk0"] == pub["pk0"]
             out["published_at"] = got.get("rx_at")
-        node = body.get("node")
+        # revisión de L3 (R7): la llave de red que cuenta es la que el relevo tiene como dueña de la cadena, no la que dice
+        # el servidor; si no coinciden, es otro nodo diciendo que es este
+        node = got.get("node") if isinstance(got, dict) and _hex(got.get("node"), 64) else body.get("node")
+        if isinstance(got, dict) and _hex(got.get("node"), 64) and _hex(body.get("node"), 64) \
+                and got["node"] != body["node"]:
+            out.update(ok=False, why="the Arx network relay has this log under another node key")
         if _hex(node, 64) and self.node_fetch:
             listed = self.node_fetch(node)
             chains = [c for c in (listed or {}).get("chains") or [] if isinstance(c, dict)] \
@@ -402,7 +408,9 @@ class Witness:
             certs[-1].get("seq") if isinstance(certs[-1], dict) else None
         pts = [p for p in pubh.get("points") or [] if isinstance(lo, int) and isinstance(hi, int)
                and lo <= p.get("seq", -1) <= hi]
-        rep = logchain.verify_skeleton(certs, pubh["pk0"], pubh["id"], points=pts, state=pubh.get("skel"))
+        rep = logchain.verify_skeleton(certs, pubh["pk0"], pubh["id"], points=pts, state=pubh.get("skel"),
+                                       complete=int(pubh.get("checked_n") or 0) + len(certs) >= int(pubh.get("total")
+                                                                                                  or 0))
         pubh["skel"] = rep.get("state")
         pubh["checked_n"] = int(pubh.get("checked_n") or 0) + len(certs)
         pubh["certified_to"] = rep.get("certified_to")
@@ -414,7 +422,14 @@ class Witness:
                                                        "({why})", why=printable(str(rep.get("why")))[:160]))
         elif pubh["checked_n"] >= int(pubh.get("total") or 0):
             pubh["complete"] = True
-            if (a.get("chain") or {}).get("pk") and (rep.get("last") or {}).get("next") != a["chain"]["pk"]:
+            last_seq = (rep.get("last") or {}).get("seq")
+            if isinstance(last_seq, int) and any(isinstance(p, dict) and isinstance(p.get("seq"), int)
+                                                 and p["seq"] > last_seq for p in pubh.get("points") or []):
+                pubh.update(ok=False, why="the history ends before a checkpoint the Arx network relay already has")
+                self.alert(a, "crit", "public_history", tr("its incident log before this pairing does not match the "
+                                                           "public seal it started with: that history was rewritten "
+                                                           "({why})", why=pubh["why"]))
+            elif (a.get("chain") or {}).get("pk") and (rep.get("last") or {}).get("next") != a["chain"]["pk"]:
                 pubh.update(ok=False, why="the last certificate it announced is not the last one of its history")
                 self.alert(a, "crit", "public_history", tr("its incident log before this pairing does not match the "
                                                            "public seal it started with: that history was rewritten "

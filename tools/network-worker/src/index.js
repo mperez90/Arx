@@ -24,7 +24,7 @@ const ATTEST_B64 = /^[A-Za-z0-9+/]{4,11996}={0,2}$/;
 // 0.1.2 (02-H12, OWASP API4): también los votos, por prefijo y día; un voto exige además un latido previo del jurado
 const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100 };
 const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300, MAX_ANCHORS_DAY: 5000,
-  MAX_ANCHORS_DAY_EST: 5000 };
+  MAX_ANCHORS_DAY_EST: 5000, MAX_ANCHORS_DAY_FIRST: 5000 };
 const TABLES = {
   nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq",
   reports: "case_id, node, payload, sig, rx_at, asn, country, prefix_h, seq",
@@ -527,8 +527,11 @@ async function anchor({ env, now, e, a }) {
       throw new HttpError(409, { error: "conflict" });   // primero que escribe, gana
     }
     const born = await env.DB.prepare("SELECT born_at FROM nodes WHERE node = ?1").bind(e.node).first();
-    const est = born && born.born_at <= now - ANCHOR_ESTABLISHED_DAYS * DAY ? 1 : 0;
-    const cap = globalCap(env, est ? "MAX_ANCHORS_DAY_EST" : "MAX_ANCHORS_DAY");
+    const prior = await env.DB.prepare("SELECT 1 AS x FROM anchor_chains WHERE node = ?1 LIMIT 1").bind(e.node).first();
+    // revisión de L3 (R10): tres cupos. Con historia (7 días); la PRIMERA cadena de un nodo (una instalación nueva: que
+    // una avalancha de re-registros no le quite el sitio); y el resto (re-registros de nodos sin historia)
+    const est = born && born.born_at <= now - ANCHOR_ESTABLISHED_DAYS * DAY ? 1 : (prior ? 0 : 2);
+    const cap = globalCap(env, est === 1 ? "MAX_ANCHORS_DAY_EST" : est === 2 ? "MAX_ANCHORS_DAY_FIRST" : "MAX_ANCHORS_DAY");
     const r = await env.DB.prepare(
       "INSERT INTO anchor_chains (chain, node, pk0, seq0, head0, rx_at, prefix_h, est) " +
       "SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?9 WHERE " +

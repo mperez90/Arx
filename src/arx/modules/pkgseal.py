@@ -48,6 +48,8 @@ SPOOL_MAX_AGE_S = 86400
 SPOOL_MAX_BYTES = 512 * 1024 * 1024    # M3: lo que puede ocupar pkgdebs (lo más viejo sale primero)
 PENDING_MAX_S = 24 * 3600               # A1: más que esto sin poder verificar es un hallazgo
 KEYRING_FILES_MAX = 128                 # M4: llaveros que se miran por pasada
+REVERIFY_PER_RUN = 8                    # R1: paquetes «firmados» que se vuelven a probar contra su .deb por pasada
+_rv_started = [False]                   # la primera pasada de este proceso: lo sensible, todo
 EVERY_S = 6 * 3600                      # repaso aunque dpkg no haya cambiado (verificar lo pendiente)
 # lo más sensible se verifica primero (la puerta de entrada y lo que juzga a los demás)
 PRIORITY = ("openssh-server", "openssh-client", "sudo", "login", "passwd", "libpam-modules", "libpam-runtime",
@@ -528,9 +530,22 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         # punto 7 (a): lo que hoy está en un índice firmado se anota (sha256, tamaño): cuando el espejo lo borre (salió
         # otra versión), el .deb se puede buscar en los archivos históricos y probar con lo que Arx VIO firmado
         _witness(pkgs, inst, anchor_certs(store, set(anchors)), now)
+    # revisión de L3 (R1): el sello puede estar reescrito con un pkg_manifest_sealed añadido después (root tiene la llave
+    # de ahora): lo «firmado» se vuelve a probar contra su .deb, lo más sensible al arrancar y lo demás poco a poco
+    rv = [k for k, r in pkgs.items() if k in inst and r.get("lvl") in ("signed", "launchpad") and k not in set(todo)]
+    rv.sort(key=lambda k: (0 if (not _rv_started[0] and k.split(":", 1)[0] in PRIORITY) else 1, pkgs[k].get("rv") or 0))
+    for k in rv[:REVERIFY_PER_RUN if _rv_started[0] else max(REVERIFY_PER_RUN, len(PRIORITY))]:
+        pkgs[k] = {**pkgs[k], "rv": int(now)}
+        todo.append(k)
+    _rv_started[0] = True
     todo.sort(key=order)
-    left = sum(1 for k in todo[VERIFY_PER_RUN:] if pkgs[k].get("txn") or pkgs[k].get("changed"))
-    todo = todo[:VERIFY_PER_RUN]
+    # revisión de L3 (R2): lo de una transacción con su .deb a mano (el depósito o la caché de apt) se verifica entero,
+    # sin el tope por pasada (no cuesta descarga); el tope es para lo que hay que bajar
+    hot_local = [k for k in todo if (pkgs[k].get("txn") or pkgs[k].get("changed"))
+                 and aptchain.local_debs(inst[k]["name"], inst[k]["version"], inst[k]["arch"])]
+    rest = [k for k in todo if k not in set(hot_local)]
+    left = sum(1 for k in rest[VERIFY_PER_RUN:] if pkgs[k].get("txn") or pkgs[k].get("changed"))
+    todo = hot_local + rest[:VERIFY_PER_RUN]
     certs = anchor_certs(store, set(anchors))   # las de esta pasada (ya atadas: fijadas, selladas o aceptadas)
     _snap_certs[0] = certs
     _snap_left[0] = SNAPSHOT_PER_RUN
@@ -575,7 +590,9 @@ def update(record=None, now: float | None = None, download: bool = True, status_
             elif lvl == "unavailable" and rec.get("txn") and rec.get("lvl") == "pending":
                 # A1: una versión nueva (o un paquete nuevo) sin el .deb que usó dpkg (el gancho lo enlaza antes de
                 # desempaquetar), sin él en la caché y sin poder bajarlo: nada prueba que el manifiesto sea el firmado
-                rec["bad"] = {"kind": "unverified", "md5": rec.get("md5"), "at": int(now)}
+                rec["bad"] = {"kind": "unverified", "md5": rec.get("md5"), "at": int(now),
+                              **({"nospace": True} if aptchain.deb_filename(s["name"], s["version"], s["arch"])
+                                 in _skipped() else {})}
         pkgs[key] = rec
     for key, rec in pkgs.items():
         bad = rec.get("bad")
@@ -609,7 +626,10 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         _remember_seal(entry, saved=True)
     elif store != before:
         _save(store)
-    _clean_spool(now, set(_used_debs))
+    # R2: lo que aún espera a verificarse (una transacción sin probar) no sale nunca del depósito
+    keep_names = {aptchain.deb_filename(inst[k]["name"], inst[k]["version"], inst[k]["arch"])
+                  for k, r in pkgs.items() if k in inst and r.get("lvl") == "pending" and not r.get("bad")}
+    _clean_spool(now, set(_used_debs), keep_names)
     _used_debs.clear()
     try:
         from arx.modules import snapshot
@@ -725,12 +745,14 @@ _snap_certs: list = [None]
 
 
 def snapshot_enabled() -> bool:
-    """`pkgseal.snapshot` (por omisión, sí): sin red hacia fuera se puede apagar."""
+    """`pkgseal.snapshot`: preguntar a snapshot.debian.org / Launchpad / snapshot.ubuntu.com por las versiones que ya no
+    están en ningún índice. Revisión de L3 (R9): opción explícita (por omisión, no): esas consultas dicen a terceros qué
+    versiones tiene instaladas este servidor. Sin ella, eso sigue sellado al primer uso y arx doctor lo dice."""
     try:
-        v = ((config.load_config() or {}).get("pkgseal") or {}).get("snapshot", True)
+        v = ((config.load_config() or {}).get("pkgseal") or {}).get("snapshot", False)
     except Exception:  # noqa: BLE001
-        v = True
-    return v is not False
+        v = False
+    return v is True
 
 
 def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
@@ -786,9 +808,19 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
     return "unavailable", None
 
 
-def _clean_spool(now: float, used: set | None = None) -> None:
+def _skipped() -> set:
+    """Los .deb que el gancho de dpkg no pudo guardar por falta de sitio (pkgdebs/.skipped)."""
+    try:
+        with open(spool_dir() / ".skipped", encoding="utf-8", errors="replace") as f:
+            return {ln.strip().split("_", 1)[-1] for ln in f.read(1 << 20).splitlines() if ln.strip()}
+    except OSError:
+        return set()
+
+
+def _clean_spool(now: float, used: set | None = None, keep: set | None = None) -> None:
     """Fuera de pkgdebs lo que ya se usó para verificar (revisión M3), lo de más de un día y, si aún pasa de
-    SPOOL_MAX_BYTES, lo más viejo."""
+    SPOOL_MAX_BYTES, lo más viejo. Nunca lo que aún espera a verificarse (`keep`: nombres de .deb; revisión R2: recortar
+    eso daba por «sin probar», en crítico, una subida grande y legítima)."""
     d = spool_dir()
     try:
         names = os.listdir(d)
@@ -797,6 +829,10 @@ def _clean_spool(now: float, used: set | None = None) -> None:
     left = []
     for n in names:
         p = os.path.join(d, n)
+        if keep and n.split("_", 1)[-1] in keep:
+            continue
+        if n.startswith("."):
+            continue
         try:
             # la hora del enlace va en el nombre (un enlace duro conserva el mtime del .deb, de hace meses)
             born = int(n.split("_", 1)[0]) if n.split("_", 1)[0].isdigit() else os.lstat(p).st_ctime
@@ -957,7 +993,8 @@ def findings(known=None) -> list[dict]:
                                   "(T1554: a replaced program that hides behind its package)"),
                         "target": {"package": key, "version": rec.get("ver")}, "fp_key": f"manifest_mismatch|{key}"})
         elif bad.get("kind") == "unverified":
-            out.append({"sev": "crit", "kind": "unverified_change", "set": "pkg_trust", "item": item,
+            # R2: si el gancho no pudo guardar el .deb por falta de sitio, se dice en alto (no es la huella de un ataque)
+            out.append({"sev": "high" if bad.get("nospace") else "crit", "kind": "unverified_change", "set": "pkg_trust", "item": item,
                         "detail": tr("package {pkg} changed to {ver} and Arx could not get the .deb dpkg used (not "
                                      "in its spool, not in apt's cache, not downloadable) to check it against the "
                                      "distribution's signature", pkg=key, ver=rec.get("ver")),

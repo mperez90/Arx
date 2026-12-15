@@ -8803,4 +8803,24 @@ ES = {
         "verificado contra la suma que publica Launchpad (Canonical) por TLS",
     "{n} verified only against Launchpad over TLS (Ubuntu versions from before Arx that no signed index keeps)":
         "{n} verificado(s) solo contra Launchpad por TLS (versiones de Ubuntu de antes de Arx que ningún índice firmado conserva)",
+    "check package versions that no signed index keeps any more against the distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com); those services learn which versions this server runs":
+        "comprobar las versiones de paquete que ya no guarda ningún índice firmado contra los archivos de la distribución (snapshot.debian.org, Launchpad, snapshot.ubuntu.com); esos servicios ven qué versiones tiene este servidor",
+    "versions no signed index keeps any more stay sealed on first use; to check them against the distribution's archives (it tells those services which versions you run):  sudo arx config set pkgseal.snapshot true":
+        "las versiones que ya no guarda ningún índice firmado siguen selladas al primer uso; para comprobarlas contra los archivos de la distribución (esos servicios ven qué versiones tienes):  sudo arx config set pkgseal.snapshot true",
+    "✓ Re-seal prepared for 14 days: update the firmware or Secure Boot and reboot; Arx renews the key.":
+        "✓ Re-sellado preparado para 14 días: actualiza el firmware o Secure Boot y reinicia; Arx renueva la llave.",
+    "{by} prepared a re-seal of the gate state: for 14 days, a TPM key that no longer opens after a firmware or Secure Boot change is expected":
+        "{by} preparó un re-sellado del estado del gate: durante 14 días, una llave del TPM que deje de abrir tras un cambio de firmware o de Secure Boot es lo esperado",
+    "before a firmware or Secure Boot change: the gate state's TPM key will be renewed on the next boot without a critical alert (an account with configure)":
+        "antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva en el siguiente arranque sin aviso crítico (una cuenta con configure)",
+    "gate state sealed to the TPM and to the measured boot (Secure Boot, PCR 7), with a monotonic counter":
+        "estado del gate sellado al TPM y al arranque medido (Secure Boot, PCR 7), con un contador monotónico",
+    "no TPM2 here: the gate state is not sealed to this machine (a restored copy of it is not detected); with or without it, no code from before the gate started is accepted":
+        "aquí no hay TPM2: el estado del gate no está sellado a esta máquina (una copia restaurada no se detecta); con o sin él, no vale ningún código de antes de arrancar el gate",
+    "TPM2 without a usable monotonic counter ({why}): a restored copy of the gate state is not detected":
+        "TPM2 sin un contador monotónico utilizable ({why}): una copia restaurada del estado del gate no se detecta",
+    "gate state sealed to the TPM, but with no boot binding: Secure Boot is off, so PCR 7 does not tell a trusted boot from another":
+        "estado del gate sellado al TPM, pero sin atadura de arranque: Secure Boot está apagado y el PCR 7 no distingue un arranque de confianza de otro",
+    "turn Secure Boot on in the firmware (before:  sudo arx protect reseal)":
+        "activa Secure Boot en el firmware (antes:  sudo arx protect reseal)",
 }

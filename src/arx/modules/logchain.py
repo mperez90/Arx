@@ -50,7 +50,7 @@ EVOLVE = b"arx-log-evolve"
 GENESIS = b"arx-log-genesis"
 KEY_MAGIC = b"ARXK"
 KEY_LEN = 4 + 8 + 32                 # marca, época (8 bytes) y llave: una sola escritura de 44 bytes
-MAX_KEY_STEPS = 24 * 366 * 20        # un verificador nunca deriva más de veinte años de horas
+MAX_KEY_STEPS = 4_000_000            # un verificador nunca deriva más (≈ 10 s de HMAC; con épocas de 10 s, 15 meses)
 MAX_LINE = 4 * 1024 * 1024           # una línea de incidente mide como mucho 16 KiB; esto es solo un tope de lectura
 MAX_FOREIGN = 8 * 1024 * 1024        # lo que se analiza de bytes añadidos por otro antes de declararlo sin más
 CLOCK_BACK_S = 600
@@ -79,6 +79,7 @@ KEEP_CTX = b"arx-log-keep-v1"
 LINE_EPOCH_S = 10
 HOT_EPOCH_S = 10
 CERT_EVERY_S = 600
+HOT_FLOOD_S = 60
 
 
 class Pulse:
@@ -234,13 +235,34 @@ def evolve(key: bytes, head: str) -> bytes:
     return hmac.new(key, EVOLVE + str(head or "").encode("ascii", "replace"), hashlib.sha256).digest()
 
 
-def key_at(key: bytes, ep: int, target: int, head: str) -> bytes | None:
-    """La llave de la época `target` desde la de `ep` si entre ambas no se escribió nada (la misma cabeza); hacia
-    atrás no se puede (esa es la gracia)."""
+EVOLVE2 = b"arx-log-evolve-v2|"
+KD2 = True     # las cadenas nuevas (y las de antes desde su próxima época) derivan en v2; False solo para probar las v1
+
+
+def evolve2(key: bytes, ep: int) -> bytes:
+    """Revisión de L3 (R3), derivación v2: K[e+1] = HMAC(K[e], «evolve-v2» ‖ e), sin la cabeza. Con la llave avanzando
+    cada 10 s, atarla a la cabeza obligaba a guardar un «paso» (época, cabeza) por cada época de lo que la compactación o
+    la retención quitaban, con topes: pasados, un ancla vieja daba lo de después por falsificado. Lo que la cabeza
+    impedía (que root reetiquetara la historia vieja con su época) lo impiden ahora el sello público y la cadena `keep`:
+    sus certificados los firmaron llaves que ya no existen. Las líneas con derivación v2 llevan `kd2` (la primera época
+    derivada así) en su sello."""
+    return hmac.new(key, EVOLVE2 + str(int(ep)).encode("ascii"), hashlib.sha256).digest()
+
+
+def step_key(key: bytes, ep: int, kd2: int | None, head: str) -> bytes:
+    """La llave de la época ep + 1 desde la de `ep`: v2 desde `kd2`, la de siempre (con la cabeza) antes."""
+    if kd2 is not None and ep + 1 >= kd2:
+        return evolve2(key, ep)
+    return evolve(key, head)
+
+
+def key_at(key: bytes, ep: int, target: int, head: str, kd2: int | None = None) -> bytes | None:
+    """La llave de la época `target` desde la de `ep` si entre ambas no se escribió nada (la misma cabeza; en v2 no
+    importa); hacia atrás no se puede (esa es la gracia)."""
     if target < ep or target - ep > MAX_KEY_STEPS:
         return None
-    for _ in range(target - ep):
-        key = evolve(key, head)
+    for e in range(ep, target):
+        key = step_key(key, e, kd2, head)
     return key
 
 
@@ -410,7 +432,10 @@ def _epoch_cert(st: dict, new_ep: int, now: float | None = None) -> dict | None:
     if since < -CLOCK_BACK_S:     # el reloj volvió atrás: el plazo cuenta desde ahora (como la época del HMAC)
         st["cert_at"] = now
         return None
-    if since < (HOT_EPOCH_S if hot else CERT_EVERY_S):
+    # revisión de L3 (R8): en una inundación de lo grave, los certificados se espacian (10 s el primero; si el anterior
+    # también fue por algo grave hace menos de 10 min, 60 s): la inundación no se convierte en otra de certificados
+    hot_gap = HOT_EPOCH_S if not (st.get("cert_last") or {}).get("hot") or since > 600 else HOT_FLOOD_S
+    if since < (hot_gap if hot else CERT_EVERY_S):
         return None
     st.setdefault("keep", keep_genesis(st["id"]))
     _ep, seed, _nxt = s
@@ -469,7 +494,9 @@ def _maybe_evolve(st: dict, k: tuple[int, bytes], now: float) -> tuple[int, byte
         if now < at - CLOCK_BACK_S:  # el reloj volvió atrás: la época cuenta desde ahora
             st["ep_at"] = now
         return k
-    key = evolve(key, st.get("head") or "")
+    if "kd2" not in st and KD2:
+        st["kd2"] = ep + 1            # R3: desde esta época, la derivación v2 (sin la cabeza)
+    key = step_key(key, ep, st.get("kd2"), st.get("head") or "")
     _write_key(ep + 1, key)
     st["ep_at"] = now
     st["ep_seq"] = st.get("seq", -1)
@@ -483,7 +510,9 @@ def next_due(now: float | None = None) -> float | None:
     if not st or int(st.get("hot_seq", -1)) <= int(st.get("cert_seq", -1)):
         return None
     now = time.time() if now is None else now
-    at = max(float(st.get("ep_at") or 0) + LINE_EPOCH_S, float(st.get("cert_at") or 0) + HOT_EPOCH_S)
+    gap = HOT_FLOOD_S if (st.get("cert_last") or {}).get("hot") and now - float(st.get("cert_at") or 0) <= 600 \
+        else HOT_EPOCH_S
+    at = max(float(st.get("ep_at") or 0) + LINE_EPOCH_S, float(st.get("cert_at") or 0) + gap)
     return max(0.0, at - now)
 
 
@@ -558,6 +587,8 @@ def _seal(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None = None
     """`entry` como la siguiente de la cadena: actualiza st (seq, cabeza) y devuelve la línea."""
     ep, key = k
     chain = {"seq": st["seq"] + 1, "ep": ep, "prev": st["head"], **(extra or {})}
+    if isinstance(st.get("kd2"), int):
+        chain["kd2"] = st["kd2"]
     body = {**entry, FIELD: chain}
     chain["mac"] = mac_of(key, body)
     _advance(st, body)
@@ -594,7 +625,7 @@ def _genesis(fd: int, size: int, prior: dict, now: float) -> tuple[list[bytes], 
     _write_sign(0, seed)
     st = {"v": 1, "id": chain_id, "seq": -1, "head": genesis_prev(chain_id), "ep_at": now, "cert_seq": -1,
           "pk0": public_of(seed), "pk0_seq": 0, "pk0_head": genesis_prev(chain_id), "keep": keep_genesis(chain_id),
-          "ep_seq": -1, "cert_at": now}
+          "ep_seq": -1, "cert_at": now, **({"kd2": 1} if KD2 else {})}
     first = {"id": chain_id, "legacy_bytes": off, "legacy_sha256": h.hexdigest(), "pk": public_of(seed)}
     out = [b"\n"] if nl else []
     last = parse(_last_line(fd, size) or b"") if size else None
@@ -753,8 +784,9 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                     # la volvería a avanzar); el tamaño no se mueve, para que la próxima sellada las ate
                     saved = _load_state()
                     saved["ep_at"] = st["ep_at"]
-                    if "ep_seq" in st:
-                        saved["ep_seq"] = st["ep_seq"]
+                    for k2 in ("ep_seq", "kd2"):
+                        if k2 in st:
+                            saved[k2] = st[k2]
                     _save_state(saved)
                 return info
             pre = os.fstat(fd).st_size
@@ -1050,6 +1082,53 @@ def _candidates(path: Path) -> list[Path]:
     return out
 
 
+def _mac_ok_now(obj: dict) -> bool:
+    """R1: el sello de una línea de la época de la llave de ahora se comprueba (las de antes no se pueden: sus llaves ya
+    no existen, y las cubre el sello público)."""
+    k = _read_key()
+    chain = obj.get(FIELD) or {}
+    if k is None or chain.get("ep") != k[0]:
+        return True
+    return hmac.compare_digest(str(chain.get("mac") or ""), mac_of(k[1], obj))
+
+
+def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024) -> list[dict]:
+    """Revisión de L3 (R1): TODAS las líneas selladas de esos tipos, en orden (apartados y actual), de las que siguen la
+    cadena: cada una enlaza con la anterior (`prev`) salvo donde la compactación quitó líneas (salta el seq) y, en la
+    época de la llave de ahora, con su sello comprobado. Para anclas que no pueden ser «la última línea»: quien las usa
+    decide con todas (la primera fijación, cada rotación firmada, el máximo de las horas)."""
+    path = Path(path)
+    out: list[dict] = []
+    needles = [json.dumps(k).encode() for k in kinds]
+    k = _read_key()
+    prev_seq, prev_head = None, None
+    scanned = 0
+    for f in [*rotated_files(path), path]:
+        try:
+            for _n, raw in lines_of(f):
+                scanned += len(raw) + 1
+                if scanned > max_bytes * 4:
+                    return out
+                obj = parse(raw)
+                chain = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
+                if not isinstance(chain, dict) or not isinstance(chain.get("seq"), int):
+                    continue
+                seq = chain["seq"]
+                linked = prev_seq is None or seq != prev_seq + 1 or chain.get("prev") == prev_head
+                prev_seq, prev_head = seq, head_of(obj)
+                if not any(nd in raw for nd in needles) or obj.get("kind") not in kinds or "mac" not in chain:
+                    continue
+                if not linked:
+                    continue
+                if k is not None and chain.get("ep") == k[0] and not hmac.compare_digest(
+                        str(chain.get("mac") or ""), mac_of(k[1], obj)):
+                    continue
+                out.append(obj)
+        except OSError:
+            continue
+    return out
+
+
 def last_record(path: Path, kind: str, max_bytes: int = 64 * 1024 * 1024) -> dict | None:
     """La última línea sellada (con `mac`) de ese `kind` en el registro y sus apartados, del más nuevo al más viejo,
     leyendo hacia atrás como mucho `max_bytes`. La usan los estados que se atan al registro (pkgseal, trusttime)."""
@@ -1073,7 +1152,7 @@ def last_record(path: Path, kind: str, max_bytes: int = 64 * 1024 * 1024) -> dic
                         obj = parse(raw)
                         chain = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
                         if isinstance(obj, dict) and obj.get("kind") == kind and isinstance(chain, dict) \
-                                and "mac" in chain:
+                                and "mac" in chain and _mac_ok_now(obj):
                             return obj
                     end = start
         except OSError:
@@ -1307,8 +1386,9 @@ def _key_steps_of(files: list[Path], following: Path | None = None) -> list[list
                 if not isinstance(chain, dict) or not isinstance(chain.get("ep"), int) or "seq" not in chain:
                     continue
                 ep = chain["ep"]
-                if prev_ep is not None and ep > prev_ep:
-                    steps.append([prev_ep, ep, prev_head])
+                kd2 = chain.get("kd2") if isinstance(chain.get("kd2"), int) else None
+                if prev_ep is not None and ep > prev_ep and (kd2 is None or prev_ep + 1 < kd2):
+                    steps.append([prev_ep, ep, prev_head])   # R3: en v2 no hacen falta pasos
                 prev_ep, prev_head = ep, head_of(obj)
                 if last_file:
                     break   # del que queda, solo su primera línea: el paso desde lo borrado
@@ -1354,8 +1434,9 @@ def resync_steps(path: Path, from_ep: int | None, upto_seq: int) -> list[list]:
                         or not isinstance(chain.get("seq"), int):
                     continue
                 ep = chain["ep"]
-                if prev_ep is not None and ep > prev_ep:
-                    steps.append([prev_ep, ep, prev_head])
+                kd2 = chain.get("kd2") if isinstance(chain.get("kd2"), int) else None
+                if prev_ep is not None and ep > prev_ep and (kd2 is None or prev_ep + 1 < kd2):
+                    steps.append([prev_ep, ep, prev_head])   # R3: en v2 no hacen falta pasos
                 prev_ep, prev_head = ep, head_of(obj)
                 if chain["seq"] >= upto_seq:
                     done = True
@@ -1831,6 +1912,7 @@ class Verifier:
         self.cert_after = 0
         self.restarts = 0
         self.certs_ok = 0
+        self.kd2: int | None = None          # R3: la primera época con derivación v2 (la dice el sello de cada línea)
 
     def _problem(self, n: int, seq, what: str) -> None:
         if len(self.problems) < 200:
@@ -1853,7 +1935,7 @@ class Verifier:
         if self.kkey is None or ep < self.kep or ep - self.kep > MAX_KEY_STEPS:
             return None
         while self.kep < ep:
-            self.kkey = evolve(self.kkey, self._step_head(self.kep) or self.head or "")
+            self.kkey = step_key(self.kkey, self.kep, self.kd2, self._step_head(self.kep) or self.head or "")
             self.kep += 1
         return self.kkey
 
@@ -1959,6 +2041,8 @@ class Verifier:
                 self._problem(n, seq, tr("{c} unsealed line(s) before this one were added, removed or changed",
                                          c=self._pending))
             self._pending, self._pending_hash = 0, hashlib.sha256()
+        if isinstance(chain.get("kd2"), int) and (self.kd2 is None or chain["kd2"] <= self.kd2):
+            self.kd2 = chain["kd2"]
         key = self._key(ep)
         if key is None:
             self.mac_unknown += 1
@@ -2148,7 +2232,7 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
         anchor_note = None
         if anchor_key:
             keys_for, ep, key = anchor_key
-            covered = any(a <= ep for a, _b, _h in steps)
+            covered = any(a <= ep for a, _b, _h in steps) or _v2_from(opened, ep)
             if first_ep is not None and ep < first_ep and not covered and mid:
                 # El ancla es de un fichero que ya no está y no quedan los pasos de su llave: NO se puede aplicar.
                 # Revisión R-N1: eso no es un «todo bien» (antes salía ✓ con salida 0): ok=False; los sellos de lo que
@@ -2220,6 +2304,20 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
     if v.continued:
         rep["continued_from"] = v.continued
     return rep
+
+
+def _v2_from(opened: list[tuple[str, int]], ep: int) -> bool:
+    """R3: ¿la llave de la época `ep` llega a lo que queda sin pasos? Sí si la primera línea que queda ya va en v2 y su
+    `kd2` es como mucho ep + 1 (desde ahí cada época sale de la anterior sin la cabeza)."""
+    if not opened:
+        return False
+    try:
+        first = os.pread(opened[0][1], MAX_LINE, 0).split(b"\n", 1)[0]
+    except OSError:
+        return False
+    chain = (parse(first) or {}).get(FIELD)
+    kd2 = chain.get("kd2") if isinstance(chain, dict) else None
+    return isinstance(kd2, int) and ep + 1 >= kd2
 
 
 def _starts_mid_chain(opened: list[tuple[str, int]]) -> bool:
@@ -2307,6 +2405,9 @@ def verify_public(path: Path, pk0: str | None = None, chain_id: str | None = Non
     return out
 
 
+_skel_cache: dict = {"key": None, "certs": ()}
+
+
 def _skeleton_path() -> Path:
     return config.state_dir() / "logchain-certs.jsonl"
 
@@ -2374,6 +2475,18 @@ def cert_skeleton(path: Path | None = None, max_items: int | None = None) -> lis
     if path is None:
         from arx.modules import response
         path = response._incidents_path()
+    files = [*rotated_files(path), Path(path)]
+    sig = []
+    for f in [_skeleton_path(), *files]:
+        try:
+            st_ = os.stat(f)
+            sig.append((str(f), st_.st_ino, st_.st_size, st_.st_mtime_ns))
+        except OSError:
+            sig.append((str(f), None))
+    key = tuple(sig)
+    if _skel_cache.get("key") == key:      # R8: los latidos de un emparejamiento por páginas no releen todo
+        out = list(_skel_cache["certs"])
+        return out if max_items is None else out[:max_items]
     by_line: dict[int, dict] = {}
     for c in _skeleton_read():
         if isinstance(c.get("line"), int):
@@ -2391,11 +2504,12 @@ def cert_skeleton(path: Path | None = None, max_items: int | None = None) -> lis
         except OSError:
             continue
     out = [by_line[k] for k in sorted(by_line)]
+    _skel_cache.update(key=key, certs=tuple(out))
     return out if max_items is None else out[:max_items]
 
 
 def verify_skeleton(certs: list, pk0: str, chain_id: str, points: list | None = None, head_seq: int | None = None,
-                    state: dict | None = None) -> dict:
+                    state: dict | None = None, complete: bool = True) -> dict:
     """Revisión C1: los certificados encadenados desde `pk0`, sin excepciones: el primero lo firma pk0 (o, en una cadena
     de antes de 0.1.2, es el de inicio y su pública ES pk0); un tramo nuevo después es un fallo (crítico en el
     testigo); en orden de seq. `state` continúa una página anterior (el testigo los recibe por páginas). Con `points`
@@ -2430,6 +2544,8 @@ def verify_skeleton(certs: list, pk0: str, chain_id: str, points: list | None = 
     by_seq = {}
     for c in certs if isinstance(certs, list) else []:
         by_seq[c.get("seq")] = c.get("head")
+    lo = min((c.get("seq") for c in certs if isinstance(c, dict) and isinstance(c.get("seq"), int)), default=None)
+    hi = (st.get("last") or {}).get("seq")
     for pt in points or []:
         if not isinstance(pt, dict) or not isinstance(pt.get("seq"), int):
             continue
@@ -2439,6 +2555,12 @@ def verify_skeleton(certs: list, pk0: str, chain_id: str, points: list | None = 
             if by_seq[pt["seq"]] != pt.get("head"):
                 return fail("a checkpoint the Arx network relay received does not match this history")
             out["matched"] += 1
+        elif lo is not None and hi is not None and lo <= pt["seq"] <= hi:
+            # revisión de L3 (R7): los puntos del relevo son certificados: uno dentro del tramo sin su certificado es un
+            # certificado que falta (quitado)
+            return fail("a checkpoint the Arx network relay received has no certificate in this history")
+        elif complete and hi is not None and pt["seq"] > hi:
+            return fail("the history ends before a checkpoint the Arx network relay already has (cut at the end)")
     out["state"] = st
     return out
 

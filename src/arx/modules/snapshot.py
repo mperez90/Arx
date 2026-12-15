@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -52,10 +51,19 @@ def os_release(path: str = "/etc/os-release") -> dict:
     return out
 
 
+_last_get = [0.0]
+MIN_GAP_S = 1.0          # revisión de L3 (R9): una petición por segundo como mucho (servicios públicos y gratuitos)
+
+
 def _get(url: str, limit: int, budget: list | None = None) -> bytes | None:
-    """GET por https (nada más), con tope de tamaño y descontando del presupuesto. None si falla."""
+    """GET por https (nada más), con tope de tamaño, a un ritmo moderado y descontando del presupuesto. None si falla."""
     if not url.startswith("https://"):
         return None
+    import time as _time
+    wait = _last_get[0] + MIN_GAP_S - _time.monotonic()
+    if wait > 0:
+        _time.sleep(min(wait, MIN_GAP_S))
+    _last_get[0] = _time.monotonic()
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Arx"})
         with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:   # noqa: S310 (https fijo)
@@ -149,6 +157,8 @@ def _signed_record(cand: dict, certs: list, pkg: str, version: str, arch: str, b
     ckey = (cand["base"], cand["suite"], cand["comp"], arch)
     if ckey in _index_cache:
         path = _index_cache[ckey]
+    elif _cache_get(ckey):
+        path = _index_cache[ckey] = _cache_get(ckey)
     else:
         path = None
         raw = _get(f"{cand['base']}/dists/{cand['suite']}/InRelease", MAX_INRELEASE, budget)
@@ -163,9 +173,7 @@ def _signed_record(cand: dict, certs: list, pkg: str, version: str, arch: str, b
                 import hashlib
                 if data is None or (hashlib.sha256(data).hexdigest(), len(data)) != tuple(sums[rel]):
                     continue
-                fd, path = tempfile.mkstemp(prefix="arx-snap-", suffix="_Packages" + ext)
-                with os.fdopen(fd, "wb") as f:
-                    f.write(data)
+                path = _cache_put(ckey, ext, data)
                 break
         _index_cache[ckey] = path
     if not path:
@@ -312,12 +320,51 @@ def verify_launchpad(pkg: str, version: str, arch: str, budget: list | None, des
     return (got, rec["sha256"]) if got else None
 
 
+CACHE_MAX_BYTES = 256 * 1024 * 1024    # R9: los índices de cada momento (no cambian: snapshot es inmutable)
+
+
+def _cache_dir():
+    from arx import config
+    return config.state_dir() / "snapshot-cache"
+
+
+def _cache_name(ckey: tuple) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(list(ckey)).encode()).hexdigest()[:32]
+
+
+def _cache_get(ckey: tuple) -> str | None:
+    d = _cache_dir()
+    for ext in (".xz", ".gz", ""):
+        p = d / f"{_cache_name(ckey)}_Packages{ext}"
+        if p.exists():
+            return str(p)
+    return None
+
+
+def _cache_put(ckey: tuple, ext: str, data: bytes) -> str | None:
+    """Revisión de L3 (R9): en el estado de Arx (nunca en /tmp) y para siempre (lo de una fecha no cambia), con tope."""
+    d = _cache_dir()
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        p = d / f"{_cache_name(ckey)}_Packages{ext}"
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, p)
+        files = sorted(((e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(d) if e.is_file()))
+        total = sum(x[1] for x in files)
+        for _m, size, path in files:
+            if total <= CACHE_MAX_BYTES or path == str(p):
+                continue
+            os.unlink(path)
+            total -= size
+        return str(p)
+    except OSError:
+        return None
+
+
 def clear() -> None:
-    """Fin de una pasada: fuera los índices bajados."""
-    for path in list(_index_cache.values()):
-        if path:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+    """Fin de una pasada (la caché en disco se queda: lo de una fecha no cambia)."""
     _index_cache.clear()

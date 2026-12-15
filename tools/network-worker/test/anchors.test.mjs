@@ -87,7 +87,7 @@ test("anchor: lo mal formado no entra", async () => {
 });
 
 test("anchor (revisión M6): una avalancha de llaves nuevas no agota el cupo de los nodos con historia", async () => {
-  const env = makeEnv({ MAX_ANCHORS_DAY: "3", MAX_ANCHORS_DAY_EST: "3" });
+  const env = makeEnv({ MAX_ANCHORS_DAY: "3", MAX_ANCHORS_DAY_EST: "3", MAX_ANCHORS_DAY_FIRST: "3" });
   const old = await keypair();
   // un nodo con historia: su primer latido hace más de 7 días
   await env.DB.prepare("INSERT INTO nodes (node, x25519, env, last_at, rx_at, born_at, seq) VALUES (?1, ?2, ?3, ?4, ?4, ?5, 1)")
@@ -101,5 +101,17 @@ test("anchor (revisión M6): una avalancha de llaves nuevas no agota el cupo de 
   const over = await post(env, "/network/v1/anchor", body(fresh, { chain: "e".repeat(32) }), fresh);
   assert.deepEqual([over.status, over.body], [429, { error: "quota", scope: "anchor" }]);
   const r = await post(env, "/network/v1/anchor", body(old, { chain: "d".repeat(32) }), old);
+  assert.equal(r.status, 200);
+});
+
+test("anchor (revisión R10): la primera cadena de un nodo tiene su cupo; los re-registros no se lo quitan", async () => {
+  const env = makeEnv({ MAX_ANCHORS_DAY: "2", MAX_ANCHORS_DAY_EST: "2", MAX_ANCHORS_DAY_FIRST: "2" });
+  const spam = await keypair();
+  await post(env, "/network/v1/anchor", body(spam, { chain: "1".repeat(32) }), spam);   // su primera: cupo «primera»
+  for (let i = 2; i < 6; i++) {                                                            // re-registros: cupo general
+    await post(env, "/network/v1/anchor", body(spam, { chain: String(i).repeat(32) }), spam);
+  }
+  const fresh = await keypair();
+  const r = await post(env, "/network/v1/anchor", body(fresh, { chain: "a".repeat(32) }), fresh);
   assert.equal(r.status, 200);
 });

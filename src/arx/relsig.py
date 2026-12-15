@@ -91,30 +91,55 @@ def _pinned_path():
 
 
 def _logged_pin() -> dict | None:
+    """Revisión de L3 (R1): no «la última línea»: manda la PRIMERA fijación del registro y cada rotación después tiene que
+    traer su firma de una llave de la cadena hasta ahí (se vuelve a comprobar aquí). Una fijación posterior con otro
+    texto, o una rotación sin firma válida, es un registro incoherente: {"text": lo que vale, "incoherent": True}."""
     from arx.modules import logchain, response
     log = str(response._incidents_path())
     if log in _pin_mem:
         return _pin_mem[log]
-    best = None
-    for kind in ("maintainers_pinned", "maintainers_rotated"):
-        obj = logchain.last_record(response._incidents_path(), kind, 32 * 1024 * 1024)
-        seq = ((obj or {}).get(logchain.FIELD) or {}).get("seq", -1)
-        if obj and isinstance(obj.get("text"), str) and (best is None or seq > best[0]):
-            best = (seq, {"text": obj["text"], "at": obj.get("at")})
-    _pin_mem[log] = best[1] if best else None
+    recs = logchain.records(response._incidents_path(), ("maintainers_pinned", "maintainers_rotated"),
+                            32 * 1024 * 1024)
+    text, incoherent, at = None, False, None
+    for r in recs:
+        t = r.get("text")
+        if not isinstance(t, str):
+            continue
+        if text is None:
+            if r.get("kind") == "maintainers_pinned":
+                text, at = t, r.get("at")
+            else:
+                incoherent = True            # una rotación sin fijación delante
+            continue
+        if r.get("kind") == "maintainers_pinned":
+            if t != text:
+                incoherent = True            # «fijado» otra vez con otro texto: alguien escribió el registro
+            else:
+                at = r.get("at")
+        elif rotate_ok(t, str(r.get("sig") or ""), read_maintainers(text), hardware=_ROT_HW[0]):
+            text, at = t, r.get("at")
+        else:
+            incoherent = True
+    _pin_mem[log] = {"text": text, "at": at, **({"incoherent": True} if incoherent else {})} if text else None
     return _pin_mem[log]
 
 
-def _record_pin(kind: str, text: str, detail: str, sev: str = "info") -> None:
+_ROT_HW = [True]    # las rotaciones, con llave FIDO2 (las pruebas usan llaves de fichero)
+
+
+def _record_pin(kind: str, text: str, detail: str, sev: str = "info", sig: str | None = None) -> None:
     from arx.modules import response
     entry = {"kind": kind, "sev": sev, "text": text, "sha256": hashlib.sha256(text.encode()).hexdigest(),
-             "keys": len(read_maintainers(text)), "fp_key": kind, "detail": detail}
+             "keys": len(read_maintainers(text)), "fp_key": kind, "detail": detail,
+             **({"sig": sig} if sig else {})}   # R1: la rotación lleva su firma (se vuelve a comprobar al leerla)
     try:
         response.record(entry)
     except Exception:  # noqa: BLE001 - sin registro, sigue en memoria y en el fichero
         pass
     from arx.modules import response as _r
-    _pin_mem[str(_r._incidents_path())] = {"text": text, "at": None, "mem": True}
+    prev = _pin_mem.get(str(_r._incidents_path())) or {}
+    _pin_mem[str(_r._incidents_path())] = {"text": text, "at": None, "mem": True,
+                                           **({"incoherent": True} if prev.get("incoherent") else {})}
     p = _pinned_path()
     try:
         tmp = p.with_suffix(".tmp")
@@ -153,14 +178,16 @@ def pinned(record: bool = True) -> dict:
     keys = read_maintainers(anchor)
     why = None
     state = "ok"
+    if logged and logged.get("incoherent"):
+        state, why = "tampered", "the chained log holds pins or rotations that do not follow from the first one"
     if copy is not None and logged and copy != logged.get("text"):
         state, why = "tampered", "the pinned copy is not the one in the chained log"
     if disk != anchor:
         sig = _read_text(ROTATION_SIG) or ""
-        if disk and disk_keys and rotate_ok(disk, sig, keys):
+        if disk and disk_keys and rotate_ok(disk, sig, keys, hardware=_ROT_HW[0]):
             if record:
                 _record_pin("maintainers_rotated", disk, tr("the Arx maintainer keys were rotated with a signature "
-                                                            "from a pinned key"))
+                                                            "from a pinned key"), sig=sig)
             return {"keys": disk_keys, "state": "rotated", "why": None}
         state, why = "tampered", ("the maintainer keys file disappeared" if not disk_keys else
                                   "the maintainer keys file changed without a rotation signed by a pinned key")

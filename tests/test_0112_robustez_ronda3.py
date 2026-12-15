@@ -102,6 +102,7 @@ class AnchorAndMissing(Base):
         self.assertEqual((rep["missing"]["from"], rep["missing"]["to"]), (0, first - 1))
         self.assertIn("solo el testigo", rep["missing"]["note"])
 
+    @mock.patch.object(logchain, "KD2", False)   # cadena v1 (pasos de llave): lo de antes de R3
     def test_rn1_the_cli_exits_non_zero_when_the_anchor_cannot_be_applied(self):
         self.small_files()
         self.add("a", T0)
@@ -147,13 +148,15 @@ class AnchorAndMissing(Base):
         self.assertTrue(all("key_steps" not in r for r in recs))
         biggest = max(len(json.dumps(r)) for r in recs)
         self.assertLess(biggest, 2048)
+        # revisión de L3 (R3): con la derivación v2 (sin la cabeza) ya no hacen falta pasos de llave
         steps = json.loads((self.d / "s" / "logchain-keysteps.json").read_text())["steps"]
-        self.assertGreater(len(steps), 10)
+        self.assertEqual(steps, [])
         rep = logchain.verify(self.log, anchor_key=(anchor["id"], anchor["ep"], bytes.fromhex(anchor["key"])),
                               history=True)
         self.assertTrue(rep["ok"], (rep.get("anchor_note"), rep["problems"][:2]))
         self.assertTrue(rep["anchored"])
 
+    @mock.patch.object(logchain, "KD2", False)   # cadena v1 (pasos de llave): lo de antes de R3
     def test_rn2_a_key_steps_file_changed_by_hand_is_not_used_and_says_why(self):
         self.small_files()
         self.add("a", T0)
@@ -488,7 +491,9 @@ class GapResync(WitnessBase):
         with mock.patch.object(witness, "SEND_MAX_BODY", 12 * 1024), mock.patch.object(witness, "_resync", lying):
             witness.beat_once()
             witness.beat_once()
-        self.assertTrue(self.seal_alerts())   # una cabeza falsa no pasa: los sellos no cuadran
+        # revisión de L3 (R3): con la derivación v2 la llave no depende de las cabezas: mentir en los pasos no cambia la
+        # llave que deriva el testigo, y los sellos siguen verificando (antes, una cabeza falsa se veía en los sellos)
+        self.assertEqual(self.seal_alerts(), [])
         self.assertTrue(aid)
 
 

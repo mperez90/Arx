@@ -368,7 +368,22 @@ def state_open(name: str, obj: dict) -> tuple[str, dict]:
     return ("ok" if kind == "tpm2" else "plain"), body
 
 
+def secure_boot() -> bool | None:
+    """¿Secure Boot activo? (la variable EFI SecureBoot; None sin EFI o sin poder leerla). Sin él, el PCR 7 no ata la
+    llave a un arranque de confianza (revisión R6: se dice)."""
+    import glob
+    for p in glob.glob("/sys/firmware/efi/efivars/SecureBoot-*"):
+        try:
+            with open(p, "rb") as f:
+                data = f.read(8)
+            return bool(data[-1:] == b"\x01")
+        except OSError:
+            return None
+    return None
+
+
 def status() -> dict:
-    """Para arx doctor: si hay TPM, si el contador se puede usar y por qué no."""
+    """Para arx doctor: si hay TPM, si el contador se puede usar y por qué no, y si Secure Boot ata el arranque."""
     c = nv_counter() if available() else None
-    return {"tpm2": available(), "nv": c is not None, "nv_why": _nv.get("why"), "pcrs": DEFAULT_PCRS}
+    return {"tpm2": available(), "nv": c is not None, "nv_why": _nv.get("why"), "pcrs": DEFAULT_PCRS,
+            "secure_boot": secure_boot()}

@@ -1772,12 +1772,25 @@ class Keeper:
             early.append({"at": time.time(), "action": "self_state_tampered", "file": "gate-auth.json",
                           "what": [verdict], "by": None})
         elif verdict == "key_lost":
-            early.append({"at": time.time(), "action": "self_state_key_lost", "file": "gate-auth.json"})
+            early.append({"at": time.time(), "action": "self_state_key_lost", "file": "gate-auth.json",
+                          "prepared": _reseal_prepared()})
         known = set(self.accts.get("accounts") or {})
+        unverifiable = verdict in ("forged", "rolled_back", "key_lost")
         for k in ("counters", "fails", "sk_counters"):
             v = d.get(k)
             if isinstance(v, dict):
+                if unverifiable and k == "sk_counters":
+                    continue   # R6: un estado que no se puede comprobar no aporta contadores (los pone quien lo trae)
                 self.auth[k] = {n: x for n, x in v.items() if k == "sk_counters" or n in known}
+        if unverifiable:
+            # R6: valor prudente: cada canal con fallos anotados espera la espera máxima antes de volver a probar (un
+            # estado de antes no le quita a nadie las esperas)
+            from arx import throttle
+            until = time.time() + throttle.CAP_S
+            for box in (self.auth.get("fails") or {}).values():
+                for e in (box or {}).values():
+                    if isinstance(e, dict):
+                        e["until"] = max(float(e.get("until") or 0), until)
         # y, con o sin TPM: tras arrancar el gate no vale ningún código de antes (si el estado se perdió o se volvió
         # atrás, un código ya usado y visto no se puede repetir; el titular espera como mucho 30 s)
         step = int(accounts._now() // totp.STEP_S) - 1    # los de la ventana en curso aún valen (≤ 30 s de espera)
@@ -2406,6 +2419,43 @@ def _exe(pid) -> str | None:
         return None
 
 
+RESEAL_VALID_S = 14 * 86400
+
+
+def _reseal_prepared(now: float | None = None) -> bool:
+    """R6: ¿alguien con cuenta anunció un re-sellado (`arx protect reseal`, antes de actualizar el firmware o cambiar
+    Secure Boot) en los últimos 14 días? Entonces una llave del TPM que ya no abre es lo esperado (alto, no crítico)."""
+    try:
+        from arx.modules import logchain, response
+        recs = logchain.records(response._incidents_path(), ("gate_reseal_prepared",), 8 * 1024 * 1024)
+    except Exception:  # noqa: BLE001
+        return False
+    from datetime import datetime
+    now = time.time() if now is None else now
+    for r in recs:
+        try:
+            if 0 <= now - datetime.fromisoformat(str(r.get("at"))).timestamp() <= RESEAL_VALID_S:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def reseal_cmd() -> int:
+    """`arx protect reseal`: avisa ANTES de actualizar el firmware o cambiar Secure Boot de que la llave del estado del
+    gate (sellada al arranque medido) dejará de abrir; el próximo arranque la renueva sin aviso crítico. Con cuenta."""
+    from arx import accounts
+    from arx.modules import response
+    who = accounts.authorize("configure", "protect reseal")
+    if who is None:
+        return 1
+    response.record({"kind": "gate_reseal_prepared", "sev": "high", "by": who, "fp_key": "gate_reseal_prepared",
+                     "detail": tr("{by} prepared a re-seal of the gate state: for 14 days, a TPM key that no longer "
+                                  "opens after a firmware or Secure Boot change is expected", by=who)})
+    print(tr("✓ Re-seal prepared for 14 days: update the firmware or Secure Boot and reboot; Arx renews the key."))
+    return 0
+
+
 # ── clientes: la CLI y el guardián ───────────────────────────────────────────
 def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK) -> dict | None:
     """Pregunta al gate; None si no contesta, o si quien contesta no es el gate (un socket plantado)."""
@@ -2694,7 +2744,8 @@ def findings(events: list[dict]) -> list[dict]:
                                   "themselves an account. If it was you, make it yours:  sudo arx protect adopt"),
                         "fp_key": f"self_tamper|state|{e.get('file')}|{what}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_state_key_lost":   # revisión de L3: la llave sellada al TPM ya no abre
-            out.append({"sev": "high", "kind": "self_tamper",
+            # R6: crítico salvo que alguien con cuenta lo preparara (arx protect reseal) antes de cambiar el arranque
+            out.append({"sev": "high" if e.get("prepared") else "crit", "kind": "self_tamper",
                         "detail": tr("the key that seals the gate state in the TPM no longer opens (another measured "
                                      "boot: a firmware or Secure Boot change, a different kernel, or the TPM was "
                                      "cleared): the gate starts a new one and accepts no code from before"),
@@ -2847,6 +2898,8 @@ def register(sub) -> None:
     pu.add_argument("--minutes", type=int, default=5)
     s.add_parser("lock", help=tr("close the window now"))
     s.add_parser("adopt", help=tr("make yours what was changed by hand in Arx's files (an account with configure)"))
+    s.add_parser("reseal", help=tr("before a firmware or Secure Boot change: the gate state's TPM key will be renewed "
+                                   "on the next boot without a critical alert (an account with configure)"))
     s.add_parser("trust", help=tr("vouch for the gate after a restart with other accounts, so that Arx accepts its "
                                   "windows again (an account with the accounts permission)"))
 
@@ -3041,6 +3094,8 @@ def run(args) -> int:
                  "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.")
               if ok else tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
         return 0 if ok else 1
+    if cmd == "reseal":
+        return reseal_cmd()
     if cmd == "adopt":
         return adopt_cmd()
     if cmd == "trust":

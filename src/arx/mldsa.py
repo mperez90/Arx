@@ -178,8 +178,8 @@ def verify_internal(params: str, pk: bytes, message_prime: bytes, sig: bytes, mu
         return False
     a_hat = _expand_a(rho, k, l_)
     if mu is None:
-        tr = hashlib.shake_256(pk).digest(64)
-        mu = hashlib.shake_256(tr + message_prime).digest(64)
+        pk_hash = hashlib.shake_256(pk).digest(64)
+        mu = hashlib.shake_256(pk_hash + message_prime).digest(64)
     c_hat = _ntt(_sample_in_ball(c_tilde, tau))
     z_hat = [_ntt([x % Q for x in poly]) for poly in z]
     w1 = bytearray()
