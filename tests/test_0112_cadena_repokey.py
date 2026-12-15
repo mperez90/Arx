@@ -29,7 +29,7 @@ class Ceremony(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.w = tempfile.mkdtemp(prefix="rk")
+        cls.w = ck.short_tmp("rk")
         cls.passfile = os.path.join(cls.w, "pass")
         with open(cls.passfile, "w") as f:
             f.write("una frase de prueba\n")
@@ -62,7 +62,7 @@ class Ceremony(unittest.TestCase):
         return out, pgp.parse(pgp.read_keyring(out))
 
     def ci_home(self, secret):
-        home = tempfile.mkdtemp(prefix="g")
+        home = ck.short_tmp()
         os.chmod(home, 0o700)
         self.addCleanup(shutil.rmtree, home, True)
         self.addCleanup(subprocess.run, ["gpgconf", "--homedir", home, "--kill", "gpg-agent"], capture_output=True)
@@ -175,7 +175,7 @@ class LegacyEscrow(unittest.TestCase):
     def test_the_legacy_key_and_its_revocation_leave_encrypted_to_the_maintainer(self):
         legacy = ck.GPG("Arx release signing key (legacy test)", modern=False)
         self.addCleanup(legacy.close)
-        maint = tempfile.mkdtemp(prefix="g")
+        maint = ck.short_tmp()
         os.chmod(maint, 0o700)
         self.addCleanup(shutil.rmtree, maint, True)
         self.addCleanup(subprocess.run, ["gpgconf", "--homedir", maint, "--kill", "gpg-agent"], capture_output=True)
@@ -223,7 +223,7 @@ class Throwaway(unittest.TestCase):
     """La llave desechable de la CI (comprobación sin publicar y lab de la cadena): misma forma que la de verdad."""
 
     def test_the_ci_gets_only_a_subkey_of_a_deleted_primary(self):
-        w = tempfile.mkdtemp(prefix="rk")
+        w = ck.short_tmp("rk")
         self.addCleanup(shutil.rmtree, w, True)
         ci, pub = os.path.join(w, "ci"), os.path.join(w, "pub.asc")
         env = {**os.environ, "ARX_REPO_KEY_ALGO": "rsa3072"}

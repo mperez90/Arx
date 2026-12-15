@@ -123,8 +123,7 @@ class AgainstGnuPG(unittest.TestCase):
         self.assertTrue(any("rotate" in w for w in soon), soon)
 
     def ci_view(self, *exports):
-        home = tempfile.mkdtemp(prefix="g")
-        os.chmod(home, 0o700)
+        home = ck.short_tmp()
         self.addCleanup(subprocess.run, ["gpgconf", "--homedir", home, "--kill", "gpg-agent"], capture_output=True)
         self.addCleanup(shutil.rmtree, home, True)
         for data in exports:

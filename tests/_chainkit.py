@@ -22,13 +22,24 @@ def have(*tools: str) -> bool:
     return all(shutil.which(t) for t in tools)
 
 
+def short_tmp(prefix: str = "g") -> str:
+    """Un directorio temporal de ruta corta para un GNUPGHOME: el socket del agente de gpg no admite rutas de más de
+    ~104 caracteres (macOS), y debajo van «/rkXXXXXXXX/p/S.gpg-agent.browser». Con un TMPDIR más largo, en /tmp;
+    quien lo pide lo borra."""
+    base = tempfile.gettempdir()
+    if len(base) > 68 and os.path.isdir("/tmp"):
+        base = "/tmp"
+    d = tempfile.mkdtemp(prefix=prefix, dir=base)
+    os.chmod(d, 0o700)
+    return d
+
+
 class GPG:
     """Un GNUPGHOME desechable. `modern=True`: primaria solo para certificar y subclave de firma (como tras la
     ceremonia); `modern=False`: una primaria que firma, sin subclaves (la llave heredada)."""
 
     def __init__(self, name: str = "Arx TEST", modern: bool = True, algo: str = "rsa3072"):
-        self.home = tempfile.mkdtemp(prefix="g")      # corto: el socket del agente no admite rutas largas (macOS)
-        os.chmod(self.home, 0o700)
+        self.home = short_tmp()
         uid = f"{name} <test@arx.invalid>"
         self.run("--quick-gen-key", uid, algo, "cert" if modern else "sign,cert", "5y")
         self.primary = self.fprs()[0]
