@@ -2426,6 +2426,11 @@ ReadOnlyPaths=-/sys/module -/sys/power -/sys/firmware -/sys/firmware/efi/efivars
 ReadOnlyPaths=/sys/fs/cgroup
 InaccessiblePaths=-/proc/kallsyms -/proc/kcore
 ReadWritePaths=/var/lib/arx -/sys/fs/bpf
+# Its socket and the intents it writes live in /run/arx. Without ProtectKernelTunables, ProtectSystem=strict leaves /run
+# read-only (measured, systemd 257: the gate had no socket); the directory is shared with the guardian and outlives it.
+RuntimeDirectory=arx
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 # What the gate holds (the secrets of the accounts' codes) is locked in memory: never written to swap.
 LimitMEMLOCK=infinity
 ProtectHome=read-only

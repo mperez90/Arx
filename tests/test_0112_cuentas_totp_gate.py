@@ -835,6 +835,18 @@ class C0d_TheGateMustNotCarryForeignCode(unittest.TestCase):
             f.write("/lib/x.so\n")
         self.assertEqual(self.check(), "ld.so.preload")
 
+    def test_the_gate_unit_keeps_its_socket_dir_writable(self):
+        """Fusión con L1 (sin ProtectKernelTunables): ProtectSystem=strict deja /run de solo lectura y el gate se quedaba
+        sin socket (medido en cobr-d13 con la unidad real). /run/arx es su RuntimeDirectory, y bpffs de escritura."""
+        from arx.modules import gate
+        text = gate.unit_text("/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz")
+        for line in ("RuntimeDirectory=arx", "RuntimeDirectoryPreserve=yes", "ReadWritePaths=/var/lib/arx -/sys/fs/bpf",
+                     "TimeoutStopSec=5s", "WatchdogSignal=SIGKILL", "LimitMEMLOCK=infinity"):
+            self.assertIn(line, text)
+        self.assertNotIn("\nBindPaths=", text)
+        self.assertNotIn("\nProtectKernelTunables=", text)
+        self.assertNotIn("\nProtectControlGroups=", text)
+
     def test_the_units_take_it_out(self):
         from arx.modules import gate, service
         for text in (gate.unit_text("/usr/bin/python3 -I /usr/lib/arx/arx.pyz"),
