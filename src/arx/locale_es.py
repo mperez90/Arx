@@ -8311,6 +8311,7 @@ ES = {
     "an address nobody looked up by DNS": "una dirección que nadie resolvió por DNS",
     "a connection that stays open": "una conexión que sigue abierta",
     "a destination new for this account": "un destino nuevo para esta cuenta",
+    "an address with a bad reputation": "una dirección de mala reputación",
     "{exe} (account {user}) received data from {ip}:{port} and, within {s} s, started {shells} ({n} times): {why}":
         "{exe} (cuenta {user}) recibió datos de {ip}:{port} y, en menos de {s} s, arrancó {shells} ({n} veces): {why}",
     "a command that arrives and a shell right after is how an implant works, whatever its rhythm. A remote management agent does the same: if it is yours, arx accept":

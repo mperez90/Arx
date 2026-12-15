@@ -46,11 +46,12 @@ QUIC_TIMEOUT = "20m"
 QUIC_SIZE = 4096
 
 UID_FLOWS_MAX = 512
+CONNS_PER_FLOW = 64   # conexiones vivas que se siguen dentro de un flujo (cuenta, destino)
 _lock = threading.Lock()
 _per_uid: dict[int, int] = {}
 _overflow: dict[int, int] = {}
 _cg_of: dict[tuple, int] = {}
-_flows: dict[tuple, dict] = {}   # clave → {"uid","dst","port","inode","first","seen","segs","bytes","m","b"}
+_flows: dict[tuple, dict] = {}   # (tcp, cuenta, destino) → {"uid","dst","port","inode","first","seen","c","m","b"}
 _state = {"samples": 0, "analyzed": 0.0, "errors": 0, "told": {}}
 
 
@@ -244,53 +245,67 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
             continue
         if s.get("sport") in listening or _skip(s["dst"], s["dport"]):
             continue
-        entries.append((("tcp", s["cookie"], s["uid"]), s["uid"], s["dst"], s["dport"], s.get("inode"),
-                        s.get("data_segs_out"), s.get("bytes_acked"), s.get("netns"), s.get("ns_pid")))
-        if s.get("cgroup"):
-            _cg_of[("tcp", s["cookie"], s["uid"])] = s["cgroup"]
+        key = ("tcp", s["uid"], s["dst"])
+        entries.append((key, s["uid"], s["dst"], s["dport"], s.get("inode"), s.get("cookie"),
+                        s.get("data_segs_out"), s.get("bytes_acked"), s.get("netns"), s.get("ns_pid"), s.get("cgroup")))
     for uid, dst, port, packets in quic or ():
         if not _skip(dst, port):
-            entries.append((("udp", uid, dst, port), uid, dst, port, None, packets, None, None, None))
+            entries.append((("udp", uid, dst, port), uid, dst, port, None, "q", packets, None, None, None, None))
+    minute_hit: set = set()
+    live: set = set()
     with _lock:
-        for key, uid, dst, port, inode, segs, nbytes, netns, ns_pid in entries:
-            seen.add(key)
+        for key, uid, dst, port, inode, cookie, segs, nbytes, netns, ns_pid, cg in entries:
             f = _flows.get(key)
             if f is None:
-                # revisión #8: un atacante con miles de conexiones de relleno echaba al C2 (se desalojaba lo más viejo,
-                # y el C2 nunca cumplía su hora). Cupo por cuenta; lleno, solo sale relleno que no late, y si todo
-                # late no entra lo nuevo: lo que ya latía es lo valioso. El desborde mismo es un aviso
+                # revisión #8 (ronda 2): el flujo es (cuenta, destino): mil conexiones de relleno hacia un mismo sitio
+                # son UN flujo y no echan a nadie. Lleno el cupo (cuenta o total), no entra lo nuevo, nunca se desaloja
+                # lo que ya se sigue; el desborde es un aviso (flow_overflow)
                 mine = _per_uid.get(uid, 0)
                 if mine >= UID_FLOWS_MAX or len(_flows) >= FLOWS_MAX:
                     _overflow[uid] = _overflow.get(uid, 0) + 1
-                    pool = [k for k, f in _flows.items() if f["uid"] == uid] if mine >= UID_FLOWS_MAX else list(_flows)
-                    # sale lo que no late (sin datos salientes) y, de eso, lo más joven: el C2 que ya latía se queda
-                    victim = min(pool, key=lambda k: (len(_flows[k]["m"]) > 0, -_flows[k]["first"]), default=None)
-                    if victim is None or len(_flows[victim]["m"]) > 0:
-                        continue   # todo late: no entra lo nuevo (y queda el aviso flow_overflow)
-                    gone = _flows.pop(victim)
-                    _per_uid[gone["uid"]] = max(0, _per_uid.get(gone["uid"], 1) - 1)
-                    mine = _per_uid.get(uid, 0)
+                    continue
                 _per_uid[uid] = mine + 1
-                _flows[key] = {"uid": uid, "dst": dst, "port": port, "inode": inode, "first": now, "seen": now,
-                               "segs": segs, "bytes": nbytes, "m": array("I"), "b": array("f"),
-                               **({"netns": netns, "ns_pid": ns_pid} if netns else {}),
-                               **({"cgroup": _cg_of.pop(key)} if key in _cg_of else {})}
+                f = _flows[key] = {"uid": uid, "dst": dst, "port": port, "inode": inode, "first": now, "seen": now,
+                                   "c": {}, "m": array("I"), "b": array("f"), "_bytes": 0.0}
+            seen.add(key)
+            f["seen"], f["port"] = now, port
+            if inode:
+                f["inode"] = inode
+            if netns:
+                f["netns"], f["ns_pid"] = netns, ns_pid
+            if cg:
+                f["cgroup"] = cg
+            conns = f["c"]
+            live.add((key, cookie))
+            prev = conns.get(cookie)
+            if prev is None:
+                if len(conns) >= CONNS_PER_FLOW:
+                    conns.pop(min(conns, key=lambda c: conns[c][2]), None)   # la conexión más vieja de ese flujo
+                conns[cookie] = [segs, nbytes, now]
                 continue
-            f["seen"] = now
-            if segs is None or f["segs"] is None or segs < f["segs"]:
-                f["segs"], f["bytes"] = segs, nbytes
+            if segs is None or prev[0] is None or segs < prev[0]:
+                prev[0], prev[1] = segs, nbytes
                 continue
-            if segs > f["segs"]:
+            if segs > prev[0]:
                 if not f["m"] or f["m"][-1] != minute:
                     f["m"].append(minute)
                     hits += 1
-                    if nbytes is not None and f["bytes"] is not None and nbytes >= f["bytes"]:
-                        f["b"].append(float(nbytes - f["bytes"]))
-                        if len(f["b"]) > BYTES_MAX:
-                            del f["b"][0]
                     while len(f["m"]) > BEATS_MAX:
                         del f["m"][0]
-            f["segs"], f["bytes"] = segs, nbytes
+                    minute_hit.add(key)
+                    f["_bytes"] = 0.0
+                if nbytes is not None and prev[1] is not None and nbytes >= prev[1]:
+                    f["_bytes"] += float(nbytes - prev[1])
+            prev[0], prev[1] = segs, nbytes
+        for key in minute_hit:   # los bytes de ese latido, sumados entre las conexiones del flujo
+            f = _flows[key]
+            f["b"].append(f["_bytes"])
+            if len(f["b"]) > BYTES_MAX:
+                del f["b"][0]
+        for key in seen:   # las conexiones que ya no están (este muestreo trajo el flujo, pero no a ellas)
+            conns = _flows[key]["c"]
+            for c in [c for c in conns if (key, c) not in live]:
+                conns.pop(c, None)
         for k in [k for k, f in _flows.items() if k not in seen and now - f["seen"] > 180]:
             f = _flows.pop(k, None)   # cerrado (se le da un margen por si un muestreo falla)
             if f is not None and _per_uid.get(f["uid"]):
@@ -631,12 +646,16 @@ def status() -> dict:
 # destino nuevo para esa cuenta: un C2 que recibe órdenes. Un agente de gestión (salt, SSM) hace lo mismo: se aprende.
 CMD_RECV_MS, CMD_CHECKS_PER_S, CMD_MIN, CMD_KEYS_MAX = 2000, 10, 2, 512
 CMD_ANCESTORS, CMD_FDS_MAX, CMD_KEEP_S, CMD_NEW_S = 4, 1024, 24 * 3600, 24 * 3600
+CMD_CHECKS_TOTAL_S, CMD_DUMP_REUSE_S = 100, 0.05
 CMD_SET = "c2_command"
 _CMD_RE = re.compile(r"^(?:(?:ba|da|z|k|a|tc|c|fi|mk|ya|po)?sh|busybox|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|"
                      r"php[0-9.]*(?:-cli|-cgi)?|node|nodejs|lua[0-9.]*|luajit|pwsh|tclsh[0-9.]*|socat|nc|ncat)$")
 _cmd: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()
-_cmd_budget = {"t": 0.0, "n": 0}
+# revisión (ronda 2): el tope, por CUENTA (una cuenta que lanza shells sin parar no agota el de las demás), con uno total
+# que acota el coste; y lo leído de los descriptores de cada antecesor (inodo → pid), reutilizado dentro del segundo
+_cmd_budget: dict = {"t": 0.0, "n": 0, "by": {}}
 _cmd_socks = {"at": -1e9, "socks": None}
+_cmd_fds: dict = {"t": 0.0, "pids": {}}
 
 
 def _ppid(pid: int, proc: str) -> int | None:
@@ -679,23 +698,35 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
         return None
     mono = time.monotonic()
     if mono - _cmd_budget["t"] >= 1.0:
-        _cmd_budget.update(t=mono, n=0)
-    if _cmd_budget["n"] >= CMD_CHECKS_PER_S:
+        _cmd_budget.update(t=mono, n=0, by={})
+    try:
+        uid = os.stat(f"{proc}/{pid}").st_uid
+    except OSError:
+        return None
+    if _cmd_budget["n"] >= CMD_CHECKS_TOTAL_S or _cmd_budget["by"].get(uid, 0) >= CMD_CHECKS_PER_S:
         return None
     _cmd_budget["n"] += 1
+    _cmd_budget["by"][uid] = _cmd_budget["by"].get(uid, 0) + 1
     now = time.time() if now is None else now
+    if mono - _cmd_fds["t"] >= 1.0:
+        _cmd_fds.update(t=mono, pids={})
     owners: dict[int, int] = {}
     cur = pid
     for _ in range(CMD_ANCESTORS):
         cur = _ppid(cur, proc)
         if not cur or cur <= 1:
             break
-        for ino in _socket_inodes(cur, proc):
+        inodes = _cmd_fds["pids"].get(cur)
+        if inodes is None:
+            inodes = _cmd_fds["pids"][cur] = _socket_inodes(cur, proc)
+        for ino in inodes:
             owners.setdefault(ino, cur)
     if not owners:
         return None
     if socks is None:
-        if mono - _cmd_socks["at"] > 1.0 or _cmd_socks["socks"] is None:
+        # el volcado tiene que ser de DESPUÉS de este exec (si no, una orden que llegó después del volcado anterior no
+        # se vería): solo se reutiliza dentro de una tanda de avisos (50 ms)
+        if mono - _cmd_socks["at"] > CMD_DUMP_REUSE_S or _cmd_socks["socks"] is None:
             _cmd_socks.update(at=mono, socks=dump_tcp(outbound_only=True) or [])
         socks = _cmd_socks["socks"]
     hit = None
@@ -711,8 +742,9 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
         except OSError:
             continue
         key = (s["uid"], owner_exe, s["dst"], s["dport"])
+        unit = _unit_name(owner, proc)
         with _lock:
-            e = _cmd.pop(key, None) or {"n": 0, "first": now, "shells": [], "cookies": []}
+            e = _cmd.pop(key, None) or {"n": 0, "first": now, "shells": [], "cookies": [], "unit": unit}
             e.update(n=e["n"] + 1, last=now, pid=owner)
             if base not in e["shells"] and len(e["shells"]) < 4:
                 e["shells"].append(base)
@@ -725,8 +757,59 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
     return hit
 
 
-def command_findings(learning: bool, known=(), now: float | None = None) -> tuple[list[dict], list[str]]:
-    """(hallazgos, lo que se aprende): órdenes que llegaron CMD_MIN veces y algo más del destino."""
+def _unit_name(pid: int, proc: str = "/proc") -> str | None:
+    """La unidad de systemd (un servicio del sistema) del proceso, o None."""
+    try:
+        with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace") as fh:
+            line = next((ln for ln in fh.read(4096).splitlines() if ln.startswith("0::")), "")
+    except OSError:
+        return None
+    m = re.search(r"(?:^|/)system\.slice/(?:[^/]+\.slice/)?([A-Za-z0-9@_.:\\-]{1,200}\.service)(?:/|$)", line[3:])
+    return m.group(1) if m else None
+
+
+UNIT_DIRS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system", "/usr/local/lib/systemd/system")
+
+
+def _unit_before(unit: str | None, since: float | None) -> bool:
+    """¿Existía la unidad (su fichero, no una transitoria) antes de `since` (el sellado de la base)?"""
+    if not unit or since is None:
+        return False
+    for d in UNIT_DIRS:
+        for name in (unit, re.sub(r"@[^.]*\.service$", "@.service", unit)):
+            try:
+                if os.stat(os.path.join(d, name)).st_mtime <= since:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _sealed_at() -> float | None:
+    try:
+        from arx.modules import baseline
+        base = baseline.load() or {}
+        at = (base.get("meta") or {}).get("sealed_at")
+        from datetime import datetime
+        return datetime.fromisoformat(str(at).replace("Z", "+00:00")).timestamp() if at else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _packaged(exe: str) -> bool:
+    try:
+        from arx.modules import provenance
+        return bool(provenance.package_of(exe))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def command_findings(learning: bool, known=(), now: float | None = None, sealed_at=None,
+                     packaged=None) -> tuple[list[dict], list[str]]:
+    """(hallazgos, lo que se aprende): órdenes que llegaron CMD_MIN veces y algo más del destino. Revisión (ronda 2): un
+    agente de gestión (SSM, Salt, runners de CI, Jenkins, Telegraf) también tiene una conexión que dura y recibe
+    órdenes: eso solo da medio. Alto, una IP que nadie resolvió o de mala reputación. Mientras madura la base se aprende
+    por (unidad, programa, destino), también lo alto, si la unidad existía al sellar y su programa es de un paquete."""
     import pwd
 
     from arx.i18n import tr
@@ -738,30 +821,35 @@ def command_findings(learning: bool, known=(), now: float | None = None) -> tupl
         for k in [k for k, e in _cmd.items() if now - e["last"] > CMD_KEEP_S]:
             _cmd.pop(k, None)
         snap = [(k, dict(e)) for k, e in _cmd.items() if e["n"] >= CMD_MIN]
-        long_cookies = {k[1] for k, f in _flows.items() if k[0] == "tcp" and now - f["first"] >= LONG_MIN * 60}
+        long_cookies = {c for f in _flows.values() for c, v in (f.get("c") or {}).items()
+                        if now - v[2] >= LONG_MIN * 60}
     out, learn = [], []
     for (uid, exe, dst, port), e in snap:
         try:
             user = pwd.getpwuid(int(uid)).pw_name
         except (KeyError, ValueError):
             user = str(uid)
-        item = f"{user}|{exe}|{dst}:{port}"
-        if item in known:
+        unit = e.get("unit")
+        item = f"{f'unit:{unit}' if unit else user}|{exe}|{dst}:{port}"
+        if item in known or f"{user}|{exe}|{dst}:{port}" in known:
             continue
         literal = beacon._resolved(dst) is False
+        bad = beacon._bad_reputation(dst)
         lasting = any(c in long_cookies for c in e["cookies"])
         first = _first_seen(uid, dst, port, now)
         new = first is not None and now - first < CMD_NEW_S
-        if not (literal or lasting or new):
+        if not (literal or bad or lasting or new):
             continue
-        high = literal or lasting
-        if learning and not high:
+        high = literal or bad
+        if learning and (not high or (_unit_before(unit, _sealed_at() if sealed_at is None else sealed_at)
+                                      and (packaged or _packaged)(exe))):
             learn.append(item)
             continue
         if item in told and now - told[item] < beacon.TELL_EVERY_S:
             continue
         told[item] = now
         why = [x for x, on in ((tr("an address nobody looked up by DNS"), literal),
+                               (tr("an address with a bad reputation"), bad),
                                (tr("a connection that stays open"), lasting),
                                (tr("a destination new for this account"), new)) if on]
         out.append({
@@ -773,7 +861,7 @@ def command_findings(learning: bool, known=(), now: float | None = None) -> tupl
                       "remote management agent does the same: if it is yours, arx accept"),
             "target": {"user": user, "uid": uid, "exe": exe, "pid": e.get("pid"), "ip": dst, "port": port,
                        "count": e["n"], "shells": e["shells"], "literal": literal, "persistent": lasting,
-                       "new": new},
+                       "new": new, **({"unit": unit} if unit else {}), **({"bad_reputation": True} if bad else {})},
             "fp_key": f"c2_command|{item}"})
     return out, sorted(set(learn))
 

@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 import unittest
+from array import array
+from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -297,10 +299,28 @@ class PersistentFlows(unittest.TestCase):
                 c2 = {"cookie": 1, "uid": 1001, "dst": C2, "dport": 443, "sport": 40000, "inode": 2, "mark": None,
                       "data_segs_out": minute + 1, "bytes_acked": (minute + 1) * 100}
                 flowwatch.note(fill + [c2], NOW + minute * 60, listening=set())
-            f = flowwatch._flows.get(("tcp", 1, 1001))
+            f = flowwatch._flows.get(("tcp", 1001, C2))
             self.assertIsNotNone(f, churn)
             self.assertGreaterEqual(69 * 60 - (f["first"] - NOW), 60 * 60)
-        self.assertTrue(flowwatch._overflow)
+            self.assertGreaterEqual(len(f["m"]), 60)
+            # revisión (ronda 2): el relleno hacia un mismo sitio es UN flujo (cuenta, destino), con sus conexiones
+            self.assertEqual(len(flowwatch._flows), 2)
+            self.assertLessEqual(len(flowwatch._flows[("tcp", 1001, "203.0.114.7")]["c"]), flowwatch.CONNS_PER_FLOW)
+
+    def test_a_full_quota_keeps_what_it_follows_and_says_so(self):
+        # relleno hacia miles de destinos distintos: lleno el cupo de la cuenta, no entra lo nuevo (nada se desaloja)
+        c2 = {"cookie": 1, "uid": 1001, "dst": C2, "dport": 443, "sport": 40000, "inode": 2, "mark": None,
+              "data_segs_out": 1, "bytes_acked": 100}
+        flowwatch.note([c2], NOW, listening=set())
+        for minute in range(1, 5):
+            fill = [{"cookie": 10_000 + minute * 3000 + i, "uid": 1001, "dst": f"203.0.{i // 250}.{i % 250 + 1}",
+                     "dport": 443, "sport": 40000, "inode": 1, "mark": None, "data_segs_out": 1, "bytes_acked": 100}
+                    for i in range(700)]
+            flowwatch.note(fill + [dict(c2, data_segs_out=minute + 1)], NOW + minute * 60, listening=set())
+        self.assertIn(("tcp", 1001, C2), flowwatch._flows)
+        self.assertEqual(flowwatch._per_uid[1001], flowwatch.UID_FLOWS_MAX)
+        found = flowwatch._overflow_findings(NOW + 300)
+        self.assertEqual([f["kind"] for f in found], ["flow_overflow"])
 
     def test_quic_rules_and_flows(self):
         text = flowwatch.rules_text("")
@@ -369,7 +389,7 @@ class CommandArrival(unittest.TestCase):
         reset(self)
         flowwatch._cmd.clear()
         self.addCleanup(flowwatch._cmd.clear)
-        flowwatch._cmd_budget.update(t=0.0, n=0)
+        flowwatch._cmd_budget.update(t=0.0, n=0, by={})
         flowwatch._state["told_cmd"] = {}
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
@@ -392,7 +412,7 @@ class CommandArrival(unittest.TestCase):
         self._proc(2999, 1, "/tmp/.x/updater", sockets=(777,))
         for i in range(n):
             self._proc(3000 + i, 2999, shell)
-            flowwatch._cmd_budget.update(t=0.0, n=0)
+            flowwatch._cmd_budget.update(t=0.0, n=0, by={})
             flowwatch.note_exec(3000 + i, proc=self.root, now=NOW + i * 60, socks=self._sock(recv, dst))
 
     def test_two_commands_to_an_address_nobody_resolved(self):
@@ -431,6 +451,65 @@ class CommandArrival(unittest.TestCase):
             self.assertEqual(learn, [f"{_user(1001) or 1001}|/tmp/.x/updater|{C2}:443"])
             found, _ = flowwatch.command_findings(False, (), NOW + 300)
             self.assertEqual([f["sev"] for f in found], ["med"])
+
+
+class CommandArrivalRound2(CommandArrival):
+    """Revisión (ronda 2): agentes de gestión de verdad (conexión que dura, destino con DNS) no dan alto; se aprenden
+    por (unidad, programa, destino) mientras madura la base; la IP virtual de Azure es de la plataforma; el tope es
+    por cuenta."""
+
+    def _lasting(self):
+        flowwatch._flows[("tcp", 1001, C2)] = {"uid": 1001, "dst": C2, "port": 443, "first": NOW - 7200,
+                                               "seen": NOW, "c": {9: [5, 500, NOW - 7200]}, "m": array("I"),
+                                               "b": array("f")}
+
+    def test_a_lasting_connection_to_a_resolved_name_is_medium_not_high(self):
+        dnstunnel._resolved[C2] = ("ssm.eu-west-1.amazonaws.com", time.time())
+        self._lasting()
+        self._commands()
+        found, _ = flowwatch.command_findings(False, (), NOW + 300)
+        self.assertEqual([(f["sev"], f["target"]["persistent"]) for f in found], [("med", True)])
+
+    def test_while_maturing_a_packaged_agent_of_an_old_unit_is_learned_even_if_high(self):
+        with mock.patch.object(flowwatch, "_unit_name", lambda pid, proc="/proc": "amazon-ssm-agent.service"):
+            self._commands()   # IP sin DNS: alto
+        e = next(iter(flowwatch._cmd.values()))
+        self.assertEqual(e["unit"], "amazon-ssm-agent.service")
+        with mock.patch.object(flowwatch, "_unit_before", lambda unit, since: unit == "amazon-ssm-agent.service"):
+            found, learn = flowwatch.command_findings(True, (), NOW + 300, sealed_at=NOW - 86400,
+                                                      packaged=lambda exe: True)
+            self.assertEqual((found, learn), ([], [f"unit:amazon-ssm-agent.service|/tmp/.x/updater|{C2}:443"]))
+            # un programa suelto (no de un paquete) en esa unidad: alto, aun madurando
+            found, learn = flowwatch.command_findings(True, (), NOW + 300, sealed_at=NOW - 86400,
+                                                      packaged=lambda exe: False)
+            self.assertEqual([f["sev"] for f in found], ["high"])
+
+    def test_a_unit_created_after_the_seal_is_not_learned_when_high(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "x.service"), "w") as f:
+            f.write("[Service]\n")
+        with mock.patch.object(flowwatch, "UNIT_DIRS", (d,)):
+            self.assertTrue(flowwatch._unit_before("x.service", time.time() + 60))
+            self.assertFalse(flowwatch._unit_before("x.service", time.time() - 3600))
+            self.assertFalse(flowwatch._unit_before("transient.service", time.time() + 60))
+
+    def test_the_azure_platform_address_is_not_internet(self):
+        self.assertTrue(beacon._skip("168.63.129.16", 80))
+        self._commands(dst="168.63.129.16")
+        self.assertEqual(dict(flowwatch._cmd), {})
+
+    def test_the_budget_is_per_account(self):
+        self._proc(2999, 1, "/tmp/.x/updater", sockets=(777,))
+        flowwatch._cmd_budget.update(t=time.monotonic(), n=0, by={})
+        uid = os.stat(self.root).st_uid
+        flowwatch._cmd_budget["by"][uid + 1] = flowwatch.CMD_CHECKS_PER_S   # otra cuenta agotó el suyo
+        self._proc(3100, 2999, "/bin/sh")
+        hit = flowwatch.note_exec(3100, proc=self.root, now=NOW, socks=self._sock())
+        self.assertIsNotNone(hit)
+        flowwatch._cmd_budget["by"][uid] = flowwatch.CMD_CHECKS_PER_S      # la suya, agotada
+        self._proc(3101, 2999, "/bin/sh")
+        self.assertIsNone(flowwatch.note_exec(3101, proc=self.root, now=NOW, socks=self._sock()))
 
 
 def _user(uid):

@@ -133,8 +133,13 @@ def _decode(set_name: str, key: bytes) -> tuple | None:
 _skipped: dict = {}
 
 
+# Revisión de lim-red (ronda 2): direcciones de la plataforma que contesta el propio nodo anfitrión, no Internet: la IP
+# virtual de Azure (168.63.129.16: DHCP, DNS, salud y el agente waagent de toda VM). Nadie de fuera la contesta.
+PLATFORM_ADDRS = frozenset({"168.63.129.16"})
+
+
 def _skip(dst: str, port: int) -> bool:
-    if port in SKIP_PORTS:
+    if port in SKIP_PORTS or dst in PLATFORM_ADDRS:
         return True
     hit = _skipped.get(dst)
     if hit is None:
