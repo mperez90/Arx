@@ -1,0 +1,192 @@
+{
+ "key": "918c461da52f1e44fc81a808d80391a3eadd93a834fda9b58dcaaa5b6e374f09",
+ "labels": [
+  {
+   "host": "65050d0d82650562200bc480b976f347.example-echo.net",
+   "token": "65050d0d82650562200bc480b976f347",
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "db-65050d0d82650562200bc480b976f347.example-echo.net",
+   "token": "65050d0d82650562200bc480b976f347",
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "npm-65050d0d82650562200bc480b976f347.example-echo.net",
+   "token": "65050d0d82650562200bc480b976f347",
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "git-65050d0d82650562200bc480b976f347.example-echo.net",
+   "token": "65050d0d82650562200bc480b976f347",
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "65050D0D82650562200BC480B976F347.example-echo.net",
+   "token": "65050d0d82650562200bc480b976f347",
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "65050d0d82650562200bc480b976f347.example-echo.net.",
+   "token": "65050d0d82650562200bc480b976f347",
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "x-65050d0d82650562200bc480b976f347.example-echo.net",
+   "token": "65050d0d82650562200bc480b976f347",
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "toolongpfx-65050d0d82650562200bc480b976f347.example-echo.net",
+   "token": null,
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "65050d0d82650562200bc480b976f34.example-echo.net",
+   "token": null,
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "65050d0d82650562200bc480b976f347g.example-echo.net",
+   "token": null,
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "a.65050d0d82650562200bc480b976f347.example-echo.net",
+   "token": null,
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "65050d0d82650562200bc480b976f347.other.net",
+   "token": null,
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "65050d0d82650562200bc480b976f347.sub.example-echo.net",
+   "token": null,
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "-65050d0d82650562200bc480b976f347.example-echo.net",
+   "token": null,
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "db_65050d0d82650562200bc480b976f347.example-echo.net",
+   "token": null,
+   "zone": "example-echo.net"
+  },
+  {
+   "host": "example-echo.net",
+   "token": null,
+   "zone": "example-echo.net"
+  }
+ ],
+ "note": "Vectores de los canarios con eco (0.1.2). token = HMAC-SHA256(key, 'arx-canary-token-v1|<epoch>|<slot>')[:16] hex; tid = SHA-256('arx-canary-id-v1|' + token); box = X25519(HMAC-SHA256(key, 'arx-canary-box-v1|' + token)); sealed = sealbox.seal_to(box, plain, aad) con la ef\u00edmera fija",
+ "seals": [
+  {
+   "aad": "{\"ctx\":\"arx-canary-echo-v1\",\"hid\":\"a948789ef724ea506d65f29bd91d3dc6\",\"net\":\"lab\",\"tid\":\"8719f00144909efb1241525ed5b8d094451cb9f69da56b9bf2a81ee356067cdf\"}",
+   "box": "048e26d43e562434f658494fb953216c3c0cb447e8327923b389ae62682b0502",
+   "eph_secret": "dcf452e4cd89801c78585f6547bd886db3eb96eca24b2679a0ebac57b7990600",
+   "hid": "a948789ef724ea506d65f29bd91d3dc6",
+   "net": "lab",
+   "plain": "{\"asn\":64500,\"asorg\":\"Example AS\",\"at\":1765000000,\"client\":\"aws\",\"country\":\"DE\",\"ctx\":\"arx-canary-echo-v1\",\"hid\":\"a948789ef724ea506d65f29bd91d3dc6\",\"ip\":\"203.0.113.7\",\"method\":\"GET\",\"net\":\"lab\",\"tid\":\"8719f00144909efb1241525ed5b8d094451cb9f69da56b9bf2a81ee356067cdf\",\"ua\":\"aws-cli/2.15.0\",\"v\":1,\"via\":\"http\"}",
+   "sealed": "Bhy2rSIvDZu7JkXRT+YuLBBrJ0sxykuWpRkc7Ch1qih+xdl+fPkrYK2bo9qzNF6N8Rtucw0T/na8jlr2s5VfrZGvsvnBM6qImkXmfAoleqkmLRwCF2EIlfwyjJcK4us9l5Ct0TK5sdu6h2egZnHR04YXK5DJKpTl9uuchPghhkp2izvp8X5DWwC7f5UKQSNz8/Xh0pdF1PbfXbRjvaGQCRrMntxC2C5H+H8aS+45teT0dKJiEvLbSTpfNtAqZKhxxbCjjKuLIS0LKp8Ata1DC9HqqH4r49QV+2gZ4QnJcY/R1jEAryDm7TCz+P8MzIQiOkMDfERgiEJr1vfkE2VQb4diSB5UAxrI5QYe88JYNzOzTfS8eDwnAHzIbb+R4risOt5K8rM3sJUnKfEr3ynxGD40zVAixb9pw85WZuEIGid5Q4rB40Xz5B2r2VZLf+FzDeANkttMhqLS9Jo7OVTRzafjRBc=",
+   "tid": "8719f00144909efb1241525ed5b8d094451cb9f69da56b9bf2a81ee356067cdf"
+  },
+  {
+   "aad": "{\"ctx\":\"arx-canary-echo-v1\",\"hid\":\"4fa6853ce76d09b94127a5efbfce9123\",\"net\":\"lab\",\"tid\":\"a21181e167222b6da98fc2ec4aa88cfd79b9ff6ceb85612ca7dd6240179b53fa\"}",
+   "box": "1fc8ba485f60db5654eb80c006d5cc9a77c427c9b1083c394569818f39d99916",
+   "eph_secret": "f533d53cd0f0dc9a0e1996382665057218018e831764994951e62ad03e5a997d",
+   "hid": "4fa6853ce76d09b94127a5efbfce9123",
+   "net": "lab",
+   "plain": "{\"asn\":64501,\"asorg\":\"Example AS\",\"at\":1765000001,\"client\":\"aws\",\"country\":\"DE\",\"ctx\":\"arx-canary-echo-v1\",\"hid\":\"4fa6853ce76d09b94127a5efbfce9123\",\"ip\":\"203.0.113.8\",\"method\":\"GET\",\"net\":\"lab\",\"tid\":\"a21181e167222b6da98fc2ec4aa88cfd79b9ff6ceb85612ca7dd6240179b53fa\",\"ua\":\"aws-cli/2.15.0\",\"v\":1,\"via\":\"http\"}",
+   "sealed": "PPUM6WBO45jZaa+FjwnSnAzXBljXkag9Ja1xzlLZLRWWOzoeO9PQNDSqsUAG9A6pdsD/QNFidpZyYsPcd3lt16KOurN0yJTLUGIJ6PlJRD0gzkthcKbo43NK4JiyEyZIu4IpyppROmwSFPx6LVOzaRNJy6D7RiNieCGL7/Xs20wfu6rAkvr+YIoay5B7+TyunZS/tF8Mm8Wrm9H3defLcfDlrAb6SZxTiyOVQ+drdXVm7pHFnNkutOY57QoDmyamFf+yb7L83XZljMagxSh902oAMg64Bl0MosRl+f7TjWEuc75bOUsNLug5e3/RH6cAhJIq+lxInPnibLFGAJzraaKlrrJgVDC36P7I4BXw2FgK23Jr0osvSS0duk8uaqyiSQWRug+d0tsZeoo0FOPms52g4Xr+VN+4zdxdZ10TUJsh/wg9dCzqjE5VGUia3VF8tWE3tVZs7YEnYZLD8WORVjkX2is=",
+   "tid": "a21181e167222b6da98fc2ec4aa88cfd79b9ff6ceb85612ca7dd6240179b53fa"
+  }
+ ],
+ "tokens": [
+  {
+   "box": "048e26d43e562434f658494fb953216c3c0cb447e8327923b389ae62682b0502",
+   "box_secret": "d04bbb32c291be5a47162edd0d42f1f3e868c38480b0bd806f183422f6ace0c7",
+   "epoch": 0,
+   "slot": 0,
+   "tid": "8719f00144909efb1241525ed5b8d094451cb9f69da56b9bf2a81ee356067cdf",
+   "token": "65050d0d82650562200bc480b976f347"
+  },
+  {
+   "box": "1fc8ba485f60db5654eb80c006d5cc9a77c427c9b1083c394569818f39d99916",
+   "box_secret": "13e01e9f28830fa58dddaf6c2e6f1e44f4dff58a7a545533b204c570e93206bc",
+   "epoch": 0,
+   "slot": 1,
+   "tid": "a21181e167222b6da98fc2ec4aa88cfd79b9ff6ceb85612ca7dd6240179b53fa",
+   "token": "278f29465fc70224f6e0cb76c4512e88"
+  },
+  {
+   "box": "f276d22c140fdbb11fbf7f598d7636c6d2edf7b5d776829873e01f5aff6d8871",
+   "box_secret": "ad3a934d2017be2d3863a7cd3658121e0ed40b50faba26ce98951daf75e7860d",
+   "epoch": 1,
+   "slot": 0,
+   "tid": "558d66728337c87582b4866a59850089a4df78c3f452ed16c773a889c5817d3e",
+   "token": "152701ca8aaf9a627586316d9d25323b"
+  },
+  {
+   "box": "fd8ffd5450aaa976461d2fa5b9292111b7c0cd489802ffcee769bd3aceb92828",
+   "box_secret": "29c4245931c05a107b68f34f4577f2dd7f90d565f8a71d2ac63fbb783ef591bc",
+   "epoch": 7,
+   "slot": 123456,
+   "tid": "f96857996a53c33a2eca88174808e8f6662395765abec0f41cfcc789e1bff935",
+   "token": "8d7afa23e63fa9ff744dcc4cd3d6ab33"
+  }
+ ],
+ "user_agents": [
+  {
+   "scanner": true,
+   "ua": "TruffleHog"
+  },
+  {
+   "scanner": true,
+   "ua": "trufflehog/3.88.0"
+  },
+  {
+   "scanner": true,
+   "ua": "gitleaks"
+  },
+  {
+   "scanner": true,
+   "ua": "ggshield/1.30"
+  },
+  {
+   "scanner": true,
+   "ua": "GitGuardian-Validity"
+  },
+  {
+   "scanner": false,
+   "ua": "aws-cli/2.15.0"
+  },
+  {
+   "scanner": false,
+   "ua": "kubectl/v1.31.0 (linux/amd64) kubernetes/abc"
+  },
+  {
+   "scanner": false,
+   "ua": "npm/10.8.2 node/v22.4.0"
+  },
+  {
+   "scanner": false,
+   "ua": "git/2.43.0"
+  },
+  {
+   "scanner": false,
+   "ua": "curl/8.5.0"
+  },
+  {
+   "scanner": false,
+   "ua": "Mozilla/5.0"
+  },
+  {
+   "scanner": false,
+   "ua": ""
+  }
+ ]
+}
