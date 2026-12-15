@@ -8019,4 +8019,8 @@ ES = {
         "la cuenta {user} repartió unos {kb} KiB de nombres de aspecto aleatorio entre {n} dominios en las últimas {h} h ({domains})",
     "a DNS tunnel that rotates its domains stays below every per-domain limit; added up per account, the random-looking names are what it carries. If it is yours: arx accept":
         "un túnel DNS que rota de dominio se queda por debajo de cada límite por dominio; sumados por cuenta, los nombres de aspecto aleatorio son lo que lleva. Si es tuyo: arx accept",
+    "a call home with a fixed rhythm that keeps changing its port on the same address: legitimate clients keep theirs":
+        "llamar a casa con un ritmo fijo cambiando de puerto en la misma dirección: los clientes legítimos mantienen el suyo",
+    "a call home with a fixed rhythm towards one logical destination (a domain or a network) whose addresses rotate: each address alone looks irregular, together they beat":
+        "llamar a casa con un ritmo fijo hacia un mismo destino lógico (un dominio o una red) cuyas direcciones rotan: cada dirección sola parece irregular, juntas laten",
 }

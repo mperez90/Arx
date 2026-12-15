@@ -107,6 +107,11 @@ def _listen(sock: socket.socket) -> None:
                 beacon.read_kernel()
             except Exception:  # noqa: BLE001 - una lectura fallida no para la escucha
                 pass
+            try:   # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC)
+                from arx.modules import flowwatch
+                flowwatch.sample()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             data = sock.recv(1 << 16)
         except socket.timeout:
@@ -212,6 +217,8 @@ def install() -> dict:
         ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=False))
     beacon._state["kube"] = bool(ok and kube)
     got["beacon"] = ok
+    from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): QUIC, aparte (si no carga, lo demás sigue)
+    got["quic"] = _nft_text(flowwatch.rules_text(_present() or ""))
     got["cgroup"] = cg
     _state["cgroup"] = cg
     beacon._state["cgroup"] = cg
@@ -514,6 +521,12 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
     if watch and _state["beacon"]:
         _quiet(lambda: beacon.watch_keys(watch), 0)
+    from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): un C2 por una sola conexión persistente
+    more, learn = _quiet(lambda: flowwatch.analyze(learning, sets.get(beacon.SET_KEY) or (), cgroup_path=cgroup_path,
+                                                   image_of=image_of, now=now), ([], []))
+    out += more
+    found = found + more
+    _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
     for f in found:
         _quiet(lambda f=f: beacon.consider(f), False)   # idea C: a la red, si participa y lo merece
     # H6 · túneles DNS y DNS sobre HTTPS
@@ -545,4 +558,5 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
 def status() -> dict:
     from arx.modules import beacon, dnstunnel, imds
     return {**{k: v for k, v in _state.items() if k != "wake"}, "imds_stats": imds.status(),
-            "dns_stats": dnstunnel.status(), "beacon_stats": beacon.status()}
+            "dns_stats": dnstunnel.status(), "beacon_stats": beacon.status(),
+            "flow_stats": _quiet(lambda: __import__("arx.modules.flowwatch", fromlist=["status"]).status(), {})}

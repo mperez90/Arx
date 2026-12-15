@@ -1,0 +1,237 @@
+"""0.1.2 · lim-red, L2-1: los latidos que no se veían.
+
+  · jitter del 70-90 %: la dispersión ACOTADA (CV de los intervalos ≤ 0,6 con ≥ 40) y la persistencia (late casi todas
+    las horas durante 6 h o más), en vez del periodo exacto;
+  · rotación de puerto, de IP de un dominio o de una red: se agrupa por destino lógico;
+  · un C2 por una sola conexión persistente (TCP o QUIC): el ritmo de los datos dentro del flujo, por tcp_info."""
+import os
+import random
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import time
+import unittest
+
+os.environ["ARX_LANG"] = "es"
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "src"))
+
+from arx.modules import beacon, dnstunnel, flowwatch, selfnet  # noqa: E402
+
+NOW = 1_765_400_000.0
+C2 = "45.9.148.99"
+
+
+def reset(test):
+    beacon._series.clear()
+    beacon._watched.clear()
+    beacon._bytes_last.clear()
+    beacon._state.update(analyzed=0.0, told={})
+    flowwatch._flows.clear()
+    flowwatch._state.update(analyzed=0.0, told={})
+    d = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, d, True)
+    env = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
+    os.environ["ARX_STATE_DIR"] = os.environ["ARX_CONFIG_DIR"] = d
+
+    def restore():
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        dnstunnel._state["listening"] = False
+        dnstunnel._resolved.clear()
+    test.addCleanup(restore)
+    dnstunnel._state["listening"] = True   # se ve el DNS: lo no resuelto es una IP sin DNS
+
+
+def jittered(period: float, jitter: float, hours: float, rng: random.Random) -> list[int]:
+    out, t = [], 0.0
+    while t < hours * 60:
+        out.append(int(t))
+        t += period * rng.uniform(1 - jitter, 1 + jitter)
+    return sorted(set(out))
+
+
+def feed(key, minutes, start):
+    total = 0
+    for m in minutes:
+        total += 1
+        beacon.ingest([(key, total)], start + m * 60)
+
+
+class HighJitter(unittest.TestCase):
+    def setUp(self):
+        reset(self)
+
+    def _found(self, minutes, hours):
+        start = NOW - hours * 3600
+        feed(("out", 1001, None, C2, 443), minutes, start)
+        return beacon.analyze(False, now=NOW, force=True)[0]
+
+    def test_ninety_percent_jitter_was_invisible_and_is_now_seen(self):
+        minutes = jittered(5, 0.9, 8, random.Random(21))
+        self.assertFalse(beacon.periodicity(minutes)[0] >= beacon.COHERENCE_MIN)   # el periodo no se ve
+        madm = beacon.dispersion(minutes)[0]
+        self.assertGreater(madm, beacon.MADM_MAX)                                  # ni la dispersión de antes
+        (f,) = self._found(minutes, 8)
+        self.assertEqual(f["sev"], "high")                                          # IP sin DNS
+        self.assertLessEqual(f["target"]["bounded_cv"], beacon.BOUNDED_CV_MAX)
+        self.assertGreaterEqual(f["target"]["coverage"], beacon.PERSIST_COVERAGE)
+
+    def test_seventy_percent_jitter(self):
+        (f,) = self._found(jittered(10, 0.7, 10, random.Random(22)), 10)
+        self.assertGreaterEqual(f["target"]["tests"], 2)
+
+    def test_human_or_poisson_traffic_all_day_is_not(self):
+        rng = random.Random(23)
+        minutes, t = [], 0.0
+        while t < 10 * 60:
+            minutes.append(int(t))
+            t += rng.expovariate(1 / 6)
+        self.assertEqual(self._found(sorted(set(minutes)), 10), [])
+
+    def test_a_short_jittered_burst_is_not_persistent(self):
+        # tres horas: aún no hay persistencia ni tamaño: solo «tiempo» → se vigila de cerca, sin hallazgo
+        self.assertEqual(self._found(jittered(5, 0.9, 3, random.Random(24)), 3), [])
+
+
+class LogicalDestinations(unittest.TestCase):
+    def setUp(self):
+        reset(self)
+
+    def test_rotating_ports_on_one_address(self):
+        rng = random.Random(31)
+        ports = [8443, 9443, 10443, 11443]
+        per: dict = {p: [] for p in ports}
+        for m in jittered(10, 0.3, 7, rng):
+            per[rng.choice(ports)].append(m)
+        for p, minutes in per.items():
+            feed(("out", 1001, None, C2, p), minutes, NOW - 7 * 3600)
+        found = beacon.analyze(False, now=NOW, force=True)[0]
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0]["target"]["group"], "ports")
+        self.assertTrue(found[0]["item"].endswith(f"|{C2}|*"))
+
+    def test_rotating_addresses_of_one_domain_even_on_a_cdn(self):
+        ips = ["13.32.1.10", "13.32.99.20", "54.230.7.30", "99.86.4.40"]   # CloudFront: la red no vale, el nombre sí
+        for ip in ips:
+            dnstunnel._resolved[ip] = ("evil-c2.example", time.time())
+        rng = random.Random(32)
+        per: dict = {ip: [] for ip in ips}
+        for m in jittered(10, 0.3, 7, rng):
+            per[rng.choice(ips)].append(m)
+        for ip, minutes in per.items():
+            feed(("out", 1001, None, ip, 443), minutes, NOW - 7 * 3600)
+        found = beacon.analyze(False, now=NOW, force=True)[0]
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual((found[0]["target"]["group"], found[0]["sev"]), ("domain", "med"))
+        self.assertIn("evil-c2.example", found[0]["item"])
+
+    def test_one_api_polled_by_cron_is_learned_while_the_baseline_matures(self):
+        ips = ["13.32.1.10", "13.32.99.20"]
+        for ip in ips:
+            dnstunnel._resolved[ip] = ("api.example", time.time())
+        rng = random.Random(33)
+        per: dict = {ip: [] for ip in ips}
+        for m in jittered(10, 0.2, 7, rng):
+            per[rng.choice(ips)].append(m)
+        for ip, minutes in per.items():
+            feed(("out", 1001, None, ip, 443), minutes, NOW - 7 * 3600)
+        found, learn, _w = beacon.analyze(True, now=NOW, force=True)
+        self.assertEqual(found, [])
+        self.assertTrue(any("api.example" in x for x in learn), learn)
+
+
+def _diag_msg(dst: str, dport: int, uid: int, inode: int, cookie: int, segs: int, acked: int, mark: int = 0,
+              sport: int = 40000) -> bytes:
+    sid = struct.pack("!HH", sport, dport) + socket.inet_aton("10.0.0.4") + b"\0" * 12 + \
+        socket.inet_aton(dst) + b"\0" * 12 + struct.pack("=I", 0) + struct.pack("=Q", cookie)
+    msg = struct.pack("=BBBB", socket.AF_INET, 1, 0, 0) + sid + struct.pack("=IIIII", 0, 0, 0, uid, inode)
+    info = bytearray(232)
+    struct.pack_into("=I", info, 44, 1000)
+    struct.pack_into("=QQ", info, 120, acked, 0)
+    struct.pack_into("=I", info, 156, segs)
+    attrs = struct.pack("=HH", 4 + len(info), flowwatch.INET_DIAG_INFO) + bytes(info)
+    attrs += struct.pack("=HH", 8, flowwatch.INET_DIAG_MARK) + struct.pack("=I", mark)
+    body = msg + attrs
+    return struct.pack("=IHHII", 16 + len(body), flowwatch.SOCK_DIAG_BY_FAMILY, 2, 1, 0) + body
+
+
+class PersistentFlows(unittest.TestCase):
+    def setUp(self):
+        reset(self)
+
+    def test_tcp_info_is_parsed_from_sock_diag(self):
+        data = _diag_msg(C2, 443, 1001, 777, 42, 10, 5000, mark=7) + struct.pack("=IHHII", 16, 3, 2, 1, 0)
+        (s,), done = flowwatch.parse_dump(data)
+        self.assertTrue(done)
+        self.assertEqual((s["dst"], s["dport"], s["uid"], s["inode"], s["data_segs_out"], s["bytes_acked"],
+                          s["mark"]), (C2, 443, 1001, 777, 10, 5000, 7))
+
+    def _drive(self, beats: list[int], hours: float, mark: int = 0, size=420):
+        start = NOW - hours * 3600
+        segs = acked = 0
+        beats = set(beats)
+        for minute in range(int(hours * 60) + 1):
+            if minute in beats:
+                segs += 2
+                acked += size
+            s = {"cookie": 99, "uid": 1001, "dst": C2, "dport": 443, "sport": 40000, "inode": 777,
+                 "data_segs_out": segs, "bytes_acked": acked, "mark": mark}
+            flowwatch.note([s], start + minute * 60, listening={22, 80})
+
+    def test_one_long_connection_that_polls_with_jitter(self):
+        self._drive(jittered(4, 0.6, 8, random.Random(41)), 8)
+        found, _l = flowwatch.analyze(False, now=NOW, force=True,
+                                      owner=lambda f: ("session:bob", "session of bob", "bob", None))
+        self.assertEqual(len(found), 1, found)
+        t = found[0]["target"]
+        self.assertTrue(t["persistent"])
+        self.assertGreaterEqual(t["flow_minutes"], 8 * 60 - 1)
+        self.assertEqual(found[0]["sev"], "high")
+
+    def test_arx_own_long_poll_never_counts(self):
+        self._drive(jittered(4, 0.6, 8, random.Random(42)), 8, mark=selfnet.OWN_MARK)
+        self.assertEqual(flowwatch._flows, {})
+
+    def test_a_service_is_left_to_its_profile(self):
+        self._drive(jittered(4, 0.6, 8, random.Random(43)), 8)
+        found, _l = flowwatch.analyze(False, now=NOW, force=True,
+                                      owner=lambda f: ("unit:nginx.service", "nginx", "www-data", None))
+        self.assertEqual(found, [])
+
+    def test_an_idle_connection_with_rare_human_bursts_is_not(self):
+        rng = random.Random(44)
+        beats, t = [], 0.0
+        while t < 8 * 60:
+            beats.append(int(t))
+            t += rng.expovariate(1 / 25)
+        self._drive(beats, 8, size=rng.randint(100, 9000))
+        found, _l = flowwatch.analyze(False, now=NOW, force=True,
+                                      owner=lambda f: ("session:bob", "session of bob", "bob", None))
+        self.assertEqual(found, [])
+
+    def test_quic_rules_and_flows(self):
+        text = flowwatch.rules_text("")
+        self.assertIn("udp dport 443 ct direction original", text)
+        self.assertIn("update @quicp4 { meta skuid . ip daddr . udp dport counter }", text)
+        self.assertEqual(flowwatch.rules_text(text.replace("add set inet arx ", "set ").replace("add rule", "")
+                                              + " @quicp4 @quicp6 "), "")
+        start = NOW - 8 * 3600
+        pk = 0
+        for minute in range(8 * 60 + 1):
+            if minute % 5 == 0:
+                pk += 3
+            flowwatch.note([], start + minute * 60, listening=set(), quic=[(1001, C2, 443, pk)])
+        found, _l = flowwatch.analyze(False, now=NOW, force=True,
+                                      owner=lambda f: ("cron:bob", "cron of bob", "bob", None))
+        self.assertEqual(len(found), 1)
+        self.assertIn("QUIC", found[0]["detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

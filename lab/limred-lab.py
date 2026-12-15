@@ -14,11 +14,9 @@ from __future__ import annotations
 import glob
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 REPO = sys.argv[1] if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else \
@@ -282,7 +280,59 @@ def part_ctdump() -> None:
         sh("nft delete table inet arx")
 
 
-PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump}
+# ── L2-1: tcp_info de verdad por sock_diag y el set de QUIC ─────────────────────────────────────────────────────
+def part_flows() -> None:
+    from arx.modules import flowwatch, netcover, response
+    print("── flows (L2-1)")
+    sh("nft delete table inet arx")
+    netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
+    sink = subprocess.Popen(["ip", "netns", "exec", "lrpeer", sys.executable, "-c",
+                             "import socket\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+                             "s.bind(('10.77.0.2',8443));s.listen(4)\nc,_=s.accept()\n"
+                             "while c.recv(4096): pass\n"])
+    time.sleep(0.4)
+    talker = subprocess.Popen([sys.executable, "-c",
+                               "import os,socket,time\nos.setgid(65534);os.setuid(65534)\n"
+                               "s=socket.create_connection(('10.77.0.2',8443))\n"
+                               "for i in range(6):\n  s.sendall(b'x'*300);time.sleep(1.2)\n"])
+    try:
+        socks = []
+        for _ in range(4):
+            got = flowwatch.dump_tcp() or []
+            socks.append([x for x in got if x["dst"] == "10.77.0.2" and x["dport"] == 8443])
+            time.sleep(1.2)
+        seen = [x[0] for x in socks if x]
+        check("sock_diag da el socket de salida con su cuenta y su inodo", bool(seen) and seen[0]["uid"] == 65534 and
+              seen[0]["inode"] > 0, str(seen[:1]))
+        segs = [x["data_segs_out"] for x in seen]
+        check("tcpi_data_segs_out crece mientras el flujo manda datos", len(segs) >= 3 and segs[-1] > segs[0],
+              str(segs))
+        acked = [x["bytes_acked"] for x in seen]
+        check("tcpi_bytes_acked cuenta lo que salió", acked and acked[-1] >= 900, str(acked))
+        check("con root, el núcleo da la marca del socket (INET_DIAG_MARK)", seen and seen[0]["mark"] == 0,
+              str(seen[:1]))
+        # el set de QUIC carga en este núcleo y cuenta paquetes UDP/443 de salida
+        response._nft_setup()
+        check("las reglas de QUIC cargan", netcover._nft_text(flowwatch.rules_text(netcover._present() or "")))
+        sh("ip netns exec lrpeer ip addr add 10.77.0.3/24 dev lrv1")
+        sender = subprocess.run([sys.executable, "-c",
+                                 "import os,socket\nos.setgid(65534);os.setuid(65534)\n"
+                                 "u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+                                 "[u.sendto(b'q'*50,('10.77.0.3',443)) for _ in range(7)]\n"], timeout=10)
+        # 10.77.0.3 no es global: el set lo cuenta igual (la regla no filtra); flowwatch lo descarta luego
+        q = flowwatch.read_quic()
+        check("el set de QUIC cuenta los paquetes UDP/443 de esa cuenta", any(u == 65534 and ip == "10.77.0.3" and
+                                                                             n >= 7 for u, ip, _p, n in q), str(q))
+        del sender
+    finally:
+        talker.kill()
+        sink.kill()
+        sh("ip netns del lrpeer")
+        sh("ip link del lrv0")
+        sh("nft delete table inet arx")
+
+
+PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows}
 
 
 def main() -> int:
