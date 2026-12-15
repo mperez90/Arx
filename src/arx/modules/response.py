@@ -1637,7 +1637,7 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
     """`decision`="pending": un bloqueo sin plazo que espera a una persona (mantener, permanente, levantar); `group`
     junta los de una misma intrusión para decidirlos de una vez (botones del aviso). `replaces`: la intención anotada
     antes de actuar (_intend_block), que este registro sustituye."""
-    now = now or _now()
+    now = now or _decision_now() or _now()
     rec = _block_record(finding, revert, ttl_min, now, decision, group)
     with config.locked():   # 03-H7: leer y escribir dentro, o un `arx unblock` a la vez se lo come
         blocks = _load_blocks()
@@ -1948,7 +1948,6 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
         return tr("its network {net} is not blocked as a whole: {reason}", net=net, reason=reason)
     e = (st.get("net") or {}).get(net) or {}
     ttl = NET_TTL_MIN[min(int(e.get("n") or 0), len(NET_TTL_MIN) - 1)]
-    fam = ipaddress.ip_network(net).version
     if not _nft_setup_net():
         return None
     f = {"kind": "auth_bruteforce", "sev": "high", "target": {"net": net, "ips": members[:16]},
@@ -1957,7 +1956,7 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
                       ips=", ".join(members[:6]))}
     with _write_ahead(f, {"tool": "nft_net", "net": net}, ttl) as w:   # 03-H8: anotado antes de tocar el kernel
         ttl = w.ttl_min
-        r = _nft_put(f"block_net{fam}", net, ttl)
+        r = _nft_put_rv({"tool": "nft_net", "net": net}, ttl)
         if r.returncode != 0:
             return tr("its network {net} could not be blocked ({v})", net=net, v=r.stderr.strip()[:48])
         w.commit(now=now)
@@ -4727,7 +4726,7 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid:
          "fp_key": f"c2_contact|{user}|{addr}|{port}"}
     with _write_ahead(f, {"tool": "nft_c2", "ip": str(addr), "port": port}, ttl_min,
                       decision=None if ttl_min else "pending", group=f"intrusion:{user}") as w:   # 03-H8
-        r = _nft_put(f"c2_out{addr.version}", f"{addr} . {port}", w.ttl_min)
+        r = _nft_put_rv({"tool": "nft_c2", "ip": str(addr), "port": port}, w.ttl_min)
         if r.returncode != 0:
             return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
         w.commit()
@@ -5930,6 +5929,26 @@ def _native_timeout(ttl_min: int | None) -> str:
     return f" timeout {int(ttl_min) + NATIVE_MARGIN_MIN}m" if ttl_min else f" timeout {LONG_NATIVE_MIN}m"
 
 
+def _nft_add(revert: dict, timeout: str):
+    """«Poner» un elemento por la misma función que lo valida para quitarlo (03-H13, revisión independiente): el set y
+    el elemento salen de `_element_of`, nunca de un texto montado aparte."""
+    try:
+        name, element = _element_of(revert)
+    except ValueError as e:
+        return subprocess.CompletedProcess(["nft"], 1, "", f"invalid element ({e})")
+    return subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
+                          capture_output=True, text=True, timeout=15)
+
+
+def _nft_put_rv(revert: dict, timeout_min: int | None):
+    """`_nft_put` con el set y el elemento de `_element_of`."""
+    try:
+        name, element = _element_of(revert)
+    except ValueError as e:
+        return subprocess.CompletedProcess(["nft"], 1, "", f"invalid element ({e})")
+    return _nft_put(name, element, timeout_min)
+
+
 def _nft_replace(name: str, element: str, timeout: str):
     """Cambia el plazo de un elemento en UNA transacción (`nft -f`, todo o nada, y el paquete ve el antes o el después,
     nunca un hueco): añadirlo (por si ya no estaba: quitar lo que no existe es un error), quitarlo y volver a ponerlo con
@@ -6131,7 +6150,7 @@ def _already_blocked(ip: str, ttl_min: int | None, tools=("nft_ip", "ufw_ip"), n
     bloquear. Una petición con plazo nunca acorta ni alarga un bloqueo vigente: es el mismo ataque visto otra vez (la
     huella de la fuerza bruta cambia con el número de fallos), y si vuelve cuando el bloqueo vence, la escalera sube
     entonces. Solo una petición sin plazo (el origen de una intrusión confirmada) sustituye a uno con plazo."""
-    cur = _ip_blocked_until(ip, now, tools=tools)
+    cur = _ip_blocked_until(ip, now or _decision_now(), tools=tools)
     if cur is None or (cur != "forever" and not ttl_min):
         return None
     return cur
@@ -7284,7 +7303,7 @@ def _scan_block(finding: dict, ip: str, fam: int, ttl_min: int) -> tuple[str, di
     revert = {"tool": "nft_scan", "ip": ip}
     with _write_ahead(finding, revert, ttl_min) as w:   # 03-H8
         ttl_min = w.ttl_min
-        r = _nft_put(f"scan_block{fam}", ip, ttl_min)
+        r = _nft_put_rv(revert, ttl_min)
         if r.returncode != 0:
             return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
         w.commit()
@@ -7444,15 +7463,20 @@ def _confine_plan(pids: list[int]) -> dict:
     /etc/systemd): sin su registro, ese servicio se quedaría sin red para siempre sin que Arx lo supiera."""
     from arx.modules import provenance  # perezoso: provenance importa este módulo
     plan = {"tool": "confine", "exe": None, "units": [], "scopes": []}
+    # revisión independiente: lo que ya confina OTRO bloqueo no entra en el plan (si se adoptara y se deshiciera, se
+    # llevaría por delante el confinamiento del otro)
+    taken = {str(e.get("path")) for b in _load_blocks() if isinstance(b, dict) and not b.get("intent")
+             and isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"
+             for e in (b["revert"].get("units") or []) + (b["revert"].get("scopes") or []) if isinstance(e, dict)}
     for pid in pids:
-        if _in_container(pid):
+        if _in_container(pid) or _already_confined(pid, {}):
             continue
         unit = provenance.unit_of(pid)
         if unit:
             path, name = unit
             set_name = _CONFINE_SETS.get(path.count("/") + 1)
             if set_name and not _PROTECTED_UNITS.match(name) and provenance._UNIT_RE.match(name) \
-                    and not any(u["unit"] == name for u in plan["units"]):
+                    and path not in taken and not any(u["unit"] == name for u in plan["units"]):
                 plan["units"].append({"unit": name, "path": path, "set": set_name})
             continue
         path = _confine_root() + f"arxconfine-{pid}.scope"
@@ -8116,14 +8140,12 @@ def _isolate_container(pid: int, finding: dict) -> list[str]:
         return ips
     for ip in containers.addresses(pid):
         try:
-            fam = ipaddress.ip_address(ip).version
+            ip = str(_strict_ip(ip))   # 03-H13: la forma canónica (es la que se registra y se quita)
         except ValueError:
             continue
         with _write_ahead(finding, {"tool": "nft_ctr_iso", "ip": ip}) as w:   # 03-H8
             try:
-                r = subprocess.run(["nft", "add", "element", "inet", "arx", f"ctr_iso{fam}",
-                                    f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"], capture_output=True, text=True,
-                                   timeout=15)
+                r = _nft_add({"tool": "nft_ctr_iso", "ip": ip}, _native_timeout(DEFAULT_TTL_MIN))
             except (OSError, subprocess.TimeoutExpired):
                 continue
             if r.returncode == 0:
@@ -8314,14 +8336,13 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
     what, ip = target.get("what"), str(target.get("ip") or "")
     if what in ("rate", "concurrent") and ip:
         try:
-            fam = ipaddress.ip_address(ip).version
+            ip = str(_strict_ip(ip))
         except ValueError:
             return tr("invalid IP ({ip}): not throttled", ip=ip), None
         base = "flood_r" if what == "rate" else "flood_c"
         revert = {"tool": "nft_flood", "ip": ip, "set": base}
         with _write_ahead(finding, revert) as w:   # 03-H8
-            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"{base}{fam}",
-                                f"{{ {ip} timeout {flood.FLAG_MIN}m }}"], capture_output=True, text=True, timeout=15)
+            r = _nft_add(revert, f" timeout {flood.FLAG_MIN}m")
             if r.returncode != 0:
                 return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
             w.commit()
@@ -8329,16 +8350,14 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
                   "untouched (auto-expires; arx unblock {ip} lifts it now)", ip=ip), revert
     if what == "http" and ip and target.get("shaped") and not target.get("unverified"):
         try:
-            fam = ipaddress.ip_address(ip).version
+            ip = str(_strict_ip(ip))
         except ValueError:
             return tr("invalid IP ({ip}): not throttled", ip=ip), None
         if not _nft_setup():
             return tr("nftables present but the arx table could not be prepared"), None
         revert = {"tool": "nft_tarpit", "ip": ip}
         with _write_ahead(finding, revert) as w:   # 03-H8
-            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"tarpit{fam}",
-                                f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"], capture_output=True, text=True,
-                               timeout=15)
+            r = _nft_add(revert, _native_timeout(DEFAULT_TTL_MIN))
             if r.returncode != 0:
                 return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
             w.commit()
@@ -8381,9 +8400,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                 return tr("nftables present but the arx table could not be prepared"), None
             revert = {"tool": "nft", "port": port, "proto": proto}
             with _write_ahead(finding, revert) as w:   # 03-H8
-                r = subprocess.run(["nft", "add", "element", "inet", "arx", f"block_{proto}",
-                                    f"{{ {port}{_native_timeout(DEFAULT_TTL_MIN)} }}"],
-                                   capture_output=True, text=True, timeout=15)
+                r = _nft_add(revert, _native_timeout(DEFAULT_TTL_MIN))
                 if r.returncode == 0:
                     w.commit()
             if r.returncode == 0:
@@ -8549,9 +8566,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                     return tr("nftables present but the arx table could not be prepared"), None
                 revert = {"tool": "nft_tarpit", "ip": ip}
                 with _write_ahead(finding, revert) as w:   # 03-H8
-                    r = subprocess.run(["nft", "add", "element", "inet", "arx", f"tarpit{fam}",
-                                        f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"],
-                                       capture_output=True, text=True, timeout=15)
+                    r = _nft_add(revert, _native_timeout(DEFAULT_TTL_MIN))
                     if r.returncode == 0:
                         w.commit()
                 if r.returncode == 0:
@@ -8576,7 +8591,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             with _write_ahead(finding, revert, ttl_min or None, decision=None if ttl_min else "pending",
                               group=None if ttl_min else finding.get("group")) as w:   # 03-H8
                 ttl_min = w.ttl_min
-                r = _nft_put(f"block_ipv{fam}", ip, ttl_min)
+                r = _nft_put_rv(revert, ttl_min)
                 if r.returncode == 0:
                     w.commit()
             if r.returncode == 0:
@@ -8631,7 +8646,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             # (en el kernel, el plazo largo que Arx renueva: 03-H5). 03-H8: anotado antes de tocar el kernel
             c2 = {"tool": "nft_c2", "ip": ip, "port": port}
             with _write_ahead(finding, c2, None, decision="pending", group=f"revshell:{ip}:{port}") as w:
-                r = _nft_put(f"c2_out{fam}", f"{ip} . {port}", w.ttl_min)
+                r = _nft_put_rv(c2, w.ttl_min)
                 if r.returncode == 0:
                     w.commit()
             if r.returncode == 0:
@@ -8722,8 +8737,29 @@ def settle_state(present: set, scopes: set, now=None) -> int:
     return len(gone)
 
 
+# Revisión independiente (baja): la hora de la decisión viaja a las acciones (lo que ya estaba bloqueado se mide con
+# ella, y el registro nace con ella), sin cambiar la firma de cada ejecutor. Por hilo.
+_decision = threading.local()
+
+
+def _decision_now():
+    return getattr(_decision, "now", None)
+
+
 def handle(finding: dict, enforce: bool = False, authorized: bool = False,
            cfg: dict | None = None, now=None) -> dict:
+    """Decide y registra la respuesta a un hallazgo (ver `_handle`)."""
+    now = now or _now()
+    prev = _decision_now()
+    _decision.now = now
+    try:
+        return _handle(finding, enforce, authorized, cfg, now)
+    finally:
+        _decision.now = prev
+
+
+def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
+            cfg: dict | None = None, now=None) -> dict:
     """Decide y registra la respuesta a un hallazgo. Devuelve el desenlace.
 
     `outcome["new"]` es True solo la primera vez que se ve esta amenaza: es la señal que

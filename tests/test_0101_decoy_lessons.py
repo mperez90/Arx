@@ -105,9 +105,7 @@ class RepeatOffenders(Isolated):
 
     def test_the_same_ip_with_another_count_is_also_a_repeat(self):
         """La huella de la fuerza bruta cambia con el número de fallos: se cuenta por IP."""
-        # 0.1.2 (07-#7): con la hora de verdad, como la prueba de arriba: el bloqueo se registra con ella, y con una
-        # hora fija del pasado el primero seguía vigente al «volver» (un bloqueo vigente ya no se alarga ni sube)
-        now = datetime.now(timezone.utc)
+        now = datetime(2026, 12, 10, 8, tzinfo=timezone.utc)
         response.handle(brute("176.53.159.197", 8), enforce=True, cfg={}, now=now)
         later = now + timedelta(hours=2)
         response.expire_blocks(later)

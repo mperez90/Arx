@@ -187,5 +187,57 @@ class StrictElements(Isolated):
         self.assertFalse([x for x in sent if "flush" in x or "%" in x], sent)
 
 
+class PutAndPlanFromTheSamePlace(Isolated):
+    """Revisión independiente (bajas): «poner» en nft por `_element_of` también (flood, aislamiento de contenedores,
+    tarpit, puertos, IP, C2), y el plan de un confinamiento sin lo que ya confina otro bloqueo."""
+
+    def test_a_scope_id_is_never_put_either(self):
+        f = {"kind": "flood", "target": {"what": "rate", "ip": "fe80::1%x; flush ruleset"}, "detail": "x"}
+        status, revert = response._flood_response(f, f["target"], {})
+        self.assertIsNone(revert)
+        f = {"kind": "flood", "target": {"what": "http", "ip": "fe80::1%x; flush ruleset", "shaped": True},
+             "detail": "x"}
+        status, revert = response._flood_response(f, f["target"], {})
+        self.assertIsNone(revert)
+        sent = [" ".join(c) for c in self.calls if c and c[0] == "nft"] + self.scripts
+        self.assertFalse([x for x in sent if "flush" in x or "%" in x], sent)
+
+    def test_every_put_goes_through_element_of(self):
+        import ast
+        with open(os.path.join(os.path.dirname(__file__), "..", "src", "arx", "modules", "response.py"),
+                  encoding="utf-8") as fh:
+            src = fh.read()
+        tree = ast.parse(src)
+        bad = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_nft_put":
+                fn = next((f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                           and f.lineno <= node.lineno <= f.end_lineno and f.name in ("_nft_put_rv", "upgrade_blocks")),
+                          None)
+                if fn is None:
+                    bad.append(node.lineno)
+            if isinstance(node, ast.List) and len(node.elts) >= 3 and all(isinstance(e, ast.Constant)
+                                                                          for e in node.elts[:3]) \
+                    and [e.value for e in node.elts[:3]] == ["nft", "add", "element"]:
+                fn = next((f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                           and f.lineno <= node.lineno <= f.end_lineno), None)
+                if fn is not None and fn.name not in ("_nft_add", "_nft_put", "restore_kernel_blocks") \
+                        and not fn.name.startswith(("_confine", "_pin", "_restore_conf", "_nft_cgroup")):
+                    bad.append((fn.name, node.lineno))
+        self.assertEqual(bad, [])
+
+    def test_the_plan_of_a_confinement_leaves_out_what_another_block_confines(self):
+        from arx.modules import provenance
+        response._save_blocks([{"fp": "otro", "expires_at": None, "revert": {
+            "tool": "confine", "exe": "/usr/sbin/a", "units": [{"unit": "a.service", "path": "system.slice/a.service",
+                                                               "set": "confined2"}], "scopes": []}}])
+        units = {101: ("system.slice/a.service", "a.service"), 102: ("system.slice/b.service", "b.service")}
+        with mock.patch.object(provenance, "unit_of", lambda pid: units.get(pid)), \
+                mock.patch.object(response, "_in_container", lambda pid: False), \
+                mock.patch.object(response, "_already_confined", lambda pid, rv: False):
+            plan = response._confine_plan([101, 102])
+        self.assertEqual([u["unit"] for u in plan["units"]], ["b.service"])
+
+
 if __name__ == "__main__":
     unittest.main()
