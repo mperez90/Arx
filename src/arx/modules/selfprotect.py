@@ -336,7 +336,8 @@ def _stat(pid: int) -> tuple[int, int] | None:
 
 def _exe_argv(pid: int) -> tuple[str, list[str]] | None:
     try:
-        exe = os.path.realpath(f"/proc/{int(pid)}/exe")
+        # fusión con L4 (N8): readlink del enlace mágico, sin seguirlo (el kernel ya da la ruta del ejecutable)
+        exe = os.readlink(f"/proc/{int(pid)}/exe")
         with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
             argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
         return exe, argv
