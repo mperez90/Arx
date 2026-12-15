@@ -420,15 +420,19 @@ class Keeper:
 
     def _kc_loop(self) -> None:
         """Cada 200 ms, los contadores del núcleo; si cambiaron, lo apuntado (parado si toca) como eventos del gate. Cada
-        segundo, quién administra (cada user-<uid>.slice nueva se comprueba al aparecer, y cada loginuid desconocido
-        que sale en un registro); cada 2 s, cargar o poner al día la cobertura del núcleo (O13); los discos montados
-        cada 30 s."""
+        segundo, quién administra (y AL MOMENTO cada sesión nueva: inotify en user.slice y /run/systemd/users, y cada
+        loginuid desconocido que sale en un registro); cada 2 s, cargar o poner al día la cobertura del núcleo (O13); los
+        discos montados cada 30 s."""
         from arx.modules import kguard
+        watch = kguard.SliceWatch()
         while True:
-            time.sleep(kguard.POLL_S)
+            fresh = watch.wait(kguard.POLL_S)   # O1: una sesión nueva, al momento (inotify), no en la vuelta siguiente
             got, loads = [], []
             try:
                 now = time.monotonic()
+                if fresh and getattr(self, "accounts", None) is not None:
+                    self.accounts.seen |= fresh
+                    self._kc_at["accounts"] = -1e9
                 if now - self._kc_at.get("sync", -1e9) >= 2.0:
                     self._kc_at["sync"] = now
                     self._sync_kcover()

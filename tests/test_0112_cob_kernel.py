@@ -597,12 +597,24 @@ class AdminSessions(unittest.TestCase):
         with mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid"):
             privwatch.on_uid(400, 0, 0, 0)
         self.assertFalse(privwatch.admin_session(400))                  # aún no: puede ser que no esté en sudoers
-        privwatch.sudo_exec(400, ["sudo", "-n", "fdisk", "-l"])        # la orden que pidió (kexec, en su exec)
+        fdisk = os.path.join(self.p.root, "sbin-fdisk")
+        open(fdisk, "w").close()
+        privwatch.sudo_exec(400, ["sudo", "-n", fdisk, "-l"])          # la orden que pidió (kexec, en su exec)
         # S-N1: un ayudante de PAM que sudo lanza como root ANTES de autorizar no es la orden
         self.p.add(402, 400, 155, uids=(0,) * 4, exe="/usr/local/bin/pam-notify", loginuid=1000, cgroup=scope)
         privwatch.sudo_child_exec(402, 400)
         self.assertFalse(privwatch.admin_session(402))
-        self.p.add(401, 400, 160, uids=(0,) * 4, exe="/usr/bin/fdisk", loginuid=1000, cgroup=scope)
+        # verificación final (N4): ni con el mismo nombre que la orden, ni siendo el mismo fichero si aún lleva el gid
+        # de quien lo pidió (sudo pone las credenciales del destino DESPUÉS de autorizar)
+        twin = os.path.join(tempfile.mkdtemp(dir=self.p.root), "sbin-fdisk")
+        open(twin, "w").close()
+        self.p.add(403, 400, 156, uids=(0,) * 4, gids=(0,) * 4, exe=twin, loginuid=1000, cgroup=scope)
+        privwatch.sudo_child_exec(403, 400)
+        self.assertFalse(privwatch.admin_session(403))
+        self.p.add(404, 400, 157, uids=(0,) * 4, exe=fdisk, loginuid=1000, cgroup=scope)       # gid 1000
+        privwatch.sudo_child_exec(404, 400)
+        self.assertFalse(privwatch.admin_session(404))
+        self.p.add(401, 400, 160, uids=(0,) * 4, gids=(0,) * 4, exe=fdisk, loginuid=1000, cgroup=scope)
         privwatch.sudo_child_exec(401, 400)
         self.assertTrue(privwatch.admin_session(401))
 
@@ -618,7 +630,8 @@ class AdminSessions(unittest.TestCase):
             privwatch.on_uid(500, 0, 0, 0)
         privwatch.sudo_exec(500, ["sudo", "-i"])
         self.p.add(501, 500, 160, uids=(0,) * 4, exe=sudo, loginuid=1000, cgroup=scope)      # el monitor
-        self.p.add(502, 501, 170, uids=(0,) * 4, exe="/usr/bin/bash", argv=["-bash"], loginuid=1000, cgroup=scope)
+        self.p.add(502, 501, 170, uids=(0,) * 4, gids=(0,) * 4, exe="/usr/bin/bash", argv=["-bash"], loginuid=1000,
+                   cgroup=scope)
         privwatch.sudo_child_exec(502, 501)
         self.assertTrue(privwatch.admin_session(502))
         self.assertEqual(privwatch._sudo_command(["sudo", "-u", "bob", "-e", "/etc/x"]), None)
@@ -1348,6 +1361,29 @@ class Audit(unittest.TestCase):
         self.assertIn(kcover.AUDIT_PROCMEM, sensors.AUDIT_KEYS)
 
 
+def _elf64(rest: bytes) -> bytes:
+    """Una cabecera ELF64 entera con dos cabeceras de programa (PT_LOAD, PT_DYNAMIC) y el resto, lo que sea."""
+    import struct as st
+    eh = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + st.pack("<HHIQQQIHHHHHH", 3, 0x3E, 1, 0x1000, 64, 0, 0, 64, 56, 2, 64,
+                                                           0, 0)
+    ph = st.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, 0x1000, 0x1000, 0x1000) + st.pack("<IIQQQQQQ", 2, 6, 0, 0, 0, 0, 0, 8)
+    return (eh + ph + rest)[:4096]
+
+
+def _pe64(rest: bytes) -> bytes:
+    """Un PE32+ (un .efi de arm64) con su tabla de dos secciones, y el resto, lo que sea."""
+    import struct as st
+    h = bytearray(rest[:4096])
+    h[:2], h[0x3C:0x40] = b"MZ", (0x80).to_bytes(4, "little")
+    h[0x80:0x84] = b"PE\0\0"
+    h[0x84:0x98] = st.pack("<HHIIIHH", 0xAA64, 2, 0, 0, 0, 0xF0, 0x22)
+    h[0x98:0x9A] = st.pack("<H", 0x20B)
+    table = 0x98 + 0xF0
+    h[table:table + 8] = b".text\0\0\0"
+    h[table + 40:table + 48] = b".data\0\0\0"
+    return bytes(h)
+
+
 class Wipers(unittest.TestCase):
     """H7: borrados masivos (FAN_DELETE con FID) y ficheros del sistema machacados."""
 
@@ -1590,7 +1626,7 @@ class Wipers(unittest.TestCase):
         noise = random.Random(7).randbytes(4096)
         self.assertTrue(ransomware.destroyed_system("/etc/x", noise))
         self.assertFalse(ransomware.destroyed_system("/etc/x", b"# config\nkey = value\n" * 300))
-        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", b"\x7fELF\x02\x01\x01" + noise[7:]))
+        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", _elf64(noise)))
         self.assertFalse(ransomware.destroyed_system("/boot/initrd", b"\x28\xb5\x2f\xfd" + noise[4:]))
         self.assertIsNone(ransomware.destroyed_system("/etc/x", noise[:100]))
         self.assertTrue(ransomware.under_system("/usr/lib/systemd/system/sshd.service"))
@@ -1601,7 +1637,8 @@ class Wipers(unittest.TestCase):
         self.assertTrue(ransomware.destroyed_system("/boot/vmlinuz-6.1.0", b""))
         self.assertIsNone(ransomware.destroyed_system("/etc/motd", b""))
         # S16: un objeto de git (zlib) y un llavero OpenPGP no son destrucción; un byte 0x99 delante del ruido, sí
-        self.assertFalse(ransomware.destroyed_system("/etc/x", zlib.compress(noise)))
+        self.assertFalse(ransomware.destroyed_system("/etc/x", zlib.compress(b"tree 1234\0" + b"100644 a.conf\0" * 300)))
+        self.assertTrue(ransomware.destroyed_system("/etc/x", zlib.compress(noise)))   # N3: zlib válido de bytes al azar
         self.assertTrue(ransomware.destroyed_system("/etc/x", b"\x99" + noise[1:]))
         key = b"\x99\x01\x8d\x04" + noise[4:]   # clave pública v4, longitud de 2 bytes
         self.assertFalse(ransomware.destroyed_system("/etc/apt/trusted.gpg.d/x.gpg", key))
@@ -1616,13 +1653,34 @@ class Wipers(unittest.TestCase):
         self.assertTrue(ransomware.destroyed_system("/etc/x", b"\x28\xb5\x2f\xfd" + noise[4:]))   # zstd fuera de /boot
         self.assertFalse(ransomware.destroyed_system("/boot/initrd.img", b"\x28\xb5\x2f\xfd" + noise[4:]))
         import gzip
-        self.assertFalse(ransomware.destroyed_system("/etc/x.gz", gzip.compress(noise)[:4096]))
-        pe = bytearray(noise)
-        pe[:2], pe[0x3C:0x40], pe[0x80:0x84] = b"MZ", (0x80).to_bytes(4, "little"), b"PE\0\0"
-        self.assertFalse(ransomware.destroyed_system("/boot/efi/EFI/x.efi", bytes(pe)))
+        cpio = gzip.compress(b"070701" + b"0000000a" * 400 + noise[:1024])
+        self.assertFalse(ransomware.destroyed_system("/boot/initrd.img", cpio[:4096]))
+        self.assertTrue(ransomware.destroyed_system("/boot/initrd.img", gzip.compress(noise)[:4096]))   # N3
+        # verificación final (N3): un stub MZ que apunta a «PE» ya no basta; hace falta la tabla de secciones
+        stub = bytearray(noise)
+        stub[:2], stub[0x3C:0x40], stub[0x80:0x84] = b"MZ", (0x80).to_bytes(4, "little"), b"PE\0\0"
+        self.assertTrue(ransomware.destroyed_system("/boot/efi/EFI/x.efi", bytes(stub)))
+        self.assertFalse(ransomware.destroyed_system("/boot/efi/EFI/x.efi", _pe64(noise)))
+        # ni tres bytes de identidad ELF: hacen falta la cabecera y sus cabeceras de programa
         elf = bytearray(noise)
         elf[:7] = b"\x7fELF\x02\x01\x01"
-        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", bytes(elf)))
+        self.assertTrue(ransomware.destroyed_system("/usr/lib/systemd/x", bytes(elf)))
+        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", _elf64(noise)))
+        self.assertTrue(ransomware.destroyed_system("/etc/x", _elf64(noise)))          # un ELF en /etc no
+        # un binario de paquete fuera de /etc que ya no es el del paquete cuenta aunque su estructura engañe
+        from arx.modules import provenance
+        w = ransomware.Watch(["/home"], enforce=lambda: False)
+        f = os.path.join(tempfile.mkdtemp(), "systemd-x")
+        self.addCleanup(shutil.rmtree, os.path.dirname(f), True)
+        with open(f, "wb") as fh:
+            fh.write(_elf64(noise))
+        with mock.patch.object(provenance, "package_of", lambda p_: "systemd"), \
+                mock.patch.object(provenance, "intact", lambda p_, pkg: False):
+            self.assertTrue(w._package_says_changed(f))
+        with mock.patch.object(provenance, "package_of", lambda p_: "systemd"), \
+                mock.patch.object(provenance, "intact", lambda p_, pkg: True):
+            self.assertTrue(w._package_says_changed(f))                         # en caché por ruta y fecha
+            self.assertFalse(w._package_says_changed("/etc/passwd"))            # conffiles: nunca
 
     def test_system_files_overwritten_by_a_program_of_no_package(self):
         """Tercera ronda (S15): tres ficheros del sistema sobrescritos en 10 s por un programa de ningún paquete
@@ -1638,8 +1696,19 @@ class Wipers(unittest.TestCase):
                 mock.patch.object(w, "_loose_writer", lambda pid: True):
             for n in ("passwd", "shadow", "fstab"):
                 got = w._system_hit(5, f"/etc/{n}", proc=lambda q: dict(info)) or got
-        self.assertEqual((got["kind"], got["sev"]), ("data_destruction", "crit"))
+        # verificación final (N5): root o un servicio (consul-template, k3s…), sin contenido destruido: aviso alto
+        self.assertEqual((got["kind"], got["sev"], got["harm"]), ("data_destruction", "high", False))
         self.assertIn("ningún paquete", got["detail"])
+        w3 = ransomware.Watch(["/home"], enforce=lambda: False)
+        got = None
+        with mock.patch.object(response, "_is_own_process", return_value=False), \
+                mock.patch.object(response, "_package_manager_running", return_value=False), \
+                mock.patch.object(ransomware, "_session_class", return_value="nonadmin"), \
+                mock.patch.object(ransomware, "destroyed_system", lambda p_: False), \
+                mock.patch.object(w3, "_loose_writer", lambda pid: True):
+            for n in ("passwd", "shadow", "fstab"):
+                got = w3._system_hit(5, f"/etc/{n}", proc=lambda q: dict(info)) or got
+        self.assertEqual(got["sev"], "crit")                    # quien no administra (o escaló sin razón): sí
         w2 = ransomware.Watch(["/home"], enforce=lambda: False)
         with mock.patch.object(ransomware, "destroyed_system", lambda p_: False), \
                 mock.patch.object(w2, "_loose_writer", lambda pid: False):
@@ -1868,6 +1937,34 @@ class NoLoginVariant(unittest.TestCase):
         for hook in ("ptrace", "blk", "blkpg", "agent"):
             self.assertFalse(kguard.should_stop({"hook": hook, "pid": 50, "class": "service", "denied": False,
                                                  "mode": "nolu", "exe": "/tmp/x"}))
+
+
+class SessionsAtOnce(unittest.TestCase):
+    """Verificación final (O1): una sesión nueva se comprueba al aparecer (inotify), no en la vuelta siguiente."""
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "inotify solo en Linux")
+    def test_a_new_user_slice_or_logind_file_wakes_the_check(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        users = os.path.join(d, "users")
+        os.makedirs(users)
+        w = kguard.SliceWatch(paths=(d, users))
+        self.addCleanup(w.close)
+        self.assertGreaterEqual(w.fd, 0)
+        os.makedirs(os.path.join(d, "user-1234.slice"))
+        with open(os.path.join(users, ".#tmp"), "w") as f:
+            f.write("x")
+        os.rename(os.path.join(users, ".#tmp"), os.path.join(users, "1500"))
+        t0 = time.monotonic()
+        got = w.wait(2.0)
+        self.assertEqual(got, {1234, 1500})
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_without_inotify_it_just_waits(self):
+        w = kguard.SliceWatch(paths=("/no/such/dir",))
+        t0 = time.monotonic()
+        self.assertEqual(w.wait(0.05), set())
+        self.assertGreaterEqual(time.monotonic() - t0, 0.04)
 
 
 class Settings(unittest.TestCase):

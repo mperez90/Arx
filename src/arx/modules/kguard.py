@@ -30,8 +30,10 @@ y lo pone en mapas del núcleo: no hay fichero que root pueda editar. Lo descono
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import re
+import select
 import signal
 import stat
 import struct
@@ -328,8 +330,16 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
         out += _gid_mask(7, MN, off, fds) + _gid_mask(8, MO, off, fds)
         for f in gids:
             out += [b.ldx_w(2, 8, off[f]), *_or_sensitive(MO, fds, "og" + f)]
-        out += [b.ldx_dw(1, 10, MN), b.ldx_dw(2, 10, MO), b.mov_imm(3, -1), _xor_reg(2, 3), _and_reg(1, 2),
-                ("jeq_imm", 1, 0, "allow"), b.stx_dw(10, 1, V + O_B)]               # b = la máscara de lo ganado
+        # verificación final (N1): el núcleo ORDENA la lista antes del gancho; con más de GROUPS_MAX grupos, uno sensible
+        # alto (shadow=42, docker) quedaba detrás de 32 gid bajos sin leer. Más de GROUPS_MAX: candidato siempre (b =
+        # todos los bits); sin ser root casi nadie pide tantos grupos (initgroups lo hace root, que no llega aquí)
+        out += [b.ldx_dw(4, 7, off["cred_group_info"]), ("jeq_imm", 4, 0, "sg_mask"),
+                b.ldx_w(2, 4, off["gi_ngroups"]), ("jgt_imm", 2, GROUPS_MAX, "sg_many"),
+                "sg_mask",
+                b.ldx_dw(1, 10, MN), b.ldx_dw(2, 10, MO), b.mov_imm(3, -1), _xor_reg(2, 3), _and_reg(1, 2),
+                ("jeq_imm", 1, 0, "allow"), ("ja", "sg_store"),
+                "sg_many", b.mov_imm(1, -1),
+                "sg_store", b.stx_dw(10, 1, V + O_B)]               # b = la máscara de lo ganado (todo: demasiados)
         return out
     if hook == "ptrace":
         return [
@@ -467,11 +477,14 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
     out = [b.mov_reg(6, 1), *_filter(hook, off, fds), *_zero(hook)]
     out += _loginuid(lu, off if task_btf else None)
     if hook == "agent":
-        # el propio dueño usa su agente: por su loginuid (también a través de sudo) o por su cuenta (sus servicios de
-        # usuario no tienen loginuid); nada que apuntar
+        # el propio dueño usa su agente: por su loginuid (también a través de sudo) o, SOLO sin loginuid (sus servicios
+        # de usuario), por su cuenta. Verificación final (N2): root de una sesión que no administra hacía setuid(<dueño>)
+        # y se conectaba sin rastro; con un loginuid distinto del dueño, se apunta (y se niega si el modo lo pide)
         out += [b.ldx_dw(2, 10, V + O_LU), b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 2, 3, "allow"),
+                b.mov_imm(4, -1), b.rsh_imm(4, 32), ("jne_reg", 2, 4, "ag_session"),
                 b.call(b.HELPER_UID_GID), _lsh(0, 32), b.rsh_imm(0, 32),
-                b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow")]
+                b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow"),
+                "ag_session"]
     out += classify(fds, V + O_LU) if lu is not None else [b.mov_imm(9, CLS_UNKNOWN)]
     # revisión 0.1.2, S17: userns_create lo apunta todo (2100 unshare en 484 ms barrían el registro LRU antes de leerlo y
     # se llevaban lo apuntado de los demás ganchos): va a su propio mapa, por cuenta (uid) y no por proceso
@@ -814,6 +827,60 @@ class Accounts:
         admins_ = {u: slices.get(u, 1) for u, yes in self.known.items() if yes}
         nonadmins = {u for u, yes in self.known.items() if yes is False}
         return admins_, nonadmins, changed
+
+
+IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE = 0x8, 0x80, 0x100
+SLICE_WATCH = (b.CGROUP_ROOT + "/user.slice", "/run/systemd/users")
+
+
+class SliceWatch:
+    """Verificación final (O1): una sesión nueva se comprueba al aparecer, no en la vuelta siguiente. inotify en la
+    user.slice del cgroup (aparece user-<uid>.slice) y en /run/systemd/users (logind escribe <uid>): la primera orden
+    de un administrador (también uno de LDAP) llega con su cuenta ya comprobada. Sin inotify, espera sin más."""
+
+    def __init__(self, paths=SLICE_WATCH):
+        self.fd = -1
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fd = libc.inotify_init1(0o4000 | 0o2000000)   # IN_NONBLOCK | IN_CLOEXEC
+            if fd < 0:
+                return
+            ok = [p for p in paths if libc.inotify_add_watch(fd, os.fsencode(p), IN_CREATE | IN_MOVED_TO |
+                                                             IN_CLOSE_WRITE) >= 0]
+            if ok:
+                self.fd = fd
+            else:
+                os.close(fd)
+        except (OSError, AttributeError):
+            self.fd = -1
+
+    def wait(self, timeout: float) -> set[int]:
+        """Espera hasta `timeout`; devuelve los uid de las sesiones que aparecieron."""
+        if self.fd < 0:
+            time.sleep(timeout)
+            return set()
+        try:
+            ready, _, _ = select.select([self.fd], [], [], timeout)
+            data = os.read(self.fd, 65536) if ready else b""
+        except (OSError, ValueError):
+            return set()
+        out, off = set(), 0
+        while off + 16 <= len(data):
+            _wd, _mask, _cookie, n = struct.unpack_from("iIII", data, off)
+            name = data[off + 16:off + 16 + n].split(b"\0", 1)[0].decode("ascii", "replace")
+            m = re.fullmatch(r"(?:user-)?(\d+)(?:\.slice)?", name)
+            if m:
+                out.add(int(m.group(1)))
+            off += 16 + n
+        return out
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
 
 
 def _account_is_admin(uid: int) -> bool | None:
@@ -1382,7 +1449,10 @@ def findings(events: list[dict]) -> list[dict]:
             gid = e.get("b")
             if hook == "setgroups":   # b = la máscara de los grupos sensibles ganados (bit = posición en sensitive_gids)
                 sg = sensitive_gids()
-                target["groups"] = [g for i, g in enumerate(sg) if int(gid or 0) >> i & 1]
+                if int(gid or 0) & 0xFFFFFFFFFFFFFFFF == 0xFFFFFFFFFFFFFFFF:
+                    target["too_many_groups"] = True   # más de 32: el núcleo no los mira uno a uno (N1)
+                else:
+                    target["groups"] = [g for i, g in enumerate(sg) if int(gid or 0) >> i & 1]
             out.append({"kind": "gid_elevation", "sev": sev,
                         "detail": (tr("{who} asked for group {gid} with setgid() without being root: {verdict}",
                                       who=who, gid=gid, verdict=verdict) if hook == "setgid" else

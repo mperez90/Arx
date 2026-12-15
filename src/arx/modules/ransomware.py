@@ -593,10 +593,21 @@ def _repeating(head: bytes, longest: int = 16) -> bool:
     return any(head == (head[:p] * (n // p + 1))[:n] for p in range(1, longest + 1))
 
 
+INFLATE_MAX = 1 << 16   # lo más que se descomprime para mirar (coste acotado)
+
+
+def _plausible(out: bytes) -> bool:
+    """Lo descomprimido parece algo (un cpio, un núcleo, texto…) y no bytes al azar comprimidos para disfrazarse."""
+    if not out:
+        return False
+    sample = out[:SAMPLE_BYTES]
+    return known_format(sample) or sample.startswith((b"070701", b"070702")) or entropy(sample) < SYSTEM_ENTROPY_MIN
+
+
 def _inflates(head: bytes, wbits: int) -> bool:
     import zlib
     try:
-        return len(zlib.decompressobj(wbits).decompress(head, 1 << 16)) > 0
+        return _plausible(zlib.decompressobj(wbits).decompress(head, INFLATE_MAX))
     except zlib.error:
         return False
 
@@ -604,10 +615,64 @@ def _inflates(head: bytes, wbits: int) -> bool:
 def _unxz(head: bytes) -> bool:
     import lzma
     try:
-        lzma.LZMADecompressor().decompress(head, 1 << 16)
-        return True
+        return _plausible(lzma.LZMADecompressor().decompress(head, INFLATE_MAX))
     except lzma.LZMAError:
         return False
+
+
+_PT_OK = frozenset(range(0, 8))
+
+
+def _elf_ok(head: bytes) -> bool:
+    """Verificación final (N3): la cabecera ELF entera y sus cabeceras de programa coherentes, no solo «\x7fELF» y
+    tres bytes de identidad."""
+    if len(head) < 64 or head[4] not in (1, 2) or head[5] not in (1, 2) or head[6] != 1:
+        return False
+    e = "<" if head[5] == 1 else ">"
+    wide = head[4] == 2
+    e_type, _machine, e_version = struct.unpack_from(e + "HHI", head, 16)
+    e_phoff = struct.unpack_from(e + ("Q" if wide else "I"), head, 32 if wide else 28)[0]
+    e_ehsize, e_phentsize, e_phnum = struct.unpack_from(e + "HHH", head, 52 if wide else 40)
+    want_eh, want_ph = (64, 56) if wide else (52, 32)
+    if e_type not in (1, 2, 3, 4) or e_version != 1 or e_ehsize != want_eh:
+        return False
+    if e_phnum == 0:
+        return e_type == 1                       # un objeto reubicable (un módulo .ko) no tiene cabeceras de programa
+    if e_phentsize != want_ph or e_phnum > 128 or e_phoff < want_eh or e_phoff + e_phnum * want_ph > len(head):
+        return False
+    for i in range(e_phnum):
+        p_type = struct.unpack_from(e + "I", head, e_phoff + i * want_ph)[0]
+        if p_type not in _PT_OK and not 0x60000000 <= p_type <= 0x7FFFFFFF:
+            return False
+    return True
+
+
+_PE_MACHINES = frozenset({0x14C, 0x8664, 0xAA64, 0x1C0, 0x1C4, 0x5032, 0x5064, 0x200, 0xEBC})
+
+
+def _pe_ok(head: bytes) -> bool:
+    """Verificación final (N3): un PE de verdad (los .efi de /boot): su «PE», una máquina conocida, la cabecera opcional
+    PE32/PE32+ y una tabla de secciones con nombres de sección."""
+    if len(head) < 0x40:
+        return False
+    e = int.from_bytes(head[0x3C:0x40], "little")
+    if not 0x40 <= e <= len(head) - 24 or head[e:e + 4] != b"PE\0\0":
+        return False
+    machine, nsec = struct.unpack_from("<HH", head, e + 4)
+    opt = struct.unpack_from("<H", head, e + 20)[0]
+    if machine not in _PE_MACHINES or not 1 <= nsec <= 96 or e + 24 + 2 > len(head):
+        return False
+    magic = struct.unpack_from("<H", head, e + 24)[0]
+    base = {0x10B: 0x60, 0x20B: 0x70}.get(magic)
+    # la cabecera opcional: la fija más 8 bytes por directorio de datos (el stub EFI de un vmlinuz de arm64 trae menos)
+    if base is None or not base <= opt <= base + 16 * 8 or (opt - base) % 8:
+        return False
+    table = e + 24 + opt
+    for i in range(min(nsec, (len(head) - table) // 40)):
+        name = head[table + 40 * i:table + 40 * i + 8].rstrip(b"\0")
+        if not name or not all(33 <= c < 127 for c in name):
+            return False
+    return table + 40 <= len(head)
 
 
 def _structured(head: bytes, path: str) -> bool | None:
@@ -616,10 +681,9 @@ def _structured(head: bytes, path: str) -> bool | None:
     \x78\x9c o MZ delante de bytes al azar); None si no es ninguno de esos. zstd y lz4 (sin descompresor en la biblioteca
     estándar) solo valen en /boot (los initramfs)."""
     if head.startswith(b"\x7fELF"):
-        return len(head) > 16 and head[4] in (1, 2) and head[5] in (1, 2) and head[6] == 1
+        return _elf_ok(head) and not path.startswith("/etc/")   # un ELF en /etc no es de ningún paquete
     if head.startswith(b"MZ"):
-        e = int.from_bytes(head[0x3C:0x40], "little")
-        return 0x40 <= e <= len(head) - 4 and head[e:e + 4] == b"PE\0\0"
+        return _pe_ok(head) and not path.startswith("/etc/")
     if head.startswith(b"\x1f\x8b"):
         return _inflates(head, 31)
     if head.startswith(ZLIB_HEADERS):
@@ -1221,6 +1285,36 @@ class Watch:
             self.wake("wiper")
         return f
 
+    def _package_says_changed(self, path: str) -> bool:
+        """Verificación final (N3): un binario de un paquete fuera de /etc (en /etc casi todo son conffiles que el
+        administrador edita) que ya no es el que instaló su paquete (md5sums / rpm -V), aunque su estructura lo
+        disimule. Acotado: como mucho 8 comprobaciones cada 10 s, y en caché por ruta y fecha."""
+        if path.startswith("/etc/"):
+            return False
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        cache = self.__dict__.setdefault("_pkg_cache", {})
+        key = (path, st.st_mtime_ns, st.st_size)
+        if key in cache:
+            return cache[key]
+        now = time.monotonic()
+        budget = self.__dict__.setdefault("_pkg_budget", collections.deque(maxlen=8))
+        if len(budget) == budget.maxlen and now - budget[0] < 10.0:
+            return False
+        budget.append(now)
+        try:
+            from arx.modules import provenance
+            pkg = provenance.package_of(path)
+            changed = bool(pkg) and provenance.intact(path, pkg) is False
+        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: no cuenta
+            changed = False
+        if len(cache) > 512:
+            cache.clear()
+        cache[key] = changed
+        return changed
+
     def _loose_writer(self, pid: int) -> bool:
         """¿El que escribe es un programa de ningún paquete, desde un sitio temporal o que cualquiera puede cambiar?
         (en caché por programa: no se pregunta al gestor de paquetes en cada escritura)"""
@@ -1274,7 +1368,7 @@ class Watch:
         from arx.modules import procring, response
         if any(x in path for x in SYSTEM_SKIP):
             return None
-        bad = destroyed_system(path) is True
+        bad = destroyed_system(path) is True or self._package_says_changed(path)
         if not bad and not self._loose_writer(pid):
             return None
         t = self.tracker.now()
@@ -1299,7 +1393,11 @@ class Watch:
         cls = _session_class(lu, pid)
         if cls == "admin":   # etckeeper, r10k, una llave LUKS nueva: lo de quien administra no se congela (S16)
             return None
-        if self.enforce() and isinstance(info.get("start"), int) and exe:
+        # verificación final (N5): sin contenido destruido, lo de un programa sin paquete en el sistema (consul-template,
+        # confd, vault agent, kubeadm, k3s, rke2 desde /usr/local/bin) es un aviso alto para root y los servicios; solo
+        # quien escaló sin razón o no administra (comprobado) se congela por eso
+        hold = not loose or cls == "nonadmin"
+        if hold and self.enforce() and isinstance(info.get("start"), int) and exe:
             try:
                 from arx.modules import execwatch
                 ev = {"pid": pid, "exe": exe, "start": info["start"]}
@@ -1311,7 +1409,7 @@ class Watch:
                     _state["frozen"] += 1
             except Exception:  # noqa: BLE001
                 _state["errors"] += 1
-        f = {"kind": "data_destruction", "sev": "crit", "harm": True,
+        f = {"kind": "data_destruction", "sev": "crit" if hold else "high", "harm": hold,
              "detail": (tr("{exe} (pid {pid}) overwrote {n} system files in {s} s and it is not a program of any "
                            "package: {paths}", exe=exe or "?", pid=pid, n=len(paths), s=int(DESTROYED_WINDOW_S),
                            paths=", ".join(paths[:4])) if loose else

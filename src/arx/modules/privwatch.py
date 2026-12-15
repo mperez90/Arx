@@ -796,13 +796,38 @@ def sudo_child_exec(pid: int, ppid: int | None) -> None:
     status = _status(pid)
     if not status or status["uid"][0] != 0 or not exe or os.path.basename(exe) in _SUDO:
         return
+    # verificación final (N4): la orden corre con las credenciales del destino, que sudo pone DESPUÉS de autorizar
+    # (setresgid/setresuid hacia root: gid real 0); un ayudante de PAM lanzado antes conserva el gid de quien lo pidió.
+    # Y el programa tiene que ser la orden resuelta por su ruta, no algo con el mismo nombre
+    if (status.get("gid") or (None,))[0] != 0:
+        return
     if cmd == "":
         ok = os.path.basename(exe) in _SHELLS
     else:
-        ok = os.path.basename(exe) == os.path.basename(cmd) and \
-            ("/" not in cmd or os.path.realpath(cmd) == os.path.realpath(exe))
+        want = _resolve_command(cmd, pid)
+        ok = want is not None and os.path.realpath(want) == os.path.realpath(exe)
     if ok:
         note_admin_session(pid)
+
+
+SUDO_SECURE_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/snap/bin")
+
+
+def _resolve_command(cmd: str, pid: int | None = None) -> str | None:
+    """La ruta de la orden que pidió sudo, como la busca sudo (secure_path de Debian y RHEL; una ruta con «/» tal cual,
+    relativa al directorio de trabajo del proceso)."""
+    if "/" in cmd:
+        if not cmd.startswith("/") and pid is not None:
+            try:
+                cmd = os.path.join(os.readlink(f"{_state['proc']}/{pid}/cwd"), cmd)
+            except OSError:
+                return None
+        return cmd if os.path.isfile(cmd) else None
+    for d in SUDO_SECURE_PATH:
+        p = os.path.join(d, cmd)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
 
 
 def note_admin_session(pid: int) -> None:

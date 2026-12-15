@@ -287,6 +287,34 @@ class KernelCover(unittest.TestCase):
         kc.set_policy(self.kguard.CREDENTIAL_HOOKS)
         self.assertEqual(kc.enforcing, {"setuid"})
 
+    def test_more_than_32_groups_hide_nothing(self):
+        """Verificación final (N1): el núcleo ordena la lista de grupos; con 32 gid bajos delante, shadow (42) quedaba
+        sin leer. Con más de 32 grupos, setgroups es candidato: se niega a quien no administra."""
+        import grp
+        import pwd
+        uid = pwd.getpwnam(USER).pw_uid
+        shadow = grp.getgrnam("shadow").gr_gid
+        sens = set(self.kguard.sensitive_gids())
+        low = [g for g in range(1, 4000) if g not in sens][:32]
+        child = ("import ctypes, os, sys\n"
+                 "libc = ctypes.CDLL(None, use_errno=True)\n"
+                 "class H(ctypes.Structure): _fields_ = [('v', ctypes.c_uint32), ('p', ctypes.c_int)]\n"
+                 "class D(ctypes.Structure): _fields_ = [('e', ctypes.c_uint32), ('p', ctypes.c_uint32), "
+                 "('i', ctypes.c_uint32)]\n"
+                 f"libc.prctl(8, 1, 0, 0, 0); os.setresgid({uid}, {uid}, {uid}); os.setgroups([]); "
+                 f"os.setresuid({uid}, {uid}, {uid})\n"
+                 "h = H(0x20080522, 0); d = (D * 2)(); d[0].e = d[0].p = 1 << 6\n"
+                 "assert libc.capset(ctypes.byref(h), d) == 0\n"
+                 f"groups = {low + [shadow]}\n"
+                 "try:\n    os.setgroups(groups); print('OK')\nexcept OSError:\n    print('EPERM')\n")
+        self.as_admin(False)
+        r = subprocess.run(["python3", "-c", child], capture_output=True, text=True, timeout=60)
+        self.assertIn("EPERM", r.stdout + r.stderr)
+        ev = [e for e in self.events() if e["hook"] == "setgroups"]
+        self.assertTrue(ev and ev[0]["denied"], ev)
+        self.assertEqual(self.kguard.findings([{**ev[0], "action": "kcover"}])[0]["target"].get("too_many_groups"),
+                         True)
+
     def test_memory_of_sshd(self):
         rc, pid = sh("pgrep -o -x sshd || pgrep -o sshd")
         if rc != 0:
@@ -324,12 +352,38 @@ class KernelCover(unittest.TestCase):
         with self.assertRaises(OSError):
             s.connect(path)
         s.close()
-        # el propio dueño sí
-        rc, out = sh(f"su {USER} -s /bin/sh -c \"python3 -c 'import socket; socket.socket(socket.AF_UNIX)"
-                     f".connect(\\\"{path}\\\")'\"")
-        self.assertEqual(rc, 0, out)
+        # el propio dueño, en su sesión (su loginuid), sí
+        import pwd
+        owner = pwd.getpwnam(USER).pw_uid
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with open("/proc/self/loginuid", "w") as fh:
+                    fh.write(str(owner))
+                os.setresuid(owner, owner, owner)
+                c = socket.socket(socket.AF_UNIX)
+                c.connect(path)
+                os._exit(0)
+            except OSError:
+                os._exit(1)
+        _, st = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(st), 0)
         ev = [e for e in self.events() if e["hook"] == "agent"]
         self.assertTrue(ev and ev[0]["denied"])
+        # verificación final (N2): root de esa sesión que se pone el uid del dueño y conecta tampoco pasa (antes del chown: después, el permiso del fichero ya lo impide)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setresuid(owner, owner, owner)
+                c = socket.socket(socket.AF_UNIX)
+                c.connect(path)
+                os._exit(0)
+            except OSError:
+                os._exit(1)
+        _, st = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(st), 1)
+        ev = [e for e in self.events() if e["hook"] == "agent"]
+        self.assertTrue(ev and ev[0]["denied"], ev)
         # S-N2: un chown del socket (a root, o a quien conecta) no cambia de quién es el agente (sk_peer_cred)
         os.chown(path, 0, 0)
         s = socket.socket(socket.AF_UNIX)
