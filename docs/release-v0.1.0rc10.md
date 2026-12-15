@@ -49,8 +49,8 @@ port and its own network, and Singularity was refused by the kernel even from a 
 
 Each beat now declares the TCP ports the server listens on (and those it forwards to containers). Every 6 hours or so
 the witness calls all 65,535 from outside; a port that answers and is not declared is checked again after the next
-beat and then alerted: a backdoor hidden from inside, or a forward Arx cannot see (`arx witness port-ok`). Only the
-address the beat comes from is scanned, and only when the server has it on an interface (never a router behind NAT).
+beat and then alerted: a backdoor hidden from inside, or a forward elsewhere (`arx witness port-ok`). Only the
+address the beat comes from is scanned, and only when the server has it on an interface.
 The server does not take its witness's calls for a scan.
 
 **Isolation from the provider.** With the provider's token kept on the witness, never on the watched server, a

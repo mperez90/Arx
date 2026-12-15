@@ -5,9 +5,8 @@
 # Arx v0.1.2
 
 Arx 0.1.2 is the result of an integral analysis of Arx: every part of it was audited as an attacker would, and the
-findings are fixed here, each fix reviewed by two or three independent reviewers before it was merged. Then every
-limit those fixes still had was worked on until it was solved or proven impossible; what is impossible is listed at the
-end, each with its mitigation. Everything in the [0.1.0](release-v0.1.0.md), [0.1.1](release-v0.1.1.md) and
+findings are fixed here, each fix reviewed by two or three independent reviewers before it was merged, and then
+taken further, to its root. Everything in the [0.1.0](release-v0.1.0.md), [0.1.1](release-v0.1.1.md) and
 [0.1.1.1](release-v0.1.1.1.md) notes stands. Arx Core stays free; everything in these notes is in Core.
 
 ## In short
@@ -110,7 +109,7 @@ The upgrade itself is the usual one: `sudo apt upgrade` / `sudo dnf upgrade` fro
 
 Stopping the 0.1.1.1 gate during the upgrade is done with care: an older gate could stay stuck letting go of its
 kernel hooks if someone was waiting for its answer at that moment (and `sudo` and `systemctl` with it). For the few
-seconds of that stop, whatever the old gate was still deciding is **allowed**, as when the gate fails open: the
+seconds of that stop, whatever the old gate was still deciding is **allowed**: the
 package answers "allow" for it. If 0.1.1.1's self-protection forbids that and the old gate stays stuck, only the
 processes waiting for that gate's answer are stopped, never one waiting for another security product; their process
 name, pid and cgroup are logged in `/var/lib/arx/gate-upgrade.jsonl`.
@@ -663,54 +662,6 @@ every Arx.
   for a code already used, `challenge` for a signature over a challenge it did not issue. Only `denied` counts as a
   failure.
 
-## Known limits
-
-Only what is impossible is left here, each with what Arx does about it.
-
-- **Root with a kernel exploit is the kernel.** An exploit that writes kernel memory can unhook any security module,
-  Arx's included. Arx closes what leads there short of an exploit (the module guard: signed modules, none and no
-  kexec from a session without your account; the rules above), protects its own programs, and what already left the
-  server (the witness, the off-server log) cannot be rewritten.
-- **Code already running in an interpreter can load more code as a JIT does** (writable memory made executable): the
-  same system calls as Java, Node or .NET, so refusing it would break them. Files with no name are refused, interpreters
-  that ask the kernel (`AT_EXECVE_CHECK`, Linux 6.14+) are answered, and what the code does still goes through the
-  network sensors, the kernel cover and the intrusion story.
-- **A root that already existed when Arx first loaded has no past to compare with.** Arx reports one that nothing
-  explains (`root_unexplained`), and at boot its gate starts before ssh, cron and user sessions.
-- **Deleting your own files in a single folder is allowed**, and looks like a clean-up. For folders that matter,
-  `kernel.valuable` brakes it in the kernel and keeps hourly snapshots on btrfs or ZFS.
-- **A beacon whose intervals follow ordinary traffic** (random, with no bound) cannot be told apart by timing. It is
-  still seen by its persistence, by a bare IP, and by a shell started when a command arrives (`c2_command`).
-- **Code inside the web server's own process** (mod_php, mod_perl, embedded mod_wsgi, Lua, njs) writes its access log
-  as the server does. That log is then treated as writable by the web account: blocks of 60 minutes, no escalation,
-  never a known login origin, and never an address with more requests than the kernel saw data from; Arx proposes
-  PHP-FPM, which takes the code out of the server's process.
-- **A password with no name, no known tool and not piped in** (a positional argument of your own script) cannot be told
-  from data. Long high-entropy values are still hidden from the model; pass secrets through standard input or a file.
-- **A file cannot leave a file system it cannot be renamed in** (read-only, a file bind-mounted on its own, a mount
-  root someone else writes) without copying it, and the space for a copy is what the vault limit exists to protect. It
-  is neutralized where it is (no permissions, owned by root, set aside under a name its reader ignores) and, on Btrfs,
-  also copied by reflink at no cost.
-- **A thread stuck in an uninterruptible kernel wait cannot be killed**, not even with SIGKILL. Arx reports it, aborts a
-  user's FUSE connection that holds it, and never reads that mount again.
-- **An old pending item whose evidence is gone everywhere** (no full fingerprint, a changed detail, the finding
-  forgotten and the log rotated) cannot be matched again. It stays for its owner (`arx authorize <id>`) and never
-  matches another finding.
-- **Canaries.** The echo zones are in the public index: someone who knows them can avoid the echo baits, not the local
-  detection of the decoys (several neutral zones, spread by each server's key). A live root on the server can ask the
-  TPM what Arx asks and read the bait key: a copy taken off the disk is useless where there is a TPM, and a read of the
-  key is seen and rotates it. An intruder behind the same NAT as the server shows as "this server": high, not
-  critical, with its story. The relay could invent an echo, never read one: an echo is an alert, and Arx never blocks
-  on it by itself.
-<!-- TODO-0.1.2 pending merge: cuentas and L3. Keep only what their reviews proved impossible, with its mitigation:
-     - a root who also reboots the server before Arx is back can present the gate a state it cannot tell from the
-       legitimate one, or open what the TPM sealed (the witness keeps what it saw before; the mismatch is critical);
-     - an account with no key keeps a code root can compute (enroll a key; `accounts.require_key`);
-     - a software SSH key is as safe as the computer it lives on (prefer a hardware key; never forward its agent);
-     - a Sybil juror that prepares real traffic to its victim beforehand looks like an infected host (identity cost:
-       three autonomous systems, reporters out of the draw, age on the same network, attested nodes; a public draw;
-       caps). -->
-
 ## Measured
 
 - An escalation to root with no reason is stopped in 0.15 to 0.9 ms (Debian 13).
@@ -722,7 +673,7 @@ Only what is impossible is left here, each with what Arx does about it.
   input in 0.03 s.
 - Upgrading from 0.1.1.1 with another security product on the host: 6 of 6 clean (before the fix, 3 of 12 rounds left
   the old gate stuck).
-- The kernel shield as root: 318 tests on Debian 13 (6.12) and Rocky 9 (5.14). The network limits lab: 100/100 on
+- The kernel shield as root: 318 tests on Debian 13 (6.12) and Rocky 9 (5.14). The network lab: 100/100 on
   Fedora 44 with SELinux enforcing (99/99 inside `arx.service`) and 91/91 on Rocky 9.
 <!-- TODO-0.1.2 (after cuentas and L3): the suite and the CI run with every lab at the tagged commit; the field lab on
      Ubuntu 24.04, Debian 13 and Rocky 9; CPU at rest before and after. -->

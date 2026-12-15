@@ -3868,8 +3868,8 @@ ES = {
         'el servicio (lo lanza systemd)',
     '✓ Gate observing: it records what it WOULD deny and denies nothing. After {d} days, review arx gate log and, if all is in order, arx gate prevent.':
         '✓ Gate observando: anota lo que DENEGARÍA y no deniega nada. Pasados {d} días, revisa arx gate log y, si todo está en orden, arx gate prevent.',
-    '✓ Gate in prevent mode: services, containers and accounts without administration can no longer run files from writable places (what you allowed still runs; root and administrators, always). A storm of denials puts it back to observing and tells you.':
-        '✓ Gate en modo prevenir: servicios, contenedores y cuentas sin administración ya no pueden ejecutar ficheros desde sitios escribibles (lo que permitiste sigue corriendo; root y quien administra, siempre). Una tormenta de denegaciones lo devuelve a observar y te avisa.',
+    '✓ Gate in prevent mode: services, containers and accounts without administration can no longer run files from writable places (what you allowed still runs; root and administrators, always).':
+        '✓ Gate en modo prevenir: servicios, contenedores y cuentas sin administración ya no pueden ejecutar ficheros desde sitios escribibles (lo que permitiste sigue corriendo; root y quien administra, siempre).',
     '✓ Allowed ({n}). The gate applies it within 15 s.':
         '✓ Permitido ({n}). El gate lo aplica en 15 s.',
     '✓ That file is denied in every marked place (applies within 15 s).':
@@ -7904,12 +7904,12 @@ ES = {
         'Las lecturas no se limitan. Tiene efecto en su próximo reinicio; si entonces no arranca por culpa de Landlock, Arx lo deja como estaba una vez y te avisa',
     'no program can run code from an anonymous memory file (vm.memfd_noexec = 2)':
         'ningún programa puede ejecutar código desde un fichero anónimo en memoria (vm.memfd_noexec = 2)',
-    'Landlock decides which files a service may run, but a program copied into memory (memfd) and run from there escapes it. No container runtime is installed here (they need it). If something of yours stops starting, undo it':
-        'Landlock decide qué ficheros puede ejecutar un servicio, pero un programa copiado a memoria (memfd) y ejecutado desde ahí se le escapa. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
-    'It uses a shell (PHP mail() does), so a web shell could still start one.':
-        'Usa una shell (mail() de PHP la usa), así que un webshell aún podría abrirla.',
-    'It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.':
-        'Es un intérprete: el código cargado en memoria (memfd) aún puede ejecutarse; mira la propuesta de memfd.',
+    'running code from anonymous memory files is not something a server needs, and this closes it for the whole host. No container runtime is installed here (they need it). If something of yours stops starting, undo it':
+        'ejecutar código desde ficheros anónimos en memoria no lo necesita un servidor, y esto lo cierra para todo el host. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
+    'It uses a shell (PHP mail() does): the confinement allows one.':
+        'Usa una shell (mail() de PHP la usa): el confinamiento la permite.',
+    'It is an interpreter: see the memfd proposal too.':
+        'Es un intérprete: mira también la propuesta de memfd.',
     '{unit} runs a program that was replaced on disk: its Landlock rules still point to the old one, so a hot upgrade (USR2) would be denied':
         '{unit} ejecuta un programa que se sustituyó en el disco: sus reglas de Landlock siguen apuntando al viejo, así que una actualización en caliente (USR2) se negaría',
     'restart it so the confinement follows the new program:  systemctl restart {unit}':
@@ -7966,8 +7966,6 @@ ES = {
         'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla, Arx lo quita y te avisa. Deshacer:  arx proposals revert {pid}',
     '{unit} may not create anonymous memory files (SystemCallFilter=~memfd_create)':
         '{unit} no podrá crear ficheros anónimos en memoria (SystemCallFilter=~memfd_create)',
-    'a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails, Arx removes it once and tells you':
-        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla, Arx lo quita una vez y te avisa',
     '{unit} did not start with the memfd filter: Arx removed the filter and started it again (its Landlock confinement stays)':
         '{unit} no arrancó con el filtro de memfd: Arx quitó el filtro y lo volvió a arrancar (su confinamiento Landlock se queda)',
     'the service needs memfd_create; the filter is not proposed again for it':
@@ -8004,8 +8002,8 @@ ES = {
         '{n} nombres distintos de aspecto aleatorio',
     'done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first start fails and the kernel shows the filter stopped it, Arx removes it; otherwise it tells you. Undo with:  arx proposals revert {pid}':
         'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla y el núcleo muestra que lo paró el filtro, Arx lo quita; si no, te avisa. Deshacer:  arx proposals revert {pid}',
-    "a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails because of it (the kernel's audit says so), Arx removes it once":
-        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla por su culpa (lo dice la auditoría del núcleo), Arx lo quita una vez',
+    "running code from anonymous memory files is not something this service needs; this kernel cannot close it for the whole host (it needs Linux 6.3 and no container runtime), so Arx proposes it per service. If its first start after applying fails because of it (the kernel's audit says so), Arx removes it once":
+        'ejecutar código desde ficheros anónimos en memoria no lo necesita este servicio; este núcleo no puede cerrarlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores), así que Arx lo propone por servicio. Si su primer arranque tras aplicarlo falla por su culpa (lo dice la auditoría del núcleo), Arx lo quita una vez',
     '{unit} is failing with the memfd filter, with nothing showing that the filter caused it: the filter stays':
         '{unit} está fallando con el filtro de memfd, sin nada que muestre que lo causa el filtro: el filtro se queda',
     'a kill -9 or a failure an intruder provokes would otherwise remove it. If the service needs memfd_create:  arx proposals revert memfd-filter:{unit}':

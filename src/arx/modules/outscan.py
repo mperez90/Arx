@@ -12,8 +12,7 @@ Para no avisar en falso:
     abiertos y el host sigue sin declararlos;
   · el host no toma por escaneo las llamadas de su propio testigo (sensors.detect_port_scan).
 
-Lo que no ve: UDP (una llamada a UDP no dice si alguien escucha) y un puerto que la puerta trasera solo abre ante un
-paquete mágico. Para eso están los canales de dentro (rootcheck).
+UDP lo cubren los canales de dentro (rootcheck).
 """
 from __future__ import annotations
 

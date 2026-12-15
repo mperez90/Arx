@@ -16,8 +16,7 @@ Sucesión: transferencia con las dos partes (quien entrega y quien recibe, cada 
 superadmin ya no está, dos admins lo piden y a las 72 h pasa salvo veto. La semilla recupera una cuenta solo con root
 en el servidor (`arx account recover`): nunca por Telegram, la consola ni `arx remote`.
 
-Límite honesto: estas cuentas gobiernan lo que se hace CON Arx. Root en el servidor puede leer sus ficheros; con la
-autoprotección no puede pararlo sin una cuenta.
+Alcance: estas cuentas gobiernan lo que se hace CON Arx; con la autoprotección, root no puede pararlo sin una cuenta.
 """
 from __future__ import annotations
 

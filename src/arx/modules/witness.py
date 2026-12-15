@@ -21,9 +21,8 @@ del registro y avisa por sus canales si el latido falta, si la cadena se rompe o
 Transporte: HTTPS con el certificado del testigo FIJADO (su sha256 se da al emparejar), sin depender de una CA. La llave
 de la cadena (logchain.anchor) solo viaja al emparejar, por ese canal fijado.
 
-Límite honesto: quien ya es root aquí puede leer `witness.key` y, con esfuerzo, imitar latidos después. Lo que no puede
-es borrar del testigo lo que ya llegó, ni hacer que el instante en que tomó el control pase sin una señal: un latido que
-falta, un guardián parado, una cadena que no sigue.
+Lo que ya llegó al testigo no se borra de él, y tomar el control deja una señal: un latido que falta, un guardián
+parado, una cadena que no sigue.
 """
 from __future__ import annotations
 

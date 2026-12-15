@@ -160,8 +160,7 @@ def run(args: argparse.Namespace) -> int:
         config.write_json(gate._state_path(), st)
         _restart_gate()
         print(tr("✓ Gate in prevent mode: services, containers and accounts without administration can no longer run "
-                 "files from writable places (what you allowed still runs; root and administrators, always). A storm "
-                 "of denials puts it back to observing and tells you."))
+                 "files from writable places (what you allowed still runs; root and administrators, always)."))
         return 0
     if cmd in ("observe", "off"):
         if s["mode"] == "off" or (cmd == "observe" and s["mode"] == "observe"):

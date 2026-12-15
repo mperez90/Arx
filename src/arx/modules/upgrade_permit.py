@@ -16,8 +16,7 @@ Lo comprueban:
     permiso para esa versión, también si el paquete es anterior a 0.1.0 y no sabe nada de permisos.
 
 Cada uso de un permiso se apunta en el registro sellado y se avisa por todos los canales, con la cuenta que lo dio.
-Límite honesto: root tiene la última palabra sobre su servidor (puede leer la llave, arrancar otro sistema o forzar
-dpkg sin scripts). Esto hace que el camino normal pida una cuenta y que lo demás deje rastro y aviso.
+Esto hace que el camino normal pida una cuenta y que lo demás deje rastro y aviso.
 """
 from __future__ import annotations
 

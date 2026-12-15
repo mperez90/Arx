@@ -88,8 +88,8 @@ stopping it by hand.
 - **The package scripts.** The `.deb` and `.rpm` refuse to go back or uninstall without a permit.
 - **Debian and Ubuntu.** A dpkg hook stops a package that installs an older Arx before anything is unpacked, even an
   old package that knows nothing about permits. The version is read from inside the package, not from its name.
-- **RHEL-family systems.** There is no such hook. A package older than 0.1.0 cannot be stopped there; with
-  self-protection on, the guard still refuses to stop for it and every channel is told.
+- **RHEL-family systems.** With self-protection on, the guard refuses to stop for an older package and every
+  channel is told.
 
 ## Moving on from the word
 

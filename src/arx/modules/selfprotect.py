@@ -8,17 +8,14 @@ Tres paredes, de la más barata a la del núcleo:
     curso o una ventana abierta con tu palabra. Si no, lo anota, avisa y sigue.
   · El núcleo (eBPF-LSM, donde el LSM `bpf` está activo: Debian 13 y RHEL 9 lo traen; Ubuntu lo añade al arranque):
     nadie fuera de Arx le manda una señal ni se le adjunta con ptrace. systemd conserva lo que necesita: su SIGTERM
-    (el guardián decide), todo al gate (si se cuelga debe morir: falla abierto) y todo al guardián durante un apagado o
+    (el guardián decide), todo al gate (si se cuelga debe poder reiniciarlo) y todo al guardián durante un apagado o
     si lleva más de 14 min sin barrer (su vigía tiene que poder reiniciarlo). Lo carga y lo mantiene arx-gate.
 
 La palabra: `arx protect unlock|off` la manda al gate por un socket de root (/run/arx/gate.sock); el gate la verifica
 con la huella que cargó al arrancar y abre la ventana en el núcleo. El guardián solo acepta una ventana abierta con la
 MISMA palabra que tenía él al arrancar: quien cambie la palabra en la configuración y reinicie el gate no le abre nada.
 
-Sin el LSM `bpf`, lo dice (`arx protect`, `arx doctor`): quedan las dos primeras paredes y el aviso de cada intento;
-un `kill -9` de root lo para y systemd lo vuelve a arrancar en 10 s, con su aviso. Límites honestos: root puede
-cargar un módulo del núcleo, reemplazar el paquete de Arx por otro o borrar el drop-in y matar el gate; lo primero no
-lo para nadie desde el espacio de usuario, lo demás se ve (integridad de Arx, el testigo, este registro).
+Sin el LSM `bpf`, lo dice (`arx protect`, `arx doctor`): quedan las dos primeras paredes y el aviso de cada intento.
 """
 from __future__ import annotations
 

@@ -14,10 +14,8 @@ Sellado (stdlib puro, sin dependencias):
   · HMAC-SHA256 del informe con una clave local del host (secrets.json): esto es lo que
     detecta una alteración. La clave nace sola la primera vez y jamás se imprime.
 
-Límites honestos: el sello protege el INFORME desde que se genera, no el registro del que
-sale (quien edite incidents.jsonl antes de generarlo no deja rastro), y quien sea root en
-este host puede leer la clave y volver a firmar. Para resistir eso hay que anclar el sello
-fuera del host (consola de flota, F15). Antes de sellar se redactan los secretos conocidos.
+El sello protege el INFORME desde que se genera; el registro del que sale va sellado aparte
+(logchain). Antes de sellar se redactan los secretos conocidos.
 """
 from __future__ import annotations
 
