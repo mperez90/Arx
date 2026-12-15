@@ -3706,8 +3706,14 @@ class AcceptFlowTests(unittest.TestCase):
             return [], []
         self.r.config.save_config({"x": 1})
         ticks = iter([None, KeyboardInterrupt()])
+        real_sleep = self.g.time.sleep
 
-        def fake_sleep(_):
+        def fake_sleep(s):
+            # 0.1.2 · estado: solo la espera del bucle (`guard._wait`) consume los «ticks»; las demás esperas (un
+            # cerrojo que espera a otro hilo del guardián, 5-50 ms) son de verdad: si no, una espera de cerrojo se
+            # comía un tick y la prueba fallaba según el reparto de hilos (CI 3.13)
+            if sys._getframe(1).f_code.co_name != "_wait":
+                return real_sleep(min(s, 0.05))
             t = next(ticks)
             if t:
                 raise t
