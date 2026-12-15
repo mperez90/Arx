@@ -1016,7 +1016,10 @@ def _cgi_impostors(main: int, port: int) -> None:
         for what, argv in variants:
             with open("/var/www/lr-x.py", "w") as f:
                 f.write(f"import os\nos.environ['XDG_DATA_HOME'] = os.environ['XDG_CONFIG_HOME'] = '/tmp'\n"
-                        f"os.dup2(os.open('/dev/null', os.O_RDWR), 0)\nos.execv({argv[0]!r}, {argv!r})\n")
+                        "os.dup2(os.open('/dev/null', os.O_RDWR), 0)\n"
+                        "os.dup2(os.open('/tmp/lr-impostor.err', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666), 1)\n"
+                        "os.dup2(1, 2)\n"
+                        f"os.execv({argv[0]!r}, {argv!r})\n")
             os.chmod("/var/www/lr-x.py", 0o755)
             subprocess.Popen(["curl", "-s", "-m", "8", f"http://127.0.0.1:{port}/lr-x.py"], stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
@@ -1030,11 +1033,12 @@ def _cgi_impostors(main: int, port: int) -> None:
                 time.sleep(0.2)
             weblog._state["verdicts"].clear()
             v = weblog.writer(evil)[0] if evil else None
-            check(f"un CGI de lighttpd que hace exec de {what} no es de fiar", v == "foreign", f"pid {evil}: {v}")
+            check(f"un CGI de lighttpd que hace exec de {what} no es de fiar", v == "foreign",
+                  f"pid {evil}: {v} {sh('tail -3 /tmp/lr-impostor.err').stdout}")
             if evil:
                 sh(f"kill {evil}")
     finally:
-        sh("rm -f /var/www/lr-x.py /var/www/lr-other.conf /var/www/lr-cf")
+        sh("rm -f /var/www/lr-x.py /var/www/lr-other.conf /var/www/lr-cf /tmp/lr-impostor.err")
         if enforcing:
             sh("setenforce 1")
 
