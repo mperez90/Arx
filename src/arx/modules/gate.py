@@ -1785,7 +1785,8 @@ def _verifier_only(cfg: dict | None) -> int:
             got = keeper.poll()
             if got:
                 _append_events(_kernel_paths(got))
-            _sd_notify("WATCHDOG=1")
+            if keeper.accept_ok():        # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+                _sd_notify("WATCHDOG=1")
     except KeyboardInterrupt:
         pass
     finally:
@@ -1909,7 +1910,8 @@ def run_service(cfg: dict | None = None) -> int:
             if time.monotonic() - last_ping >= WATCHDOG_PING_S:
                 last_ping = time.monotonic()
                 with sec("gate.2s.watchdog_ping"):
-                    _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
+                    if keeper.accept_ok():     # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+                        _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
             if time.monotonic() - last_mark > REMARK_EVERY_S:
                 last_mark = time.monotonic()
                 if g.bpf is not None:
@@ -1984,7 +1986,7 @@ IOSchedulingPriority=0
 OOMScoreAdjust=-1000
 MemoryMin=32M
 MemoryMax=512M
-TasksMax=16
+TasksMax=64
 # It reads /proc and the marked places and writes its state; nothing else.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/arx

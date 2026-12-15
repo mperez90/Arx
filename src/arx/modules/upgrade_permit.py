@@ -217,8 +217,8 @@ def _check(what: str, to: str | None, now: float | None) -> tuple[bool, str]:
     _notify("🚨 Arx: " + detail + ".")
     from arx import accounts
     if accounts.gate_silent():
-        return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: start it "
-                         "(sudo systemctl start arx-gate) and ask for the permit again", d=detail)
+        return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it "
+                         "({cmd}) and ask for the permit again", d=detail, cmd=accounts.gate_fix())
     how = "--remove" if what == "remove" else f"--to {to}"
     return False, tr("arx: {d}. An account with «configure» allows it for 15 min:  sudo arx authorize-upgrade {how}",
                      d=detail, how=how)

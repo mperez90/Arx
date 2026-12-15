@@ -1232,7 +1232,8 @@ yours, remove it.
 **Memory.** Every key is checked with scrypt at 128 MiB per try (the OWASP minimum), in the gate, which systemd keeps
 out of the OOM killer's way (`OOMScoreAdjust=-1000`). Give a server with accounts at least **1 GB of RAM**: on a
 512 MB VPS each check pushes the OOM killer towards other processes, `sshd` included. A gate unit you customised by
-hand keeps its own `MemoryMax` (256M, enough).
+hand keeps its own `MemoryMax` and `TasksMax`; the gate checks as many keys at a time as its `MemoryMax` allows
+(one with 256M, two with the default 512M) and serves as many clients as its `TasksMax` allows.
 
 **Commands**
 

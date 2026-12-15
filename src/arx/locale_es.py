@@ -7360,18 +7360,12 @@ ES = {
         'esa firma es de otro desafío o de otra acción, o llegó tarde: vuelve a ejecutar la orden y firma el desafío nuevo',
     "Arx's gate is not answering: the account checks and self-protection are down until it is back":
         'El gate de Arx no contesta: la comprobación de las cuentas y la autoprotección están caídas hasta que vuelva',
-    'someone may have stopped it. Start it:  sudo systemctl start arx-gate  (meanwhile, what loosens is refused)':
-        'puede que alguien lo haya parado. Arráncalo:  sudo systemctl start arx-gate  (mientras tanto, lo que afloja se rechaza)',
     "Arx's gate now checks the Arx accounts itself; it took these from /etc/arx: {names}":
         'El gate de Arx comprueba ahora él mismo las cuentas de Arx; tomó estas de /etc/arx: {names}',
     'anything written by hand before this version came in with them. If one of them is not yours, remove it:  sudo arx account remove <name>':
         'lo que se escribiera a mano antes de esta versión entró con ellas. Si alguna no es tuya, bórrala:  sudo arx account remove <nombre>',
-    "arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: start it (sudo systemctl start arx-gate) and ask for the permit again":
-        'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arráncalo (sudo systemctl start arx-gate) y vuelve a pedir el permiso',
     'its gate was restarted and came back with different Arx accounts: someone with root may have given themselves an account':
         'su gate se reinició y volvió con otras cuentas de Arx: puede que alguien con root se haya dado una cuenta',
-    "Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Start it:  sudo systemctl start arx-gate":
-        'El gate de Arx no contesta, y es él quien comprueba las cuentas: no se autorizó nada. Arráncalo:  sudo systemctl start arx-gate',
     "the change to {names} is in the accounts file, but Arx's gate did not take it ({why}): there it is still as it was":
         'el cambio de {names} está en el fichero de cuentas, pero el gate de Arx no lo tomó ({why}): para él sigue como estaba',
     'it did not answer':
@@ -7418,8 +7412,6 @@ ES = {
         'ninguna todavía: arx account channel telegram <cuenta>',
     'what is critical needs the signature of a key for every account (an account without a key then does nothing critical)':
         'lo crítico pide la firma de una llave a todas las cuentas (una cuenta sin llave no hace entonces nada crítico)',
-    "Arx's gate is not answering: the maintenance pause it has not seen is ignored until it is back (sudo systemctl start arx-gate)":
-        'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva (sudo systemctl start arx-gate)',
     "ℹ Arx, from this version: what loosens asked from Telegram or the web console (unlock, accept, observe, pause, mute, undo, lift, and authorize unless it only blocks) is no longer done with the channel's code alone. It becomes a request you confirm from somewhere else within 10 min: on the server  sudo arx confirm <id>  · with arx remote · or from your other channel. Whoever steals the chat and sees a code can ask, not act. Each channel acts as its own subadmin account (sudo arx account channel). To go back to «the channel's code is enough» (a step down):  sudo arx config set channels.loosen code":
         'ℹ Arx, desde esta versión: lo que afloja pedido desde Telegram o la consola web (desbloquear, aceptar, observar, pausar, silenciar, deshacer, levantar, y autorizar salvo que solo bloquee) ya no se hace solo con el código del canal. Pasa a ser una petición que confirmas desde otro sitio en 10 min: en el servidor  sudo arx confirm <id>  · con arx remote · o desde tu otro canal. Quien robe el chat y vea un código puede pedir, no actuar. Cada canal actúa como su propia cuenta de subadmin (sudo arx account channel). Para volver a «basta el código del canal» (un paso atrás):  sudo arx config set channels.loosen code',
     "systemd says Arx's main process is {pid} ({what}), not the guardian ({me})":
@@ -7442,4 +7434,12 @@ ES = {
         'sacaron un proceso de Arx ({unit}, pid {pid}) de su cgroup, a {cg}',
     "moving it is how someone with root would get it out of systemd's reach and its limits. Arx still protects it; a restart puts it back":
         'moverlo es como alguien con root lo sacaría del alcance de systemd y de sus límites. Arx lo sigue protegiendo; un reinicio lo devuelve a su sitio',
+    "Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Fix:  {cmd}":
+        'El gate de Arx no contesta, y es él quien comprueba las cuentas: no se autorizó nada. Arreglo:  {cmd}',
+    'someone may have stopped it, or it stopped answering. Fix:  {cmd}  (meanwhile, what loosens is refused)':
+        'puede que alguien lo parara, o que dejara de contestar. Arreglo:  {cmd}  (mientras, lo que afloja se niega)',
+    "arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it ({cmd}) and ask for the permit again":
+        'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arréglalo ({cmd}) y vuelve a pedir el permiso',
+    "Arx's gate is not answering: the maintenance pause it has not seen is ignored until it is back ({cmd})":
+        'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva ({cmd})',
 }

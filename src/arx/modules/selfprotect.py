@@ -555,6 +555,32 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
 
 
 # ── en el gate ───────────────────────────────────────────────────────────────
+SCRYPT_MIB = 144      # una comprobación con scrypt 2^17 (128 MiB) y lo que la rodea
+BASE_MIB = 96         # el gate sin comprobar nada
+
+
+def _own_limit(name: str) -> int | None:
+    """Un límite del cgroup de este proceso (pids.max, memory.max); None si no hay («max») o no se sabe."""
+    cg = _proc_cgroup(os.getpid())
+    if cg is None:
+        return None
+    try:
+        with open(os.path.join("/sys/fs/cgroup", cg.lstrip("/"), name)) as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    return int(raw) if raw.isdigit() else None
+
+
+def heavy_max() -> int:
+    """Cuántas comprobaciones con scrypt a la vez caben en el MemoryMax de la unidad (verificación O-N4: tres a la vez
+    llegaron a 432 MiB; con 256M solo cabe una). Entre 1 y Keeper.HEAVY_MAX."""
+    limit = _own_limit("memory.max")
+    if limit is None:
+        return Keeper.HEAVY_MAX
+    return max(1, min(Keeper.HEAVY_MAX, (limit // (1024 * 1024) - BASE_MIB) // SCRYPT_MIB))
+
+
 class _nolock:
     def __enter__(self):
         return self
@@ -579,7 +605,7 @@ class Keeper:
         self.auth: dict = accounts.new_state()
         self._load_auth()
         self.state_lock = threading.RLock()    # el estado del verificador (varios clientes a la vez: revisión O5)
-        self.heavy = threading.BoundedSemaphore(self.HEAVY_MAX)
+        self.heavy = threading.BoundedSemaphore(heavy_max())
         self.grants: dict = {}
         self.permits: dict = {}
         self.confirms: dict = {}    # revisión S9: las peticiones de los canales, aquí y no en un fichero de root
@@ -841,17 +867,48 @@ class Keeper:
             self.why = self.why or f"socket: {type(e).__name__}"
             return False
         self._server = s
-        threading.Thread(target=self._accept, name="arx-gate-protect", daemon=True).start()
-        return True
+        return self.start_accepting()
 
     CLIENTS_MAX = 32
     HEAVY_MAX = 3
 
+    def clients_max(self) -> int:
+        """Cuántos clientes a la vez caben en las tareas que systemd deja a la unidad (verificación O-N1: con
+        TasksMax=16 y 32 clientes, el hilo 13 no podía nacer y se llevaba por delante al que acepta)."""
+        pids = _own_limit("pids.max")
+        if pids is None:
+            return self.CLIENTS_MAX
+        return max(2, min(self.CLIENTS_MAX, pids - threading.active_count() - 4))
+
+    def start_accepting(self) -> bool:
+        """Arranca el hilo que acepta conexiones (o lo vuelve a arrancar si murió)."""
+        if self._server is None:
+            return False
+        if not hasattr(self, "_slots"):
+            self._slots = threading.BoundedSemaphore(self.clients_max())
+        t = threading.Thread(target=self._accept, name="arx-gate-protect", daemon=True)
+        try:
+            t.start()
+        except RuntimeError:
+            return False
+        self._accept_thread = t
+        return True
+
+    def accept_ok(self) -> bool:
+        """Para el vigía de systemd: ¿sigue vivo el hilo que acepta? Si murió se vuelve a arrancar; si ni así, el gate
+        deja de latir y systemd lo reinicia (vivo pero sordo, nadie podía autorizar nada)."""
+        if self._server is None:
+            return True
+        t = getattr(self, "_accept_thread", None)
+        if t is not None and t.is_alive():
+            return True
+        return bool(self.start_accepting())
+
     def _accept(self) -> None:
         """Un hilo por cliente (revisión 0.1.2, O5): antes se atendía de uno en uno, y cada comprobación con scrypt 2^17
         tarda 0,2-0,5 s; nueve órdenes a la vez dejaban sin respuesta a la consulta de estado más de 2 s y a varias
-        con «conexión rechazada». scrypt va además con un semáforo de HEAVY_MAX (128 MiB cada uno)."""
-        slots = threading.BoundedSemaphore(self.CLIENTS_MAX)
+        con «conexión rechazada». scrypt va además con un semáforo de heavy_max() (128 MiB cada uno)."""
+        slots = self._slots
         while True:
             try:
                 c, _ = self._server.accept()
@@ -860,7 +917,11 @@ class Keeper:
             if not slots.acquire(blocking=False):
                 c.close()
                 continue
-            threading.Thread(target=self._serve_one, args=(c, slots), name="arx-gate-client", daemon=True).start()
+            try:
+                threading.Thread(target=self._serve_one, args=(c, slots), name="arx-gate-client", daemon=True).start()
+            except RuntimeError:          # verificación O-N1: sin tareas libres, esa conexión se cierra y nada más
+                c.close()
+                slots.release()
 
     def _serve_one(self, c: socket.socket, slots) -> None:
         try:
@@ -2133,8 +2194,8 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
             return [{"sev": "high", "kind": "self_tamper",
                      "detail": tr("Arx's gate is not answering: the account checks and self-protection are down until "
                                   "it is back"),
-                     "why": tr("someone may have stopped it. Start it:  sudo systemctl start arx-gate  (meanwhile, "
-                               "what loosens is refused)"),
+                     "why": tr("someone may have stopped it, or it stopped answering. Fix:  {cmd}  (meanwhile, what "
+                               "loosens is refused)", cmd=accounts.gate_fix()),
                      "fp_key": f"self_tamper|gate_down|{int(time.time()) // 3600}"}]
         return []
     if st.get("accounts"):

@@ -75,7 +75,7 @@ def active(now: float | None = None) -> dict | None:
         if accounts.unattested_alarm("pause", now):
             if accounts.attest_silent():   # O4: no es «a mano», es que el gate no contesta
                 _record("self_tamper", "high", tr("Arx's gate is not answering: the maintenance pause it has not seen is "
-                                                   "ignored until it is back (sudo systemctl start arx-gate)"))
+                                                   "ignored until it is back ({cmd})", cmd=accounts.gate_fix()))
             else:
                 _record("self_tamper", "crit", tr("a maintenance pause was written into pause.json without an Arx "
                                                    "account ({by}, until {t} UTC): Arx ignores it and keeps acting",

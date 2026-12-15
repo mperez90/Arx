@@ -135,7 +135,8 @@ class O5_TheTerminalDoesNotFallBackToTheDisk(_Gate):
         accounts._forget_gate()                       # otra orden, otro proceso
         self.k = None                                 # el gate no contesta
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), mock.patch.object(accounts.time, "sleep", lambda s: None):
+        with contextlib.redirect_stdout(out), mock.patch.object(accounts.time, "sleep", lambda s: None), \
+                mock.patch.object(accounts, "_gate_unit_state", lambda: ("loaded", "inactive")):
             who = accounts.authorize("decide", "unblock", ask=lambda p: "mperez" if "cuenta" in p.lower() else "1",
                                      ask_secret=lambda p: KEY)
         self.assertIsNone(who, "no se comprueba contra accounts.json en silencio")

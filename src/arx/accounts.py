@@ -1169,9 +1169,27 @@ def gate_state() -> str:
     return "none"
 
 
+def _gate_unit_state() -> tuple[str, str]:
+    """(LoadState, ActiveState) de arx-gate.service; («», «») si no se sabe."""
+    from arx.modules import selfprotect
+    got = selfprotect._systemd_show("arx-gate.service", ("LoadState", "ActiveState"))
+    return got.get("LoadState", ""), got.get("ActiveState", "")
+
+
+def gate_fix() -> str:
+    """La orden que lo arregla (verificación O-N1 y O-N5): vivo pero sordo, reiniciarlo; sin la unidad (tras un
+    `apt remove` sin purge), instalar el servicio; parado, arrancarlo."""
+    load, active = _gate_unit_state()
+    if load == "not-found":
+        return "sudo arx service install"
+    if active in ("active", "activating", "reloading"):
+        return "sudo systemctl restart arx-gate"
+    return "sudo systemctl start arx-gate"
+
+
 def gate_silent_text() -> str:
-    return tr("Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Start "
-              "it:  sudo systemctl start arx-gate")
+    return tr("Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. "
+              "Fix:  {cmd}", cmd=gate_fix())
 
 
 def gate_was_ruling() -> bool:

@@ -1243,7 +1243,8 @@ esta versión, Arx enumera las cuentas que el gate tomó de `/etc/arx`: si algun
 **Memoria.** Cada clave se comprueba con scrypt a 128 MiB por intento (el mínimo de OWASP), en el gate, al que systemd
 aparta del OOM killer (`OOMScoreAdjust=-1000`). Da a un servidor con cuentas al menos **1 GB de RAM**: en un VPS de
 512 MB cada comprobación empuja al OOM killer hacia otros procesos, `sshd` incluido. Una unidad del gate que hayas
-personalizado a mano conserva su propio `MemoryMax` (256M, suficiente).
+personalizado a mano conserva sus `MemoryMax` y `TasksMax`; el gate comprueba a la vez tantas claves como le
+deja su `MemoryMax` (una con 256M, dos con los 512M de serie) y atiende a tantos clientes como le deja su `TasksMax`.
 
 **Comandos**
 
