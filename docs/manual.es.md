@@ -478,7 +478,7 @@ quien nunca ha usado Telegram.
 
 - **Ante un escaneo**: `block` corta la IP que escanea durante una hora; `tarpit` la frena en su
   lugar, más prudente si la dirección puede ser compartida (una oficina, un operador móvil).
-- **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-una-excepción-anterior).
+- **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-las-cuentas).
 
 **Paso 8: programa de mejora** (opcional, por defecto no). Sección 12.
 

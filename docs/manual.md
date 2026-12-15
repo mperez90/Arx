@@ -470,7 +470,7 @@ by step for someone who has never used Telegram.
 
 - **On a scan**: `block` cuts the scanning IP for an hour; `tarpit` slows it down instead, which is
   kinder if the address may be shared (an office, a mobile carrier).
-- **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-one-older-exception).
+- **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-accounts).
 
 **Step 8: improvement program** (optional, default no). Section 12.
 
