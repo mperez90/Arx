@@ -940,6 +940,8 @@ def check_tpm(c: dict) -> dict:
                               if st.get("strict") else
                               tr("Arx warns when they open it (with protect.tpm_strict it would deny them): {names}",
                                  names=", ".join(left)[:200]))
+    if st.get("srk"):   # cuarta revisión de L3 (M2): la llave primaria, confiada al primer uso; su huella, a la vista
+        extra += " · " + tr("TPM storage key {fpr} (trusted on first use)", fpr=st["srk"])
     if not st["nv"]:
         return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): a restored copy of the gate "
                                      "state is not detected", why=st.get("nv_why") or "?") + extra)

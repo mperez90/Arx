@@ -8857,6 +8857,18 @@ ES = {
         "ℹ TPM: estos también lo usan; Arx avisará cuando lo abran (protect.tpm_strict los negaría): {names}",
     "tpm2-abrmd shares the TPM with whoever talks to it over D-Bus: the kernel sees only tpm2-abrmd":
         "tpm2-abrmd comparte el TPM con quien le hable por D-Bus: el núcleo solo ve a tpm2-abrmd",
+    "read the key that unlocks what Arx seals in the TPM":
+        "leer la llave que abre lo que Arx sella en el TPM",
+    "the TPM did not answer when the gate started: its saved state is checked as soon as it does; meanwhile the "
+    "remote channels wait":
+        "el TPM no contestó al arrancar el gate: su estado guardado se comprueba en cuanto conteste; mientras, los "
+        "canales remotos esperan",
+    "a TPM busy or in self-test answers a little later; one that never comes back (the device removed) is what "
+    "someone would do so that a restored state is not checked":
+        "un TPM ocupado o en autoprueba contesta un poco después; uno que no vuelve nunca (el dispositivo quitado) es "
+        "lo que haría alguien para que no se compruebe un estado restaurado",
+    "TPM storage key {fpr} (trusted on first use)":
+        "llave de almacenamiento del TPM {fpr} (confiada al primer uso)",
     "other TPM users here: {names}":
         "otros usuarios del TPM aquí: {names}",
     "protect.tpm_strict DENIES them: {names}":

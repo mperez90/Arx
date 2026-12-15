@@ -787,14 +787,43 @@ def cleartext_hashes(raw: bytes) -> set | None:
     return out if seen else None
 
 
-def merge_certs(blobs: list[bytes], want: set | None = None) -> list[Cert]:
+def _over_caps(group: list) -> bool:
+    """¿Pasa ese grupo (primaria y lo de detrás) de los topes de _cert (revocaciones o autofirmas de la primaria)?"""
+    try:
+        primary = _pubkey(group[0][1], strict=False)
+    except Error:
+        return False
+    seen: set = set()
+    revs = claimed = 0
+    for tag, body in group[1:]:
+        if tag != 2 or body in seen:
+            continue
+        seen.add(body)
+        try:
+            sig = parse_signature(body)
+        except Error:
+            continue
+        if not _by_primary(sig, primary):
+            continue
+        if sig.type == 0x20:
+            revs += 1
+        else:
+            claimed += 1
+    return revs > MAX_REVOCATIONS or claimed > MAX_SIGS_PER_CERT
+
+
+def merge_certs(blobs: list[bytes], want: set | None = None, trusted: int | None = None) -> list[Cert]:
     """Revisión M1: la misma llave de varios sitios (el llavero del disco y la copia que guardó Arx) en una sola: todas
     sus autofirmas (manda la más nueva) y TODAS sus revocaciones. Root puede dejar en el disco una copia vieja de la
-    llave sin la revocación que ya se vio; aquí no se pierde."""
-    groups: dict[str, list] = {}
+    llave sin la revocación que ya se vio; aquí no se pierde.
+    Cuarta revisión de L3 (B2): `trusted`, el índice de la copia de Arx (sellada). Si juntar un llavero del disco con
+    ella pasa de los topes (T2: la llave no valdría), ese llavero se deja fuera para esa llave y se usa la copia de
+    Arx: la basura que alguien añada en el disco no invalida la llave buena (ni esconde su revocación)."""
+    parts: dict[str, dict[int, list]] = {}
+    primary: dict[str, tuple] = {}
     order: list[str] = []
     wanted = {w.upper() for w in want} if want is not None else None
-    for data in blobs:
+    for idx, data in enumerate(blobs):
         try:
             if isinstance(data, str) or data[:5] == b"-----":
                 text = data if isinstance(data, str) else data.decode("ascii", "replace")
@@ -813,21 +842,34 @@ def merge_certs(blobs: list[bytes], want: set | None = None) -> list[Cert]:
                     if wanted is not None and fpr not in wanted:
                         cur = None
                         continue
-                    if fpr not in groups:
-                        if len(groups) >= MAX_CERTS:
+                    if fpr not in primary:
+                        if len(primary) >= MAX_CERTS:
                             cur = None
                             continue
-                        groups[fpr] = [(tag, body)]
+                        primary[fpr] = (tag, body)
                         order.append(fpr)
                     cur = fpr
-                elif cur is not None and len(groups[cur]) < 4096:
-                    groups[cur].append((tag, body))
+                    parts.setdefault(fpr, {}).setdefault(idx, [])
+                elif cur is not None and len(parts[cur][idx]) < 4096:
+                    parts[cur][idx].append((tag, body))
         except Error:
             continue
     out = []
     for fpr in order:
+        srcs = parts.get(fpr) or {}
+        if trusted is None:
+            chosen = sorted(srcs)
+        else:
+            chosen = [trusted] if trusted in srcs else []
+            for i in sorted(srcs):
+                if i == trusted:
+                    continue
+                trial = [primary[fpr]] + [p for k in chosen + [i] for p in srcs[k]]
+                if not _over_caps(trial):
+                    chosen.append(i)
+        group = [primary[fpr]] + [p for k in chosen for p in srcs[k]]
         try:
-            c = _cert(groups[fpr])
+            c = _cert(group)
         except Error:
             c = None
         if c is not None:

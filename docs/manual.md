@@ -3316,7 +3316,9 @@ Every attempt is a critical alert naming who tried (its name and account, taken 
 **The TPM.** Where there is a TPM2, the gate seals its state (used-code counters, waits) with a key that lives in the
 TPM, bound to the measured boot (PCR 7), and a counter that only goes up: an older copy restored or a rewritten state
 is a critical alert, and then every remote channel waits the maximum before accepting a code (the local one does not).
-Arx talks to the TPM itself, over encrypted sessions: the secret never crosses the bus in clear. The kernel leaves the
+Arx talks to the TPM itself, over encrypted sessions: the secret never crosses the bus in clear, and what it seals also
+needs a value that the kernel only lets the guard and the gate read (another program talking to the TPM cannot open it).
+A busy TPM, or one in self-test, is not an alarm: Arx retries and, meanwhile, remote channels wait. The kernel leaves the
 TPM to Arx and to its known legitimate users (systemd opening encrypted credentials, `/etc/crypttab` volumes with
 `tpm2-device`, tpm2-abrmd, systemd-pcrphase, keylime); anyone else who opens it is a high alert. With
 `arx config set protect.tpm_strict true` (hardening: no account needed) the kernel also denies it. `arx doctor` and

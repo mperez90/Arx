@@ -281,16 +281,18 @@ def anchor_certs(store: dict, pinned: set[str] | None = None) -> list:
                     blobs.append(fh.read(openpgp.MAX_KEYRING + 1))
         except OSError:
             continue
+    trusted = None
     try:
         with open(config.state_dir() / "pkgseal-keys.gpg", "rb") as fh:
             blobs.append(fh.read(openpgp.MAX_KEYRING + 1))
+            trusted = len(blobs) - 1   # cuarta revisión de L3 (B2): la copia de Arx manda si el disco trae basura
     except OSError:
         pass
     key = (tuple(sorted(pinned)), tuple(hashlib.sha256(b).hexdigest() for b in blobs))
     with _lock:
         if _anchor_mem.get("key") == key:
             return list(_anchor_mem["certs"])
-    certs = openpgp.merge_certs(blobs, want=set(pinned))
+    certs = openpgp.merge_certs(blobs, want=set(pinned), trusted=trusted)
     with _lock:
         _anchor_mem.update(key=key, certs=tuple(certs))
     return certs

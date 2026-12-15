@@ -30,7 +30,7 @@ def _affine(j):
 
 class FakeTPM2:
     HANDLES_IN = {T.CC_CREATE_PRIMARY: 1, T.CC_CREATE: 1, T.CC_LOAD: 1, T.CC_UNSEAL: 1, T.CC_FLUSH: 0,
-                  T.CC_START_AUTH: 2, T.CC_POLICY_PCR: 1, T.CC_PCR_READ: 0, 0x182: 1}
+                  T.CC_START_AUTH: 2, T.CC_POLICY_PCR: 1, T.CC_PCR_READ: 0, 0x182: 1, T.CC_POLICY_AUTH_VALUE: 1}
 
     def __init__(self, seed: bytes | None = None):
         self.seed = seed or os.urandom(32)
@@ -82,15 +82,18 @@ class FakeTPM2:
                 s = self.sessions.get(sh)
                 if s is None:
                     raise _Rc(RC_HANDLE)
+                # sesión HMAC: sessionKey ‖ authValue de la entidad; de política, solo tras PolicyAuthValue
+                ent = (self.objects.get(handles[0]) or {}).get("auth", b"") if handles else b""
+                key = s["key"] + (ent if (not s["is_policy"] or s.get("auth_needed")) else b"")
                 cp = hashlib.sha256(struct.pack(">I", cc) + b"".join(self._name(h) for h in handles) + params).digest()
-                want = hmac.new(s["key"], cp + nonce_c + s["nonce"] + bytes([attrs]), hashlib.sha256).digest()
+                want = hmac.new(key, cp + nonce_c + s["nonce"] + bytes([attrs]), hashlib.sha256).digest()
                 if not hmac.compare_digest(mac, want):
                     raise _Rc(RC_AUTH_FAIL_S1)
                 if attrs & T.ATTR_DECRYPT:
                     body, rest = _take2(params, 0)
-                    mask = T.kdfa(s["key"], b"XOR", nonce_c, s["nonce"], len(body) * 8)
+                    mask = T.kdfa(key, b"XOR", nonce_c, s["nonce"], len(body) * 8)
                     params = T._b2(T._xor(body, mask)) + params[rest:]
-                sess = (sh, s, nonce_c, attrs)
+                sess = (sh, s, nonce_c, attrs, key)
         else:
             params = cmd[off:]
         out_h, rparams = getattr(self, f"cc_{cc:x}")(handles, params, sess)
@@ -100,16 +103,16 @@ class FakeTPM2:
         if sess is None:
             rauth = T._b2(b"") + bytes([T.ATTR_CONTINUE]) + T._b2(b"")
         else:
-            sh, s, nonce_c, attrs = sess
+            sh, s, nonce_c, attrs, key = sess
             nonce_t = os.urandom(32)
             if attrs & T.ATTR_ENCRYPT:
                 body, rest = _take2(rparams, 0)
-                mask = T.kdfa(s["key"], b"XOR", nonce_t, nonce_c, len(body) * 8)
+                mask = T.kdfa(key, b"XOR", nonce_t, nonce_c, len(body) * 8)
                 rparams = T._b2(T._xor(body, mask)) + rparams[rest:]
             if self.tamper_unseal and cc == T.CC_UNSEAL:
                 rparams = rparams[:-1] + bytes([rparams[-1] ^ 1])      # alguien en medio cambia un bit
             rp = hashlib.sha256(struct.pack(">II", 0, cc) + rparams).digest()
-            rmac = hmac.new(s["key"], rp + nonce_t + nonce_c + bytes([attrs]), hashlib.sha256).digest()
+            rmac = hmac.new(key, rp + nonce_t + nonce_c + bytes([attrs]), hashlib.sha256).digest()
             s["nonce"] = nonce_t
             rauth = T._b2(nonce_t) + bytes([attrs]) + T._b2(rmac)
             if not attrs & T.ATTR_CONTINUE:
@@ -141,7 +144,7 @@ class FakeTPM2:
         nonce_t = os.urandom(32)
         h = self._new(0x03000000 if stype == T.TPM_SE_POLICY else 0x02000000)
         self.sessions[h] = {"key": T.kdfa(salt, b"ATH", nonce_t, nonce_c, 256), "nonce": nonce_t,
-                            "policy": b"\0" * 32}
+                            "policy": b"\0" * 32, "is_policy": stype == T.TPM_SE_POLICY}
         return [h], T._b2(nonce_t)
 
     def _priv(self, parent: int, pub: bytes, data: bytes) -> bytes:
@@ -152,11 +155,11 @@ class FakeTPM2:
 
     def cc_153(self, handles, params, sess):           # Create
         sens, o = _take2(params, 0)
-        _auth, so = _take2(sens, 0)
+        auth, so = _take2(sens, 0)
         data, _ = _take2(sens, so)
         pub, o = _take2(params, o)
         tk = struct.pack(">HI", 0x8021, T.TPM_RH_OWNER) + T._b2(b"")
-        return [], T._b2(self._priv(handles[0], pub, data)) + T._b2(pub) + T._b2(b"") + T._b2(b"") + tk
+        return [], T._b2(self._priv(handles[0], pub, T._b2(auth) + data)) + T._b2(pub) + T._b2(b"") + T._b2(b"") + tk
 
     def cc_157(self, handles, params, sess):           # Load
         priv, o = _take2(params, 0)
@@ -166,8 +169,16 @@ class FakeTPM2:
         if not hmac.compare_digest(priv[:32], hmac.new(k, priv[32:], hashlib.sha256).digest()):
             raise _Rc(RC_INTEGRITY)
         h = self._new(0x80000000)
-        self.objects[h] = {"pub": pub, "data": T._xor(priv[32:], T._stream(k, len(priv) - 32))}
+        plain = T._xor(priv[32:], T._stream(k, len(priv) - 32))
+        auth, o = _take2(plain, 0)
+        self.objects[h] = {"pub": pub, "data": plain[o:], "auth": auth}
         return [h], T._b2(T.name_of(pub))
+
+    def cc_16b(self, handles, params, sess):           # PolicyAuthValue
+        s = self.sessions[handles[0]]
+        s["policy"] = hashlib.sha256(s["policy"] + struct.pack(">I", T.CC_POLICY_AUTH_VALUE)).digest()
+        s["auth_needed"] = True
+        return [], b""
 
     def cc_17f(self, handles, params, sess):           # PolicyPCR
         _d, o = _take2(params, 0)
@@ -213,3 +224,27 @@ class _Rc(Exception):
     def __init__(self, rc):
         super().__init__(hex(rc))
         self.rc = rc
+
+
+def patch_tpm(tc, fake: FakeTPM2 | None = None, raw=None) -> FakeTPM2:
+    """Pone el TPM de mentira debajo de tpmseal durante la prueba `tc` (y un directorio de estado propio si no lo hay:
+    ahí va el valor de autorización). `raw`: otro transporte (para inyectar errores); por omisión, el del TPM."""
+    import shutil
+    import tempfile
+    from unittest import mock
+    fake = fake or FakeTPM2()
+    if not os.environ.get("ARX_STATE_DIR"):
+        d = tempfile.mkdtemp(prefix="arx-tpmfake-")
+        tc.addCleanup(shutil.rmtree, d, True)
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": d})
+        p.start()
+        tc.addCleanup(p.stop)
+    for p in (mock.patch.object(T, "TEST_DEVICE", "/dev/fake-tpmrm0"),
+              mock.patch.object(T._Tpm, "__enter__", lambda s: s),
+              mock.patch.object(T._Tpm, "_raw", (lambda s, cmd: raw(s, cmd)) if raw else (lambda s, cmd: fake.raw(cmd))),
+              mock.patch.dict(T._state, {"available": None, "why": None, "at": 0.0}),
+              mock.patch.dict(T._keys, {}, clear=True),
+              mock.patch.object(T, "RETRY_FIRST_S", 0.001), mock.patch.object(T, "RETRY_BUDGET_S", 0.05)):
+        p.start()
+        tc.addCleanup(p.stop)
+    return fake

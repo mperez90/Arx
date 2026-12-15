@@ -69,8 +69,26 @@ def kernel_dev_of(path: str, mounts: list | None = None) -> int | None:
         return None
 
 
+def signed_intact(path: str) -> bool:
+    """Cuarta revisión de L3 (M1): ¿es ese fichero el que instaló un paquete de un repositorio FIRMADO, sin tocar?
+    (pkgseal/provenance: su dueño, su resumen contra el manifiesto sellado y la firma de la versión instalada). Un
+    binario puesto a mano en la ruta de tpm2-abrmd (sin el paquete) o uno cambiado, no."""
+    try:
+        from arx.modules import provenance
+        if not provenance.available():
+            return False
+        real = os.path.realpath(path)
+        pkg = provenance.package_of(real) or provenance.package_of(path)
+        if not pkg or provenance.intact(real, pkg) is not True:
+            return False
+        return bool(provenance.signed_origin(pkg, installed_only=True)[0])
+    except Exception:  # noqa: BLE001 - sin poder probarlo, no entra en la lista (con protect.tpm_strict, se niega)
+        return False
+
+
 def allowed_exes() -> dict[tuple[int, int], str]:
-    """{(inodo, dispositivo del núcleo): nombre} de los ejecutables de EXES que hay aquí (siguiendo enlaces)."""
+    """{(inodo, dispositivo del núcleo): nombre} de los ejecutables de EXES que hay aquí (siguiendo enlaces) y que son,
+    sin tocar, los de un paquete firmado (M1: la ruta sola no basta)."""
     mounts = _mounts()
     out = {}
     for name, paths in EXES:
@@ -78,6 +96,8 @@ def allowed_exes() -> dict[tuple[int, int], str]:
             try:
                 st = os.stat(p)
             except OSError:
+                continue
+            if not signed_intact(p):
                 continue
             dev = kernel_dev_of(p, mounts)
             if dev is not None:

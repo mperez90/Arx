@@ -76,13 +76,11 @@ class Base(unittest.TestCase):
         self.tpm = FakeTPM()
         counter = tpmseal.NVCounter(device="/dev/fake-tpm")
         counter._xfer = self.tpm.xfer
-        for p in (mock.patch.dict(tpmseal._state, {"available": True}),
-                  mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None}),
-                  mock.patch.dict(tpmseal._keys, {}, clear=True),
-                  # sin systemd-creds aquí: el sobre es «plain», pero el contador es el del TPM simulado
-                  mock.patch.object(tpmseal, "sealed_kind", lambda blob: "tpm2")):
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None})
+        p.start()
+        self.addCleanup(p.stop)
+        from _tpm2fake import patch_tpm
+        self.fake = patch_tpm(self)      # el sellado, contra el TPM de mentira (con su criptografía)
         self.counter = counter
 
 
@@ -136,12 +134,11 @@ class GateRestart(unittest.TestCase):
         self.tpm = FakeTPM()
         counter = tpmseal.NVCounter(device="/dev/fake-tpm")
         counter._xfer = self.tpm.xfer
-        for p in (mock.patch.dict(tpmseal._state, {"available": True}),
-                  mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None}),
-                  mock.patch.dict(tpmseal._keys, {}, clear=True),
-                  mock.patch.object(tpmseal, "sealed_kind", lambda blob: "tpm2")):
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None})
+        p.start()
+        self.addCleanup(p.stop)
+        from _tpm2fake import patch_tpm
+        self.fake = patch_tpm(self)
         counter.ensure()
         self.counter = counter
 

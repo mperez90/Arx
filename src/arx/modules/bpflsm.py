@@ -565,6 +565,7 @@ PTRACE_MODE_ATTACH = 0x02
 PTRACE_MARK = 255          # en `tries`, «señal» 255 = un ptrace
 CG_MARK = 254              # 254 = escribir en cgroup.kill/freeze/procs de Arx
 SECRET_MARK = 253          # 253 = abrir el fichero de los secretos TOTP del gate (revisión de L3)
+ARXFILE_MARK = 251         # 251 = abrir un fichero que solo lee Arx (el valor de autorización del TPM; L3, M1)
 MAX_SECRETS = 8
 ROLE_GUARD, ROLE_GATE = 1, 2
 # Verificación N4: lo que lanzan el guardián y el gate se protege igual (nadie de fuera lo mata ni lo traza), pero
@@ -790,6 +791,74 @@ def secret_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) -
     ])
 
 
+def arxfile_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) -> bytes:
+    """file_open (cuarta revisión de L3, M1): los ficheros que solo lee Arx (el valor de autorización de lo que Arx
+    sella en el TPM): el guardián y el gate (su rol en `protect`, no el de un hijo suyo). Root, pid 1 y cualquier
+    otro, no. Lo negado se anota en `tries` (ARXFILE_MARK). La misma forma que secret_program (de la pista cuentas),
+    con el gate Y el guardián."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_dw(2, 1, off["f_inode"]),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_w(9, 3, off["s_dev"]),             # r9 = dispositivo (sb->s_dev)
+        ld_map_fd(1, secrets_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        ("jne_reg", 3, 9, "allow"),            # el mismo número de inodo en otro sistema de ficheros: no es él
+        call(HELPER_PID_TGID),
+        rsh_imm(0, 32),
+        stx_w(10, 0, -12),
+        ld_map_fd(1, protect_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "record"),
+        ldx_w(5, 0, 0),
+        ("jne_imm", 5, ROLE_CHILD, "allow"),   # el guardián o el gate
+        "record",
+        mov_imm(7, ARXFILE_MARK),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "new"),
+        mov_reg(6, 0),
+        mov_imm(1, 1),
+        atomic_add_dw(6, 1, 0),
+        stx_dw(6, 7, 8),
+        stx_dw(6, 8, 16),
+        call(HELPER_UID_GID),
+        stx_dw(6, 0, 24),
+        mov_reg(1, 6), add_imm(1, 32),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ("ja", "deny"),
+        "new",
+        st_dw(10, -88, 1),
+        stx_dw(10, 7, -80),
+        stx_dw(10, 8, -72),
+        call(HELPER_UID_GID),
+        stx_dw(10, 0, -64),
+        mov_reg(1, 10), add_imm(1, -56),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        mov_reg(3, 10), add_imm(3, -88),
+        mov_imm(4, BPF_ANY),
+        call(HELPER_MAP_UPDATE),
+        "deny",
+        mov_imm(0, -EPERM),
+        exit_(),
+        "allow",
+        mov_imm(0, 0),
+        exit_(),
+    ])
+
+
 # 0.1.2 · lim-confianza (L3-6): `inode_mkdir` bajo los cgroups de Arx. Root creaba `arx.service/x` y metía ahí lo que
 # quisiera; el gate lo mataba en su repaso de 2 s (S-N3), pero esos dos segundos el proceso estaba en el árbol de Arx.
 # Ahora el núcleo niega crear un subcgroup dentro de las unidades de Arx a quien no es Arx (con las reglas de pid 1:
@@ -949,6 +1018,8 @@ class SelfGuard:
             self.fds.append(self.files_fd)
             self.secrets_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_sec")
             self.fds.append(self.secrets_fd)
+            self.arxfiles_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_own")   # L3, M1
+            self.fds.append(self.arxfiles_fd)
             for prog, hook, name in ((kill_program, "kill", b"arx_self_kill"),
                                      (ptrace_program, "ptrace", b"arx_self_trace"),
                                      (cgfile_program, "open", b"arx_self_cgf")):
@@ -960,6 +1031,11 @@ class SelfGuard:
             # revisión de L3: el fichero de los secretos TOTP, solo del gate
             fd, _log = prog_load(secret_program(self.off, self.protect_fd, self.tries_fd, self.secrets_fd),
                                  self.off["open"], b"arx_self_sec")
+            self.fds.append(fd)
+            self.fds.append(attach(fd))
+            # cuarta revisión de L3 (M1): el valor de autorización de lo que Arx sella en el TPM, solo de Arx
+            fd, _log = prog_load(arxfile_program(self.off, self.protect_fd, self.tries_fd, self.arxfiles_fd),
+                                 self.off["open"], b"arx_self_own")
             self.fds.append(fd)
             self.fds.append(attach(fd))
             self.devs_fd = None
@@ -995,6 +1071,7 @@ class SelfGuard:
         self.procs: dict[int, int] = {}
         self.cgfiles: dict[int, int] = {}
         self.secrets: dict[tuple[int, int], bool] = {}
+        self.arxfiles: dict[tuple[int, int], bool] = {}
         self.tpm_exes: dict[tuple[int, int], str] = {}
         self.tpm_strict = False
         self.seen: dict[int, int] = {}
@@ -1032,6 +1109,16 @@ class SelfGuard:
         for key in want - set(self.secrets):
             map_update(self.secrets_fd, struct.pack("<Q", key[1]), struct.pack("<I", key[0] & 0xFFFFFFFF))
             self.secrets[key] = True
+
+    def protect_arx_files(self, files) -> None:
+        """M1: exactamente esos ficheros que solo lee Arx [(dispositivo del núcleo, inodo)]."""
+        want = {(int(d), int(i)) for d, i in list(files)[:MAX_SECRETS] if i}
+        for key in [k for k in self.arxfiles if k not in want]:
+            map_delete(self.arxfiles_fd, struct.pack("<Q", key[1]))
+            self.arxfiles.pop(key, None)
+        for key in want - set(self.arxfiles):
+            map_update(self.arxfiles_fd, struct.pack("<Q", key[1]), struct.pack("<I", key[0] & 0xFFFFFFFF))
+            self.arxfiles[key] = True
 
     def protect_devices(self, paths=("/dev/tpmrm0", "/dev/tpm0"), strict: bool = False) -> list[str]:
         """R6: esos dispositivos solo para Arx. El número va en el formato del núcleo (MKDEV: mayor << 20 | menor), no

@@ -607,10 +607,9 @@ class Keys(Base):
                 return struct.pack(">HII", tpmseal.TPM_ST_NO_SESSIONS, 10, 0x101)
             return fake.raw(cmd)
         st = contextlib.ExitStack()
-        st.enter_context(mock.patch.object(tpmseal, "_device", lambda: "/dev/fake-tpmrm0"))
+        st.enter_context(mock.patch.object(tpmseal, "TEST_DEVICE", "/dev/fake-tpmrm0"))
         st.enter_context(mock.patch.object(tpmseal._Tpm, "__enter__", lambda t: t))
         st.enter_context(mock.patch.object(tpmseal._Tpm, "_raw", raw))
-        st.enter_context(mock.patch.dict(os.environ, {"ARX_TPM_DEVICE": "/dev/fake-tpmrm0"}))
         return st
 
     def test_r5_tpm_sealing_when_available(self):

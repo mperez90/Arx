@@ -544,15 +544,11 @@ class T6_ArxSealsWithTheTpmItself(unittest.TestCase):
 
     def setUp(self):
         from unittest import mock
-        from _tpm2fake import FakeTPM2
+        from _tpm2fake import patch_tpm
         from arx import tpmseal
         self.T = tpmseal
-        self.fake = FakeTPM2()
-        for p in (mock.patch.object(tpmseal, "_device", lambda: "/dev/fake-tpmrm0"),
-                  mock.patch.object(tpmseal._Tpm, "__enter__", lambda s: s),
-                  mock.patch.object(tpmseal._Tpm, "_raw", lambda s, cmd: self.fake.raw(cmd)),
-                  mock.patch.dict(tpmseal._state, {"available": True, "why": None}),
-                  mock.patch("subprocess.run", side_effect=AssertionError("no external programs")),
+        self.fake = patch_tpm(self)
+        for p in (mock.patch("subprocess.run", side_effect=AssertionError("no external programs")),
                   mock.patch("shutil.which", side_effect=AssertionError("no PATH lookups"))):
             p.start()
             self.addCleanup(p.stop)
@@ -586,7 +582,7 @@ class T6_ArxSealsWithTheTpmItself(unittest.TestCase):
         # nunca una llave persistente (root podría poner ahí una importada): la primaria se crea cada vez
         cmds = self.fake.wire[0::2]
         ccs = [struct.unpack(">I", c[6:10])[0] for c in cmds]
-        self.assertEqual(ccs.count(T.CC_CREATE_PRIMARY), 2)
+        self.assertEqual(ccs.count(T.CC_CREATE_PRIMARY), 3)     # la prueba de available(), sellar y abrir
         for c, cc in zip(cmds, ccs):
             if cc in (T.CC_CREATE, T.CC_LOAD):
                 self.assertEqual(struct.unpack(">I", c[10:14])[0] >> 24, 0x80)   # transitoria, no 0x81
@@ -731,12 +727,11 @@ class T9_PrudentWaitForEveryRemoteChannel(unittest.TestCase):
         tpm = FakeTPM()
         counter = tpmseal.NVCounter(device="/dev/fake-tpm")
         counter._xfer = tpm.xfer
-        for p in (mock.patch.dict(tpmseal._state, {"available": True}),
-                  mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None}),
-                  mock.patch.dict(tpmseal._keys, {}, clear=True),
-                  mock.patch.object(tpmseal, "sealed_kind", lambda blob: "tpm2")):
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None})
+        p.start()
+        self.addCleanup(p.stop)
+        from _tpm2fake import patch_tpm
+        self.fake = patch_tpm(self)
         counter.ensure()
 
     def _verify(self, k, channel):

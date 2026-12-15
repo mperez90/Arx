@@ -3371,7 +3371,9 @@ Cada intento es una alerta crítica con quién lo intentó (su nombre y su cuent
 **El TPM.** Donde hay TPM2, el gate sella su estado (contadores de códigos usados, esperas) con una llave que vive en
 el TPM, atada al arranque medido (PCR 7), y un contador que solo sube: una copia de antes restaurada o un estado
 reescrito es un aviso crítico, y entonces todo canal remoto espera lo máximo antes de aceptar un código (el local, no).
-Arx habla con el TPM él mismo, con sesiones cifradas: el secreto no cruza el bus en claro. El núcleo deja el TPM a
+Arx habla con el TPM él mismo, con sesiones cifradas: el secreto no cruza el bus en claro, y lo que sella pide además
+un valor que el núcleo solo deja leer al guardián y al gate (otro programa que hable con el TPM no lo abre). Un TPM
+ocupado o en autoprueba no es una alarma: Arx reintenta y, mientras, lo remoto espera. El núcleo deja el TPM a
 Arx y a sus usuarios legítimos conocidos (systemd al abrir credenciales cifradas, los volúmenes de `/etc/crypttab` con
 `tpm2-device`, tpm2-abrmd, systemd-pcrphase, keylime); de cualquier otro que lo abra, avisa en alto. Con
 `arx config set protect.tpm_strict true` (endurecer: no pide cuenta) el núcleo además se lo niega. `arx doctor` y
