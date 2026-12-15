@@ -532,7 +532,7 @@ def journald_storage(paths=JOURNALD_CONF) -> list[dict]:
     before = st.get("storage")
     n = int(st.get("changes") or 0) + (before is not None and before != now)
     if before != now:
-        config.write_json(path, {"storage": now, "changes": n})
+        config.write_json(path, {"storage": now, "changes": n}, soft=True)
     if before is None or now == before or now not in ("none", "volatile") or before in ("none", "volatile"):
         return []
     return [{"sev": "high", "kind": "log_tamper",

@@ -2,6 +2,7 @@
 con las que se esconde algo (lo que hace un rootkit de módulo que no usa ftrace).
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -46,6 +47,7 @@ def _elf(segments):
 class KernelText(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
         old = os.environ.get("ARX_STATE_DIR")
         os.environ["ARX_STATE_DIR"] = str(self.d / "state")
         self.addCleanup(lambda: os.environ.__setitem__("ARX_STATE_DIR", old) if old is not None

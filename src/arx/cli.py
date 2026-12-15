@@ -22,6 +22,7 @@ Ciclo de arranque:  install → setup → recon → learn → guard
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 
 from arx import __version__, term
@@ -32,7 +33,7 @@ from arx.i18n import tr
 def cmd_setup(args: argparse.Namespace) -> int:
     from arx.modules import setup
     return setup.run(show_only=args.show, answers=getattr(args, "answers", None),
-                     word_stdin=getattr(args, "word_stdin", False))
+                     key_stdin=getattr(args, "key_stdin", False))
 
 
 def cmd_recon(args: argparse.Namespace) -> int:
@@ -260,7 +261,6 @@ def cmd_notify(args: argparse.Namespace) -> int:
 
 def _status_data() -> dict:
     """Lo mismo que `arx status`, para quien quiera construir algo encima (sin UI propia)."""
-    import subprocess
 
     from arx import config, notify, telemetry
     from arx import license as lic
@@ -272,7 +272,7 @@ def _status_data() -> dict:
     tier, why = lic.effective_tier()
     svc = None
     if service._systemd_available():
-        svc = subprocess.run(["systemctl", "is-active", "arx"], capture_output=True, text=True).stdout.strip()
+        svc = service.systemctl("is-active", "arx", capture_output=True, text=True).stdout.strip()
     return {"version": __version__, "configured": bool(cfg), "license": {"tier": tier, "why": why},
             "baseline": {"sealed": bool(base and base["meta"].get("sealed")),
                          "samples": base["meta"].get("samples", 0) if base else 0},
@@ -303,7 +303,6 @@ def _accounts_info(cfg: dict | None) -> dict:
 
 def cmd_status(args: argparse.Namespace) -> int:
     import json
-    import subprocess
     from datetime import datetime, timedelta, timezone
 
     from arx import config
@@ -347,7 +346,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     tier, why = lic.effective_tier()
     print(tr("  license        {tier}  ({why})", tier=tier, why=why))
     if service._systemd_available():
-        r = subprocess.run(["systemctl", "is-active", "arx"], capture_output=True, text=True)
+        r = service.systemctl("is-active", "arx", capture_output=True, text=True)
         print(tr("  service        {v}", v=r.stdout.strip() or tr("inactive")))
     else:
         print(tr("  service        (systemd not available here)"))
@@ -392,6 +391,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                  captured=capture.get("captured", 0), dropped=capture.get("dropped", 0),
                  overflow=capture.get("overflow", 0)))
         print(tr("  sensitive files {mode}", mode=tr((watch.get("sensitive_files") or {}).get("mode", "unavailable"))))
+        if watch.get("vitals"):   # 0.1.2 (04-A1/A2/A3): sensores, detectores, barridos y disco del guardián
+            from arx.modules import vitals
+            print(tr("  guard health   {v}", v=vitals.summary(watch.get("vitals"))))
     else:
         print(tr("  watch status   not reported by the guard"))
     print(tr("  alerts         {v}", v=', '.join(notify.channels(cfg)) or tr("none  (arx setup)")))
@@ -942,8 +944,11 @@ def build_parser() -> argparse.ArgumentParser:
                          help=tr("show the current configuration (secrets redacted)"))
     p_setup.add_argument("--answers", metavar=tr("FILE"),
                          help=tr("take the answers from a JSON file instead of asking (unattended install)"))
-    p_setup.add_argument("--word-stdin", action="store_true",
-                         help=tr("with --answers: read the authorization word from standard input"))
+    # 07-#9 (revisión 0.1.2): desde rc14 lo que llega por la entrada estándar es la CLAVE del superadmin, no la
+    # palabra; el nombre de antes sigue valiendo (oculto) para no romper los scripts que ya lo usan
+    p_setup.add_argument("--key-stdin", dest="key_stdin", action="store_true",
+                         help=tr("with --answers: read the superadmin's key (\"admin_key\") from standard input"))
+    p_setup.add_argument("--word-stdin", dest="key_stdin", action="store_true", help=argparse.SUPPRESS)
     p_recon = sub.add_parser("recon", help=tr("deep initial reconnaissance of the system"))
     p_recon.add_argument("--json", dest="json_path", metavar=tr("PATH"),
                          help=tr("path of the JSON inventory (default: Arx state dir)"))
@@ -1177,10 +1182,24 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# Revisión 0.1.2, 07-#6: el pintor se instalaba antes de despachar y coloreaba también la salida para máquinas: con
+# stdout en una terminal (o ARX_COLOR=always) los códigos ANSI entraban DENTRO de las cadenas del JSON. Con cualquiera
+# de estas opciones, nada pasa por él.
+_MACHINE_FLAGS = ("--json", "--indicators", "--public")
+
+
+def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
+    raw = sys.argv[1:] if argv is None else argv
+    if any(a in _MACHINE_FLAGS or a.startswith("--json=") for a in raw):
+        return True
+    return any(getattr(args, k, False) is True for k in ("json", "as_json", "indicators", "public"))
+
+
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
-    term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
+    if not _machine_output(args, argv):
+        term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
     handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "unblock": cmd_unblock,

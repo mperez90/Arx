@@ -619,10 +619,10 @@ def record(entry: dict) -> None:
     from arx.modules import logchain
 
     entry = {"at": _iso(_now()), **{k: _without_secrets(v) for k, v in entry.items()}}
-    try:  # W8: sellada y encadenada (logchain); si la cadena falla, el incidente se escribe igual y la siguiente lo ata
-        info = logchain.append(_incidents_path(), entry)
-    except Exception as e:
-        logchain.append_unsealed(_incidents_path(), entry, f"{type(e).__name__}: {e}")
+    # W8: sellada y encadenada (logchain); si la cadena falla, el incidente se escribe igual y la siguiente lo ata; con
+    # el disco lleno, espera en memoria y se escribe al volver el sitio (revisión 0.1.2, 04-A1)
+    info = logchain.record(_incidents_path(), entry)
+    if "seq" not in info:   # sin sellar o en la cola: lo grave lo despierta quien la vuelque
         return
     if entry.get("sev") in ("high", "crit") or info.get("tamper"):
         logchain.written.set()  # el latido no espera a su minuto: lo grave sale del host en segundos
@@ -680,7 +680,8 @@ def _read_findings() -> dict:
     except OSError:
         sig = None
     c = _findings_cache
-    if sig is not None and c["data"] is not None and sig == c["sig"]:
+    # con el disco lleno (0.1.2, G2) lo nuevo está en la capa en memoria de config, no en el fichero: la firma no cambia
+    if sig is not None and c.get("data") is not None and sig == c.get("sig") and not config.has_overlay(path):
         return dict(c["data"])
     data = config.read_json(path)
     c["sig"], c["data"] = sig, data
@@ -720,7 +721,7 @@ def _prune_findings(st: dict, now: datetime) -> bool:
 
 def _save_findings(st: dict) -> None:
     """Quien guarda lo que cargó con `load_findings` ya lleva lo pendiente dentro: no se cuenta dos veces."""
-    config.write_json(_findings_path(), st)
+    config.write_json(_findings_path(), st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
 
@@ -732,7 +733,7 @@ def flush_seen() -> None:
     with config.locked():
         st = config.read_json(_findings_path())
         _merge_pending(st)
-        config.write_json(_findings_path(), st)
+        config.write_json(_findings_path(), st, soft=True)
         _pending_seen.clear()
         _seen_flushed[0] = _mono()
 
@@ -784,7 +785,7 @@ def _never_block_ips() -> set[str]:
         p = peers.setdefault(ip, {"seen": 0, "last": now})
         p["seen"] += 1
         p["last"] = now
-    config.write_json(path, peers)
+    config.write_json(path, peers, soft=True)
     return out | {ip for ip, p in peers.items() if ip in current and p["seen"] >= 2}
 
 
@@ -951,7 +952,7 @@ def _load_blocks() -> list[dict]:
 
 
 def _save_blocks(blocks: list[dict]) -> None:
-    config.write_json(_blocks_path(), blocks)
+    config.write_json(_blocks_path(), blocks, soft=True)
 
 
 def _reverted_by_you(finding: dict) -> dict | None:
@@ -1061,13 +1062,44 @@ def _hold_worthy(finding: dict, revert: dict) -> bool:
     return False
 
 
+def _intend_block(finding: dict, revert: dict) -> str | None:
+    """R-N6 (0.1.2): lo que sobrevive a un reinicio sin caducar solo (una cuenta bloqueada) se anota en disco ANTES de
+    hacerlo, y de forma estricta: si el disco no lo admite, no se hace. Así nunca queda una cuenta cerrada sin que Arx
+    sepa cómo abrirla (la capa en memoria y su copia en /run mueren con un reinicio; el bloqueo de la cuenta, no).
+    Devuelve la marca de la intención, que register_block(replaces=…) sustituye por el bloqueo hecho; None si no cupo."""
+    token = secrets.token_hex(8)
+    rec = _block_record(finding, revert, None, _now(), None, None)
+    rec["intent"] = token
+    try:
+        # verificación final N3: con el disco lleno, estricta en /run/arx (memoria) y al disco en cuanto quepa:
+        # llenar el disco no desactiva la contención. Al arrancar, orphan_account_locks avisa de lo que se perdiera
+        config.write_json_or_run(_blocks_path(), [*_load_blocks(), rec])
+    except OSError:
+        return None
+    return token
+
+
+def _drop_intent(token: str) -> None:
+    """La acción no se hizo: fuera su intención."""
+    _save_blocks([b for b in _load_blocks() if b.get("intent") != token])
+
+
 def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None,
-                   decision: str | None = None, group: str | None = None) -> None:
+                   decision: str | None = None, group: str | None = None, replaces: str | None = None) -> None:
     """`decision`="pending": un bloqueo sin plazo que espera a una persona (mantener, permanente, levantar); `group`
-    junta los de una misma intrusión para decidirlos de una vez (botones del aviso)."""
+    junta los de una misma intrusión para decidirlos de una vez (botones del aviso). `replaces`: la intención anotada
+    antes de actuar (_intend_block), que este registro sustituye."""
     now = now or _now()
     blocks = _load_blocks()
-    blocks.append(
+    if replaces:
+        blocks = [b for b in blocks if b.get("intent") != replaces]
+    blocks.append(_block_record(finding, revert, ttl_min, now, decision, group))
+    _save_blocks(blocks)
+
+
+def _block_record(finding: dict, revert: dict, ttl_min: int | None, now, decision: str | None,
+                  group: str | None) -> dict:
+    return (
         {
             **({"decision": decision} if decision in BLOCK_DECISIONS else {}),
             **({"group": str(group)[:80]} if group else {}),
@@ -1086,7 +1118,6 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
             "expires_at": None if ttl_min is None else _iso(now + timedelta(minutes=ttl_min)),
         }
     )
-    _save_blocks(blocks)
 
 
 # ── reincidencia de orígenes de red y redes que atacan desde varias direcciones ──────────────────────────────────
@@ -1133,7 +1164,7 @@ def _strike(ip: str, now) -> dict:
     e = ips.pop(str(ip), None) or {"n": 0}
     ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t}   # al final: lo más antiguo es lo que se poda
     st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, REPEAT_MEMORY_S)}
-    config.write_json(_strikes_path(), st)
+    config.write_json(_strikes_path(), st, soft=True)
     return st
 
 
@@ -1217,7 +1248,7 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
                       ips=", ".join(members[:6]))}
     register_block(f, {"tool": "nft_net", "net": net}, ttl_min=ttl, now=now)
     st.setdefault("net", {})[net] = {"n": int(e.get("n") or 0) + 1, "last": t}
-    config.write_json(_strikes_path(), st)
+    config.write_json(_strikes_path(), st, soft=True)
     record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": net, "ttl_min": ttl})
     return tr("its whole network {net} blocked too: {n} addresses in 24 h ({d})", net=net, n=len(members),
               d=_span_text(ttl))
@@ -1517,7 +1548,7 @@ def note_own_write(tool: str, self_write: bool = False, at: float | None = None)
         items = [e for e in items if isinstance(e, dict) and at - float(e.get("at") or 0) < OWN_WRITES_TTL_S] \
             if isinstance(items, list) else []
         items.append({("pid" if self_write else "ppid"): os.getpid(), "tool": os.path.basename(tool), "at": at})
-        config.write_json(path, items[-64:])
+        config.write_json(path, items[-64:], soft=True)
 
 
 def own_write(pid, ppid, exe, at) -> bool:
@@ -1926,7 +1957,7 @@ def remind_decisions(cfg: dict | None = None, now=None) -> dict | None:
     last = _parse_dt(st.get("reminded_at")) if isinstance(st, dict) else None
     if last is not None and (now - last).total_seconds() < DECISION_REMIND_S:
         return None
-    config.write_json(path, {"reminded_at": _iso(now)})
+    config.write_json(path, {"reminded_at": _iso(now)}, soft=True)
     n = sum(e["n"] for e in pend)
     return {"sev": "med", "kind": "block_decisions",
             "detail": tr("{n} block(s) with no time limit are waiting for your decision (keep, make permanent or "
@@ -2166,7 +2197,7 @@ def _note_action(now=None, budget: str = "", finding: dict | None = None) -> Non
     now = now or _now()
     entry = {"at": _iso(now), "cls": brake_class(finding) if finding else "other",
              "origin": brake_origin(finding) if finding else ""}
-    config.write_json(_actions_path(budget), _action_entries(now, budget) + [entry])
+    config.write_json(_actions_path(budget), _action_entries(now, budget) + [entry], soft=True)
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -3334,10 +3365,13 @@ def _vault_state(path: str, meta: dict, bak) -> str:
         os.close(fd)
 
 
+SHADOW_PATH = "/etc/shadow"
+
+
 def _shadow_entry(user: str) -> list[str] | None:
     """Campos de la cuenta en /etc/shadow. None si no se puede leer."""
     try:
-        with open("/etc/shadow", encoding="utf-8", errors="replace") as f:
+        with open(SHADOW_PATH, encoding="utf-8", errors="replace") as f:
             for line in f:
                 fields = line.rstrip("\n").split(":")
                 if fields[0] == user and len(fields) >= 8:
@@ -3345,6 +3379,35 @@ def _shadow_entry(user: str) -> list[str] | None:
     except OSError:
         pass
     return None
+
+
+def orphan_account_locks() -> list[dict]:
+    """Verificación final N3: al arrancar, las cuentas cerradas como las cierra Arx (`usermod -L -e 1`: un hash con «!»
+    delante y caducidad 1) sin un bloqueo suyo registrado. Pasa si Arx la cerró con el disco lleno y el servidor se
+    reinició antes de que el registro, que esperaba en /run, llegara al disco. No se reconstruye (pudo cerrarla otro con
+    el mismo comando): se avisa con cómo abrirla."""
+    try:
+        with open(SHADOW_PATH, encoding="utf-8", errors="replace") as f:
+            rows = [line.rstrip("\n").split(":") for line in f]
+    except OSError:
+        return []
+    mine = {b["revert"].get("user") for b in _load_blocks() if _is_account_lock(b)}
+    out = []
+    for fields in rows:
+        if len(fields) < 8 or fields[0] in mine or fields[0] == "root":
+            continue
+        pw, expire = fields[1], fields[7]
+        if not (pw.startswith("!$") and len(pw) > 4 and expire == "1"):
+            continue
+        user = fields[0]
+        out.append({"sev": "high", "kind": "account_lock_orphan", "item": user, "target": {"user": user},
+                    "fp_key": f"account_lock_orphan|{user}",
+                    "detail": tr("the account '{user}' is locked the way Arx locks accounts but Arx has no record of "
+                                 "it (locked with the disk full and restarted before the record reached the disk?). "
+                                 "If you want it open:  sudo usermod -U {user} && sudo chage -E -1 {user}", user=user),
+                    "why": tr("a lock without its record cannot be undone with arx unlock; it can also be someone "
+                              "else's lock")})
+    return out
 
 
 def _shadow_state(user: str) -> tuple[bool, str] | None:
@@ -3520,22 +3583,35 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         # se vuelve a cerrar y se conserva el estado de ANTES del primer bloqueo, que es lo que `unlock` restaura
         was_locked, expire = bool(prior["revert"].get("was_locked")), str(prior["revert"].get("expire") or "")
     keys = system and _has_keys(user)
+    base_revert = {"tool": "usermod", "user": user, "uid": uid, "was_locked": was_locked, "expire": expire,
+                   **({"system": True} if system else {}), **({"samba": True} if prior and prior["revert"].get("samba")
+                                                              else {})}
+    intent = _intend_block(finding, base_revert)   # R-N6: en disco antes de cerrarla, o no se cierra
+    if intent is None:
+        return False, tr("could not write the record of the account lock to disk (disk full?): '{user}' was NOT "
+                         "locked, so it can never stay locked without Arx knowing how to open it", user=user)
     argv = ["usermod", "-L", *(["-e", "1"] if not system or keys else []), user]
     note_own_write(shutil.which("usermod") or "usermod")
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        _drop_intent(intent)
+        raise
     if r.returncode != 0:   # el registro previo sigue: `arx unlock` sabrá restaurar el estado de antes
+        _drop_intent(intent)
         return False, tr("could not lock the account ({v})", v=r.stderr.strip()[:48])
     if prior:
         record({"kind": "lock_reapplied", "sev": "high", "detail": tr("account '{user}' was locked by Arx and is "
                                                                        "open again: locked again", user=user)})
-        _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user)])
+        _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user
+                                                        and b.get("intent") != intent)])
     # Samba autentica con su propia base: sin esto, un PC infectado vuelve a entrar. Al volver a cerrarla, lo que Arx
     # ya deshabilitó la primera vez sigue siendo suyo (unlock lo devuelve)
     samba = _samba_disable(user) or bool(prior and prior["revert"].get("samba"))
     register_block(finding, {"tool": "usermod", "user": user, "uid": uid,
                              "was_locked": was_locked, "expire": expire,
                              **({"system": True} if system else {}), **({"samba": True} if samba else {})},
-                   ttl_min=None)
+                   ttl_min=None, replaces=intent)
     if system and not keys:
         return True, (tr("system account '{user}' (uid {uid}) was used to log in: its password is locked, its "
                          "services and scheduled jobs keep running. It does not unlock on its own: your call with  "
@@ -4324,7 +4400,7 @@ def _migrate_pending(pend: list[dict]) -> list[dict]:
 
 
 def _save_pending(pend: list[dict]) -> None:
-    config.write_json(_pending_path(), pend)
+    config.write_json(_pending_path(), pend, soft=True)
 
 
 def pending_id_for(fp: str, pend: list[dict], prefix: str = "") -> str:

@@ -279,7 +279,7 @@ def _persist(last: list) -> None:
     """El estado, para `arx intel` y `arx doctor` (otro proceso): solo si cambió algo que se ve."""
     view = {k: _state[k] for k in ("mode", "error", "active", "refused")}
     if view != last[0] or time.time() - (last[1] or 0) > 60:
-        config.write_json(_state_path(), {**_state, "at": time.time()})
+        config.write_json(_state_path(), {**_state, "at": time.time()}, soft=True)
         last[0], last[1] = view, time.time()
 
 

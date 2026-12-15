@@ -254,6 +254,9 @@ and webhooks, the text is plain.
 | `ARX_COLOR=always` | colors even through a pipe (for example `ARX_COLOR=always arx status \| less -R`) |
 | `TERM=dumb` | no colors |
 
+Output for machines never has colors, whatever the setting: `--json` (and `arx forensics --indicators`,
+`arx metrics --public`) is plain JSON even on a terminal or with `ARX_COLOR=always` (since 0.1.2).
+
 ### 4.2 Language
 
 Arx speaks English and Spanish. The language is chosen in this order:
@@ -508,7 +511,7 @@ wizard's default:
 
 ```bash
 sudo arx setup --answers /root/arx-answers.json                 # the superadmin is in the file ("admin_name", "admin_key")
-echo "$ARX_KEY" | sudo arx setup --answers answers.json --word-stdin   # or its security key from standard input
+echo "$ARX_KEY" | sudo arx setup --answers answers.json --key-stdin    # or the superadmin's key from standard input
 ```
 
 ```json
@@ -1361,7 +1364,11 @@ superadmin exists. `sudo arx account init <name>` asks for the word once and the
 it never works again. If the accounts file (`/etc/arx/accounts.json`) is later lost or damaged, Arx does not go back
 to the word: nothing can be authorized (not even going back to an older version or removing Arx) until you put the
 file back from a backup, or create the superadmin again with
-`arx account init`, which every channel is told about as critical. If self-protection was already on, creating the
+`arx account init`, which every channel is told about as critical. Arx keeps the previous version next to it
+(`accounts.json.bak`, from the very first write) but never restores it on its own, because it can bring back an
+account you removed or a key you revoked: the critical notice says the date of the copy and what it would change
+compared with the accounts as Arx last wrote them (accounts it would bring back or lack, older keys, other roles), so
+you decide with that in front of you. If self-protection was already on, creating the
 superadmin hands the word to it once so that it takes the accounts; if that could not happen, the first
 `arx protect unlock` asks for the previous word once.
 
@@ -2364,6 +2371,15 @@ mode, any domain made permissive, how many profiles enforce, and whether the pol
 the host (clock, disk, nftables, cgroup v2). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
+**The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung, a detector that
+failed three sweeps in a row (`detector_failed`, high; closed after a few good sweeps, not at the first one), whole
+sweeps failing, and the room left where Arx keeps its state. `arx status` shows the same in its `guard health` line.
+Five live sensors have a heartbeat and are restarted by the guard when they die, hang or lose their kernel
+subscription: the exec watch, the DNS watch, the new-listener watch, the new-connection watch and the SSH log
+follower (failing twice within an hour is a `✗` and a high `sensor_down` notice). The others (the auditd wake-up, the
+ransomware and sensitive-file watchers, the outbound-cut watch and the gate's wake-up) report their own state in their
+lines of `arx doctor` and `arx status`, but the guard does not restart them.
+
 It only reads, except what `--model` and `--send-test` do on purpose, and one thing: to check the
 isolation of Arx's helpers it creates a short-lived systemd scope in `arx-maintenance.slice` (it runs
 `true` and is collected at once). The checks run together with a total time limit (4.5 s without the
@@ -2473,6 +2489,37 @@ one for you). Arx also checks, every minute and on every write, that the file is
 replaced file, an edited end or lines added by something else are recorded as a critical `log_tamper` incident,
 which reaches the witness in seconds. Lines from versions before 0.1.0 are anchored by their hash in the first
 sealed line. Do not rotate or edit `incidents.jsonl` with other tools: Arx would report it as tampering.
+
+**Arx rotates it itself, sealed** (since 0.1.2). When the file passes 32 MB, or the month changes and it has more than
+1 MB, it is set aside as `incidents-<number>-<date>.jsonl` and the chain goes on in a new `incidents.jsonl`: its
+first line is the next line of the same chain and carries the name, size and SHA-256 of the file it continues.
+`arx log verify` checks the set-aside files and the current one as one chain, and that each file anchors exactly the
+one before; the witness sees one more line. The 12 newest set-aside files are kept (`log_keep_files` in the
+configuration). Before removing an older one, Arx writes a sealed `log_rotated` line with the files, the range of
+line numbers that goes with them, their SHA-256 and the hash of the last one; the witness compares that with its own
+copy and alerts (critical) if what the server says it removed is not what it received. A file with the same name
+pattern that Arx did not write (a copy of yours) is not verified as part of the log and is never removed: Arx tells
+you once (`log_foreign_file`).
+
+**What the log on the server can prove, and what it cannot.** On the server, `arx log verify` proves that the lines it
+still has are chained, in order, and sealed; with an anchor kept off the server it also proves that nobody rewrote
+them. It cannot tell a normal retention from a root user who deletes the oldest files with the current key: both look
+the same from inside. That is why `arx log verify` always says which line numbers are no longer on the server
+("lines 0-1234 of the chain are not on this server") and that only the witness that received them can prove what they
+said. If your anchor is older than the oldest file kept and the key steps in between are gone, the anchor cannot be
+applied: `arx log verify` says so and exits with an error; it never reports that as a forged line. The witness keeps
+its copy: for what the server deleted, `arx witness verify <server>` on the witness is the proof.
+
+**With the disk full** Arx keeps watching and acting: what it cannot write (up to 256 incidents) waits in memory and is
+written, in order, as soon as there is room; it tells you once (`disk_full`, high) and warns before that when little
+room is left (`disk_low`). State that cannot be written waits in memory with a copy in `/run/arx/overlay` (RAM, not
+the full disk): if the service restarts it picks it up again, and the `arx` commands see it (only Arx's own
+memory-only state files go there; anything else found there is discarded and reported). Filling the disk does not
+switch off containment: an account is still locked, with its record written first to `/run/arx` and to disk as soon as
+there is room. Because that lock outlives a reboot and the copy in `/run` does not, at start Arx reports any account
+locked the way it locks accounts but without a record, with the command to open it. A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as
+`<file>.corrupt-<date>`, goes back to the previous copy (`.bak`, kept for the baseline, the active blocks, the
+findings, the accounts and the configuration) and tells you (`state_corrupt`, high).
 
 ### 11.11 `arx gate`: stop it before it runs
 

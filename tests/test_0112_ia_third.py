@@ -604,7 +604,7 @@ class PendingsAndRevocations(_State):
         config.write_json(response._pending_path(), [
             {"id": "abcdef", "kind": "suid_new", "detail": "x", "remediation": "r", "target": {"path": "/tmp/x"}},
             {"id": "999999", "kind": "integrity", "detail": "y", "remediation": "r", "target": {"path": "/etc/y"}}])
-        response._findings_cache.clear() if hasattr(response, "_findings_cache") else None
+        response._findings_cache.update(sig=None, data=None)   # vaciar la caché sin quitarle sus claves
 
     def test_an_ambiguous_prefix_never_matches_by_id(self):
         self.legacy()

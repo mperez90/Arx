@@ -22,7 +22,8 @@ jobs:
       - name: Lint (errores reales, no estilo)
         run: pipx run ruff check src tests scripts/vaccine_tool.py --select F,E9
       - name: Unit tests
-        run: python -m unittest discover -s tests -v
+        # un TMPDIR propio que se borra al terminar; falla si alguna prueba deja temporales (scripts/run_tests.py)
+        run: python scripts/run_tests.py -v
 
   # Red de Arx (rc11): el Worker de Cloudflare, JavaScript sin dependencias; D1 imitado con node:sqlite. El patrón va
   # entre comillas para que lo expanda node: `node --test <directorio>` no busca dentro en Node 24.
@@ -63,7 +64,7 @@ jobs:
             useradd -m t
             cp -r /src /home/t/arx && chown -R t /home/t/arx
             echo "▸ suite como usuario normal con $($PY --version)"
-            if ! su t -c "cd /home/t/arx && $PY -m unittest discover -s tests" > /tmp/suite.log 2>&1; then
+            if ! su t -c "cd /home/t/arx && $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
               grep -A30 -E "^(FAIL|ERROR):" /tmp/suite.log | head -400
               tail -25 /tmp/suite.log
               exit 1

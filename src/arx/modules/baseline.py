@@ -63,17 +63,30 @@ def _executables() -> list[str]:
     su ruta es la de su imagen, no la del host (W2: se aprende aparte, por imagen)."""
     proc = Path("/proc")
     if proc.is_dir():
+        from arx.modules import proctable   # 0.1.2 (04-M5): la misma pasada por /proc que el resto del barrido
+        root = str(proc)
+        live = root == "/proc"   # las pruebas montan otra raíz: esa se lee como siempre
         exes = set()
         boxed = _container_pids()
-        for d in proc.iterdir():
-            if not d.name.isdigit() or int(d.name) in boxed:
+        if live:
+            pids = proctable.pids()
+        else:
+            pids = [int(d.name) for d in proc.iterdir() if d.name.isdigit()]
+        for pid in pids:
+            if pid in boxed:
                 continue
-            try:
-                exe = os.readlink(d / "exe")
-            except OSError:
+            if live:
+                exe = proctable.exe_link(pid)
+            else:
+                try:
+                    exe = os.readlink(f"{root}/{pid}/exe")
+                except OSError:
+                    exe = None
+            if exe is None:
                 continue  # hilo del kernel, proceso ya terminado o sin permiso
             path = exe.removesuffix(" (deleted)")
-            if path.startswith("/memfd:") or (exe.endswith(" (deleted)") and not os.path.exists(f"{d}/root{path}")):
+            if path.startswith("/memfd:") or (exe.endswith(" (deleted)")
+                                              and not os.path.exists(f"{root}/{pid}/root{path}")):
                 continue  # W3: sin fichero en disco; lo avisa sensors.detect_fileless con su gravedad, una vez
             exes.add(path)
         if exes:
@@ -899,7 +912,7 @@ def _maturation_hwm(now):
     # retrocede sigue sin poder encogerla, y lo que no se guardó son como mucho unos minutos de los 7 días
     if prev is None or hwm - prev >= timedelta(seconds=HWM_PERSIST_S):
         try:
-            config.write_json(path, {"hwm": hwm.isoformat()})
+            config.write_json(path, {"hwm": hwm.isoformat()}, soft=True)
         except OSError:
             pass
     return hwm
@@ -1033,7 +1046,7 @@ def configured_days() -> int:
 def auto_start(days: int | None = None) -> int:
     from arx.modules import service
     days = configured_days() if days is None else days
-    config.write_json(_auto_path(), {"started_at": _now(), "days": int(days)})
+    config.write_json(_auto_path(), {"started_at": _now(), "days": int(days)}, soft=True)
     run(samples=1)  # una primera muestra
     ok = service.install_auto_timer()
     print(tr("✓ Auto-learn started: a sample every hour; it seals by itself when mature and after {days} day(s).",

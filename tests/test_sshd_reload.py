@@ -7,7 +7,9 @@ el ejecutable del sshd que escucha (no el de una sesión, que se retitula `sshd:
 
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 os.environ["ARX_PIDFD"] = "0"
@@ -25,6 +27,7 @@ from arx.modules import procsig  # noqa: E402
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"

@@ -7,7 +7,9 @@ con el estado final si cambió desde lo último avisado.
 
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -26,6 +28,7 @@ _LINE = "nobody ALL=(ALL) NOPASSWD:ALL\n"
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
@@ -601,6 +604,10 @@ class GuardLoop(Clocked):
         super().setUp()
         from arx.modules import guard
         self.g = guard
+        # 0.1.2 (04-M4/B9): lo aplazado por otras pruebas (un autor que se espera) no adelanta esta espera
+        guard._deferred.clear()
+        with guard._woken_lock:
+            guard._woken.clear()
 
     def full(self):
         with mock.patch.object(self.g.events, "check", lambda handle: (True, [])):

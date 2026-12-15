@@ -46,7 +46,7 @@ def count_verdicts(provider: str | None, asked: int, valid: int, how: str | None
         by["valid"] += valid
         if how:
             day["paths"][how] = day["paths"].get(how, 0) + 1
-        config.write_json(verdict_stats_path(), stats)
+        config.write_json(verdict_stats_path(), stats, soft=True)
 
 
 def _verdict_numbers(days: int, now: datetime) -> dict:
@@ -75,20 +75,25 @@ def _verdict_numbers(days: int, now: datetime) -> dict:
     }
 
 
-def _events() -> list[dict]:
-    try:
-        text = (config.state_dir() / "incidents.jsonl").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    out = []
-    for line in text.splitlines():
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(e, dict):
-            out.append(e)
-    return out
+def _events(since: datetime | None = None) -> list[dict]:
+    """Los incidentes (desde `since`, leídos desde el final: revisión 0.1.2, 04-M9; antes, el fichero entero)."""
+    from arx.modules import logcursor
+    return logcursor.recent(config.state_dir() / "incidents.jsonl",
+                            since=since.isoformat() if since is not None else None)
+
+
+def _older_than(since: datetime) -> bool:
+    from arx.modules import logcursor
+    return logcursor.older_than(config.state_dir() / "incidents.jsonl", since.isoformat())
+
+
+def _sweep_failures(window: list[dict]) -> int:
+    """Revisión 0.1.2, 04-A3: barridos fallidos en la ventana. Cada racha se anota al terminar (`sweep_recovered`, con
+    cuántos fueron); la que sigue abierta, la dice el guardián en watch.json."""
+    done = sum(int(e.get("failures") or 0) for e in window if e.get("kind") == "sweep_recovered")
+    w = config.read_json(config.state_dir() / "watch.json", {})
+    ongoing = (((w.get("vitals") or {}).get("sweep") or {}).get("failing") or 0) if isinstance(w, dict) else 0
+    return done + int(ongoing)
 
 
 def _when(e: dict) -> datetime | None:
@@ -101,9 +106,11 @@ def _when(e: dict) -> datetime | None:
 def compute(days: int = 7, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
-    every = [(e, t) for e in _events() if (t := _when(e)) is not None]
+    every = [(e, t) for e in _events(since) if (t := _when(e)) is not None]
     window = [e for e, t in every if t >= since]
     first = min((t for _, t in every), default=None)
+    if first is not None and _older_than(since):
+        first = min(first, since)   # el registro empieza antes de la ventana: la cubre entera
     covered = min(days, max(1.0, (now - first).total_seconds() / 86400)) if first else 0
     new = [e for e in window if e.get("kind") == "incident" and e.get("new")]
     high = [e for e in new if e.get("sev") in _HIGH]
@@ -134,6 +141,7 @@ def compute(days: int = 7, now: datetime | None = None) -> dict:
         "accounts_locked_by_model": sum(e.get("kind") == "identity_contained" and bool(e.get("verdict"))
                                         for e in window),
         "high_by_kind": dict(sorted(by_kind.items())),
+        "sweep_failures": _sweep_failures(window),
         **_verdict_numbers(days, now),
         "target_fp_per_day": TARGET_FP_PER_DAY,
         "within_target": within,  # None: depende de las alertas que aún no ha revisado nadie

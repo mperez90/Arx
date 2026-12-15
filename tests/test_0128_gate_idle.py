@@ -56,7 +56,7 @@ class ArxProcs(unittest.TestCase):
 class PublishedIds(unittest.TestCase):
     def setUp(self):
         self.writes = []
-        p = mock.patch.object(selfprotect.config, "write_json", lambda path, data: self.writes.append(data))
+        p = mock.patch.object(selfprotect.config, "write_json", lambda path, data, **k: self.writes.append(data))
         p.start()
         self.addCleanup(p.stop)
         selfprotect._published.update(ids=None, at=0.0)

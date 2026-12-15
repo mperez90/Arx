@@ -9,6 +9,7 @@ que se borra a sí mismo tras arrancar no tenía aviso propio. Ahora:
 Corre con:  python -m unittest discover -s tests
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -25,6 +26,7 @@ from arx.modules import execwatch, response, sensors  # noqa: E402
 class FakeProc(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
         self.parents, self.names = {}, {}
         for target, name, value in ((sensors, "_proc_ppid", lambda pid: self.parents.get(pid)),
                                     (sensors, "_proc_exe_name", lambda pid: self.names.get(pid, "")),
@@ -111,6 +113,7 @@ class EvidenceNeverDeletes(unittest.TestCase):
 
     def test_copy_only_keeps_the_host_file(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
         host_file = os.path.join(d, "usr-bin-foo")

@@ -600,7 +600,7 @@ def assess(pkg: str, deep: bool = False, now: datetime | None = None) -> dict:
         with config.locked("trust"):
             cache = config.read_json(_cache_path(), {}) or {}
             cache[key] = {"t": time.time(), "checks": checks, "v": CACHE_V}
-            config.write_json(_cache_path(), cache)
+            config.write_json(_cache_path(), cache, soft=True)
     reason = tr("trust {score:.2f} of {min:.2f}", score=s, min=TRUST_MIN)
     if worst:
         reason += f": {worst.get('detail') or worst.get('why', '')}"
@@ -726,7 +726,7 @@ def note_concerns(pkg: str, version: str, concerns: list[dict]) -> None:
     with config.locked("trust"):
         cache = config.read_json(_cache_path(), {}) or {}
         cache[f"{pkg}={version}|model"] = {"t": time.time(), "concerns": concerns}
-        config.write_json(_cache_path(), cache)
+        config.write_json(_cache_path(), cache, soft=True)
 
 
 # ── el modelo investiga: elige las herramientas, y solo puede bajar la confianza ──

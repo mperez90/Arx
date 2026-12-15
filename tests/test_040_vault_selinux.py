@@ -4,6 +4,7 @@ Antes: la versión hostil se quitaba (un instante sin /etc/shadow) y la buena se
 con la etiqueta por defecto del directorio. En Rocky, un /etc/shadow con etc_t en vez de shadow_t deja sin login a todo
 el que entra con contraseña; en Debian perdía el grupo shadow; un ~/.bashrc restaurado quedaba de root.
 """
+import atexit
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -24,6 +25,7 @@ SHADOW_T = "system_u:object_r:shadow_t:s0"
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     return d
@@ -241,11 +243,13 @@ class VaultRestore(unittest.TestCase):
         web = os.path.join(self.tmp, "x.php")
         with open(web, "w") as f:
             f.write("<?php")
+        st = os.stat(web)   # su dueño real: en macOS un fichero nuevo hereda el grupo del directorio (/private/tmp: 0)
+        owner = (st.st_uid, st.st_gid)
         with mock.patch.object(selinux, "label_of", lambda target, follow=False: "system_u:object_r:httpd_sys_rw_content_t:s0"):
             q = self.r.quarantine_file(web)
         meta = next(m for k, m in self.manifest().items() if m.get("quarantined_from") == web)
         self.assertEqual(meta["selinux"], "system_u:object_r:httpd_sys_rw_content_t:s0")
-        self.assertEqual((meta["uid"], meta["gid"]), (os.getuid(), os.getgid()))
+        self.assertEqual((meta["uid"], meta["gid"]), owner)
         got = {}
         real = safepath.write_file
 
@@ -254,8 +258,7 @@ class VaultRestore(unittest.TestCase):
             return real(dest, src, mode, exclusive=exclusive)
         with mock.patch.object(selinux, "enabled", lambda: True), mock.patch.object(safepath, "write_file", write):
             self.assertIn("restaurado", self.r.restore_quarantined(os.path.basename(q)))
-        self.assertEqual(got, {"owner": (os.getuid(), os.getgid()),
-                               "label": "system_u:object_r:httpd_sys_rw_content_t:s0"})
+        self.assertEqual(got, {"owner": owner, "label": "system_u:object_r:httpd_sys_rw_content_t:s0"})
 
 
 @unittest.skipUnless(selinux.mode() == "enforcing" and os.geteuid() == 0, "SELinux enforcing y root (Rocky, Alma, Fedora)")

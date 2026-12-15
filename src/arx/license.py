@@ -223,7 +223,11 @@ def effective_tier(now: datetime | None = None) -> tuple[str, str]:
     if not st.get("key"):
         return "core", tr("no license (Core)")
     cache = st.get("cache") or {}
-    if cache.get("sig") and not _verify(cache):
+    # Revisión 0.1.2, 07-#2: solo se comprobaba la firma si la había; una caché SIN `sig` con «granted/business» se
+    # aceptaba tal cual. Ahora se exige siempre (una caché vieja sin firma se rehace en la validación siguiente).
+    if cache and not cache.get("sig"):
+        return "core", tr("unsigned license cache → Core (it is validated again online)")
+    if cache and not _verify(cache):
         return "core", tr("tampered license cache → Core")
     if cache.get("status") == "revoked":
         return "core", tr("license revoked by the server")

@@ -11,7 +11,9 @@ recarga nada, y las reglas muertas se compactan de vez en cuando.
 
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -28,6 +30,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"
@@ -52,10 +55,10 @@ class RepeatedFindingsAreCountedNotRewritten(unittest.TestCase):
         self.writes = []
         real = self.r.config.write_json
 
-        def counting(path, data):
+        def counting(path, data, **kw):   # 0.1.2: write_json acepta soft=
             if str(path) == str(self.r._findings_path()):
                 self.writes.append(json.loads(json.dumps(data)))
-            return real(path, data)
+            return real(path, data, **kw)
         for obj, name, value in ((self.r, "_mono", lambda: self.now[0]), (self.r.config, "write_json", counting)):
             patch = mock.patch.object(obj, name, value)
             patch.start()
@@ -223,7 +226,9 @@ class PreparedFindingsAreRemembered(unittest.TestCase):
         _isolate()
         from arx.modules import guard, pkgdb, provenance, recon
         self.g, self.prov, self.pkgdb, self.recon = guard, provenance, pkgdb, recon
-        self.exe = os.path.join(tempfile.mkdtemp(), "polkitd")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.exe = os.path.join(tmp, "polkitd")
         open(self.exe, "w").write("binario")
         self.calls = {"static": 0, "prov": 0}
         self.verified = True

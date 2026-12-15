@@ -21,6 +21,7 @@ Fallo abierto: sin NFLOG (un kernel sin nfnetlink_log, un contenedor sin permiso
 """
 from __future__ import annotations
 
+import errno
 import socket
 import struct
 import subprocess
@@ -460,20 +461,20 @@ def parse(data: bytes) -> int:
 
 
 def _subscribe() -> socket.socket:
-    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, dnswatch.NETLINK_NETFILTER)
-    sock.bind((0, 0))
-    attr = dnswatch._attr
-    # el manejador de NFLOG por familia ya lo enlaza dnswatch (y enlazarlo otra vez no cambia nada)
-    for fam in (socket.AF_INET, socket.AF_INET6):
-        dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
-    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_BIND)))
-    # las cabeceras (dirección y puerto) del SYN que se registra: ningún contenido de nadie
-    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", COPY_RANGE, 2,
-                                                                                            0)))
+    """Revisión G1, como dnswatch: el enlace del grupo y el modo piden ACK (un EPERM porque otro socket ya lo tiene
+    lanza, en vez de dejar este sordo)."""
+    sock = dnswatch._new_socket(1024 * 1024)   # G-N1: el buffer grande, antes de enlazar el grupo
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
-    except OSError:
-        pass
+        sock.bind((0, 0))
+        attr = dnswatch._attr
+        # el manejador de NFLOG por familia ya lo enlaza dnswatch (y enlazarlo otra vez no cambia nada)
+        for fam in (socket.AF_INET, socket.AF_INET6):
+            dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
+        # las cabeceras (dirección y puerto) del SYN que se registra: ningún contenido de nadie
+        dnswatch.bind_and_mode(sock, GROUP, struct.pack("!IBB", COPY_RANGE, 2, 0))
+    except BaseException:
+        sock.close()
+        raise
     sock.settimeout(1.0)
     return sock
 
@@ -499,17 +500,63 @@ def install() -> bool:
         return False
 
 
-def _listen(sock: socket.socket, wake) -> None:
+# Revisión 0.1.2, 04-A2: un error que se repite esperaba 0,5 s y volvía a intentar con el mismo socket, para siempre.
+# Ahora ENOBUFS (mensajes tirados; el socket sigue bien) se cuenta; lo demás espera con retroceso exponencial y al
+# tercero seguido se rehace la suscripción. Cada vuelta (el recv despierta cada segundo) deja el latido para el guardián.
+STALE_S = 120.0
+RECREATE_AFTER = 3
+_gen = [0]
+_thread: list = [None]
+_wake_fn: list = [None]
+_sock: list = [None]   # el socket suscrito ahora (restart lo cierra antes de suscribir otro: G1)
+
+
+_sub_lock = threading.RLock()   # G-N8: como en dnswatch, el hilo y el relanzado de vitals no se cruzan
+
+
+def _resubscribe(sock, gen: int | None = None):
+    """Cierra el viejo y suscribe uno nuevo, en ese orden (G1). None si no se pudo: «sordo», y vitals lo ve. Con `gen`,
+    solo si esa generación sigue siendo la de ahora (G-N8)."""
+    with _sub_lock:
+        if gen is not None and _gen[0] != gen:
+            if _sock[0] is not sock:
+                dnswatch._close(sock)
+            return None
+        dnswatch._close(sock)
+        try:
+            new = _subscribe()
+        except (OSError, AttributeError) as e:
+            _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
+            _sock[0] = None
+            return None
+        _state.update(deaf=False)
+        _sock[0] = new
+        return new
+
+
+def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
+    gen = _gen[0] if gen is None else gen   # sin generación: la de ahora (las pruebas lo llaman así)
     last_wake: float | None = None   # no 0.0: el reloj monótono empieza en el arranque y una VM recién encendida
                                      # (o un runner de CI) se saltaba el primer aviso
-    while not _stop.is_set():
+    fails = 0
+    while not _stop.is_set() and _gen[0] == gen:
+        _state["beat"] = time.monotonic()
         try:
+            if sock is None:
+                raise OSError(errno.EBADF, "no subscription")
             data = sock.recv(1 << 16)
+            fails = 0
         except socket.timeout:
             continue
         except OSError as e:
-            _state.update(error=type(e).__name__)
-            time.sleep(0.5)
+            if e.errno in (errno.ENOBUFS, 105):   # 105: ENOBUFS de Linux (las pruebas lo usan literal)
+                _state["lost"] = int(_state.get("lost") or 0) + 1
+                continue
+            fails += 1
+            _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
+            time.sleep(min(30.0, 0.5 * 2 ** (fails - 1)))
+            if (sock is None or fails % RECREATE_AFTER == 0) and _gen[0] == gen:
+                sock = _resubscribe(sock, gen)
             continue
         evs, egress = scan(data)
         if egress:
@@ -529,28 +576,63 @@ def _listen(sock: socket.socket, wake) -> None:
         if wake and (last_wake is None or now - last_wake >= WAKE_GAP_S):
             last_wake = now
             wake("conn")
-    _state["mode"] = "off"
+    if _gen[0] == gen:
+        _state["mode"] = "off"
+    if _sock[0] is not sock:
+        dnswatch._close(sock)
+
+
+def health() -> dict:
+    t = _thread[0]
+    beat = _state.get("beat")
+    return {"alive": t is not None and t.is_alive() and _state.get("mode") == "on" and not _state.get("deaf"),
+            "idle_s": None if beat is None else time.monotonic() - beat, "stale_s": STALE_S,
+            "error": _state.get("error"), "deaf": bool(_state.get("deaf"))}
+
+
+def restart(wake=None) -> bool:
+    """El socket viejo se cierra ANTES de suscribir otro (G1)."""
+    with _sub_lock:   # G-N8
+        _gen[0] += 1
+        _state["mode"] = "restarting"
+        dnswatch._close(_sock[0])
+        _sock[0] = None
+        return start(wake if wake is not None else _wake_fn[0])
 
 
 def start(wake) -> bool:
     """Desde el guardián (root, con nftables). False si no se puede: queda el barrido."""
-    if _state["mode"] == "on":
+    if _state["mode"] == "on" and _thread[0] is not None and _thread[0].is_alive():
         return True
+    _wake_fn[0] = wake
+    with _sub_lock:
+        return _start_locked(wake)
+
+
+def _start_locked(wake) -> bool:
     try:
         if not install():
             _state.update(mode="unavailable", error="nft")
             return False
         sock = _subscribe()
     except (OSError, AttributeError) as e:
-        _state.update(mode="unavailable", error=type(e).__name__)
+        # G-N1: las reglas están puestas y lo que falla es la suscripción (ENOBUFS, sin ACK, el grupo de otro programa):
+        # queda pedido, vitals lo reintenta y doctor lo dice
+        failed = isinstance(e, OSError) and dnswatch._is_root()
+        _state.update(mode="failed" if failed else "unavailable", error=f"{type(e).__name__}: {e}"[:120],
+                      deaf=failed)
         return False
+    _sock[0] = sock
     _stop.clear()
-    _state.update(mode="on", error=None)
+    _state.update(mode="on", error=None, deaf=False)
     try:
         seed_from_kernel()
     except Exception:  # noqa: BLE001 - sin semilla, la memoria empieza vacía como antes
         pass
-    threading.Thread(target=_listen, args=(sock, wake), name="arx-netnew", daemon=True).start()
+    _state["beat"] = time.monotonic()
+    t = threading.Thread(target=_listen, args=(sock, wake, _gen[0]), name="arx-netnew", daemon=True)
+    _thread[0] = t
+    t.start()
     return True
 
 

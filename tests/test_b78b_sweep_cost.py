@@ -4,7 +4,9 @@ prueba de que lo que veía, lo sigue viendo en el mismo barrido.
 P4: el estado solo se escribe si cambió (cinco ficheros por barrido, con fsync, aunque nada hubiera cambiado).
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -22,6 +24,7 @@ import _settled  # noqa: E402
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"
@@ -157,6 +160,7 @@ class SshdAllowedRefreshTests(unittest.TestCase):
         from arx.modules import execwatch, profile
         self.x, self.p, self.time = execwatch, profile, time
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         os.makedirs(os.path.join(self.d, "sshd_config.d"))
         self.conf = os.path.join(self.d, "sshd_config")
         open(self.conf, "w").write("Include sshd_config.d/*.conf\n")
@@ -425,6 +429,7 @@ class IntactCacheTests(unittest.TestCase):
         from arx.modules import provenance
         self.v = provenance
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         self.exe = os.path.join(self.d, "usr", "bin", "tool")
         os.makedirs(os.path.dirname(self.exe))
         with open(self.exe, "wb") as f:
@@ -548,6 +553,7 @@ class SystemdPathsCacheTests(unittest.TestCase):
         from arx.modules import integrity
         self.i = integrity
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         self.sys = os.path.join(self.d, "system")
         self.gen = os.path.join(self.d, "generators")
         os.makedirs(self.sys)
@@ -644,6 +650,7 @@ class SystemdPathsCacheTests(unittest.TestCase):
         self.touch("a.service")
         self.i._systemd_paths()
         other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
         with mock.patch.object(self.i, "_SYSTEMD_DIRS", (other,)):
             self.assertEqual(self.i._systemd_paths(), [])
 
@@ -670,6 +677,7 @@ class ServicesCacheTests(unittest.TestCase):
         from arx.modules import recon
         self.r = recon
         self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
         open(os.path.join(self.root, "cgroup.controllers"), "w").write("cpu memory\n")
         self.now = [1000.0]
         self.ran = []
@@ -788,6 +796,7 @@ class ListeningPortsCacheTests(unittest.TestCase):
         from arx.modules import recon
         self.r = recon
         self.net = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.net, True)
         self.files = {k: os.path.join(self.net, k) for k in ("tcp", "tcp6", "udp", "udp6")}
         self.rows = {k: [] for k in self.files}
         self.now = [1000.0]
@@ -922,6 +931,7 @@ class EstablishedCountTests(unittest.TestCase):
         from arx.modules import baseline, recon
         self.b, self.r = baseline, recon
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         self.tcp, self.tcp6 = os.path.join(self.d, "tcp"), os.path.join(self.d, "tcp6")
         self.ran = []
         for obj, name, value in ((recon, "_NET_FILES", {"tcp": self.tcp, "tcp6": self.tcp6, "udp": "/nope", "udp6": "/nope"}),

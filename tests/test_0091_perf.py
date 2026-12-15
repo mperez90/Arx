@@ -87,7 +87,7 @@ class WriteCostTests(unittest.TestCase):
         t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
         writes = []
         real = config.write_json
-        with mock.patch.object(config, "write_json", lambda p, d: writes.append(d) or real(p, d)):
+        with mock.patch.object(config, "write_json", lambda p, d, **k: writes.append(d) or real(p, d, **k)):
             for i in range(20):  # 20 barridos de 30 s
                 self.assertEqual(baseline._maturation_hwm(t0 + timedelta(seconds=30 * i)),
                                  t0 + timedelta(seconds=30 * i))

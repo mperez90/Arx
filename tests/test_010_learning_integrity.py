@@ -6,6 +6,7 @@ salía en `learn --status`, y el manual promete que «si cambian mientras aprend
 a fichero contra la primera muestra, con la ruta en el aviso, y las piezas propias intactas de Arx no cuentan (B81).
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -27,6 +28,7 @@ SNAP = {"sets": {"executables": [], "listen_ports": [], "services": [], "login_u
 class LearningSeesEveryWatchedFile(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.d, "c")
         self.rc = self.write("etc/rc.local", "#!/bin/sh\nexit 0\n")

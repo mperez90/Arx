@@ -393,12 +393,12 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
             "target": {"service": "pg", "pid": inj["pid"], "claimed": inj["ips"]},
             "fp_key": f"log_injection|pg|{inj['pid']}|{'|'.join(inj['ips'])}"})
     if pg_changed:
-        config.write_json(_pg_state_path(), pg)
+        config.write_json(_pg_state_path(), pg, soft=True)
     if touched:
-        config.write_json(_cursor_path(), cursors)
-        config.write_json(_window_path(), win)
+        config.write_json(_cursor_path(), cursors, soft=True)
+        config.write_json(_window_path(), win, soft=True)
     if origins_changed:
-        config.write_json(_origins_path(), origins)
+        config.write_json(_origins_path(), origins, soft=True)
     return fired
 
 

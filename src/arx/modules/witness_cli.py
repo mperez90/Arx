@@ -286,10 +286,21 @@ def _print_verify(rep: dict) -> int:
              s=rep.get("sealed", 0), l=rep.get("legacy", 0), u=rep.get("unsealed", 0)))
     print(tr("  seals checked {ok} · not checkable without an earlier key {un}", ok=rep.get("mac_ok", 0),
              un=rep.get("mac_unverifiable", 0)))
+    files = rep.get("files") or []
+    if len(files) > 1:
+        print(tr("  files {n}: {first} … {last}", n=len(files), first=files[0], last=files[-1]))
+    if rep.get("anchor_note"):
+        print("  ✗ " + printable(rep["anchor_note"]))
+    if rep.get("continued_from"):
+        print(tr("  starts in the middle of the chain: it continues {name} (no longer on this server)",
+                 name=printable((rep["continued_from"] or {}).get("file") or "?")))
+    if rep.get("missing"):   # R-N1: siempre, también con ✓: lo que el servidor ya no tiene solo lo prueba el testigo
+        print("  ⓘ " + printable(rep["missing"].get("note") or ""))
     for t in rep.get("tampers") or []:
         print(tr("  ⚠ line {line}: Arx noted: {d}", line=t.get("line"), d=printable(t.get("detail"))[:200]))
     for p in (rep.get("problems") or [])[:30]:
-        print(tr("  ✗ line {line}: {what}", line=p.get("line"), what=printable(p.get("what"))))
+        where = f"{p['file']}:" if p.get("file") else ""
+        print(tr("  ✗ line {line}: {what}", line=f"{where}{p.get('line')}", what=printable(p.get("what"))))
     if ok:
         print(tr("  ✓ the chain is intact") + ("" if rep.get("anchored") else
                                                 tr(" (with an anchor from off the server, the seals of every "
@@ -324,5 +335,6 @@ def run_log(args: argparse.Namespace) -> int:
             print(tr("The anchor is ID:EPOCH:KEY (as printed by arx log anchor)."))
             return 1
     path = Path(file_arg) if file_arg else response._incidents_path()
-    rep = logchain.verify(path, anchor_key=anchor, local=not file_arg)
+    # 0.1.2 (04-M9): el registro de este servidor, con los ficheros apartados por la rotación, como una sola cadena
+    rep = logchain.verify(path, anchor_key=anchor, local=not file_arg, history=not file_arg)
     return _print_verify(rep)

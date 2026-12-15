@@ -119,6 +119,8 @@ def _schema() -> dict[str, dict]:
                                     "doc": tr("at most this many automatic actions of the AI operator per hour")},
         "llm_daily_budget": {"type": "int", "min": 0, "max": 10000, "default": _d("guard", "LLM_DAILY_BUDGET", 48),
                              "doc": tr("at most this many incident queries to the model a day")},
+        "log_keep_files": {"type": "int", "min": 1, "max": 240, "default": _d("logchain", "ROTATE_KEEP", 12),
+                           "doc": tr("set-aside incident log files kept (the log rotates itself, sealed)")},
         "llm_min_interval_s": {"type": "int", "min": 0, "max": 3600, "default": _d("guard", "LLM_MIN_INTERVAL_S", 300),
                                "doc": tr("what is new within this many seconds goes to the model in one query")},
         "llm_lock_min_confidence": {"type": "int", "min": 0, "max": 100,

@@ -4,7 +4,9 @@ accesos de la cuenta», una acción que no se iba a ejecutar. Ahora propone lo q
 cerrar esa sesión, y nada más (ni la cuenta, ni los demás procesos de root). Corre con:
 python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -25,6 +27,7 @@ LISTENER, SESSION, SHELL, CMD, OTHER_ROOT, ANA_SESSION, SECOND = 700, 4100, 4101
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"

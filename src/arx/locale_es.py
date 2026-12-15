@@ -7684,4 +7684,210 @@ ES = {
         '{unit} está fallando con el filtro de memfd, sin nada que muestre que lo causa el filtro: el filtro se queda',
     'a kill -9 or a failure an intruder provokes would otherwise remove it. If the service needs memfd_create:  arx proposals revert memfd-filter:{unit}':
         'si no, un kill -9 o un fallo que provoque un intruso lo quitarían. Si el servicio necesita memfd_create:  arx proposals revert memfd-filter:{unit}',
+    # 0.1.2 · robustez
+    "Arx's {name} lock is still held after {s} s{who}":
+        "el cerrojo {name} de Arx sigue tomado tras {s} s{who}",
+    "pid {pid}": "pid {pid}",
+    "pid {pid} ({comm})": "pid {pid} ({comm})",
+    "pid {pid} ({comm}, stopped)": "pid {pid} ({comm}, parado)",
+    'a continuation mark in the middle of a file':
+        'una marca de continuación a mitad de un fichero',
+    'this file continues another chain ({id})':
+        'este fichero continúa otra cadena ({id})',
+    'the set-aside file {name} is not the one this file continues (edited, replaced or out of order)':
+        'el fichero apartado {name} no es el que continúa este (editado, sustituido o fuera de orden)',
+    'no room to note where the incident log ends':
+        'no hay sitio para anotar dónde acaba el registro de incidentes',
+    '{n} incident(s) could not be kept while the disk was full: Arx kept the newest {m} in memory and wrote them late':
+        '{n} incidente(s) no se pudieron guardar mientras el disco estaba lleno: Arx guardó en memoria los {m} más recientes y los escribió después',
+    'the incident log was set aside as {name}; the oldest set-aside file(s) were removed: {removed}':
+        'el registro de incidentes se apartó como {name}; se borraron los apartados más viejos: {removed}',
+    'journalctl ended':
+        'journalctl terminó',
+    'its reading thread stopped':
+        'su hilo lector se paró',
+    'stuck: the journal has lines the follower never delivered':
+        'atascado: el journal tiene líneas que el seguidor nunca entregó',
+    '⚠ Arx: the sweep failed {n} times in a row ({error}). Arx is still running but is not seeing this server; see  journalctl -u arx -n 50  and  arx doctor':
+        '⚠ Arx: el barrido falló {n} veces seguidas ({error}). Arx sigue en marcha pero no está viendo este servidor; mira  journalctl -u arx -n 50  y  arx doctor',
+    'Arx: the sweep works again after {n} failed sweep(s).':
+        'Arx: el barrido vuelve a funcionar tras {n} barrido(s) fallido(s).',
+    '{name} failed {n} times in a row ({error}): what it watches is not seen until it works again':
+        '{name} falló {n} veces seguidas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
+    'a broken detector leaves a blind spot while the guard keeps reporting that it sweeps':
+        'un detector roto deja un punto ciego mientras el guardián sigue diciendo que barre',
+    "the guard's sweep failed {n} times in a row ({error}): Arx is not seeing this server":
+        'el barrido del guardián falló {n} veces seguidas ({error}): Arx no está viendo este servidor',
+    "the guard's sweep works again after {n} failed sweep(s)":
+        'el barrido del guardián vuelve a funcionar tras {n} barrido(s) fallido(s)',
+    'stuck: no activity for {s} s':
+        'atascado: sin actividad desde hace {s} s',
+    'its thread stopped':
+        'su hilo se paró',
+    'little room left where Arx keeps its state ({path}): {free} MB free':
+        'queda poco sitio donde Arx guarda su estado ({path}): {free} MB libres',
+    'with the disk full Arx can no longer note what it does or sees; filling the disk is a way to blind it':
+        'con el disco lleno Arx ya no puede anotar lo que hace ni lo que ve; llenar el disco es una forma de cegarlo',
+    'Arx could not write its state ({code} on {file}): it keeps watching and acting, keeps the newest incidents in memory and writes them when there is room again':
+        'Arx no pudo escribir su estado ({code} en {file}): sigue vigilando y actuando, guarda en memoria los incidentes más recientes y los escribe cuando vuelva a haber sitio',
+    'Arx can write its state again':
+        'Arx vuelve a poder escribir su estado',
+    'a state file Arx relies on was not what Arx wrote':
+        'un fichero de estado del que Arx depende no era lo que Arx escribió',
+    '{name} works again after failing {n} time(s) in a row':
+        '{name} vuelve a funcionar tras fallar {n} vez/veces seguidas',
+    'the {name} sensor stopped ({error}) and was restarted':
+        'el sensor {name} se paró ({error}) y se volvió a arrancar',
+    'the {name} sensor stopped ({error}) and could not be restarted':
+        'el sensor {name} se paró ({error}) y no se pudo volver a arrancar',
+    'the {name} sensor failed twice within an hour ({error}): until it holds, what it sees live is only seen at each sweep, or not at all':
+        'el sensor {name} falló dos veces en una hora ({error}): hasta que aguante, lo que ve al instante solo se ve en cada barrido, o nada',
+    'a sensor that dies or hangs in silence is a blind spot an attacker can cause':
+        'un sensor que muere o se cuelga en silencio es un punto ciego que un atacante puede provocar',
+    '{name} was damaged (a power cut or a full disk?): Arx went back to its previous copy; the damaged file is kept as {aside}':
+        '{name} estaba dañado (¿un corte de luz o el disco lleno?): Arx volvió a su copia anterior; el dañado se guarda como {aside}',
+    '{name} was damaged and there was no copy to go back to: Arx starts that part empty; the damaged file is kept as {aside}':
+        '{name} estaba dañado y no había copia a la que volver: Arx empieza esa parte vacía; el dañado se guarda como {aside}',
+    'the {name} sensor has been working for an hour again':
+        'el sensor {name} lleva otra vez una hora funcionando',
+    'process (exec) watch':
+        'vigía de procesos (exec)',
+    'DNS watch':
+        'vigía de DNS',
+    'new listeners watch':
+        'vigía de puertos nuevos',
+    'new outbound connections watch':
+        'vigía de conexiones salientes nuevas',
+    'SSH log follower (journal)':
+        'seguidor del registro de SSH (journal)',
+    '  guard health   {v}':
+        '  salud          {v}',
+    'the guard has not reported its health yet':
+        'el guardián aún no ha informado de su salud',
+    'free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and writes it when there is room':
+        'libera espacio donde Arx guarda su estado (/var/lib/arx): lo que no pudo escribir lo guarda en memoria y lo escribe cuando haya sitio',
+    'see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx':
+        'mira qué falló:  journalctl -u arx -n 100  ·  si sigue:  sudo systemctl restart arx',
+    'usually passing; if it repeats:  journalctl -u arx -n 100':
+        'suele ser pasajero; si se repite:  journalctl -u arx -n 100',
+    '{n} live sensor(s) watched':
+        '{n} sensor(es) en vivo vigilados',
+    'the sweep failed {n} times in a row ({error})':
+        'el barrido falló {n} veces seguidas ({error})',
+    'Arx could not write its state since {at}':
+        'Arx no puede escribir su estado desde {at}',
+    '{n} incident(s) waiting in memory to be written':
+        '{n} incidente(s) esperando en memoria a escribirse',
+    '{gb} GB free for its state':
+        '{gb} GB libres para su estado',
+    'the last sweep failed ({error})':
+        'el último barrido falló ({error})',
+    'sensor {name} down ({error})':
+        'sensor {name} caído ({error})',
+    '{name} failing ({error})':
+        '{name} falla ({error})',
+    "little disk space left for Arx's state ({free} MB)":
+        'queda poco disco para el estado de Arx ({free} MB)',
+    'sensor {name} restarted {n} time(s)':
+        'sensor {name} relanzado {n} vez/veces',
+    '{name} failed last time ({error})':
+        '{name} falló la última vez ({error})',
+    'with --answers: read the superadmin\'s key ("admin_key") from standard input':
+        'con --answers: lee de la entrada estándar la clave del superadmin («admin_key»)',
+    'unsigned license cache → Core (it is validated again online)':
+        'caché de licencia sin firma → Core (se valida otra vez en línea)',
+    '  files {n}: {first} … {last}':
+        '  ficheros {n}: {first} … {last}',
+    '  starts in the middle of the chain: it continues {name} (no longer on this server)':
+        '  empieza a mitad de la cadena: continúa {name} (ya no está en este servidor)',
+    'set-aside incident log files kept (the log rotates itself, sealed)':
+        'ficheros apartados del registro de incidentes que se guardan (el registro rota solo, sellado)',
+    '{n} incident(s) could not be kept while the disk was full: Arx kept the most serious {m} in memory and wrote them late':
+        '{n} incidente(s) no se pudieron guardar mientras el disco estaba lleno: Arx guardó en memoria los {m} más graves y los escribió después',
+    'license state not readable':
+        'estado de la licencia ilegible',
+    'export {name}: {n} incident line(s) were removed by the log retention before they could be sent':
+        'exportación {name}: la retención del registro borró {n} línea(s) de incidentes antes de que se pudieran enviar',
+    'the incident log retention removed {removed} although it was less than {d} days old: someone may be filling the log to push evidence out':
+        'la retención del registro de incidentes borró {removed} aunque tenía menos de {d} días: alguien puede estar llenando el registro para empujar fuera las pruebas',
+    'the incident log retention removed the oldest set-aside file(s): {removed}':
+        'la retención del registro de incidentes borró el/los apartado(s) más viejo(s): {removed}',
+    'the anchor is older than the oldest log file kept: the seals are checked with the local key only':
+        'el ancla es anterior al fichero más viejo que se guarda: los sellos se comprueban solo con la llave local',
+    "the oldest log file kept continues {name}, which Arx's retention never removed: something else deleted it":
+        'el fichero más viejo que se guarda continúa {name}, que la retención de Arx nunca borró: lo borró otro',
+    "a set-aside incident log file disappeared without Arx's retention: {name}":
+        'un fichero apartado del registro de incidentes desapareció sin la retención de Arx: {name}',
+    'a set-aside incident log file was replaced or changed: {name}':
+        'un fichero apartado del registro de incidentes se sustituyó o cambió: {name}',
+    'the incident log retention had to remove {files} although it was less than {d} days old: something is filling the log fast':
+        'la retención del registro de incidentes tuvo que borrar {files} aunque tenía menos de {d} días: algo está llenando el registro deprisa',
+    'filling the incident log is a way to push the evidence of an attack out of this server; what already reached the witness or an export is safe':
+        'llenar el registro de incidentes es una forma de sacar de este servidor las pruebas de un ataque; lo que ya llegó al testigo o a una exportación está a salvo',
+    '{name} was damaged: Arx did NOT go back to its previous copy on its own (it could bring back a removed account or a revoked key) and authorizes nothing until it is fixed. If the copy is right:  sudo cp {bak} {path}  ·  if not:  sudo arx account init <name>  ·  the damaged file is kept as {aside}':
+        '{name} estaba dañado: Arx NO volvió solo a su copia anterior (podría devolver una cuenta borrada o una clave revocada) y no autoriza nada hasta que se arregle. Si la copia está bien:  sudo cp {bak} {path}  ·  si no:  sudo arx account init <nombre>  ·  el dañado se guarda como {aside}',
+    '{name} was found damaged and set aside as {aside}':
+        '{name} estaba dañado y se apartó como {aside}',
+    'its subscription was refused':
+        'su suscripción fue rechazada',
+    'the anchor could not be applied: it is older than the oldest log file kept and the key steps in between are not on this server; only the witness can vouch for this history':
+        'no se pudo aplicar el ancla: es anterior al fichero más viejo que se guarda y los pasos de llave de entre medias no están en este servidor; solo el testigo puede responder de esta historia',
+    'lines {a}-{b} of the chain are not on this server (retention, or someone): only the witness that received them can prove what they said':
+        'las líneas {a}-{b} de la cadena no están en este servidor (la retención, o alguien): solo el testigo que las recibió puede probar lo que decían',
+    'the history it says its retention removed (lines {a}-{b}) is NOT what the witness received: it was changed before being removed. The witness keeps the original.':
+        'la historia que dice que borró su retención (líneas {a}-{b}) NO es la que recibió el testigo: se cambió antes de borrarla. El testigo guarda la original.',
+    'the last line it says its retention removed (line {b}) is NOT the one the witness received. The witness keeps the original.':
+        'la última línea que dice que borró su retención (la {b}) NO es la que recibió el testigo. El testigo guarda la original.',
+    'its log retention removed {n} line(s) less than 30 days old (lines {a}-{b}): something may be filling its log to push evidence out. The witness keeps them.':
+        'su retención del registro borró {n} línea(s) de menos de 30 días (líneas {a}-{b}): algo puede estar llenando su registro para sacar las pruebas. El testigo las guarda.',
+    'line {seq} of the incident log ({kb} KiB) does not fit in a heartbeat and was not sent to the witness {url}; it stays in the local log and the witness notes the gap':
+        'la línea {seq} del registro de incidentes ({kb} KiB) no cabe en un latido y no se envió al testigo {url}; sigue en el registro local y el testigo anota el hueco',
+    '{name} in {dir} looks like a set-aside incident log but Arx did not write it: it is not verified as part of the log and the retention never removes it':
+        '{name} en {dir} parece un apartado del registro de incidentes pero no lo escribió Arx: no se verifica como parte del registro y la retención nunca lo borra',
+    'if you copied it there, move it elsewhere; if you did not, look at who did':
+        'si lo copiaste tú, muévelo a otro sitio; si no, mira quién lo dejó ahí',
+    'a set-aside incident log file was changed before the retention removed it: the chain breaks at line {seq} ({files}); the witness copy keeps the original':
+        'un apartado del registro de incidentes se cambió antes de que lo borrara la retención: la cadena se rompe en la línea {seq} ({files}); la copia del testigo guarda el original',
+    "could not write the record of the account lock to disk (disk full?): '{user}' was NOT locked, so it can never stay locked without Arx knowing how to open it":
+        "no se pudo escribir en disco el registro del bloqueo de la cuenta (¿disco lleno?): '{user}' NO se bloqueó, para que nunca quede cerrada sin que Arx sepa cómo abrirla",
+    'There is no copy to go back to.':
+        'No hay copia a la que volver.',
+    'The copy is from {date}; Arx has no record of the accounts to compare it with: check it before restoring it.':
+        'La copia es del {date}; Arx no tiene un registro de las cuentas con el que compararla: revísala antes de restaurarla.',
+    'it brings back accounts removed after it: {names}':
+        'trae de vuelta cuentas borradas después: {names}',
+    'it has an older key for: {names} (changed or revoked after the copy)':
+        'tiene una clave anterior para: {names} (cambiada o revocada después de la copia)',
+    'other role, status or permissions for: {names}':
+        'otro rol, estado o permisos para: {names}',
+    'it lacks accounts created after it: {names}':
+        'le faltan cuentas creadas después: {names}',
+    'The copy is from {date} and matches the accounts as Arx last wrote them ({known}).':
+        'La copia es del {date} y coincide con las cuentas tal como Arx las escribió por última vez ({known}).',
+    'The copy is from {date}; compared with the accounts as Arx last wrote them ({known}): {diff}.':
+        'La copia es del {date}; comparada con las cuentas tal como Arx las escribió por última vez ({known}): {diff}.',
+    'DNS watch is not listening (NFLOG group {g}: {error})':
+        'el vigía de DNS no escucha (grupo NFLOG {g}: {error})',
+    'new connections watch is not listening (NFLOG group {g}: {error})':
+        'el vigía de conexiones nuevas no escucha (grupo NFLOG {g}: {error})',
+    'another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on its own; if it persists:  sudo systemctl restart arx':
+        'puede que otro programa tenga ese grupo NFLOG (¿ulogd?):  sudo ss -A netlink  ·  Arx lo reintenta solo; si sigue:  sudo systemctl restart arx',
+    '{name} works again after failing {n} time(s)':
+        '{name} vuelve a funcionar tras fallar {n} vez/veces',
+    '{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it works again':
+        '{name} falló {n} de sus últimas {m} vueltas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
+    "Arx's audit rules could not be loaded ({error}): writes to identity files, canaries, denied reads and authorship are not seen until they load; Arx retries every {m} min":
+        'no se pudieron cargar las reglas de audit de Arx ({error}): las escrituras en ficheros de identidad, los cebos, las lecturas negadas y la autoría no se ven hasta que carguen; Arx lo reintenta cada {m} min',
+    "auditctl hanging or failing leaves auditd without Arx's rules while everything else looks fine":
+        'un auditctl colgado o que falla deja auditd sin las reglas de Arx mientras todo lo demás parece en orden',
+    'a copy of {path} in /run/arx/overlay was not left there by Arx (only its memory-only state files go there): discarded without reading it':
+        'una copia de {path} en /run/arx/overlay no la dejó Arx (ahí solo van sus ficheros de estado que esperan en memoria): descartada sin leerla',
+    'only root can write there: someone with root tried to slip a file past Arx':
+        'ahí solo escribe root: alguien con root intentó colar un fichero a Arx',
+    'lines missing: {a}-{b} of its incident log never reached the witness (the server says they are gone: skipped or removed before they were sent); the witness checks the chain again from line {c}':
+        'faltan líneas: las {a}-{b} de su registro de incidentes no llegaron nunca al testigo (el servidor dice que ya no están: saltadas o borradas antes de salir); el testigo vuelve a comprobar la cadena desde la línea {c}',
+    "the account '{user}' is locked the way Arx locks accounts but Arx has no record of it (locked with the disk full and restarted before the record reached the disk?). If you want it open:  sudo usermod -U {user} && sudo chage -E -1 {user}":
+        "la cuenta '{user}' está cerrada como las cierra Arx pero Arx no tiene registro de ello (¿cerrada con el disco lleno y reiniciado antes de que el registro llegara al disco?). Si la quieres abierta:  sudo usermod -U {user} && sudo chage -E -1 {user}",
+    "a lock without its record cannot be undone with arx unlock; it can also be someone else's lock":
+        'un bloqueo sin su registro no se deshace con arx unlock; también puede ser el bloqueo de otra persona',
 }

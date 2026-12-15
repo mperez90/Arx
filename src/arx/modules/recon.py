@@ -221,6 +221,9 @@ _ports_cache: dict = {}
 
 
 def _proc_pids() -> set[int]:
+    if PROC_ROOT == "/proc":   # 0.1.2 (04-M5): la lista de la pasada única del barrido
+        from arx.modules import proctable
+        return set(proctable.pids())
     try:
         return {int(n) for n in os.listdir(PROC_ROOT) if n.isdigit()}
     except OSError:
@@ -277,8 +280,34 @@ def _listen_signature() -> frozenset | None:
     return frozenset(entries)
 
 
+SNMP_FILE = "/proc/net/snmp"
+
+
+def _curr_estab() -> int | None:
+    """`CurrEstab` del MIB de TCP (RFC 1213 tcpCurrEstab: ESTABLISHED y CLOSE-WAIT, IPv4 e IPv6 juntos en Linux) de
+    /proc/net/snmp: un número que el kernel ya lleva, sin recorrer las conexiones."""
+    try:
+        with open(SNMP_FILE, encoding="ascii", errors="replace") as f:
+            rows = [line.split() for line in f if line.startswith("Tcp:")]
+    except OSError:
+        return None
+    if len(rows) < 2 or "CurrEstab" not in rows[0]:
+        return None
+    try:
+        return int(rows[1][rows[0].index("CurrEstab")])
+    except (ValueError, IndexError):
+        return None
+
+
 def count_established() -> int | None:
-    """Conexiones TCP establecidas (IPv4 e IPv6) de /proc/net, lo que cuenta `ss -tan state established`; None si no se puede."""
+    """Conexiones TCP establecidas (IPv4 e IPv6); None si no se puede. Revisión 0.1.2, 04-B5: antes se leía
+    /proc/net/tcp{,6} entero en cada barrido (en un servidor web con 10.000 conexiones, ~1 MB de texto que el kernel
+    genera y Python parte); ahora el contador del kernel (CurrEstab, que suma también las CLOSE-WAIT: para un rango
+    aprendido con margen, lo mismo), y la lectura de antes solo si no está."""
+    if Path(_NET_FILES["tcp"]).parent == Path(SNMP_FILE).parent:
+        n = _curr_estab()
+        if n is not None:
+            return n
     total = 0
     for kind in ("tcp", "tcp6"):
         try:
@@ -476,7 +505,11 @@ def other_netns() -> dict[str, int]:
         own = _netns_of("self")
         out: dict[str, int] = {}
         try:
-            names = os.listdir(PROC_ROOT)
+            if PROC_ROOT == "/proc":   # 0.1.2 (04-M5)
+                from arx.modules import proctable
+                names = [str(p) for p in proctable.pids()]
+            else:
+                names = os.listdir(PROC_ROOT)
         except OSError:
             return out
         for name in names:
@@ -533,19 +566,17 @@ def _walk_socket_owners() -> dict[str, list[tuple[int, str]]]:
     stdio: dict[int, dict[int, str]] = {}
     ptmx: set[int] = set()
     pts: set[int] = set()
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return owners
-    for name in entries:
-        if not name.isdigit():
-            continue
-        pid = int(name)
+    from arx.modules import proctable   # 0.1.2 (04-M5): pids y ejecutables de la pasada única del barrido
+    for pid in proctable.pids():
+        name = str(pid)
+        link = proctable.exe_link(pid)
+        if link is None:
+            continue  # hilo del kernel, proceso ya muerto o sin permiso
+        exe = link.removesuffix(" (deleted)")
         try:
-            exe = os.readlink(f"/proc/{name}/exe").removesuffix(" (deleted)")
             fds = os.listdir(f"/proc/{name}/fd")
         except OSError:
-            continue  # hilo del kernel, proceso ya muerto o sin permiso
+            continue
         inodes = set()
         for fd in fds:
             try:
@@ -575,10 +606,35 @@ def connection_owners(all_netns: bool = False) -> list[dict]:
     sistema: con `all_netns`, las conexiones de un contenedor se unen a sus procesos igual.
     """
     owners = _socket_inode_owners()
+    conns = collect_connections(all_netns=True) if all_netns else collect_connections()
+    missing = {str(c.get("inode")) for c in conns if str(c.get("inode") or "0") != "0"
+               and str(c.get("inode")) not in owners}
+    if missing:   # G7: el dueño nació a mitad del barrido (no está en la foto): se mira solo lo nuevo
+        from arx.modules import proctable
+        owners = {**owners, **_owners_among(proctable.new_pids(), missing)}
     out = []
-    for c in (collect_connections(all_netns=True) if all_netns else collect_connections()):
+    for c in conns:
         for pid, exe in owners.get(c.get("inode", "")) or [(None, None)]:
             out.append({**c, "pid": pid, "exe": exe})
+    return out
+
+
+def _owners_among(pids, inodes: set[str]) -> dict[str, list[tuple[int, str]]]:
+    """inode → [(pid, exe)] de esos sockets, solo entre esos pids (un recorrido acotado de /proc/<pid>/fd)."""
+    out: dict[str, list[tuple[int, str]]] = {}
+    for pid in pids:
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link[8:-1] in inodes:
+                out.setdefault(link[8:-1], []).append((pid, exe))
     return out
 
 

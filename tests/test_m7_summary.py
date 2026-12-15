@@ -1,5 +1,6 @@
 """Pista Q · M7 — el resumen del día mejorado (v0.0.9.1). Spec §M7."""
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -17,6 +18,7 @@ class DaySummary(unittest.TestCase):
 
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)

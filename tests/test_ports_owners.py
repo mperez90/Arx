@@ -7,7 +7,9 @@ cada barrido, se mira qué pids hay que no estaban en el anterior y, de esos poc
 
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -23,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"
@@ -216,6 +219,7 @@ class TheKernelReaders(unittest.TestCase):
     def test_the_readers_parse_the_kernel_format(self):
         from arx.modules import recon
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.makedirs(os.path.join(d, "4242", "fd"))
         os.symlink("socket:[12345]", os.path.join(d, "4242", "fd", "3"))
         os.symlink("/dev/null", os.path.join(d, "4242", "fd", "4"))

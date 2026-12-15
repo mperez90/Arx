@@ -836,7 +836,7 @@ def _kcore_mark(boot: str | None = None) -> str | None:
         path = config.state_dir() / "rootcheck.json"
         if boot is None:
             return (config.read_json(path, {}) or {}).get("kcore_ok_boot")
-        config.write_json(path, {**(config.read_json(path, {}) or {}), "kcore_ok_boot": boot})
+        config.write_json(path, {**(config.read_json(path, {}) or {}), "kcore_ok_boot": boot}, soft=True)
     except Exception:  # noqa: BLE001 — el estado nunca tumba una comprobación
         return None
     return boot

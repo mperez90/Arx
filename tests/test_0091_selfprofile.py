@@ -3,6 +3,7 @@
 Pilotos C-E: u24 (enforce, días de estado) gastaba 0,31-0,40 % de un núcleo en reposo y d13 0,26 %, sin forma de saber
 en qué. El perfilado mide CPU por hilo y de los hijos, cuenta los programas lanzados y muestrea las pilas de los hilos.
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -26,6 +27,7 @@ LINUX = os.path.exists("/proc/self/task")
 class RequestTests(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         p = mock.patch.object(config, "state_dir", lambda: __import__("pathlib").Path(d))
         p.start()
         self.addCleanup(p.stop)

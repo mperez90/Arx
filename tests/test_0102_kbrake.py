@@ -108,12 +108,21 @@ class BrakeLogic(unittest.TestCase):
                    mock.patch.object(kbrake, "offsets", lambda btf: OFF),
                    mock.patch.object(bpflsm, "BTF", lambda data: None),
                    mock.patch("builtins.open", mock.mock_open(read_data=b"")),
-                   mock.patch.object(kbrake.os, "close", lambda fd: None)]
+                   # solo los descriptores de mentira (mapas 11+, programa 99, enlace 98): cerrar uno de verdad
+                   # (0.1.2: el fsync del directorio tras escribir estado abre uno) no se puede tragar
+                   mock.patch.object(kbrake.os, "close", self._fake_close)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
         self.k = kbrake.Brake("/sys/kernel/btf/vmlinux")
         self.addCleanup(self.k.close)
+
+    _real_close = staticmethod(os.close)
+
+    def _fake_close(self, fd):
+        if fd in self.m.maps or fd in (98, 99):
+            return None
+        return self._real_close(fd)
 
     def armed(self):
         return struct.unpack("<Q", self.m.by_name(b"arx_brk_armed")[struct.pack("<I", 0)])[0]
