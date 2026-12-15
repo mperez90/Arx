@@ -169,12 +169,12 @@ vsh 'chmod 0755 /opt/arxlab/net.sh
 printf "[Unit]\nAfter=network-pre.target\nBefore=network.target\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/arxlab/net.sh\n[Install]\nWantedBy=multi-user.target\n" > /etc/systemd/system/lab-c2net.service
 printf "[Unit]\nAfter=lab-c2net.service\nRequires=lab-c2net.service\n[Service]\nExecStart=/usr/sbin/ip netns exec labc2 /usr/bin/python3 /opt/arxlab/c2srv.py\n[Install]\nWantedBy=multi-user.target\n" > /etc/systemd/system/lab-c2srv.service'
 echo "$OKA" | limactl shell "$VM" sudo tee /opt/arxlab/answer >/dev/null
-for x in "implant $C2A" "resolved resolve"; do set -- $x
+for x in "direct $C2A" "resolved resolve"; do set -- $x
   printf '[Unit]\nAfter=lab-c2srv.service\nBefore=arx.service\n[Service]\nType=notify\nNotifyAccess=main\nExecStartPre=/bin/sleep 1\nExecStart=/usr/bin/python3 /opt/arxlab/client.py %s\nTimeoutStartSec=30\n[Install]\nWantedBy=multi-user.target\n' "$2" \
     | limactl shell "$VM" sudo tee "/etc/systemd/system/lab-$1.service" >/dev/null
 done
-vsh 'systemctl daemon-reload && systemctl enable lab-c2net lab-c2srv lab-implant lab-resolved >/dev/null 2>&1'
-check "los servicios del lab, habilitados" v systemctl is-enabled -q lab-implant
+vsh 'systemctl daemon-reload && systemctl enable lab-c2net lab-c2srv lab-direct lab-resolved >/dev/null 2>&1'
+check "los servicios del lab, habilitados" v systemctl is-enabled -q lab-direct
 
 step "A · sin el vigía: Arx no afirma «sin DNS» de lo que se abrió antes de que él mirara"
 v systemctl disable arx-dnsearly >/dev/null 2>&1
@@ -182,7 +182,7 @@ v systemctl mask arx-dnsearly >/dev/null 2>&1
 B0=$(boot_id); reboot_vm; B1=$(boot_id)
 check "reinicio real (otro boot_id)" test "$B0" != "$B1"
 clients_first() {
-  vsh "g=\$(systemctl show -p ActiveEnterTimestampMonotonic --value arx); for u in lab-implant lab-resolved; do \
+  vsh "g=\$(systemctl show -p ActiveEnterTimestampMonotonic --value arx); for u in lab-direct lab-resolved; do \
        t=\$(systemctl show -p ActiveEnterTimestampMonotonic --value \$u); [ \$t -gt 0 ] && [ \$t -lt \$g ] || exit 1; done"
 }
 check "los dos clientes del lab conectaron antes que el guardián" clients_first
@@ -192,7 +192,7 @@ echo "  c2_command hacia $C2A: $(c2_seen "$C2A" | tr '\n' ' ') · hacia $OKA: $(
 check "sin el vigía, Arx no afirma «nadie la resolvió» hacia $C2A" no_literal "$C2A"
 # la fase B, con otros destinos: el cliente sin DNS va a $C2 y el DNS contesta $OK
 echo "$OK" | limactl shell "$VM" sudo tee /opt/arxlab/answer >/dev/null
-vsh "sed -i 's|client.py $C2A|client.py $C2|' /etc/systemd/system/lab-implant.service && systemctl daemon-reload"
+vsh "sed -i 's|client.py $C2A|client.py $C2|' /etc/systemd/system/lab-direct.service && systemctl daemon-reload"
 v systemctl unmask arx-dnsearly >/dev/null 2>&1
 v systemctl enable arx-dnsearly >/dev/null 2>&1
 
@@ -200,12 +200,12 @@ step "B · con el vigía: la conexión del arranque, sin DNS, es alta"
 B0=$(boot_id); reboot_vm; B1=$(boot_id)
 check "reinicio real (otro boot_id)" test "$B0" != "$B1"
 check "apagado en $STOP_S s (el vigía se va en un apagado sin esperar a nadie)" test "$STOP_S" -lt 60
-vsh "journalctl -b 0 -o short-monotonic --no-pager -u arx-dnsearly -u network-pre.target -u lab-implant -u arx \
+vsh "journalctl -b 0 -o short-monotonic --no-pager -u arx-dnsearly -u network-pre.target -u lab-direct -u arx \
      | grep -E 'Started|Reached|listening' | head -8 | sed 's/^/  /'"
 order_ok() {
   vsh "w=\$(systemctl show -p ActiveEnterTimestampMonotonic --value arx-dnsearly); \
        n=\$(systemctl show -p ActiveEnterTimestampMonotonic --value systemd-networkd networking 2>/dev/null | sort -n | tail -1); \
-       i=\$(systemctl show -p ActiveEnterTimestampMonotonic --value lab-implant); \
+       i=\$(systemctl show -p ActiveEnterTimestampMonotonic --value lab-direct); \
        g=\$(systemctl show -p ActiveEnterTimestampMonotonic --value arx); echo \"  vigía \$w · red \$n · cliente \$i · guardián \$g\"; \
        [ \$w -gt 0 ] && [ \$i -gt 0 ] && [ \$w -lt \$i ] && [ \$i -lt \$g ]"
 }
@@ -274,7 +274,7 @@ d = dnsearly.store(force=True); assert d['same_boot'] and d['listening'] and d['
 
 step "F · desinstalar: no queda nada del vigía"
 # como lo haría quien administra con la protección puesta: la ventana de una cuenta y el permiso para quitarlo
-v systemctl disable --now lab-implant lab-resolved lab-c2srv lab-c2net >/dev/null 2>&1
+v systemctl disable --now lab-direct lab-resolved lab-c2srv lab-c2net >/dev/null 2>&1
 gate_answers() { vsh "arx protect 2>/dev/null | grep -q 'nobody outside Arx'"; }
 check "el gate contesta (su socket en /run/arx)" within 180 gate_answers
 acct protect unlock 2>&1 | tail -1 | sed 's/^/  /'
