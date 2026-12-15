@@ -317,6 +317,30 @@ class Policy(unittest.TestCase):
         _t, why = landlock.proposal_text("nginx.service", {**base, "shell": False, "interpreter": False}, [80], 6)
         self.assertIn("reverse shell", why)
 
+    def test_what_it_says_of_memfd_is_true_with_the_kernel_shield_and_without_it(self):
+        """0.1.2 · lim-kernel (L1-1): con el escudo del núcleo armado (memexec y mmapx decidiendo) un memfd no se ejecuta
+        desde un servicio; el texto ya no puede decir que sí. Sin LSM bpf, o con el escudo sin cargar o solo apuntando,
+        sigue siendo posible y lo dice."""
+        st = {"kcover": ["credexec", "memexec", "memopen", "mmapx"], "kcover_enforcing": ["memexec", "mmapx"]}
+        self.assertEqual(landlock.memfd_shield(st, lsms=["lockdown", "yama", "bpf"]), "armed")
+        self.assertEqual(landlock.memfd_shield({**st, "kcover_enforcing": []}, lsms=["bpf"]), "observe")
+        self.assertEqual(landlock.memfd_shield({**st, "kcover": ["memexec"]}, lsms=["bpf"]), "off")
+        self.assertEqual(landlock.memfd_shield({}, lsms=["bpf"]), "off")             # el gate no contesta
+        self.assertIsNone(landlock.memfd_shield(st, lsms=["lockdown", "apparmor"]))   # sin LSM bpf
+        pol = {"paths": [["/usr/sbin/php-fpm8.2", landlock.FS_EXECUTE]], "bind": [80], "connect": [53],
+               "shell": False, "interpreter": True}
+        texts = {k: landlock.proposal_text("php8.2-fpm.service", pol, [80], 6, k)[1]
+                 for k in ("armed", "observe", "off", None)}
+        self.assertIn("no puede ejecutarse", texts["armed"])
+        self.assertIn("lo niega", texts["armed"])
+        self.assertNotIn("aún puede", texts["armed"])
+        for k in ("observe", "off", None):
+            self.assertIn("aún puede ejecutarse", texts[k], k)
+            self.assertIn("propuesta de memfd", texts[k], k)
+        self.assertIn("modo observación", texts["observe"])
+        self.assertIn("arx doctor", texts["off"])
+        self.assertIn("LSM bpf", texts[None])
+
     def test_the_package_exec_start_is_followed_without_arx_s_drop_in(self):
         cat = ("# /lib/systemd/system/app.service\n[Service]\nExecStart=/usr/bin/app --new-flag\n\n"
                f"# /etc/systemd/system/app.service.d/{landlock.DROPIN}\n[Service]\nExecStart=\n"

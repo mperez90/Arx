@@ -824,10 +824,36 @@ def _reverted() -> dict:
     return (config.read_json(_state_path(), {}) or {}).get("reverted") or {}
 
 
-def proposal_text(unit: str, policy: dict, ports, abi: int) -> tuple[str, str]:
+MEMFD_SHIELD_HOOKS = ("memexec", "mmapx")   # kshield: ejecutar un fichero anónimo y proyectarlo como código (ld.so)
+
+
+def memfd_shield(status: dict | None = None, lsms=None) -> str | None:
+    """¿Qué hace aquí el escudo del núcleo (kshield, LSM bpf) con el código que se carga en memoria (memfd)? «armed»: sus
+    dos programas cargados y decidiendo, se niega a un servicio; «observe»: cargados, solo se apunta; «off»: el núcleo
+    tiene LSM bpf pero el escudo no está cargado (o el gate no contesta); None: sin LSM bpf, no puede haberlo. En los
+    dos últimos, sigue siendo posible. `status`: el del gate (si no, se le pregunta); `lsms`: los LSM activos."""
+    if lsms is None:
+        from arx.modules import bpflsm
+        lsms = bpflsm.lsm_list()
+    if "bpf" not in lsms:
+        return None
+    if status is None:
+        try:
+            from arx.modules import selfprotect
+            status = selfprotect.ask_gate({"op": "status"}, timeout=1.5)
+        except Exception:  # noqa: BLE001 - sin gate, no se sabe: se dice lo de sin escudo
+            status = None
+    loaded, enforcing = set((status or {}).get("kcover") or []), set((status or {}).get("kcover_enforcing") or [])
+    if not set(MEMFD_SHIELD_HOOKS) <= loaded:
+        return "off"
+    return "armed" if set(MEMFD_SHIELD_HOOKS) <= enforcing else "observe"
+
+
+def proposal_text(unit: str, policy: dict, ports, abi: int, shield: str | None = None) -> tuple[str, str]:
     """(título, porqué) de una propuesta, sin prometer lo que no hace (revisión 0.1.2, O6/S6): si el servicio usa una
     shell (mail() de PHP la usa siempre), un webshell también podrá abrirla; un intérprete puede ejecutar código desde
-    memoria (memfd) aunque no pueda ejecutar ficheros; las lecturas no se limitan."""
+    memoria (memfd) aunque no pueda ejecutar ficheros, salvo donde el escudo del núcleo está armado (`shield`, de
+    memfd_shield: lo niega); las lecturas no se limitan."""
     from arx.i18n import tr
     nexec = sum(1 for p in policy["paths"] if p[1] == FS_EXECUTE)
     net = tr("listen only on {b} and connect only to ports {c}", b=", ".join(map(str, policy["bind"])) or "—",
@@ -842,7 +868,18 @@ def proposal_text(unit: str, policy: dict, ports, abi: int) -> tuple[str, str]:
     if policy.get("shell"):
         why += " " + tr("It uses a shell (PHP mail() does), so a web shell could still start one.")
     if policy.get("interpreter"):
-        why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.")
+        if shield == "armed":   # 0.1.2 · lim-kernel (L1-1): memexec y memmap niegan el memfd a un servicio
+            why += " " + tr("It is an interpreter: code loaded into memory (memfd) cannot run, Arx's kernel shield "
+                            "refuses it on this server.")
+        elif shield == "observe":
+            why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run (Arx's kernel shield "
+                            "only records it here, in observe mode); see the memfd proposal.")
+        elif shield == "off":
+            why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run (Arx's kernel shield "
+                            "is not loaded here: see arx doctor); see the memfd proposal.")
+        else:   # sin LSM bpf: el escudo no puede estar
+            why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run (this kernel has no "
+                            "BPF LSM for Arx's kernel shield); see the memfd proposal.")
     if policy.get("reads") is not None:   # 0.1.2 · lim-red (L2-4)
         why += " " + tr("Reads: everything except the homes of people (/home, /root), other than the ones it uses.")
     else:
@@ -941,13 +978,16 @@ def proposals() -> list[dict]:
         return []
     out = []
     reverted = _reverted()
+    shield = None
     for unit, ports in sorted(noexec.exposed_units().items()):
         if os.path.exists(os.path.join(dropin_dir(unit), DROPIN)) or unit in reverted:
             continue
         policy, _why = build_policy(unit)
         if not policy:
             continue
-        title, why = proposal_text(unit, policy, ports, abi)
+        if policy.get("interpreter") and shield is None:
+            shield = memfd_shield() or "nolsm"   # una pregunta al gate por vuelta, solo si hace falta
+        title, why = proposal_text(unit, policy, ports, abi, shield if shield != "nolsm" else None)
         out.append({"id": f"landlock:{unit}", "kind": "posture", "title": title, "why": why})
     m = memfd_proposal()
     if m and (out or applied()):

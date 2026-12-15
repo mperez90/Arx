@@ -7908,8 +7908,21 @@ ES = {
         'Landlock decide qué ficheros puede ejecutar un servicio, pero un programa copiado a memoria (memfd) y ejecutado desde ahí se le escapa. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
     'It uses a shell (PHP mail() does), so a web shell could still start one.':
         'Usa una shell (mail() de PHP la usa), así que un webshell aún podría abrirla.',
-    'It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.':
-        'Es un intérprete: el código cargado en memoria (memfd) aún puede ejecutarse; mira la propuesta de memfd.',
+    "It is an interpreter: code loaded into memory (memfd) cannot run, Arx's kernel shield refuses it on this server.":
+        'Es un intérprete: el código cargado en memoria (memfd) no puede ejecutarse; el escudo del núcleo de Arx lo niega '
+        'en este servidor.',
+    "It is an interpreter: code loaded into memory (memfd) can still run (Arx's kernel shield only records it here, in "
+    "observe mode); see the memfd proposal.":
+        'Es un intérprete: el código cargado en memoria (memfd) aún puede ejecutarse (el escudo del núcleo de Arx solo lo '
+        'apunta aquí, en modo observación); mira la propuesta de memfd.',
+    "It is an interpreter: code loaded into memory (memfd) can still run (Arx's kernel shield is not loaded here: see "
+    "arx doctor); see the memfd proposal.":
+        'Es un intérprete: el código cargado en memoria (memfd) aún puede ejecutarse (el escudo del núcleo de Arx no está '
+        'cargado aquí: mira arx doctor); mira la propuesta de memfd.',
+    "It is an interpreter: code loaded into memory (memfd) can still run (this kernel has no BPF LSM for Arx's kernel "
+    "shield); see the memfd proposal.":
+        'Es un intérprete: el código cargado en memoria (memfd) aún puede ejecutarse (este núcleo no tiene el LSM bpf que '
+        'necesita el escudo del núcleo de Arx); mira la propuesta de memfd.',
     '{unit} runs a program that was replaced on disk: its Landlock rules still point to the old one, so a hot upgrade (USR2) would be denied':
         '{unit} ejecuta un programa que se sustituyó en el disco: sus reglas de Landlock siguen apuntando al viejo, así que una actualización en caliente (USR2) se negaría',
     'restart it so the confinement follows the new program:  systemctl restart {unit}':
