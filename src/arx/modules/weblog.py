@@ -222,7 +222,29 @@ def _unit_family(pid: int, ppid: int | None, cgroup: str | None, proc: str, exe_
         return False
     if pid == main:
         return True
-    return ppid == main and _server_binary(main, proc, exe_stat) and _cgroup(main, proc) == cgroup
+    # revisión (ronda 3): un CGI hijo directo del MainPID de lighttpd que hace exec de OTRO servidor de la lista (caddy)
+    # o del mismo con otra configuración salía de fiar. El hijo tiene que ejecutar el MISMO fichero que el principal
+    # (dispositivo e inodo de /proc/<pid>/exe) con la MISMA línea de órdenes (un worker de lighttpd con max-worker); un
+    # servidor de un solo proceso (Caddy) solo tiene su MainPID
+    return ppid == main and _server_binary(main, proc, exe_stat) and _cgroup(main, proc) == cgroup and \
+        _same_file(pid, main, proc, exe_stat) and _cmdline(pid, proc) == _cmdline(main, proc) != b""
+
+
+def _same_file(a: int, b: int, proc: str, exe_stat=None) -> bool:
+    """¿Ejecutan los dos procesos el mismo fichero (dispositivo e inodo, no el nombre)?"""
+    try:
+        sa, sb = (exe_stat or os.stat)(f"{proc}/{a}/exe"), (exe_stat or os.stat)(f"{proc}/{b}/exe")
+    except OSError:
+        return False
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def _cmdline(pid: int, proc: str) -> bytes:
+    try:
+        with open(f"{proc}/{pid}/cmdline", "rb") as f:
+            return f.read(8192)
+    except OSError:
+        return b""
 
 
 def writer(pid: int, proc: str = "/proc", listeners=None, exe_stat=None) -> tuple[str, dict]:
@@ -249,7 +271,8 @@ def writer(pid: int, proc: str = "/proc", listeners=None, exe_stat=None) -> tupl
     if uid == 0:
         verdict = "trusted"
     elif _server_binary(pid, proc, exe_stat) and ppid and _server_binary(ppid, proc, exe_stat) and \
-            _uid(ppid, proc) == 0 and _cgroup(ppid, proc) == info["cgroup"]:
+            _uid(ppid, proc) == 0 and _cgroup(ppid, proc) == info["cgroup"] and \
+            _same_file(pid, ppid, proc, exe_stat):   # ronda 3: el worker, con el MISMO fichero que su maestro
         verdict = "trusted"
     elif _server_binary(pid, proc, exe_stat) and _unit_family(pid, ppid, info["cgroup"], proc, exe_stat):
         verdict = "trusted"   # revisión (ronda 2): lighttpd (root que baja a su cuenta) y Caddy (User=caddy)

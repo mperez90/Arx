@@ -20,6 +20,12 @@ from arx.modules import intrusion, response, weblog, webrce  # noqa: E402
 LOG = "/var/log/nginx/access.log"
 NGINX_CG = "/system.slice/nginx.service"
 ROOT_STAT = lambda path: os.stat_result((0o100755, 0, 0, 1, 0, 0, 0, 0, 0, 0))   # noqa: E731 - de root, 0755
+
+
+def BY_FILE(path):
+    """Como ROOT_STAT, pero con un inodo por fichero (el destino del enlace /proc/<pid>/exe)."""
+    ino = sum(os.readlink(path).encode()) if os.path.islink(path) else 0
+    return os.stat_result((0o100755, ino, 1, 1, 0, 0, 0, 0, 0, 0))
 PHP_CG = "/system.slice/php8.2-fpm.service"
 
 
@@ -28,10 +34,12 @@ class FakeProc:
         self.root = tempfile.mkdtemp()
         test.addCleanup(shutil.rmtree, self.root, True)
 
-    def add(self, pid, uid, exe, cgroup, maps="", ppid=1, fds=()):
+    def add(self, pid, uid, exe, cgroup, maps="", ppid=1, fds=(), cmdline=None):
         d = os.path.join(self.root, str(pid))
         os.makedirs(os.path.join(d, "fd"))
         os.makedirs(os.path.join(d, "fdinfo"))
+        with open(os.path.join(d, "cmdline"), "wb") as f:
+            f.write(b"\0".join(x.encode() for x in (cmdline or [exe])) + b"\0")
         with open(os.path.join(d, "stat"), "w") as f:
             f.write(f"{pid} (x) S {ppid} {pid} {pid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 {100 + pid} 0 0\n")
         for n, (target, flags) in enumerate(fds):
@@ -119,21 +127,29 @@ class Writers(unittest.TestCase):
         p.add(41, 33, "/usr/sbin/nginx", "/system.slice/nginx.service", ppid=40)            # su worker
         p.add(42, 33, "/usr/sbin/php-fpm8.2", PHP_CG, ppid=1)
         p.add(43, 33, "/usr/sbin/nginx", PHP_CG, ppid=42)                                   # un nginx del webshell
-        v = {pid: weblog.writer(pid, p.root, exe_stat=ROOT_STAT)[0] for pid in (41, 43)}
-        self.assertEqual(v, {41: "trusted", 43: "foreign"})
+        # ronda 3: hijo del maestro de root, pero con otro programa de la lista (no el mismo fichero que el maestro)
+        p.add(44, 33, "/usr/sbin/lighttpd", "/system.slice/nginx.service", ppid=40)
+        v = {pid: weblog.writer(pid, p.root, exe_stat=BY_FILE)[0] for pid in (41, 43, 44)}
+        self.assertEqual(v, {41: "trusted", 43: "foreign", 44: "foreign"})
 
     def test_lighttpd_and_caddy_are_their_units_main_process(self):
         # revisión (ronda 2): lighttpd baja de root a su cuenta en el mismo proceso; Caddy corre con User=caddy
         p = FakeProc(self)
-        p.add(60, 33, "/usr/sbin/lighttpd", "/system.slice/lighttpd.service")
-        p.add(61, 33, "/usr/sbin/lighttpd", "/system.slice/lighttpd.service", ppid=60)
+        conf = ["/usr/sbin/lighttpd", "-D", "-f", "/etc/lighttpd/lighttpd.conf"]
+        p.add(60, 33, "/usr/sbin/lighttpd", "/system.slice/lighttpd.service", cmdline=conf)
+        p.add(61, 33, "/usr/sbin/lighttpd", "/system.slice/lighttpd.service", ppid=60, cmdline=conf)   # max-worker
         p.add(62, 33, "/usr/bin/php-cgi", "/system.slice/lighttpd.service", ppid=60)        # su CGI: no
+        # revisión (ronda 3): un CGI que hace exec de OTRO servidor de la lista, o del mismo con su configuración
+        p.add(63, 33, "/usr/bin/caddy", "/system.slice/lighttpd.service", ppid=60)
+        p.add(64, 33, "/usr/sbin/lighttpd", "/system.slice/lighttpd.service", ppid=60,
+              cmdline=["lighttpd", "-D", "-f", "/srv/rvweb/e.conf"])
         p.add(70, 998, "/usr/bin/caddy", "/system.slice/caddy.service")
         p.add(71, 998, "/usr/bin/caddy", "/system.slice/caddy.service")                      # otro caddy, doble fork
         now = time.monotonic()
         weblog._state["mains"] = {"lighttpd.service": (now, 60), "caddy.service": (now, 70)}
-        v = {pid: weblog.writer(pid, p.root, exe_stat=ROOT_STAT)[0] for pid in (60, 61, 62, 70, 71)}
-        self.assertEqual(v, {60: "trusted", 61: "trusted", 62: "foreign", 70: "trusted", 71: "foreign"})
+        v = {pid: weblog.writer(pid, p.root, exe_stat=BY_FILE)[0] for pid in (60, 61, 62, 63, 64, 70, 71)}
+        self.assertEqual(v, {60: "trusted", 61: "trusted", 62: "foreign", 63: "foreign", 64: "foreign",
+                             70: "trusted", 71: "foreign"})
         self.assertIsNone(weblog._unit_main("/user.slice/user-1000.slice/session-3.scope"))
         self.assertEqual(weblog._unit_main("/system.slice/x.service", show=lambda u: 9, now=now + 1000), 9)
 
