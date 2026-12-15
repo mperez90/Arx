@@ -263,11 +263,15 @@ class Review(unittest.TestCase):
     def test_system_accounts_with_a_shell_venvs_conda_and_git_includes(self):
         import pwd
         from unittest import mock
-        gitea = os.path.join(self.tmp, "var", "lib", "gitea")
+        # las casas de servicio, fuera de /home: Arx deja /home/* para las cuentas de persona, y con un TMPDIR bajo la
+        # casa de quien corre la prueba (/home/<usuario>/…) las de mentira se tomaban por casas de persona
+        from _system_fake import plain_tmpdir
+        root = plain_tmpdir(self, avoid=("/home/",))
+        gitea = os.path.join(root, "var", "lib", "gitea")
         os.makedirs(os.path.join(gitea, ".ssh"))
-        pg = os.path.join(self.tmp, "var", "lib", "postgresql")
+        pg = os.path.join(root, "var", "lib", "postgresql")
         os.makedirs(pg)
-        nobody = os.path.join(self.tmp, "nonexistent")
+        nobody = os.path.join(root, "nonexistent")
         accounts = [pwd.struct_passwd(x) for x in (("git", "x", 115, 115, "", gitea, "/usr/sbin/nologin"),
                                                     ("postgres", "x", 116, 116, "", pg, "/bin/bash"),
                                                     ("www-data", "x", 33, 33, "", nobody, "/usr/sbin/nologin"),
