@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
@@ -52,6 +53,8 @@ WARM_MAX = 512               # las usadas en la generación anterior se renuevan
 # en vez de `dpkg-query -S` (que además abre un scope de systemd). Misma caché por generación, mismo NoAnswer.
 NO_PROCESSES = False
 INFO_DIR = "/var/lib/dpkg/info"
+LIST_SCANS_PER_MIN = 6       # recorridos de las listas como mucho por minuto (lo pedido ya va en caché por generación)
+_list_scans: list[float] = []
 
 # dpkg-query -S imprime los desvíos como «diversion by X from: ruta»; no dicen quién es el dueño
 _DIVERSION = ("diversion by", "local diversion")
@@ -312,6 +315,11 @@ def _search_lists(paths: list[str], info_dir: str | None = None) -> dict[str, st
     `dpkg-query -S` («nginx» o «libc6:arm64»). Una lista que no se puede leer es NoAnswer, nunca «de ningún
     paquete»."""
     info_dir = INFO_DIR if info_dir is None else info_dir
+    now = time.monotonic()
+    _list_scans[:] = [t for t in _list_scans if 0 <= now - t < 60]
+    if len(_list_scans) >= LIST_SCANS_PER_MIN:   # muchas rutas nuevas seguidas: no se recorre el disco sin fin
+        raise NoAnswer("dpkg lists: too many scans this minute")
+    _list_scans.append(now)
     wanted, found = set(paths), {}
     try:
         names = sorted(n for n in os.listdir(info_dir) if n.endswith(".list"))
@@ -323,7 +331,7 @@ def _search_lists(paths: list[str], info_dir: str | None = None) -> dict[str, st
                 text = f.read().decode("utf-8", "surrogateescape")
         except OSError as e:
             raise NoAnswer(f"{name}: {e.strerror}") from e
-        for line in text.splitlines():
+        for line in text.split("\n"):   # solo «\n» separa (splitlines también parte por \x1c, \x85, \u2028…)
             if line in wanted and line not in found:
                 found[line] = name[:-len(".list")]
         if len(found) == len(wanted):

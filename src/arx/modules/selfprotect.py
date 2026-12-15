@@ -610,8 +610,8 @@ class Keeper:
         (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar,
         y (gatefix3) los discos de los pools de ZFS, que allí dice `zpool`: el gate no lanza procesos."""
         if isinstance(zfs, list):
-            devs = sorted({d for d in zfs[:256] if isinstance(d, str) and d.startswith("/dev/") and len(d) < 256
-                           and "\0" not in d})
+            devs = sorted({d for d in zfs[:256] if _zfs_dev_ok(d)})
+            self.zfs_at = time.monotonic()   # caduca como lo de quién administra (kguard.TOLD_TTL_S sin noticias)
             if devs != self.zfs_devices:
                 self.zfs_devices = devs
                 at = getattr(self, "_kc_at", None)
@@ -662,6 +662,15 @@ class Keeper:
         if changed:
             self._shield_refresh()
 
+    def _zfs_now(self) -> list[str]:
+        """Los discos de ZFS que dijo el guardián, si los dijo hace menos de kguard.TOLD_TTL_S (lo manda al menos cada
+        minuto): un guardián parado no deja una lista vieja para siempre."""
+        from arx.modules import kguard
+        at = getattr(self, "zfs_at", None)
+        if at is None or time.monotonic() - at > kguard.TOLD_TTL_S:
+            return []
+        return list(self.zfs_devices or [])
+
     def _kc_loop(self) -> None:
         """Cada 200 ms, los contadores del núcleo; si cambiaron, lo apuntado (parado si toca) como eventos del gate. Cada
         segundo, quién administra (y AL MOMENTO cada sesión nueva: inotify en user.slice y /run/systemd/users, y cada
@@ -705,7 +714,7 @@ class Keeper:
                 if kc is not None:
                     if now - at["mounted"] >= 30.0:
                         at["mounted"] = now
-                        kc.set_mounted(kguard.mounted_devs(zfs_devices=self.zfs_devices or []))
+                        kc.set_mounted(kguard.mounted_devs(zfs_devices=self._zfs_now()))
                         kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
                         self._valuable_sync(kc)
                         self._shield_refresh()
@@ -1148,6 +1157,18 @@ IDS_FILE = "arx-bpf-ids.json"
 
 PUBLISH_EVERY_S = 60.0
 _published: dict = {"ids": None, "at": 0.0}
+
+
+def _zfs_dev_ok(d) -> bool:
+    """Un disco de un pool de ZFS que manda el guardián: una ruta de /dev ya normalizada (sin «..», «//» ni nada que
+    salga de /dev) que hoy es un dispositivo de bloques."""
+    import stat as st
+    if not isinstance(d, str) or not d.startswith("/dev/") or len(d) >= 256 or "\0" in d or os.path.normpath(d) != d:
+        return False
+    try:
+        return st.S_ISBLK(os.stat(d).st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 def _publish_ids(ids, now: float | None = None) -> None:

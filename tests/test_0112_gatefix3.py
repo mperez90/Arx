@@ -69,13 +69,23 @@ for attempt in (run, run,
         self.assertFalse(kguard.zfs_mounted("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"))
 
     def test_the_gate_takes_the_zfs_disks_from_the_guard_state(self):
+        import stat as st
         k = selfprotect.Keeper({})
         k._kc_at = {"mounted": 123.0}
         k.maps = None
-        with mock.patch.object(k, "_session_maps", lambda: None):
-            k.set_kernel_state([], [], zfs=["/dev/sdb", "/dev/disk/by-id/ata-X", "../etc/passwd", 7, "/dev/x\0y"])
-        self.assertEqual(k.zfs_devices, ["/dev/disk/by-id/ata-X", "/dev/sdb"])
+        blocks = {"/dev/sdb", "/dev/disk/by-id/ata-X"}
+
+        def fake_stat(path, *a, **kw):
+            mode = st.S_IFBLK if path in blocks else st.S_IFREG
+            return os.stat_result((mode | 0o600, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        with mock.patch.object(k, "_session_maps", lambda: None), mock.patch.object(selfprotect.os, "stat", fake_stat):
+            k.set_kernel_state([], [], zfs=["/dev/sdb", "/dev/disk/by-id/ata-X", "../etc/passwd", 7, "/dev/x\0y",
+                                            "/dev/../etc/shadow", "/dev//sdb", "/dev/null-but-a-file"])
+        self.assertEqual(k.zfs_devices, ["/dev/disk/by-id/ata-X", "/dev/sdb"])   # normalizadas y de bloques
         self.assertEqual(k._kc_at["mounted"], -1e9)        # se vuelven a mirar los montados en la vuelta siguiente
+        self.assertEqual(k._zfs_now(), ["/dev/disk/by-id/ata-X", "/dev/sdb"])
+        k.zfs_at -= kguard.TOLD_TTL_S + 1                  # sin noticias del guardián: caduca
+        self.assertEqual(k._zfs_now(), [])
 
     def test_the_guard_sends_the_zfs_disks(self):
         sent = []
@@ -112,6 +122,8 @@ class OwnersWithoutDpkgQuery(unittest.TestCase):
         self.addCleanup(p.stop)
         pkgdb.clear()
         self.addCleanup(pkgdb.clear)
+        pkgdb._list_scans.clear()
+        self.addCleanup(pkgdb._list_scans.clear)
 
     def test_owners_from_the_lists(self):
         got = pkgdb._search_lists(["/usr/bin/cat", "/usr/lib/aarch64-linux-gnu/libc.so.6", "/tmp/x"])
@@ -119,6 +131,19 @@ class OwnersWithoutDpkgQuery(unittest.TestCase):
         with mock.patch.object(pkgdb, "generation", lambda: None):
             self.assertEqual(pkgdb.owners(["/usr/bin/ls", "/opt/evil"]), {"/usr/bin/ls": "coreutils",
                                                                          "/opt/evil": None})
+
+    def test_only_newline_separates_paths_and_scans_are_capped(self):
+        with open(os.path.join(self.info, "trick.list"), "w") as f:
+            f.write("/usr/bin/evil\x1c/usr/bin/cat\n")         # splitlines lo partiría en dos rutas
+        pkgdb._list_scans.clear()
+        got = pkgdb._search_lists(["/usr/bin/evil", "/usr/bin/cat"])
+        self.assertNotIn("/usr/bin/evil", got)
+        self.assertEqual(got["/usr/bin/cat"], "coreutils")
+        for _ in range(pkgdb.LIST_SCANS_PER_MIN - 1):
+            pkgdb._search_lists(["/usr/bin/ls"])
+        with self.assertRaises(pkgdb.NoAnswer):                    # el tope por minuto: NoAnswer, no «de nadie»
+            pkgdb._search_lists(["/usr/bin/ls"])
+        pkgdb._list_scans.clear()
 
     def test_an_unreadable_list_is_no_answer_never_no_package(self):
         os.chmod(self.info, 0)
@@ -131,3 +156,89 @@ class OwnersWithoutDpkgQuery(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CHILD = r"""
+import ctypes, os, socket, subprocess, sys, threading, time
+sys.path.insert(0, %(src)r)
+os.environ["ARX_LANG"] = "en"
+from arx.modules import gate
+python = %(python)s
+if python:
+    gate._forbid_processes()
+if not gate._seccomp_no_processes():
+    print("NOSECCOMP", gate._seccomp_state["why"]); sys.exit(0)
+out = {}
+# antes del filtro no había hilos; uno nuevo ya nace con él (TSYNC y herencia), y los hilos funcionan
+res = []
+ts = [threading.Thread(target=lambda: res.append(threading.get_native_id())) for _ in range(8)]
+[t.start() for t in ts]; [t.join() for t in ts]
+out["threads"] = len(set(res)) == 8
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(4) as ex:
+    out["pool"] = sorted(ex.map(lambda x: x * 2, range(6))) == [0, 2, 4, 6, 8, 10]
+def blocked(fn):
+    try:
+        r = fn()
+        return r not in (0, None) and r != b"x\n"   # system() devuelve -1 si no puede crear el proceso
+    except OSError:
+        return True
+out["fork"] = blocked(lambda: os.fork() and 0)
+out["subprocess"] = blocked(lambda: subprocess.run(["true"]).returncode)
+out["libc_system"] = blocked(lambda: ctypes.CDLL(None).system(b"true"))
+def mp():
+    import multiprocessing as m
+    p = m.get_context("spawn").Process(target=print); p.start(); p.join(); return p.exitcode
+out["multiprocessing"] = blocked(mp)
+# lo que el gate sí usa: datagramas a un socket unix (sd_notify) y el bus del sistema (D-Bus)
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+a.send(b"WATCHDOG=1"); out["sd_notify"] = b.recv(64) == b"WATCHDOG=1"
+bus = "/run/dbus/system_bus_socket"
+if os.path.exists(bus):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5); s.connect(bus)
+    s.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
+    out["dbus"] = s.recv(256).startswith(b"OK ")
+status = open("/proc/self/status").read()
+out["all_threads_filtered"] = all("Seccomp:\t2" in open("/proc/self/task/%%s/status" %% t).read()
+                                  for t in os.listdir("/proc/self/task"))
+print("RESULT", " ".join("%%s=%%s" %% kv for kv in sorted(out.items())))
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "seccomp es de Linux")
+class KernelBarrier(unittest.TestCase):
+    """gatefix4: la red es BARRERA. El filtro seccomp (TSYNC) niega fork, vfork, execve, execveat y clone sin
+    CLONE_THREAD, y clone3 con ENOSYS; los hilos (glibc vuelve a clone), sd_notify y D-Bus siguen. En otro
+    intérprete: el filtro no se quita."""
+
+    def run_child(self, python: bool) -> dict:
+        r = subprocess.run([sys.executable, "-c", CHILD % {"src": SRC, "python": python}], capture_output=True,
+                           text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        if "NOSECCOMP" in r.stdout:
+            self.skipTest("sin seccomp aquí: " + r.stdout.strip())
+        line = next(x for x in r.stdout.splitlines() if x.startswith("RESULT"))
+        return dict(kv.split("=") for kv in line.split()[1:])
+
+    def test_the_kernel_stops_every_new_process_even_without_the_python_net(self):
+        got = self.run_child(python=False)
+        self.assertTrue(all(v == "True" for v in got.values()), got)
+
+    def test_with_both_nets(self):
+        got = self.run_child(python=True)
+        self.assertTrue(all(v == "True" for v in got.values()), got)
+
+
+class SeccompProgram(unittest.TestCase):
+    def test_programs_jump_only_forward_and_end_in_returns(self):
+        import struct as st
+        from arx.modules import gate
+        for machine in ("x86_64", "aarch64"):
+            prog = gate.seccomp_program(machine)
+            ins = [st.unpack_from("=HBBI", prog, i) for i in range(0, len(prog), 8)]
+            for i, (code, jt, jf, _k) in enumerate(ins):
+                if code & 0x07 == 0x05:   # BPF_JMP
+                    self.assertLess(i + 1 + max(jt, jf), len(ins))
+            self.assertEqual(ins[-1][0], 0x06)
+            self.assertIn((0x06, 0, 0, 0x00050000 | 38), ins)     # ENOSYS de Linux para clone3
+        self.assertIsNone(gate.seccomp_program("mips"))

@@ -111,6 +111,12 @@ if [ -n "$MOD" ]; then
     check "ningún hijo del gate mientras se intenta cargar $MOD" vb "$NOKIDS"
     vb "journalctl -u arxlab-modprobe --no-pager -o cat | tail -2 | sed 's/^/    modprobe: /'; modprobe -r $MOD 2>/dev/null; true"
 fi
+# gatefix4: la barrera del núcleo (seccomp, en todos los hilos del gate de la unidad real), además de la de Python
+check "la barrera del núcleo contra procesos nuevos está puesta en el gate (seccomp en todos sus hilos)" vb \
+    "python3 -c 'import json, sys; st = json.load(open(\"/var/lib/arx/gate_state.json\")); \
+print(\"    \", st.get(\"no_processes\")); sys.exit(0 if (st.get(\"no_processes\") or {}).get(\"kernel\") else 1)' && \
+    G=\$(systemctl show -p MainPID --value arx-gate) && for t in /proc/\$G/task/*; do \
+      grep -q 'Seccomp:[[:space:]]*2' \$t/status || exit 1; done"
 R=$(vb "journalctl --no-pager -o cat --since @$T0 -u arx-gate | grep -c 'never runs processes'" | tr -d '\r')
 echo "  intentos del gate de lanzar un proceso (rechazados): ${R:-?}"
 check "ninguno: nada en el gate intenta lanzar un proceso" test "${R:-1}" = 0
