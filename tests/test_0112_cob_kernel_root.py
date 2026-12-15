@@ -88,6 +88,28 @@ sys.exit(os.waitstatus_to_exitcode(st))
 """
 
 
+def run_maybe_stopped(argv: list[str], timeout: float = 20.0) -> tuple[str, bool]:
+    """(salida, ¿lo paró el núcleo?). Sin el gancho task_fix_setgroups (RHEL 9, Ubuntu 22.04) kguard no niega setgroups:
+    lo para con SIGSTOP al volver de la llamada (fentry de commit_creds). Un proceso parado no termina: se mira su estado
+    y se mata."""
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    deadline = time.monotonic() + timeout
+    stopped = False
+    while time.monotonic() < deadline and p.poll() is None:
+        try:
+            with open(f"/proc/{p.pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "T":
+                    stopped = True
+                    break
+        except OSError:
+            pass
+        time.sleep(0.05)
+    if p.poll() is None:
+        p.kill()
+    out, _ = p.communicate(timeout=10)
+    return out, stopped
+
+
 def sh(cmd: str) -> tuple[int, str]:
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
     return r.returncode, (r.stdout + r.stderr)
@@ -265,13 +287,16 @@ class KernelCover(unittest.TestCase):
                  f"for name, fn in (('gid33', lambda: os.setgid(33)), ('none', lambda: os.setgroups([])), "
                  f"('disk', lambda: os.setgroups([{disk}]))):\n"
                  "    try:\n        fn(); print(name, 'ok')\n    except OSError as e:\n        print(name, 'EPERM')\n")
-        r = subprocess.run(["python3", "-c", child], capture_output=True, text=True, timeout=60)
-        out = r.stdout + r.stderr
+        out, stopped = run_maybe_stopped(["python3", "-u", "-c", child])
         self.assertIn("gid33 ok", out)
         self.assertIn("none ok", out)
-        self.assertIn("disk EPERM", out)
         ev = [e for e in self.events() if e["hook"] in ("setgid", "setgroups")]
-        self.assertEqual([(e["hook"], e["denied"]) for e in ev], [("setgroups", True)], ev)
+        if "setgroups" in getattr(self.kc, "fentry", ()):   # sin task_fix_setgroups: parado antes de usar el grupo
+            self.assertTrue(stopped and "disk" not in out, out)
+            self.assertEqual([(e["hook"], e.get("kstopped")) for e in ev], [("setgroups", True)], ev)
+        else:
+            self.assertIn("disk EPERM", out)
+            self.assertEqual([(e["hook"], e["denied"]) for e in ev], [("setgroups", True)], ev)
 
     def test_memory_of_a_victim_through_another_thread(self):
         """S19: la víctima por el nombre del proceso: el /proc/<pid>/task/<tid>/mem de un hilo con otro nombre (los
@@ -338,10 +363,14 @@ class KernelCover(unittest.TestCase):
                  f"groups = {low + [shadow]}\n"
                  "try:\n    os.setgroups(groups); print('OK')\nexcept OSError:\n    print('EPERM')\n")
         self.as_admin(False)
-        r = subprocess.run(["python3", "-c", child], capture_output=True, text=True, timeout=60)
-        self.assertIn("EPERM", r.stdout + r.stderr)
+        out, stopped = run_maybe_stopped(["python3", "-u", "-c", child])
         ev = [e for e in self.events() if e["hook"] == "setgroups"]
-        self.assertTrue(ev and ev[0]["denied"], ev)
+        if "setgroups" in getattr(self.kc, "fentry", ()):   # sin task_fix_setgroups: parado antes de usar el grupo
+            self.assertTrue(stopped and "OK" not in out, out)
+            self.assertTrue(ev and ev[0].get("kstopped"), ev)
+        else:
+            self.assertIn("EPERM", out)
+            self.assertTrue(ev and ev[0]["denied"], ev)
         self.assertEqual(self.kguard.findings([{**ev[0], "action": "kcover"}])[0]["target"].get("too_many_groups"),
                          True)
 

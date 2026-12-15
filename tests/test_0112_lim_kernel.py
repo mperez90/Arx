@@ -106,6 +106,26 @@ class Programs(unittest.TestCase):
                   if code[i] == 0x7A and code[i + 1] & 0xF == 10}
         self.assertTrue({kguard.V + kguard.O_COMM2, kguard.V + kguard.O_COMM2 + 8} <= stores)
 
+    def test_setgroups_without_its_hook_is_watched_at_commit_creds(self):
+        """Rocky 9 (5.14, sin task_fix_setgroups): el mismo juicio en un fentry de commit_creds; no puede negar, así que
+        el núcleo le manda SIGSTOP (se para antes de ejecutar nada con el grupo) y lo apunta como DEC_KSTOP."""
+        fentry = kguard.program("setgroups", OFF, {**FDS, "_fentry": True})
+        lsm = kguard.program("setgroups", OFF, FDS)
+        self.assertIn(kguard.HELPER_SEND_SIGNAL, helpers(fentry))
+        self.assertNotIn(kguard.HELPER_SEND_SIGNAL, helpers(lsm))
+        movs = {struct.unpack("<i", fentry[i + 4:i + 8])[0] for i in range(0, len(fentry), 8)
+                if fentry[i] == 0xB7 and fentry[i + 1] & 0xF == 1}
+        self.assertTrue({kguard.DEC_KSTOP, kguard.SIGSTOP} <= movs)
+        value = bytearray(104)
+        struct.pack_into("<Q", value, kguard.O_DEC, kguard.DEC_KSTOP | kguard.CLS_NONADMIN << 8)
+        ev = kguard.decode(struct.pack("<Q", kguard.KIND["setgroups"] << 32 | 77), bytes(value))
+        self.assertEqual((ev["hook"], ev["denied"], ev.get("kstopped")), ("setgroups", False, True))
+        self.assertTrue(kguard.should_stop(ev))
+        with mock.patch.object(kguard, "sensitive_gids", return_value=[0, 6]):
+            f = kguard.findings([{**ev, "action": "kcover", "b": 2}])[0]
+        self.assertEqual((f["kind"], f["sev"]), ("gid_elevation", "crit"))
+        self.assertIn("lo paró", f["detail"])
+
     def test_setuid_carries_the_legitimate_identity(self):
         """credforge: el programa de setuid de kguard escribe la nueva identidad legítima en su salida «allow»."""
         self.assertIn(FDS["credexp"], maps_loaded(kguard.program("setuid", OFF, FDS)))

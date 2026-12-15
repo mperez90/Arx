@@ -44,6 +44,7 @@ BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN = 5, 17
 BPF_MAP_TYPE_HASH = 1
 BPF_MAP_TYPE_ARRAY = 2
 BPF_PROG_TYPE_LSM = 29
+BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY = 26, 24
 BPF_LSM_MAC = 27
 BPF_ANY = 0
 BPF_PSEUDO_MAP_FD = 1
@@ -403,15 +404,17 @@ def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) 
     return out
 
 
-def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0) -> tuple[int, str]:
-    """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir)."""
+def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
+              prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
+    """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
+    `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry)."""
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lic = ctypes.create_string_buffer(b"Dual BSD/GPL")
     log = ctypes.create_string_buffer(LOG_SIZE)
-    a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM), (4, "I", len(insns) // 8), (8, "Q", ctypes.addressof(ibuf)),
-                         (16, "Q", ctypes.addressof(lic)), (24, "I", 1), (28, "I", LOG_SIZE),
-                         (32, "Q", ctypes.addressof(log)), (44, "I", flags), (68, "I", BPF_LSM_MAC),
-                         (108, "I", attach_btf_id)]))
+    a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM if prog_type is None else prog_type), (4, "I", len(insns) // 8),
+                         (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (24, "I", 1),
+                         (28, "I", LOG_SIZE), (32, "Q", ctypes.addressof(log)), (44, "I", flags),
+                         (68, "I", BPF_LSM_MAC if attach_type is None else attach_type), (108, "I", attach_btf_id)]))
     a[48:48 + 16] = name[:15].ljust(16, b"\0")
     try:
         fd = _sys(BPF_PROG_LOAD, bytes(a))

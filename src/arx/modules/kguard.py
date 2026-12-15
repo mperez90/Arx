@@ -174,7 +174,7 @@ def offsets(btf: b.BTF) -> dict:
                                    "qstr_name", "sk_peer_cred", "cred_euid")),
             "userns": ((), ())}
     out.update(_ks.offsets(btf))
-    out["func_ids"] = {f: btf.find(btf.KIND_FUNC, f) for f in _ks.TRACK_FUNCS}
+    out["func_ids"] = {f: btf.find(btf.KIND_FUNC, f) for f in _ks.TRACK_FUNCS + ("commit_creds",)}
     need.update({h: (_ks.ARGS[h], _ks.needs(h)) for h in SHIELD_HOOKS})
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
@@ -199,6 +199,14 @@ GB, MN, MO = -320, -328, -336                      # grupos leídos (32 × 4 byt
 GROUPS_MAX = 32
 FCAP_FIELDS = ("mm", "exe_file", "f_inode", "i_ino", "i_sb", "s_dev", "ctime_sec", "ctime_nsec")
 DEC_ALLOW, DEC_DENY, DEC_FCAP = 0, 1, 2
+# 0.1.2 · lim-kernel (Rocky 9): «parado por el núcleo». Sin el gancho task_fix_setgroups (Linux < 5.17: el 5.14 de
+# RHEL 9, el 5.15 de Ubuntu 22.04), setgroups() se mira en un fentry de commit_creds: lo que va a aplicar está ya en
+# la cred nueva (memoria del núcleo, sin carrera con la lista del usuario), pero un fentry no puede negar. En vez de
+# negar, el propio núcleo le manda SIGSTOP: se detiene al volver de la llamada, antes de ejecutar una sola instrucción
+# con el grupo nuevo, y el gate lo retiene (reversible con arx undo)
+DEC_KSTOP = 3
+HELPER_SEND_SIGNAL = 109
+SIGSTOP = 19
 # lo que escribe el filtro de cada gancho (el resto se pone a cero DESPUÉS del filtro: en cada file_open del sistema que
 # no interesa no se paga; revisión de operación O13)
 WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A, O_B),
@@ -317,7 +325,7 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
     r6 = ctx al entrar."""
     if hook in _ks.FILTERS:
         return _ks.FILTERS[hook](off, fds, sleepable=bool(fds.get("_sleepable")))
-    arg = off["arg"][hook]
+    arg = off["arg"].get(hook) or {"new": 0, "old": 1}
     if hook in ("setuid", "setgid", "setgroups"):
         # Revisión de seguridad 0.1.2 (S1): candidato si NINGUNO de los cuatro uid de antes (real, efectivo, guardado,
         # de ficheros) era 0 (si no, vuelve a un 0 que ya tenía); en setuid, además, si alguno de los cuatro nuevos lo
@@ -327,7 +335,12 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
         # shadow, sudo, wheel, adm, admin) que no tenía: mpm-itk con sus vhosts o el krb5_child de SSSD
         # (setgroups(0, NULL)) dejan de caer.
         uids = ("cred_uid", "cred_euid", "cred_suid", "cred_fsuid")
-        out = [b.ldx_dw(7, 6, 8 * arg["new"]), b.ldx_dw(8, 6, 8 * arg["old"])]
+        if fds.get("_fentry"):   # commit_creds(new): la vieja es la de la tarea actual
+            out = [b.ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "allow"),
+                   b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "allow"),
+                   b.ldx_dw(8, 0, off["task_cred"]), ("jeq_imm", 8, 0, "allow")]
+        else:
+            out = [b.ldx_dw(7, 6, 8 * arg["new"]), b.ldx_dw(8, 6, 8 * arg["old"])]
         for f in uids:
             out += [b.ldx_w(2, 8, off[f]), ("jeq_imm", 2, 0, "allow")]
         out += [b.ldx_w(2, 8, off["cred_uid"]), b.stx_dw(10, 2, V + O_A)]   # a = el uid de antes
@@ -555,7 +568,10 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
             out += [("jne_imm", 9, CLS_SERVICE, "record"), b.mov_imm(7, 1)]
     out += [
         "record",
-        b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7), b.stx_dw(10, 1, V + O_DEC),   # decisión | clase << 8
+        *([("jne_imm", 7, DEC_DENY, "rec_dec"), b.mov_imm(1, DEC_KSTOP), ("ja", "rec_set"), "rec_dec",
+           b.mov_reg(1, 7), "rec_set", b.mov_reg(2, 9), _lsh(2, 8), _or_reg(1, 2), b.stx_dw(10, 1, V + O_DEC)]
+          if fds.get("_fentry") else
+          [b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7), b.stx_dw(10, 1, V + O_DEC)]),   # decisión | clase << 8
         b.ld_map_fd(1, log), b.mov_reg(2, 10), b.add_imm(2, KEY), b.call(b.HELPER_MAP_LOOKUP),
         b.mov_imm(1, 1),
         ("jeq_imm", 0, 0, "fresh"),
@@ -570,7 +586,8 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
         "done",
         ("jne_imm", 7, DEC_DENY, "allow"),                                  # solo 1 niega (2: fcap aprendida)
-        b.mov_imm(0, -b.EPERM),
+        *([b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), b.mov_imm(0, 0)] if fds.get("_fentry") else
+          [b.mov_imm(0, -b.EPERM)]),
         b.exit_(),
         "allow",
         # 0.1.2 · lim-kernel (L1-3): lo que se deja pasar en setuid es la nueva identidad legítima del hilo (credforge)
@@ -625,6 +642,7 @@ def decode(key: bytes, value: bytes) -> dict:
             "uid": int(ug & 0xFFFFFFFF), "gid": int(ug >> 32), "loginuid": None if lu in (UNSET, 0xFFFFFFFFFFFFFFFF)
             else int(lu), "cg2": int(cg), "a": int(a), "b": int(bb), "denied": (dec & 0xFF) == DEC_DENY,
             **({"fcap": True} if (dec & 0xFF) == DEC_FCAP else {}),
+            **({"kstopped": True} if (dec & 0xFF) == DEC_KSTOP else {}),
             "class": CLASS_NAME.get((dec >> 8) & 0xFF, "unknown"), "birth_ns": int(birth),
             "comm": value[O_COMM:O_COMM + 16].split(b"\0", 1)[0].decode("utf-8", "replace"),
             "comm2": value[O_COMM2:O_COMM2 + 16].split(b"\0", 1)[0].decode("utf-8", "replace")}
@@ -1007,6 +1025,8 @@ class KernelCover:
                 if hooks is not None and hook not in hooks:
                     continue
                 if hook not in self.off["hooks"]:
+                    if hook == "setgroups" and self._load_setgroups_fentry(fds):
+                        continue
                     self.why[hook] = tr("this kernel has no {h} hook", h=HOOKS[hook].removeprefix("bpf_lsm_"))
                     continue
                 if hook in SHIELD_HOOKS:
@@ -1071,6 +1091,34 @@ class KernelCover:
         fd = b.map_create(k, v, n, name, kind)
         self.fds.append(fd)
         return fd
+
+    SETGROUPS_FENTRY_NEEDS = ("task_cred", "cred_uid", "cred_euid", "cred_suid", "cred_fsuid", "cred_gid",
+                              "cred_egid", "cred_sgid", "cred_fsgid", "cred_user_ns", "ns_level", "cred_group_info",
+                              "gi_ngroups", "gi_gid")
+
+    def _load_setgroups_fentry(self, fds: dict) -> bool:
+        """0.1.2 · lim-kernel (Rocky 9): sin el gancho LSM task_fix_setgroups (Linux < 5.17), setgroups() a un grupo
+        sensible no se veía en el núcleo (el conector de procesos tampoco: PROC_EVENT_GID solo sale si cambia un gid, no
+        los suplementarios). Se carga el mismo juicio en un fentry de commit_creds (la cred nueva, ya en memoria del
+        núcleo) y, en lugar de negar, el núcleo para el proceso antes de que ejecute nada con el grupo (DEC_KSTOP)."""
+        tid = (self.off.get("func_ids") or {}).get("commit_creds")
+        if not self.task_btf or tid is None or any(self.off.get(f) is None for f in self.SETGROUPS_FENTRY_NEEDS):
+            return False
+        try:
+            fd, _log = b.prog_load(program("setgroups", self.off, {**fds, "_fentry": True}, True), tid,
+                                   b"arx_kc_sgroups_f", 0, b.BPF_PROG_TYPE_TRACING, b.BPF_TRACE_FENTRY)
+            self.fds.append(fd)
+            self.fds.append(b.attach(fd))
+        except b.BpfError as e:
+            self.why["setgroups"] = tr("this kernel has no {h} hook", h="task_fix_setgroups") + \
+                f"; fentry commit_creds: {str(e)[:200]}"
+            return False
+        self.loaded["setgroups"] = True
+        self.modes["setgroups"] = "full"
+        self.fentry = {*getattr(self, "fentry", set()), "setgroups"}
+        self.why["setgroups"] = tr("without the task_fix_setgroups hook on this kernel: watched at commit_creds, it "
+                                   "stops the process before it uses the group instead of refusing it")
+        return True
 
     def _load_shield(self, hook: str, fds: dict) -> None:
         """Un programa de kshield: dormible primero donde sirve (bpf_ima_file_hash, 5.18+), y si el núcleo no lo admite
@@ -1403,7 +1451,7 @@ def should_stop(ev: dict) -> bool:
         # 0.1.2 · lim-kernel: el núcleo ya negó; a sshd, journald o systemd no se les para nunca (un falso positivo
         # en la cuenta de credenciales no puede dejar a nadie sin entrar al servidor)
         return False
-    if ev.get("denied"):
+    if ev.get("denied") or ev.get("kstopped"):
         return True
     if cls == "service" and hook in ("blk", "blkpg", "agent") and (temp_exe(ev.get("exe")) or
                                                                   _packaged(ev.get("exe")) is False):
@@ -1586,7 +1634,9 @@ def findings(events: list[dict]) -> list[dict]:
                   "uid": e.get("uid"), "loginuid": lu, "user": user, "stopped": bool(e.get("stopped")),
                   "denied": bool(e.get("denied")), "via": "kernel", "n": e.get("n"), "session": cls,
                   "admin": cls == "admin", **({"mode": e["mode"]} if e.get("mode") else {})}
-        verdict = tr("the kernel refused it") if e.get("denied") else tr("the kernel let it through (recorded)")
+        verdict = tr("the kernel refused it") if e.get("denied") else \
+            tr("the kernel stopped it before it ran anything with it") if e.get("kstopped") else \
+            tr("the kernel let it through (recorded)")
         if hook == "userns":
             privwatch.note_userns(e.get("pid"), e.get("uid"), lu, e.get("at"))
             from arx.modules import kcover

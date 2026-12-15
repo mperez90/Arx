@@ -8306,4 +8306,8 @@ ES = {
         "la memoria de otros procesos desde un programa BPF (bpf_probe_write_user)",
     "{exe} (pid {pid}) deleted {n} files in {d} directories over the last hour, slowly, while writing little or nothing ({dirs})":
         "{exe} (pid {pid}) borró {n} ficheros en {d} directorios en la última hora, despacio, sin escribir casi nada ({dirs})",
+    "the kernel stopped it before it ran anything with it":
+        "el núcleo lo paró antes de que ejecutara nada con ello",
+    "without the task_fix_setgroups hook on this kernel: watched at commit_creds, it stops the process before it uses the group instead of refusing it":
+        "sin el gancho task_fix_setgroups en este núcleo: se mira en commit_creds y, en vez de negarlo, para el proceso antes de que use el grupo",
 }
