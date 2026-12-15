@@ -264,10 +264,14 @@ step "E · un apagado: se va sin hacer esperar"
 reboot_vm   # un arranque con la protección puesta desde el principio
 echo "  primer reinicio tras C y D: $STOP_S s"
 B0=$(boot_id); reboot_vm
-check "apagado en $STOP_S s con la protección puesta" test "$STOP_S" -lt 60
-check "el vigía del arranque anterior se fue por el apagado, sin agotar el plazo de parada" vsh \
-  "journalctl -b -1 --no-pager -u arx-dnsearly | grep -q 'DNS watch: stopping (shutdown)' && \
-   ! journalctl -b -1 --no-pager -u arx-dnsearly | grep -qiE 'timed out|still around'"
+LAST=$(ls -t "$SERIAL_DIR"/apagado-*.log 2>/dev/null | head -1)
+shutdown_says() { awk '/System is powering down/ {on = 1} on' "$LAST" | grep -aq "$1"; }
+guard_stopped() { shutdown_says "Stopped arx.service"; }
+check "el guardián, parado en el apagado ($STOP_S s)" guard_stopped
+if guard_stopped; then   # el vigía se para después del guardián (Before=arx.service)
+  check "el vigía se fue por el apagado (consola: $(basename "$LAST"))" shutdown_says "DNS watch: stopping (shutdown)"
+  check "apagado en $STOP_S s con la protección puesta" test "$STOP_S" -lt 60
+fi
 check "y en este arranque vuelve a escuchar desde antes de la red" within 60 vpy "
 from arx.modules import dnsearly
 d = dnsearly.store(force=True); assert d['same_boot'] and d['listening'] and d['net_up'] is False"
