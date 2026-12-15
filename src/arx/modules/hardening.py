@@ -349,7 +349,21 @@ def sysctl_proposals() -> list[dict]:
             continue
         out.append({"id": f"sysctl:{key}", "kind": "hardening", "title": tr(title),
                     "why": tr("{why} (now {cur}, proposed {want})", why=tr(why), cur=cur, want=want)})
+    for key, (want, title, why) in _conditional().items():   # 0.1.2: solo si nada de este servidor lo usó en días
+        if key in applied:
+            continue
+        out.append({"id": f"sysctl:{key}", "kind": "hardening", "title": tr(title),
+                    "why": tr("{why} (now {cur}, proposed {want})", why=tr(why), cur=sysctl(key), want=want)})
     return out
+
+
+def _conditional() -> dict:
+    """0.1.2 · cobertura-kernel (H1, H11): io_uring y espacios de nombres de usuario, propuestos por lo observado."""
+    try:
+        from arx.modules import kcover
+        return kcover.conditional_sysctls()
+    except Exception:  # noqa: BLE001 - una propuesta que no se puede calcular no esconde las demás
+        return {}
 
 
 def sysctl_applied() -> list[str]:
@@ -384,9 +398,10 @@ def _save_dropin(applied: dict) -> None:
 def apply_sysctl(pid: str) -> str:
     from arx.modules import response
     key = pid.removeprefix("sysctl:")
-    if key not in SYSCTLS:
+    extra = _conditional().get(key) if key not in SYSCTLS else None
+    if key not in SYSCTLS and extra is None:
         return tr("unknown proposal {pid}", pid=pid)
-    want = SYSCTLS[key][0]
+    want = SYSCTLS[key][0] if key in SYSCTLS else extra[0]
     before = sysctl(key)
     if before is None:
         return tr("not applied: this kernel has no {key}", key=key)

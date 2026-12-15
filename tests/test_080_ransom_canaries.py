@@ -259,7 +259,10 @@ class TheGateDecides(Base):
                   mock.patch.object(gate, "stopped_state", lambda pid: True),
                   mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/.!x.docx"),
                   mock.patch.object(gate, "who", lambda pid: {"kind": "session", "cgroup": "user.slice/u.slice"}),
-                  mock.patch.object(gate, "_start_of", lambda pid: 1))
+                  mock.patch.object(gate, "_start_of", lambda pid: 1),
+                  # quien abre es del dueño del cebo (root): no la cuenta del 4242 que haya de verdad en el host de la
+                  # prueba, que lo convertía en «trampa de otro usuario» y no se paraba a nadie
+                  mock.patch.object(gate, "_fsuid", lambda pid: 0))
         for p in common:
             p.start()
         try:

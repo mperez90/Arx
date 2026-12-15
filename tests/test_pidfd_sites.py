@@ -22,6 +22,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import procsig  # noqa: E402
 
+REAL_BIRTH_OF = procsig.birth_of   # el de verdad, para la prueba que lee la tabla real de /proc
+
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 
 
@@ -47,10 +49,17 @@ class FakeProc:
 
 
 class World:
-    """Un `procsig.acquire` que apunta a quién se abre y con qué identidad, y qué señales salen por cada descriptor."""
+    """Un `procsig.acquire` que apunta a quién se abre y con qué identidad, y qué señales salen por cada descriptor.
+
+    También el nacimiento que /proc diría de cada pid (`births`; sin entrada, ilegible): los pids de estas pruebas son
+    inventados, pero en el host que las corre pueden estar vivos. En el runner de la CI el 5151 era un proceso de verdad
+    y su nacimiento real se colaba en lo que se señalaba y en el revert (intermitencia de ReverseShellOwner)."""
 
     def __init__(self, alive=()):
-        self.alive, self.opened, self.sent, self.handles = set(alive), [], [], []
+        self.alive, self.opened, self.sent, self.handles, self.births = set(alive), [], [], [], {}
+
+    def birth_of(self, pid):
+        return self.births.get(pid)
 
     def acquire(self, pid, birth=None, exe=None, uid=None):
         if self.alive and pid not in self.alive:
@@ -69,7 +78,7 @@ class SiteCase(unittest.TestCase):
         self.r, self.x = response, execwatch
         self.w = World()
         self.os_kill = []
-        for obj, name, value in ((procsig, "acquire", self.w.acquire),
+        for obj, name, value in ((procsig, "acquire", self.w.acquire), (procsig, "birth_of", self.w.birth_of),
                                  (os, "kill", lambda pid, sig: self.os_kill.append((pid, sig)))):
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -234,7 +243,7 @@ class TheTableOfProcesses(SiteCase):
     @unittest.skipUnless(sys.platform == "linux", "lee /proc")
     def test_the_real_table_has_this_process_with_its_parent_and_birth(self):
         table = self.r._proc_stat_map()
-        self.assertEqual(table[os.getpid()], (os.getppid(), procsig.birth_of(os.getpid())))
+        self.assertEqual(table[os.getpid()], (os.getppid(), REAL_BIRTH_OF(os.getpid())))
         self.assertEqual({pid: ppid for pid, (ppid, _) in table.items()}[os.getpid()], os.getppid())
         self.assertEqual(self.r._ppid_map()[os.getpid()], os.getppid())
 
@@ -393,7 +402,10 @@ class ReverseShellOwner(SiteCase):
                                  (self.r.shutil, "which", lambda c: f"/usr/bin/{c}"),
                                  (self.r.subprocess, "run", lambda argv, **kw: self.calls.append(argv) or R()),
                                  (self.r.recon, "local_ips", lambda: {"127.0.0.1"}),
-                                 (self.r.recon, "collect_connections", lambda: [])):
+                                 (self.r.recon, "collect_connections", lambda: []),
+                                 # de quién es un pid inventado o si aquí se puede congelar lo diría el host real (un
+                                 # 4242 vivo, correr como root): lo que se suspende no puede depender de eso
+                                 (self.r, "_proc_uid", lambda pid: None), (self.r, "_can_freeze", lambda: False)):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -419,6 +431,16 @@ class ReverseShellOwner(SiteCase):
         self.assertEqual(self.w.sent, [(4242, signal.SIGSTOP), (5151, signal.SIGSTOP)])
         sig = [b["revert"] for b in self.r._load_blocks() if b["revert"].get("tool") == "sigstop"]
         self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [4242, 5151], "pid_only": True, "births": {"4242": 777}}])
+
+    def test_an_owner_known_only_by_its_program_is_anchored_to_the_birth_read_now(self):
+        """03-H10: sin nacimiento en el hallazgo, el de ahora (si se lee) va con el ejecutable y queda en el revert: el
+        SIGCONT o la retención de después son para ESE proceso. Es lo que pasaba en la CI con un 5151 vivo de verdad."""
+        self.w.births = {5151: 38919}
+        self.r.handle(self.finding({"4242": 777}), enforce=True, cfg={})
+        self.assertEqual(self.w.opened, [(4242, {"birth": 777}), (5151, {"exe": "/bin/bash", "birth": 38919})])
+        sig = [b["revert"] for b in self.r._load_blocks() if b["revert"].get("tool") == "sigstop"]
+        self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [4242, 5151], "pid_only": True,
+                                "births": {"4242": 777, "5151": 38919}}])
 
     def test_an_owner_that_is_no_longer_the_one_is_not_in_the_revert(self):
         self.w.alive = {5151}

@@ -28,7 +28,7 @@ import subprocess
 import threading
 import time
 
-from arx.modules import born, procring, procsig, statsig
+from arx.modules import born, kexec, privwatch, procring, procsig, statsig
 
 NETLINK_CONNECTOR = 11
 CN_IDX_PROC = CN_VAL_PROC = 1
@@ -219,6 +219,7 @@ def _observe(what: int, pid: int) -> None:
     try:
         if what == PROC_EVENT_EXEC:
             procring.observe_exec(pid)
+            kexec.observe_exec(pid)   # 0.1.2 (H7, H8): `touch -d`, `systemctl stop` en ráfaga (un readlink por exec)
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
     except Exception:
@@ -928,6 +929,17 @@ def descendants(pid: int) -> list[int]:
         st = _stat(p)
         if st:
             children.setdefault(st[0], []).append(p)
+    # 0.1.2 (revisión de seguridad S4): también por el padre de NACIMIENTO (born): un hijo que hizo doble fork y quedó
+    # colgando de init sigue siendo de la familia
+    try:
+        alive = set(names)
+        with born._lock:
+            for tgid, e in born._alive.items():
+                par = e.get("parent")
+                if par is not None and tgid in alive and tgid not in children.get(par, ()):
+                    children.setdefault(par, []).append(tgid)
+    except Exception:  # noqa: BLE001
+        pass
     out, todo = [], [pid]
     while todo:
         for c in children.get(todo.pop(), []):
@@ -1022,6 +1034,7 @@ def set_wake(fn) -> None:
     un minero por su nombre o su línea de órdenes) no espera hasta 30 s (execution-lab: memfd a los 18 s, minero a
     los 30 s)."""
     _state["wake"] = fn
+    privwatch.set_wake(fn)   # 0.1.2 (H1): una escalada parada no espera al barrido para registrarse
 
 
 def urgent_exec(ev: dict) -> bool:
@@ -1213,6 +1226,8 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
             _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
             procring.lost()   # lo que no se leyó tampoco se vio salir
             born.lost()
+            if not privwatch.has_reader():
+                privwatch.lost(enforce)   # 0.1.2 (H1): se vuelve a mirar /proc (sin lector propio)
             time.sleep(min(30.0, 0.1 * 2 ** fails))
             if fails % RECREATE_AFTER == 0:
                 try:
@@ -1229,6 +1244,10 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
             born.feed(data)   # nacimientos y salidas: la vista cruzada de procesos escondidos (rootcheck)
         except Exception:
             pass
+        # 0.1.2 · cobertura-kernel (H1, H5): cambios de credenciales y ptrace, del mismo datagrama (nunca lanza), solo
+        # si privwatch no tiene su propio lector (lo normal: no espera detrás de los exec)
+        if not privwatch.has_reader():
+            privwatch.feed(data, enforce)
         for what, pid, ts in parse_all(data):
             _observe(what, pid)
             if what != PROC_EVENT_EXEC:
@@ -1292,6 +1311,9 @@ def start(enforce) -> str:
         sshd_allowed(refresh=True)
     except Exception:
         pass
+    privwatch.start()   # 0.1.2 (H1): desde aquí se ve nacer (y cambiar de cuenta) a cada proceso
+    privwatch.start_reader(enforce)
+    kexec.set_enforce(enforce)
     try:
         _listen_args[0] = (root, enforce)
         _state["beat"] = time.monotonic()
