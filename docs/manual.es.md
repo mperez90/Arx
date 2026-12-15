@@ -1706,6 +1706,9 @@ resumen:
 | «… dio root a una cuenta y es un programa set-uid que no instaló ningún paquete …» (alto) (desde 0.1.2) | Avisó, sin parar nada: un set-uid de root fuera de las carpetas del sistema (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) que solo root puede cambiar pasa y se comprueba contra su paquete | Si es tuyo: `sudo arx accept <id>`. Si no lo instalaste, alguien con root plantó una puerta trasera |
 | «… abrió la memoria de sshd/sudo/ssh-agent…» o «… se enganchó a …» (crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; alto desde un servicio de paquete o una sesión que no administra; informativo desde la sesión de un administrador; medio desde una cuenta aún sin comprobar) (desde 0.1.2) | Crítico: suspendió al lector (o lo terminó, si dejó parada a su víctima: sshd sigue atendiendo). Alto (un EDR, KernelCare, CRIU): solo aviso. El núcleo solo lo niega con `kernel.strict: true` | Alguien robando contraseñas o llaves de la memoria: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… se conectó al agente de SSH de …» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; informativo desde la sesión de un administrador) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde /tmp o /dev/shm. Con `kernel.strict: true` el núcleo lo niega a una sesión que no administra | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
+| «… intentó ejecutar un programa que solo existe en memoria…», «… con el cargador… sin execve…» o «… abrió su propia memoria para escribir…» (crítico desde un servicio o una sesión que no administra; informativo desde la sesión de un administrador) (desde 0.1.2) | Lo niega el núcleo y el proceso queda parado; el fichero de memoria que aún tenía se guarda como evidencia | Un programa que nunca tocó el disco: busca cómo entró el intruso |
+| «… un programa set-uid de root que corre para el uid … intentó cargar código…» o «… tiene una credencial de root que nunca obtuvo…» (crítico) (desde 0.1.2) | Lo niega el núcleo; el proceso queda parado (nunca sshd, systemd ni journald) y congelado con lo que lanzó | Una escalada de privilegios en marcha (PwnKit, Looney Tunables, `sudo --chroot`, DirtyCred): parchea y da la cuenta por comprometida |
+| «… pidió la memoria del núcleo por /proc/kcore», «… memoria del núcleo desde un programa BPF…» o «… abrió … de swap para leer» (crítico desde una sesión que no administra; alto o crítico desde un servicio; informativo desde la sesión de un administrador) (desde 0.1.2) | Se niega como en la sección 10.7, y se para si se negó | Alguien con root leyendo los secretos de todos los procesos: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… abrió para escribir un disco montado», «… cambió las particiones de un disco montado con BLKPG» o «… abrió para escribir el dispositivo de paso directo de un disco montado» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; bajo para las herramientas de discos y las transacciones de paquetes) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal. Con `kernel.strict: true` el núcleo lo niega antes del primer byte a una sesión que no administra | Un borrador: guarda la evidencia y reconstruye. grub-install desde una actualización o un administrador ampliando un disco: nada parado |
 | «… borró N ficheros en M directorios en 20 s escribiendo poco o nada» o «… machacó ficheros del sistema con datos al azar o ceros, o los vació» (crítico; alto desde root o un servicio; medio desde una cuenta aún sin comprobar; informativo desde la sesión de un administrador) (desde 0.1.2) | Crítico: lo congeló, con lo que lanzó y su scope, también sin `--enforce`. Eso es una sesión que no administra, o root o un servicio cuando algo más lo respalda: un cebo tocado, un programa desde /tmp, /dev/shm o que cualquiera puede cambiar, o ficheros del sistema destruidos a la vez (un programa de ningún paquete solo cuenta en la sesión de una cuenta normal: restic o rclone lanzados por root, no). Root o un servicio solos (rsnapshot, `doveadm expunge`, la purga de Puppet): solo aviso. Se cuenta por proceso y también por sesión, persona y cuenta (`xargs -n39 rm` no se escapa). Borrar tu propio proyecto con `rm -rf` no cuenta, ni las carpetas compartidas (Samba, NFS, escribibles por el grupo), ni los objetos de git bajo /etc (etckeeper), las llaves de LUKS o las credenciales de systemd | Un borrador: recupera de la copia. Una herramienta de copias podando su repositorio: `sudo arx accept <id>` (acepta ese programa en esa carpeta, nunca `rm` o `find` en general) |
 | «… paró o desactivó N servicios en un minuto» (alto) (desde 0.1.2) | Avisó, con el script que lo hizo (un patrón como `'*.service'` cuenta lo que alcanza; `isolate rescue.target` o `emergency` cuentan como pararlo todo; pasar por `service`, `xargs` o `bash -c` no lo excusa) | Si no fuiste tú: así se prepara el malware para borrar o cifrar |
@@ -1925,7 +1928,7 @@ Un programa empezó a escuchar en el puerto 4444, que nada usaba en este servido
 
 Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes y en lo que va al modelo: por su forma (un
 prefijo de llave conocido, un nombre que dice contraseña o token, la opción de clave de una herramienta) y, desde
-0.1.2, por su contexto: un valor que parece aleatorio tras un nombre o una opción como `MAILGUN_KEY=`, `--auth`,
+0.1.2, por su contexto: un valor que parece aleatorio tras un nombre o una opción como `SMTP_KEY=`, `--auth`,
 `?sig=` o `aws_secret_access_key`, lo que se pasa por una tubería a quien lee una clave (`echo … | sudo -S`,
 `--password-stdin`) y un UUID usado como token. Las direcciones, rutas, hashes, huellas de llaves e ids nunca se
 tapan: son evidencia.
@@ -2462,11 +2465,89 @@ los usó: `kernel.io_uring_disabled` (nunca con PostgreSQL 18 configurado con `i
 espacios de nombres de usuario a las cuentas normales (nunca mientras una unidad, también de usuario, tenga
 `PrivateUsers=` o `DynamicUser=`) y `AllowAgentForwarding no` en sshd.
 
-**Lo que no cubre.** Quien ya es root tiene otras vías a la memoria (`/proc/kcore`, el swap, un programa BPF desde un
-servicio) y puede quitarle a Arx la vista de un proceso con su propio código de núcleo; eso lo cierran lockdown y
-`kernel.modules_disabled` (sección 10.5). Un borrador que borra despacio (menos de 40 ficheros en 20 s) o solo los
-datos de su propia cuenta no es cosa de esta regla: lo son las copias. Los programas con una capacidad aprendida en la
-base se dan por buenos tal como están.
+Un borrador que va despacio también se ve: además de la ventana de 20 segundos, cada proceso, sesión y cuenta lleva una
+cuenta que se queda en la mitad cada hora, y unos 200 borrados netos en tres carpetas (dos o tres ficheros por minuto,
+sostenidos) se juzgan como un borrador rápido. La firma de un formato (DER, lzma, TZif, cpio, un almacén de Java…) solo
+avala un fichero del sistema si la estructura que anuncia se sostiene: `TZif` delante de bytes al azar encima de
+`/etc/passwd` es destrucción. Las unidades transitorias (`systemd-run`) cuentan con las de quien las pidió; si no se sabe,
+por cuenta.
+
+**Lo que no cubre.** Quien tiene un exploit de núcleo que escribe en su memoria es el núcleo: ningún módulo de seguridad
+sobrevive a eso, tampoco el nuestro (el escudo del núcleo de abajo y la sección 10.5 cierran las vías que no lo
+necesitan). Borrar tus propios ficheros lo permite el sistema y no se distingue técnicamente de una limpieza: solo cuenta
+en dos carpetas de datos, en los datos de otra cuenta o en el sistema. Los programas con una capacidad aprendida en la
+base se dan por buenos tal como están, reconocidos por inodo y fecha de cambio (un `chmod` o un enlace nuevo de root
+obliga al gate a comprobar otra vez el fichero, y lo hace cada segundo).
+
+### 10.7 El escudo del núcleo: ejecutar desde memoria, credenciales falsificadas, memoria con root, linaje (desde 0.1.2)
+
+Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la misma llamada al sistema:
+
+| | Sesión de quien no administra | Servicio | Sesión de administración |
+|---|---|---|---|
+| Ejecutar un fichero sin nombre (memfd, `O_TMPFILE`, un borrado de /dev/shm), también con `ld.so /proc/self/fd/N`, y escribir la propia `/proc/self/mem` | **Negado** y parado | **Negado** y parado | Apuntado |
+| Un programa set-uid de root que corre para otra cuenta y carga código que puede escribir alguien que no es root (PwnKit, Looney Tunables, `sudo --chroot`) | **Negado** | **Negado** | **Negado** |
+| Una credencial de root que no dio ningún camino legítimo (DirtyCred, el `commit_creds` de un exploit) | **Negado** y parado | **Negado** (a sshd, systemd y journald no se les para nunca) | **Negado** |
+| `/proc/kcore`; BPF que escribe en otro proceso | **Negado** | **Negado** | Apuntado |
+| `/dev/mem`, `/dev/port` | **Negado** | Apuntado (negado si el núcleo no tiene `STRICT_DEVMEM`) | Apuntado |
+| Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | **Negado** si su programa lo puede escribir alguien que no es root o vive en memoria o en un tmpfs; si no, apuntado, y negado en el host con `--enforce` y la base madura salvo lo aprendido o aceptado | Apuntado |
+| MSR, puertos de E/S, PCI, hibernar, kexec (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
+
+Los runtimes de contenedores siguen funcionando: runc ejecuta desde memoria una copia sellada de sí mismo, y esa copia
+pasa solo si es, byte a byte, un runtime verificado (el núcleo la resume) o, en núcleos que no pueden resumir desde BPF
+(antes de 5.18), si la lanza un runtime verificado; un runtime en otro sitio (k3s, rke2, un snap, /opt) se encuentra
+junto al motor de contenedores en marcha o en su configuración, y uno que nadie conocía se aprende la primera vez que
+ejecuta su propia copia sellada. Los compiladores JIT (.NET, libffi) y UPX proyectan ficheros de memoria compartidos, y
+eso no se toca. Falco, Tetragon, bpftrace y systemd instalados como paquetes pueden cargar BPF que lee la memoria del
+núcleo, y Arx también: una excepción por nombre solo vale para un fichero de un paquete que está como lo instaló (una
+copia con el mismo nombre no la hereda), y ninguna excepción ayuda a una sesión que no administra. Cualquier otro servicio que lo haga se aprende mientras madura la base (un programa de los
+directorios del sistema) o con `arx accept`; lo mismo un programa set-uid y una biblioteca que deba cargar. Dentro de un
+contenedor, quien carga BPF solo se apunta (su programa cambia con cada arranque del contenedor). Un script que un intérprete lee de memoria (`python3 /proc/self/fd/3`) solo se niega si el
+intérprete se lo pregunta al núcleo (`AT_EXECVE_CHECK`, Linux 6.14+).
+
+**Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra, sin el LSM bpf (basta con BTF): la de un
+proceso que Arx va a retener, para que lo que lance en el microsegundo antes de su celda congelada (también con doble
+fork) entre en la celda; y la de un proceso que ejecutó algo dentro de un contenedor o de un chroot, que la conserva
+aunque salga de su cgroup, haga doble fork o entre en todos los espacios de nombres del host (un espacio de pids propio
+sobre la raíz del host, como `PrivatePIDs=` de systemd o `unshare -p`, no es un contenedor). Ejecutar con la raíz del
+host llevándola es un escape probado: una shell, un intérprete o una herramienta de red ahí es siempre crítico, y el
+contenedor se congela con `--enforce` si se soltó algo en él o su imagen es nueva (no corría mientras la base maduraba y
+su escape nunca se aceptó); desde una imagen ya conocida es crítico sin congelar (algunos drivers de almacenamiento
+entran en el host con `sh`), y esa shell se acepta aparte (`arx accept` sobre esa alerta). El `mount` de un driver de
+almacenamiento es alto y se aprende con `arx accept`.
+
+El linaje y sus rastreadores quedan clavados en bpffs (`/sys/fs/bpf/arx`): un reinicio o una actualización del gate de
+Arx no deja hueco (mientras no está, el núcleo sigue apuntando la identidad legítima de cada hilo y el gate siguiente la
+retoma con credforge aún armado), y lo que ya corría en un contenedor cuando los mapas se crean de nuevo se marca desde
+/proc. Mientras el gate vive, solo Arx puede quitar lo clavado o tomar sus mapas (un intento es una alerta crítica). Si
+Arx corre dentro de un contenedor con su propio espacio de pids, los pids del núcleo no son los que ve: los escapes y la
+retención quedan para el barrido, y `arx status` lo dice. Desinstalar Arx quita lo clavado.
+
+Cuando credforge se arma sin esa continuidad (el primer arranque tras encender, o otra forma de sus mapas), lo que ya
+corre como root se toma como legítimo. Arx mira entonces de dónde salió cada uno: un padre root, un programa set-uid de
+root (sudo, su) o una elevación que apuntó el journal (pkexec, doas) lo explican; un root cuyo padre no es root, desde
+un programa que no es set-uid y sin rastro, es lo que deja un exploit del núcleo, y es un aviso medio
+(`root_unexplained`), nunca una negación. El gate arranca antes que ssh, cron y las sesiones, así que al encender no
+hay nada que clasificar. Docker dentro de un contenedor: su propio runc se exime por su inodo solo si es el que trae su
+imagen (no está en la capa escribible de su overlay); uno cambiado no se exime y `arx status` lo dice.
+
+**Árboles valiosos (opcional).** Para carpetas cuya pérdida dolería (compartidas, volcados de bases de datos,
+documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar o truncar como mucho `budget`
+ficheros cada `window_s` segundos dentro de cada árbol; pasado eso recibe EPERM hasta que pase la ventana, y una alerta
+alta dice quién y dónde. Solo cuenta lo que destruye: ficheros con datos que no se escribieron en los últimos 10 minutos
+(los temporales y los nuevos no), y un gestor de paquetes verificado no cuenta. Un directorio del sistema (`/etc`,
+`/usr`, `/var/log`…) no se toma como árbol. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
+un subvolumen de btrfs o un dataset de ZFS (guarda las 24 últimas; ext4 y XFS no tienen, y lo dice una vez).
+
+```json
+"kernel": {"valuable": {"trees": ["/srv/compartida", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+```
+
+Un agente SSH se reconoce por quién escucha en su socket (un ssh-agent, gpg-agent o sshd verificado), sea cual sea su
+ruta. El `strace` de root de un administrador sobre la sesión SSH de un usuario ya no le quita la protección mientras
+dura. `systemctl stop '<patrón>'` se expande en el instante en que se ejecuta, antes de que se paren las unidades.
+
+Salida de emergencia: la misma que en la sección 10.6 (`kernel.guard observe` con la ventana de una cuenta de Arx).
 
 ## 11. Herramientas
 
@@ -2807,25 +2888,29 @@ declaran el paquete del servicio o la configuración de root (una actualización
 amplía el confinamiento con eso exactamente y vuelve a arrancar el servicio; lo demás sigue negado y se te dice qué
 era.
 
-Un intérprete (PHP, Python, Node, Java) aún puede ejecutar código cargado en memoria (memfd). En Linux 6.3+ sin runtime
-de contenedores Arx propone `landlock-memfd` (`vm.memfd_noexec=2`, para todo el host). En los demás (núcleos
-anteriores, o con Docker o containerd instalados) propone `memfd-filter:<unidad>` para los servicios que no son un
-intérprete: un `SystemCallFilter=~memfd_create` en el drop-in, que se quita una vez si su primer arranque falla. Solo
-cubre ese servicio y solo memfd_create; el código cargado en memoria por otros medios, y los intérpretes, no quedan
-cubiertos.
+Landlock decide qué ficheros puede ejecutar un servicio, no el código cargado en memoria (memfd). Con el LSM bpf, el
+escudo del núcleo niega ejecutar o mapear como código un fichero sin nombre a todo servicio y a toda sesión que no
+administra, también cuando lo hace un intérprete, con Docker o sin él; un script que un intérprete solo lee de memoria
+se niega cuando el intérprete se lo pregunta al núcleo (sección 10.7). Sin el LSM bpf, en Linux 6.3+ sin runtime de
+contenedores Arx propone `landlock-memfd` (`vm.memfd_noexec=2`, para todo el host); en los demás (núcleos anteriores,
+o con Docker o containerd instalados) propone `memfd-filter:<unidad>` para los servicios que no son un intérprete: un
+`SystemCallFilter=~memfd_create` en el drop-in, que se quita una vez si su primer arranque falla. Solo cubre ese
+servicio y solo memfd_create.
 
 **Límites conocidos de la cobertura de 0.1.2.** Lo que no ve o no para, a propósito o de momento:
-- memfd en intérpretes (PHP, Python, Node, Java) con Linux anterior a 6.3 o con Docker o containerd instalados;
 - dpkg.log o el estado de dpkg reescritos por root (la comprobación de la transacción del paquete los lee; engañarla
   exige root);
 - un jurado Sybil de la red de Arx que se inventa las estadísticas de su beacon_here, como en los demás tipos de caso;
 - un latido cuyos intervalos siguen la misma distribución que el tráfico corriente (aleatoria, sin cota): por tiempos
-  no se distinguen; se sigue viendo si llama a casa a todas horas (persistencia) o a una IP sin DNS;
+  no se distinguen; se sigue viendo si llama a casa a todas horas (persistencia) o a una IP sin DNS, y cuando arranca
+  una shell al llegar una orden (`c2_command`);
 - código que corre dentro del propio proceso del servidor web (mod_php, mod_perl, mod_wsgi, Lua o njs) puede escribir
   cualquier línea en su registro de acceso con la identidad del servidor: ese registro se trata entonces como
-  escribible por la cuenta web (bloqueos de 60 min, sin reincidencia, nunca un origen de inicio de sesión conocido).
+  escribible por la cuenta web (bloqueos de 60 min, sin reincidencia, nunca un origen de inicio de sesión conocido,
+  nunca una dirección con más peticiones que datos vistos de ella por el núcleo), y Arx propone PHP-FPM, que saca el
+  código del proceso del servidor.
 
-Lo que cambió en 0.1.2 de los límites que se listaban (lim-red): se ven los latidos con un jitter de hasta el 90 %,
+Lo que cambió en 0.1.2 de los límites que tenía esta lista: se ven los latidos con un jitter de hasta el 90 %,
 los que rotan de puerto, de direcciones o de nombres DNS y los que hablan por una sola conexión larga (TCP o QUIC); un
 túnel DNS lento y uno que rota de dominio se suman a lo largo de un día (la información de los nombres nuevos, una
 etiqueta que se repite cuenta una vez y sin el sufijo de búsqueda de resolv.conf; por cuenta, por pocos nombres que

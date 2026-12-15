@@ -940,6 +940,11 @@ def uninstall() -> int:
                  "apt remove arx  (or dnf remove arx)"))
     else:
         systemctl("disable", "--now", "arx-gate", check=False)
+        try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
+            from arx.modules import kshield
+            kshield.PinStore(create=False).clear()
+        except Exception:  # noqa: BLE001
+            pass
     maintenance.stop_all()
     try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
         from arx.modules import ransomcanary

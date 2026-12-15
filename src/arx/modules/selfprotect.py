@@ -1046,6 +1046,7 @@ class _nolock:
 
 
 FCAPS_STATE = "kcover-fcaps.json"
+RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
 class Backoff:
     """Reintentar una carga con espera creciente (revisión 0.1.2, S25: kguard, modguard y bindtrace se reintentaban cada
     2 s con un parseo de BTF de 0,13 s de CPU): 2 s, 4 s, 8 s… hasta una hora; un acierto lo deja a cero."""
@@ -1107,6 +1108,16 @@ def _totp_key_path() -> Path:
     return config.state_dir() / TOTP_KEY_FILE
 
 
+_PREPARED: dict = {}
+
+
+def prepare_gate() -> None:
+    """En el gate, antes de sus barreras contra procesos (gatefix4): lo único que lanza un proceso, abrir o crear la
+    llave de datos con el TPM (systemd-creds), una vez. El Keeper la toma de aquí."""
+    if "totp_key" not in _PREPARED:
+        _PREPARED["totp_key"] = totp_data_key(create=True)
+
+
 def totp_data_key(create: bool = False) -> bytes | None:
     """La llave de datos (32 bytes) abierta con el TPM, o creada y sellada si no hay (con `create`). None sin TPM, o si
     el sellado no fue de verdad con TPM2 (tpmseal degrada a «plain»: entonces no se cifra y se dice)."""
@@ -1161,7 +1172,7 @@ class TotpSealed(TotpUnreadable):
     máquina, un fallo). Verificación de c0dbcc0: antes daba «vacío» y el gate lo reescribía sin nada."""
 
 
-def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None = None) -> dict:
+def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None = None, open_key: bool = True) -> dict:
     """{cuenta: secreto} del fichero del gate (vacío si no hay o no se puede leer/abrir el sello). Con `strict`, un
     fichero que está y el núcleo no deja abrir es TotpUnreadable, no un vacío. `key`: la llave de datos ya abierta (el
     gate la abre al arrancar; sin ella, se abre aquí con el TPM)."""
@@ -1178,7 +1189,7 @@ def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None 
         return {}
     box = raw.get("secrets")
     if raw.get("v") == 2:                 # verificación de 0c8abc4: cifrado con la llave de datos sellada por el TPM
-        key = key if key is not None else totp_data_key()
+        key = key if key is not None or not open_key else totp_data_key()   # el gate no lanza nada: la trae abierta
         try:
             if key is None:
                 raise ValueError("no key")
@@ -1299,10 +1310,10 @@ class Keeper:
         self.totp_wait = False
         self.totp_wait_why: str | None = None            # "kernel" (guardado para el gate anterior) o "sealed" (TPM)
         # la llave de datos (TPM), una vez y aquí: al arrancar, antes de las marcas de permiso; después nada se lanza
-        self._totp_key = totp_data_key(create=True)
+        self._totp_key = _PREPARED["totp_key"] if "totp_key" in _PREPARED else totp_data_key(create=True)
         held: dict = {}
         try:
-            held = load_totp(strict=True, key=self._totp_key)
+            held = load_totp(strict=True, key=self._totp_key, open_key=False)
         except TotpUnreadable as e:
             self.totp_wait = True
             self.totp_wait_why = "sealed" if isinstance(e, TotpSealed) else "kernel"
@@ -1349,10 +1360,13 @@ class Keeper:
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
+        self.zfs_devices: list[str] | None = None   # gatefix3: los discos de ZFS, del guardián (el gate no lanza zpool)
         self.kc_why: str | None = None
         self.kc_thread = None
-        self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff()}   # S25
+        self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff(), "lineage": Backoff()}
         self.kc_sync_lock = threading.Lock()
+        self.lin = None                         # 0.1.2 · lim-kernel: el linaje (marcas que el núcleo hereda en fork)
+        self.lin_why: str | None = None
 
     def _held(self) -> dict:
         return dict(self.accts.get("secrets") or {})
@@ -1550,7 +1564,7 @@ class Keeper:
         if not self.totp_wait:
             return
         try:
-            held = load_totp(strict=True, key=getattr(self, "_totp_key", None))
+            held = load_totp(strict=True, key=getattr(self, "_totp_key", None), open_key=False)
         except TotpUnreadable as e:
             self.totp_wait_why = "sealed" if isinstance(e, TotpSealed) else "kernel"
             return
@@ -1789,6 +1803,8 @@ class Keeper:
             self._sync_binds()
         with section("keeper.modules"):
             self._sync_modules(procs)
+        with section("keeper.lineage"):
+            self._sync_lineage()
         with section("keeper.watch"), self.state_lock:
             try:
                 self.watch_files()
@@ -1800,6 +1816,8 @@ class Keeper:
             from arx.modules import kguard
             if (kguard.settings(self.cfg)["mode"] == "off" and self.kc is None) or self._session_maps() is None:
                 self._sync_kcover()   # barato: dice por qué no; con el hilo arx-kcover, lo hace él (O13)
+            if getattr(self, "kc_thread", None) is None and self.lin is not None:
+                self._lineage_tick()   # sin el hilo arx-kcover (sin LSM bpf), las marcas se atienden aquí
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
@@ -1889,13 +1907,190 @@ class Keeper:
             self.maps = None
             return None
         try:   # O7: las fcaps de la vez anterior, desde el minuto 0 (cada fichero se comprueba otra vez aquí)
-            self.fcap_paths = [p for p in (config.read_json(config.state_dir() / FCAPS_STATE, {}) or {}).get("paths")
-                               or [] if isinstance(p, str)][:kguard.FCAPS_MAX]
+            saved = config.read_json(config.state_dir() / FCAPS_STATE, None)
+            self.fcap_paths = [p for p in (saved or {}).get("paths") or [] if isinstance(p, str)][:kguard.FCAPS_MAX]
+            if saved is None:
+                # 0.1.2 · lim-kernel (L1-7): el primer arranque (aún sin barrido del guardián) ya no deja el mapa vacío:
+                # las capacidades que root dejó en los directorios del sistema antes de instalar Arx, las mismas que la
+                # base aprendería. El guardián las sustituye por las comprobadas contra su paquete en cuanto barre
+                from arx.modules import kcover, procid
+                self.fcap_paths = [p for p in kcover._walk_caps() if procid.trusted_file(p) is not None]
             self.maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
         except (OSError, ValueError, AttributeError):
             self.fcap_paths = []
         self._start_fast()
         return self.maps
+
+    def _sync_lineage(self) -> None:
+        """0.1.2 · lim-kernel (L1-3, L1-8, L1-9): los tracepoints del linaje, con o sin LSM bpf (solo BTF y root). Se
+        cargan antes que la cobertura del núcleo: credforge comparte su cuenta de credenciales."""
+        if self.lin is not None or not self.retry["lineage"].ready():
+            return
+        if not (os.path.exists("/sys/kernel/btf/vmlinux") and hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.lin_why = tr("needs root and BTF")
+            return
+        from arx.modules import bpflsm, kshield
+        try:
+            # revisión de L1 (#11): clavado en bpffs, un reinicio o una actualización del gate no deja hueco
+            self.lin = kshield.Lineage(store=kshield.PinStore())
+            self.retry["lineage"].ok()
+            self.lin_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.lin.why.items()) or None
+            self._lin_at = {"prune": time.monotonic()}
+            print(tr("▸ gate: process lineage in the kernel: {parts}", parts=", ".join(sorted(self.lin.loaded))),
+                  flush=True)
+            if self.lin.reused:
+                print(tr("▸ gate: the lineage continues from the previous gate (pinned in bpffs){gap}",
+                         gap="" if self.lin.continuous else tr(": its tracepoints had been released, credforge "
+                                                               "starts afresh")), flush=True)
+            elif self.lin.seeded:
+                print(tr("▸ gate: {n} process(es) already running in containers or chroots were marked from /proc",
+                         n=self.lin.seeded), flush=True)
+        except (OSError, ValueError, bpflsm.BpfError) as e:
+            self.retry["lineage"].failed()
+            self.lin_why = f"{type(e).__name__}: {str(e)[:300]}"
+            print(tr("⚠ gate: the process lineage could not load ({e})", e=self.lin_why), flush=True)
+            if not kshield.nested_pidns():   # lo clavado por un gate anterior no se queda huérfano
+                kshield.PinStore(create=False).clear()
+
+    def _lineage_tick(self) -> None:
+        """Lo que escapó de un contenedor (al momento, con su contador) y, cada 30 s, las marcas de procesos muertos."""
+        lin = self.lin
+        if lin is None:
+            return
+        try:
+            esc = lin.escapes()
+            now = time.monotonic()
+            at = getattr(self, "_lin_at", None) or {"prune": now}
+            if now - at.get("prune", now) >= 30.0:
+                at["prune"] = now
+                lin.prune()
+            self._lin_at = at
+        except OSError:
+            return
+        if esc:
+            with self.lock:
+                self.events += [{"at": time.time(), "action": "kshield_escape", **e, "exe": _exe(e["pid"]),
+                                 "comm": _comm(e["pid"])} for e in esc]
+
+    CANARY_EVERY_S = 600
+
+    def _shield_verify(self, kc, now: float) -> None:
+        """Revisión de L1 (punto 5a): cada 30 s, los enlaces esperados vivos y con su programa; cada 10 min, un canario
+        de verdad de credforge (si está armado y niega): un hijo del gate con una identidad legítima falsa abre un
+        fichero y el núcleo tiene que negárselo. Va en el estado («escudo N/N verificado») y en el latido del testigo."""
+        try:
+            v = kc.verify()
+        except Exception:  # noqa: BLE001
+            return
+        prev = getattr(self, "shield_verified", None) or {}
+        canary = prev.get("canary")
+        if now - prev.get("canary_at", -1e9) >= self.CANARY_EVERY_S and getattr(kc, "armed", False) and \
+                "credexec" in getattr(kc, "enforcing", set()) and self.lin is not None:
+            from arx.modules import kshield
+            canary = kshield.canary(self.lin)
+            prev["canary_at"] = now
+        self.shield_verified = {**v, "canary": canary, "canary_at": prev.get("canary_at", -1e9), "at": time.time()}
+
+    def _learn_self_clones(self, kc, events) -> None:
+        """Revisión de L1 (#3): un memfd negado que era la copia sellada de sí mismo de un runtime que Arx no conocía (un
+        runc con otra ruta u otro nombre): su resumen entra en `hashes` y la próxima vez pasa. Se dice."""
+        shield = getattr(kc, "shield", None)
+        if shield is None:
+            return
+        learned = False
+        for ev in events:
+            try:
+                digest = bytes.fromhex(ev.get("self_clone") or "")
+            except ValueError:
+                continue
+            if len(digest) == 32:
+                shield.add_hash(digest)   # el hallazgo (bajo) sale del propio registro (kshield.findings_for)
+                # verificación de dd5b203: y su programa, por su clave (vale sin bpf_ima_file_hash, y tras reiniciar el
+                # gate: se guarda en su estado)
+                if isinstance(ev.get("self_clone_exe"), str) and shield.learn_runtime(ev["self_clone_exe"]):
+                    learned = True
+        if learned:
+            try:
+                config.write_json(config.state_dir() / RUNTIMES_STATE, {"runtimes": dict(shield.learned_rt)})
+            except OSError:
+                pass
+            self._shield_refresh()
+
+    def _valuable_sync(self, kc) -> None:
+        """Revisión de L1 (punto 5c): los árboles valiosos de la configuración (kernel.valuable), al núcleo."""
+        from arx.modules import kshield
+        try:
+            v = kshield.valuable_settings(config.load_config())
+            kc.set_valuable(v["trees"], v["budget"], v["window_s"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _valuable_tick(self, kc) -> None:
+        try:
+            got = kc.valuable_attempts()
+        except Exception:  # noqa: BLE001
+            return
+        if got:
+            with self.lock:
+                self.events += [{"at": time.time(), "action": "valuable_brake", **a, "user": _user(a["uid"])}
+                                for a in got]
+
+    def _classify_root(self, kc) -> None:
+        """Revisión de L1 (punto 5b): una vez por armado sin continuidad, el root que ya corría y no se explica."""
+        if getattr(self, "_root_checked", None) is kc or not getattr(kc, "armed", False):
+            return
+        self._root_checked = kc
+        if getattr(kc, "continued", False):
+            return   # la identidad legítima viene del gate anterior: no hubo TOFU
+        from arx.modules import kshield
+        try:   # sin journalctl aquí (el gate no lanza procesos: gatefix); el journal lo mira el guardián
+            found = kshield.unexplained_root(journal=lambda pid: False)
+        except Exception:  # noqa: BLE001
+            return
+        if found:
+            with self.lock:
+                self.events += [{"at": time.time(), "action": "root_unexplained", **f} for f in found]
+
+    def _lineage_reply(self) -> dict:
+        """Para el guardián: lo marcado como de contenedor por el núcleo. «ok» solo si el linaje SIGUE contenedores de
+        verdad (cargado el tracepoint del exec y con la raíz del host; no dentro de un contenedor con su espacio de
+        pids): con «ok», el respaldo por el conector de procesos de lim-red (ctrescape.kernel_lineage_active) se calla."""
+        lin = self.lin
+        tracks = lin is not None and bool(getattr(lin, "loaded", {}).get("exec")) and \
+            "containers" not in (getattr(lin, "why", None) or {})
+        return {"ok": tracks, "contained": lin.contained()[:8192] if tracks else []}
+
+    def _lin_counters(self) -> dict:
+        lin = self.lin
+        if lin is None:
+            return {}
+        try:
+            return lin.counters()
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _hold_op(self, req: dict) -> dict:
+        """Del guardián (L1-8): marcar lo que va a retener ANTES del SIGSTOP, pedir su familia (lo que lanzó, aunque
+        haya quedado huérfano) y soltar la marca."""
+        lin = self.lin
+        if lin is None:
+            return {"ok": False, "why": self.lin_why or "no lineage"}
+        try:
+            if req.get("op") == "hold_mark":
+                procs = [(int(p), 0) for p in list(req.get("pids") or [])[:4096] if isinstance(p, int) and p > 1]
+                hid = lin.hold_mark(procs)
+                if not hid:   # en un espacio de pids anidado: los pids de aquí no son los del núcleo
+                    return {"ok": False, "why": lin.why.get("containers") or "nested"}
+                return {"ok": True, "id": hid}
+            hid = req.get("id")
+            if not isinstance(hid, int):
+                return {"ok": False, "why": "id"}
+            if req.get("op") == "hold_family":
+                return {"ok": True, "family": [[p, b_] for p, b_ in lin.hold_family(hid)][:4096]}
+            lin.hold_clear(hid)
+            return {"ok": True}
+        except (OSError, ValueError) as e:
+            return {"ok": False, "why": f"{type(e).__name__}"}
 
     def _start_fast(self) -> None:
         if getattr(self, "kc_thread", None) is None:
@@ -1940,8 +2135,9 @@ class Keeper:
             if maps is None or not self.retry["kcover"].ready():
                 return
             try:
-                self.kc = kguard.KernelCover(maps=maps)
+                self.kc = kguard.KernelCover(maps=maps, lineage=self.lin)
                 self.retry["kcover"].ok()
+                self._shield_refresh()
                 self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
                 print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
                       flush=True)
@@ -1955,16 +2151,49 @@ class Keeper:
                 print(tr("⚠ gate: the kernel cover could not load ({e})", e=self.kc_why), flush=True)
                 return
         try:
-            self.kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.STRICT_HOOKS if mode == "strict" else
-                               kguard.CREDENTIAL_HOOKS if mode == "enforce" else ())
+            self.kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS + kguard.STRICT_HOOKS if mode == "strict"
+                               else kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS if mode == "enforce" else ())
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
-    def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None) -> None:
+    def _shield_refresh(self) -> None:
+        """0.1.2 · lim-kernel: las excepciones de kshield por ejecutable (runtimes, agentes, herramientas de disco y de
+        eBPF, lo aprendido que mande el guardián), los resúmenes de los runtimes, el swap y los cgroups de Arx; y lo que
+        se niega además a los servicios (--enforce con la base madura; /dev/mem sin CONFIG_STRICT_DEVMEM)."""
+        kc = self.kc
+        if kc is None or getattr(kc, "shield", None) is None:
+            return
+        from arx.modules import kshield
+        if not getattr(kc.shield, "_rt_loaded", False):
+            # verificación de dd5b203: los runtimes aprendidos antes de este arranque (refresh vuelve a comprobar cada
+            # uno: el mismo fichero, de root, con su cadena de directorios de root)
+            kc.shield._rt_loaded = True
+            saved = config.read_json(config.state_dir() / RUNTIMES_STATE, None) or {}
+            rt = saved.get("runtimes") if isinstance(saved, dict) else None
+            if isinstance(rt, dict):
+                kc.shield.learned_rt = {str(p): str(k) for p, k in list(rt.items())[:32]
+                                        if isinstance(p, str) and isinstance(k, str)}
+        try:
+            kc.shield.refresh(getattr(self, "shield_learned", None), suid_pairs=getattr(self, "shield_pairs", None))
+            kc.set_shield_flags(bool(getattr(self, "shield_strict", False)), kshield.strict_devmem() is False)
+        except OSError as e:
+            self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None, zfs=None, exempt=None,
+                         strict_services=None, suid_pairs=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
         autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón, los programas con
         cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno) y
-        (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar."""
+        (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar,
+        y (gatefix3) los discos de los pools de ZFS, que allí dice `zpool`: el gate no lanza procesos."""
+        if isinstance(zfs, list):
+            devs = sorted({d for d in zfs[:256] if _zfs_dev_ok(d)})
+            self.zfs_at = time.monotonic()   # caduca como lo de quién administra (kguard.TOLD_TTL_S sin noticias)
+            if devs != self.zfs_devices:
+                self.zfs_devices = devs
+                at = getattr(self, "_kc_at", None)
+                if isinstance(at, dict):
+                    at["mounted"] = -1e9   # los discos montados, otra vez en la vuelta siguiente
         maps = self._session_maps()
         if maps is None:
             return
@@ -1993,6 +2222,31 @@ class Keeper:
                         pass
         except OSError:
             pass
+        # 0.1.2 · lim-kernel: lo aprendido (ruta → bits de kshield.X_*; el gate vuelve a comprobar cada fichero) y si
+        # los servicios no aprendidos también se niegan (con --enforce y la base madura)
+        changed = False
+        if isinstance(exempt, dict):
+            learned = {p: int(v) for p, v in list(exempt.items())[:256] if isinstance(p, str) and isinstance(v, int)}
+            changed = learned != getattr(self, "shield_learned", None)
+            self.shield_learned = learned
+        if isinstance(strict_services, bool):
+            changed = changed or strict_services != getattr(self, "shield_strict", False)
+            self.shield_strict = strict_services
+        if isinstance(suid_pairs, list):   # revisión de L1 (#9): pares (set-uid, biblioteca) aceptados
+            pairs = [str(x) for x in suid_pairs[:256]]
+            changed = changed or pairs != getattr(self, "shield_pairs", None)
+            self.shield_pairs = pairs
+        if changed:
+            self._shield_refresh()
+
+    def _zfs_now(self) -> list[str]:
+        """Los discos de ZFS que dijo el guardián, si los dijo hace menos de kguard.TOLD_TTL_S (lo manda al menos cada
+        minuto): un guardián parado no deja una lista vieja para siempre."""
+        from arx.modules import kguard
+        at = getattr(self, "zfs_at", None)
+        if at is None or time.monotonic() - at > kguard.TOLD_TTL_S:
+            return []
+        return list(self.zfs_devices or [])
 
     def _kc_loop(self) -> None:
         """Cada 200 ms, los contadores del núcleo; si cambiaron, lo apuntado (parado si toca) como eventos del gate. Cada
@@ -2017,24 +2271,38 @@ class Keeper:
                     at["accounts"] = now
                     from arx.modules import kcover
                     sig = kcover.pkgdb_signature()
-                    if sig != at.get("pkgdb") and getattr(self, "fcap_paths", None):
+                    if getattr(self, "fcap_paths", None):
                         # O7: al terminar una transacción de dpkg/rpm, el inodo nuevo de cada fcap entra ya, no a los
-                        # 60-90 s del barrido del guardián
+                        # 60-90 s del barrido del guardián. L1-7: cada segundo (la clave lleva el ctime: un chmod o un
+                        # enlace de root la cambia y, comprobada otra vez la capacidad, vuelve a valer al momento)
                         maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
+                    # revisión de L1 (#3): las excepciones de kshield, al momento si cambió la base de paquetes o se
+                    # actualizó un runtime conocido (antes, hasta 30 s sin poder arrancar contenedores)
+                    shield = getattr(kc, "shield", None) if kc is not None else None
+                    if shield is not None and (sig != at.get("pkgdb_shield") or shield.stale()):
+                        at["pkgdb_shield"] = sig
+                        self._shield_refresh()
                     at["pkgdb"] = sig
                     admins_, nonadmins, changed = self.accounts.refresh()
                     if changed or not getattr(self, "_accounts_set", False):
                         maps.set_accounts(admins_, nonadmins, getattr(self.accounts, "last_slices", None))
                         self._accounts_set = True
+                self._lineage_tick()
                 if kc is not None:
                     if now - at["mounted"] >= 30.0:
                         at["mounted"] = now
-                        kc.set_mounted(kguard.mounted_devs())
+                        kc.set_mounted(kguard.mounted_devs(zfs_devices=self._zfs_now()))
                         kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
+                        self._valuable_sync(kc)
+                        self._shield_refresh()
+                        self._shield_verify(kc, now)
                     seq = kc.seq()
                     if seq != kc.last_seq:
                         kc.last_seq = seq
                         got = [kguard.act(ev) for ev in kc.drain()]
+                        self._learn_self_clones(kc, got)
+                    self._classify_root(kc)
+                    self._valuable_tick(kc)
                 mg = self.mg
                 if mg is not None and mg.bpf_loads:   # H11: una carga de BPF no espera a los 2 s del repaso
                     mseq = mg.seq()
@@ -2119,6 +2387,7 @@ class Keeper:
                 fds = self.mg.own_fds() + (list(self.sg.fds) if self.sg is not None else []) + \
                     (self.bt.own_fds() if self.bt is not None else []) + \
                     (self.kc.own_fds() if self.kc is not None else []) + \
+                    (list(self.lin.fds) if getattr(self, "lin", None) is not None else []) + \
                     (list(self.maps.fds) if getattr(self, "maps", None) is not None else [])
                 if self.extra_fds is not None:
                     try:
@@ -2170,11 +2439,15 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"]})
-        if self.mg is not None:
+        if self.mg is not None or self.kc is not None:
             try:
-                got = self.mg.attempts()
+                got = self.mg.attempts() if self.mg is not None else []
             except OSError:
                 got = []
+            try:   # revisión de L1 (#11): lo clavado del linaje, igual que los objetos BPF de Arx
+                got += self.kc.pin_attempts() if self.kc is not None else []
+            except (OSError, AttributeError):
+                pass
             for a in got:
                 who = a.get("session_uid") if a.get("session_uid") is not None else a.get("uid")
                 out.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
@@ -2358,8 +2631,13 @@ class Keeper:
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
         elif op == "kcover_state" and is_service(pid):   # 0.1.2: solo el guardián verificado (N4 y gatefix 2), no sus hijos
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
-                                  req.get("nonadmins"))
+                                  req.get("nonadmins"), req.get("zfs"), exempt=req.get("exempt"),
+                                  strict_services=req.get("strict_services"), suid_pairs=req.get("suid_pairs"))
             reply = {"ok": True}
+        elif op in ("hold_mark", "hold_family", "hold_clear") and is_service(pid):   # N4: el guardián, no sus hijos
+            reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
+        elif op == "lineage" and is_service(pid):   # 0.1.2 · lim-kernel (L1-9); N4: el guardián, no sus hijos
+            reply = self._lineage_reply()
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
@@ -2394,6 +2672,16 @@ class Keeper:
                      "kcover_modes": dict(self.kc.modes) if self.kc is not None else {},
                      "kcover_enforcing": sorted(getattr(self.kc, "enforcing", ()) or ()) if self.kc is not None
                      else [],
+                     "lineage": sorted(self.lin.loaded) if self.lin is not None else None, "lineage_why": self.lin_why,
+                     "lineage_partial": dict(self.lin.why) if self.lin is not None else {},
+                     "lineage_pinned": bool(getattr(self.lin, "pinned", False)),
+                     "inner_runtimes": [{k: v for k, v in r.items() if k != "key"}
+                                        for r in (getattr(getattr(self.kc, "shield", None), "inner", None) or [])][:16],
+                     "lineage_continued": bool(getattr(self.kc, "continued", False)) if self.kc is not None else False,
+                     "lineage_counters": self._lin_counters(),
+                     "kcover_missing": self.kc.missing() if self.kc is not None else {},
+                     "shield_verified": getattr(self, "shield_verified", None),
+                     "shield_sleepable": dict(getattr(self.kc, "sleepable", {}) or {}) if self.kc is not None else {},
                      "kcover_accounts": self._accounts_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         return reply
@@ -3035,6 +3323,9 @@ class Keeper:
         if self.kc is not None:
             kc, self.kc = self.kc, None
             kc.close()
+        if getattr(self, "lin", None) is not None:
+            lin, self.lin = self.lin, None
+            lin.close()
         if getattr(self, "maps", None) is not None:
             maps, self.maps = self.maps, None
             maps.close()
@@ -3069,6 +3360,18 @@ IDS_FILE = "arx-bpf-ids.json"
 
 PUBLISH_EVERY_S = 60.0
 _published: dict = {"ids": None, "at": 0.0}
+
+
+def _zfs_dev_ok(d) -> bool:
+    """Un disco de un pool de ZFS que manda el guardián: una ruta de /dev ya normalizada (sin «..», «//» ni nada que
+    salga de /dev) que hoy es un dispositivo de bloques."""
+    import stat as st
+    if not isinstance(d, str) or not d.startswith("/dev/") or len(d) >= 256 or "\0" in d or os.path.normpath(d) != d:
+        return False
+    try:
+        return st.S_ISBLK(os.stat(d).st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 def _publish_ids(ids, now: float | None = None) -> None:
@@ -3663,7 +3966,9 @@ def modules_cmd(cfg: dict, args) -> int:
         want = kguard.settings(cfg)["mode"]
         mode = want if want != "enforce" or enf else tr("enforce configured, observe in effect")
         print(tr("  kernel cover   {v}", v=tr("{m}: {hooks}", m=mode,
-                                              hooks=kguard.describe(kc, st.get("kcover_modes"), enf))
+                                              hooks=kguard.describe(kc, st.get("kcover_modes"), enf,
+                                                                    st.get("kcover_missing"),
+                                                                    st.get("shield_verified")))
                  if kc else tr("not active: {why}", why=st.get("kcover_why") or tr("the gate is not running"))))
         return 0
     if act == "lock":

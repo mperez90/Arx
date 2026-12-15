@@ -45,6 +45,7 @@ BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN = 5, 17
 BPF_MAP_TYPE_HASH = 1
 BPF_MAP_TYPE_ARRAY = 2
 BPF_PROG_TYPE_LSM = 29
+BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY = 26, 24
 BPF_LSM_MAC = 27
 BPF_ANY = 0
 BPF_PSEUDO_MAP_FD = 1
@@ -218,6 +219,8 @@ def assemble(parts: list) -> bytes:
     labels, pos = {}, 0
     for part in parts:
         if isinstance(part, str):
+            if part in labels:   # 0.1.2 · lim-kernel: una etiqueta repetida dejaba código inalcanzable sin decir dónde
+                raise ValueError(f"duplicate BPF label: {part}")
             labels[part] = pos
         else:
             pos += 1 if isinstance(part, tuple) else len(part) // 8
@@ -227,14 +230,17 @@ def assemble(parts: list) -> bytes:
             continue
         if isinstance(part, tuple):
             rel = labels[part[-1]] - pos - 1
+            # 0.1.2 · lim-kernel: jeq32/jne32 (BPF_JMP32, Linux 5.1+) comparan los 32 bits de abajo: un s_magic con el
+            # bit alto puesto (ramfs, hugetlbfs) en un imm de 32 bits se extendería con signo y no casaría nunca
             code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D,
-                    "jne_reg": 0x5D, "jgt_imm": 0x25}[part[0]]
+                    "jne_reg": 0x5D, "jgt_imm": 0x25, "jeq32_imm": 0x16, "jne32_imm": 0x56, "jset_imm": 0x45}[part[0]]
             if part[0] == "ja":
                 out += insn(code, 0, 0, rel)
             elif part[0].endswith("_reg"):
                 out += insn(code, part[1], part[2], rel)
-            else:
-                out += insn(code, part[1], 0, rel, part[2])
+            else:   # un imm de 32 bits sin signo (0x858458f6) va con su patrón de bits
+                imm = part[2] - (1 << 32) if 0x7FFFFFFF < part[2] <= 0xFFFFFFFF else part[2]
+                out += insn(code, part[1], 0, rel, imm)
             pos += 1
             continue
         out += part
@@ -341,6 +347,27 @@ def _sys(cmd: int, attr: bytes) -> int:
     return int(r)
 
 
+def next_id(cmd: int, start: int) -> int | None:
+    """BPF_*_GET_NEXT_ID: el id siguiente a `start` (lo escribe el núcleo en attr.next_id), o None si no hay más
+    (ENOENT). Otro error sube como BpfError."""
+    global _libc
+    nr = SYS_BPF.get(platform.machine())
+    if nr is None:
+        raise BpfError(0, f"bpf(2) number unknown for {platform.machine()}")
+    if _libc is None:
+        _libc = ctypes.CDLL(None, use_errno=True)
+        _libc.syscall.restype = ctypes.c_long
+    attr = _attr([(0, "I", start)])
+    buf = ctypes.create_string_buffer(attr, len(attr))
+    r = _libc.syscall(ctypes.c_long(nr), ctypes.c_int(cmd), buf, ctypes.c_uint(len(attr)))
+    if r < 0:
+        e = ctypes.get_errno()
+        if e == 2:
+            return None
+        raise BpfError(e, os.strerror(e))
+    return int.from_bytes(buf.raw[4:8], "little") or None
+
+
 def _attr(fields: list[tuple[int, str, int]], size: int = 128) -> bytes:
     """Un bpf_attr: (desplazamiento, formato struct, valor)."""
     b = bytearray(size)
@@ -407,14 +434,17 @@ def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) 
     return out
 
 
-def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs") -> tuple[int, str]:
-    """(fd, registro del verificador)."""
+def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
+              prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
+    """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
+    `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry)."""
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lic = ctypes.create_string_buffer(b"Dual BSD/GPL")
     log = ctypes.create_string_buffer(LOG_SIZE)
-    a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM), (4, "I", len(insns) // 8), (8, "Q", ctypes.addressof(ibuf)),
-                         (16, "Q", ctypes.addressof(lic)), (24, "I", 1), (28, "I", LOG_SIZE),
-                         (32, "Q", ctypes.addressof(log)), (68, "I", BPF_LSM_MAC), (108, "I", attach_btf_id)]))
+    a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM if prog_type is None else prog_type), (4, "I", len(insns) // 8),
+                         (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (24, "I", 1),
+                         (28, "I", LOG_SIZE), (32, "Q", ctypes.addressof(log)), (44, "I", flags),
+                         (68, "I", BPF_LSM_MAC if attach_type is None else attach_type), (108, "I", attach_btf_id)]))
     a[48:48 + 16] = name[:15].ljust(16, b"\0")
     try:
         fd = _sys(BPF_PROG_LOAD, bytes(a))
@@ -1089,13 +1119,6 @@ class SelfGuard:
 
 # ── el conjunto fijado de los secretos del gate (verificación de 0c8abc4, punto 2) ─────────────────────────────────
 PIN_ROOT = "/sys/fs/bpf"
-# En el gate, el mismo bpffs atado donde puede escribir (BindPaths en su unidad: ProtectKernelTunables deja /sys entero
-# de solo lectura). El guardián y la CLI lo ven en PIN_ROOT; un conjunto se nombra por su nombre, no por la ruta.
-GATE_PIN_ROOT = "/run/arx/bpffs"
-
-
-def pin_root() -> str:
-    return GATE_PIN_ROOT if os.path.ismount(GATE_PIN_ROOT) else PIN_ROOT
 PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 # nombre, tamaño de clave, de valor, máximo, nombre en el núcleo. Verificación de c0dbcc0 (alta, medido en 6.12): un
 # programa BPF escribe en un mapa a través de un descriptor de SOLO LECTURA (root lo pedía con OBJ_GET, con el gate
@@ -1105,6 +1128,12 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries")}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied")
+
+
+def pin_root() -> str:
+    """Donde se fijan los conjuntos. La unidad del gate deja /sys/fs/bpf de escritura con ReadOnlyPaths explícitos del
+    resto de /sys (revisión de L1; con ProtectKernelTunables no se podía, medido en systemd 252 y 257)."""
+    return PIN_ROOT
 
 
 def secret_sets(root: str | None = None) -> list[str]:

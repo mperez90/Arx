@@ -50,6 +50,16 @@ HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_c
          "setgid": "bpf_lsm_task_fix_setgid", "setgroups": "bpf_lsm_task_fix_setgroups"}
 KIND = {"setuid": 1, "ptrace": 2, "blk": 3, "agent": 4, "userns": 5, "setgid": 6, "setgroups": 7, "blkpg": 8}
 KIND_NAME = {v: k for k, v in KIND.items()}
+# 0.1.2 · lim-kernel (L1-1 a L1-4): los programas de kshield (memoria anónima, set-uid inyectado, credenciales
+# falsificadas, lockdown propio, swap) usan esta misma maquinaria: su clase, su registro y su política. Su tipo de
+# registro lo decide cada filtro (mmapx y memopen tienen varias reglas) y su decisión por clase también (pila P).
+from arx.modules import kshield as _ks  # noqa: E402
+HOOKS.update(_ks.HOOKS)
+KIND.update({h: _ks.HOOK_KIND[h] for h in _ks.HOOKS})
+KIND_NAME.update({v: k for k, v in _ks.KIND.items()})
+SHIELD_HOOKS = tuple(_ks.HOOKS)
+SUB_HOOK = {"memexec": "memexec", "memmap": "mmapx", "suidmap": "mmapx", "swapread": "memopen", "selfmem": "memopen",
+            "credforge": "memopen", "memdev": "memdev"}   # el tipo de registro → el programa que lo apunta
 # Qué se niega en cada gancho (con la política en «enforce» y sabiendo quién administra): sesiones de quien no
 # administra siempre; servicios (sin loginuid) solo en setuid (un servicio no tiene por qué pasar a root con setuid)
 # Tercera ronda (punto 13): setgid/setgroups solo a sesiones COMPROBADAS que no administran (y solo hacia un grupo
@@ -58,12 +68,16 @@ DENY_SERVICES = {"setuid": True, "ptrace": False, "blk": False, "agent": False, 
                  "setgroups": False, "blkpg": False}
 DENY_SESSIONS = {"setuid": True, "ptrace": True, "blk": True, "agent": True, "userns": False, "setgid": True,
                  "setgroups": True, "blkpg": True}
-F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0, "setgid": 2, "setgroups": 2, "blkpg": 8}
+F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0, "setgid": 2, "setgroups": 2, "blkpg": 8,
+             **_ks.F_ENFORCE}
+DENY_SERVICES.update({h: True for h in SHIELD_HOOKS})   # la decisión fina la da el filtro (P)
+DENY_SESSIONS.update({h: True for h in SHIELD_HOOKS})
 PTRACE_MODE_ATTACH = 0x02
 FMODE_WRITE = 0x2
 S_IFMT, S_IFBLK = 0o170000, 0o060000
 HELPER_CURRENT_TASK_BTF = 158
 HELPER_PROBE_READ_KERNEL = 113
+HELPER_PROBE_READ_KERNEL_STR = 115
 UNSET = 0xFFFFFFFF
 MAX_LOG = 2048
 MAX_USERNS = 1024   # S17: los espacios de nombres de usuario, en su propio mapa y por cuenta
@@ -118,8 +132,11 @@ def settings(cfg: dict | None) -> dict:
     mode = str(k.get("guard", "enforce")).lower()
     mode = mode if mode in ("enforce", "observe", "off") else "enforce"
     strict = k.get("strict") is True
+    # 0.1.2 · lim-kernel: con «enforce», también lo inequívoco de kshield (ejecutar desde memoria, código escribible en
+    # un set-uid, una credencial falsificada, /proc/kcore, swap y BPF que lee el núcleo según la clase)
     return {"mode": mode, "strict": strict,
-            "enforce_hooks": CREDENTIAL_HOOKS + (STRICT_HOOKS if strict else ()) if mode == "enforce" else ()}
+            "enforce_hooks": CREDENTIAL_HOOKS + SHIELD_HOOKS + (STRICT_HOOKS if strict else ()) if mode == "enforce"
+            else ()}
 
 
 # ── BTF ──────────────────────────────────────────────────────────────────────
@@ -158,11 +175,14 @@ def offsets(btf: b.BTF) -> dict:
             "agent": (("other",), ("unix_path", "path_dentry", "d_inode", "i_ino", "d_name", "d_parent",
                                    "qstr_name", "sk_peer_cred", "cred_euid")),
             "userns": ((), ())}
+    out.update(_ks.offsets(btf))
+    out["func_ids"] = {f: btf.find(btf.KIND_FUNC, f) for f in _ks.TRACK_FUNCS + ("commit_creds",)}
+    need.update({h: (_ks.ARGS[h], _ks.needs(h)) for h in SHIELD_HOOKS})
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
         params = kbrake.func_params(btf, func) or []
         names, fields = need[hook]
-        if tid is None or not all(n in params for n in names) or any(out[f] is None for f in fields):
+        if tid is None or not all(n in params for n in names) or any(out.get(f) is None for f in fields):
             continue
         out["hooks"][hook] = tid
         out["arg"][hook] = {n: params.index(n) for n in names}
@@ -179,13 +199,21 @@ AG_TMP, AG_NAME, AG_PARENT = -144, -168, -176      # punteros y nombres del agen
 FK = -192                                          # la clave (inodo, dispositivo) del ejecutable (bloque 7)
 GB, MN, MO = -320, -328, -336                      # grupos leídos (32 × 4 bytes) y las máscaras nueva y vieja
 GROUPS_MAX = 32
-FCAP_FIELDS = ("mm", "exe_file", "f_inode", "i_ino", "i_sb", "s_dev")
+FCAP_FIELDS = ("mm", "exe_file", "f_inode", "i_ino", "i_sb", "s_dev", "ctime_sec", "ctime_nsec")
 DEC_ALLOW, DEC_DENY, DEC_FCAP = 0, 1, 2
+# 0.1.2 · lim-kernel (Rocky 9): «parado por el núcleo». Sin el gancho task_fix_setgroups (Linux < 5.17: el 5.14 de
+# RHEL 9, el 5.15 de Ubuntu 22.04), setgroups() se mira en un fentry de commit_creds: lo que va a aplicar está ya en
+# la cred nueva (memoria del núcleo, sin carrera con la lista del usuario), pero un fentry no puede negar. En vez de
+# negar, el propio núcleo le manda SIGSTOP: se detiene al volver de la llamada, antes de ejecutar una sola instrucción
+# con el grupo nuevo, y el gate lo retiene (reversible con arx undo)
+DEC_KSTOP = 3
+HELPER_SEND_SIGNAL = 109
+SIGSTOP = 19
 # lo que escribe el filtro de cada gancho (el resto se pone a cero DESPUÉS del filtro: en cada file_open del sistema que
 # no interesa no se paga; revisión de operación O13)
 WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A, O_B),
           "ptrace": (O_A, O_COMM2, O_COMM2 + 8), "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A, O_B),
-          "blkpg": (O_A, O_B)}
+          "blkpg": (O_A, O_B), **{h: (O_A, O_B, O_COMM2, O_COMM2 + 8) for h in SHIELD_HOOKS}}
 # Los sockets de un agente de SSH, por su nombre y el de su directorio (lo reconoce el núcleo al conectar):
 #   ssh-*/agent.<pid>   (ssh-agent y el reenvío de sshd)   ·  S.gpg-agent.ssh  ·  ssh-agent.socket (systemd)
 #   agent/s.*           (OpenSSH ≥ 10.1, ~/.ssh/agent)     ·  keyring/ssh y gcr/ssh (GNOME)
@@ -297,7 +325,9 @@ def _agent_names() -> list:
 def _filter(hook: str, off: dict, fds: dict) -> list:
     """Lo propio de cada gancho: decide si interesa (si no, a «allow») y deja `a`, `b` y comm2 en la pila.
     r6 = ctx al entrar."""
-    arg = off["arg"][hook]
+    if hook in _ks.FILTERS:
+        return _ks.FILTERS[hook](off, fds, sleepable=bool(fds.get("_sleepable")))
+    arg = off["arg"].get(hook) or {"new": 0, "old": 1}
     if hook in ("setuid", "setgid", "setgroups"):
         # Revisión de seguridad 0.1.2 (S1): candidato si NINGUNO de los cuatro uid de antes (real, efectivo, guardado,
         # de ficheros) era 0 (si no, vuelve a un 0 que ya tenía); en setuid, además, si alguno de los cuatro nuevos lo
@@ -307,7 +337,12 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
         # shadow, sudo, wheel, adm, admin) que no tenía: mpm-itk con sus vhosts o el krb5_child de SSSD
         # (setgroups(0, NULL)) dejan de caer.
         uids = ("cred_uid", "cred_euid", "cred_suid", "cred_fsuid")
-        out = [b.ldx_dw(7, 6, 8 * arg["new"]), b.ldx_dw(8, 6, 8 * arg["old"])]
+        if fds.get("_fentry"):   # commit_creds(new): la vieja es la de la tarea actual
+            out = [b.ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "allow"),
+                   b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "allow"),
+                   b.ldx_dw(8, 0, off["task_cred"]), ("jeq_imm", 8, 0, "allow")]
+        else:
+            out = [b.ldx_dw(7, 6, 8 * arg["new"]), b.ldx_dw(8, 6, 8 * arg["old"])]
         for f in uids:
             out += [b.ldx_w(2, 8, off[f]), ("jeq_imm", 2, 0, "allow")]
         out += [b.ldx_w(2, 8, off["cred_uid"]), b.stx_dw(10, 2, V + O_A)]   # a = el uid de antes
@@ -353,9 +388,15 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             ("jeq_imm", 0, 1, "allow"),                                     # systemd
             # tercera ronda (S19): por el nombre del PROCESO (group_leader->comm), no del hilo: engancharse al hilo
             # «gdbus» de polkitd o usar /proc/<pid>/task/<tid>/mem ya no pasa
+            # 0.1.2 · lim-kernel (Rocky 9): el nombre como cadena, en un hueco puesto a cero. En núcleos cuyo
+            # __set_task_comm copia con strlcpy sin rellenar (el 5.14 de RHEL 9, medido: tras «sshd» y su NUL quedan
+            # restos del nombre de antes del exec), leer los 16 bytes metía basura detrás del NUL y la clave de
+            # `victims` nunca casaba: la memoria de sshd, sudo o los agentes quedaba sin vigilar ni negar.
+            # bpf_probe_read_kernel_str (5.5+) para en el NUL y deja el resto a cero
             b.ldx_dw(3, 7, off["group_leader"]), ("jeq_imm", 3, 0, "allow"), b.add_imm(3, off["comm"]),
-            b.mov_reg(1, 10), b.add_imm(1, V + O_COMM2), b.mov_imm(2, 16), b.call(HELPER_PROBE_READ_KERNEL),
-            ("jne_imm", 0, 0, "allow"),
+            b.st_dw(10, V + O_COMM2, 0), b.st_dw(10, V + O_COMM2 + 8, 0),
+            b.mov_reg(1, 10), b.add_imm(1, V + O_COMM2), b.mov_imm(2, 16), b.call(HELPER_PROBE_READ_KERNEL_STR),
+            ("jgt_imm", 0, 16, "allow"),                                    # un error (negativo: enorme sin signo)
             b.ld_map_fd(1, fds["victims"]), b.mov_reg(2, 10), b.add_imm(2, V + O_COMM2),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
         ]
@@ -388,9 +429,14 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
         # struct sock* y path vive después de él (en unix_sock): fuera del tipo, por eso con bpf_probe_read_kernel.
         return [
             b.ldx_dw(7, 6, 8 * arg["other"]), ("jeq_imm", 7, 0, "allow"),
-            b.add_imm(7, off["unix_path"] + off["path_dentry"]),
-            *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
-            b.ldx_dw(8, 10, AG_TMP), ("jeq_imm", 8, 0, "allow"),                  # r8 = la dentry del socket
+            b.mov_imm(8, 0), b.add_imm(7, off["unix_path"] + off["path_dentry"]),
+            *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "ag_map"),
+            b.ldx_dw(8, 10, AG_TMP),                                              # r8 = la dentry del socket
+            "ag_map",
+            # 0.1.2 · lim-kernel (L1-5): antes que el nombre, ¿lo escucha un agente verificado? (kshield marca el
+            # socket en listen()/accept() por el inodo del ejecutable: `ssh-agent -a /cualquier/ruta` también)
+            b.ldx_dw(7, 6, 8 * arg["other"]), *_ks.agent_check(fds, 7, "is_agent"),
+            ("jeq_imm", 8, 0, "allow"),
             b.mov_reg(7, 8), b.add_imm(7, off["d_name"] + off["qstr_name"]),
             *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
             b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"),
@@ -408,11 +454,12 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             b.ldx_dw(7, 6, 8 * arg["other"]), ("jeq_imm", 7, 0, "allow"),
             b.ldx_dw(2, 7, off["sk_peer_cred"]), ("jeq_imm", 2, 0, "allow"),
             b.ldx_w(3, 2, off["cred_euid"]), b.stx_dw(10, 3, V + O_A),          # a = el dueño del agente
-            b.st_dw(10, V + O_B, 0),
+            b.st_dw(10, V + O_B, 0), ("jeq_imm", 8, 0, "ag_done"),
             b.mov_reg(7, 8), b.add_imm(7, off["d_inode"]),
             *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
             b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"), b.add_imm(7, off["i_ino"]),
             *_probe(V + O_B, 8, 7),                                               # b = el inodo (para el aviso)
+            "ag_done",
         ]
     if hook == "userns":
         return [b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_A),
@@ -488,6 +535,12 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
                 b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow"),
                 "ag_session"]
     out += classify(fds, V + O_LU) if lu is not None else [b.mov_imm(9, CLS_UNKNOWN)]
+    if hook in _ks.FILTERS:
+        # verificación de 5e578fe: una excepción de kshield vale para un servicio o un administrador (sin registro),
+        # nunca para quien no administra (para él sigue la política); sin clase (< 5.11), como antes
+        out += [b.ldx_dw(1, 10, _ks.P), b.and_imm(1, _ks.PX_EXEMPT), ("jeq_imm", 1, 0, "px_no"),
+                *([("jne_imm", 9, CLS_NONADMIN, "allow")] if lu is not None else [("ja", "allow")]),
+                "px_no"]
     # revisión 0.1.2, S17: userns_create lo apunta todo (2100 unshare en 484 ms barrían el registro LRU antes de leerlo y
     # se llevaban lo apuntado de los demás ganchos): va a su propio mapa, por cuenta (uid) y no por proceso
     log = fds["userns"] if hook == "userns" and "userns" in fds else fds["log"]
@@ -495,7 +548,9 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         [b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32)]
     out += [
         *who, b.mov_reg(8, 0),
-        b.mov_imm(1, kind), _lsh(1, 32), _or_reg(1, 8), b.stx_dw(10, 1, KEY),
+        # 0.1.2 · lim-kernel: el tipo de registro de kshield lo deja su filtro en la pila (DK)
+        b.ldx_dw(1, 10, _ks.DK) if hook in _ks.FILTERS else b.mov_imm(1, kind),
+        _lsh(1, 32), _or_reg(1, 8), b.stx_dw(10, 1, KEY),
         b.call(b.HELPER_KTIME), b.stx_dw(10, 0, V + O_KT),
         b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_UG),
         b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, V + O_CG),
@@ -504,7 +559,11 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
     ]
     if hook in CREDENTIAL_HOOKS and lu is not None:
         out += _fcap_exempt(off, fds)
-    if bit and lu is not None and (DENY_SESSIONS[hook] or DENY_SERVICES[hook]):
+    if hook in _ks.FILTERS:
+        # 0.1.2 · lim-kernel: la política por clase la calculó el filtro (P: bit 1 << clase, ya con la de `state`
+        # aplicada): negar = (P >> clase) & 1
+        out += ([b.ldx_dw(7, 10, _ks.P), b.insn(0x7F, 7, 9), b.and_imm(7, 1)] if lu is not None else [])
+    elif bit and lu is not None and (DENY_SESSIONS[hook] or DENY_SERVICES[hook]):
         out += [
             b.st_w(10, SCRATCH, 0),
             b.ld_map_fd(1, fds["state"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH),
@@ -517,7 +576,10 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
             out += [("jne_imm", 9, CLS_SERVICE, "record"), b.mov_imm(7, 1)]
     out += [
         "record",
-        b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7), b.stx_dw(10, 1, V + O_DEC),   # decisión | clase << 8
+        *([("jne_imm", 7, DEC_DENY, "rec_dec"), b.mov_imm(1, DEC_KSTOP), ("ja", "rec_set"), "rec_dec",
+           b.mov_reg(1, 7), "rec_set", b.mov_reg(2, 9), _lsh(2, 8), _or_reg(1, 2), b.stx_dw(10, 1, V + O_DEC)]
+          if fds.get("_fentry") else
+          [b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7), b.stx_dw(10, 1, V + O_DEC)]),   # decisión | clase << 8
         b.ld_map_fd(1, log), b.mov_reg(2, 10), b.add_imm(2, KEY), b.call(b.HELPER_MAP_LOOKUP),
         b.mov_imm(1, 1),
         ("jeq_imm", 0, 0, "fresh"),
@@ -532,9 +594,12 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
         "done",
         ("jne_imm", 7, DEC_DENY, "allow"),                                  # solo 1 niega (2: fcap aprendida)
-        b.mov_imm(0, -b.EPERM),
+        *([b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), b.mov_imm(0, 0)] if fds.get("_fentry") else
+          [b.mov_imm(0, -b.EPERM)]),
         b.exit_(),
         "allow",
+        # 0.1.2 · lim-kernel (L1-3): lo que se deja pasar en setuid es la nueva identidad legítima del hilo (credforge)
+        *(_ks.setuid_track(off, fds) if hook == "setuid" else []),
         b.mov_imm(0, 0),
         b.exit_(),
     ]
@@ -547,18 +612,17 @@ def _fcap_exempt(off: dict, fds: dict) -> list:
     apunta como DEC_FCAP y lo juzga privwatch (que ya lo da por justificado). Se reconoce por el inodo y el dispositivo
     de su ejecutable (current->mm->exe_file->f_inode), que el gate pone en el mapa `fcaps` tras comprobar él mismo la
     capacidad en el fichero; reescribirlo le quita la capacidad, y otro fichero es otro inodo. Sin los campos o sin el
-    mapa, nada (se niega como hasta ahora)."""
+    mapa, nada (se niega como hasta ahora).
+
+    0.1.2 · lim-kernel (L1-7): la clave es la de kshield.exe_key, (inodo, s_dev, ctime): en btrfs los subvolúmenes
+    comparten s_dev y cada uno numera sus inodos desde 256, así que otro fichero con el mismo número en otro subvolumen
+    heredaba la exención; el ctime (nanosegundos del último cambio de metadatos: el propio setcap lo pone) los separa, y
+    cualquier retoque de root (chmod, un enlace, otro setcap) la invalida hasta que el gate la vuelva a comprobar."""
     if "fcaps" not in fds or any(off.get(f) is None for f in FCAP_FIELDS):
         return []
     return [
-        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "nofcap"),
-        b.ldx_dw(1, 0, off["mm"]), ("jeq_imm", 1, 0, "nofcap"),
-        b.ldx_dw(1, 1, off["exe_file"]), ("jeq_imm", 1, 0, "nofcap"),
-        b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, "nofcap"),
-        b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, FK),
-        b.ldx_dw(1, 1, off["i_sb"]), ("jeq_imm", 1, 0, "nofcap"),
-        b.ldx_w(2, 1, off["s_dev"]), b.stx_dw(10, 2, FK + 8),
-        b.ld_map_fd(1, fds["fcaps"]), b.mov_reg(2, 10), b.add_imm(2, FK), b.call(b.HELPER_MAP_LOOKUP),
+        *_ks.exe_key(off, _ks.EK, "nofcap"),
+        b.ld_map_fd(1, fds["fcaps"]), b.mov_reg(2, 10), b.add_imm(2, _ks.EK), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "nofcap"),
         b.mov_imm(7, DEC_FCAP), ("ja", "record"),
         "nofcap",
@@ -586,6 +650,7 @@ def decode(key: bytes, value: bytes) -> dict:
             "uid": int(ug & 0xFFFFFFFF), "gid": int(ug >> 32), "loginuid": None if lu in (UNSET, 0xFFFFFFFFFFFFFFFF)
             else int(lu), "cg2": int(cg), "a": int(a), "b": int(bb), "denied": (dec & 0xFF) == DEC_DENY,
             **({"fcap": True} if (dec & 0xFF) == DEC_FCAP else {}),
+            **({"kstopped": True} if (dec & 0xFF) == DEC_KSTOP else {}),
             "class": CLASS_NAME.get((dec >> 8) & 0xFF, "unknown"), "birth_ns": int(birth),
             "comm": value[O_COMM:O_COMM + 16].split(b"\0", 1)[0].decode("utf-8", "replace"),
             "comm2": value[O_COMM2:O_COMM2 + 16].split(b"\0", 1)[0].decode("utf-8", "replace")}
@@ -652,7 +717,7 @@ def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
     return dev
 
 
-def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[tuple[int, int]]:
+def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
     """Las claves del mapa `fcaps`, comprobadas aquí (en el gate) y no creídas: ruta absoluta, fichero regular de root
     que ni el grupo ni otros pueden escribir, y con cap_setuid o cap_setgid en su atributo ahora mismo."""
     getxattr = getxattr or getattr(os, "getxattr", None)
@@ -670,9 +735,9 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[tuple[i
                 continue
         except OSError:
             continue
-        dev = sb_dev(os.path.realpath(p), mountinfo)
-        if dev is not None:
-            out.add((st.st_ino, dev))
+        key = _ks.exe_key_of(p, mountinfo)   # L1-7: (inodo, s_dev, ctime), la misma que calcula el núcleo
+        if key is not None:
+            out.add(key)
     return out
 
 
@@ -690,7 +755,7 @@ class SessionMaps:
             self.admins_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_admins")
             self.sessions_fd = self._map(8, 4, 1024, b"arx_kc_sess")
             self.slices_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_slices")
-            self.fcaps_fd = self._map(16, 4, FCAPS_MAX, b"arx_kc_fcaps")
+            self.fcaps_fd = self._map(24, 4, FCAPS_MAX, b"arx_kc_fcaps")   # L1-7: kshield.exe_key
         except BaseException:
             self.close()
             raise
@@ -711,12 +776,13 @@ class SessionMaps:
                 "sessions": self.sessions_fd, "fcaps": self.fcaps_fd, "slices": self.slices_fd}
 
     def set_fcaps(self, keys) -> None:
-        """(inodo, dispositivo del núcleo) de los programas con capacidades de fichero aprendidas (bloque 7)."""
-        want = {(int(i), int(d)) for i, d in list(keys)[:FCAPS_MAX]}
+        """Las claves (kshield.exe_key: inodo, s_dev y ctime) de los programas con capacidades de fichero aprendidas
+        (bloque 7, L1-7)."""
+        want = {bytes(k) for k in list(keys)[:FCAPS_MAX] if isinstance(k, (bytes, bytearray)) and len(k) == 24}
         for k in self.fcaps - want:
-            b.map_delete(self.fcaps_fd, struct.pack("<QQ", *k))
+            b.map_delete(self.fcaps_fd, k)
         for k in want - self.fcaps:
-            b.map_update(self.fcaps_fd, struct.pack("<QQ", *k), struct.pack("<I", 1))
+            b.map_update(self.fcaps_fd, k, struct.pack("<I", 1))
         self.fcaps = want
 
     def set_slices(self, slices: dict[int, int]) -> None:
@@ -979,10 +1045,13 @@ class KernelCover:
     """Los programas y sus mapas. Construirlo puede lanzar BpfError (sin LSM bpf, sin BTF). Lo que un núcleo no tiene
     (userns_create antes de 6.1) se queda fuera, y `loaded`/`why`/`modes` lo dicen."""
 
-    def __init__(self, btf_path: str = b.BTF_PATH, hooks=None, maps: SessionMaps | None = None):
+    def __init__(self, btf_path: str = b.BTF_PATH, hooks=None, maps: SessionMaps | None = None, lineage=None):
         with open(btf_path, "rb") as f:
             self.off = offsets(b.BTF(f.read()))
         self.fds: list[int] = []
+        self.shield = None                       # 0.1.2 · lim-kernel: los mapas propios de kshield
+        self.lineage = lineage                   # y los del linaje (credexp, compartidos con sus tracepoints)
+        self.extra_flags = 0                     # F_STRICT_SVC / F_DEVMEM_SVC (set_shield_flags)
         self.loaded: dict[str, bool] = {}
         self.why: dict[str, str] = {}
         self.modes: dict[str, str] = {}          # gancho → «full» o «nolu» (sin loginuid: solo apunta)
@@ -1004,11 +1073,40 @@ class KernelCover:
             fds = {"state": self.state_fd, "seq": self.seq_fd, "victims": self.victims_fd,
                    "mounted": self.mounted_fd, "log": self.log_fd, "userns": self.userns_fd,
                    "sgids": self.sgids_fd, **self.maps.fds_dict()}
+            want_shield = [h for h in SHIELD_HOOKS if hooks is None or h in hooks]
+            if want_shield and self.task_btf:
+                try:
+                    self.shield = _ks.ShieldMaps()
+                    self.fds += self.shield.fds
+                    fds.update(self.shield.fds_dict())
+                except b.BpfError as e:
+                    self.shield = None
+                    for h in want_shield:
+                        self.why[h] = str(e)[:200]
+            if lineage is not None:
+                fds.update({k: v for k, v in lineage.fds_dict().items() if k in ("credexp", "shield_state")})
+            self._prepare_pins()
+            self._load_commit_tracker(fds)   # antes que setuid: con él, setuid deja la identidad pendiente (#15)
+            self.fds_all = fds
             for hook in HOOKS:
                 if hooks is not None and hook not in hooks:
                     continue
                 if hook not in self.off["hooks"]:
+                    if hook == "setgroups" and self._load_setgroups_fentry(fds):
+                        continue
+                    self.absent = {*getattr(self, "absent", set()), hook}   # el núcleo no lo trae (#7)
                     self.why[hook] = tr("this kernel has no {h} hook", h=HOOKS[hook].removeprefix("bpf_lsm_"))
+                    continue
+                if hook in SHIELD_HOOKS:
+                    # 0.1.2 · lim-kernel: necesitan la tarea actual con BTF (5.11+) y sus mapas; las de credforge,
+                    # además, el linaje (sus tracepoints llevan la identidad legítima de cada hilo)
+                    why = (tr("loaded without the login session on this kernel") if not self.task_btf else
+                           tr("its maps could not be created") if self.shield is None else
+                           tr("needs the lineage tracepoints") if hook == "credexec" and lineage is None else None)
+                    if why:
+                        self.why[hook] = why
+                        continue
+                    self._load_shield(hook, fds)
                     continue
                 try:
                     try:
@@ -1038,11 +1136,12 @@ class KernelCover:
                         self.modes[hook] = "nolu"
                         self.why[hook] = tr("loaded without the login session (only records): {e}",
                                             e=str(first_err)[:160])
-                    self.fds.append(fd)
-                    self.fds.append(b.attach(fd))
+                    self._link(hook, fd)
                     self.loaded[hook] = True
                 except b.BpfError as e:
                     self.why[hook] = str(e)[:300]
+            self._load_trackers(fds)
+            self._arm_credforge()
             if not self.loaded:
                 raise b.BpfError(0, tr("no kernel-cover program could load: {why}",
                                        why="; ".join(f"{k}: {v[:80]}" for k, v in self.why.items()) or "?"))
@@ -1061,6 +1160,280 @@ class KernelCover:
         self.fds.append(fd)
         return fd
 
+    SETGROUPS_FENTRY_NEEDS = ("task_cred", "cred_uid", "cred_euid", "cred_suid", "cred_fsuid", "cred_gid",
+                              "cred_egid", "cred_sgid", "cred_fsgid", "cred_user_ns", "ns_level", "cred_group_info",
+                              "gi_ngroups", "gi_gid")
+
+    def _load_setgroups_fentry(self, fds: dict) -> bool:
+        """0.1.2 · lim-kernel (Rocky 9): sin el gancho LSM task_fix_setgroups (Linux < 5.17), setgroups() a un grupo
+        sensible no se veía en el núcleo (el conector de procesos tampoco: PROC_EVENT_GID solo sale si cambia un gid, no
+        los suplementarios). Se carga el mismo juicio en un fentry de commit_creds (la cred nueva, ya en memoria del
+        núcleo) y, en lugar de negar, el núcleo para el proceso antes de que ejecute nada con el grupo (DEC_KSTOP)."""
+        tid = (self.off.get("func_ids") or {}).get("commit_creds")
+        if not self.task_btf or tid is None or any(self.off.get(f) is None for f in self.SETGROUPS_FENTRY_NEEDS):
+            return False
+        try:
+            fd, _log = b.prog_load(program("setgroups", self.off, {**fds, "_fentry": True}, True), tid,
+                                   b"arx_kc_sgroups_f", 0, b.BPF_PROG_TYPE_TRACING, b.BPF_TRACE_FENTRY)
+            self._link("setgroups", fd)
+        except b.BpfError as e:
+            self.why["setgroups"] = tr("this kernel has no {h} hook", h="task_fix_setgroups") + \
+                f"; fentry commit_creds: {str(e)[:200]}"
+            return False
+        self.loaded["setgroups"] = True
+        self.modes["setgroups"] = "full"
+        self.fentry = {*getattr(self, "fentry", set()), "setgroups"}
+        self.why["setgroups"] = tr("without the task_fix_setgroups hook on this kernel: watched at commit_creds, it "
+                                   "stops the process before it uses the group instead of refusing it")
+        return True
+
+    def _link(self, name: str, prog_fd: int) -> int:
+        """Engancha el programa y apunta el par (programa, enlace) y la huella del programa (prog_tag del núcleo) para
+        verify() (revisión de L1, punto 5a)."""
+        self.fds.append(prog_fd)
+        link = b.attach(prog_fd)   # si falla, el programa queda en fds y se cierra con el resto
+        self.fds.append(link)
+        info = _fdinfo(prog_fd)
+        self.links = [*getattr(self, "links", []), (name, prog_fd, link, info.get("prog_tag"), info.get("prog_id"))]
+        return link
+
+    def verify(self) -> dict:
+        """Revisión de L1 (punto 5a): cada enlace esperado sigue vivo, con SU programa (el prog_id del enlace es el del
+        programa que se cargó) y la huella del programa (prog_tag, un resumen de sus instrucciones) es la de la carga.
+        {ok, total, bad: [nombre…]}."""
+        bad = []
+        links = list(getattr(self, "links", []))
+        alive = kernel_link_ids()   # verificación de 5e578fe: los enlaces que el núcleo dice que existen
+        for name, prog_fd, link_fd, tag, pid_ in links:
+            pi, li = _fdinfo(prog_fd), _fdinfo(link_fd)
+            if not pi or not li or pi.get("prog_tag") != tag or pi.get("prog_id") != pid_ or \
+                    (li.get("prog_id") is not None and li.get("prog_id") != pid_) or \
+                    (alive is not None and isinstance(li.get("link_id"), int) and li["link_id"] not in alive):
+                bad.append(name)
+        return {"ok": len(links) - len(bad), "total": len(links), "bad": bad}
+
+    def missing(self) -> dict[str, str]:
+        """Lo que este núcleo tiene pero no cargó, con su porqué (revisión de L1, #7). Lo que el núcleo no trae
+        (userns_create antes de 6.1) no cuenta como degradado."""
+        absent = getattr(self, "absent", set())
+        return {h: why for h, why in (self.why or {}).items() if h not in self.loaded and h not in absent}
+
+    def _load_shield(self, hook: str, fds: dict) -> None:
+        """Un programa de kshield: dormible primero donde sirve (bpf_ima_file_hash, 5.18+), y si el núcleo no lo admite
+        (sin programas dormibles, sin el ayudante, o un mapa LRU que un dormible no puede usar), sin dormir. «sleepable»
+        en `modes` dice cuál quedó."""
+        tries = ([(True, _ks.BPF_F_SLEEPABLE)] if hook in _ks.SLEEPABLE else []) + [(False, 0)]
+        last = None
+        for sleepable, flags in tries:
+            try:
+                fd, _log = b.prog_load(program(hook, self.off, {**fds, "_sleepable": sleepable}, True),
+                                       self.off["hooks"][hook], f"arx_kc_{hook}"[:15].encode(), flags)
+            except b.BpfError as e:
+                last = e
+                continue
+            try:
+                self._link(hook, fd)
+            except b.BpfError as e:
+                # enganchar también puede fallar (un núcleo sin trampolines BPF para este gancho: ENOTSUPP en arm64
+                # antes de 6.4): se dice y no tumba al resto (Debian 12 arm64, medido)
+                last = e
+                continue
+            self.loaded[hook] = True
+            self.modes[hook] = "full"
+            if hook in _ks.SLEEPABLE:
+                self.sleepable = {**getattr(self, "sleepable", {}), hook: sleepable}
+                if not sleepable and len(tries) > 1:
+                    self.why[hook] = tr("loaded without the content check of runtimes (this kernel cannot hash a "
+                                        "file from BPF): runc is recognised by its program")
+            return
+        self.why[hook] = str(last)[:300] if last else "?"
+
+    def _load_trackers(self, fds: dict) -> None:
+        """Los programas de kshield que solo llevan cuentas: el exec (credforge), el setuid si el de kguard no cargó, y
+        las marcas de los sockets de agentes. Lo que no carga solo se dice."""
+        sh, lin = self.shield, self.lineage
+        tracks = []
+        # revisión de L1 (#11): con el linaje clavado, los rastreadores se clavan también (siguen apuntando mientras
+        # el gate se reinicia); el de setuid va suelto aunque el programa setuid de kguard ya lo haga, porque ese no se
+        # clava (niega, y solo debe negar con el gate vivo)
+        pin = self.pin
+        if lin is not None and "credexec" in self.loaded:
+            tracks.append(("trk_exec", "bpf_lsm_bprm_committing_creds", lambda: _ks.track_exec_program(self.off, fds)))
+            if "setuid" not in self.loaded or pin:
+                tracks.append(("trk_setuid", "bpf_lsm_task_fix_setuid",
+                               lambda: _ks.track_setuid_program(self.off, fds)))
+        if sh is not None and "agent" in self.loaded and self.off.get("sock_sk") is not None:
+            tracks += [("agent_listen", "bpf_lsm_socket_listen", lambda: _ks.agent_mark_program(self.off, fds)),
+                       ("agent_accept", "bpf_lsm_socket_accept", lambda: _ks.agent_mark_program(self.off, fds)),
+                       ("agent_free", "bpf_lsm_sk_free_security", lambda: _ks.agent_free_program(fds))]
+        for name, func, build in tracks:
+            tid = (self.off.get("func_ids") or {}).get(func)
+            if tid is None:
+                self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
+                self.absent = {*getattr(self, "absent", set()), name}
+                continue
+            try:
+                fd, _log = b.prog_load(build(), tid, f"arx_ks_{name}"[:15].encode())
+                link = self._link(name, fd)
+                self.loaded[name] = True
+                if pin and name in _ks.TRACKER_LINKS and lin.store.pin(link, name):
+                    self.pinned_trk.add(name)
+            except b.BpfError as e:
+                self.why[name] = str(e)[:300]
+        if pin:
+            self._load_pin_guard()
+
+    def _prepare_pins(self) -> None:
+        lin = self.lineage
+        self.pin = lin is not None and getattr(lin, "pinned", False)
+        self.pinned_trk: set[str] = set()
+        self.prev_trk = {n for n in _ks.TRACKER_LINKS if self.pin and lin.store.exists(n)}
+
+    def _load_commit_tracker(self, fds: dict) -> None:
+        """Revisión de L1 (#15): el fentry de commit_creds que confirma la identidad de un setuid cuando su cred se
+        aplica de verdad. Sin él (sin trampolines BPF en este núcleo), el setuid la apunta en el gancho, como antes."""
+        lin = self.lineage
+        tid = (self.off.get("func_ids") or {}).get("commit_creds")
+        if lin is None or "pending" not in lin.fds_dict() or tid is None:
+            return
+        try:
+            fd, _log = b.prog_load(_ks.track_commit_program({"credexp": lin.credexp_fd, "pending": lin.pending_fd}),
+                                   tid, b"arx_ks_trkcomm", 0, b.BPF_PROG_TYPE_TRACING, b.BPF_TRACE_FENTRY)
+            link = self._link("trk_commit", fd)
+        except b.BpfError as e:
+            self.why["trk_commit"] = tr("without fentry on commit_creds: a setuid that the hook lets through and then "
+                                        "fails is taken as applied ({e})", e=str(e)[:160])
+            if self.pin:
+                lin.store.drop("trk_commit")
+            return
+        self.loaded["trk_commit"] = True
+        fds["pending"] = lin.pending_fd
+        if self.pin and lin.store.pin(link, "trk_commit"):
+            self.pinned_trk.add("trk_commit")
+
+    def _trackers_needed(self) -> set[str]:
+        return {"trk_exec", "trk_setuid", *(["trk_commit"] if "trk_commit" in self.loaded else [])}
+
+    def _load_pin_guard(self) -> None:
+        """Revisión de L1 (#11): lo clavado del linaje, protegido mientras el gate vive (kshield.pin_guard_program)."""
+        lin, sh = self.lineage, self.shield
+        key = lin.store.dir_key() if lin is not None and lin.store is not None else None
+        need = ("i_ino", "i_sb", "s_dev", "map_id")
+        if sh is None or key is None or any(self.off.get(f) is None for f in need):
+            self.why["pin_guard"] = tr("the pinned lineage is not guarded on this kernel (it needs the shield maps "
+                                       "and the inode and bpf_map hooks)")
+            return
+        try:
+            self.pindir_fd = self._map(16, 8, 4, b"arx_ks_pindir")
+            self.pinids_fd = self._map(4, 8, 64, b"arx_ks_pinids")
+            self.pindeny_fd = self._map(4, 8, 1024, b"arx_ks_pindeny", 9)
+        except b.BpfError as e:
+            self.why["pin_guard"] = str(e)[:200]
+            return
+        b.map_update(self.pindir_fd, key, struct.pack("<Q", 1))
+        for fd in (getattr(lin, a) for a, *_r in lin.MAPS.values()):
+            mid = _fdinfo(fd).get("map_id")
+            if isinstance(mid, int) and mid:
+                b.map_update(self.pinids_fd, struct.pack("<I", mid), struct.pack("<Q", 1))
+        fds = {"pindir": self.pindir_fd, "pinids": self.pinids_fd, "pindeny": self.pindeny_fd,
+               "arxcg": sh.fds_dict()["arxcg"]}
+        self.pin_seen: dict[int, int] = {}
+        for name, (func, dirs) in _ks.PIN_GUARD.items():
+            tid = (self.off.get("func_ids") or {}).get(func)
+            if tid is None:
+                self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
+                self.absent = {*getattr(self, "absent", set()), name}
+                continue
+            try:
+                fd, _log = b.prog_load(_ks.pin_guard_program(self.off, fds, dirs), tid, f"arx_ks_{name}"[:15].encode())
+                self._link(name, fd)
+                self.loaded[name] = True
+            except b.BpfError as e:
+                self.why[name] = str(e)[:300]
+
+    def set_valuable(self, trees, budget: int, window_s: int) -> dict:
+        """Revisión de L1 (punto 5c): el freno de árboles valiosos, cargado la primera vez que hay árboles; sin árboles se
+        suelta. {árbol: id}."""
+        vb = getattr(self, "valuable", None)
+        if not trees:
+            if vb is not None:
+                vb.close()
+                self.valuable = None
+            return {}
+        if vb is None:
+            if self.shield is None:
+                self.why["valuable"] = tr("its maps could not be created")
+                return {}
+            try:
+                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxcg"],
+                                                       self.shield.fds_dict().get("exempt"))
+            except b.BpfError as e:
+                self.why["valuable"] = str(e)[:200]
+                self.valuable = None
+                return {}
+            self.why.update(vb.why)
+        return vb.set(trees, budget, window_s)
+
+    def valuable_attempts(self) -> list[dict]:
+        vb = getattr(self, "valuable", None)
+        return vb.attempts() if vb is not None else []
+
+    def pin_attempts(self) -> list[dict]:
+        """Quién intentó tocar lo clavado del linaje (y el núcleo se lo negó): como los intentos de pedir por su id un
+        objeto BPF de Arx (modguard), para el hallazgo self_tamper."""
+        fd = getattr(self, "pindeny_fd", None)
+        if fd is None:
+            return []
+        out = []
+        for k, v in b.map_items(fd, 4, 8, limit=1024).items():
+            tgid, n = struct.unpack("<I", k)[0], struct.unpack("<Q", v)[0]
+            new = n - self.pin_seen.get(tgid, 0)
+            if new > 0:
+                self.pin_seen[tgid] = n
+                out.append({"pid": tgid, "n": new, "kind": "arx_pin", "decision": "denied", "uid": None, "comm": None})
+        return out
+
+    def _arm_credforge(self) -> None:
+        """Revisión de L1 (#1, #2): credforge solo se arma con todo lo que lleva la identidad legítima enganchado: el
+        programa que la comprueba (credexec), el seguimiento del exec (trk_exec) y el de setuid (en el programa de
+        setuid de kguard o el suelto). Si falta algo, no se arma y se dice qué."""
+        lin = self.lineage
+        if lin is None or "credexec" not in self.loaded:
+            return
+        missing = [n for n, ok in (("trk_exec", "trk_exec" in self.loaded),
+                                   ("setuid", "setuid" in self.loaded or "trk_setuid" in self.loaded)) if not ok]
+        if missing:
+            self.why["credforge"] = tr("not armed: its trackers did not load ({missing})", missing=", ".join(missing))
+            return
+        # revisión de L1 (#11): sin hueco tras reiniciar el gate. Si los mapas del linaje y sus cinco rastreadores
+        # siguieron clavados (enganchados) mientras no estaba, la identidad legítima de cada hilo es la de siempre:
+        # credforge sigue armado desde la primera vez. Si falta algo, se borra lo apuntado y se arma de nuevo (TOFU)
+        trk = self._trackers_needed()
+        armed_at = lin.armed_ns() if hasattr(lin, "armed_ns") else 0
+        if getattr(lin, "continuous", False) and armed_at and trk <= getattr(self, "prev_trk", set()) and \
+                trk <= getattr(self, "pinned_trk", set()):
+            lin.load_ns = armed_at
+            self.armed = True
+            self.continued = True
+            return
+        try:
+            if armed_at:
+                lin.disarm()
+            lin.arm()
+            self.armed = True
+        except (b.BpfError, OSError) as e:
+            self.why["credforge"] = str(e)[:200]
+
+    def set_shield_flags(self, strict_services: bool, devmem_services: bool) -> None:
+        """Lo que kshield niega además a los servicios: con --enforce y la base madura, BPF que lee el núcleo y el swap
+        a lo no aprendido; sin CONFIG_STRICT_DEVMEM, /dev/mem."""
+        self.extra_flags = (_ks.F_STRICT_SVC if strict_services else 0) | (_ks.F_DEVMEM_SVC if devmem_services else 0)
+        if self.flags is not None:
+            want = (self.flags & ~(_ks.F_STRICT_SVC | _ks.F_DEVMEM_SVC)) | self.extra_flags
+            if want != self.flags:
+                b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", want))
+                self.flags = want
+
     def set_sensitive_gids(self, gids) -> None:
         """gid sensible → su bit (1 << posición). Se rehace entero si cambia (un grupo docker que aparece)."""
         want = list(gids)[:SGIDS_MAX]
@@ -1073,7 +1446,8 @@ class KernelCover:
         self.sgids = want
 
     def own_fds(self) -> list[int]:
-        return list(self.fds) + ([] if self.own_maps else list(self.maps.fds))
+        vb = getattr(self, "valuable", None)   # revisión de L1 (punto 5c): el freno de árboles valiosos, protegido igual
+        return list(self.fds) + ([] if self.own_maps else list(self.maps.fds)) + (list(vb.fds) if vb is not None else [])
 
     def set_policy(self, enforce_hooks) -> None:
         """Qué ganchos niegan («enforce»); el resto solo apunta. Quién administra va en los mapas de sesión."""
@@ -1084,6 +1458,7 @@ class KernelCover:
                 flags |= F_ENFORCE[hook]
                 enforcing.add(hook)
         self.enforcing = enforcing   # lo que de verdad niega ahora, para el estado (S20)
+        flags |= getattr(self, "extra_flags", 0) if enforcing & set(SHIELD_HOOKS) else 0
         if flags != self.flags:
             b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", flags))
             self.flags = flags
@@ -1112,11 +1487,28 @@ class KernelCover:
                 ev = decode(k, v)
                 if fd == self.userns_fd:
                     ev["pid"] = ev["b"]   # la clave es la cuenta; el último proceso va en b; n, cuántos
-                ev["mode"] = self.modes.get(ev["hook"], "full")
+                ev["mode"] = self.modes.get(SUB_HOOK.get(ev["hook"], ev["hook"]), "full")
+                if ev["hook"] == "suidmap" and self.shield is not None:   # revisión de L1 (#9): para aceptar el par
+                    lk = self.shield.lib_key(ev["pid"])
+                    if lk:
+                        ev["lib_key"] = lk
+                if ev["hook"] == "memdev":   # la razón de lockdown por su nombre (el número cambia con el núcleo)
+                    names = {v: k for k, v in (self.off.get("lockdown") or {}).items()}
+                    ev["reason"] = names.get(ev["a"], str(ev["a"]))
                 out.append(ev)
         return out
 
     def close(self) -> None:
+        if getattr(self, "valuable", None) is not None:
+            self.valuable.close()
+            self.valuable = None
+        if getattr(self, "armed", False) and self.lineage is not None:
+            if not (getattr(self.lineage, "pinned", False) and
+                    self._trackers_needed() <= getattr(self, "pinned_trk", set())):
+                # sin sus rastreadores, credforge no puede seguir juzgando (revisión de L1, #1); con ellos clavados
+                # (#11), siguen apuntando y el gate siguiente lo retoma sin hueco
+                self.lineage.disarm()
+            self.armed = False
         for fd in reversed(self.fds):
             try:
                 os.close(fd)
@@ -1131,12 +1523,13 @@ def kernel_dev(major: int, minor: int) -> int:
 
 
 def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: str | None = None,
-                 dev_root: str = "") -> set[int]:
+                 dev_root: str = "", zfs_devices: list[str] | None = None) -> set[int]:
     """Los dispositivos en uso, como dev | tipo << 32 (1 bloques, 2 caracteres): lo montado (también btrfs y ZFS, cuyo
     montaje dice 0:N: el disco sale de su fuente o de su pool), su disco entero si es una partición, lo que hay debajo
     (LVM, RAID, cifrado: slaves) y lo que hay ENCIMA (un dm o un loop sobre la partición montada: holders, S14), el swap,
     y el paso directo de esos discos (/dev/sg*, /dev/ng*, el controlador NVMe). Escribir en cualquiera destruye lo
-    montado."""
+    montado. `zfs_devices`: los discos de los pools de ZFS ya sabidos (en el gate, los que le pasa el guardián: el gate
+    no ejecuta `zpool`); sin ellos, `zpool status` aquí mismo."""
     if mountinfo is None:
         mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
     todo: list[tuple[int, int]] = []
@@ -1166,7 +1559,8 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
             rd = _rdev(dev_root + dev)
             if rd:
                 todo.append(rd)
-    for path in (_btrfs_devices(sys_root) + (_zfs_devices() if zfs else [])):
+    zfs_list = (list(zfs_devices) if zfs_devices is not None else _zfs_devices()) if zfs else []
+    for path in (_btrfs_devices(sys_root) + zfs_list):
         rd = _rdev(dev_root + path)
         if rd:
             todo.append(rd)
@@ -1254,8 +1648,15 @@ def _btrfs_devices(sys_root: str) -> list[str]:
 _zfs_cache: dict = {"at": -1e9, "devs": []}
 
 
+def zfs_mounted(mountinfo: str | None = None) -> bool:
+    if mountinfo is None:
+        mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
+    return any(line.partition(" - ")[2].split()[:1] == ["zfs"] for line in mountinfo.splitlines())
+
+
 def _zfs_devices() -> list[str]:
-    """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos."""
+    """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos. Solo en el guardián (y la línea
+    de órdenes): el gate los recibe de él (gatefix3)."""
     import shutil
     import subprocess
     now = time.monotonic()
@@ -1322,7 +1723,13 @@ def should_stop(ev: dict) -> bool:
         # aprendida (bloque 7, O7)
     if ev.get("mode") == "nolu" and hook in ("ptrace", "blk", "blkpg", "agent"):
         return False
-    if ev.get("denied"):
+    if ev.get("self_clone"):
+        return False   # revisión de L1 (#3): un runtime que se reejecuta desde su copia sellada (se aprende)
+    if ev.get("denied") and hook == "credforge" and _ks.protected_daemon(ev.get("pid")):
+        # 0.1.2 · lim-kernel: el núcleo ya negó; a sshd, journald o systemd no se les para nunca (un falso positivo
+        # en la cuenta de credenciales no puede dejar a nadie sin entrar al servidor)
+        return False
+    if ev.get("denied") or ev.get("kstopped"):
         return True
     if cls == "service" and hook in ("blk", "blkpg", "agent") and (temp_exe(ev.get("exe")) or
                                                                   _packaged(ev.get("exe")) is False):
@@ -1354,6 +1761,14 @@ def act(ev: dict, *_ignored) -> dict:
     ev = {**ev, "exe": _exe(pid), "start": start, "admin": ev.get("class") == "admin"}
     if ev.get("hook") in ("blk", "blkpg"):
         ev["package_tx"] = package_transaction(pid)
+    if ev.get("hook") == "memexec" and ev.get("denied"):
+        # revisión de L1 (#3): ¿era la copia sellada de sí mismo de un runtime que Arx no conocía? No se para y se aprende
+        bb = ev.get("b") if isinstance(ev.get("b"), int) else 0
+        parent = (bb & 0xFFFFFFFF) if (bb & 0xFFFFFFFF) > 1 else None
+        ino, dev = (ev.get("a") or None), (bb >> 32) or None   # el memfd del registro (verificación de 5e578fe)
+        got = _ks.self_clone_of(pid, ino=ino, dev=dev) or (_ks.self_clone_of(parent, ino=ino, dev=dev) if parent else None)
+        if got:
+            ev["self_clone"], ev["self_clone_exe"] = got[0].hex(), got[1]
     if ev.get("birth_ns"):
         if not same_birth(pid, ev["birth_ns"], start):
             ev["exe"], ev["start"] = None, None   # ya es otro proceso: no se le toca
@@ -1505,7 +1920,9 @@ def findings(events: list[dict]) -> list[dict]:
                   "uid": e.get("uid"), "loginuid": lu, "user": user, "stopped": bool(e.get("stopped")),
                   "denied": bool(e.get("denied")), "via": "kernel", "n": e.get("n"), "session": cls,
                   "admin": cls == "admin", **({"mode": e["mode"]} if e.get("mode") else {})}
-        verdict = tr("the kernel refused it") if e.get("denied") else tr("the kernel let it through (recorded)")
+        verdict = tr("the kernel refused it") if e.get("denied") else \
+            tr("the kernel stopped it before it ran anything with it") if e.get("kstopped") else \
+            tr("the kernel let it through (recorded)")
         if hook == "userns":
             privwatch.note_userns(e.get("pid"), e.get("uid"), lu, e.get("at"))
             from arx.modules import kcover
@@ -1513,6 +1930,9 @@ def findings(events: list[dict]) -> list[dict]:
             continue
         if e.get("fcap"):
             continue   # bloque 7 (O7): un programa con la capacidad de fichero aprendida; lo cruza privwatch
+        if hook in _ks.KIND:   # 0.1.2 · lim-kernel: memoria anónima, set-uid inyectado, credenciales, lockdown, swap
+            out += _ks.findings_for(e, target, who, user, verdict, cls)
+            continue
         sev = _sev(e, hook)
         if hook == "setuid":
             out.append({"kind": "uid_elevation", "sev": sev,
@@ -1588,11 +2008,49 @@ def status() -> dict:
             "enforcing": st.get("kcover_enforcing") or []}
 
 
-def describe(loaded, modes: dict | None, enforcing) -> str:
+BPF_LINK_GET_NEXT_ID = 31
+
+
+def kernel_link_ids(limit: int = 4096) -> set[int] | None:
+    """Los id de todos los enlaces BPF del núcleo (BPF_LINK_GET_NEXT_ID, 5.8+); None si este núcleo no enumera."""
+    out: set[int] = set()
+    cur = 0
+    for _ in range(limit):
+        try:
+            nxt = b.next_id(BPF_LINK_GET_NEXT_ID, cur)
+        except b.BpfError:
+            return None
+        if nxt is None:
+            return out
+        out.add(nxt)
+        cur = nxt
+    return out
+
+
+def _fdinfo(fd: int) -> dict:
+    """Lo que el núcleo dice de un descriptor BPF propio (/proc/self/fdinfo): prog_id, prog_tag, link_type…"""
+    out: dict = {}
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+            for line in f.read(4096).splitlines():
+                k, _, v = line.partition(":")
+                v = v.strip()
+                out[k.strip()] = int(v) if v.isdigit() else v
+    except OSError:
+        return {}
+    return out
+
+
+def describe(loaded, modes: dict | None, enforcing, missing: dict | None = None, verified: dict | None = None) -> str:
     """La línea de estado de verdad (revisión 0.1.2, S20): qué niega, qué solo apunta y qué carga sin la sesión de
-    inicio (en ese núcleo, solo apunta aunque la configuración diga «enforce»)."""
+    inicio (en ese núcleo, solo apunta aunque la configuración diga «enforce»). Revisión de L1 (#7, punto 5a): y lo que
+    falta con su porqué, y cuántos enlaces se verificaron."""
     modes, enforcing = modes or {}, set(enforcing or ())
     out = []
+    if verified and verified.get("total"):
+        out.append(tr("shield {ok}/{total} verified", ok=verified.get("ok"), total=verified.get("total")))
+    for h, why in sorted((missing or {}).items()):
+        out.append(tr("missing: {h} → {why}", h=h, why=str(why)[:120]))
     for h in loaded or ():
         if modes.get(h) == "nolu":
             out.append(tr("{h} (records only: no login session on this kernel)", h=h))

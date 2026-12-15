@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
@@ -46,6 +47,14 @@ BATCH_BYTES = 64 * 1024      # y el argv, lejos del límite del sistema
 MAX_PATH = 4096
 CACHE_MAX = 4096             # rutas en caché por generación
 WARM_MAX = 512               # las usadas en la generación anterior se renuevan en la misma llamada que la primera
+
+# Revisión 0.1.2 (gatefix3): arx-gate no lanza procesos. Con NO_PROCESSES (lo pone el gate al arrancar), el dueño de
+# una ruta en un host dpkg sale de las listas de ficheros de dpkg (/var/lib/dpkg/info/*.list), leídas directamente,
+# en vez de `dpkg-query -S` (que además abre un scope de systemd). Misma caché por generación, mismo NoAnswer.
+NO_PROCESSES = False
+INFO_DIR = "/var/lib/dpkg/info"
+LIST_SCANS_PER_MIN = 6       # recorridos de las listas como mucho por minuto (lo pedido ya va en caché por generación)
+_list_scans: list[float] = []
 
 # dpkg-query -S imprime los desvíos como «diversion by X from: ruta»; no dicen quién es el dueño
 _DIVERSION = ("diversion by", "local diversion")
@@ -283,6 +292,8 @@ def _search(paths: list[str], dpkg_host: bool) -> dict[str, str]:
         except rpmdb.NoAnswer as e:
             raise NoAnswer(str(e)) from e
         return {p: n for p, n in got.items() if n}
+    if NO_PROCESSES:
+        return _search_lists(paths)
     found: dict[str, str] = {}
     wanted = set(paths)
     for batch in _batches(paths):
@@ -296,6 +307,35 @@ def _search(paths: list[str], dpkg_host: bool) -> dict[str, str]:
             f = f.strip()
             if sep and f in wanted and f not in found:
                 found[f] = pkgs.split(",")[0].strip()
+    return found
+
+
+def _search_lists(paths: list[str], info_dir: str | None = None) -> dict[str, str]:
+    """{ruta: paquete} leyendo las listas de ficheros de dpkg, sin procesos (arx-gate). El paquete, como lo dice
+    `dpkg-query -S` («nginx» o «libc6:arm64»). Una lista que no se puede leer es NoAnswer, nunca «de ningún
+    paquete»."""
+    info_dir = INFO_DIR if info_dir is None else info_dir
+    now = time.monotonic()
+    _list_scans[:] = [t for t in _list_scans if 0 <= now - t < 60]
+    if len(_list_scans) >= LIST_SCANS_PER_MIN:   # muchas rutas nuevas seguidas: no se recorre el disco sin fin
+        raise NoAnswer("dpkg lists: too many scans this minute")
+    _list_scans.append(now)
+    wanted, found = set(paths), {}
+    try:
+        names = sorted(n for n in os.listdir(info_dir) if n.endswith(".list"))
+    except OSError as e:
+        raise NoAnswer(f"{info_dir}: {e.strerror}") from e
+    for name in names:
+        try:
+            with open(os.path.join(info_dir, name), "rb") as f:
+                text = f.read().decode("utf-8", "surrogateescape")
+        except OSError as e:
+            raise NoAnswer(f"{name}: {e.strerror}") from e
+        for line in text.split("\n"):   # solo «\n» separa (splitlines también parte por \x1c, \x85, \u2028…)
+            if line in wanted and line not in found:
+                found[line] = name[:-len(".list")]
+        if len(found) == len(wanted):
+            break
     return found
 
 

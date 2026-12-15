@@ -3950,6 +3950,10 @@ ES = {
         '⚠ gate: parar tardaba demasiado; suelta el grupo de permiso y sale',
     '⚠ gate: the permission group could not take its high descriptor ({why})':
         '⚠ gate: el grupo de permiso no pudo quedarse en su descriptor alto ({why})',
+    '⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is':
+        '⚠ gate: la barrera del núcleo contra procesos nuevos no está puesta ({why}); queda la de Python',
+    '⚠ gate: {where} tried to run {what}; the gate never runs processes':
+        '⚠ gate: {where} intentó ejecutar {what}; el gate nunca lanza procesos',
     '⚠ gate: a decision got stuck; releasing every pending exec and restarting':
         '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
     ' (decided too late: allowed)':
@@ -8639,6 +8643,135 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · lim-kernel
+    "root and namespaces (the kernel tracked it from inside the container)":
+        "raíz y espacios de nombres (el núcleo lo siguió desde dentro del contenedor)",
+    "root filesystem (it mounted the host's disk from inside the container)":
+        "sistema de ficheros raíz (montó el disco del host desde dentro del contenedor)",
+    "loaded without the content check of runtimes (this kernel cannot hash a file from BPF): runc is recognised by its program":
+        "cargado sin la comprobación del contenido de los runtimes (este núcleo no puede resumir un fichero desde BPF): a runc se le reconoce por su programa",
+    "loaded without the login session on this kernel":
+        "cargado sin la sesión de inicio en este núcleo",
+    "its maps could not be created":
+        "no se pudieron crear sus mapas",
+    "needs the lineage tracepoints":
+        "necesita los tracepoints del linaje",
+    "needs root and BTF":
+        "necesita root y BTF",
+    "▸ gate: process lineage in the kernel: {parts}":
+        "▸ gate: linaje de procesos en el núcleo: {parts}",
+    "⚠ gate: the process lineage could not load ({e})":
+        "⚠ gate: el linaje de procesos no se pudo cargar ({e})",
+    "an operation that kernel lockdown would refuse ({reason})":
+        "una operación que el lockdown del núcleo negaría ({reason})",
+    "the swap file (inode {ino})":
+        "el fichero de swap (inodo {ino})",
+    "the swap device {major}:{minor}":
+        "el dispositivo de swap {major}:{minor}",
+    "this kernel's BTF lacks what the lineage needs":
+        "al BTF de este núcleo le falta lo que necesita el linaje",
+    "{who} tried to run a program that only exists in memory ({name}, no file on disk): {verdict}":
+        "{who} intentó ejecutar un programa que solo existe en memoria ({name}, sin fichero en disco): {verdict}",
+    "{who} tried to load a program that only exists in memory ({name}) through the loader, without execve (ld.so /proc/self/fd/N): {verdict}":
+        "{who} intentó cargar con el cargador un programa que solo existe en memoria ({name}), sin execve (ld.so /proc/self/fd/N): {verdict}",
+    "{who} opened its own memory for writing (/proc/self/mem): rewriting its own code to run something without a file (DDexec): {verdict}":
+        "{who} abrió su propia memoria para escribir (/proc/self/mem): reescribir su propio código para ejecutar algo sin fichero (DDexec): {verdict}",
+    "running code without a file on disk is how intruders dodge every check that reads files; on a server nothing legitimate does it (container runtimes run a sealed copy of themselves, which is let through)":
+        "ejecutar código sin fichero en disco es como un intruso esquiva todo lo que mira ficheros; en un servidor nada legítimo lo hace (los runtimes de contenedores ejecutan una copia sellada de sí mismos, y esa pasa)",
+    "{who}, a set-uid root program running for uid {uid}, tried to load code from a file that someone other than root can write ({name}, owner uid {owner}): {verdict}":
+        "{who}, un programa set-uid de root que corre para el uid {uid}, intentó cargar código de un fichero que puede escribir alguien que no es root ({name}, dueño uid {owner}): {verdict}",
+    "a set-uid program only loads root's libraries; loading one a user controls is how PwnKit, Looney Tunables and sudo --chroot (CVE-2025-32463) become root, and the kernel stopped it before that code ran":
+        "un programa set-uid solo carga bibliotecas de root; cargar una que controla un usuario es como PwnKit, Looney Tunables y sudo --chroot (CVE-2025-32463) se hacen root, y el núcleo lo paró antes de que ese código corriera",
+    "{who} holds a root credential it never obtained (it was uid {legit}: no setuid, no set-uid program, no root parent gave it root): {verdict}":
+        "{who} tiene una credencial de root que nunca obtuvo (era el uid {legit}: ningún setuid, ningún programa set-uid ni ningún padre root se la dio): {verdict}",
+    "a credential that changes in memory without any of the kernel's paths is a kernel exploit (DirtyCred, a commit_creds(prepare_kernel_cred(0)) or a direct write into the credential)":
+        "una credencial que cambia en memoria sin pasar por ningún camino del núcleo es un exploit del núcleo (DirtyCred, un commit_creds(prepare_kernel_cred(0)) o una escritura directa en la credencial)",
+    "{who} asked for {what}: {verdict}":
+        "{who} pidió {what}: {verdict}",
+    "with root, these are the ways around every file permission: they read the keys, passwords and sessions of every process, or let code into the kernel":
+        "con root, estas son las vías que saltan todos los permisos de ficheros: leen las llaves, contraseñas y sesiones de todos los procesos, o meten código en el núcleo",
+    "{who} opened {where} for reading: {verdict}":
+        "{who} abrió {where} para leer: {verdict}",
+    "the swap holds pages of every process's memory (keys, passwords, sessions)":
+        "en el swap hay páginas de la memoria de cualquier proceso (llaves, contraseñas, sesiones)",
+    "the lineage could not load: {why}":
+        "el linaje no se pudo cargar: {why}",
+    "it tried to run a program from memory":
+        "intentó ejecutar un programa desde memoria",
+    "it tried to become root by injecting code into a set-uid program":
+        "intentó hacerse root metiendo código en un programa set-uid",
+    "it became root through a kernel exploit":
+        "se hizo root con un exploit del núcleo",
+    "the kernel's memory through /proc/kcore":
+        "la memoria del núcleo por /proc/kcore",
+    "physical memory through /dev/mem or /dev/port":
+        "la memoria física por /dev/mem o /dev/port",
+    "kernel memory from a BPF program (bpf_probe_read_kernel)":
+        "memoria del núcleo desde un programa BPF (bpf_probe_read_kernel)",
+    "the memory of other processes from a BPF program (bpf_probe_write_user)":
+        "la memoria de otros procesos desde un programa BPF (bpf_probe_write_user)",
+    "{exe} (pid {pid}) deleted {n} files in {d} directories over the last hour, slowly, while writing little or nothing ({dirs})":
+        "{exe} (pid {pid}) borró {n} ficheros en {d} directorios en la última hora, despacio, sin escribir casi nada ({dirs})",
+    "the kernel stopped it before it ran anything with it":
+        "el núcleo lo paró antes de que ejecutara nada con ello",
+    "without the task_fix_setgroups hook on this kernel: watched at commit_creds, it stops the process before it uses the group instead of refusing it":
+        "sin el gancho task_fix_setgroups en este núcleo: se mira en commit_creds y, en vez de negarlo, para el proceso antes de que use el grupo",
+    "not armed: its trackers did not load ({missing})":
+        "sin armar: no cargaron sus rastreadores ({missing})",
+    "{who} ran a sealed copy of itself from memory, a container runtime Arx did not know: the first try was refused, from now on it is let through":
+        "{who} ejecutó desde memoria una copia sellada de sí mismo, un runtime de contenedores que Arx no conocía: el primer intento se negó, desde ahora pasa",
+    "container runtimes run a sealed copy of themselves (CVE-2019-5736); this one lives outside the usual places, and its content is the program it already is, on disk":
+        "los runtimes de contenedores ejecutan una copia sellada de sí mismos (CVE-2019-5736); este vive fuera de los sitios de siempre, y su contenido es el programa que ya es, en disco",
+    "shield {ok}/{total} verified":
+        "escudo {ok}/{total} verificado",
+    "missing: {h} → {why}":
+        "falta: {h} → {why}",
+    "link no longer its own: {h}":
+        "enlace que ya no es el suyo: {h}",
+    "the credential canary was not refused":
+        "el canario de credenciales no se negó",
+    "the kernel shield is incomplete: {parts}":
+        "el escudo del núcleo está incompleto: {parts}",
+    "what did not load or no longer answers leaves that limit open again on this server":
+        "lo que no cargó o ya no responde deja ese límite abierto otra vez en este servidor",
+    "a shell or an interpreter running on the host from inside a container is how an escape is used. Its image was already running while the baseline matured (or its escape was accepted) and nothing was dropped in the container, so it is not frozen. If this image does it by design: arx accept":
+        "una shell o un intérprete que corre en el host desde dentro de un contenedor es como se aprovecha un escape. Su imagen ya corría mientras la base maduraba (o se aceptó su escape) y no se soltó nada en el contenedor, así que no se congela. Si esta imagen lo hace a propósito: arx accept",
+    "Arx runs inside a container with its own pid namespace: the kernel's pids are not the ones it sees, so escapes and holds are left to the sweep":
+        "Arx corre dentro de un contenedor con su propio espacio de pids: los pids del núcleo no son los que ve, así que los escapes y la retención quedan para el barrido",
+    "the host's root could not be read: escapes are left to the sweep":
+        "no se pudo leer la raíz del host: los escapes quedan para el barrido",
+    "kernel marks that did not fit (map full): holds {h}, containers {c}":
+        "marcas del núcleo que no cupieron (mapa lleno): retención {h}, contenedores {c}",
+    "could not pin the lineage in bpffs ({p}): a restart of the gate starts it afresh":
+        "no se pudo clavar el linaje en bpffs ({p}): un reinicio del gate lo empieza de cero",
+    "the pinned lineage is not guarded on this kernel (it needs the shield maps and the inode and bpf_map hooks)":
+        "el linaje clavado no queda protegido en este núcleo (necesita los mapas del escudo y los ganchos de inodos y bpf_map)",
+    "▸ gate: the lineage continues from the previous gate (pinned in bpffs){gap}":
+        "▸ gate: el linaje sigue desde el gate anterior (clavado en bpffs){gap}",
+    ": its tracepoints had been released, credforge starts afresh":
+        ": sus tracepoints se habían soltado, credforge empieza de cero",
+    "▸ gate: {n} process(es) already running in containers or chroots were marked from /proc":
+        "▸ gate: {n} proceso(s) que ya corrían en contenedores o chroots se marcaron desde /proc",
+    "the kernel stopped {who} when it tried to remove Arx's pinned process lineage or take one of its maps ({n} time(s))":
+        "el núcleo paró a {who} cuando intentó quitar el linaje de procesos que Arx deja clavado o tomar uno de sus mapas ({n} vez/veces)",
+    "without it, a restart of Arx would start blind: whoever does this prepares to escalate without being seen":
+        "sin él, un reinicio de Arx empezaría a ciegas: quien hace esto se prepara para escalar sin que se vea",
+    "without fentry on commit_creds: a setuid that the hook lets through and then fails is taken as applied ({e})":
+        "sin fentry en commit_creds: un setuid que el gancho deja pasar y luego falla se toma por aplicado ({e})",
+    "{exe} (pid {pid}) was already running as root when the kernel shield armed, and nothing explains it: its parent {parent} (uid {uid}) is not root, it is not a set-uid program and no elevation was logged":
+        "{exe} (pid {pid}) ya corría como root cuando se armó el escudo del núcleo y nada lo explica: su padre {parent} (uid {uid}) no es root, no es un programa set-uid y no consta ninguna elevación",
+    "a root obtained before Arx was watching (a kernel exploit, a backdoor) keeps it: from now on it counts as legitimate. Look at it; if it is a tool of yours that elevates without logging it: arx accept":
+        "un root conseguido antes de que Arx vigilara (un exploit del núcleo, una puerta trasera) lo conserva: desde ahora cuenta como legítimo. Revísalo; si es una herramienta tuya que eleva sin apuntarlo: arx accept",
+    "Docker inside a container runs a runc that is not the one its image shipped ({why}): it may not start containers from memory":
+        "Docker dentro de un contenedor ejecuta un runc que no es el que trae su imagen ({why}): puede que no arranque contenedores desde memoria",
+    "the kernel braked account {user} in {tree}: more than {budget} files deleted, renamed or truncated in {window} s ({n} more refused)":
+        "el núcleo frenó a la cuenta {user} en {tree}: más de {budget} ficheros borrados, renombrados o truncados en {window} s ({n} más negados)",
+    "a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most that many per window while you look. If it is a cleanup of yours, raise the budget in kernel.valuable or wait for the window":
+        "un borrador o un ransomware vacía una carpeta valiosa fichero a fichero; el freno le deja como mucho esos por ventana mientras miras. Si es una limpieza tuya, sube el presupuesto en kernel.valuable o espera a que pase la ventana",
+    "no snapshots of {tree}: {why}":
+        "sin instantáneas de {tree}: {why}",
+    "the brake still limits a wiper; to keep the state from before an attack, put this folder on a btrfs subvolume or a ZFS dataset":
+        "el freno sigue limitando a un borrador; para guardar el estado de antes de un ataque, pon esta carpeta en un subvolumen de btrfs o un dataset de ZFS",
     # 0.1.2 · lim-varios
     "too many AI queries are in flight at once ({n}); this one did not go out":
         "hay demasiadas consultas a la IA en vuelo a la vez ({n}); esta no salió",
@@ -9039,6 +9172,10 @@ ES = {
         'arx: el guardián recogió la petición pero no respondió a tiempo',
     '{bait} planted on {when}':
         '{bait} plantado el {when}',
+    "{tree} is not taken as a valuable tree: it is a system directory":
+        "{tree} no se toma como árbol valioso: es un directorio del sistema",
+    "packages, logs and caches are deleted and renamed by their owners all the time; name the data folders instead":
+        "paquetes, registros y cachés los borran y renombran sus dueños a todas horas; nombra las carpetas de datos",
     # 0.1.2 · lim-varios · ronda 3
     "what Arx had covered on a read-only filesystem is no longer covered and could not be covered again ({why}): review it":
         "lo que Arx había tapado en un sistema de ficheros de solo lectura ya no está tapado y no se pudo volver a tapar ({why}): revísalo",

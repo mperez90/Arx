@@ -674,7 +674,7 @@ class VF_N4_OnlyTheGuardianSendsTheKernelState(_Base):
     def test_a_child_is_refused(self):
         k = selfprotect.Keeper({})
         got = []
-        with mock.patch.object(k, "set_kernel_state", lambda *a: got.append(a)):
+        with mock.patch.object(k, "set_kernel_state", lambda *a, **kw: got.append(a)):
             k._dispatch("kcover_state", {"sessions": [], "marked": []}, 501)
             self.assertEqual(got, [])
             k._dispatch("kcover_state", {"sessions": [], "marked": []}, 500)

@@ -1839,6 +1839,7 @@ def _save_status(g: Gate) -> None:
     """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
     no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s)."""
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
+           bool(_seccomp_state.get("on")), len(_refused_where),
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0))
     if getattr(g, "_saved_sig", None) == sig:
@@ -1857,7 +1858,10 @@ def _save_status(g: Gate) -> None:
                     "denied": g.bpf_denied},
         "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
                   "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
-                  "denied": getattr(g, "brake_denied", 0)}})
+                  "denied": getattr(g, "brake_denied", 0)},
+        # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
+        "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
+                         "refused": sorted(_refused_where)[:20]}})
     config.write_json(_state_path(), st)
 
 
@@ -1985,6 +1989,7 @@ def _verifier_only(cfg: dict | None) -> int:
     """Lo mínimo del gate cuando lo demás está apagado o no puede arrancar aquí: el socket de las cuentas y la
     autoprotección (si el núcleo la admite), con su vigía de systemd."""
     from arx.modules import selfprotect
+    _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
@@ -2026,7 +2031,7 @@ def run_service(cfg: dict | None = None) -> int:
         _sd_notify("READY=1")
         return 0
     sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
-    _no_core_dumps()
+    _barriers()
     g = Gate(cfg, mode)
     try:
         g.open()
@@ -2210,6 +2215,150 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     return False
 
 
+_refused_where: set = set()
+
+
+def _barriers() -> None:
+    """Sin volcados de memoria y sin procesos nuevos (gatefix3/4: la red de Python y seccomp), en run_service y en
+    _verifier_only. Antes, lo único que el gate lanza y solo al arrancar: abrir (o crear) con el TPM la llave de datos
+    de los secretos de las cuentas (systemd-creds). Se puede llamar dos veces (_verifier_only tras un fallo de abrir)."""
+    from arx.modules import selfprotect
+    _no_core_dumps()
+    selfprotect.prepare_gate()
+    _forbid_processes()
+    if not _seccomp_state.get("on") and not _seccomp_no_processes():
+        print(tr("⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is",
+                 why=_seccomp_state["why"]), flush=True)
+
+
+def _forbid_processes() -> None:
+    """Revisión 0.1.2 (gatefix3): el gate NUNCA lanza un proceso. Un hijo suyo que abre un fichero que el gate
+    retiene, o que se queda a medias mientras el gate muere, es como se colgaba; y cada proceso es superficie. Lo que
+    necesita de fuera (quién administra según sudo, los discos de ZFS) se lo pasa el guardián; el dueño de un
+    programa lo lee de las listas de dpkg (pkgdb.NO_PROCESSES). Aquí, la red de seguridad: crear un proceso por
+    cualquier camino (subprocess, os.fork, posix_spawn, os.system) falla con EPERM y se dice una vez por sitio, en el
+    diario, para arreglarlo."""
+    import traceback
+
+    from arx.modules import pkgdb
+    pkgdb.NO_PROCESSES = True
+
+    def refuse(what: str):
+        frames = [f for f in traceback.extract_stack()[:-2]
+                  if os.path.basename(f.filename) not in ("subprocess.py", "os.py", "gate.py")]
+        where = f"{os.path.basename(frames[-1].filename)}:{frames[-1].lineno}" if frames else "?"
+        if where not in _refused_where and len(_refused_where) < 64:
+            _refused_where.add(where)
+            print(tr("⚠ gate: {where} tried to run {what}; the gate never runs processes", where=where,
+                     what=what[:120]), flush=True)
+        raise PermissionError(errno.EPERM, "arx-gate never runs processes")
+
+    def execute_child(self, args, *a, **k):
+        refuse(" ".join(map(str, args)) if isinstance(args, (list, tuple)) else str(args))
+    subprocess.Popen._execute_child = execute_child
+    for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp", "system"):
+        if hasattr(os, name):
+            setattr(os, name, lambda *a, _n=name, **k: refuse(f"os.{_n}"))
+    try:   # multiprocessing (spawn, forkserver) va directo a _posixsubprocess.fork_exec
+        import _posixsubprocess
+        _posixsubprocess.fork_exec = lambda *a, **k: refuse("_posixsubprocess.fork_exec")
+    except ImportError:
+        pass
+
+
+# ── la barrera del núcleo: seccomp ───────────────────────────────────────────
+# Revisión de gatefix3: lo de Python dice desde dónde, pero no para a ctypes (libc.system) ni a nada que no pase por
+# esos nombres. El filtro, sí: con TSYNC en todos los hilos del gate, fork, vfork, execve y execveat devuelven EPERM;
+# clone, solo con CLONE_THREAD (un hilo; sin él, un proceso: EPERM); clone3 devuelve ENOSYS (sus flags van en una
+# estructura que seccomp no puede leer): glibc ≥ 2.34 lo intenta primero y, con ENOSYS, crea el hilo con clone.
+SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC = 1, 1
+PR_SET_NO_NEW_PRIVS = 38
+SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO = 0x7FFF0000, 0x00050000
+CLONE_THREAD = 0x00010000
+X32_BIT = 0x40000000
+# arquitectura: (AUDIT_ARCH, número de seccomp(2), {llamada: número}); en aarch64 no hay fork ni vfork (van por clone)
+SECCOMP_ARCHES = {
+    "x86_64": (0xC000003E, 317, {"fork": 57, "vfork": 58, "execve": 59, "execveat": 322, "clone": 56,
+                                 "clone3": 435}),
+    "aarch64": (0xC00000B7, 277, {"execve": 221, "execveat": 281, "clone": 220, "clone3": 435}),
+}
+_seccomp_state: dict = {"on": False, "why": None}
+
+
+def seccomp_program(machine: str) -> bytes | None:
+    """El programa BPF clásico del filtro (struct sock_filter[]), o None si no se conoce la arquitectura."""
+    spec = SECCOMP_ARCHES.get(machine)
+    if spec is None:
+        return None
+    arch, _nr, calls = spec
+    ld, jeq, jset, ret = 0x20, 0x15, 0x45, 0x06     # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_JMP|JSET|K, BPF_RET|K
+    eperm, enosys = SECCOMP_RET_ERRNO | 1, SECCOMP_RET_ERRNO | 38     # EPERM y ENOSYS de Linux (no los del host)
+    deny = [calls[n] for n in ("fork", "vfork", "execve", "execveat") if n in calls]
+    # (instrucción, objetivo si se cumple, objetivo si no): objetivos por nombre, resueltos abajo
+    prog: list = [("ld", 4), ("jeq", arch, None, "eperm"), ("ld", 0)]
+    if machine == "x86_64":
+        prog.append(("jge", X32_BIT, "eperm", None))
+    prog += [("jeq", nr, "eperm", None) for nr in deny]
+    prog += [("jeq", calls["clone3"], "enosys", None), ("jeq", calls["clone"], "clone", None),
+             ("ret", SECCOMP_RET_ALLOW),
+             # clone: args[0] (las flags; sus 32 bits bajos, en little-endian) — los saltos de BPF solo van hacia delante
+             ("label", "clone"), ("ld", 16), ("jset", CLONE_THREAD, "thread", "eperm"),
+             ("label", "thread"), ("ret", SECCOMP_RET_ALLOW),
+             ("label", "eperm"), ("ret", eperm),
+             ("label", "enosys"), ("ret", enosys)]
+    labels, idx = {}, 0
+    for ins in prog:
+        if ins[0] == "label":
+            labels[ins[1]] = idx
+        else:
+            idx += 1
+    out, idx = [], 0
+    for ins in prog:
+        if ins[0] == "label":
+            continue
+
+        def off(target, here=idx):
+            return 0 if target is None else labels[target] - here - 1
+        if ins[0] == "ld":
+            out.append(struct.pack("=HBBI", ld, 0, 0, ins[1]))
+        elif ins[0] == "ret":
+            out.append(struct.pack("=HBBI", ret, 0, 0, ins[1]))
+        else:
+            code = {"jeq": jeq, "jset": jset, "jge": 0x35}[ins[0]]
+            out.append(struct.pack("=HBBI", code, off(ins[2]), off(ins[3]), ins[1]))
+        idx += 1
+    return b"".join(out)
+
+
+def _seccomp_no_processes() -> bool:
+    """Pone el filtro en todos los hilos del proceso (TSYNC). ¿Quedó puesto? Sin él (otra arquitectura, un núcleo
+    sin seccomp), queda la red de Python y se dice."""
+    import platform
+    machine = platform.machine()
+    prog = seccomp_program(machine)
+    if prog is None:
+        _seccomp_state.update(on=False, why=f"unknown architecture {machine}")
+        return False
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        _seccomp_state.update(on=False, why="no_new_privs: " + os.strerror(ctypes.get_errno()))
+        return False
+    buf = ctypes.create_string_buffer(prog, len(prog))
+
+    class SockFprog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+    fprog = SockFprog(len(prog) // 8, ctypes.cast(buf, ctypes.c_void_p))
+    rc = libc.syscall(SECCOMP_ARCHES[machine][1], SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC,
+                      ctypes.byref(fprog))
+    if rc != 0:   # > 0: el hilo que no se pudo sincronizar; < 0: errno
+        why = f"thread {rc} could not be synchronized" if rc > 0 else os.strerror(ctypes.get_errno())
+        _seccomp_state.update(on=False, why=why)
+        return False
+    _seccomp_state.update(on=True, why=None)
+    return True
+
+
 def _no_core_dumps() -> None:
     """Revisión 0.1.2 (gatefix): sin volcado de memoria. Un volcado congela el proceso con el grupo de permiso vivo
     (todo lo retenido espera a que termine de escribirse) antes de que el núcleo lo suelte; muerto sin volcado, lo
@@ -2233,6 +2382,9 @@ def unit_text(exec_start: str) -> str:
     return f"""[Unit]
 Description=Arx gate - stops what services and containers try to run from writable places, before it runs
 After=local-fs.target
+# Before logins and scheduled jobs: the kernel shield arms before anyone can get root its way (only ordering: if the
+# gate does not start, they start anyway).
+Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service
 
 [Service]
 Type=notify
@@ -2242,7 +2394,9 @@ ExecStart={exec_start} gate run
 UnsetEnvironment={_unset_env()}
 Restart=on-failure
 RestartSec=2
-TimeoutStartSec=60
+# It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
+# hung start never holds a login for more than half a minute.
+TimeoutStartSec=30
 # Frozen or hung, systemd kills it within 10 s and the kernel lets every pending exec through (fail open).
 WatchdogSec=10s
 # SIGTERM: it answers «allow» to everything pending and lets go of its groups in a safe order, in well under a second;
@@ -2258,21 +2412,26 @@ OOMScoreAdjust=-1000
 MemoryMin=32M
 MemoryMax=512M
 TasksMax=64
-# It reads /proc and the marked places and writes its state; nothing else.
+# It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
+# that a restart or an update of the gate leaves no gap, and the guard of the accounts' code secrets, which stays in the
+# kernel when the gate stops. What ProtectKernelTunables=true does, written out: with it, /sys stays read-only even under
+# ReadWritePaths (measured, systemd 252 and 257), and nothing could be pinned.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/arx
-# The secrets of the accounts' codes stay guarded in the kernel when the gate stops: pinned in bpffs. Not through
-# ReadWritePaths=/sys/fs/bpf (ProtectKernelTunables keeps all of /sys read-only, measured in systemd 257): the same
-# bpffs, bound where the gate can write.
-BindPaths=-/sys/fs/bpf:/run/arx/bpffs
+ReadOnlyPaths=/sys /proc/sys /proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs
+ReadOnlyPaths=-/proc/irq -/proc/apm -/proc/asound -/proc/bus -/proc/mtrr -/proc/scsi
+# Each mount under /sys also on its own. No ProtectControlGroups: on systemd 257 it mounts /sys again and leaves it, debugfs
+# and tracefs writable (measured); ReadOnlyPaths=/sys already keeps /sys/fs/cgroup read-only (257 and 252, measured).
+ReadOnlyPaths=-/sys/kernel -/sys/kernel/debug -/sys/kernel/tracing -/sys/kernel/security -/sys/kernel/config
+ReadOnlyPaths=-/sys/module -/sys/power -/sys/firmware -/sys/firmware/efi/efivars -/sys/devices -/sys/fs/pstore
+ReadOnlyPaths=/sys/fs/cgroup
+InaccessiblePaths=-/proc/kallsyms -/proc/kcore
+ReadWritePaths=/var/lib/arx -/sys/fs/bpf
 # What the gate holds (the secrets of the accounts' codes) is locked in memory: never written to swap.
 LimitMEMLOCK=infinity
 ProtectHome=read-only
 NoNewPrivileges=true
-ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
-ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
 RestrictAddressFamilies=AF_UNIX
@@ -2510,6 +2669,25 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action == "kcover":   # 0.1.2 · cobertura-kernel: setuid, memoria, discos montados, agentes (kguard)
             from arx.modules import kguard
             for f in kguard.findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
+        if action == "kshield_escape":   # 0.1.2 · lim-kernel (L1-9): salió de un contenedor (lo dice su linaje)
+            from arx.modules import ctrescape
+            for f in ctrescape.lineage_findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_brake":   # 0.1.2 · lim-kernel (revisión de L1, punto 5c): árboles valiosos
+            from arx.modules import kcover, kshield
+            f = kshield.valuable_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "root_unexplained":   # 0.1.2 · lim-kernel (revisión de L1, punto 5b): root de antes de armar
+            from arx.modules import baseline, kshield
+            accepted = set((((baseline.load() or {}).get("sets") or {}).get("root_unexplained") or {}))
+            # el journal se mira aquí, en el guardián (el gate no lanza procesos): pkexec o doas que lo apuntaron
+            if str(e.get("exe") or "") not in accepted and not (isinstance(e.get("pid"), int) and
+                                                                  kshield._journal_elevation(e["pid"])):
+                f = kshield.root_unexplained_finding(e)
                 groups[(f["fp_key"],)] = f
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra

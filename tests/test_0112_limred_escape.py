@@ -82,7 +82,7 @@ class BirthLineage(unittest.TestCase):
         self._escape()
         self.assertEqual(born.box_of(702), BOX)
         got = ctrescape.lineage_escapes(self.t.root)
-        self.assertEqual([(o["pid"], o["escaped"], o["drift"]) for o in got], [(702, "lineage", True)])
+        self.assertEqual([(o["pid"], o["escaped"], o["drift"]) for o in got], [(702, "lineage_born", True)])
 
     def test_the_sweep_reports_it_as_a_critical_escape(self):
         self._escape()
@@ -90,7 +90,7 @@ class BirthLineage(unittest.TestCase):
         esc = [f for f in found if f["kind"] == "container_escape"]
         self.assertEqual(len(esc), 1, found)
         self.assertEqual((esc[0]["sev"], esc[0]["target"]["escaped"], esc[0]["target"]["pids"]),
-                         ("crit", "lineage", [702]))
+                         ("crit", "lineage_born", [702]))
 
     def test_inside_its_namespaces_it_is_just_a_container_process(self):
         born.mark_box(800, BOX)
@@ -191,7 +191,7 @@ class IdentityAndFallback(unittest.TestCase):
         self._escape()
         # el mismo proceso, ya apuntado por otra vía con otro nombre de contenedor (el del linaje del núcleo)
         ctrescape._events.append({"pid": 1202, "exe": "/tmp/.x/payload", "box": {"id": "cgroup-4242"},
-                                  "escaped": "lineage", "tool": False, "start": 1302, "at": 0})
+                                  "escaped": "lineage_born", "tool": False, "start": 1302, "at": 0})
         found, _ = ctrescape.sweep(False, {}, proc=self.t.root, procs=[], peers={}, moved=[])
         esc = [f for f in found if f["kind"] == "container_escape"]
         self.assertEqual(len(esc), 1, found)

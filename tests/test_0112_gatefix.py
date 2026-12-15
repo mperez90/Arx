@@ -323,6 +323,9 @@ class ServiceOrder(unittest.TestCase):
                    mock.patch.object(gate, "_sd_notify", lambda m: calls.append(m)),
                    mock.patch.object(gate, "_stop_on_signals", rec("signals")),
                    mock.patch.object(gate, "_no_core_dumps", rec("no_core")),
+                   mock.patch.object(gate, "_forbid_processes", rec("no_processes")),
+                   # gatefix4: el filtro seccomp no se quita nunca: en el proceso de la suite, jamás
+                   mock.patch.object(gate, "_seccomp_no_processes", lambda: rec("seccomp")() or True),
                    mock.patch.object(gate, "_save_status", lambda g: None),
                    mock.patch.object(gate, "_append_events", lambda *a, **k: None),
                    mock.patch.object(gate, "effective_mode", lambda cfg=None: "observe"),
