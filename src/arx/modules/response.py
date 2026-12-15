@@ -5968,7 +5968,7 @@ def _nft_put(name: str, element: str, timeout_min: int | None):
     dos órdenes dejaba un instante sin él). Los sets de redes (intervalos) siguen con las dos órdenes: los kernels
     antiguos no aceptan quitar y poner el mismo intervalo en una transacción."""
     timeout = _native_timeout(timeout_min)
-    if _nft_has(name, element):
+    if _NftView().has(name, element):   # revisión I: por netlink, solo ese set
         if not name.startswith("block_net"):
             r = _nft_replace(name, element, timeout)
             if r.returncode == 0:
@@ -6286,36 +6286,97 @@ def _nft_canon(v) -> str | None:
         return v.strip() or None
 
 
+# Revisión independiente (I): `nft -j list table inet arx` volcaba TODOS los sets, también los medidores dinámicos del
+# freno de inundaciones que el kernel llena con la IP de origen de cada SYN (falsificable): 65.000 SYN falsos eran
+# 0,5-1 s de CPU, 122-244 MiB de memoria y 11,8 MiB de JSON por comprobación. Ahora se lee por netlink (nftnl, como el
+# escaneo) SOLO cada set que hace falta, y nunca uno que llene un tercero. Los sets de redes (intervalos, que netlink da
+# como pares de extremos) por `nft -j list set` de ese set solo (lo llena únicamente Arx). Sin netlink, elemento a
+# elemento como antes de 04-M1.
+_KEY_SHAPES = {
+    **{f"{base}4": ("ip4",) for base in ("block_ipv", "scan_block", "tarpit", "ctr_iso")},
+    **{f"{base}6": ("ip6",) for base in ("block_ipv", "scan_block", "tarpit", "ctr_iso")},
+    "c2_out4": ("ip4", "port"), "c2_out6": ("ip6", "port"), "block_tcp": ("port",), "block_udp": ("port",),
+}
+_WIDTH = {"ip4": 4, "ip6": 16, "port": 2}
+
+
+def _decode_key(name: str, key: bytes) -> str | None:
+    """La forma canónica de la clave de un elemento de un set de Arx, según cómo se define ese set."""
+    from arx.modules import nftnl
+    shape = _KEY_SHAPES.get(name)
+    if shape is None or not isinstance(key, bytes):
+        return None
+    widths = tuple(_WIDTH[t] for t in shape)
+    if len(shape) == 1:
+        w = widths[0]
+        fields = [key[:w]] if len(key) in (w, (w + 3) & ~3) else None
+    else:
+        fields = nftnl._fields(key, widths)
+    if not fields:
+        return None
+    out = []
+    for t, f in zip(shape, fields):
+        if t == "ip4":
+            out.append(str(ipaddress.IPv4Address(f)))
+        elif t == "ip6":
+            out.append(str(ipaddress.IPv6Address(f)))
+        else:
+            out.append(str(struct.unpack("!H", f[:2])[0]))
+    return " . ".join(out)
+
+
 class _NftView:
-    """Lo que hay en los sets de la tabla de Arx, leído UNA vez (04-M1) la primera vez que se pregunta."""
+    """Lo que hay en los sets de Arx que se preguntan, leído una vez por set y por pasada (04-M1, revisión I)."""
 
     def __init__(self):
-        self._sets: dict[str, set[str]] | None = None
-        self._read = False
+        self._sets: dict[str, set[str] | None] = {}
 
-    def _load(self) -> None:
-        self._read = True
-        try:
-            r = subprocess.run(["nft", "-j", "list", "table", "inet", "arx"], capture_output=True, text=True,
-                               timeout=15)
-            data = json.loads(r.stdout) if r.returncode == 0 else None
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            data = None
-        if not isinstance(data, dict) or not isinstance(data.get("nftables"), list):
-            return
-        sets: dict[str, set[str]] = {}
-        for item in data["nftables"]:
-            st = item.get("set") if isinstance(item, dict) else None
-            if isinstance(st, dict) and st.get("table") == "arx" and isinstance(st.get("name"), str):
-                sets[st["name"]] = {c for e in st.get("elem") or [] if (c := _nft_canon(e)) is not None}
-        self._sets = sets
+    def _read(self, name: str) -> set[str] | None:
+        from arx.modules import nftnl
+        if name in _KEY_SHAPES:
+            els = nftnl.set_elements(name)
+            if els is nftnl.ABSENT:
+                return set()
+            if els is None:
+                return None
+            vals = set()
+            for e in els:
+                v = _decode_key(name, e.get("key"))
+                if v is None:
+                    return None   # una clave que no es lo esperado: se pregunta elemento a elemento
+                vals.add(v)
+            return vals
+        if name.startswith("block_net"):
+            return _json_set(name)
+        return None
 
     def has(self, name: str, element: str) -> bool:
-        if not self._read:
-            self._load()
-        if self._sets is None:
-            return _nft_has(name, element)   # sin lectura de la tabla: como antes, elemento a elemento
-        return _nft_canon(element) in self._sets.get(name, ())
+        if name not in self._sets:
+            self._sets[name] = self._read(name)
+        got = self._sets[name]
+        if got is None:
+            return _nft_has(name, element)
+        return _nft_canon(element) in got
+
+
+def _json_set(name: str) -> set[str] | None:
+    """Los elementos de UN set de Arx por `nft -j list set` (solo para los de intervalos); set() si no existe."""
+    try:
+        r = subprocess.run(["nft", "-j", "list", "set", "inet", "arx", name], capture_output=True, text=True,
+                           timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return set() if re.search(r"No such file|does not exist", r.stderr or "") else None
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        return None
+    for item in (data.get("nftables") or []) if isinstance(data, dict) else []:
+        st = item.get("set") if isinstance(item, dict) else None
+        if isinstance(st, dict) and st.get("name") == name:
+            return {c for e in st.get("elem") or [] if (c := _nft_canon(e)) is not None}
+    return None
 
 
 def _nft_has(name: str, element: str) -> bool:
