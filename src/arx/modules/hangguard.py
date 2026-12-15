@@ -43,7 +43,6 @@ LEDGER = "/run/arx/hung.json"
 # lo que se puede dejar de leer si cuelga a Arx (lo sirve otro proceso u otra máquina); un disco local, nunca
 REMOTE_FS = ("fuse", "nfs", "cifs", "smb", "9p", "ceph", "glusterfs", "afs", "lustre", "gfs2", "ocfs2", "beegfs")
 KILLABLE_WAITS = frozenset({"nfs", "cifs", "smb", "9p", "p9_client", "ceph", "afs"})
-ROOT_FUSE_ABORT_S = 600.0   # un FUSE de root (o fuseblk) que deja a Arx esperando tanto, también se aborta
 # lo que en la espera del núcleo dice «sistema de ficheros que no contesta»
 _FS_WAITS = ("request_wait_answer", "fuse_", "nfs", "rpc_wait", "rpc_", "__rpc", "io_schedule", "folio_wait",
              "wait_on_page", "wait_on_buffer", "cifs", "smb", "9p", "p9_client", "ceph", "afs_")
@@ -205,15 +204,12 @@ def scan(now: float | None = None) -> list[dict]:
             continue
         where, _py_path = python_where(th.ident)   # solo para decir dónde; nunca para atribuir (revisión L4, A1)
         path, mount = _attribute(tid, kind)
-        if s["acted"] and blocked < RESTART_S and not (kind == "fuse" and blocked >= ROOT_FUSE_ABORT_S
-                                                       and not s.get("aborted_root")):
+        if s["acted"] and blocked < RESTART_S:
             continue
         ev = _remedy(th.name, kind, where, path, mount, blocked)
         with _lock:
             if tid in _seen:
                 _seen[tid]["acted"] = True
-                if ev and ev["target"].get("aborted") and blocked >= ROOT_FUSE_ABORT_S:
-                    _seen[tid]["aborted_root"] = True
         if ev:
             out.append(ev)
             _emit(ev)
@@ -317,18 +313,13 @@ def _remedy(name: str, kind: str, where: str, path: str | None, mount: dict | No
     point = mount["point"] if mount else None
     # Solo un FUSE o un sistema de ficheros de red queda fuera para Arx: un disco local lento (o saturado a propósito)
     # nunca, ni la raíz: dejar de leer «/» sería cegarse uno mismo, justo lo que querría quien satura la E/S
-    fstype = str((mount or {}).get("fstype", ""))
     user_fuse = mount is not None and fusefence.is_fuse(mount) and fusefence.untrusted({**mount, "point": None})
-    # revisión L4 (B5): un FUSE de root o un fuseblk (un disco por FUSE) no es «remoto»: se deja de leer solo si se
-    # aborta; un FUSE de usuario y un sistema de ficheros de red, siempre
-    remote = mount is not None and point not in ("/", None) and (user_fuse or (fstype.startswith(REMOTE_FS)
-                                                                             and not fusefence.is_fuse(mount)))
+    # ronda 2 (N6): un FUSE de root que deja colgado a Arx tampoco se vuelve a leer (no se aborta: solo se avisa)
+    remote = mount is not None and point not in ("/", None) and (user_fuse or fusefence.markable(mount))
     waiting = (fusefence.waiting(mount) or 0) if mount is not None and fusefence.is_fuse(mount) else 0
+    # revisión L4 ronda 2 (N6): solo el FUSE de un usuario se aborta. El de root o un fuseblk (lxcfs, ntfs-3g) es del
+    # sistema: se avisa y no se vuelve a leer; lo que Arx lee de rutas de otros ya va por el trabajador desechable
     if user_fuse and waiting > 0:
-        aborted = fusefence.abort(mount)
-    elif mount is not None and fusefence.is_fuse(mount) and waiting > 0 and blocked >= ROOT_FUSE_ABORT_S:
-        # punto 9 (revisión): también el FUSE de root se puede abortar; con mucho más margen (lxcfs y compañía), porque
-        # mientras tanto el hilo de Arx no tiene otra salida
         aborted = fusefence.abort(mount)
     if remote or aborted:
         fusefence.note_hung(point, dev=mount.get("dev"))
@@ -343,10 +334,6 @@ def _remedy(name: str, kind: str, where: str, path: str | None, mount: dict | No
         detail = tr("the FUSE filesystem at {point} (served by uid {uid}) left Arx's {name} thread waiting for {s} s: "
                     "Arx aborted its connection, the thread came back, and Arx will not read it again (its owner can "
                     "mount it again: fusermount -u {point})", point=point, uid=owner, name=name, s=int(blocked))
-    elif kind == "fuse" and mount is not None and fusefence.is_fuse(mount):
-        detail = tr("Arx's {name} thread has been stuck for {s} s waiting for the FUSE filesystem {mount} ({where}{at}): "
-                    "if it does not answer within {n} min, Arx aborts its connection", name=name, s=int(blocked),
-                    where=where, at=f", {path}" if path else "", mount=point, n=int(ROOT_FUSE_ABORT_S // 60))
     elif kind == "fuse":
         detail = tr("Arx's {name} thread has been stuck for {s} s waiting for the FUSE filesystem {mount} ({where}{at}): "
                     "Arx will not read it again; it is not an account's filesystem Arx may abort, so the thread "

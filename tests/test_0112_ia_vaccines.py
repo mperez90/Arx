@@ -336,7 +336,8 @@ class Regex(_Base):
             status, why = vaccines.validate(v, [])
         self.assertEqual(out["hits"], [], "ni «trampa» ni coincidencia: sin veredicto")
         self.assertEqual(status, "insufficient")
-        self.assertIn("no se pudieron comprobar", why)
+        # revisión L4 ronda 2 (N9): una muerte del subproceso cuenta como el tope (agotaron su tiempo)
+        self.assertRegex(why, "no se pudieron comprobar|agotaron su tiempo")
 
     def test_adjacent_large_quantifiers_are_rejected(self):
         for rx in (".{0,1024}.{0,1024}", "a.{0,600}b.{0,600}c", "x.{0,16}y.{0,16}z.{0,16}w",

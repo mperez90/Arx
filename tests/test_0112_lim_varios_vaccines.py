@@ -218,20 +218,32 @@ class SlowRules(_Vaccines):
             self.assertIn("vaccine_rule_quarantined", f.read())
 
     def test_rules_left_unchecked_by_the_total_budget_are_continued_next_sweep(self):
-        # 25 reglas lentas: con un tope total de 1 s de CPU no caben en un barrido en ninguna máquina
+        """25 reglas y un tope total que solo deja terminar 3 por barrido (determinista: el subproceso, sustituido; la
+        revisión ronda 2, N10, vio que con la máquina cargada el tiempo real hacía la prueba intermitente). Cada barrido
+        sigue por donde se quedó; unos barridos después, todas comprobadas."""
         self.apply({f"v.{c}": [(c, SLOW.replace("Q", c.upper()), "malicious")] for c in "bcdefghijklmnoprstuvwxyz0"})
-        path = self.file(b"a" * (3 << 20))
-        dfa_only(self)   # y sin el motor de bits, que las resolvería todas de una vez
-        with mock.patch.object(vaccines, "RULES_HIT_CPU_S", 1), mock.patch.object(vaccines, "RULE_RE_S", 0.05):
-            first = self.off_main(lambda: sandbox._analyze_cached(path))
+        path = self.file(b"a" * 4096)
+        os.utime(path, (time.time() - 60, time.time() - 60))
+        calls = []
+
+        def fake(patterns, texts, cpu_s=5, re_s=None, dfa_s=None):
+            calls.append(len(patterns))
+            run = vaccines.RuleRun(len(patterns))
+            for j in range(min(3, len(patterns))):
+                run.done[j], run.cpu[j] = True, 0.3
+            run.budget_hit = len(patterns) > 3
+            return run
+        with mock.patch.object(vaccines, "match_rules", side_effect=fake), mock.patch.object(statsig, "RACY_NS", 0):
+            first = sandbox._analyze_cached(path)
             self.assertEqual(first["verdict"], "unknown", first)
             self.assertTrue(first.get("rules_pending"))
-            for _ in range(12):
-                rep = self.off_main(lambda: sandbox._analyze_cached(path))
+            for _ in range(30):
+                rep = sandbox._analyze_cached(path)
                 if not rep.get("rules_pending"):
                     break
         self.assertFalse(rep.get("rules_pending"), "unos barridos después, todas comprobadas")
         self.assertEqual(rep["verdict"], "clean")
+        self.assertLessEqual(len(calls), 25, "cada barrido avanza")
 
     def test_validation_measures_each_rule_on_the_host(self):
         v = {"id": "r.1", "version": 1, "description": "regla", "iocs": {}, "rules": [

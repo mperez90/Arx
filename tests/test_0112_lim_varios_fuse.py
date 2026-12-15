@@ -221,16 +221,17 @@ class HangGuard(_Host):
         self.assertEqual(len(found), 1)
         self.assertFalse(found[0]["target"]["aborted"], "lxcfs es de root: no se aborta al minuto")
         exit_.assert_not_called()   # una espera FUSE no la corta ni el reinicio: no se sale
-        self.assertIsNone(fusefence.risky("/var/lib/lxcfs/proc/meminfo"), "de root y sin abortar: se sigue leyendo")
-        # punto 9 (revisión): si tampoco contesta en ROOT_FUSE_ABORT_S, también el FUSE de root se aborta
-        with mock.patch.object(hangguard, "ROOT_FUSE_ABORT_S", 0.0):
-            os.makedirs(os.path.join(self.d, "fusectl", "64"), exist_ok=True)
-            with open(os.path.join(self.d, "fusectl", "64", "waiting"), "w") as f:
-                f.write("1\n")
-            open(os.path.join(self.d, "fusectl", "64", "abort"), "w").close()
-            found = hangguard.scan()
-        self.assertTrue(found and found[0]["target"]["aborted"])
-        self.assertIsNotNone(fusefence.risky("/var/lib/lxcfs/proc/meminfo"))
+        # revisión L4 ronda 2 (N6): nunca se aborta (es del sistema), pero ya no se vuelve a leer
+        self.assertIsNotNone(fusefence.risky("/var/lib/lxcfs/proc/meminfo"), "de root y colgado: no se lee más")
+        os.makedirs(os.path.join(self.d, "fusectl", "64"), exist_ok=True)
+        with open(os.path.join(self.d, "fusectl", "64", "waiting"), "w") as f:
+            f.write("1\n")
+        open(os.path.join(self.d, "fusectl", "64", "abort"), "w").close()
+        hangguard._seen.clear()
+        found = hangguard.scan()
+        self.assertFalse(any(f["target"]["aborted"] for f in found), "ni pasado mucho tiempo")
+        with open(os.path.join(self.d, "fusectl", "64", "abort")) as f:
+            self.assertEqual(f.read(), "")
 
     def test_python_locals_never_decide_what_is_aborted(self):
         """Revisión L4 (A1): la variable `path` de una función no dice en qué espera el hilo; la llamada al sistema sí."""

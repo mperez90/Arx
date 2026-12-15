@@ -260,7 +260,7 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         return _unknown(path, tr("it could not be read in time (its filesystem did not answer)"))
     meta, raw = got
     head, tail, total = raw[:meta["head"]], raw[meta["head"]:], int(meta["size"])
-    digest = _Hex(meta["sha256"])
+    digest = _Hex(meta.get("sha256") or "")   # sin huella entera (más de HASH_CAP): parcial, nunca «limpio»
     data = head + b"\n" + tail if tail else head
     ftype = file_type(head)
     entropy = shannon_entropy(head)
@@ -269,7 +269,9 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
     unchecked, pending = None, False
     try:
         from arx.modules import vaccines  # perezoso: vaccines importa este módulo
-        vh = vaccines.static_hits(text, digest.hexdigest())
+        # sin huella entera, las reglas se recuerdan por la de lo leído (y nunca casa con la de una muestra conocida)
+        vkey = digest.hexdigest() or "partial-" + hashlib.sha256(raw + str(total).encode()).hexdigest()
+        vh = vaccines.static_hits(text, vkey)
         hits += vh
         if getattr(vh, "incomplete", False):   # revisión L4 (A2): hay coincidencias, pero no se miraron todas
             unchecked = tr("the vaccine rules ran out of their time budget on this file")
@@ -302,7 +304,7 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         reasons = [tr("no indicators, but only {v} of {total} B were analyzed",
                       v=len(head) + len(tail), total=total)]
     return {
-        "path": path, "ok": True, "sha256": digest.hexdigest(),
+        "path": path, "ok": True, "sha256": digest.hexdigest() or None,
         "size": total, "truncated": partial,
         "type": ftype, "shebang": _shebang(head), "entropy": entropy,
         "strings": extract_strings(data),

@@ -16,7 +16,7 @@ mínimo escrito aquí mismo (protocolo del núcleo, sin libfuse) contesta el INI
   F. (revisión L4) un hilo que entró por un ENLACE (o un enlace mágico) se atribuye al FUSE por su descriptor, no por
      el texto de la ruta, y se aborta.
   G. (revisión L4) un FUSE de root que no contesta: el trabajador desechable se tira a su plazo y el montaje queda fuera;
-     un hilo de Arx atrapado ahí no se aborta enseguida (es de root), pero sí pasado ROOT_FUSE_ABORT_S.
+     un hilo de Arx atrapado ahí se avisa y ese montaje no se vuelve a leer, pero nunca se aborta (es del sistema).
 
 Uso:  sudo python3 lab/lim-varios/fuse_lab.py /ruta/al/repo
 Debe salir:  ── N pasan, 0 fallan
@@ -179,19 +179,10 @@ def review_cases() -> None:
     check("y ese montaje queda fuera para Arx", fusefence.risky(rootfs + "/y") is not None)
     check("se dijo en el acto (hangguard lo apuntó)", any(e["target"]["wait"] == "worker" for e in hangguard._events))
     rootfs2 = fresh("rootfs2", uid=0)
-    hangguard.ROOT_FUSE_ABORT_S = 3600.0
     f, t, out = caught_by_hangguard(lambda: os.stat(rootfs2 + "/x"), "lab-root", want_abort=False, tries=4)
-    check("un hilo atrapado en el FUSE de root: detectado, sin abortar enseguida",
+    check("un hilo atrapado en el FUSE de root: detectado y avisado, nunca abortado (es del sistema: N6)",
           bool(f) and f["target"]["mount"] == rootfs2 and not f["target"]["aborted"])
-    hangguard.ROOT_FUSE_ABORT_S = 2.0
-    found = []
-    for _ in range(6):
-        found += [x for x in hangguard.scan() if x["target"]["thread"] == "lab-root" and x["target"]["aborted"]]
-        if found:
-            break
-        time.sleep(1)
-    t.join(5)
-    check("pasado ROOT_FUSE_ABORT_S, se aborta y el hilo vuelve", bool(found) and not t.is_alive(), str(out.get("r")))
+    check("y ese montaje ya no se lee", fusefence.risky(rootfs2 + "/y") is not None)
 
 
 def main() -> int:

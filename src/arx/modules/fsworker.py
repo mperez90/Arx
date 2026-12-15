@@ -28,7 +28,10 @@ import sys
 import threading
 import time
 
-DEADLINE_S = 10.0      # lo más que se espera a una petición (leer y resumir 6 MiB tarda décimas)
+DEADLINE_S = 10.0      # lo más que se espera SIN que el trabajador dé señales (un latido por segundo mientras lee)
+MAX_TOTAL_S = 120.0    # lo más que se espera aunque dé señales: lento, no colgado (se tira, sin marcar nada)
+HASH_CAP = 256 << 20   # el sha256 entero, como mucho de esto (revisión L4 ronda 2, N1: un disperso de 200 GiB)
+HB_S = 1.0
 MAX_REPLY = 16 << 20
 INPROC = False         # solo las pruebas: la misma lógica en el propio proceso (para poder sustituir piezas)
 _BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import fsworker; fsworker._serve()")
@@ -90,10 +93,24 @@ def _glob(pattern: str, limit: int) -> list[str]:
     return [p for p in found if fusefence.safe_stat(p, follow=False) is not None][:limit]
 
 
+_hb = {"out": None, "t": 0.0}
+
+
+def _beat() -> None:
+    """Un latido hacia Arx (como mucho uno por HB_S): sigue trabajando, no está colgado."""
+    out = _hb["out"]
+    now = time.monotonic()
+    if out is not None and now - _hb["t"] >= HB_S:
+        _hb["t"] = now
+        out.write(b"H \n")
+        out.flush()
+
+
 def _do(req: dict) -> tuple[dict | None, bytes]:
     import hashlib
     import stat as _stat
     from arx.modules import fusefence
+    fusefence.adopt_hung(req.get("hung"))
     op, path = req.get("op"), req.get("path")
     follow = bool(req.get("follow", True))
     if op == "stat":
@@ -139,25 +156,39 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
         if op == "read":
             return {"st": _st(st)}, os.read(fd, max(0, min(limit, MAX_REPLY)))
         if op == "hash":
+            limit = min(limit or HASH_CAP, HASH_CAP)
+            if st.st_size > limit:
+                return {"st": _st(st), "too_big": True}, b""
             h = hashlib.new(req.get("algo") or "sha256")
             total = 0
             while chunk := os.read(fd, 1 << 20):
                 total += len(chunk)
-                if limit and total > limit:
+                if total > limit:
                     return {"st": _st(st), "too_big": True}, b""
                 h.update(chunk)
+                _beat()
             return {"st": _st(st), "hex": h.hexdigest(), "size": total}, b""
         if op == "sample":
+            # la cabeza y la cola (con lseek: un disperso de 200 GiB no se recorre); el sha256 entero solo hasta
+            # HASH_CAP (un malware conocido no pesa más; lo que pase queda «parcial» y sin huella)
             head_n, tail_n = int(req.get("head") or 0), int(req.get("tail") or 0)
             head = os.read(fd, head_n)
-            h = hashlib.sha256(head)
+            size = st.st_size
+            whole = size <= HASH_CAP
+            h = hashlib.sha256(head) if whole else None
             tail, total = b"", len(head)
-            while chunk := os.read(fd, 1 << 20):
-                h.update(chunk)
-                total += len(chunk)
-                tail = (tail + chunk)[-tail_n:] if tail_n else b""
-            return {"st": _st(st), "sha256": h.hexdigest(), "size": total, "head": len(head),
-                    "tail": len(tail)}, head + tail
+            if whole:
+                while chunk := os.read(fd, 1 << 20):
+                    h.update(chunk)
+                    total += len(chunk)
+                    tail = (tail + chunk)[-tail_n:] if tail_n else b""
+                    _beat()
+            elif tail_n and size > len(head):
+                os.lseek(fd, max(len(head), size - tail_n), os.SEEK_SET)
+                tail = os.read(fd, tail_n)
+                total = size
+            return {"st": _st(st), "sha256": h.hexdigest() if h else None, "size": total if whole else size,
+                    "head": len(head), "tail": len(tail)}, head + tail
         return None, b""
     finally:
         os.close(fd)
@@ -179,6 +210,7 @@ def _serve() -> None:
             out.flush()
 
     fusefence._on_step = step
+    _hb["out"] = out
     for line in sys.stdin.buffer:
         try:
             req = json.loads(line)
@@ -238,7 +270,8 @@ def _discard(p, at: str | None, mount: dict | None = None) -> None:
     try:
         from arx.modules import fusefence
         m = (fusefence.mount_by_id(mount.get("id")) or mount) if mount else fusefence.mount_for(at)
-        if m is not None and m.get("point") not in ("/", None):
+        # revisión L4 ronda 2 (N1): un sistema de ficheros local nunca queda fuera (solo FUSE o red)
+        if m is not None and m.get("point") not in ("/", None) and fusefence.markable(m):
             fusefence.note_hung(m["point"], dev=m.get("dev"))
             _note(at or m["point"], m)
     except Exception:  # noqa: BLE001
@@ -277,21 +310,27 @@ def _line(fd: int, deadline: float) -> bytes | None:
     return line[:-1]
 
 
-def _exchange(p, req: dict, deadline: float):
-    """(meta, datos) o ("hung", ruta, montaje) si no contestó a tiempo."""
+def _exchange(p, req: dict, deadline: float, step_s: float = DEADLINE_S):
+    """(meta, datos), ("hung", ruta, montaje) si dejó de dar señales, o ("slow", None, None) si las da pero no acaba
+    en MAX_TOTAL_S (lento: se tira sin marcar nada)."""
     at, mount = None, None
+    hard = time.monotonic() + max(MAX_TOTAL_S, step_s)
     p.stdin.write(json.dumps(req).encode() + b"\n")
     fd = p.stdout.fileno()
     while True:
         tag = _read_exact(fd, 2, deadline)
-        if tag in (b"A ", b"M "):
+        if tag in (b"A ", b"M ", b"H "):
             line = _line(fd, deadline)
             if line is None:
                 return ("hung", at, mount)
             if tag == b"A ":
                 at = os.fsdecode(line)
-            else:
+            elif tag == b"M ":
                 mount = json.loads(line)
+            else:   # un latido: trabaja; el plazo se renueva, hasta el total
+                deadline = min(hard, time.monotonic() + step_s)
+                if time.monotonic() >= hard:
+                    return ("slow", None, None)
             continue
         if tag != b"R ":
             return ("hung", at, mount)
@@ -316,6 +355,12 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
         meta, data = _do(req)   # fuera de Linux no hay FUSE de usuarios que esperar: en el propio proceso
         return meta, data
     deadline = time.monotonic() + deadline_s
+    path = req.get("path")
+    if req.get("op") != "resolve":
+        from arx.modules import fusefence
+        if isinstance(path, str) and path.startswith("/") and fusefence.risky(path) is not None:
+            return None   # revisión L4 ronda 2 (N7): a un montaje que no se lee no se manda a nadie
+        req = {**req, "hung": fusefence.hung_list()}   # y el trabajador sabe cuáles son (es otro proceso)
     if not _slots.acquire(timeout=deadline_s):
         return None
     try:
@@ -331,7 +376,7 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
             except OSError:
                 return None
         try:
-            got = _exchange(p, req, deadline)
+            got = _exchange(p, req, deadline, deadline_s)
         except (OSError, ValueError, struct.error):
             got = ("hung", None, None)
         if len(got) == 3:

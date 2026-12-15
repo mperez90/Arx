@@ -585,7 +585,9 @@ class VaccineRules(_State):
     def test_only_the_cpu_limit_is_a_budget_not_any_sigkill(self):
         import signal
         import subprocess
-        for code, want in ((-signal.SIGKILL, None), (-signal.SIGXCPU, self.v.BUDGET)):
+        # revisión L4 ronda 2 (N9): cualquier muerte del subproceso es como el tope (lo terminado vale; la regla en
+        # marcha gasta un intento), nunca «no casa»
+        for code, want in ((-signal.SIGKILL, self.v.BUDGET), (-signal.SIGXCPU, self.v.BUDGET), (1, self.v.BUDGET)):
             done = subprocess.CompletedProcess([], code, b"", b"")
             with mock.patch.object(self.v.subprocess, "run", lambda *a, d=done, **k: d), \
                     mock.patch.object(self.v, "WATCH_PARENT", False):   # el camino de subprocess.run (3.11+)

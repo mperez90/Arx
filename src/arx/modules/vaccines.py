@@ -327,11 +327,11 @@ def match_rules(patterns: list[str], texts: list[bytes], cpu_s: float = RULES_CP
                            timeout=cpu_s * 5 + 10, cwd="/", env={}, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if r.returncode not in (0, -signal.SIGXCPU):
-        return None
     if not _parse_lines(r.stdout, run, list(range(len(patterns))), len(texts)):
         return None
-    run.budget_hit = r.returncode == -signal.SIGXCPU
+    # revisión L4 ronda 2 (N9): una muerte del subproceso (el tope de CPU, la memoria, un SIGKILL) es como el tope: lo
+    # que terminó vale, y la regla que estaba en marcha gasta un intento (con tope y final definitivo)
+    run.budget_hit = r.returncode != 0
     if not run.budget_hit and not all(run.done):
         return None   # salió bien pero no contó todas: no se fía
     return run
@@ -452,9 +452,7 @@ def _match_watched(patterns, texts, cpu_s, re_s, dfa_s, run: RuleRun) -> RuleRun
             start, restart = current, True
             continue
         if not restart:
-            if rc not in (0, -signal.SIGXCPU):
-                return None
-            run.budget_hit = rc == -signal.SIGXCPU
+            run.budget_hit = rc != 0   # N9: cualquier muerte, como el tope
             if not run.budget_hit and not all(run.done):
                 return None
             return run

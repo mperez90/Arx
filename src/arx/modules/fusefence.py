@@ -506,6 +506,42 @@ def conf_allows_other(paths=FUSE_CONF) -> str | None:
     return None
 
 
+NETWORK_FS = ("nfs", "cifs", "smb", "9p", "ceph", "glusterfs", "afs", "lustre", "gfs2", "ocfs2", "beegfs", "davfs")
+
+
+def markable(m: dict | None) -> bool:
+    """Revisión L4 ronda 2 (N1): solo un FUSE o un sistema de ficheros de red pueden quedar «colgados» para Arx. Uno
+    local (ext4, xfs, btrfs, tmpfs…) nunca: lo lento ahí lo provoca cualquiera (un fichero disperso enorme) y dejar de
+    leerlo sería cegar a Arx justo donde actúa (/tmp)."""
+    if not m:
+        return False
+    fstype = str(m.get("fstype") or "")
+    return is_fuse(m) or fstype.startswith(NETWORK_FS)
+
+
+def hung_list() -> list:
+    """Los montajes que Arx no lee ahora ([punto, dispositivo, segundos que quedan]): se le pasan al trabajador, que es
+    otro proceso (revisión L4 ronda 2, N7)."""
+    now = time.monotonic()
+    with _lock:
+        return [[p, d, round(u - now, 1)] for p, (u, d) in _hung.items() if u > now]
+
+
+def adopt_hung(items) -> None:
+    """En el trabajador: los montajes colgados que sabe Arx."""
+    if not isinstance(items, list):
+        return
+    now = time.monotonic()
+    with _lock:
+        for it in items:
+            try:
+                point, dev, left = str(it[0]), it[1], float(it[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            _hung[point] = (now + max(0.0, left), dev)
+        _cache["at"] = None
+
+
 def note_hung(point: str, ttl: float = HUNG_TTL_S, dev: int | None = None) -> None:
     """Este montaje dejó colgado a Arx (hangguard, fsworker): nadie de Arx vuelve a entrar en él durante `ttl`, mientras
     sea ESE montaje (su dispositivo)."""

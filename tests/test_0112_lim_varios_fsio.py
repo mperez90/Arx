@@ -213,11 +213,19 @@ FAKE = textwrap.dedent("""
     for line in sys.stdin.buffer:
         req = json.loads(line)
         out.write(b"A " + req["path"].encode() + b"\\n")
-        out.write(b"M " + json.dumps({"id": 777, "dev": 4242, "point": "/srv/rootfuse", "fstype": "fuse.x"}).encode()
-                  + b"\\n")
+        local = "local" in req["path"]
+        out.write(b"M " + json.dumps({"id": 778 if local else 777, "dev": 4242, "point": "/srv/rootfuse",
+                                      "fstype": "ext4" if local else "fuse.x"}).encode() + b"\\n")
         out.flush()
-        if "hang" in req["path"]:
+        if "beat" in req["path"]:   # lento pero vivo: latidos durante 1,6 s y después contesta
+            for _ in range(8):
+                time.sleep(0.2)
+                out.write(b"H \\n")
+                out.flush()
+        elif "hang" in req["path"]:
             time.sleep(3600)
+        if req.get("hung"):
+            req["path"] = req["path"] + "|hung=" + json.dumps(req["hung"])
         body = json.dumps({"meta": {"ok": req["path"]}, "len": 0}).encode()
         out.write(b"R " + len(body).to_bytes(4, "big") + body)
         out.flush()
@@ -239,9 +247,11 @@ class WorkerDeadlineTests(unittest.TestCase):
                   mock.patch.object(fsworker, "_idle", []),
                   mock.patch.object(sys, "platform", "linux"),
                   mock.patch.object(fusefence, "mount_by_id",
-                                    side_effect=lambda i: {"id": 777, "dev": 4242, "point": "/srv/rootfuse",
-                                                           "fstype": "fuse.x", "opts": "", "super": "user_id=0"}
-                                    if i == 777 else None),
+                                    side_effect=lambda i: {"id": i, "dev": 4242, "point": "/srv/rootfuse",
+                                                           "fstype": "fuse.x" if i == 777 else "ext4", "opts": "",
+                                                           "super": "user_id=0"} if i in (777, 778) else None),
+                  mock.patch.object(fusefence, "risky", side_effect=lambda p: {"point": "/hung"}
+                                    if str(p).startswith("/hung/") else None),
                   mock.patch.object(fusefence, "note_hung", side_effect=lambda pt, **kw: self.noted.append((pt, kw))),
                   mock.patch.object(fsworker, "_note", side_effect=lambda at, m: self.noted.append(("note", at)))):
             p.start()
@@ -273,6 +283,25 @@ class WorkerDeadlineTests(unittest.TestCase):
         self.spawned[0].wait(5)   # se mató
         self.assertEqual(fsworker.call({"op": "stat", "path": "/c"}), ({"ok": "/c"}, b""))
         self.assertEqual(len(self.spawned), 2)
+
+    def test_n1_slow_but_alive_is_not_hung(self):
+        """Revisión ronda 2 (N1): los latidos renuevan el plazo; solo se tira lo que deja de darlos."""
+        t0 = time.monotonic()
+        meta, _ = fsworker.call({"op": "hash", "path": "/data/beat"}, deadline_s=0.5)
+        self.assertTrue(meta["ok"].startswith("/data/beat"))
+        self.assertGreater(time.monotonic() - t0, 1.2)
+        self.assertEqual(self.noted, [])
+
+    def test_n1_a_local_filesystem_is_never_marked(self):
+        self.assertIsNone(fsworker.call({"op": "stat", "path": "/tmp/local-hang"}, deadline_s=0.5))
+        self.assertEqual(self.noted, [], "un disco local (o un disperso enorme en /tmp) nunca deja /tmp fuera")
+
+    def test_n7_nothing_is_sent_to_a_hung_mount_and_the_worker_knows_the_hung_ones(self):
+        self.assertIsNone(fsworker.call({"op": "stat", "path": "/hung/x"}))
+        self.assertEqual(self.spawned, [], "ni se lanzó un trabajador")
+        with mock.patch.object(fusefence, "hung_list", return_value=[["/srv/nfs", 77, 10.0]]):
+            meta, _ = fsworker.call({"op": "stat", "path": "/data/x"})
+        self.assertIn('"/srv/nfs"', meta["ok"])
 
     def test_other_threads_do_not_wait_behind_a_silent_worker(self):
         hung = threading.Thread(target=lambda: fsworker.call({"op": "stat", "path": "/hang"}, deadline_s=3))
@@ -321,6 +350,19 @@ class WorkerProtocolTests(unittest.TestCase):
         meta, raw = fsworker.read(self.f, 4)
         self.assertEqual(raw, b"\x7fELF")
         self.assertIsNone(fsworker.stat(self.f + ".nope"))
+        big = os.path.join(self.tmp, "sparse")   # revisión ronda 2 (N1): 200 GiB dispersos, al momento y sin huella
+        with open(big, "wb") as fh:
+            fh.write(b"\x7fELF" + b"\0" * 60)
+            fh.truncate(200 << 30)
+            fh.seek((200 << 30) - 3)
+            fh.write(b"END")
+        t0 = time.monotonic()
+        meta, raw = fsworker.sample(big, 64, 3)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertIsNone(meta["sha256"])
+        self.assertEqual(meta["size"], 200 << 30)
+        self.assertTrue(raw.endswith(b"END"))
+        self.assertTrue(fsworker.file_hash(big)["too_big"])
         chain = fsworker.chain(self.f)
         self.assertIn("/", [e[0] for e in chain])
         self.assertIn(os.path.realpath(self.tmp), [e[0] for e in chain])   # también la ruta real
