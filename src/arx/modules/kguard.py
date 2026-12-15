@@ -407,9 +407,14 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
         # struct sock* y path vive después de él (en unix_sock): fuera del tipo, por eso con bpf_probe_read_kernel.
         return [
             b.ldx_dw(7, 6, 8 * arg["other"]), ("jeq_imm", 7, 0, "allow"),
-            b.add_imm(7, off["unix_path"] + off["path_dentry"]),
-            *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
-            b.ldx_dw(8, 10, AG_TMP), ("jeq_imm", 8, 0, "allow"),                  # r8 = la dentry del socket
+            b.mov_imm(8, 0), b.add_imm(7, off["unix_path"] + off["path_dentry"]),
+            *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "ag_map"),
+            b.ldx_dw(8, 10, AG_TMP),                                              # r8 = la dentry del socket
+            "ag_map",
+            # 0.1.2 · lim-kernel (L1-5): antes que el nombre, ¿lo escucha un agente verificado? (kshield marca el
+            # socket en listen()/accept() por el inodo del ejecutable: `ssh-agent -a /cualquier/ruta` también)
+            b.ldx_dw(7, 6, 8 * arg["other"]), *_ks.agent_check(fds, 7, "is_agent"),
+            ("jeq_imm", 8, 0, "allow"),
             b.mov_reg(7, 8), b.add_imm(7, off["d_name"] + off["qstr_name"]),
             *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
             b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"),
@@ -427,11 +432,12 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             b.ldx_dw(7, 6, 8 * arg["other"]), ("jeq_imm", 7, 0, "allow"),
             b.ldx_dw(2, 7, off["sk_peer_cred"]), ("jeq_imm", 2, 0, "allow"),
             b.ldx_w(3, 2, off["cred_euid"]), b.stx_dw(10, 3, V + O_A),          # a = el dueño del agente
-            b.st_dw(10, V + O_B, 0),
+            b.st_dw(10, V + O_B, 0), ("jeq_imm", 8, 0, "ag_done"),
             b.mov_reg(7, 8), b.add_imm(7, off["d_inode"]),
             *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
             b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"), b.add_imm(7, off["i_ino"]),
             *_probe(V + O_B, 8, 7),                                               # b = el inodo (para el aviso)
+            "ag_done",
         ]
     if hook == "userns":
         return [b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_A),
@@ -1085,15 +1091,19 @@ class KernelCover:
         self.why[hook] = str(last)[:300] if last else "?"
 
     def _load_trackers(self, fds: dict) -> None:
-        """Los programas de kshield que solo llevan cuentas: el exec (credforge) y el setuid si el de kguard no cargó.
-        Lo que no carga solo se dice."""
-        lin = self.lineage
+        """Los programas de kshield que solo llevan cuentas: el exec (credforge), el setuid si el de kguard no cargó, y
+        las marcas de los sockets de agentes. Lo que no carga solo se dice."""
+        sh, lin = self.shield, self.lineage
         tracks = []
         if lin is not None and "credexec" in self.loaded:
             tracks.append(("trk_exec", "bpf_lsm_bprm_committing_creds", lambda: _ks.track_exec_program(self.off, fds)))
             if "setuid" not in self.loaded:
                 tracks.append(("trk_setuid", "bpf_lsm_task_fix_setuid",
                                lambda: _ks.track_setuid_program(self.off, fds)))
+        if sh is not None and "agent" in self.loaded and self.off.get("sock_sk") is not None:
+            tracks += [("agent_listen", "bpf_lsm_socket_listen", lambda: _ks.agent_mark_program(self.off, fds)),
+                       ("agent_accept", "bpf_lsm_socket_accept", lambda: _ks.agent_mark_program(self.off, fds)),
+                       ("agent_free", "bpf_lsm_sk_free_security", lambda: _ks.agent_free_program(fds))]
         for name, func, build in tracks:
             tid = (self.off.get("func_ids") or {}).get(func)
             if tid is None:

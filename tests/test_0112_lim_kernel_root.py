@@ -28,6 +28,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import shutil  # noqa: E402
+import socket  # noqa: E402
 import struct  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -152,7 +153,7 @@ class Shield(unittest.TestCase):
 
     # ── L1-1 ─────────────────────────────────────────────────────────────────
     def test_all_load(self):
-        want = {"memexec", "mmapx", "memopen", "credexec", "memdev", "trk_exec"}
+        want = {"memexec", "mmapx", "memopen", "credexec", "memdev", "trk_exec", "agent_listen"}
         self.assertTrue(want <= set(self.kc.loaded), self.kc.why)
         self.assertTrue(self.lin.loaded.get("fork") and self.lin.loaded.get("exec"), self.lin.why)
 
@@ -355,6 +356,24 @@ except b.BpfError as e:
             os.unlink(suid)
 
     # ── L1-5 ─────────────────────────────────────────────────────────────────
+    def test_agent_with_any_path_is_recognised(self):
+        d = tempfile.mkdtemp(dir=self.tmp)
+        os.chmod(d, 0o777)
+        path = os.path.join(d, "not-an-agent-name")
+        rc, out = sh(f"su {USER} -s /bin/sh -c 'ssh-agent -a {path} >/dev/null'")
+        self.assertEqual(rc, 0, out)
+        try:
+            time.sleep(0.3)
+            self.as_admin(False)
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(path)
+            s.close()
+            ev = self.events("agent")
+            self.assertTrue(ev, ev)
+        finally:
+            sh(f"pkill -u {USER} ssh-agent")
+
+    # ── L1-8 / L1-9 ─────────────────────────────────────────────────────────
 
 
 if __name__ == "__main__":

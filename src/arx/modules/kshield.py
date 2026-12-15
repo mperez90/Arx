@@ -616,6 +616,36 @@ def track_setuid_program(off: dict, fds: dict) -> bytes:
     return b.assemble([b.mov_reg(6, 1), *setuid_track(off, fds), b.mov_imm(0, 0), b.exit_()])
 
 
+def agent_mark_program(off: dict, fds: dict) -> bytes:
+    """socket_listen(sock, …) / socket_accept(sock, …): si quien escucha o acepta es un agente de claves verificado (por
+    el inodo de su ejecutable, bit X_AGENT), ese socket es un agente (mapa `agents`: el struct sock). kguard lo mira
+    al conectar, además del nombre."""
+    return b.assemble([
+        b.mov_reg(6, 1), b.ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "out"),
+        b.ldx_dw(7, 7, off["sock_sk"]), ("jeq_imm", 7, 0, "out"),
+        *exempt(off, fds, X_AGENT, "mark", "am"), ("ja", "out"),
+        "mark",
+        b.stx_dw(10, 7, CK), b.call(b.HELPER_UID_GID), _lsh(0, 32), b.rsh_imm(0, 32), b.stx_dw(10, 0, CV),
+        b.ld_map_fd(1, fds["agents"]), b.mov_reg(2, 10), b.add_imm(2, CK), b.mov_reg(3, 10), b.add_imm(3, CV),
+        b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+        "out", b.mov_imm(0, 0), b.exit_()])
+
+
+def agent_free_program(fds: dict) -> bytes:
+    """sk_free_security(sk): el socket se libera; su marca, fuera (otro socket puede nacer en la misma dirección)."""
+    return b.assemble([b.ldx_dw(2, 1, 0), b.stx_dw(10, 2, CK),
+                       b.ld_map_fd(1, fds["agents"]), b.mov_reg(2, 10), b.add_imm(2, CK),
+                       b.call(b.HELPER_MAP_DELETE) if hasattr(b, "HELPER_MAP_DELETE") else b.call(3),
+                       b.mov_imm(0, 0), b.exit_()])
+
+
+def agent_check(fds: dict, sock_reg: int, yes: str) -> list:
+    """Para el filtro de agente de kguard: ¿ese socket que escucha está marcado? Usa r0-r2."""
+    if "agents" not in fds:
+        return []
+    return [b.stx_dw(10, sock_reg, CK), b.ld_map_fd(1, fds["agents"]), b.mov_reg(2, 10), b.add_imm(2, CK),
+            b.call(b.HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, yes)]
+
 
 # ── el linaje (tracepoints: sin LSM) ─────────────────────────────────────────
 ESC_VALUE = 32            # ktime, cgroup de origen, raíz (ino), n
@@ -1011,7 +1041,7 @@ def exempt_paths(learned: dict | None = None) -> dict[str, int]:
     de disco para leer el swap y los agentes de eBPF de serie, más lo aprendido (ruta → bits) que pase el mismo filtro."""
     from arx.modules import procid
     out: dict[str, int] = {}
-    for bit, names in ((X_RUNTIME, RUNTIMES), (X_SWAP, SWAP_TOOLS), (X_BPFREAD, BPF_TOOLS)):
+    for bit, names in ((X_RUNTIME, RUNTIMES), (X_AGENT, AGENTS), (X_SWAP, SWAP_TOOLS), (X_BPFREAD, BPF_TOOLS)):
         for p in find_tools(names):
             out[p] = out.get(p, 0) | bit
     for p, bits in (learned or {}).items():
@@ -1095,6 +1125,7 @@ class ShieldMaps:
             self.anon_ok_fd = self._map(8, 8, 256, b"arx_ks_anonok", 9)
             self.swapdevs_fd = self._map(4, 4, 64, b"arx_ks_swap")
             self.arxcg_fd = self._map(8, 4, 8, b"arx_ks_arxcg")
+            self.agents_fd = self._map(8, 8, 4096, b"arx_ks_agents", 9)
         except BaseException:
             self.close()
             raise
@@ -1114,7 +1145,7 @@ class ShieldMaps:
 
     def fds_dict(self) -> dict:
         return {"exempt": self.exempt_fd, "hashes": self.hashes_fd, "anon_ok": self.anon_ok_fd,
-                "swapdevs": self.swapdevs_fd, "arxcg": self.arxcg_fd}
+                "swapdevs": self.swapdevs_fd, "arxcg": self.arxcg_fd, "agents": self.agents_fd}
 
     def set_exempt(self, keys: dict[bytes, int]) -> None:
         want = {k: v for k, v in list(keys.items())[:EXEMPT_MAX] if isinstance(k, bytes) and len(k) == 24}

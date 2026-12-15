@@ -86,9 +86,10 @@ class Programs(unittest.TestCase):
 
     def test_lineage_and_trackers_assemble(self):
         for build in (kshield.fork_program, kshield.exit_program, kshield.exec_program, kshield.track_exec_program,
-                      kshield.track_setuid_program):
+                      kshield.track_setuid_program, kshield.agent_mark_program):
             code = build(OFF, FDS)
             self.assertEqual(len(code) % 8, 0)
+        kshield.agent_free_program(FDS)
 
     def test_setuid_carries_the_legitimate_identity(self):
         """credforge: el programa de setuid de kguard escribe la nueva identidad legítima en su salida «allow»."""
@@ -96,6 +97,9 @@ class Programs(unittest.TestCase):
         self.assertNotIn(FDS["credexp"], maps_loaded(kguard.program("setgid", OFF, FDS)))
         bare = {k: v for k, v in FDS.items() if k != "credexp"}
         self.assertNotIn(FDS["credexp"], maps_loaded(kguard.program("setuid", OFF, bare)))
+
+    def test_agent_recognised_by_its_listener(self):
+        self.assertIn(FDS["agents"], maps_loaded(kguard.program("agent", OFF, FDS)))
 
     def test_dynamic_kind_and_policy(self):
         """El tipo de registro y la decisión por clase de kshield salen de la pila (DK y P), no de una constante."""
