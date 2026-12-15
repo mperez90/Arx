@@ -180,5 +180,50 @@ class CrossProcessReservation(_State):
         self.assertEqual(usage.day()["in"], 3, "lo apuntado es lo real")
 
 
+class SentButUnanswered(_State):
+    """Revisión L4 (M6): lo que salió hacia el proveedor y no contestó pudo cobrarse: cuenta. Lo que no llegó a salir,
+    no. Y (B6) las ranuras viven en el directorio de ejecución (tmpfs), no en el estado."""
+    CFG = {"ai": {"daily_calls": 10, "daily_tokens": 10_000_000, "daily_usd": 1000.0}}
+
+    def call(self, exc):
+        def post(*_a, **_k):
+            raise exc
+        eng = engine.Engine({"providers": {"anthropic": "m"}, **self.CFG}, max_tokens=500, post=post)
+        with self.assertRaises(type(exc)):
+            eng._post_counted("anthropic", "m", "https://x", {}, {"max_tokens": 500, "messages": [{"c": "hola"}]})
+        self.assertEqual(config.read_json(usage._path(), {}).get("inflight"), [])
+        return usage.day()
+
+    def test_what_left_and_got_no_answer_counts(self):
+        import http.client
+        import urllib.error
+        for n, exc in enumerate((TimeoutError("timed out"), ConnectionResetError(), http.client.RemoteDisconnected(),
+                                 urllib.error.HTTPError("https://x", 502, "Bad Gateway", {}, None)), 1):
+            d = self.call(exc)
+            self.assertEqual(d["calls"], n, exc)
+            self.assertEqual(d.get("unanswered"), n)
+            self.assertGreaterEqual(d["in"], 500 * n, "con lo más que podía costar")
+
+    def test_what_never_left_does_not_count(self):
+        import socket
+        import urllib.error
+        for exc in (urllib.error.URLError(ConnectionRefusedError()), urllib.error.URLError(socket.gaierror()),
+                    urllib.error.HTTPError("https://x", 429, "Too Many Requests", {}, None),
+                    urllib.error.HTTPError("https://x", 401, "Unauthorized", {}, None)):
+            d = self.call(exc)
+            self.assertEqual(d.get("calls", 0), 0, exc)
+
+    def test_slots_live_in_the_runtime_directory(self):
+        st = usage.reserve(self.CFG, "critical", est_tokens=10)
+        self.assertTrue(st["allowed"])
+        try:
+            entry = config.read_json(usage._path(), {})["inflight"][0]
+            self.assertEqual(entry["where"], str(config.run_dir()))
+            self.assertTrue(os.path.exists(os.path.join(entry["where"], f".ai_slot.{entry['slot']}.lock")))
+            self.assertFalse(any(n.startswith(".ai_slot") for n in os.listdir(os.environ["ARX_STATE_DIR"])))
+        finally:
+            usage.release()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -245,16 +245,31 @@ def _merge_mem(out: dict, now: float | None) -> None:
 
 
 # ── las consultas en vuelo, entre procesos (L4-2) ────────────────────────────
-def _slot_path(n: int):
-    return config.state_dir() / f".ai_slot.{n}.lock"
+def _slot_dir() -> str:
+    """Revisión L4 (B6): las ranuras viven en /run/arx (tmpfs: con el disco lleno o sin inodos se siguen pudiendo crear,
+    y no sobreviven a un reinicio, como los procesos que las tienen). Si no se puede (otra cuenta sin acceso), en el
+    estado; cada entrada en vuelo apunta dónde está su ranura, así nadie mira la de otro sitio."""
+    d = config.run_dir()
+    if d is not None:
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            if os.access(d, os.W_OK | os.X_OK):
+                return str(d)
+        except OSError:
+            pass
+    return str(config.state_dir())
 
 
-def _try_slot(n: int) -> int | None:
+def _slot_path(n: int, where: str | None = None):
+    return os.path.join(where or _slot_dir(), f".ai_slot.{n}.lock")
+
+
+def _try_slot(n: int, where: str | None = None) -> int | None:
     """El descriptor con la ranura `n` tomada si estaba libre; None si la tiene otro (otro proceso u otro hilo) o no se
     puede abrir."""
     try:
-        fd = os.open(_slot_path(n), os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
-                     0o600)
+        fd = os.open(_slot_path(n, where), os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError:
         return None
     try:
@@ -282,7 +297,7 @@ def _inflight(data: dict) -> tuple[list[dict], list[dict]]:
         if fcntl is None:
             live.append(e)
             continue
-        fd = _try_slot(e["slot"])
+        fd = _try_slot(e["slot"], e.get("where") if isinstance(e.get("where"), str) else None)
         if fd is None:
             live.append(e)
         else:
@@ -389,12 +404,13 @@ def reserve(cfg: dict | None, role: str | None = None, now: float | None = None,
             spent = _spent(data, live, now)
             st = _state(caps, spent, role)
             if st["allowed"]:
-                held = {e["slot"] for e in live}
+                where = _slot_dir()
+                held = {e["slot"] for e in live if e.get("where", where) == where}
                 fd = slot = None
                 for n in range(SLOTS):
                     if n in held:
                         continue
-                    fd = _try_slot(n)
+                    fd = _try_slot(n, where)
                     if fd is not None:
                         slot = n
                         break
@@ -403,7 +419,8 @@ def reserve(cfg: dict | None, role: str | None = None, now: float | None = None,
                 else:
                     rid = os.urandom(6).hex()
                     data.setdefault("inflight", []).append(
-                        {"id": rid, "slot": slot, "pid": os.getpid(), "at": round(time.time(), 3), "day": _day(now),
+                        {"id": rid, "slot": slot, "where": where, "pid": os.getpid(), "at": round(time.time(), 3),
+                         "day": _day(now),
                          "role": str(role or "")[:16], "model": str(model or "")[:80], "tokens": max(0, int(est_tokens)),
                          "usd": None if est_usd is None else round(max(0.0, float(est_usd)), 6)})
                     try:
@@ -423,10 +440,12 @@ def reserve(cfg: dict | None, role: str | None = None, now: float | None = None,
         return _refused(caps, {"calls": 0, "tokens": 0, "usd": 0.0, "priced": True}, role, "busy")
 
 
-def release(now: float | None = None) -> None:
+def release(now: float | None = None, sent: bool = False) -> None:
     """La llamada reservada terminó (bien o mal): ya no está en vuelo. Si contestó, `record` ya quitó su entrada y apuntó
-    lo real. Si falló sin respuesta, la entrada se quita sin contarla (como antes: una caída del proveedor no gasta el
-    tope). Si contestó pero no se pudo apuntar, la entrada se queda y la siguiente reserva la cuenta por su estimación."""
+    lo real. Si no llegó a salir, la entrada se quita sin contarla (una caída de red no gasta el tope). Revisión L4 (M6):
+    si SALIÓ y no hubo respuesta útil (`sent`: plazo vencido esperando, conexión cortada, un 5xx), el proveedor pudo
+    cobrarla: se cuenta con lo más que podía costar, en la misma escritura que la saca de en vuelo. Si contestó pero no
+    se pudo apuntar, la entrada se queda y la siguiente reserva la cuenta por su estimación."""
     res = getattr(_local, "res", None)
     if res is None:
         return
@@ -441,6 +460,12 @@ def release(now: float | None = None) -> None:
             try:
                 with config.locked("ai_usage", timeout=RESERVE_WAIT_S):
                     data = config.read_json(_path(), {}) or {}
+                    mine = [e for e in data.get("inflight") or [] if isinstance(e, dict) and e.get("id") == res["id"]]
+                    if sent and mine:
+                        _settle(data, mine, now)
+                        d = data["days"].get(mine[0].get("day")) or data["days"].get(_day(now)) or {}
+                        d["unrecorded"] = max(0, int(d.get("unrecorded") or 0) - 1)
+                        d["unanswered"] = int(d.get("unanswered") or 0) + 1
                     data["inflight"] = [e for e in data.get("inflight") or []
                                         if not (isinstance(e, dict) and e.get("id") == res["id"])]
                     _write(data)
