@@ -549,8 +549,34 @@ def part_weblog() -> None:
         check("y da web_log_forged alto con su programa y su cuenta",
               bool(f) and f[0]["sev"] == "high" and f[0]["target"]["user"] == user, str(f))
         p.wait(timeout=10)
+        # revisión #3: tras rotar (el fichero nuevo, ya vigilado por su directorio) y por mmap (sin FAN_MODIFY)
+        sh(f"mv {log} {log}.lr1; touch {log}; chown {user} {log}; kill -USR1 $(cat /run/nginx.pid) 2>/dev/null")
+        time.sleep(0.5)
+        weblog.drain()
+        weblog.note_read(log)
+        sh("curl -s -o /dev/null http://127.0.0.1/ || true")
+        time.sleep(0.5)
+        weblog.note_read(log)
+        check("tras rotar, lo que escribe nginx en el fichero nuevo es de fiar", weblog.trusted(log) is True,
+              str(weblog._foreign))
+        sh(f"systemd-run --quiet --wait --collect --uid={user} --unit=lr-webshell3 "
+           f"/bin/sh -c 'echo \"203.0.114.9 - - [x] \\\"GET / HTTP/1.1\\\" 401 0\" >> {log}'")
+        time.sleep(0.4)
+        weblog.note_read(log)
+        check("tras rotar, lo que añade otro proceso al fichero nuevo no es de fiar", weblog.trusted(log) is False)
+        weblog.findings()
+        sh("curl -s -o /dev/null http://127.0.0.1/ || true")
+        time.sleep(0.5)
+        weblog.note_read(log)
+        sh(f"systemd-run --quiet --wait --collect --uid={user} --unit=lr-webshell4 {sys.executable} -c "
+           f"\"import mmap,os\nfd=os.open({log!r},os.O_RDWR)\nm=mmap.mmap(fd,0)\nm[0:3]=b'666'\nm.flush()\"")
+        time.sleep(0.4)
+        weblog.note_read(log)
+        check("una escritura por mmap (sin FAN_MODIFY) deja el tramo sin confianza (FAN_OPEN de escritura)",
+              weblog.trusted(log) is False, str(weblog._foreign))
     finally:
-        sh("systemctl stop lr-webshell lr-webshell2 2>/dev/null")
+        sh(f"rm -f {log}.lr1")
+        sh("systemctl stop lr-webshell lr-webshell2 lr-webshell3 lr-webshell4 2>/dev/null")
         if not was_active:
             sh("systemctl stop nginx")
 
