@@ -28,6 +28,22 @@ step "el servicio endurecido: dropper en /tmp suspendido; programa sin señales 
 v bash -c 'cp /usr/bin/yes /tmp/minero; chmod +x /tmp/minero; systemd-run --quiet --unit=dropper1 --property=StandardOutput=null /tmp/minero
   cp /usr/bin/yes /home/bob/minero; chown bob: /home/bob/minero; chmod +x /home/bob/minero; systemd-run --quiet --uid=bob --unit=dropper2 --property=StandardOutput=null /home/bob/minero'
 if wait_for 70 bash -c "docker exec $VIC sh -c 'ps -o stat= -p \$(pgrep -f ^/tmp/minero | head -1)' 2>/dev/null | grep -q T"; then pass "dropper en /tmp suspendido"; else fail "dropper en /tmp suspendido"; fi
+# 0.1.2 (verificación final, N1): lo retenido vive en arxhold.service, que arranca systemd. Su guardián puede morir con
+# kill -9 (un admin, el OOM) sin que systemd pare la zona y se lleve lo retenido. Aquí, con el systemd de Ubuntu 22.04
+held_minero() { docker exec "$VIC" sh -c 'ps -o stat= -p $(pgrep -f ^/tmp/minero | head -1)' 2>/dev/null | grep -q T; }
+if [ "$(v systemctl is-active arxhold.service 2>/dev/null)" = active ]; then
+  echo "  zona de retención activa · $(v systemctl --version | head -1)"
+  check "la zona de retención acepta SuccessExitStatus con señales" \
+    bash -c "docker exec $VIC systemctl show -p SuccessExitStatus --value arxhold.service | grep -q KILL"
+  GUARD=$(v systemctl show -p MainPID --value arxhold.service)
+  v kill -9 "$GUARD"
+  sleep 3
+  check "matar al guardián con kill -9 no para la zona" \
+    bash -c "[ \"\$(docker exec $VIC systemctl show -p ActiveState --value arxhold.service)\" = active ]"
+  check "y lo retenido sigue retenido" held_minero
+else
+  echo "  (sin congelador de cgroup aquí: la zona de retención no se prueba)"
+fi
 # sin paquete y sin señales de daño (decisión E): confinado sin red y sin suspender. Si el kernel no deja
 # confinar por cgroup (el de Docker Desktop no deja), lo seguro es suspenderlo y decirlo. Ninguna otra
 # salida vale. El confinamiento real se mide en lab/lima-lab.sh, en un kernel de verdad.
@@ -85,7 +101,12 @@ check "la cuenta queda bloqueada" bash -c "docker exec $VIC arx status | grep -q
 check "nada de bob sigue vivo" bash -c "! docker exec $VIC pgrep -u bob >/dev/null"
 # journald puede escribir la línea un instante después de que la cuenta ya esté bloqueada
 journal_story() { docker exec "$VIC" journalctl -u arx --no-pager -q | grep -qE 'intrusion on account bob|intrusión en la cuenta bob'; }
-check "el dueño lo lee en el journal, con la historia" wait_for 15 journal_story
+if wait_for 15 journal_story; then pass "el dueño lo lee en el journal, con la historia"; else
+  fail "el dueño lo lee en el journal, con la historia"
+  # sin contexto no se puede diagnosticar: lo último del servicio y del registro de incidentes
+  v journalctl -u arx --no-pager -q -n 25 2>&1 | cut -c1-300 | sed 's/^/  · journal: /'
+  v sh -c 'grep -E "intrusion|bob" /var/lib/arx/incidents.jsonl | tail -4 | cut -c1-400' 2>&1 | sed 's/^/  · incidente: /'
+fi
 word unlock bob | sed 's/^/  /'
 slate
 
@@ -237,6 +258,7 @@ check "el intento queda en el registro" v bash -c "grep -q upgrade_refused /var/
 acct authorize-upgrade --remove | tail -1
 check "con el permiso, quitar el servicio no vuelve a preguntar" bash -c "docker exec -i $VIC arx service uninstall </dev/null >/dev/null"
 check "sin unit" bash -c "! docker exec $VIC test -e /etc/systemd/system/arx.service"
+check "ni zona de retención" bash -c "! docker exec $VIC systemctl is-active -q arxhold.service"
 v apt-get remove -y -qq arx >/dev/null 2>&1
 check "paquete retirado" bash -c "! docker exec $VIC which arx >/dev/null"
 

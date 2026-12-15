@@ -7120,6 +7120,10 @@ ES = {
         'su raíz es desconocida (el proceso ya terminó y no veía lo mismo que el host): sin copia',
     'released, but its service or session ({origin}) no longer exists: ended instead of resuming it outside any unit':
         'soltado, pero su servicio o su sesión ({origin}) ya no existe: terminado en vez de reanudarlo fuera de toda unidad',
+    '{n} held process(es) with no block left (the state was lost or emptied): ended when uninstalling, as stopping the holding area would have done':
+        '{n} proceso(s) retenido(s) sin bloqueo (el estado se perdió o se vació): terminado(s) al desinstalar, como habría hecho parar la zona de retención',
+    'the holding area did not stop within {s} s: everything in it was ended with SIGKILL':
+        'la zona de retención no se paró en {s} s: todo lo que había dentro se terminó con SIGKILL',
     '{n} ended: their service or session no longer exists':
         '{n} terminado(s): su servicio o su sesión ya no existe',
     '{path} could not be kept in the vault: that name was removed, and the file (it has other names) was left with no permissions and owned by root (arx restore {q} puts it back)':
