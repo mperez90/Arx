@@ -37,7 +37,7 @@ except ImportError:   # pragma: no cover - Python 3.10
     import sre_parse as _p
 
 MAX_STATES = 4096        # estados del DFA en caché antes de vaciarla
-MAX_RESETS = 32          # vaciados permitidos cuando apenas se avanza entre uno y otro
+MAX_RESETS = 8           # vaciados SEGUIDOS sin apenas avanzar entre uno y otro: el texto hace crecer el autómata sin fin
 MIN_BYTES_PER_STATE = 8  # «apenas se avanza»: menos bytes leídos que esto por estado construido
 CHUNK = 1 << 16          # cada cuánto se mira el reloj
 
@@ -264,7 +264,10 @@ class Matcher:
         return (frozenset(nxt), self.cls_word[cls], False)
 
     def search(self, data: bytes, budget_s: float | None = None) -> bool | None:
-        """¿Casa en algún sitio? None si se acabó el tiempo o la caché no deja avanzar (no se sabe)."""
+        """¿Casa en algún sitio? None si se acabó el tiempo o la caché no deja avanzar (no se sabe). `why` dice cuál:
+        «states» (este texto hace crecer el autómata sin fin: algo de la entrada, igual en cualquier máquina) o «time»
+        (no le dio tiempo: depende de la máquina, y con más tiempo acabaría)."""
+        self.why = None
         deadline = None if budget_s is None else time.process_time() + budget_s
         last_nl = self.has_dollar and data.endswith(b"\n")
         body = data[:-1] if last_nl else data
@@ -288,8 +291,9 @@ class Matcher:
                     if len(self.keys) >= MAX_STATES:
                         # RE2: la caché llena se vacía y se sigue desde donde se está; si se vacía una y otra vez sin
                         # avanzar, este texto hace crecer el autómata sin fin: «no se sabe»
-                        resets += 1
-                        if resets > MAX_RESETS and (pos - read_at_reset) < MIN_BYTES_PER_STATE * MAX_STATES:
+                        resets = resets + 1 if (pos - read_at_reset) < MIN_BYTES_PER_STATE * MAX_STATES else 0
+                        if resets >= MAX_RESETS:
+                            self.why = "states"
                             return None
                         read_at_reset = pos
                         cur = self.keys[s]
@@ -301,6 +305,7 @@ class Matcher:
                 s = t
             pos = end
             if deadline is not None and time.process_time() > deadline:
+                self.why = "time"
                 return None
         key = self.keys[s]
         if last_nl:   # `$` también vale justo antes del salto de línea final
@@ -332,6 +337,16 @@ def search(pattern: str, data: bytes, budget_s: float | None = None) -> bool | N
         return None
 
 
+def search_why(pattern: str, data: bytes, budget_s: float | None = None) -> tuple[bool | None, str | None]:
+    """(respuesta, por qué no se sabe: «states», «time» o «unsupported»)."""
+    try:
+        m = compile(pattern)
+    except Unsupported:
+        return None, "unsupported"
+    got = m.search(data, budget_s)
+    return got, (m.why if got is None else None)
+
+
 # ── el subproceso que prueba las reglas (lo lanza vaccines.match_rules) ──────────────────────────────────────────
 class _Expired(Exception):
     pass
@@ -340,8 +355,8 @@ class _Expired(Exception):
 def _child(cpu_s: float, mem: int, re_s: float, dfa_s: float) -> None:
     """Primero los límites; después leer. Cada regla, con el motor `re` y su presupuesto de CPU (ITIMER_VIRTUAL: solo
     cuenta lo que trabaja este proceso); si lo agota, con el autómata lineal y el suyo. Escribe una línea JSON por regla
-    en cuanto termina (si el núcleo lo mata por el tope total, lo hecho ya salió): {"i", "hits", "slow", "unresolved",
-    "cpu"}."""
+    en cuanto termina (si el núcleo lo mata por el tope total, lo hecho ya salió): {"i", "hits", "slow", "unresolved"
+    (el autómata crece sin fin con ese texto), "timeout" (al autómata le faltó tiempo), "cpu"}."""
     import json
     import resource
     import signal
@@ -368,11 +383,15 @@ def _child(cpu_s: float, mem: int, re_s: float, dfa_s: float) -> None:
         texts.append(body[off:off + n])
         off += n
     decoded = [t.decode("latin-1") for t in texts]
+    # El motor `re` atiende las señales a mitad de una búsqueda solo desde Python 3.11 (comprobado: en 3.10 la señal se
+    # atiende al terminar, y una búsqueda que retrocede dura lo que dure). Ahí no hay presupuesto por regla posible con
+    # `re`: se usa directamente el autómata, que mira el reloj cada 64 KiB
+    use_re = sys.version_info >= (3, 11)
     for i, rx in enumerate(h["rules"]):
         t0 = time.process_time()
-        hits, slow, unresolved = [], [], []
+        hits, slow, unresolved, timeout = [], [], [], []
         try:
-            p = re.compile(rx)
+            p = re.compile(rx) if use_re else None
         except re.error:
             p = None
         for k, text in enumerate(decoded):
@@ -386,12 +405,14 @@ def _child(cpu_s: float, mem: int, re_s: float, dfa_s: float) -> None:
                 finally:
                     signal.setitimer(signal.ITIMER_VIRTUAL, 0)
             if found is None:
-                slow.append(k)
-                found = search(rx, texts[k], dfa_s)
+                if use_re:
+                    slow.append(k)
+                found, why = search_why(rx, texts[k], dfa_s)
                 if found is None:
-                    unresolved.append(k)
+                    # «states»: el texto hace crecer el autómata sin fin (estructural); «time»: faltó tiempo (la máquina)
+                    (timeout if why == "time" else unresolved).append(k)
             if found:
                 hits.append(k)
-        sys.stdout.write(json.dumps({"i": i, "hits": hits, "slow": slow, "unresolved": unresolved,
+        sys.stdout.write(json.dumps({"i": i, "hits": hits, "slow": slow, "unresolved": unresolved, "timeout": timeout,
                                      "cpu": round(time.process_time() - t0, 4)}) + "\n")
         sys.stdout.flush()

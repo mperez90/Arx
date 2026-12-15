@@ -156,8 +156,7 @@ class SlowRules(_Vaccines):
         bench = vaccines._measure(EXPLODES)   # sobre los binarios de verdad de este host
         self.assertIsNotNone(bench)
         self.assertFalse(bench["unresolved"], bench)
-        with mock.patch.object(linre, "MAX_STATES", 256):
-            rep = self.off_main(lambda: sandbox.analyze(self.file(_random_ab(2 << 20)), budget=2.0))
+        rep = self.off_main(lambda: sandbox.analyze(self.file(_random_ab(2 << 20)), budget=2.0))
         self.assertEqual(rep["verdict"], "suspicious", rep["reasons"])
         self.assertEqual([h["rule"] for h in rep["hits"]], ["vaccine-v.x-x-evasion"])
         self.assertIn("evadir", rep["reasons"][0])
@@ -166,7 +165,7 @@ class SlowRules(_Vaccines):
         """Si también es lenta sobre lo normal del host, la culpa es de la regla: deja de aplicarse y se avisa."""
         self.apply({"v.x": [("x", EXPLODES, "malicious")], "v.ok": [("ok", "evil-marker", "suspicious")]})
         ordinary = [("/usr/bin/odd", _random_ab(1 << 20, seed=9), "ab" * 32)]   # un host cuyos binarios la disparan
-        with mock.patch.object(vaccines, "_host_samples", lambda: ordinary), mock.patch.object(linre, "MAX_STATES", 256):
+        with mock.patch.object(vaccines, "_host_samples", lambda: ordinary):
             rep = self.off_main(lambda: sandbox.analyze(self.file(_random_ab(2 << 20)), budget=2.0))
         self.assertNotEqual(rep["verdict"], "suspicious", rep)
         self.assertIn("v.x:x:", "".join(vaccines._quarantined()))

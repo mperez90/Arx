@@ -258,6 +258,7 @@ EVASION_RATIO = 4        # «evasión»: sobre texto normal de ese tamaño habr�
 BENCH_TTL_S = 7 * 86400  # una medida de una regla sobre el host vale una semana
 BENCH_BYTES = 2 << 20    # lo que se usa del corpus del host para medir una regla (si no se midió al validarla)
 PROGRESS_MAX = 128       # ficheros cuyo análisis de reglas a medias se recuerda (de un barrido al siguiente)
+RETRY_MAX = 3            # barridos con casi todo el presupuesto para el autómata antes de dar una regla por imposible aquí
 
 BUDGET = "budget"   # lo que devuelve `match_isolated` cuando no todas las reglas se pudieron resolver
 
@@ -265,7 +266,12 @@ BUDGET = "budget"   # lo que devuelve `match_isolated` cuando no todas las regla
 class RulesUnchecked(Exception):
     """Las reglas de las vacunas no se pudieron comprobar sobre este fichero (su presupuesto se agotó, o el subproceso
     no terminó): el análisis queda sin veredicto. Tercera ronda (S-H10, C-7): una regla de la maestra mal hecha que se
-    come el presupuesto no puede marcar «posible fichero trampa» a un fichero legítimo; ni puede salir «limpio»."""
+    come el presupuesto no puede marcar «posible fichero trampa» a un fichero legítimo; ni puede salir «limpio».
+    `pending` (L4-3): el barrido siguiente seguirá por donde se quedó; si no, es definitivo."""
+
+    def __init__(self, msg: str = "", pending: bool = True):
+        super().__init__(msg)
+        self.pending = pending
 
 
 class RuleRun:
@@ -276,6 +282,7 @@ class RuleRun:
         self.hits = [[] for _ in range(n)]
         self.slow = [[] for _ in range(n)]
         self.unresolved = [[] for _ in range(n)]
+        self.timeout = [[] for _ in range(n)]   # al autómata le faltó tiempo (la máquina, no la entrada)
         self.cpu: list = [None] * n
         self.done = [False] * n
         self.budget_hit = False
@@ -291,9 +298,9 @@ def match_rules(patterns: list[str], texts: list[bytes], cpu_s: float = RULES_CP
     n = max(1, len(patterns) * max(1, len(texts)))
     if re_s is None:   # el presupuesto se reparte: lo normal acaba muy por debajo; lo lento pasa al autómata
         re_s = max(0.02, min(RULE_RE_S, cpu_s / (4 * n)))
-    if dfa_s is None:
+    if dfa_s is None:   # el autómata pasa ~35 ns por byte; decidir que crece sin fin le lleva ~0,5 s: hasta RULE_DFA_S
         biggest = max((len(t) for t in texts), default=0)
-        dfa_s = max(0.25, min(RULE_DFA_S, 1.5e-7 * biggest + 0.1))
+        dfa_s = max(1.0, min(RULE_DFA_S, 1.5e-7 * biggest + 0.5))
     import arx
     root = os.path.dirname(os.path.dirname(os.path.abspath(arx.__file__)))
     head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
@@ -312,8 +319,8 @@ def match_rules(patterns: list[str], texts: list[bytes], cpu_s: float = RULES_CP
             i = out["i"]
             if not (type(i) is int and 0 <= i < len(patterns)):
                 return None
-            for key in ("hits", "slow", "unresolved"):
-                vals = out[key]
+            for key in ("hits", "slow", "unresolved", "timeout"):
+                vals = out.get(key, [])
                 if not (isinstance(vals, list) and all(type(k) is int and 0 <= k < len(texts) for k in vals)):
                     return None
                 getattr(run, key)[i] = vals
@@ -336,7 +343,7 @@ def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_C
     run = match_rules(patterns, texts, cpu_s)
     if run is None:
         return None
-    if run.budget_hit or not all(run.done) or any(run.unresolved):
+    if run.budget_hit or not all(run.done) or any(run.unresolved) or any(run.timeout):
         return BUDGET
     return run.hits
 
@@ -545,7 +552,7 @@ def validate(v: dict, samples: list | None = None) -> tuple[str, str]:
         run = match_rules([r["regex"] for r in rules], texts, re_s=RULE_RE_S)
         if run is None:
             return "insufficient", tr("its rules could not be checked on this host")
-        if run.budget_hit or not all(run.done) or any(run.unresolved) or any(run.slow):
+        if run.budget_hit or not all(run.done) or any(run.unresolved) or any(run.slow) or any(run.timeout):
             return "insufficient", tr("its rules ran out of their time budget on this host")
         hits = run.hits
         # L4-3: lo que tardó cada regla sobre un corpus que no escribe el atacante, para juzgar después si un fichero
@@ -1257,7 +1264,11 @@ def static_hits(text: str, sha256: str) -> list[dict]:
     data = text.encode("latin-1", "replace")
     unchecked: list[int] = []
     if todo:
-        run = match_rules([rules[i][1]["regex"] for i in todo], [data], cpu_s=RULES_HIT_CPU_S)
+        # a una regla a la que le faltó tiempo para el autómata (una máquina lenta, no la entrada) se le da en el barrido
+        # siguiente casi todo el presupuesto: el autómata es lineal y con tiempo acaba
+        retry = int(known.get("__retry") or 0)
+        dfa_s = max(0.25, RULES_HIT_CPU_S * 0.8) if retry else None
+        run = match_rules([rules[i][1]["regex"] for i in todo], [data], cpu_s=RULES_HIT_CPU_S, dfa_s=dfa_s)
         if run is None:
             raise RulesUnchecked(tr("the vaccine rules could not be checked on this file"))
         re_s = max(0.02, min(RULE_RE_S, RULES_HIT_CPU_S / (4 * len(todo))))
@@ -1267,6 +1278,11 @@ def static_hits(text: str, sha256: str) -> list[dict]:
                 unchecked.append(i)
             elif run.hits[j]:
                 known[i] = "hit"
+            elif run.timeout[j]:
+                if retry >= RETRY_MAX:   # ni con casi todo el presupuesto, varias veces: esta máquina no llega
+                    known[i] = "unknown"
+                else:
+                    unchecked.append(i)
             elif not run.unresolved[j]:
                 known[i] = "miss"
             else:
@@ -1278,10 +1294,12 @@ def static_hits(text: str, sha256: str) -> list[dict]:
                     known[i] = "miss"
                 else:
                     unchecked.append(i)
+        if any(run.timeout[j] for j in range(len(todo))):
+            known["__retry"] = retry + 1
         if len(_progress) >= PROGRESS_MAX and pkey not in _progress:
             _progress.pop(next(iter(_progress)))
         _progress[pkey] = known
-    for i, state in sorted(known.items()):
+    for i, state in sorted((k, v) for k, v in known.items() if isinstance(k, int)):
         _pattern, rule, vid = rules[i]
         if state == "hit":
             hits.append({"rule": f"vaccine-{vid}-{rule['id']}", "sev": rule["verdict"], "vaccine": vid,
@@ -1290,8 +1308,9 @@ def static_hits(text: str, sha256: str) -> list[dict]:
             hits.append({"rule": f"vaccine-{vid}-{rule['id']}-evasion", "sev": "suspicious", "vaccine": vid,
                          "why": tr("the file makes rule {v} of vaccine {vid} work pathologically, far beyond what it "
                                    "takes on ordinary files: crafted to evade it", vid=vid, v=printable(rule['id']))})
-    if unchecked and not hits:
-        raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file"))
+    final_unknown = any(v == "unknown" for v in known.values())
+    if (unchecked or final_unknown) and not hits:
+        raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file"), pending=bool(unchecked))
     if not unchecked:
         _progress.pop(pkey, None)   # completo: lo recuerda la caché del análisis, no esto
     return hits

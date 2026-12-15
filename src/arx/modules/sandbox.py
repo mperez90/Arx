@@ -255,7 +255,7 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
     entropy = shannon_entropy(head)
     text = data.decode("latin-1")  # 1 byte ↔ 1 char: regex/substr sobre binario también
     hits = _rule_hits(data, text, ftype, entropy)
-    unchecked = None
+    unchecked, pending = None, False
     try:
         from arx.modules import vaccines  # perezoso: vaccines importa este módulo
         hits += vaccines.static_hits(text, digest.hexdigest())
@@ -266,6 +266,7 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         # en ellas, o su subproceso no terminó): sin veredicto, ni «trampa» ni «limpio»
         if type(e).__name__ == "RulesUnchecked":
             unchecked = str(e)
+            pending = bool(getattr(e, "pending", True))
     if with_yara:   # W11: tus reglas YARA (solo en `arx scan`: el guardián no espera a un yara externo)
         from arx.modules import yara
         try:
@@ -288,7 +289,7 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         "strings": extract_strings(data),
         "hits": hits, "reasons": reasons, "verdict": verdict, "rules_version": RULES_VERSION,
         # L4-3: quedan reglas de vacunas por comprobar; el barrido siguiente sigue por donde se quedó (no se guarda)
-        **({"rules_pending": True} if unchecked else {}),
+        **({"rules_pending": True} if unchecked and pending else {}),
     }
 
 
