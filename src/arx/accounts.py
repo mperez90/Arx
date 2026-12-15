@@ -643,8 +643,9 @@ def key_warning() -> str | None:
     if not names:
         return None
     return tr("⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is "
-              "on this server: root could compute it. Each of them:  sudo arx account key add  (an SSH key or, better, "
-              "a FIDO2 hardware key)", names=", ".join(names))
+              "on this server (only Arx's gate reads it where the kernel has the bpf LSM; elsewhere root could compute "
+              "it). Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)",
+              names=", ".join(names))
 
 
 def _host() -> str:
@@ -1865,15 +1866,27 @@ def _photo_of(a: dict) -> dict:
     return out
 
 
-def snapshot() -> dict:
+def snapshot(held: dict | None = None, prefer_held: bool = False) -> dict:
     """Lo que el gate guarda al arrancar: claves (hash), roles, permisos, llaves públicas, semillas e invitaciones
     (hash), los secretos TOTP y lo que decide la sucesión y los canales. Un root que edite después accounts.json no abre
-    nada con eso: el gate solo adopta lo que cambia quien tiene autoridad para cambiarlo (`adopt`)."""
+    nada con eso: el gate solo adopta lo que cambia quien tiene autoridad para cambiarlo (`adopt`).
+
+    Revisión de L3 (0.1.2): los secretos TOTP viven en el fichero del gate, que el núcleo solo le deja leer a él; en
+    secrets.json solo está lo nuevo (un alta, una recuperación) hasta que el guardián lo quita al ver que el gate lo
+    tiene. `held`: los que tiene el gate. Un secreto que ya no está en el disco es el que tiene el gate (no un cambio);
+    uno que está y es distinto, sí es un cambio, y lo adopta quien puede (`adopt`). Al arrancar el gate
+    (`prefer_held`), manda lo suyo: reescribir secrets.json y reiniciar el gate no cambia un secreto."""
     d = load()
     sec = config.load_secrets().get("accounts_totp") or {}
+    held = held if isinstance(held, dict) else {}
     accts = {n: _photo_of(a) for n, a in d["accounts"].items() if isinstance(a, dict)}
-    return {"accounts": accts, "secrets": {n: v for n, v in sec.items() if n in accts and isinstance(v, str)},
-            "doc": {k: d.get(k) for k in DOC_FIELDS if d.get(k)}}
+    secrets = {}
+    for n in accts:
+        disk, mine = sec.get(n), held.get(n)
+        pick = (mine or disk) if prefer_held else (disk or mine)
+        if isinstance(pick, str) and pick:
+            secrets[n] = pick
+    return {"accounts": accts, "secrets": secrets, "doc": {k: d.get(k) for k in DOC_FIELDS if d.get(k)}}
 
 
 def snapshot_print(snap: dict | None) -> str | None:

@@ -36,8 +36,27 @@ acode() {
   if [ "$w" = "$(cat "$LASTWIN" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
   echo "$w" > "$LASTWIN"
   vpy "import base64, time
-from arx import config, totp
-print(totp._code(base64.b32decode(config.load_secrets()['accounts_totp']['$ACCT']), int(time.time() // 30)))"
+from arx import totp
+$(lab_secret_py "$ACCT")
+print(totp._code(base64.b32decode(secret), int(time.time() // 30)))"
+}
+# 0.1.2 (revisión de L3): el secreto TOTP de una cuenta ya no está en secrets.json en cuanto el gate lo tiene (y con la
+# autoprotección, solo el gate puede leer su fichero). El lab lo toma como lo haría la persona: del fichero de alta que
+# deja `arx setup` (el superadmin) o del que el propio lab guardó al dar de alta a un subadmin (/root/lab-totp-<cuenta>)
+lab_secret_py() {
+  cat <<PY
+import pathlib, re
+from arx import config
+_n = '$1'
+secret = (config.load_secrets().get('accounts_totp') or {}).get(_n) or ''
+_p = pathlib.Path('/root/lab-totp-' + _n)
+if not secret and _p.exists():
+    secret = _p.read_text().strip()
+_e = config.config_dir() / ('enroll-' + _n + '.txt')
+if not secret and _e.exists():
+    _m = re.search(r'secret=([A-Z2-7]+)', _e.read_text())
+    secret = _m.group(1) if _m else ''
+PY
 }
 # Lo que pide una cuenta: su nombre (ARX_ACCOUNT), su clave y su código por stdin, como cualquier script sin terminal.
 acct() {
@@ -54,7 +73,10 @@ gate_diag() {
     g=$(systemctl show -p MainPID --value arx-gate); echo "hilos del gate: $(ls /proc/$g/task 2>/dev/null | wc -l) · tareas: $(cat /sys/fs/cgroup/system.slice/arx-gate.service/pids.current 2>/dev/null)/$(cat /sys/fs/cgroup/system.slice/arx-gate.service/pids.max 2>/dev/null)"
     for t in /proc/$g/task/*; do echo "  $(cat $t/comm 2>/dev/null) $(cut -d" " -f3 $t/stat 2>/dev/null) $(cat $t/wchan 2>/dev/null)"; done | sort | uniq -c | head -20
     python3 -c "import sys, time; sys.path.insert(0, \"/usr/lib/arx/arx.pyz\"); from arx.modules import selfprotect as s
-t = time.time(); r = s.ask_gate({\"op\": \"status\"}, timeout=10); print(\"status:\", bool(r), r and bool(r.get(\"accounts\")), round(time.time() - t, 2), \"s\")"
+t = time.time(); r = s.ask_gate({\"op\": \"status\"}, timeout=10); print(\"status:\", bool(r), r and bool(r.get(\"accounts\")), round(time.time() - t, 2), \"s\")
+s.forget_identity(); u = \"arx-gate.service\"; m = s._systemd_main(u)
+print(\"identidad del gate vista por un cliente: MainPID\", m, \"comienzo\", m and s._stat(m) and s._stat(m)[1] / s._clk_tck(), \"tiempos\", s._unit_times(u), \"candidatos\", s._candidates(u), \"main\", s._main_pid(u), \"forged\", s._forged.get(u), \"duda\", s._ambiguous.get(u))"
+    ls -la /run/arx/ 2>&1 | head -5
     journalctl -u arx-gate --no-pager -o short-monotonic -n 25' 2>&1 | sed 's/^/    /' | cut -c1-220
 }
 word() { acct "$@"; }   # los labs de antes de rc14 lo llamaban así

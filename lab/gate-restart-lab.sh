@@ -94,9 +94,12 @@ N=$(vb "journalctl --no-pager -o cat --since @$T0 -t sudo _SYSTEMD_UNIT=arx-gate
 B=$(vb "journalctl --no-pager -o cat -t sudo _SYSTEMD_UNIT=arx-gate.service | grep -c 'unable to open'" | tr -d '\r')
 echo "  «unable to open /etc/sudoers» de un sudo lanzado por el gate: ${N:-?} desde el paso 2 (${B:-?} en todo el diario)"
 check "ninguno" test "${N:-1}" = 0
-check "ningún sudo en el cgroup del gate (10 s mirando)" vb "for i in \$(seq 50); do \
-    for p in \$(cat /sys/fs/cgroup/system.slice/arx-gate.service/cgroup.procs); do \
-      grep -q sudo /proc/\$p/comm 2>/dev/null && exit 1; done; sleep 0.2; done; exit 0"
+# revisión de gatefix (9): ningún hijo, no solo sudo. El gate ya no lanza `systemctl show` (pregunta a systemd por
+# D-Bus, en su hilo): en su cgroup no puede haber otro proceso que él
+check "ningún proceso hijo del gate (10 s mirando)" vb "g=\$(systemctl show -p MainPID --value arx-gate); \
+    for i in \$(seq 50); do \
+      for p in \$(cat /sys/fs/cgroup/system.slice/arx-gate.service/cgroup.procs); do \
+        [ \"\$p\" = \"\$g\" ] || { echo \"  hijo: \$p \$(cat /proc/\$p/comm 2>/dev/null)\"; exit 1; }; done; sleep 0.2; done; exit 0"
 # una cuenta sin administración con su user-<uid>.slice: el guardián la comprueba (con sudo, que allí sí puede) y se lo
 # dice al gate; el gate no pregunta a nadie
 vb "useradd -m arxlabuser 2>/dev/null; systemd-run -q --uid=arxlabuser --unit=arxlab-session -p Slice=user-\$(id -u arxlabuser).slice sleep 600"

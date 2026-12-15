@@ -1439,6 +1439,13 @@ A change to the accounts, the configuration, the mode or the maintenance pause w
 hand, `sudo arx protect adopt` shows what changed and, with your account, makes it yours (a change to the accounts
 asks, in addition, for an account with the `accounts` permission).
 
+**Where the codes' secrets live.** The key each account's authenticator app uses lives with the gate, in
+`/var/lib/arx/gate-totp.json`, which only the gate writes. With self-protection on and the kernel's bpf LSM, the kernel
+refuses to open that file to every other process, root included, and each attempt is a critical alert. A new key (an
+enrollment, a recovery with the 12 words) is written into `/etc/arx/secrets.json` only until the gate takes it, and then
+Arx removes it from there. Where the server has a TPM, the file is sealed with it. Without the bpf LSM, `arx protect`
+says root can still read it: for those servers, a key (`arx account key add`) is what root cannot use.
+
 What the gate gives back for a good credential is a one-time pass, held only in its memory: good for 120 seconds, for
 that one process and for that one action (with a key, the action that was signed). The gate does not leave while
 accounts govern this server, even if its other duties are switched off. If it stops answering after having been in
@@ -1448,9 +1455,10 @@ with different accounts than it held, that is a **critical** alert, and the witn
 from then on Arx does not stop for that gate's windows (`arx protect unlock` says so) until an account with the
 `accounts` permission **that existed before the restart** vouches for the gate: `sudo arx protect trust` (its key, and
 its signature if it has one; every channel is told). It must prove a credential the guardian saw before the restart (the
-same stored key or the same security key): an account written in afterwards cannot vouch, and restarting the guardian
-does not clear it (the gate remembers it in memory). If none is left (all the accounts were recreated), restart the
-server. A restart of the gate while the guardian keeps running, even with the same accounts, is a high alert. On the first
+same stored key or the same security key): an account written in afterwards cannot vouch. Restarting the guardian, the
+gate or both (an update of the package included) does not clear it: the gate remembers it in memory and the guardian
+seals it in its chained log, so a hand-edited `gate-seen.json` is a critical alert and changes nothing (forging the log
+as well is seen by the witnesses). If none is left (all the accounts were recreated), restart the server. A restart of the gate while the guardian keeps running, even with the same accounts, is a high alert. On the first
 start after upgrading to this version, Arx lists the accounts the gate took from `/etc/arx`: if one is not yours,
 remove it.
 
@@ -3585,7 +3593,8 @@ BotFather with `/deletebot` if you no longer need it.
 | Path | What |
 |---|---|
 | `/etc/arx/config.json` | configuration (0600) |
-| `/etc/arx/secrets.json` | model keys, bot token, authenticator key, local keys (0600) |
+| `/etc/arx/secrets.json` | model keys, bot token, local keys (0600); an account's authenticator key only until the gate holds it |
+| `/var/lib/arx/gate-totp.json` | the accounts' authenticator keys, the gate's (0600; with the bpf LSM no other process can open it, root included; sealed with the TPM where there is one) |
 | `/var/lib/arx/baseline.json` | the baseline |
 | `/var/lib/arx/incidents.jsonl` | every incident, one JSON per line |
 | `/var/lib/arx/findings.json` | known findings and their ids |

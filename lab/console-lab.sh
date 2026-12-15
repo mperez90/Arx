@@ -50,8 +50,13 @@ fresh() {
     local who=$1 w; w=$(( $(date +%s) / 30 ))
     if [ "$w" = "$(cat "$W/win-$who" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
     echo "$w" > "$W/win-$who"
-    on "python3 -c \"import base64,time,json,hmac,hashlib,struct
-s=json.load(open('/etc/arx/secrets.json'))['accounts_totp']['$who']; k=base64.b32decode(s)
+    # 0.1.2 (revisión de L3): el secreto ya no está en secrets.json en cuanto el gate lo tiene; se toma como lo haría la
+    # persona (el fichero de alta de `arx setup`) o de lo que el lab guardó al dar de alta al subadmin
+    on "python3 -c \"import base64,time,json,hmac,hashlib,struct,os,re
+s=(json.load(open('/etc/arx/secrets.json')).get('accounts_totp') or {}).get('$who') or ''
+if not s and os.path.exists('/root/lab-totp-$who'): s=open('/root/lab-totp-$who').read().strip()
+if not s and os.path.exists('/etc/arx/enroll-$who.txt'): s=re.search('secret=([A-Z2-7]+)', open('/etc/arx/enroll-$who.txt').read()).group(1)
+k=base64.b32decode(s)
 h=hmac.new(k,struct.pack('>Q',int(time.time()//30)),hashlib.sha1).digest(); o=h[-1]&15
 print(str((struct.unpack('>I',h[o:o+4])[0]&0x7FFFFFFF)%10**6).zfill(6))\""
 }
@@ -67,6 +72,8 @@ sys.path.insert(0, '/usr/lib/arx/arx.pyz')
 from arx import accounts, totp
 ok, why, secret, seed = accounts.enroll('$name', '$enr', '$key')
 assert ok, why
+import os
+fd = os.open('/root/lab-totp-$name', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, secret.encode()); os.close(fd)
 print(accounts.check_code('$name', totp._code(base64.b32decode(secret), int(time.time() // 30)), perm='activate'))
 PY" >/dev/null
     date +%s | awk '{print int($1/30)}' > "$W/win-$name"     # ese código ya se usó para activarla
@@ -87,7 +94,7 @@ wipe() {
         DEBIAN_FRONTEND=noninteractive dpkg -P --force-all arx >/dev/null 2>&1
         rm -f /etc/systemd/system/arx*.service /etc/systemd/system/arx*.timer /etc/systemd/system/arx-maintenance.slice
         rm -rf /etc/systemd/system/arx.service.d; systemctl daemon-reload
-        rm -rf /var/lib/arx-witness /etc/arx /var/lib/arx /usr/lib/arx /run/arx /tmp/arxsrc /root/answers.json /tmp/arxlab-s*
+        rm -rf /var/lib/arx-witness /etc/arx /var/lib/arx /usr/lib/arx /run/arx /tmp/arxsrc /root/answers.json /tmp/arxlab-s* /root/lab-totp-*
         userdel arx-witness 2>/dev/null; groupdel arx-witness 2>/dev/null; nft delete table inet arx 2>/dev/null
         rm -f /etc/audit/rules.d/50-arx.rules
         DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq nginx-light nginx-common nginx 'libnginx-mod-*' >/dev/null 2>&1

@@ -1455,6 +1455,13 @@ de una pausa ni de un modo «observar» que no puso nadie con cuenta. Si editast
 `sudo arx protect adopt` enseña qué cambió y, con tu cuenta, lo hace tuyo (un cambio en las cuentas pide, además, una
 cuenta con el permiso `accounts`).
 
+**Dónde están los secretos de los códigos.** La clave que usa la app de autenticación de cada cuenta la guarda el gate,
+en `/var/lib/arx/gate-totp.json`, que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, el núcleo
+niega abrir ese fichero a cualquier otro proceso, root incluido, y cada intento es un aviso crítico. Una clave nueva (un
+alta, una recuperación con las 12 palabras) se escribe en `/etc/arx/secrets.json` solo hasta que la toma el gate, y
+entonces Arx la quita de ahí. Donde el servidor tiene TPM, el fichero va sellado con él. Sin el LSM bpf, `arx protect`
+dice que root aún puede leerlo: en esos servidores, lo que root no puede usar es una llave (`arx account key add`).
+
 Lo que el gate devuelve por una credencial buena es un pase de un solo uso que solo vive en su memoria: vale 120
 segundos, para ese proceso y para esa acción (con una llave, la acción que se firmó). El gate no se va mientras las
 cuentas gobiernan este servidor, aunque sus otras tareas estén apagadas. Si deja de contestar después de haber mandado,
@@ -1464,8 +1471,10 @@ tenía, es un aviso **crítico**, y los testigos también lo ven (sección 11.9)
 ventanas de ese gate (`arx protect unlock` lo dice) hasta que una cuenta con el permiso `accounts` **que existiera
 antes del reinicio** responda del gate: `sudo arx protect trust` (su clave, y su firma si tiene llave; se avisa por
 todos los canales). Tiene que demostrar una credencial que el guardián vio antes del reinicio (la misma clave guardada o
-la misma llave de seguridad): una cuenta escrita después no puede responder, y reiniciar el guardián no lo borra (el
-gate lo recuerda en memoria). Si no queda ninguna (se recrearon todas las cuentas), reinicia el servidor. Un reinicio
+la misma llave de seguridad): una cuenta escrita después no puede responder. Reiniciar el guardián, el gate o los dos
+(también con una actualización del paquete) no lo borra: el gate lo recuerda en memoria y el guardián lo sella en su
+registro encadenado, así que un `gate-seen.json` editado a mano es un aviso crítico y no cambia nada (falsificar
+también el registro lo ven los testigos). Si no queda ninguna (se recrearon todas las cuentas), reinicia el servidor. Un reinicio
 del gate con el guardián en marcha, aunque sea con las mismas cuentas, es un aviso alto. En el primer arranque tras actualizar a esta
 versión, Arx enumera las cuentas que el gate tomó de `/etc/arx`: si alguna no es tuya, quítala.
 
@@ -3648,7 +3657,8 @@ BotFather con `/deletebot` si ya no lo necesitas.
 | Ruta | Qué |
 |---|---|
 | `/etc/arx/config.json` | configuración (0600) |
-| `/etc/arx/secrets.json` | claves de modelo, token del bot, clave de autenticación, claves locales (0600) |
+| `/etc/arx/secrets.json` | claves de modelo, token del bot, claves locales (0600); la clave del autenticador de una cuenta solo hasta que la tiene el gate |
+| `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con el LSM bpf ningún otro proceso puede abrirlo, root incluido; sellado con el TPM donde lo hay) |
 | `/var/lib/arx/baseline.json` | la línea base |
 | `/var/lib/arx/incidents.jsonl` | todos los incidentes, un JSON por línea |
 | `/var/lib/arx/findings.json` | los hallazgos conocidos y sus ids |

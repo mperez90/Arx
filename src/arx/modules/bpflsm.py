@@ -564,6 +564,8 @@ SIGTERM = 15
 PTRACE_MODE_ATTACH = 0x02
 PTRACE_MARK = 255          # en `tries`, «señal» 255 = un ptrace
 CG_MARK = 254              # 254 = escribir en cgroup.kill/freeze/procs de Arx
+SECRET_MARK = 253          # 253 = abrir el fichero de los secretos TOTP del gate (revisión de L3)
+MAX_SECRETS = 8
 ROLE_GUARD, ROLE_GATE = 1, 2
 # Verificación N4: lo que lanzan el guardián y el gate se protege igual (nadie de fuera lo mata ni lo traza), pero
 # como actor solo puede con otros hijos: un nft cambiado o un ld.so.preload no traza al gate ni le manda señales.
@@ -578,7 +580,7 @@ def self_offsets(btf: BTF) -> dict | None:
            "open": btf.find(BTF.KIND_FUNC, SELF_HOOKS[2]), "tgid": btf.member("task_struct", "tgid"),
            "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
            "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"),
-           "s_magic": btf.member("super_block", "s_magic")}
+           "s_magic": btf.member("super_block", "s_magic"), "s_dev": btf.member("super_block", "s_dev")}
     if not all(v is not None for v in out.values()):
         return None
     out["mkdir"] = btf.find(BTF.KIND_FUNC, MKDIR_HOOK)   # L3-6: opcional (un núcleo sin él sigue con el repaso de 2 s)
@@ -589,7 +591,6 @@ def self_offsets(btf: BTF) -> dict | None:
     # pasar lo que PID 1 lanza para usar el TPM (systemd-executor, systemd-cryptsetup, tpm2-abrmd…)
     out["mm"] = btf.member("task_struct", "mm")
     out["exe_file"] = btf.member("mm_struct", "exe_file")
-    out["s_dev"] = btf.member("super_block", "s_dev")
     return out
 
 
@@ -722,6 +723,73 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
     ])
 
 
+def secret_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) -> bytes:
+    """file_open (revisión de L3): abrir, para lo que sea, el fichero de los secretos TOTP del gate (su inodo y su
+    dispositivo, en `secrets`) solo lo puede el gate. Ni root, ni el guardián, ni pid 1, ni con la ventana abierta:
+    nadie más que el gate necesita leerlos. Lo negado se anota en `tries` (SECRET_MARK) para el aviso."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_dw(2, 1, off["f_inode"]),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_w(9, 3, off["s_dev"]),             # r9 = dispositivo (sb->s_dev)
+        ld_map_fd(1, secrets_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        ("jne_reg", 3, 9, "allow"),            # el mismo número de inodo en otro sistema de ficheros: no es él
+        call(HELPER_PID_TGID),
+        rsh_imm(0, 32),
+        stx_w(10, 0, -12),
+        ld_map_fd(1, protect_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "record"),
+        ldx_w(5, 0, 0),
+        ("jeq_imm", 5, ROLE_GATE, "allow"),
+        "record",
+        mov_imm(7, SECRET_MARK),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "new"),
+        mov_reg(6, 0),
+        mov_imm(1, 1),
+        atomic_add_dw(6, 1, 0),
+        stx_dw(6, 7, 8),
+        stx_dw(6, 8, 16),
+        call(HELPER_UID_GID),
+        stx_dw(6, 0, 24),
+        mov_reg(1, 6), add_imm(1, 32),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ("ja", "deny"),
+        "new",
+        st_dw(10, -88, 1),
+        stx_dw(10, 7, -80),
+        stx_dw(10, 8, -72),
+        call(HELPER_UID_GID),
+        stx_dw(10, 0, -64),
+        mov_reg(1, 10), add_imm(1, -56),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        mov_reg(3, 10), add_imm(3, -88),
+        mov_imm(4, BPF_ANY),
+        call(HELPER_MAP_UPDATE),
+        "deny",
+        mov_imm(0, -EPERM),
+        exit_(),
+        "allow",
+        mov_imm(0, 0),
+        exit_(),
+    ])
+
+
 # 0.1.2 · lim-confianza (L3-6): `inode_mkdir` bajo los cgroups de Arx. Root creaba `arx.service/x` y metía ahí lo que
 # quisiera; el gate lo mataba en su repaso de 2 s (S-N3), pero esos dos segundos el proceso estaba en el árbol de Arx.
 # Ahora el núcleo niega crear un subcgroup dentro de las unidades de Arx a quien no es Arx (con las reglas de pid 1:
@@ -762,7 +830,7 @@ def mkdir_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
 #     de su superbloque, en `exes`): systemd-executor abre las credenciales cifradas, systemd-cryptsetup los volúmenes…
 # Lo demás se ANOTA (DEV_MARK) y solo se niega si el valor del dispositivo en `devs` lleva el bit de «estricto»
 # (protect.tpm_strict, que pone el administrador). Opcional: si el núcleo no lo admite, el TPM queda como estaba.
-DEV_MARK = 253
+DEV_MARK = 252             # 253 es SECRET_MARK (pista cuentas)
 DEV_STRICT = 1 << 8
 
 
@@ -879,6 +947,8 @@ class SelfGuard:
             self.fds.append(self.tries_fd)
             self.files_fd = map_create(8, 4, MAX_SELF, b"arx_self_cgf")
             self.fds.append(self.files_fd)
+            self.secrets_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_sec")
+            self.fds.append(self.secrets_fd)
             for prog, hook, name in ((kill_program, "kill", b"arx_self_kill"),
                                      (ptrace_program, "ptrace", b"arx_self_trace"),
                                      (cgfile_program, "open", b"arx_self_cgf")):
@@ -887,6 +957,11 @@ class SelfGuard:
                 fd, _log = prog_load(prog(*args), self.off[hook], name)
                 self.fds.append(fd)
                 self.fds.append(attach(fd))
+            # revisión de L3: el fichero de los secretos TOTP, solo del gate
+            fd, _log = prog_load(secret_program(self.off, self.protect_fd, self.tries_fd, self.secrets_fd),
+                                 self.off["open"], b"arx_self_sec")
+            self.fds.append(fd)
+            self.fds.append(attach(fd))
             self.devs_fd = None
             self.exes_fd = None
             self.tpm_guarded = False
@@ -919,6 +994,7 @@ class SelfGuard:
             raise
         self.procs: dict[int, int] = {}
         self.cgfiles: dict[int, int] = {}
+        self.secrets: dict[tuple[int, int], bool] = {}
         self.tpm_exes: dict[tuple[int, int], str] = {}
         self.tpm_strict = False
         self.seen: dict[int, int] = {}
@@ -946,6 +1022,16 @@ class SelfGuard:
             if self.cgfiles.get(i) != role:
                 map_update(self.files_fd, struct.pack("<Q", i), struct.pack("<I", role))
             self.cgfiles[i] = role
+
+    def protect_secrets(self, files) -> None:
+        """Exactamente esos ficheros de secretos [(dispositivo del núcleo, inodo)] (revisión de L3)."""
+        want = {(int(d), int(i)) for d, i in list(files)[:MAX_SECRETS] if i}
+        for key in [k for k in self.secrets if k not in want]:
+            map_delete(self.secrets_fd, struct.pack("<Q", key[1]))
+            self.secrets.pop(key, None)
+        for key in want - set(self.secrets):
+            map_update(self.secrets_fd, struct.pack("<Q", key[1]), struct.pack("<I", key[0] & 0xFFFFFFFF))
+            self.secrets[key] = True
 
     def protect_devices(self, paths=("/dev/tpmrm0", "/dev/tpm0"), strict: bool = False) -> list[str]:
         """R6: esos dispositivos solo para Arx. El número va en el formato del núcleo (MKDEV: mayor << 20 | menor), no

@@ -571,7 +571,6 @@ class T6_ArxSealsWithTheTpmItself(unittest.TestCase):
             T.unseal("arx-gate-auth", blob)
         b2 = T.seal("arx-gate-auth", b"otra", pcrs="7")
         self.assertEqual(T.unseal("arx-gate-auth", b2), b"otra")
-        from _tpm2fake import FakeTPM2
         self.fake.__init__()                                       # el TPM borrado (otra semilla del propietario)
         with self.assertRaises(ValueError):
             T.unseal("arx-gate-auth", b2)
@@ -657,7 +656,7 @@ class T1_TheTpmLsmLetsLegitimateUsersThrough(unittest.TestCase):
 
     def test_soft_and_strict_are_said_differently(self):
         from arx.modules import selfprotect
-        base = {"action": "self_denied", "sender": 4242, "comm": "tpm2_unseal", "uid": 0, "sig": 253, "n": 1,
+        base = {"action": "self_denied", "sender": 4242, "comm": "tpm2_unseal", "uid": 0, "sig": 252, "n": 1,
                 "exe": "/usr/bin/tpm2_unseal"}
         soft = selfprotect.findings([{**base, "soft": True}])[0]
         hard = selfprotect.findings([base])[0]

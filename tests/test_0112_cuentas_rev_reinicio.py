@@ -141,10 +141,8 @@ class S3_TheGuardianRemembersAcrossRestarts(_Restart):
         self.assertEqual(alerts, [])
 
 
-class ON3_ATaintedGate(_Restart):
-    """Verificación O-N3: tras un reinicio del gate con otras cuentas (también el camino documentado: recrear las cuentas
-    perdidas y reiniciarlo), el guardián no acepta sus ventanas hasta reiniciarse, y con el bpf eso es un reinicio del
-    servidor. Mientras, `protect unlock` decía «✓ Open… you can stop or restart Arx now»."""
+class _Tainted(_Restart):
+    """Ayudantes: un gate del que el guardián dejó de fiarse."""
 
     def taint(self):
         self.start()
@@ -158,6 +156,12 @@ class ON3_ATaintedGate(_Restart):
         with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
                 mock.patch.object(selfprotect.os.path, "exists", lambda p: False):
             return policy.decide()
+
+
+class ON3_ATaintedGate(_Tainted):
+    """Verificación O-N3: tras un reinicio del gate con otras cuentas (también el camino documentado: recrear las cuentas
+    perdidas y reiniciarlo), el guardián no acepta sus ventanas hasta reiniciarse, y con el bpf eso es un reinicio del
+    servidor. Mientras, `protect unlock` decía «✓ Open… you can stop or restart Arx now»."""
 
     def test_the_cli_says_so(self):
         self.taint()
@@ -192,10 +196,8 @@ class ON3_ATaintedGate(_Restart):
 ROOTPW = "otra frase larga que sabe root"
 
 
-class VF_N2_OnlyAnAccountFromBeforeVouches(ON3_ATaintedGate):
-    """Verificación final N2 (poc_trust.py): root borra las cuentas, crea un superadmin suyo, reinicia el gate (el
-    guardián lo marca «tainted»), responde de él con SU cuenta (`arx protect trust`) y abre la ventana: StopPolicy decía
-    «unlocked». Solo puede responder una cuenta que el guardián vio en el gate de antes, con una credencial de entonces."""
+class _RootsGate(_Tainted):
+    """Ayudantes: root se hace un gate con sus propias cuentas."""
 
     def roots_gate(self):
         self.start()
@@ -216,6 +218,12 @@ class VF_N2_OnlyAnAccountFromBeforeVouches(ON3_ATaintedGate):
         creds = self.login("intruso", ROOTPW, "maintain", "protect unlock", creds=True)
         self.ask({"op": "unlock", **creds.gate})
         return self.decide(selfprotect.StopPolicy(config.load_config())) == "unlocked"
+
+
+class VF_N2_OnlyAnAccountFromBeforeVouches(_RootsGate):
+    """Verificación final N2 (poc_trust.py): root borra las cuentas, crea un superadmin suyo, reinicia el gate (el
+    guardián lo marca «tainted»), responde de él con SU cuenta (`arx protect trust`) y abre la ventana: StopPolicy decía
+    «unlocked». Solo puede responder una cuenta que el guardián vio en el gate de antes, con una credencial de entonces."""
 
     def test_roots_own_account_cannot_vouch(self):
         self.roots_gate()
@@ -283,6 +291,54 @@ class VF_N2_OnlyAnAccountFromBeforeVouches(ON3_ATaintedGate):
         self.assertTrue(self.ask({"op": "status"})["distrusted"])          # el guardián se la vuelve a decir
         creds = self.login("intruso", ROOTPW, "accounts", "protect trust", creds=True)
         self.assertEqual(self.ask({"op": "trust", **creds.gate})["why"], "unknown")
+
+
+class VF2_TaintSurvivesBothRestarting(_RootsGate):
+    """Verificación de 7db36d6 (test_probe_n2.py): el guardián se reinicia (el núcleo lo mata por memoria) y, mientras
+    systemd espera RestartSec, root reinicia el gate otra vez: el gate pierde lo que el guardián le dijo, el fichero
+    gate-seen.json dice otro arranque del gate, y el guardián nuevo volvía a fiarse sin un aviso. Lo mismo con una
+    actualización normal del paquete (reinicia los dos)."""
+
+    def guardian_restarts(self):
+        selfprotect._gate_seen.clear()
+        selfprotect._gate_seen.update(started=None, accounts=None, tainted=False, down=False)
+
+    def test_both_restarting_in_the_same_boot_stays_tainted(self):
+        self.roots_gate()
+        with self.as_guardian():
+            self.sweep()
+        self.guardian_restarts()
+        self.restart_gate()
+        with self.as_guardian():
+            self.sweep()
+        self.assertTrue(selfprotect._gate_seen["tainted"])
+        self.assertTrue(self.ask({"op": "status"})["distrusted"])
+        creds = self.login("intruso", ROOTPW, "accounts", "protect trust", creds=True)
+        self.assertEqual(self.ask({"op": "trust", **creds.gate}).get("why"), "unknown")
+        self.assertFalse(self.unlocked())
+
+    def test_an_edited_gate_seen_is_noticed_and_changes_nothing(self):
+        self.roots_gate()
+        with self.as_guardian():
+            self.sweep()
+        self.guardian_restarts()
+        self.restart_gate()
+        config.write_json(config.state_dir() / selfprotect.GATE_SEEN, {"started": 1, "accounts": "x", "tainted": False})
+        with self.as_guardian():
+            f = self.sweep()
+        self.assertTrue(any(x["sev"] == "crit" and "gate-seen.json" in x["detail"] for x in f))
+        self.assertTrue(selfprotect._gate_seen["tainted"])
+
+    def test_a_restart_of_the_server_is_the_way_out(self):
+        self.roots_gate()
+        with self.as_guardian():
+            self.sweep()
+        self.guardian_restarts()
+        self.restart_gate()
+        with mock.patch.object(selfprotect, "_boot_id", lambda: "otro-arranque"), self.as_guardian():
+            f = self.sweep()
+        self.assertFalse(selfprotect._gate_seen["tainted"])
+        self.assertFalse(any("gate-seen.json" in x["detail"] for x in f))
 
 class N5_TheWitnessKeepsWhatItSaw(_Restart):
     """Verificación S-N5 y S-N9/O-N8: root escribe cuentas suyas y su huella en gate-seen.json y lanza un reinstall

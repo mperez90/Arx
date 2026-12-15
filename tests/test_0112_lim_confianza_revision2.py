@@ -232,7 +232,7 @@ class R8_HotCertificatesAreSpaced(unittest.TestCase):
 class R6_TpmOnlyForArx(unittest.TestCase):
     """R6: el programa del LSM que deja el TPM solo a Arx (y a lo que lanza). Probado de verdad en la VM Debian 13 propia
     (6.12, LSM bpf, swtpm por vtpm proxy): el gate y sus hijos (systemd-creds incluido) lo abren; un root ajeno
-    (systemd-run) recibe EPERM y queda anotado (253); al cerrar, abre otra vez."""
+    (systemd-run) recibe EPERM y queda anotado (DEV_MARK); al cerrar, abre otra vez."""
 
     def test_the_program_assembles_and_the_device_number_is_the_kernels(self):
         from arx.modules import bpflsm
@@ -240,7 +240,7 @@ class R6_TpmOnlyForArx(unittest.TestCase):
         prog = bpflsm.devfile_program(off, 3, 4, 5, 6)
         self.assertEqual(len(prog) % 8, 0)
         self.assertGreater(len(prog) // 8, 30)
-        self.assertEqual(bpflsm.DEV_MARK, 253)
+        self.assertEqual(bpflsm.DEV_MARK, 252)              # 253 es SECRET_MARK (cuentas)
         sg = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
         sg.tpm_guarded, sg.devs_fd = True, 9
         seen = []
