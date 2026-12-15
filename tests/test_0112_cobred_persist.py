@@ -265,10 +265,8 @@ class Review(unittest.TestCase):
         from unittest import mock
         # las casas de servicio, fuera de /home: Arx deja /home/* para las cuentas de persona, y con un TMPDIR bajo la
         # casa de quien corre la prueba (/home/<usuario>/…) las de mentira se tomaban por casas de persona
-        root = self.tmp
-        if os.path.realpath(root).startswith("/home/"):
-            root = tempfile.mkdtemp(dir="/var/tmp")
-            self.addCleanup(shutil.rmtree, root, True)
+        from _system_fake import plain_tmpdir
+        root = plain_tmpdir(self, avoid=("/home/",))
         gitea = os.path.join(root, "var", "lib", "gitea")
         os.makedirs(os.path.join(gitea, ".ssh"))
         pg = os.path.join(root, "var", "lib", "postgresql")

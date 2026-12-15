@@ -11,16 +11,14 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import shutil  # noqa: E402
 import sys  # noqa: E402
-import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import gate, procid, ransomware, response  # noqa: E402
-from _system_fake import FakeProc  # noqa: E402
+from _system_fake import FakeProc, plain_tmpdir  # noqa: E402
 
 _PACKAGE_STATE = procid.package_state   # la de verdad (las pruebas de identidad la sustituyen por un estado elegido)
 
@@ -34,8 +32,7 @@ class FakeHost(unittest.TestCase):
         # no lleve su modo explícito sale escribible por el grupo y procid no se fía, con razón; en la umask 0022 del
         # runner de la CI y de macOS pasaba igual. Así lo que modela un fichero de root lleva su modo, en cualquier host.
         self.addCleanup(os.umask, os.umask(0o002))
-        self.d = os.path.realpath(tempfile.mkdtemp())   # sin enlaces (macOS: /var → /private/var)
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.d = plain_tmpdir(self)   # sin enlaces (macOS: /var → /private/var) ni tramos ocultos (un TMPDIR en ~/.algo)
         for k, sub in (("ARX_CONFIG_DIR", "cfg"), ("ARX_STATE_DIR", "state")):
             p = mock.patch.dict(os.environ, {k: os.path.join(self.d, sub)})
             p.start()
