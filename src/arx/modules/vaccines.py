@@ -379,10 +379,12 @@ def _measure(regex: str) -> dict | None:
             break
     if not corpus:
         return None
-    run = match_rules([regex], corpus, cpu_s=RULES_HIT_CPU_S, re_s=RULE_RE_S)
+    # con la cuarta parte del presupuesto para `re`: sobre lo normal tiene que ir holgada; si no, el autómata, y si
+    # tampoco el autómata la resuelve sobre lo normal, la regla no sirve aquí (cuarentena)
+    run = match_rules([regex], corpus, cpu_s=RULES_HIT_CPU_S, re_s=RULE_RE_S / EVASION_RATIO)
     if run is None or not run.done[0]:
         return None
-    _note_bench(regex, total, run.cpu[0], bool(run.unresolved[0]) or bool(run.slow[0]))
+    _note_bench(regex, total, run.cpu[0], bool(run.unresolved[0]))
     return _bench(regex)
 
 
