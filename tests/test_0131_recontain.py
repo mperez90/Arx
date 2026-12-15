@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _intrusion_base as T  # noqa: E402
 from arx.modules import intrusion, response  # noqa: E402
 
-BAIT = "/srv/empresa/01_Administracion_Contabilidad/2022/Facturas_Recibidas/T4/.!Budget_2026-00057.docx"
+BAIT = "/srv/empresa/contabilidad/cebo.docx"   # la ruta no importa aquí: lo que se prueba es la decisión
 
 
 def bait(pid):
