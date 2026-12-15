@@ -141,5 +141,26 @@ class OneWritePerSweep(Base):
         self.assertIn(response.fingerprint(scan("198.51.100.51")), st)
 
 
+class CapOnEveryWrite(Base):
+    """Revisión K: el tope solo se aplicaba en la poda horaria (un barrido con 6.000 escaneos lo pasaba) y olvidaba
+    primero lo del host más antiguo, también lo que volvió tras caducar su bloqueo (`blocked_before`)."""
+
+    def test_one_sweep_cannot_pass_the_cap_and_internet_noise_goes_first(self):
+        bot = response.fingerprint({"fp_key": "bot|/tmp/.x"})
+        exe = response.fingerprint({"fp_key": "exe|/opt/app"})
+        config.write_json(response._findings_path(), {
+            bot: {"kind": "processes", "last_seen": "2026-12-01T00:00:00+00:00", "blocked_before": True},
+            exe: {"kind": "executables", "last_seen": "2026-11-01T00:00:00+00:00"}})
+        with mock.patch.object(response, "FINDINGS_MAX", 50):
+            with response.findings_batch():
+                for i in range(80):
+                    response.handle({"kind": "port_scan", "sev": "low", "target": {"ip": f"2001:db8:{i:x}::1"},
+                                     "fp_key": f"scan|{i}", "detail": "escaneo"}, cfg={})
+            st = response.load_findings()
+        self.assertLessEqual(len(st), 50)
+        self.assertIn(bot, st)                 # volvió tras caducar su bloqueo: nunca se olvida
+        self.assertIn(exe, st)                 # lo del host, después que el ruido de internet
+
+
 if __name__ == "__main__":
     unittest.main()

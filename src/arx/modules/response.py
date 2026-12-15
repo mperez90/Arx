@@ -840,37 +840,62 @@ def _when(s) -> datetime | None:
     return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t
 
 
-def _prune_findings(st: dict, now: datetime) -> bool:
-    cutoff = now - timedelta(days=FINDINGS_KEEP_DAYS)
+def _protected_findings() -> tuple[set, set]:
     blocked = {b.get("fp") for b in _load_blocks() if isinstance(b, dict)}
     pend = [p for p in _load_pending() if isinstance(p, dict)]
     pending = {p.get("id") for p in pend} | {p.get("fp") for p in pend if p.get("fp")}
+    return blocked, pending
 
-    def kept(fp: str, e: dict) -> bool:
-        return bool(e.get("human_cleared") or e.get("recheck_tx") or fp in blocked or fp in pending
-                    or fp[:6] in pending or fp in _pending_seen)
 
-    drop, rest = [], []
+def _kept_finding(fp: str, e: dict, blocked: set, pending: set) -> bool:
+    """Lo que nunca se olvida: con bloqueo, pendiente, revisado por una persona, esperando una transacción o que volvió
+    tras caducar su bloqueo (`blocked_before`: si vuelve, es reincidencia y decide una persona; revisión K)."""
+    return bool(e.get("human_cleared") or e.get("recheck_tx") or e.get("blocked_before") or fp in blocked
+                or fp in pending or fp[:6] in pending or fp in _pending_seen)
+
+
+def _cap_findings(st: dict, protected: tuple[set, set] | None = None) -> int:
+    """Revisión K: el tope duro en CADA escritura (antes solo en la poda horaria: un barrido con 6.000 escaneos de
+    IPv6 distintas lo pasaba). Se olvida primero el ruido de internet (lo que lleva IP), lo más antiguo antes; después
+    lo del host, lo más antiguo antes; nunca lo protegido. Devuelve cuántos se olvidaron."""
+    over = len(st) - FINDINGS_MAX
+    if over <= 0:
+        return 0
+    blocked, pending = protected if protected is not None else _protected_findings()
+    cand = []
     for fp, e in st.items():
-        if not isinstance(e, dict) or kept(fp, e):
+        if not isinstance(e, dict):
+            cand.append((0, "", fp))
+            continue
+        if _kept_finding(fp, e, blocked, pending):
+            continue
+        cand.append((0 if e.get("ip") else 1, str(e.get("last_seen") or e.get("first_seen") or ""), fp))
+    cand.sort()
+    for _k, _t, fp in cand[:over]:
+        st.pop(fp, None)
+    return min(over, len(cand))
+
+
+def _prune_findings(st: dict, now: datetime) -> bool:
+    cutoff = now - timedelta(days=FINDINGS_KEEP_DAYS)
+    blocked, pending = _protected_findings()
+    drop = []
+    for fp, e in st.items():
+        if not isinstance(e, dict) or _kept_finding(fp, e, blocked, pending):
             continue
         last = _when(e.get("last_seen") or e.get("first_seen"))
         gone = _when(e.get("gone_at")) if e.get("gone_at") else None
         if (e.get("ip") and last is not None and last < cutoff) or (gone is not None and gone < cutoff):
             drop.append(fp)
-        else:
-            rest.append((last or cutoff, fp))
-    over = len(st) - len(drop) - FINDINGS_MAX
-    if over > 0:   # tope duro: lo que lleva más tiempo sin verse
-        drop += [fp for _t, fp in sorted(rest)[:over]]
     for fp in drop:
         st.pop(fp, None)
-    return bool(drop)
+    return bool(drop) | bool(_cap_findings(st, (blocked, pending)))
 
 
 def _save_findings(st: dict) -> None:
     """Quien guarda lo que cargó con `load_findings` ya lleva lo pendiente dentro: no se cuenta dos veces."""
     with config.locked():   # 03-H7
+        _cap_findings(st)   # revisión K: el tope, en cada escritura
         config.write_json(_findings_path(), st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
