@@ -409,6 +409,18 @@ class Helpers(unittest.TestCase):
                 os.close(fd)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "memfd")
+    def test_a_memfd_is_recognised_by_its_mount_not_its_name(self):
+        """Con la valla de FUSE de L4 (un mnt_id que no sale en ninguna tabla es sospechoso), un memfd se reconoce por
+        el montaje interno de shmem, no por su nombre «/memfd:…» (que un FUSE de otro espacio de montaje podría tener)."""
+        fd = os.memfd_create("evidence")
+        try:
+            self.assertTrue(safepath._is_memfd(fd))
+        finally:
+            os.close(fd)
+        with tempfile.NamedTemporaryFile(dir=_TMP) as f:
+            self.assertFalse(safepath._is_memfd(f.fileno()))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "memfd")
     def test_the_denied_payload_is_found_for_evidence(self):
         fd = os.memfd_create("payload")
         try:
