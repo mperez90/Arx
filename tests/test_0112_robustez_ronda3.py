@@ -356,8 +356,9 @@ class WitnessBodySize(WitnessBase):
         a = self.w.agents[aid]
         self.assertEqual(a["chain"]["seq"], logchain.head()["seq"])   # lo de después sí llegó
         # el testigo no se atasca y anota el hueco (un salto en la cadena: lo que no tiene, lo dice)
-        gap = [e for e in self.events() if e.get("key") == f"chain:{skipped[0]['seq'] + 1}"]
+        gap = [e for e in self.events() if str(e.get("key") or "").startswith("gap:")]   # N1: el hueco, con su rango
         self.assertEqual(len(gap), 1, self.events())
+        self.assertEqual([e for e in self.events() if str(e.get("key") or "").startswith("chain:")], [])
         self.assertIsNone(witness.status()["targets"][0].get("last_error"))
 
     def test_rn2_a_witness_with_a_smaller_limit_answers_413_and_the_batch_is_split(self):
@@ -370,6 +371,78 @@ class WitnessBodySize(WitnessBase):
         witness.beat_once()
         self.assertEqual(self.w.agents[aid]["chain"]["seq"], logchain.head()["seq"])
         self.assertIsNone(witness.status()["targets"][0].get("last_error"))
+
+
+# ── verificación final N1: un hueco que cruza un paso de llave no deja al testigo con la llave equivocada ──────
+class GapResync(WitnessBase):
+    def seal_alerts(self, since=0):
+        return [e for e in self.events()[since:] if e["sev"] == "crit" and str(e.get("key") or "").startswith("chain:")]
+
+    def test_n1_a_skipped_line_that_was_the_last_of_its_epoch(self):
+        """r3/test_skip_epoch.py: tras saltar la última línea de una época (la llave avanzó con su cabeza), el testigo
+        derivaba otra llave y daba «el sello no coincide» en crítico en cada línea siguiente, para siempre."""
+        aid = self.pair()
+        witness.beat_once()
+        t = time.time()
+        logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "antes"}, now=t)
+        logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "y" * 12000}, now=t + 1)
+        for h in range(1, 4):
+            logchain.tick(now=t + h * 3600 + 5, path=self.log)
+        for i in range(5):
+            logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": f"después {i}"}, now=t + 4 * 3600 + i)
+        with mock.patch.object(witness, "SEND_MAX_BODY", 12 * 1024):
+            witness.beat_once()
+            witness.beat_once()
+        gaps = [e for e in self.events() if str(e.get("key") or "").startswith("gap:")]
+        self.assertEqual(len(gaps), 1, self.events()[-4:])          # el hueco se dice, una vez
+        self.assertEqual(self.seal_alerts(), [], self.seal_alerts())  # y los sellos siguientes cuadran
+        n = len(self.events())
+        for i in range(3):
+            logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": f"más tarde {i}"}, now=t + 6 * 3600 + i)
+        logchain.tick(now=t + 7 * 3600 + 5, path=self.log)
+        logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "mucho después"}, now=t + 8 * 3600)
+        witness.beat_once()
+        self.assertEqual([e for e in self.events()[n:] if e["sev"] == "crit"], [])
+        self.assertEqual(self.w.agents[aid]["chain"]["seq"], logchain.head()["seq"])
+        self.assertTrue(self.w.verify_copy(aid)["mac_ok"] > 0)
+
+    def test_n1_a_retention_gap_across_several_epochs(self):
+        """El testigo apagado mientras la retención borraba lo que aún no tenía (cur.gap), con la llave avanzando."""
+        aid = self.pair()
+        witness.beat_once()
+        self.small_files(keep=2)
+        t = time.time()
+        for i in range(40):   # una línea por hora: cada una en su época
+            logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": f"cosa {i:03d}"}, now=t + 3600 * i)
+        witness.beat_once()
+        witness.beat_once()
+        self.assertEqual(self.seal_alerts(), [], self.seal_alerts()[:2])
+        self.assertTrue([e for e in self.events() if str(e.get("key") or "").startswith("gap:")])
+        self.assertEqual(self.w.agents[aid]["chain"]["seq"], logchain.head()["seq"])
+        n = len(self.events())
+        logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "luego"}, now=t + 3600 * 50)
+        witness.beat_once()
+        self.assertEqual([e for e in self.events()[n:] if e["sev"] == "crit"], [])
+
+    def test_n1_a_false_head_in_the_resync_is_caught_by_the_next_seals(self):
+        aid = self.pair()
+        witness.beat_once()
+        t = time.time()
+        logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "y" * 12000}, now=t)
+        logchain.tick(now=t + 3605, path=self.log)
+        logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "después"}, now=t + 3700)
+        real = witness._resync
+
+        def lying(*a, **k):
+            r = real(*a, **k)
+            if r:
+                r["steps"] = [[x[0], x[1], "0" * 64] for x in r.get("steps") or []] or [[0, 10 ** 6, "0" * 64]]
+            return r
+        with mock.patch.object(witness, "SEND_MAX_BODY", 12 * 1024), mock.patch.object(witness, "_resync", lying):
+            witness.beat_once()
+            witness.beat_once()
+        self.assertTrue(self.seal_alerts())   # una cabeza falsa no pasa: los sellos no cuadran
+        self.assertTrue(aid)
 
 
 # ── R-N3: el volcado de la capa no pisa una escritura más nueva ──────────────────────────────────────────

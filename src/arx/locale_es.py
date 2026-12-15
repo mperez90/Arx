@@ -7315,4 +7315,6 @@ ES = {
         'una copia de {path} en /run/arx/overlay no la dejó Arx (ahí solo van sus ficheros de estado que esperan en memoria): descartada sin leerla',
     'only root can write there: someone with root tried to slip a file past Arx':
         'ahí solo escribe root: alguien con root intentó colar un fichero a Arx',
+    'lines missing: {a}-{b} of its incident log never reached the witness (the server says they are gone: skipped or removed before they were sent); the witness checks the chain again from line {c}':
+        'faltan líneas: las {a}-{b} de su registro de incidentes no llegaron nunca al testigo (el servidor dice que ya no están: saltadas o borradas antes de salir); el testigo vuelve a comprobar la cadena desde la línea {c}',
 }

@@ -944,6 +944,60 @@ def _key_steps_of(files: list[Path], following: Path | None = None) -> list[list
     return steps
 
 
+RESYNC_STEPS_MAX = 4000   # ~350 KiB: siempre cabe en un latido
+
+
+def _first_ep(f: Path) -> int | None:
+    try:
+        with open(f, "rb") as fh:
+            chain = (parse(fh.readline(MAX_LINE).rstrip(b"\n")) or {}).get(FIELD)
+    except OSError:
+        return None
+    return chain.get("ep") if isinstance(chain, dict) and isinstance(chain.get("ep"), int) else None
+
+
+def resync_steps(path: Path, from_ep: int | None, upto_seq: int) -> list[list]:
+    """Verificación final N1: los pasos de la llave [desde, hasta, cabeza] desde la época `from_ep` (la de la llave
+    del testigo) hasta la línea `upto_seq` (la primera que recibe tras un hueco). Con ellos el testigo deriva la llave
+    buena aunque no tenga las líneas cuyas cabezas la hicieron avanzar: lo borrado, de `logchain-keysteps.json`; lo
+    que sigue en disco, de las propias líneas (sin leer los ficheros que acaban antes de `from_ep`)."""
+    path = Path(path)
+    files = [*rotated_files(path), path]
+    start = 0
+    if from_ep is not None:
+        firsts = [_first_ep(f) for f in files]
+        for i in range(len(files) - 1):
+            if firsts[i + 1] is not None and firsts[i + 1] <= from_ep:
+                start = i + 1
+    steps: list[list] = []
+    prev_ep, prev_head = None, None
+    done = False
+    for f in files[start:]:
+        try:
+            for _n, raw in lines_of(f):
+                obj = parse(raw)
+                chain = (obj or {}).get(FIELD)
+                if not isinstance(chain, dict) or not isinstance(chain.get("ep"), int) \
+                        or not isinstance(chain.get("seq"), int):
+                    continue
+                ep = chain["ep"]
+                if prev_ep is not None and ep > prev_ep:
+                    steps.append([prev_ep, ep, prev_head])
+                prev_ep, prev_head = ep, head_of(obj)
+                if chain["seq"] >= upto_seq:
+                    done = True
+                    break
+        except OSError:
+            continue
+        if done:
+            break
+    removed, _sha = _load_keysteps()
+    out = _merge_steps(removed, steps)
+    if from_ep is not None:
+        out = [st for st in out if st[1] > from_ep]
+    return out[-RESYNC_STEPS_MAX:]
+
+
 def _merge_steps(*lists) -> list[list]:
     out: list[list] = []
     for st in sorted((s for lst in lists for s in lst), key=lambda s: (s[0], s[1])):

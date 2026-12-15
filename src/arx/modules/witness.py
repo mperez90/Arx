@@ -430,6 +430,10 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             extra["gap_ok"] = True   # lo que el testigo pidió ya no está aquí (recortado antes de salir): que lo anote
         if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
             extra["anchor"] = logchain.anchor()   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
+        elif extra.get("gap_ok") and lines:
+            rs = _resync(path, lines, _target_state(url).get("wkep"))
+            if rs:
+                extra["resync"] = rs   # N1: con qué cabeza y pasos sigue la llave tras el hueco
         beat = build(state, why, lines, {**extra, "chain": head, **(console or {})})
         if lines and _body_size(beat) > SEND_MAX_BODY and fits < 2 * MAX_BATCHES:
             # R-N2: no cabe. Se vuelve a leer solo lo que cabe (unidades enteras: una línea sellada con lo sin sellar
@@ -465,6 +469,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         if resp.get("ok"):
             ack = resp.get("ack") or {}
             values = {"last_ok": now, "last_try": now, "last_error": None, "notes": resp.get("notes") or []}
+            if isinstance(ack.get("key_ep"), int):
+                values["wkep"] = ack["key_ep"]   # la época de la llave del testigo (para un resync tras un hueco)
             if resp.get("_peer"):
                 values["peer"] = resp["_peer"]   # su escaneo desde fuera (rc10) no es un escaneo hostil
             if lines:
@@ -505,6 +511,24 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         return _update_target(url, last_error=str(resp.get("error") or f"HTTP {resp.get('_status')}")[:200],
                               last_try=now)
     return _update_target(url, shipped=int(_target_state(url).get("shipped") or 0) + sent_lines)
+
+
+def _resync(path, lines: list[str], wkep) -> dict | None:
+    """Verificación final N1: tras un hueco (una línea saltada, lo que la retención borró antes de salir, lo que el
+    testigo pidió y ya no está), el testigo derivaba la llave con la cabeza de la última línea que TENÍA, no con la de
+    las que faltan: otra llave, y «el sello no coincide» en cada línea siguiente para siempre. Se le manda el seq y la
+    cabeza de la última línea omitida (el `prev` de la primera que recibe) y los pasos de la llave entre medias; los
+    sellos siguientes confirman que eran verdad (una cabeza falsa da otra llave y no cuadra)."""
+    for text in lines:
+        obj = logchain.parse(text.encode("utf-8", "surrogateescape")) or {}
+        chain = obj.get(logchain.FIELD)
+        if isinstance(chain, dict) and isinstance(chain.get("seq"), int) and isinstance(chain.get("prev"), str):
+            try:
+                steps = logchain.resync_steps(path, wkep if isinstance(wkep, int) else None, chain["seq"])
+            except Exception:  # noqa: BLE001 - sin pasos, el testigo sigue con la cabeza (vale dentro de una época)
+                steps = []
+            return {"seq": chain["seq"] - 1, "head": chain["prev"], "steps": steps}
+    return None
 
 
 def _body_size(beat: dict) -> int:

@@ -487,6 +487,7 @@ class Witness:
         v = logchain.Verifier(keys, keys_for=chain["id"], chain_id=chain["id"], seq=chain.get("seq"),
                               head=chain.get("head"))
         v.ep = chain.get("ep")
+        gap_alert = self._resync(a, v, chain, p, lines)
         accepted: list[str] = []
         group: list[str] = []
         gap = None
@@ -543,10 +544,41 @@ class Witness:
             self.alert(a, "crit", f"rollback:{head['seq']}", tr("its incident log went BACK: it says {a} lines, the "
                                                                "witness already has {b}", a=head["seq"] + 1,
                                                                b=prior[1] + 1))
-        ack = {"id": chain["id"], "seq": chain.get("seq")}
+        if gap_alert is not None and accepted:
+            self.alert(a, "crit", f"gap:{gap_alert[0]}-{gap_alert[1]}",
+                       tr("lines missing: {a}-{b} of its incident log never reached the witness (the server says they "
+                          "are gone: skipped or removed before they were sent); the witness checks the chain again "
+                          "from line {c}", a=gap_alert[0], b=gap_alert[1], c=gap_alert[1] + 1))
+        ack = {"id": chain["id"], "seq": chain.get("seq"), "key_ep": chain.get("key_ep", chain.get("ep"))}
         if gap is not None:
             return 409, {"ok": False, "want_from": gap, "ack": ack}
         return 200, {"ok": True, "ack": ack}
+
+    @staticmethod
+    def _resync(a: dict, v, chain: dict, p: dict, lines: list) -> tuple[int, int] | None:
+        """Verificación final N1: un hueco declarado (gap_ok) con su `resync` (seq y cabeza de la última línea omitida,
+        pasos de la llave entre medias). Solo si cuadra con la primera línea que llega (su seq y su `prev`); el
+        Verifier sigue desde ahí con esos pasos y los sellos siguientes dicen si eran verdad. Devuelve el hueco."""
+        rs = p.get("resync") if p.get("gap_ok") else None
+        if not isinstance(rs, dict) or not isinstance(rs.get("seq"), int) or not _hex(rs.get("head"), 64):
+            return None
+        first = None
+        for text in lines:
+            c = (logchain.parse(text.encode("utf-8", "surrogatepass")) or {}).get(logchain.FIELD)
+            if isinstance(c, dict) and isinstance(c.get("seq"), int):
+                first = c
+                break
+        have = chain.get("seq") if isinstance(chain.get("seq"), int) else -1
+        if first is None or first["seq"] != rs["seq"] + 1 or first.get("prev") != rs["head"] or rs["seq"] <= have:
+            return None
+        steps = []
+        for st in (rs.get("steps") or [])[:logchain.RESYNC_STEPS_MAX]:
+            if isinstance(st, list) and len(st) == 3 and isinstance(st[0], int) and isinstance(st[1], int) \
+                    and st[0] < st[1] and _hex(st[2], 64):
+                steps.append(st)
+        v.key_steps = steps
+        v.seq, v.head = rs["seq"], rs["head"]
+        return have + 1, rs["seq"]
 
     def _check_removed(self, a: dict, text: str, now: float) -> None:
         """Revisión R-N1: en el servidor, un borrado de root con la llave de ahora y la retención no se distinguen. El
