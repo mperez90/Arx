@@ -46,7 +46,8 @@ vb "cp /tmp/arxsrc/lab/gate-restart/acct.sh /tmp/arxsrc/lab/gate-upgrade/* /var/
 vb "dpkg-deb -f $OLDDEB Version; dpkg-deb -f $NEWDEB Version" | sed 's/^/  versión: /'
 
 echo "▸ $ROUNDS actualizaciones reales"
-limactl shell "$VM" sudo timeout 7200 bash /var/tmp/arxlab-up/upgrade.sh "$OLDDEB" "$NEWDEB" "$ROUNDS" "${PROTECT[@]}"
+limactl shell "$VM" sudo env ARX_UPGRADE_LOOPS="${ARX_UPGRADE_LOOPS:-1}" timeout 7200 bash /var/tmp/arxlab-up/upgrade.sh \
+    "$OLDDEB" "$NEWDEB" "$ROUNDS" "${PROTECT[@]}"
 RC=$?
 vb "rm -rf /tmp/arxsrc /var/tmp/arxlab-up /tmp/arxlab-up-*.log /var/tmp/arxlab-lastwin"
 echo "gate-upgrade-lab: $([ "$RC" = 0 ] && echo "todo limpio" || echo "FALLOS")"

@@ -11,6 +11,7 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 ACCT=labadmin
 KEY="una clave larga del laboratorio"
 OK=0; BAD=0
+LOOPS=${ARX_UPGRADE_LOOPS:-1}   # bucles de cada clase a la vez (más: más veces se queda retenido el gate viejo)
 say() { echo "  $*"; }
 
 clean_slate() {
@@ -58,12 +59,18 @@ for i in $(seq "$N"); do
     OTHER=/var/tmp/arxlab-up/other-product.dat; echo x > "$OTHER"; rm -f /var/tmp/arxlab-up/other-killed
     python3 "$DIR/other-product.py" "$OTHER" 3 >/dev/null 2>&1 & PROD=$!
     sleep 1
-    ( while :; do cat "$OTHER" >/dev/null 2>&1; rc=$?; [ "$rc" = 0 ] || echo "$rc" >> /var/tmp/arxlab-up/other-killed
-      done ) 2>/dev/null & L3=$!
+    L3=""
+    for _ in $(seq "$LOOPS"); do
+        ( while :; do cat "$OTHER" >/dev/null 2>&1; rc=$?; [ "$rc" = 0 ] || echo "$rc" >> /var/tmp/arxlab-up/other-killed
+          done ) 2>/dev/null & L3="$L3 $!"
+    done
     # aperturas retenidas por el gate mientras se actualiza
     # (su salida de errores, fuera: el «Killed» de un sudo que el auxiliar mató lo cuenta su registro)
-    ( while :; do sudo -n -l -U root >/dev/null 2>&1; done ) 2>/dev/null & L1=$!
-    ( while :; do cat /etc/shadow >/dev/null 2>&1; sleep 0.005; done ) 2>/dev/null & L2=$!
+    L1=""; L2=""
+    for _ in $(seq "$LOOPS"); do
+        ( while :; do sudo -n -l -U root >/dev/null 2>&1; done ) 2>/dev/null & L1="$L1 $!"
+        ( while :; do cat /etc/shadow >/dev/null 2>&1; sleep 0.005; done ) 2>/dev/null & L2="$L2 $!"
+    done
     T0=$(date +%s.%N)
     DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/arxlab-up-new.log 2>&1 &
     DP=$!
