@@ -21,7 +21,7 @@ stays free; everything in these notes is in Core.
 - **The AI operator has a hard daily cap and needs proof, not identity.** It only accepts changes to `/etc/hosts`, it
   can no longer confirm an intrusion on its own, and passwords and tokens are filtered out of everything it sees.
 - **New coverage**: who asks the cloud metadata service for credentials, command-and-control beacons by their rhythm,
-  DNS tunnels, container escapes, web shells in use, SSH tunnels, more persistence places, and a learned Landlock
+  DNS tunnels, container escapes, webshells in use, SSH tunnels, more persistence places, and a learned Landlock
   confinement as a proposal. With the kernel cover, a process that becomes root with no reason is stopped in under a
   millisecond.
 - **The guard no longer goes blind in silence**: a full disk, a dead sensor thread or a broken detector is an alert,
@@ -164,7 +164,7 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   scripts and crontab: a `/tmp/u.sh` listing Telegram, the AI provider and the package mirror left the server without
   alerts, AI or updates. Now only destinations the kernel saw the account connect to are cut; the rest are listed in
   the report. A destination another account or a system service also uses is never cut. The command-and-control of a
-  service account is cut too (a web shell inside php-fpm), while that service's connections from before the first
+  service account is cut too (a webshell inside php-fpm), while that service's connections from before the first
   signal are respected. Only a proven command-and-control server is cut with no time limit; anything else, for one day.
 - **"No time limit" no longer means "forever, even without Arx".** What waits for your decision now carries a 7-day
   timeout in the firewall that Arx renews every day in one nftables transaction. If Arx stops running, it does not stay
@@ -221,8 +221,8 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   counts only if it is about the incident's own process, program, file, account or address, and points the way of the
   verdict (harm, no package or a modified one, a suspicious static analysis, connections to a vaccine address or outside
   the learned egress profile, a story the rules confirmed…). Each kind counts once, evidence against lowers it, and the
-  model's own confidence weighs 10 %. Sensors now pass on what they already knew, so real attacks (reverse shell, web
-  shell, miner, scan, brute force, `ptrace` against sshd) stay within reach. When the AI only proposes, the alert says
+  model's own confidence weighs 10 %. Sensors now pass on what they already knew, so real attacks (reverse shell,
+  webshell, miner, scan, brute force, `ptrace` against sshd) stay within reach. When the AI only proposes, the alert says
   what and gives you `arx authorize ai…` and a button that asks for your code.
 - **The AI hunter can no longer confirm an intrusion.** Its signal has a class of its own: it never counts towards the
   threshold of an administrator account or opens an attack story.
@@ -277,8 +277,8 @@ every Arx.
   already outside (the host's mount namespace, or one that left the container's cgroup), a cgroup `release_agent` set
   from inside. Critical and frozen with `--enforce` when something was dropped in that container. What is learned goes
   by image repository, so `helm upgrade` or Watchtower do not make it new again.
-- **Web shells in use and pages with injected code.** Webshell code injected into an existing page is critical (taking
-  the page out is your call). A request to a recent script with a webshell signature is a web shell in use: the script
+- **Webshells in use and pages with injected code.** Webshell code injected into an existing page is critical (taking
+  the page out is your call). A request to a recent script with a webshell signature is a webshell in use: the script
   goes to quarantine and the caller is blocked, only if the kernel saw that address really connect to the web ports;
   never a CDN, a trusted proxy (`web.trusted_proxies`), an internal or metadata address.
 - **Learned Landlock confinement, as a proposal.** For each network-facing service Arx has observed, `arx proposals`
