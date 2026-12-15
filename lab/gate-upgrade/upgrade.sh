@@ -88,7 +88,13 @@ for i in $(seq "$N"); do
     say "dpkg -i: rc=$RC en ${D}s · arx $NEWV · arx $(systemctl is-active arx) · arx-gate $(systemctl is-active arx-gate)" \
         "· esperando fanotify: $LEFT"
     say "auxiliar: ${REC:-(sin registro)}"
-    [ -n "$seen" ] && say "(el gate viejo se vio retenido en fsnotify_destroy_group: sin el auxiliar, ahí se quedaba)"
+    if [ -n "$seen" ]; then
+        if grep -q '"killed": [1-9]' <<<"$REC"; then
+            say "(el gate viejo se quedó en fsnotify_destroy_group con alguien esperando: sin el auxiliar, ahí seguía)"
+        else
+            say "(el gate viejo pasó por fsnotify_destroy_group y salió solo)"
+        fi
+    fi
     if [ "$RC" = 0 ] && [ -z "$hung" ] && [ "$NEWV" != "$OLDV" ] && [ "$LEFT" = 0 ] && systemctl is-active -q arx-gate \
             && systemctl is-active -q arx && grep -q '"exited": true' <<<"$REC" && timeout 20 sudo -n true; then
         say "✓ vuelta $i limpia"; OK=$((OK + 1))
