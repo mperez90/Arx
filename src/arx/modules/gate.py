@@ -2186,11 +2186,13 @@ def _forbid_processes() -> None:
     necesita de fuera (quién administra según sudo, los discos de ZFS) se lo pasa el guardián; el dueño de un
     programa lo lee de las listas de dpkg (pkgdb.NO_PROCESSES). Aquí, la red de seguridad: crear un proceso por
     cualquier camino (subprocess, os.fork, posix_spawn, os.system) falla con EPERM y se dice una vez por sitio, en el
-    diario, para arreglarlo."""
+    diario, para arreglarlo. gatefix5: la E/S con plazo de fsworker, en un hilo (fsworker.forbid_processes); y el
+    diario dice también quién llamó (los dos tramos anteriores), no solo la línea que iba a lanzar el proceso."""
     import traceback
 
-    from arx.modules import pkgdb
+    from arx.modules import fsworker, pkgdb
     pkgdb.NO_PROCESSES = True
+    fsworker.forbid_processes()
 
     def refuse(what: str):
         frames = [f for f in traceback.extract_stack()[:-2]
@@ -2198,8 +2200,9 @@ def _forbid_processes() -> None:
         where = f"{os.path.basename(frames[-1].filename)}:{frames[-1].lineno}" if frames else "?"
         if where not in _refused_where and len(_refused_where) < 64:
             _refused_where.add(where)
-            print(tr("⚠ gate: {where} tried to run {what}; the gate never runs processes", where=where,
-                     what=what[:120]), flush=True)
+            via = " ← ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in reversed(frames[-3:-1]))
+            print(tr("⚠ gate: {where} tried to run {what}; the gate never runs processes", where=where + (
+                f" ← {via}" if via else ""), what=what[:120]), flush=True)
         raise PermissionError(errno.EPERM, "arx-gate never runs processes")
 
     def execute_child(self, args, *a, **k):
@@ -2411,6 +2414,12 @@ TasksMax=16
 # that a restart or an update of the gate leaves no gap. What ProtectKernelTunables=true does, written out: with it, /sys
 # stays read-only even under ReadWritePaths (measured, systemd 252 and 257), and nothing could be pinned.
 ProtectSystem=strict
+# /run/arx is writable: the self-protection socket (your word, and what the guard tells the gate) and the stop intents
+# live there. strict leaves /run read-only; ProtectKernelTunables= and ProtectControlGroups= used to leave it writable
+# as a side effect (measured, systemd 257). Preserved: the guard shares it, and stopping the gate must not empty it.
+RuntimeDirectory=arx
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ReadOnlyPaths=/sys /proc/sys /proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs
 ReadOnlyPaths=-/proc/irq -/proc/apm -/proc/asound -/proc/bus -/proc/mtrr -/proc/scsi
 # Each mount under /sys also on its own. No ProtectControlGroups: on systemd 257 it mounts /sys again and leaves it, debugfs

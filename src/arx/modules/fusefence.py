@@ -286,11 +286,27 @@ def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
     return hit
 
 
+# Revisión 0.1.2 (gatefix5): en un hilo trabajador del gate (fsworker sin procesos), NINGÚN FUSE es de fiar, tampoco el
+# de root: después de que su demonio lea la petición, la espera no la corta ni SIGKILL, y un hilo así no dejaría salir
+# al gate. Las esperas de un sistema de ficheros de red sí ceden a SIGKILL (NFS, CIFS, 9p: esperas «killable»).
+_thread = threading.local()
+
+
+def worker_thread(on_step=None) -> None:
+    """Este hilo es un trabajador de fsworker en el gate: no entra en ningún FUSE y avisa a `on_step` del montaje en el
+    que va a entrar (como `_on_step`, pero solo para este hilo)."""
+    _thread.no_fuse = True
+    _thread.on_step = on_step
+
+
 def fd_risky(fd: int, pid: int | None = None) -> bool:
     """¿Está este descriptor en un FUSE que no es de fiar? Un FUSE de otro espacio de montajes (montado dentro de un
     espacio de usuario, donde su `user_id=0` es el root de ESE espacio) no lo es nunca. Un mnt_id que no se encuentra en
-    ninguna tabla: por si acaso, sí (no se puede probar que no lo sea)."""
+    ninguna tabla: por si acaso, sí (no se puede probar que no lo sea). En un hilo trabajador del gate
+    (`worker_thread`), cualquier FUSE."""
     m = mount_of_fd(fd, pid)
+    if m is not None and getattr(_thread, "no_fuse", False) and is_fuse(m):
+        return True
     if m is None:
         try:
             with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
@@ -340,9 +356,10 @@ _on_step = None   # fsworker lo pone: antes de cada llamada que puede esperar a 
 def _step(fd: int, pid: int | None = None) -> None:
     """Avisa (si alguien escucha) del montaje en el que va a entrar la siguiente llamada: si no vuelve, ese es el
     montaje que no contesta, sabido por su mnt_id y no por el texto de la ruta (que pudo cruzar enlaces)."""
-    if _on_step is not None:
+    hook = getattr(_thread, "on_step", None) or _on_step
+    if hook is not None:
         try:
-            _on_step(mount_of_fd(fd, pid))
+            hook(mount_of_fd(fd, pid))
         except Exception:  # noqa: BLE001 - avisar nunca impide abrir
             pass
 
