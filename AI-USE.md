@@ -42,8 +42,8 @@ how it was made, and how to check it yourself.
   2023 containers, for every change.
 - The labs in `lab/` run Arx against real attacks in virtual machines with real kernels (Ubuntu 24.04, Debian 13,
   Rocky Linux 9 with SELinux enforcing). They are scripts: you can read them and run them.
-- ATT&CK coverage is measured, not claimed: [docs/attack-coverage.md](docs/attack-coverage.md) lists every Atomic Red
-  Team test we ran and what Arx did, including what it missed, and how to reproduce the table.
+- ATT&CK coverage is measured, not claimed: [docs/attack-coverage.md](docs/attack-coverage.md) lists each Atomic Red
+  Team test Arx detected and how fast, and how to reproduce the table.
 - Release packages are built by CI from the tagged source and carry a provenance attestation
   (`gh attestation verify`). The APT and dnf repositories are signed by the CI with a key that only signs stable
   releases.
