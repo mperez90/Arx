@@ -225,8 +225,14 @@ class Findings(unittest.TestCase):
                       "cgroupv2 level 2 . ip daddr . tcp dport counter }", text)
         self.assertIn("forward ct state new meta l4proto tcp ip6 daddr != @beacon_ng6 update @beaconf6 { ip6 saddr . "
                       "ip6 daddr . tcp dport counter }", text)
-        # S11 (QUIC/UDP), sin DNS, NTP ni lo de la red local
-        self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport != { 53, 67, 68, 123,", text)
+        # S11 (QUIC/UDP); ronda 3 (O-N6): solo al 443, para que TURN, WebRTC o BitTorrent no llenen el set
+        self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport 443 update @beacon4", text)
+        old_udp = text.replace("udp dport 443 ", "udp dport != { 53, 123 } ")
+        rules_old = [r for r in old_udp.splitlines() if r.startswith("add rule") and "@beaconb" not in r]
+        present_old = "\n".join(f"set {s} {{" for s in (*beacon.SETS_OUT, *beacon.SETS_FWD, *beacon.NG_SETS)) + \
+            "\ntable inet arx {\n\tchain output {\n" + "".join(
+                f"\t\t{r.split(' ', 5)[5]} # handle {i}\n" for i, r in enumerate(rules_old, 10))
+        self.assertIn("delete rule inet arx output handle", beacon.rules_text(present_old))
         self.assertIn("add set inet arx beacon_ng4 { type ipv4_addr; flags interval; elements = { 0.0.0.0/8, "
                       "10.0.0.0/8,", text)
         self.assertNotIn("socket cgroupv2", beacon.rules_text("", cgroup_key=False))
@@ -323,6 +329,27 @@ class Findings(unittest.TestCase):
         (f,) = found
         self.assertEqual((f["sev"], sorted(f["target"]["rotating"])), ("high", sorted(ips)))
         self.assertTrue(f["item"].endswith("|*|443"))
+
+    def test_a_container_polling_cloudfront_is_not_a_rotating_beacon(self):
+        """Ronda 3 (O8): el DNS de un contenedor sale por FORWARD y no se ve; un contenedor que sondea una API en
+        CloudFront cada 5 min daba un «rotating» alto."""
+        from arx.modules import dnstunnel
+        dnstunnel._state["listening"] = True
+        self.addCleanup(dnstunnel._state.update, {"listening": False})
+        rng = random.Random(9)
+        ips = ["13.32.1.10", "13.32.1.11", "13.32.1.12"]   # CloudFront
+        per_ip: dict = {ip: [] for ip in ips}
+        for m in range(0, 360, 5):
+            per_ip[rng.choice(ips)].append(m)
+        for ip, minutes in per_ip.items():
+            feed(("fwd", "172.17.0.5", ip, 443), minutes)
+        found, _l, _w = beacon.analyze(False, now=NOW, force=True)
+        self.assertFalse(any(f["target"].get("rotating") for f in found))
+        # y un latido de contenedor nunca es «una IP que nadie resolvió» (su DNS no se ve): no sale alto
+        r = beacon.tests({"m": list(range(0, 300, 5)), "c": [1] * 60, "b": [500.0] * 10}, int(NOW // 60))
+        f = beacon._finding(False, set(), {}, NOW, ("fwd", "172.17.0.6", C2, 443), "image:acme/api", "x", None, C2,
+                            443, r)
+        self.assertEqual((f["sev"], f["target"]["literal_ip"]), ("med", False))
 
     def test_without_the_cgroup_the_owner_of_the_connection_says_it_is_a_service(self):
         proc = tempfile.mkdtemp()

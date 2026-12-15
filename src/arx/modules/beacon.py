@@ -473,10 +473,12 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             out.append(f)
     # S11: un implante que rota entre varias IP sin DNS: por separado ninguna serie es regular; juntas, sí
     groups: dict[tuple, list] = {}
+    from arx.modules import cdn
     for key in snapshot:
         who = names[key][0]
-        if who.startswith("unit:") or key[-2] in own or _resolved(key[-2]) is not False or \
-                len(by_dest.get((key[-2], key[-1]), ())) >= SHARED_PRINCIPALS:
+        # ronda 3 (O8, S11): ni IP de CDN ni contenedores (su DNS sale por FORWARD y no se ve: todo parecería «sin DNS»)
+        if who.startswith("unit:") or key[-2] in own or _resolved(key[-2]) is not False or cdn.is_cdn(key[-2]) or \
+                _boxed(key, who) or len(by_dest.get((key[-2], key[-1]), ())) >= SHARED_PRINCIPALS:
             continue
         groups.setdefault((who, key[-1]), []).append(key)
     for (who, port), keys in groups.items():
@@ -496,6 +498,11 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
     return out, sorted(set(learn)), watch[:WATCH_MAX]
 
 
+def _boxed(key: tuple, who: str) -> bool:
+    """¿Es de un contenedor? (FORWARD, o una imagen o un pod como principal)"""
+    return key[0] == "fwd" or who.startswith(("image:", "container:", "pod:"))
+
+
 def _item(who: str, dst: str, port: int) -> str:
     """Revisión O10: se aprende y se acepta por quién, destino y puerto (por quién y puerto, «cron:root|443» dejaba ciego
     a todo C2 de root por el 443)."""
@@ -509,14 +516,15 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r):
         return None
     rotating = r.get("rotating")
     # ronda 3 (S-N3): un latido a una IP que nadie resolvió por DNS (o que rota entre varias) no se aprende en silencio
-    if learning and not rotating and _resolved(dst) is not False:
+    if learning and not rotating and (_resolved(dst) is not False or _boxed(key, who)):
         return "learn"
     fp = f"beacon|{who}|{dst}:{port}"
     if fp in told:
         return None
     told[fp] = now
     ip = rotating[0] if rotating else dst
-    literal = True if rotating else _resolved(ip) is False
+    # «nadie la resolvió» solo vale si el DNS de quien conecta se ve: el de un contenedor sale por FORWARD (O8)
+    literal = True if rotating else (_resolved(ip) is False and not _boxed(key, who))
     bad = _bad_reputation(ip)
     strong = literal or bad
     period = r["period"]
@@ -601,10 +609,10 @@ def rules_text(present: str, cgroup_key: bool = True, kube: str | None = None) -
     from arx.modules.netcover import rule_handles
     lines = []
     cg = " . socket cgroupv2 level 2" if cgroup_key else ""
-    skip = "{ " + ", ".join(str(p) for p in sorted(SKIP_PORTS)) + " }"
     counting = rule_handles(present, lambda t: any(f"@{n} " in t for n in (*SETS_OUT, *SETS_FWD)))
     ok = len(counting) == 8 and all("@beacon_ng" in t for _c, _h, t in counting) and \
-        sum((" level 2 " in t) for _c, _h, t in counting if "update @beaconf" not in t) == (4 if cgroup_key else 0)
+        sum((" level 2 " in t) for _c, _h, t in counting if "update @beaconf" not in t) == (4 if cgroup_key else 0) and \
+        all("udp dport 443 " in t for _c, _h, t in counting if "udp dport" in t)
     if not ok:
         lines += [f"delete rule inet arx {c} handle {h}" for c, h, _t in counting]
     for fam, ng, nets in (("ip", NG_SETS[0], NONGLOBAL4), ("ip6", NG_SETS[1], NONGLOBAL6)):
@@ -621,7 +629,8 @@ def rules_text(present: str, cgroup_key: bool = True, kube: str | None = None) -
             lines.append(f"add set inet arx {fwd_set} {{ typeof {fam} saddr . {fam} daddr . tcp dport; "
                          f"flags dynamic, timeout; timeout {SET_TIMEOUT}; size {SET_SIZE}; }}")
         if not ok:
-            for proto, extra in (("tcp", ""), ("udp", f"udp dport != {skip} ")):
+            # ronda 3 (O-N6): de UDP solo QUIC (443): TURN, WebRTC o BitTorrent llenaban el set con flujos nuevos
+            for proto, extra in (("tcp", ""), ("udp", "udp dport 443 ")):
                 lines.append(f"add rule inet arx output ct state new meta l4proto {proto} {fam} daddr != @{ng} {extra}"
                              f"update @{out_set} {{ meta skuid{cg} . {fam} daddr . {proto} dport counter }}")
                 lines.append(f"add rule inet arx forward ct state new meta l4proto {proto} {fam} daddr != @{ng} "
