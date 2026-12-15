@@ -34,6 +34,12 @@ CANARY_TICKET_JWK = ""
 MAX_CANARY_HITS_DAY = "5000"
 MAX_CANARY_TOKENS_DAY = "20000"
 MAX_CANARY_TICKET_TOKENS_DAY = "50000"
+# CONDICIÓN DE DESPLIEGUE del eco (W2): en el plan gratuito, la cuota de peticiones y de D1 es de toda la cuenta y el eco
+# se alcanza desde lo anónimo. Sin declarar cómo se aisló, el eco NO se atiende (503 al registrar, nada se guarda):
+#   "paid"        → Workers Paid en esta cuenta (red y eco pueden ir en este Worker)
+#   "own-account" → este Worker es SOLO el del eco, en otra cuenta con su D1 (las rutas de la red no se atienden)
+# Aquí, el de la red en el plan gratuito: vacío (eco apagado). Ver README, «Canary echoes».
+CANARY_ISOLATION = ""
 
 # 60 peticiones POST por minuto y prefijo (por ubicación de Cloudflare: aproximado)
 [[ratelimits]]
@@ -69,6 +75,7 @@ NAS_PUBKEY = "9ada7e27371173e41e85b3a553ba494c92022b1f38e23344293793eda80099eb" 
 MAX_NEW_NODES_DAY = "500"
 MAX_REPORTS_DAY = "2000"
 MAX_SAMPLES_DAY = "300"
+CANARY_ISOLATION = ""     # «paid» u «own-account» para probar el eco en staging (condición de despliegue W2)
 CANARY_ZONES = ""         # staging no tiene comodín propio: el lab usa una zona de pruebas o la deja vacía
 CANARY_POW_BITS = "20"
 CANARY_TICKET_JWK = ""

@@ -17,6 +17,8 @@ CREATE TABLE canary_hits (
   hid     TEXT NOT NULL,       -- 128 bits aleatorios del Worker: antirrepetición en el host (va en el AAD)
   sealed  TEXT NOT NULL,       -- base64 del eco sellado para la caja (sealbox.seal_to): nunca en claro
   rx_at   INTEGER NOT NULL,    -- a la hora: retención y orden de exportación, nada más fino
+  src_h   TEXT,                -- prefijo HMAC de quien disparó (o «dns:<tid>»): un origen nuevo por canario y día;
+                               -- la purga lo borra a los dos días
   seq     INTEGER NOT NULL,    -- cursor de exportación del NAS
   PRIMARY KEY (pubid, hid)
 );

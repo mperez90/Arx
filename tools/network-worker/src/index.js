@@ -410,7 +410,10 @@ const publishedMemo = new WeakMap();
 
 async function publish({ env, now, e }) {
   const o = e.obj;
-  if (!isPublished(o.name)) throw bad("name");
+  // los ficheros del canal de los ecos van por /canary/v1/publish (puede ser otro Worker: condición W2); los de la red,
+  // por aquí
+  const canaryFile = typeof o.name === "string" && /^canary(?:-[0-9]+)?\.json$/.test(o.name);
+  if (!isPublished(o.name) || canaryFile !== (e.obj.path === "/canary/v1/publish")) throw bad("name");
   if (typeof o.body !== "string" || !HEX64.test(o.sha256 || "")) throw bad("payload");
   const bytes = new TextEncoder().encode(o.body);
   if (bytes.length > MAX_PUBLISHED) throw new HttpError(413, { error: "too large" });
@@ -502,6 +505,20 @@ const ROUTES = {
 };
 const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 
+// 0.1.2 · canarios, CONDICIÓN DE DESPLIEGUE (verificación de la revisión, W2): en el plan gratuito de Workers, la cuota
+// de peticiones y de D1 es de toda la cuenta, y el eco se alcanza desde lo anónimo: una inundación de la zona del eco
+// dejaría sin relevo a la red. Así que el eco solo se atiende si quien despliega DECLARA cómo lo aisló:
+//   · CANARY_ISOLATION = "own-account": este Worker es SOLO el del eco (otra cuenta, otra D1): las rutas de la red no
+//     se atienden aquí;
+//   · CANARY_ISOLATION = "paid": Workers Paid (la cuota deja de ser el límite), red y eco pueden ir juntos.
+// Sin la declaración, el disparo recibe la misma respuesta de siempre y no se guarda nada, y el registro dice
+// `503 deploy condition` (tools/network-worker/README.md). En el plan gratuito, red y eco nunca comparten cuenta.
+export function canaryRole(env) {
+  return env.CANARY_ISOLATION === "own-account" || env.CANARY_ISOLATION === "paid" ? env.CANARY_ISOLATION : null;
+}
+
+const CANARY_PUBLISH = { ctx: "arx-publish-v1", fn: publish, max: MAX_PUBLISH_BODY, nas: true };
+
 // 0.1.2 · canarios: las rutas del eco (el registro y lo del NAS; el disparo va por el nombre, no por la ruta)
 const CANARY_ROUTES = { "/canary/v1/register": canaryRegister, "/canary/v1/export": exportEchoes,
   "/canary/v1/dns": dnsEcho, "/canary/v1/tickets": postTickets, "/canary/v1/mytickets": myTickets };
@@ -517,10 +534,23 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
   const path = url.pathname;
   try {
     // un disparo de canario: cualquier método y ruta bajo la zona del eco; responde antes de mirar nada
-    if (isCanaryHost(url.hostname, env)) return await canaryHit(request, env, _ctx, now);
-    if (CANARY_ROUTES[path]) {
+    const role = canaryRole(env);
+    if (isCanaryHost(url.hostname, env)) return await canaryHit(request, role ? env : { ...env, DB: null }, _ctx, now);
+    if (CANARY_ROUTES[path] || path === "/canary/v1/publish") {
       if (request.method !== "POST") return json(404, { error: "not found" });
+      if (!role) throw new HttpError(503, { error: "deploy condition", need: "CANARY_ISOLATION" });
+      if (path === "/canary/v1/publish") {
+        const body = await readBody(request, MAX_PUBLISH_BODY);
+        const only = HEX64.test(env.NAS_PUBKEY || "") ? env.NAS_PUBKEY : "-";
+        const e = await openEnvelope(body, env, CANARY_PUBLISH.ctx, now, "node", only);
+        if (e.obj.path !== path) throw bad("path");
+        return await publish({ env, now, e });
+      }
       return await CANARY_ROUTES[path](request, env, now);
+    }
+    // un Worker solo del eco (otra cuenta) no atiende la red: así nunca comparten cuota ni D1 por descuido
+    if (role === "own-account" && !(VACCINES.exec(path) && /^canary(?:-[0-9]+)?\.json$/.test(VACCINES.exec(path)[1]))) {
+      return json(404, { error: "not found" });
     }
     if (path === "/reports" || path.startsWith("/reports/")) return json(410, { error: "gone: update Arx" });
     if (path === "/network/v1/stats" && request.method === "GET") return await stats(env, now);

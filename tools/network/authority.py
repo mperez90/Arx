@@ -91,6 +91,7 @@ CANARY_DNS_BATCH = 500                # H14: un lote firmado de tid por petició
 CANARY_POW_BITS = 20
 CANARY_TICKETS_WEEK = 32              # R1: tickets ciegos por nodo y semana (cada uno, un canario nuevo sin trabajo)
 CANARY_TICKETS_PATH = "/canary/v1/tickets"
+CANARY_PUBLISH_PATH = "/canary/v1/publish"   # W2: el relevo del eco puede ser otro Worker (otra cuenta)
 TICKET_KEY_FILE = "canary-tickets.key"
 CF_GRAPHQL = "https://api.cloudflare.com/client/v4/graphql"
 _HID = re.compile(r"[0-9a-f]{32}")
@@ -506,7 +507,7 @@ class Authority:
                  never_block: str = NEVER_BLOCK_FILE, relay_publish: bool = True, clock=time.time, post=None, get=None,
                  resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None,
                  revocations: str = "", canary_zone: str | list = "", cf_dns: dict | None = None, cf_post=None,
-                 canary_pow_bits: int = CANARY_POW_BITS, ticket_key: dict | None = None):
+                 canary_pow_bits: int = CANARY_POW_BITS, ticket_key: dict | None = None, canary_worker: str = ""):
         self.worker = worker.rstrip("/")
         self.store = Store(state)
         try:
@@ -550,6 +551,10 @@ class Authority:
         self.canary_zones, self.canary_zone = zones, (zones[0] if zones else "")
         self.cf_dns, self.canary_pow_bits = cf_dns, int(canary_pow_bits)
         self._tkey = ticket_key
+        # W2: el relevo del eco (otro Worker, quizá otra cuenta); sin decirlo, el mismo que el de la red (Workers Paid)
+        self.canary_worker = (canary_worker or worker).rstrip("/")
+        if self.canary_worker and self.net == "prod" and not self.canary_worker.startswith("https://"):
+            raise ValueError("the production canary relay must be https")
         self.cf_post = cf_post or _cf_http
 
     def close(self) -> None:
@@ -1220,19 +1225,21 @@ class Authority:
 
     def _relay(self, name: str, data: bytes) -> bool:
         """Sube un fichero al relevo si cambió (o toca refrescarlo). True si el relevo ya lo tiene; False si no pudo
-        (se dice, y el ciclo siguiente lo repite)."""
-        if not (self.relay_publish and self.worker):
+        (se dice, y el ciclo siguiente lo repite). Los del canal de los ecos, al relevo del eco y por su ruta (W2)."""
+        canary = name == CANARY_INDEX or bool(re.fullmatch(r"canary-[1-9][0-9]*\.json", name))
+        base, path = (self.canary_worker, CANARY_PUBLISH_PATH) if canary else (self.worker, PUBLISH_PATH)
+        if not (self.relay_publish and base):
             return True
         digest, now = hashlib.sha256(data).hexdigest(), int(self.clock())
         last = self.store.meta(f"relay:{name}") or {}
         if last.get("sha256") == digest and 0 <= now - last.get("at", 0) < PUBLISH_REFRESH_S:
             return True
-        request = consensus.seal({"ctx": "arx-publish-v1", "net": self.net, "path": PUBLISH_PATH, "at": now,
+        request = consensus.seal({"ctx": "arx-publish-v1", "net": self.net, "path": path, "at": now,
                                   "node": self.pub, "name": name, "body": data.decode("ascii"), "sha256": digest},
                                  self.secret)
         request["node"] = self.pub
         try:
-            answer = json.loads(self.post(self.worker + PUBLISH_PATH, json.dumps(request).encode()))
+            answer = json.loads(self.post(base + path, json.dumps(request).encode()))
             if not isinstance(answer, dict) or answer.get("ok") is not True:
                 raise ValueError("the relay did not accept it")
         except (OSError, ValueError) as e:
@@ -1453,7 +1460,7 @@ class Authority:
                                   "node": self.pub, "items": [{"node": r["node"], "h": r["h"], "sig": r["sig"]}
                                                               for r in rows]}, self.secret)
         request["node"] = self.pub
-        answer = json.loads(self.post(self.worker + CANARY_TICKETS_PATH, json.dumps(request).encode()))
+        answer = json.loads(self.post(self.canary_worker + CANARY_TICKETS_PATH, json.dumps(request).encode()))
         if not isinstance(answer, dict) or answer.get("ok") is not True:
             raise ValueError("canary tickets: unexpected answer")
         with self.store.tx():
@@ -1468,14 +1475,15 @@ class Authority:
     def pull_canary(self) -> int:
         """Los ecos sellados del relevo, por cursor. La autoridad no puede abrir ninguno (van sellados para la caja de
         cada canario): solo comprueba su forma, los guarda una semana y los firma en el índice."""
-        cursor, added = int(self.store.meta("canary_cursor") or 0), 0
+        cursor, added, drops_after = int(self.store.meta("canary_cursor") or 0), 0, None
         for _page in range(MAX_PAGES):
             now = int(self.clock())
             request = consensus.seal({"ctx": "arx-req-v1", "net": self.net, "path": CANARY_EXPORT_PATH, "at": now,
-                                      "node": self.pub, "cursor": cursor, "limit": PAGE}, self.secret)
+                                      "node": self.pub, "cursor": cursor, "limit": PAGE,
+                                      **({"drops_after": drops_after} if drops_after else {})}, self.secret)
             request["node"] = self.pub
             try:
-                data = json.loads(self.post(self.worker + CANARY_EXPORT_PATH, json.dumps(request).encode()))
+                data = json.loads(self.post(self.canary_worker + CANARY_EXPORT_PATH, json.dumps(request).encode()))
             except urllib.error.HTTPError as e:
                 e.close()
                 raise OSError(f"canary export answered {e.code}") from None
@@ -1493,9 +1501,9 @@ class Authority:
                     added += self.store.db.execute(
                         "INSERT OR IGNORE INTO canary_echoes2(pubid, hid, sealed, at, seen_at) VALUES(?,?,?,?,?)",
                         (row["pubid"], row["hid"], row["sealed"], row["rx_at"], now)).rowcount
-                # H2: los descartes (por canario y global «*»): se publican para que el dueño sepa que hubo usos
+                # H2: los descartes por canario: se publican para que el dueño sepa que hubo usos (B3: por páginas)
                 for d in data.get("drops") or []:
-                    if isinstance(d, dict) and (_hex64(d.get("pubid")) or d.get("pubid") == "*") \
+                    if isinstance(d, dict) and _hex64(d.get("pubid")) \
                             and _int(d.get("day"), 0, 10**6) and _int(d.get("n"), 0, 2**40):
                         self.store.db.execute(
                             "INSERT INTO canary_drops(pubid, day, n, seen_at) VALUES(?,?,?,?) ON CONFLICT(pubid, day) "
@@ -1503,7 +1511,9 @@ class Authority:
                             (d["pubid"], d["day"], d["n"], now))
                 self.store.set_meta("canary_cursor", data["cursor"])
             advanced, cursor = data["cursor"] != cursor, data["cursor"]
-            if not data["more"] or not advanced:
+            nxt = data.get("drops_after")
+            drops_after = nxt if isinstance(nxt, str) and re.fullmatch(r"cdrop:[0-9]+:[0-9a-f]{64}", nxt) else None
+            if (not data["more"] or not advanced) and not drops_after:
                 break
         return added
 
@@ -1512,7 +1522,7 @@ class Authority:
         planes, minutos de retraso), para el cebo cuyo cliente resuelve y conecta a un puerto sin proxy (Postgres). De
         cada nombre solo se saca el tid; los nombres no se guardan (el cursor lleva la hora y el sha256 de los nombres
         ya vistos en ese mismo segundo, para no atascarse ni repetir). Los tid van al relevo en LOTES firmados (H14)."""
-        if not self.cf_dns or not self.worker or not self.canary_zones:
+        if not self.cf_dns or not self.canary_worker or not self.canary_zones:
             return 0
         from arx.modules import canaryecho
         now = int(self.clock())
@@ -1566,7 +1576,7 @@ class Authority:
                                       "node": self.pub, "items": batch}, self.secret)
             request["node"] = self.pub
             try:
-                answer = json.loads(self.post(self.worker + CANARY_DNS_PATH, json.dumps(request).encode()))
+                answer = json.loads(self.post(self.canary_worker + CANARY_DNS_PATH, json.dumps(request).encode()))
             except (OSError, ValueError) as e:
                 self.log(f"canary dns echo failed: {type(e).__name__}")
                 return sent   # el cursor no avanza: lo que faltaba se repite en el ciclo siguiente
@@ -1591,7 +1601,7 @@ class Authority:
         day = now // DAY
         drops = [{"pubid": r["pubid"], "day": r["day"], "n": r["n"]} for r in self.store.all(
             "SELECT pubid, day, n FROM canary_drops WHERE day >= ? AND pubid != '*' ORDER BY pubid, day", day - 7)]
-        dropped = sum(r["n"] for r in self.store.all("SELECT n FROM canary_drops WHERE pubid = '*' AND day >= ?",
+        dropped = sum(r["n"] for r in self.store.all("SELECT n FROM canary_drops WHERE pubid != '*' AND day >= ?",
                                                      day - 1))
         buckets, pages, held = canary_pages(entries, self.net, drops)
         body = {"ctx": "arx-canary-feed-v2", "kind": "canary-feed", "net": self.net, "buckets": buckets,
@@ -1705,6 +1715,7 @@ def main(argv: list[str] | None = None, **deps) -> int:
     run.add_argument("--revocations", default="", help="the master's signed revocations file, carried in network.json")
     run.add_argument("--canary-zone", action="append", default=[],
                      help="0.1.2: a canary echo zone (repeatable); publishes canary.json (none: off)")
+    run.add_argument("--canary-worker", default="", help="0.1.2: the canary echo relay (its own Worker; default: --worker)")
     run.add_argument("--canary-pow-bits", type=int, default=CANARY_POW_BITS,
                      help="0.1.2: proof of work for a new canary registration (0-28; the Worker's CANARY_POW_BITS)")
     run.add_argument("--cf-dns-token", default="", help="0.1.2: a file (0600) with a Cloudflare API token that can only "
@@ -1742,7 +1753,7 @@ def _dispatch(a: argparse.Namespace, deps: dict) -> int:
         authority = Authority(a.state, a.net, worker=a.worker, secret=load_key(a.key), delegation=a.delegation,
                               out=a.out, master=a.master, never_block=a.never_block, relay_publish=a.publish,
                               revocations=a.revocations, canary_zone=a.canary_zone, cf_dns=cf_dns,
-                              canary_pow_bits=a.canary_pow_bits, **deps)
+                              canary_pow_bits=a.canary_pow_bits, canary_worker=a.canary_worker, **deps)
         with contextlib.closing(authority):
             return _serve(authority, a.once)
     if not os.path.exists(os.path.join(a.state, "authority.db")):

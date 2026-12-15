@@ -96,7 +96,7 @@ const T1 = V.tokens[1];
 const BITS = "4";   // la dificultad de las altas en las pruebas (en producción, 20)
 
 function env(over = {}) {
-  return makeEnv({ CANARY_ZONES: ZONE, CANARY_POW_BITS: BITS, ...over });
+  return makeEnv({ CANARY_ZONES: ZONE, CANARY_POW_BITS: BITS, CANARY_ISOLATION: "paid", ...over });
 }
 
 function hitReq(host, { path = "/", method = "GET", ua = "aws-cli/2.15.0", ip = "203.0.113.9", cf } = {}) {
@@ -240,31 +240,40 @@ test("H2b · llenar el cupo de tu /16 con canarios propios no apaga los tres pri
 test("H2c · con el tope global lleno por otro, los tres primeros ecos llegan y lo descartado se cuenta", async () => {
   const e = env({ MAX_CANARY_HITS_DAY: "50" });
   await registerT(e);
-  const own = [];
-  for (let i = 0; i < 10; i++) own.push(await ownCanary(e, `192.${i}.0.1`));
-  let t = NOW + 10;
-  for (let r = 0; r < 10; r++) {
-    for (const [i, o] of own.entries()) await hit(e, `${o.token}.${ZONE}`, { ip: `192.${i}.0.1` }, t);
-    t += 61;
-  }
+  // el tope global de ecos de más (los que pasan de tres por canario) ya lleno por otros orígenes y canarios
+  e.DB.db.prepare("INSERT INTO counters (k, n, exp) VALUES (?, 50, ?)").run(`cglob:${Math.floor(NOW / 86400)}`,
+    NOW + 2 * 86400);
+  const t = NOW + 10;
   for (let k = 0; k < 5; k++) await hit(e, `${T0.token}.${ZONE}`, { ip: `100.${64 + k}.9.9` }, t + 61 * k);
   assert.equal(echoesOf(e, T0), 3);                     // los tres primeros, siempre
-  const drops = rows(e, `SELECT n FROM counters WHERE k LIKE 'cdrop:${T0.pubid}:%'`);
+  const drops = rows(e, `SELECT n FROM counters WHERE k LIKE 'cdrop:%:${T0.pubid}'`);
   assert.equal(drops[0].n, 2);                          // los dos siguientes, contados (y publicados)
-  assert.ok(rows(e, "SELECT n FROM counters WHERE k LIKE 'cdrop:*:%'")[0].n >= 2);
 });
 
-test("topes desde el cuarto: un eco por minuto y origen, 20 por canario y día", async () => {
+test("topes desde el cuarto: solo orígenes nuevos para ese canario, 20 por canario y día", async () => {
   const e = env();
   await registerT(e);
   for (let k = 0; k < 3; k++) await hit(e, `${T0.token}.${ZONE}`, {}, NOW + k);   // garantizados
-  await hit(e, `${T0.token}.${ZONE}`, {}, NOW + 5);       // mismo origen y minuto: no
+  await hit(e, `${T0.token}.${ZONE}`, {}, NOW + 500);     // el mismo origen otra vez: ya contado
   assert.equal(echoesOf(e, T0), 3);
-  await hit(e, `${T0.token}.${ZONE}`, {}, NOW + 70);      // otro minuto: sí
-  assert.equal(echoesOf(e, T0), 4);
-  for (let i = 0; i < 40; i++) await hit(e, `${T0.token}.${ZONE}`, { ip: `${11 + i}.1.2.3` }, NOW + 200 + i);
-  // el tope por canario cuenta USOS (también el descartado por el minuto): 20 usos, 19 guardados
-  assert.equal(echoesOf(e, T0), LIMITS.HITS_PER_TID_DAY - 1);
+  for (let i = 0; i < 40; i++) await hit(e, `${T0.token}.${ZONE}`, { ip: `${11 + i}.1.2.3` }, NOW + 600 + i);
+  assert.equal(echoesOf(e, T0), LIMITS.HITS_PER_TID_DAY);
+});
+
+test("W1 · 500 disparos de un mismo canario desde un mismo origen: como mucho 15 escrituras en D1", async () => {
+  const calls = { n: 0 };
+  const e = env({ RL: { limit: async () => { calls.n += 1; return { success: true }; } } });
+  await registerT(e);
+  const changes = () => e.DB.db.prepare("SELECT total_changes() AS n").get().n;
+  const before = changes();
+  for (let i = 0; i < 500; i++) await hit(e, `${T0.token}.${ZONE}`, { ip: "203.0.113.50" }, NOW + 10 + i);
+  const w = changes() - before;
+  assert.ok(w <= 15, `${w} escrituras`);
+  assert.equal(echoesOf(e, T0), 3);
+  // y 500 de tokens inventados: ninguna
+  const b2 = changes();
+  for (let i = 0; i < 500; i++) await hit(e, `${rnd()}.${ZONE}`, { ip: "203.0.113.50" }, NOW + 600 + i);
+  assert.equal(changes() - b2, 0);
 });
 
 test("H7 · fechas al día: dos hosts dados de alta a horas distintas del mismo día no se distinguen", async () => {
@@ -289,7 +298,7 @@ test("H11 · el índice del eco lleva la IP desde la que se pidió, sin caché c
   const { nas, e } = await nasEnv();
   const body = '{"x":1}';
   const sha = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))));
-  await nasPost(e, "/network/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/network/v1/publish", at: NOW,
+  await nasPost(e, "/canary/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/canary/v1/publish", at: NOW,
     node: nas.pub, name: "canary.json", body, sha256: sha }, nas);
   const res = await handle(new Request("https://telemetry.adsyslabs.com/vaccines/canary.json",
     { headers: { "CF-Connecting-IP": "2001:db8::7" } }), e, {}, NOW);
@@ -305,6 +314,7 @@ test("un limitador que dice que no, desde el cuarto eco: la misma respuesta y el
   await registerT(e);
   for (let k = 0; k < 4; k++) assert.equal((await hit(e, `${T0.token}.${ZONE}`, { ip: `${20 + k}.1.1.1` }, NOW + k)).status, 403);
   assert.equal(echoesOf(e, T0), 3);
+  assert.equal(rows(e, `SELECT n FROM counters WHERE k LIKE 'cdrop:%:${T0.pubid}'`)[0].n, 1);
 });
 
 test("registro: renovar con la misma caja, forma y tope de altas por prefijo (renovar no cuenta)", async () => {
@@ -395,12 +405,16 @@ test("el canal de los ecos se publica y se sirve como los demás", async () => {
   const body = '{"x":1}';
   const sha = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))));
   for (const name of ["canary.json", "canary-1.json", "canary-256.json"]) {
-    const r = await nasPost(e, "/network/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/network/v1/publish",
+    const r = await nasPost(e, "/canary/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/canary/v1/publish",
       at: NOW, node: nas.pub, name, body, sha256: sha }, nas);
     assert.equal(r.status, 200, name);
+    // por la ruta de la red, no (puede ser otro Worker: W2)
+    const n = await nasPost(e, "/network/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/network/v1/publish",
+      at: NOW + 1, node: nas.pub, name, body, sha256: sha }, nas);
+    assert.equal(n.status, 400, name);
   }
   for (const name of ["canary-0.json", "canary-257.json", "canary-01.json", "canaryx.json"]) {
-    const r = await nasPost(e, "/network/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/network/v1/publish",
+    const r = await nasPost(e, "/canary/v1/publish", { ctx: "arx-publish-v1", net: "lab", path: "/canary/v1/publish",
       at: NOW, node: nas.pub, name, body, sha256: sha }, nas);
     assert.equal(r.status, 400, name);
   }
@@ -460,19 +474,63 @@ test("R1 · las firmas ciegas de Python verifican con WebCrypto (RSA-PSS SHA-384
     Buffer.from(BS.bad.msg, "base64"))));
 });
 
-test("R1 · un alta con ticket no pide trabajo ni gasta el tope del prefijo; el ticket vale una vez", async () => {
+test("R1/W3 · un alta con ticket no pide trabajo; el ticket vale una vez y solo en sus cuatro semanas", async () => {
   const e = env({ CANARY_POW_BITS: "20", CANARY_TICKET_JWK: JSON.stringify(BS.jwk) });
-  const r = rnd(32);
-  const t = { msg: BS.sigs[0].msg, sig: BS.sigs[0].sig };
-  const ok = await registerItems(e, [{ r, box: T0.box, ticket: t }]);
+  const T = BS.tickets;
+  const ok = await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: T.now }]);
   assert.equal(ok.body.items[0].status, "ok");
-  const again = await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: t }]);
-  assert.equal(again.body.items[0].status, "ticket");                 // gastado
-  const forged = await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: { msg: BS.bad.msg, sig: BS.bad.sig } }]);
-  assert.equal(forged.body.items[0].status, "ticket");
+  assert.equal((await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: T.now }])).body.items[0].status, "ticket");
+  assert.equal((await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: T.now3 }])).body.items[0].status, "ok");
+  for (const bad of [T.old, T.future, { msg: BS.bad.msg, sig: BS.bad.sig }, { msg: BS.sigs[0].msg, sig: BS.sigs[0].sig }]) {
+    assert.equal((await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: bad }])).body.items[0].status, "ticket");
+  }
+  // gastado se recuerda mientras vale: a las cuatro semanas ya no vale, y a las cinco se olvida (sin reutilización)
+  const later = NOW + 5 * 7 * 86400 + 86400;
+  await purge(e, later);
+  assert.equal((await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: T.now }], { now: later })).body.items[0]
+    .status, "ticket");
   const nokey = env({ CANARY_POW_BITS: "20" });
-  assert.equal((await registerItems(nokey, [{ r: rnd(32), box: T0.box, ticket: { msg: BS.sigs[1].msg,
-    sig: BS.sigs[1].sig } }])).body.items[0].status, "ticket");    // sin la llave en el Worker, no valen
+  assert.equal((await registerItems(nokey, [{ r: rnd(32), box: T0.box, ticket: T.now2 }])).body.items[0].status,
+    "ticket");
+});
+
+test("W4 · con el cupo global de tickets lleno, el alta dice «quota» y el ticket NO se gasta", async () => {
+  const e = env({ CANARY_POW_BITS: "20", CANARY_TICKET_JWK: JSON.stringify(BS.jwk), MAX_CANARY_TICKET_TOKENS_DAY: "1" });
+  await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: BS.tickets.now }]);
+  const q = await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: BS.tickets.now2 }], { now: NOW + 1 });
+  assert.equal(q.body.items[0].status, "quota");
+  const next = await registerItems(e, [{ r: rnd(32), box: T0.box, ticket: BS.tickets.now2 }], { now: NOW + 86400 + 1 });
+  assert.equal(next.body.items[0].status, "ok");
+});
+
+test("W2 · sin declarar cómo se aisló el eco, no se atiende (y un Worker solo del eco no atiende la red)", async () => {
+  const bare = makeEnv({ CANARY_ZONES: ZONE, CANARY_POW_BITS: BITS });
+  assert.equal((await registerItems(bare, [await item(T0.r, T0.box)])).status, 503);
+  assert.equal((await hit(bare, `${T0.token}.${ZONE}`)).status, 403);   // la misma respuesta, nada guardado
+  assert.equal(bare.DB.db.prepare("SELECT COUNT(*) n FROM canary_hits").get().n, 0);
+  const own = env({ CANARY_ISOLATION: "own-account" });
+  const kp = await keypair();
+  assert.equal((await post(own, "/network/v1/beat", bodies.beat(kp), kp)).status, 404);
+  assert.equal((await registerT(own)).body.items[0].status, "ok");
+});
+
+test("B3 · los descartes se exportan por día y paginados", async () => {
+  const { nas, e } = await nasEnv();
+  const day = Math.floor(NOW / 86400);
+  const put = e.DB.db.prepare("INSERT INTO counters (k, n, exp) VALUES (?, 1, ?)");
+  for (let i = 0; i < 1500; i++) put.run(`cdrop:${day}:${i.toString(16).padStart(64, "0")}`, NOW + 86400);
+  put.run(`cdrop:${day - 3}:${"f".repeat(64)}`, NOW + 86400);   // de hace tres días: no
+  const got = [];
+  let after;
+  for (let k = 0; k < 5; k++) {
+    const r = await nasPost(e, "/canary/v1/export", { ctx: "arx-req-v1", net: "lab", at: NOW, node: nas.pub,
+      path: "/canary/v1/export", cursor: 0, limit: 10, ...(after ? { drops_after: after } : {}) }, nas);
+    got.push(...r.body.drops);
+    after = r.body.drops_after;
+    if (!after) break;
+  }
+  assert.equal(got.length, 1500);
+  assert.ok(got.every((d) => d.day === day));
 });
 
 test("R1 · la autoridad deja las firmas ciegas y cada nodo recoge solo las suyas (y se borran)", async () => {

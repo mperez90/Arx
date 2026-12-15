@@ -14,7 +14,7 @@
 import { HEX64, HttpError, b64decode, b64encode, hex, isObj, openEnvelope, readBody, sha256, unhex } from "./envelope.js";
 import { prefixHash } from "./prefix.js";
 import { sealTo } from "./sealbox.js";
-import { DAY, bump, dayOf, take } from "./counters.js";
+import { DAY, dayOf, take } from "./counters.js";
 
 export const LIMITS = {
   REG_BODY: 8 * 1024,
@@ -34,7 +34,9 @@ export const LIMITS = {
   POW_BITS: 20,                // `CANARY_POW_BITS` (0-28): ~1 M de SHA-256 por canario nuevo
   DNS_MAX_ITEMS: 500,
   MAX_TICKET_TOKENS_DAY: 50000, // altas con ticket (R1), global: `MAX_CANARY_TICKET_TOKENS_DAY`
-  TICKET_SPENT_TTL_S: 400 * DAY,
+  WEEK: 7 * DAY,
+  TICKET_WEEKS: 4,             // W3: un ticket vale la semana que lleva dentro y las 3 siguientes
+  TICKET_SPENT_WEEKS: 5,       // y su gasto se recuerda una semana más de lo que vale
   TICKETS_PER_POST: 200,
   DNS_SEALS_PER_CALL: 3,       // sellar cuesta ~2,5 ms: el resto del lote, en la llamada siguiente (`done`)
 };
@@ -209,30 +211,45 @@ function hidNew() {
   return hex(crypto.getRandomValues(new Uint8Array(16)));
 }
 
-// Un eco: el canario primero; los GUARANTEED primeros de su día, siempre; después, limitador, cupos y separación.
-// Lo que no cabe se cuenta (por canario y global) y se publica: el dueño sabe que hubo usos que no llegaron.
+// Un eco (verificación de la revisión, W1): NINGUNA escritura en D1 antes de saber que se guarda. El canario primero
+// (un token inventado no gasta nada de nadie); cuántos ecos suyos hay en 24 h se LEE de sus filas (como mucho
+// HITS_PER_TID_DAY: lectura acotada). Los GUARANTEED primeros se guardan siempre, sin limitador. Desde ahí: el limitador
+// (fuera de D1), y solo si es un origen nuevo para ese canario, dentro de su tope, del tope del origen y del global
+// (contadores LEÍDOS), se guarda: la fila y la suma de los dos contadores. Lo que no, cuenta como descarte, con su
+// propio tope (DROP_COUNT_MAX escrituras por canario y día): 500 disparos de un tid son ≤ 13 escrituras.
+const DROP_COUNT_MAX = 10;
+const hourFloor = (t) => t - (t % 3600);
+
+async function readCounter(env, key) {
+  const r = await env.DB.prepare("SELECT n FROM counters WHERE k = ?1").bind(key).first();
+  return r ? r.n : 0;
+}
+
 async function storeEcho(env, now, tid, src, plainFields, { limiter = true, eph = null } = {}) {
   const day = dayOf(now);
   const row = await env.DB.prepare("SELECT pubid, box FROM canary_tokens WHERE tid = ?1 AND exp_day >= ?2")
     .bind(tid, day).first();
   if (!row || !HEX64.test(row.box) || !HEX64.test(row.pubid)) return "unknown";
-  const n = await bump(env, `cuse:${row.pubid}:${day}`, now);
-  if (n === undefined) return "unknown";   // sin la migración 0004: nada se guarda
-  const minute = Math.floor(now / LIMITS.HIT_GAP_S);
-  const gapKey = `cgap:${row.pubid}:${src || "-"}:${minute}`;
-  if (n <= LIMITS.GUARANTEED) {
-    await bump(env, gapKey, now, 2 * LIMITS.HIT_GAP_S);   // garantizado; y marca su minuto para el cuarto en adelante
-  } else {
+  let used;
+  try {
+    used = (await env.DB.prepare("SELECT COUNT(*) AS n FROM canary_hits WHERE pubid = ?1 AND rx_at >= ?2")
+      .bind(row.pubid, hourFloor(now - DAY)).first()).n;
+  } catch {
+    return "unknown";   // sin la migración 0004: nada se guarda
+  }
+  const srcKey = src || "-";
+  const extra = used >= LIMITS.GUARANTEED;
+  if (extra) {
     const drop = async (why) => {
-      await bump(env, `cdrop:${row.pubid}:${day}`, now, 8 * DAY);
-      await bump(env, `cdrop:*:${day}`, now, 8 * DAY);
+      await take(env, `cdrop:${day}:${row.pubid}`, DROP_COUNT_MAX, now, 8 * DAY);
       return why;
     };
-    if (n > LIMITS.HITS_PER_TID_DAY) return drop("tid");
-    if (limiter && !(await allowed(env, `c:${src || "none"}`))) return drop("rate");
-    if ((await take(env, gapKey, 1, now, 2 * LIMITS.HIT_GAP_S)) === null) return drop("gap");
-    if ((await take(env, `csrc:${src || "-"}:${day}`, LIMITS.HITS_PER_SRC_DAY, now)) === null) return drop("src");
-    if ((await take(env, `cglob:${day}`, globalCap(env, "MAX_CANARY_HITS_DAY", LIMITS.MAX_HITS_DAY), now)) === null) {
+    if (used >= LIMITS.HITS_PER_TID_DAY) return drop("tid");
+    if (limiter && !(await allowed(env, `c:${srcKey}`))) return drop("rate");
+    if (await env.DB.prepare("SELECT 1 AS x FROM canary_hits WHERE pubid = ?1 AND src_h IS ?2 AND rx_at >= ?3")
+      .bind(row.pubid, src || null, hourFloor(now - DAY)).first()) return drop("seen");   // ese origen ya está contado
+    if ((await readCounter(env, `csrc:${srcKey}:${day}`)) >= LIMITS.HITS_PER_SRC_DAY) return drop("src");
+    if ((await readCounter(env, `cglob:${day}`)) >= globalCap(env, "MAX_CANARY_HITS_DAY", LIMITS.MAX_HITS_DAY)) {
       return drop("global");
     }
   }
@@ -245,8 +262,12 @@ async function storeEcho(env, now, tid, src, plainFields, { limiter = true, eph 
   } catch {
     return "box"; // una caja de orden pequeño: un sello para ella lo abriría cualquiera
   }
-  await env.DB.prepare(`INSERT INTO canary_hits (pubid, hid, sealed, rx_at, seq) SELECT ?1, ?2, ?3, ?4, ${NEXT_HIT_SEQ}`)
-    .bind(row.pubid, hid, sealed, now - (now % 3600)).run();
+  await env.DB.prepare(`INSERT INTO canary_hits (pubid, hid, sealed, rx_at, src_h, seq) SELECT ?1, ?2, ?3, ?4, ?5, ` +
+    NEXT_HIT_SEQ).bind(row.pubid, hid, sealed, hourFloor(now), src || null).run();
+  if (extra) {
+    await take(env, `csrc:${srcKey}:${day}`, Number.MAX_SAFE_INTEGER, now);
+    await take(env, `cglob:${day}`, Number.MAX_SAFE_INTEGER, now);
+  }
   return "stored";
 }
 
@@ -277,11 +298,28 @@ export async function canaryHit(request, env, ctx, now) {
 // R1: un ticket ciego (RFC 9474): firma RSA-PSS SHA-384 (sal 48) de la autoridad sobre un mensaje que ella no vio.
 // La pública, en CANARY_TICKET_JWK (JWK). Sin ella, los tickets no valen y queda la prueba de trabajo.
 const ticketKeys = new WeakMap();
-async function ticketOk(env, t) {
+// W3: el mensaje lleva su semana (prefijo aleatorio de 32 bytes ‖ "arx-ticket-v1|<semana>|<32 hex>"): vale esa semana y
+// las 3 siguientes; su gasto se recuerda TICKET_SPENT_WEEKS semanas desde ella. La semana (null si no vale ahora).
+const TICKET_BODY = /^arx-ticket-v1\|([0-9]{1,6})\|[0-9a-f]{32}$/;
+function ticketWeek(msg, now) {
+  let m;
+  try {
+    m = TICKET_BODY.exec(new TextDecoder("utf-8", { fatal: true }).decode(msg.subarray(32)));
+  } catch {
+    return null;
+  }
+  if (!m) return null;
+  const w = Number(m[1]);
+  const cur = Math.floor(now / LIMITS.WEEK);
+  return w <= cur && w > cur - LIMITS.TICKET_WEEKS ? w : null;
+}
+
+async function ticketOk(env, t, now) {
   if (!isObj(t) || typeof t.msg !== "string" || typeof t.sig !== "string" || !env.CANARY_TICKET_JWK) return false;
   const msg = b64decode(t.msg);
   const sig = b64decode(t.sig);
   if (!msg || !sig || msg.length < 33 || msg.length > 512 || sig.length < 256 || sig.length > 512) return false;
+  if (ticketWeek(msg, now) === null) return false;
   try {
     let key = ticketKeys.get(env);
     if (!key) {
@@ -345,19 +383,30 @@ export async function register(request, env, now) {
     // sin él, la prueba de trabajo y los topes de siempre. Un ticket se gasta una vez.
     let p, g;
     if (it.ticket !== undefined) {
-      if (!(await ticketOk(env, it.ticket))) {
+      if (!(await ticketOk(env, it.ticket, now))) {
         out.push({ pubid: it.pubid, status: "ticket" });
         continue;
       }
-      const spent = await take(env, `ctk:${hex(await sha256(b64decode(it.ticket.msg)))}`, 1, now,
-        LIMITS.TICKET_SPENT_TTL_S);
+      // W4: el cupo global se mira ANTES de gastar el ticket (lleno: «quota» y el ticket sigue valiendo)
+      const tcap = globalCap(env, "MAX_CANARY_TICKET_TOKENS_DAY", LIMITS.MAX_TICKET_TOKENS_DAY);
+      const used = await env.DB.prepare("SELECT n FROM counters WHERE k = ?1").bind(`creg:gt:${day}`).first();
+      if (used && used.n >= tcap) {
+        out.push({ pubid: it.pubid, status: "quota" });
+        continue;
+      }
+      const msg = b64decode(it.ticket.msg);
+      const spentKey = `ctk:${hex(await sha256(msg))}`;
+      const until = (ticketWeek(msg, now) + LIMITS.TICKET_SPENT_WEEKS) * LIMITS.WEEK;
+      const spent = await take(env, spentKey, 1, now, Math.max(LIMITS.WEEK, until - now));
       if (spent === null) {
         out.push({ pubid: it.pubid, status: "ticket" });
         continue;
       }
       p = spent;
-      g = spent === undefined ? undefined : await take(env, `creg:gt:${day}`,
-        globalCap(env, "MAX_CANARY_TICKET_TOKENS_DAY", LIMITS.MAX_TICKET_TOKENS_DAY), now);
+      g = spent === undefined ? undefined : await take(env, `creg:gt:${day}`, tcap, now);
+      if (g === null) {   // otro se llevó el último hueco entre medias: el ticket no se pierde
+        await env.DB.prepare("DELETE FROM counters WHERE k = ?1").bind(spentKey).run();
+      }
     } else {
       if (!(await powOk(it.r, it.pow, powBits))) {
         out.push({ pubid: it.pubid, status: "work", bits: powBits });
@@ -391,16 +440,20 @@ export async function exportEchoes(request, env, now) {
     "LIMIT ?2").bind(cursor, limit + 1).all()).results || [];
   const more = rows.length > limit;
   rows = rows.slice(0, limit);
+  // B3: los descartes de ayer y hoy, por rango de la clave (día delante) y paginados con `drops_after`
   const day = dayOf(now);
+  const after = typeof e.obj.drops_after === "string" && /^cdrop:[0-9]+:[0-9a-f]{64}$/.test(e.obj.drops_after)
+    ? e.obj.drops_after : `cdrop:${day - 1}:`;
+  const rs = (await env.DB.prepare("SELECT k, n FROM counters WHERE k > ?1 AND k < ?2 ORDER BY k LIMIT 1001")
+    .bind(after, `cdrop:${day}:~`).all()).results || [];
   const drops = [];
-  // por rango de la clave primaria (sin recorrer la tabla); se purgan a los 8 días: como mucho unos miles de filas
-  const rs = (await env.DB.prepare("SELECT k, n FROM counters WHERE k >= ?1 AND k < ?2 LIMIT 5000")
-    .bind("cdrop:", "cdrop;").all()).results || [];
-  for (const r of rs) {
-    const m = /^cdrop:([0-9a-f]{64}|\*):([0-9]+)$/.exec(r.k);
-    if (m && Number(m[2]) >= day - 1) drops.push({ pubid: m[1], day: Number(m[2]), n: r.n });
+  for (const r of rs.slice(0, 1000)) {
+    const m = /^cdrop:([0-9]+):([0-9a-f]{64})$/.exec(r.k);
+    if (m) drops.push({ pubid: m[2], day: Number(m[1]), n: r.n });
   }
-  return json(200, { ok: true, echoes: rows, cursor: rows.length ? rows[rows.length - 1].seq : cursor, more, drops });
+  const dropsMore = rs.length > 1000;
+  return json(200, { ok: true, echoes: rows, cursor: rows.length ? rows[rows.length - 1].seq : cursor, more, drops,
+    ...(dropsMore ? { drops_after: rs[999].k } : {}) });
 }
 
 // ── POST /canary/v1/dns (solo el NAS): un LOTE firmado de ecos DNS de la analítica de la zona (H14) ──
@@ -469,6 +522,7 @@ export async function purgeCanaries(env, now, pageTtl) {
       env.DB.prepare("INSERT INTO floors (t, v) SELECT 'canary_hits', COALESCE(MAX(seq), 0) FROM canary_hits WHERE true " +
         "ON CONFLICT(t) DO UPDATE SET v = MAX(floors.v, excluded.v)"),
       env.DB.prepare("DELETE FROM canary_hits WHERE rx_at < ?1").bind(now - LIMITS.HIT_KEEP_S),
+      env.DB.prepare("UPDATE canary_hits SET src_h = NULL WHERE rx_at < ?1 AND src_h IS NOT NULL").bind(now - 2 * DAY),
       env.DB.prepare("DELETE FROM canary_tokens WHERE exp_day < ?1").bind(dayOf(now)),
       env.DB.prepare("DELETE FROM counters WHERE exp < ?1").bind(now),
       env.DB.prepare("DELETE FROM canary_tickets WHERE rx_at < ?1").bind(now - 7 * DAY),

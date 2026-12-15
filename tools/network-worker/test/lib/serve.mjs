@@ -7,7 +7,7 @@ import { handle } from "../../src/index.js";
 import { D1 } from "./d1.mjs";
 
 const env = { DB: new D1(), NET: "lab", NAS_PUBKEY: process.argv[2], PREFIX_KEY: "local-test-only",
-  CANARY_ZONES: process.argv[3], CANARY_POW_BITS: process.argv[4] || "4" };
+  CANARY_ZONES: process.argv[3], CANARY_POW_BITS: process.argv[4] || "4", CANARY_ISOLATION: "paid" };
 
 const server = http.createServer(async (req, res) => {
   const chunks = [];

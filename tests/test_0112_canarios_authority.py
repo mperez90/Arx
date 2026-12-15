@@ -52,7 +52,9 @@ class Relay:
             rows = [r for r in self.echoes if r["seq"] > payload["cursor"]][:payload["limit"]]
             return json.dumps({"ok": True, "echoes": rows, "cursor": rows[-1]["seq"] if rows else payload["cursor"],
                                "more": False, "drops": self.drops}).encode()
-        if path == "/network/v1/publish":
+        if path in ("/network/v1/publish", "/canary/v1/publish"):
+            assert payload["path"] == path
+            assert payload["name"].startswith("canary") == (path == "/canary/v1/publish")
             self.published[payload["name"]] = payload["body"].encode()
             return json.dumps({"ok": True}).encode()
         if path == "/canary/v1/tickets":
@@ -199,12 +201,14 @@ class World(unittest.TestCase):
 
     def test_h2_drops_are_published(self):
         self.relay.drops = [{"pubid": "c" * 64, "day": int(self.t // 86400), "n": 5},
-                            {"pubid": "*", "day": int(self.t // 86400), "n": 9}]
+                            {"pubid": "d" * 64, "day": int(self.t // 86400), "n": 4},
+                            {"pubid": "*", "day": int(self.t // 86400), "n": 99}]   # el «*» de antes ya no vale
         self.auth.cycle()
         idx = consensus.unseal(json.loads(self.relay.published["canary.json"])["canary"], NAS_PUB)
-        self.assertEqual(idx["dropped_24h"], 9)
+        self.assertEqual(idx["dropped_24h"], 9)   # la suma de los de cada canario
         page = json.loads(self.relay.published["canary-1.json"])
-        self.assertEqual(page["drops"], [{"pubid": "c" * 64, "day": int(self.t // 86400), "n": 5}])
+        self.assertEqual(page["drops"], [{"pubid": "c" * 64, "day": int(self.t // 86400), "n": 5},
+                                         {"pubid": "d" * 64, "day": int(self.t // 86400), "n": 4}])
 
     def test_no_zone_no_canary_channel(self):
         a = self.make(canary_zone=[])
