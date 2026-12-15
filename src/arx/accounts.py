@@ -577,9 +577,8 @@ def key_warning() -> str | None:
         return None
     if not names:
         return None
-    return tr("⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is "
-              "on this server (only Arx's gate reads it where the kernel has the bpf LSM; elsewhere root could compute "
-              "it). Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)",
+    return tr("⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code; a key is "
+              "stronger. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)",
               names=", ".join(names))
 
 

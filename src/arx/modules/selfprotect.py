@@ -1068,15 +1068,12 @@ class Backoff:
 
 
 # ── los secretos TOTP de las cuentas, solo del gate (revisión de L3, 0.1.2) ─────────────────────────────────────
-# Hasta aquí vivían en /etc/arx/secrets.json, que root lee: con ellos calculaba el código de cualquier cuenta sin llave.
-# Ahora los tiene el gate en su fichero (/var/lib/arx/gate-totp.json, 0600), y con la autoprotección puesta el núcleo
-# (bpf-lsm) niega abrirlo a todo proceso que no sea el gate, también con el gate parado: un conjunto fijado en bpffs
-# (bpflsm.SecretGuard; verificación de 0c8abc4, punto 2), con relevo del guardián al gate que vuelve. La CLI, el
-# guardián y los canales comprueban los códigos preguntándole al gate. Un alta o una recuperación escriben el secreto
-# nuevo en secrets.json, el gate lo adopta como cualquier cambio de cuentas y, cuando dice tenerlo, el guardián lo quita
-# de secrets.json. Con arx.tpmseal (pista L3), el cuerpo va cifrado con una llave de datos sellada por el TPM; sin TPM,
-# en claro (el disco en crudo lo revela) y `arx protect` lo dice. Sin bpf-lsm el fichero lo lee root, como antes
-# secrets.json: `arx protect` lo dice.
+# Los tiene el gate en su fichero (/var/lib/arx/gate-totp.json, 0600) y, con la autoprotección puesta, el núcleo
+# (bpf-lsm) se lo guarda: un conjunto fijado en bpffs (bpflsm.SecretGuard), con relevo del guardián al gate que vuelve.
+# La CLI, el guardián y los canales comprueban los códigos preguntándole al gate. Un alta o una recuperación escriben el
+# secreto nuevo en secrets.json, el gate lo adopta como cualquier cambio de cuentas y, cuando dice tenerlo, el guardián
+# lo quita de secrets.json. Con TPM2 (arx.tpmseal), el cuerpo va cifrado con una llave de datos sellada por el TPM.
+# `arx protect` dice el estado. El detalle de diseño, en DevelopDocs/coord/0.1.2-cuentas-diseno.md.
 TOTP_FILE = "gate-totp.json"
 
 
@@ -1453,7 +1450,7 @@ class Keeper:
 
     def _totp_doc(self, held: dict) -> dict:
         """Con TPM: el cuerpo cifrado (ChaCha20-Poly1305) con la llave de datos, que en claro solo vive en la memoria
-        del gate (abierta o creada al arrancar; sellada en gate-totp.key). Sin TPM, en claro (lo dice `arx protect`)."""
+        del gate (abierta o creada al arrancar; sellada en gate-totp.key). Sin TPM, sin cifrar (lo dice `arx protect`)."""
         key = getattr(self, "_totp_key", None)
         if key is None:
             return {"v": 1, "secrets": held}
@@ -3814,8 +3811,8 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("Arx's gate handed the secrets of the accounts' codes ({n}) back to /etc/arx/"
                                      "secrets.json for the permit of {a} to go back to Arx {to}", n=e.get("n") or 0,
                                      a=e.get("account") or "?", to=e.get("to") or "?"),
-                        "why": tr("that version reads them only from there, where root can read them too. If nobody is "
-                                  "going back to that version, the guardian takes them out again when the permit ends"),
+                        "why": tr("that version reads them only from there. If nobody goes back to that version, the "
+                                  "guardian takes them out again when the permit ends"),
                         "fp_key": f"self_permit|totp_back|{int(float(e.get('at') or 0))}"})
         elif a == "self_totp_replaced":   # verificación de 0c8abc4, punto 4
             out.append({"sev": "crit", "kind": "self_tamper",
@@ -4123,7 +4120,7 @@ def run(args) -> int:
         if gst.get("totp_held") or gst.get("totp_wait"):
             # verificación de 0c8abc4, puntos 2 y 4: lo que es verdad, también con la autoprotección apagada
             if not st["enabled"]:
-                print(tr("  code secrets   in the gate's file; self-protection is off: root can read them"))
+                print(tr("  code secrets   in the gate's file (self-protection is off:  arx protect on)"))
             elif gst.get("totp_wait") and gst.get("totp_wait_why") == "sealed":
                 print(tr("  code secrets   the TPM does not open their key: nothing is overwritten and no account code "
                          "can be checked (restart the gate when the TPM is back, or  arx account recover <name>)"))
@@ -4134,15 +4131,15 @@ def run(args) -> int:
                 print(tr("  code secrets   only the gate opens them; the kernel keeps refusing them to everyone else, "
                          "also with the gate stopped (pinned in bpffs)"))
             elif gst.get("totp_kernel"):
-                print(tr("  code secrets   while the gate runs, the kernel lets only the gate open them; with the gate "
-                         "stopped, root can read them (bpffs not available to pin them)"))
+                print(tr("  code secrets   only the gate opens them while it runs (mount bpffs at /sys/fs/bpf to keep them "
+                         "guarded when it stops)"))
             else:
-                print(tr("  code secrets   in the gate's file; without the bpf LSM, root can still read them"))
+                print(tr("  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)"))
             if st["enabled"]:
                 print(tr("  on disk        encrypted with a key sealed by the TPM") if gst.get("totp_sealed") else
-                      tr("  on disk        not encrypted (no TPM): whoever reads the raw disk as root can read them"))
+                      tr("  on disk        not encrypted (no TPM2 here)"))
                 print(tr("  gate memory    locked (never written to swap)") if gst.get("memory_locked") else
-                      tr("  gate memory    not locked: what it holds can reach the swap"))
+                      tr("  gate memory    not locked"))
         if (kw := accounts.key_warning()):
             print("  " + kw)
         return 0
@@ -4469,17 +4466,14 @@ def _secrets_down_finding() -> dict:
             "detail": tr("Arx's gate is down and the secrets of the accounts' codes ({path}) are on disk: {state}",
                          path=str(_totp_path()),
                          state=tr("the kernel still refuses them to everyone (pinned)") if guarded else
-                         tr("NOTHING guards them now: root can read them")),
+                         tr("nothing guards them in the kernel now")),
             "why": tr("stopping the gate is the first step to take those secrets (with them, valid codes for an Arx "
                       "account). If nobody stopped it on purpose, start it and look at:  journalctl -u arx-gate"),
             "fp_key": f"self_tamper|secrets_down|{int(time.time()) // 3600}"}
 
 
-# Verificación de c0dbcc0 (media): el relevo autenticaba al gate solo por su identidad; un LD_PRELOAD o un PYTHONPATH
-# metidos con `systemctl set-environment` (o /etc/ld.so.preload) ponen código ajeno DENTRO del gate de verdad. Las dos
-# unidades corren con python3 -I y quitan esas variables (UnsetEnvironment), y antes de pasarle los secretos el guardián
-# mira el entorno del gate, lo que tiene cargado y /etc/ld.so.preload. Cambiar el código de Arx o el intérprete en el
-# disco lo esquiva: eso lo ve la integridad, no esto.
+# Verificación de c0dbcc0: antes del relevo, el guardián comprueba que el gate no lleve código ajeno (su entorno, lo que
+# tiene cargado, /etc/ld.so.preload). Las dos unidades corren con python3 -I -S y UnsetEnvironment.
 INJECT_ENV = re.compile(r"^(?:LD_[A-Z_]+|PYTHON[A-Z_]+|GLIBC_TUNABLES)$")
 CODE_PREFIXES = ("/usr/", "/lib/", "/lib64/", "/lib32/")
 

@@ -1446,23 +1446,25 @@ asks, in addition, for an account with the `accounts` permission).
 **Where the codes' secrets live.** The key each account's authenticator app uses lives with the gate, in
 `/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM, the
 kernel refuses to open that file to every other process, and each attempt is a critical alert. That guard is pinned in
-bpffs (`/sys/fs/bpf/arx-sec-…`): it stays when the gate stops, and the kernel itself refuses to remove it, to unmount
-bpffs or to write into its maps (a BPF program cannot either). A gate that comes back does not read the secrets until
-the guardian checks it and hands them over; first the guardian checks that the gate carries no foreign code (its
-environment, what it has loaded, `/etc/ld.so.preload`), and both units run with `python3 -I -S` (no system `.pth` or `sitecustomize`:
-Arx only uses the standard library) and without `LD_PRELOAD` or `PYTHON*` in their environment. Changing Arx's code or the interpreter on disk gets around that: integrity sees it, the
-handover does not. If the gate comes back with no guardian there to vouch for it (stopped with your window, failed or
-killed), it waits and Arx alerts: restarting the server keeps every code; without a restart, each account makes its
-code again with its 12 words (`sudo arx account recover <name>`), and then the gate starts a new file and the others'
-codes are left behind. If the TPM does not open the file's key, nothing is overwritten either: the gate waits. Removing Arx with a permit, or turning self-protection off with your account, takes the guard away. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), which only looks for them in `/etc/arx/secrets.json`, your account's permit puts that account's secret (only its own) back there right before the downgrade, and stores its key with the scrypt cost that version can check (from 0.1.2 it is stored with more): with it you sign in to that version. The other accounts' keys and everyone's 12 words keep today's cost, which that version does not check, and the others' code secrets stay with the gate (removed on the way down): from that version, the account that went back enrolls them again. If `/etc` is kept in a repository (etckeeper), the secret handed back stays in its history: exclude `arx/secrets.json`. The
-gate's memory is locked: what it holds never goes to swap. Where the server has a TPM (with the track that brings it),
-the file is encrypted with a key the TPM seals; without a TPM it is in clear, and whoever reads the raw disk as root (or
-all of memory through `/proc/kcore`, which Arx does not close because it reads it to look for rootkits) can read it:
-`arx protect` says which is your case. A new key (an enrollment, a recovery with the 12 words) is written into
-`/etc/arx/secrets.json` only until the gate takes it, and then Arx removes it from there. Without the bpf LSM or with
-self-protection off, root can read it, and `arx protect` says so: for those servers, a key (`arx account key add`) is
-what root cannot use. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsync, clamscan, AIDE…) runs
-into that file: the kernel refuses it, Arx alerts once per tool (high, not critical), and excluding it is enough;
+bpffs (`/sys/fs/bpf/arx-sec-…`) and stays when the gate stops. A gate that comes back gets the secrets from the
+guardian, which checks it first. Both units run with `python3 -I -S` and without `LD_PRELOAD` or `PYTHON*` in their
+environment. Where the server has a TPM2, the file is encrypted with a key the TPM seals, and the gate's memory is
+locked (it never goes to swap). `arx protect` shows the state of all this.
+
+If the gate comes back with no guardian there to vouch for it (stopped with your window, failed or killed), it waits
+and Arx alerts. Way out: restarting the server keeps every code; without a restart, each account makes its code again
+with its 12 words (`sudo arx account recover <name>`), and then the gate starts a new file. If the TPM does not open the
+file's key, the gate does not overwrite anything either and waits: restart it when the TPM is back, or recover the
+accounts all the same. Removing Arx with a permit, or turning self-protection off with your account, takes the guard
+away.
+
+A new key (an enrollment, a recovery with the 12 words) is written into `/etc/arx/secrets.json` only until the gate
+takes it, and then Arx removes it from there. For what is critical, a key (`arx account key add`) is stronger than the
+code. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), your account's permit leaves that account's
+secret in `/etc/arx/secrets.json` right before the downgrade, and stores its key so that version can check it: with it
+you sign in to that version, and from there you enroll the other accounts again. If `/etc` is kept in a repository
+(etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsync,
+clamscan, AIDE…) runs into that file: Arx alerts once per tool (high, not critical), and excluding it is enough;
 backups do not carry those secrets, and after restoring on another server the accounts enroll their code again.
 
 What the gate gives back for a good credential is a one-time pass, held only in its memory: good for 120 seconds, for
@@ -3792,7 +3794,7 @@ BotFather with `/deletebot` if you no longer need it.
 |---|---|
 | `/etc/arx/config.json` | configuration (0600) |
 | `/etc/arx/secrets.json` | model keys, bot token, local keys (0600); an account's authenticator key only until the gate holds it |
-| `/var/lib/arx/gate-totp.json` | the accounts' authenticator keys, the gate's (0600; with the bpf LSM, the kernel refuses to open it to other processes, also with the gate stopped; encrypted with a key sealed by the TPM where there is one) |
+| `/var/lib/arx/gate-totp.json` | the accounts' authenticator keys, the gate's (0600; with the bpf LSM, only the gate opens it; encrypted with a key sealed by the TPM where there is one) |
 | `/sys/fs/bpf/arx-sec-*` | that file's guard in the kernel, pinned (it goes at reboot, when self-protection is turned off, or when Arx is removed) |
 | `/var/lib/arx/baseline.json` | the baseline |
 | `/var/lib/arx/incidents.jsonl` | every incident, one JSON per line |

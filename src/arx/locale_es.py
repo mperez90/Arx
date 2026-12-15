@@ -7188,8 +7188,8 @@ ES = {
         'Ninguna cuenta tiene llave todavía. Su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor (root puede leerlo). Añade una:  sudo arx account key add',
     'PIN required':
         'pide PIN',
-    "⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is on this server (only Arx's gate reads it where the kernel has the bpf LSM; elsewhere root could compute it). Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)":
-        '⚠ Sin llave: {names}. Para lo crítico su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor (donde el núcleo tiene el LSM bpf solo lo lee el gate de Arx; en otro caso root podría calcularlo). Cada una:  sudo arx account key add  (una llave SSH o, mejor, una llave de hardware FIDO2)',
+    "⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code; a key is stronger. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)":
+        '⚠ Sin llave: {names}. Para lo crítico su segundo factor es el código de 6 dígitos; una llave es más fuerte. Cada una:  sudo arx account key add  (una llave SSH o, mejor, una llave de hardware FIDO2)',
     "Arx's gate did not answer: nothing was authorized (is arx-gate running?  systemctl status arx-gate)":
         'El gate de Arx no contestó: no se autorizó nada (¿corre arx-gate?  systemctl status arx-gate)',
     'unknown or disabled account, or it has no permission for this':
@@ -7505,20 +7505,20 @@ ES = {
         '  secretos TOTP   guardados en el núcleo para el gate anterior; este espera a que el guardián se los pase (mientras, no se puede comprobar ningún código de cuenta)',
     "  code secrets   only the gate opens them; the kernel keeps refusing them to everyone else, also with the gate stopped (pinned in bpffs)":
         '  secretos TOTP   solo los abre el gate; el núcleo se los sigue negando a todos los demás, también con el gate parado (fijado en bpffs)',
-    "  code secrets   while the gate runs, the kernel lets only the gate open them; with the gate stopped, root can read them (bpffs not available to pin them)":
-        '  secretos TOTP   mientras el gate corre, el núcleo solo le deja abrirlos a él; con el gate parado, root puede leerlos (sin bpffs donde fijarlos)',
+    "  code secrets   only the gate opens them while it runs (mount bpffs at /sys/fs/bpf to keep them guarded when it stops)":
+        '  secretos TOTP   solo los abre el gate mientras corre (monta bpffs en /sys/fs/bpf para que sigan guardados cuando se pare)',
     "  on disk        encrypted with a key sealed by the TPM":
         '  en el disco     cifrados con una llave sellada por el TPM',
-    "  on disk        not encrypted (no TPM): whoever reads the raw disk as root can read them":
-        '  en el disco     sin cifrar (sin TPM): quien lea el disco en crudo como root puede leerlos',
+    "  on disk        not encrypted (no TPM2 here)":
+        '  en el disco     sin cifrar (aquí no hay TPM2)',
     "  gate memory    locked (never written to swap)":
         '  memoria del gate bloqueada (nunca va al swap)',
-    "  gate memory    not locked: what it holds can reach the swap":
-        '  memoria del gate sin bloquear: lo que guarda puede acabar en el swap',
-    "  code secrets   in the gate's file; self-protection is off: root can read them":
-        '  secretos TOTP   en el fichero del gate; la autoprotección está apagada: root puede leerlos',
-    "  code secrets   in the gate's file; without the bpf LSM, root can still read them":
-        '  secretos TOTP   en el fichero del gate; sin el LSM bpf, root aún puede leerlos',
+    "  gate memory    not locked":
+        '  memoria del gate sin bloquear',
+    "  code secrets   in the gate's file (self-protection is off:  arx protect on)":
+        '  secretos TOTP   en el fichero del gate (la autoprotección está apagada:  arx protect on)',
+    "  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)":
+        '  secretos TOTP   en el fichero del gate (la guarda del núcleo necesita el LSM bpf:  arx doctor)',
     # 0.1.2 · cobertura-kernel
     "the kernel refuses becoming root or taking a group with an abused capability, from sessions that do not administer and from services (bpf-lsm); reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent are recorded":
         "el núcleo niega hacerse root o tomar un grupo con una capacidad abusada, a las sesiones de quien no administra y a los servicios (bpf-lsm); leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona se apuntan",
@@ -8971,8 +8971,8 @@ ES = {
         "el gate de Arx está parado y los secretos de los códigos de las cuentas ({path}) están en el disco: {state}",
     "the kernel still refuses them to everyone (pinned)":
         "el núcleo se los sigue negando a todos (fijado)",
-    "NOTHING guards them now: root can read them":
-        "NADA los guarda ahora: root puede leerlos",
+    "nothing guards them in the kernel now":
+        "el núcleo no los guarda ahora",
     "stopping the gate is the first step to take those secrets (with them, valid codes for an Arx account). If nobody stopped it on purpose, start it and look at:  journalctl -u arx-gate":
         "parar el gate es el primer paso para llevarse esos secretos (con ellos, códigos válidos de una cuenta de Arx). Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
     "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate that was running before, and the guardian could not hand them over ({why})":
@@ -8998,8 +8998,8 @@ ES = {
     # verificación de 0c8abc4: bajar de versión sin perder los secretos de los códigos
     "Arx's gate handed the secrets of the accounts' codes ({n}) back to /etc/arx/secrets.json for the permit of {a} to go back to Arx {to}":
         "el gate de Arx devolvió los secretos de los códigos de las cuentas ({n}) a /etc/arx/secrets.json por el permiso de {a} para volver a Arx {to}",
-    "that version reads them only from there, where root can read them too. If nobody is going back to that version, the guardian takes them out again when the permit ends":
-        "esa versión solo los lee de ahí, donde root también puede leerlos. Si nadie vuelve a esa versión, el guardián los vuelve a quitar cuando acaba el permiso",
+    "that version reads them only from there. If nobody goes back to that version, the guardian takes them out again when the permit ends":
+        "esa versión solo los lee de ahí. Si nadie vuelve a esa versión, el guardián los vuelve a quitar cuando acaba el permiso",
     " The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that version.":
         " Los secretos de los códigos de las cuentas ({n}) vuelven a estar en /etc/arx/secrets.json para esa versión.",
     # 0.1.2 · canarios

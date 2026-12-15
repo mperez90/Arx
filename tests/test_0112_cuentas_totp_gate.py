@@ -502,7 +502,7 @@ class V0c8_TheGuardianHandsOver(_Held):
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: []):
             f = selfprotect.gate_restart_findings(None)
         self.assertEqual(f[0]["sev"], "crit")
-        self.assertIn("NADA", f[0]["detail"])
+        self.assertIn("el núcleo no los guarda", f[0]["detail"])
 
 
 class V0c8_TheRelayIsQuick(_Held):
