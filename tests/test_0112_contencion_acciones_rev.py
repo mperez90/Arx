@@ -367,7 +367,9 @@ class InTheProcessRoot(Isolated):
         got = safepath.open_in_root(r, "/tmp/x/marca")
         self.assertIsNotNone(got)
         os.close(got[0])
-        self.assertEqual(safepath.read_fd(safepath.open_in_root(r, "/tmp/x/marca")[0], 100), b"CONTENEDOR\n")
+        fd = safepath.open_in_root(r, "/tmp/x/marca")[0]
+        self.addCleanup(os.close, fd)   # sin cerrarlo, otra prueba veía este descriptor (ya borrado) por su número
+        self.assertEqual(safepath.read_fd(fd, 100), b"CONTENEDOR\n")
         with mock.patch.dict(os.environ, {"ARX_OPENAT2": "0"}), \
                 mock.patch.dict(safepath._openat2, {"call": None, "why": None}):
             self.assertIsNone(safepath.open_in_root(r, "/tmp/x/marca"))   # sin openat2, ningún enlace

@@ -115,15 +115,20 @@ else
   echo "[FAIL] tras arx unlock la cuenta no entra"; FAILED=1
 fi
 
-step "evasión: una conexión sin autenticar no vuelve intocable al atacante; una sesión real sí protege"
+step "evasión: ni una conexión sin autenticar ni la sesión de una cuenta sin administración vuelven intocable al atacante; la de un administrador sí"
 docker exec -d "$ATT" bash -c 'sleep 60 | nc victim 22'
 sleep 1
 docker exec "$VIC" python3 /src/lab/driver.py operator "$ATTACKER_IP" no || FAILED=1
 docker exec "$ATT" pkill -f "[n]c victim 22" || true
+# 0.1.2 (03-H9): el bot que entra como una cuenta débil (bob) y mantiene la sesión no se vuelve «operador»
 docker exec -d "$ATT" sshpass -p clave-bob ssh -o StrictHostKeyChecking=no bob@victim "sleep 60"
 sleep 3
-docker exec "$VIC" python3 /src/lab/driver.py operator "$ATTACKER_IP" si || FAILED=1
+docker exec "$VIC" python3 /src/lab/driver.py operator "$ATTACKER_IP" no-sesion || FAILED=1
 docker exec "$ATT" pkill -f "[b]ob@victim" || true
+docker exec -d "$ATT" sshpass -p clave-ana ssh -o StrictHostKeyChecking=no ana@victim "sleep 60"
+sleep 3
+docker exec "$VIC" python3 /src/lab/driver.py operator "$ATTACKER_IP" si || FAILED=1
+docker exec "$ATT" pkill -f "[a]na@victim" || true
 
 step "línea falsificada: cualquier usuario escribe en auth.log; eso no basta para bloquear"
 docker exec "$VIC" python3 /src/lab/driver.py identity-forged || FAILED=1

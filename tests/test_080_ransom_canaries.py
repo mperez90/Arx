@@ -20,6 +20,12 @@ from arx.modules import ext4hash, gate, ransomcanary, ransomware  # noqa: E402
 from pidfd_shim import legacy_signals  # noqa: E402  (0.1.2, 03-H15: el gate señala por procsig, no por os.kill)
 
 
+# un descriptor que no puede estar abierto (por encima de cualquier RLIMIT_NOFILE): el gate hace fstat del cebo, y con
+# un número pequeño (9) veía lo que otra prueba dejara abierto en el proceso (en Fedora, como root, un fichero ya
+# borrado de una prueba de contención: «nlink» y la apertura se permitía)
+NO_FD = 1 << 30
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -179,7 +185,7 @@ class TheGateDecides(Base):
                 mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/.!Facturas_2026-00001.xlsx"), \
                 mock.patch.object(gate, "who", lambda pid: {"uid": 1000}), \
                 mock.patch.object(gate, "_start_of", lambda pid: 555):
-            g.handle_canary(9, 4242)
+            g.handle_canary(NO_FD, 4242)
         self.assertEqual(answers, [False])
         self.assertEqual(kills, [(4242, gate.signal.SIGSTOP)])
         self.assertEqual((g.queue[-1]["intent"], g.queue[-1]["stopped"]), ("write", True))
@@ -187,7 +193,7 @@ class TheGateDecides(Base):
         with mock.patch.object(gate, "open_intent", lambda pid: "read"), \
                 mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/.!x.pdf"), \
                 mock.patch.object(gate, "who", lambda pid: {}), mock.patch.object(gate, "_start_of", lambda pid: 1):
-            g.handle_canary(9, 5151)
+            g.handle_canary(NO_FD, 5151)
         self.assertEqual(answers, [True])
         self.assertEqual(g.queue[-1]["intent"], "read")
 
@@ -258,7 +264,7 @@ class TheGateDecides(Base):
             p.start()
         try:
             with mock.patch.object(gate, "fd_intent", lambda pid, ident: "write"):
-                g.handle_canary(9, 4242)
+                g.handle_canary(NO_FD, 4242)
             self.assertEqual(self.answers, [True])                       # se permitió, pero está parado
             self.assertEqual(self.kills, [(4242, gate.signal.SIGSTOP)])  # y sigue parado: no escribió nada
             self.assertEqual((g.queue[-1]["intent"], g.queue[-1]["stopped"], g.queue[-1]["how"]),
@@ -266,7 +272,7 @@ class TheGateDecides(Base):
             self.answers.clear()
             self.kills.clear()
             with mock.patch.object(gate, "fd_intent", lambda pid, ident: "read"):
-                g.handle_canary(9, 5151)
+                g.handle_canary(NO_FD, 5151)
             self.assertEqual(self.answers, [True])
             self.assertEqual(self.kills, [(5151, gate.signal.SIGSTOP), (5151, gate.signal.SIGCONT)])
             self.assertEqual((g.queue[-1]["intent"], g.queue[-1]["stopped"]), ("read", False))
@@ -440,7 +446,7 @@ class TheGateDecides(Base):
         g = self.gate()
         with mock.patch.object(gate, "who", lambda pid: {"kind": "service", "cgroup": "system.slice/arx.service"}), \
                 mock.patch.object(gate, "open_intent", lambda pid: self.fail("no se mira")):
-            g.handle_canary(9, 4242)
+            g.handle_canary(NO_FD, 4242)
         self.assertEqual((self.answers, g.queue), ([True], []))
 
     def test_any_error_allows(self):
@@ -450,7 +456,7 @@ class TheGateDecides(Base):
         answers = []
         g._respond = lambda efd, allow: answers.append(allow)
         with mock.patch.object(gate, "open_intent", lambda pid: 1 / 0):
-            g.handle_canary(9, 4242)
+            g.handle_canary(NO_FD, 4242)
         self.assertEqual(answers, [True])
 
 

@@ -14,7 +14,7 @@ Modos (los orquesta lab/docker-lab.sh con un contenedor atacante separado):
   hostile           ficheros-trampa contra el bucle de guardia: no debe colgarse ni morir
   identity          bloqueo de cuenta real: sesiones cerradas, llave fuera, solo `unlock` la abre
   identity-llm <ip> veredicto del modelo sobre un acceso real sin terminal desde el atacante
-  operator <ip> <si|no>  ¿esa IP se considera un operador intocable?
+  operator <ip> <si|no|no-sesion>  ¿esa IP se considera un operador intocable?
   identity-forged   una línea falsa en auth.log no debe bloquear a nadie
   identity-unlock   levanta el bloqueo de bob (lo decide una persona)
   uid0              alias de root: alerta crítica; bloquearlo no afecta a root
@@ -101,6 +101,9 @@ def prep():
     if dead:
         print(f"listeners señuelo caídos: {dead} — deben nacer en el entrypoint")
         return 1
+    # 0.1.2 (03-H9): solo la sesión de una cuenta que ADMINISTRA protege su IP; la cuenta de administración del lab
+    # (grupo sudo) existe antes del sellado, como la de cualquier servidor
+    sh("id ana >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo ana; echo ana:clave-ana | chpasswd")
     arx("learn")
     arx("learn")
     out = arx("learn", "--seal")
@@ -480,12 +483,18 @@ def identity_llm(ip):
 
 
 def operator(ip, expected):
-    """¿Esta IP se considera un operador intocable? Se decide varias veces: la protección pide persistir."""
+    """¿Esta IP se considera un operador intocable? Se decide varias veces, separadas como las decisiones de verdad: la
+    protección pide persistir, y si la cuenta administra se pregunta en segundo plano (la ruta caliente no espera)."""
     from arx.modules import response
     config.write_json(config.state_dir() / "ssh-peers.json", {})
-    seen = [ip in response._never_block_ips() for _ in range(3)]
+    seen = []
+    for _ in range(4):
+        seen.append(ip in response._never_block_ips())
+        time.sleep(1.5)
     ok = seen[-1] == (expected == "si")
-    what = "una sesión autenticada sí protege" if expected == "si" else "una conexión sin autenticar no protege"
+    what = {"si": "la sesión de una cuenta que administra sí protege",
+            "no-sesion": "la sesión de una cuenta que no administra no protege (03-H9)"}.get(
+        expected, "una conexión sin autenticar no protege")
     print(f"[{'PASS' if ok else 'FAIL'}] {what}: intocable={seen[-1]}")
     return 0 if ok else 1
 
