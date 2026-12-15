@@ -108,6 +108,11 @@ jobs:
         run: sudo bash lab/witness-lab.sh
       - name: Lab del gate (fanotify de permiso solo en zonas escribibles; fallo abierto; 20 arranques sin cuelgue)
         run: sudo bash lab/gate-lab.sh
+      - name: Labs de límites 0.1.2 (un FUSE de usuario que no contesta; mover sin copiar lo que no cabe en el vault)
+        run: |
+          sudo apt-get install -y -q btrfs-progs >/dev/null
+          sudo python3 lab/lim-varios/fuse_lab.py "$PWD"
+          sudo python3 lab/lim-varios/vault_lab.py "$PWD"
 
   build-package:
     needs: test
