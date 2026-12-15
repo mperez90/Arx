@@ -101,7 +101,7 @@ class Base(unittest.TestCase):
             # lo que recorre el sistema de verdad, aparte (el runner de la CI es el uid 1001, el «test» de aquí)
             mock.patch.object(intrusion, "_cut_c2", lambda user, actor, extra=None: []),
             mock.patch.object(intrusion, "_artifact_c2", lambda user: []),
-            mock.patch.object(intrusion, "_sweep_drops", lambda user: []),
+            mock.patch.object(intrusion, "_sweep_drops", lambda user, ran=(): []),
             mock.patch.object(intrusion, "_drop_jobs", lambda user: []),
         ]
         for p in patches:
@@ -694,7 +694,7 @@ class Eradication(unittest.TestCase):
         calls = []
         with mock.patch.object(intrusion, "_cut_c2", lambda u, a, extra=None: calls.append(("c2", extra)) or ["c2"]), \
                 mock.patch.object(intrusion, "_artifact_c2", lambda u: [("195.24.237.240", 80)]), \
-                mock.patch.object(intrusion, "_sweep_drops", lambda u: calls.append("drops") or []), \
+                mock.patch.object(intrusion, "_sweep_drops", lambda u, ran=(): calls.append("drops") or []), \
                 mock.patch.object(intrusion, "_drop_jobs", lambda u: calls.append("jobs") or []), \
                 mock.patch.object(intrusion, "_evidence", lambda s, u=None: []), \
                 mock.patch.object(intrusion, "_can_log_in", lambda u: False), \

@@ -706,9 +706,8 @@ def _end(fi: dict, user: str | None = None) -> str | None:
     parts = [tr("{n} process(es) of {exe} ended", n=killed, exe=exe)] if killed else []
     if exe.startswith("/") and not response.shared_exe(exe) and _actor_owns_dropper(exe, user):
         q = response.quarantine_file(exe, bfp=f"intrusion:{user}")   # de esta intrusión (el informe a la red)
-        if q:
-            parts.append(tr("{exe} moved to quarantine (arx restore {q} puts it back)", exe=exe,
-                            q=os.path.basename(q)))
+        if q:   # lo que de verdad pasó: movido, neutralizado en su sitio o solo copiado (revisión de la pista)
+            parts.append(response.kept_text(q, exe))
     return " · ".join(parts) or None
 
 
@@ -735,7 +734,12 @@ C2_SKIP_PORTS = {53, 123, 853}       # DNS, NTP, DNS sobre TLS: los de todos
 C2_MAX = 16
 SWEEP_MAX = 4000
 SWEEP_DEPTH = 5
-SWEEP_FILE_MAX = 256 * 1024 * 1024
+# Revisión 0.1.2, 03-H11: el barrido de lo que dejó una cuenta contenida copiaba hasta SWEEP_MAX ficheros de hasta
+# 256 MiB (4000 dispersos con +x en /tmp eran 1 TB de evidencia). Ahora cada fichero con el tope del vault, y como mucho
+# SWEEP_KEEP_MAX por contención y lo que quepa en su cuota: lo demás se queda en su sitio y se dice cuál (la cuenta ya
+# está bloqueada y sus procesos terminados; moverlo sin copia sería irreversible).
+SWEEP_KEEP_MAX = 256
+SWEEP_HASH_CPU_S = 60.0   # tercera ronda (O-N8): el sha256 entero de lo barrido, como mucho esto de CPU en total
 
 
 def _since(actor: dict) -> float:
@@ -832,17 +836,23 @@ def _looks_executable(path: str, st) -> bool:
     import stat as _stat
     if st.st_mode & (_stat.S_IXUSR | _stat.S_IXGRP | _stat.S_IXOTH):
         return True
-    try:
-        with open(path, "rb") as f:
-            head = f.read(4)
-    except OSError:
+    # 03-H4: entre el lstat y la lectura, el atacante cambia el fichero por un FIFO (el `open()` esperaba para siempre)
+    # o un directorio del camino por un enlace a /dev: se lee sin abrir lo que no sea un fichero regular
+    from arx.modules import safepath
+    got = safepath.read_regular(path, 4, expect=(st.st_dev, st.st_ino))
+    if got is None:
         return False
+    head = got[0]
     return head == b"\x7fELF" or head[:2] == b"#!"
 
 
-def _sweep_drops(user: str) -> list[str]:
+def _sweep_drops(user: str, ran=()) -> list[str]:
     """Los ejecutables y scripts que la cuenta contenida dejó en /tmp, /var/tmp y /dev/shm, a la cuarentena (los que no
-    llegaron a correr también: `/dev/shm/gogu` en el señuelo). Solo lo suyo, con un enlace y sin seguir enlaces."""
+    llegaron a correr también: `/dev/shm/gogu` en el señuelo). Solo lo suyo, con un enlace y sin seguir enlaces.
+
+    Revisión de la pista 0.1.2: primero lo que se llegó a ejecutar (`ran`), después el resto: 256 «ejecutables»
+    diminutos ya no agotan el cupo de copias antes que el dropper de verdad. Lo que pasa del cupo, del tope por fichero
+    o de la cuota no se deja vivo: se neutraliza en su sitio, con su hash (`arx restore` lo devuelve)."""
     import stat as _stat
 
     from arx.modules import response
@@ -850,7 +860,7 @@ def _sweep_drops(user: str) -> list[str]:
         uid = pwd.getpwnam(user).pw_uid
     except KeyError:
         return []
-    moved, seen = [], 0
+    found, seen = [], 0
     for base in _WRITABLE_PLACES:
         base = base.rstrip("/")
         for dirpath, dirnames, files in os.walk(base, followlinks=False):
@@ -865,17 +875,45 @@ def _sweep_drops(user: str) -> list[str]:
                     st = os.lstat(path)
                 except OSError:
                     continue
-                if not _stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1 or st.st_size > SWEEP_FILE_MAX:
+                if not _stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
                     continue
                 if not _looks_executable(path, st) or response.shared_exe(path) or not _actor_owns_dropper(path, user):
                     continue
-                q = response.quarantine_file(path)
-                if q:
-                    moved.append(path)
-    if not moved:
-        return []
-    return [tr("{n} file(s) it left in shared places moved to quarantine: {paths}", n=len(moved),
-               paths=", ".join(moved[:6]) + (" …" if len(moved) > 6 else ""))]
+                found.append(path)
+    ran = set(ran or ())
+    found.sort(key=lambda p: (p not in ran, p))
+    half = response._vault_limits()[0] // 2
+    t0 = time.process_time()
+    moved, neutralized, failed, copies = [], [], [], 0
+    for path in found:
+        # el barrido, como mucho hasta la mitad de la cuota: lo demás queda para la persistencia (tercera ronda, O-N1)
+        # y el sha256 entero de todo lo barrido, con su propio tope de CPU (tercera ronda, O-N8)
+        left = max(0.0, SWEEP_HASH_CPU_S - (time.process_time() - t0))
+        q = response.quarantine_file(path, no_copy=copies >= SWEEP_KEEP_MAX or response.vault_usage() >= half,
+                                     hash_budget=min(response.HASH_CPU_S, left))
+        how = getattr(q, "how", "moved") if q else None
+        if how in ("moved", "link"):
+            moved.append(path)
+            copies += 1
+        elif how in ("neutralized", "renamed"):
+            neutralized.append(path)
+        else:
+            failed.append(path)
+    out = []
+    if moved:
+        out.append(tr("{n} file(s) it left in shared places moved to quarantine: {paths}", n=len(moved),
+                      paths=", ".join(moved[:6]) + (" …" if len(moved) > 6 else "")))
+    if neutralized:
+        out.append(tr("{n} file(s) it left did not fit in the vault and were neutralized (no permissions and owned by "
+                      "root; renamed or with that name removed where needed; their hash is kept and arx restore gives "
+                      "them back): {paths}", n=len(neutralized),
+                      paths=", ".join(neutralized[:6]) + (" …" if len(neutralized) > 6 else "")))
+    if failed:
+        out.append(tr("{n} file(s) it left could NOT be removed nor neutralized (they changed, or are root's with other "
+                      "names): {paths}", n=len(failed), paths=", ".join(failed[:6]) + (" …" if len(failed) > 6 else "")))
+        response.record({"kind": "evidence_hash_only", "sev": "high", "detail": tr("files left by {user}", user=user),
+                         "result": failed[:50]})
+    return out
 
 
 _CRON_SPOOLS = ("/var/spool/cron/crontabs", "/var/spool/cron")
@@ -899,8 +937,10 @@ def _drop_jobs(user: str) -> list[str]:
             st = os.lstat(path)
         except OSError:
             continue
-        if _stat.S_ISREG(st.st_mode) and response.quarantine_file(path):
-            out.append(tr("its crontab ({p}) moved to quarantine", p=path))
+        q = response.quarantine_file(path, persistence=True) if _stat.S_ISREG(st.st_mode) else None
+        if q and getattr(q, "how", "moved") != "copy":
+            out.append(tr("its crontab ({p}) moved to quarantine", p=path) if getattr(q, "how", "moved") == "moved"
+                       else response.kept_text(q, path))
     for spool in _AT_SPOOLS:
         try:
             names = os.listdir(spool)
@@ -914,7 +954,8 @@ def _drop_jobs(user: str) -> list[str]:
             except OSError:
                 continue
             if _stat.S_ISREG(st.st_mode) and st.st_uid == uid and not name.startswith(".") \
-                    and response.quarantine_file(path):
+                    and (q := response.quarantine_file(path, persistence=True)) \
+                    and getattr(q, "how", "moved") in ("moved", "neutralized", "renamed"):
                 n += 1
         if n:
             out.append(tr("{n} at job(s) moved to quarantine", n=n))
@@ -982,7 +1023,8 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
     rep["done"] += _cut_c2(user, actor, _artifact_c2(user))
     # todo lo que dejó: sus ejecutables en los sitios compartidos (aunque no se hayan visto correr), y su crontab, sus
     # trabajos at y su linger aunque no haya un hallazgo propio de ellos
-    rep["done"] += _sweep_drops(user) + _drop_jobs(user)
+    ran = {str(((s.get("finding") or {}).get("target") or {}).get("exe") or "") for s in actor.get("signals") or []}
+    rep["done"] += _sweep_drops(user, ran) + _drop_jobs(user)
     # la persistencia: lo plantado a la cuarentena, lo cambiado de vuelta desde la bóveda
     for s in actor["signals"]:
         fi = s.get("finding") or {}

@@ -7246,4 +7246,103 @@ ES = {
         'las reglas de las vacunas no se pudieron comprobar con este fichero: sin veredicto',
     'I left it for you: {why}':
         'Lo dejé para ti: {why}',
+    # 0.1.2 · contención-acciones
+    "its root is unknown (the process already ended outside the host's view): no copy":
+        'su raíz es desconocida (el proceso ya terminó y no veía lo mismo que el host): sin copia',
+    'released, but its service or session ({origin}) no longer exists: ended instead of resuming it outside any unit':
+        'soltado, pero su servicio o su sesión ({origin}) ya no existe: terminado en vez de reanudarlo fuera de toda unidad',
+    '{n} ended: their service or session no longer exists':
+        '{n} terminado(s): su servicio o su sesión ya no existe',
+    '{path} could not be kept in the vault: that name was removed, and the file (it has other names) was left with no permissions and owned by root (arx restore {q} puts it back)':
+        '{path} no cabía en el vault: ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root (arx restore {q} lo devuelve)',
+    'it did not fit in the vault ({why}): that name was removed, and the file (it has other names) was left with no permissions and owned by root; arx restore {q} puts it back':
+        'no cabía en el vault ({why}): ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root; arx restore {q} lo devuelve',
+    '      did not fit in the vault: that name was removed, and the file (it has other names) was left with no permissions and owned by root (restore puts it back)':
+        '      no cabía en el vault: ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root (restore lo devuelve)',
+    '      did not fit in the vault: renamed in place to {v}, with no permissions and owned by root (restore puts it back)':
+        '      no cabía en el vault: apartado en su sitio como {v}, sin permisos y de root (restore lo devuelve)',
+    '{path} could not be kept in the vault: left where it is with no permissions and owned by root, so its account can neither run nor read it (arx restore {q} gives them back)':
+        '{path} no cabía en el vault: se quedó en su sitio sin permisos y de root, así que su cuenta ya no lo puede ejecutar ni leer (arx restore {q} se los devuelve)',
+    '{path} could not be kept in the vault: renamed in place to a name its reader ignores, with no permissions and owned by root (arx restore {q} puts it back)':
+        '{path} no cabía en el vault: apartado en su sitio con un nombre que su lector ignora, sin permisos y de root (arx restore {q} lo devuelve)',
+    'it did not fit in the vault ({why}): left where it is with no permissions and owned by root, so its account can neither run nor read it; arx restore {q} gives them back':
+        'no cabía en el vault ({why}): se quedó en su sitio sin permisos y de root, así que su cuenta ya no lo puede ejecutar ni leer; arx restore {q} se los devuelve',
+    'it did not fit in the vault ({why}): renamed in place to {name}, a name its reader ignores, with no permissions and owned by root; arx restore {q} puts it back':
+        'no cabía en el vault ({why}): apartado en su sitio como {name}, un nombre que su lector ignora, sin permisos y de root; arx restore {q} lo devuelve',
+    ' · CHECK IT: its reader still has it loaded ({effect})':
+        ' · REVÍSALO: su lector todavía lo tiene cargado ({effect})',
+    '{dest}: its other names are gone, so it cannot be given back':
+        '{dest}: sus otros nombres ya no están, así que no se puede devolver',
+    'it did not fit in the vault ({why}) and it is owned by root with other names (hard links): not touched, review it':
+        'no cabía en el vault ({why}) y es de root con otros nombres (enlaces duros): no se toca, revísalo',
+    '\nPut one back with:  arx restore <id>   ·   free its space:  arx restore <id> --forget':
+        '\nDevuelve uno con:  arx restore <id>   ·   libera su sitio:  arx restore <id> --forget',
+    'remove that entry and its copy from the vault (frees space; it can no longer be put back)':
+        'quitar esa entrada y su copia del vault (libera sitio; ya no se podrá devolver)',
+    'link to {v}':
+        'enlace a {v}',
+    '  {v}\n      from {v2}  ·  {v3} UTC  ·  {what}':
+        '  {v}\n      de {v2}  ·  {v3} UTC  ·  {what}',
+    'sha256 {v}…':
+        'sha256 {v}…',
+    'no full hash (too large)':
+        'sin hash completo (demasiado grande)',
+    '      did not fit in the vault: left where it is with no permissions and owned by root (restore gives them back)':
+        '      no cabía en el vault: se quedó en su sitio sin permisos y de root (restore se los devuelve)',
+    "{n} file(s) it left did not fit in the vault and were neutralized (no permissions and owned by root; renamed or with that name removed where needed; their hash is kept and arx restore gives them back): {paths}":
+        '{n} fichero(s) que dejó no cabían en el vault y se neutralizaron (sin permisos y de root; apartados o sin ese nombre donde hacía falta; su hash queda guardado y arx restore se los devuelve): {paths}',
+    "{n} file(s) it left could NOT be removed nor neutralized (they changed, or are root's with other names): {paths}":
+        '{n} fichero(s) que dejó NO se pudieron quitar ni neutralizar (cambiaron, o son de root con otros nombres): {paths}',
+    '{path} moved to quarantine (arx restore {q} puts it back)':
+        '{path} en cuarentena (arx restore {q} lo devuelve)',
+    '{q} forgotten: it is no longer in the vault':
+        '{q} olvidado: ya no está en el vault',
+    'copy kept in quarantine: {q}; the file could not be removed from {path}':
+        'copia guardada en cuarentena: {q}; el fichero no se pudo quitar de {path}',
+    'the copy limit of this containment was reached':
+        'se llegó al cupo de copias de esta contención',
+    '{dest} is no longer the file Arx neutralized: nothing to give back':
+        '{dest} ya no es el fichero que Arx neutralizó: no hay nada que devolver',
+    'rotated out of the vault to make room for something that had to be removed':
+        'sacado del vault para hacer sitio a algo que había que retirar',
+    '{n} evidence-only copies rotated out of the vault':
+        '{n} copias de solo evidencia sacadas del vault',
+    'a copy was kept, but the file could not be removed from its place (it changed, or the path is not safe)':
+        'se guardó una copia, pero el fichero no se pudo quitar de su sitio (cambió, o la ruta no es segura)',
+    ' (no confinement possible: the processes seen were suspended one by one, by pid and birth)':
+        ' (sin confinamiento posible: los procesos vistos se suspendieron uno a uno, por pid y nacimiento)',
+    'the vault uses {used} of its {quota} MiB':
+        'el vault usa {used} de sus {quota} MiB',
+    'see what is in it:  sudo arx restore  ·  free evidence you no longer need:  sudo arx restore --forget <id>  ·  or raise it:  sudo arx config set vault.quota_mb <MB>':
+        'mira qué hay:  sudo arx restore  ·  libera evidencia que ya no necesites:  sudo arx restore --forget <id>  ·  o súbela:  sudo arx config set vault.quota_mb <MB>',
+    'paths opened with openat2':
+        'rutas abiertas con openat2',
+    'paths opened by walking them (no openat2: {why})':
+        'rutas abiertas recorriéndolas (sin openat2: {why})',
+    'larger than the per-file limit of the vault ({n} MiB)':
+        'mayor que el tope por fichero del vault ({n} MiB)',
+    'the vault is at its quota ({n} MiB)':
+        'el vault está en su cuota ({n} MiB)',
+    'only its hash and metadata were kept ({why}); the file was not moved':
+        'solo se guardaron su hash y sus metadatos ({why}); el fichero no se movió',
+    '{dest}: only its hash was kept ({why}); the file was never moved, so nothing goes back':
+        '{dest}: solo se guardó su hash ({why}); el fichero nunca se movió, así que no hay nada que devolver',
+    ' · frozen in its cgroup: a kill -CONT does not resume it':
+        ' · congelado en su cgroup: un kill -CONT no lo reanuda',
+    '{base} is a shared program (a shell, an interpreter, a system service): nothing is contained by its name, only a concrete process':
+        '{base} es un programa compartido (una shell, un intérprete, un servicio del sistema): no se contiene nada por su nombre, solo un proceso concreto',
+    '{exe} lives in a system directory: its processes are not all suspended at once (other services may use it); review it':
+        '{exe} está en un directorio del sistema: no se suspenden todos sus procesos a la vez (pueden usarlo otros servicios); revísalo',
+    '{base} is a shared or system program: nothing is ended by its name, only the concrete processes Arx held':
+        '{base} es un programa compartido o del sistema: no se termina nada por su nombre, solo los procesos concretos que Arx retuvo',
+    'could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)':
+        'no se pudieron encender las SYN cookies ({e}): hazlo con  sysctl -w net.ipv4.tcp_syncookies=1  (y net.ipv4.tcp_syncookies = 1 en /etc/sysctl.d/ para que dure)',
+    'files left by {user}':
+        'ficheros que dejó {user}',
+    '      only its hash and metadata: too large or the vault was full; the file was not moved':
+        '      solo su hash y sus metadatos: demasiado grande o el vault estaba lleno; el fichero no se movió',
+    "space Arx's vault may use for evidence, in MB (the backups of watched files do not count)":
+        'espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan)',
+    'largest file (by the space it really takes) Arx copies to the vault, in MB; above it, only its hash, and what had to be removed is neutralized in place':
+        'fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, solo su hash, y lo que había que retirar se neutraliza en su sitio',
 }

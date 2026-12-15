@@ -908,6 +908,7 @@ legítimo, ejecuta después `arx accept` para que no se vuelva a avisar.
 ```bash
 sudo arx restore               # ficheros en cuarentena, origen, fecha y hash
 sudo arx restore <id>          # devolver uno a su sitio (pide tu cuenta)
+sudo arx restore <id> --forget # quitarlo del vault para liberar sitio (ya no se podrá devolver)
 ```
 
 Los ficheros en cuarentena se guardan como evidencia (0600, solo root) en `/var/lib/arx/vault/`.
@@ -915,6 +916,37 @@ Los ficheros en cuarentena se guardan como evidencia (0600, solo root) en `/var/
 Algunas entradas son **solo copias de evidencia**: un programa que corría desde memoria, uno que corrió
 dentro de un contenedor, un minero. Arx lo copió sin quitar nada, así que no hay nada que devolver y
 `restore` se niega. En un contenedor, la ruta es la de dentro del contenedor, no la de tu host.
+
+La evidencia nunca llena el disco. Cuenta lo que un fichero ocupa de verdad (uno de 65 MB que es un gran hueco ocupa
+unos KB y se mueve como siempre), y aun así se calcula su SHA-256 entero para los informes y las vacunas. La
+persistencia pequeña (un cron, una unidad, un sudoers de hasta 1 MB) se copia siempre, **aunque pase de la cuota**, para
+que nada que ejecutaría root se quede en su sitio. Está acotado: en cada contención, la crontab de la cuenta y como
+mucho 500 tareas de `at`, más lo plantado o cambiado entre los ficheros que Arx vigila (cron, unidades, `sudoers.d`,
+`profile.d`). Mientras la cuota siga superada, las copias de solo evidencia que vengan después (un minero, un programa
+que corre desde memoria) guardan solo su hash. Lo demás le deja libre a la persistencia una octava parte de la cuota, y
+el barrido tras una intrusión copia hasta la mitad de la cuota. Un fichero que ocupa más de 64 MB, o uno que ya no cabe,
+guarda **solo su hash y sus metadatos**. Si había que retirarlo:
+
+- un dropper o una webshell se **neutraliza en su sitio**: sin ningún permiso y de root, su cuenta ya no lo puede
+  ejecutar ni leer (root sí); un enlace duro de la misma cuenta recibe lo mismo y ese nombre se quita;
+- lo que lee root (un cron, una unidad, un script de profile, un sudoers) además se **aparta en su mismo directorio**
+  con un nombre oculto acabado en `~` que cron, systemd, sudo y la shell ignoran, y Arx comprueba que surtió efecto (una
+  unidad tiene que quedar en `LoadState=not-found` tras recargar; si no, un aviso crítico lo dice).
+
+`arx restore <id>` le devuelve su nombre, sus permisos, su dueño y sus capacidades de fichero; borrarlo lo decides tú
+cuando lo hayas mirado. Para hacer sitio a lo que hay que retirar, Arx rota antes las copias de solo evidencia más
+antiguas (su hash se queda), nunca las del incidente que está conteniendo y siempre dejando las dos más recientes de cada
+incidente, con un aviso alto. La copia conserva los huecos de un fichero disperso, y un mismo contenido se guarda una
+vez. Los dos topes son claves de `arx config` (`vault.max_file_mb`, `vault.quota_mb`); `arx doctor` avisa desde el 80 %
+de la cuota, con la base sellada o sin ella. Las copias de los ficheros que Arx vigila no cuentan para la cuota, pero un
+fichero vigilado por encima del tope por fichero no se respalda.
+
+Un **enlace** plantado como persistencia (una unidad habilitada en `*.wants/`, un `systemctl link`) se pone en
+cuarentena él mismo: su destino nunca se abre, y `restore` devuelve el enlace. Arx lee estos ficheros como root sin
+abrir nunca algo que no sea un fichero normal (una tubería, un dispositivo o un fichero de `/proc` o `/sys`) y sin
+seguir un enlace que otro haya puesto en el camino; donde el núcleo tiene `openat2` (Linux 5.6+), las rutas que va a
+mover, borrar o restaurar las resuelve en una sola llamada que rechaza cualquier enlace (`arx doctor` dice de qué modo
+las abre).
 
 ### 7.8 `arx explain`: toda la historia de un incidente
 
@@ -1194,6 +1226,8 @@ Las claves:
 | `recovery.enabled` | true / false | true | versiones cada hora de las carpetas de datos, para recuperar lo que cifre un ransomware |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutos que espera un cambio sensible pedido desde fuera, para que puedas cancelarlo |
 | `remote.local_nets` | CIDR, CIDR… | — | redes que cuentan como dentro de la red del servidor para arx remote (además de las suyas) |
+| `vault.max_file_mb` | 1–1024 | 64 | fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, solo su hash, y lo que había que retirar se neutraliza en su sitio |
+| `vault.quota_mb` | 64–1048576 | 2048 | espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan) |
 
 ### 7.12 `arx account`: quién gobierna Arx en este servidor
 
@@ -1817,14 +1851,19 @@ Zapier…) pueden recibirlo directamente o con una pequeña transformación.
 | Nivel | Qué pasa | Quién decide |
 |---|---|---|
 | **0** | Registrar la evidencia y avisar | Automático, siempre |
-| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso o congelar un contenedor; confinar un programa de procedencia no probada; poner en cuarentena una webshell nueva; limitar la salida de un servicio; frenar el origen de una inundación | Automático con `--enforce` lo que solo es nuevo; lo inequívoco, desde el primer minuto. Cada bloqueo se deshace solo a los 60 minutos (el freno de una inundación a los 30), salvo el canal de una reverse shell y, tras una intrusión confirmada, su servidor de control y su origen: esos no tienen plazo y te esperan (`arx blocks`); el confinamiento te espera, y también un programa suspendido con señales claras de daño (desde memoria, un minero, `ptrace`, una reverse shell, un dropper señalado de un sitio temporal u oculto): a los 60 minutos sigue suspendido y `arx authorize` ofrece terminarlo. `arx undo` deshace cualquiera ya |
+| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso o congelar un contenedor; confinar un programa de procedencia no probada; poner en cuarentena una webshell nueva; limitar la salida de un servicio; frenar el origen de una inundación | Automático con `--enforce` lo que solo es nuevo; lo inequívoco, desde el primer minuto. Cada bloqueo se deshace solo a los 60 minutos (el freno de una inundación a los 30), salvo el canal de una reverse shell y, tras una intrusión confirmada, su servidor de control y su origen: esos no tienen plazo y te esperan (`arx blocks`); el confinamiento te espera, y también un programa suspendido con señales claras de daño (desde memoria, un minero, `ptrace`, una reverse shell, un dropper señalado de un sitio temporal u oculto): queda retenido en un cgroup propio congelado, así que un `kill -CONT` de su cuenta no lo reanuda; a los 60 minutos sigue retenido y `arx authorize` ofrece terminar esos procesos. `arx undo` deshace cualquiera ya |
 | **2** | Restaurar ficheros críticos, poner en cuarentena lo plantado, bloquear una cuenta y cerrar sus sesiones, terminar un proceso que ha vuelto, quitar un bit SUID | Tú, con tu cuenta (o su código de un solo uso desde Telegram, un botón del webhook o la consola). El operador IA en el nivel 3, dentro de sus límites (sección 7.9) |
 
 El software nuevo se juzga por pruebas, no por su ruta. Un programa de un paquete de un repositorio
 firmado, intacto, arrancado por su propio servicio, solo se avisa. Uno que no puede probarlo se
 **confina**: sigue funcionando, sin red de salida, hasta que decidas. Solo las señales de daño lo
 **suspenden**: una ruta temporal u oculta, un positivo del análisis estático, que lo lance un servidor
-web, o que venga de un acceso desconocido.
+web, o que venga de un acceso desconocido. Arx actúa sobre los procesos que vio, nunca sobre sí mismo, y nunca sobre
+todos los procesos de un programa compartido (una shell, un intérprete, `sshd` en un directorio del sistema) por su
+nombre: una copia de `bash` o de `node` dejada en `/tmp` es un programa más. Los procesos de un programa de un
+directorio del sistema se quedan sin red en vez de suspenderse todos a la vez; donde eso no se puede, solo se suspende
+uno que no instaló ningún paquete y con señales fuertes de daño (los procesos vistos, por pid y nacimiento); si no, te
+llega un aviso y `arx authorize` termina los procesos que lista.
 
 Un paquete **recién actualizado** se retiene sin red de salida un momento mientras Arx comprueba la
 actualización (medio). Si pasa las comprobaciones, recupera la red solo (`trust_confirmed`). Si no, la
@@ -1904,9 +1943,16 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
   freno de seguridad con acciones baratas.
 - Una cuenta no se puede bloquear si eso dejara el servidor sin nadie que pueda administrarlo.
 - Un origen de red que vuelve tras caducar su bloqueo se bloquea otra vez y más tiempo (hasta 7 días); cualquier otra
-  amenaza que vuelve se escala a ti, no se vuelve a bloquear en bucle, y una con señales claras de daño se suspende
-  otra vez y queda retenida. Un proceso retenido que alguien reanuda (`kill -CONT`) se suspende de nuevo; una cuenta que
-  Arx bloqueó y alguien abre por fuera de `arx unlock` se bloquea otra vez.
+  amenaza que vuelve se escala a ti, no se vuelve a bloquear en bucle, y una con señales claras de daño se suspende otra
+  vez y queda retenida. Un proceso retenido está en un cgroup congelado propio: `kill -CONT` no lo reanuda, ni matar a
+  uno de sus hermanos, ni terminar su hilo principal. Esas celdas viven en `arxhold.service` (bajo `arxconfine.slice`),
+  una unidad transitoria que arranca systemd con un `sleep infinity` que la mantiene. Si ese `sleep` muere, aunque sea
+  con `kill -9` o a manos del OOM killer, la unidad sigue activa y no se pierde nada de lo retenido; **parar
+  `arxhold.service` o `arxconfine.slice` termina todo lo retenido**. `arx undo` lo descongela y lo devuelve a su propio
+  cgroup (su servicio, su sesión); si ese servicio o esa sesión ya no existe, lo termina, como habría hecho parar el
+  servicio. Lo retenido no caduca, y desinstalar Arx lo suelta. Donde no hay congelador de cgroup (en un contenedor, sin
+  systemd o con un núcleo anterior al 5.2), un proceso retenido que alguien reanuda se suspende de nuevo en el barrido
+  siguiente. Una cuenta que Arx bloqueó y alguien abre por fuera de `arx unlock` se bloquea otra vez.
 - Perder el contacto con nuestros servidores nunca desarma Arx: la licencia falla abierta, como mucho
   a Core.
 
@@ -1939,7 +1985,7 @@ CPU o el disco al 100 %. Arx está hecho para seguir en pie y decirlo:
   cualquier dirección con una sesión SSH autenticada y lo que pongas en `flood.allow`.
 - **Las inundaciones SYN** desde orígenes falsificados no se pueden frenar una a una: las SYN cookies del núcleo las
   absorben y Arx te lo dice. Si las SYN cookies están apagadas y la inundación deja fuera a los clientes legítimos,
-  Arx las enciende.
+  Arx las enciende (si no puede, te da la orden `sysctl`).
 - **La tabla de seguimiento de conexiones llena** (el núcleo empieza a tirar conexiones nuevas) es un aviso alto con
   la orden que la amplía.
 - **Las inundaciones HTTP**, desde los registros de nginx o Apache: una dirección de más de 20 peticiones por segundo

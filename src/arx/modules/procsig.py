@@ -55,7 +55,19 @@ def exe_of(pid: int) -> str | None:
     try:
         return os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
+        pass
+    # 0.1.2 (contención-acciones): un proceso cuyo hilo principal terminó (pthread_exit) ya no tiene /proc/<pid>/exe
+    # legible, pero sus hilos vivos sí: su programa es el de ellos
+    try:
+        tids = sorted(int(t) for t in os.listdir(f"/proc/{pid}/task") if t.isdigit() and int(t) != pid)
+    except (OSError, ValueError):
         return None
+    for tid in tids[:64]:
+        try:
+            return os.readlink(f"/proc/{pid}/task/{tid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+    return None
 
 
 def uid_of(pid: int) -> int | None:

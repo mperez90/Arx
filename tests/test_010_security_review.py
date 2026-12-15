@@ -63,6 +63,7 @@ class Extension(unittest.TestCase):
     def test_the_new_containments_are_per_process(self):
         with mock.patch.object(response, "register_block", lambda f, r, **k: self.reverts.append(r)), \
                 mock.patch.object(response, "quarantine_file", lambda *a, **k: None), \
+                mock.patch.object(response.procsig, "birth_of", lambda pid: 7), \
                 mock.patch.object(response, "_proc_state", lambda pid: "S"):
             self.reverts = []
             response._contain_fileless({"exe": "/usr/bin/python3.12", "pids": [101]}, {"kind": "cryptominer"})

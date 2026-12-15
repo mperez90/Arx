@@ -367,6 +367,7 @@ def check_baseline(c: dict) -> dict:
     if watched and backed < watched // 2:
         parts.append(tr("only {n} have a known-good copy in the vault", n=backed))
         status, fix = WARN, tr("sudo arx learn --seal  (it backs the files up again)")
+
     pending = meta.get("integrity_pending") or []
     waiting = [f for f in response.load_findings().values() if f.get("set")]
     if pending:
@@ -694,6 +695,21 @@ def check_host(c: dict) -> dict:
         statuses.append(WARN)
         fixes.append(tr("boot with systemd.unified_cgroup_hierarchy=1"))
     parts.append(tr("kernel {k}", k=platform.release()))
+    # 0.1.2 (contención-acciones): un vault lleno ya no copia evidencia (lo que hay que retirar se neutraliza o se
+    # aparta en su sitio). Aquí y no con la base: también sin la base sellada (tercera ronda, O-11)
+    from arx.modules import response
+    if (config.state_dir() / "vault" / "manifest.json").exists():
+        quota, _cap = response._vault_limits()
+        used = response.vault_usage(fresh=True)
+        if used >= quota * 0.8:
+            parts.append(tr("the vault uses {used} of its {quota} MiB", used=used >> 20, quota=quota >> 20))
+            statuses.append(WARN)
+            fixes.append(tr("see what is in it:  sudo arx restore  ·  free evidence you no longer need:  sudo arx "
+                            "restore --forget <id>  ·  or raise it:  sudo arx config set vault.quota_mb <MB>"))
+    from arx.modules import safepath   # 0.1.2 (contención-acciones): cómo abre Arx lo que puede tocar otro
+    o2 = safepath.openat2_status()
+    parts.append(tr("paths opened with openat2") if o2["mode"] == "openat2"
+                 else tr("paths opened by walking them (no openat2: {why})", why=o2["reason"] or "?"))
     status = _worst(*statuses)
     return _check("host", status, " · ".join(parts), fixes[0] if fixes else "")
 
