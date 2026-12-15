@@ -281,6 +281,12 @@ def build(state: str = "running", why: str | None = None, entries: list[str] | N
                 beat["ports"] = decl   # rc10 (4b): el testigo llama desde fuera y compara
         except Exception:  # noqa: BLE001 — declarar puertos nunca tumba el latido
             pass
+    try:   # revisión de L1 (punto 5a): «escudo N/N verificado» y lo que falta
+        from arx.modules import kcover
+        if (shield := kcover.shield_summary()) is not None:
+            beat["shield"] = shield
+    except Exception:  # noqa: BLE001 - el latido nunca se cae por esto
+        pass
     beat.update(extra or {})
     return beat
 

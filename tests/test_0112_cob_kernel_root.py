@@ -57,6 +57,59 @@ def _ready() -> bool:
         and bool(shutil.which("setcap"))
 
 
+# Un contenedor sin privilegios a mano (lo que hace `unshare --user --map-users=0:100000:65536 --setuid 0`, que solo
+# existe desde util-linux 2.38; RHEL 9 trae 2.37): el hijo crea su espacio de nombres de usuario, el padre (root en el
+# inicial) escribe sus mapas 0 → 100000, y el hijo pasa a ser su root (kuid 100000) y ejecuta el código de argv[1]
+USERNS_HELPER = """
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+r, w = os.pipe()
+r2, w2 = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    os.close(w2)
+    if libc.unshare(0x10000000) != 0:
+        os._exit(90)
+    os.write(w, b"x")
+    os.read(r2, 1)
+    os.setgid(0)
+    os.setuid(0)
+    os.execvp("python3", ["python3", "-c", sys.argv[1]])
+os.close(w)
+os.close(r2)
+os.read(r, 1)
+for name, value in (("uid_map", "0 100000 65536"), ("setgroups", "allow"), ("gid_map", "0 100000 65536")):
+    with open("/proc/%d/%s" % (pid, name), "w") as f:
+        f.write(value)
+os.write(w2, b"x")
+_, st = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(st))
+"""
+
+
+def run_maybe_stopped(argv: list[str], timeout: float = 20.0) -> tuple[str, bool]:
+    """(salida, ¿lo paró el núcleo?). Sin el gancho task_fix_setgroups (RHEL 9, Ubuntu 22.04) kguard no niega setgroups:
+    lo para con SIGSTOP al volver de la llamada (fentry de commit_creds). Un proceso parado no termina: se mira su estado
+    y se mata."""
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    deadline = time.monotonic() + timeout
+    stopped = False
+    while time.monotonic() < deadline and p.poll() is None:
+        try:
+            with open(f"/proc/{p.pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "T":
+                    stopped = True
+                    break
+        except OSError:
+            pass
+        time.sleep(0.05)
+    if p.poll() is None:
+        p.kill()
+    out, _ = p.communicate(timeout=10)
+    return out, stopped
+
+
 def sh(cmd: str) -> tuple[int, str]:
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
     return r.returncode, (r.stdout + r.stderr)
@@ -217,9 +270,7 @@ class KernelCover(unittest.TestCase):
         inner = ("import os\n"
                  "for name, fn in (('setgroups', lambda: os.setgroups([])), ('setgid', lambda: os.setgid(33))):\n"
                  "    try:\n        fn(); print(name, 'ok')\n    except OSError as e:\n        print(name, 'EPERM')\n")
-        r = subprocess.run(["unshare", "--user", "--map-users=0:100000:65536", "--map-groups=0:100000:65536",
-                            "--setgroups=allow", "--setuid", "0", "--setgid", "0", "--", "python3", "-c", inner],
-                           capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-c", USERNS_HELPER, inner], capture_output=True, text=True, timeout=60)
         self.assertIn("setgroups ok", r.stdout, r.stdout + r.stderr)
         self.assertIn("setgid ok", r.stdout, r.stdout + r.stderr)
         self.assertEqual([e for e in self.events() if e["hook"] in ("setgid", "setgroups")], [])
@@ -236,13 +287,16 @@ class KernelCover(unittest.TestCase):
                  f"for name, fn in (('gid33', lambda: os.setgid(33)), ('none', lambda: os.setgroups([])), "
                  f"('disk', lambda: os.setgroups([{disk}]))):\n"
                  "    try:\n        fn(); print(name, 'ok')\n    except OSError as e:\n        print(name, 'EPERM')\n")
-        r = subprocess.run(["python3", "-c", child], capture_output=True, text=True, timeout=60)
-        out = r.stdout + r.stderr
+        out, stopped = run_maybe_stopped(["python3", "-u", "-c", child])
         self.assertIn("gid33 ok", out)
         self.assertIn("none ok", out)
-        self.assertIn("disk EPERM", out)
         ev = [e for e in self.events() if e["hook"] in ("setgid", "setgroups")]
-        self.assertEqual([(e["hook"], e["denied"]) for e in ev], [("setgroups", True)], ev)
+        if "setgroups" in getattr(self.kc, "fentry", ()):   # sin task_fix_setgroups: parado antes de usar el grupo
+            self.assertTrue(stopped and "disk" not in out, out)
+            self.assertEqual([(e["hook"], e.get("kstopped")) for e in ev], [("setgroups", True)], ev)
+        else:
+            self.assertIn("disk EPERM", out)
+            self.assertEqual([(e["hook"], e["denied"]) for e in ev], [("setgroups", True)], ev)
 
     def test_memory_of_a_victim_through_another_thread(self):
         """S19: la víctima por el nombre del proceso: el /proc/<pid>/task/<tid>/mem de un hilo con otro nombre (los
@@ -290,11 +344,12 @@ class KernelCover(unittest.TestCase):
     def test_more_than_32_groups_hide_nothing(self):
         """Verificación final (N1): el núcleo ordena la lista de grupos; con 32 gid bajos delante, shadow (42) quedaba
         sin leer. Con más de 32 grupos, setgroups es candidato: se niega a quien no administra."""
-        import grp
         import pwd
         uid = pwd.getpwnam(USER).pw_uid
-        shadow = grp.getgrnam("shadow").gr_gid
+        # el grupo sensible más alto de ESTE host (shadow, 42, en Debian; en la familia RHEL no existe shadow:
+        # /etc/shadow es root:root 0000, y queda wheel o disk). Con 32 gid no sensibles delante son 33: más de 32
         sens = set(self.kguard.sensitive_gids())
+        shadow = max(g for g in sens if g != 0)
         low = [g for g in range(1, 4000) if g not in sens][:32]
         child = ("import ctypes, os, sys\n"
                  "libc = ctypes.CDLL(None, use_errno=True)\n"
@@ -308,10 +363,14 @@ class KernelCover(unittest.TestCase):
                  f"groups = {low + [shadow]}\n"
                  "try:\n    os.setgroups(groups); print('OK')\nexcept OSError:\n    print('EPERM')\n")
         self.as_admin(False)
-        r = subprocess.run(["python3", "-c", child], capture_output=True, text=True, timeout=60)
-        self.assertIn("EPERM", r.stdout + r.stderr)
+        out, stopped = run_maybe_stopped(["python3", "-u", "-c", child])
         ev = [e for e in self.events() if e["hook"] == "setgroups"]
-        self.assertTrue(ev and ev[0]["denied"], ev)
+        if "setgroups" in getattr(self.kc, "fentry", ()):   # sin task_fix_setgroups: parado antes de usar el grupo
+            self.assertTrue(stopped and "OK" not in out, out)
+            self.assertTrue(ev and ev[0].get("kstopped"), ev)
+        else:
+            self.assertIn("EPERM", out)
+            self.assertTrue(ev and ev[0]["denied"], ev)
         self.assertEqual(self.kguard.findings([{**ev[0], "action": "kcover"}])[0]["target"].get("too_many_groups"),
                          True)
 

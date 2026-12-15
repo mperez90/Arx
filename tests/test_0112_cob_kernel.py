@@ -781,6 +781,7 @@ class KernelPrograms(unittest.TestCase):
            "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8, "group_leader": 1440,
            "start_boottime": 1728, "d_name": 32, "d_parent": 24, "qstr_name": 8, "i_uid": 4,
            "mm": 2152, "exe_file": 952, "i_sb": 40, "s_dev": 16,
+           "ctime_sec": 120, "ctime_nsec": 128, "ctime_nsec_w": 4,   # 0.1.2 · lim-kernel (L1-7): clave con ctime
            "cred_user_ns": 136, "ns_level": 200, "cred_group_info": 152, "gi_ngroups": 4, "gi_gid": 8,
            "sk_peer_cred": 600,
            "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
@@ -790,7 +791,7 @@ class KernelPrograms(unittest.TestCase):
                                        "nonadmins", "sessions", "fcaps", "userns", "slices", "sgids"), 3)}
 
     def test_they_assemble_with_and_without_loginuid(self):
-        for hook in kguard.HOOKS:
+        for hook in [h for h in kguard.HOOKS if h not in kguard.SHIELD_HOOKS]:   # los de kshield: su propia prueba
             for task_btf in (True, False):
                 code = kguard.program(hook, self.OFF, self.FDS, task_btf)
                 self.assertEqual(len(code) % 8, 0, hook)
@@ -943,7 +944,8 @@ class KernelPrograms(unittest.TestCase):
         caps = {true: v2}
         keys = kguard.fcap_keys([true, "relative", os.path.realpath(__file__)],
                                 getxattr=lambda p, name: caps.get(p, dac), mountinfo="")
-        self.assertEqual({k[0] for k in keys}, {st.st_ino})               # el de la prueba no es de root: fuera
+        # 0.1.2 · lim-kernel (L1-7): la clave es kshield.exe_key (inodo, s_dev, ctime)
+        self.assertEqual({struct.unpack_from("<Q", k)[0] for k in keys}, {st.st_ino})   # el de la prueba: fuera
         self.assertEqual(kguard.fcap_keys([true], getxattr=lambda p, name: dac), set())
 
     def test_disk_tools_and_package_transactions(self):
@@ -2013,9 +2015,11 @@ class Settings(unittest.TestCase):
 
     def test_defaults_of_0_1_2(self):
         """Bloque 11: «enforce» niega solo en los ganchos de credenciales; memoria, discos y agentes, con kernel.strict."""
-        self.assertEqual(kguard.settings({})["enforce_hooks"], kguard.CREDENTIAL_HOOKS)
+        # 0.1.2 · lim-kernel: «enforce» también niega lo inequívoco de kshield (memoria anónima, set-uid inyectado,
+        # credenciales falsificadas, kcore/BPF/swap según la clase)
+        self.assertEqual(kguard.settings({})["enforce_hooks"], kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS)
         self.assertEqual(set(kguard.settings({"kernel": {"strict": True}})["enforce_hooks"]),
-                         set(kguard.CREDENTIAL_HOOKS + kguard.STRICT_HOOKS))
+                         set(kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS + kguard.STRICT_HOOKS))
         self.assertEqual(kguard.settings({"kernel": {"guard": "observe", "strict": True}})["enforce_hooks"], ())
         from arx.modules import config_cli
         self.assertIs(config_cli._schema()["kernel.strict"]["default"], False)

@@ -358,6 +358,38 @@ def _path_fd(dirfd: int, rel: str, beneath: bool):
         return None
 
 
+_shm_mnt: list = []
+
+
+def _mnt_id(fd: int) -> int | None:
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("mnt_id:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _is_memfd(fd: int) -> bool:
+    """¿Está en el montaje interno de shmem (el de los memfd)? Por su mnt_id, comparado con el de un memfd propio: no se
+    puede falsificar con un nombre (un FUSE en otro espacio de montaje puede llamarse «/memfd:…»)."""
+    if not hasattr(os, "memfd_create"):
+        return False
+    if not _shm_mnt:
+        try:
+            probe = os.memfd_create("arx-shm-probe")
+        except OSError:
+            return False
+        try:
+            _shm_mnt.append(_mnt_id(probe))
+        finally:
+            os.close(probe)
+    mid = _mnt_id(fd)
+    return mid is not None and mid == _shm_mnt[0]
+
+
 def _fuse_risky(path: str) -> bool:
     """L4-7: ¿pasa por un FUSE de un usuario (o por uno que ya dejó colgado a Arx)? Sin tocar la ruta."""
     from arx.modules import fusefence
@@ -597,7 +629,11 @@ def _reopen_checked(pfd: int, expect: tuple[int, int] | None = None,
     ruta), solo si es un fichero regular de un sistema de ficheros de verdad y, si se da, el inodo esperado. Cierra
     `pfd`."""
     try:
-        if _fd_fuse_risky(pfd, pid):   # L4-7: antes del fstat, que en un FUSE ya es una petición a su demonio
+        # L4-7: antes del fstat, que en un FUSE ya es una petición a su demonio. Un memfd (lim-kernel: la única copia del
+        # programa que el núcleo negó) vive en el montaje interno de shmem, que no sale en ninguna tabla de montajes y
+        # fusefence lo daría por sospechoso; su ruta es «/memfd:…», que ningún FUSE de un usuario puede tener (un punto de
+        # montaje en / es de root)
+        if not _is_memfd(pfd) and _fd_fuse_risky(pfd, pid):
             return None
         pst = os.fstat(pfd)
         if not stat.S_ISREG(pst.st_mode) or virtual_fd(pfd) \
@@ -625,8 +661,10 @@ def open_source(source: str) -> tuple[int, os.stat_result] | None:
     `/dev/fd/N`): el inodo exacto que ejecuta un proceso o que ya tiene abierto Arx, aunque su ruta ya no exista o sea
     otra cosa. Se sigue el enlace mágico, pero con O_PATH: si detrás no hay un fichero regular, no se abre."""
     import re
+    # 0.1.2 · lim-kernel: también /proc/<pid>/fd/N (el memfd que un proceso intentó ejecutar y el núcleo negó: la
+    # única copia del programa está en ese descriptor)
     if not isinstance(source, str) or not (re.fullmatch(r"/proc/\d+/exe", source)
-                                           or re.fullmatch(r"(?:/proc/self/fd|/dev/fd)/\d+", source)):
+                                           or re.fullmatch(r"(?:/proc/self/fd|/dev/fd|/proc/\d+/fd)/\d+", source)):
         return None
     if not O_PATH:   # fuera de Linux: /dev/fd/N de un descriptor propio, o nada
         if not source.startswith(_MAGIC):

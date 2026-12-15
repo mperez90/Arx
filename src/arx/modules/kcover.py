@@ -131,7 +131,13 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     learned = [str(it).partition("|")[0] for it in sets.get("file_caps") or () if re.search(r"cap_set[ug]id", str(it))]
     privwatch.set_known(suid=list(sets.get("suid_binaries") or ()) + list(sets.get("sgid_binaries") or ()),
                         fcaps=sorted(set(learned) | set(_quiet(packaged_fcaps, []))))
+    # revisión de L1 (#4, #9): las excepciones de kshield aprendidas o aceptadas (arx accept), al gate
+    from arx.modules import kshield
+    _state["exempt"] = kshield.learned_exemptions(sets.get("kernel_exempt") or ())
+    _state["suid_pairs"] = sorted(str(x) for x in (sets.get("suid_pairs") or ()))[:256]
     _quiet(lambda: _send_state(now), None)   # después de lo aprendido: el gate pone las fcaps en el núcleo (bloque 7)
+    out += _quiet(lambda: shield_health(now), [])   # revisión de L1 (#7, punto 5a)
+    out += _quiet(lambda: valuable_snapshots(cfg, now), [])   # revisión de L1 (punto 5c)
     out += _quiet(login_records, [])
     out += _quiet(lambda: audit_events(admins), [])
     out += _quiet(privwatch.take, [])
@@ -202,12 +208,129 @@ def _admins(now: float, proc: str = "/proc") -> set[int] | None:
     return uids
 
 
+SHIELD_EVERY_S = 300
+
+
+def shield_health(now: float) -> list[dict]:
+    """Revisión de L1 (#7, punto 5a): cada 5 min, el estado del escudo del núcleo según el gate: lo que este núcleo
+    tiene y no cargó, credforge sin armar, el linaje caído, enlaces que ya no son los suyos o un canario que no negó →
+    un hallazgo medio «escudo degradado» (una vez por cambio). El resumen va en el latido del testigo."""
+    if not _due("shield_at", SHIELD_EVERY_S, now):
+        return []
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}, timeout=2.0) or {}
+    if not st or st.get("kcover") is None:
+        _state["shield"] = None
+        return []
+    missing = dict(st.get("kcover_missing") or {})
+    if st.get("lineage") is None and st.get("lineage_why"):
+        missing["lineage"] = str(st.get("lineage_why"))
+    elif st.get("lineage") is not None:
+        # revisión de L1 (#7, #22): un linaje cargado a medias (un tracepoint que no enganchó, sin la raíz del host,
+        # dentro de un contenedor con su espacio de pids) también se dice
+        for part, why in sorted((st.get("lineage_partial") or {}).items()):
+            missing[f"lineage.{part}"] = str(why)
+    full = {k: int(v) for k, v in (st.get("lineage_counters") or {}).items() if isinstance(v, int) and v > 0}
+    # revisión de L1 (punto 5d): un runc dentro de un contenedor que no es el de su imagen no se exime: se dice
+    for r in st.get("inner_runtimes") or []:
+        if isinstance(r, dict) and not r.get("verified"):
+            missing[f"inner_runtime:{r.get('path')}"] = tr("Docker inside a container runs a runc that is not the one "
+                                                          "its image shipped ({why}): it may not start containers "
+                                                          "from memory", why=r.get("why") or "?")
+    ver = st.get("shield_verified") or {}
+    bad = list(ver.get("bad") or [])
+    canary = ver.get("canary")
+    _state["shield"] = {"loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total"),
+                        "missing": sorted(missing), "canary": canary, **({"full": full} if full else {})}
+    sig = (tuple(sorted(missing)), tuple(bad), canary is False, tuple(sorted(full)))
+    if not missing and not bad and canary is not False and not full:
+        _state["shield_sig"] = sig
+        return []
+    if sig == _state.get("shield_sig"):
+        return []
+    _state["shield_sig"] = sig
+    parts = [tr("missing: {h} → {why}", h=h, why=str(w)[:120]) for h, w in sorted(missing.items())]
+    parts += [tr("link no longer its own: {h}", h=h) for h in bad]
+    if canary is False:
+        parts.append(tr("the credential canary was not refused"))
+    if full:
+        parts.append(tr("kernel marks that did not fit (map full): holds {h}, containers {c}",
+                        h=full.get("holds_full", 0), c=full.get("ctrs_full", 0)))
+    return [{"kind": "kernel_shield_degraded", "sev": "med",
+             "detail": tr("the kernel shield is incomplete: {parts}", parts="; ".join(parts)),
+             "why": tr("what did not load or no longer answers leaves that limit open again on this server"),
+             "target": {"missing": missing, "bad": bad, "canary": canary, "full": full},
+             "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad)}|{canary is False}"}]
+
+
+SNAP_EVERY_S = 3600
+SNAP_ON_BRAKE_GAP_S = 600
+
+
+def valuable_snapshot(tree, now: float | None = None, cfg: dict | None = None):
+    """Revisión de L1 (punto 5c): al frenar, una instantánea del árbol (si kernel.valuable.snapshots y su sistema de
+    ficheros lo permite), una cada 10 min como mucho. El nombre, o None."""
+    from arx import config as _config
+    from arx.modules import kshield
+    now = time.monotonic() if now is None else now
+    v = kshield.valuable_settings(cfg if cfg is not None else _config.load_config())
+    if not v["snapshots"] or tree not in v["trees"]:
+        return None
+    last = _state.setdefault("snap_brake", {})
+    if now - last.get(tree, -1e9) < SNAP_ON_BRAKE_GAP_S:
+        return None
+    last[tree] = now
+    r = kshield.snapshot_tree(tree)
+    return r.get("name") if r.get("ok") else None
+
+
+def valuable_snapshots(cfg: dict | None, now: float) -> list[dict]:
+    """Cada hora, una instantánea de cada árbol valioso que lo permite (así queda el estado de antes de un ataque); los
+    que no pueden (ext4, XFS) se dicen una vez."""
+    from arx.modules import kshield
+    v = kshield.valuable_settings(cfg)
+    out, told = [], _state.setdefault("snap_told", set())
+    for tree in v.get("refused") or []:   # verificación de 5e578fe: un directorio del sistema no es un árbol valioso
+        if ("refused", tree) not in told:
+            told.add(("refused", tree))
+            out.append({"sev": "low", "kind": "valuable_refused", "set": "valuable_refused", "item": tree,
+                        "detail": tr("{tree} is not taken as a valuable tree: it is a system directory", tree=tree),
+                        "why": tr("packages, logs and caches are deleted and renamed by their owners all the time; "
+                                  "name the data folders instead"),
+                        "fp_key": f"valuable_refused|{tree}"})
+    if not v["snapshots"] or not v["trees"] or not _due("snap_at", SNAP_EVERY_S, now):
+        return out
+    for tree in v["trees"]:
+        r = kshield.snapshot_tree(tree)
+        if not r.get("ok") and tree not in told:
+            told.add(tree)
+            out.append({"sev": "low", "kind": "valuable_no_snapshot", "set": "valuable_no_snapshot", "item": tree,
+                        "detail": tr("no snapshots of {tree}: {why}", tree=tree, why=r.get("why")),
+                        "why": tr("the brake still limits a wiper; to keep the state from before an attack, put this "
+                                  "folder on a btrfs subvolume or a ZFS dataset"),
+                        "fp_key": f"valuable_no_snapshot|{tree}"})
+    return out
+
+
+def shield_summary() -> dict | None:
+    """Para el latido del testigo: cuántos programas, cuántos enlaces verificados y qué falta."""
+    return _state.get("shield")
+
+
+def set_shield_mode(strict_services: bool) -> None:
+    """0.1.2 · lim-kernel: lo pone el guardián en cada barrido (--enforce y la base madura)."""
+    _state["shield_strict"] = bool(strict_services)
+
+
 def _send_state(now: float) -> None:
     """Al gate (por su socket, que solo atiende a arx.service): las sesiones de administración por su/sudo, lo que
     escaló sin razón, (gatefix) quién administra y quién no y (gatefix3) los discos de ZFS, cuando cambian o cada
-    minuto. Lo que pide un proceso (sudo -n -l -U, zpool) se calcula aquí: el gate no lanza ninguno."""
+    minuto. Lo que pide un proceso (sudo -n -l -U, zpool) se calcula aquí: el gate no lanza ninguno. 0.1.2 · lim-kernel:
+    y si kshield niega también a los servicios no aprendidos (BPF que lee el núcleo, el swap), las excepciones
+    aprendidas o aceptadas y los pares (set-uid, biblioteca) aceptados."""
     from arx.modules import kguard, privwatch, selfprotect
-    st = privwatch.kernel_state()
+    st = {**privwatch.kernel_state(), "strict_services": bool(_state.get("shield_strict")),
+          "exempt": dict(_state.get("exempt") or {}), "suid_pairs": list(_state.get("suid_pairs") or [])}
     admins_ = _state.get("admins")
     if admins_ is not None:   # sin calcular todavía, nada: el gate no confunde «aún no se sabe» con «nadie»
         st["admins"] = sorted(u for u in admins_ if u != 0)[:kguard.MAX_ADMINS]
@@ -216,7 +339,8 @@ def _send_state(now: float) -> None:
     # cuente entre los montados que nadie escribe en crudo
     st["zfs"] = _quiet(lambda: kguard._zfs_devices() if kguard.zfs_mounted() else [], [])
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
-           tuple(st.get("nonadmins") or ()), tuple(st["zfs"]))
+           tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
+           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]))
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
@@ -604,7 +728,7 @@ def _units_matching(pattern: str, sys_cgroup: str = "/sys/fs/cgroup", unit_dirs=
     return {n for n in names if fnmatch.fnmatchcase(n, pattern) and not n.endswith((".wants", ".requires", ".d"))}
 
 
-def _stop_units(argv: list[str], expand=_units_matching) -> tuple[str | None, list[str]]:
+def _stop_units(argv: list[str], expand=_units_matching, expanded: dict | None = None) -> tuple[str | None, list[str]]:
     """El verbo de parada y las unidades que para: un patrón (`'*.service'`) cuenta lo que alcanza (revisión 0.1.2,
     S21); `isolate rescue.target`/`emergency` y `systemctl rescue`/`emergency` paran casi todo: cuentan como una parada
     masiva."""
@@ -619,7 +743,10 @@ def _stop_units(argv: list[str], expand=_units_matching) -> tuple[str | None, li
         return None, []
     units: list[str] = []
     for u in words[1:]:
-        hit = sorted(expand(u))[:256] if _GLOB.search(u) else []
+        # 0.1.2 · lim-kernel (L1-11): lo que el patrón alcanzaba en el instante del exec (kexec, en un hilo aparte) y,
+        # si no llegó a calcularse, lo que alcanza ahora
+        now_ = (expanded or {}).get(u) if _GLOB.search(u) else None
+        hit = (sorted(now_)[:256] if now_ else sorted(expand(u))[:256]) if _GLOB.search(u) else []
         units += hit or [u]
     return verb, units
 
@@ -642,7 +769,7 @@ def _requester(r: dict) -> str:
 
 
 def _stops(r: dict, admins, now: float) -> list[dict]:
-    verb, units = _stop_units(r.get("argv") or [])
+    verb, units = _stop_units(r.get("argv") or [], expanded=r.get("expanded"))
     if not verb or not units:
         return []
     ctx = _context(r, admins)

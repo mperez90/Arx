@@ -2220,6 +2220,9 @@ def unit_text(exec_start: str) -> str:
     return f"""[Unit]
 Description=Arx gate - stops what services and containers try to run from writable places, before it runs
 After=local-fs.target
+# Before logins and scheduled jobs: the kernel shield arms before anyone can get root its way (only ordering: if the
+# gate does not start, they start anyway).
+Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service
 
 [Service]
 Type=notify
@@ -2227,7 +2230,9 @@ NotifyAccess=main
 ExecStart={exec_start} gate run
 Restart=on-failure
 RestartSec=2
-TimeoutStartSec=60
+# It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
+# hung start never holds a login for more than half a minute.
+TimeoutStartSec=30
 # Frozen or hung, systemd kills it within 10 s and the kernel lets every pending exec through (fail open).
 WatchdogSec=10s
 # SIGTERM: it answers «allow» to everything pending and lets go of its groups in a safe order, in well under a second;
@@ -2243,15 +2248,23 @@ OOMScoreAdjust=-1000
 MemoryMin=32M
 MemoryMax=256M
 TasksMax=16
-# It reads /proc and the marked places and writes its state; nothing else.
+# It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
+# that a restart or an update of the gate leaves no gap. What ProtectKernelTunables=true does, written out: with it, /sys
+# stays read-only even under ReadWritePaths (measured, systemd 252 and 257), and nothing could be pinned.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/arx
+ReadOnlyPaths=/sys /proc/sys /proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs
+ReadOnlyPaths=-/proc/irq -/proc/apm -/proc/asound -/proc/bus -/proc/mtrr -/proc/scsi
+# Each mount under /sys also on its own. No ProtectControlGroups: on systemd 257 it mounts /sys again and leaves it, debugfs
+# and tracefs writable (measured); ReadOnlyPaths=/sys already keeps /sys/fs/cgroup read-only (257 and 252, measured).
+ReadOnlyPaths=-/sys/kernel -/sys/kernel/debug -/sys/kernel/tracing -/sys/kernel/security -/sys/kernel/config
+ReadOnlyPaths=-/sys/module -/sys/power -/sys/firmware -/sys/firmware/efi/efivars -/sys/devices -/sys/fs/pstore
+ReadOnlyPaths=/sys/fs/cgroup
+InaccessiblePaths=-/proc/kallsyms -/proc/kcore
+ReadWritePaths=/var/lib/arx -/sys/fs/bpf
 ProtectHome=read-only
 NoNewPrivileges=true
-ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
-ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
 RestrictAddressFamilies=AF_UNIX
@@ -2489,6 +2502,25 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action == "kcover":   # 0.1.2 · cobertura-kernel: setuid, memoria, discos montados, agentes (kguard)
             from arx.modules import kguard
             for f in kguard.findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
+        if action == "kshield_escape":   # 0.1.2 · lim-kernel (L1-9): salió de un contenedor (lo dice su linaje)
+            from arx.modules import ctrescape
+            for f in ctrescape.lineage_findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_brake":   # 0.1.2 · lim-kernel (revisión de L1, punto 5c): árboles valiosos
+            from arx.modules import kcover, kshield
+            f = kshield.valuable_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "root_unexplained":   # 0.1.2 · lim-kernel (revisión de L1, punto 5b): root de antes de armar
+            from arx.modules import baseline, kshield
+            accepted = set((((baseline.load() or {}).get("sets") or {}).get("root_unexplained") or {}))
+            # el journal se mira aquí, en el guardián (el gate no lanza procesos): pkexec o doas que lo apuntaron
+            if str(e.get("exe") or "") not in accepted and not (isinstance(e.get("pid"), int) and
+                                                                  kshield._journal_elevation(e["pid"])):
+                f = kshield.root_unexplained_finding(e)
                 groups[(f["fp_key"],)] = f
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra

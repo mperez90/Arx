@@ -1581,6 +1581,9 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… gave root to an account and it is a set-uid program that no package installed …" (high) (since 0.1.2) | Alerted, nothing stopped: a set-uid root program outside the system folders (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) that only root can change is let through and checked against its package | Yours: `sudo arx accept <id>`. If you did not install it, someone with root planted a backdoor |
 | "… opened the memory of sshd/sudo/ssh-agent…" or "… attached to …" (critical from a service whose program is in no package or runs from a temp path; high from a packaged service or a session that does not administer; info from an administrator's session; medium from an account not yet checked) (since 0.1.2) | Critical: suspended the reader (ended it instead if it left its victim stopped, so sshd keeps serving). High (an EDR, KernelCare, CRIU): alert only. The kernel refuses it only with `kernel.strict: true` | Someone stealing passwords or keys from memory: find how they got root. A tool of yours: `sudo arx accept <id>` |
 | "… connected to the SSH agent of …" (high; critical from a service whose program is in no package or runs from a temp path; info from an administrator's session) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from /tmp or /dev/shm. With `kernel.strict: true` the kernel refuses it to a session that does not administer | Someone used a forwarded agent to reach your other servers: check where those keys are trusted |
+| "… tried to run a program that only exists in memory…", "… through the loader, without execve…" or "… opened its own memory for writing…" (critical from a service or a session that does not administer; info from an administrator's session) (since 0.1.2) | Refused by the kernel and the process stopped; the memory file it still held is kept as evidence | A payload that never touched the disk: find how the intruder got in |
+| "… a set-uid root program running for uid … tried to load code…" or "… holds a root credential it never obtained…" (critical) (since 0.1.2) | Refused by the kernel; the process is stopped (never sshd, systemd or journald) and frozen with what it launched | A local privilege escalation in progress (PwnKit, Looney Tunables, `sudo --chroot`, DirtyCred): patch, and treat the account as compromised |
+| "… asked for the kernel's memory through /proc/kcore", "… kernel memory from a BPF program…" or "… opened the swap… for reading" (critical from a session that does not administer; high or critical from a service; info from an administrator's session) (since 0.1.2) | Refused as in section 10.7, and stopped when refused | Someone with root reading every process's secrets: find how they got root. A tool of yours: `sudo arx accept <id>` |
 | "… opened a mounted disk for writing", "… changed the partitions of a mounted disk with BLKPG" or "… opened the pass-through device of a mounted disk" (high; critical from a service whose program is in no package or runs from a temp path; low for disk tools and package transactions) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from a temp path. With `kernel.strict: true` the kernel refuses it before the first byte to a session that does not administer | A wiper: keep the evidence and rebuild. grub-install from an update or an administrator resizing a disk: nothing stopped |
 | "… deleted N files in M directories in 20 s while writing little or nothing" or "… overwrote system files with random data or zeros, or emptied them" (critical; high from root or a service; medium from an account not yet checked; info from an administrator's session) (since 0.1.2) | Critical: froze it, what it launched and its scope, also without `--enforce`. That is a session that does not administer, or root or a service when something else backs it up: a bait touched, a program from /tmp, /dev/shm or one anyone can change, or system files destroyed at the same time (a program of no package only counts for a normal account's session: restic or rclone run by root do not). Root or a service alone (rsnapshot, `doveadm expunge`, Puppet purge): alert only. Counted per process and also per session, person and account (`xargs -n39 rm` does not escape). Deleting your own project with `rm -rf` does not count, nor shared folders (Samba, NFS, group-writable), git objects under /etc (etckeeper), LUKS keys or systemd credentials | A wiper: restore from backup. A backup tool pruning its repository: `sudo arx accept <id>` (it accepts that program on that folder, never `rm` or `find` in general) |
 | "… stopped or disabled N services in a minute" (high) (since 0.1.2) | Alerted, with the script that did it (a glob such as `'*.service'` counts what it reaches; `isolate rescue.target` or `emergency` counts as stopping everything; going through `service`, `xargs` or `bash -c` does not excuse it) | Not yours: malware prepares to destroy or encrypt this way |
@@ -2302,11 +2305,88 @@ them: `kernel.io_uring_disabled` (never with PostgreSQL 18 set to `io_method = i
 normal accounts (never while a unit, also a user unit, has `PrivateUsers=` or `DynamicUser=`), and
 `AllowAgentForwarding no` in sshd.
 
-**What it does not cover.** Someone who is already root has other ways into memory (`/proc/kcore`, the swap, a BPF
-program from a service) and can stop Arx's view of a process with its own kernel code; that is what lockdown and
-`kernel.modules_disabled` (section 10.5) close. A wiper that deletes slowly (fewer than 40 files in 20 s) or only its
-own account's data is not this rule's: the backups are. Programs with a capability learned in the baseline are trusted
-as they are.
+A wiper that deletes slowly is caught too: besides the 20-second window, each process, session and account carries a
+count that halves every hour, and about 200 net deletions across three folders (two or three files a minute, kept up)
+are judged like a fast wiper. A format signature (DER, lzma, TZif, cpio, a Java keystore…) only vouches for a system file
+if the structure it announces holds, so `TZif` in front of random bytes over `/etc/passwd` is destruction. Transient
+units (`systemd-run`) are counted with those of whoever asked for them; if that cannot be told, per account.
+
+**What it does not cover.** Someone with a kernel exploit that writes kernel memory is the kernel: no security module
+survives that, ours included (the kernel shield below and section 10.5 close the ways that do not need one). Deleting
+your own files is allowed by the system and has no technical difference from a cleanup: it only counts across two data
+folders, another account's data or the system. Programs with a capability learned in the baseline are trusted as they
+are, recognised by inode and change time (a `chmod` or a new link by root needs the gate to check the file again, which
+it does every second).
+
+### 10.7 The kernel shield: running from memory, forged credentials, memory with root, lineage (since 0.1.2)
+
+With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in the same system call:
+
+| | Session of someone who does not administer | Service | Administrator's session |
+|---|---|---|---|
+| Running a file with no name (memfd, `O_TMPFILE`, a deleted file of /dev/shm), also through `ld.so /proc/self/fd/N`, and writing one's own `/proc/self/mem` | **Refused** and stopped | **Refused** and stopped | Recorded |
+| A set-uid root program, running for another account, loading code a non-root user can write (PwnKit, Looney Tunables, `sudo --chroot`) | **Refused** | **Refused** | **Refused** |
+| A root credential that no legitimate path gave (DirtyCred, an exploit's `commit_creds`) | **Refused** and stopped | **Refused** (sshd, systemd and journald are never stopped) | **Refused** |
+| `/proc/kcore`; BPF writing into another process | **Refused** | **Refused** | Recorded |
+| `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | Recorded |
+| Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | Recorded |
+| MSR, I/O ports, PCI, hibernation, kexec (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
+
+Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only if it
+is byte for byte a verified runtime (the kernel hashes it) or, on kernels that cannot hash from BPF (before 5.18), if a
+verified runtime runs it; a runtime in another place (k3s, rke2, a snap, /opt) is found next to the running container
+engine or in its configuration, and one nobody knew is learned the first time it runs its own sealed copy. JIT compilers
+(.NET, libffi) and UPX map memory files shared, and that is not touched. Falco, Tetragon, bpftrace and systemd installed
+as packages may load BPF that reads kernel memory, and so may Arx: an exemption by name holds only for a file of a
+package that is as the package installed it (a copy with the same name does not inherit it), and no exemption ever
+helps a session that does not administer. Any other service that does it is learned while the
+baseline matures (a program of the system's folders) or with `arx accept`; the same for a set-uid program and a library
+it must load. Inside a container a BPF loader is only recorded (its program changes with each start of the container). A script an interpreter reads from
+memory (`python3 /proc/self/fd/3`) is only refused when the interpreter asks the kernel (`AT_EXECVE_CHECK`, Linux 6.14+).
+
+**Lineage.** Two marks the kernel passes to every child before it runs, without the bpf LSM (BTF is enough): a process
+Arx is about to hold, so what it launches in the microsecond before its frozen cell (a double fork included) goes into
+the cell too; and a process that ran something inside a container or a chroot, which keeps the mark after leaving its
+cgroup, double forking or entering every host namespace (a namespace of its own over the host's root, like
+systemd's `PrivatePIDs=` or `unshare -p`, is not a container). Running with the host's root while carrying it is a
+proven escape: a shell, an interpreter or a network tool there is always critical, and the container is frozen with
+`--enforce` if something was dropped in it or its image is new (it was not running while the baseline matured and its
+escape was never accepted); from an image already known it is critical without freezing (some storage drivers enter
+the host with `sh`), and that shell is accepted on its own (`arx accept` on that alert). A storage driver's `mount` is
+high and can be learned with `arx accept`.
+
+The lineage and its trackers are pinned in bpffs (`/sys/fs/bpf/arx`): a restart or an update of Arx's gate leaves no
+gap (while it is away the kernel keeps noting each thread's legitimate identity, and the next gate takes it over with
+credforge still armed), and processes already running in a container when the maps are created anew are marked from
+/proc. While the gate runs, only Arx may remove those pins or take their maps (an attempt is a critical alert). If Arx
+itself runs inside a container with its own pid namespace, the kernel's pids are not the ones it sees: escapes and
+holds are left to the sweep, and `arx status` says so. Uninstalling Arx removes the pins.
+
+When credforge arms without that continuity (the first start after boot, or a new form of its maps), what is already
+running as root is taken as legitimate. Arx then looks where each of those came from: a root parent, a set-uid root
+program (sudo, su) or an elevation the journal logged (pkexec, doas) explains it; a root whose parent is not root,
+from a program that is not set-uid and with no trace, is what a kernel exploit leaves, and it is a medium alert
+(`root_unexplained`), never a denial. The gate starts before ssh, cron and user sessions, so at boot there is nothing
+to classify. Docker inside a container: its own runc is exempt by its inode only if it is as its image shipped it (not
+in the writable layer of its overlay); a changed one is not exempt and `arx status` says so.
+
+**Valuable trees (optional).** For folders whose loss would hurt (shares, databases' dumps, documents), the kernel can
+brake whoever empties them: each account may delete, rename or truncate at most `budget` files per `window_s` seconds
+inside each tree; beyond that it gets EPERM until the window passes, and a high alert says who and where. Only what
+destroys counts: files with data not written in the last 10 minutes (temporary and new files do not), and a verified
+package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree. With
+`snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS
+dataset (it keeps its last 24; ext4 and XFS have none, and it says so once).
+
+```json
+"kernel": {"valuable": {"trees": ["/srv/share", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+```
+
+An SSH agent is recognised by who listens on its socket (a verified ssh-agent, gpg-agent or sshd), whatever its path.
+An administrator's root `strace` on a user's SSH session no longer removes its protection while it lasts.
+`systemctl stop '<pattern>'` is expanded the instant it runs, before the units stop.
+
+Emergency exit: the same as section 10.6 (`kernel.guard observe` with an Arx account's window).
 
 ## 11. Tools
 

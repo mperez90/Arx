@@ -397,7 +397,7 @@ def lineage_escapes(proc: str = PROC, host: dict | None = None, boxed=None) -> l
         if not box_id:
             continue
         left = containers.identify(_read(f"{proc}/{pid}/cgroup")) is None   # además, fuera de su cgroup
-        out.append({"pid": pid, "exe": exe, "box": {"id": box_id}, "escaped": "lineage", "tool": False,
+        out.append({"pid": pid, "exe": exe, "box": {"id": box_id}, "escaped": "lineage_born", "tool": False,
                     "start": start, "drift": left})
     return out
 
@@ -452,6 +452,126 @@ def drain() -> list[dict]:
     while _events:
         out.append(_events.popleft())
     return out
+
+
+# ── 0.1.2 · lim-kernel (L1-9): el linaje del núcleo ──────────────────────────
+# Un proceso que ejecutó algo dentro de un contenedor (o de un chroot) lleva una marca que el núcleo hereda en cada fork
+# (kshield, tracepoints): salir de su cgroup, hacer doble fork o entrar en todos los espacios del host no se la quita.
+# Lo que ejecuta con la raíz del host teniéndola es un escape probado, haya drift o no. Para distinguir el nsenter de
+# serie de un driver CSI (mount, iscsiadm, mkfs en el host) del que abre una shell del host, cuenta QUÉ ejecuta fuera:
+# una shell, un intérprete o una herramienta de red sube a crítico y se congela; lo demás, alto y se aprende por imagen.
+HOST_SHELLS = re.compile(r"^(?:sh|bash|dash|zsh|ksh|mksh|ash|fish|busybox|python[\d.]*|perl[\d.]*|ruby[\d.]*|node|"
+                         r"php[\d.]*|lua[\d.]*|tclsh[\d.]*|nc|ncat|netcat|socat|telnet|curl|wget|ssh|scp|sshd|"
+                         r"crontab|at|systemd-run|chroot|nsenter|unshare|setsid|nohup|script|expect)$")
+HOST_WRAPPERS = frozenset(("nsenter", "unshare", "chroot", "setsid", "nohup"))
+_cg_paths: dict = {}
+
+
+def cgroup_path_of(cg_id: int, root: str = "/sys/fs/cgroup", depth: int = 8) -> str | None:
+    """La ruta (relativa) del cgroup con ese id (su número de inodo), o None si ya no existe. Con caché."""
+    if not isinstance(cg_id, int) or cg_id <= 1:
+        return None
+    hit = _cg_paths.get(cg_id)
+    if hit and os.path.isdir(os.path.join(root, hit)):
+        return hit
+    todo = [("", 0)]
+    seen = 0
+    while todo and seen < 20000:
+        rel, d = todo.pop()
+        try:
+            with os.scandir(os.path.join(root, rel) if rel else root) as it:
+                for e in it:
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                    seen += 1
+                    sub = f"{rel}/{e.name}" if rel else e.name
+                    if e.inode() == cg_id:
+                        _cg_paths[cg_id] = sub
+                        while len(_cg_paths) > 512:
+                            _cg_paths.pop(next(iter(_cg_paths)))
+                        return sub
+                    if d + 1 < depth:
+                        todo.append((sub, d + 1))
+        except OSError:
+            continue
+    return None
+
+
+def note_lineage(events, proc: str = PROC) -> int:
+    """Del gate (acción kshield_escape): lo que ejecutó con la raíz del host llevando la marca de contenedor, a la cola
+    del barrido (que tiene el contexto: imágenes aprendidas, drift, congelar). Devuelve cuántos entraron."""
+    n = 0
+    for e in events or ():
+        pid = e.get("pid")
+        if not isinstance(pid, int) or pid <= 1:
+            continue
+        path = cgroup_path_of(int(e.get("cgroup") or 0))
+        box = containers.identify(path) if path else None
+        exe = str(e.get("exe") or "")
+        ev = {"pid": pid, "exe": exe, "box": box or {"id": f"cgroup-{e.get('cgroup')}", "cgroup": path},
+              "escaped": "lineage" if e.get("full") else "lineage_root", "tool": False, "at": time.time(),
+              "host_shell": bool(HOST_SHELLS.match(os.path.basename(exe))), "lineage": True}
+        try:
+            from arx.modules import execwatch
+            st = execwatch._stat(pid)
+            if st:
+                ev["start"] = st[1]
+        except Exception:  # noqa: BLE001
+            pass
+        _events.append(ev)
+        n += 1
+    return n
+
+
+def lineage_findings(events) -> list[dict]:
+    """Para gate.findings: el escape se apunta al momento y lo juzga el barrido (no hay hallazgo aquí)."""
+    note_lineage(events)
+    return []
+
+
+def lineage_candidates(marks, proc: str = PROC, host: dict | None = None, in_box=None) -> list[dict]:
+    """Del barrido: los procesos marcados por el núcleo que hoy están fuera (raíz o espacio de montaje del host) y ya
+    no cuelgan del cgroup de un contenedor (lo que sí cuelga lo ve la regla de siempre). Aunque no hayan ejecutado nada
+    después de salir (un setns desde Python) y aunque Arx no viera la salida del cgroup (estaba parado)."""
+    host = host or host_ns(proc)
+    in_box = set(in_box or ())
+    out = []
+    for m in list(marks or ())[:8192]:
+        pid = m.get("pid")
+        if not isinstance(pid, int) or pid <= 1 or pid in in_box:
+            continue
+        where = escaped(pid, proc, host)
+        if not where:
+            continue
+        if containers.identify(_read(f"{proc}/{pid}/cgroup")):
+            continue
+        try:
+            exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+        path = cgroup_path_of(int(m.get("cgroup") or 0))
+        box = containers.identify(path) if path else None
+        ev = {"pid": pid, "exe": exe, "box": box or {"id": f"cgroup-{m.get('cgroup')}", "cgroup": path},
+              "escaped": "lineage", "tool": False, "lineage": True,
+              "host_shell": bool(HOST_SHELLS.match(os.path.basename(exe)))}
+        try:
+            from arx.modules import execwatch
+            st = execwatch._stat(pid)
+            if st:
+                ev["start"] = st[1]
+        except Exception:  # noqa: BLE001
+            pass
+        out.append(ev)
+    return out
+
+
+def _gate_lineage() -> list[dict]:
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "lineage"}, timeout=2.0) or {}
+    except Exception:  # noqa: BLE001
+        return []
+    return list(r.get("contained") or []) if r.get("ok") else []
 
 
 # ── 4 · el socket del runtime ────────────────────────────────────────────────
@@ -564,6 +684,17 @@ def latest_id(repo: str) -> str | None:
     return _latest.get(repo)
 
 
+def _known_image(known, item: str, image_id) -> bool:
+    """¿Se vio esta imagen (repositorio o id) mientras la base maduraba? Sin la función, no: una shell en el host
+    desde una imagen de la que no se sabe nada se congela."""
+    if not callable(known):
+        return False
+    try:
+        return bool(known(item, image_id))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _fresh(d: dict, first) -> bool:
     """¿La gracia de imagen? Ronda 3 (O-N2): solo un id nuevo de un repositorio ya conocido (`first(repo, id)`, la de
     netcover); un repositorio que nunca se vio no tiene gracia."""
@@ -593,9 +724,10 @@ def _comm(pid, proc: str = PROC) -> str:
 
 
 def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, images: dict | None = None,
-          moved=None) -> tuple[list[dict], dict]:
+          moved=None, lineage=None, known=None) -> tuple[list[dict], dict]:
     """(hallazgos, {conjunto: imágenes que se aprenden}). `procs`: sensors.container_processes(); `images`: la primera
-    vez que se vio correr cada imagen (gracia de imagen); `moved`: procesos que salieron del cgroup de su contenedor."""
+    vez que se vio correr cada imagen (gracia de imagen); `moved`: procesos que salieron del cgroup de su contenedor;
+    `known(repo, image_id)`: ¿se vio esa imagen mientras la base maduraba? (revisión de L1, #10)."""
     from arx.i18n import tr
     if procs is None:
         from arx.modules import sensors
@@ -671,21 +803,33 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
         age = _age(d.get("start"), proc) if d.get("start") is not None else None
         if (age is not None and age < ESCAPE_MIN_AGE_S) or _comm(d["pid"], proc).startswith("runc:"):
             continue   # O2: `runc init` aún sin su espacio de montaje; si sigue fuera, lo ve el barrido siguiente
+        base = os.path.basename(str(d.get("exe") or ""))
         candidates.append({"pid": d["pid"], "exe": d.get("exe"), "box": d["box"], "escaped": where,
                            "tool": False, "image": d.get("image"), "start": d.get("start"),
-                           "drift": bool(d.get("drift"))})
+                           "drift": bool(d.get("drift")),
+                           # revisión de L1 (#10): una shell que ya vive en el host, como la que marca el núcleo (sin
+                           # los envoltorios de paso: el nsenter de un driver que aún no ha ejecutado lo suyo)
+                           "host_shell": bool(HOST_SHELLS.match(base)) and base not in HOST_WRAPPERS})
     for m in moved or ():
         age = _age(m.get("start"), proc) if m.get("start") is not None else None
         if age is None or age >= ESCAPE_MIN_AGE_S:
             candidates.append({**m, "escaped": "cgroup", "tool": False})
             drift_boxes.add(str((m.get("box") or {}).get("id")))   # salir a mano del cgroup ya es un acto hostil
+    # 0.1.2 · lim-kernel (L1-9): lo que el núcleo marcó al ejecutar dentro y hoy está fuera, aunque haya salido de su
+    # cgroup, haya hecho doble fork o no haya ejecutado nada después
+    seen_pids = {c.get("pid") for c in candidates}
+    for c in lineage_candidates(_gate_lineage() if lineage is None else lineage, proc, host,
+                                {d["pid"] for d in procs} | seen_pids):
+        candidates.append(c)
     try:   # revisión #12: lo que hoy está en un contenedor, sembrado (un exec que el tope no miró sigue con linaje)
         from arx.modules import born
         born.seed((d["pid"], str(d["box"].get("id") or ""), d.get("start")) for d in procs)
     except Exception:  # noqa: BLE001
         pass
+    # 0.1.2 · lim-red (L2-12), solo de respaldo: fuera de todo, pero nacido en su contenedor; con el linaje del núcleo
+    # (L1-9, arriba: la vía principal) cargado y siguiendo contenedores, no se mira. Lo que vean los dos es UN candidato
+    # (el deduplicado por pid e inicio de abajo)
     for o in [] if kernel_lineage_active() else lineage_escapes(proc, host):
-        # 0.1.2 · lim-red (L2-12): fuera de todo, pero nacido en su contenedor (respaldo del linaje del núcleo, L1-9)
         age = _age(o.get("start"), proc) if o.get("start") is not None else None
         if age is None or age >= ESCAPE_MIN_AGE_S:
             ref = next((d for d in procs if str(d["box"].get("id", "")).startswith(o["box"]["id"][:12])), None)
@@ -727,25 +871,45 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
             # O2: congelar solo con drift (lo soltado en el contenedor, o un proceso suyo que no venía en la imagen) o
             # si salió de su cgroup a mano; sin eso (el nsenter de serie de un driver CSI), alto, aviso y se aprende
             drift = bool(ev.get("drift")) or str(box.get("id")) in drift_boxes or ev["escaped"] in ("cgroup", "helper")
-            if not drift and names & known_escape:
+            shell = bool(ev.get("host_shell")) and not drift
+            if shell:
+                # revisión de L1 (#10): una shell o un intérprete en el host desde un contenedor es crítico siempre; se
+                # congela si la imagen es nueva (no se vio mientras la base maduraba ni se aceptó su escape); si se vio
+                # o se aceptó, crítico sin congelar (el nsenter con sh de un driver de almacenamiento). Aceptar el
+                # escape de la imagen no calla la shell: se acepta aparte («imagen|shell:bash»)
+                shell_key = f"{item}|shell:{os.path.basename(exe)}"
+                if shell_key in known_escape:
+                    continue
+                seen_before = bool(names & known_escape) or _known_image(known, item, ev.get("image")
+                                                                         or ref.get("image"))
+                drift = not seen_before
+            elif not drift and names & known_escape:
                 continue
             # verificación final (N3): un escape, aun sin drift, no se aprende en silencio (alto, sin congelar: se acepta
             # con arx accept si es un driver de almacenamiento o de red)
             what = {"mnt": tr("mount namespace"), "root": tr("root directory"),
                     "cgroup": tr("host's cgroups (it moved itself out of the container)"),
                     "helper": tr("kernel helper (release_agent)"),
-                    "lineage": tr("process and mount namespaces; it was born in the container (its parent's "
-                                  "fork, as the kernel reported it), whatever it did afterwards")}.get(ev["escaped"],
-                                                                                                       ev["escaped"])
+                    "lineage": tr("root and namespaces (the kernel tracked it from inside the container)"),
+                    "lineage_root": tr("root filesystem (it mounted the host's disk from inside the container)"),
+                    # el respaldo de lim-red (L2-12) con su propia clave: no pisa el texto del linaje del núcleo
+                    "lineage_born": tr("process and mount namespaces; it was born in the container (its parent's "
+                                       "fork, as the kernel reported it), whatever it did afterwards")
+                    }.get(ev["escaped"], ev["escaped"])
             out.append({
-                "sev": "crit" if drift else "high", "kind": "container_escape", "set": "container_escape",
-                "item": item,
+                "sev": "crit" if drift or shell else "high", "kind": "container_escape", "set": "container_escape",
+                "item": f"{item}|shell:{os.path.basename(exe)}" if shell else item,
                 "detail": tr("a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} "
                              "(pid {pid})", cid=str(box.get("id"))[:12], image=item, what=what, exe=exe,
                              pid=ev.get("pid")),
                 "why": (tr("from there it sees and changes the host's files as the host: a container escape (nsenter, "
                            "a mounted host disk, a runtime socket). With --enforce the container is frozen whole")
                         if drift else
+                        tr("a shell or an interpreter running on the host from inside a container is how an escape "
+                           "is used. Its image was already running while the baseline matured (or its escape was "
+                           "accepted) and nothing was dropped in the container, so it is not frozen. If this image "
+                           "does it by design: arx accept")
+                        if shell else
                         tr("from there it sees and changes the host's files as the host. It runs what came in its image "
                            "and nothing was dropped in the container: some storage and network drivers do it by "
                            "design, so it is not frozen. If this image does it on purpose: arx accept")),

@@ -115,7 +115,9 @@ class Escape(Base):
 
     def test_sweep_learns_while_learning_and_reports_after(self):
         self.fp.pid(210, ns=dict(CTR_NS, mnt="4026531840"), cgroup=CG)
-        procs = [{"pid": 210, "exe": "/bin/bash", "box": self.box, "image": "sha256:img", "start": 99}]
+        # (una herramienta del host, como el iscsiadm de un driver CSI; una shell en el host es otra cosa: revisión de
+        # L1, #10, en test_0112_lim_kernel)
+        procs = [{"pid": 210, "exe": "/usr/sbin/iscsiadm", "box": self.box, "image": "sha256:img", "start": 99}]
         # verificación final (N3): un escape, aun sin drift, no se aprende en silencio ni aprendiendo (alto, sin congelar)
         found, learned = ctrescape.sweep(True, {}, self.proc, procs=procs, peers=lambda: b"")
         self.assertEqual(([f["sev"] for f in found if f["kind"] == "container_escape"], learned), (["high"], {}))
