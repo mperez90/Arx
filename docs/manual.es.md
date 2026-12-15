@@ -2683,7 +2683,9 @@ petición no se puede matar ni con SIGKILL. Por eso, desde 0.1.2, Arx lee lo que
 un guion, lo que pide el operador IA, el programa que nombra una regla de sudo) en procesos auxiliares de un rato y con
 plazo, nunca en sus hilos, resolviendo cada ruta tramo a tramo sin entrar nunca en el FUSE de un usuario (tampoco por un
 enlace simbólico ni por un enlace de `/proc/<pid>/fd`). Un auxiliar que no contesta a tiempo se tira, el montaje en el
-que estaba ya no se lee y se dice en el acto. Además el servicio vigila sus propios hilos: uno atascado un minuto en
+que estaba ya no se lee y se dice en el acto. La resolución de nombres (DNS) de toda la red de Arx (el modelo de
+IA, las vacunas, la red de Arx, la telemetría, el testigo) se hace igual, con un plazo de 10 s: un resolutor que no
+contesta solo hace fallar esa llamada. Además el servicio vigila sus propios hilos: uno atascado un minuto en
 una espera de sistema de ficheros da `sensor_hung` (alto) con el hilo, la espera, la ruta y el montaje, dicho en el acto
 al diario, a systemd y al registro. Si lo retiene el FUSE de un usuario, Arx aborta esa conexión FUSE (el hilo vuelve;
 su dueño puede volver a montarlo con `fusermount -u`) y no vuelve a leer ese montaje; los FUSE del propio root también

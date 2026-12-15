@@ -119,6 +119,15 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
         return {"chain": out}, b""
     if op == "glob":
         return {"hits": _glob(path, int(req.get("limit") or 256))}, b""
+    if op == "resolve":   # revisión L4: la resolución de nombres de netguard (la getaddrinfo de verdad, aquí)
+        import socket
+        gai = getattr(socket, "_arx_orig_getaddrinfo", socket.getaddrinfo)
+        try:
+            res = gai(path, req.get("port"), int(req.get("family") or 0), int(req.get("type") or 0),
+                      int(req.get("proto") or 0), int(req.get("flags") or 0))
+        except socket.gaierror as e:
+            return {"gaierror": [e.errno, str(e)]}, b""
+        return {"addrs": [[int(f), int(t), int(p), c, list(sa)] for f, t, p, c, sa in res]}, b""
     fd = fusefence.safe_open(path, os.O_RDONLY, follow=follow)
     if fd is None:
         return None, b""
@@ -224,8 +233,8 @@ def _discard(p, at: str | None, mount: dict | None = None) -> None:
             act()
         except (OSError, ValueError):
             pass
-    if not at and not mount:
-        return
+    if (not at and not mount) or (at and not at.startswith("/") and not mount):
+        return   # un nombre de máquina (resolve), no una ruta: no hay montaje que dejar fuera
     try:
         from arx.modules import fusefence
         m = (fusefence.mount_by_id(mount.get("id")) or mount) if mount else fusefence.mount_for(at)
@@ -300,9 +309,10 @@ def _exchange(p, req: dict, deadline: float):
         return head.get("meta"), data
 
 
-def call(req: dict, deadline_s: float = DEADLINE_S) -> tuple[dict | None, bytes] | None:
-    """La respuesta del trabajador (meta, datos), o None si no contestó a tiempo o no se pudo (entonces «no se sabe»)."""
-    if INPROC or (not sys.platform.startswith("linux") and os.environ.get("ARX_FSWORKER") != "1"):
+def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tuple[dict | None, bytes] | None:
+    """La respuesta del trabajador (meta, datos), o None si no contestó a tiempo o no se pudo (entonces «no se sabe»).
+    `anyos`: también fuera de Linux en otro proceso (la resolución de nombres se cuelga en cualquier sistema)."""
+    if INPROC or (not anyos and not sys.platform.startswith("linux") and os.environ.get("ARX_FSWORKER") != "1"):
         meta, data = _do(req)   # fuera de Linux no hay FUSE de usuarios que esperar: en el propio proceso
         return meta, data
     deadline = time.monotonic() + deadline_s

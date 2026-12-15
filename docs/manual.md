@@ -2641,7 +2641,9 @@ cannot be killed even with SIGKILL. So, since 0.1.2, Arx reads files someone els
 what the AI operator asks for, the program a sudo rule names) in short-lived helper processes with a deadline, never in
 its own threads, resolving each path step by step without ever entering a user's FUSE mount (also through a symlink or
 a `/proc/<pid>/fd` link). A helper that does not answer in time is discarded, the mount it was in is no longer read,
-and it is said at once. The service also watches its own threads: one stuck for a minute in a filesystem wait raises
+and it is said at once. Name resolution (DNS) for all of Arx's network traffic (the AI model, vaccines, the Arx
+network, telemetry, the witness) is done the same way, with a 10-second limit: a resolver that never answers
+only makes that call fail. The service also watches its own threads: one stuck for a minute in a filesystem wait raises
 `sensor_hung` (high) with the thread, the wait, the path and the mount, told right away to the journal, to systemd and
 to the record. If a user's FUSE filesystem is holding it, Arx aborts that FUSE connection (the thread comes back; its
 owner can mount it again with `fusermount -u`) and never reads that mount again; root's own FUSE filesystems are

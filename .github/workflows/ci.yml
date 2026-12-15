@@ -113,6 +113,7 @@ jobs:
           sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
           sudo python3 lab/lim-varios/fuse_lab.py "$PWD"
           sudo python3 lab/lim-varios/vault_lab.py "$PWD"
+          sudo python3 lab/lim-varios/dns_lab.py "$PWD"
 
   build-package:
     needs: test
