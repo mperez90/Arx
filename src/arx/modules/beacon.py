@@ -38,6 +38,7 @@ cuando lo ven varios que no se conocen.
 """
 from __future__ import annotations
 
+import collections
 import ipaddress
 import math
 import os
@@ -132,8 +133,13 @@ def _decode(set_name: str, key: bytes) -> tuple | None:
 _skipped: dict = {}
 
 
+# Revisión de lim-red (ronda 2): direcciones de la plataforma que contesta el propio nodo anfitrión, no Internet: la IP
+# virtual de Azure (168.63.129.16: DHCP, DNS, salud y el agente waagent de toda VM). Nadie de fuera la contesta.
+PLATFORM_ADDRS = frozenset({"168.63.129.16"})
+
+
 def _skip(dst: str, port: int) -> bool:
-    if port in SKIP_PORTS:
+    if port in SKIP_PORTS or dst in PLATFORM_ADDRS:
         return True
     hit = _skipped.get(dst)
     if hit is None:
@@ -272,6 +278,44 @@ def dispersion(minutes: list[int]) -> tuple[float, float, int] | None:
     return beaconstats.dispersion(minutes, MIN_BEATS)
 
 
+# 0.1.2 · lim-red (L2-1): el jitter alto. Con intervalos uniformes en [P(1−j), P(1+j)], el pico del periodograma en 1/P
+# vale |sinc(2πj)| (j = 0,9 → 0,10; j = 0,7 → 0,22): ni la FFT ni la autocorrelación ven el periodo, y MAD/mediana pasa
+# de 0,3. Lo que NO se pierde con el jitter es que la dispersión está ACOTADA: el coeficiente de variación de una
+# uniforme de semiancho jP es j/√3 (≤ 0,577 aunque j sea 1), mientras que llegadas sin memoria (Poisson: lo aleatorio o
+# lo humano) dan 1, y lo humano a ráfagas, más. Y sin cola: el p95 no pasa de 2,5 medianas (una uniforme hasta el
+# 100 % da ≤ 1,9). Medido (2000 series por caso, en cubos de 1 min): con ≥ 40 intervalos y CV ≤ 0,6 se ven el 100 % de
+# los latidos con jitter del 70 % y el 91-95 % con el 90 % (96-98 % con 60 intervalos); una exponencial pasa el 0,2 %.
+BOUNDED_MIN = 40
+BOUNDED_CV_MAX = 0.6
+BOUNDED_TAIL_MAX = 2.5
+# y la persistencia (la «duración» de RITA v5): late casi todas las horas durante 6 h o más, sin el ciclo de una persona
+PERSIST_SPAN_H = 6
+PERSIST_COVERAGE = 0.75
+
+
+def bounded(minutes: list[int]) -> tuple[float, float, int] | None:
+    """(CV, p95/mediana, intervalos) de los intervalos entre latidos, o None con menos de BOUNDED_MIN intervalos o una
+    mediana de menos de 2 min (eso es alta frecuencia: `count_rv`)."""
+    if len(minutes) < BOUNDED_MIN + 1:
+        return None
+    deltas = sorted(b - a for a, b in zip(minutes, minutes[1:]))
+    med = _pct(deltas, 0.5)
+    if med < 2:
+        return None
+    mean = sum(deltas) / len(deltas)
+    cv = math.sqrt(sum((d - mean) ** 2 for d in deltas) / len(deltas)) / mean if mean > 0 else 9.9
+    return cv, _pct(deltas, 0.95) / med, len(deltas)
+
+
+def persistent(minutes: list[int], now_min: int) -> tuple[float, float] | None:
+    """(parte de las horas con latido, horas de tramo) de las últimas 24 h; None con menos de PERSIST_SPAN_H horas."""
+    recent = [m for m in minutes if now_min - m < KEEP_MIN]
+    if len(recent) < 2 or (recent[-1] - recent[0]) < PERSIST_SPAN_H * 60:
+        return None   # la duración de verdad, en minutos (no los cubos horarios que toca: 4,9 h tocan 6)
+    buckets = recent[-1] // 60 - recent[0] // 60 + 1
+    return len({m // 60 for m in recent}) / buckets, (recent[-1] - recent[0]) / 60
+
+
 def bytes_cv(samples) -> float | None:
     vals = [float(x) for x in samples if x > 0]
     if len(vals) < BYTES_MIN:
@@ -288,15 +332,32 @@ def tests(s: dict, now_min: int) -> dict:
     rv = count_rv(minutes, counts, now_min)
     per = periodicity(minutes)
     disp = dispersion(minutes)
+    bnd = bounded(minutes)
+    pers = persistent(minutes, now_min)
     cv = bytes_cv(s.get("b") or ())
     rv_ok = rv is not None and rv < RV_MAX
-    per_ok = (per is not None and per[0] >= COHERENCE_MIN) or \
-        (disp is not None and disp[0] <= MADM_MAX and abs(disp[1]) <= SKEW_MAX)   # S11: también con jitter
+    disp_ok = disp is not None and disp[0] <= MADM_MAX and abs(disp[1]) <= SKEW_MAX   # S11: jitter del 50 %
+    bnd_ok = bnd is not None and bnd[0] <= BOUNDED_CV_MAX and bnd[1] <= BOUNDED_TAIL_MAX   # L2-1: jitter del 90 %
+    per_ok = (per is not None and per[0] >= COHERENCE_MIN) or disp_ok or bnd_ok
+    persist_ok = pers is not None and pers[0] >= PERSIST_COVERAGE
     timing = rv_ok or per_ok
-    passed = int(rv_ok) + int(per_ok) + int(cv is not None and cv < BYTES_CV_MAX)
-    period = per[1] if per and per[0] >= COHERENCE_MIN else disp[2] if disp and per_ok else (per[1] if per else 1)
+    # L2-1: sin medida de tamaño (un latido que aún no se vigila de cerca, una conexión persistente sin bytes), la
+    # persistencia ocupa su lugar en «dos de tres»
+    third = (cv < BYTES_CV_MAX) if cv is not None else persist_ok
+    passed = int(rv_ok) + int(per_ok) + int(third)
+    if per and per[0] >= COHERENCE_MIN:
+        period = per[1]
+    elif disp_ok and disp:
+        period = disp[2]
+    elif bnd_ok:
+        deltas = sorted(b - a for a, b in zip(minutes, minutes[1:]))
+        period = int(round(_pct(deltas, 0.5)))
+    else:
+        period = per[1] if per else 1
     return {"rv": rv, "coherence": per[0] if per else None, "period": period * 60,
             "madm": None if disp is None else round(disp[0], 3),
+            "bounded_cv": None if bnd is None else round(bnd[0], 3),
+            "coverage": None if pers is None else round(pers[0], 3),
             "cv": cv, "timing": timing, "passed": passed, "beats": len(minutes)}
 
 
@@ -412,8 +473,10 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
     for k in [k for k, t in told.items() if now - t > TELL_EVERY_S]:
         told.pop(k, None)
     with _lock:
+        # L2-1: también las claves con pocos latidos (≥ 3): sueltas no pasan, pero una que rota de puerto o de IP tiene
+        # su latido repartido entre varias
         snapshot = {k: {"m": array("I", s["m"]), "c": array("H", s["c"]), "b": array("f", s["b"])}
-                    for k, s in _series.items() if len(s["m"]) >= MIN_BEATS or (len(s["m"]) and s["c"][-1] > 1)}
+                    for k, s in _series.items() if len(s["m"]) >= 3 or (len(s["m"]) and s["c"][-1] > 1)}
     results = {k: tests(s, now_min) for k, s in snapshot.items()}
     owners = _owner_cgroups([k for k, r in results.items() if r["timing"]])
     by_dest: dict[tuple, set] = {}
@@ -451,10 +514,52 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             learn.append(_item(who, dst, port))
         elif f:
             out.append(f)
+    from arx.modules import cdn
+    # 0.1.2 · lim-red (L2-1): agrupar por DESTINO LÓGICO cuando ninguna clave suelta pasa y la unión sí: un implante que
+    # rota de puerto en la misma IP, entre las IP de un mismo dominio (lo que contestó el DNS: una CDN incluida, porque
+    # lo que se agrupa es el nombre) o entre las IP de una misma red. Una serie por separado no es regular; juntas, sí.
+    consumed: set = set()
+    for kind, gkeys in _logical_groups(snapshot, names, own, by_dest, cdn):
+        if any(k in consumed or results[k]["passed"] >= 2 for k in gkeys):
+            continue
+        minutes = sorted({m for k in gkeys for m in snapshot[k]["m"]})
+        r = tests({"m": array("I", minutes), "c": array("H", [1] * len(minutes)), "b": array("f")}, now_min)
+        if not r["timing"]:
+            continue
+        key = gkeys[0]
+        who, label, user = names[key]
+        ips = sorted({k[-2] for k in gkeys})
+        ports = sorted({k[-1] for k in gkeys})
+        boxed = _boxed(key, who)
+        if kind == "ports":    # rotar de puerto hacia la misma IP no lo hace un cliente legítimo: cuenta como prueba
+            # revisión #13: salvo FTP (el pasivo abre un puerto de datos nuevo en cada transferencia) y lo que habla
+            # con varios puertos A LA VEZ (un monitor que comprueba 22, 80 y 443 en cada vuelta): rotar es uno cada vez
+            per_minute = collections.Counter(m for k in gkeys for m in snapshot[k]["m"])
+            one_at_a_time = sum(1 for c in per_minute.values() if c == 1) >= ROTATE_SINGLE_SHARE * len(per_minute)
+            dst, port, bonus = ips[0], "*", int(one_at_a_time and not set(ports) & FTP_PORTS)
+            literal = _resolved(ips[0]) is False and not boxed
+        elif kind == "domain":
+            dst, port, bonus, literal = _dest_name(ips[0]), (ports[0] if len(ports) == 1 else "*"), 0, False
+        else:                  # la misma red, sin CDN
+            dst = _prefix(ips[0])
+            port, bonus = (ports[0] if len(ports) == 1 else "*"), 0
+            literal = not boxed and all(_resolved(ip) is False for ip in ips)
+        r = {**r, "passed": r["passed"] + bonus, "group": kind, "literal": literal, "ip": ips[0],
+             "shown": f"{dst} ({', '.join(ips[:4])}{'…' if len(ips) > 4 else ''}"
+                      f"{'; ports ' + ', '.join(map(str, ports[:6])) if kind == 'ports' else ''})"}
+        if r["passed"] < 2:
+            continue
+        f = _finding(learning, known, told, now, key, who, label, user, dst, port, r)
+        consumed.update(gkeys)
+        if f == "learn":
+            learn.append(_item(who, dst, port))
+        elif f:
+            out.append(f)
     # S11: un implante que rota entre varias IP sin DNS: por separado ninguna serie es regular; juntas, sí
     groups: dict[tuple, list] = {}
-    from arx.modules import cdn
     for key in snapshot:
+        if key in consumed:
+            continue
         who = names[key][0]
         # ronda 3 (O8, S11): ni IP de CDN ni contenedores (su DNS sale por FORWARD y no se ve: todo parecería «sin DNS»)
         if who.startswith("unit:") or key[-2] in own or _resolved(key[-2]) is not False or cdn.is_cdn(key[-2]) or \
@@ -478,6 +583,45 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
     return out, sorted(set(learn)), watch[:WATCH_MAX]
 
 
+def _prefix(ip: str) -> str:
+    a = ipaddress.ip_address(ip)
+    return str(ipaddress.ip_network(f"{ip}/{24 if a.version == 4 else 48}", strict=False))
+
+
+ROTATE_SINGLE_SHARE = 0.8
+FTP_PORTS = frozenset({20, 21, 989, 990})
+
+
+def _logical_groups(snapshot: dict, names: dict, own: set, by_dest: dict, cdn) -> list[tuple[str, list]]:
+    """[(tipo, claves)] de los destinos lógicos con dos claves o más del mismo «quién»: misma IP y varios puertos,
+    mismo dominio resuelto y varias IP, misma red (sin CDN) y varias IP. Sin unidades, sin lo propio de Arx, sin lo que
+    comparten varias cuentas."""
+    by: dict[tuple, list] = {}
+    for key in snapshot:
+        who = names[key][0]
+        dst, port = key[-2], key[-1]
+        if who.startswith("unit:") or dst in own or len(by_dest.get((dst, port), ())) >= SHARED_PRINCIPALS:
+            continue
+        by.setdefault(("ports", who, dst), []).append(key)
+        dom = None
+        try:
+            from arx.modules import dnstunnel
+            dom = dnstunnel.domain_of(dst)
+        except Exception:  # noqa: BLE001
+            pass
+        if dom:
+            by.setdefault(("domain", who, dom), []).append(key)
+        if not cdn.is_cdn(dst):
+            by.setdefault(("prefix", who, _prefix(dst)), []).append(key)
+    out = []
+    for (kind, _who, _what), keys in by.items():
+        distinct = {k[-1] for k in keys} if kind == "ports" else {k[-2] for k in keys}
+        if len(distinct) >= 2:
+            out.append((kind, sorted(keys, key=lambda k: (k[-2], k[-1]))))
+    order = {"ports": 0, "domain": 1, "prefix": 2}
+    return sorted(out, key=lambda g: (order[g[0]], -len(g[1])))
+
+
 def _boxed(key: tuple, who: str) -> bool:
     """¿Es de un contenedor? (FORWARD, o una imagen o un pod como principal)"""
     return key[0] == "fwd" or who.startswith(("image:", "container:", "pod:"))
@@ -495,26 +639,33 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r):
     if item in known:
         return None
     rotating = r.get("rotating")
+    group = r.get("group")
     # ronda 3 (S-N3): un latido a una IP que nadie resolvió por DNS (o que rota entre varias) no se aprende en silencio
-    if learning and not rotating and (_resolved(dst) is not False or _boxed(key, who)):
+    if learning and not rotating and not r.get("literal") and \
+            (group or _resolved(dst) is not False or _boxed(key, who)):
         return "learn"
     fp = f"beacon|{who}|{dst}:{port}"
     if fp in told:
         return None
     told[fp] = now
-    ip = rotating[0] if rotating else dst
+    ip = r.get("ip") or (rotating[0] if rotating else dst)
     # «nadie la resolvió» solo vale si el DNS de quien conecta se ve: el de un contenedor sale por FORWARD (O8)
-    literal = True if rotating else (_resolved(ip) is False and not _boxed(key, who))
+    literal = r["literal"] if "literal" in r else \
+        (True if rotating else (_resolved(ip) is False and not _boxed(key, who)))
     bad = _bad_reputation(ip)
     strong = literal or bad
     period = r["period"]
-    shown = ", ".join(rotating) if rotating else dst
+    shown = r.get("shown") or (", ".join(rotating) if rotating else dst)
     return {
         "sev": "high" if strong else "med", "kind": "beacon", "set": SET_KEY, "item": item,
         "detail": tr("{who} connects to {ip}:{port} every {p} s or so ({n} times, {t} of 3 tests)", who=label,
                      ip=shown, port=port, p=period, n=r["beats"], t=min(3, r["passed"])),
         "why": (tr("a call home with a fixed rhythm that rotates among several bare IPs nobody looked up by DNS: "
                    "what an implant with several redirectors does") if rotating else
+                tr("a call home with a fixed rhythm that keeps changing its port on the same address: legitimate "
+                   "clients keep theirs") if group == "ports" else
+                tr("a call home with a fixed rhythm towards one logical destination (a domain or a network) whose "
+                   "addresses rotate: each address alone looks irregular, together they beat") if group else
                 tr("a call home with a fixed rhythm and size is what an implant does; this destination was never "
                    "looked up by DNS here (a bare IP)") if literal else
                 tr("a call home with a fixed rhythm and size is what an implant does; this destination has a bad "
@@ -527,6 +678,9 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r):
                    "ip": ip, "port": port, "period_s": period, "beats": r["beats"], "tests": min(3, r["passed"]),
                    "literal_ip": literal, **({"reputation": True} if bad else {}),
                    **({"rotating": rotating} if rotating else {}),
+                   **({"group": group, "destination": dst} if group else {}),
+                   **({"bounded_cv": r["bounded_cv"]} if r.get("bounded_cv") is not None else {}),
+                   **({"coverage": r["coverage"]} if r.get("coverage") is not None else {}),
                    "rv": None if r["rv"] is None else round(r["rv"], 3),
                    "coherence": None if r["coherence"] is None else round(r["coherence"], 3),
                    "madm": r.get("madm"),

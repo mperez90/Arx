@@ -66,7 +66,7 @@ _PERSIST_GROUPS |= {"sshrc", "python_startup", "logrotate", "net_hooks", "pam_en
 _PRIVESC_GROUPS |= {"polkit"}
 # tipo → (clase, fuerza máxima, táctica)
 _COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"), "dns_tunnel": ("c2", 3, "TA0011"),
-            "dns_over_https": ("c2", 2, "TA0011"), "ssh_lateral": ("discovery", 3, "TA0008"),
+            "c2_command": ("c2", 3, "TA0011"), "dns_over_https": ("c2", 2, "TA0011"), "ssh_lateral": ("discovery", 3, "TA0008"),
             "webshell_invoked": ("exec", 4, "TA0002"), "web_script_modified": ("exec", 4, "TA0003")}
 # 0.1.2 · canarios (decisión 5 de la revisión de la pista): el eco externo de un cebo que una cuenta LEYÓ aquí según
 # auditd (canaries.note_audit; nunca un barrido de ≥ 3 cebos ni un programa de respaldo) es una clase propia, fuerza 3,
@@ -75,7 +75,7 @@ _COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"),
 CANARY = "canary"
 _CANARY_KINDS = {"canary_echo": (CANARY, 3, "TA0006")}
 _EVASION_KINDS = {"log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "self_tamper", "self_stopped",
-                  "log_injection", "firewall_weakened", "sysctl_weakened"}
+                  "log_injection", "web_log_forged", "own_mark_foreign", "firewall_weakened", "sysctl_weakened"}
 _SEV = {"info": 0, "low": 1, "med": 2, "high": 3, "crit": 4}
 _lock = threading.Lock()                 # el barrido y el vigía de exec escriben el mismo estado
 _priv_cache: dict[str, tuple[float, str]] = {}
@@ -143,7 +143,7 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         user, _, ip = str(t.get("user") or "").partition("@")
         ips = [ip or str(t.get("ip") or "")]
         return (user or None), [i for i in ips if i]
-    if kind in ("local_auth_failure", "outbound_sweep", "ai_hunt"):
+    if kind in ("local_auth_failure", "outbound_sweep", "ai_hunt", "web_log_forged"):   # L2-3: la cuenta que forjó
         return (str(t.get("user") or "") or None), []
     if kind in _COB_RED and t.get("user"):   # 0.1.2 · cobertura-red: la cuenta que hizo la petición o la conexión
         return str(t["user"]), ([str(t["ip"])] if kind == "webshell_invoked" and t.get("ip") else [])

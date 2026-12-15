@@ -66,6 +66,7 @@ FS_REMOVE_DIR, FS_REMOVE_FILE, FS_MAKE_CHAR, FS_MAKE_DIR = 1 << 4, 1 << 5, 1 << 
 FS_MAKE_REG, FS_MAKE_SOCK, FS_MAKE_FIFO, FS_MAKE_BLOCK = 1 << 8, 1 << 9, 1 << 10, 1 << 11
 FS_MAKE_SYM, FS_REFER, FS_TRUNCATE, FS_IOCTL_DEV = 1 << 12, 1 << 13, 1 << 14, 1 << 15
 NET_BIND_TCP, NET_CONNECT_TCP = 1 << 0, 1 << 1
+NET_BIND_UDP, NET_CONNECT_SEND_UDP = 1 << 2, 1 << 3     # ABI 10 (0.1.2 · lim-red, L2-4)
 FILE_ONLY = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV   # lo que vale en una regla de fichero
 PR_SET_NO_NEW_PRIVS = 38
 O_PATH = getattr(os, "O_PATH", 0o10000000)
@@ -139,6 +140,11 @@ def ll_plan(policy, abi):
     aplicar con esta ABI: lo que el kernel no conoce se recorta (si no, rechaza el ruleset entero)."""
     handled_fs = int(policy.get("handled_fs", 0)) & ll_fs_mask(abi)
     handled_net = (NET_BIND_TCP | NET_CONNECT_TCP) if abi >= 4 and policy.get("net") else 0
+    # ABI 10: también UDP (bind y connect/send por puerto). El bind al puerto 0 es «cualquier efímero»: sin él, enviar
+    # el primer datagrama (que autoasigna un puerto) se negaría
+    udp = abi >= 10 and policy.get("net") and policy.get("udp_connect") is not None and not policy.get("_no_udp")
+    if udp:
+        handled_net |= NET_BIND_UDP | NET_CONNECT_SEND_UDP
     size = 8 if abi < 4 else 16
     rules = []
     for path, access in policy.get("paths") or []:
@@ -150,6 +156,11 @@ def ll_plan(policy, abi):
             rules.append((RULE_NET_PORT, int(port), NET_BIND_TCP))
         for port in policy.get("connect") or []:
             rules.append((RULE_NET_PORT, int(port), NET_CONNECT_TCP))
+    if udp:
+        for port in sorted({0, *[int(p) for p in policy.get("udp_bind") or []]}):
+            rules.append((RULE_NET_PORT, port, NET_BIND_UDP))
+        for port in policy.get("udp_connect") or []:
+            rules.append((RULE_NET_PORT, int(port), NET_CONNECT_SEND_UDP))
     return handled_fs, handled_net, size, rules
 
 
@@ -162,8 +173,19 @@ def ll_restrict(policy, libc=None):
     handled_fs, handled_net, size, rules = ll_plan(policy, abi)
     if not handled_fs and not handled_net:
         return False, "nothing to restrict with ABI %d" % abi
+    # 0.1.2 · lim-red (L2-4): el fichero de pid en un directorio que no se concede entero (/run): se crea vacío antes
+    # de confinar y se concede SOLO ese fichero (una regla de Landlock se ata a un inodo que exista)
+    for path in policy.get("touch") or []:
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC,
+                             0o644))
+        except OSError:
+            pass
     attr = ctypes.create_string_buffer(struct.pack("=QQ", handled_fs, handled_net)[:size], size)
     rfd = libc.syscall(ctypes.c_long(SYS_CREATE), attr, ctypes.c_size_t(size), ctypes.c_uint32(0))
+    if rfd < 0 and handled_net & (NET_BIND_UDP | NET_CONNECT_SEND_UDP) and not policy.get("_no_udp"):
+        # un núcleo que dice ABI 10 pero no acepta los derechos UDP: sin UDP, lo demás igual (nunca sin confinar)
+        return ll_restrict(dict(policy, _no_udp=True), libc)
     if rfd < 0:
         return False, "landlock_create_ruleset failed (errno %d)" % ctypes.get_errno()
     try:
@@ -215,6 +237,32 @@ def ll_which(prog, path=("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr
     return prog
 
 
+def ll_udp_selftest(policy, libc=None):
+    """Revisión de lim-red: antes de confinar UDP (ABI 10+), un hijo se confina con la misma política y prueba a mandar
+    un datagrama a un puerto permitido. Si eso falla, este núcleo no entiende los derechos UDP como se esperan: se
+    confina sin ellos (nunca un servicio roto por eso)."""
+    import socket as _s
+    port = next((int(p) for p in policy.get("udp_connect") or [] if int(p) > 0), 53)
+    try:
+        pid = os.fork()
+    except OSError:
+        return False
+    if pid == 0:   # pragma: no cover - en el hijo
+        try:
+            ok, _why = ll_restrict(dict(policy, handled_fs=0), libc)
+            if not ok:
+                os._exit(3)
+            u = _s.socket(_s.AF_INET, _s.SOCK_DGRAM)
+            u.sendto(b"\0", ("127.0.0.1", port))
+            os._exit(0)
+        except PermissionError:
+            os._exit(1)
+        except BaseException:  # noqa: BLE001
+            os._exit(2)
+    _p, status = os.waitpid(pid, 0)
+    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
 def ll_main(policy, argv):
     """El lanzador: `… -- programa args`. Confina y ejecuta; sin Landlock, avisa y ejecuta igual."""
     if "--" in argv:
@@ -222,6 +270,10 @@ def ll_main(policy, argv):
     if not argv:
         sys.stderr.write("arx-landlock: no program to run\n")
         return 2
+    if policy.get("udp_connect") is not None and ll_abi() >= 10 and not ll_udp_selftest(policy):
+        sys.stderr.write("arx-landlock: %s: UDP rights did not pass the self-test; confining without them\n"
+                         % policy.get("unit", "?"))
+        policy = dict(policy, _no_udp=True)
     ok, why = ll_restrict(policy)
     if ok:
         sys.stderr.write("arx-landlock: %s confined by Landlock (ABI %d)\n" % (policy.get("unit", "?"), why))
@@ -408,6 +460,18 @@ def _nginx_writes(exe: str, run=None) -> set[str]:
     return out
 
 
+def _nginx_pidfiles(exe: str, run=None) -> set[str]:
+    """Los `pid` de la configuración efectiva de nginx (nginx -T, de root)."""
+    if os.path.basename(exe) not in ("nginx", "openresty", "angie"):
+        return set()
+    run = run or (lambda: subprocess.run([exe, "-T"], capture_output=True, text=True, timeout=20))
+    try:
+        text = run().stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return {m.group(1) for m in re.finditer(r"^\s*pid\s+(/[^\s;]+)", text, re.M)}
+
+
 _PHP_INI = ("/etc/php/*/fpm/php.ini", "/etc/php/*/fpm/conf.d/*.ini", "/etc/php/*/fpm/pool.d/*.conf", "/etc/php.ini",
             "/etc/php.d/*.ini", "/etc/php-fpm.d/*.conf", "/etc/opt/remi/*/php.ini", "/etc/opt/remi/*/php-fpm.d/*.conf")
 _PHP_KEYS = re.compile(r"^\s*(?:php_(?:admin_)?value\[)?(session\.save_path|upload_tmp_dir|sys_temp_dir)\]?\s*=\s*"
@@ -499,6 +563,98 @@ def _egress_ports(unit: str) -> list[int] | None:
     return sorted(out)
 
 
+def _udp_egress_ports(unit: str) -> list[int]:
+    """Los puertos UDP con los que el perfil de red aprendió que sale (ABI 10: Landlock también limita UDP)."""
+    from arx.modules import profile
+    subjects = (profile.load() or {}).get("subjects") or {}
+    out = set()
+    for p, s in subjects.items():
+        if isinstance(s, dict) and (s.get("unit") == unit or str(p).endswith("/" + unit)):
+            for k in s.get("dest") or {}:
+                proto, _net, port = (str(k).split("|") + ["", "", ""])[:3]
+                if proto == "udp" and port.isdigit():
+                    out.add(int(port))
+    return sorted(out)
+
+
+def _egress_enforced(unit: str) -> bool:
+    """¿Corta ya el perfil de salida de Arx (nftables, por cgroup) lo que esta unidad no aprendió? Eso limita UDP y las
+    direcciones IP, lo que Landlock no limita (UDP antes de la ABI 10; IP en ninguna)."""
+    from arx.modules import profile
+    subjects = (profile.load() or {}).get("subjects") or {}
+    mine = [s for p, s in subjects.items() if isinstance(s, dict) and (s.get("unit") == unit or str(p).endswith("/" + unit))]
+    return bool(mine) and all(s.get("status") not in (None, "observing") and s.get("mode") != "observe" for s in mine)
+
+
+HOME_ROOTS = ("/home", "/root")
+
+
+def _account_home(path: str) -> str | None:
+    """La casa de cuenta que contiene `path` (/home/<cuenta> o /root), o None."""
+    real = os.path.normpath(path)   # lo que da /proc ya es la ruta real; sin realpath (en macOS /home es un enlace)
+    if real == "/root" or real.startswith("/root/"):
+        return "/root"
+    parts = real.split("/")
+    if len(parts) >= 3 and parts[1] == "home" and parts[2]:
+        return "/home/" + parts[2]
+    return None
+
+
+def _used_paths(pids: list[int]) -> set[str]:
+    """Lo que los procesos del servicio usan ahora: su cwd, su programa, lo que tienen abierto y lo que tienen mapeado."""
+    out: set[str] = set()
+    for pid in pids[:64]:
+        for link in ("cwd", "exe"):
+            try:
+                out.add(os.readlink(f"/proc/{pid}/{link}").removesuffix(" (deleted)"))
+            except OSError:
+                pass
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd")[:2048]:
+                try:
+                    t = os.readlink(f"/proc/{pid}/fd/{fd}")
+                except OSError:
+                    continue
+                if t.startswith("/"):
+                    out.add(t.removesuffix(" (deleted)"))
+        except OSError:
+            pass
+        try:
+            with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace") as f:
+                for line in f.read(1 << 20).splitlines():
+                    part = line.split(None, 5)
+                    if len(part) == 6 and part[5].startswith("/"):
+                        out.add(part[5].removesuffix(" (deleted)"))
+        except OSError:
+            pass
+    return out
+
+
+def read_paths(extra=(), root: str = "/") -> list[str]:
+    """0.1.2 · lim-red (L2-4): lo que el servicio puede LEER. Landlock solo permite (no resta), y sus reglas se atan al
+    inodo al arrancar: una lista fichero a fichero de /etc se rompería con cada rename atómico de resolv.conf o
+    ld.so.cache. Se permite cada entrada de primer nivel de `/` (inodos estables) MENOS /home y /root (las casas de las
+    personas: claves, historiales, `.env`), y de esas, solo las casas de cuenta que el servicio usa de verdad (`extra`:
+    su HOME, su cwd, su programa, lo que tiene abierto o mapeado, sus raíces web). /etc/shadow no hace falta restarlo:
+    el permiso de siempre ya lo protege de un servicio que no es root."""
+    out: set[str] = set()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        names = []
+    for name in names:
+        p = os.path.join(root, name)
+        if "/" + name in HOME_ROOTS or os.path.islink(p):
+            continue   # los enlaces de /usr fusionado (/bin → usr/bin) los cubre su destino
+        out.add("/" + name)
+    for e in extra:
+        if e and str(e).startswith("/"):
+            h = _account_home(str(e))
+            if h:
+                out.add(h)
+    return sorted(out)
+
+
 def _local_listen_ports() -> list[int]:
     """Lo que escucha en este host (una base de datos local, un php-fpm por TCP): conectarse a eso es normal."""
     from arx.modules import portwatch
@@ -524,10 +680,16 @@ def build_policy(unit: str) -> tuple[dict | None, str]:
     if show.get("RootDirectory") or show.get("RootImage"):
         return None, "it runs in its own root directory"
     es = exec_start(unit)
+    if es is None and os.path.exists(os.path.join(dropin_dir(unit), DROPIN)):
+        es = package_exec_start(unit)   # ya confinado (L2-4: volver a aprender para ampliar): el de la unidad
     if es is None:
         return None, "its ExecStart cannot be wrapped (several commands, or the @ prefix)"
     main = re.search(r"path=(\S+)", show.get("ExecStart", ""))
     main_exe = main.group(1) if main else None
+    if LAUNCHER in show.get("ExecStart", ""):
+        # 0.1.2 · lim-red (L2-4, lo encontró el lab): ya confinado, ExecStart es el python del lanzador; la política
+        # se volvía a aprender con python como programa (sin la configuración de nginx, sin sus programas)
+        main_exe = _orig_exe(unit) or main_exe
     if main_exe and NO_CONFINE.match(os.path.basename(main_exe)):
         return None, "a mail or database server: what it writes cannot be learned safely"
     pids = _unit_pids(unit)
@@ -541,6 +703,13 @@ def build_policy(unit: str) -> tuple[dict | None, str]:
         writes.add(os.path.dirname(show["PIDFile"]))
     writes |= _open_for_write(pids)
     writes |= _nginx_writes(main_exe or "") | _php_writes(main_exe or "") | _mail_writes(execs)
+    # 0.1.2 · lim-red (L2-4, lo encontró el lab en Rocky 9): el fichero de pid en /run (PIDFile=/run/nginx.pid en
+    # Debian y en RHEL) se quedaba sin conceder (/run es demasiado amplio) y nginx no arrancaba confinado. Ese fichero,
+    # y solo él (el lanzador lo crea vacío antes de confinar)
+    touch = set()
+    for pf in [show.get("PIDFile", "")] + sorted(_nginx_pidfiles(main_exe or "")):
+        if pf.startswith("/") and os.path.realpath(os.path.dirname(pf)) in BROAD:
+            touch.add(os.path.normpath(pf))
     # los directorios de la web donde el servidor web ya escribe (subidas, cachés): donde tiene ficheros suyos
     try:
         from arx import config
@@ -572,10 +741,29 @@ def build_policy(unit: str) -> tuple[dict | None, str]:
     paths = [[p, int(WRITE_RIGHTS)] for p in sorted(writes)]
     paths += [[d, int(FS_WRITE_FILE | FS_TRUNCATE)] for d in DEVICES] + [["/proc", int(FS_WRITE_FILE)]]
     paths += [[e, int(FS_EXECUTE)] for e in execute]
+    paths += [[t, int(FS_WRITE_FILE | FS_TRUNCATE)] for t in sorted(touch)]
+    # 0.1.2 · lim-red (L2-4): las lecturas, fuera de las casas de las personas
+    home = None
+    if show.get("User"):
+        try:
+            import pwd
+            home = pwd.getpwnam(show["User"]).pw_dir
+        except KeyError:
+            home = None
+    used = _used_paths(pids) | writes | set(execute) | {x for x in (home, show.get("WorkingDirectory")) if x}
+    try:   # las raíces web (en /home/<cuenta>/public_html en un alojamiento compartido)
+        from arx import config as _config
+        used |= {str(r) for r in (_config.read_json(webroots._state_path(), {}) or {})}
+    except Exception:  # noqa: BLE001
+        pass
+    reads = read_paths(used)
+    paths += [[r, int(FS_READ_FILE | FS_READ_DIR)] for r in reads]
     listen = _listen_ports(unit)
     connect = sorted(set(egress) | set(_local_listen_ports()) | {53})
-    policy = {"v": 2, "unit": unit, "handled_fs": int(HANDLED), "paths": paths, "net": True, "bind": listen,
-              "connect": connect, "nnp": not as_root, "at": int(time.time()),
+    policy = {"v": 3, "unit": unit, "handled_fs": int(HANDLED | FS_READ_FILE | FS_READ_DIR), "paths": paths,
+              "net": True, "bind": listen, "connect": connect, "nnp": not as_root, "at": int(time.time()),
+              "udp_connect": sorted(set(_udp_egress_ports(unit)) | {53}), "udp_bind": [],
+              "reads": reads, "egress_enforced": _egress_enforced(unit), "touch": sorted(touch),
               "shell": any(os.path.basename(e) in SHELLS for e in execute),
               "interpreter": bool(main_exe and INTERPRETERS.match(os.path.basename(main_exe)))}
     return policy, ""
@@ -655,9 +843,18 @@ def proposal_text(unit: str, policy: dict, ports, abi: int) -> tuple[str, str]:
         why += " " + tr("It uses a shell (PHP mail() does), so a web shell could still start one.")
     if policy.get("interpreter"):
         why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.")
-    why += " " + tr("Reads are not limited. It takes effect the next time it restarts. If it then fails to start, Arx "
-                    "removes it by itself only with the kernel's Landlock audit for that process (Linux 6.15+); "
-                    "otherwise it tells you and you decide")
+    if policy.get("reads") is not None:   # 0.1.2 · lim-red (L2-4)
+        why += " " + tr("Reads: everything except the homes of people (/home, /root), other than the ones it uses.")
+    else:
+        why += " " + tr("Reads are not limited.")
+    why += " " + (tr("UDP and IP addresses are limited by Arx's outbound profile of this service, already cutting.")
+                  if policy.get("egress_enforced") else
+                  tr("UDP (before Linux with Landlock ABI 10) and IP addresses are limited by Arx's outbound profile "
+                     "of this service once it finishes learning; Landlock only knows ports."))
+    why += " " + tr("It takes effect the next time it restarts. If it then fails to start, Arx never removes it on a "
+                    "hunch: with the kernel's Landlock audit (Linux 6.15+) it removes it once; otherwise it runs a trial "
+                    "start under the kernel's audit and only widens it with what the package or root's configuration "
+                    "declares")
     return title, why
 
 
@@ -1139,6 +1336,381 @@ def _journal_json(args: list[str]) -> list[dict]:
     return out
 
 
+# ── 0.1.2 · lim-red (L2-4): recuperación segura sin la auditoría de Landlock (Linux < 6.15) ─────────────────────
+# Hasta ahora, con ABI < 7 un servicio que Landlock rompía tras una actualización quedaba caído hasta que actuara una
+# persona: lo que el servicio imprime no prueba nada (un intruso imprime «Permission denied» y sale) y el núcleo no
+# registraba las negaciones de Landlock. Pero el núcleo sí registra, con auditoría, CADA llamada que falla con EACCES,
+# con su pid, su ruta o su puerto, y eso no lo escribe nadie más. Un arranque de prueba controlado por Arx:
+#   1. una regla de auditoría temporal (EACCES de la cuenta del servicio) y el servicio arranca otra vez, tal cual;
+#   2. de lo negado al proceso PRINCIPAL (ExecMainPID: los workers y un webshell no cuentan), fuera lo que negó SELinux
+#      (su AVC va en el mismo evento) y lo que el permiso normal ya niega (se comprueba como la cuenta del servicio, sin
+#      efectos: access(2) tras soltar privilegios en un hijo): lo que queda lo negó Landlock;
+#   3. solo cuenta lo LEGITIMADO por algo que solo root escribe: la política vuelta a aprender ahora (la unidad, la
+#      configuración de root del servicio, nginx -T) lo cubre, o es un fichero o directorio del paquete del propio
+#      programa (dpkg/rpm). Entonces el confinamiento NO se quita: se amplía con eso y el servicio arranca.
+# Lo que el atacante puede (con la cuenta del servicio: la web, sus subidas, su código) es hacer que el arranque falle y
+# que se niegue lo que quiera; pero eso no estará legitimado por un fichero de root o del paquete que no estuviera ya en
+# la política: lo que sí lo está solo cambia con root (una actualización, el administrador), el caso legítimo. Y nunca
+# se quita nada: como mucho se añade lo que el paquete o root declararon. Una prueba por invocación fallida.
+TRIAL_WAIT_S = 15
+TRIAL_ROUNDS = 3
+TRIAL_KEY = "arx-lltrial"
+_SYSCALLS = {   # número → operación, por arquitectura (lo que puede negar Landlock al arrancar)
+    "x86_64": {2: "open", 257: "open", 437: "open", 59: "exec", 322: "exec", 49: "bind", 42: "connect",
+               83: "write", 258: "write", 87: "write", 263: "write", 82: "write", 264: "write", 316: "write",
+               86: "write", 265: "write", 88: "write", 266: "write", 133: "write", 259: "write", 76: "write",
+               77: "write"},
+    "aarch64": {56: "open", 437: "open", 221: "exec", 281: "exec", 200: "bind", 203: "connect", 34: "write",
+                35: "write", 38: "write", 276: "write", 37: "write", 36: "write", 33: "write", 45: "write",
+                46: "write"},
+}
+_REC = re.compile(r"\b(\w+)=(\"[^\"]*\"|\S+)")
+
+
+def _auditctl(args: list[str], run=None) -> bool:
+    import shutil
+    if run is None:
+        if not shutil.which("auditctl"):
+            return False
+        run = lambda a: subprocess.run(["auditctl", *a], capture_output=True, text=True, timeout=15)  # noqa: E731
+    try:
+        r = run(args)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return getattr(r, "returncode", 1) == 0
+
+
+def trial_denials(records, main_pid, machine: str | None = None, exes=()) -> list[dict]:
+    """Lo negado con EACCES al proceso principal en el arranque de prueba, sin lo que negó SELinux. [{op, path|port}]
+    El principal es ExecMainPID o, en un servicio Type=forking (nginx, apache), el proceso del ExecStart: hijo directo
+    de systemd (ppid 1) con el programa de la unidad (`exes`). Los workers y un webshell son hijos del servicio."""
+    import platform
+    table = _SYSCALLS.get(machine or platform.machine(), {})
+    by: dict[str, dict] = {}
+    for t, serial, body in records:
+        e = by.setdefault(serial, {"paths": [], "avc": False})
+        kv = {k: v.strip('"') for k, v in _REC.findall(body)}
+        if t in ("SYSCALL", "1300"):
+            e["sc"] = kv
+        elif t in ("PATH", "1302"):
+            e["paths"].append(kv)
+        elif t in ("CWD", "1307"):
+            e["cwd"] = kv.get("cwd")
+        elif t in ("SOCKADDR", "1306"):
+            e["saddr"] = kv.get("saddr")
+        elif t in ("AVC", "1400") or "avc:" in body:
+            e["avc"] = True
+    out = []
+    for e in by.values():
+        sc = e.get("sc") or {}
+        main = str(sc.get("pid")) == str(main_pid) or (str(sc.get("ppid")) == "1" and sc.get("exe") in set(exes))
+        if not main or sc.get("exit") not in ("-13", "-1", "-18", "EACCES(Permission", "EACCES", "EPERM(Operation",
+                                              "EXDEV(Invalid") or e["avc"]:
+            continue
+        try:
+            op = table.get(int(sc.get("syscall", "-1")), "other")
+        except ValueError:
+            op = "other"
+        if op in ("bind", "connect"):
+            port = None
+            raw = e.get("saddr") or ""
+            if len(raw) >= 8 and raw[:4] in ("0200", "0A00"):   # sockaddr_in / in6: familia (LE) y puerto (BE)
+                port = int(raw[4:8], 16)
+            out.append({"op": op, "port": port})
+            continue
+        if op == "open":
+            try:
+                flags = int(sc.get("a2", "0"), 16)
+            except ValueError:
+                flags = 0
+            op = "write" if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC) else "read"
+        names = [p for p in e["paths"] if p.get("name")]
+        target = next((p for p in names if p.get("nametype") in ("CREATE", "DELETE", "NORMAL")), names[-1] if names else None)
+        if not target:
+            continue
+        path = target["name"]
+        if not path.startswith("/") and e.get("cwd"):
+            path = os.path.normpath(os.path.join(e["cwd"], path))
+        out.append({"op": op, "path": path, "create": target.get("nametype") in ("CREATE", "DELETE")})
+    principals = {str(main_pid)} if main_pid and str(main_pid) != "0" else set()
+    principals |= {str(e["sc"].get("pid")) for e in by.values()
+                   if e.get("sc") and str(e["sc"].get("ppid")) == "1" and e["sc"].get("exe") in set(exes)}
+    out += _landlock_records(records, exes, principals)
+    seen, uniq = set(), []
+    for d in out:
+        k = (d["op"], d.get("path"), d.get("port"))
+        if k not in seen:
+            seen.add(k)
+            uniq.append(d)
+    return uniq[:64]
+
+
+_BLOCKER_OP = (("fs.execute", "exec"), ("fs.read_file", "read"), ("fs.read_dir", "read"), ("net.bind", "bind"),
+               ("net.connect", "connect"), ("fs.", "write"))
+
+
+def _landlock_records(records, exes=(), pids=None) -> list[dict]:
+    """Con ABI 7+, lo que registra el PROPIO Landlock (LANDLOCK_ACCESS, 1423) en los dominios que creó el lanzador de
+    la unidad (LANDLOCK_DOMAIN «allocated», 1424, con el programa del lanzador o el de la unidad y, revisión ronda 2,
+    creado por el proceso principal: `pids`, el ExecMainPID o el hijo de systemd de las llamadas registradas; otro
+    proceso con el mismo programa no aporta nada). Es la negación de Landlock en persona: no hace falta comprobar el
+    permiso normal. Lo legitimado se sigue exigiendo igual."""
+    ours, access = set(), []
+    for t, _serial, body in records:
+        kv = {k: v.strip('"') for k, v in _REC.findall(body)}
+        if t in _DOMAIN_TYPES and kv.get("status") == "allocated" and kv.get("exe") in set(exes) and \
+                (pids is None or str(kv.get("pid")) in pids):
+            ours.add(kv.get("domain"))
+        elif t in _ACCESS_TYPES:
+            access.append(kv)
+    out = []
+    for kv in access:
+        if kv.get("domain") not in ours:
+            continue
+        blocker = kv.get("blockers", "").split(",")[0]
+        op = next((o for prefix, o in _BLOCKER_OP if blocker.startswith(prefix)), None)
+        if op in ("bind", "connect"):
+            try:
+                out.append({"op": op, "port": int(kv.get("dest") or kv.get("src") or 0) or None, "landlock": True,
+                            **({"proto": "udp"} if "udp" in blocker else {})})
+            except ValueError:
+                continue
+        elif op and kv.get("path", "").startswith("/"):
+            out.append({"op": op, "path": kv["path"], "create": blocker in ("fs.make_reg", "fs.make_dir",
+                                                                             "fs.remove_file", "fs.remove_dir"),
+                        "landlock": True})
+    return out
+
+
+def dac_allows(path: str, op: str, uid: int, gid: int, groups=()) -> bool | None:
+    """¿Lo dejaría el permiso normal a esa cuenta? En un hijo que suelta privilegios y pregunta access(2): sin efectos.
+    None si no se puede saber."""
+    if not hasattr(os, "fork"):
+        return None
+    target = path if os.path.exists(path) or op != "write" else os.path.dirname(path) or "/"
+    mode = {"write": os.W_OK, "exec": os.X_OK, "read": os.R_OK}.get(op, os.R_OK)
+    if op == "write" and target != path:
+        mode = os.W_OK | os.X_OK
+    try:
+        pid = os.fork()
+    except OSError:
+        return None
+    if pid == 0:   # pragma: no cover - en el hijo
+        try:
+            os.setgroups(list(groups))
+            os.setgid(gid)
+            os.setuid(uid)
+            os._exit(0 if os.access(target, mode) else 1)
+        except BaseException:  # noqa: BLE001
+            os._exit(2)
+    _p, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status >> 8
+    return {0: True, 1: False}.get(code)
+
+
+def _covers(policy: dict, d: dict) -> bool:
+    """¿Lo cubre esta política? (una ruta con ese derecho, o un puerto)"""
+    if d["op"] in ("bind", "connect"):   # revisión: TCP y UDP por separado (nginx con QUIC escucha el 443 en los dos)
+        key = ("udp_" if d.get("proto") == "udp" else "") + d["op"]
+        return d.get("port") in (policy.get(key) or [])
+    right = {"write": FS_WRITE_FILE | FS_MAKE_REG, "exec": FS_EXECUTE, "read": FS_READ_FILE}.get(d["op"], 0)
+    path = d["path"]
+    for p, access in policy.get("paths") or []:
+        if int(access) & right and (path == p or path.startswith(p.rstrip("/") + "/")):
+            return True
+    return False
+
+
+def _package_legit(d: dict, main_exe: str, package_of=None) -> bool:
+    """¿Es un fichero (o, al crear, un directorio) del mismo paquete que el programa del servicio? (dpkg/rpm: de root)"""
+    if d["op"] not in ("write", "exec", "read") or not main_exe:
+        return False
+    if package_of is None:
+        from arx.modules import provenance
+        package_of = provenance.package_of
+    try:
+        mine = package_of(os.path.realpath(main_exe))
+        what = d["path"] if not d.get("create") else os.path.dirname(d["path"])
+        return bool(mine) and package_of(what) == mine
+    except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, no se legitima nada
+        return False
+
+
+def heal_plan(denials: list[dict], old: dict, new: dict | None, main_exe: str, dac=None,
+              package_of=None) -> tuple[list[dict], list[dict]]:
+    """(lo legitimado que Landlock negó, lo demás que Landlock negó). `dac(d) -> bool|None`."""
+    legit, rest = [], []
+    for d in denials:
+        if d["op"] not in ("bind", "connect") and not d.get("landlock"):
+            if dac is not None and dac(d) is not True:
+                continue   # lo niega el permiso normal (o no se sabe): no es de Landlock
+        if _covers(old, d):
+            continue       # ya estaba permitido: esa negación no es de esta política
+        if (new and _covers(new, d)) or _package_legit(d, main_exe, package_of):
+            legit.append(d)
+        else:
+            rest.append(d)
+    return legit, rest
+
+
+def _merged(old: dict, new: dict) -> dict:
+    """Lo de antes MÁS lo vuelto a aprender: nunca se quita nada (con el servicio caído, lo que aprende de sus procesos
+    —sus puertos en escucha, lo que tiene abierto— sale vacío; lo encontró el lab: nginx perdía su bind al 80)."""
+    rights: dict[str, int] = {}
+    for p, a in [*(old.get("paths") or []), *(new.get("paths") or [])]:
+        rights[p] = rights.get(p, 0) | int(a)
+    out = dict(old, **new)
+    out["paths"] = [[p, a] for p, a in rights.items()]
+    out["handled_fs"] = int(old.get("handled_fs", 0)) | int(new.get("handled_fs", 0))
+    for k in ("bind", "connect", "udp_bind", "udp_connect", "touch", "reads"):
+        if old.get(k) is not None or new.get(k) is not None:
+            out[k] = sorted(set(old.get(k) or []) | set(new.get(k) or []))
+    return out
+
+
+def _covering(policy: dict, d: dict) -> list | None:
+    """La regla de `policy` que cubre esa negación (la más estrecha), o None."""
+    right = {"write": FS_WRITE_FILE | FS_MAKE_REG, "exec": FS_EXECUTE, "read": FS_READ_FILE}.get(d.get("op"), 0)
+    best = None
+    for p, access in policy.get("paths") or []:
+        if int(access) & right and (d.get("path") == p or str(d.get("path", "")).startswith(p.rstrip("/") + "/")):
+            if best is None or len(p) > len(best[0]):
+                best = [p, int(access)]
+    return best
+
+
+def _widened(new: dict, legit: list[dict], learned: dict | None = None) -> dict:
+    """Revisión #6: la política de ANTES (`new`) más exactamente lo legitimado: la regla de la política vuelta a
+    aprender (`learned`) que cubre cada negación, o el fichero o el directorio del paquete. Lo demás que se aprendió de
+    nuevo (las escrituras en las raíces web, que el atacante puede sembrar) no entra."""
+    out = dict(new, paths=[list(p) for p in new.get("paths") or []])
+    for d in legit:
+        if _covers(out, d):
+            continue
+        if d["op"] in ("bind", "connect"):
+            key = ("udp_" if d.get("proto") == "udp" else "") + d["op"]
+            if d.get("port"):
+                out[key] = sorted(set(out.get(key) or []) | {int(d["port"])})
+            continue
+        rule = _covering(learned, d) if learned else None
+        if rule:
+            out["paths"].append(rule)
+            continue
+        if d["op"] == "exec":
+            out["paths"].append([d["path"], int(FS_EXECUTE)])
+        elif d["op"] == "write":
+            out["paths"].append([os.path.dirname(d["path"]) if d.get("create") or not os.path.isdir(d["path"])
+                                 else d["path"], int(WRITE_RIGHTS)])
+        elif d["op"] == "read":
+            out["paths"].append([d["path"], int(FS_READ_FILE | FS_READ_DIR)])
+    return out
+
+
+def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> list[dict] | None:
+    """El arranque de prueba: regla de auditoría temporal, reinicio, lectura de lo negado. None si no se pudo."""
+    import pwd
+    user = show.get("User") or "root"
+    try:
+        uid = pwd.getpwnam(user).pw_uid if not user.isdigit() else int(user)
+    except KeyError:
+        return None
+    rule = ["-F", "arch=b64", "-S", "all", "-F", "exit=-EACCES", "-F", f"uid={uid}", "-F", "ppid=1", "-k", TRIAL_KEY]
+    # 0.1.2 · lim-red (L2-4): la auditoría del núcleo por netlink (auditnl), sin auditd: la regla, encender la
+    # auditoría si estaba apagada (y dejarla como estaba) y leer el multicast que también lee journald. auditctl y sus
+    # ficheros quedan como otra vía, no como requisito
+    from arx.modules import auditnl
+    via_nl = records is None and run is None and auditnl.available()
+    data, reader, held = None, None, None
+    datas: list = []
+    if records is None and run is None:
+        st0 = auditnl.status() or {}
+        if st0.get("failure") == 2:
+            # revisión (ronda 2): con «-f 2» un registro perdido es un pánico del núcleo; una prueba no lo arriesga
+            return None
+    if via_nl:
+        auditnl.remove_key(TRIAL_KEY)   # lo que quedara de una prueba interrumpida
+        auditnl.restore_held()
+        # EACCES (lo de Landlock y del permiso normal), EPERM y EXDEV (REFER de Landlock), solo del principal (ppid 1);
+        # con «-a task,never» (Fedora, Amazon Linux 2023), ese «never» fuera mientras dura la prueba (#7), y la
+        # auditoría encendida si estaba apagada: las dos cosas apuntadas antes en disco
+        datas = [auditnl.rule_data(uid, TRIAL_KEY, e) for e in (-13, -1, -18)]
+        held = auditnl.hold(True)
+        added = [d for d in datas if auditnl.rule(True, d)] if held is not None else []
+        if held is None or len(added) < len(datas):
+            for d in added:
+                auditnl.rule(False, d)
+            auditnl.release(held)
+            via_nl = False
+        else:
+            data = datas
+            reader = auditnl.Reader(TRIAL_KEY).__enter__()
+    if not via_nl and records is None and not _auditctl(["-a", "always,exit", *rule], run):
+        return None
+    from arx.modules import noexec
+    start = time.time()
+    try:
+        # revisión #5: sin reset-failed (anularía StartLimitBurst: un bucle de reinicios con la venia de Arx)
+        noexec._systemctl("restart", unit)
+        for _ in range(int(TRIAL_WAIT_S / 0.5)):
+            st = _show(unit, ("ActiveState", "SubState", "ExecMainPID", "ExecMainCode"))
+            if st.get("ActiveState") in ("failed", "inactive") or st.get("SubState") in ("auto-restart", "running"):
+                if st.get("SubState") != "running" or time.time() - start > 3:
+                    break
+            wait(0.5)
+    finally:
+        if via_nl:
+            reader.__exit__(None, None, None)
+            for d in data:
+                auditnl.rule(False, d)
+            auditnl.release(held)
+        elif records is None:
+            _auditctl(["-d", "always,exit", *rule], run)
+    st = _show(unit, ("ActiveState", "SubState", "ExecMainPID"))
+    if st.get("ActiveState") == "active" and st.get("SubState") == "running":
+        return []   # arrancó: no era Landlock (o algo pasajero)
+    if via_nl:
+        recs = list(reader.records)
+    else:
+        recs = records if records is not None else [r for r in audit_records(start - 1, time.time() + 1)]
+    exes = {os.path.realpath(x) for x in (_orig_exe(unit), sys.executable, _launcher_python(unit)) if x}
+    return trial_denials(recs, st.get("ExecMainPID"), exes=exes)
+
+
+def _launcher_python(unit: str) -> str:
+    """El python con que el drop-in de Arx arranca el lanzador de esta unidad."""
+    try:
+        with open(os.path.join(dropin_dir(unit), DROPIN), encoding="utf-8") as f:
+            m = re.search(r"^ExecStart=[-+!:]*(\S+) -I ", f.read(), re.M)
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
+
+
+def _orig_exe(unit: str) -> str:
+    """El programa de la unidad SIN el lanzador (con el drop-in, ExecStart es el python del lanzador: legitimar por
+    el paquete de python sería legitimar cualquier cosa de python)."""
+    es = package_exec_start(unit)
+    if not es:
+        return ""
+    import shlex
+    try:
+        prog = shlex.split(es[1])[0]
+    except (ValueError, IndexError):
+        return ""
+    return os.path.realpath(ll_which(prog))
+
+
+def _apply_policy(unit: str, policy: dict) -> bool:
+    """Escribe el lanzador con esta política (el drop-in no cambia) y recarga systemd."""
+    from arx.modules import noexec
+    text = launcher_text(policy)
+    if text is None:
+        return False
+    _write(os.path.join(dropin_dir(unit), LAUNCHER), text, 0o644)
+    r = noexec._systemctl("daemon-reload")
+    return bool(r and r.returncode == 0)
+
+
 def sweep(now: float | None = None, journal=None) -> list[dict]:
     """Un servicio confinado que NO arranca por culpa de Landlock se devuelve a como estaba, una vez (falla abierto, con
     aviso). Revisión 0.1.2, S1: antes bastaba con que estuviera «failed», y un webshell con `kill -9 $MAINPID` le
@@ -1207,6 +1779,18 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
         landlock = (not mark.get("proven") and not mark.get("listened") and exited and quick and
                     landlock_evidence([show.get("ExecMainPID") or show.get("MainPID")], wall_start - 2,
                                       wall_start + max(ran, 0) + 5, abi, records=journal))
+        if not landlock and exited and quick and not mark.get("proven") and not mark.get("listened") \
+                and _trial_due(unit, mark, inv):
+            # 0.1.2 · lim-red (L2-4): sin la auditoría de Landlock (ABI < 7, o con ella pero la auditoría del núcleo
+            # apagada: entonces no hay registros), el arranque de prueba controlado por Arx, que la enciende un momento
+            mark.update(trial=inv, trial_key=_policy_key(unit), trial_at=int(time.time()))
+            dirty = True
+            healed = _quiet_trial(unit, show)
+            mark["trial_inv"] = _show(unit, ("InvocationID",)).get("InvocationID", "")   # la de la propia prueba
+            if healed is not None:
+                out.append(healed)
+                if healed.get("kind") == "landlock_healed":
+                    continue
         if not landlock:
             if mark.get("told") != inv:   # una vez por invocación: que lo mire una persona
                 mark["told"] = inv
@@ -1249,6 +1833,107 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
     except Exception:  # noqa: BLE001 - el filtro de memfd no deja sin mirar lo demás
         pass
     return out
+
+
+def _policy_key(unit: str) -> str:
+    import hashlib
+    try:
+        with open(os.path.join(dropin_dir(unit), LAUNCHER), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def _trial_due(unit: str, mark: dict, inv: str) -> bool:
+    """Revisión #5: una prueba por unidad y versión de política (y como mucho una al día); nunca por la invocación que
+    abrió la propia prueba, ni para un servicio de un solo disparo (se volvería a ejecutar)."""
+    if inv and inv in (mark.get("trial"), mark.get("trial_inv")):
+        return False
+    if mark.get("trial_key") == _policy_key(unit) and time.time() - float(mark.get("trial_at") or 0) < 86400:
+        return False
+    if _show(unit, ("Type",)).get("Type") == "oneshot":
+        return False
+    return True
+
+
+def _quiet_trial(unit: str, show: dict) -> dict | None:
+    try:
+        return trial_and_heal(unit, show)
+    except Exception:  # noqa: BLE001 - la prueba nunca tumba el barrido: queda el aviso de siempre
+        return None
+
+
+def trial_and_heal(unit: str, show: dict, run=None, records=None, dac=None, package_of=None,
+                   rebuild=None) -> dict | None:
+    """La prueba y, si lo negado está legitimado, la ampliación. Un hallazgo (curado o con lo negado) o None."""
+    import pwd
+
+    from arx.i18n import tr
+    from arx.modules import noexec, response
+    denials = _trial(unit, show, run, records)
+    if denials is None:
+        return None
+    try:
+        with open(os.path.join(dropin_dir(unit), LAUNCHER), encoding="utf-8") as f:
+            m = re.search(r"^POLICY = (\{.*\})$", f.read(), re.M)
+        import ast
+        old = ast.literal_eval(m.group(1)) if m else {}
+    except (OSError, ValueError, SyntaxError):
+        old = {}
+    new, _why = (rebuild or build_policy)(unit)
+    if new:
+        new = _merged(old, new)
+    user = show.get("User") or "root"
+    try:
+        pw = pwd.getpwnam(user)
+        creds = (pw.pw_uid, pw.pw_gid, os.getgrouplist(user, pw.pw_gid))
+    except KeyError:
+        creds = (0, 0, [])
+    dac = dac or (lambda d: dac_allows(d["path"], d["op"], *creds))
+    main_exe = _orig_exe(unit)
+    legit, rest = heal_plan(denials, old, new, main_exe, dac, package_of)
+    shown = ", ".join(f"{d['op']} {d.get('path') or d.get('port')}" for d in (legit + rest)[:6])
+    if legit and new:
+        policy = _widened(old or new, legit, new)
+        if not _apply_policy(unit, policy):
+            return None
+        started = noexec._systemctl("restart", unit)
+        for _round in range(TRIAL_ROUNDS - 1 if records is None else 0):
+            # lo siguiente que necesite (un servicio se para en la primera negación): otra prueba, otra ampliación
+            time.sleep(1.5)
+            st = _show(unit, ("ActiveState", "SubState"))
+            if st.get("ActiveState") == "active":
+                break
+            more = _trial(unit, show, run, None) or []
+            more_legit, more_rest = heal_plan(more, policy, new, main_exe, dac, package_of)
+            if not more_legit:
+                rest += more_rest
+                break
+            legit += more_legit
+            policy = _widened(policy, more_legit, new)
+            if not _apply_policy(unit, policy):
+                break
+            started = noexec._systemctl("restart", unit)
+        shown = ", ".join(f"{d['op']} {d.get('path') or d.get('port')}" for d in legit[:6])
+        response.record({"kind": "landlock_healed", "detail": unit, "result": shown[:300]})
+        return {"sev": "med", "kind": "landlock_healed", "fp_key": f"landlock_healed|{unit}|{shown[:80]}",
+                "detail": tr("{unit} did not start confined: a trial start under the kernel's audit showed Landlock "
+                             "denied {what}, which its package or root's configuration declares. Arx widened the "
+                             "confinement with exactly that (it stays confined) and started it again ({state})",
+                             unit=unit, what=shown,
+                             state=tr("running") if started and started.returncode == 0 else tr("still failing")),
+                "why": tr("an update needed something new; nothing was removed from the confinement"),
+                "target": {"unit": unit, "added": legit[:16]}}
+    if rest or denials:
+        return {"sev": "high", "kind": "landlock_suspect", "fp_key": f"landlock_trial|{unit}|{shown[:80]}",
+                "detail": tr("{unit} does not start confined. A trial start under the kernel's audit shows Landlock "
+                             "denied: {what}; neither its package nor root's configuration declares it, so the "
+                             "confinement stays", unit=unit, what=shown or "-"),
+                "why": tr("an intruder with the service's account can make it fail and ask for anything, but not "
+                          "make a package or root's configuration declare it. If it is legitimate:  arx proposals "
+                          "revert landlock:{unit}", unit=unit),
+                "target": {"unit": unit, "denied": (legit + rest)[:16]}}
+    return None
 
 
 def _stale_binary(main_pid) -> bool:

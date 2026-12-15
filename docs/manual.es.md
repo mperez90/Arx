@@ -591,9 +591,12 @@ quien nunca ha usado Telegram.
   este servidor, desde una que ya tenía tráfico real con él antes de esos SYN (conexiones completas vistas en al menos
   dos barridos distintos, con diez minutos o más entre ellas: un balanceador, un proxy, un healthcheck; un handshake
   suelto no basta), o desde una red que pongas con
-  `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, solo se avisa. Lo que solo tiene SYN como
-  prueba nunca sale del servidor: ni a AbuseIPDB, ni a
-  CrowdSec, ni en `arx forensics --indicators`.
+  `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, solo se avisa. Las conexiones nuevas a los
+  puertos públicos del host, TCP y UDP (los que alcanzan con conexiones completas muchas redes, que se descubren
+  solos, también los que publica Docker y los servicios UDP que contestan a Internet; o los que pongas con
+  `sudo arx config set public_ports 80,443`, que valen para los dos) nunca las corta un escaneo: un visitante real
+  cuya dirección alguien falsificó sigue entrando en la web. Lo que solo tiene SYN como prueba nunca sale del servidor: ni a
+  AbuseIPDB, ni a CrowdSec, ni en `arx forensics --indicators`.
 - **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-las-cuentas).
 
 **Paso 8: programa de mejora** (opcional, por defecto no). Sección 12.
@@ -1054,7 +1057,13 @@ mucho 500 tareas de `at`, más lo plantado o cambiado entre los ficheros que Arx
 `profile.d`). Mientras la cuota siga superada, las copias de solo evidencia que vengan después (un minero, un programa
 que corre desde memoria) guardan solo su hash. Lo demás le deja libre a la persistencia una octava parte de la cuota, y
 el barrido tras una intrusión copia hasta la mitad de la cuota. Un fichero que ocupa más de 64 MB, o uno que ya no cabe,
-guarda **solo su hash y sus metadatos**. Si había que retirarlo:
+no se copia: desde 0.1.2, si había que retirarlo, se **mueve sin copiar** (los mismos bloques, ni un byte más de disco):
+al vault cuando está en el mismo montaje; con un reflink (Btrfs, XFS con reflink, bcachefs) cuando es el mismo sistema
+de ficheros por otro montaje; o a una carpeta `.arx-quarantine` solo de root en la raíz de su montaje (si esa raíz es de
+root y nadie más la escribe, o tiene el bit pegajoso como `/tmp`). Lo movido queda de root y sin permisos, no cuenta en
+la cuota y nunca se rota; `arx restore` lo devuelve con un rename. Solo lo que no se puede mover sin copiar (un sistema
+de ficheros de solo lectura, un fichero montado por bind él solo, una raíz de montaje que escribe otro) guarda **solo su
+hash y sus metadatos** y, si había que retirarlo:
 
 - un dropper o una webshell se **neutraliza en su sitio**: sin ningún permiso y de root, su cuenta ya no lo puede
   ejecutar ni leer (root sí); un enlace duro de la misma cuenta recibe lo mismo y ese nombre se quita;
@@ -1358,7 +1367,7 @@ Las claves:
 | `recovery.enabled` | true / false | true | versiones cada hora de las carpetas de datos, para recuperar lo que cifre un ransomware |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutos que espera un cambio sensible pedido desde fuera, para que puedas cancelarlo |
 | `remote.local_nets` | CIDR, CIDR… | — | redes que cuentan como dentro de la red del servidor para arx remote (además de las suyas) |
-| `vault.max_file_mb` | 1–1024 | 64 | fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, solo su hash, y lo que había que retirar se neutraliza en su sitio |
+| `vault.max_file_mb` | 1–1024 | 64 | fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, no se copia: lo que había que retirar se mueve sin copiar (mismo sistema de ficheros) o, si no se puede, se neutraliza en su sitio |
 | `vault.quota_mb` | 64–1048576 | 2048 | espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan) |
 
 ### 7.12 `arx account`: quién gobierna Arx en este servidor
@@ -1901,7 +1910,12 @@ Un programa empezó a escuchar en el puerto 4444, que nada usaba en este servido
   legítimo.
 - **Análisis**, solo con modelo, explica el hallazgo en lenguaje claro. El modelo nunca actúa.
 
-Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes.
+Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes y en lo que va al modelo: por su forma (un
+prefijo de llave conocido, un nombre que dice contraseña o token, la opción de clave de una herramienta) y, desde
+0.1.2, por su contexto: un valor que parece aleatorio tras un nombre o una opción como `MAILGUN_KEY=`, `--auth`,
+`?sig=` o `aws_secret_access_key`, lo que se pasa por una tubería a quien lee una clave (`echo … | sudo -S`,
+`--password-stdin`) y un UUID usado como token. Las direcciones, rutas, hashes, huellas de llaves e ids nunca se
+tapan: son evidencia.
 
 **Botones.** Con el control desde el chat activado (paso 4), una alerta lleva botones para lo que puedes decidir:
 
@@ -2208,11 +2222,20 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
 - «Cuenta de administración» se decide por cuenta, también para las de directorio (sssd, FreeIPA, Active Directory):
   uid 0, los grupos sudo, wheel y admin, el grupo que exige `pam_wheel` para `su`, una regla de doas que le deja
   ejecutar cualquier cosa como root (manda la última regla que la nombra, así que un `deny` posterior gana), o una
-  concesión de sudoers que equivale a root (`ALL`, o una shell), también en cuentas de sistema. Nada más cuenta: un
-  solo comando, aunque sea con `NOPASSWD` (reiniciar un servicio, una copia de seguridad), no hace administradora a una
-  cuenta, y tampoco `sudo docker`, `sudo systemctl` o `sudo vim`, aunque con cada uno se pueda llegar a root. Esa
-  sesión no protege su dirección; es la dirección segura (un atacante con esa concesión no gana nada con ella), y si
-  administras el servidor así, date `ALL` o usa una cuenta del grupo sudo o wheel.
+  concesión de sudo o doas que equivale a root, también en cuentas de sistema. Equivale a root lo que la concesión
+  permite de verdad, juzgado por lo que este equipo dice de cada programa, sin listas de terceros y sin red: lo que
+  importa el binario (ejecutar otros programas, cargar bibliotecas, escribir ficheros) y lo que documenta su página de
+  manual (un escape a la shell, un paginador, un editor, recetas leídas del directorio actual). `ALL` o una shell;
+  cualquier programa con una salida cuando la regla deja libres sus argumentos (o un comodín en los argumentos, o en la
+  ruta del programa: `/usr/bin/*`, `/bin/*sh`); con los argumentos fijados, un editor, un paginador (salvo las
+  herramientas de systemd desde la 247, que bajo sudo paginan en modo seguro, si `SETENV` o `env_keep` no lo deshacen),
+  un programa interactivo y una herramienta que lee su receta del directorio actual (`make` sin `-C`); un intérprete
+  con el código fijado en la regla (`python3 -c …`, un programa de awk) solo dice lo que hace ese código; `sudoedit`
+  solo cuenta sobre un fichero que da root; `env_keep` de `LD_PRELOAD`, `LD_LIBRARY_PATH` o `PYTHONPATH` (y `keepenv`
+  o `setenv` de doas) es root; y también un programa o un script que puede reescribir alguien que no es root, por
+  cualquier directorio por encima. `NOEXEC` quita lo que necesita ejecutar otro programa (el `!sh` de un paginador)
+  pero no el `:w` de un editor; `SETENV` suma las vías por variables de entorno. Un solo comando acotado (reiniciar un
+  servicio, una copia de seguridad con sus argumentos fijados) sigue sin hacer administradora a una cuenta.
 - El sshd principal es el que arranca el PID 1, el init de un espacio de pids hijo o un supervisor conocido
   (supervisord, s6, runit, tini, dumb-init), y que ve los mismos ficheros que el PID 1 (el mismo espacio de montaje: el
   root de un contenedor con el sshd del host montado no lo es); lo que escucha una sesión SSH (`ssh -R`, X11) nunca dice
@@ -2638,8 +2661,12 @@ En todos los canales, **nunca se actúa contra una dirección que tu servidor ti
 pasarelas, una sesión SSH abierta, un origen desde el que iniciaste sesión), también si pasó a serlo después de
 llegar la vacuna. Una vacuna nunca cubre una red mayor que una /24 (IPv4) o una /48 (IPv6). Las reglas se comprueban
 en tu host en un proceso aparte con límite de CPU, y se rechaza la regla cuyo retroceso podría colgar a Arx (desde
-0.1.2, con un coste acotado a 1024). Una regla que agota su tiempo con un fichero deja ese fichero sin veredicto, nunca
-«posible fichero trampa». Si la maestra retira una llave delegada, la retirada viaja dentro de cada paquete de los
+0.1.2, con un coste acotado a 1024). Cada regla tiene su tiempo: la que hace retroceder a las expresiones regulares
+de Python la responde un autómata de tiempo lineal que trae Arx (una pasada, sin retroceso), así que una regla lenta
+nunca tapa a las demás y el fichero recibe su veredicto de verdad. Un fichero que derrota a los dos, frente a una regla
+que va rápida con los programas de tu servidor, es «sospechoso» (está hecho para evadirla); una regla que también es
+lenta con tus ficheros normales deja de aplicarse en tu servidor (aviso medio). Lo que no alcanzó el tiempo de un
+barrido sigue en los siguientes. Si la maestra retira una llave delegada, la retirada viaja dentro de cada paquete de los
 canales delegados: llega a tu servidor en 15 a 30 minutos, no al día siguiente.
 
 `"vaccines_decoy": false` en `/etc/arx/config.json` apaga el segundo; `"network": {"feed": false}`, el tercero;
@@ -2755,12 +2782,17 @@ nunca se ofrece un cambio de SSH que pudiera dejarte fuera.
 solo en sus directorios, escuchar y conectar solo en sus puertos aprendidos desde Linux 6.7). Un webshell o un exploit
 dentro de él ya no puede ejecutar un binario soltado, escribir fuera de sus datos ni abrir una reverse shell, ni abrir
 una shell salvo que el propio servicio use una (`mail()` de PHP siempre ejecuta `/bin/sh`: entonces la propuesta lo
-dice). Nunca se conceden sitios demasiado amplios (`access_log /dev/stdout` no da todo `/dev`). Las lecturas no se
-limitan. Se aplica con un lanzador mínimo en un drop-in de `ExecStart=` que no depende de Arx, tiene efecto en el
-próximo reinicio del servicio y, en un kernel sin Landlock, el servicio arranca sin confinar (lo dice su diario). Arx
-quita el confinamiento por su cuenta solo con la auditoría de Landlock del núcleo para ese mismo proceso (Linux 6.15+,
-donde el lanzador pide al núcleo que registre lo que niega tras arrancar el servicio), una vez, y no lo vuelve a
-proponer. Por debajo de 6.15 nunca lo quita por su cuenta: avisa y decides tú.
+dice). Nunca se conceden sitios demasiado amplios (`access_log /dev/stdout` no da todo `/dev`; un fichero de pid en
+`/run` recibe solo ese fichero). También se limitan las lecturas: todo menos las casas de las personas (`/home`,
+`/root`), salvo las que usa el servicio. Con Landlock ABI 10, también los puertos UDP; antes, UDP, y en cualquier
+versión las direcciones IP, los limita el perfil de salida de Arx del servicio. Se aplica con un lanzador mínimo en un
+drop-in de `ExecStart=` que no depende de Arx, tiene efecto en el próximo reinicio del servicio y, en un kernel sin
+Landlock, el servicio arranca sin confinar (lo dice su diario). Si un servicio confinado no arranca, Arx nunca quita el
+confinamiento por intuición: con la auditoría de Landlock del núcleo para ese mismo proceso (Linux 6.15+) lo quita una
+vez; por debajo de 6.15 hace un arranque de prueba bajo la auditoría del núcleo (auditd) y, si lo que Landlock negó lo
+declaran el paquete del servicio o la configuración de root (una actualización que añadió un directorio de registros),
+amplía el confinamiento con eso exactamente y vuelve a arrancar el servicio; lo demás sigue negado y se te dice qué
+era.
 
 Un intérprete (PHP, Python, Node, Java) aún puede ejecutar código cargado en memoria (memfd). En Linux 6.3+ sin runtime
 de contenedores Arx propone `landlock-memfd` (`vm.memfd_noexec=2`, para todo el host). En los demás (núcleos
@@ -2771,14 +2803,27 @@ cubiertos.
 
 **Límites conocidos de la cobertura de 0.1.2.** Lo que no ve o no para, a propósito o de momento:
 - memfd en intérpretes (PHP, Python, Node, Java) con Linux anterior a 6.3 o con Docker o containerd instalados;
-- un proceso que entra en todos los espacios de nombres del host, sale del cgroup de su contenedor y hace doble fork;
-- un latido con un jitter del 70-90 %, uno que además rota de puerto o de nombres DNS, y una sola conexión
-  persistente;
 - dpkg.log o el estado de dpkg reescritos por root (la comprobación de la transacción del paquete los lee; engañarla
   exige root);
 - un jurado Sybil de la red de Arx que se inventa las estadísticas de su beacon_here, como en los demás tipos de caso;
-- con Linux anterior a 6.15, un servicio que Landlock rompe tras una actualización desatendida queda caído hasta que
-  actúe una persona (Arx avisa; ahí nunca quita el confinamiento por su cuenta).
+- un latido cuyos intervalos siguen la misma distribución que el tráfico corriente (aleatoria, sin cota): por tiempos
+  no se distinguen; se sigue viendo si llama a casa a todas horas (persistencia) o a una IP sin DNS;
+- código que corre dentro del propio proceso del servidor web (mod_php, mod_perl, mod_wsgi, Lua o njs) puede escribir
+  cualquier línea en su registro de acceso con la identidad del servidor: ese registro se trata entonces como
+  escribible por la cuenta web (bloqueos de 60 min, sin reincidencia, nunca un origen de inicio de sesión conocido).
+
+Lo que cambió en 0.1.2 de los límites que se listaban (lim-red): se ven los latidos con un jitter de hasta el 90 %,
+los que rotan de puerto, de direcciones o de nombres DNS y los que hablan por una sola conexión larga (TCP o QUIC); un
+túnel DNS lento y uno que rota de dominio se suman a lo largo de un día (la información de los nombres nuevos, una
+etiqueta que se repite cuenta una vez y sin el sufijo de búsqueda de resolv.conf; por cuenta, por pocos nombres que
+reciba cada dominio); un proceso de un contenedor que entra en el host, sale de su cgroup y hace doble fork sigue
+siendo del contenedor por nacimiento (los avisos de fork del núcleo); un cliente SSH renombrado o recompilado se
+reconoce por su protocolo en el cable (su cadena o la de su servidor, aunque vengan en trozos); un registro de acceso
+que escribe alguien que no es el servidor web no bloquea a nadie (y con código dentro del proceso del servidor web,
+nunca más peticiones de las que el núcleo vio de esa dirección, y Arx propone PHP-FPM); un implante con un ritmo
+corriente se delata cuando le llega una orden y arranca una shell al momento; y con Linux anterior a 6.15, un servicio
+que su confinamiento Landlock rompe tras una actualización vuelve con un arranque de prueba bajo la auditoría del
+núcleo, ampliado solo con lo que declaran su paquete o la configuración de root (nunca se quita por intuición).
 
 ### 11.6 `arx metrics`: cuánto ruido hace
 
@@ -2852,6 +2897,23 @@ suscripción al núcleo: el vigía de exec, el de DNS, el de puertos nuevos, el 
 registro de SSH (fallar dos veces en una hora es `✗` y un aviso alto `sensor_down`). Los demás (el despertar de
 auditd, los vigías de ransomware y de ficheros sensibles, el de conexiones cortadas y el despertar del gate) dicen su
 estado en sus propias líneas de `arx doctor` y `arx status`, pero el guardián no los relanza.
+
+Un hilo atascado en el núcleo no se puede matar desde Python, y un proceso que espera a un demonio FUSE que ya leyó su
+petición no se puede matar ni con SIGKILL. Por eso, desde 0.1.2, Arx lee lo que eligió otro (el programa de un proceso,
+un guion, lo que pide el operador IA, el programa que nombra una regla de sudo) en procesos auxiliares de un rato y con
+plazo, nunca en sus hilos, resolviendo cada ruta tramo a tramo sin entrar nunca en el FUSE de un usuario (tampoco por un
+enlace simbólico ni por un enlace de `/proc/<pid>/fd`). Un auxiliar que no contesta a tiempo se tira, el montaje en el
+que estaba ya no se lee y se dice en el acto. La resolución de nombres (DNS) de toda la red de Arx (el modelo de
+IA, las vacunas, la red de Arx, la telemetría, el testigo) se hace igual, con un plazo de 10 s: un resolutor que no
+contesta solo hace fallar esa llamada. Además el servicio vigila sus propios hilos: uno atascado un minuto en
+una espera de sistema de ficheros da `sensor_hung` (alto) con el hilo, la espera, la ruta y el montaje, dicho en el acto
+al diario, a systemd y al registro. Si lo retiene el FUSE de un usuario, Arx aborta esa conexión FUSE (el hilo vuelve;
+su dueño puede volver a montarlo con `fusermount -u`) y no vuelve a leer ese montaje; los FUSE del propio root (lxcfs,
+ntfs-3g) nunca se abortan: Arx avisa y deja de leerlos; un sistema de ficheros de red que no contesta tampoco se vuelve a leer,
+y si el hilo sigue atascado a los 15 minutos el guardián se reinicia de forma ordenada. Un disco local lento solo se
+avisa (medio): Arx lo sigue leyendo. `arx doctor` tiene una línea `fuse`: avisa cuando `user_allow_other` deja a
+cualquier usuario montar un FUSE en el que root puede entrar, y Arx nunca lee ni se fía de lo que sirven esos montajes
+(`fuse_user_mount`, medio).
 
 Solo lee, salvo lo que hacen a propósito `--model` y `--send-test`, y una cosa: para comprobar el
 aislamiento de los auxiliares de Arx crea un scope breve de systemd en `arx-maintenance.slice` (ejecuta

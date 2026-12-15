@@ -426,6 +426,14 @@ def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
         return n
     except OSError:
         pass
+    # 0.1.2 · lim-red (L2-8): sin /proc/net/nf_conntrack (CONFIG_NF_CONNTRACK_PROCFS apagado), el mismo dato por
+    # ctnetlink; solo si eso tampoco se puede, los sockets del propio núcleo
+    if conntrack == CONNTRACK and conns is None:
+        from arx.modules import ctdump
+        flows = ctdump._dump_netlink() if hasattr(os, "geteuid") and os.geteuid() == 0 else None
+        if flows:
+            return sum(1 for f in flows if f.get("proto") == "tcp" and str(f.get("src")).removeprefix("::ffff:") == want
+                       and f.get("dport") in WEB_PORTS and (f.get("state") in _DONE_STATES or f.get("assured")))
     if conns is None:
         from arx.modules import recon
         try:
@@ -434,6 +442,32 @@ def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
             conns = []
     return sum(1 for c in conns if str(c.get("remote_ip") or "").removeprefix("::ffff:") == want
                and c.get("local_port") in WEB_PORTS and str(c.get("state")) in _DONE_STATES)
+
+
+# Revisión, punto 8: con código en el proceso del servidor web (mod_php, lua, njs…) ese código escribe en el registro
+# como el servidor: puede inventar líneas con la IP de quien quiera, también la de un visitante real conectado. El
+# núcleo pone un PRESUPUESTO: cada petición que el registro atribuye a una IP necesitó al menos un segmento de datos de
+# esa IP hacia la web. Sus conexiones vivas dicen cuántos recibieron (tcpi_data_segs_in, sock_diag); de las ya
+# cerradas que conntrack recuerda se cuenta uno por conexión (lo prudente: así se bloquea de menos, nunca de más). Más
+# peticiones en el registro de las que caben: lo que sobra lo escribió el código, no la red.
+def kernel_budget(ip: str, socks=None, flows=None) -> int:
+    from arx.modules import ctdump, flowwatch
+    want = ip.removeprefix("::ffff:")
+    if socks is None:
+        socks = flowwatch.dump_tcp(timeout=2.0) or []
+    live, n = set(), 0
+    for s in socks:
+        if str(s.get("dst") or "").removeprefix("::ffff:") == want and s.get("sport") in WEB_PORTS:
+            n += max(1, int(s.get("data_segs_in") or 0))
+            live.add((s.get("dport"), s.get("sport")))
+    if flows is None:
+        flows = ctdump.flows(limit=50000)
+    for f in flows or ():
+        if f.get("proto") == "tcp" and str(f.get("src") or "").removeprefix("::ffff:") == want and \
+                f.get("dport") in WEB_PORTS and (f.get("sport"), f.get("dport")) not in live and \
+                (f.get("state") in _DONE_STATES or f.get("assured")):
+            n += 1
+    return n
 
 
 def kernel_saw(ip: str, need: int = SEEN_TRUSTED_LOG, conntrack: str = CONNTRACK, conns=None) -> bool:
@@ -495,9 +529,10 @@ def trusted_proxy(ip: str) -> bool:
     return any(a.version == n.version and a in n for n in trusted_proxies())
 
 
-def block_reason(ip: str, log: str | None, status: int | None = 200, share: float = 0.0, saw=None) -> str | None:
+def block_reason(ip: str, log: str | None, status: int | None = 200, share: float = 0.0, saw=None,
+                 claimed: int = 1, budget=None) -> str | None:
     """Por qué NO se puede bloquear la IP que dice una línea del registro web (None: se puede). Lo usan webrce y la
-    fuerza bruta 401 de authsvc."""
+    fuerza bruta 401 de authsvc. `claimed`: cuántas peticiones de esa IP dice el registro (las que se juzgan)."""
     from arx.modules import cdn
     if _internal_ip(ip):
         return "internal"
@@ -507,12 +542,60 @@ def block_reason(ip: str, log: str | None, status: int | None = 200, share: floa
         return "cdn"
     if trusted_proxy(ip):
         return "proxy"
+    # 0.1.2 · lim-red (L2-3): quién escribió de verdad el tramo del registro, según el núcleo (fanotify). Si escribió
+    # alguien que no es root ni el servidor web, ninguna línea de ese tramo bloquea a nadie
+    from arx.modules import weblog
+    if weblog.trusted(log) is False:
+        return "another process wrote into the log"
     # ronda 3 (S-N2): con el log escribible por la cuenta web (nginx en Debian, Ubuntu y RHEL tras logrotate) ya no se
     # renuncia a bloquear: se exige más al núcleo (conexiones TCP establecidas de esa IP a la web)
-    need = SEEN_WEB_LOG if log_writable_by_web(log) else SEEN_TRUSTED_LOG
+    need = SEEN_WEB_LOG if forgeable_log(log) else SEEN_TRUSTED_LOG
     if not (saw(ip) if saw else kernel_saw(ip, need)):
         return "not seen by the kernel"
+    if weblog.inprocess() and (budget(ip) if budget else kernel_budget(ip)) < max(1, int(claimed or 1)):
+        return "more requests in the log than the kernel saw from that address"   # revisión, punto 8
     return None
+
+
+def inprocess_findings(now: float, told: dict) -> list[dict]:
+    """Revisión, punto 8: el servidor web ejecuta código en su propio proceso. Lo que Arx no puede separar se dice una
+    vez al día, con la salida de raíz: el código en su propio proceso (PHP-FPM), y entonces cada línea tiene autor."""
+    from arx.i18n import tr
+    from arx.modules import weblog
+    last = _state.get("inproc_told")
+    if not weblog.inprocess() or (last is not None and now - last < 86400):
+        return []
+    _state["inproc_told"] = now
+    what = ", ".join((weblog._state.get("inproc") or (0, False, []))[2][:3]) or "?"
+    return [{"sev": "low", "kind": "web_inprocess_code", "set": "web_inprocess_code", "item": what,
+             "detail": tr("the web server runs code inside its own process ({what}): that code can write lines in its "
+                          "access log as the server does", what=what),
+             "why": tr("blocks that come from that log are limited (60 min, never a known login origin, never more "
+                       "requests than the kernel saw from the address). With PHP-FPM (Apache: proxy_fcgi) the code runs "
+                       "in its own process and Arx knows who writes each line. If it stays like this: arx accept"),
+             "target": {"modules": what}, "fp_key": f"web_inprocess_code|{what}"}]
+
+
+def _quiet_inprocess(now: float, told: dict) -> list[dict]:
+    try:
+        return inprocess_findings(now, told)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def forgeable_log(path: str | None) -> bool:
+    """0.1.2 · lim-red (L2-3): ¿puede una línea de este registro estar inventada por alguien que no es el servidor web?
+    No, si el núcleo vigila quién lo escribe y en este tramo solo escribieron root o el servidor (weblog), salvo que el
+    servidor ejecute código en su propio proceso (mod_php, lua, njs: imposible de separar; se trata como escribible).
+    Sin esa vigilancia, lo de antes: si la cuenta web puede escribirlo. Con True, un bloqueo que sale de él es de 60 min
+    fijos, sin reincidencia, sin red y nunca contra un origen de inicio de sesión conocido."""
+    from arx.modules import weblog
+    if weblog.inprocess():
+        return True
+    t = weblog.trusted(path)
+    if t is True:
+        return False
+    return t is False or log_writable_by_web(path)
 
 
 def proxy_like(ip: str) -> bool:
@@ -597,6 +680,7 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
                           "plugin updated from the panel looks the same. If it was an update: arx accept"),
                 "target": {"path": p, "root": root, "signature": False, "user": user},
                 "fp_key": f"web_script_modified|{p}"})
+    out += [f for f in _quiet_inprocess(now, told) if f["item"] not in set(sets.get(f["set"]) or ())]
     # un webshell recién escrito, ya llamado por HTTP
     accepted = set(sets.get("webshell_invoked") or ())
     while _hits:
@@ -627,7 +711,7 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
             "target": {"path": h["path"], "root": h["root"], "url": h["url"], "user": h.get("user"),
                        "status": h.get("status"),
                        **({"ip": h["ip"]} if not internal else {"via": h["ip"], "not_blocked": why_not}),
-                       **({"web_log": True} if not internal and log_writable_by_web(h.get("log")) else {})},
+                       **({"web_log": True} if not internal and forgeable_log(h.get("log")) else {})},
             **({} if risky else {"set": "webshell_invoked", "item": h["path"]}),   # un plugin tuyo: arx accept
             "fp_key": f"webshell_invoked|{h['path']}"})
     # ráfagas de 404 y patrones de ataque, por IP

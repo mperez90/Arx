@@ -991,12 +991,26 @@ def check_blocks(c: dict) -> dict:
                      "stops)"))
 
 
+def check_fuse(c: dict) -> dict:
+    """0.1.2 · límites (L4-7): `user_allow_other` deja a cualquier usuario montar un FUSE que root también lee."""
+    from arx.modules import fusefence
+    conf = fusefence.conf_allows_other()
+    mounts = [m for m in fusefence.untrusted_mounts() if fusefence.is_fuse(m)]
+    if not conf and not mounts:
+        return _check("fuse", OK, tr("no user may mount a FUSE filesystem that root can read"))
+    detail = tr("{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now); Arx does "
+                "not read or trust what they serve", conf=conf or tr("a FUSE mount option"), n=len(mounts))
+    return _check("fuse", WARN, detail, tr("unless a user needs it, remove the line user_allow_other from {conf}",
+                                           conf=conf or "/etc/fuse.conf"))
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
-          ("blocks", check_blocks), ("packages", check_packages), ("log_anchor", check_log_anchor), ("tpm", check_tpm))
+          ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
+          ("tpm", check_tpm))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

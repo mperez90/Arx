@@ -58,16 +58,17 @@ def _pid(args: dict) -> int:
     return pid
 
 
-def _read(path: str, limit: int = 65536) -> str:
+def _proc_read(pid: int, leaf: str, limit: int = 65536) -> str:
+    """Un fichero de /proc/<pid>: lo único que este módulo lee directamente (los ficheros de usuario van por fsworker)."""
     try:
-        with open(path, "rb") as f:
+        with open(f"/proc/{int(pid)}/{leaf}", "rb") as f:
             return f.read(limit).decode("utf-8", "replace")
     except OSError:
         return ""
 
 
 def _stat_fields(pid: int) -> tuple[int | None, str, int | None]:
-    raw = _read(f"/proc/{pid}/stat")
+    raw = _proc_read(pid, "stat")
     try:
         rest = raw.rsplit(")", 1)[1].split()
         return int(rest[1]), rest[0], int(rest[19])
@@ -102,11 +103,11 @@ def process(args: dict, ctx: dict) -> list[tuple]:
     except OSError:
         uid = None
     box = containers.of_process(pid)
-    cg = _read(f"/proc/{pid}/cgroup").strip().rsplit("::", 1)[-1][:300]
+    cg = _proc_read(pid, "cgroup").strip().rsplit("::", 1)[-1][:300]
     clean = exe.removesuffix(" (deleted)")
     facts = [(f"process[{pid}].exe", exe, dos.ATTACKER),
              (f"process[{pid}].exe_sha256", fingerprint.content_hash(None, [pid]), "hash"),
-             (f"process[{pid}].cmdline", _read(f"/proc/{pid}/cmdline", 2048).replace("\0", " ").strip(), dos.ATTACKER),
+             (f"process[{pid}].cmdline", _proc_read(pid, "cmdline", 2048).replace("\0", " ").strip(), dos.ATTACKER),
              (f"process[{pid}].user", _user(uid) if uid is not None else None, "kernel"),
              (f"process[{pid}].state", state, "kernel"), (f"process[{pid}].parent_pid", ppid, "kernel"),
              (f"process[{pid}].start_ticks", start, "kernel"),
@@ -225,18 +226,22 @@ def file(args: dict, ctx: dict) -> list[tuple]:
         raise BadArgs("path")
     if os.path.normpath(path) != path:  # «/etc//shadow», «/etc/./shadow»: la misma ruta con otra forma
         raise BadArgs("path")
-    if _SENSITIVE.search(path) or _SENSITIVE.search(os.path.realpath(path)):
+    # revisión L4 (A1): ni `realpath` ni `lstat` en un hilo de Arx: la ruta la elige quien escribió el incidente (un
+    # enlace hacia su FUSE dejaba esperando al operador); por el trabajador desechable, sin llegar al demonio
+    from arx.modules import fsworker
+    real = fsworker.realpath(path)
+    if _SENSITIVE.search(path) or (real and _SENSITIVE.search(real)):
         return [(f"file[{path}]", "not shown: a sensitive path never leaves the server", dos.META)]
-    try:
-        st = os.lstat(path)
-    except OSError:
+    st = fsworker.stat(path, follow=False)
+    if not st:
         return [(f"file[{path}].exists", False, "kernel")]
-    facts = [(f"file[{path}].type", "link" if stat.S_ISLNK(st.st_mode) else "regular" if stat.S_ISREG(st.st_mode)
+    mode = st["mode"]
+    facts = [(f"file[{path}].type", "link" if stat.S_ISLNK(mode) else "regular" if stat.S_ISREG(mode)
               else "other", "kernel"),
-             (f"file[{path}].size", st.st_size, "kernel"), (f"file[{path}].owner", _user(st.st_uid), "kernel"),
-             (f"file[{path}].mode", oct(stat.S_IMODE(st.st_mode)), "kernel"),
-             (f"file[{path}].mtime", int(st.st_mtime), "kernel")]
-    if stat.S_ISREG(st.st_mode):
+             (f"file[{path}].size", st["size"], "kernel"), (f"file[{path}].owner", _user(st["uid"]), "kernel"),
+             (f"file[{path}].mode", oct(stat.S_IMODE(mode)), "kernel"),
+             (f"file[{path}].mtime", int(st["mtime_ns"] // 1_000_000_000), "kernel")]
+    if stat.S_ISREG(mode):
         facts.append((f"file[{path}].sha256", fingerprint.content_hash(path), "hash"))
         v = _quiet(lambda: provenance.verify_file(path), {}) or {}
         facts.append((f"file[{path}].package", v.get("package") or "none", "package_db"))

@@ -70,7 +70,8 @@ class Anonymizer:
             self._own = _own_ips()
             self._users = sorted(self._accounts(), key=len, reverse=True)
             host = socket.gethostname()
-            self._hosts = sorted({h for h in (host, host.split(".")[0], socket.getfqdn()) if h and len(h) > 2},
+            from arx.modules import netguard   # revisión L4 ronda 3: getfqdn, con plazo
+            self._hosts = sorted({h for h in (host, host.split(".")[0], netguard.fqdn()) if h and len(h) > 2},
                                  key=len, reverse=True)
 
     @staticmethod

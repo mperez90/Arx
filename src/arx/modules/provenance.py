@@ -16,11 +16,10 @@ eso es trabajo del perfil de comportamiento, no de la procedencia.
 from __future__ import annotations
 
 import glob
-import hashlib
 import os
 import re
 import shutil
-import stat
+import stat as stat_mod
 import subprocess
 import time
 
@@ -158,20 +157,11 @@ def package_of(path: str) -> str | None:
 
 
 def _md5_file(path: str) -> str | None:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_HASH_BYTES:
-            return None
-        h = hashlib.md5()  # el resumen que guarda dpkg; aquí se compara, no se protege nada con él
-        while chunk := os.read(fd, 1 << 20):
-            h.update(chunk)
-        return h.hexdigest()
-    finally:
-        os.close(fd)
+    """El md5 que guarda dpkg, del contenido de `path`, por el trabajador desechable (revisión L4, A1: la ruta puede
+    venir de un incidente; nunca se lee en un hilo de Arx ni se llega al demonio de un FUSE de usuario)."""
+    from arx.modules import fsworker
+    got = fsworker.file_hash(path, "md5", limit=MAX_HASH_BYTES, follow=True)
+    return got.get("hex") if got and not got.get("too_big") else None
 
 
 def _md5sums_files(pkg: str) -> list[str]:
@@ -231,10 +221,13 @@ _intact_cache: dict[tuple, tuple[float, tuple, bool]] = {}
 
 def _file_signature(path: str) -> tuple | None:
     """Identidad del fichero: inodo, tamaño, mtime y ctime (un `touch -r` devuelve el mtime, no el ctime) y a dónde apunta."""
-    try:
-        return (statsig.sig(os.stat(path)), os.path.realpath(path))
-    except OSError:
+    from arx.modules import fsworker
+    st, real = fsworker.stat(path), fsworker.realpath(path)
+    if not st or real is None:
         return None
+    if st["ctime_ns"] >= statsig._clock() - statsig.RACY_NS:
+        return None   # recién cambiado: sin firma (statsig)
+    return ((st["dev"], st["ino"], st["size"], st["mtime_ns"], st["ctime_ns"]), real)
 
 
 def _intact_remember(key: tuple, signature: tuple, value: bool) -> None:
@@ -542,7 +535,9 @@ def _script(pid: int) -> str | None:
                 a = os.path.join(os.readlink(f"/proc/{pid}/cwd"), a)
             except OSError:
                 return None
-        return a if os.path.isfile(a) else None
+        from arx.modules import fsworker   # revisión L4 (A1): la ruta sale de la línea de órdenes de otro
+        st = fsworker.stat(a)
+        return a if st and stat_mod.S_ISREG(st["mode"]) else None
     return None
 
 
@@ -614,6 +609,12 @@ def verify_process(pid: int) -> dict:
 
 
 # ── señales de daño: deciden entre suspender y confinar ──────────────────────
+def _exists(path: str) -> bool:
+    """¿Sigue el fichero ahí? La ruta es la del ejecutable de otro: se mira en el trabajador con plazo (A1)."""
+    from arx.modules import fsworker
+    return fsworker.stat(path) is not None
+
+
 def _user_of(pid: int) -> str | None:
     import pwd
     try:
@@ -667,7 +668,7 @@ def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None =
         signals.append(tr("static analysis flagged it"))
     live = [p for p in pids if _exe(p) and (births is None or (births.get(p) is not None
                                                                and procsig.birth_of(p) == births.get(p)))]
-    if any((_exe(p) or "").endswith(" (deleted)") for p in live) or (live and not os.path.exists(exe)):
+    if any((_exe(p) or "").endswith(" (deleted)") for p in live) or (live and not _exists(exe)):
         signals.append(tr("its file was deleted while it runs"))
     for p in live:
         parent = _ppid(p)

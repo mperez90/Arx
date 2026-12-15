@@ -411,6 +411,12 @@ class ReverseShellOwner(SiteCase):
             self.addCleanup(p.stop)
         from _system_fake import host_network   # 0.1.2: la red del runner (su DNS puede ser 10.0.0.2), fuera
         host_network(self, own=("127.0.0.1",))
+        # 0.1.2 · lim-red (CI): el pid 5151 del caso no debe existir en el runner; cuando existía, se leía su nacimiento
+        # real y las dos pruebas fallaban según la máquina
+        orig = self.x._stat
+        p = mock.patch.object(self.x, "_stat", lambda pid: None if pid == 5151 else orig(pid))
+        p.start()
+        self.addCleanup(p.stop)
 
     def finding(self, births=None):
         target = {"ip": "10.0.0.2", "port": 4444, "exe": "/bin/bash", "pids": [4242, 5151]}

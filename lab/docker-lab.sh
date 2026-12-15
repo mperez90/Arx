@@ -72,7 +72,7 @@ docker exec "$VIC" python3 /src/lab/driver.py levels || FAILED=1
 step "tarpit (Core): con política 'tarpit' se ESTRANGULA la IP en vez de bloquearla"
 # Reutiliza el MISMO escaneo del L1 (sin ataque nuevo) para repoblar la pista scan4;
 # net-tarpit parte de pizarra limpia (el tarpit es un primer contacto) y comprueba que
-# la IP cae en tarpit4 con reglas de rate-limit per-IP, no en block_ipv4.
+# la IP cae en el set de escaneo (0.1.2 · lim-red, L2-9: lo nuevo a los puertos no públicos), no en block_ipv4.
 docker exec "$ATT" nmap -sS -p 9000-9020 --max-retries 1 victim >/dev/null 2>&1 || true
 docker exec "$VIC" python3 /src/lab/driver.py net-tarpit "$ATTACKER_IP" || FAILED=1
 # El efecto se mide desde el atacante: que exista la regla no prueba que estrangule.

@@ -1250,6 +1250,8 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from arx.modules import netguard
+    netguard.install()   # revisión L4: ningún hilo de Arx se queda esperando a un resolutor DNS que no contesta
     p = build_parser()
     args = p.parse_args(argv)
     if args.cmd != "guard":   # 0.1.2 · canarios (X1): fuera del guardián, la llave de los cebos solo en su ventana
