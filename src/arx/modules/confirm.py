@@ -207,7 +207,9 @@ def upgrade_notice(cfg: dict | None = None) -> str | None:
               "to «the channel's code is enough» (a step down):  sudo arx config set channels.loosen code")
     if not notify.channels(cfg):
         return None
-    notify.send(text, cfg)
+    res = notify.send(text, cfg) or {}
+    if isinstance(res, dict) and not any(v == "ok" for v in res.values()):
+        return None      # verificación: ningún canal lo tomó; se intenta en el barrido siguiente
     mark_told()
     return text
 

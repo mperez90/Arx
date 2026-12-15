@@ -195,7 +195,7 @@ class DecisionA_TheChangeIsExplainedOnUpgrade(_Local):
     def notice(self, cfg):
         from arx.modules import confirm
         sent = []
-        with mock.patch("arx.notify.send", lambda text, cfg=None, **k: sent.append(text)), \
+        with mock.patch("arx.notify.send", lambda text, cfg=None, **k: sent.append(text) or {"telegram": "ok"}), \
                 mock.patch("arx.notify.channels", lambda cfg=None: ["telegram"]):
             out = confirm.upgrade_notice(cfg)
         return out, sent
@@ -228,6 +228,18 @@ class DecisionA_TheChangeIsExplainedOnUpgrade(_Local):
         from arx.modules import confirm
         confirm.mark_told()
         self.assertEqual(self.notice({"notify": {"telegram_interactive": True}}), (None, []))
+
+    def test_it_is_tried_again_if_no_channel_took_it(self):
+        """Verificación: se daba por enviado aunque el envío fallara."""
+        self.superadmin()
+        from arx.modules import confirm
+        cfg = {"notify": {"telegram_interactive": True}}
+        with mock.patch("arx.notify.send", lambda text, cfg=None, **k: {"telegram": "error: 502"}), \
+                mock.patch("arx.notify.channels", lambda cfg=None: ["telegram"]):
+            self.assertIsNone(confirm.upgrade_notice(cfg))
+        out, sent = self.notice(cfg)
+        self.assertIsNotNone(out)
+        self.assertEqual(len(sent), 1)
 
     def test_the_guard_asks_for_it_on_every_sweep(self):
         import inspect
