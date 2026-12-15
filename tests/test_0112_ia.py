@@ -208,6 +208,39 @@ class BudgetSecondRound(_State):
                 t.join()   # revisión L4 ronda 3: sin plazo corto (con la máquina cargada, intermitente)
         self.assertEqual(len(posted), 10)
 
+    def test_a_call_being_recorded_counts_once_for_whoever_reserves_meanwhile(self):
+        """CI (3.10): con tope 10 salían 9. `record` subía la cuenta en memoria ANTES de tomar el cerrojo de la cuenta;
+        quien reservaba entre medias veía la llamada dos veces (en memoria y aún en vuelo) y negaba una que cabía. Aquí
+        el cerrojo lo tiene la prueba justo cuando `record` lo pide: lo que ve una reserva, una sola llamada."""
+        cfg = {"providers": {"openai": "m"}, "ai": {"daily_calls": 10}}
+        reserved, go, waiting = threading.Event(), threading.Event(), threading.Event()
+        real_acquire = config._acquire
+
+        def acquire(fd, timeout, name):
+            if name == "ai_usage" and go.is_set() and threading.current_thread() is t:
+                waiting.set()   # `record` ya pide el cerrojo (y lo espera: lo tiene la prueba)
+            return real_acquire(fd, timeout, name)
+
+        def worker():
+            self.assertTrue(usage.reserve(cfg, "critical", est_tokens=10, est_usd=0.0, model="m")["allowed"])
+            reserved.set()
+            go.wait(10)
+            try:
+                usage.record("openai", "m", 1, 1, "critical", cfg=cfg)
+            finally:
+                usage.release()
+        t = threading.Thread(target=worker)
+        with mock.patch.object(config, "_acquire", acquire):
+            t.start()
+            self.assertTrue(reserved.wait(10))
+            with config.locked("ai_usage"):
+                go.set()
+                self.assertTrue(waiting.wait(10))
+                seen = usage.used_today()["calls"]
+            t.join(10)
+        self.assertEqual(seen, 1, "la llamada en vuelo, una vez")
+        self.assertEqual(usage.used_today()["calls"], 1)
+
     def test_triage_gets_at_most_thirty_percent(self):
         cfg = {"ai": {"daily_calls": 10}}
         for _ in range(3):
