@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 REPO = sys.argv[1] if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else \
@@ -1180,7 +1181,67 @@ def part_trialkill() -> None:
             auditnl.set_enabled(1)
 
 
-PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows,
+# ── 0.1.2: `sh -c «un comando»`: dash se convierte en el comando; la orden se atribuye a la shell siempre ─────────
+def part_cmddash(orders: int = 8) -> None:
+    """Un cliente recibe órdenes y ejecuta cada una con `sh -c id` (dash la convierte en `id` en el mismo proceso, que
+    termina y se recoge al momento). Con los avisos de verdad (netlink y fanotify, cada uno en su hilo, como en el
+    guardián), cada orden cuenta: ninguna se pierde porque /proc ya diga `id` o nada."""
+    from arx.modules import beacon, born, execfanwatch, execwatch, flowwatch
+    print("── cmddash (0.1.2)")
+    mode = execfanwatch.start("")
+    if mode not in ("full", "partial"):
+        ko("fanotify de exec disponible", mode)
+        return
+    netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
+    server = subprocess.Popen(["ip", "netns", "exec", "lrpeer", sys.executable, "-c",
+                               "import socket,time\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+                               "s.bind(('10.77.0.2',4444));s.listen(4)\nc,_=s.accept()\n"
+                               f"for i in range({orders}):\n time.sleep(1.5);c.sendall(b'run\\n')\n"
+                               "time.sleep(30)\n"])
+    time.sleep(0.5)
+    stop = threading.Event()
+
+    def netlink():
+        sock = execwatch._subscribe()
+        sock.settimeout(0.5)
+        while not stop.is_set():
+            try:
+                data = sock.recv(65536)
+            except OSError:
+                continue
+            born.feed(data)
+            for what, pid, _ts in execwatch.parse_all(data):
+                if what == execwatch.PROC_EVENT_EXEC:
+                    flowwatch.note_exec(pid)
+        sock.close()
+    beacon._skipped["10.77.0.2"] = False
+    flowwatch._cmd.clear()
+    t = threading.Thread(target=netlink, daemon=True)
+    t.start()
+    implant = subprocess.Popen([sys.executable, "-c",
+                                "import os,socket,subprocess\nos.setgid(65534);os.setuid(65534)\n"
+                                "s=socket.create_connection(('10.77.0.2',4444))\n"
+                                f"for i in range({orders}):\n s.recv(16);subprocess.run(['/bin/sh','-c','id'],"
+                                "stdout=subprocess.DEVNULL)\n"])
+    try:
+        implant.wait(timeout=orders * 1.5 + 15)
+        time.sleep(1.0)
+        got = [(e["n"], e["shells"]) for (uid, _exe, dst, port), e in flowwatch._cmd.items()
+               if dst == "10.77.0.2" and port == 4444]
+        check(f"las {orders} órdenes, atribuidas a la shell aunque dash ya fuera «id» (o ya no estuviera)",
+              got and got[0][0] == orders and set(got[0][1]) <= {"sh", "dash", "bash"}, str(got))
+    finally:
+        stop.set()
+        t.join(2)
+        for p in (implant, server):
+            p.kill()
+        execfanwatch.stop()
+        beacon._skipped.pop("10.77.0.2", None)
+        sh("ip netns del lrpeer")
+        sh("ip link del lrv0")
+
+
+PARTS_ALL = {"cmddash": part_cmddash, "ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows,
              "sshwire": part_sshwire, "weblog": part_weblog, "landlock": part_landlock, "lineage": part_lineage,
              "landlock-udp": part_landlock_udp, "landlock-noauditd": part_landlock_noauditd,
              "cmdarrival": part_cmdarrival, "unit": part_unit, "trialkill": part_trialkill,
