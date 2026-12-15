@@ -7466,4 +7466,6 @@ ES = {
         'su gate se reinició y volvió con el registro de códigos usados hacia atrás (o sin la marca de que el servidor se gobierna con cuentas de Arx): alguien con root lo editó con el gate parado',
     'its gate was restarted and now trusts a different configuration, mode or pause than before: they may have been written while it was stopped':
         'su gate se reinició y ahora da por buena otra configuración, otro modo u otra pausa que antes: puede que se escribieran con él parado',
+    'arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo apt remove arx  (or dnf remove arx)':
+        'arx-gate sigue en marcha hasta que se quite el paquete: guarda el permiso de quitar Arx. Ahora:  sudo apt remove arx  (o dnf remove arx)',
 }

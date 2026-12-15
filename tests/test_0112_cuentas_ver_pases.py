@@ -123,6 +123,53 @@ class ON2_RequireKeyIsNotTurnedOnWithKeylessAccounts(_Gate):
         self.assertIn("account key add", msg)
 
 
+class LabSystemd_UninstallingKeepsThePermit(unittest.TestCase):
+    """Lab de systemd (CI de feat/): `arx authorize-upgrade --remove`, después `arx service uninstall` (paraba también
+    arx-gate, y con él el permiso, que vive en su memoria) y `apt remove arx` se negaba (fallo cerrado, revisión S4).
+    Ahora, si lo lanza una persona con un permiso de retirada en el gate, arx-gate sigue hasta el paquete, cuyo prerm
+    comprueba el permiso y lo para."""
+
+    def uninstall(self, env, permit):
+        import shutil
+        import tempfile
+
+        from arx.modules import maintenance, profile, response, service, upgrade_permit
+        calls = []
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, **env}), \
+                mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(service, "PLANNED_STOP", os.path.join(d, "planned")), \
+                mock.patch.object(service.subprocess, "run", lambda argv, **k: calls.append(argv)), \
+                mock.patch.object(maintenance, "stop_all", lambda: None), \
+                mock.patch.object(profile, "release_all", lambda: None), \
+                mock.patch.object(response, "release_all_confinements", lambda: 0), \
+                mock.patch.object(upgrade_permit, "_gate_permit", lambda what, to=None: (True, permit)), \
+                mock.patch.object(service.shutil, "which", lambda c: None), mock.patch("sys.stdout"):
+            service.uninstall()
+        return calls
+
+    def test_by_hand_with_a_permit_the_gate_stays(self):
+        env = {k: "" for k in ("DPKG_MAINTSCRIPT_NAME", "ARX_PKG_SCRIPT")}
+        calls = self.uninstall(env, {"what": "remove"})
+        self.assertNotIn(["systemctl", "disable", "--now", "arx-gate"], calls)
+
+    def test_from_the_package_it_goes(self):
+        calls = self.uninstall({"DPKG_MAINTSCRIPT_NAME": "prerm"}, {"what": "remove"})
+        self.assertIn(["systemctl", "disable", "--now", "arx-gate"], calls)
+
+    def test_without_a_permit_it_goes(self):
+        env = {k: "" for k in ("DPKG_MAINTSCRIPT_NAME", "ARX_PKG_SCRIPT")}
+        calls = self.uninstall(env, None)
+        self.assertIn(["systemctl", "disable", "--now", "arx-gate"], calls)
+
+    def test_the_rpm_scriptlet_says_it_is_the_package(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parent.parent
+        self.assertIn("ARX_PKG_SCRIPT=1 /usr/bin/arx service uninstall", (root / "packaging/build-rpm.sh").read_text())
+
+
 class C7_TheUpgradePermitSaysWhatItAllows(_Gate):
     def setUp(self):
         super().setUp()

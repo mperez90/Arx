@@ -171,7 +171,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   rc=0; arx authorize-upgrade --check remove || rc=$?
   [ "$rc" = 3 ] && exit 1
   if [ -d /run/systemd/system ]; then
-    rc=0; arx service uninstall >/dev/null 2>&1 || rc=$?
+    rc=0; ARX_PKG_SCRIPT=1 arx service uninstall >/dev/null 2>&1 || rc=$?
     if [ "$rc" = 3 ]; then
       echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
       exit 1
