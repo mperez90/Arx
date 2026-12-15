@@ -28,22 +28,6 @@ step "el servicio endurecido: dropper en /tmp suspendido; programa sin señales 
 v bash -c 'cp /usr/bin/yes /tmp/minero; chmod +x /tmp/minero; systemd-run --quiet --unit=dropper1 --property=StandardOutput=null /tmp/minero
   cp /usr/bin/yes /home/bob/minero; chown bob: /home/bob/minero; chmod +x /home/bob/minero; systemd-run --quiet --uid=bob --unit=dropper2 --property=StandardOutput=null /home/bob/minero'
 if wait_for 70 bash -c "docker exec $VIC sh -c 'ps -o stat= -p \$(pgrep -f ^/tmp/minero | head -1)' 2>/dev/null | grep -q T"; then pass "dropper en /tmp suspendido"; else fail "dropper en /tmp suspendido"; fi
-# 0.1.2 (verificación final, N1): lo retenido vive en arxhold.service, que arranca systemd. Su guardián puede morir con
-# kill -9 (un admin, el OOM) sin que systemd pare la zona y se lleve lo retenido. Aquí, con el systemd de Ubuntu 22.04
-held_minero() { docker exec "$VIC" sh -c 'ps -o stat= -p $(pgrep -f ^/tmp/minero | head -1)' 2>/dev/null | grep -q T; }
-if [ "$(v systemctl is-active arxhold.service 2>/dev/null)" = active ]; then
-  echo "  zona de retención activa · $(v systemctl --version | head -1)"
-  check "la zona de retención acepta SuccessExitStatus con señales" \
-    bash -c "docker exec $VIC systemctl show -p SuccessExitStatus --value arxhold.service | grep -q KILL"
-  GUARD=$(v systemctl show -p MainPID --value arxhold.service)
-  v kill -9 "$GUARD"
-  sleep 3
-  check "matar al guardián con kill -9 no para la zona" \
-    bash -c "[ \"\$(docker exec $VIC systemctl show -p ActiveState --value arxhold.service)\" = active ]"
-  check "y lo retenido sigue retenido" held_minero
-else
-  echo "  (sin congelador de cgroup aquí: la zona de retención no se prueba)"
-fi
 # sin paquete y sin señales de daño (decisión E): confinado sin red y sin suspender. Si el kernel no deja
 # confinar por cgroup (el de Docker Desktop no deja), lo seguro es suspenderlo y decirlo. Ninguna otra
 # salida vale. El confinamiento real se mide en lab/lima-lab.sh, en un kernel de verdad.
@@ -251,6 +235,39 @@ ARX_VER=$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' src/arx/__init__.py)   # la
 check "Arx sigue en su versión ($ARX_VER)" bash -c "docker exec $VIC dpkg -l arx | grep -q '^ii .*${ARX_VER}'"
 check "el intento queda en el registro" v bash -c "grep -q 'without a permit' /var/lib/arx/incidents.jsonl"
 
+step "zona de retención con el systemd de Ubuntu 22.04: el guardián puede morir, y desinstalar no se cuelga"
+# 0.1.2: lo retenido vive en celdas congeladas de arxhold.service, que arranca systemd con SuccessExitStatus (verificación
+# final, N1: un kill -9 al guardián no puede parar la zona y llevarse lo retenido). Y un retenido sin bloqueo (un estado
+# perdido; aquí, como deja slate) seguía congelado al desinstalar: el SIGTERM de systemctl stop no le llega, systemd 249
+# esperaba 90 s y el TimeoutExpired tumbaba `arx service uninstall` (CI de release/0.1.2, 15-dic)
+v systemd-run --quiet --unit=lab-held sleep 900
+LH=$(v systemctl show -p MainPID --value lab-held)
+HELD=$(vpy "import os, signal
+from arx.modules import response as r, procsig
+pid = $LH
+b = procsig.birth_of(pid)
+if r._can_freeze() and b:
+    os.kill(pid, signal.SIGSTOP)
+    rv = {'tool': 'sigstop', 'exe': os.readlink(f'/proc/{pid}/exe'), 'pids': [pid], 'pid_only': True,
+          'births': {str(pid): b}}
+    print('si' if r._freeze_held(rv) else 'no')
+else:
+    print('no')" 2>&1 | tail -1)
+in_cell() { docker exec "$VIC" grep -q 'arxhold.service/h-' "/proc/$LH/cgroup"; }
+if [ "$HELD" = si ]; then
+  echo "  retenido sin bloqueo: pid $LH · $(v systemctl --version | head -1)"
+  check "la zona de retención acepta SuccessExitStatus con señales" \
+    bash -c "docker exec $VIC systemctl show -p SuccessExitStatus --value arxhold.service | grep -q KILL"
+  GUARD=$(v systemctl show -p MainPID --value arxhold.service)
+  v kill -9 "$GUARD"
+  sleep 3
+  check "matar al guardián con kill -9 no para la zona" \
+    bash -c "[ \"\$(docker exec $VIC systemctl show -p ActiveState --value arxhold.service)\" = active ]"
+  check "y lo retenido sigue en su celda" in_cell
+else
+  echo "  (sin congelador de cgroup aquí: la zona de retención no se prueba: $HELD)"
+fi
+
 step "desinstalación (rc14: solo con el permiso de una cuenta)"
 check "sin permiso, apt no puede quitar Arx" bash -c "! docker exec $VIC apt-get remove -y -qq arx >/dev/null 2>&1"
 check "y Arx sigue instalado" v which arx
@@ -259,6 +276,9 @@ acct authorize-upgrade --remove | tail -1
 check "con el permiso, quitar el servicio no vuelve a preguntar" bash -c "docker exec -i $VIC arx service uninstall </dev/null >/dev/null"
 check "sin unit" bash -c "! docker exec $VIC test -e /etc/systemd/system/arx.service"
 check "ni zona de retención" bash -c "! docker exec $VIC systemctl is-active -q arxhold.service"
+if [ "$HELD" = si ]; then
+  check "y lo retenido sin bloqueo, terminado (no queda congelado)" bash -c "! docker exec $VIC test -d /proc/$LH"
+fi
 v apt-get remove -y -qq arx >/dev/null 2>&1
 check "paquete retirado" bash -c "! docker exec $VIC which arx >/dev/null"
 
