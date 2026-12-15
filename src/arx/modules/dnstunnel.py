@@ -153,7 +153,7 @@ _uidlong: "collections.OrderedDict[int, dict]" = collections.OrderedDict()   # u
 _pairs: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → estadística de la ventana
 _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  # (id, nombre) → (uid, dominio, cuándo)
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
-_state = {"queries": 0, "responses": 0, "listening": False, "told": {}, "told_doh": {}}
+_state = {"queries": 0, "responses": 0, "listening": False, "since": None, "told": {}, "told_doh": {}}
 _doh_nets: list = []
 
 
@@ -799,10 +799,114 @@ def domain_of(ip: str, now: float | None = None) -> str | None:
     return hit[0] if hit and now - hit[1] <= RESOLVED_TTL_S else None
 
 
+# Lo que se vio del DNS sobrevive a un reinicio de Arx (revisión de flakes5, punto 1): las respuestas de las últimas 24 h
+# y los tramos en que se miraba, en el estado (0600, de root), y se cargan al arrancar. Tras una actualización o un
+# reinicio del servicio, una conexión abierta mientras el Arx de antes miraba se juzga con lo que él vio.
+COVERAGE_KEEP_S = RESOLVED_TTL_S + 3600
+PERSIST_EVERY_S = 10.0
+_coverage: list[list[float]] = []   # [[desde, hasta], …] en que se miraban las respuestas (el último, el de ahora)
+_persist = {"at": 0.0, "loaded": False}
+
+
+def _store_path():
+    from arx import config
+    return config.state_dir() / "dns_seen.json"
+
+
+def load(now: float | None = None) -> None:
+    """Lo guardado por el Arx de antes (una vez): respuestas en plazo y tramos vigilados."""
+    if _persist["loaded"]:
+        return
+    _persist["loaded"] = True
+    from arx import config
+    from arx.modules import selfnet
+    now = time.time() if now is None else now
+    data = config.read_json(_store_path(), {}) or {}
+    res = data.get("resolved") if isinstance(data.get("resolved"), dict) else {}
+    cov = data.get("coverage") if isinstance(data.get("coverage"), list) else []
+    rows = []
+    for ip, v in res.items():
+        if not (isinstance(v, list) and len(v) == 2 and isinstance(v[1], (int, float)) and selfnet.canon(ip) == ip):
+            continue
+        if 0 <= now - float(v[1]) <= RESOLVED_TTL_S:
+            rows.append((float(v[1]), ip, str(v[0])[:253]))
+    with _lock:
+        for when, ip, dom in sorted(rows)[-RESOLVED_MAX:]:
+            if ip not in _resolved:
+                _resolved[ip] = (dom, when)
+        old = [[float(a), float(b)] for a, b in (x for x in cov if isinstance(x, list) and len(x) == 2)
+               if isinstance(a, (int, float)) and isinstance(b, (int, float)) and a <= b <= now
+               and now - b <= COVERAGE_KEEP_S]
+        _coverage[:0] = sorted(old)[-64:]
+
+
+def persist(now: float | None = None, force: bool = False) -> None:
+    """Guarda (como mucho cada PERSIST_EVERY_S, o ya con `force`) lo visto y los tramos; un fallo no para nada."""
+    now = time.time() if now is None else now
+    if not force and now - _persist["at"] < PERSIST_EVERY_S:
+        return
+    _persist["at"] = now
+    from arx import config
+    with _lock:
+        res = {ip: [dom, round(t, 3)] for ip, (dom, t) in _resolved.items() if now - t <= RESOLVED_TTL_S}
+        cov = [[round(a, 3), round(b, 3)] for a, b in _coverage if now - b <= COVERAGE_KEEP_S]
+    try:
+        config.write_json(_store_path(), {"resolved": res, "coverage": cov}, soft=True)
+    except Exception:  # noqa: BLE001 - sin disco, sigue lo de memoria
+        pass
+
+
+def set_listening(on: bool, now: float | None = None) -> None:
+    """Se empiezan (o se dejan) de mirar las respuestas DNS: abre (o cierra) un tramo vigilado."""
+    now = time.time() if now is None else now
+    if on:
+        load(now)
+    with _lock:
+        if on and not _state["listening"]:
+            _coverage.append([now, now])
+        elif not on and _state["listening"] and _coverage:
+            _coverage[-1][1] = max(_coverage[-1][1], now)
+    _state["listening"] = bool(on)
+    _state["since"] = now if on else None
+    if not on:
+        persist(now, force=True)
+
+
+def heartbeat(now: float | None = None) -> None:
+    """Se sigue mirando: el tramo de ahora llega hasta `now` (lo llama la escucha, cada vuelta)."""
+    if not _state["listening"]:
+        return
+    now = time.time() if now is None else now
+    with _lock:
+        if _coverage:
+            _coverage[-1][1] = max(_coverage[-1][1], now)
+    persist(now)
+
+
+def listening_since() -> float | None:
+    return _state.get("since") if _state["listening"] else None
+
+
+def watched(start: float | None, end: float, now: float | None = None) -> bool:
+    """¿Se miraban las respuestas DNS durante todo [start, end]? (Un tramo que lo cubra entero; el de ahora llega hasta
+    `now` si se sigue mirando.) Con `start` None (no se sabe desde cuándo), no."""
+    if start is None or start > end or not _state["listening"] and not _coverage:
+        return False
+    now = time.time() if now is None else now
+    with _lock:
+        spans = [(a, (now if i == len(_coverage) - 1 and _state["listening"] else b))
+                 for i, (a, b) in enumerate(_coverage)]
+    return any(a <= start and end <= b for a, b in spans)
+
+
 def resolved(ip: str, now: float | None = None) -> bool | None:
-    """¿Salió esa IP de una respuesta DNS en 24 h? None si no se miran las respuestas (no se sabe)."""
+    """¿Salió esa IP de una respuesta DNS en 24 h? None si no se miran las respuestas (no se sabe). La IP en su forma
+    única: un socket de doble pila (.NET, Java) habla con `::ffff:a.b.c.d`, y la respuesta DNS dio `a.b.c.d` (antes no
+    casaban y un agente de CI resuelto de verdad salía como «una dirección que nadie resolvió»)."""
     if not _state["listening"]:
         return None
+    from arx.modules import selfnet
+    ip = selfnet.canon(ip) or str(ip)
     now = time.time() if now is None else now
     with _lock:
         hit = _resolved.get(ip)
