@@ -766,7 +766,9 @@ class MinorIncoherences(Isolated):
     def test_syn_cookies_are_writable_by_the_unit_and_a_failure_is_a_proposal(self):
         text = service.unit_text("/usr/bin/arx")
         self.assertIn("ReadOnlyPaths=-/proc/scsi /proc/sys", text)
-        self.assertIn("ReadWritePaths=-/proc/sys/net/ipv4/tcp_syncookies", text)
+        # 0.1.2 · lim-red (revisión, ronda 2): el directorio, no el fichero (SELinux en Fedora 44: 226/NAMESPACE)
+        self.assertIn("ReadWritePaths=-/proc/sys/net/ipv4\n", text)
+        self.assertNotIn("ReadWritePaths=-/proc/sys/net/ipv4/tcp_syncookies", text)
         ro = os.path.join(self.d, "ro")
         os.makedirs(ro)
         os.chmod(ro, 0o500)

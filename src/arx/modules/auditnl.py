@@ -24,6 +24,7 @@ AUDIT_NLGRP_READLOG = 1
 AUDIT_STATUS_ENABLED = 0x1
 AUDIT_FILTER_EXIT, AUDIT_ALWAYS = 0x04, 2
 AUDIT_UID, AUDIT_ARCH, AUDIT_EXIT, AUDIT_FILTERKEY = 1, 11, 103, 210   # linux/audit.h (0 es AUDIT_PID)
+AUDIT_PPID = 18
 AUDIT_EQUAL = 0x40000000
 AUDIT_BITMASK_SIZE, AUDIT_MAX_FIELDS = 64, 64
 NLM_F_REQUEST, NLM_F_ACK = 0x1, 0x4
@@ -51,15 +52,24 @@ def _pack(flags: int, action: int, fields: list, buf: bytes = b"", mask_all: boo
         struct.pack(f"={AUDIT_MAX_FIELDS}I", *ff) + struct.pack("=I", len(buf)) + buf
 
 
-def rule_data(uid: int, key: str, errno_exit: int = -13, machine: str | None = None) -> bytes:
-    """struct audit_rule_data de «-a always,exit -F arch=<esta> -S all -F exit=<errno> -F uid=<uid> -k <clave>»."""
+def rule_data(uid: int, key: str, errno_exit: int = -13, machine: str | None = None, ppid: int | None = 1) -> bytes:
+    """struct audit_rule_data de «-a always,exit -F arch=<esta> -S all -F exit=<errno> -F uid=<uid> -F ppid=1 -k
+    <clave>». Revisión (ronda 2): solo el proceso principal del servicio (hijo de systemd); los workers, un webshell o
+    cualquier otro proceso de esa cuenta no llenan la auditoría mientras dura la prueba."""
     arch = ARCH.get(machine or platform.machine())
     fields = [(AUDIT_EXIT, errno_exit & 0xFFFFFFFF), (AUDIT_UID, uid & 0xFFFFFFFF)]
+    if ppid is not None:
+        fields.append((AUDIT_PPID, int(ppid)))
     if arch:
         fields.insert(0, (AUDIT_ARCH, arch))
     kb = key.encode()
     fields.append((AUDIT_FILTERKEY, len(kb)))
     return _pack(AUDIT_FILTER_EXIT, AUDIT_ALWAYS, fields, kb)
+
+
+# los campos que llevan su valor como texto en buf (kernel/auditfilter.c, audit_data_to_entry): etiquetas de seguridad
+# del sujeto y del objeto, watch, dir, exe y la clave. Los demás (loginuid, pers, ppid, perm…) son números
+_TEXT_FIELDS = frozenset({13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 105, 107, 112, AUDIT_FILTERKEY})
 
 
 def parse_rules(data: bytes) -> list[dict]:
@@ -81,7 +91,7 @@ def parse_rules(data: bytes) -> list[dict]:
         buf = body[head:head + buflen]
         key, pos = None, 0
         for i in range(min(count, AUDIT_MAX_FIELDS)):
-            if fields[i] in (AUDIT_FILTERKEY, 9, 10, 13, 14, 15, 16, 17, 18, 19, 105, 106, 112, 113):   # con texto en buf
+            if fields[i] in _TEXT_FIELDS:   # con texto en buf
                 txt = buf[pos:pos + values[i]]
                 pos += values[i]
                 if fields[i] == AUDIT_FILTERKEY:
@@ -142,24 +152,34 @@ def _held_path():
     return config.state_dir() / "audit-held.json"
 
 
-def hold_task_never(rules=None) -> list[bytes]:
-    """Quita los «-a task,never» para la prueba (apuntados antes en disco). Devuelve los que quitó."""
+def hold(enable: bool, rules=None) -> dict | None:
+    """Para la prueba: quita los «-a task,never» y, con `enable`, enciende la auditoría si estaba apagada. Lo apunta en
+    disco ANTES (revisión, ronda 2: también el encendido): si Arx cae, el arranque, la parada (ExecStopPost) o la
+    desinstalación lo dejan como estaba. None si no se pudo apuntar (entonces no se toca nada)."""
     import base64
 
     from arx import config
     raws = task_never_rules(rules)
-    if not raws:
-        return []
+    was = (status() or {}).get("enabled")
+    turn_on = bool(enable) and not was
     try:
-        config.write_json(_held_path(), {"v": 1, "rules": [base64.b64encode(r).decode() for r in raws]})
-    except Exception:  # noqa: BLE001 - sin apunte no se quita nada: si Arx cayera, no sabría reponerlo
-        return []
-    return [r for r in raws if rule(False, r)]
+        config.write_json(_held_path(), {"v": 2, "rules": [base64.b64encode(r).decode() for r in raws],
+                                         "turned_on": turn_on})
+    except Exception:  # noqa: BLE001 - sin apunte no se toca nada: si Arx cayera, no sabría reponerlo
+        return None
+    held = {"rules": [r for r in raws if rule(False, r)], "turned_on": False}
+    if turn_on:
+        held["turned_on"] = set_enabled(1)
+    return held
 
 
-def release_task_never(raws) -> int:
-    """Repone lo quitado por hold_task_never y borra el apunte. Devuelve cuántas repuso."""
-    n = sum(1 for r in raws or () if rule(True, r))
+def release(held: dict | None) -> int:
+    """Lo deja como estaba (las reglas, en su sitio; la auditoría, apagada si la encendió la prueba) y borra el apunte.
+    Devuelve cuántas reglas repuso."""
+    held = held or {}
+    n = sum(1 for r in held.get("rules") or () if rule(True, r))
+    if held.get("turned_on"):
+        set_enabled(0)
     try:
         os.unlink(_held_path())
     except OSError:
@@ -167,22 +187,31 @@ def release_task_never(raws) -> int:
     return n
 
 
+def hold_task_never(rules=None) -> list[bytes]:
+    """Solo el «never» (sin encender nada). Devuelve las reglas quitadas."""
+    return (hold(False, rules) or {}).get("rules") or []
+
+
+def release_task_never(raws) -> int:
+    return release({"rules": list(raws or ())})
+
+
 def restore_held() -> int:
-    """Al arrancar o al desinstalar: lo que una prueba cortada dejó quitado vuelve a su sitio."""
+    """Al arrancar, al parar o al desinstalar: lo que una prueba cortada dejó cambiado vuelve a como estaba."""
     import base64
 
     from arx import config
     data = config.read_json(_held_path(), {}) or {}
+    if not isinstance(data, dict) or not data:
+        return 0
     saved = []
-    for x in (data.get("rules") or [])[:16] if isinstance(data, dict) else []:
+    for x in (data.get("rules") or [])[:16]:
         try:
             saved.append(base64.b64decode(str(x), validate=True))
         except ValueError:
             continue
-    if not saved:
-        return 0
-    now = set(task_never_rules() or [])
-    return release_task_never([r for r in saved if r not in now])
+    now = set(task_never_rules() or []) if saved else set()
+    return release({"rules": [r for r in saved if r not in now], "turned_on": bool(data.get("turned_on"))})
 
 
 def remove_key(key: str, rules=None) -> int:
@@ -222,6 +251,8 @@ def parse_stream(data: bytes) -> list[tuple[str, str, str]]:
 
 
 def _open() -> socket.socket:
+    if not hasattr(socket, "AF_NETLINK"):
+        raise OSError("no netlink here")
     s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_AUDIT)
     s.settimeout(3.0)
     s.bind((0, 0))

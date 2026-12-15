@@ -1432,7 +1432,10 @@ def trial_denials(records, main_pid, machine: str | None = None, exes=()) -> lis
         if not path.startswith("/") and e.get("cwd"):
             path = os.path.normpath(os.path.join(e["cwd"], path))
         out.append({"op": op, "path": path, "create": target.get("nametype") in ("CREATE", "DELETE")})
-    out += _landlock_records(records, exes)
+    principals = {str(main_pid)} if main_pid and str(main_pid) != "0" else set()
+    principals |= {str(e["sc"].get("pid")) for e in by.values()
+                   if e.get("sc") and str(e["sc"].get("ppid")) == "1" and e["sc"].get("exe") in set(exes)}
+    out += _landlock_records(records, exes, principals)
     seen, uniq = set(), []
     for d in out:
         k = (d["op"], d.get("path"), d.get("port"))
@@ -1446,15 +1449,17 @@ _BLOCKER_OP = (("fs.execute", "exec"), ("fs.read_file", "read"), ("fs.read_dir",
                ("net.connect", "connect"), ("fs.", "write"))
 
 
-def _landlock_records(records, exes=()) -> list[dict]:
+def _landlock_records(records, exes=(), pids=None) -> list[dict]:
     """Con ABI 7+, lo que registra el PROPIO Landlock (LANDLOCK_ACCESS, 1423) en los dominios que creó el lanzador de
-    la unidad (LANDLOCK_DOMAIN «allocated», 1424, con el programa del lanzador o el de la unidad). Sirve también donde no
-    hay registros de llamadas (Fedora trae «-a task,never»: ningún SYSCALL), y es la negación de Landlock en persona:
-    no hace falta comprobar el permiso normal. Lo legitimado se sigue exigiendo igual."""
+    la unidad (LANDLOCK_DOMAIN «allocated», 1424, con el programa del lanzador o el de la unidad y, revisión ronda 2,
+    creado por el proceso principal: `pids`, el ExecMainPID o el hijo de systemd de las llamadas registradas; otro
+    proceso con el mismo programa no aporta nada). Es la negación de Landlock en persona: no hace falta comprobar el
+    permiso normal. Lo legitimado se sigue exigiendo igual."""
     ours, access = set(), []
     for t, _serial, body in records:
         kv = {k: v.strip('"') for k, v in _REC.findall(body)}
-        if t in _DOMAIN_TYPES and kv.get("status") == "allocated" and kv.get("exe") in set(exes):
+        if t in _DOMAIN_TYPES and kv.get("status") == "allocated" and kv.get("exe") in set(exes) and \
+                (pids is None or str(kv.get("pid")) in pids):
             ours.add(kv.get("domain"))
         elif t in _ACCESS_TYPES:
             access.append(kv)
@@ -1609,32 +1614,32 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
         uid = pwd.getpwnam(user).pw_uid if not user.isdigit() else int(user)
     except KeyError:
         return None
-    rule = ["-F", "arch=b64", "-S", "all", "-F", "exit=-EACCES", "-F", f"uid={uid}", "-k", TRIAL_KEY]
+    rule = ["-F", "arch=b64", "-S", "all", "-F", "exit=-EACCES", "-F", f"uid={uid}", "-F", "ppid=1", "-k", TRIAL_KEY]
     # 0.1.2 · lim-red (L2-4): la auditoría del núcleo por netlink (auditnl), sin auditd: la regla, encender la
     # auditoría si estaba apagada (y dejarla como estaba) y leer el multicast que también lee journald. auditctl y sus
     # ficheros quedan como otra vía, no como requisito
     from arx.modules import auditnl
     via_nl = records is None and run is None and auditnl.available()
-    was, data, reader, held = None, None, None, []
+    data, reader, held = None, None, None
     datas: list = []
-    if via_nl:
+    if records is None and run is None:
         st0 = auditnl.status() or {}
-        was = st0.get("enabled")
+        if st0.get("failure") == 2:
+            # revisión (ronda 2): con «-f 2» un registro perdido es un pánico del núcleo; una prueba no lo arriesga
+            return None
+    if via_nl:
         auditnl.remove_key(TRIAL_KEY)   # lo que quedara de una prueba interrumpida
         auditnl.restore_held()
-        # EACCES (lo de Landlock y del permiso normal), EPERM y EXDEV (REFER de Landlock); y con «-a task,never»
-        # (Fedora, Amazon Linux 2023), ese «never» fuera mientras dura la prueba: sin contexto no hay registros (#7)
+        # EACCES (lo de Landlock y del permiso normal), EPERM y EXDEV (REFER de Landlock), solo del principal (ppid 1);
+        # con «-a task,never» (Fedora, Amazon Linux 2023), ese «never» fuera mientras dura la prueba (#7), y la
+        # auditoría encendida si estaba apagada: las dos cosas apuntadas antes en disco
         datas = [auditnl.rule_data(uid, TRIAL_KEY, e) for e in (-13, -1, -18)]
-        held = auditnl.hold_task_never()
-        if not was:
-            auditnl.set_enabled(1)
-        added = [d for d in datas if auditnl.rule(True, d)]
-        if len(added) < len(datas):
+        held = auditnl.hold(True)
+        added = [d for d in datas if auditnl.rule(True, d)] if held is not None else []
+        if held is None or len(added) < len(datas):
             for d in added:
                 auditnl.rule(False, d)
-            auditnl.release_task_never(held)
-            if not was:
-                auditnl.set_enabled(0)
+            auditnl.release(held)
             via_nl = False
         else:
             data = datas
@@ -1657,9 +1662,7 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
             reader.__exit__(None, None, None)
             for d in data:
                 auditnl.rule(False, d)
-            auditnl.release_task_never(held)
-            if not was:
-                auditnl.set_enabled(0)
+            auditnl.release(held)
         elif records is None:
             _auditctl(["-d", "always,exit", *rule], run)
     st = _show(unit, ("ActiveState", "SubState", "ExecMainPID"))

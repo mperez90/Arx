@@ -4,6 +4,7 @@
   · UDP con ABI ≥ 10 (bind al 0 y connect/send a lo aprendido y al 53); UDP antes de la 10 y las IP: el perfil de salida;
   · Linux < 6.15: un arranque de prueba bajo la auditoría del núcleo, y solo se AMPLÍA con lo que el paquete o la
     configuración de root declaran; lo que pide un intruso con la cuenta del servicio no lo legitima nadie."""
+import json
 import os
 import shutil
 import sys
@@ -113,9 +114,12 @@ class Trial(unittest.TestCase):
                                  'dev="vda2" ino=6194'),
                 _rec("1423", 11, 'domain=15a2ce60d blockers=net.connect_tcp daddr=127.0.0.1 dest=8080'),
                 _rec("1423", 12, 'domain=99 blockers=fs.write_file path="/srv/other"')]   # otro dominio: no
-        got = landlock.trial_denials(recs, 0, machine="aarch64", exes={"/usr/bin/python3.14"})
+        got = landlock.trial_denials(recs, 3503, machine="aarch64", exes={"/usr/bin/python3.14"})
         self.assertEqual(got, [{"op": "write", "path": "/var/log/nginx-lr/error.log", "create": False,
                                 "landlock": True}, {"op": "connect", "port": 8080, "landlock": True}])
+        # revisión (ronda 2): el dominio lo creó OTRO proceso con el mismo programa (no el principal): nada
+        self.assertEqual(landlock.trial_denials(recs, 4242, machine="aarch64", exes={"/usr/bin/python3.14"}), [])
+        self.assertEqual(landlock.trial_denials(recs, 0, machine="aarch64", exes={"/usr/bin/python3.14"}), [])
         old = {"paths": []}
         new = {"paths": [["/var/log/nginx-lr", int(W)]]}
         legit, rest = landlock.heal_plan(got, old, new, "/usr/bin/nginx", dac=lambda d: False,
@@ -266,7 +270,14 @@ class AuditNetlink(unittest.TestCase):
             calls.append((add, data))
             (kernel.add if add else kernel.discard)(data)
             return True
+        enabled = {"on": 0}
+
+        def fake_set(on):
+            enabled["on"] = on
+            return True
         with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}), mock.patch.object(auditnl, "rule", fake_rule), \
+                mock.patch.object(auditnl, "status", lambda: {"enabled": enabled["on"], "failure": 1}), \
+                mock.patch.object(auditnl, "set_enabled", fake_set), \
                 mock.patch.object(auditnl, "list_rules",
                                   lambda: auditnl.parse_rules(b"".join(struct.pack("=IHHII", 16 + len(b),
                                                                                     auditnl.AUDIT_LIST_RULES, 2, 1, 0)
@@ -279,21 +290,53 @@ class AuditNetlink(unittest.TestCase):
             self.assertEqual(kernel, {never})
             self.assertFalse(os.path.exists(auditnl._held_path()))
             self.assertEqual(auditnl.restore_held(), 0)
+            # revisión (ronda 2): el encendido de la auditoría también se apunta y se deshace si Arx cae
+            h = auditnl.hold(True)
+            self.assertEqual((enabled["on"], kernel), (1, set()))
+            self.assertTrue(json.load(open(auditnl._held_path()))["turned_on"])
+            auditnl.restore_held()
+            self.assertEqual((enabled["on"], kernel), (0, {never}))
+            self.assertTrue(h["turned_on"])
 
     """Sin auditd: la regla y el multicast de la auditoría del núcleo, por netlink."""
+
+    def test_no_trial_when_a_lost_record_panics_the_kernel(self):
+        # revisión (ronda 2): «-f 2» hace de un registro perdido un pánico: la prueba no lo arriesga
+        calls = []
+        with mock.patch.object(auditnl, "status", lambda: {"enabled": 1, "failure": 2}), \
+                mock.patch.object(auditnl, "available", lambda: True), \
+                mock.patch.object(auditnl, "rule", lambda add, d: calls.append(add) or True), \
+                mock.patch.object(landlock, "_auditctl", lambda *a, **k: calls.append("auditctl") or True):
+            self.assertIsNone(landlock._trial("x.service", {"User": "root"}))
+        self.assertEqual(calls, [])
+
+    def test_stopping_the_service_puts_the_audit_back(self):
+        from arx.modules import service
+        seen = []
+        with mock.patch.object(auditnl, "restore_held", lambda: seen.append("held") or 0), \
+                mock.patch.object(auditnl, "remove_key", lambda key: seen.append(key) or 0), \
+                mock.patch.object(service, "_final_beat", lambda *a: None), \
+                mock.patch.object(service, "PLANNED_STOP", os.path.join(tempfile.mkdtemp(), "planned")):
+            open(service.PLANNED_STOP, "w").close()
+            service.stopped(env={})
+        self.assertEqual(seen, [landlock.TRIAL_KEY, "held"])
 
     def test_the_rule_is_what_auditctl_would_send(self):
         import struct
         data = auditnl.rule_data(33, "arx-lltrial", machine="aarch64")
         self.assertEqual(len(data), 12 + 4 * 64 * 4 + 4 + len("arx-lltrial"))
         flags, action, count = struct.unpack_from("=III", data, 0)
-        self.assertEqual((flags, action, count), (auditnl.AUDIT_FILTER_EXIT, auditnl.AUDIT_ALWAYS, 4))
+        self.assertEqual((flags, action, count), (auditnl.AUDIT_FILTER_EXIT, auditnl.AUDIT_ALWAYS, 5))
         mask = struct.unpack_from("=64I", data, 12)
         self.assertTrue(all(m == 0xFFFFFFFF for m in mask))                       # -S all
-        fields = struct.unpack_from("=4I", data, 12 + 256)
-        values = struct.unpack_from("=4I", data, 12 + 512)
-        self.assertEqual(fields, (auditnl.AUDIT_ARCH, auditnl.AUDIT_EXIT, auditnl.AUDIT_UID, auditnl.AUDIT_FILTERKEY))
-        self.assertEqual(values, (0xC00000B7, 0xFFFFFFF3, 33, len("arx-lltrial")))  # exit=-EACCES
+        fields = struct.unpack_from("=5I", data, 12 + 256)
+        values = struct.unpack_from("=5I", data, 12 + 512)
+        self.assertEqual(fields, (auditnl.AUDIT_ARCH, auditnl.AUDIT_EXIT, auditnl.AUDIT_UID, auditnl.AUDIT_PPID,
+                                  auditnl.AUDIT_FILTERKEY))
+        # exit=-EACCES y, revisión ronda 2, ppid=1: solo el principal del servicio
+        self.assertEqual(values, (0xC00000B7, 0xFFFFFFF3, 33, 1, len("arx-lltrial")))
+        rules = auditnl.parse_rules(struct.pack("=IHHII", 16 + len(data), auditnl.AUDIT_LIST_RULES, 2, 1, 0) + data)
+        self.assertEqual(rules[0]["key"], "arx-lltrial")   # ppid es un número, no texto en buf
         self.assertTrue(data.endswith(b"arx-lltrial"))
 
     def test_a_multicast_record_becomes_what_the_trial_reads(self):
