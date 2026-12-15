@@ -8693,4 +8693,14 @@ ES = {
         "la retención del registro de incidentes compactó {name}: guardó los incidentes graves y quitó {n} línea(s) leve(s)",
     "the compacted log file {name} was changed after the compaction":
         "el fichero compactado del registro {name} se cambió después de la compactación",
+    "Arx's repository key has no signing subkey valid at the trusted time: updates of Arx through dnf will fail until a package with a new key arrives":
+        "la llave del repositorio de Arx no tiene ninguna subclave de firma vigente a la hora de confianza: las actualizaciones de Arx por dnf fallarán hasta que llegue un paquete con una llave nueva",
+    "the system clock is {h} h behind a signed time Arx already saw ({src}): expired keys or revocations would look valid again":
+        "el reloj del sistema va {h} h por detrás de una hora firmada que Arx ya vio ({src}): llaves o revocaciones caducadas volverían a parecer vigentes",
+    "turning the clock back is how an expired signing key is made to work; Arx judges expiry with the signed time, not this clock":
+        "retrasar el reloj es como se hace funcionar una llave de firma caducada; Arx juzga la caducidad con la hora firmada, no con este reloj",
+    "an Arx package {to} that the maintainer did not sign is being installed ({why})":
+        "se está instalando un paquete de Arx {to} que el mantenedor no firmó ({why})",
+    "someone tried to install an Arx {to} that the maintainer did not sign, without a permit":
+        "alguien intentó instalar un Arx {to} que el mantenedor no firmó, sin permiso",
 }

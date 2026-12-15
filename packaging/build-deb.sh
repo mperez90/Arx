@@ -50,6 +50,7 @@ mkdir -p "$PKG/usr/lib/arx/keys"
 python3 "$ROOT/packaging/pgp.py" dearmor "$KEYRING_ASC" "$PKG/usr/lib/arx/keys/arx-archive-keyring.gpg"
 install -m 0644 "$KEYRING_ASC" "$PKG/usr/lib/arx/keys/arx-archive-keyring.asc"
 install -m 0644 "$ROOT/packaging/retired-keys.txt" "$PKG/usr/lib/arx/keys/retired-fingerprints"
+install -m 0644 "$ROOT/packaging/maintainers.allowed" "$PKG/usr/lib/arx/keys/maintainers"   # L3-4 (relsig)
 
 cat > "$PKG/usr/bin/arx" <<'EOF'
 #!/bin/sh

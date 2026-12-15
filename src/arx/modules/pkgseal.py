@@ -324,6 +324,16 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         if f"key|{fpr}" in accepted and fpr in disk:   # `arx accept` con cuenta: pasa a fijada
             anchors[fpr] = {"files": disk[fpr], "how": "accepted", "since": int(now)}
     untrusted = {k: v for k, v in (store.get("untrusted_keys") or {}).items() if k in disk and k not in anchors}
+    if _backend() == "rpm":
+        # L3-4: en rpm lo que decide es la base (rpm --import); una llave importada a mano que ningún repositorio con
+        # gpgcheck usa (ni aceptó una cuenta) firma paquetes que rpm instalará: se dice, y Arx no la usa
+        try:
+            from arx.modules import repokeys
+            for nvr, k in repokeys.imported():
+                if k.fpr not in anchors and f"key|{k.fpr}" not in accepted:
+                    untrusted.setdefault(k.fpr, {"files": [f"rpmdb:{nvr}"], "since": int(now)})
+        except Exception:  # noqa: BLE001 - sin respuesta de rpm, nada nuevo que decir
+            pass
     store["untrusted_keys"] = untrusted
     store["anchors"] = anchors
     if _backend() == "rpm":

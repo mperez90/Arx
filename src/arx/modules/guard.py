@@ -1528,6 +1528,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
     findings += _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), [])
+    from arx.modules import trusttime   # L3-4: un reloj por detrás de una hora firmada ya vista
+    findings += _quietly(trusttime.findings, [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
     findings += _quietly(lambda: flood.sweep(bool(protect), cfg), [])   # B1: inundaciones (inequívoco: sin --enforce)
     _quietly(lambda: _gate_admins(None), None)   # B2: quién administra (el modo del gate, del disco: cambia en marcha)

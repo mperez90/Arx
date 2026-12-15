@@ -40,6 +40,7 @@ fi
 # la llave para rpm: sin subclaves revocadas (rpm 4.16 no importa una llave con una revocada, S-H5)
 "$PY" "$ROOT/packaging/pgp.py" rpm-key "$KEYRING_ASC" "$TOP/stage/RPM-GPG-KEY-arx"
 install -m 0644 "$ROOT/packaging/retired-keys.txt" "$TOP/stage/retired-fingerprints"
+install -m 0644 "$ROOT/packaging/maintainers.allowed" "$TOP/stage/maintainers"   # L3-4 (relsig)
 gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
@@ -82,6 +83,7 @@ install -D -m 0755 $TOP/stage/arx %{buildroot}/usr/bin/arx
 install -D -m 0644 $TOP/stage/arx.1.gz %{buildroot}/usr/share/man/man1/arx.1.gz
 install -D -m 0644 $TOP/stage/RPM-GPG-KEY-arx %{buildroot}/usr/lib/arx/keys/RPM-GPG-KEY-arx
 install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys/retired-fingerprints
+install -D -m 0644 $TOP/stage/maintainers %{buildroot}/usr/lib/arx/keys/maintainers
 
 %files
 /usr/lib/arx/arx.pyz
@@ -89,6 +91,7 @@ install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys
 /usr/share/man/man1/arx.1.gz
 /usr/lib/arx/keys/RPM-GPG-KEY-arx
 /usr/lib/arx/keys/retired-fingerprints
+/usr/lib/arx/keys/maintainers
 %dir /usr/lib/arx
 %dir /usr/lib/arx/keys
 

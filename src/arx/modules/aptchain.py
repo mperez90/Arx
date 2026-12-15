@@ -246,6 +246,11 @@ def load_release(path: str, certs: list[openpgp.Cert]) -> Release | None:
             text = raw.decode("utf-8", "replace") if who else None
         if text is not None and who is not None:
             fields, sums = parse_release(text)
+            try:   # L3-4: la hora firmada de la distribución sube la hora de confianza (trusttime)
+                from arx.modules import trusttime
+                trusttime.observe(who.created, f"InRelease {os.path.basename(path)}")
+            except Exception:  # noqa: BLE001
+                pass
             prefix = os.path.basename(path).rsplit("_", 1)[0] + "_"
             rel = Release(path, prefix, fields, sums, who)
     except OSError:

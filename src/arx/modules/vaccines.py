@@ -586,6 +586,11 @@ def revocations_stale(st: dict, now: datetime) -> str | None:
     """L3-3: por qué la última lista de revocaciones de la maestra ya no vale (vencida), o None. Solo desde que este host
     vio una lista con `expires`."""
     exp = consensus._parse(st.get("revocations_expires"))
+    try:   # L3-4: con la hora de confianza (un reloj atrasado a propósito no alarga una lista vencida)
+        from arx.modules import trusttime
+        now = max(now, datetime.fromtimestamp(trusttime.mark(), timezone.utc))
+    except Exception:  # noqa: BLE001
+        pass
     if exp is not None and now > exp + timedelta(seconds=REVOCATIONS_GRACE_S):
         return tr("the master's revocation list expired on {date}: delegated channels wait for a fresh one",
                   date=exp.strftime("%Y-%m-%d %H:%M UTC"))
@@ -676,6 +681,11 @@ def apply_revocations(sealed, master: str, st: dict, now: datetime) -> list[str]
     if issued is None or issued > now + timedelta(seconds=consensus.CLOCK_SKEW_S) \
             or r["serial"] <= st.get("revocations_serial", 0):
         return []
+    try:   # L3-4: la emisión firmada por la maestra sube la hora de confianza
+        from arx.modules import trusttime
+        trusttime.observe(issued.timestamp(), "master revocations")
+    except Exception:  # noqa: BLE001
+        pass
 
     def items(field, rx, cap):
         """La lista entera, o None si no tiene forma o pasa del tope: nunca se corta (revisor de seguridad: cortar
