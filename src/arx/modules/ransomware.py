@@ -98,6 +98,7 @@ EXT_MAGIC: dict[str, tuple] = {
 }
 DESTROYED_WINDOW_S = 10.0
 DESTROYED_MIN = 2          # dos ficheros destruidos por el mismo proceso en 10 s; o uno y otra señal (un cebo)
+DESTROYED_LOOSE_MIN = 3    # tercera ronda (S15): tres del sistema sobrescritos por un programa de ningún paquete
 HEAD_BYTES = 1024          # un PDF puede llevar basura antes de «%PDF» (la norma permite 1 KB)
 # Sin su firma, ¿qué hay en su lugar? En los primeros 64 bytes: lo cifrado (aunque sea solo la cabecera, o a saltos de
 # 16 como BlackCat) es binario y variado: ≤ 0,77 de caracteres de texto y ≥ 5,3 bits por byte (al azar: ≤ 0,64 y
@@ -539,7 +540,7 @@ DELETE_PATHS_MAX = 1024
 O_PATH = 0o10000000
 SYSTEM_ENTROPY_MIN = 7.5
 # lo binario y denso que vive en /etc, /boot y /usr/lib/systemd por su naturaleza (además de MAGIC)
-SYSTEM_MAGIC = (b"\x7fELF", b"MZ", b"070701", b"070702", b"\xfe\xed\xfe\xed", b"\x30\x82", b"hsqs", b"KSLPHHRH",
+SYSTEM_MAGIC = (b"070701", b"070702", b"\xfe\xed\xfe\xed", b"\x30\x82", b"hsqs", b"KSLPHHRH",
                 b"\x8c\xff\x7c\xf9", b"\x8a\xff\x7c\xf9", b"\x5d\x00\x00", b"\x02\x21\x4c\x18", b"TZif",
                 b"FILE", b"\x05\x02", b"glibc-ld.so", b"ld.so-", b"LUKS", b"\x89HDF")
 
@@ -587,6 +588,49 @@ def _openpgp(head: bytes) -> bool:
     return False
 
 
+def _repeating(head: bytes, longest: int = 16) -> bool:
+    n = len(head)
+    return any(head == (head[:p] * (n // p + 1))[:n] for p in range(1, longest + 1))
+
+
+def _inflates(head: bytes, wbits: int) -> bool:
+    import zlib
+    try:
+        return len(zlib.decompressobj(wbits).decompress(head, 1 << 16)) > 0
+    except zlib.error:
+        return False
+
+
+def _unxz(head: bytes) -> bool:
+    import lzma
+    try:
+        lzma.LZMADecompressor().decompress(head, 1 << 16)
+        return True
+    except lzma.LZMAError:
+        return False
+
+
+def _structured(head: bytes, path: str) -> bool | None:
+    """Tercera ronda (S15): la cabecera de un formato no basta, también su estructura. True si de verdad es ELF, PE
+    (MZ con su «PE»), gzip, zlib o xz (se descomprime un trozo); False si lo dice al principio y no lo es (un prefijo
+    \x78\x9c o MZ delante de bytes al azar); None si no es ninguno de esos. zstd y lz4 (sin descompresor en la biblioteca
+    estándar) solo valen en /boot (los initramfs)."""
+    if head.startswith(b"\x7fELF"):
+        return len(head) > 16 and head[4] in (1, 2) and head[5] in (1, 2) and head[6] == 1
+    if head.startswith(b"MZ"):
+        e = int.from_bytes(head[0x3C:0x40], "little")
+        return 0x40 <= e <= len(head) - 4 and head[e:e + 4] == b"PE\0\0"
+    if head.startswith(b"\x1f\x8b"):
+        return _inflates(head, 31)
+    if head.startswith(ZLIB_HEADERS):
+        return _inflates(head, 15)
+    if head.startswith(b"\xfd7zXZ\x00"):
+        return _unxz(head)
+    if head.startswith((b"\x28\xb5\x2f\xfd", b"\x04\x22\x4d\x18")):
+        return path.startswith("/boot/")
+    return None
+
+
 def destroyed_system(path: str, head: bytes | None = None) -> bool | None:
     """¿Un fichero del sistema convertido en datos al azar, en ceros o vaciado? True si lo leído (4 KB) es denso como lo
     cifrado o aleatorio sin la cabecera de ningún formato que viva ahí, si es todo ceros (shred -z, dd if=/dev/zero), o
@@ -604,12 +648,17 @@ def destroyed_system(path: str, head: bytes | None = None) -> bool | None:
             os.close(fd)
     if not head:
         return True if SYSTEM_EMPTY_IS_DESTROYED.match(path) else None
-    if len(head) >= ZEROS_MIN and not head.strip(b"\0"):
-        return True   # todo ceros: shred -z, dd if=/dev/zero
+    if len(head) >= ZEROS_MIN and head.count(0) * 100 >= len(head) * 99:
+        return True   # ceros (shred -z, dd if=/dev/zero), también con un byte suelto entre ellos (tercera ronda, S15)
     if len(head) < MIN_SAMPLE_BYTES:
         return None
-    if known_format(head) or head.startswith(SYSTEM_MAGIC) or head.startswith(ZLIB_HEADERS) or _openpgp(head) \
-            or b"HdrS" in head[0x200:0x210]:
+    if _repeating(head):
+        return True   # un patrón fijo (b"A" * 4096, un bloque de 16 bytes repetido): ningún fichero del sistema es eso
+    shape = _structured(head, path)
+    if shape is True:
+        return False
+    if shape is None and (known_format(head) or head.startswith(SYSTEM_MAGIC) or _openpgp(head)
+                          or b"HdrS" in head[0x200:0x210]):
         return False
     text = sum(32 <= b < 127 or b in (9, 10, 13) for b in head) / len(head)
     if text >= HEAD_TEXT_MAX:
@@ -650,36 +699,45 @@ class Deletes:
     """Borrados por clave (proceso, y además su sesión o cgroup y su cuenta: `xargs -n39 rm` reparte el trabajo en
     procesos de 39) en una ventana de DELETE_WINDOW_S, con contadores O(1) en cubos de DELETE_BUCKET_S (revisión 0.1.2,
     O4: antes se rehacían listas de hasta 2048 elementos en cada evento, 170 µs). Sin E/S: la usan el vigía y las
-    pruebas. `add` devuelve la clave que cruzó el umbral (DELETE_MIN borrados netos, lo borrado menos lo que llegó
-    renombrado, en DELETE_DIRS directorios) y sus directorios, una vez por COOLDOWN_S; lo ya señalado no hace ningún trabajo (S15/O13: el cooldown, lo
-    primero)."""
+    pruebas. `add` devuelve la clave que cruzó el umbral (DELETE_MIN borrados netos en DELETE_DIRS directorios) y sus
+    directorios, una vez por COOLDOWN_S; lo ya señalado no hace ningún trabajo (S15/O13: el cooldown, lo primero).
+    Neto: lo borrado (DELETE y MOVED_FROM) menos los renombrados DENTRO de las raíces, min(MOVED_FROM, MOVED_TO).
+    Tercera ronda (S15): un MOVED_TO que llega de fuera de las raíces (su MOVED_FROM se descarta antes) ya no resta:
+    renombrar desde /var/tmp a la carpeta víctima no compensa nada."""
 
     def __init__(self, now=time.monotonic):
         self.now = now
         self.by: collections.OrderedDict[str, collections.deque] = collections.OrderedDict()
         self.flagged: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._dirs: dict[str, set] = {}   # la unión de directorios de la ventana, mientras no cambie
-        self._net: dict[str, int] = {}    # borrados menos llegados de la ventana, al día (sin sumar en cada evento)
+        self._tot: dict[str, list] = {}   # [borrados, salidas por renombrado, llegadas] de la ventana, al día
 
     def _bucket(self, key: str, t: float) -> collections.deque:
         q = self.by.get(key)
         if q is None:
             q = self.by[key] = collections.deque()
-            self._net[key] = 0
+            self._tot[key] = [0, 0, 0]
             while len(self.by) > MAX_TRACKED * 3:
                 old = self.by.popitem(last=False)[0]
                 self._dirs.pop(old, None)
-                self._net.pop(old, None)
+                self._tot.pop(old, None)
         else:
             self.by.move_to_end(key)
         slot = int(t // DELETE_BUCKET_S)
         if not q or q[-1][0] != slot:
-            q.append([slot, 0, 0, set()])
+            q.append([slot, 0, 0, 0, set()])
             while q and (slot - q[0][0]) * DELETE_BUCKET_S >= DELETE_WINDOW_S:
                 x = q.popleft()
-                self._net[key] -= x[1] - x[2]
+                tot = self._tot[key]
+                tot[0] -= x[1]
+                tot[1] -= x[2]
+                tot[2] -= x[3]
             self._dirs.pop(key, None)
         return q
+
+    def net(self, key: str) -> int:
+        tot = self._tot.get(key)
+        return tot[0] - min(tot[1], tot[2]) if tot else 0
 
     def add(self, keys, mask: int, dirkey: bytes | None) -> tuple[str, set] | None:
         if dirkey is None or mask & FAN_ONDIR:
@@ -694,20 +752,24 @@ class Deletes:
             b = q[-1]
             # lo que de verdad desaparece: un renombrado (MOVED_FROM + MOVED_TO) suma lo mismo a los dos lados, así que
             # intercalar uno cada 9 borrados ya no tapa nada (S15); un `mv` de un árbol entero se queda en cero
+            tot = self._tot[key]
             if gone:
                 b[1] += 1
-                self._net[key] += 1
-                if len(b[3]) < 16 and dirkey not in b[3]:
-                    b[3].add(dirkey)
+                tot[0] += 1
+                if mask & FAN_MOVED_FROM:
+                    b[2] += 1
+                    tot[1] += 1
+                if len(b[4]) < 16 and dirkey not in b[4]:
+                    b[4].add(dirkey)
                     self._dirs.pop(key, None)
             else:
-                b[2] += 1
-                self._net[key] -= 1
-            if not gone or hit is not None or self._net[key] < DELETE_MIN:
+                b[3] += 1
+                tot[2] += 1
+            if not gone or hit is not None or tot[0] - min(tot[1], tot[2]) < DELETE_MIN:
                 continue
             dirs = self._dirs.get(key)
             if dirs is None:
-                dirs = self._dirs[key] = set().union(*(x[3] for x in q))
+                dirs = self._dirs[key] = set().union(*(x[4] for x in q))
             if len(dirs) >= DELETE_DIRS:
                 hit = (key, dirs)
         if hit:
@@ -717,6 +779,23 @@ class Deletes:
             while len(self.flagged) > FLAGGED_MAX:
                 self.flagged.popitem(last=False)
         return hit
+
+
+_TRANSIENT = re.compile(r"(?:^|/)run-[A-Za-z0-9_.-]+\.(?:service|scope)(?:/|$)")
+
+
+def _writable(exe: str) -> bool:
+    """¿Lo puede cambiar alguien que no es root (el fichero o su directorio)?"""
+    try:
+        st, dst = os.stat(exe), os.stat(os.path.dirname(exe) or "/")
+    except OSError:
+        return False
+    return st.st_uid != 0 or bool(st.st_mode & 0o022) or dst.st_uid != 0 or \
+        bool(dst.st_mode & 0o002 and not dst.st_mode & 0o1000)
+
+
+def _in_a_container(cgroup: str) -> bool:
+    return bool(re.search(r"(?:docker|libpod|crio|containerd|lxc|machine\.slice|kubepods)", cgroup))
 
 
 def shared_trees(roots) -> list[str]:
@@ -1041,6 +1120,10 @@ class Watch:
                 keys.append(f"l:{lu}")
             if isinstance(info.get("uid"), int) and info["uid"] != 0:
                 keys.append(f"u:{info['uid']}")
+            if _TRANSIENT.search(info.get("cgroup") or ""):
+                # tercera ronda (S15): una unidad transitoria por cada 39 borrados (systemd-run) ya no escapa: todas las
+                # transitorias de la misma cuenta en la ventana cuentan juntas (también las de root)
+                keys.append(f"t:{info.get('uid')}")
             keys = info["_keys"] = tuple(keys)
         return keys
 
@@ -1064,8 +1147,6 @@ class Watch:
         una sesión de administración, informativo; una desconocida, medio. El `rm -rf` de lo propio, nada."""
         from arx.modules import procring, response
         proc = proc or _proc
-        q = self.tracker.by.get(f"pid:{pid}")
-        t = self.tracker.now()
         dirs = []
         for key in list(dirkeys)[:32]:
             p = self.dir_path(key)
@@ -1073,10 +1154,9 @@ class Watch:
                 dirs.append(p)
         if len(dirs) < DELETE_DIRS:
             return None
-        n = max(0, sum(x[1] - x[2] for x in self.deletes.by.get(via, ()))) or DELETE_MIN
-        if q and sum(1 for at, _p in q if t - at <= DELETE_WINDOW_S) * 2 >= n:
-            # reescribe tanto como borra: eso lo juzga la vía del cifrado; una escritura cada 9 borrados, no (S15)
-            return None
+        # tercera ronda (S15): escribir la mitad de lo que borra ya no evita el juicio (antes, escribir n/2 ficheros
+        # de basura lo tapaba); lo que además cifra lo juzga también la vía del cifrado, con otra huella
+        n = max(0, self.deletes.net(via)) or DELETE_MIN
         info = proc(pid)
         uids = set(info.get("uids") or ([info["uid"]] if isinstance(info.get("uid"), int) else []))
         shared = shared_trees(self.roots)
@@ -1106,7 +1186,7 @@ class Watch:
             return None
         lu = _loginuid(pid)
         cls = _session_class(lu, pid)
-        corroborated = bool(system) or self._corroborated(pid, exe)   # el sistema borrado ya es la corroboración
+        corroborated = bool(system) or self._corroborated(pid, exe, info, cls)   # el sistema borrado ya lo es
         freeze = cls == "nonadmin" or (cls in ("service", "unknown") and corroborated)
         if freeze and self.enforce() and isinstance(info.get("start"), int) and exe:
             try:
@@ -1141,15 +1221,45 @@ class Watch:
             self.wake("wiper")
         return f
 
-    def _corroborated(self, pid: int, exe: str) -> bool:
-        """Algo más que el borrado: un cebo tocado, un programa de ningún paquete o desde un sitio temporal, o ficheros
-        del sistema machacados por ese mismo proceso hace poco."""
+    def _loose_writer(self, pid: int) -> bool:
+        """¿El que escribe es un programa de ningún paquete, desde un sitio temporal o que cualquiera puede cambiar?
+        (en caché por programa: no se pregunta al gestor de paquetes en cada escritura)"""
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            return False
+        if exe.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/memfd:")) or _writable(exe):
+            return True
+        cache = self.__dict__.setdefault("_loose_cache", {})
+        hit = cache.get(exe)
+        now = time.monotonic()
+        if hit is not None and now - hit[0] < 600:
+            return hit[1]
+        try:
+            from arx.modules import provenance
+            loose = not provenance.package_of(exe)
+        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: no cuenta
+            loose = False
+        if len(cache) > 256:
+            cache.clear()
+        cache[exe] = (now, loose)
+        return loose
+
+    def _corroborated(self, pid: int, exe: str, info: dict | None = None, cls: str = "") -> bool:
+        """Algo más que el borrado: un cebo tocado, un programa desde un sitio temporal o que cualquiera puede cambiar,
+        ficheros del sistema machacados por ese mismo proceso hace poco, o un programa de ningún paquete. Tercera ronda
+        (O3): lo último no corrobora para root, un servicio o un contenedor (restic, rclone o kopia sueltos en
+        /usr/local/bin, el busybox de una imagen); solo para una sesión de una cuenta normal."""
         if canary_touched(pid):
             return True
-        if not exe or exe.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/memfd:")):
+        if not exe or exe.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/memfd:")) or _writable(exe):
             return True
         if self._system_hits.get(pid):
             return True
+        info = info or {}
+        uids = set(info.get("uids") or ([info["uid"]] if isinstance(info.get("uid"), int) else []))
+        if cls == "service" or 0 in uids or _in_a_container(info.get("cgroup") or ""):
+            return False
         try:
             from arx.modules import provenance
             return not provenance.package_of(exe)
@@ -1157,17 +1267,26 @@ class Watch:
             return False
 
     def _system_hit(self, pid: int, path: str, proc=None) -> dict | None:
-        """(H7) Un fichero del sistema machacado; dos del mismo proceso en 10 s, fuera de un paquete, se congelan."""
+        """(H7) Un fichero del sistema machacado; dos del mismo proceso en 10 s, fuera de un paquete, se congelan.
+        Tercera ronda (S15): de un programa que no es de ningún paquete (o desde un sitio temporal o que cualquiera
+        puede cambiar), DESTROYED_LOOSE_MIN ficheros del sistema sobrescritos en 10 s cuentan sea cual sea su contenido
+        (un prefijo zlib o MZ, un byte no nulo entre ceros o un patrón ya no lo esquivan)."""
         from arx.modules import procring, response
-        if any(x in path for x in SYSTEM_SKIP) or destroyed_system(path) is not True:
+        if any(x in path for x in SYSTEM_SKIP):
+            return None
+        bad = destroyed_system(path) is True
+        if not bad and not self._loose_writer(pid):
             return None
         t = self.tracker.now()
         q = self._system_hits.setdefault(pid, collections.deque(maxlen=32))
-        q.append((t, path))
+        q.append((t, path, bad))
         while q and t - q[0][0] > DESTROYED_WINDOW_S:
             q.popleft()
-        paths = list(dict.fromkeys(p for _t, p in q))
-        if len(paths) < DESTROYED_MIN or t - self.tracker.flagged.get(f"sys:{pid}", -1e18) < COOLDOWN_S:
+        paths = list(dict.fromkeys(x[1] for x in q))
+        destroyed = [x[1] for x in q if x[2]]
+        loose = len(set(destroyed)) < DESTROYED_MIN
+        if (len(set(destroyed)) < DESTROYED_MIN and len(paths) < DESTROYED_LOOSE_MIN) or \
+                t - self.tracker.flagged.get(f"sys:{pid}", -1e18) < COOLDOWN_S:
             return None
         info = (proc or _proc)(pid)
         exe = info.get("exe") or ""
@@ -1193,8 +1312,11 @@ class Watch:
             except Exception:  # noqa: BLE001
                 _state["errors"] += 1
         f = {"kind": "data_destruction", "sev": "crit", "harm": True,
-             "detail": tr("{exe} (pid {pid}) overwrote system files with random data or zeros, or emptied them: {paths}", exe=exe or "?",
-                          pid=pid, paths=", ".join(paths[:4])),
+             "detail": (tr("{exe} (pid {pid}) overwrote {n} system files in {s} s and it is not a program of any "
+                           "package: {paths}", exe=exe or "?", pid=pid, n=len(paths), s=int(DESTROYED_WINDOW_S),
+                           paths=", ".join(paths[:4])) if loose else
+                        tr("{exe} (pid {pid}) overwrote system files with random data or zeros, or emptied them: "
+                           "{paths}", exe=exe or "?", pid=pid, paths=", ".join(paths[:4]))),
              "why": tr("a configuration file or a program turned into random bytes, zeros or nothing is a wiper "
                        "preparing the server not to boot again; no update writes that"),
              "target": {**{k: info[k] for k in ("pid", "start", "exe", "unit", "uid", "cgroup", "stopped", "family",

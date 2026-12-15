@@ -1374,6 +1374,30 @@ class Wipers(unittest.TestCase):
                 d.add(("p:9",), ransomware.FAN_MOVED_TO, b"dir0")
         self.assertIsNotNone(hit)
 
+    def test_arrivals_from_outside_the_roots_do_not_offset_deletions(self):
+        """Tercera ronda (S15): un rename desde /var/tmp (su MOVED_FROM se descarta antes, fuera de las raíces) a la
+        carpeta víctima ya no resta del neto; un rename dentro de las raíces sigue sumando cero."""
+        d = ransomware.Deletes(now=lambda: 1000.0)
+        keys = ("p:7", "c:user.slice/user-1000.slice/session-3.scope", "l:1000", "u:1000")
+        hit = None
+        for i in range(400):
+            hit = d.add(keys, ransomware.FAN_DELETE, b"dir%d" % (i % 5)) or hit
+            d.add(keys, ransomware.FAN_MOVED_TO, b"dir%d" % (i % 5))
+        self.assertIsNotNone(hit)
+
+    def test_transient_units_count_together(self):
+        """S15: una unidad transitoria (systemd-run) por cada 39 borrados: todas cuentan juntas, también para root."""
+        w = ransomware.Watch(["/home"], enforce=lambda: False)
+        keys = w._keys_of(41, lambda pid: {"pid": pid, "uid": 0, "cgroup": "/system.slice/run-u812.service"})
+        self.assertIn("t:0", keys)
+        d = ransomware.Deletes(now=lambda: 0.0)
+        hit = None
+        for i in range(ransomware.DELETE_MIN * 2):
+            unit = i // 39
+            hit = d.add((f"p:{100 + unit}", f"c:/system.slice/run-u{unit}.service", "t:0"), ransomware.FAN_DELETE,
+                        b"dir%d" % (i % 3)) or hit
+        self.assertEqual(hit[0], "t:0")
+
     def test_split_across_processes_is_counted_by_session_and_account(self):
         """S15 (DeletesSplit): `xargs -n39 rm` reparte en procesos de 39; se suma por sesión, persona y cuenta."""
         for keys_of in (lambda pid: (f"p:{pid}", "c:/user.slice/user-1001.slice/session-4.scope", "l:1001", "u:1001"),
@@ -1441,16 +1465,35 @@ class Wipers(unittest.TestCase):
         self.assertIsNotNone(f)    # dos árboles (/home/ana y /home/luis)
         self.assertEqual((f["kind"], f["sev"]), ("data_destruction", "crit"))
         self.assertEqual(f["item"], "-|/tmp/wiper|" + os.path.dirname(dirs[0]))   # por exe y árbol (O3)
-        # el que además escribe tanto como borra: eso lo juzga la vía del cifrado, no esta
+        # tercera ronda (S15): escribir tanto como borra (o la mitad) ya no evita el juicio
         import collections
         w.tracker.by["pid:6"] = collections.deque((w.tracker.now(), f"/home/ana/docs/n{i}") for i in range(40))
-        self.assertIsNone(self.judge(w, keys, {**info, "pid": 6}, "nonadmin", pid=6))
-        # pero una escritura cada 9 borrados no lo tapa (S15)
+        self.assertIsNotNone(self.judge(w, keys, {**info, "pid": 6}, "nonadmin", pid=6))
+        # ni una escritura cada 9 borrados (S15)
         w.tracker.by["pid:7"] = collections.deque((w.tracker.now(), f"/home/ana/docs/n{i}") for i in range(4))
         self.assertIsNotNone(self.judge(w, keys, {**info, "pid": 7}, "nonadmin", pid=7))
         # lo propio en un solo árbol: el `rm -rf` de tu proyecto
         only = [keys[0], keys[2]]
         self.assertIsNone(self.judge(w, only, info, "nonadmin"))
+
+    def test_a_program_of_no_package_does_not_corroborate_for_root_services_or_containers(self):
+        """Tercera ronda (O3): restic, rclone o kopia sueltos en /usr/local/bin (de root), o el busybox de una imagen,
+        no corroboran para root, un servicio o un contenedor; un sitio temporal o que cualquiera puede cambiar, sí."""
+        from arx.modules import provenance
+        w = ransomware.Watch(["/home"], enforce=lambda: False)
+        exe = shutil.which("true") or "/usr/bin/true"
+        with mock.patch.object(provenance, "package_of", return_value=None), \
+                mock.patch.object(ransomware, "canary_touched", return_value=False):
+            self.assertFalse(w._corroborated(5, exe, {"uid": 0, "uids": [0]}, "unknown"))
+            self.assertFalse(w._corroborated(5, exe, {"uid": 998, "uids": [998]}, "service"))
+            self.assertFalse(w._corroborated(5, exe, {"uid": 1000, "cgroup": "/system.slice/docker-ab.scope"}, "unknown"))
+            self.assertTrue(w._corroborated(5, exe, {"uid": 1001, "uids": [1001]}, "nonadmin"))
+            self.assertTrue(w._corroborated(5, "/dev/shm/x", {"uid": 0, "uids": [0]}, "service"))
+            mine = os.path.join(tempfile.mkdtemp(), "restic")
+            self.addCleanup(shutil.rmtree, os.path.dirname(mine), True)
+            open(mine, "w").close()
+            if os.getuid() != 0:
+                self.assertTrue(w._corroborated(5, mine, {"uid": 0, "uids": [0]}, "service"))   # lo cambia cualquiera
 
     def test_root_or_a_service_only_alerts_unless_corroborated(self):
         """O3: rsnapshot, doveadm, Puppet purge, un panel de hosting: root o un servicio sin sesión, solo aviso."""
@@ -1464,7 +1507,7 @@ class Wipers(unittest.TestCase):
         # el mismo trabajo desde /dev/shm, o de un programa que no es de ningún paquete: crítico
         self.assertEqual(self.judge(w, keys, {**info, "exe": "/dev/shm/x"}, "service")["sev"], "crit")
         self.assertEqual(self.judge(w, keys, {**info, "exe": "/opt/w/w"}, "service", exe_packaged=False)["sev"],
-                         "crit")
+                         "high")                                # tercera ronda (O3): de ningún paquete ya no basta
         # una sesión de administración: informativo; una desconocida: medio
         self.assertEqual(self.judge(w, keys, info, "admin")["sev"], "info")
         self.assertEqual(self.judge(w, keys, info, "unknown")["sev"], "med")
@@ -1529,7 +1572,7 @@ class Wipers(unittest.TestCase):
         noise = random.Random(7).randbytes(4096)
         self.assertTrue(ransomware.destroyed_system("/etc/x", noise))
         self.assertFalse(ransomware.destroyed_system("/etc/x", b"# config\nkey = value\n" * 300))
-        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", b"\x7fELF" + noise[4:]))
+        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", b"\x7fELF\x02\x01\x01" + noise[7:]))
         self.assertFalse(ransomware.destroyed_system("/boot/initrd", b"\x28\xb5\x2f\xfd" + noise[4:]))
         self.assertIsNone(ransomware.destroyed_system("/etc/x", noise[:100]))
         self.assertTrue(ransomware.under_system("/usr/lib/systemd/system/sshd.service"))
@@ -1544,6 +1587,46 @@ class Wipers(unittest.TestCase):
         self.assertTrue(ransomware.destroyed_system("/etc/x", b"\x99" + noise[1:]))
         key = b"\x99\x01\x8d\x04" + noise[4:]   # clave pública v4, longitud de 2 bytes
         self.assertFalse(ransomware.destroyed_system("/etc/apt/trusted.gpg.d/x.gpg", key))
+        # tercera ronda (S15): un prefijo de formato sin su estructura, casi ceros o un patrón fijo
+        self.assertTrue(ransomware.destroyed_system("/etc/passwd", b"\x78\x9c" + noise[2:]))
+        self.assertTrue(ransomware.destroyed_system("/etc/passwd", b"MZ" + noise[2:]))
+        self.assertTrue(ransomware.destroyed_system("/etc/passwd", b"\x1f\x8b" + noise[2:]))
+        self.assertTrue(ransomware.destroyed_system("/etc/passwd", b"\x7fELF" + noise[4:]))
+        self.assertTrue(ransomware.destroyed_system("/etc/passwd", b"\x01" + b"\0" * 4095))
+        self.assertTrue(ransomware.destroyed_system("/etc/passwd", b"A" * 4096))
+        self.assertTrue(ransomware.destroyed_system("/etc/x", (b"0123456789abcdef" * 256)))
+        self.assertTrue(ransomware.destroyed_system("/etc/x", b"\x28\xb5\x2f\xfd" + noise[4:]))   # zstd fuera de /boot
+        self.assertFalse(ransomware.destroyed_system("/boot/initrd.img", b"\x28\xb5\x2f\xfd" + noise[4:]))
+        import gzip
+        self.assertFalse(ransomware.destroyed_system("/etc/x.gz", gzip.compress(noise)[:4096]))
+        pe = bytearray(noise)
+        pe[:2], pe[0x3C:0x40], pe[0x80:0x84] = b"MZ", (0x80).to_bytes(4, "little"), b"PE\0\0"
+        self.assertFalse(ransomware.destroyed_system("/boot/efi/EFI/x.efi", bytes(pe)))
+        elf = bytearray(noise)
+        elf[:7] = b"\x7fELF\x02\x01\x01"
+        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", bytes(elf)))
+
+    def test_system_files_overwritten_by_a_program_of_no_package(self):
+        """Tercera ronda (S15): tres ficheros del sistema sobrescritos en 10 s por un programa de ningún paquete
+        cuentan sea cual sea su contenido."""
+        w = ransomware.Watch(["/home"], enforce=lambda: False)
+        info = {"pid": 5, "exe": "/opt/x/wiper", "uid": 0, "start": 1, "ppid": 1}
+        ransomware._pending.clear()
+        got = None
+        with mock.patch.object(response, "_is_own_process", return_value=False), \
+                mock.patch.object(response, "_package_manager_running", return_value=False), \
+                mock.patch.object(ransomware, "_session_class", return_value="service"), \
+                mock.patch.object(ransomware, "destroyed_system", lambda p_: False), \
+                mock.patch.object(w, "_loose_writer", lambda pid: True):
+            for n in ("passwd", "shadow", "fstab"):
+                got = w._system_hit(5, f"/etc/{n}", proc=lambda q: dict(info)) or got
+        self.assertEqual((got["kind"], got["sev"]), ("data_destruction", "crit"))
+        self.assertIn("ningún paquete", got["detail"])
+        w2 = ransomware.Watch(["/home"], enforce=lambda: False)
+        with mock.patch.object(ransomware, "destroyed_system", lambda p_: False), \
+                mock.patch.object(w2, "_loose_writer", lambda pid: False):
+            self.assertIsNone(w2._system_hit(5, "/etc/passwd", proc=lambda q: dict(info)))
+        self.assertEqual(w2._system_hits, {})                   # un programa de paquete: ni se cuenta
 
     def test_system_hits_skip_git_credstore_and_admin_sessions(self):
         """S16/O13: etckeeper, r10k, llaves LUKS nuevas y credenciales de systemd no congelan a nadie."""

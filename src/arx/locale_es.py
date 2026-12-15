@@ -7336,6 +7336,8 @@ ES = {
         "«enforce» en la configuración, «observe» en la práctica",
     "loaded without the exemption for learned file capabilities (this kernel's verifier refused it): {e}":
         "cargado sin la excepción de las capacidades de fichero aprendidas (el verificador de este núcleo la rechazó): {e}",
+    "{exe} (pid {pid}) overwrote {n} system files in {s} s and it is not a program of any package: {paths}":
+        "{exe} (pid {pid}) sobrescribió {n} ficheros del sistema en {s} s y no es un programa de ningún paquete: {paths}",
     "io_uring off":
         "io_uring apagado",
     "io_uring only for root":
