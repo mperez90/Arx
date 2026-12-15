@@ -14,6 +14,7 @@ import base64  # noqa: E402
 import json  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
+import time  # noqa: E402
 import types  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -469,3 +470,30 @@ class V0c8_TheGuardianHandsOver(_Held):
             f = selfprotect.gate_restart_findings(None)
         self.assertEqual(f[0]["sev"], "crit")
         self.assertIn("NADA", f[0]["detail"])
+
+
+class V0c8_TheRelayIsQuick(_Held):
+    """El relevo no espera al barrido (30 s): un hilo del guardián pregunta cada 2 s, y los avisos siguen en el barrido
+    (el hilo no se los traga)."""
+
+    def test_anyone_can_ask_whether_the_gate_waits(self):
+        self.start()
+        self.k.totp_wait = True
+        st = self.ask({"op": "secrets_state"})
+        self.assertEqual(st, {"totp_wait": True, "started": self.k.started})
+
+    def test_the_relay_hands_over_and_leaves_the_alert_to_the_sweep(self):
+        tried = []
+        with mock.patch.object(selfprotect, "_try_handover", lambda st: tried.append(st) or "no-set"), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: {"totp_wait": True, "started": 9.0}), \
+                mock.patch.object(selfprotect, "SECRETS_RELAY_S", 0.01):
+            selfprotect.start_secrets_relay()
+            for _ in range(200):
+                if tried:
+                    break
+                time.sleep(0.01)
+            selfprotect._relay["on"] = False
+            selfprotect._relay["thread"].join(2)       # sin hilos que sobrevivan a la prueba
+        self.addCleanup(selfprotect._relay.update, {"on": False})
+        self.assertTrue(tried)
+        self.assertNotIn("wait_told", selfprotect._gate_seen)

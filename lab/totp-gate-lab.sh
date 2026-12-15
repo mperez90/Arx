@@ -134,7 +134,7 @@ on "systemctl stop arx-gate"
 check "con el gate PARADO, root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
 on "systemctl start arx-gate"
 check "el gate vuelve" waitfor 60 on "systemctl is-active -q arx-gate"
-check "el guardián le pasa los secretos (relevo)" waitfor 120 on "arx protect | grep -q 'pinned in bpffs'"
+check "el guardián le pasa los secretos (relevo, en segundos)" waitfor 20 on "arx protect | grep -q 'pinned in bpffs'"
 R=$(acct config set lang en)
 check "el código del superadmin sigue valiendo tras el relevo" bash -c "echo \"$R\" | grep -q 'lang'"
 check "y root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"

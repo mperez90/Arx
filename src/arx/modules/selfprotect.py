@@ -2153,6 +2153,8 @@ class Keeper:
             reply = self._permit_check(str(req.get("what") or ""), req.get("to"))
         elif op == "trust" and has_accounts:
             reply = self._trust(req, pid)
+        elif op == "secrets_state":
+            return {"totp_wait": self.totp_wait, "started": self.started}
         elif op == "secrets_handover" and is_service(pid):
             # verificación de 0c8abc4, punto 2: el guardián registró a este gate en el conjunto fijado de antes
             with self.state_lock:
@@ -3945,48 +3947,52 @@ def _secrets_down_finding() -> dict:
             "fp_key": f"self_tamper|secrets_down|{int(time.time()) // 3600}"}
 
 
+def _try_handover(st: dict) -> str | None:
+    """El relevo, si se puede: None si el gate ya tiene los secretos; si no, por qué no."""
+    from arx.modules import bpflsm
+    gate = _main_pid("arx-gate.service")
+    if gate is None or "arx-gate.service" in _ambiguous or _forged.get("arx-gate.service"):
+        return "unverified"
+    dropins, execs = unit_foreign("arx-gate.service")
+    if dropins or execs:
+        return "foreign"
+    st_g = _stat(gate)
+    for path in bpflsm.secret_sets():
+        try:
+            who = bpflsm.obj_get(os.path.join(path, "who"))   # para escribir: solo si el guardián está registrado
+        except OSError:
+            continue
+        try:
+            ids = {}
+            for name in bpflsm.SEC_MAPS:
+                fd = bpflsm.obj_get(os.path.join(path, name), bpflsm.BPF_F_RDONLY)
+                try:
+                    ids[name] = bpflsm.map_info(fd)["id"]
+                finally:
+                    os.close(fd)
+            bpflsm.map_update(who, bpflsm.who_key(gate, bpflsm.ROLE_GATE, st_g[1] if st_g else 0),
+                              struct.pack("<I", 1))
+        except OSError:
+            continue
+        finally:
+            os.close(who)
+        r = ask_gate({"op": "secrets_handover", "path": path, "ids": ids}) or {}
+        if r.get("ok"):
+            return None
+    return "no-set"
+
+
 def secrets_handover(st: dict) -> list[dict]:
     """En el guardián: el gate espera los secretos (totp_wait). Si es el gate comprobado (único candidato, sin nada
     ajeno en su unidad), se le registra en el conjunto fijado donde está el guardián y se le dice por el socket cuál
     es (ruta e ids de sus mapas). Si no se puede (el guardián no está registrado en ninguno: los dos murieron a la
     fuerza), crítico: hasta reiniciar el servidor nadie lee los secretos."""
-    from arx.modules import bpflsm
     now = time.monotonic()
     first = _gate_seen.setdefault("wait_since", {}).setdefault(st.get("started"), now)
-    gate = _main_pid("arx-gate.service")
-    why = None
-    if gate is None or "arx-gate.service" in _ambiguous or _forged.get("arx-gate.service"):
-        why = "unverified"
-    else:
-        dropins, execs = unit_foreign("arx-gate.service")
-        if dropins or execs:
-            why = "foreign"
+    why = _try_handover(st)
     if why is None:
-        st_g = _stat(gate)
-        for path in bpflsm.secret_sets():
-            try:
-                who = bpflsm.obj_get(os.path.join(path, "who"))   # para escribir: solo si el guardián está registrado
-            except OSError:
-                continue
-            try:
-                ids = {}
-                for name in bpflsm.SEC_MAPS:
-                    fd = bpflsm.obj_get(os.path.join(path, name), bpflsm.BPF_F_RDONLY)
-                    try:
-                        ids[name] = bpflsm.map_info(fd)["id"]
-                    finally:
-                        os.close(fd)
-                bpflsm.map_update(who, bpflsm.who_key(gate, bpflsm.ROLE_GATE, st_g[1] if st_g else 0),
-                                  struct.pack("<I", 1))
-            except OSError:
-                continue
-            finally:
-                os.close(who)
-            r = ask_gate({"op": "secrets_handover", "path": path, "ids": ids}) or {}
-            if r.get("ok"):
-                _gate_seen["wait_since"].pop(st.get("started"), None)
-                return []
-        why = "no-set"
+        _gate_seen["wait_since"].pop(st.get("started"), None)
+        return []
     if now - first < HANDOVER_GRACE_S or _gate_seen.get("wait_told") == st.get("started"):
         return []
     _gate_seen["wait_told"] = st.get("started")
@@ -3997,6 +4003,32 @@ def secrets_handover(st: dict) -> list[dict]:
                        "guardian were both killed (not stopped): restarting the server frees them. If you did not "
                        "kill them, someone did"),
              "fp_key": f"self_tamper|secrets_wait|{st.get('started')}"}]
+
+
+SECRETS_RELAY_S = 2.0
+_relay = {"on": False}
+
+
+def start_secrets_relay() -> None:
+    """En el guardián: un hilo que pregunta cada SECRETS_RELAY_S si el gate espera los secretos y, si es así, hace el
+    relevo ya (el barrido, cada 30 s, dejaba el gate sin poder comprobar códigos hasta medio minuto tras reiniciarse).
+    Los avisos los sigue dando el barrido."""
+    if _relay["on"]:
+        return
+    _relay["on"] = True
+
+    def loop():
+        while _relay["on"]:
+            time.sleep(SECRETS_RELAY_S)
+            try:
+                st = ask_gate({"op": "secrets_state"}, timeout=2.0) or {}
+                if st.get("totp_wait") and st.get("started"):
+                    _try_handover(st)          # los avisos, del barrido (secrets_handover)
+            except Exception:  # noqa: BLE001 - nunca tumba al guardián
+                pass
+    t = threading.Thread(target=loop, name="arx-secrets-relay", daemon=True)
+    _relay["thread"] = t
+    t.start()
 
 
 def guardian_leave_secrets() -> None:
