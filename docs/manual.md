@@ -2551,6 +2551,16 @@ follower (failing twice within an hour is a `✗` and a high `sensor_down` notic
 ransomware and sensitive-file watchers, the outbound-cut watch and the gate's wake-up) report their own state in their
 lines of `arx doctor` and `arx status`, but the guard does not restart them.
 
+A thread stuck in the kernel cannot be killed from Python, and a process waiting on a FUSE daemon that read its request
+cannot be killed even with SIGKILL. Since 0.1.2 the service watches its own threads: one stuck for a minute in a
+filesystem wait raises `sensor_hung` (high) with the thread, the wait, the path and the mount. If a user's FUSE
+filesystem is holding it, Arx aborts that FUSE connection (the thread comes back; its owner can mount it again with
+`fusermount -u`) and never reads that mount again; a network filesystem that does not answer is no longer read either,
+and if the thread is still stuck after 15 minutes the guard restarts itself in order. A slow local disk is only
+reported (medium): Arx keeps reading it. `arx doctor` has a `fuse` line: it warns when `user_allow_other` lets any user
+mount a FUSE filesystem that root can enter, and Arx never reads or trusts what such mounts serve (`fuse_user_mount`,
+medium).
+
 It only reads, except what `--model` and `--send-test` do on purpose, and one thing: to check the
 isolation of Arx's helpers it creates a short-lived systemd scope in `arx-maintenance.slice` (it runs
 `true` and is collected at once). The checks run together with a total time limit (4.5 s without the

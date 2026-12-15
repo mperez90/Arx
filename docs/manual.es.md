@@ -2593,6 +2593,16 @@ registro de SSH (fallar dos veces en una hora es `✗` y un aviso alto `sensor_d
 auditd, los vigías de ransomware y de ficheros sensibles, el de conexiones cortadas y el despertar del gate) dicen su
 estado en sus propias líneas de `arx doctor` y `arx status`, pero el guardián no los relanza.
 
+Un hilo atascado en el núcleo no se puede matar desde Python, y un proceso que espera a un demonio FUSE que ya leyó su
+petición no se puede matar ni con SIGKILL. Desde 0.1.2 el servicio vigila sus propios hilos: uno atascado un minuto en
+una espera de sistema de ficheros da `sensor_hung` (alto) con el hilo, la espera, la ruta y el montaje. Si lo retiene
+el FUSE de un usuario, Arx aborta esa conexión FUSE (el hilo vuelve; su dueño puede volver a montarlo con
+`fusermount -u`) y no vuelve a leer ese montaje; un sistema de ficheros de red que no contesta tampoco se vuelve a leer,
+y si el hilo sigue atascado a los 15 minutos el guardián se reinicia de forma ordenada. Un disco local lento solo se
+avisa (medio): Arx lo sigue leyendo. `arx doctor` tiene una línea `fuse`: avisa cuando `user_allow_other` deja a
+cualquier usuario montar un FUSE en el que root puede entrar, y Arx nunca lee ni se fía de lo que sirven esos montajes
+(`fuse_user_mount`, medio).
+
 Solo lee, salvo lo que hacen a propósito `--model` y `--send-test`, y una cosa: para comprobar el
 aislamiento de los auxiliares de Arx crea un scope breve de systemd en `arx-maintenance.slice` (ejecuta
 `true` y se recoge al momento). Las comprobaciones corren a la vez con un límite total (4,5 s sin las
