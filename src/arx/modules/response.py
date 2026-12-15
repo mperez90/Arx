@@ -1622,8 +1622,12 @@ def _write_intent(finding: dict, revert, ttl_min: int | None, decision: str | No
     if (birth := _own_birth()) is not None:
         rec["intent_birth"] = birth
     raw = json.dumps(rec, ensure_ascii=False).encode("utf-8", "backslashreplace")
+    dirs = _intent_dirs(revert)
     wrote = [_write_excl(d, f"{token}.json", raw, durable=not str(d).startswith(str(config.run_dir() or "\0")))
-             for d in _intent_dirs(revert)]
+             for d in dirs]
+    disk = config.state_dir() / "intents"
+    if not any(wrote) and disk not in dirs:   # /run/arx no admite nada (no existe, sin sitio): el disco de estado
+        wrote.append(_write_excl(disk, f"{token}.json", raw, durable=True))
     return token if any(wrote) else None
 
 
