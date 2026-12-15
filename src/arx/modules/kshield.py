@@ -2684,12 +2684,15 @@ MEMORY_REASONS = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNE
 
 def protected_daemon(pid) -> bool:
     """¿Es un demonio que Arx nunca para (sshd, systemd, journald, auditd…) por su identidad de verdad (procid)?"""
-    if not isinstance(pid, int) or pid <= 1:
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return False
+    if pid <= 1:
         return pid == 1
     try:
         from arx.modules import procid
-        return bool(procid.protected_reason(pid)) if hasattr(procid, "protected_reason") else \
-            bool(procid.is_protected(pid)) if hasattr(procid, "is_protected") else False
+        # el proceso por su identidad (binario de fiar, mismo inodo, sus mapas), sin la prueba del paquete: el gate
+        # decide en el momento
+        return procid.protected(None, pid, verify_package=False) is not None
     except Exception:  # noqa: BLE001 - sin poder saberlo, no se para (el núcleo ya negó)
         return True
 
