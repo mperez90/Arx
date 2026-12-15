@@ -56,6 +56,7 @@ ALLOWED = {
     ("modules/provenance.py", "_user_of"): "stat de /proc/<pid> (procfs)",
     ("modules/provenance.py", "_ppid"): "/proc/<pid>/stat",
     ("modules/provenance.py", "_login_user"): "/proc/<pid>/loginuid",
+    ("modules/provenance.py", "_seal_generation"): "stat de pkgseal.json, en el estado de Arx (root; L3-1)",
     ("modules/admins.py", "_stat_sig"): "sudoers, doas.conf, PAM (root)",
     ("modules/admins.py", "signature"): "sudoers.d (root)",
     ("modules/admins.py", "pam_wheel_groups"): "/etc/pam.d (root)",

@@ -3381,8 +3381,8 @@ ES = {
         'módulo cuya firma no se pudo comprobar: {p}',
     "the kernel stopped {who} when it asked for one of Arx's own BPF programs or maps by its id ({n} time(s))":
         'el kernel paró a {who} cuando pidió por su id uno de los programas o mapas BPF de Arx ({n} vez/veces)',
-    "taking a descriptor of Arx's programs is the step before detaching them or emptying their maps":
-        'conseguir un descriptor de los programas de Arx es el paso previo a soltarlos o vaciar sus mapas',
+    "nothing outside Arx takes a descriptor of Arx's own programs":
+        "nada fuera de Arx pide un descriptor de los programas de Arx",
     'the kernel refused {who} loading {what} from an interactive session without your word':
         'el kernel le negó a {who} cargar {what} desde una sesión interactiva sin tu palabra',
     'loading code into the kernel from a shell is how kernel rootkits are installed; for a legitimate driver: arx protect modules unlock 10m':
@@ -3441,8 +3441,9 @@ ES = {
         'no ({m})',
     "Arx's configuration says the module guard «{m}», without the word: it stays as it was":
         'la configuración de Arx dice guardián de módulos «{m}», sin la palabra: sigue como estaba',
-    'editing the configuration is how an intruder would open the kernel; on purpose: arx protect modules guard … (with your word)':
-        'editar la configuración es como un intruso abriría el kernel; a propósito: arx protect modules guard … (con tu palabra)',
+    "the module guard changes only with your word; on purpose: arx protect modules guard … (with your word)":
+        "el guardián de módulos solo cambia con tu palabra; a propósito: arx protect modules guard … (con tu "
+        "palabra)",
     'kernel modules can be loaded from a session with your word until {t} UTC':
         'con tu palabra se pueden cargar módulos del kernel desde una sesión hasta las {t} UTC',
     'log; judged again when the package transaction ends':
@@ -5251,8 +5252,8 @@ ES = {
         '✓ Abierta {m} min: ya puedes parar o reiniciar Arx (systemctl stop|restart arx). Se cierra sola; para cerrarla ya:  arx protect lock',
     'the systemd drop-in that stops `systemctl stop arx` was removed without the word: {v}':
         'alguien quitó sin la palabra el drop-in de systemd que niega `systemctl stop arx`: {v}',
-    'removing it is the first step to stop Arx':
-        'quitarlo es el primer paso para parar Arx',
+    "only a window opened with your word removes it (arx protect unlock)":
+        "solo lo quita una ventana abierta con tu palabra (arx protect unlock)",
     '  window         open until {t} UTC':
         '  ventana        abierta hasta las {t} UTC',
     '✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.':
@@ -5549,8 +5550,8 @@ ES = {
         "usa la anterior una vez: Arx adopta entonces la nueva",
     "Arx's configuration says self-protection off, without the word: it stays on":
         "la configuración de Arx dice autoprotección apagada, sin la palabra: sigue puesta",
-    "editing the configuration is how an intruder would switch it off; on purpose: arx protect off (with your word)":
-        "editar la configuración es como la apagaría un intruso; a propósito: arx protect off (con tu palabra)",
+    "self-protection changes only with your word; on purpose: arx protect off (with your word)":
+        "la autoprotección solo cambia con tu palabra; a propósito: arx protect off (con tu palabra)",
     "journald no longer keeps the logs on disk (Storage={v}, it was {b})":
         "journald ya no guarda los registros en disco (Storage={v}, antes {b})",
     "with the journal only in memory, a reboot erases the traces: it is how an intruder hides":
@@ -7233,8 +7234,8 @@ ES = {
         'el modo de Arx (mode.json)',
     'the maintenance pause (pause.json)':
         'la pausa de mantenimiento (pause.json)',
-    "writing Arx's files by hand is how someone with root would loosen it or give themselves an account. If it was you, make it yours:  sudo arx protect adopt":
-        'escribir a mano los ficheros de Arx es como alguien con root lo aflojaría o se daría una cuenta. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt',
+    "Arx's files change only through Arx. If it was you, make it yours:  sudo arx protect adopt":
+        "los ficheros de Arx solo cambian a través de Arx. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt",
     'Make these changes yours? [y/N] ':
         '¿Hacer tuyos estos cambios? [s/N] ',
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
@@ -7349,8 +7350,8 @@ ES = {
         'la clave de la consola necesita de 12 a 128 caracteres y no puede ser un mismo carácter repetido',
     "Arx's gate was restarted and came back with different Arx accounts than it held (it takes them from /etc/arx when it starts)":
         'El gate de Arx se reinició y volvió con otras cuentas de Arx que las que tenía (las toma de /etc/arx al arrancar)',
-    'restarting the gate after writing the accounts file by hand is how someone with root would give themselves an account. If you restarted it after recreating the accounts, this is that.':
-        'reiniciar el gate después de escribir a mano el fichero de cuentas es como alguien con root se daría una cuenta. Si lo reiniciaste tú tras recrear las cuentas, es eso.',
+    "the gate takes accounts only through Arx. If you restarted it after recreating the accounts, this is that.":
+        "el gate solo toma cuentas a través de Arx. Si lo reiniciaste tú tras recrear las cuentas, es eso.",
     '  accounts       checked by the gate against what it holds ({n}): what is written by hand in /etc/arx authorizes nothing':
         '  cuentas        las comprueba el gate contra lo que él tiene ({n}): lo que se escriba a mano en /etc/arx no autoriza nada',
     '  accounts       checked on this side, against the files (the gate is not running or holds none)':
@@ -7429,20 +7430,22 @@ ES = {
         'alguien le dio a systemd otro proceso principal (MAINPID=) para pasar por Arx ante su gate. El gate no lo toma; busca ese proceso y páralo',
     "Arx's guardian was moved out of its cgroup (it is in {cg}, not {want})":
         'sacaron al guardián de Arx de su cgroup (está en {cg}, no en {want})',
-    "moving it is how someone with root would get it out of systemd's reach and its limits. Arx still guards; put it back with a restart:  sudo arx protect unlock, then  sudo systemctl restart arx":
-        'moverlo es como alguien con root lo sacaría del alcance de systemd y de sus límites. Arx sigue vigilando; vuelve a su sitio con un reinicio:  sudo arx protect unlock, y luego  sudo systemctl restart arx',
+    "Arx's processes belong in its own unit. Arx still guards; put it back with a restart:  sudo arx protect "
+    "unlock, then  sudo systemctl restart arx":
+        "los procesos de Arx van en su propia unidad. Arx sigue vigilando; vuelve a su sitio con un reinicio:  "
+        "sudo arx protect unlock, y luego  sudo systemctl restart arx",
     "Arx's gate was restarted while the guardian kept running (the Arx accounts are the same)":
         'el gate de Arx se reinició mientras el guardián seguía en marcha (las cuentas de Arx son las mismas)',
     'a gate that hung and systemd restarted, or someone with root restarting it: while it is down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u arx-gate':
         'un gate que se colgó y systemd reinició, o alguien con root reiniciándolo: mientras está caído nada protege a Arx en el núcleo. Si no fue nadie, mira:  journalctl -u arx-gate',
     'systemd names {pid} ({what}) as the main process of {unit}, and it is not Arx: the gate does not take it':
         'systemd da {pid} ({what}) como proceso principal de {unit}, y no es Arx: el gate no lo toma',
-    'telling systemd another main process (MAINPID=) is how someone with root would pass for Arx before its gate. Find and stop that process':
-        'darle a systemd otro proceso principal (MAINPID=) es como alguien con root pasaría por Arx ante su gate. Busca ese proceso y páralo',
+    "only Arx tells systemd its main process. Find and stop that process":
+        "solo Arx le dice a systemd cuál es su proceso principal. Busca ese proceso y páralo",
     'a process of Arx ({unit}, pid {pid}) was moved out of its cgroup, to {cg}':
         'sacaron un proceso de Arx ({unit}, pid {pid}) de su cgroup, a {cg}',
-    "moving it is how someone with root would get it out of systemd's reach and its limits. Arx still protects it; a restart puts it back":
-        'moverlo es como alguien con root lo sacaría del alcance de systemd y de sus límites. Arx lo sigue protegiendo; un reinicio lo devuelve a su sitio',
+    "Arx's processes belong in its own unit. Arx still protects it; a restart puts it back":
+        "los procesos de Arx van en su propia unidad. Arx lo sigue protegiendo; un reinicio lo devuelve a su sitio",
     "Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Fix:  {cmd}":
         'El gate de Arx no contesta, y es él quien comprueba las cuentas: no se autorizó nada. Arreglo:  {cmd}',
     'someone may have stopped it, or it stopped answering. Fix:  {cmd}  (meanwhile, what loosens is refused)':
@@ -7484,28 +7487,32 @@ ES = {
     # 0.1.2 · cuentas (verificación final)
     'more than one process passes for the main process of {unit} ({what}): none of them is taken as Arx':
         'más de un proceso pasa por el proceso principal de {unit} ({what}): ninguno se da por Arx',
-    "a second copy of Arx's program started like systemd starts it is how someone with root would pass for Arx. Arx protects all of them and gives none the guardian's rights until only one is left; find the one that is not Arx's and stop it":
-        'una segunda copia del programa de Arx lanzada como la lanza systemd es como alguien con root se haría pasar por Arx. Arx los protege a todos y no le da a ninguno los derechos del guardián hasta que quede uno; busca el que no es de Arx y páralo',
+    "only systemd starts Arx's program, once. Arx protects all of them and gives none the guardian's rights until "
+    "only one is left; find the one that is not Arx's and stop it":
+        "solo systemd lanza el programa de Arx, una vez. Arx los protege a todos y no le da a ninguno los derechos "
+        "del guardián hasta que quede uno; busca el que no es de Arx y páralo",
     '{n} process(es) that are not Arx run inside the cgroup of {unit} and were left alone because systemd runs them for the unit ({what})':
         '{n} proceso(s) que no son de Arx corren dentro del cgroup de {unit} y se dejaron porque systemd los corre para la unidad ({what})',
-    "a command added to Arx's unit (ExecReload=, ExecStartPre=…) is how someone with root would keep a process there. Look at:  systemctl cat {unit}":
-        'una orden añadida a la unidad de Arx (ExecReload=, ExecStartPre=…) es como alguien con root mantendría ahí un proceso. Mira:  systemctl cat {unit}',
+    "Arx's unit runs only Arx. Look at:  systemctl cat {unit}":
+        "la unidad de Arx solo ejecuta Arx. Mira:  systemctl cat {unit}",
     '{unit} carries what Arx did not put there: {what}':
         '{unit} lleva lo que Arx no puso: {what}',
     "a drop-in or an Exec*= line in Arx's own unit changes how systemd runs Arx, and Arx did not put it there. If it was not you, remove it and run  sudo systemctl daemon-reload":
         'un drop-in o una línea Exec*= en la propia unidad de Arx cambia cómo la ejecuta systemd, y no lo puso Arx. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
     "{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian did not know that account from before the restart: refused":
         '{a} respondió del gate de Arx tras su reinicio con otras cuentas, y el guardián de Arx no conocía esa cuenta de antes del reinicio: rechazado',
-    'only an account the guardian saw in the gate before the restart, with the same key or security key, can vouch for it; one written in after the restart is how someone with root would get Arx to stop. If none is left, restart the server':
-        'solo puede responder una cuenta que el guardián vio en el gate antes del reinicio, con la misma clave o llave de seguridad; una escrita después del reinicio es como alguien con root conseguiría que Arx se parase. Si no queda ninguna, reinicia el servidor',
+    "only an account the guardian saw in the gate before the restart, with the same key or security key, can vouch "
+    "for it. If none is left, restart the server":
+        "solo puede responder una cuenta que el guardián vio en el gate antes del reinicio, con la misma clave o "
+        "llave de seguridad. Si no queda ninguna, reinicia el servidor",
     "The gate did not take it: Arx's guardian did not know that account from before the restart (or not with that key). Only an account with «accounts» from before the restart, with its same key or security key, can vouch for the gate. If none is left, restart the server:  sudo reboot":
         'El gate no lo tomó: el guardián de Arx no conocía esa cuenta de antes del reinicio (o no con esa clave). Solo puede responder del gate una cuenta con «accounts» de antes del reinicio, con su misma clave o llave de seguridad. Si no queda ninguna, reinicia el servidor:  sudo reboot',
     "what Arx's guardian knows of its gate (gate-seen.json), sealed":
         'lo que el guardián de Arx sabe de su gate (gate-seen.json), sellado',
     "gate-seen.json, what Arx's guardian knows of its gate, is not what it sealed in its log: someone edited or removed it":
         'gate-seen.json, lo que el guardián de Arx sabe de su gate, no es lo que selló en su registro: alguien lo editó o lo borró',
-    'editing it is how someone with root would make a restarted guardian trust a gate it no longer trusted. It does not: the guardian follows what it sealed in its log':
-        'editarlo es como alguien con root conseguiría que un guardián reiniciado se fiara de un gate del que ya no se fiaba. No lo consigue: el guardián se rige por lo que selló en su registro',
+    "the guardian follows what it sealed in its log, not this file":
+        "el guardián se rige por lo que selló en su registro, no por este fichero",
     "read the secrets of the Arx accounts' codes":
         'leer los secretos de los códigos de las cuentas de Arx',
     "  code secrets   guarded in the kernel for the previous gate; this one waits for the guardian to hand them over (meanwhile no account code can be checked)":
@@ -7703,8 +7710,9 @@ ES = {
         "⚠ gate: la cobertura del núcleo no se pudo cargar ({e})",
     "Arx's configuration says the kernel cover «{m}», without an Arx account: it stays as it was":
         "la configuración de Arx dice la cobertura del núcleo «{m}», sin una cuenta de Arx: se queda como estaba",
-    "editing the configuration is how an intruder would stop the kernel from refusing escalations; on purpose: open the window first (arx protect modules unlock)":
-        "editar la configuración es como un intruso haría que el núcleo dejara de negar escaladas; si es a propósito: abre antes la ventana (arx protect modules unlock)",
+    "that setting changes only with your word; on purpose: open the window first (arx protect modules unlock)":
+        "ese ajuste solo cambia con tu palabra; si es a propósito: abre antes la ventana (arx protect modules "
+        "unlock)",
     "  kernel cover   {v}":
         "  cobertura del núcleo {v}",
     "{m}: {hooks}":
@@ -8563,8 +8571,8 @@ ES = {
         'un fichero apartado del registro de incidentes se sustituyó o cambió: {name}',
     'the incident log retention had to remove {files} although it was less than {d} days old: something is filling the log fast':
         'la retención del registro de incidentes tuvo que borrar {files} aunque tenía menos de {d} días: algo está llenando el registro deprisa',
-    'filling the incident log is a way to push the evidence of an attack out of this server; what already reached the witness or an export is safe':
-        'llenar el registro de incidentes es una forma de sacar de este servidor las pruebas de un ataque; lo que ya llegó al testigo o a una exportación está a salvo',
+    "what already reached the witness or an export is kept outside this server":
+        "lo que ya llegó al testigo o a una exportación se guarda fuera de este servidor",
     '{name} was damaged: Arx did NOT go back to its previous copy on its own (it could bring back a removed account or a revoked key) and authorizes nothing until it is fixed. If the copy is right:  sudo cp {bak} {path}  ·  if not:  sudo arx account init <name>  ·  the damaged file is kept as {aside}':
         '{name} estaba dañado: Arx NO volvió solo a su copia anterior (podría devolver una cuenta borrada o una clave revocada) y no autoriza nada hasta que se arregle. Si la copia está bien:  sudo cp {bak} {path}  ·  si no:  sudo arx account init <nombre>  ·  el dañado se guarda como {aside}',
     '{name} was found damaged and set aside as {aside}':
@@ -8660,6 +8668,266 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · lim-confianza
+    "its signature claims key {k} but does not verify: the installed header was forged or changed":
+        "su firma dice ser de la llave {k} pero no cuadra: la cabecera instalada se fabricó o se cambió",
+    "a new key in apt's trusted keyrings that no verified package brought: {fpr} ({files})":
+        "una llave nueva en los llaveros de confianza de apt que no trajo ningún paquete verificado: {fpr} ({files})",
+    "whoever adds a key there can sign packages apt will install; Arx does not use it to verify anything until you accept it":
+        "quien añade ahí una llave puede firmar paquetes que apt instalará; Arx no la usa para verificar nada hasta que la aceptes",
+    "apt accepts what nobody signed: {what} in {where}":
+        "apt acepta lo que nadie firmó: {what} en {where}",
+    "packages from there install without a signature check":
+        "lo que venga de ahí se instala sin comprobar ninguna firma",
+    "key {fpr} added by the verified package {pkg}":
+        "llave {fpr} añadida por el paquete verificado {pkg}",
+    "package {pkg} came from the distribution's signed repository and is now {ver}, a version no signed repository offers":
+        "el paquete {pkg} venía del repositorio firmado de la distribución y ahora es {ver}, una versión que no ofrece ningún repositorio firmado",
+    "a signed package swapped for an unsigned one is how a backdoored build gets in; if you built it yourself: arx accept":
+        "cambiar un paquete firmado por uno sin firma es como entra una compilación con puerta trasera; si lo compilaste tú: arx accept",
+    "package {pkg} {ver}: what is installed is not what the distribution signed for that version (a forged package or an edited checksum list)":
+        "paquete {pkg} {ver}: lo instalado no es lo que la distribución firmó para esa versión (un paquete fabricado o una lista de sumas editada)",
+    "its checksums differ from those of the .deb whose hash the signed index lists (T1554: a replaced program that hides behind its package)":
+        "sus sumas no son las del .deb cuyo hash da el índice firmado (T1554: un programa sustituido que se esconde tras su paquete)",
+    "package manifests sealed: {n} packages, {s} verified against the distribution's signature":
+        "manifiestos de paquetes sellados: {n} paquetes, {s} verificados contra la firma de la distribución",
+    "package {pkg}: its checksum list or its configuration file hashes changed without the package changing version":
+        "paquete {pkg}: su lista de sumas o los resúmenes de sus ficheros de configuración cambiaron sin que el paquete cambiara de versión",
+    "dpkg rewrites them only when it unpacks the package again; by hand, it is how a replaced program hides (T1554)":
+        "dpkg solo los reescribe al volver a desempaquetar el paquete; a mano, es como se esconde un programa sustituido (T1554)",
+    "verified against the distribution's signature":
+        "verificado contra la firma de la distribución",
+    "what is installed is not what the distribution signed for that version":
+        "lo instalado no es lo que la distribución firmó para esa versión",
+    "Public seal of the incident log (since line {seq}):":
+        "Sello público del registro de incidentes (desde la línea {seq}):",
+    "It is safe to share: it lets anyone check the log, it does not let anyone write it. With it:  arx log verify --public ID:KEY":
+        "Se puede compartir: deja a cualquiera comprobar el registro, no escribirlo. Con ella:  arx log verify --public ID:LLAVE",
+    "\n▸ Arx: public seal of the incident log":
+        "\n▸ Arx: sello público del registro de incidentes",
+    "  ✓ certified from line {a} to line {b}; {n} newer line(s) wait for the hour to close":
+        "  ✓ certificado de la línea {a} a la {b}; {n} línea(s) más nueva(s) esperan a que cierre la hora",
+    "check the public seal from the start of the chain, with its published public key":
+        "comprobar el sello público desde el principio de la cadena, con su llave pública publicada",
+    "the public key the chain started with (safe to share) and where it is anchored":
+        "la llave pública con la que empezó la cadena (se puede compartir) y dónde está anclada",
+    "The incident log has no public seal yet (it starts with the next incident, or within the hour).":
+        "El registro de incidentes aún no tiene sello público (empieza con el próximo incidente, o antes de una hora).",
+    "  ✓ anchored off this server by the Arx network relay (received {t})":
+        "  ✓ anclada fuera de este servidor por el relevo de la red de Arx (recibida {t})",
+    "The public anchor is ID:KEY (as printed by arx log anchor --public).":
+        "El ancla pública es ID:LLAVE (como la muestra arx log anchor --public).",
+    "  ✗ this log is another chain ({id}): it started over after that key was published":
+        "  ✗ este registro es otra cadena ({id}): empezó de nuevo después de publicarse esa llave",
+    "  ✗ line {seq}: {why}":
+        "  ✗ línea {seq}: {why}",
+    "  ⚠ the seal key was lost {n} time(s): from each of those points only Arx's word backs it":
+        "  ⚠ la llave del sello se perdió {n} vez/veces: desde cada uno de esos puntos solo lo respalda la palabra de Arx",
+    "  ⓘ the public anchor is off (log.public_anchor): keep this line off the server yourself":
+        "  ⓘ el ancla pública está apagada (log.public_anchor): guarda tú esta línea fuera del servidor",
+    "  ⓘ not anchored off this server yet: Arx keeps trying":
+        "  ⓘ aún no está anclada fuera de este servidor: Arx lo sigue intentando",
+    "the public seal of the incident log closed an epoch: up to line {seq}":
+        "el sello público del registro de incidentes cerró una época: hasta la línea {seq}",
+    "the incident log now has a public seal: whoever holds its public key can check it without any secret":
+        "el registro de incidentes ya tiene sello público: quien tenga su llave pública lo comprueba sin ningún secreto",
+    "the key of the incident log's public seal disappeared: from here on a new seal starts (someone may be covering their tracks)":
+        "desapareció la llave del sello público del registro de incidentes: desde aquí empieza un sello nuevo (alguien puede estar borrando su rastro)",
+    "its incident log before this pairing does not match the public seal it started with: that history was rewritten":
+        "su registro de incidentes de antes de este emparejamiento no casa con el sello público con el que empezó: esa historia se reescribió",
+    "the public key of its incident log is not the one the Arx network relay received when the log started: the log was replaced before this pairing":
+        "la llave pública de su registro de incidentes no es la que recibió el relevo de la red de Arx cuando empezó: el registro se sustituyó antes de este emparejamiento",
+    "{s} package(s) verified against the distribution's signature · {t} sealed, still to verify · {l} not from a signed repository · {k} pinned repository key(s)":
+        "{s} paquete(s) verificado(s) contra la firma de la distribución · {t} sellado(s), por verificar · {l} que no viene(n) de un repositorio firmado · {k} llave(s) de repositorio fijada(s)",
+    "the public key of the incident log is not anchored off this server yet ({e})":
+        "la llave pública del registro de incidentes aún no está anclada fuera de este servidor ({e})",
+    "note it yourself meanwhile:  arx log anchor --public":
+        "mientras tanto, apúntala tú:  arx log anchor --public",
+    "package manifests not sealed yet (the guard does it in the background)":
+        "los manifiestos de paquetes aún no están sellados (lo hace el guardián en segundo plano)",
+    "look at it:  sudo arx status  (if it is yours:  sudo arx accept)":
+        "míralo:  sudo arx status  (si es tuyo:  sudo arx accept)",
+    "the incident log's public seal starts with the next incident":
+        "el sello público del registro de incidentes empieza con el próximo incidente",
+    "the Arx network relay already has another public key for this log's chain: someone registered it first":
+        "el relevo de la red de Arx ya tiene otra llave pública para la cadena de este registro: alguien la registró antes",
+    "compare  arx log anchor --public  with what you noted; ask for help if they differ":
+        "compara  arx log anchor --public  con lo que apuntaste; pide ayuda si no coinciden",
+    "the public key of the incident log is anchored off this server":
+        "la llave pública del registro de incidentes está anclada fuera de este servidor",
+    "the public anchor is off: only a witness or what you note protects the log written before it":
+        "el ancla pública está apagada: solo un testigo o lo que apuntes protege el registro escrito antes de él",
+    "sudo arx config set log.public_anchor true  (or note  arx log anchor --public  off the server)":
+        "sudo arx config set log.public_anchor true  (o apunta  arx log anchor --public  fuera del servidor)",
+    "no answer yet":
+        "aún sin respuesta",
+    "anchor the public key of the incident log's seal off this server, at the Arx network relay (only hashes leave; whoever takes this server later cannot rewrite what was certified)":
+        "anclar la llave pública del sello del registro de incidentes fuera de este servidor, en el relevo de la red de Arx (solo salen resúmenes; quien tome este servidor después no puede reescribir lo certificado)",
+    "the master's revocation list expired on {date}: delegated channels wait for a fresh one":
+        "la lista de revocaciones de la maestra venció el {date}: los canales delegados esperan a una vigente",
+    "MiB of compacted incident log files kept (the serious incidents of old files); 0 removes old files whole, as before 0.1.2":
+        "MiB de ficheros compactados del registro de incidentes que se guardan (los incidentes graves de los ficheros viejos); 0 borra los ficheros viejos enteros, como antes de 0.1.2",
+    "the incident log retention compacted {name}: it kept the serious incidents and removed {n} minor line(s)":
+        "la retención del registro de incidentes compactó {name}: guardó los incidentes graves y quitó {n} línea(s) leve(s)",
+    "the compacted log file {name} was changed after the compaction":
+        "el fichero compactado del registro {name} se cambió después de la compactación",
+    "Arx's repository key has no signing subkey valid at the trusted time: updates of Arx through dnf will fail until a package with a new key arrives":
+        "la llave del repositorio de Arx no tiene ninguna subclave de firma vigente a la hora de confianza: las actualizaciones de Arx por dnf fallarán hasta que llegue un paquete con una llave nueva",
+    "the system clock is {h} h behind a signed time Arx already saw ({src})":
+        "el reloj del sistema va {h} h por detrás de una hora firmada que Arx ya vio ({src})",
+    "Arx judges expiry with the signed time, not this clock":
+        "Arx juzga la caducidad con la hora firmada, no con este reloj",
+    "an Arx package {to} that the maintainer did not sign is being installed ({why})":
+        "se está instalando un paquete de Arx {to} que el mantenedor no firmó ({why})",
+    "someone tried to install an Arx {to} that the maintainer did not sign, without a permit":
+        "alguien intentó instalar un Arx {to} que el mantenedor no firmó, sin permiso",
+    "the list of remote devices was changed without an Arx account (or the gate is not answering): only reading until an account adopts it  sudo arx protect adopt":
+        "la lista de equipos remotos se cambió sin una cuenta de Arx (o el gate no contesta): solo lectura hasta que una cuenta la adopte  sudo arx protect adopt",
+    # 0.1.2 · lim-confianza · revisión
+    "the package manifest seal is not the one in the chained log (rewritten or deleted): Arx judges nothing with it and verifies every package again against the signature":
+        "el sello de los manifiestos de paquete no es el del registro encadenado (reescrito o borrado): Arx no juzga nada con él y vuelve a verificar cada paquete contra la firma",
+    "only root can rewrite Arx's state, and only Arx writes it":
+        "solo root puede reescribir el estado de Arx, y solo lo escribe Arx",
+    "{n} packages have waited more than {h} h to be verified against the distribution's signature: {pkgs}":
+        "{n} paquetes llevan más de {h} h esperando a verificarse contra la firma de la distribución: {pkgs}",
+    "until then their checksum lists prove nothing; Arx needs their .deb (apt's cache, its spool or the mirror)":
+        "hasta entonces sus listas de sumas no prueban nada; Arx necesita su .deb (la caché de apt, su depósito o el espejo)",
+    "package {pkg} changed to {ver} and Arx could not get the .deb dpkg used (not in its spool, not in apt's cache, not downloadable) to check it against the distribution's signature":
+        "el paquete {pkg} pasó a {ver} y Arx no pudo conseguir el .deb que usó dpkg (ni en su depósito, ni en la caché de apt, ni descargable) para comprobarlo contra la firma de la distribución",
+    "a version written into dpkg's status by hand with a rewritten checksum list looks like this; until it is verified, its checksums prove nothing":
+        "así se ve una versión escrita a mano en el estado de dpkg con la lista de sumas reescrita; hasta que se verifique, sus sumas no prueban nada",
+    "trusted time raised by a signed timestamp ({src})":
+        "hora de confianza subida por una hora firmada ({src})",
+    "  ✓ certified from line {a} to line {b}; {n} newer line(s) wait for their certificate (seconds if serious, minutes otherwise)":
+        "  ✓ certificado de la línea {a} a la {b}; {n} línea(s) más nueva(s) esperan su certificado (segundos si es grave, minutos si no)",
+    "  ✗ the seal key was lost {n} time(s): from each of those points only Arx's word backs it":
+        "  ✗ la llave del sello se perdió {n} vez/veces: desde cada uno de esos puntos solo lo respalda la palabra de Arx",
+    "a set-aside incident log file was changed after it was written: the chain breaks at line {seq} ({files}); it is kept whole as evidence, not compacted":
+        "un fichero apartado del registro de incidentes se cambió después de escribirse: la cadena se rompe en la línea {seq} ({files}); se guarda entero como prueba, sin compactar",
+    "the public seal started over here: what follows is not proven by the key it started with":
+        "el sello público empezó de nuevo aquí: lo que sigue no lo prueba la llave con la que empezó",
+    "a public seal certificate that does not close the line before it":
+        "un certificado del sello público que no cierra la línea anterior",
+    "a line the compaction had to keep is missing or was changed: it does not match what the public seal certified then":
+        "falta o se cambió una línea que la compactación tenía que conservar: no casa con lo que certificó entonces el sello público",
+    "a public seal certificate whose signature does not verify":
+        "un certificado del sello público cuya firma no verifica",
+    "its incident log before this pairing does not match the public seal it started with: that history was rewritten ({why})":
+        "su registro de incidentes de antes de este emparejamiento no casa con el sello público con el que empezó: esa historia se reescribió ({why})",
+    "its incident log says it compacted lines {a}-{b}, but what it kept is not what the rule keeps from the copy here: something serious was removed":
+        "su registro de incidentes dice que compactó las líneas {a}-{b}, pero lo que conservó no es lo que la regla conserva de la copia de aquí: se quitó algo grave",
+    "this server's network key registered {n} other incident log(s) before this one: its log was replaced (deleted and started over) before this pairing":
+        "la llave de red de este servidor registró {n} registro(s) de incidentes más antes de este: su registro se sustituyó (borrado y empezado de nuevo) antes de este emparejamiento",
+    "paired again with ANOTHER incident log chain than the one this witness already watched: the log was replaced":
+        "emparejado de nuevo con OTRA cadena del registro de incidentes distinta de la que ya vigilaba este testigo: el registro se sustituyó",
+    "checking the incident log history before this pairing: {n} of {t} certificates":
+        "comprobando la historia del registro de incidentes de antes de este emparejamiento: {n} de {t} certificados",
+    "the incident log history before this pairing checks out: {n} certificates":
+        "la historia del registro de incidentes de antes de este emparejamiento cuadra: {n} certificados",
+    "signed with key {k} ({repos}); signature not checked yet (the key is not pinned)":
+        "firmado con la llave {k} ({repos}); firma aún sin comprobar (la llave no está fijada)",
+    "the Arx maintainer keys were changed or removed without a rotation signed by a pinned key ({why}): Arx keeps requiring the pinned ones":
+        "las llaves del mantenedor de Arx se cambiaron o se borraron sin una rotación firmada por una llave fijada ({why}): Arx sigue exigiendo las fijadas",
+    "without them, a forged Arx package would install over this one as if the maintainer had signed it":
+        "sin ellas, un paquete de Arx fabricado se instalaría encima de este como si lo hubiera firmado el mantenedor",
+    "the Arx maintainer keys were pinned ({n}): from now on only a rotation signed by one of them changes them":
+        "las llaves del mantenedor de Arx quedaron fijadas ({n}): desde ahora solo las cambia una rotación firmada por una de ellas",
+    "the Arx maintainer keys stay pinned ({n})":
+        "las llaves del mantenedor de Arx siguen fijadas ({n})",
+    "the Arx maintainer keys were rotated with a signature from a pinned key":
+        "las llaves del mantenedor de Arx se rotaron con la firma de una llave fijada",
+    "root allowed installing Arx {to}, which the maintainer did not sign, for 15 min":
+        "root permitió instalar Arx {to}, que el mantenedor no firmó, durante 15 min",
+    "arx: {d}. If you really want it, as root (15 min):  sudo arx authorize-upgrade --to {to}":
+        "arx: {d}. Si de verdad lo quieres, como root (15 min):  sudo arx authorize-upgrade --to {to}",
+    "an Arx {to} that the maintainer did not sign is being installed with the permit root gave":
+        "se está instalando un Arx {to} que el mantenedor no firmó, con el permiso que dio root",
+    "the arx remote devices (remote.json)":
+        "los equipos de arx remote (remote.json)",
+    "the package manifest seal (pkgseal.json)":
+        "el sello de los manifiestos de paquete (pkgseal.json)",
+    "the pinned repository keys (pkgseal-keys.gpg)":
+        "las llaves fijadas de los repositorios (pkgseal-keys.gpg)",
+    "the trusted time (trusttime.json)":
+        "la hora de confianza (trusttime.json)",
+    "the pinned maintainer keys (maintainers.pinned)":
+        "las llaves fijadas del mantenedor (maintainers.pinned)",
+    "the gate state (gate-auth.json)":
+        "el estado del gate (gate-auth.json)",
+    "the key that seals the gate state in the TPM no longer opens (another measured boot: a firmware or Secure Boot change, a different kernel, or the TPM was cleared): the gate starts a new one and accepts no code from before":
+        "la llave que sella el estado del gate en el TPM ya no abre (otro arranque medido: un cambio de firmware o de Secure Boot, otro núcleo, o se borró el TPM): el gate empieza una nueva y no acepta ningún código de antes",
+    "after a firmware update this is expected; otherwise someone may have booted this server differently to reset Arx":
+        "tras una actualización de firmware es lo esperable; si no, alguien pudo arrancar este servidor de otra forma para reiniciar Arx",
+    "verified against the checksum Launchpad (Canonical) publishes over TLS":
+        "verificado contra la suma que publica Launchpad (Canonical) por TLS",
+    "{n} verified only against Launchpad over TLS (Ubuntu versions from before Arx that no signed index keeps)":
+        "{n} verificado(s) solo contra Launchpad por TLS (versiones de Ubuntu de antes de Arx que ningún índice firmado conserva)",
+    "check package versions that no signed index keeps any more against the distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com); those services learn which versions this server runs":
+        "comprobar las versiones de paquete que ya no guarda ningún índice firmado contra los archivos de la distribución (snapshot.debian.org, Launchpad, snapshot.ubuntu.com); esos servicios ven qué versiones tiene este servidor",
+    "versions no signed index keeps any more stay sealed on first use; to check them against the distribution's archives (it tells those services which versions you run):  sudo arx config set pkgseal.snapshot true":
+        "las versiones que ya no guarda ningún índice firmado siguen selladas al primer uso; para comprobarlas contra los archivos de la distribución (esos servicios ven qué versiones tienes):  sudo arx config set pkgseal.snapshot true",
+    "✓ Re-seal prepared for 14 days: update the firmware or Secure Boot and reboot; Arx renews the key.":
+        "✓ Re-sellado preparado para 14 días: actualiza el firmware o Secure Boot y reinicia; Arx renueva la llave.",
+    "{by} prepared a re-seal of the gate state: for 14 days, a TPM key that no longer opens after a firmware or Secure Boot change is expected":
+        "{by} preparó un re-sellado del estado del gate: durante 14 días, una llave del TPM que deje de abrir tras un cambio de firmware o de Secure Boot es lo esperado",
+    "before a firmware or Secure Boot change: the gate state's TPM key will be renewed on the next boot without a critical alert (an account with configure)":
+        "antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva en el siguiente arranque sin aviso crítico (una cuenta con configure)",
+    "gate state sealed to the TPM and to the measured boot (Secure Boot, PCR 7), with a monotonic counter":
+        "estado del gate sellado al TPM y al arranque medido (Secure Boot, PCR 7), con un contador monotónico",
+    "no TPM2 here: the gate state is not sealed to this machine (a restored copy of it is not detected); with or without it, no code from before the gate started is accepted":
+        "aquí no hay TPM2: el estado del gate no está sellado a esta máquina (una copia restaurada no se detecta); con o sin él, no vale ningún código de antes de arrancar el gate",
+    "TPM2 without a usable monotonic counter ({why}): a restored copy of the gate state is not detected":
+        "TPM2 sin un contador monotónico utilizable ({why}): una copia restaurada del estado del gate no se detecta",
+    "gate state sealed to the TPM, but with no boot binding: Secure Boot is off, so PCR 7 does not tell a trusted boot from another":
+        "estado del gate sellado al TPM, pero sin atadura de arranque: Secure Boot está apagado y el PCR 7 no distingue un arranque de confianza de otro",
+    "turn Secure Boot on in the firmware (before:  sudo arx protect reseal)":
+        "activa Secure Boot en el firmware (antes:  sudo arx protect reseal)",
+    "use the TPM that seals Arx's state":
+        "usar el TPM que sella el estado de Arx",
+    "{comm} (pid {pid}, uid {uid}) opened the TPM that seals Arx's state ({n} time(s)); it is neither Arx nor a known "
+    "TPM user":
+        "{comm} (pid {pid}, uid {uid}) abrió el TPM que sella el estado de Arx ({n} vez/veces); no es Arx ni un usuario "
+        "conocido del TPM",
+    "only Arx and the known TPM users of this server use it. If it is yours, nothing to do; protect.tpm_strict makes the "
+    "kernel deny it":
+        "solo lo usan Arx y los usuarios conocidos del TPM de este servidor. Si es tuyo, no hay nada que hacer; con "
+        "protect.tpm_strict el núcleo lo niega",
+    "when the gate started, these processes already had the TPM open: {who}":
+        "al arrancar el gate, estos procesos ya tenían el TPM abierto: {who}",
+    "it already had the TPM open when the gate started; if it is a TPM service of yours, nothing to do":
+        "ya tenía el TPM abierto al arrancar el gate; si es un servicio tuyo del TPM, no hay nada que hacer",
+    "ℹ TPM: Arx leaves it to these users of this server too: {names}":
+        "ℹ TPM: Arx también se lo deja a estos usuarios de este servidor: {names}",
+    "ℹ TPM: these also use it; Arx will warn when they open it (protect.tpm_strict would deny them): {names}":
+        "ℹ TPM: estos también lo usan; Arx avisará cuando lo abran (protect.tpm_strict los negaría): {names}",
+    "only Arx and the known TPM users of this server use it":
+        "solo lo usan Arx y los usuarios conocidos del TPM de este servidor",
+    "read the key that unlocks what Arx seals in the TPM":
+        "leer la llave que abre lo que Arx sella en el TPM",
+    "the TPM did not answer when the gate started: its saved state is checked as soon as it does; meanwhile the "
+    "remote channels wait":
+        "el TPM no contestó al arrancar el gate: su estado guardado se comprueba en cuanto conteste; mientras, los "
+        "canales remotos esperan",
+    "a TPM busy or in self-test answers a little later; if it does not come back, check the TPM device":
+        "un TPM ocupado o en autoprueba contesta un poco después; si no vuelve, revisa el dispositivo del TPM",
+    "TPM storage key {fpr} (trusted on first use)":
+        "llave de almacenamiento del TPM {fpr} (confiada al primer uso)",
+    "other TPM users here: {names}":
+        "otros usuarios del TPM aquí: {names}",
+    "protect.tpm_strict DENIES them: {names}":
+        "protect.tpm_strict los NIEGA: {names}",
+    "Arx warns when they open it (with protect.tpm_strict it would deny them): {names}":
+        "Arx avisa cuando lo abren (con protect.tpm_strict los negaría): {names}",
+    "the kernel denies the TPM to whatever is neither Arx nor a known TPM user (systemd, crypttab, tpm2-abrmd…); off, "
+    "it is only warned (arx doctor lists the other TPM users here)":
+        "el núcleo niega el TPM a lo que no es Arx ni un usuario conocido del TPM (systemd, crypttab, tpm2-abrmd…); "
+        "apagado, solo se avisa (arx doctor lista los otros usuarios del TPM de aquí)",
+    "this witness runs an Arx older than 0.1.2: it cannot follow this server's log key and would report every new "
+    "line as forged. Update Arx on the witness first (witnesses before servers); it follows the log from its next beat "
+    "on":
+        "este testigo tiene un Arx anterior a 0.1.2: no puede seguir la llave del registro de este servidor y daría "
+        "por falsificada cada línea nueva. Actualiza antes Arx en el testigo (primero los testigos, después los "
+        "servidores); desde su latido siguiente sigue el registro",
     # 0.1.2 · lim-kernel
     "root and namespaces (the kernel tracked it from inside the container)":
         "raíz y espacios de nombres (el núcleo lo siguió desde dentro del contenedor)",
@@ -8967,8 +9235,10 @@ ES = {
     # verificación de 0c8abc4 (pista cuentas): identidad de antes del lanzamiento y systemd sin contestar
     "the only process that passes for the main process of {unit} ({what}) was born before systemd started the unit: it is not taken as Arx":
         "el único proceso que pasa por el principal de {unit} ({what}) nació antes de que systemd arrancara la unidad: no se toma por Arx",
-    "a copy of Arx's program started just before a restart is how someone with root would pass for Arx while the real one is not there yet (or its unit runs something else). Find that process and stop it; look at:  systemctl cat {unit}":
-        "una copia del programa de Arx arrancada justo antes de un reinicio es como alguien con root pasaría por Arx mientras el de verdad aún no está (o su unidad ejecuta otra cosa). Busca ese proceso y páralo; mira:  systemctl cat {unit}",
+    "only systemd starts Arx's program, from its own unit. Find that process and stop it; look at:  systemctl cat "
+    "{unit}":
+        "solo systemd lanza el programa de Arx, desde su propia unidad. Busca ese proceso y páralo; mira:  "
+        "systemctl cat {unit}",
     "Arx's gate cannot ask systemd about {units}: until it can, it takes no new process as Arx and does not sweep their cgroups":
         "el gate de Arx no puede preguntar a systemd por {units}: hasta que pueda, no toma ningún proceso nuevo por Arx ni barre sus cgroups",
     "systemd not answering on its private socket (/run/systemd/private) for seconds is a systemd in trouble, or someone in the way. Check:  systemctl status":
@@ -8977,8 +9247,8 @@ ES = {
         "el núcleo no dejó a {comm} (pid {pid}) leer {path}, los secretos de los códigos de las cuentas de Arx ({n} vez/veces)",
     "{tool} looks like a backup or antivirus tool walking /var/lib. Exclude that file from it: only Arx's gate reads it, and backups never carry those secrets (after restoring on another server, the accounts enrol their codes again). If {tool} is not yours, treat it as an attempt":
         "{tool} parece una herramienta de copias o un antivirus que recorre /var/lib. Excluye ese fichero: solo lo lee el gate de Arx, y las copias nunca llevan esos secretos (al restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Si {tool} no es tuyo, trátalo como un intento",
-    "reading them is how someone with root would make valid codes for an Arx account and loosen Arx with it; only Arx's gate reads them":
-        "leerlos es como alguien con root fabricaría códigos válidos de una cuenta de Arx y con ella aflojaría Arx; solo los lee el gate de Arx",
+    "only Arx's gate reads the secrets of the accounts' codes":
+        "solo el gate de Arx lee los secretos de los códigos de las cuentas",
     # verificación de 0c8abc4, punto 2: el conjunto fijado de los secretos
     "Arx's gate is down and the secrets of the accounts' codes ({path}) are on disk: {state}":
         "el gate de Arx está parado y los secretos de los códigos de las cuentas ({path}) están en el disco: {state}",
@@ -8986,8 +9256,9 @@ ES = {
         "el núcleo se los sigue negando a todos (fijado)",
     "nothing guards them in the kernel now":
         "el núcleo no los guarda ahora",
-    "stopping the gate is the first step to take those secrets (with them, valid codes for an Arx account). If nobody stopped it on purpose, start it and look at:  journalctl -u arx-gate":
-        "parar el gate es el primer paso para llevarse esos secretos (con ellos, códigos válidos de una cuenta de Arx). Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
+    "only the gate holds those secrets. If nobody stopped it on purpose, start it and look at:  journalctl -u "
+    "arx-gate":
+        "solo el gate guarda esos secretos. Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
     "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate that was running before, and the guardian could not hand them over ({why})":
         "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda para el gate que corría antes, y el guardián no pudo pasárselos ({why})",
     "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), or when the gate may carry foreign code. Way out: restart the server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are then left behind)":
@@ -9000,14 +9271,14 @@ ES = {
         "quitar o desmontar lo que guarda esos secretos en el núcleo",
     "write into the kernel maps that guard those secrets":
         "escribir en los mapas del núcleo que guardan esos secretos",
-    "taking that guard away (or registering itself in it) is how someone with root would get to read the accounts' code secrets; only Arx's gate and guardian touch it":
-        "quitar esa guarda (o registrarse en ella) es como alguien con root llegaría a leer los secretos de los códigos; solo la tocan el gate y el guardián de Arx",
+    "only Arx's gate and guardian touch what guards those secrets":
+        "solo el gate y el guardián de Arx tocan lo que guarda esos secretos",
     "the file with the secrets of the accounts' codes ({path}) was removed behind the gate's back: the gate wrote it again from what it holds":
         "el fichero de los secretos de los códigos de las cuentas ({path}) se borró a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
     "the file with the secrets of the accounts' codes ({path}) was replaced behind the gate's back: the gate wrote it again from what it holds":
         "el fichero de los secretos de los códigos de las cuentas ({path}) se sustituyó a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
-    "swapping it is how someone with root would slip in codes of their own; restoring it from a backup does the same (backups do not carry those secrets)":
-        "cambiarlo es como alguien con root colaría códigos suyos; restaurarlo de una copia hace lo mismo (las copias no llevan esos secretos)",
+    "only the gate writes that file; backups do not carry those secrets":
+        "solo el gate escribe ese fichero; las copias no llevan esos secretos",
     # verificación de 0c8abc4: bajar de versión sin perder los secretos de los códigos
     "Arx's gate handed the secrets of the accounts' codes ({n}) back to /etc/arx/secrets.json for the permit of {a} to go back to Arx {to}":
         "el gate de Arx devolvió los secretos de los códigos de las cuentas ({n}) a /etc/arx/secrets.json por el permiso de {a} para volver a Arx {to}",

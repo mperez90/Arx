@@ -608,8 +608,7 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {who} when it asked for one of Arx's own BPF programs or maps "
                                      "by its id ({n} time(s))", who=who, n=e.get("n")),
-                        "why": tr("taking a descriptor of Arx's programs is the step before detaching them or emptying "
-                                  "their maps"),
+                        "why": tr("nothing outside Arx takes a descriptor of Arx's own programs"),
                         "target": {"pid": e.get("pid"), "exe": e.get("exe")},
                         "fp_key": f"self_tamper|bpf|{e.get('exe')}"})
             continue

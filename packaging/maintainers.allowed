@@ -1,0 +1,5 @@
+# Arx · llaves del mantenedor para las declaraciones de publicación (0.1.2 · lim-confianza, L3-4; src/arx/relsig.py).
+# Una por línea, como en un .pub de OpenSSH: «sk-ssh-ed25519@openssh.com AAAA… comentario». Solo cuentan llaves FIDO2
+# (cada firma exige tocar la llave física). Mientras este fichero no tenga ninguna, Arx no exige declaración (como
+# hasta 0.1.2); en cuanto una versión lo trae con una llave, cada Arx exige la declaración firmada para instalar sobre
+# sí una versión nueva. Cambiarlo después exige una firma de rotación con una llave vigente (release-statement.py).

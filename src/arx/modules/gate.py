@@ -142,7 +142,7 @@ def admins_path():
 
 
 def read_admins(path=None) -> set[int] | None:
-    """Los uid que administran (los calcula el guardián), o None si no se sabe: entonces ninguna sesión se deniega."""
+    """Los uid que administran (los calcula el guardián), o None si no se sabe."""
     try:
         with open(path or admins_path(), encoding="utf-8") as f:
             uids = json.load(f).get("uids")
@@ -2499,6 +2499,8 @@ RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL
+# Revisión B3 (L3): sin volcados de memoria (el estado del gate y los secretos que maneja)
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target

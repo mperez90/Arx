@@ -29,6 +29,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
+import os
 import re
 import secrets
 import time
@@ -263,8 +265,73 @@ def _ident(name: str) -> str:
     return name + "|" + hashlib.sha256(_secret_of(name).encode()).hexdigest()[:16]
 
 
+# 0.1.2 · lim-confianza (L3-6): sin gate y con el disco lleno, la CLI (un proceso corto) no podía apuntar el uso de un
+# código y lo rechazaba: el administrador se quedaba sin poder autenticar justo cuando hace falta liberar sitio. El uso
+# se apunta además en /run/arx (tmpfs: no depende del disco lleno; root solo, 0600), que comparten todos los procesos
+# hasta el reinicio; entonces los códigos de este rato ya caducaron (una ventana TOTP son 30 s). Lo que impide repetir
+# un código sigue fallando cerrado si tampoco se puede apuntar allí.
+RUN_USED_MAX = 256
+
+
+def _run_used_path() -> str | None:
+    d = config.run_dir()
+    return str(d / "auth-used.json") if d else None
+
+
+def _run_used(name: str) -> int:
+    path = _run_used_path()
+    if not path:
+        return -1
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return int((d if isinstance(d, dict) else {}).get(_ident(name), -1))
+    except (OSError, ValueError, TypeError):
+        return -1
+
+
+def _run_spend(name: str, counter: int) -> bool:
+    """Apunta en /run/arx que ese contador de esa cuenta ya se usó. True si quedó apuntado."""
+    path = _run_used_path()
+    if not path:
+        return False
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            d = d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            d = {}
+        key = _ident(name)
+        d[key] = max(int(d.get(key, -1)), int(counter))
+        while len(d) > RUN_USED_MAX:
+            d.pop(next(iter(d)))
+        tmp = path + f".{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, path)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _boot_counter(now: float | None = None) -> int:
+    """El paso de TOTP en que arrancó el sistema (btime de /proc/stat), o -1 si no se sabe (o si `now` es anterior al
+    arranque: un reloj que no es este, como el de las pruebas)."""
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return -1
+    if now is not None and now < btime:
+        return -1
+    return btime // totp.STEP_S
+
+
 def _mem_used(name: str) -> int:
-    return int(_MEM["counters"].get(_ident(name), -1))
+    return max(int(_MEM["counters"].get(_ident(name), -1)), _run_used(name))
 
 
 def _mem_spend(name: str, counter: int) -> None:
@@ -396,8 +463,10 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
         if block:
             return _blocked_text(name, channel, block)
         counter = totp.counter_for(str(code or "").strip(), _secret_of(name), now)
-        if counter is not None and counter <= max(int(a.get("totp_counter", -1)), _mem_used(name)):
-            return USED_TEXT()      # revisión O7: dos órdenes en la misma ventana de 30 s; no es un fallo
+        if counter is not None and counter <= max(int(a.get("totp_counter", -1)), _mem_used(name), _boot_counter(now)):
+            # revisión O7: dos órdenes en la misma ventana de 30 s; no es un fallo. Revisión B1: tampoco vale un código
+            # de antes del arranque (con el disco lleno su uso solo quedó en /run, que el reinicio borra)
+            return USED_TEXT()
         failed = counter is None
         if failed:
             notes = _note_failure(name, channel, e, now)
@@ -414,7 +483,9 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
     if failed:
         _tell(name, channel, notes)
         return tr("wrong or already used code")
-    if not saved:     # el uso del código no quedó apuntado: otro proceso podría aceptarlo otra vez. Falla cerrado
+    if not saved and not _run_spend(name, counter):
+        # el uso del código no quedó apuntado ni en el disco ni en /run (L3-6): otro proceso podría aceptarlo otra vez.
+        # Falla cerrado
         return UNSAVED_TEXT()
     return None
 
@@ -813,7 +884,7 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup", languag
     if require_key_if_new and fresh and "require_key" not in (cfg.get("accounts") or {}):
         cfg["accounts"] = {**(cfg.get("accounts") or {}), "require_key": True}
     config.save_config(cfg)
-    if was_lost:   # recrear el superadmin tras perder accounts.json: root puede, pero nunca en silencio
+    if was_lost:   # recrear el superadmin tras perder accounts.json: siempre con aviso crítico
         _record("accounts_recreated", "crit", tr("the Arx accounts file was lost or emptied and {name} was created as "
                                                   "the new superadmin (by {by})", name=name, by=by), account=name)
         _notify(tr("🚨 Arx: the accounts file was lost or emptied and {name} was created as the new superadmin. If it "
@@ -1313,7 +1384,8 @@ _ATTESTED: dict = {}
 
 def _file_digest(key: str) -> str:
     try:
-        path = config.config_path() if key == "config" else config.state_dir() / f"{key}.json"
+        path = config.config_path() if key == "config" else (config.config_dir() / "remote.json" if key == "remote"
+                                                              else config.state_dir() / f"{key}.json")
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         return ""
@@ -1951,6 +2023,11 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
         if a is not None:
             _box, e = entry(a)
             block = throttle.blocked(e, now, hard=channel != LOCAL)
+            prudent = float((state.get("prudent") or {}).get("until") or 0) if channel != LOCAL else 0.0
+            if not block and now < prudent:
+                # tercera revisión de L3 (T9): el gate arrancó con un estado que no se pudo comprobar (reescrito, de
+                # antes o con la llave del TPM perdida sin re-sellado preparado): todo canal remoto espera lo máximo
+                block = ("wait", int(prudent - now) + 1)
             if block:
                 return ("closed" if block[0] == "closed" else "locked"), {"wait": block[1]}
         if perm != "self":

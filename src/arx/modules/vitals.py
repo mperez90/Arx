@@ -429,8 +429,7 @@ def check_log_retention() -> None:
         _queue({"sev": "med", "kind": "log_flooded", "item": files,
                 "detail": tr("the incident log retention had to remove {files} although it was less than {d} days "
                              "old: something is filling the log fast", files=files, d=logchain.RETENTION_EARLY_DAYS),
-                "why": tr("filling the incident log is a way to push the evidence of an attack out of this server; "
-                          "what already reached the witness or an export is safe"),
+                "why": tr("what already reached the witness or an export is kept outside this server"),
                 "target": {"files": ev.get("files")}, "fp_key": f"log_flooded|{files}"})
     _check_foreign_logs()
 

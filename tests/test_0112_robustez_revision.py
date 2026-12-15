@@ -23,6 +23,20 @@ from arx import config  # noqa: E402
 from arx.modules import logchain, logcursor, response  # noqa: E402
 
 
+
+# 0.1.2 · lim-confianza (L3-7): estas pruebas son de la retención por BORRADO (lo de antes de 0.1.2, que sigue con
+# log_keep_compact_mb 0); la compactación, que es lo que hace Arx por defecto, tiene las suyas en
+# test_0112_lim_confianza_retencion.
+_by_deletion = mock.patch.object(logchain, "COMPACT_KEEP_BYTES", 0)
+
+
+def setUpModule():
+    _by_deletion.start()
+
+
+def tearDownModule():
+    _by_deletion.stop()
+
 class Base(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
@@ -151,6 +165,7 @@ class Retention(LogBase):
         self.assertTrue(rep["anchored"])
         self.assertEqual(rep["mac_ok"], rep["sealed"])
 
+    @mock.patch.object(logchain, "KD2", False)   # cadena v1 (pasos de llave): lo de antes de R3
     def test_rn1_an_anchor_that_cannot_be_applied_is_not_ok_and_never_forged(self):
         """Verificación R-N1: sin sus pasos de llave el ancla no se puede aplicar; antes salía ✓ con salida 0. Ahora
         ok=False con el motivo, y nunca «esta línea se falsificó»."""

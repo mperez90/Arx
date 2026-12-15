@@ -108,7 +108,9 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
     if what == "downgrade" and not (to and valid_version(to)):
         return False, tr("say the exact version:  --to 0.1.0rc13")
     if what == "downgrade" and not is_downgrade(to):
-        return False, tr("{to} is not older than this Arx ({v}): upgrading needs no permit", to=to, v=__version__)
+        from arx import relsig
+        if not relsig.enforced():   # L3-5: con llave de mantenedor, una versión mayor SIN su firma también pide permiso
+            return False, tr("{to} is not older than this Arx ({v}): upgrading needs no permit", to=to, v=__version__)
     name = creds[0]
     for_gate = dict(getattr(creds, "gate", None) or {"account": creds[0], "key": creds[1], "code": creds[2]})
     cfg = cfg if cfg is not None else config.load_config()
@@ -217,8 +219,26 @@ def permitted(what: str, to: str | None = None, now: float | None = None) -> dic
     return None
 
 
+def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
+    """0.1.2 · lim-confianza (L3-4, L3-5): ¿el paquete de Arx que se va a instalar es uno que firmó el mantenedor (su
+    declaración de publicación, relsig)? (True, «») si lo es o si este Arx aún no trae ninguna llave de mantenedor (lo
+    de antes); (False, por qué) si no. Se decide aquí, en local y sin preguntar a nadie: ralentizar Arx o el gate no
+    cambia la respuesta."""
+    from arx import relsig
+    if not relsig.enforced():
+        return True, ""
+    if not path:
+        return False, "no package file to check"
+    st = relsig.embedded(path) if path.endswith(".deb") else None
+    if st is None:
+        st = relsig.statement_for(version or "")
+    if st is None:
+        return False, "no release statement for that version"
+    return relsig.verify_package(path, st[0], st[1], version=version)
+
+
 def check(what: str, to: str | None = None, now: float | None = None,
-          background: bool = False) -> tuple[bool, str]:
+          background: bool = False, path: str | None = None) -> tuple[bool, str]:
     """Para los scripts del paquete. «upgrade» a una versión menor cuenta como bajar de versión. Con cuentas, lo que no
     se entiende (una versión vacía o rara) se niega: falla cerrado (revisión rc14, pista D).
 
@@ -233,15 +253,63 @@ def check(what: str, to: str | None = None, now: float | None = None,
                 _record("upgrade_refused", "high", tr("package: a version Arx cannot read ({to}): refused",
                                                       to=str(to)[:60]), what=what)
                 return False, tr("arx: the package version cannot be read ({to}): refused", to=str(to)[:60])
-            if not to or not valid_version(to) or not is_downgrade(to):
+            if not to or not valid_version(to):
                 return True, ""
+            if not is_downgrade(to):
+                # L3-5: una versión mayor ya no pasa por serlo: tiene que ser una que firmó el mantenedor. Si no, es
+                # como bajar de versión (una cuenta la permite, para esa versión exacta); sin cuentas, pasa con aviso
+                ok, why = genuine(path, to)
+                if ok:
+                    return True, ""
+                detail = tr("an Arx package {to} that the maintainer did not sign is being installed ({why})",
+                            to=to, why=why)
+                _record("upgrade_unsigned", "crit", detail, what="upgrade", to=to)
+                _say("🚨 Arx: " + detail + ".", background)
+                if not accounts.governed():
+                    return _root_permit(to, now, background)
+                return _check("downgrade", to, now, background, unsigned=True)
             what = "downgrade"
         return _check(what, to, now, background)
     except Exception as e:  # noqa: BLE001 - un fallo de Arx aquí niega (3), no deja pasar
         return False, tr("arx: the permit could not be checked ({name}): refused", name=type(e).__name__)
 
 
-def _check(what: str, to: str | None, now: float | None, background: bool = False) -> tuple[bool, str]:
+def _root_permit(to: str, now: float | None, background: bool) -> tuple[bool, str]:
+    """Revisión M5: sin cuentas, una versión mayor que el mantenedor no firmó ya no pasa con un aviso (unattended-upgrades
+    la instalaría sola desde un GitHub comprometido): hace falta que root la permita a mano, esa versión, 15 min."""
+    now = time.time() if now is None else now
+    p = _file_permit(now)
+    if p and p.get("what") == "upgrade_unsigned" and p.get("to") and same_version(p["to"], to):
+        if not p.get("used_at"):
+            used = tr("an Arx {to} that the maintainer did not sign is being installed with the permit root gave",
+                      to=to)
+            _record("upgrade_permit_used", "high", used, what="upgrade_unsigned", to=to, by=p.get("by"))
+            _say("⚠ Arx: " + used + ".", background)
+            try:
+                config.write_json(_path(), {**p, "used_at": now})
+            except OSError:
+                pass
+        return True, ""
+    detail = tr("someone tried to install an Arx {to} that the maintainer did not sign, without a permit", to=to)
+    _record("upgrade_refused", "high", detail, what="upgrade_unsigned", to=to)
+    return False, tr("arx: {d}. If you really want it, as root (15 min):  sudo arx authorize-upgrade --to {to}",
+                     d=detail, to=to)
+
+
+def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
+    """Sin cuentas: root permite instalar ESA versión no firmada (revisión M5)."""
+    now = time.time() if now is None else now
+    p = {"what": "upgrade_unsigned", "to": to, "until": now + TTL_S, "by": "root"}
+    p["mac"] = _mac(p)
+    config.write_json(_path(), p)
+    detail = tr("root allowed installing Arx {to}, which the maintainer did not sign, for 15 min", to=to)
+    _record("upgrade_permit", "high", detail, by="root", what="upgrade_unsigned", to=to)
+    _notify("⚠ Arx: " + detail + ".")
+    return True, detail
+
+
+def _check(what: str, to: str | None, now: float | None, background: bool = False,
+           unsigned: bool = False) -> tuple[bool, str]:
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
     p = permitted(what, to, now)
@@ -258,7 +326,8 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
                 pass
         return True, ""
     detail = (tr("someone tried to remove Arx without a permit") if what == "remove" else
-              tr("someone tried to take Arx back to {to} without a permit", to=to))
+              tr("someone tried to install an Arx {to} that the maintainer did not sign, without a permit", to=to)
+              if unsigned else tr("someone tried to take Arx back to {to} without a permit", to=to))
     _record("upgrade_refused", "high", detail, what=what, to=to)
     _say("🚨 Arx: " + detail + ".", background)
     from arx import accounts
@@ -337,7 +406,13 @@ def _package_version(path: str, run=None) -> str | None:
 MAX_PACKAGES = 64
 
 
-def transaction_targets(proc: str = "/proc", run=None, strict: bool = False) -> list[str]:
+def transaction_packages(proc: str = "/proc", run=None, strict: bool = False) -> list[tuple[str, str]]:
+    """L3-5: como transaction_targets, con la ruta de cada paquete: [(ruta, versión)] (ruta None si no se sabe)."""
+    return [(None, x) if isinstance(x, str) else tuple(x)
+            for x in transaction_targets(proc, run, strict, with_paths=True)]
+
+
+def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, with_paths: bool = False) -> list:
     """Las versiones de Arx que instalan los gestores de paquetes que corren ahora (de sus argumentos y de los
     paquetes que tienen abiertos), leídas del paquete y no de su nombre. `strict` (el guardián): un paquete de Arx que
     no se puede leer, o más de MAX_PACKAGES, es un error (falla cerrado; antes se miraban solo los 8 primeros)."""
@@ -384,7 +459,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False) -> 
     for path in sorted(paths)[:MAX_PACKAGES]:
         v = _package_version(path, run)
         if v:
-            out.append(v)
+            out.append((path, v) if with_paths else v)
         elif strict:
             raise ValueError("unreadable package")
     return out
