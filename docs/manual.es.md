@@ -965,9 +965,10 @@ un 10 %, y lo que un atacante puede escribir (nombres, rutas, líneas de registr
 si trata del propio proceso, programa, fichero, cuenta o dirección del incidente, y si su valor apunta en la dirección
 del veredicto: señales de daño, sin paquete o con el paquete alterado, un análisis estático sospechoso de ese mismo
 fichero, sus propias conexiones salientes a una dirección de vacuna o de mala reputación o fuera del perfil de salida
-aprendido de su servicio, una historia de ataque que confirmaron las reglas, la regla con que lo vio el sensor y, en un
-cambio de un fichero vigilado, quién lo hizo según auditd. Saber quién es algo (su pid, su uid o su dirección) no prueba
-nada, ni tener conexiones o una cuenta que nunca entra. El incidente trata de su líder: lo que hizo otro de sus
+aprendido de su servicio (solo en un proceso que no atiende peticiones: un webhook o un SSRF podrían abrirlas), una
+historia de ataque que confirmaron las reglas, la regla con que lo vio el sensor y, en un cambio de un fichero vigilado,
+quién lo hizo según auditd (o que nadie pudo verlo con auditd ciego). Saber quién es algo (su pid, su uid o su
+dirección) no prueba nada, ni tener conexiones o una cuenta que nunca entra. El incidente trata de su líder: lo que hizo otro de sus
 miembros no cuenta contra él. Cada clase de prueba cuenta una vez, y la que va en contra del veredicto baja la certeza
 aunque el modelo no la cite; un análisis estático que no encontró nada, o un paquete intacto detrás de una reverse
 shell, un minero o un ptrace (también usan programas empaquetados) o en un fichero de configuración, nunca la bajan.

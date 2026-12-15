@@ -957,10 +957,11 @@ code** from what the detection proves and the trustworthy facts the model cites;
 weighs 10%, and text an attacker could write (names, paths, log lines) never raises it. A fact only counts if it is
 about the incident's own process, program, file, account or address, and if its value points the way of the verdict:
 harm signals, no package or a modified one, a suspicious static analysis of that same file, its own outbound
-connections to a vaccine or bad-reputation address or outside its service's learned egress profile, an attack story
-the rules confirmed, the rule the sensor caught it with, and, for a change to a watched file, who made it as audit saw
-it. Knowing who something is (its process id, user id or address) proves nothing, and neither does having connections
-or an account that never logs in. The incident is about its lead: what another of its members did does not count
+connections to a vaccine or bad-reputation address or outside its service's learned egress profile (only for a process
+that serves no requests: a webhook or an SSRF could open them), an attack story the rules confirmed, the rule the sensor
+caught it with, and, for a change to a watched file, who made it as audit saw it (or that nobody could see it while
+audit was blind). Knowing who something is (its process id, user id or address) proves nothing, and neither does
+having connections or an account that never logs in. The incident is about its lead: what another of its members did does not count
 against it. Each kind of evidence counts once, and evidence against the verdict lowers the certainty even if the model
 does not cite it; a static analysis that found nothing, or an intact package behind a reverse shell, a miner or ptrace
 (they run packaged programs too) or in a configuration file, never lowers it. Loosening anything needs trustworthy
