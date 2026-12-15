@@ -8754,9 +8754,22 @@ ES = {
         "estos módulos cargados no tienen firma y no cargarían tras reiniciar: {mods}",
     "what changes: {param} is added to the kernel command line ({how}); it takes effect after a reboot":
         "qué cambia: {param} se añade a la línea de arranque del núcleo ({how}); entra en vigor al reiniciar",
-    "what stops working: hibernation, tuned's processor tuning (MSR writes) and kernel modules without a signature":
-        "qué deja de funcionar: hibernar, los ajustes de tuned en el procesador (escrituras MSR) y los módulos del "
-        "núcleo sin firma",
+    "what stops working: hibernation, kdump crash dumps, tuned's processor tuning (MSR writes), tools that use /dev/mem, I/O ports or PCI registers directly, and kernel modules without a signature":
+        "qué deja de funcionar: hibernar, los volcados de kdump, los ajustes de tuned en el procesador (escrituras "
+        "MSR), las herramientas que usan /dev/mem, los puertos de E/S o los registros PCI directamente, y los "
+        "módulos del núcleo sin firma",
+    "in use here: kdump":
+        "en uso aquí: kdump",
+    "installed without a signature (they would not load after the reboot): {mods}":
+        "instalados sin firma (no cargarían tras reiniciar): {mods}",
+    "kernel {ver} has modules without a signature ({mods}): with {param} they will not load after the next reboot":
+        "el núcleo {ver} tiene módulos sin firma ({mods}): con {param} no cargarán tras el próximo reinicio",
+    "the boot line approved in arx proposals only loads signed modules; if one of these is needed to boot (a ZFS root, a storage or network driver), sign it or undo the proposal (arx proposals revert {pid}) before rebooting":
+        "la línea de arranque aprobada en arx proposals solo carga módulos firmados; si alguno de estos hace falta "
+        "para arrancar (una raíz en ZFS, un controlador de disco o de red), fírmalo o deshaz la propuesta "
+        "(arx proposals revert {pid}) antes de reiniciar",
+    "signing the module or undoing the proposal before rebooting is your call":
+        "firmar el módulo o deshacer la propuesta antes de reiniciar lo decides tú",
     "in use here: hibernation (resume= is set)":
         "en uso aquí: hibernar (resume= está puesto)",
     "in use here: tuned":

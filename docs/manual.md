@@ -2682,13 +2682,17 @@ working and how to undo it:
 - **What changes:** `lockdown=integrity` is added to the kernel command line (on Debian and Ubuntu, in Arx's own file
   `/etc/default/grub.d/90-arx-lockdown.cfg`). It takes effect after the next reboot; from then on, not even root can
   change the running kernel: only signed modules and kernels load. `arx proposals` shows whether it is active.
-- **What stops working:** hibernation, tuned's processor tuning (MSR writes) and kernel modules without a signature
-  (DKMS modules you did not sign, such as ZFS or VirtualBox). The proposal says if hibernation or tuned is in use here,
-  and it cannot be applied while a module without a signature is loaded.
+- **What stops working:** hibernation, kdump crash dumps, tuned's processor tuning (MSR writes), tools that use
+  `/dev/mem`, I/O ports or PCI registers directly, and kernel modules without a signature (DKMS modules you did not
+  sign, such as ZFS or VirtualBox). The proposal says if hibernation, kdump or tuned is in use here and which installed
+  modules have no signature, and it cannot be applied while a module without a signature is loaded. While it is
+  applied, a module without a signature installed for a kernel that can boot (a new DKMS build, for example) is a
+  high alert before you reboot.
 - **How to undo it:** `sudo arx proposals revert boot:lockdown-integrity`, then reboot.
 
-The change to the boot line it makes (and the new `/proc/cmdline` after the reboot) is not an integrity alert; any
-other change to the same lines is.
+The change to the boot line it makes is not an integrity alert, once: the exact change of each file when you apply or
+undo it, and the new `/proc/cmdline` on the next boot. Any other change to the same lines, or the same change later,
+is.
 
 **Landlock (0.1.2).** For each service that listens on the network and that Arx has observed long enough, Arx
 proposes `landlock:<unit>`: the kernel confines that service to what it was seen doing (run only its own programs,

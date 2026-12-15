@@ -2719,13 +2719,17 @@ cómo deshacerla:
 - **Qué cambia:** se añade `lockdown=integrity` a la línea de arranque del núcleo (en Debian y Ubuntu, en un fichero
   propio de Arx, `/etc/default/grub.d/90-arx-lockdown.cfg`). Entra en vigor en el próximo reinicio; desde entonces ni
   root cambia el núcleo en marcha: solo cargan módulos y núcleos firmados. `arx proposals` dice si ya está en marcha.
-- **Qué deja de funcionar:** hibernar, los ajustes de tuned en el procesador (escrituras MSR) y los módulos del núcleo
-  sin firma (los de DKMS que no firmaste, como ZFS o VirtualBox). La propuesta dice si aquí se usa hibernar o tuned, y
-  no se puede aplicar mientras haya cargado un módulo sin firma.
+- **Qué deja de funcionar:** hibernar, los volcados de kdump, los ajustes de tuned en el procesador (escrituras MSR),
+  las herramientas que usan `/dev/mem`, los puertos de E/S o los registros PCI directamente, y los módulos del núcleo
+  sin firma (los de DKMS que no firmaste, como ZFS o VirtualBox). La propuesta dice si aquí se usa hibernar, kdump o
+  tuned y qué módulos instalados no tienen firma, y no se puede aplicar mientras haya cargado un módulo sin firma.
+  Mientras está aplicada, un módulo sin firma instalado para un núcleo que puede arrancar (un DKMS recién compilado,
+  por ejemplo) es un aviso alto antes de reiniciar.
 - **Cómo se deshace:** `sudo arx proposals revert boot:lockdown-integrity` y reiniciar.
 
-El cambio que hace en la línea de arranque (y el `/proc/cmdline` nuevo tras reiniciar) no es un aviso de integridad;
-cualquier otro cambio en esas mismas líneas, sí.
+El cambio que hace en la línea de arranque no es un aviso de integridad, una sola vez: el cambio exacto de cada fichero
+al aplicarla o deshacerla, y el `/proc/cmdline` nuevo en el arranque siguiente. Cualquier otro cambio en esas mismas
+líneas, o el mismo más adelante, sí.
 
 **Landlock (0.1.2).** Para cada servicio que escucha en la red y que Arx ha observado lo bastante, Arx propone
 `landlock:<unidad>`: el kernel confina ese servicio a lo que se le vio hacer (ejecutar solo sus programas, escribir

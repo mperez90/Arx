@@ -359,10 +359,10 @@ def _await_authors(found: list[dict], sealed: dict) -> None:
     _wake_in("author", wait)
 
 
-def _proposal_change(group: str, added, removed) -> bool:
-    """Decisión 0.1.2: el cambio de la línea de arranque que hace una propuesta aprobada (lockdown=integrity)."""
+def _proposal_change(path: str, group: str, before, after, added, removed) -> bool:
+    """Decisión 0.1.2: el cambio de la línea de arranque que dejó una propuesta aprobada (lockdown=integrity), una vez."""
     from arx.modules import bootlock
-    return bootlock.expected_boot_change(group, added, removed)
+    return bootlock.expected_boot_change(path, group, before, after, added, removed)
 
 
 def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
@@ -439,6 +439,8 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote, package_enabled=_package_enabled,
                                    package_content=_package_content, expected=_proposal_change)
+    from arx.modules import bootlock
+    _quietly(bootlock.settle, None)   # lo esperado de la propuesta vale para esta comparación, no para siempre
     _quietly(lambda: _await_authors(found, files), None)
     if adopt:
         baseline.adopt_integrity_files(adopt)
@@ -1570,6 +1572,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += vitals.take_findings()   # la salud del guardián: disco, sensores, detectores, estado corrupto
     findings += hangguard.take_findings()   # 0.1.2 · límites (L4-8): un hilo colgado en el núcleo, dónde y qué se hizo
     findings += _quietly(fusefence.findings, [])   # L4-7: un FUSE de usuario con allow_other que root podría leer
+    from arx.modules import bootlock   # decisión 0.1.2: con lockdown aprobado, un módulo sin firma antes de reiniciar
+    findings += _quietly(bootlock.findings, [])
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []

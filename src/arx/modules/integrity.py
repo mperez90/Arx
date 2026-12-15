@@ -890,8 +890,9 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     Revisión O5: en los grupos de 0.1.2 (sin autoría de auditd en muchos hosts), `package_content(path)` dice si el
     contenido es el que registró el paquete (md5sums, conffiles, rpm -V) o pip (RECORD): True se adopta; «user» (el
     RECORD de un virtualenv de otra cuenta) se dice en bajo.
-    `expected(group, added, removed) -> bool` dice si el cambio es exactamente el de una propuesta que aprobó el
-    operador (decisión 0.1.2: `lockdown=integrity` en la línea de arranque); se adopta sin aviso."""
+    `expected(path, group, before, after, added, removed) -> bool` dice si el cambio es exactamente el que dejó una
+    propuesta que aprobó el operador (decisión 0.1.2: `lockdown=integrity` en la línea de arranque, una sola vez); se
+    adopta sin aviso."""
     own = own or {}
     skip = set(skip)
     findings, adopt = [], {}
@@ -945,7 +946,7 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                 continue  # mismo significado: formato, comentarios, un fichero vacío
         if expected is not None and a is not None and change.added + change.removed:
             try:
-                mine = bool(expected(group, change.added, change.removed))
+                mine = bool(expected(path, group, b, a, change.added, change.removed))
             except Exception:  # noqa: BLE001 - sin poder saberlo, se avisa como siempre
                 mine = False
             if mine:

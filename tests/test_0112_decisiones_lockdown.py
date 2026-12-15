@@ -47,6 +47,8 @@ class FakeBoot:
                 self.args += " " + argv[2].split("=", 1)[1]
             if argv[2].startswith("--remove-args="):
                 self.args = " ".join(w for w in self.args.split() if w != argv[2].split("=", 1)[1])
+            # como grubby en EL9 con --update-kernel=ALL: también la línea de /etc/default/grub
+            (self.root / "etc" / "default" / "grub").write_text(f'GRUB_CMDLINE_LINUX="{self.args}"\n')
             return 0, ""
         return 127, ""
 
@@ -62,7 +64,9 @@ class Base(unittest.TestCase):
         (self.tmp / "boot").mkdir()
         self.lockdown = self.tmp / "sys" / "lockdown"
         self.lockdown.write_text("[none] integrity confidentiality\n")
-        (self.tmp / "etc" / "default" / "grub").write_text('GRUB_CMDLINE_LINUX=""\n')
+        (self.tmp / "etc" / "default" / "grub").write_text('GRUB_CMDLINE_LINUX="ro quiet"\n')
+        self.grub_default = str(self.tmp / "etc" / "default" / "grub")
+        (self.tmp / "lib" / "modules").mkdir(parents=True)
         self.cmdline = self.tmp / "cmdline"
         self.cmdline.write_text("BOOT_IMAGE=/vmlinuz-6.12.0-1-amd64 root=UUID=x ro quiet\n")
         self.boot_id = self.tmp / "boot_id"
@@ -71,16 +75,23 @@ class Base(unittest.TestCase):
         self.boot = FakeBoot(self.tmp, self.grub_cfg)
         self.recs = []
         self.which = {"update-grub"}
+        self.units = set()
+        bootlock._scan.update(at=None, out={})
+        bootlock._sig_cache.clear()
         patches = [mock.patch.object(bootlock, n, str(v)) for n, v in {
             "LOCKDOWN": self.lockdown, "SYS_MODULE": self.tmp / "sys" / "module", "CMDLINE": self.cmdline,
             "BOOT_ID": self.boot_id, "GRUB_DEFAULT": self.tmp / "etc" / "default" / "grub",
             "GRUB_D": self.tmp / "etc" / "default" / "grub.d",
             "GRUB_DROPIN": self.tmp / "etc" / "default" / "grub.d" / "90-arx-lockdown.cfg",
-            "TUNED_PID": self.tmp / "tuned.pid", "RESUME": self.tmp / "resume"}.items()]
+            "TUNED_PID": self.tmp / "tuned.pid", "RESUME": self.tmp / "resume",
+            "KEXEC_CRASH": self.tmp / "kexec_crash_loaded", "MODULES_DIR": self.tmp / "lib" / "modules",
+            "BOOT_DIR": self.tmp / "boot"}.items()]
         patches += [mock.patch.object(bootlock, "GRUB_CFGS", (str(self.grub_cfg),)),
                     mock.patch.object(bootlock, "CONTAINER_MARKS", (str(self.tmp / ".dockerenv"),)),
                     mock.patch.object(bootlock, "_linux", return_value=True),
                     mock.patch.object(bootlock, "_cmd", side_effect=self.boot),
+                    mock.patch.object(bootlock, "_boot_files", lambda: [self.grub_default]),
+                    mock.patch.object(bootlock, "_unit_active", side_effect=lambda u: u in self.units),
                     mock.patch.object(bootlock.shutil, "which", side_effect=lambda n: f"/usr/sbin/{n}"
                                       if n in self.which else None),
                     mock.patch.object(response, "record", self.recs.append)]
@@ -92,6 +103,20 @@ class Base(unittest.TestCase):
         d = self.tmp / "sys" / "module" / name
         d.mkdir()
         (d / "taint").write_text(taint + "\n")
+
+    def installed(self, ver, name, data: bytes, sub="updates/dkms"):
+        (self.tmp / "boot" / f"vmlinuz-{ver}").write_text("")
+        d = self.tmp / "lib" / "modules" / ver / sub
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_bytes(data)
+        return str(d / name)
+
+    def reboot(self, cmdline=None, lockdown=None):
+        self.boot_id.write_text(self.boot_id.read_text().strip() + "x\n")
+        if cmdline is not None:
+            self.cmdline.write_text(cmdline + "\n")
+        if lockdown is not None:
+            self.lockdown.write_text(lockdown + "\n")
 
     def proposal(self):
         props = bootlock.proposals()
@@ -130,7 +155,8 @@ class NotOnByDefault(Base):
         self.assertIn("lockdown=integrity", text)
         self.assertIn("90-arx-lockdown.cfg + update-grub", text)
         self.assertIn("reiniciar", text)
-        for broken in ("hibernar", "tuned", "módulos del núcleo sin firma"):
+        for broken in ("hibernar", "kdump", "tuned", "/dev/mem", "puertos de E/S", "registros PCI",
+                       "módulos del núcleo sin firma"):
             self.assertIn(broken, text)
         self.assertIn("arx proposals revert boot:lockdown-integrity", text)
         self.assertNotIn("en uso aquí", text)
@@ -140,6 +166,12 @@ class NotOnByDefault(Base):
         text = "\n".join(self.proposal()["notes"])
         self.assertIn("en uso aquí: hibernar", text)
         self.assertIn("en uso aquí: tuned", text)
+        self.assertNotIn("en uso aquí: kdump", text)
+        self.units = {"kdump-tools.service"}                     # Debian y Ubuntu
+        self.assertIn("en uso aquí: kdump", "\n".join(self.proposal()["notes"]))
+        self.units = set()
+        (self.tmp / "kexec_crash_loaded").write_text("1\n")      # un núcleo de volcado cargado (RHEL: kdump.service)
+        self.assertIn("en uso aquí: kdump", "\n".join(self.proposal()["notes"]))
 
     def test_texts_do_not_describe_attacks(self):
         """Norma de lo público: lo que ve el operador dice qué cambia, qué deja de funcionar y cómo deshacerlo."""
@@ -289,61 +321,168 @@ class ThroughArxProposals(Base):
         self.assertIn("lockdown=integrity", item["fix"])
 
 
+SIGNED = b"\x7fELF module" + bootlock.SIG_MAGIC
+UNSIGNED = b"\x7fELF module without anything appended"
+
+
 class IntegrityOfTheBootLine(Base):
-    """Lo que cambia en la línea de arranque por la propuesta aprobada no es un aviso; cualquier otra cosa, sí."""
+    """Lo que cambia en la línea de arranque por la propuesta aprobada no es un aviso, UNA vez: la transición exacta de
+    cada fichero y, para /proc/cmdline, el parámetro en el sentido aprobado en el arranque siguiente. Lo demás, sí."""
 
-    LINE = 'GRUB_CMDLINE_LINUX="crashkernel=1G-4G:192M rhgb quiet"'
-    WITH = 'GRUB_CMDLINE_LINUX="crashkernel=1G-4G:192M rhgb quiet lockdown=integrity"'
+    def setUp(self):
+        super().setUp()
+        self.which = {"grubby"}                                   # grubby también reescribe /etc/default/grub
 
-    def test_only_the_parameter_in_the_approved_direction(self):
-        exp = bootlock.expected_boot_change
-        self.assertFalse(exp("boot", (self.WITH,), (self.LINE,)))             # sin aprobar: se avisa
+    def state(self, path):
+        return integrity.state(str(path), "boot")
+
+    def drift(self, path, before_state):
+        return integrity.drift({str(path): before_state}, {str(path): self.state(path)}, {},
+                               expected=bootlock.expected_boot_change)
+
+    def test_the_exact_transition_of_a_file_is_adopted_once(self):
+        sealed = self.state(self.grub_default)                    # la base, antes de aplicar
         bootlock.apply()
-        self.assertTrue(exp("boot", (self.WITH,), (self.LINE,)))
-        self.assertTrue(exp("boot", ("BOOT_IMAGE=/vmlinuz-<ver> root=UUID=<uuid> ro quiet lockdown=integrity",),
-                            ("BOOT_IMAGE=/vmlinuz-<ver> root=UUID=<uuid> ro quiet",)))
-        self.assertTrue(exp("boot", ('GRUB_CMDLINE_LINUX="lockdown=integrity"',), ('GRUB_CMDLINE_LINUX=""',)))
-        self.assertTrue(exp("boot", ("lockdown=integrity root=UUID=<uuid> ro",), ("root=UUID=<uuid> ro",)))
-        self.assertFalse(exp("boot", (self.LINE,), (self.WITH,)))             # quitarlo mientras está aplicada
-        self.assertFalse(exp("boot", ('GRUB_CMDLINE_LINUX="rhgb quiet init=/bin/sh lockdown=integrity"',),
-                             ('GRUB_CMDLINE_LINUX="rhgb quiet"',)))              # y algo más en la misma línea
-        self.assertFalse(exp("boot", (self.WITH, "GRUB_TIMEOUT=0"), (self.LINE,)))
-        self.assertFalse(exp("boot", ('GRUB_CMDLINE_LINUX="quiet lockdown=integrityx"',), ('GRUB_CMDLINE_LINUX="quiet"',)))
-        self.assertFalse(exp("boot_menu", (self.WITH,), (self.LINE,)))
-        bootlock.revert()
-        self.assertTrue(exp("boot", (self.LINE,), (self.WITH,)))
-        self.assertFalse(exp("boot", (self.WITH,), (self.LINE,)))             # volver a ponerlo sin aprobarlo
-
-    def drift(self, before: str, after: str):
-        path = self.tmp / "grub"
-        path.write_text(before + "\n")
-        sealed = {str(path): integrity.state(str(path), "boot")}
-        path.write_text(after + "\n")
-        now = {str(path): integrity.state(str(path), "boot")}
-        return integrity.drift(sealed, now, {}, expected=lambda g, a, r: bootlock.expected_boot_change(g, a, r))
-
-    def test_drift_adopts_the_approved_change_and_alerts_the_rest(self):
-        found, adopt = self.drift(self.LINE, self.WITH)
-        self.assertEqual(len(found), 1)                                     # sin aprobar: «cambió cómo arranca»
-        self.assertEqual(found[0]["sev"], "high")
-        bootlock.apply()
-        found, adopt = self.drift(self.LINE, self.WITH)
+        self.assertIn(self.grub_default, bootlock._entry()["expect"])
+        found, adopt = self.drift(self.grub_default, sealed)
         self.assertEqual(found, [])
-        self.assertTrue(next(iter(adopt.values()))["by_proposal"])
-        found, _adopt = self.drift(self.LINE, self.WITH.replace("quiet", "quiet init=/bin/sh"))
-        self.assertEqual(found[0]["sev"], "crit")
-
-    def test_a_failing_check_alerts_as_always(self):
-        found, adopt = integrity.drift(*self._states(), {}, expected=lambda *a: 1 / 0)
+        self.assertTrue(adopt[self.grub_default]["by_proposal"])
+        self.assertNotIn(self.grub_default, bootlock._entry()["expect"])   # consumida
+        found, adopt = self.drift(self.grub_default, sealed)      # la misma transición otra vez: ya no se espera
         self.assertEqual(len(found), 1)
         self.assertEqual(adopt, {})
 
-    def _states(self):
-        path = self.tmp / "grub2"
-        path.write_text(self.LINE + "\n")
-        sealed = {str(path): integrity.state(str(path), "boot")}
-        path.write_text(self.WITH + "\n")
-        return sealed, {str(path): integrity.state(str(path), "boot")}
+    def test_anything_else_in_the_same_file_is_an_alert_and_consumes_it(self):
+        sealed = self.state(self.grub_default)
+        bootlock.apply()
+        Path(self.grub_default).write_text('GRUB_CMDLINE_LINUX="ro quiet lockdown=integrity init=/bin/sh"\n')
+        found, adopt = self.drift(self.grub_default, sealed)
+        self.assertEqual(found[0]["sev"], "crit")
+        self.assertEqual(adopt, {})
+        self.assertNotIn(self.grub_default, bootlock._entry()["expect"])
+
+    def test_without_approval_the_same_change_is_an_alert(self):
+        sealed = self.state(self.grub_default)
+        Path(self.grub_default).write_text('GRUB_CMDLINE_LINUX="ro quiet lockdown=integrity"\n')
+        found, _adopt = self.drift(self.grub_default, sealed)
+        self.assertEqual(found[0]["sev"], "high")
+
+    def test_cmdline_only_on_the_next_boot_and_only_once(self):
+        sealed = self.state(self.cmdline)
+        bootlock.apply()
+        exp = bootlock.expected_boot_change
+        line = "BOOT_IMAGE=/vmlinuz-<ver> root=UUID=<uuid> ro quiet"
+        self.assertFalse(exp(bootlock.CMDLINE, "boot", sealed, sealed, (line + " lockdown=integrity",), (line,)))
+        self.assertIn("expect_cmdline", bootlock._entry())        # en el mismo arranque no se gasta
+        self.reboot(cmdline="BOOT_IMAGE=/vmlinuz-6.12.0-1-amd64 root=UUID=x ro quiet lockdown=integrity",
+                    lockdown="none [integrity] confidentiality")
+        found, adopt = self.drift(self.cmdline, sealed)
+        self.assertEqual(found, [])
+        self.assertTrue(adopt[bootlock.CMDLINE]["by_proposal"])
+        self.assertNotIn("expect_cmdline", bootlock._entry())
+        found, _adopt = self.drift(self.cmdline, sealed)
+        self.assertEqual(len(found), 1)                           # una segunda vez ya no se adopta
+
+    def test_cmdline_with_more_than_the_parameter_is_an_alert(self):
+        sealed = self.state(self.cmdline)
+        bootlock.apply()
+        self.reboot(cmdline="BOOT_IMAGE=/vmlinuz-6.12.0-1-amd64 root=UUID=x ro quiet lockdown=integrity nokaslr")
+        found, adopt = self.drift(self.cmdline, sealed)
+        self.assertEqual(found[0]["sev"], "crit")
+        self.assertNotIn("expect_cmdline", bootlock._entry())
+
+    def test_an_old_revert_does_not_cover_a_later_removal(self):
+        """Tras deshacer y reiniciar, la retirada se adopta una vez; si alguien vuelve a poner el parámetro a mano y
+        más tarde otro lo quita, esa retirada se avisa: no hay ninguna expectativa abierta."""
+        bootlock.apply()
+        self.reboot(cmdline="BOOT_IMAGE=/vmlinuz root=UUID=x ro quiet lockdown=integrity",
+                    lockdown="none [integrity] confidentiality")
+        bootlock.settle()
+        on = self.state(self.cmdline)
+        sealed_grub = self.state(self.grub_default)
+        bootlock.revert()
+        self.assertEqual(bootlock._entry()["expect_cmdline"]["dir"], "remove")
+        self.reboot(cmdline="BOOT_IMAGE=/vmlinuz root=UUID=x ro quiet", lockdown="[none] integrity confidentiality")
+        self.assertEqual(self.drift(self.cmdline, on)[0], [])     # la retirada aprobada, una vez
+        found, _adopt = self.drift(self.grub_default, sealed_grub)
+        self.assertEqual(found, [])
+        self.assertEqual(bootlock._entry().get("expect"), {})
+        Path(self.grub_default).write_text('GRUB_CMDLINE_LINUX="ro quiet lockdown=integrity"\n')   # a mano
+        manual = self.state(self.grub_default)
+        Path(self.grub_default).write_text('GRUB_CMDLINE_LINUX="ro quiet"\n')                     # y otro lo quita
+        found, adopt = self.drift(self.grub_default, manual)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(adopt, {})
+        self.reboot(cmdline="BOOT_IMAGE=/vmlinuz root=UUID=x ro quiet lockdown=integrity")
+        on_again = self.state(self.cmdline)
+        self.reboot(cmdline="BOOT_IMAGE=/vmlinuz root=UUID=x ro quiet")
+        self.assertEqual(len(self.drift(self.cmdline, on_again)[0]), 1)
+
+    def test_settle_drops_what_was_not_used(self):
+        bootlock.apply()
+        bootlock.settle()
+        self.assertIn("expect_cmdline", bootlock._entry())        # mismo arranque: sigue
+        self.reboot()                                             # el arranque siguiente no cambió la línea
+        bootlock.settle()
+        self.assertNotIn("expect_cmdline", bootlock._entry())
+        e = bootlock._entry()
+        self.assertTrue(e["expect"])
+        with mock.patch.object(bootlock.time, "time", return_value=e["expect"][self.grub_default]["at"]
+                               + bootlock.EXPECT_TTL_S + 1):
+            bootlock.settle()
+        self.assertEqual(bootlock._entry()["expect"], {})
+
+    def test_revert_before_any_reboot_expects_nothing_from_the_cmdline(self):
+        bootlock.apply()
+        bootlock.revert()
+        self.assertNotIn("expect_cmdline", bootlock._entry())
+
+    def test_a_failing_check_alerts_as_always(self):
+        sealed = self.state(self.grub_default)
+        Path(self.grub_default).write_text('GRUB_CMDLINE_LINUX="ro quiet lockdown=integrity"\n')
+        found, adopt = integrity.drift({self.grub_default: sealed}, {self.grub_default: self.state(self.grub_default)},
+                                       {}, expected=lambda *a: 1 / 0)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(adopt, {})
+
+
+class NextBootModules(Base):
+    """Con la propuesta aplicada, un módulo sin firma instalado para un núcleo que puede arrancar es un aviso alto
+    antes de reiniciar (un DKMS nuevo de ZFS, por ejemplo)."""
+
+    def test_signature_formats(self):
+        import gzip
+        import lzma
+        cases = {"a.ko": (SIGNED, True), "b.ko": (UNSIGNED, False),
+                 "c.ko.xz": (lzma.compress(SIGNED), True), "d.ko.xz": (lzma.compress(UNSIGNED), False),
+                 "e.ko.gz": (gzip.compress(SIGNED), True), "f.ko.gz": (gzip.compress(UNSIGNED), False),
+                 "g.ko.xz": (b"not xz at all", None)}
+        for name, (data, want) in cases.items():
+            self.assertIs(bootlock.module_signed(self.installed("6.12.0-1-amd64", name, data)), want, name)
+
+    def test_alert_only_while_applied_and_only_for_bootable_kernels(self):
+        self.installed("6.12.0-2-amd64", "zfs.ko", UNSIGNED)
+        self.installed("6.12.0-2-amd64", "spl.ko", SIGNED)
+        orphan = self.tmp / "lib" / "modules" / "6.1.0-old" / "updates"   # sin vmlinuz: no arranca
+        orphan.mkdir(parents=True)
+        (orphan / "x.ko").write_bytes(UNSIGNED)
+        self.assertEqual(bootlock.findings(now=1000.0), [])        # sin aplicar: nada
+        self.assertIn("zfs.ko", "\n".join(self.proposal()["notes"]))   # pero la propuesta lo dice
+        bootlock.apply()
+        f = bootlock.findings(now=2000.0)
+        self.assertEqual(len(f), 1)
+        self.assertEqual((f[0]["sev"], f[0]["kind"], f[0]["item"]), ("high", "boot_module_unsigned", "6.12.0-2-amd64"))
+        self.assertIn("zfs.ko", f[0]["detail"])
+        self.assertNotIn("spl.ko", f[0]["detail"])
+        self.assertIn("arx proposals revert boot:lockdown-integrity", f[0]["why"])
+        self.assertIn("boot_module_unsigned", response._PLAN)
+
+    def test_rescanned_every_few_minutes(self):
+        bootlock.apply()
+        self.assertEqual(bootlock.findings(now=10_000.0), [])
+        self.installed("6.12.0-3-amd64", "nvidia.ko.xz", __import__("lzma").compress(UNSIGNED), sub="extra")
+        self.assertEqual(bootlock.findings(now=10_000.0 + 10), [])
+        self.assertEqual(len(bootlock.findings(now=10_000.0 + bootlock.SCAN_EVERY_S + 1)), 1)
 
 
 class Defaults(unittest.TestCase):
