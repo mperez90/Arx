@@ -1201,12 +1201,20 @@ def _totp_sig(held: dict | None) -> str:
 
 
 def _totp_ident() -> tuple[int, int] | None:
-    """(dispositivo del núcleo, inodo) del fichero de secretos, o None si no está."""
+    """(dispositivo del superbloque, inodo) del fichero de secretos, o None si no está. Con O_PATH: no lo abre (ni pasa
+    por file_open), y su mnt_id lleva al dispositivo que ve el núcleo (bpflsm.kernel_dev_of: btrfs, overlayfs)."""
+    from arx.modules import bpflsm
     try:
-        st = os.stat(_totp_path())
+        fd = os.open(_totp_path(), getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return None
-    return _kernel_dev(st.st_dev), st.st_ino
+    try:
+        st = os.fstat(fd)
+        return bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def _set_occupied(path: str) -> bool:
@@ -1366,7 +1374,8 @@ class Keeper:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
                 st = os.fstat(fd)
-                ino = (_kernel_dev(st.st_dev), st.st_ino)
+                from arx.modules import bpflsm
+                ino = (bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino)   # el del superbloque (btrfs, overlayfs)
                 if self.sec is not None:
                     self.sec.add_file(*ino)          # si esto falla, no se escribe nada (lo coge el except)
                 os.write(fd, json.dumps(doc, sort_keys=True).encode())

@@ -611,3 +611,43 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
                          1)
         self.assertEqual(disk_secrets().get("ana"), "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
 
+
+class L3_TheSuperblockDeviceNotStatsOne(unittest.TestCase):
+    """Hallazgo de L3: el programa compara con sb->s_dev y se le daba el st_dev de stat. En btrfs (cada subvolumen
+    tiene el suyo) y en overlayfs sin xino no coinciden, y el fichero de secretos quedaba sin guarda."""
+
+    def setUp(self):
+        import tempfile
+        self.proc = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.proc, True)
+        os.makedirs(os.path.join(self.proc, "self", "fdinfo"))
+
+    def fake(self, fd, mnt, line):
+        with open(os.path.join(self.proc, "self", "fdinfo", str(fd)), "w") as f:
+            f.write(f"pos:\t0\nflags:\t0100000\nmnt_id:\t{mnt}\nino:\t257\n")
+        with open(os.path.join(self.proc, "self", "mountinfo"), "w") as f:
+            f.write("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n" + line)
+
+    def test_btrfs_subvolume(self):
+        # stat da 0:63 (el del subvolumen); el superbloque es 0:55
+        self.fake(7, 98, "98 22 0:55 /@arx /var/lib/arx rw,relatime shared:40 - btrfs /dev/loop0 rw,subvol=/@arx\n")
+        self.assertEqual(bpflsm.kernel_dev_of(7, st_dev=os.makedev(0, 63), proc=self.proc), (0 << 20) | 55)
+
+    def test_without_mountinfo_it_is_stats_one(self):
+        self.assertEqual(bpflsm.kernel_dev_of(7, st_dev=os.makedev(8, 1), proc=self.proc + "/nope"), (8 << 20) | 1)
+
+    def test_the_gate_registers_the_superblocks_device(self):
+        """El inodo que entra en el mapa del núcleo lleva el dispositivo del superbloque, no el de stat."""
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, "ARX_CONFIG_DIR": d}), \
+                mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, st_dev=None, proc="/proc": 4242):
+            k = selfprotect.Keeper({})
+            k.totp_wait = False
+            g = FakeSet()
+            k.sec = g
+            self.assertTrue(k._write_totp({"mperez": "JBSWY3DPEHPK3PXP"}))
+            ino = os.stat(os.path.join(d, selfprotect.TOTP_FILE)).st_ino
+            self.assertEqual(g.files, {(4242, ino)})
+            self.assertEqual(selfprotect._totp_ident(), (4242, ino))

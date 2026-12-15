@@ -491,6 +491,27 @@ def kernel_dev(st_dev: int) -> int:
     return (os.major(st_dev) << 20) | os.minor(st_dev)
 
 
+def kernel_dev_of(fd: int, st_dev: int | None = None, proc: str = "/proc") -> int:
+    """El dispositivo del SUPERBLOQUE del fichero abierto en `fd` (sb->s_dev, el que lee un programa LSM), no el
+    st_dev de stat: en btrfs, stat da el de cada subvolumen, y en overlayfs sin xino el de la capa, y un mapa del núcleo
+    con el st_dev no casa nunca (el fichero de secretos quedaba sin guarda: lo encontró la pista L3). Se lee de
+    /proc/self/mountinfo por el mnt_id del descriptor (mountinfo da sb->s_dev). Si no se puede, el de stat."""
+    try:
+        with open(f"{proc}/self/fdinfo/{int(fd)}") as f:
+            mnt = next(int(line.split()[1]) for line in f if line.startswith("mnt_id:"))
+        with open(f"{proc}/self/mountinfo") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) > 2 and parts[0] == str(mnt):
+                    major, minor = (int(x) for x in parts[2].split(":"))
+                    return (major << 20) | minor
+    except (OSError, ValueError, StopIteration, IndexError):
+        pass
+    if st_dev is None:
+        st_dev = os.fstat(fd).st_dev
+    return kernel_dev(st_dev)
+
+
 def cgroup_id(path: str) -> int | None:
     try:
         return os.stat(os.path.join(CGROUP_ROOT, path.strip("/"))).st_ino
