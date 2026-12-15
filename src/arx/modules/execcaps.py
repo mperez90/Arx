@@ -35,8 +35,12 @@ TTL_S = 600.0
 _EXEC_SYMS = frozenset({"execve", "execv", "execvp", "execvpe", "execl", "execlp", "execle", "fexecve", "execveat",
                         "system", "popen", "posix_spawn", "posix_spawnp", "wordexp"})
 _LOAD_SYMS = frozenset({"dlopen", "dlmopen"})
+# un programa de pantalla completa (terminfo/curses) que además ejecuta otros: tiene órdenes interactivas, y con ellas
+# una salida aunque la regla fije sus argumentos (less, vim, nano…). Lo dice el binario aunque no haya páginas de
+# manual (las imágenes mínimas no las instalan)
+_TTY_SYMS = frozenset({"tgetent", "setupterm", "initscr", "newterm", "tigetstr", "tgetstr"})
 _WRITE_SYMS = frozenset({"rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "chown",
-                         "fchownat", "lchown", "chmod", "fchmodat", "copy_file_range", "sendfile", "truncate",
+                         "fchownat", "lchown", "chmod", "fchmodat", "truncate",
                          "ftruncate", "unlink", "unlinkat", "mknod", "mknodat"})
 _MAN = {
     "interactive": re.compile(r"(?m)(?:^|\s)!\s*(?:\\f[IRB])?(?:command|cmd|shell)\b|(?i:\bshell escape\b|escape to "
@@ -44,8 +48,8 @@ _MAN = {
                               r"shell)"),
     "pager": re.compile(r"(?:\$|\b)(?:SYSTEMD_|MAN|GIT_)?PAGER\b|--no-?pager\b|\bpager\b"),
     "editor": re.compile(r"(?:\$|\b)(?:VISUAL|EDITOR)\b|\btext editor\b"),
-    "exec": re.compile(r"(?i)(?:^|[\s,(])\\?-\\?-?exec(?:dir)?\b|--command\b|execute (?:a|the|any|arbitrary) "
-                       r"(?:command|program|shell)|run (?:a|the|any|arbitrary) command|\bsystem\(\)"),
+    "exec": re.compile(r"(?i)(?:^|[\s,(])\\?-\\?-?exec(?:dir)?\b|--command\b|execute (?:a|any|arbitrary) "
+                       r"(?:command|program|shell)|run (?:a|any|arbitrary) (?:shell )?command|\bsystem\(\)"),
     "write": re.compile(r"(?i)--output\b|\bof=|(?:^|\s)\\?-o \\f[IB]file|output file|write[sn]? (?:\w+ ){0,3}to "
                         r"(?:a |the |each )?(?:\\f[IB])?file|to each (?:\\f[IB])?file"),
     "pagersecure": re.compile(r"SYSTEMD_PAGERSECURE|LESSSECURE"),
@@ -155,6 +159,7 @@ def caps(path: str, name: str | None = None) -> set[str]:
             syms = _undefined_symbols(raw)
             if syms:
                 out |= {"exec"} if syms & _EXEC_SYMS else set()
+                out |= {"interactive"} if syms & _EXEC_SYMS and syms & _TTY_SYMS else set()
                 out |= {"load"} if syms & _LOAD_SYMS else set()
                 out |= {"write"} if syms & _WRITE_SYMS else set()
     text = _man_text(name)

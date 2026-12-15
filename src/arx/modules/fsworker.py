@@ -191,6 +191,22 @@ _idle: list = []
 _slots = threading.BoundedSemaphore(MAX_WORKERS)
 
 
+def _close_idle() -> None:
+    """Al salir, los trabajadores en reposo se cierran (y sus tuberías)."""
+    while _idle:
+        p = _idle.pop()
+        for act in (p.stdin.close, p.kill, p.wait, p.stdout.close):
+            try:
+                act()
+            except (OSError, ValueError):
+                pass
+
+
+import atexit  # noqa: E402
+
+atexit.register(_close_idle)
+
+
 def _spawn():
     import arx
     root = os.path.dirname(os.path.dirname(os.path.abspath(arx.__file__)))

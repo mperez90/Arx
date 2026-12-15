@@ -195,6 +195,35 @@ class GrantIsRoot(unittest.TestCase):
         rules = {ident: root for _act, ident, root in admins._doas_rules([doas])}
         self.assertEqual(rules, {"bob": True, "carl": False, "dani": True, "eva": True, "fran": False, "gil": True})
 
+    def test_the_clean_room_data_is_used_when_the_host_says_nothing(self):
+        """Sin páginas de manual y con binarios que no importan nada (una imagen mínima): manda execcaps_data, la lista
+        de sala limpia (cada entrada con su cita de la documentación del propio programa)."""
+        from arx.modules import execcaps_data
+        bare = os.path.join(self.d, "bare")
+        os.makedirs(bare)
+        for name in ("find", "cat", "journalctl"):
+            elf(os.path.join(bare, name))
+        with mock.patch.object(execcaps, "MAN_DIRS", ()):
+            execcaps._cache.clear()
+            self.assertEqual(execcaps.caps(os.path.join(bare, "find")), set(execcaps_data.CAPS["find"]))
+            caps, evidence = execcaps._curated("find")
+            self.assertIn("find(1)", evidence)
+            self.assertTrue(self.root(f"(root) {bare}/find"), "find con argumentos libres: -exec")
+            self.assertFalse(self.root(f"(root) {bare}/find /var/log -name old.log -delete"))
+            self.assertFalse(self.root(f"(root) {bare}/cat *"), "leer no es ejecutar")
+            self.assertFalse(self.root(f"(root) {bare}/journalctl -u nginx"))
+            self.assertTrue(self.root(f"(root) SETENV: {bare}/journalctl -u nginx"), "PAGER lo elige quien ejecuta")
+
+    def test_a_full_screen_program_that_runs_others_is_interactive_without_a_man_page(self):
+        tui = elf(os.path.join(self.bin, "faketui"), ("tgetent", "execv"))
+        plain = elf(os.path.join(self.bin, "fakeplain"), ("tgetent",))
+        with mock.patch.object(execcaps, "MAN_DIRS", ()):
+            execcaps._cache.clear()
+            self.assertIn("interactive", execcaps.caps(tui))
+            self.assertNotIn("interactive", execcaps.caps(plain))
+            self.assertTrue(self.root(f"(root) {tui} /var/log/syslog"))
+            self.assertFalse(self.root(f"(root) {plain} /var/log/syslog"))
+
     def test_no_third_party_list_ships_with_arx(self):
         """Revisión L4 (licencia): ninguna lista derivada de GTFOBins; solo, si existe, la curada en sala limpia."""
         import importlib.util
