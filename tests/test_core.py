@@ -8376,6 +8376,23 @@ class ProvenanceTests(unittest.TestCase):
         self._patch(response, "load_findings", lambda: {"f": {"kind": "login_users", "item": "alice@203.0.113.9"}})
         self.assertTrue(self.p.harm_signals("/opt/app/server", [10], {}))  # de un acceso desconocido
 
+    def test_the_harm_of_an_exec_event_is_only_that_of_its_process(self):
+        """El pid de un exec ya visto pudo pasar a otro proceso: lo que /proc diga de ese otro (su programa, su cuenta)
+        no es daño del que se juzga. Con el nacimiento del evento, solo cuenta si sigue siendo ese (en la CI, un 4242
+        vivo de verdad daba «su fichero se borró mientras corre» y se suspendía lo que solo debía quedarse sin red)."""
+        from arx.modules import procsig, response
+        self._patch(self.p, "_exe", lambda pid: "/usr/bin/sleep")   # lo que tiene ese número ahora
+        self._patch(self.p, "_user_of", lambda pid: "www-data")
+        self._patch(self.p, "_ppid", lambda pid: None)
+        self._patch(self.p, "_login_user", lambda pid: None)
+        self._patch(response, "load_findings", lambda: {})
+        births = {10: 900}
+        self._patch(procsig, "birth_of", lambda pid: births.get(pid))
+        self.assertEqual(self.p.harm_signals("/opt/app/new", [10], {}, births={10: 777}), [])   # otro proceso
+        self.assertEqual(self.p.harm_signals("/opt/app/new", [10], {}, births={10: None}), [])  # no se sabe quién era
+        self.assertTrue(self.p.harm_signals("/opt/app/new", [10], {}, births={10: 900}))        # el mismo: cuenta
+        self.assertTrue(self.p.harm_signals("/opt/app/new", [10], {}))   # sin nacimientos (pids de ahora): como antes
+
     def test_enrich_needs_every_listener_to_prove_it(self):
         self._patch(self.p, "_listener_pids", lambda proto, port: [1, 2])
         self._patch(self.p, "verify_process", lambda pid: {"verified": pid == 1, "reason": f"r{pid}"})
