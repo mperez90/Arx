@@ -292,9 +292,16 @@ class ServiceOrder(unittest.TestCase):
             calls.append("loop_once")
             g.stop.set()
         from arx.modules import provenance
+        def release(g):
+            calls.append("release")
+            g.release_begun.set()
+            g.released.set()
+        # el vigía de verdad corre en su hilo: sin release real saldría del proceso (os._exit) a los 2 s
+        watched = []
         patches = [mock.patch.object(gate, "_libc", lambda: None),
+                   mock.patch.object(gate, "_watch_stop", lambda g, exit_=None: watched.append(g) or True),
                    mock.patch.object(gate.Gate, "open", rec("open")),
-                   mock.patch.object(gate.Gate, "release", rec("release")),
+                   mock.patch.object(gate.Gate, "release", release),
                    mock.patch.object(gate.Gate, "mark_files", rec("mark_files", 0)),
                    mock.patch.object(gate.Gate, "mark_canaries", rec("mark_canaries", 0)),
                    mock.patch.object(gate.Gate, "mark_zones", rec("mark_zones", 0)),
