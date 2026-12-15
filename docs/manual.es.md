@@ -231,6 +231,16 @@ acuerdo con la que trae el paquete, y vacía la caché de llaves de dnf del repo
 no son los de tu versión. `apt purge arx` y `dnf remove arx` quitan estos ficheros si llevan la cabecera del instalador
 (la misma que los del sitio).
 
+**Los paquetes de tu sistema, comprobados contra lo que firmó tu distribución** (desde 0.1.2). Arx ya no se fía solo de
+las listas de sumas de dpkg ni de la base de rpm (root las reescribe): comprueba cada paquete contra la cadena firmada
+de la distribución (InRelease → Packages → el `.deb`; en rpm, la firma de la cabecera instalada) con las llaves de los
+repositorios que fijó al instalarse, y sella el resultado. Una lista de sumas cambiada sin transacción de paquetes, o un
+paquete que no es lo que la distribución firmó para su versión, es un aviso crítico; una llave nueva en los llaveros de
+apt (o importada a mano en rpm) que no trajo ningún paquete verificado, y las fuentes que aceptan paquetes sin firma, se
+avisan. Para verificar lo instalado antes de Arx puede bajar sus `.deb` de tu espejo (hasta 256 MiB al día).
+`arx doctor` → `packages`. Si está dada de alta la llave del mantenedor, Arx solo instala sobre sí una versión que él
+firmó con su llave de hardware (si no, hace falta el permiso de una cuenta, como para volver atrás).
+
 **Un `arx.repo` de antes de 0.1.2** (el del sitio, que toma la llave del sitio: `gpgkey=https://…`)
 sigue fiándose de la llave que sirva el sitio, y no pasa a la llave nueva de forma fiable: en nuestras pruebas dnf se
 saltó el repositorio de Arx sin decir nada en Fedora y Amazon Linux, y reescribir el fichero durante una actualización
@@ -3094,6 +3104,23 @@ lo que el servidor dice que borró no es lo que recibió. Un fichero con el mism
 (una copia tuya) no se verifica como parte del registro y nunca se borra: Arx te lo dice una vez
 (`log_foreign_file`).
 
+**Sello público y ancla externa** (desde 0.1.2). La cadena tiene además un sello público: una llave que avanza con cada
+hora que tuvo incidentes firma su cierre y se borra. Con la pública con la que empezó el registro, cualquiera comprueba
+todo lo certificado sin ningún secreto, también un testigo emparejado meses después (al emparejar comprueba la historia
+de antes). Arx envía esa pública, y un punto de control cada 6 horas (solo resúmenes), al relevo de la red de Arx desde
+el primer minuto (`log.public_anchor`, encendido por defecto; `arx doctor` → `log_anchor`):
+
+```bash
+sudo arx log anchor --public                 # ID:LLAVE: se puede compartir; guárdala también fuera
+sudo arx log verify --public <ID:LLAVE>      # todo lo certificado desde la primera línea
+```
+
+**Los ficheros viejos se compactan antes de borrar nada** (desde 0.1.2). Más allá de los 12 apartados más nuevos, cada
+uno conserva sus incidentes graves (alto, crítico) y lo del propio registro, y quita lo demás; una línea sellada
+`log_compacted` lo dice, con el SHA-256 del original y del resultado, y `arx log verify` comprueba los dos. Solo cuando lo
+compactado pasa de `log_keep_compact_mb` (256) se borra lo más viejo, como antes (0 = borrar ficheros enteros, como
+antes de 0.1.2).
+
 **Qué prueba `arx log verify`.** En el servidor, prueba que las líneas que aún tiene están encadenadas, en orden y
 selladas; con un ancla guardada fuera del servidor prueba además que nadie las reescribió. `arx log verify` dice siempre qué números de línea ya no están en el
 servidor («las líneas 0-1234 de la cadena no están en este servidor») y que solo el testigo que las recibió puede
@@ -3435,6 +3462,7 @@ sudo arx protect unlock [--minutes N]   # abrirla un rato para parar o reiniciar
 sudo arx protect lock            # cerrar la ventana ya
 sudo arx protect adopt           # hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)
 sudo arx protect trust           # responder del gate cuando volvió con otras cuentas (una cuenta con accounts de antes)
+sudo arx protect reseal          # antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva sin aviso crítico
 sudo arx protect off             # apagarla (cuenta)
 ```
 
@@ -3452,10 +3480,18 @@ Un intruso con root para primero al guardián. Con la autoprotección encendida,
   unidades de Arx, y el guardián decide su propio SIGTERM. Los programas los carga y los mantiene `arx-gate`.
 
 Cada intento es una alerta crítica con quién lo intentó (su nombre y su cuenta, tomados por el núcleo en ese momento).
-Quitar el paquete también pide una cuenta: sin un permiso de desinstalación (`sudo arx authorize-upgrade --remove`,
-sección 7.12), `apt remove arx` o `dnf remove arx` se detiene con un mensaje y Arx se queda. El permiso vive en la
-memoria del gate, y borrar el fichero de cuentas no hace que Arx olvide que se gobierna con cuentas. Las actualizaciones pasan: el paquete quita el drop-in, el guardián ve la actualización de
-`arx` y se para, y la versión nueva vuelve a poner el drop-in.
+
+**El TPM.** Donde hay TPM2, el gate sella su estado (contadores de códigos usados, esperas) con una llave que vive en
+el TPM, atada al arranque medido (PCR 7), y un contador que solo sube: una copia de antes restaurada o un estado
+reescrito es un aviso crítico, y entonces todo canal remoto espera lo máximo antes de aceptar un código (el local, no).
+Arx habla con el TPM él mismo, con sesiones cifradas: el secreto no cruza el bus en claro, y lo que sella pide además
+un valor que el núcleo solo deja leer al guardián y al gate (otro programa que hable con el TPM no lo abre). Un TPM
+ocupado o en autoprueba no es una alarma: Arx reintenta y, mientras, lo remoto espera. El núcleo deja el TPM a
+Arx y a sus usuarios legítimos conocidos (systemd al abrir credenciales cifradas, los volúmenes de `/etc/crypttab` con
+`tpm2-device`, tpm2-abrmd, systemd-pcrphase, keylime); de cualquier otro que lo abra, avisa en alto. Con
+`arx config set protect.tpm_strict true` (endurecer: no pide cuenta) el núcleo además se lo niega. `arx doctor` y
+`arx service install` dicen qué otros usuarios del TPM hay en el servidor, y el gate avisa al arrancar de quien ya lo
+tenía abierto.
 
 Medido en un servidor en la nube (Debian 13, como root): `kill -9`, `kill -STOP` y `pkill` contra el guardián y el gate,
 `systemctl stop`, `systemctl kill -s KILL` y `-s TERM`, escribir en `cgroup.kill` y `cgroup.freeze` y abrir
@@ -3767,6 +3803,14 @@ una sesión, latidos a una IP a pelo, túneles DNS codificados o por TXT y `ssh 
 aprendido o aceptado de un contenedor va por el repositorio de su imagen, así que una versión nueva de la imagen no lo
 vuelve a hacer nuevo; la gracia de 15 minutos de una imagen nueva vale solo para una versión nueva de un repositorio
 ya conocido, nunca para uno que no se había visto.
+
+**Primero los testigos, después los servidores.** Desde 0.1.2 la llave del registro sellado avanza sin la cabeza de
+la cadena (ya no necesita un «paso» por cada época que quita la compactación). Un testigo anterior a 0.1.2 no conoce
+esa derivación y daría por falsificada cada línea nueva, así que un servidor solo pasa a ella cuando **todos** sus
+testigos anuncian que la saben (cada testigo 0.1.2 lo dice en cada respuesta); hasta entonces, sigue con la de antes.
+Actualiza primero los testigos y después los servidores: un servidor actualizado antes sigue funcionando con la
+derivación de antes y cambia solo cuando sus testigos estén al día. `arx witness add` avisa si emparejas un testigo
+anterior a un servidor que ya usa la nueva.
 
 ### 14.2 Desinstalar
 

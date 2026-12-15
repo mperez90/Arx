@@ -18,7 +18,11 @@ T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 $GUARD_TIMEOUT"
 # Con cuentas (revisión 0.1.2, S-H3), un tope agotado es «negado»: la lentitud se puede provocar (un DNS lento, la
 # salida retenida) y «no estorba» solo vale para un Arx roto o ausente. Arx decide antes de avisar, así que el tope solo
 # se agota si Arx de verdad no contesta: se arregla Arx (systemctl status arx) y se repite.
-governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json \
+  || grep -qs '"governs": *true' /var/lib/arx/gate-auth.json; }   # L3-5: también la marca del gate (/etc/arx es de root)
+# L3-5: ¿trae este Arx una llave de mantenedor? Entonces una versión mayor tiene que venir firmada por él
+# (revisión A5: también si las fijó Arx en su estado: borrar el fichero del paquete no apaga la comprobación)
+enforced() { grep -qsE '^(sk-|ssh-|ecdsa-)' /usr/lib/arx/keys/maintainers /var/lib/arx/maintainers.pinned; }
 
 # la línea de órdenes del dpkg que nos llama (este script es hijo de un sh que es hijo de dpkg)
 pid=$PPID
@@ -40,17 +44,49 @@ for _ in 1 2 3 4 5; do
 done
 [ -n "$args" ] || exit 0
 
+# 0.1.2 · lim-confianza (L3-1): el .deb que dpkg va a desempaquetar se enlaza en el estado de Arx (pkgdebs) con el
+# nombre con que apt lo guarda. `apt` lo borra al terminar (Keep-Downloaded-Packages 0) y sin él Arx no puede comprobar
+# el manifiesto instalado contra lo que firmó la distribución. Arx no se fía de este enlace: vale solo si su sha256 está
+# en un índice firmado por una llave fijada. Nunca estorba a dpkg: lo que falle aquí se calla.
+SPOOL=/var/lib/arx/pkgdebs
+keep_deb() {
+  [ -d /var/lib/arx ] || return 0
+  fields=$($T dpkg-deb -f "$1" Package Version Architecture 2>/dev/null) || return 0
+  pk=$(printf '%s\n' "$fields" | sed -n 's/^Package: //p'); vr=$(printf '%s\n' "$fields" | sed -n 's/^Version: //p')
+  ar=$(printf '%s\n' "$fields" | sed -n 's/^Architecture: //p')
+  case "$pk$vr$ar" in *[!A-Za-z0-9.+~:_-]*|"") return 0 ;; esac
+  name="$(date +%s)_${pk}_$(printf '%s' "$vr" | sed 's/:/%3a/g')_${ar}.deb"
+  (umask 077; mkdir -p "$SPOOL") 2>/dev/null || return 0
+  # revisión M3/R2: el tope lo pone el espacio libre (1 GiB de margen), no un tamaño fijo: una subida grande no puede
+  # quedarse sin sus .deb; si no hay sitio, se anota (Arx lo dice sin hacerlo pasar por un ataque)
+  avail=$(df -Pk "$SPOOL" 2>/dev/null | awk 'NR==2 {print $4}')
+  if [ "${avail:-0}" -lt 1048576 ]; then
+    printf '%s\n' "$name" >> "$SPOOL/.skipped" 2>/dev/null; return 0
+  fi
+  ln -f -- "$1" "$SPOOL/$name" 2>/dev/null || {
+    sz=$(stat -c %s -- "$1" 2>/dev/null || echo 0)
+    [ "$sz" -le 67108864 ] && cp -- "$1" "$SPOOL/$name" 2>/dev/null
+  }
+  return 0
+}
+
 check() {   # $1: un fichero regular; 3 si es un Arx anterior sin permiso
   [ "$($T dpkg-deb -f "$1" Package 2>/dev/null)" = arx ] || return 0
   v=$($T dpkg-deb -f "$1" Version 2>/dev/null) || return 0
   # O-N1: a una versión mayor que la instalada no se pregunta (con cuentas, un Arx colgado impediría instalar justo la
   # que lo arregla). Si no se sabe la instalada, se pregunta.
   cur=$($T dpkg-query -W -f='${Version}' arx 2>/dev/null) || cur=""
-  if [ -n "$cur" ] && dpkg --compare-versions "$v" gt "$cur" 2>/dev/null; then return 0; fi
+  # 0.1.2 · lim-confianza (L3-5): una versión mayor ya no pasa por serlo cuando este Arx trae una llave de mantenedor:
+  # Arx comprueba en local (sin el gate ni el servicio) que es un paquete que firmó el mantenedor (relsig)
+  higher=0
+  if [ -n "$cur" ] && dpkg --compare-versions "$v" gt "$cur" 2>/dev/null; then
+    enforced || return 0
+    higher=1
+  fi
   rc=0
-  $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" || rc=$?
+  $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" --file "$1" || rc=$?
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-    if governed; then
+    if governed || [ "$higher" = 1 ]; then
       msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)"
       rc=3
     else
@@ -87,6 +123,7 @@ judge() {
   [ -d "$r" ] && return 2
   if [ -f "$r" ] && [ -r "$r" ]; then
     check "$r" || return 3
+    keep_deb "$r"
   fi
   return 0
 }
@@ -117,7 +154,7 @@ printf '%s\n' "$args" | while IFS= read -r f; do
 done
 st=$?
 if [ "$st" = 3 ]; then
-  echo "arx: not installing an older Arx without a permit: sudo arx authorize-upgrade --to <version>" >&2
+  echo "arx: not installing that Arx without a permit (an older one, or one the maintainer did not sign): sudo arx authorize-upgrade --to <version>" >&2
   exit 1
 fi
 exit 0

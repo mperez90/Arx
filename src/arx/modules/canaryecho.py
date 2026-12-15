@@ -359,8 +359,7 @@ def _keys_mode(blob: bytes | None) -> str | None:
     """«tpm2», «plain», «unknown» (un fichero que no es un sobre) o None (no hay)."""
     if blob is None:
         return None
-    head = blob.split(b"\n", 1)[0].split()
-    return head[1].decode("ascii", "replace") if len(head) == 2 and head[0] == tpmseal.HEADER else "unknown"
+    return tpmseal.sealed_kind(blob) or "unknown"   # fusión con L3: el sobre v2 (Arx sella con el TPM él mismo)
 
 
 _ring_cache: dict = {"stamp": None, "ring": None}
@@ -380,6 +379,8 @@ def keyring() -> dict:
         r = _ring_cache["ring"]
         return {"keys": dict(r["keys"]), "current": r["current"], "mode": r["mode"]}
     ring = _read_keyring()
+    if ring.pop("unavailable", False):   # fusión con L3 (A1): no se recuerda; la vuelta siguiente lo vuelve a abrir
+        return {"keys": {}, "current": None, "mode": ring["mode"]}
     _ring_cache["stamp"], _ring_cache["ring"] = (stamp, ring) if stamp is not None else (None, None)
     return {"keys": dict(ring["keys"]), "current": ring["current"], "mode": ring["mode"]}
 
@@ -393,6 +394,8 @@ def _read_keyring() -> dict:
     mode = _keys_mode(blob)
     try:
         d = json.loads(tpmseal.unseal("arx-canary-keys", blob)) if blob is not None else {}
+    except tpmseal.SealUnavailable:   # fusión con L3 (A1): el TPM no contesta AHORA: ni se recuerda ni se toma por roto
+        return {"keys": {}, "current": None, "mode": mode, "unavailable": True}
     except ValueError:
         return {"keys": {}, "current": None, "mode": mode}
     if not isinstance(d, dict):
@@ -408,8 +411,11 @@ def _write_keyring(ring: dict) -> str:
 
     Verificación de la pista, T1: nunca baja de nivel. Si el que hay va sellado con el TPM y el sellado nuevo sale en
     claro (un fallo pasajero del TPM o de su gestor), no se escribe: se queda el viejo y se lanza OSError."""
-    blob = tpmseal.seal("arx-canary-keys", json.dumps({"v": 1, "keys": ring["keys"], "current": ring["current"]},
-                                                      sort_keys=True).encode())
+    try:
+        blob = tpmseal.seal("arx-canary-keys", json.dumps({"v": 1, "keys": ring["keys"], "current": ring["current"]},
+                                                          sort_keys=True).encode())
+    except ValueError as e:   # fusión con L3 (A1): con TPM, un fallo al sellar ya no sale en claro: se reintenta después
+        raise OSError(f"the TPM did not seal the canary key: {e}"[:200]) from None
     try:
         with open(_keys_path(), "rb") as f:
             old_mode = _keys_mode(f.read(64))

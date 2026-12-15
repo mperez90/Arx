@@ -110,7 +110,7 @@ class Guardian(Permits):
 
     @staticmethod
     def _targets(targets):
-        def f(strict=False):
+        def f(*a, strict=False, **k):   # 0.1.2 · lim-confianza (L3-5): el guardián también pide las rutas
             if isinstance(targets, Exception):
                 raise targets
             return targets

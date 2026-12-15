@@ -1590,6 +1590,12 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: sensors.audit_rules_check(
         lambda: [c["path"] for c in canaries._load().get("canaries", [])]), [])
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
+    from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
+    findings += _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), [])
+    from arx.modules import trusttime   # L3-4: un reloj por detrás de una hora firmada ya vista
+    findings += _quietly(trusttime.findings, [])
+    from arx import relsig   # revisión A5: las llaves del mantenedor, fijadas; cambiadas sin rotación firmada
+    findings += _quietly(relsig.findings, [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
     findings += _quietly(lambda: flood.sweep(bool(protect), cfg), [])   # B1: inundaciones (inequívoco: sin --enforce)
     _quietly(lambda: _gate_admins(None), None)   # B2: quién administra (el modo del gate, del disco: cambia en marcha)
@@ -3074,6 +3080,13 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _spawn(vaccines.update_safely, "arx-vaccines")          # la capa rápida no espera a la red
             if not once and _quietly(lambda: peers.due(cfg_now), False):   # rc11: red por pares
                 _spawn(peers.participate_safely, "arx-peers", cfg)
+            if not once and response._is_linux_root():   # 0.1.2 · lim-confianza (L3-1): manifiestos contra lo firmado
+                from arx.modules import pkgseal
+                if _quietly(pkgseal.due, False):
+                    _spawn(pkgseal.update_safely, "arx-pkgseal")
+                from arx.modules import extanchor   # L3-2: la pública del sello del registro, fuera desde el minuto 1
+                if _quietly(lambda: extanchor.due(cfg_now), False):
+                    _spawn(extanchor.publish_safely, "arx-extanchor")
             if not once and _quietly(lambda: _canary_echo_due(cfg_now), False):   # 0.1.2 · canarios: el eco externo
                 from arx.modules import canaryecho
                 _spawn(canaryecho.sync_safely, "arx-canary-echo", cfg_now)

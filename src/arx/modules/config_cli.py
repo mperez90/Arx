@@ -151,6 +151,22 @@ def _schema() -> dict[str, dict]:
                              "doc": tr("at most this many incident queries to the model a day")},
         "log_keep_files": {"type": "int", "min": 1, "max": 240, "default": _d("logchain", "ROTATE_KEEP", 12),
                            "doc": tr("set-aside incident log files kept (the log rotates itself, sealed)")},
+        "log_keep_compact_mb": {"type": "int", "min": 0, "max": 65536,   # 0.1.2 · lim-confianza (L3-7)
+                                "default": _d("logchain", "COMPACT_KEEP_BYTES", 256 << 20) // (1 << 20),
+                                "doc": tr("MiB of compacted incident log files kept (the serious incidents of old "
+                                          "files); 0 removes old files whole, as before 0.1.2")},
+        "protect.tpm_strict": {"type": "bool", "default": False, "harden": [True],   # tercera revisión de L3 (T1)
+                               "doc": tr("the kernel denies the TPM to whatever is neither Arx nor a known TPM user "
+                                         "(systemd, crypttab, tpm2-abrmd…); off, it is only warned (arx doctor lists "
+                                         "the other TPM users here)")},
+        "pkgseal.snapshot": {"type": "bool", "default": False,   # revisión de L3 (R9): opción explícita (privacidad)
+                             "doc": tr("check package versions that no signed index keeps any more against the "
+                                       "distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com); "
+                                       "those services learn which versions this server runs")},
+        "log.public_anchor": {"type": "bool", "default": True, "harden": [True],   # 0.1.2 · lim-confianza (L3-2)
+                              "doc": tr("anchor the public key of the incident log's seal off this server, at the Arx "
+                                        "network relay (only hashes leave; whoever takes this server later cannot "
+                                        "rewrite what was certified)")},
         "llm_min_interval_s": {"type": "int", "min": 0, "max": 3600, "default": _d("guard", "LLM_MIN_INTERVAL_S", 300),
                                "doc": tr("what is new within this many seconds goes to the model in one query")},
         "llm_lock_min_confidence": {"type": "int", "min": 0, "max": 100,

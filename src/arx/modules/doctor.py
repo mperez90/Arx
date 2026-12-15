@@ -880,6 +880,98 @@ def check_repo_keys(c: dict) -> dict:
     return _check("repo_keys", OK if status == "ok" else WARN, detail, fix)
 
 
+def check_packages(c: dict) -> dict:
+    """0.1.2 · lim-confianza (L3-1, L3-4): los manifiestos de paquete contra lo que firmó la distribución, y las llaves y
+    fuentes de apt/dnf que Arx no reconoce."""
+    from arx.modules import pkgseal
+    st = pkgseal.load()
+    pkgs = st.get("pkgs") or {}
+    if not st.get("sealed"):
+        return _check("packages", OK, tr("package manifests not sealed yet (the guard does it in the background)"))
+    levels: dict[str, int] = {}
+    for r in pkgs.values():
+        levels[r.get("lvl") or "?"] = levels.get(r.get("lvl") or "?", 0) + 1
+    bad = pkgseal.findings()
+    detail = tr("{s} package(s) verified against the distribution's signature · {t} sealed, still to verify · "
+                "{l} not from a signed repository · {k} pinned repository key(s)", s=levels.get("signed", 0),
+                t=levels.get("tofu", 0) + levels.get("pending", 0), l=levels.get("local", 0),
+                k=len(st.get("anchors") or {}))
+    if levels.get("tofu") and not pkgseal.snapshot_enabled():
+        detail += " · " + tr("versions no signed index keeps any more stay sealed on first use; to check them against "
+                             "the distribution's archives (it tells those services which versions you run):  sudo arx "
+                             "config set pkgseal.snapshot true")
+    if levels.get("launchpad"):
+        # revisión de L3: otro nivel, dicho aparte: no lo firmó la distribución con OpenPGP, lo publica Launchpad por TLS
+        detail += " · " + tr("{n} verified only against Launchpad over TLS (Ubuntu versions from before Arx that no "
+                             "signed index keeps)", n=levels["launchpad"])
+    if bad:
+        return _check("packages", FAIL if any(b["sev"] == "crit" for b in bad) else WARN,
+                      detail + " · " + "; ".join(b["detail"] for b in bad[:3]),
+                      tr("look at it:  sudo arx status  (if it is yours:  sudo arx accept)"))
+    return _check("packages", OK, detail)
+
+
+def check_tpm(c: dict) -> dict:
+    """Revisión de L3 (R6): el estado del gate, sellado al TPM; y si el arranque lo ata (Secure Boot). Tercera revisión
+    (T1): lo pregunta al gate (arx doctor abriendo el TPM sería, para el LSM, alguien de fuera) y dice qué otros
+    usuarios del TPM hay aquí y si el LSM los deja pasar."""
+    from arx import tpmseal
+    from arx.modules import selfprotect, tpmusers
+    gate = (selfprotect.ask_gate({"op": "status"}) or {}).get("tpm")
+    st = gate if isinstance(gate, dict) and "tpm2" in gate else tpmseal.status()
+    if not st["tpm2"]:   # es el hardware, no una configuración: se dice sin pedir nada
+        return _check("tpm", OK, tr("no TPM2 here: the gate state is not sealed to this machine (a restored copy of "
+                                     "it is not detected); with or without it, no code from before the gate started "
+                                     "is accepted"))
+    try:
+        users = tpmusers.detect()
+    except Exception:  # noqa: BLE001
+        users = []
+    extra = ""
+    if users:
+        names = ", ".join(sorted({u["detail"] for u in users}))[:300]
+        extra = " · " + tr("other TPM users here: {names}", names=names)
+        left = sorted({u["detail"] for u in users if not u.get("excepted")})
+        if left:
+            extra += " · " + (tr("protect.tpm_strict DENIES them: {names}", names=", ".join(left)[:200])
+                              if st.get("strict") else
+                              tr("Arx warns when they open it (with protect.tpm_strict it would deny them): {names}",
+                                 names=", ".join(left)[:200]))
+    if st.get("srk"):   # cuarta revisión de L3 (M2): la llave primaria, confiada al primer uso; su huella, a la vista
+        extra += " · " + tr("TPM storage key {fpr} (trusted on first use)", fpr=st["srk"])
+    if not st["nv"]:
+        return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): a restored copy of the gate "
+                                     "state is not detected", why=st.get("nv_why") or "?") + extra)
+    if st.get("secure_boot") is not True:
+        return _check("tpm", WARN, tr("gate state sealed to the TPM, but with no boot binding: Secure Boot is off, so "
+                                     "PCR 7 does not tell a trusted boot from another") + extra,
+                      tr("turn Secure Boot on in the firmware (before:  sudo arx protect reseal)"))
+    return _check("tpm", OK, tr("gate state sealed to the TPM and to the measured boot (Secure Boot, PCR 7), with a "
+                                "monotonic counter") + extra)
+
+
+def check_log_anchor(c: dict) -> dict:
+    """0.1.2 · lim-confianza (L3-2): la pública del sello del registro está fuera del servidor desde el principio."""
+    from arx.modules import extanchor
+    st = extanchor.status()
+    if not st.get("public"):
+        return _check("log_anchor", OK, tr("the incident log's public seal starts with the next incident"))
+    if st.get("conflict"):
+        return _check("log_anchor", FAIL, tr("the Arx network relay already has another public key for this log's "
+                                            "chain: someone registered it first"),
+                      tr("compare  arx log anchor --public  with what you noted; ask for help if they differ"))
+    if st.get("anchored"):
+        return _check("log_anchor", OK, tr("the public key of the incident log is anchored off this server"))
+    if not st.get("enabled"):
+        return _check("log_anchor", WARN, tr("the public anchor is off: only a witness or what you note protects the "
+                                            "log written before it"),
+                      tr("sudo arx config set log.public_anchor true  (or note  arx log anchor --public  off the "
+                         "server)"))
+    return _check("log_anchor", WARN, tr("the public key of the incident log is not anchored off this server yet "
+                                        "({e})", e=st.get("last_error") or tr("no answer yet")),
+                  tr("note it yourself meanwhile:  arx log anchor --public"))
+
+
 def check_blocks(c: dict) -> dict:
     """0.1.2 (contención-identidad, revisión O9): con ufw (sin nftables), un bloqueo «sin plazo» (el origen de una
     intrusión que espera tu decisión) es una regla de ufw sin caducidad: si Arx deja de funcionar, se queda para
@@ -914,7 +1006,8 @@ CHECKS = (("version", check_version), ("service", check_service), ("exec_watch",
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
-          ("blocks", check_blocks), ("fuse", check_fuse))
+          ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
+          ("tpm", check_tpm))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

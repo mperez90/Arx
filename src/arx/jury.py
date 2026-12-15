@@ -61,6 +61,10 @@ BEACON_MIN_OWN = 2
 # 5 prefijos de cualquier ASN: un solo proveedor los da)
 BEACON_MIN_REPORTERS = 3
 BEACON_EVIDENCE_FIELDS = {"period", "beats", "coherence", "madm"}
+# 0.1.2 · lim-confianza (L3-3): la evidencia lleva además su serie (minutes, t0) y, si estaba comprometida de antemano en
+# un latido del jurado, su apertura (obs). Las estadísticas se recalculan de la serie (beaconstats): no se creen.
+BEACON_EVIDENCE_EXTRA = {"minutes", "t0", "obs"}
+OBS_FIELDS = {"at", "salt", "i", "n", "proof"}
 BEACON_PERIOD_TOL = 0.25       # periodos compatibles: a ±25 % del de quien abre el caso
 BEACON_WINDOW_S = 72 * 3600    # los informes de un mismo latido, en tres días
 BEACON_ITEM_TTL_S = 72 * 3600  # lo aprobado se corta tres días (un C2 que cambia de IP no merece una semana)
@@ -305,8 +309,21 @@ def report_problem(obj, net: str) -> str | None:
 def beacon_evidence_ok(ev, period: int | None = None) -> bool:
     """Ronda 3 (S2): el `beacon_here` de un jurado lleva las estadísticas de SU serie, y tienen que tener sentido: un
     periodo de 1 min a 1 día, al menos 12 latidos, y o bien coherencia ≥ 0,9 o bien dispersión (MAD/mediana) ≤ 0,3; si
-    se conoce el periodo del caso, compatible con él. Un jurado que solo dice «yo también» no aporta nada."""
-    if not isinstance(ev, dict) or set(ev) != BEACON_EVIDENCE_FIELDS:
+    se conoce el periodo del caso, compatible con él. Un jurado que solo dice «yo también» no aporta nada.
+    0.1.2 · lim-confianza (L3-3): y salen de la serie que trae (minutes): se recalculan aquí, igual en la autoridad y en
+    cada receptor. Cuatro números inventados ya no bastan."""
+    if not isinstance(ev, dict) or not BEACON_EVIDENCE_FIELDS <= set(ev) <= BEACON_EVIDENCE_FIELDS | BEACON_EVIDENCE_EXTRA:
+        return False
+    from arx import beaconstats
+    if not beaconstats.stats_match(ev) or ev.get("beats") != len(ev.get("minutes") or []) \
+            or not _int(ev.get("t0"), 0, 2**40):
+        return False
+    obs = ev.get("obs")
+    if obs is not None and (not isinstance(obs, dict) or set(obs) != OBS_FIELDS or not _hex64(obs.get("salt"))
+                            or not _int(obs.get("at"), 1_600_000_000, 4_000_000_000)
+                            or not _int(obs.get("n"), 1, 4096) or not _int(obs.get("i"), 0, 4095)
+                            or not isinstance(obs.get("proof"), list) or len(obs["proof"]) > 16
+                            or not all(_hex64(x) for x in obs["proof"])):
         return False
     if not _int(ev.get("period"), 60, 86400) or not _int(ev.get("beats"), 12, 1_000_000):
         return False
@@ -394,8 +411,18 @@ def vote_problem(body, net: str, cid: str, round_: int, root: str, target: dict,
     return None
 
 
+def obs_opens(ev: dict, ip: str, port: int, root: str) -> bool:
+    """L3-3: ¿la serie de la evidencia es una hoja del compromiso `root` (el que el jurado publicó en su latido)?"""
+    from arx import beaconstats
+    obs = ev.get("obs") if isinstance(ev, dict) else None
+    if not isinstance(obs, dict) or not isinstance(ev.get("minutes"), list):
+        return False
+    leaf = beaconstats.obs_leaf(str(obs.get("salt")), ip, int(port), int(ev.get("t0") or 0), ev["minutes"])
+    return beaconstats.merkle_verify(leaf, int(obs.get("i", -1)), int(obs.get("n", 0)), obs.get("proof"), root)
+
+
 def tally(panel: list[str], votes: dict[str, dict], n: int, net: str = "prod", kind: str | None = None,
-          period: int | None = None) -> dict:
+          period: int | None = None, obs_ok: set | None = None) -> dict:
     """El recuento de un caso. `panel`: las llaves del jurado (sin recusados); `votes`: llave → cuerpo de voto ya
     abierto y comprobado (vote_problem). Quien no votó no confirma. Un caso «beacon» además necesita BEACON_MIN_OWN
     confirmaciones con evidencia del propio host del jurado (S2); un `beacon_here` cuenta solo con sus estadísticas, y
@@ -405,10 +432,15 @@ def tally(panel: list[str], votes: dict[str, dict], n: int, net: str = "prod", k
     approved = confirms >= need(n, net) and not vetoes
     out = {"confirms": confirms, "vetoes": vetoes, "voted": sum(1 for k in panel if k in votes), "need": need(n, net)}
     if kind == "beacon":
-        def has_own(v: dict) -> bool:
+        # L3-3: con `obs_ok` (los jurados cuya serie la autoridad encontró comprometida ANTES del caso, firmado por ella
+        # en el ítem), un beacon_here solo cuenta si su jurado está ahí
+        def has_own(k: str, v: dict) -> bool:
             sig = set(v.get("signals") or ())
-            return bool(sig & CONFIRMING) or ("beacon_here" in sig and beacon_evidence_ok(v.get("evidence"), period))
-        own = sum(1 for k in panel if (votes.get(k) or {}).get("verdict") == "confirm" and has_own(votes.get(k) or {}))
+            here = "beacon_here" in sig and beacon_evidence_ok(v.get("evidence"), period) \
+                and (obs_ok is None or k in obs_ok)
+            return bool(sig & CONFIRMING) or here
+        own = sum(1 for k in panel if (votes.get(k) or {}).get("verdict") == "confirm"
+                  and has_own(k, votes.get(k) or {}))
         out["own"] = own
         approved = approved and own >= (1 if net == "lab" else BEACON_MIN_OWN)
     out["approved"] = approved
@@ -475,7 +507,10 @@ def verify_item(item, net: str, issued: int, unseal, bodies: dict | None = None)
         if why:
             return None, f"vote: {why}"
         votes[juror] = body
-    res = tally(panel, votes, n, net, item.get("kind"))
+    obs_ok = d.get("obs_ok")   # L3-3: lo que comprobó la autoridad (va firmado con el ítem)
+    if obs_ok is not None and (not isinstance(obs_ok, list) or not all(_hex64(k) for k in obs_ok)):
+        return None, "draw"
+    res = tally(panel, votes, n, net, item.get("kind"), obs_ok=set(obs_ok) if obs_ok is not None else None)
     if res["vetoes"]:
         return None, "vetoed"
     if not res["approved"]:

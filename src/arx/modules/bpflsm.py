@@ -51,6 +51,7 @@ BPF_ANY = 0
 BPF_PSEUDO_MAP_FD = 1
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
+HELPER_CURRENT_TASK_BTF = 158
 UNIT_LEVELS = (2, 3)      # system.slice/x.service (nivel 2) o system.slice/y.slice/x.service (nivel 3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
@@ -652,12 +653,14 @@ PTRACE_MODE_ATTACH = 0x02
 PTRACE_MARK = 255          # en `tries`, «señal» 255 = un ptrace
 CG_MARK = 254              # 254 = escribir en cgroup.kill/freeze/procs de Arx
 SECRET_MARK = 253          # 253 = abrir el fichero de los secretos TOTP del gate (revisión de L3)
+ARXFILE_MARK = 251         # 251 = abrir un fichero que solo lee Arx (el valor de autorización del TPM; L3, M1)
 MAX_SECRETS = 8
 ROLE_GUARD, ROLE_GATE = 1, 2
 # Verificación N4: lo que lanzan el guardián y el gate se protege igual (nadie de fuera lo mata ni lo traza), pero
 # como actor solo puede con otros hijos: un nft cambiado o un ld.so.preload no traza al gate ni le manda señales.
 ROLE_CHILD = 4
 MAX_SELF = 512
+MAX_TPM_EXES = 64
 TRIES_VALUE = 48           # veces, señal, destino, uid/gid, comm[16]
 
 
@@ -667,11 +670,24 @@ def self_offsets(btf: BTF) -> dict | None:
            "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
            "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"),
            "s_magic": btf.member("super_block", "s_magic"), "s_dev": btf.member("super_block", "s_dev")}
-    return out if all(v is not None for v in out.values()) else None
+    if not all(v is not None for v in out.values()):
+        return None
+    out["mkdir"] = btf.find(BTF.KIND_FUNC, MKDIR_HOOK)   # L3-6: opcional (un núcleo sin él sigue con el repaso de 2 s)
+    # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
+    out["i_rdev"] = btf.member("inode", "i_rdev")
+    out["real_parent"] = btf.member("task_struct", "real_parent")
+    # tercera revisión (T1): el ejecutable de quien abre (task->mm->exe_file->f_inode, con i_sb->s_dev), para dejar
+    # pasar lo que PID 1 lanza para usar el TPM (systemd-executor, systemd-cryptsetup, tpm2-abrmd…)
+    out["mm"] = btf.member("task_struct", "mm")
+    out["exe_file"] = btf.member("mm_struct", "exe_file")
+    return out
 
 
-def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, sigterm_ok: bool = True) -> list:
-    """Lo común tras saber que el destino (r8) es de Arx, con r7 = señal (o PTRACE_MARK) y el rol en [r10-8]."""
+def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, sigterm_ok: bool = True,
+               strict_slot: int | None = None) -> list:
+    """Lo común tras saber que el destino (r8) es de Arx, con r7 = señal (o PTRACE_MARK) y el rol en [r10-8].
+    `strict_slot`: con él, lo de fuera se anota igual pero solo se niega si en [r10+strict_slot] hay un 1 (T1: el
+    TPM, por omisión, se avisa)."""
     out = [
         call(HELPER_PID_TGID),
         rsh_imm(0, 32),
@@ -742,6 +758,10 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
         mov_imm(4, BPF_ANY),
         call(HELPER_MAP_UPDATE),
         "deny",
+    ]
+    if strict_slot is not None:
+        out += [ldx_w(1, 10, strict_slot), ("jeq_imm", 1, 0, "allow")]
+    out += [
         mov_imm(0, -EPERM),
         exit_(),
         "allow",
@@ -814,8 +834,8 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map")
-PIN_MARK = 252             # 252 = quitar, mover o desmontar lo fijado de los secretos
-MAPW_MARK = 251            # 251 = pedir un descriptor para escribir en sus mapas
+PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
+MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
 NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 BPF_FS_MAGIC = 0xCAFE4A11
@@ -921,6 +941,200 @@ def sec_open_program(off: dict, m: dict) -> bytes:
         mov_imm(7, SECRET_MARK),
         *_sec_tail(m["tries"]),
     ])
+
+
+def arxfile_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) -> bytes:
+    """file_open (cuarta revisión de L3, M1): los ficheros que solo lee Arx (el valor de autorización de lo que Arx
+    sella en el TPM): el guardián y el gate (su rol en `protect`, no el de un hijo suyo). Root, pid 1 y cualquier
+    otro, no. Lo negado se anota en `tries` (ARXFILE_MARK). La misma forma que secret_program (de la pista cuentas),
+    con el gate Y el guardián."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_dw(2, 1, off["f_inode"]),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_w(9, 3, off["s_dev"]),             # r9 = dispositivo (sb->s_dev)
+        ld_map_fd(1, secrets_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        ("jne_reg", 3, 9, "allow"),            # el mismo número de inodo en otro sistema de ficheros: no es él
+        call(HELPER_PID_TGID),
+        rsh_imm(0, 32),
+        stx_w(10, 0, -12),
+        ld_map_fd(1, protect_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "record"),
+        ldx_w(5, 0, 0),
+        ("jne_imm", 5, ROLE_CHILD, "allow"),   # el guardián o el gate
+        "record",
+        mov_imm(7, ARXFILE_MARK),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "new"),
+        mov_reg(6, 0),
+        mov_imm(1, 1),
+        atomic_add_dw(6, 1, 0),
+        stx_dw(6, 7, 8),
+        stx_dw(6, 8, 16),
+        call(HELPER_UID_GID),
+        stx_dw(6, 0, 24),
+        mov_reg(1, 6), add_imm(1, 32),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ("ja", "deny"),
+        "new",
+        st_dw(10, -88, 1),
+        stx_dw(10, 7, -80),
+        stx_dw(10, 8, -72),
+        call(HELPER_UID_GID),
+        stx_dw(10, 0, -64),
+        mov_reg(1, 10), add_imm(1, -56),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        mov_reg(3, 10), add_imm(3, -88),
+        mov_imm(4, BPF_ANY),
+        call(HELPER_MAP_UPDATE),
+        "deny",
+        mov_imm(0, -EPERM),
+        exit_(),
+        "allow",
+        mov_imm(0, 0),
+        exit_(),
+    ])
+
+
+# 0.1.2 · lim-confianza (L3-6): `inode_mkdir` bajo los cgroups de Arx. Root creaba `arx.service/x` y metía ahí lo que
+# quisiera; el gate lo mataba en su repaso de 2 s (S-N3), pero esos dos segundos el proceso estaba en el árbol de Arx.
+# Ahora el núcleo niega crear un subcgroup dentro de las unidades de Arx a quien no es Arx (con las reglas de pid 1:
+# systemd no crea subcgroups en una unidad sin Delegate=, y si lo hiciera, pid 1 pasa). El directorio de cada unidad va
+# en el mismo mapa que sus ficheros de control (un directorio nunca se abre para escribir: cgfile_program no lo toca).
+MKDIR_HOOK = "bpf_lsm_inode_mkdir"
+
+
+def mkdir_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int) -> bytes:
+    """inode_mkdir(dir, dentry, mode): crear un directorio dentro de un cgroup de Arx (el inodo del padre, en `files`).
+    r8 = inodo del padre (lo que se anota como «destino»), r7 = CG_MARK."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 0),                       # dir (el inodo del padre)
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_dw(3, 3, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ld_map_fd(1, files_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),                      # el rol de la unidad dueña del directorio
+        mov_imm(7, CG_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False),
+    ])
+
+
+# Revisión de L3 (R6): el TPM (/dev/tpmrm0, /dev/tpm0) solo para Arx. Quien sea root podía pedirle al TPM lo mismo que
+# el gate (abrir la llave sellada del estado del gate, subir el contador hasta dejar inservible el estado guardado).
+# file_open de un dispositivo de caracteres cuyo número (i_rdev, en el formato del núcleo) está en `devs`.
+# Tercera revisión (T1): negarlo a todos rompía usos legítimos con el gate en marcha (LoadCredentialEncrypted al
+# arrancar un servicio, crypttab con tpm2-device, tpm2-abrmd, systemd-pcrphase, la atestación). Ahora pasan sin aviso:
+#   · Arx, sus hijos (con rol) y lo que lanza Arx aunque el gate aún no lo haya anotado (su padre es Arx);
+#   · PID 1 (init.scope) y lo que PID 1 lanza con uno de los ejecutables de tpmusers.EXES (su inodo y el dispositivo
+#     de su superbloque, en `exes`): systemd-executor abre las credenciales cifradas, systemd-cryptsetup los volúmenes…
+# Lo demás se ANOTA (DEV_MARK) y solo se niega si el valor del dispositivo en `devs` lleva el bit de «estricto»
+# (protect.tpm_strict, que pone el administrador). Opcional: si el núcleo no lo admite, el TPM queda como estaba.
+DEV_MARK = 252             # 253 es SECRET_MARK (pista cuentas)
+DEV_STRICT = 1 << 8
+
+
+def _exe_in(off: dict, task_reg: int, exes_fd: int, fail: str) -> list:
+    """¿El ejecutable de la tarea de `task_reg` (mm->exe_file->f_inode: inodo y i_sb->s_dev) está en `exes`? Si no (o
+    no tiene), salta a `fail`. Usa r1-r5 y la pila en [-104, -89)."""
+    return [
+        ldx_dw(1, task_reg, off["mm"]),
+        ("jeq_imm", 1, 0, fail),
+        ldx_dw(1, 1, off["exe_file"]),
+        ("jeq_imm", 1, 0, fail),
+        ldx_dw(1, 1, off["f_inode"]),
+        ("jeq_imm", 1, 0, fail),
+        ldx_dw(2, 1, off["i_ino"]),
+        stx_dw(10, 2, -104),
+        ldx_dw(3, 1, off["i_sb"]),
+        ("jeq_imm", 3, 0, fail),
+        ldx_w(4, 3, off["s_dev"]),
+        stx_w(10, 4, -96),
+        st_w(10, -92, 0),
+        ld_map_fd(1, exes_fd),
+        mov_reg(2, 10), add_imm(2, -104),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, fail),
+    ]
+
+
+def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, devs_fd: int,
+                    exes_fd: int | None = None) -> bytes:
+    """T1: pasan PID 1, lo de Arx y lo que PID 1 lanza con un ejecutable de la lista; también el hijo que ese lanza sin
+    cambiar de ejecutable (systemd-executor abre LoadCredentialEncrypted en un hijo suyo, «(sd-mkdcreds)»)."""
+    exe_check = exes_fd is not None and all(off.get(k) is not None for k in ("mm", "exe_file", "s_dev"))
+    parts = [
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_dw(2, 1, off["f_inode"]),
+        ldx_w(3, 2, off["i_rdev"]),
+        ("jeq_imm", 3, 0, "allow"),
+        stx_w(10, 3, -36),
+        ld_map_fd(1, devs_fd),
+        mov_reg(2, 10), add_imm(2, -36),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        mov_reg(4, 3),
+        rsh_imm(4, 8),
+        stx_w(10, 4, -40),                     # ¿estricto?
+        and_imm(3, 0xFF),
+        stx_w(10, 3, -8),                      # el rol del dispositivo (ROLE_CHILD: los hijos de Arx también)
+        call(HELPER_CURRENT_TASK_BTF),
+        mov_reg(7, 0),                         # r7 = la tarea
+        ldx_w(1, 7, off["tgid"]),
+        ("jeq_imm", 1, 1, "allow"),            # PID 1
+        ldx_dw(6, 7, off["real_parent"]),      # r6 = su padre (el contexto ya no hace falta)
+        ("jeq_imm", 6, 0, "own"),
+        ldx_w(2, 6, off["tgid"]),
+        stx_w(10, 2, -44),
+        ld_map_fd(1, protect_fd),
+        mov_reg(2, 10), add_imm(2, -44),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "exe" if exe_check else "own"),
+        ldx_w(5, 0, 0),
+        ("jne_imm", 5, ROLE_CHILD, "allow"),   # lo lanzó el guardián o el gate
+    ]
+    if exe_check:
+        parts += [
+            "exe",
+            *_exe_in(off, 7, exes_fd, "own"),  # su ejecutable es de la lista…
+            ldx_w(2, 10, -44),
+            ("jeq_imm", 2, 1, "allow"),        # …y lo lanzó PID 1
+            *_exe_in(off, 6, exes_fd, "own"),  # …o lo lanzó uno de la lista
+            ldx_dw(1, 6, off["real_parent"]),
+            ("jeq_imm", 1, 0, "own"),
+            ldx_w(2, 1, off["tgid"]),
+            ("jeq_imm", 2, 1, "allow"),        # que lanzó PID 1
+        ]
+    parts += [
+        "own",
+        ldx_w(8, 10, -36),                     # «destino»: el número del dispositivo
+        mov_imm(7, DEV_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, strict_slot=-40),
+    ]
+    return assemble(parts)
 
 
 def sec_pin_program(off: dict, m: dict) -> bytes:
@@ -1042,6 +1256,8 @@ class SelfGuard:
             self.fds.append(self.tries_fd)
             self.files_fd = map_create(8, 4, MAX_SELF, b"arx_self_cgf")
             self.fds.append(self.files_fd)
+            self.arxfiles_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_own")   # L3, M1
+            self.fds.append(self.arxfiles_fd)
             for prog, hook, name in ((kill_program, "kill", b"arx_self_kill"),
                                      (ptrace_program, "ptrace", b"arx_self_trace"),
                                      (cgfile_program, "open", b"arx_self_cgf")):
@@ -1050,11 +1266,46 @@ class SelfGuard:
                 fd, _log = prog_load(prog(*args), self.off[hook], name)
                 self.fds.append(fd)
                 self.fds.append(attach(fd))
+            # cuarta revisión de L3 (M1): el valor de autorización de lo que Arx sella en el TPM, solo de Arx
+            fd, _log = prog_load(arxfile_program(self.off, self.protect_fd, self.tries_fd, self.arxfiles_fd),
+                                 self.off["open"], b"arx_self_own")
+            self.fds.append(fd)
+            self.fds.append(attach(fd))
+            self.devs_fd = None
+            self.exes_fd = None
+            self.tpm_guarded = False
+            if self.off.get("i_rdev") is not None and self.off.get("real_parent") is not None:
+                try:   # R6: opcional
+                    self.devs_fd = map_create(4, 4, 8, b"arx_self_devs")
+                    self.fds.append(self.devs_fd)
+                    self.exes_fd = map_create(16, 4, MAX_TPM_EXES, b"arx_self_tpmx")   # T1
+                    self.fds.append(self.exes_fd)
+                    fd, _log = prog_load(devfile_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                         self.devs_fd, self.exes_fd), self.off["open"],
+                                         b"arx_self_tpm")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.tpm_guarded = True
+                except BpfError:
+                    self.tpm_guarded = False
+            self.mkdir_guarded = False
+            if self.off.get("mkdir") is not None:
+                try:   # L3-6: si este núcleo no lo admite, sigue lo demás (y el repaso de 2 s del gate)
+                    fd, _log = prog_load(mkdir_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                       self.files_fd), self.off["mkdir"], b"arx_self_mkdir")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.mkdir_guarded = True
+                except BpfError:
+                    self.mkdir_guarded = False
         except BaseException:
             self.close()
             raise
         self.procs: dict[int, int] = {}
         self.cgfiles: dict[int, int] = {}
+        self.arxfiles: dict[tuple[int, int], bool] = {}
+        self.tpm_exes: dict[tuple[int, int], str] = {}
+        self.tpm_strict = False
         self.seen: dict[int, int] = {}
         self.unlock_until_ns = 0
         self.pid1_ok = False
@@ -1080,6 +1331,48 @@ class SelfGuard:
             if self.cgfiles.get(i) != role:
                 map_update(self.files_fd, struct.pack("<Q", i), struct.pack("<I", role))
             self.cgfiles[i] = role
+
+    def protect_arx_files(self, files) -> None:
+        """M1: exactamente esos ficheros que solo lee Arx [(dispositivo del núcleo, inodo)]."""
+        want = {(int(d), int(i)) for d, i in list(files)[:MAX_SECRETS] if i}
+        for key in [k for k in self.arxfiles if k not in want]:
+            map_delete(self.arxfiles_fd, struct.pack("<Q", key[1]))
+            self.arxfiles.pop(key, None)
+        for key in want - set(self.arxfiles):
+            map_update(self.arxfiles_fd, struct.pack("<Q", key[1]), struct.pack("<I", key[0] & 0xFFFFFFFF))
+            self.arxfiles[key] = True
+
+    def protect_devices(self, paths=("/dev/tpmrm0", "/dev/tpm0"), strict: bool = False) -> list[str]:
+        """R6: esos dispositivos solo para Arx. El número va en el formato del núcleo (MKDEV: mayor << 20 | menor), no
+        en el de stat. T1: sin `strict`, lo de fuera se anota y se avisa, no se niega. Devuelve los protegidos."""
+        out = []
+        if not self.tpm_guarded or self.devs_fd is None:
+            return out
+        import os as _os
+        self.tpm_strict = bool(strict)
+        for p in paths:
+            try:
+                st = _os.stat(p)
+            except OSError:
+                continue
+            kdev = (_os.major(st.st_rdev) << 20) | _os.minor(st.st_rdev)
+            map_update(self.devs_fd, struct.pack("<I", kdev),
+                       struct.pack("<I", ROLE_CHILD | (DEV_STRICT if strict else 0)))
+            out.append(p)
+        return out
+
+    def allow_tpm_exes(self, exes: dict[tuple[int, int], str]) -> None:
+        """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo) → nombre) pasan si los lanzó PID 1."""
+        if self.exes_fd is None:
+            return
+        want = dict(list(exes.items())[:MAX_TPM_EXES])
+        for k in [k for k in self.tpm_exes if k not in want]:
+            map_delete(self.exes_fd, struct.pack("<QII", k[0], k[1], 0))
+            self.tpm_exes.pop(k, None)
+        for k, name in want.items():
+            if k not in self.tpm_exes:
+                map_update(self.exes_fd, struct.pack("<QII", k[0], k[1], 0), struct.pack("<I", 1))
+            self.tpm_exes[k] = name
 
     def _state(self) -> None:
         map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<QQ", self.unlock_until_ns, int(self.pid1_ok)))

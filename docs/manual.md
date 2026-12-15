@@ -225,6 +225,16 @@ signed the installed package. The signing key has one subkey per year, all publi
 EL10 and Amazon Linux never learns a new subkey or a revocation of a key it imported, so the Arx service (when it is
 installed and running: `sudo arx service install`) brings the key in the rpm database in line with the one the package
 carries, and empties dnf's key cache for Arx's repository, every 6 hours; `arx doctor` (the `repo_keys` line) says when the keyring or the key is not the one of your version.
+
+**Your system's packages, checked against what your distribution signed** (since 0.1.2). Arx no longer trusts dpkg's
+checksum lists or rpm's database on their own (root can rewrite them): it verifies each package against the
+distribution's signed chain (InRelease → Packages → the `.deb`; for rpm, the signature over the installed header) with
+the repository keys it pinned when it was installed, and seals the result. A checksum list changed without a package
+transaction, or a package that is not what the distribution signed for its version, is a critical alert; a new key in
+apt's keyrings (or imported into rpm by hand) that no verified package brought, and sources that accept unsigned
+packages, are reported. To verify packages installed before Arx it may download their `.deb` from your mirror (up to
+256 MiB a day). `arx doctor` → `packages`. If the maintainer's release key is enrolled, Arx only installs over itself a
+version the maintainer signed with his hardware key (otherwise it needs an account's permit, like going back).
 `apt purge arx` and `dnf remove arx` remove these files when they carry the installer's header (the same header as
 the ones on the site).
 
@@ -3053,6 +3063,22 @@ copy and alerts (critical) if what the server says it removed is not what it rec
 pattern that Arx did not write (a copy of yours) is not verified as part of the log and is never removed: Arx tells
 you once (`log_foreign_file`).
 
+**Public seal and external anchor** (since 0.1.2). The chain also has a public seal: a key that moves forward with every
+hour that had incidents signs that hour's close and is erased. With the public key the log started with, anyone checks
+everything certified, without a secret, also a witness paired months later (it checks the history before pairing when
+it pairs). Arx sends that public key, and a checkpoint every 6 hours (hashes only), to the Arx network relay from the
+first minute (`log.public_anchor`, on by default; `arx doctor` → `log_anchor`):
+
+```bash
+sudo arx log anchor --public                 # ID:KEY: safe to share; keep it off the server too
+sudo arx log verify --public <ID:KEY>        # everything certified since the first line
+```
+
+**Old files are compacted before anything is removed** (since 0.1.2). Beyond the 12 newest set-aside files, each one
+keeps its serious incidents (high, critical) and the log's own records, and drops the rest; a sealed `log_compacted`
+line says so, with the SHA-256 of the original and of the result, and `arx log verify` checks both. Only when the
+compacted files pass `log_keep_compact_mb` (256) is the oldest removed, as above (0 = remove whole files, as before).
+
 **What `arx log verify` proves.** On the server, it proves that the lines it still has are chained, in order, and
 sealed; with an anchor kept off the server it also proves that nobody rewrote them. `arx log verify` always says which line numbers are no longer on the server
 ("lines 0-1234 of the chain are not on this server") and that only the witness that received them can prove what they
@@ -3382,6 +3408,7 @@ sudo arx protect unlock [--minutes N]   # open it for a while to stop or restart
 sudo arx protect lock            # close the window now
 sudo arx protect adopt           # make yours what was changed by hand in Arx's files (an account with configure)
 sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts from before)
+sudo arx protect reseal          # before a firmware or Secure Boot change: the gate state's TPM key is renewed without a critical alert
 sudo arx protect off             # turn it off (account)
 ```
 
@@ -3399,10 +3426,18 @@ An intruder with root stops the guard first. With self-protection on, three wall
   units, and the guard decides its own SIGTERM. `arx-gate` loads and keeps these programs.
 
 Every attempt is a critical alert naming who tried (its name and account, taken by the kernel at that moment).
-Removing the package also needs an account: without a removal permit (`sudo arx authorize-upgrade --remove`, section
-7.12), `apt remove arx` or `dnf remove arx` stops with a message and Arx stays. The permit lives in the gate's memory,
-and deleting the accounts file does not make Arx forget it is governed by accounts. Updates go through: the package lifts the drop-in, the guard sees the update of `arx` and
-stops, and the new version puts the drop-in back.
+
+**The TPM.** Where there is a TPM2, the gate seals its state (used-code counters, waits) with a key that lives in the
+TPM, bound to the measured boot (PCR 7), and a counter that only goes up: an older copy restored or a rewritten state
+is a critical alert, and then every remote channel waits the maximum before accepting a code (the local one does not).
+Arx talks to the TPM itself, over encrypted sessions: the secret never crosses the bus in clear, and what it seals also
+needs a value that the kernel only lets the guard and the gate read (another program talking to the TPM cannot open it).
+A busy TPM, or one in self-test, is not an alarm: Arx retries and, meanwhile, remote channels wait. The kernel leaves the
+TPM to Arx and to its known legitimate users (systemd opening encrypted credentials, `/etc/crypttab` volumes with
+`tpm2-device`, tpm2-abrmd, systemd-pcrphase, keylime); anyone else who opens it is a high alert. With
+`arx config set protect.tpm_strict true` (hardening: no account needed) the kernel also denies it. `arx doctor` and
+`arx service install` tell which other TPM users the server has, and the gate warns at start about whoever already had
+it open.
 
 Measured on a cloud server (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` against the guard and the gate,
 `systemctl stop`, `systemctl kill -s KILL` and `-s TERM`, writing to `cgroup.kill` and `cgroup.freeze`, and opening
@@ -3706,6 +3741,13 @@ not even in the window: cloud credentials asked from a login session, beacons to
 and `ssh -R` from a person's account. What was learned or accepted for a container goes by image repository, so a new
 image version does not make it new again; the 15-minute grace of a new image applies only to a new version of a
 repository already known, never to one never seen.
+
+**Witnesses before servers.** From 0.1.2 the key of the sealed log evolves without the chain head (it no longer needs
+a "step" for every epoch that compaction removes). A witness older than 0.1.2 does not know that derivation and would
+report every new line as forged, so a server only switches to it when **all** its witnesses announce they know it
+(every 0.1.2 witness says so in each answer); until then it keeps the previous derivation. Update the witnesses first,
+then the servers: a server updated first keeps working with the old derivation and switches on its own once its
+witnesses are updated. `arx witness add` warns if you pair an older witness to a server that already uses the new one.
 
 ### 14.2 Removing
 
