@@ -574,7 +574,7 @@ by step for someone who has never used Telegram.
   balancer, a proxy, a health check; one handshake is not enough), or from a network you list with
   `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, is only reported. What only has SYN
   evidence is never sent out: not to AbuseIPDB, not to CrowdSec, not in `arx forensics --indicators`.
-- **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-one-older-exception).
+- **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-accounts).
 
 **Step 8: improvement program** (optional, default no). Section 12.
 
@@ -856,6 +856,7 @@ sudo arx status --json     # the same, for scripts
   process watch  netlink · exec identity: full
   capture stats  1520 captured · 0 dropped · 0 overflow(s)
   sensitive files full
+  guard health   ok · 5 live sensor(s) watched · 12.4 GB free for its state
   alerts         telegram
   vaccines       0 applied
   improvement    not joined (arx telemetry)
@@ -878,6 +879,7 @@ sudo arx status --json     # the same, for scripts
 | `mode` | `observe (the unequivocal is still contained)`, `protect (--enforce)`, `observe only` (nothing automatic, from `"observe_only": true`) or `has not run yet` |
 | `process watch`, `capture stats` | the kernel process watcher and short-lived process capture. `dropped` or `overflow` above 0 mean events were lost |
 | `sensitive files` | the fanotify watch on shadow, keys and credentials: `full`, `partial`, `degraded` or `unavailable` |
+| `guard health` | the guard's own health: the live sensors it watches, detectors or sweeps that fail, and the room left for its state (see [11.8](#118-arx-doctor-is-arx-really-protecting-this-server)) |
 | `alerts` | configured channels |
 | `improvement` | whether this server joined the improvement program |
 | `observation` | services whose behavior is being learned, and services already watched |
@@ -992,13 +994,14 @@ sudo arx unblock               # temporary blocks in force and when they expire
 sudo arx unblock <ip|id>       # lift one now (asks for your account)
 ```
 
-Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30
-for a flood. A source that comes back is blocked again on its own, for longer each time: 1 hour, 6 hours, 24 hours,
-then 7 days (the count is per address and is forgotten after 30 days without it; failures that keep arriving while the address is still blocked are the same attack, not a return, and do not climb the ladder). When three addresses of the same
-network (/24 in IPv4, /64 in IPv6) are blocked within 24 hours, the whole network is blocked: 24 hours the first time,
-7 days after that. A network is never blocked whole if it is private, holds an address of this server or of your
-session, is out of bounds, or someone this server knows logged in from it. Use this for a false positive you do not
-want to wait for. To stop it coming back, `arx accept <id>`.
+Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30 for a flood. A
+source that comes back is blocked again on its own, for longer each time: 1 hour, 6 hours, 24 hours, then 7 days (the
+count is per address and is forgotten after 30 days without it; failures that keep arriving while the address is still
+blocked are the same attack, not a return, and do not climb the ladder). When three addresses of the same network (/24
+in IPv4, /64 in IPv6) are blocked within 24 hours, the whole network is blocked: 24 hours the first time, 7 days after
+that. A network is never blocked whole if it is private, holds an address of this server or of your session, is out of
+bounds, or someone this server knows logged in from it. Use this for a false positive you do not want to wait for. To
+stop it coming back, `arx accept <id>`.
 
 ### 7.6 `arx unlock`: locked accounts
 
@@ -1557,7 +1560,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "/var/log/… was deleted / emptied (no rotation)" (high) | Alerted | Someone is wiping traces: keep the evidence (`arx forensics`) before anything else |
 | "The system journal … was deleted" or "N of M archived journal files … were deleted at once" (high) | Alerted. journald's own rotation and pruning of the oldest files are not | The same: keep the evidence first |
 | "journald no longer keeps the logs on disk (Storage=none)" (high) | Alerted: a reboot would erase the journal | Put `Storage=` back (or remove the drop-in that set it); if it was you, `sudo arx accept <id>` |
-| "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a web shell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
+| "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a webshell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
 | "This instance answers metadata requests without a session token (IMDSv1)" (medium) | Nothing: it is a setting of the cloud instance. Only said when the answer comes from AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack or Linode answer without a token by design | Require IMDSv2 with the `aws ec2 modify-instance-metadata-options` command in the alert |
 | "… connects to IP:port every N s or so" (medium; high if nobody resolved that IP by DNS, it has a bad reputation, or the calls rotate among several bare IPs) | Nothing on its own: a regular call home is a command-and-control step in that account's story. A container's DNS is not seen (it goes through FORWARD), so its beacons are never "a bare IP" (medium) and never rotate; CDN addresses never rotate either. A beacon to a bare IP is never learned in silence, not even while learning. If the server takes part in the Arx network, a beacon to a bare IP can become a report that other hosts corroborate (never from a container or to a CDN). Not seen: a jitter of 70-90 %, a beacon that also rotates its port or its DNS names, and a single persistent connection | An agent of yours: `sudo arx accept <id>` (it accepts that account, that destination, by its domain when it has one, and that port; not every destination on that port). Otherwise find the process (`arx explain <id>`) |
 | "Account … asked for N different names under domain in 5 min" (high: encoded names or TXT/NULL; medium: mostly NXDOMAIN) | Recorded it in that account's story (a DNS tunnel cannot be cut without cutting DNS). The local resolver and the mail server are watched too, only for encoded names (mail to x@<data>.evil.com makes the mail server resolve that domain); an encoded or TXT tunnel is never learned in silence | Find what runs as that account; a legitimate tool: `sudo arx accept <id>` |
@@ -1999,7 +2002,7 @@ sends its persistence to quarantine or back from the vault, **cuts its command-a
 addresses the account spoke to, and the IP addresses its own scripts name, blocked on the way out for 7 days; never one
 another account also uses, DNS or NTP), sends **everything it left** in `/tmp`, `/var/tmp` and `/dev/shm` to quarantine
 (even what never ran), with its crontab and `at` jobs, and turns off its linger. If something of the account runs again
-afterwards (you unlocked it and the attacker came back, a web shell exploited again), it is contained again. Then it
+afterwards (you unlocked it and the attacker came back, a webshell exploited again), it is contained again. Then it
 records one critical incident with the undo commands:
 `sudo arx unlock <account>`, `sudo arx restore`, `sudo arx undo`. A service account (`www-data`) isn't locked, since
 that would stop the service: its processes involved are ended. Root is never the account contained; an administrator's
@@ -2437,7 +2440,7 @@ SSH change is never offered if it could lock you out.
 
 **Landlock (0.1.2).** For each service that listens on the network and that Arx has observed long enough, Arx
 proposes `landlock:<unit>`: the kernel confines that service to what it was seen doing (run only its own programs,
-write only in its own directories, listen and connect only on its learned ports from Linux 6.7). A web shell or an
+write only in its own directories, listen and connect only on its learned ports from Linux 6.7). A webshell or an
 exploit inside it can no longer run a dropped binary, write outside its data or open a reverse shell, nor start a
 shell unless the service itself uses one (PHP's `mail()` always runs `/bin/sh`: the proposal then says so). Too broad
 places are never granted (`access_log /dev/stdout` does not give all of `/dev`). Reads are not limited. It applies
@@ -2525,7 +2528,7 @@ version (`repo_keys`). Each problem comes with the one command that fixes it. Ex
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
 **The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung, a detector that
-failed three sweeps in a row (`detector_failed`, high; closed after a few good sweeps, not at the first one), whole
+failed in three of the last six sweeps (`detector_failed`, high; closed after a few good sweeps, not at the first one), whole
 sweeps failing, and the room left where Arx keeps its state. `arx status` shows the same in its `guard health` line.
 Five live sensors have a heartbeat and are restarted by the guard when they die, hang or lose their kernel
 subscription: the exec watch, the DNS watch, the new-listener watch, the new-connection watch and the SSH log
@@ -2678,9 +2681,13 @@ it (`intent_unconfirmed`, `arx blocks` / `arx undo`). With nowhere to write at a
 only does what the kernel undoes by itself: a firewall element of at most 60 minutes; it does not suspend, confine or
 add ufw rules without a record, and says so. If the system clock jumps (NTP correcting it at once, a virtual machine
 restored from a snapshot), Arx moves its time limits by the same amount and says so (`clock_jump`): no block ends early
-or lasts longer than decided. A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as
-`<file>.corrupt-<date>`, goes back to the previous copy (`.bak`, kept for the baseline, the active blocks, the
-findings, the accounts and the configuration) and tells you (`state_corrupt`, high).
+or lasts longer than decided.
+
+A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as `<file>.corrupt-<date>`, goes
+back to the previous copy (`.bak`, kept for the baseline, the active blocks, the findings and the configuration) and
+tells you (`state_corrupt`, high). The accounts file is the exception: its copy could bring back a removed account or a
+revoked key, so Arx sets it aside, authorizes nothing and tells you (critical) the date of the copy, what restoring it
+would change and how to put it back if it is right.
 
 ### 11.11 `arx gate`: stop it before it runs
 

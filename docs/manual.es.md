@@ -584,7 +584,7 @@ quien nunca ha usado Telegram.
   `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, solo se avisa. Lo que solo tiene SYN como
   prueba nunca sale del servidor: ni a AbuseIPDB, ni a
   CrowdSec, ni en `arx forensics --indicators`.
-- **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-una-excepción-anterior).
+- **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-las-cuentas).
 
 **Paso 8: programa de mejora** (opcional, por defecto no). Sección 12.
 
@@ -886,6 +886,7 @@ sudo arx status --json     # lo mismo, para scripts
 | modo | `observar (lo inequívoco se sigue conteniendo)`, `proteger (--enforce)`, `solo observar` (nada automático, por `"observe_only": true`) o `aún no ha corrido` |
 | procesos, captura | el vigilante de procesos del kernel y la captura de procesos breves. `descartados` u `overflow` por encima de 0 significan que se perdieron eventos |
 | ficheros sensibles | la vigilancia con fanotify de shadow, claves y credenciales: `completa`, `parcial`, `degradada` o `no disponible` |
+| salud | la salud del propio guardián: los sensores en vivo que vigila, detectores o barridos que fallan y el sitio que queda para su estado (ver [11.8](#118-arx-doctor-de-verdad-está-protegiendo-arx-este-servidor)) |
 | alertas | canales configurados |
 | mejora | si este servidor está en el programa de mejora |
 | observación | servicios cuyo comportamiento se está aprendiendo, y servicios ya vigilados |
@@ -1001,13 +1002,14 @@ sudo arx unblock               # bloqueos temporales en vigor y cuándo caducan
 sudo arx unblock <ip|id>       # levantar uno ya (pide tu cuenta)
 ```
 
-Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los
-60 minutos, o a los 30 si es una inundación. Un origen que vuelve se bloquea otra vez solo, cada vez más tiempo: 1 hora,
-6 horas, 24 horas y después 7 días (la cuenta es por dirección y se olvida a los 30 días sin volver; los fallos que siguen llegando mientras la dirección está bloqueada son el mismo ataque, no una vuelta, y no suben la escalera). Cuando tres
-direcciones de la misma red (/24 en IPv4, /64 en IPv6) quedan bloqueadas en 24 horas, se bloquea la red entera: 24
-horas la primera vez, 7 días después. Una red nunca se bloquea entera si es privada, contiene una dirección de este
-servidor o de tu sesión, está fuera de límites, o desde ella entró alguien que este servidor conoce. Úsalo con un falso
-positivo que no quieras esperar. Para que no vuelva, `arx accept <id>`.
+Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los 60 minutos, o a los
+30 si es una inundación. Un origen que vuelve se bloquea otra vez solo, cada vez más tiempo: 1 hora, 6 horas, 24 horas y
+después 7 días (la cuenta es por dirección y se olvida a los 30 días sin volver; los fallos que siguen llegando mientras
+la dirección está bloqueada son el mismo ataque, no una vuelta, y no suben la escalera). Cuando tres direcciones de la
+misma red (/24 en IPv4, /64 en IPv6) quedan bloqueadas en 24 horas, se bloquea la red entera: 24 horas la primera vez, 7
+días después. Una red nunca se bloquea entera si es privada, contiene una dirección de este servidor o de tu sesión,
+está fuera de límites, o desde ella entró alguien que este servidor conoce. Úsalo con un falso positivo que no quieras
+esperar. Para que no vuelva, `arx accept <id>`.
 
 ### 7.6 `arx unlock`: cuentas bloqueadas
 
@@ -2566,7 +2568,7 @@ arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
 
 **La línea `vitals` es la salud del propio guardián** (desde 0.1.2): un hilo de sensor que murió o se colgó, un
-detector que falló tres barridos seguidos (`detector_failed`, alto; se cierra tras unos cuantos barridos buenos, no al
+detector que falló en tres de los últimos seis barridos (`detector_failed`, alto; se cierra tras unos cuantos barridos buenos, no al
 primero), barridos enteros que fallan y el sitio que queda donde Arx guarda su estado. `arx status` dice lo mismo en
 su línea `salud`. Cinco sensores en vivo tienen latido y el guardián los relanza si mueren, se cuelgan o pierden su
 suscripción al núcleo: el vigía de exec, el de DNS, el de puertos nuevos, el de conexiones nuevas y el seguidor del
@@ -2721,9 +2723,13 @@ conserva para que puedas deshacerlo (`intent_unconfirmed`, `arx blocks` / `arx u
 (el disco lleno y `/run` también) Arx solo hace lo que el kernel deshace solo: un elemento del cortafuegos de 60 minutos
 como mucho; no suspende, no confina ni añade reglas de ufw sin registro, y lo dice. Si el reloj del sistema salta (NTP
 que lo corrige de golpe, una máquina virtual restaurada de una instantánea), Arx mueve sus plazos lo mismo y lo dice
-(`clock_jump`): ningún bloqueo acaba antes ni dura más de lo decidido. Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como
-`<fichero>.corrupt-<fecha>`, vuelve a la copia anterior (`.bak`, que se guarda de la línea base, los bloqueos activos,
-los hallazgos, las cuentas y la configuración) y te avisa (`state_corrupt`, alto).
+(`clock_jump`): ningún bloqueo acaba antes ni dura más de lo decidido.
+
+Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como `<fichero>.corrupt-<fecha>`,
+vuelve a la copia anterior (`.bak`, que se guarda de la línea base, los bloqueos activos, los hallazgos y la
+configuración) y te avisa (`state_corrupt`, alto). El fichero de cuentas es la excepción: su copia podría traer de
+vuelta una cuenta borrada o una clave revocada, así que Arx lo aparta, no autoriza nada y te dice (crítico) la fecha de
+la copia, qué cambiaría al restaurarla y cómo ponerla si es la buena.
 
 ### 11.11 `arx gate`: pararlo antes de que corra
 

@@ -163,7 +163,7 @@ class AgainstGnuPG(unittest.TestCase):
 
     def ci_view(self, *exports):
         home = ck.short_tmp()
-        self.addCleanup(subprocess.run, ["gpgconf", "--homedir", home, "--kill", "gpg-agent"], capture_output=True)
+        self.addCleanup(ck.kill_agents, home)
         self.addCleanup(shutil.rmtree, home, True)
         for data in exports:
             subprocess.run(["gpg", "--homedir", home, "--batch", "--import"], input=data, capture_output=True,

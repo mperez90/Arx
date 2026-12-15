@@ -40,6 +40,18 @@ def short_tmp(prefix: str = "g") -> str:
     return d
 
 
+def kill_agents(home: str) -> None:
+    """Para los procesos de gpg de ese GNUPGHOME (gpg-agent, keyboxd, dirmngr): si no, siguen vivos con sus sockets
+    después de la prueba y pueden volver a escribir en un directorio ya borrado."""
+    subprocess.run(["gpgconf", "--homedir", home, "--kill", "all"], capture_output=True)
+
+
+def rm_gnupg(home: str) -> None:
+    """Borra un GNUPGHOME de prueba con sus procesos parados antes."""
+    kill_agents(home)
+    shutil.rmtree(home, ignore_errors=True)
+
+
 class GPG:
     """Un GNUPGHOME desechable. `modern=True`: primaria solo para certificar y subclave de firma (como tras la
     ceremonia); `modern=False`: una primaria que firma, sin subclaves (la llave heredada)."""
@@ -97,8 +109,7 @@ class GPG:
                        input=b"revkey\ny\n1\ntest\n\ny\nsave\n", capture_output=True, check=True, timeout=120)
 
     def close(self) -> None:
-        subprocess.run(["gpgconf", "--homedir", self.home, "--kill", "gpg-agent"], capture_output=True)
-        shutil.rmtree(self.home, ignore_errors=True)
+        rm_gnupg(self.home)
 
 
 def install_sh_with_key(armored: str, dest: str) -> str:
