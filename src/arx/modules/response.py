@@ -36,6 +36,7 @@ import errno
 import glob
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import secrets
@@ -5015,7 +5016,8 @@ _migrated: dict = {"sig": None, "data": None}   # lo migrado, por la firma del f
 
 def _load_pending() -> list[dict]:
     pend = config.read_json(_pending_path(), [])
-    if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp") and not p.get("fp_unknown")
+    if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp")
+                                      and (not p.get("fp_unknown") or p.get("fp_checked") != FP_CHECK)
                                       for p in pend):
         # tercera ronda (C-10): cargar no escribe (lo hace sin el candado de estado); lo migrado se guarda con el
         # siguiente `_save_pending`, que va bajo el candado. Mientras el fichero no cambie, no se migra otra vez (ni se
@@ -5035,30 +5037,131 @@ def _load_pending() -> list[dict]:
 def _migrate_pending(pend: list[dict]) -> list[dict]:
     """0.1.2 (02-H9, revisor de corrección): los pendientes de antes no llevan la huella completa. Se les pone (la
     propuesta de la IA la tenía en `ai_incident`; uno determinista, por su prefijo si solo casa con UN hallazgo) y un
-    id repetido (las propuestas «a» + 5 hex podían duplicarse) se cambia por uno único. Con un prefijo ambiguo (o sin
-    hallazgo), `fp_unknown`: ese pendiente ya nunca casa con una huella por su id; sigue ahí para ti (`arx authorize`
-    con su id). No escribe: lo devuelve (tercera ronda, C-10)."""
+    id repetido (las propuestas «a» + 5 hex podían duplicarse) se cambia por uno único. No escribe: lo devuelve
+    (tercera ronda, C-10).
+
+    0.1.2 · límites (L4-4): con un prefijo ambiguo ya no se rinde. La huella se recalcula de lo que guarda el propio
+    pendiente (`_legacy_fp_by_content`) o se toma del registro de incidentes (`_legacy_fp_from_log`). Solo lo que de
+    verdad no se puede probar (sin fp_key, con el detalle cambiado, el hallazgo olvidado y el registro rotado, o dos
+    huellas que casan igual) queda en `fp_unknown`: nunca casa con una huella por su id y sigue ahí para ti
+    (`arx authorize` con su id)."""
     keys = None
+    log: list | None = None
     out, used = [], set()
     for p in pend:
         if not isinstance(p, dict):
             continue
         p = dict(p)
-        if not p.get("fp") and not p.get("fp_unknown"):
+        if not p.get("fp"):
             if p.get("ai_action") and isinstance(p.get("ai_incident"), str) and p["ai_incident"]:
                 p["fp"] = p["ai_incident"]
-            elif isinstance(p.get("id"), str) and len(p["id"]) >= 6:
-                keys = list(load_findings()) if keys is None else keys
-                hits = [k for k in keys if k.startswith(p["id"])]
-                if len(hits) == 1:
-                    p["fp"] = hits[0]
-            if not p.get("fp"):
-                p["fp_unknown"] = True
+            else:
+                # 0.1.2 · límites (L4-4): primero por su contenido, que no se adivina (la huella es el sha1 de lo que
+                # el pendiente guarda y el id tiene que ser su prefijo); después, por el prefijo si es de UN hallazgo;
+                # y si no, por el registro de incidentes, que llevó la huella entera desde el principio
+                p["fp"] = _legacy_fp_by_content(p)
+                if not p["fp"] and isinstance(p.get("id"), str) and len(p["id"]) >= 6 and not p.get("ai_action"):
+                    keys = list(load_findings()) if keys is None else keys
+                    hits = [k for k in keys if k.startswith(p["id"])]
+                    p["fp"] = hits[0] if len(hits) == 1 else None
+                if not p["fp"]:
+                    log = _legacy_incidents() if log is None else log
+                    p["fp"] = _legacy_fp_from_log(p, log)
+            if p.get("fp"):
+                p.pop("fp_unknown", None)
+                p.pop("fp_checked", None)
+            else:
+                p.pop("fp", None)
+                p.update(fp_unknown=True, fp_checked=FP_CHECK)   # lo que no se pudo probar no se vuelve a buscar
         if str(p.get("id")) in used and p.get("fp"):
             p["id"] = pending_id_for(p["fp"], out, prefix="ai" if p.get("ai_action") else "")
         used.add(str(p.get("id")))
         out.append(p)
     return out
+
+
+# 0.1.2 · límites (L4-4): la versión de la reconciliación por contenido; un `fp_unknown` de la tercera ronda (sin esta
+# marca) se vuelve a intentar una vez, y lo que tampoco así se prueba ya no se busca más
+FP_CHECK = "content-1"
+LEGACY_LOG_MAX = 64 << 20   # lo más que se lee del registro de incidentes para reconciliar (una vez por migración)
+_HEX = frozenset("0123456789abcdef")
+
+
+def _legacy_prefix(p: dict) -> str | None:
+    """El trozo de huella que lleva el id de un pendiente de antes de 0.1.2: `fp[:6]`, o «a» + `fp[:5]` en una propuesta
+    de la IA. None si el id no tiene esa forma (un id nuevo, más largo, ya lleva su huella)."""
+    pid = p.get("id")
+    if not isinstance(pid, str):
+        return None
+    if p.get("ai_action"):
+        return pid[1:] if len(pid) == 6 and pid[0] == "a" and set(pid[1:]) <= _HEX else None
+    return pid if len(pid) == 6 and set(pid) <= _HEX else None
+
+
+def _legacy_fp_by_content(p: dict) -> str | None:
+    """La huella de un pendiente antiguo recalculada de lo que él mismo guarda: `fingerprint` es el sha1 de su `fp_key` o
+    de «kind|detail», y su id es el prefijo de esa huella. Si el prefijo cuadra, es ESA (24 o 20 bits de comprobación
+    sobre un contenido que escribió Arx, no una búsqueda por parecido); si no cuadra (el detalle cambió con una ráfaga,
+    o el fp_key no es el de entonces), None."""
+    prefix = _legacy_prefix(p)
+    if prefix is None:
+        return None
+    basis = {"kind": p.get("kind"), "detail": p.get("detail", ""), "fp_key": p.get("fp_key")}
+    cand = fingerprint(basis)
+    return cand if cand.startswith(prefix) else None
+
+
+def _legacy_incidents() -> list[dict]:
+    """Lo que el registro de incidentes dice de cada huella con un pendiente (tier 2): huella, tipo, detalle y objetivo.
+    Del fichero actual y de sus apartados, hasta LEGACY_LOG_MAX; solo se analizan las líneas que llevan una huella."""
+    from arx.modules import logchain
+    path = _incidents_path()
+    try:
+        files = [path, *reversed(logchain.rotated_files(path))]
+    except Exception:  # noqa: BLE001 - sin apartados legibles, el actual
+        files = [path]
+    out, budget = [], LEGACY_LOG_MAX
+    for f in files:
+        try:
+            with open(f, "rb") as fh:
+                raw = fh.read(budget)
+        except OSError:
+            continue
+        budget -= len(raw)
+        for line in raw.splitlines():
+            if b'"fp"' not in line or b'"finding_kind"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and isinstance(e.get("fp"), str):
+                out.append({"fp": e["fp"], "kind": e.get("finding_kind"), "detail": e.get("detail"),
+                            "target": e.get("target") if isinstance(e.get("target"), dict) else {}})
+        if budget <= 0:
+            break
+    return out
+
+
+_TARGET_KEYS = ("path", "file", "exe", "ip", "user", "unit", "port", "pid")
+
+
+def _legacy_fp_from_log(p: dict, log: list[dict]) -> str | None:
+    """La huella de un pendiente antiguo por el registro de incidentes: la de un incidente con el prefijo de su id, el
+    mismo tipo y el mismo objetivo (o el mismo detalle). Solo si es UNA: con dos que casan igual de bien no se elige."""
+    prefix = _legacy_prefix(p)
+    if prefix is None:
+        return None
+    target = p.get("target") if isinstance(p.get("target"), dict) else {}
+    wanted = {k: target.get(k) for k in _TARGET_KEYS if target.get(k) not in (None, "", [])}
+    found = set()
+    for e in log:
+        if not e["fp"].startswith(prefix) or e.get("kind") != p.get("kind"):
+            continue
+        same_target = bool(wanted) and all(e["target"].get(k) == v for k, v in wanted.items())
+        if same_target or (e.get("detail") and e.get("detail") == p.get("detail")):
+            found.add(e["fp"])
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def _save_pending(pend: list[dict]) -> None:
