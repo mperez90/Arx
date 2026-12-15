@@ -7446,8 +7446,8 @@ ES = {
         'accounts.require_key está activo: lo crítico pide una llave, y {name} no tiene ninguna. Da de alta la primera (para eso vale tu código de 6 dígitos):  sudo arx account key add',
     'accounts.require_key cannot be turned on while {names} have no key: each of them first:  sudo arx account key add':
         'accounts.require_key no se puede activar mientras {names} no tengan llave: antes, cada una:  sudo arx account key add',
-    "⚠ The gate opened the window, but Arx's guardian does not trust this gate since it was restarted with other Arx accounts: Arx will not stop. If that restart was yours (for example, after recreating lost accounts), vouch for the gate with an account with the «accounts» permission:  sudo arx protect trust":
-        '⚠ El gate abrió la ventana, pero el guardián de Arx no se fía de este gate desde que se reinició con otras cuentas de Arx: Arx no se parará. Si ese reinicio fue tuyo (por ejemplo, tras recrear unas cuentas perdidas), responde del gate con una cuenta con el permiso «accounts»:  sudo arx protect trust',
+    "⚠ The gate opened the window, but Arx's guardian does not trust this gate since it was restarted with other Arx accounts: Arx will not stop. If that restart was yours, vouch for the gate with an account with the «accounts» permission that existed before the restart (its same key or security key):  sudo arx protect trust. If none is left (for example, all the accounts were recreated), restart the server":
+        '⚠ El gate abrió la ventana, pero el guardián de Arx no se fía de este gate desde que se reinició con otras cuentas de Arx: Arx no se parará. Si ese reinicio fue tuyo, responde del gate con una cuenta con el permiso «accounts» que existiera antes del reinicio (con su misma clave o su llave de seguridad):  sudo arx protect trust. Si no queda ninguna (por ejemplo, se recrearon todas las cuentas), reinicia el servidor',
     '✓ Done: within a sweep (30 s) the guardian trusts the gate again, and every channel is told.':
         '✓ Hecho: en un barrido (30 s) el guardián vuelve a fiarse del gate, y se avisa por todos los canales.',
     'vouch for the gate after a restart with other accounts, so that Arx accepts its windows again (an account with the accounts permission)':
@@ -7466,6 +7466,25 @@ ES = {
         'su gate se reinició y ahora da por buena otra configuración, otro modo u otra pausa que antes: puede que se escribieran con él parado',
     'arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo apt remove arx  (or dnf remove arx)':
         'arx-gate sigue en marcha hasta que se quite el paquete: guarda el permiso de quitar Arx. Ahora:  sudo apt remove arx  (o dnf remove arx)',
+    # 0.1.2 · cuentas (verificación final)
+    'more than one process passes for the main process of {unit} ({what}): none of them is taken as Arx':
+        'más de un proceso pasa por el proceso principal de {unit} ({what}): ninguno se da por Arx',
+    "a second copy of Arx's program started like systemd starts it is how someone with root would pass for Arx. Arx protects all of them and gives none the guardian's rights until only one is left; find the one that is not Arx's and stop it":
+        'una segunda copia del programa de Arx lanzada como la lanza systemd es como alguien con root se haría pasar por Arx. Arx los protege a todos y no le da a ninguno los derechos del guardián hasta que quede uno; busca el que no es de Arx y páralo',
+    '{n} process(es) that are not Arx run inside the cgroup of {unit} and were left alone because systemd runs them for the unit ({what})':
+        '{n} proceso(s) que no son de Arx corren dentro del cgroup de {unit} y se dejaron porque systemd los corre para la unidad ({what})',
+    "a command added to Arx's unit (ExecReload=, ExecStartPre=…) is how someone with root would keep a process there. Look at:  systemctl cat {unit}":
+        'una orden añadida a la unidad de Arx (ExecReload=, ExecStartPre=…) es como alguien con root mantendría ahí un proceso. Mira:  systemctl cat {unit}',
+    '{unit} carries what Arx did not put there: {what}':
+        '{unit} lleva lo que Arx no puso: {what}',
+    "a drop-in or an Exec*= line in Arx's own unit (ExecReload=/bin/sleep infinity, TimeoutSec=infinity, other limits) is how someone with root would keep a process in its cgroup or starve it. If it was not you, remove it and run  sudo systemctl daemon-reload":
+        'un drop-in o una línea Exec*= en la propia unidad de Arx (ExecReload=/bin/sleep infinity, TimeoutSec=infinity, otros límites) es como alguien con root mantendría un proceso en su cgroup o lo dejaría sin recursos. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
+    "{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian did not know that account from before the restart: refused":
+        '{a} respondió del gate de Arx tras su reinicio con otras cuentas, y el guardián de Arx no conocía esa cuenta de antes del reinicio: rechazado',
+    'only an account the guardian saw in the gate before the restart, with the same key or security key, can vouch for it; one written in after the restart is how someone with root would get Arx to stop. If none is left, restart the server':
+        'solo puede responder una cuenta que el guardián vio en el gate antes del reinicio, con la misma clave o llave de seguridad; una escrita después del reinicio es como alguien con root conseguiría que Arx se parase. Si no queda ninguna, reinicia el servidor',
+    "The gate did not take it: Arx's guardian did not know that account from before the restart (or not with that key). Only an account with «accounts» from before the restart, with its same key or security key, can vouch for the gate. If none is left, restart the server:  sudo reboot":
+        'El gate no lo tomó: el guardián de Arx no conocía esa cuenta de antes del reinicio (o no con esa clave). Solo puede responder del gate una cuenta con «accounts» de antes del reinicio, con su misma clave o llave de seguridad. Si no queda ninguna, reinicia el servidor:  sudo reboot',
     # 0.1.2 · cobertura-kernel
     "the kernel refuses becoming root or taking a group with an abused capability, from sessions that do not administer and from services (bpf-lsm); reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent are recorded":
         "el núcleo niega hacerse root o tomar un grupo con una capacidad abusada, a las sesiones de quien no administra y a los servicios (bpf-lsm); leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona se apuntan",

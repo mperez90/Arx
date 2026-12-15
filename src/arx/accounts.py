@@ -440,6 +440,23 @@ def keys_of(a: dict | None) -> list[dict]:
     return [k for k in (a or {}).get("keys") or [] if isinstance(k, dict) and isinstance(k.get("blob"), str)]
 
 
+def _pw_print(stored) -> str:
+    import json
+    return "pw:" + hashlib.sha256(json.dumps(stored, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def _key_print(blob: str) -> str:
+    return "key:" + hashlib.sha256(str(blob).encode()).hexdigest()[:16]
+
+
+def credential_prints(a: dict | None) -> list[str]:
+    """Huellas de lo que prueba ser esa cuenta: su clave tal como está guardada (hash scrypt con su sal) y la mitad
+    pública de cada llave. Verificación final N2: tras un reinicio del gate con otras cuentas, solo puede responder de
+    él quien demuestre una de estas de ANTES del reinicio (una cuenta nueva o recreada tiene otra sal y otras llaves)."""
+    out = [_pw_print(a["pw"])] if (a or {}).get("pw") else []
+    return out + [_key_print(k["blob"]) for k in keys_of(a)]
+
+
 def needs_key(a: dict | None, perm: str | None) -> bool:
     """¿Esa cuenta tiene que firmar con su llave para esto? Sí, si tiene alguna y es de lo crítico."""
     return perm in CRITICAL and bool(keys_of(a))
@@ -1934,6 +1951,7 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
     key = str(req.get("key") or "")
     if not code_only and not verify_pw(key, stored):
         return fail(a)
+    prints = [] if code_only else [_pw_print(stored)]     # lo que demostró (verificación final N2)
     if ch is not None:
         ok, _why, kid = check_signature(a, ch["text"], req.get("sig"))
         if not ok:
@@ -1942,6 +1960,7 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             if not _sk_counter_ok(state, a, kid, req.get("sig"), ch["text"]):
                 return fail(a)
         factor, action = "key", ch.get("action") or action
+        prints += [_key_print(k["blob"]) for k in keys_of(a) if k.get("id") == kid]
     else:
         counter = totp.counter_for(str(req.get("code") or "").strip(), secret, now)
         if counter is None:
@@ -1955,7 +1974,7 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
     with lock:
         _box, e = entry(a)
         throttle.ok(e)
-    out = {"factor": factor, "pw": not code_only, "action": action}
+    out = {"factor": factor, "pw": not code_only, "action": action, "prints": prints}
     if perm == "accounts" and factor == "totp" and require_key and action == FIRST_KEY_ACTION:
         out["first_key"] = True
     if not code_only and weak_hash(stored):

@@ -188,6 +188,102 @@ class ON3_ATaintedGate(_Restart):
         self.assertTrue(selfprotect._gate_seen["tainted"])
 
 
+
+ROOTPW = "otra frase larga que sabe root"
+
+
+class VF_N2_OnlyAnAccountFromBeforeVouches(ON3_ATaintedGate):
+    """Verificación final N2 (poc_trust.py): root borra las cuentas, crea un superadmin suyo, reinicia el gate (el
+    guardián lo marca «tainted»), responde de él con SU cuenta (`arx protect trust`) y abre la ventana: StopPolicy decía
+    «unlocked». Solo puede responder una cuenta que el guardián vio en el gate de antes, con una credencial de entonces."""
+
+    def roots_gate(self):
+        self.start()
+        with self.as_guardian():
+            self.sweep()
+        os.unlink(config.config_dir() / "accounts.json")
+        sec = config.load_secrets()
+        sec["accounts_totp"] = {}
+        config.save_secrets(sec)
+        with mock.patch.dict(accounts._GATE, {"seen": False, "grant": None}), \
+                mock.patch.object(accounts, "gate_rules", lambda: False):
+            ok, why, secret, _seed = accounts.init_superadmin("intruso", "x", ROOTPW)
+        self.assertTrue(ok, why)
+        self.secrets["intruso"] = secret
+        self.restart_gate()
+
+    def unlocked(self):
+        creds = self.login("intruso", ROOTPW, "maintain", "protect unlock", creds=True)
+        self.ask({"op": "unlock", **creds.gate})
+        return self.decide(selfprotect.StopPolicy(config.load_config())) == "unlocked"
+
+    def test_roots_own_account_cannot_vouch(self):
+        self.roots_gate()
+        with self.as_guardian():
+            self.assertTrue(any(x["sev"] == "crit" for x in self.sweep()))     # tainted, y se lo dice al gate
+        self.assertTrue(self.ask({"op": "status"})["distrusted"])
+        creds = self.login("intruso", ROOTPW, "accounts", "protect trust", creds=True)
+        self.assertEqual(self.ask({"op": "trust", **creds.gate}), {"ok": False, "why": "unknown"})
+        with self.as_guardian():
+            self.sweep()
+        self.assertTrue(selfprotect._gate_seen["tainted"])
+        self.assertFalse(self.unlocked())
+
+    def test_the_guardian_refuses_it_too_if_the_gate_was_not_told(self):
+        """Defensa en profundidad: el gate sin la lista (el guardián no llegó a decírsela) da el pase, y el guardián, que
+        recuerda de quién se fiaba, no lo acepta."""
+        self.roots_gate()
+        self.sweep()                                   # como la CLI: «distrust» solo lo acepta del guardián
+        self.assertFalse(self.ask({"op": "status"})["distrusted"])
+        creds = self.login("intruso", ROOTPW, "accounts", "protect trust", creds=True)
+        self.assertTrue(self.ask({"op": "trust", **creds.gate})["ok"])
+        f = self.sweep()
+        self.assertEqual([x["sev"] for x in f], ["crit"])
+        self.assertIn("intruso", f[0]["detail"])
+        self.assertTrue(selfprotect._gate_seen["tainted"])
+        self.assertFalse(self.unlocked())
+
+    def test_an_account_from_before_still_can(self):
+        self.taint()
+        with self.as_guardian():
+            self.sweep()
+        creds = self.login("mperez", KEY, "accounts", "protect trust", creds=True)
+        self.assertTrue(self.ask({"op": "trust", **creds.gate})["ok"])
+        self.assertTrue(self.ask({"op": "status"})["trusted"]["checked"])
+        self.assertEqual([x["sev"] for x in self.sweep()], ["high"])
+        self.assertFalse(selfprotect._gate_seen["tainted"])
+
+    def test_a_subadmin_cannot(self):
+        self.taint()
+        creds = self.login("luis", LKEY, "accounts", "protect trust", creds=True)
+        self.assertEqual(self.ask({"op": "trust", **creds.gate}), {"ok": False, "why": "account"})
+
+    def test_restarting_the_guardian_does_not_clear_it(self):
+        """Root puede reiniciar al guardián (p. ej. con MemoryMax= el núcleo lo mata por memoria). Lo que el guardián
+        dejó dicho vive en la memoria del gate; el fichero de estado lo escribe root y no basta para fiarse."""
+        self.roots_gate()
+        with self.as_guardian():
+            self.sweep()
+        selfprotect._gate_seen.clear()
+        selfprotect._gate_seen.update(started=None, accounts=None, tainted=False, down=False)
+        config.write_json(config.state_dir() / selfprotect.GATE_SEEN, {"started": 1, "accounts": "x", "tainted": False})
+        with self.as_guardian():
+            self.sweep()
+        self.assertTrue(selfprotect._gate_seen["tainted"])
+        creds = self.login("intruso", ROOTPW, "accounts", "protect trust", creds=True)
+        self.assertFalse(self.ask({"op": "trust", **creds.gate})["ok"])
+
+    def test_restarting_the_gate_again_does_not_clear_it(self):
+        self.roots_gate()
+        with self.as_guardian():
+            self.sweep()
+        self.restart_gate()                            # sin la lista en memoria
+        with self.as_guardian():
+            self.sweep()
+        self.assertTrue(self.ask({"op": "status"})["distrusted"])          # el guardián se la vuelve a decir
+        creds = self.login("intruso", ROOTPW, "accounts", "protect trust", creds=True)
+        self.assertEqual(self.ask({"op": "trust", **creds.gate})["why"], "unknown")
+
 class N5_TheWitnessKeepsWhatItSaw(_Restart):
     """Verificación S-N5 y S-N9/O-N8: root escribe cuentas suyas y su huella en gate-seen.json y lanza un reinstall
     (reinicia guardián y gate): el guardián no ve nada, y el testigo tampoco (el latido «starting» iba sin gate y
