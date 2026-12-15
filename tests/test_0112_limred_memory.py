@@ -161,5 +161,47 @@ class Conntrack(unittest.TestCase):
         self.assertTrue(scopable)   # el corte por cuenta (salida, meta skuid) no toca lo que va por FORWARD
 
 
+class ContainerReverseShell(unittest.TestCase):
+    """Revisión #2 (regresión de W2): la reverse shell de un contenedor bridge va por FORWARD; su PROPIO flujo no es
+    «otro que comparte el destino» y se vuelve a cortar para todo el host. Lo que otro contenedor comparte de verdad,
+    solo para las direcciones del actor, en FORWARD."""
+    C2, PORT = "45.9.148.66", 4444   # global (198.51.100.0/24 es de documentación: cut_c2 no corta eso)
+
+    def setUp(self):
+        _isolate(self)
+        self.flows = [{"proto": "tcp", "state": "ESTABLISHED", "src": "172.17.0.5", "dst": self.C2, "sport": 51000,
+                       "dport": self.PORT, "assured": True}]
+        self.puts = []
+        from arx.modules import containers
+        for obj, name, value in (
+                (ctdump, "flows", lambda *a, **k: self.flows),
+                (response.recon, "connection_owners", lambda *a, **k: []),
+                (response.recon, "local_ips", lambda *a, **k: ["10.0.2.15", "172.17.0.1", "127.0.0.1"]),
+                (response, "_untouchable_peer", lambda ip: None),
+                (response.selfnet, "arx_destination", lambda ip: False),
+                (containers, "addresses", lambda pid: ["172.17.0.5"] if pid == 4242 else []),
+                (response, "_nft_available", lambda: True), (response, "_nft_setup", lambda: True),
+                (response, "_nft_put", lambda n, e, t: (self.puts.append((n, e)) or
+                                                       type("R", (), {"returncode": 0, "stderr": ""})())),
+                (response, "register_block", lambda *a, **k: None), (response, "record", lambda *a, **k: None)):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_its_own_forwarded_flow_does_not_make_it_shared(self):
+        self.assertIsNone(response.c2_keep_reason(self.C2, self.PORT, 0, [4242], since=None, proven=True))
+        response.cut_c2(self.C2, self.PORT, "ctr", ttl_min=None, uid=0, pids=[4242], proven=True)
+        self.assertEqual(self.puts, [("c2_out4", f"{self.C2} . {self.PORT}")])   # para todo el host, FORWARD incluido
+
+    def test_shared_with_another_container_is_cut_for_the_actor_addresses(self):
+        self.flows.append({"proto": "tcp", "state": "ESTABLISHED", "src": "172.17.0.9", "dst": self.C2,
+                           "sport": 52000, "dport": self.PORT, "assured": True})
+        response.cut_c2(self.C2, self.PORT, "ctr", ttl_min=None, uid=0, pids=[4242], proven=True)
+        self.assertEqual(self.puts, [("c2s_out4", f"172.17.0.5 . {self.C2} . {self.PORT}")])
+        rv = {"tool": "nft_c2s", "ip": self.C2, "port": self.PORT, "src": "172.17.0.5"}
+        self.assertEqual(response._revert_argv(rv)[-1], f"{{ 172.17.0.5 . {self.C2} . {self.PORT} }}")
+        self.assertTrue(response._never_lift({"revert": rv}))
+
+
 if __name__ == "__main__":
     unittest.main()

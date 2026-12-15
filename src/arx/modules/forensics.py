@@ -171,7 +171,7 @@ def indicators(since: str | None = None) -> dict:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         # 0.1.2 · lim-red (L2-6): un corte solo para una cuenta es de una IP compartida (con Arx o con otras cuentas,
         # un anycast): no se reparte como indicador
-        if b.get("kind") == "c2_contact" and rv.get("ip") and rv.get("tool") != "nft_c2u":
+        if b.get("kind") == "c2_contact" and rv.get("ip") and rv.get("tool") not in ("nft_c2u", "nft_c2s"):
             kinds.add("c2_contact")
             add(rv["ip"], "c2_contact")
     return {"arx_indicators": 1, "attack_kinds": sorted(kinds), "ips": sorted(ips),
