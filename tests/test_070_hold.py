@@ -1,6 +1,6 @@
-"""Señuelo HTV-FS01, 8 de diciembre (ataque real): un bot entró con una contraseña débil, dejó su programa en
+"""En pruebas, 8 de diciembre (ataque real): un bot entró con una contraseña débil, dejó su programa en
 /var/tmp/.update-logs y persistencia en cron. Arx lo suspendió a los 38 s; la suspensión caducó a los 60 min, Arx escaló
-a «decide tú» y, sin nadie que decidiera, el bot corrió 19 h. Lo suspendido con señales claras de daño queda retenido."""
+a «decide tú» y, sin nadie que decidiera, el bot siguió. Lo suspendido con señales claras de daño queda retenido."""
 import os
 
 os.environ["ARX_LANG"] = "es"

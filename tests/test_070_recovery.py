@@ -167,7 +167,7 @@ class Cycle(unittest.TestCase):
                             os.stat(os.path.join(base, v2, "data", relp)).st_ino)
 
     def test_a_version_that_is_gone_is_forgotten_and_a_new_one_taken_at_once(self):
-        """Lab B3 en Hetzner: el sistema de ficheros se rehízo y el estado seguía diciendo «hay una versión de hace
+        """Lab B3: el sistema de ficheros se rehízo y el estado seguía diciendo «hay una versión de hace
         un rato»: no se hacía otra y recuperar buscaba versiones que ya no existían."""
         t0 = time.time() - 600
         recovery.tick([self.root], {}, now=t0)
