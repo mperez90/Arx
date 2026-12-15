@@ -4006,22 +4006,26 @@ def guardian_leave_secrets() -> None:
     st = _stat(os.getpid())
     mine = bpflsm.who_key(os.getpid(), bpflsm.ROLE_GUARD, st[1] if st else 0)
     for path in bpflsm.secret_sets():
+        # los dos descriptores ANTES de borrar su registro: después ya no es nadie y el núcleo no se los da (lab de
+        # totp-gate, paso 7: quedaba `who` vacío y el conjunto ocupado, y el gate nuevo esperaba para siempre)
         try:
             who = bpflsm.obj_get(os.path.join(path, "who"))
         except OSError:
             continue
         try:
+            occ = bpflsm.obj_get(os.path.join(path, "occupied"))
+        except OSError:
+            os.close(who)
+            continue
+        try:
             bpflsm.map_delete(who, mine)
             if not bpflsm.map_items(who, 16, 4, bpflsm.MAX_WHO):
-                occ = bpflsm.obj_get(os.path.join(path, "occupied"))
-                try:
-                    bpflsm.map_delete(occ, struct.pack("<I", 0))
-                finally:
-                    os.close(occ)
+                bpflsm.map_delete(occ, struct.pack("<I", 0))
         except OSError:
             pass
         finally:
             os.close(who)
+            os.close(occ)
 
 
 def _tell_distrust(st: dict) -> None:

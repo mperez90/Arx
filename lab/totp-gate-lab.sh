@@ -140,6 +140,32 @@ check "el código del superadmin sigue valiendo tras el relevo" bash -c "echo \"
 check "y root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
 check "la memoria del gate, fuera del swap" on "arx protect | grep -q 'locked (never written to swap)'"
 
+step "7. una actualización del paquete: el gate y el guardián se van por una salida aceptada (vacante)"
+OLDSET=$(on "ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null | head -1")
+check "reinstalar el paquete (preinst para los dos; postinst los arranca)" on "cd /tmp/arxsrc && \
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq --reinstall ./dist/arx_all.deb >/dev/null 2>&1"
+check "el guardián y el gate vuelven" waitfor 60 on "systemctl is-active -q arx && systemctl is-active -q arx-gate"
+check "el gate nuevo fija un conjunto nuevo y el vacante se va" waitfor 60 on \
+    "test \"\$(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null)\" != '' && ! test -e '$OLDSET'"
+check "y lee los secretos sin esperar a nadie" waitfor 60 on "arx protect | grep -q 'pinned in bpffs'"
+R=$(acct config set lang en)
+check "el código del superadmin vale tras la actualización" bash -c "echo \"$R\" | grep -q 'lang'"
+check "root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+
+step "8. matar a los dos a la fuerza: nadie lee los secretos hasta reiniciar (falla cerrado)"
+on "systemctl kill -s KILL arx-gate; sleep 0.5; kill -KILL \$(systemctl show -p MainPID --value arx) 2>/dev/null; true"
+check "vuelven los dos (systemd)" waitfor 90 on "systemctl is-active -q arx && systemctl is-active -q arx-gate"
+check "el gate nuevo espera: el núcleo guarda los secretos para el que murió" waitfor 60 on \
+    "arx protect | grep -q 'waits for the guardian'"
+check "root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+# el guardián lo mira en cada barrido (cada 30 s) y avisa pasado un minuto desde que vio esperar al gate
+if waitfor 240 on "grep -q \"the guardian could not hand them over\" /var/lib/arx/incidents.jsonl"; then
+    pass "y al minuto, un aviso crítico que dice que reiniciar lo libera"
+else
+    fail "y al minuto, un aviso crítico que dice que reiniciar lo libera"
+    on "journalctl -u arx --since '-6min' --no-pager | grep -i -E 'secret|gate|crit' | tail -8"
+fi
+
 echo
 echo "totp-gate-lab: $PASS ok, $FAIL fallos"
 [ "$FAIL" = 0 ]
