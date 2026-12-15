@@ -14,10 +14,15 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 VM=${ARX_LAB_VM:-dnse-d13}
 REV=${ARX_LAB_REV:-HEAD}
+# la consola de la VM de cada apagado (lo que el diario no llega a guardar si el apagado se alarga), aquí
+SERIAL_DIR=${ARX_LAB_SERIAL_DIR:-$(mktemp -d)}
 ACCT=labadmin
 KEY="una clave larga del laboratorio"
-C2=45.9.148.99      # el destino sin DNS
-OK=45.9.148.98      # el que se resuelve
+# cada fase con sus destinos (lo ya visto por Arx en una fase no se repite en la siguiente)
+C2A=45.9.148.97     # fase A: el destino sin DNS
+OKA=45.9.148.98     # fase A: el que se resuelve
+C2=45.9.148.99      # fase B: el destino sin DNS
+OK=45.9.148.96      # fase B: el que se resuelve
 NS=45.9.148.53      # su servidor DNS
 FAILED=0
 LASTWIN=$(mktemp)
@@ -47,6 +52,7 @@ reboot_vm() {
   local t0=$SECONDS
   limactl stop "$VM" >/dev/null 2>&1
   STOP_S=$((SECONDS - t0))
+  cp "$HOME/.lima/$VM/serialv.log" "$SERIAL_DIR/apagado-$(date +%H%M%S).log" 2>/dev/null
   limactl start "$VM" >/dev/null 2>&1 || { echo "la VM no volvió a arrancar"; exit 2; }
   within 180 vsh "systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'" || true
 }
@@ -59,7 +65,7 @@ for line in open('/var/lib/arx/incidents.jsonl', errors='replace'):
     except ValueError:
         continue
     t = e.get('target') if isinstance(e.get('target'), dict) else {}
-    if e.get('kind') == 'c2_command' and t.get('ip') == '$1':
+    if 'c2_command' in (e.get('kind'), e.get('finding_kind')) and t.get('ip') == '$1':
         print(e.get('sev'), t.get('literal'))" 2>/dev/null
 }
 has_high_literal() { c2_seen "$1" | grep -q '^high True$'; }
@@ -74,6 +80,9 @@ fi
 limactl list --format '{{.Status}}' "$VM" | grep -q Running || limactl start "$VM" >/dev/null 2>&1
 within 180 vsh "systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'" || true
 echo "lsm: $(v cat /sys/kernel/security/lsm) · núcleo $(v uname -r) · systemd $(v systemctl --version | head -1)"
+echo "consola de los apagados: $SERIAL_DIR"
+vsh "mkdir -p /etc/systemd/journald.conf.d; printf '[Journal]\nForwardToConsole=yes\nTTYPath=/dev/hvc0\nMaxLevelConsole=info\n' \
+  > /etc/systemd/journald.conf.d/50-lab-console.conf; systemctl restart systemd-journald"
 
 step "instalación: el .deb de esta rama, setup, base y servicio"
 vsh "rm -rf /build && mkdir -p /build"
@@ -104,9 +113,9 @@ ip netns add labc2 2>/dev/null
 ip link add vc2h type veth peer name vc2n
 ip link set vc2n netns labc2
 ip addr add 10.99.0.1/30 dev vc2h && ip link set vc2h up
-ip netns exec labc2 sh -c 'ip addr add 10.99.0.2/30 dev vc2n; for a in $C2 $OK $NS; do ip addr add \$a/32 dev vc2n; done
+ip netns exec labc2 sh -c 'ip addr add 10.99.0.2/30 dev vc2n; for a in $C2A $OKA $C2 $OK $NS; do ip addr add \$a/32 dev vc2n; done
   ip link set vc2n up; ip link set lo up; ip route add default via 10.99.0.1'
-for a in $C2 $OK $NS; do ip route add \$a/32 via 10.99.0.2; done
+for a in $C2A $OKA $C2 $OK $NS; do ip route add \$a/32 via 10.99.0.2; done
 EOF
 limactl shell "$VM" sudo tee /opt/arxlab/c2srv.py >/dev/null <<'EOF'
 import socket, struct, threading, time
@@ -131,7 +140,7 @@ def dns():
         while q[end]:
             end += 1 + q[end]
         question = q[12:end + 5]
-        ans = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("45.9.148.98")
+        ans = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(open("/opt/arxlab/answer").read().strip())
         u.sendto(qid + b"\x81\x80" + struct.pack("!HHHH", 1, 1, 0, 0) + question + ans, peer)
 threading.Thread(target=dns, daemon=True).start()
 tcp()
@@ -154,12 +163,13 @@ if addr:
 while True:
     if not s.recv(64):
         time.sleep(86400)
-    subprocess.Popen(["/bin/sh", "-c", "sleep 3"])   # una shell que dura lo bastante para verla
+    subprocess.Popen(["/bin/sh", "-c", "sleep 3; true"])   # una shell que sigue siendo shell unos segundos
 EOF
 vsh 'chmod 0755 /opt/arxlab/net.sh
 printf "[Unit]\nAfter=network-pre.target\nBefore=network.target\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/opt/arxlab/net.sh\n[Install]\nWantedBy=multi-user.target\n" > /etc/systemd/system/lab-c2net.service
 printf "[Unit]\nAfter=lab-c2net.service\nRequires=lab-c2net.service\n[Service]\nExecStart=/usr/sbin/ip netns exec labc2 /usr/bin/python3 /opt/arxlab/c2srv.py\n[Install]\nWantedBy=multi-user.target\n" > /etc/systemd/system/lab-c2srv.service'
-for x in "implant $C2" "resolved resolve"; do set -- $x
+echo "$OKA" | limactl shell "$VM" sudo tee /opt/arxlab/answer >/dev/null
+for x in "implant $C2A" "resolved resolve"; do set -- $x
   printf '[Unit]\nAfter=lab-c2srv.service\nBefore=arx.service\n[Service]\nType=notify\nNotifyAccess=main\nExecStartPre=/bin/sleep 1\nExecStart=/usr/bin/python3 /opt/arxlab/client.py %s\nTimeoutStartSec=30\n[Install]\nWantedBy=multi-user.target\n' "$2" \
     | limactl shell "$VM" sudo tee "/etc/systemd/system/lab-$1.service" >/dev/null
 done
@@ -177,12 +187,14 @@ clients_first() {
 }
 check "los dos clientes del lab conectaron antes que el guardián" clients_first
 check "el vigía no corre (enmascarado)" bash -c "! limactl shell $VM sudo systemctl is-active -q arx-dnsearly"
-check "c2_command hacia $C2 visto" within 240 has_any "$C2"
-echo "  c2_command hacia $C2: $(c2_seen "$C2" | tr '\n' ' ')"
-check "sin el vigía, Arx no afirma «nadie la resolvió» hacia $C2" no_literal "$C2"
+check "c2_command hacia $C2A visto" within 240 has_any "$C2A"
+echo "  c2_command hacia $C2A: $(c2_seen "$C2A" | tr '\n' ' ') · hacia $OKA: $(c2_seen "$OKA" | tr '\n' ' ')"
+check "sin el vigía, Arx no afirma «nadie la resolvió» hacia $C2A" no_literal "$C2A"
+# la fase B, con otros destinos: el cliente sin DNS va a $C2 y el DNS contesta $OK
+echo "$OK" | limactl shell "$VM" sudo tee /opt/arxlab/answer >/dev/null
+vsh "sed -i 's|client.py $C2A|client.py $C2|' /etc/systemd/system/lab-implant.service && systemctl daemon-reload"
 v systemctl unmask arx-dnsearly >/dev/null 2>&1
 v systemctl enable arx-dnsearly >/dev/null 2>&1
-vsh 'rm -f /var/lib/arx/incidents.jsonl.lab; cp /var/lib/arx/incidents.jsonl /var/lib/arx/incidents.jsonl.lab; : > /var/lib/arx/incidents.jsonl'
 
 step "B · con el vigía: la conexión del arranque, sin DNS, es alta"
 B0=$(boot_id); reboot_vm; B1=$(boot_id)

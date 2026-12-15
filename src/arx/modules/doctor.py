@@ -916,14 +916,6 @@ def _dns_watch_units() -> tuple[bool, bool]:
     return os.path.exists(service.UNIT_PATH), os.path.exists(dnsearly.UNIT_PATH)
 
 
-def _btime() -> float | None:
-    try:
-        with open("/proc/stat", encoding="ascii") as f:
-            return next((float(ln.split()[1]) for ln in f if ln.startswith("btime ")), None)
-    except (OSError, ValueError, IndexError):
-        return None
-
-
 def check_dns_boot(c: dict) -> dict:
     """El vigía del DNS (arx-dnsearly.service): escucha las respuestas DNS desde antes de que haya red y el guardián
     juzga con ello las conexiones abiertas antes de que él arrancara."""
@@ -959,10 +951,8 @@ def check_dns_boot(c: dict) -> dict:
         return _check("dns_boot", FAIL, tr("the rule of the DNS watch is not in the inet arx table"),
                       tr("the guard puts it back within a minute; if it does not:  journalctl -u arx -n 50"))
     parts = [tr("listening"), tr("{n} DNS answer(s) since it started", n=data["answers"])]
-    boot = _btime()
-    first = min((a for a, _b in data["spans"]), default=None)
-    if boot is not None and first is not None:
-        parts.append(tr("since {age} after boot", age=_human_age(first - boot)))
+    if data.get("boot_s") is not None:   # medido con el reloj del núcleo (el de pared se corrige al arrancar)
+        parts.append(tr("since {age} after boot", age=_human_age(data["boot_s"])))
     if data["net_up"]:
         return _check("dns_boot", WARN, " · ".join(parts + [tr("it started when this boot already had network")]),
                       tr("from the next boot on it starts before the network"))

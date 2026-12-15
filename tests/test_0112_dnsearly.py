@@ -136,7 +136,7 @@ class Listening(unittest.TestCase):
                 (dnsearly, "boot_id", lambda: "arranque-1"),
                 (dnsearly, "_subscribe", lambda: self.sock), (dnsearly, "_changes_socket", lambda: self.changes),
                 (dnsearly, "rule_identity", lambda: self.ident[0]), (dnsearly, "tcp_cookies", lambda: self.cookies),
-                (dnsearly, "network_up", lambda proc="/proc": self.net[0]),
+                (dnsearly, "network_up", lambda proc="/proc": self.net[0]), (dnsearly, "uptime", lambda proc="/proc": 4.5),
                 (dnsearly.select, "select", lambda r, w, x, t=None: (r, [], []))):
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -165,7 +165,7 @@ class Listening(unittest.TestCase):
         data = self._saved()
         self.assertTrue(data["same_boot"] and data["listening"] and data["bound"] and data["rule"])
         self.assertEqual(data["spans"], [(1000.0, 1010.0)])
-        self.assertEqual((data["before_at"], data["before"]), (1000.0, frozenset({101, 102})))
+        self.assertEqual((data["before_at"], data["before"], data["boot_s"]), (1000.0, frozenset({101, 102}), 4.5))
         self.assertEqual(data["resolved"][C2], ("example.net", 1010.0))
 
     def test_with_the_network_already_up_nothing_is_claimed_from_before(self):

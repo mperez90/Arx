@@ -104,7 +104,8 @@ class Host(unittest.TestCase):
         self.dns_units = [True, True]
         self.dns = {"same_boot": True, "at": NOW.timestamp() - 3, "listening": True, "bound": True, "rule": True,
                     "error": None, "spans": [(BOOT + 4.0, NOW.timestamp() - 3)], "resolved": {}, "before_at": BOOT + 4.5,
-                    "before": frozenset(), "net_up": False, "refused": 0, "refused_at": None, "started": BOOT + 3.9,
+                    "before": frozenset(), "net_up": False, "boot_s": 4.4, "refused": 0, "refused_at": None,
+                    "started": BOOT + 3.9,
                     "answers": 812, "restart": None, "pid": 400, "code": "x"}
         config.save_config({"providers": {"openai": "gpt-test"}, "fallback_order": ["openai"],
                             "notify": {"webhook_url": "https://hooks.example/x"}, "telemetry": {"consent": "no"},
@@ -134,7 +135,7 @@ class Host(unittest.TestCase):
                 # L4-7: ni la configuración de FUSE ni los montajes del host que corre las pruebas
                 (fusefence, "conf_allows_other", lambda paths=None: None), (fusefence, "untrusted_mounts", lambda: ()),
                 # 0.1.2: el vigía del DNS desde el arranque, instalado y escuchando desde antes de la red
-                (doctor, "_dns_watch_units", lambda: tuple(self.dns_units)), (doctor, "_btime", lambda: BOOT),
+                (doctor, "_dns_watch_units", lambda: tuple(self.dns_units)),
                 (dnsearly, "store", lambda force=False: self.dns)]:
             p = mock.patch.object(obj, name, value)
             p.start()

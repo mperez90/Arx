@@ -239,6 +239,15 @@ def network_up(proc: str = "/proc") -> bool:
     return False
 
 
+def uptime(proc: str = "/proc") -> float | None:
+    """Segundos desde el arranque del host (el reloj del núcleo: no salta si el de pared se corrige)."""
+    try:
+        with open(f"{proc}/uptime", encoding="ascii") as f:
+            return float(f.read(64).split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def tcp_cookies() -> set[int] | None:
     """Las conexiones TCP que existen ahora en el espacio de red del host (todas menos las de escucha), por su cookie."""
     from arx.modules import flowwatch
@@ -393,6 +402,7 @@ class Watch:
         self.before_at: float | None = None
         self.before: list[int] = []
         self.net_up: bool | None = None
+        self.boot_s: float | None = None
         self.started = now()
         self.saved = float("-inf")
         self.dirty = True
@@ -426,6 +436,7 @@ class Watch:
                 self.before_at = float(data["before_at"])
                 self.before = [int(c) for c in data["before"] if isinstance(c, int)][:BEFORE_MAX]
             self.net_up = data.get("net_up") if isinstance(data.get("net_up"), bool) else None
+            self.boot_s = data.get("boot_s") if isinstance(data.get("boot_s"), (int, float)) else None
             self.refused = int(data.get("refused") or 0) if isinstance(data.get("refused"), int) else 0
             self.refused_at = data.get("refused_at") if isinstance(data.get("refused_at"), (int, float)) else None
             self.first_of_boot = False
@@ -483,6 +494,7 @@ class Watch:
         después de este momento, mientras se escuchaba)."""
         if not self.first_of_boot or self.before_at is not None or self.net_up is not None:
             return
+        self.boot_s = uptime()
         self.net_up = network_up()
         if self.net_up:
             return
@@ -597,6 +609,7 @@ class Watch:
                              if now - b <= dnstunnel.COVERAGE_KEEP_S],
                 "before_at": round(self.before_at, 3) if self.before_at is not None else None,
                 "before": list(self.before) if self.before_at is not None else [], "net_up": self.net_up,
+                "boot_s": round(self.boot_s, 3) if self.boot_s is not None else None,
                 "resolved": {ip: [dom, round(t, 3)] for ip, (dom, t) in self.resolved.items()
                              if now - t <= dnstunnel.RESOLVED_TTL_S},
                 "refused": self.refused, "refused_at": self.refused_at, "restart": self.restart}
@@ -766,6 +779,7 @@ def parse(raw: dict, boot: str | None = None) -> dict | None:
             "bound": bool(raw.get("bound")), "rule": bool(raw.get("rule")), "error": raw.get("error"),
             "spans": spans, "resolved": res, "before_at": before_at, "before": before,
             "net_up": raw.get("net_up") if isinstance(raw.get("net_up"), bool) else None,
+            "boot_s": raw.get("boot_s") if same and isinstance(raw.get("boot_s"), (int, float)) else None,
             "refused": raw.get("refused") if isinstance(raw.get("refused"), int) else 0,
             "refused_at": raw.get("refused_at") if isinstance(raw.get("refused_at"), (int, float)) else None,
             "started": raw.get("started") if isinstance(raw.get("started"), (int, float)) else None,
