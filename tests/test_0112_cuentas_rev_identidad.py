@@ -40,6 +40,7 @@ class FakeProcs:
         self.main = {}
         self.started = {}         # unidad → InactiveExitTimestampMonotonic en segundos
         self.active = {}          # unidad → ActiveEnterTimestampMonotonic en segundos
+        self.types = {"arx.service": "simple", "arx-gate.service": "notify"}
         self.members = {}
         self.cgroup = {}
 
@@ -59,8 +60,8 @@ class FakeProcs:
             return [c for c, p in self.procs.items() if p[0] == pid and c != pid]
         return (mock.patch.object(selfprotect, "_stat", stat), mock.patch.object(selfprotect, "_exe_argv", ident),
                 mock.patch.object(selfprotect, "_systemd_main", lambda unit: self.main.get(unit)),
-                mock.patch.object(selfprotect, "_unit_started", lambda unit: self.started.get(unit)),
-                mock.patch.object(selfprotect, "_unit_active_since", lambda unit: self.active.get(unit)),
+                mock.patch.object(selfprotect, "_unit_times",
+                                  lambda unit: (self.started.get(unit), self.active.get(unit), self.types.get(unit, ""))),
                 mock.patch.object(selfprotect, "_children", children),
                 mock.patch.object(selfprotect, "_all_pids", lambda: list(self.procs)),
                 mock.patch.object(selfprotect, "_clk_tck", lambda: TCK),
@@ -208,6 +209,33 @@ class N1_AForgedMainPid(_Base):
         self.f.active["arx-gate.service"] = 45.0
         selfprotect.forget_identity()
         self.assertEqual(selfprotect._main_pid("arx-gate.service"), 600)
+
+    def test_a_copy_born_just_before_the_gate_said_ready_takes_nothing(self):
+        """Verificación de 7db36d6: en arx-gate (Type=notify) «active» es READY, y el gate de verdad nació segundos
+        antes. Una copia con los argumentos del gate nacida entre READY − 0,5 s y READY se llevaba la identidad (y el
+        rol del gate en el núcleo); ahora solo crea duda."""
+        self.f.active["arx-gate.service"] = 45.0
+        self.f.add(950, 1, argv=GATE_ARGV, start=4480)
+        selfprotect.forget_identity()
+        self.assertIsNone(selfprotect._main_pid("arx-gate.service"))
+        self.assertEqual(selfprotect._ambiguous.get("arx-gate.service"), [600, 950])
+        procs = selfprotect.arx_procs()
+        self.assertNotEqual(procs.get(950), bpflsm.ROLE_GATE)
+        self.assertNotIn("arx-gate.service", selfprotect._forged)
+
+    def test_a_copy_born_after_ready_is_not_a_candidate(self):
+        """Y una copia nacida después de READY dejaba la identidad en duda (la CLI y el guardián rechazaban al gate)."""
+        self.f.active["arx-gate.service"] = 45.0
+        self.f.add(951, 1, argv=GATE_ARGV, start=90000)
+        selfprotect.forget_identity()
+        self.assertEqual(selfprotect._main_pid("arx-gate.service"), 600)
+        self.assertNotIn("arx-gate.service", selfprotect._ambiguous)
+
+    def test_a_simple_unit_with_a_later_copy_keeps_the_real_one(self):
+        self.f.active["arx.service"] = 50.0
+        self.f.add(952, 1, start=90000)                      # `systemd-run … arx guard` mucho después
+        selfprotect.forget_identity()
+        self.assertEqual(selfprotect._main_pid("arx.service"), 500)
 
     def test_a_suspend_after_the_guardian_started_does_not_lose_it(self):
         self.f.active["arx.service"] = 50.0
@@ -474,23 +502,26 @@ class VF_N1_TheSweepNeverKillsTheGuardian(_SweepBase):
         self.f.main["arx.service"] = fake
         self.unit["arx.service"]["MainPID"] = str(fake)
 
-    def test_a_fresh_gate_with_a_forged_main_pid_kills_nobody(self):
+    def test_a_fresh_gate_with_a_forged_main_pid_never_kills_the_guardian(self):
         self.forge()
         self.f.add(777, 4242, exe="/usr/bin/bash", argv=["bash"])
-        self.tree["arx.service"]["/cg/arx.service"].append(777)
+        self.f.add(911, 910, exe="/usr/bin/sleep", argv=["sleep", "1"], start=900001)   # del linaje del nombrado
+        self.tree["arx.service"]["/cg/arx.service"] += [777, 911]
         selfprotect.forget_identity()
         self.sweep()
-        self.assertEqual(self.killed, [])                       # ni el guardián ni nada: la identidad está en disputa
+        self.assertEqual(self.killed, [777])                    # ni el guardián, ni lo del nombrado por systemd
         self.assertEqual(selfprotect.arx_procs()[500], bpflsm.ROLE_GUARD)
 
-    def test_a_running_gate_stops_sweeping_when_systemd_names_another(self):
+    def test_a_running_gate_keeps_sweeping_when_systemd_names_another(self):
+        """Verificación de 7db36d6: antes se apagaba el barrido mientras durase la falsificación; una bomba de fork
+        colgada de otro proceso del cgroup se quedaba."""
         self.assertEqual(selfprotect._main_pid("arx.service", now=0.0), 500)
         self.forge()
         self.assertEqual(selfprotect._main_pid("arx.service", now=selfprotect.MAIN_RECHECK_S + 1), 500)
         self.f.add(777, 4242, exe="/usr/bin/bash", argv=["bash"])
         self.tree["arx.service"]["/cg/arx.service"].append(777)
         self.sweep()
-        self.assertEqual(self.killed, [])
+        self.assertEqual(self.killed, [777])
 
     def test_two_candidates_kill_nobody(self):
         self.f.add(900, 1, argv=GUARD_ARGV, start=900000)
@@ -576,6 +607,15 @@ class VF_N3_ForeignLinesInArxUnits(unittest.TestCase):
                                                     "ignore_errors=yes ; start_time=[n/a] }"}
         self.k._audit_units(now=1000.0)
         self.assertEqual(self.k.events, [])
+
+    def test_arx_launched_as_a_module_is_also_arx(self):
+        """Verificación de 7db36d6: un ExecStopPost con `python3 -m arx.cli service stopped` salía como ajeno."""
+        for argv in ("/usr/bin/python3 -m arx.cli service stopped", "/usr/bin/env python3 /usr/lib/arx/arx.pyz service stopped"):
+            self.show["arx.service"] = {"ExecStopPost": "{ path=/usr/bin/python3 ; argv[]=%s ; ignore_errors=yes }" % argv}
+            self.k.events.clear()
+            self.k._units_at = -1e9
+            self.k._audit_units(now=1000.0)
+            self.assertEqual(self.k.events, [], argv)
 
     def test_a_foreign_reload_and_drop_in_are_reported(self):
         self.show["arx.service"] = {"DropInPaths": selfprotect.DROPIN + " /etc/systemd/system/arx.service.d/rev.conf",

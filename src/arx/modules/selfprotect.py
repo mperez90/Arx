@@ -336,13 +336,18 @@ def _systemd_main(unit: str) -> int | None:
     return pid if pid > 0 else None
 
 
-def _unit_started(unit: str) -> float | None:
-    """Cuándo arrancó la unidad (InactiveExitTimestampMonotonic, en segundos del reloj monotónico); None si no se sabe."""
-    try:
-        us = int(_systemd_show(unit, ("InactiveExitTimestampMonotonic",)).get("InactiveExitTimestampMonotonic") or 0)
-    except ValueError:
-        return None
-    return us / 1e6 if us > 0 else None
+def _unit_times(unit: str) -> tuple[float | None, float | None, str]:
+    """(salida de «inactive», entrada en «active», Type) de la unidad, en segundos del reloj monotónico; None lo que no
+    se sabe. Una sola consulta a systemd (verificación de 7db36d6)."""
+    sh = _systemd_show(unit, ("InactiveExitTimestampMonotonic", "ActiveEnterTimestampMonotonic", "Type"))
+
+    def sec(key):
+        try:
+            us = int(sh.get(key) or 0)
+        except ValueError:
+            return None
+        return us / 1e6 if us > 0 else None
+    return sec("InactiveExitTimestampMonotonic"), sec("ActiveEnterTimestampMonotonic"), str(sh.get("Type") or "")
 
 
 def _arx_argv(pid: int) -> list[str] | None:
@@ -353,19 +358,7 @@ def _arx_argv(pid: int) -> list[str] | None:
     exe, argv = got
     if not os.path.basename(exe).startswith("python"):
         return None
-    marks = [os.path.basename(a) for a in argv[:4]]
-    if not any(m == "arx" or m.startswith("arx.") or m == "arx.cli" for m in marks):
-        return None
-    return argv
-
-
-def _unit_active_since(unit: str) -> float | None:
-    """Cuándo pasó la unidad a «active» (ActiveEnterTimestampMonotonic, en segundos); None si no se sabe."""
-    try:
-        us = int(_systemd_show(unit, ("ActiveEnterTimestampMonotonic",)).get("ActiveEnterTimestampMonotonic") or 0)
-    except ValueError:
-        return None
-    return us / 1e6 if us > 0 else None
+    return argv if _arx_marks(argv) else None
 
 
 def _looks_like_arx(pid: int, unit: str) -> bool:
@@ -395,26 +388,29 @@ def _candidates(unit: str) -> list[int]:
 
     Verificación final N1, variante (a): un falso nacido 1,2 s antes de un rearranque pasaba. No era el margen de 2 s:
     en un rearranque automático la unidad sale de «inactive» cuando muere el proceso (InactiveExitTimestamp), y el
-    nuevo se lanza RestartSec después (medido en systemd 257: 10 s). El momento del lanzamiento lo marca la entrada en
-    «active» (ActiveEnterTimestamp: con Type=simple, 0,2 ms después de lanzarlo; MAINPID= no lo mueve). Así que se mira
-    primero si nació en ese momento (entre ACTIVE_SLACK_S antes y un tick después: un falso lanzado más tarde tampoco
-    entra) y, si no queda nadie (Type=notify, que pasa a «active» al decir READY; o una unidad aún arrancando), desde la
-    salida de «inactive». Lo peor que deja la segunda es la duda (dos candidatos: ninguno es el servicio), nunca dar por
-    Arx a uno de antes.
+    nuevo se lanza RestartSec después (medido en systemd 257: 10 s). Por eso la ventana va primero contra la entrada
+    en «active» (ActiveEnterTimestamp; MAINPID= no la mueve), que es el límite de arriba siempre: nadie lanzado después
+    puede ser el proceso principal de este arranque. El de abajo depende del tipo de la unidad (verificación de
+    7db36d6): con Type=simple, «active» llega 0,2 ms después de lanzarlo, y se mira desde ACTIVE_SLACK_S antes; con
+    Type=notify (arx-gate), «active» es READY, segundos después de lanzarlo, y se mira desde la salida de «inactive»:
+    una copia nacida mientras el gate arranca solo crea duda (dos candidatos), nunca se lleva la identidad. Si así no
+    queda nadie (una unidad aún arrancando, o una suspensión después del lanzamiento), desde la salida de «inactive» y
+    sin tope: lo peor que deja es la duda, nunca dar por Arx a uno de antes.
 
     Los comienzos de /proc van en el reloj que cuenta la suspensión (CLOCK_BOOTTIME, en ticks truncados: un tick de
     tolerancia) y los de systemd en el que no (CLOCK_MONOTONIC): la primera comparación suma toda la suspensión hasta
     ahora (exacta si no hubo suspensión después del lanzamiento, el caso de un servidor). Sin datos de systemd no se
     descarta a nadie por la hora."""
-    began = _unit_started(unit)
-    active = _unit_active_since(unit)
+    began, active, kind = _unit_times(unit)
     tick = 1.0 / _clk_tck()
-    if began is None:
-        lo, hi = None, None
-    elif active is not None and active >= began:   # lanzado justo antes de entrar en «active»: ni antes ni después
-        lo, hi = active - ACTIVE_SLACK_S + _suspended(), active + _suspended() + tick
-    else:
-        lo, hi = began + _suspended() - tick, None
+    lo = hi = None
+    if began is not None:
+        susp = _suspended()
+        if active is not None and active >= began:
+            hi = active + susp + tick
+            lo = active - ACTIVE_SLACK_S + susp if kind == "simple" else began + susp - tick
+        else:
+            lo = began + susp - tick
     strict, lenient = [], []
     for pid in _all_pids():
         st = _stat(pid)
@@ -678,13 +674,13 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
 #     Pasado ese tiempo, el ControlPID (y lo suyo) solo se deja si es Arx (el ExecStopPost de la unidad);
 #   · lo ajeno que se deja por esas exenciones se avisa igual (una vez por proceso), y el gate avisa de los drop-ins y
 #     las órdenes Exec* de las unidades de Arx que Arx no puso;
-#   · nunca se barre con la identidad en disputa (N1): MainPID falsificado, varios candidatos o ninguno.
+#   · nunca se barre sin identidad o con ella en duda (N1: varios candidatos o ninguno); con el MainPID falsificado se
+#     barre dejando el linaje del de verdad y el del que nombra systemd.
 # Un cgroup dentro de una unidad sin Delegate= no lo crea systemd: se mata entero (cgroup.kill) y se quita.
 NEWBORN_S = 10.0
 TRANSIENT_STATES = ("activating", "reloading", "deactivating")
 TRANSIENT_MAX_S = 120.0
 FOREIGN_PASSES = 5
-SYSTEMD_EXES = ("systemd", "systemd-executor")
 UNIT_CHECK_S = 60.0
 UNIT_EXEC_PROPS = ("ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost")
 
@@ -769,11 +765,16 @@ def _systemd_newborn(pid: int) -> bool:
     return exe == "systemd" and (_comm(pid) or "").startswith("(")
 
 
+def _arx_marks(argv: list[str]) -> bool:
+    """¿Esos argumentos corren el programa de Arx? (`arx`, `…/arx.pyz`, `-m arx.cli`: las marcas de _arx_argv)"""
+    return any(m == "arx" or m.startswith("arx.") for m in (os.path.basename(a) for a in argv[:4]))
+
+
 def _own_stop_post(value: str) -> bool:
-    """¿El ExecStopPost de arx.service es el que pone Arx (`… arx service stopped`)?"""
+    """¿El ExecStopPost de arx.service es el que pone Arx (`… arx service stopped`, con cualquiera de las formas de
+    lanzar Arx: el script, el zipapp o `python3 -m arx.cli`)?"""
     cmds = re.findall(r"argv\[\]=([^;]*)", value or "")
-    return len(cmds) == 1 and cmds[0].split()[-2:] == ["service", "stopped"] \
-        and any(os.path.basename(a) == "arx" or a.endswith("arx.pyz") for a in cmds[0].split()[:3])
+    return len(cmds) == 1 and cmds[0].split()[-2:] == ["service", "stopped"] and _arx_marks(cmds[0].split())
 
 
 def unit_foreign(unit: str) -> tuple[list[str], list[str]]:
@@ -982,8 +983,12 @@ class Keeper:
             return
         for unit in ("arx.service", "arx-gate.service"):
             main = _main_pid(unit)
-            if main is None or unit in _forged or unit in _ambiguous:
+            if main is None or unit in _ambiguous:
                 continue
+            # verificación de 7db36d6: con el MainPID falsificado no se apaga el barrido (una bomba de fork colgada de
+            # cualquier otro proceso del cgroup seguiría ahí para siempre); se deja el linaje del de verdad y el del que
+            # nombra systemd (matarlo haría que systemd diera la unidad por parada y se llevara al guardián)
+            named = _forged.get(unit)
             done: list[int] = []
             spared: list[int] = []
             gone_dirs: set[str] = set()
@@ -1000,6 +1005,8 @@ class Keeper:
                 transient = state.get("ActiveState") in TRANSIENT_STATES
                 stuck = transient and _state_age(state) > TRANSIENT_MAX_S
                 keep: set[int] = set(_lineage(main))
+                if named:
+                    keep.update(_lineage(named))
                 ctl = _int(state.get("ControlPID"))
                 if ctl > 0 and (not stuck or _arx_argv(ctl) is not None):
                     line = _lineage(ctl)
@@ -3002,12 +3009,54 @@ def _boot_id() -> str | None:
         return None
 
 
-def _save_seen() -> None:
+def _seen_seal(d: dict | None) -> str | None:
+    if not isinstance(d, dict):
+        return None
+    keep = {k: d.get(k) for k in ("started", "accounts", "tainted", "boot")}
+    return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+SEEN_SEAL_TAIL = 2 * 1024 * 1024
+
+
+def _last_seen_record() -> dict | None:
+    """El último «self_gate_seen» del registro encadenado (de su último trozo; None si no hay o ya se recortó)."""
     try:
-        config.write_json(config.state_dir() / GATE_SEEN,
-                          {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts"),
-                           "tainted": bool(_gate_seen.get("tainted")), "boot": _boot_id()})
+        from arx.modules import response
+        path = response._incidents_path()
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(max(0, size - SEEN_SEAL_TAIL))
+            raw = f.read()
+    except (OSError, ValueError):
+        return None
+    for line in reversed(raw.split(b"\n")):
+        if b'"self_gate_seen"' not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("kind") == "self_gate_seen":
+            return rec
+    return None
+
+
+def _save_seen() -> None:
+    """gate-seen.json, y su sello en el registro encadenado (verificación de 7db36d6): root puede editar el fichero,
+    pero el guardián lo coteja al arrancar con el último sello, y el testigo tiene copia del registro."""
+    d = {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts"),
+         "tainted": bool(_gate_seen.get("tainted")), "boot": _boot_id()}
+    try:
+        config.write_json(config.state_dir() / GATE_SEEN, d)
     except OSError:
+        pass
+    try:
+        from arx.modules import response
+        response.record({"kind": "self_gate_seen", "sev": "info",
+                         "detail": tr("what Arx's guardian knows of its gate (gate-seen.json), sealed"),
+                         "seal": _seen_seal(d), "tainted": d["tainted"], "boot": d["boot"], "started": d["started"]})
+    except Exception:  # noqa: BLE001 - el sello suma; el estado ya está
         pass
 
 
@@ -3101,10 +3150,25 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     out: list[dict] = []
     if prev_started is None:      # el guardián acaba de arrancar
         saved = _load_seen()
-        if st.get("distrusted") or (saved is not None and saved.get("tainted") and saved.get("boot") == _boot_id()
-                                    and saved.get("started") == st.get("started")):
-            # verificación final N2: el guardián anterior dejó de fiarse de este gate (lo guarda el gate en su memoria;
-            # el fichero, solo en el mismo arranque del servidor y del gate). Reiniciar el guardián no lo borra
+        rec = _last_seen_record()
+        boot = _boot_id()
+        edited = rec is not None and rec.get("seal") != _seen_seal(
+            config.read_json(config.state_dir() / GATE_SEEN, None))
+        if edited:
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("gate-seen.json, what Arx's guardian knows of its gate, is not what it sealed in its "
+                                     "log: someone edited or removed it"),
+                        "why": tr("editing it is how someone with root would make a restarted guardian trust a gate it "
+                                  "no longer trusted. Arx keeps not trusting that gate until the server restarts"),
+                        "fp_key": f"self_tamper|gate_seen|{rec.get('seal')}"})
+        sealed_tainted = rec is not None and rec.get("tainted") is True and rec.get("boot") == boot
+        file_tainted = saved is not None and saved.get("tainted") and saved.get("boot") == boot
+        if st.get("distrusted") or sealed_tainted or file_tainted or (edited and (rec or {}).get("boot") == boot):
+            # verificación final N2 y de 7db36d6: el guardián anterior dejó de fiarse del gate. Lo guarda el gate en su
+            # memoria y el guardián en su registro sellado; los dos pueden reiniciarse a la vez (el núcleo mata al
+            # guardián por memoria y root reinicia el gate mientras systemd espera RestartSec, o una actualización del
+            # paquete): en el mismo arranque del servidor, sigue sin fiarse, aunque el gate sea otro. La salida, sin
+            # cuentas de antes que respondan, es reiniciar el servidor
             _gate_seen.update(tainted=True, started=st.get("started"), accounts=st.get("accounts"), vouchers=None)
             if not st.get("distrusted"):
                 _tell_distrust(st)

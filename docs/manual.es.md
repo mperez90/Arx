@@ -1453,8 +1453,10 @@ tenía, es un aviso **crítico**, y los testigos también lo ven (sección 11.9)
 ventanas de ese gate (`arx protect unlock` lo dice) hasta que una cuenta con el permiso `accounts` **que existiera
 antes del reinicio** responda del gate: `sudo arx protect trust` (su clave, y su firma si tiene llave; se avisa por
 todos los canales). Tiene que demostrar una credencial que el guardián vio antes del reinicio (la misma clave guardada o
-la misma llave de seguridad): una cuenta escrita después no puede responder, y reiniciar el guardián no lo borra (el
-gate lo recuerda en memoria). Si no queda ninguna (se recrearon todas las cuentas), reinicia el servidor. Un reinicio
+la misma llave de seguridad): una cuenta escrita después no puede responder. Reiniciar el guardián, el gate o los dos
+(también con una actualización del paquete) no lo borra: el gate lo recuerda en memoria y el guardián lo sella en su
+registro encadenado, así que un `gate-seen.json` editado a mano es un aviso crítico y no cambia nada (falsificar
+también el registro lo ven los testigos). Si no queda ninguna (se recrearon todas las cuentas), reinicia el servidor. Un reinicio
 del gate con el guardián en marcha, aunque sea con las mismas cuentas, es un aviso alto. En el primer arranque tras actualizar a esta
 versión, Arx enumera las cuentas que el gate tomó de `/etc/arx`: si alguna no es tuya, quítala.
 

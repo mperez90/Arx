@@ -1437,9 +1437,10 @@ with different accounts than it held, that is a **critical** alert, and the witn
 from then on Arx does not stop for that gate's windows (`arx protect unlock` says so) until an account with the
 `accounts` permission **that existed before the restart** vouches for the gate: `sudo arx protect trust` (its key, and
 its signature if it has one; every channel is told). It must prove a credential the guardian saw before the restart (the
-same stored key or the same security key): an account written in afterwards cannot vouch, and restarting the guardian
-does not clear it (the gate remembers it in memory). If none is left (all the accounts were recreated), restart the
-server. A restart of the gate while the guardian keeps running, even with the same accounts, is a high alert. On the first
+same stored key or the same security key): an account written in afterwards cannot vouch. Restarting the guardian, the
+gate or both (an update of the package included) does not clear it: the gate remembers it in memory and the guardian
+seals it in its chained log, so a hand-edited `gate-seen.json` is a critical alert and changes nothing (forging the log
+as well is seen by the witnesses). If none is left (all the accounts were recreated), restart the server. A restart of the gate while the guardian keeps running, even with the same accounts, is a high alert. On the first
 start after upgrading to this version, Arx lists the accounts the gate took from `/etc/arx`: if one is not yours,
 remove it.
 
