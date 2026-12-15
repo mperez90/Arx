@@ -30,7 +30,11 @@ from dataclasses import dataclass, field
 
 from arx import ed25519
 
-HASHES = {8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224"}
+HASHES = {8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224", 12: "sha3_256", 14: "sha3_512"}
+# Las llaves compuestas poscuánticas (draft-ietf-openpgp-pqc): algoritmo 30 = ML-DSA-65 + Ed25519, 31 = ML-DSA-87 + Ed448.
+# Material de la llave: la pública EdDSA y luego la de ML-DSA; de la firma: la firma EdDSA y luego la de ML-DSA, las dos
+# sobre el mismo resumen y las dos tienen que verificar. (llave EdDSA, llave ML-DSA, firma EdDSA, firma ML-DSA)
+PQC = {30: ("ML-DSA-65", "ed25519", 32, 1952, 64, 3309), 31: ("ML-DSA-87", "ed448", 57, 2592, 114, 4627)}
 _DIGESTINFO = {"sha224": bytes.fromhex("302d300d06096086480165030402040500041c"),
                "sha256": bytes.fromhex("3031300d060960864801650304020105000420"),
                "sha384": bytes.fromhex("3041300d060960864801650304020205000430"),
@@ -195,6 +199,9 @@ def _pubkey(body: bytes) -> PubKey:
             material = ("rsa", n, e)
         elif algo == 27 and mlen == 32:
             material = ("ed25519", mat)
+        elif algo in PQC and mlen == PQC[algo][2] + PQC[algo][3]:
+            ml, ed, ed_len, _ml_len, _es, _ms = PQC[algo]
+            material = ("pqc", ml, ed, mat[:ed_len], mat[ed_len:])
         else:
             material = ("?",)    # Ed25519Legacy no existe en v6; ML-DSA (borrador PQC), aún no
         return PubKey(body, fpr, algo, created, material, 6)
@@ -238,7 +245,8 @@ class Signature:
     salt: bytes = b""
 
 
-SALT_SIZES = {"sha256": 16, "sha384": 24, "sha512": 32, "sha224": 16}   # RFC 9580, tabla 23
+SALT_SIZES = {"sha256": 16, "sha384": 24, "sha512": 32, "sha224": 16,   # RFC 9580, tabla 23
+              "sha3_256": 16, "sha3_512": 32}
 
 
 def parse_signature(body: bytes) -> Signature:
@@ -303,6 +311,10 @@ def parse_signature(body: bytes) -> Signature:
             sig.mpis = (r, s)
         elif algo == 27:
             sig.mpis = (body[off:off + 64],)
+        elif algo in PQC and sig.version == 6:
+            es, ms = PQC[algo][4], PQC[algo][5]
+            raw = body[off:off + es + ms]
+            sig.mpis = (raw[:es], raw[es:]) if len(raw) == es + ms else ()
     except Error:
         sig.mpis = ()
     return sig
@@ -336,6 +348,20 @@ def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
         if k < len(t) + 11:
             return False
         return hmac.compare_digest(em, b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t)
+    if kind == "pqc" and sig.algo == key.algo and sig.algo in PQC:
+        # las dos mitades, sobre el mismo resumen (de al menos 256 bits); las dos tienen que verificar
+        _k, ml, ed, ed_pk, ml_pk = key.material
+        if hashlib.new(sig.hash).digest_size < 32 or len(sig.mpis) != 2:
+            return False
+        if ed == "ed448":
+            from arx import ed448
+            ed_ok = ed448.verify(ed_pk, digest, sig.mpis[0])
+        else:
+            ed_ok = ed25519.verify(ed_pk, digest, sig.mpis[0])
+        if not ed_ok:
+            return False
+        from arx import mldsa
+        return mldsa.verify(ml, ml_pk, digest, sig.mpis[1])
     if kind == "ed25519" and sig.algo in (22, 27):
         if sig.algo == 22:
             r, s = sig.mpis
@@ -588,7 +614,7 @@ def verify_bytes(sig_packets: bytes, data: bytes, certs: list[Cert], now: float 
     except Error:
         return None
     for sig in sigs:
-        if hashes is not None and str(sig.hash or "").upper() not in hashes:
+        if hashes is not None and str(sig.hash or "").upper().replace("_", "-") not in hashes:
             continue
         if sig.type != (0x01 if text else 0x00) or not sig.created or sig.created > now + CLOCK_SKEW_S:
             continue
@@ -680,7 +706,7 @@ def verify_cleartext(raw: bytes, certs: list[Cert], now: float | None = None,
     return (text, v) if v else None
 
 
-HASH_NAMES = {2: "SHA1", 8: "SHA256", 9: "SHA384", 10: "SHA512", 11: "SHA224"}
+HASH_NAMES = {2: "SHA1", 8: "SHA256", 9: "SHA384", 10: "SHA512", 11: "SHA224", 12: "SHA3-256", 14: "SHA3-512"}
 
 
 def cleartext_hashes(raw: bytes) -> set | None:
