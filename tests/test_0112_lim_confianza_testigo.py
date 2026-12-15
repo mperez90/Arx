@@ -35,6 +35,12 @@ class PublicSeal(unittest.TestCase):
         self.log = response._incidents_path()
         logchain._queue.clear()
         config.degrade_when_unwritable(False)
+        # el estado de «disco lleno» de config es del proceso: otra prueba de la suite puede dejarlo puesto, y con él la
+        # llave no avanza (04-A1) ni se cierran épocas
+        config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        config._unwritable_paths.clear()
+        config._overlay.clear()
+        logchain._rot_backoff.update(fails=0, until=0.0)
 
     def add(self, detail, now):
         return logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": detail}, now=now)
@@ -186,6 +192,12 @@ class ExternalAnchorAndLatePairing(unittest.TestCase):
         self.addCleanup(os.environ.pop, "ARX_WITNESS_DIR", None)
         self.log = response._incidents_path()
         self.ws = ws
+        # el estado de «disco lleno» de config es del proceso: otra prueba de la suite puede dejarlo puesto, y con él la
+        # llave no avanza (04-A1) ni se cierran épocas
+        config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        config._unwritable_paths.clear()
+        config._overlay.clear()
+        logchain._rot_backoff.update(fails=0, until=0.0)
         self.alerts = []
         self.w = ws.Witness(self.d / "w", notify_fn=self.alerts.append, quiet=True)
         self.relay = {}

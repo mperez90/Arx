@@ -8687,4 +8687,10 @@ ES = {
         "anclar la llave pública del sello del registro de incidentes fuera de este servidor, en el relevo de la red de Arx (solo salen resúmenes; quien tome este servidor después no puede reescribir lo certificado)",
     "the master's revocation list expired on {date}: delegated channels wait for a fresh one":
         "la lista de revocaciones de la maestra venció el {date}: los canales delegados esperan a una vigente",
+    "MiB of compacted incident log files kept (the serious incidents of old files); 0 removes old files whole, as before 0.1.2":
+        "MiB de ficheros compactados del registro de incidentes que se guardan (los incidentes graves de los ficheros viejos); 0 borra los ficheros viejos enteros, como antes de 0.1.2",
+    "the incident log retention compacted {name}: it kept the serious incidents and removed {n} minor line(s)":
+        "la retención del registro de incidentes compactó {name}: guardó los incidentes graves y quitó {n} línea(s) leve(s)",
+    "the compacted log file {name} was changed after the compaction":
+        "el fichero compactado del registro {name} se cambió después de la compactación",
 }

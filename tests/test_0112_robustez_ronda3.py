@@ -34,6 +34,20 @@ URL = "https://testigo.example:8445"
 PIN = "ab" * 32
 
 
+
+# 0.1.2 · lim-confianza (L3-7): estas pruebas son de la retención por BORRADO (lo de antes de 0.1.2, que sigue con
+# log_keep_compact_mb 0); la compactación, que es lo que hace Arx por defecto, tiene las suyas en
+# test_0112_lim_confianza_retencion.
+_by_deletion = mock.patch.object(logchain, "COMPACT_KEEP_BYTES", 0)
+
+
+def setUpModule():
+    _by_deletion.start()
+
+
+def tearDownModule():
+    _by_deletion.stop()
+
 class Base(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()

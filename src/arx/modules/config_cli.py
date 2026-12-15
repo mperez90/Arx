@@ -146,6 +146,10 @@ def _schema() -> dict[str, dict]:
                              "doc": tr("at most this many incident queries to the model a day")},
         "log_keep_files": {"type": "int", "min": 1, "max": 240, "default": _d("logchain", "ROTATE_KEEP", 12),
                            "doc": tr("set-aside incident log files kept (the log rotates itself, sealed)")},
+        "log_keep_compact_mb": {"type": "int", "min": 0, "max": 65536,   # 0.1.2 · lim-confianza (L3-7)
+                                "default": _d("logchain", "COMPACT_KEEP_BYTES", 256 << 20) // (1 << 20),
+                                "doc": tr("MiB of compacted incident log files kept (the serious incidents of old "
+                                          "files); 0 removes old files whole, as before 0.1.2")},
         "log.public_anchor": {"type": "bool", "default": True, "harden": [True],   # 0.1.2 · lim-confianza (L3-2)
                               "doc": tr("anchor the public key of the incident log's seal off this server, at the Arx "
                                         "network relay (only hashes leave; whoever takes this server later cannot "

@@ -843,6 +843,16 @@ def _unsealed_or_stop(path: Path, line: dict, err: Exception) -> bool:
 #   · una rotación que falla siempre (p. ej. `link` no permitido) espera cada vez más entre intentos.
 RETENTION_EARLY_DAYS = 30
 KEY_STEPS_MAX = 20000
+# 0.1.2 · lim-confianza (L3-7): la retención ya no borra lo más viejo en cuanto hay ROTATE_KEEP ficheros. Primero lo
+# COMPACTA: del fichero apartado se quedan lo grave (high, crit), lo que dice algo del propio registro o de Arx y la
+# primera línea; lo demás se quita y queda dicho, sellado (`log_compacted`, con el sha256 del original y del resultado).
+# Lo que queda sigue verificable línea a línea (cada línea lleva su `prev` y su sello; los pasos de la llave se guardan
+# como en un borrado) y por el sello público. Solo cuando lo compactado pasa de COMPACT_KEEP_BYTES se borra lo más
+# viejo (como antes). Así, quien genere 400 MB de incidentes leves no empuja fuera ni un incidente grave.
+COMPACT_KEEP_BYTES = 256 * 1024 * 1024
+COMPACT_KEEP_KINDS = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
+                                "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
+                                "pkg_manifest_sealed", "self_tamper", "gate_restart"})
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
@@ -1186,7 +1196,8 @@ def _merge_steps(*lists) -> list[list]:
     return out[-KEY_STEPS_MAX:]
 
 
-def _removed_range(files: list[Path], chain_id: str | None, following: Path | None = None) -> dict:
+def _removed_range(files: list[Path], chain_id: str | None, following: Path | None = None,
+                   compacted: set | None = None) -> dict:
     """Qué líneas selladas de la cadena se van con estos ficheros: primer y último seq, cuántas, su sha256 (de los
     bytes de cada línea con su salto, en orden: lo mismo que guarda el testigo) y la cabeza de la última. Con esto el
     testigo coteja lo borrado con su copia (R-N1: en el servidor, un borrado de root y la retención no se distinguen).
@@ -1197,7 +1208,11 @@ def _removed_range(files: list[Path], chain_id: str | None, following: Path | No
     first = last = last_head = broken = None
     n = 0
     cur = None
+    compacted = compacted or set()
+    prev_compacted = False
     for f in files:
+        gaps_here = f.name in compacted
+        first_line = True
         try:
             for _n, raw in lines_of(f):
                 obj = parse(raw)
@@ -1210,7 +1225,11 @@ def _removed_range(files: list[Path], chain_id: str | None, following: Path | No
                     cur = chain["cont"]["id"]
                 if not isinstance(chain.get("seq"), int) or cur != chain_id:
                     continue
-                if last_head is not None and chain.get("prev") != last_head and broken is None:
+                # L3-7: tras un hueco que dejó la compactación (el seq salta, solo en un fichero compactado o al
+                # principio del que le sigue), la línea sigue desde su propio `prev`
+                gap = last is not None and chain["seq"] > last + 1 and (gaps_here or (first_line and prev_compacted))
+                first_line = False
+                if last_head is not None and chain.get("prev") != last_head and broken is None and not gap:
                     broken = chain["seq"]
                 h.update(raw + b"\n")
                 first = chain["seq"] if first is None else first
@@ -1218,12 +1237,15 @@ def _removed_range(files: list[Path], chain_id: str | None, following: Path | No
                 n += 1
         except OSError:
             continue
+        prev_compacted = gaps_here
     if following is not None and last_head is not None and broken is None:
         try:
             for _n, raw in lines_of(following):
                 chain = (parse(raw) or {}).get(FIELD)
                 if isinstance(chain, dict) and isinstance(chain.get("seq"), int):
                     if chain.get("seq") == last + 1 and chain.get("prev") != last_head:
+                        broken = chain["seq"]
+                    elif chain.get("seq") <= last:
                         broken = chain["seq"]
                     break
         except OSError:
@@ -1259,7 +1281,30 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
         keep = max(1, int((config.load_config() or {}).get("log_keep_files") or ROTATE_KEEP))
     except (TypeError, ValueError):
         keep = ROTATE_KEEP
-    gone = files[:-keep]
+    budget = COMPACT_KEEP_BYTES
+    try:
+        mb = (config.load_config() or {}).get("log_keep_compact_mb")
+        budget = budget if mb is None else max(0, int(mb)) * 1024 * 1024
+    except (TypeError, ValueError):
+        budget = COMPACT_KEEP_BYTES
+    old_tier = files[:-keep]
+    if budget > 0:
+        st0 = _load_state()
+        done = set((st0.get("compacted") or {}).keys())
+        for p in old_tier:
+            if p.name not in done and not _compact_one(path, p, files, now):
+                return []   # sin poder compactar (ni sellarlo) no se borra nada: se reintenta en la próxima
+        total, gone = 0, []
+        for p in reversed(old_tier):   # de lo más nuevo a lo más viejo: lo que no cabe en el presupuesto, fuera
+            try:
+                total += os.stat(p).st_size
+            except OSError:
+                continue
+            if total > budget:
+                gone.append(p)
+        gone.reverse()
+    else:
+        gone = old_tier
     if not gone:
         return []
     early = []
@@ -1279,7 +1324,7 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
     except OSError:
         return []   # sin los pasos guardados no se borra: un ancla vieja dejaría de poder comprobarse
     _steps, steps_sha = _load_keysteps()
-    rng = _removed_range(gone, st0.get("id"), following)
+    rng = _removed_range(gone, st0.get("id"), following, set((st0.get("compacted") or {}).keys()))
     if rng["broken"] is not None:
         # R-N1: lo que la retención va a borrar se cambió después de escrito. Queda sellado antes de borrarlo (la copia
         # del testigo tiene el original); la retención sigue: pararla por esto sería otra forma de llenar el disco
@@ -1328,9 +1373,111 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
         if st:
             st["rotated"] = [e for e in (st.get("rotated") or []) if isinstance(e, dict)
                              and e.get("name") not in removed]
+            if st.get("compacted"):   # L3-7
+                st["compacted"] = {k: v for k, v in st["compacted"].items() if k not in removed}
             st.pop("removing", None)
             _save_quietly(st)
     return removed
+
+
+def _keep_line(raw: bytes, first: bool) -> bool:
+    """L3-7: ¿se queda esta línea al compactar? Lo grave, lo del propio registro y de Arx, la primera (lleva `cont` o
+    el principio de la cadena) y todo lo que no se entienda (no se tira lo que no se sabe juzgar)."""
+    if first:
+        return True
+    obj = parse(raw)
+    chain = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
+    if not isinstance(chain, dict) or "seq" not in chain or "cont" in chain or "id" in chain:
+        return True
+    return obj.get("sev") in ("high", "crit") or obj.get("kind") in COMPACT_KEEP_KINDS
+
+
+def _compact_one(path: Path, p: Path, files: list[Path], now: float) -> bool:
+    """Compacta un fichero apartado (L3-7). Orden pensado para un corte: (1) los pasos de la llave de lo que se va,
+    aparte; (2) `log_compacted` sellado con el sha256 del original y del resultado (sin él no se toca nada); (3) la
+    intención en el estado; (4) el resultado en un temporal y `rename` encima; (5) el estado con el fichero nuevo."""
+    try:
+        fd = os.open(p, os.O_RDONLY | NOFOLLOW | CLOEXEC)
+    except OSError:
+        return True   # ya no está: la retención de borrado lo dirá
+    try:
+        orig = _digest_fd(fd, p.name)
+        kept, dropped, first = [], 0, True
+        for _n, raw in _lines_of_fd(fd):
+            if _keep_line(raw, first):
+                kept.append(raw + b"\n")
+            else:
+                dropped += 1
+            first = False
+    finally:
+        os.close(fd)
+    data = b"".join(kept)
+    meta = {"orig_bytes": orig["bytes"], "orig_sha256": orig["sha256"], "kept_bytes": len(data),
+            "kept_sha256": hashlib.sha256(data).hexdigest(), "kept_lines": len(kept), "dropped": dropped}
+    if dropped == 0:   # nada que quitar: se anota como compactado tal cual (sin línea ni reescritura)
+        with config.locked("logchain"):
+            st = _load_state()
+            if st:
+                st.setdefault("compacted", {})[p.name] = meta
+                _save_quietly(st)
+        return True
+    idx = files.index(p) if p in files else -1
+    following = files[idx + 1] if 0 <= idx < len(files) - 1 else Path(path)
+    old_steps, _sha = _load_keysteps()
+    st0 = _load_state()
+    try:
+        config.write_json(_keysteps_path(), {"chain": st0.get("id"),
+                                             "steps": _merge_steps(old_steps, _key_steps_of([p], following))})
+    except OSError:
+        return False
+    _steps, steps_sha = _load_keysteps()
+    early = now - os.stat(p).st_mtime < RETENTION_EARLY_DAYS * 86400 if p.exists() else False
+    entry = {"at": _now_iso(), "kind": "log_compacted", "sev": "info", "file": p.name, **meta,
+             "key_steps_sha256": steps_sha, "fp_key": f"log_compacted|{p.name}",
+             "detail": tr("the incident log retention compacted {name}: it kept the serious incidents and removed "
+                          "{n} minor line(s)", name=p.name, n=dropped)}
+    if early:
+        entry["early"] = True
+    try:
+        append(path, entry, now)
+    except Exception:  # noqa: BLE001 - sin el registro sellado no se compacta
+        return False
+    with config.locked("logchain"):
+        st = _load_state()
+        if st:   # la intención, sumada a la que quedara de un corte anterior (como `removing`)
+            pending = dict(st.get("compacting") or {}) if isinstance(st.get("compacting"), dict) else {}
+            pending[p.name] = meta
+            st["compacting"] = pending
+            _save_quietly(st)
+    tmp = p.with_name(f".{p.name}.cmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
+        try:
+            _write_all(tfd, data)
+        finally:
+            os.close(tfd)
+        os.replace(tmp, p)
+        config._fsync_dir(p.parent)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+    with config.locked("logchain"):
+        st = _load_state()
+        if st:
+            ident = _file_ident(p)
+            st["rotated"] = [ident if isinstance(e, dict) and e.get("name") == p.name and ident else e
+                             for e in (st.get("rotated") or [])]
+            st.setdefault("compacted", {})[p.name] = meta
+            pending = {k: v for k, v in (st.get("compacting") or {}).items() if k != p.name}
+            if pending:
+                st["compacting"] = pending
+            else:
+                st.pop("compacting", None)
+            _save_quietly(st)
+    return True
 
 
 def _check_rotated(st: dict, path: Path) -> list[dict]:
@@ -1353,8 +1500,17 @@ def _check_rotated(st: dict, path: Path) -> list[dict]:
                                   name=e.get("name")), st, {"file": e.get("name")}))
             continue
         if (now["ino"], now["size"]) != (e.get("ino"), e.get("size")):
-            out.append(_tamper(tr("a set-aside incident log file was replaced or changed: {name}", name=e.get("name")),
-                               st, {"file": e.get("name"), "size": now["size"]}))
+            cmp_ = (st.get("compacting") or {}).get(e.get("name")) if isinstance(st.get("compacting"), dict) else None
+            if isinstance(cmp_, dict) and now["size"] == cmp_.get("kept_bytes") \
+                    and _file_sha(Path(path).with_name(str(e.get("name")))) == cmp_.get("kept_sha256"):
+                # L3-7: la compactación lo dejó así y se cortó antes de anotarlo (lo dice su log_compacted sellado)
+                st.setdefault("compacted", {})[e.get("name")] = cmp_
+                st["compacting"] = {k: v for k, v in st["compacting"].items() if k != e.get("name")}
+                if not st["compacting"]:
+                    st.pop("compacting")
+            else:
+                out.append(_tamper(tr("a set-aside incident log file was replaced or changed: {name}",
+                                      name=e.get("name")), st, {"file": e.get("name"), "size": now["size"]}))
         keep.append(now)
     st["rotated"] = keep
     if removing:   # lo ya borrado sale de la intención; lo que la retención aún no ha borrado sigue en ella
@@ -1364,6 +1520,17 @@ def _check_rotated(st: dict, path: Path) -> list[dict]:
         else:
             st.pop("removing", None)
     return out
+
+
+def _file_sha(p: Path) -> str | None:
+    try:
+        fd = os.open(p, os.O_RDONLY | NOFOLLOW | CLOEXEC)
+    except OSError:
+        return None
+    try:
+        return _digest_fd(fd, p.name)["sha256"]
+    finally:
+        os.close(fd)
 
 
 def take_early_removals() -> list[dict]:
@@ -1434,6 +1601,9 @@ class Verifier:
         self.continued: dict | None = None   # el fichero empieza a media cadena (rotación, 04-M9): de dónde viene
         self.key_steps: list = []            # [desde, hasta, cabeza] de las épocas de ficheros ya borrados (R3)
         self._first_in_file = True
+        self.gaps_ok = False                 # L3-7: en un fichero compactado (sellado) faltan líneas leves, dicho
+        self.gap_at_start = False
+        self.gaps = 0
         self.file: str | None = None         # el fichero que se está leyendo (verify_all), para los problemas
         self._prev_file: dict | None = None  # {"name", "bytes", "sha256"} del fichero anterior (verify_all)
 
@@ -1539,6 +1709,12 @@ class Verifier:
                 self._problem(n, seq, tr("the lines before this chain began were edited after it started"))
             self.id, self.seq, self.head, self.ep = chain["id"], -1, genesis_prev(chain["id"]), None
             self._pending, self._pending_hash = 0, hashlib.sha256()
+        if (self.gaps_ok or (self.gap_at_start and first)) and self.seq is not None and seq > self.seq + 1 \
+                and isinstance(chain.get("prev"), str):
+            # L3-7: lo que la compactación quitó (lo dice su log_compacted sellado): se sigue desde el `prev` de esta
+            # línea, que su sello y la cadena posterior atan
+            self.gaps += seq - self.seq - 1
+            self.seq, self.head = seq - 1, chain["prev"]
         if self.seq is not None and seq != self.seq + 1:
             self._problem(n, seq, tr("lines missing or reordered: expected {a}, found {b}", a=self.seq + 1, b=seq))
         if self.head is not None and chain.get("prev") != self.head:
@@ -1571,6 +1747,7 @@ class Verifier:
 
     def report(self) -> dict:
         return {"ok": not self.problems and not self.tampers, "lines": self.lines, "legacy": self.legacy,
+                "compacted_out": self.gaps,
                 "sealed": self.sealed, "unsealed": self.unsealed, "mac_ok": self.mac_ok,
                 "mac_unverifiable": self.mac_unknown, "id": self.id, "seq": self.seq, "head": self.head,
                 "ep": self.ep, "problems": self.problems, "tampers": self.tampers}
@@ -1623,15 +1800,16 @@ def _file_digest(path: Path) -> dict | None:
     return {"name": Path(path).name, "bytes": n, "sha256": h.hexdigest()}
 
 
-def _sealed_meta(opened: list[tuple[str, int]]) -> tuple[set, str | None, int | None, int | None]:
+def _sealed_meta(opened: list[tuple[str, int]]) -> tuple[set, str | None, int | None, int | None, dict]:
     """Lo que los `log_rotated` sellados de los ficheros que quedan dicen: qué borró la retención y el sha256 de los pasos
     de llave guardados aparte (el del último); y la época y el seq de la primera línea sellada del fichero más viejo."""
     removed: set = set()
     steps_sha = None
     first_ep = first_seq = None
+    compacted: dict = {}
     for _name, fd in opened:
         for _n, raw in _lines_of_fd(fd):
-            if b'"log_rotated"' not in raw and first_ep is not None:
+            if b'"log_rotated"' not in raw and b'"log_compacted"' not in raw and first_ep is not None:
                 continue
             obj = parse(raw)
             chain = (obj or {}).get(FIELD)
@@ -1642,7 +1820,12 @@ def _sealed_meta(opened: list[tuple[str, int]]) -> tuple[set, str | None, int | 
                 removed.update(str(x) for x in obj.get("removed") or [])
                 if obj.get("key_steps_sha256"):
                     steps_sha = str(obj["key_steps_sha256"])
-    return removed, steps_sha, first_ep, first_seq
+            if (obj or {}).get("kind") == "log_compacted" and isinstance(chain, dict) and "mac" in chain:
+                compacted[str(obj.get("file"))] = {k: obj.get(k) for k in ("orig_bytes", "orig_sha256",
+                                                                           "kept_bytes", "kept_sha256")}
+                if obj.get("key_steps_sha256"):
+                    steps_sha = str(obj["key_steps_sha256"])
+    return removed, steps_sha, first_ep, first_seq, compacted
 
 
 def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, history: bool = False) -> dict:
@@ -1680,7 +1863,8 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
             cur_fd = _open(path)
         if cur_fd is not None:
             opened.append((path.name, cur_fd))
-        removed, steps_sha, first_ep, first_seq = _sealed_meta(opened) if history else (set(), None, None, None)
+        removed, steps_sha, first_ep, first_seq, compacted = _sealed_meta(opened) if history else \
+            (set(), None, None, None, {})
         steps: list = []
         if history and steps_sha:
             saved, sha_now = _load_keysteps()
@@ -1709,13 +1893,24 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
         v = Verifier(keys, keys_for=keys_for)
         v.key_steps = sorted(steps)
         prev = None
+        prev_compacted = False
         for name, fd in opened:
             is_current = fd == cur_fd
             v.new_file(name, prev)
+            v.gaps_ok = name in compacted   # L3-7: un fichero compactado (sellado) tiene huecos dichos
+            v.gap_at_start = prev_compacted  # y el que le sigue puede empezar tras lo que se quitó al final de aquel
+            prev_compacted = name in compacted
             for n, raw in _lines_of_fd(fd, limit if is_current else None):
                 v.feed(raw, n)
             if not is_current:
                 prev = _digest_fd(fd, name)
+                c = compacted.get(name)
+                if c:
+                    if (prev["bytes"], prev["sha256"]) != (c.get("kept_bytes"), c.get("kept_sha256")):
+                        v._problem(0, None, tr("the compacted log file {name} was changed after the compaction",
+                                               name=name))
+                    # el siguiente continúa el ORIGINAL (su `cont` se selló antes de compactar)
+                    prev = {"name": name, "bytes": c.get("orig_bytes"), "sha256": c.get("orig_sha256")}
         if cur_fd is None:
             v._problem(0, None, tr("there is no incident log"))
         v.finish()
@@ -1810,7 +2005,10 @@ def verify_public(path: Path, pk0: str | None = None, chain_id: str | None = Non
                     pk = cert.get("next")   # a media cadena: desde aquí (no se puede comprobar el primero)
                     out["from_seq"] = seq
                 else:
-                    if cert.get("seq") != prev_seq or cert.get("head") != prev_head:
+                    # el certificado cierra la línea anterior de la cadena: su seq y su cabeza son las que esta línea
+                    # lleva en su propio `prev` (vale también en un fichero compactado, donde la anterior se quitó)
+                    if cert.get("seq") != seq - 1 or cert.get("head") != chain.get("prev") or (
+                            prev_seq == seq - 1 and prev_head != chain.get("prev")):
                         return broken(seq, "certificate does not close the line before it")
                     try:
                         ok = ed25519.verify(bytes.fromhex(pk), epoch_statement(
