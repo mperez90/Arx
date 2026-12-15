@@ -739,11 +739,15 @@ class Policy(unittest.TestCase):
     def test_nobody_acts_alone_on_an_echo(self):
         from arx.ai import decisions, verdict
         from arx.modules import guard, intrusion, response
-        for kind in ("canary_echo", "canary_echo_hijack"):
+        for kind in ("canary_echo", "canary_echo_hijack", "canary_echo_flooded", "canary_key_read"):
             self.assertEqual(response.classify({"kind": kind, "sev": "crit"})["tier"], 0)
             self.assertIn(kind, decisions.NEVER_LEARN)
             self.assertNotIn("block_origin", verdict.allowed_actions(kind))
             self.assertIn(kind, guard.LEARNING_KINDS)
+        for kind in ("canary_echo_stale", "canary_echo_key"):
+            self.assertIn(kind, guard.LEARNING_KINDS)
+            self.assertNotEqual(response.classify({"kind": kind, "sev": "high"})["why"],
+                                response.classify({"kind": "no-such-kind", "sev": "high"})["why"])   # no «señal débil»
         # decisión 5: el eco con su cuenta es una clase propia que sola no confirma
         sig = [{"kind": "canary_echo", "cls": "canary", "sev": 3}]
         self.assertFalse(intrusion.confirmed(sig, "user"))

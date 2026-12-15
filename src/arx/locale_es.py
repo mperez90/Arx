@@ -8125,6 +8125,16 @@ ES = {
         'se usaron en otro sitio credenciales sacadas de este servidor: cambia las reales de esa cuenta; bloquear la dirección lo decides tú (puede ser la tuya probando el cebo)',
     ' by {who}':
         ' por {who}',
-    'only a copy of the bait knows its token: the file left this server':
-        'solo una copia del cebo conoce su token: el fichero salió de este servidor',
+    "only this server's state knows the bait's secret: the state left this server":
+        'solo el estado de este servidor conoce el secreto del cebo: el estado salió de este servidor',
+    'without a fresh signed channel, a use of a bait would not reach this server':
+        'sin un canal firmado y fresco, el uso de un cebo no llegaría a este servidor',
+    "without its key, a bait's echo cannot be opened: plant new ones with a new key":
+        'sin su llave, el eco de un cebo no se puede abrir: planta otros con llave nueva',
+    'the bait is in use: someone flooded the relay after its first uses':
+        'el cebo está en uso: alguien inundó el relevo después de sus primeros usos',
+    'log and alert; with the key on disk, rotate the echo baits with a new key':
+        'registrar y avisar; con la llave en disco, rotar los cebos con eco con llave nueva',
+    'whoever read it knows which files are baits':
+        'quien lo leyó sabe qué ficheros son cebos',
 }

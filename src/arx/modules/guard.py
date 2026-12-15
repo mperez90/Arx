@@ -105,7 +105,8 @@ LEARNING_KINDS = frozenset({
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
-    "canary_echo", "canary_echo_hijack"})
+    "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
+    "canary_key_read"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
