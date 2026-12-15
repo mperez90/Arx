@@ -526,7 +526,7 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     # H12 · SSH saliente
     found, learn_out, learn_lat = _quiet(lambda: netnew.ssh_lateral(learning, sets.get("ssh_out") or (),
                                                                     sets.get("ssh_lateral") or (), now,
-                                                                    admins=admins_once()), ([], [], []))
+                                                                    admins=admins_once(), window=window), ([], [], []))
     out += found
     _quiet(lambda: _learn("ssh_out", learn_out), None)
     _quiet(lambda: _learn("ssh_lateral", learn_lat), None)

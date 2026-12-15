@@ -90,6 +90,16 @@ class SshLateral(unittest.TestCase):
             found, _, _ = netnew.ssh_lateral(False, known_out={"jenkins"}, now=NOW)
             self.assertEqual(found, [])
 
+    def test_in_the_upgrade_window_a_service_account_that_starts_using_ssh_is_said(self):
+        """Verificación final (N3): en la ventana tras actualizar no se aprende en silencio; al aprender la base, sí."""
+        netnew.remember(33, "203.0.113.7", 22, NOW - 30)
+        with self._accounts({33: ("www-data", "/usr/sbin/nologin")}):
+            found, learn_out, _l = netnew.ssh_lateral(True, now=NOW, window=True)
+            self.assertEqual(([f["kind"] for f in found], learn_out), (["ssh_lateral"], []))
+            netnew._ssh_told.clear()
+            found, learn_out, _l = netnew.ssh_lateral(True, now=NOW)
+            self.assertEqual((found, learn_out), ([], ["www-data"]))
+
     def test_a_person_to_three_internal_machines_is_medium_and_admins_are_not(self):
         for i, h in enumerate(("10.0.0.5", "10.0.0.6", "192.168.1.9")):
             netnew.remember(1001, h, 22, NOW - 60 + i)
@@ -284,6 +294,15 @@ class SshTunnelResponse(unittest.TestCase):
             with open(os.path.join(d, name), "w") as f:
                 f.write(text)
         os.symlink("/usr/bin/autossh", os.path.join(d, "exe"))
+
+    def test_a_reverse_tunnel_from_a_service_account_is_not_learned_in_silence_either(self):
+        """Verificación final (N3): ssh -fNR desde www-data (un webshell) tampoco se aprende en silencio."""
+        from arx.modules import sensors
+        with mock.patch.object(intrusion, "privilege", lambda user: "service"):
+            sensors._cpu_seen.clear()
+            found = [x for x in sensors.detect_miners(now=0.0, proc_root=self.root, ssh_learning=True)
+                     if x["kind"] == "attack_tool"]
+        self.assertEqual((len(found), sensors.take_ssh_learn()), (1, []))
 
     def test_alert_learn_and_accept(self):
         from arx.modules import response, sensors

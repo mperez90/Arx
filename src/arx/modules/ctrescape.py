@@ -618,9 +618,8 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
             drift = bool(ev.get("drift")) or str(box.get("id")) in drift_boxes or ev["escaped"] in ("cgroup", "helper")
             if not drift and names & known_escape:
                 continue
-            if learning and not drift:
-                learn["container_escape"].append(item)
-                continue
+            # verificación final (N3): un escape, aun sin drift, no se aprende en silencio (alto, sin congelar: se acepta
+            # con arx accept si es un driver de almacenamiento o de red)
             what = {"mnt": tr("mount namespace"), "root": tr("root directory"),
                     "cgroup": tr("host's cgroups (it moved itself out of the container)"),
                     "helper": tr("kernel helper (release_agent)")}.get(ev["escaped"], ev["escaped"])

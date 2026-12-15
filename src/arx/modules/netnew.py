@@ -320,7 +320,7 @@ def _ssh_ports_of(uid: int, now: float) -> set[int]:
 
 
 def ssh_lateral(learning: bool, known_out=(), known_lateral=(), now: float | None = None,
-                admins=None) -> tuple[list[dict], list[str], list[str]]:
+                admins=None, window: bool = False) -> tuple[list[dict], list[str], list[str]]:
     """(hallazgos, cuentas de servicio que se aprenden, cuentas de persona que se aprenden). `learning`: la base aún
     madura (se aprende sin avisar). `admins`: las cuentas de administración (no se miran para la regla de personas)."""
     from arx.i18n import tr
@@ -343,7 +343,9 @@ def ssh_lateral(learning: bool, known_out=(), known_lateral=(), now: float | Non
         if kind == "service":
             if user in known_out:
                 continue
-            if learning:
+            # verificación final (N3): en la ventana de 7 días tras actualizar, una cuenta de servicio que sale por SSH
+            # (y no lo hacía antes: no está en la base) se dice, no se aprende en silencio
+            if learning and not window:
                 learn_out.append(user)
                 continue
             if now - _ssh_told.get(f"{uid}|out", 0) < SSH_WINDOW_S:

@@ -116,8 +116,9 @@ class Escape(Base):
     def test_sweep_learns_while_learning_and_reports_after(self):
         self.fp.pid(210, ns=dict(CTR_NS, mnt="4026531840"), cgroup=CG)
         procs = [{"pid": 210, "exe": "/bin/bash", "box": self.box, "image": "sha256:img", "start": 99}]
+        # verificación final (N3): un escape, aun sin drift, no se aprende en silencio ni aprendiendo (alto, sin congelar)
         found, learned = ctrescape.sweep(True, {}, self.proc, procs=procs, peers=lambda: b"")
-        self.assertEqual((found, learned), ([], {"container_escape": ["sha256:img"]}))
+        self.assertEqual(([f["sev"] for f in found if f["kind"] == "container_escape"], learned), (["high"], {}))
         found, _ = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"")
         (f,) = [f for f in found if f["kind"] == "container_escape"]
         # O2: lo que traía su imagen y nada soltado (el nsenter de un driver CSI): alto, se avisa y no se congela
