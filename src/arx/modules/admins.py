@@ -192,7 +192,10 @@ def _program_name(path: str) -> str:
 
 def _others_can_write(path: str) -> bool:
     """¿Puede reescribir este fichero (o el directorio que lo contiene) alguien que no es root? Entonces la concesión es
-    de lo que esa persona quiera poner ahí."""
+    de lo que esa persona quiera poner ahí. Uno servido por el FUSE de un usuario, también (y sin preguntarle: L4-7)."""
+    from arx.modules import fusefence
+    if fusefence.risky(path) is not None:
+        return True
     for p in (path, os.path.dirname(path) or "/"):
         try:
             st = os.stat(p)
