@@ -1165,8 +1165,11 @@ right permission, its security key and a fresh code from its authenticator app.
   its words removes its keys.
 - **A key for everyone (optional).** `sudo arx config set accounts.require_key true` makes what is critical ask for a
   key's signature from every account: one without a key can do nothing critical until it enrolls one. It hardens, so
-  turning it on asks nothing; turning it off asks for an account with configure. While it is on, `arx status` warns
-  about any account with no key, or with a single key and only its words to get back in.
+  turning it on asks nothing, but it is refused while an account that can do something critical has no key. While
+  it is on, `arx status` warns about any account with no key, or with a single key and only its words to get back
+  in. An account with no key (for example, one created later) can still enroll its first key with its 6-digit code
+  (`sudo arx account key add`); with that key it can do the rest, including turning `require_key` off (an account
+  with configure).
 - **12 recovery words.** They come from the BIP-39 list, as in a bitcoin wallet, in English or Spanish, and include a
   checksum that catches most copying mistakes.
   - They are shown **once**. Write them on paper and keep them off the server.

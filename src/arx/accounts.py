@@ -517,6 +517,14 @@ def key_remove(name: str, kid: str) -> tuple[bool, str]:
     return True, tr("key {id} removed", id=kid)
 
 
+FIRST_KEY_ACTION = "account-key-add"
+
+
+def nokey_text(name: str) -> str:
+    return tr("accounts.require_key is on: what is critical needs a key, and {name} has none. Enroll the first one "
+              "(it accepts your 6-digit code for that):  sudo arx account key add", name=name)
+
+
 def require_key(cfg: dict | None = None) -> bool:
     """accounts.require_key: lo crítico pide la firma de una llave a TODAS las cuentas (una sin llave no hace nada
     crítico). Se activa a mano (endurece: no pide cuenta); el gate lo lee de la configuración que tiene por buena."""
@@ -1367,6 +1375,8 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
         return tr("unknown or disabled account, or it has no permission for this")
     if why == "used":
         return USED_TEXT()
+    if why == "nokey":
+        return nokey_text(name)
     if why == "challenge":
         return tr("that signature is for another challenge or another action, or it came too late: run the command "
                   "again and sign the new challenge")
@@ -1724,9 +1734,9 @@ def second_factor(name: str, a: dict | None, pw: str, perm: str, action: str, as
         return why, ({"account": name, "grant": r.get("grant")} if not why else {})
     if not a:
         return tr("unknown or disabled account"), {}
-    if require_key() and perm in CRITICAL and not keys_of(a):
-        return tr("accounts.require_key is on: what is critical needs a key, and {name} has none (sudo arx account key "
-                  "add)", name=name), {}
+    if require_key() and perm in CRITICAL and not keys_of(a) and not (perm == "accounts"
+                                                                       and _slug(action) == FIRST_KEY_ACTION):
+        return nokey_text(name), {}
     if needs_key(a, perm):
         ch = challenge(name, perm, action)
         sig = sign_flow(a, ch["text"], ask)
@@ -1891,10 +1901,13 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             if (code_only and not _code_only_allowed(snap, a, name, perm, channel)) \
                     or (perm == "activate" and not code_only):
                 return "account", {}
+            # verificación O-N2: con accounts.require_key, una cuenta sin llave da de alta la PRIMERA con su código
+            # (si no, nadie sin llave podía salir de ahí); el pase solo sirve para añadir sus propias llaves
+            first_key = require_key and perm == "accounts" and action == FIRST_KEY_ACTION and not keys_of(a)
             keyed = not code_only and (req.get("sig") is not None or needs_key(a, perm)
-                                       or (require_key and perm in CRITICAL))
+                                       or (require_key and perm in CRITICAL and not first_key))
             if keyed and not keys_of(a):
-                return "account", {}            # accounts.require_key: sin llave, lo crítico no entra
+                return "nokey", {}              # accounts.require_key: sin llave, lo crítico no entra
             ch = None
             if keyed:
                 # el desafío se busca (y se gasta) ANTES de la clave: uno caducado, expulsado o desconocido no cuenta
@@ -1943,6 +1956,8 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
         _box, e = entry(a)
         throttle.ok(e)
     out = {"factor": factor, "pw": not code_only, "action": action}
+    if perm == "accounts" and factor == "totp" and require_key and action == FIRST_KEY_ACTION:
+        out["first_key"] = True
     if not code_only and weak_hash(stored):
         # la migración del coste de scrypt: el gate propone el hash nuevo (la clave está aquí en claro por última
         # vez) y recuerda cuál propuso; quien llamó lo escribe y `adopt` lo acepta de esa cuenta sin más

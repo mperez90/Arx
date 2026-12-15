@@ -79,6 +79,50 @@ class S5_ConfigPassesNameTheirKey(_Gate):
         self.assertEqual(seen, ["config set channels.loosen code"])
 
 
+class ON2_RequireKeyDoesNotLockOut(_Gate):
+    """Verificación O-N2: con accounts.require_key activo, una cuenta sin llave no podía dar de alta su primera llave
+    (`key add` pasa por el permiso «accounts», que es crítico) ni apagarlo; el mensaje era «cuenta desconocida…»."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = config.load_config()
+        cfg.setdefault("accounts", {})["require_key"] = True
+        config.save_config(cfg)
+        self.start()
+
+    def test_the_first_key_is_enrolled_with_the_code(self):
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account key add"), "mperez")
+
+    def test_anything_else_critical_says_how_to_get_a_key(self):
+        self.assertIsNone(self.login("mperez", KEY, "accounts", "account invite x"))
+        self.assertIn("account key add", self.out.getvalue())
+
+    def test_that_pass_only_adds_its_own_keys(self):
+        from test_0112_cuentas_llaves import TestKey
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account key add"), "mperez")
+        tk = TestKey("primera")
+        ok, _kid = accounts.key_add("mperez", tk.line)
+        self.assertTrue(ok)
+        self.assertTrue(accounts.keys_of(self.k.accts["accounts"]["mperez"]), "el gate adoptó la llave")
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account invite x", signer=tk), "mperez",
+                         "con su llave ya, lo crítico entra con su firma")
+
+    def test_the_pass_cannot_adopt_other_account_changes(self):
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account key add"), "mperez")
+        accounts.invite("mperez", "otro", "otro", "admin", [])
+        self.assertNotIn("otro", self.k.accts["accounts"])
+
+
+class ON2_RequireKeyIsNotTurnedOnWithKeylessAccounts(_Gate):
+    def test_config_set_refuses_and_names_them(self):
+        from arx.modules import config_cli
+        with mock.patch("arx.modules.response.record", lambda e: None):
+            ok, msg = config_cli.change("accounts.require_key", "true")
+        self.assertFalse(ok)
+        self.assertIn("mperez", msg)
+        self.assertIn("account key add", msg)
+
+
 class C7_TheUpgradePermitSaysWhatItAllows(_Gate):
     def setUp(self):
         super().setUp()

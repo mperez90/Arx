@@ -7396,8 +7396,6 @@ ES = {
         '⚠ accounts.require_key está activado y {names} no tienen llave: no pueden hacer nada crítico hasta que den de alta una (sudo arx account key add)',
     '⚠ accounts.require_key is on and {names} have a single key: if it is lost, only their 12 recovery words get them back. Enroll a spare:  sudo arx account key add':
         '⚠ accounts.require_key está activado y {names} tienen una sola llave: si la pierden, solo sus 12 palabras de recuperación les devuelven el acceso. Da de alta una de repuesto:  sudo arx account key add',
-    'accounts.require_key is on: what is critical needs a key, and {name} has none (sudo arx account key add)':
-        'accounts.require_key está activado: lo crítico pide una llave, y {name} no tiene ninguna (sudo arx account key add)',
     'nobody (reads and hardens only)':
         'nadie (solo lee y endurece)',
     'Changes to the accounts: your account again, for managing accounts.':
@@ -7446,4 +7444,8 @@ ES = {
         'el gate de Arx mató {n} proceso(s) que no eran de Arx dentro del cgroup de {unit} (pids {pids})',
     "putting processes in Arx's cgroup is how someone with root would use up its tasks and CPU (a fork bomb) so that it cannot contain anything":
         'meter procesos en el cgroup de Arx es como alguien con root le gastaría las tareas y la CPU (una bomba de fork) para que no pueda contener nada',
+    'accounts.require_key is on: what is critical needs a key, and {name} has none. Enroll the first one (it accepts your 6-digit code for that):  sudo arx account key add':
+        'accounts.require_key está activo: lo crítico pide una llave, y {name} no tiene ninguna. Da de alta la primera (para eso vale tu código de 6 dígitos):  sudo arx account key add',
+    'accounts.require_key cannot be turned on while {names} have no key: each of them first:  sudo arx account key add':
+        'accounts.require_key no se puede activar mientras {names} no tengan llave: antes, cada una:  sudo arx account key add',
 }

@@ -1177,8 +1177,11 @@ con el permiso necesario, su clave de seguridad y un código nuevo de su aplicac
   palabras le quita las llaves.
 - **Una llave para todos (opcional).** `sudo arx config set accounts.require_key true` hace que lo crítico pida la
   firma de una llave a todas las cuentas: una sin llave no puede hacer nada crítico hasta que dé de alta una. Endurece,
-  así que activarlo no pide nada; desactivarlo pide una cuenta con configure. Mientras está activo, `arx status` avisa de
-  cada cuenta sin llave, o con una sola llave y nada más que sus palabras para volver a entrar.
+  así que activarlo no pide nada, pero se niega mientras alguna cuenta que puede hacer algo crítico no tenga llave.
+  Mientras está activo, `arx status` avisa de cada cuenta sin llave, o con una sola llave y nada más que sus palabras
+  para volver a entrar. Una cuenta sin llave (por ejemplo, una creada después) puede dar de alta su primera llave con
+  su código de 6 dígitos (`sudo arx account key add`); con esa llave puede con lo demás, también desactivar
+  `require_key` (una cuenta con configure).
 - **12 palabras de recuperación.** Salen de la lista BIP-39, como en una billetera de bitcoin, en español o en inglés,
   e incluyen una suma de comprobación que detecta la mayoría de los errores al copiarlas.
   - Se muestran **una sola vez**. Escríbelas en papel y guárdalas fuera del servidor.

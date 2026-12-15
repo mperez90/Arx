@@ -267,6 +267,12 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
     old, present = _get(cfg, key)
     if present and old == new and raw is not None:
         return True, tr("{key} was already {v}", key=key, v=_show(new))
+    if key == "accounts.require_key" and new is True:
+        from arx import accounts
+        if (names := accounts.keyless()):
+            # verificación O-N2: activarlo con cuentas críticas sin llave las dejaba fuera de lo crítico
+            return False, tr("accounts.require_key cannot be turned on while {names} have no key: each of them first:  "
+                             "sudo arx account key add", names=", ".join(names))
     if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
     cfg = config.load_config()   # tras la palabra: otro pudo cambiarla mientras tanto

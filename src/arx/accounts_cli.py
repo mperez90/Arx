@@ -213,7 +213,7 @@ def _finish_enrollment(name: str, secret: str, seed: list[str]) -> int:
 def run(args: argparse.Namespace) -> int:
     from arx.modules import response
     cmd = getattr(args, "account_cmd", None) or "list"
-    _CMD[0] = cmd
+    _CMD[0] = "key add" if cmd == "key" and getattr(args, "action", None) == "add" else cmd
     if cmd == "key" and args.action == "list":
         any_key = False
         for n, a in sorted(accounts.load()["accounts"].items()):

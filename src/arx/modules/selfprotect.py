@@ -1175,6 +1175,7 @@ class Keeper:
         self.grants[token] = {"account": account, "perm": perm, "op": str(info.get("action") or action)[:120],
                               "channel": channel, "factor": info.get("factor"),
                               "full": bool(info.get("pw")) and info.get("factor") in ("totp", "key"),
+                              "first_key": bool(info.get("first_key")),
                               "pid": pid, "exp": now + GRANT_TTL_S, "spent": False}
         return token, now + GRANT_TTL_S
 
@@ -1287,6 +1288,8 @@ class Keeper:
                 return self._first_accounts(disk, pid)
             if not g and not service:
                 return {"ok": False, "why": "grant"}
+            if g and g.get("first_key") and not service:
+                return self._first_key_only(g, disk, w, key)
             targets = req.get("targets") if isinstance(req.get("targets"), list) else []
             new, refused = accounts.adopt(self.accts, disk, g["account"] if g else None, g["perm"] if g else None,
                                           self.auth, service=service, targets=targets,
@@ -1321,6 +1324,26 @@ class Keeper:
             self.files[key] = cur
             w.update(sig=_watch_sig(key), since=0.0, told=None)
         return {"ok": ok, **({} if ok else {"why": "grant"})}
+
+    def _first_key_only(self, g: dict, disk: dict, w: dict, key: str) -> dict:
+        """Verificación O-N2: el pase de la primera llave (con el código, por accounts.require_key) solo adopta llaves
+        nuevas en la propia cuenta; cualquier otro cambio, nada."""
+        name = g["account"]
+        mine = (self.accts.get("accounts") or {}).get(name)
+        theirs = (disk.get("accounts") or {}).get(name)
+        others_same = {n: a for n, a in (disk.get("accounts") or {}).items() if n != name} == \
+            {n: a for n, a in (self.accts.get("accounts") or {}).items() if n != name}
+        if not mine or not theirs or not others_same or disk.get("secrets") != self.accts.get("secrets") \
+                or {k: v for k, v in theirs.items() if k != "keys"} != {k: v for k, v in mine.items() if k != "keys"} \
+                or not theirs.get("keys") or mine.get("keys"):
+            self._event("self_state_tampered", file="accounts", what=[name], by=name)
+            return {"ok": False, "why": "grant", "refused": [name]}
+        new = {**self.accts, "accounts": {**self.accts["accounts"], name: {**mine, "keys": theirs["keys"]}}}
+        self.accts = new
+        self._persist_auth()
+        w.update(sig=_watch_sig(key), since=0.0)
+        self._event("self_accounts_adopted", peer=g.get("pid"), accounts=sorted(new.get("accounts") or {}), by=name)
+        return {"ok": True, "adopted": True, "refused": []}
 
     def _diff(self, req: dict, pid) -> dict:
         """Lo que hay en disco y el gate no reconoce, para `arx protect adopt` (con un pase «configure»)."""
