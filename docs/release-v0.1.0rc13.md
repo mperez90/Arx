@@ -11,7 +11,7 @@ installing v0.0.9.2.
 
 ## Why
 
-On our public decoy server, four configuration changes waited for a decision for two days. Each was seen about 880
+Four configuration changes waited for a decision for two days. Each was seen about 880
 times, and nobody looked at them. An alert nobody answers stops protecting: it becomes noise, and the next real one
 gets lost in it.
 
