@@ -7997,6 +7997,8 @@ ES = {
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
     # 0.1.2 · canarios
+    "Arx's canary registry was read by {who}":
+        'el registro de los canarios de Arx lo leyó {who}',
     '  key            {m}':
         '  llave          {m}',
     'the echo baits were rotated with a new key on their own':

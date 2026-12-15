@@ -24,6 +24,7 @@ canario al registrarlo; nada del host.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import http.client
@@ -285,9 +286,27 @@ def _keys_path():
     return config.state_dir() / KEYS_NAME
 
 
+def _stamp(path) -> tuple | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+_load_cache: dict = {"stamp": None, "data": None}
+
+
 def load() -> dict:
+    """El estado del eco. En memoria mientras el fichero no cambie (cada escritura es un rename: inodo nuevo): el
+    guardián lo mira en cada vuelta, y la regla de auditd del registro (R5) no tiene por qué ver una lectura por vuelta."""
+    stamp = _stamp(_path())
+    if stamp is not None and _load_cache["stamp"] == stamp:
+        return copy.deepcopy(_load_cache["data"])
     st = config.read_json(_path(), {})
-    return st if isinstance(st, dict) else {}
+    data = st if isinstance(st, dict) else {}
+    _load_cache["stamp"], _load_cache["data"] = (stamp, copy.deepcopy(data)) if stamp else (None, None)
+    return data
 
 
 def _save(st: dict) -> None:
@@ -1218,11 +1237,22 @@ def due(cfg: dict | None, now: float | None = None) -> bool:
     if _running.is_set() or not settings(cfg)["enabled"]:
         return False
     st = load()
-    if not st.get("pending") and not st.get("retired") and not st.get("replant") \
-            and not _live(_canaries()._load()):
+    if not st.get("pending") and not st.get("retired") and not st.get("replant") and not _live_count():
         return False   # sin cebos de eco: ni una petición
     now = time.time() if now is None else now
     return now - float(st.get("last_sync") or 0) >= SYNC_EVERY_S
+
+
+_live_memo: dict = {"stamp": None, "n": 0}
+
+
+def _live_count() -> int:
+    """Cuántos cebos de eco vivos hay, sin abrir canaries.json mientras no cambie (due() se mira en cada vuelta)."""
+    stamp = _stamp(config.state_dir() / "canaries.json")
+    if stamp is None or _live_memo["stamp"] != stamp:
+        _live_memo["n"] = len(_live(_canaries()._load()))
+        _live_memo["stamp"] = stamp
+    return _live_memo["n"]
 
 
 def sync_safely(cfg: dict | None) -> None:
@@ -1242,9 +1272,10 @@ def sync_safely(cfg: dict | None) -> None:
 
 # ── R5: lecturas ajenas de la llave (auditd, regla arx_canarykey) ────────────
 def note_key_read(events: list[list[str]], now: float | None = None) -> list[dict]:
-    """Una lectura de canary.keys que no es de Arx: con la llave en claro, quien la lee sabe qué ficheros son cebos y
-    puede calcular sus tokens → alto y rotate --new-key solo (como mucho una vez por semana). Sellada con el TPM2, el
-    sobre copiado no abre en otra máquina → medio, sin rotar. Una lectura fallida (sin permiso) es un intento: medio."""
+    """Una lectura de canary.keys o del registro de los cebos (canaries.json, canary_echo.json) que no es de Arx: quien
+    la hace sabe qué ficheros son cebos y, con la llave en claro, puede calcular sus tokens → alto y rotate --new-key
+    solo (como mucho una vez por semana). Con la llave sellada con el TPM2 (el sobre copiado no abre en otra máquina) →
+    medio, sin rotar. Una lectura fallida (sin permiso) es un intento: medio."""
     from arx.modules import canaries
     now = time.time() if now is None else now
     out = []
@@ -1258,6 +1289,9 @@ def note_key_read(events: list[list[str]], now: float | None = None) -> list[dic
             st = load()
             last = float(st.get("key_rotated_at") or 0)
         who = canaries.who_of(a)
+        registry = not any(os.path.basename(n) == KEYS_NAME for n in a.get("names") or [])
+        if a.get("op") != "read" and ok:
+            continue   # escribir o cambiar atributos de lo de Arx lo cubre la autoprotección; aquí, quién LEE
         if ok and mode == "plain" and now - last >= KEY_ROTATE_MIN_S:
             rotate(new_key=True, now=now)
             with config.locked(canaries.LOCK):
@@ -1268,9 +1302,10 @@ def note_key_read(events: list[list[str]], now: float | None = None) -> list[dic
         else:
             action = tr("no rotation: the key is sealed with this machine's TPM") if mode == "tpm2" else \
                 (tr("no rotation: it was already rotated less than a week ago") if ok else tr("the read was denied"))
-        sev = "high" if ok and mode == "plain" else "med"
-        out.append({"sev": sev, "kind": "canary_key_read", "target": {"path": str(_keys_path()), "by": who},
-                    "detail": tr("the canary key was read by {who}", who=who),
+        sev = "high" if ok and (mode == "plain" or registry) else "med"
+        out.append({"sev": sev, "kind": "canary_key_read", "target": {"path": (a.get("names") or [""])[0], "by": who},
+                    "detail": tr("Arx's canary registry was read by {who}", who=who) if registry else
+                    tr("the canary key was read by {who}", who=who),
                     "why": tr("whoever reads it knows which files are baits and can compute their tokens; a backup of "
                               "/var/lib/arx copies it too (exclude canary.keys from backups). {action}",
                               action=action),
@@ -1286,7 +1321,8 @@ def _arx_cli(a: dict) -> bool:
 
 
 def key_paths() -> list[str]:
-    return [str(_keys_path())]
+    """Lo que vigila la regla `arx_canarykey`: la llave y el registro de los cebos (R5)."""
+    return [str(_keys_path()), str(_path()), str(config.state_dir() / "canaries.json")]
 
 
 # ── hallazgos: un aviso por episodio, con la historia ────────────────────────

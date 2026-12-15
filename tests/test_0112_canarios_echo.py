@@ -583,6 +583,10 @@ class Keys(Base):
         self.assertEqual(ce.note_key_read([own], now=self.now + 9 * 86400), [])   # el propio Arx: nada
         cli = [ev[0].replace('comm="cp" exe="/usr/bin/cp"', 'comm="arx" exe="/usr/bin/python3.12"'), ev[1]]
         self.assertEqual(ce.note_key_read([cli], now=self.now + 9 * 86400), [])   # sudo arx canaries echo: nada
+        reg = [ev[0], ev[1].replace(str(ce._keys_path()), str(canaries._path()))]
+        f = ce.note_key_read([reg], now=self.now + 20 * 86400)   # el registro de los cebos: alto también
+        self.assertEqual((f[0]["sev"], f[0]["target"]["path"]), ("high", str(canaries._path())))
+        self.assertIn(str(canaries._path()), ce.key_paths())
 
     def test_the_keyring_is_read_once_while_unchanged(self):
         ce.current_key()
