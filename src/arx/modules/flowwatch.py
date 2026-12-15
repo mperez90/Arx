@@ -744,7 +744,11 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
         key = (s["uid"], owner_exe, s["dst"], s["dport"])
         unit = _unit_name(owner, proc)
         with _lock:
-            e = _cmd.pop(key, None) or {"n": 0, "first": now, "shells": [], "cookies": [], "unit": unit}
+            known_entry = key in _cmd
+        foreign = None if known_entry else _foreign_program(owner, owner_exe, proc)
+        with _lock:
+            e = _cmd.pop(key, None) or {"n": 0, "first": now, "shells": [], "cookies": [], "unit": unit,
+                                        "unpackaged": foreign}
             e.update(n=e["n"] + 1, last=now, pid=owner)
             if base not in e["shells"] and len(e["shells"]) < 4:
                 e["shells"].append(base)
@@ -755,6 +759,57 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
                 _cmd.popitem(last=False)
         hit = hit or {"owner": owner, "exe": owner_exe, "dst": s["dst"], "port": s["dport"], "shell": base}
     return hit
+
+
+def _unpackaged_path(path: str, packaged=None) -> bool | None:
+    """¿Un fichero que no es de un paquete (borrado, escribible por otros que root, o de nadie)? None si no se sabe."""
+    if not path or path.endswith(" (deleted)"):
+        return True
+    try:
+        st, sd = os.stat(path), os.stat(os.path.dirname(path) or "/")
+    except OSError:
+        return True
+    if st.st_uid != 0 or st.st_mode & 0o022 or (sd.st_mode & 0o002 and not sd.st_mode & 0o1000):
+        return True
+    try:
+        return not (packaged or _packaged_strict)(path)
+    except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: no se sabe
+        return None
+
+
+def _foreign_program(pid: int, exe: str, proc: str = "/proc") -> bool | None:
+    """Revisión (ronda 3): ¿el dueño del socket corre algo que no es de un paquete? Su programa (borrado, en una ruta
+    escribible, de nadie) o, si es un intérprete, su script (o código en la línea de órdenes: -c, -e)."""
+    hit = _unpackaged_path(exe)
+    if hit:
+        return True
+    if not _CMD_RE.match(os.path.basename(exe)):
+        return hit
+    try:
+        with open(f"{proc}/{pid}/cmdline", "rb") as f:
+            argv = [x.decode("utf-8", "replace") for x in f.read(8192).split(b"\0") if x]
+    except OSError:
+        return None
+    for arg in argv[1:8]:
+        if arg in ("-c", "-e", "-E", "--eval", "-r"):
+            return True   # código en la propia orden: de ningún paquete
+        if arg.startswith("-"):
+            continue
+        script = arg if arg.startswith("/") else os.path.join(_readlink(f"{proc}/{pid}/cwd") or "/", arg)
+        return _unpackaged_path(os.path.normpath(script))
+    return hit
+
+
+def _readlink(path: str) -> str | None:
+    try:
+        return os.readlink(path)
+    except OSError:
+        return None
+
+
+def _packaged_strict(path: str) -> bool:
+    from arx.modules import provenance
+    return bool(provenance.package_of(path))
 
 
 def _unit_name(pid: int, proc: str = "/proc") -> str | None:
@@ -768,23 +823,6 @@ def _unit_name(pid: int, proc: str = "/proc") -> str | None:
     return m.group(1) if m else None
 
 
-UNIT_DIRS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system", "/usr/local/lib/systemd/system")
-
-
-def _unit_before(unit: str | None, since: float | None) -> bool:
-    """¿Existía la unidad (su fichero, no una transitoria) antes de `since` (el sellado de la base)?"""
-    if not unit or since is None:
-        return False
-    for d in UNIT_DIRS:
-        for name in (unit, re.sub(r"@[^.]*\.service$", "@.service", unit)):
-            try:
-                if os.stat(os.path.join(d, name)).st_mtime <= since:
-                    return True
-            except OSError:
-                continue
-    return False
-
-
 def _sealed_at() -> float | None:
     try:
         from arx.modules import baseline
@@ -796,20 +834,14 @@ def _sealed_at() -> float | None:
         return None
 
 
-def _packaged(exe: str) -> bool:
-    try:
-        from arx.modules import provenance
-        return bool(provenance.package_of(exe))
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def command_findings(learning: bool, known=(), now: float | None = None, sealed_at=None,
                      packaged=None) -> tuple[list[dict], list[str]]:
     """(hallazgos, lo que se aprende): órdenes que llegaron CMD_MIN veces y algo más del destino. Revisión (ronda 2): un
     agente de gestión (SSM, Salt, runners de CI, Jenkins, Telegraf) también tiene una conexión que dura y recibe
-    órdenes: eso solo da medio. Alto, una IP que nadie resolvió o de mala reputación. Mientras madura la base se aprende
-    por (unidad, programa, destino), también lo alto, si la unidad existía al sellar y su programa es de un paquete."""
+    órdenes: eso solo da medio. Alto, una IP que nadie resolvió o de mala reputación. Ronda 3: lo alto NUNCA se aprende
+    (un webshell dentro de php-fpm, unidad de antes y programa de paquete, envenenaba lo aprendido; lo legítimo, con
+    arx accept); un dueño del socket que no es de un paquete (o un intérprete con un script que no lo es) da al menos
+    medio y no se aprende en silencio; y «nuevo para la cuenta» se mide desde el sellado (la memoria de netnew)."""
     import pwd
 
     from arx.i18n import tr
@@ -837,12 +869,16 @@ def command_findings(learning: bool, known=(), now: float | None = None, sealed_
         bad = beacon._bad_reputation(dst)
         lasting = any(c in long_cookies for c in e["cookies"])
         first = _first_seen(uid, dst, port, now)
-        new = first is not None and now - first < CMD_NEW_S
-        if not (literal or bad or lasting or new):
+        sealed = _sealed_at() if sealed_at is None else sealed_at
+        new = first is not None and (first >= sealed if sealed else now - first < CMD_NEW_S)
+        unpackaged = e.get("unpackaged")
+        if unpackaged is None:   # no se pudo ver al anotarlo: por su ruta (o lo que diga quien llama)
+            unpackaged = (not packaged(exe)) if packaged else _unpackaged_path(exe)
+        unpackaged = bool(unpackaged)
+        if not (literal or bad or lasting or new or unpackaged):
             continue
         high = literal or bad
-        if learning and (not high or (_unit_before(unit, _sealed_at() if sealed_at is None else sealed_at)
-                                      and (packaged or _packaged)(exe))):
+        if learning and not high and not unpackaged:
             learn.append(item)
             continue
         if item in told and now - told[item] < beacon.TELL_EVERY_S:
@@ -851,7 +887,8 @@ def command_findings(learning: bool, known=(), now: float | None = None, sealed_
         why = [x for x, on in ((tr("an address nobody looked up by DNS"), literal),
                                (tr("an address with a bad reputation"), bad),
                                (tr("a connection that stays open"), lasting),
-                               (tr("a destination new for this account"), new)) if on]
+                               (tr("a destination new for this account"), new),
+                               (tr("a program (or script) that no package installed"), unpackaged)) if on]
         out.append({
             "sev": "high" if high else "med", "kind": "c2_command", "set": CMD_SET, "item": item,
             "detail": tr("{exe} (account {user}) received data from {ip}:{port} and, within {s} s, started {shells} "
@@ -861,7 +898,8 @@ def command_findings(learning: bool, known=(), now: float | None = None, sealed_
                       "remote management agent does the same: if it is yours, arx accept"),
             "target": {"user": user, "uid": uid, "exe": exe, "pid": e.get("pid"), "ip": dst, "port": port,
                        "count": e["n"], "shells": e["shells"], "literal": literal, "persistent": lasting,
-                       "new": new, **({"unit": unit} if unit else {}), **({"bad_reputation": True} if bad else {})},
+                       "new": new, "unpackaged": unpackaged, **({"unit": unit} if unit else {}),
+                       **({"bad_reputation": True} if bad else {})},
             "fp_key": f"c2_command|{item}"})
     return out, sorted(set(learn))
 

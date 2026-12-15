@@ -393,6 +393,12 @@ class CommandArrival(unittest.TestCase):
         flowwatch._state["told_cmd"] = {}
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
+        # por defecto, el dueño del socket es de un paquete y la base no tiene sellado (las pruebas lo cambian)
+        for name, value in (("_foreign_program", lambda pid, exe, proc="/proc": False), ("_sealed_at", lambda: None),
+                            ("_unpackaged_path", lambda path, packaged=None: False)):
+            patcher = mock.patch.object(flowwatch, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def _proc(self, pid, ppid, exe, sockets=()):
         d = os.path.join(self.root, str(pid))
@@ -470,29 +476,14 @@ class CommandArrivalRound2(CommandArrival):
         found, _ = flowwatch.command_findings(False, (), NOW + 300)
         self.assertEqual([(f["sev"], f["target"]["persistent"]) for f in found], [("med", True)])
 
-    def test_while_maturing_a_packaged_agent_of_an_old_unit_is_learned_even_if_high(self):
-        with mock.patch.object(flowwatch, "_unit_name", lambda pid, proc="/proc": "amazon-ssm-agent.service"):
+    def test_what_is_high_is_never_learned_while_maturing(self):
+        # revisión (ronda 3): un webshell dentro de php-fpm (unidad de antes del sellado, programa de paquete) que
+        # recibe órdenes de una IP suelta mientras la base madura se quedaba aprendido; ahora se dice siempre
+        with mock.patch.object(flowwatch, "_unit_name", lambda pid, proc="/proc": "php8.2-fpm.service"):
             self._commands()   # IP sin DNS: alto
-        e = next(iter(flowwatch._cmd.values()))
-        self.assertEqual(e["unit"], "amazon-ssm-agent.service")
-        with mock.patch.object(flowwatch, "_unit_before", lambda unit, since: unit == "amazon-ssm-agent.service"):
-            found, learn = flowwatch.command_findings(True, (), NOW + 300, sealed_at=NOW - 86400,
-                                                      packaged=lambda exe: True)
-            self.assertEqual((found, learn), ([], [f"unit:amazon-ssm-agent.service|/tmp/.x/updater|{C2}:443"]))
-            # un programa suelto (no de un paquete) en esa unidad: alto, aun madurando
-            found, learn = flowwatch.command_findings(True, (), NOW + 300, sealed_at=NOW - 86400,
-                                                      packaged=lambda exe: False)
-            self.assertEqual([f["sev"] for f in found], ["high"])
-
-    def test_a_unit_created_after_the_seal_is_not_learned_when_high(self):
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        with open(os.path.join(d, "x.service"), "w") as f:
-            f.write("[Service]\n")
-        with mock.patch.object(flowwatch, "UNIT_DIRS", (d,)):
-            self.assertTrue(flowwatch._unit_before("x.service", time.time() + 60))
-            self.assertFalse(flowwatch._unit_before("x.service", time.time() - 3600))
-            self.assertFalse(flowwatch._unit_before("transient.service", time.time() + 60))
+        found, learn = flowwatch.command_findings(True, (), NOW + 300, sealed_at=NOW - 86400,
+                                                  packaged=lambda exe: True)
+        self.assertEqual(([f["sev"] for f in found], learn), (["high"], []))
 
     def test_the_azure_platform_address_is_not_internet(self):
         self.assertTrue(beacon._skip("168.63.129.16", 80))
@@ -510,6 +501,71 @@ class CommandArrivalRound2(CommandArrival):
         flowwatch._cmd_budget["by"][uid] = flowwatch.CMD_CHECKS_PER_S      # la suya, agotada
         self._proc(3101, 2999, "/bin/sh")
         self.assertIsNone(flowwatch.note_exec(3101, proc=self.root, now=NOW, socks=self._sock()))
+
+
+class CommandArrivalRound3(unittest.TestCase):
+    """Revisión (ronda 3, p_c2cmd_r3): un C2 con dominio propio, resuelto y sin mala reputación, con conexiones cortas,
+    pasado el primer día; lo nuevo se mide desde el sellado; el dueño del socket que no es de un paquete."""
+
+    def setUp(self):
+        reset(self)
+        flowwatch._cmd.clear()
+        self.addCleanup(flowwatch._cmd.clear)
+        flowwatch._state["told_cmd"] = {}
+        dnstunnel._resolved[C2] = ("cdn.c2-propio.example", time.time())
+
+    def _case(self, first_age_h, lasting=False, unpackaged=None, learning=False, exe="/var/tmp/.cache/agent",
+              packaged=False):
+        flowwatch._cmd.clear()
+        flowwatch._flows.clear()
+        flowwatch._state["told_cmd"] = {}
+        flowwatch._cmd[(33, exe, C2, 443)] = {"n": 3, "first": NOW - 600, "last": NOW, "shells": ["sh"], "cookies": [7],
+                                              "unit": None, "pid": 4242, "unpackaged": unpackaged}
+        if lasting:
+            flowwatch._flows[("tcp", 33, C2)] = {"uid": 33, "dst": C2, "c": {7: [1, 1, NOW - 7200]}, "first": NOW - 7200,
+                                                 "m": array("I"), "b": array("f")}
+        with mock.patch.object(flowwatch, "_first_seen", lambda uid, dst, port, now: NOW - first_age_h * 3600):
+            return flowwatch.command_findings(learning, (), NOW, sealed_at=NOW - 86400, packaged=lambda e: packaged)
+
+    def test_an_own_domain_with_short_connections_after_a_day(self):
+        found, _ = self._case(30)   # su programa: /var/tmp, de ningún paquete
+        self.assertEqual([(f["sev"], f["target"]["unpackaged"]) for f in found], [("med", True)])
+        self.assertEqual(self._case(30, packaged=True, exe="/usr/bin/telegraf")[0], [])   # de paquete, de antes: nada
+        self.assertEqual([f["sev"] for f in self._case(2, packaged=True, exe="/usr/bin/telegraf")[0]], ["med"])
+        self.assertEqual([f["sev"] for f in self._case(30, lasting=True, packaged=True, exe="/usr/bin/x")[0]], ["med"])
+
+    def test_new_is_measured_from_the_seal_not_a_day(self):
+        found, _ = self._case(23, packaged=True, exe="/usr/bin/telegraf")
+        self.assertEqual([f["target"]["new"] for f in found], [True])
+        self.assertEqual(self._case(25, packaged=True, exe="/usr/bin/telegraf")[0], [])   # antes del sellado
+
+    def test_an_unpackaged_owner_is_not_learned_in_silence(self):
+        found, learn = self._case(30, learning=True)
+        self.assertEqual(([f["sev"] for f in found], learn), (["med"], []))
+
+    def test_the_owner_program_or_its_script(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        proc = os.path.join(d, "proc")
+        os.makedirs(os.path.join(proc, "50"))
+        os.symlink("/", os.path.join(proc, "50", "cwd"))
+
+        def argv(*a):
+            with open(os.path.join(proc, "50", "cmdline"), "wb") as f:
+                f.write(b"\0".join(x.encode() for x in a) + b"\0")
+        pkg = {"/usr/bin/python3", "/usr/bin/telegraf", "/usr/lib/agent/run.py"}
+        with mock.patch.object(flowwatch, "_unpackaged_path", lambda path, packaged=None: path not in pkg):
+            argv("/usr/bin/python3", "-u", "/tmp/.x/agent.py")
+            self.assertTrue(flowwatch._foreign_program(50, "/usr/bin/python3", proc))     # script de nadie
+            argv("/usr/bin/python3", "-c", "import socket")
+            self.assertTrue(flowwatch._foreign_program(50, "/usr/bin/python3", proc))     # código en la orden
+            argv("/usr/bin/python3", "/usr/lib/agent/run.py")
+            self.assertFalse(flowwatch._foreign_program(50, "/usr/bin/python3", proc))    # script de un paquete
+            argv("/usr/bin/telegraf", "--config", "/etc/telegraf.conf")
+            self.assertFalse(flowwatch._foreign_program(50, "/usr/bin/telegraf", proc))
+            self.assertTrue(flowwatch._foreign_program(50, "/tmp/.x/kworker", proc))
+        self.assertTrue(flowwatch._unpackaged_path("/usr/bin/x (deleted)"))
+        self.assertTrue(flowwatch._unpackaged_path(os.path.join(d, "no-existe")))
 
 
 def _user(uid):
