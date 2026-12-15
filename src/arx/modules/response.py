@@ -32,6 +32,7 @@ host destino. Fuera de eso se decide y se registra el plan, nunca se finge hecho
 from __future__ import annotations
 
 import atexit
+import contextlib
 import errno
 import glob
 import hashlib
@@ -3187,6 +3188,10 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
             os.unlink(q)
             raise
     if why is not None:
+        if remove:   # 0.1.2 · límites (L4-6): lo que no cabe se MUEVE sin copiar (mismo montaje), antes que dejarlo
+            moved = _move_without_copy(fd, st, path, meta, why, stamp, hash_budget)
+            if moved is not None:
+                return moved
         return _keep_without_copy(fd, st, path, meta, remove, cap, why, stamp, persistence, hash_budget)
     meta.update(**digest.result(), size=size)
     manifest = config.read_json(_vault_manifest_path(), {})
@@ -3220,6 +3225,140 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
     manifest[str(q)] = meta
     config.write_json(_vault_manifest_path(), manifest)
     return Kept(str(q), how)
+
+
+# ── mover sin copiar lo que no cabe en el vault (0.1.2 · límites, L4-6) ─────────────────────────────────────────────
+# Lo que pasaba de 64 MiB reales (o no cabía en la cuota) se neutralizaba en su sitio: sin permisos y de root, pero ahí.
+# Copiarlo cuesta lo que ocupa y la cuota existe para que la evidencia no llene el disco; pero MOVERLO dentro del mismo
+# sistema de ficheros no cuesta nada: un `rename` cambia un nombre de sitio y los bloques son los mismos (ni un byte más
+# de disco, ni lectura, ni tiempo). Por orden:
+#   1. `rename` al vault, si está en el mismo montaje (un servidor de una sola partición: lo normal);
+#   2. FICLONE (reflink) al vault y quitar el nombre: mismo sistema de ficheros por otro montaje (un bind mount, un
+#      subvolumen), en Btrfs, XFS con reflink, bcachefs u OCFS2; los bloques se comparten (copy-on-write) y, al quitar
+#      el original, son solo de la copia: tampoco ocupa más (ioctl_ficlone(2); entre montajes del mismo superbloque desde
+#      Linux 5.18);
+#   3. `rename` a una carpeta de cuarentena de root (0700) en la raíz de SU montaje (`<montaje>/.arx-quarantine`), si
+#      esa raíz es de root y nadie más puede escribirla (o tiene el bit pegajoso, como /tmp): mismo montaje, sin copiar.
+# Además el inodo queda de root y sin permisos (sus otros nombres, si los tiene, ya no sirven). Lo movido no cuenta en
+# la cuota (ocupa lo que ya ocupaba) ni se rota nunca. `arx restore` lo devuelve con su dueño y su modo.
+# Lo único que no se puede mover sin copiar es lo que vive en un sistema de ficheros de solo lectura, en un fichero
+# montado por bind, o bajo una raíz de montaje que escribe otro: ahí sigue la neutralización en su sitio (copiarlo
+# exigiría tanto sitio libre como ocupa, que es justo lo que no hay).
+FICLONE = 0x40049409
+QUARANTINE_DIR = ".arx-quarantine"
+
+
+def _mount_point_of(fd: int) -> str | None:
+    """El punto de montaje del montaje de `fd` (por su mnt_id en fdinfo: sin tocar el sistema de ficheros)."""
+    from arx.modules import fusefence
+    m = fusefence.mount_of_fd(fd)
+    return m["point"] if m and not m.get("foreign_ns") else None
+
+
+def _mount_quarantine_dir(point: str) -> int | None:
+    """La carpeta de cuarentena de root (0700) en la raíz del montaje `point`, abierta; None si esa raíz no es de fiar
+    (no es de root, o la puede escribir otro sin bit pegajoso) o la carpeta no es la de Arx."""
+    from arx.modules import safepath
+    rfd = safepath.open_dir(point) if point != "/" else os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    if rfd is None:
+        return None
+    try:
+        rst = os.fstat(rfd)
+        if rst.st_uid != 0 or (rst.st_mode & 0o022 and not rst.st_mode & stat.S_ISVTX):
+            return None
+        try:
+            os.mkdir(QUARANTINE_DIR, 0o700, dir_fd=rfd)
+        except FileExistsError:
+            pass
+        qfd = os.open(QUARANTINE_DIR, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=rfd)
+        qst = os.fstat(qfd)
+        if qst.st_uid != 0 or stat.S_IMODE(qst.st_mode) != 0o700 or qst.st_dev != rst.st_dev:
+            os.close(qfd)
+            return None
+        return qfd
+    except OSError:
+        return None
+    finally:
+        os.close(rfd)
+
+
+def _ficlone_into(src_fd: int, vdir: int, name: str) -> bool:
+    import fcntl
+    try:
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=vdir)
+    except OSError:
+        return False
+    try:
+        fcntl.ioctl(out, FICLONE, src_fd)
+        os.fsync(out)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=vdir)
+        return False
+    finally:
+        os.close(out)
+
+
+def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: str, stamp: str,
+                       hash_budget: float | None = HASH_CPU_S) -> Kept | None:
+    """Lo que no cabe en el vault, fuera de su sitio sin copiar (ver arriba). None si no se pudo (el que llama lo
+    neutraliza en su sitio)."""
+    from arx.modules import fusefence, safepath
+    if not isinstance(path, str) or not path.startswith("/") or _MAGIC_SOURCE.fullmatch(path) \
+            or fusefence.risky(path) is not None:
+        return None
+    if st.st_nlink > 1 and st.st_uid == 0:
+        return None   # de root con otros nombres: puede ser de otro (la regla de `_keep_without_copy`)
+    expect = (st.st_dev, st.st_ino)
+    entry = {**meta, **_hash_only(fd, st.st_size, hash_budget), "moved": True, "why": why, "dev": st.st_dev,
+             "ino": st.st_ino}
+    if st.st_nlink > 1:
+        entry["other_names"] = _other_names(path, st)
+    name = f"m-{stamp}"
+    vdir = os.open(_vault_dir(), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        how = safepath.move_out(path, expect, vdir, name)
+        where = str(_vault_dir() / name)
+        if how == "ok":
+            entry["move"] = "rename"
+        elif how == "xdev" and _ficlone_into(fd, vdir, name):
+            entry["move"] = "reflink"
+            if not safepath.unlink(path, expect=expect):
+                entry["copy"] = True   # la copia (sin coste) queda; el original no se pudo quitar
+        elif how == "xdev":
+            point = _mount_point_of(fd)
+            qfd = _mount_quarantine_dir(point) if point else None
+            if qfd is None:
+                return None
+            try:
+                if safepath.move_out(path, expect, qfd, name) != "ok":
+                    return None
+            finally:
+                os.close(qfd)
+            entry["move"] = "mount"
+            where = os.path.join(point, QUARANTINE_DIR, name)
+        else:
+            return None
+    finally:
+        os.close(vdir)
+    entry["moved_to"] = where
+    try:   # el inodo, de root y sin permisos (también para sus otros nombres); su modo y dueño quedan anotados
+        try:
+            os.fchown(fd, 0, 0)
+        except PermissionError:
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                raise
+        os.fchmod(fd, 0)
+    except OSError:
+        pass
+    q = _vault_dir() / name
+    _manifest_put(q, entry)
+    record({"kind": "evidence_moved", "sev": "med", "detail": path,
+            "result": tr("it did not fit in the vault ({why}): moved without copying to {where} (same filesystem, no "
+                         "extra disk), with no permissions and owned by root; arx restore {q} puts it back", why=why,
+                         where=printable(where), q=os.path.basename(str(q)))})
+    return Kept(str(q), "copy" if entry.get("copy") else "moved")
 
 
 def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remove: bool, cap: int, why: str,
@@ -3374,6 +3513,8 @@ def list_quarantine() -> list[dict]:
                 item["unlinked"] = True
         elif m.get("hash_only"):
             item.update(hash_only=True, size=m.get("size"))
+        if m.get("moved"):   # L4-6: movido sin copiar
+            item.update(moved_to=m.get("moved_to"), size=m.get("size"))
         out.append(item)
     return out
 
@@ -3389,7 +3530,7 @@ def forget_quarantined(qid: str) -> str | None:
             return None
         meta = manifest.pop(q)
         try:
-            os.unlink(q)
+            os.unlink(str(meta.get("moved_to") or q) if meta.get("moved") else q)   # L4-6: donde se movió
         except OSError:
             pass
         config.write_json(_vault_manifest_path(), manifest)
@@ -3414,6 +3555,10 @@ def restore_quarantined(qid: str) -> str | None:
         dest = meta["quarantined_from"]
         if meta.get("neutralized"):   # se quedó en su sitio sin permisos: se le devuelven su modo y su dueño
             done = _unneutralize(dest, meta)
+            if done is not None:
+                return done
+        elif meta.get("moved") and not meta.get("copy"):   # L4-6: se movió sin copiar: vuelve con un rename
+            done = _move_back(dest, meta)
             if done is not None:
                 return done
         elif meta.get("hash_only"):   # 03-H11: no cupo; nada se movió y no hay copia que devolver
@@ -3452,6 +3597,46 @@ def restore_quarantined(qid: str) -> str | None:
         decisions.record_reverted(meta["bfp"], "restore", detail=dest)
     record({"kind": "quarantine_restored", "detail": dest, "result": done})
     return done
+
+
+def _move_back(dest: str, meta: dict) -> str | None:
+    """Devuelve a su sitio lo que `_move_without_copy` apartó (un rename si es del mismo montaje; si no, lo que hay en el
+    vault se escribe en su sitio y se quita). None si se hizo; si no, el porqué."""
+    from arx.modules import safepath
+    src = str(meta.get("moved_to") or "")
+    try:
+        expect = (int(meta["dev"]), int(meta["ino"]))
+        owner, mode = (int(meta.get("uid", 0)), int(meta.get("gid", 0))), int(meta.get("mode", 0o600))
+    except (KeyError, TypeError, ValueError):
+        return tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
+    if os.path.lexists(dest):
+        return tr("{dest} already exists: not overwritten. Move it first if you want this one back",
+                  dest=printable(dest))
+    try:
+        sdir = os.open(os.path.dirname(src), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
+    try:
+        sst = os.stat(os.path.basename(src), dir_fd=sdir, follow_symlinks=False)
+        if meta.get("move") == "reflink":   # la copia es otro inodo: se escribe en su sitio y se quita
+            with open(src, "rb") as fh:
+                ok = safepath.write_file(dest, fh, mode, exclusive=True, owner=_restore_owner(dest, meta),
+                                         label=_restore_label(dest, meta, mode), caps=_caps_bytes(meta))
+            if not ok:
+                return tr("could not restore {dest} ({strerror})", dest=printable(dest),
+                          strerror=tr("the path goes through a link someone else controls"))
+            os.unlink(os.path.basename(src), dir_fd=sdir)
+            return None
+        if not safepath.move_back(sdir, os.path.basename(src), dest, (sst.st_dev, sst.st_ino)) \
+                or (sst.st_dev, sst.st_ino) != expect:
+            return tr("{dest}: what Arx moved is no longer there: nothing to give back", dest=printable(dest))
+    except OSError as e:
+        return tr("could not restore {dest} ({strerror})", dest=printable(dest), strerror=e.strerror)
+    finally:
+        os.close(sdir)
+    if not safepath.chmod_inode(dest, expect, mode, owner=owner, caps=_caps_bytes(meta)):
+        return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+    return None
 
 
 def _unneutralize(dest: str, meta: dict) -> str | None:

@@ -839,6 +839,61 @@ def rename_back(hidden: str, path: str, expect: tuple[int, int]) -> bool:
         os.close(dfd)
 
 
+def move_out(path: str, expect: tuple[int, int], dst_dirfd: int, dst_name: str) -> str:
+    """Mueve el nombre `path` (sin enlaces de usuario por el camino) a `dst_dirfd/dst_name`, solo si es el inodo
+    `expect`, con un `rename` (mismo montaje: sin copiar nada). «ok», «xdev» (otro montaje: hay que probar otra cosa) o
+    «fail». Si entre mirar y mover alguien cambió el nombre por otro inodo, lo movido vuelve a su sitio y es «fail»
+    (0.1.2 · límites, L4-6)."""
+    hit = open_parent(path)
+    if hit is None:
+        return "fail"
+    dfd, name = hit
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != tuple(expect):
+            return "fail"
+        try:
+            os.rename(name, dst_name, src_dir_fd=dfd, dst_dir_fd=dst_dirfd)
+        except OSError as e:
+            return "xdev" if e.errno == errno.EXDEV else "fail"
+        got = os.stat(dst_name, dir_fd=dst_dirfd, follow_symlinks=False)
+        if (got.st_dev, got.st_ino) != tuple(expect):   # se cambió en la carrera: lo de otro vuelve a su sitio
+            try:
+                os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                os.rename(dst_name, name, src_dir_fd=dst_dirfd, dst_dir_fd=dfd)
+            return "fail"
+        return "ok"
+    except OSError:
+        return "fail"
+    finally:
+        os.close(dfd)
+
+
+def move_back(src_dirfd: int, src_name: str, path: str, expect: tuple[int, int]) -> bool:
+    """Devuelve a `path` lo que `move_out` apartó: si `path` no existe (nunca se pisa) y lo apartado sigue siendo ese
+    inodo; el camino de `path`, sin enlaces de usuario."""
+    hit = open_parent(path)
+    if hit is None:
+        return False
+    dfd, name = hit
+    try:
+        st = os.stat(src_name, dir_fd=src_dirfd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        try:
+            os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            return False   # alguien ocupó ese nombre: no se pisa
+        except FileNotFoundError:
+            pass
+        os.rename(src_name, name, src_dir_fd=src_dirfd, dst_dir_fd=dfd)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(dfd)
+
+
 def link_existing(src: str, dst: str, expect: tuple[int, int]) -> bool:
     """Un nombre nuevo `dst` para el inodo que hoy es `src`, solo si `src` sigue siendo ese inodo `expect` y `dst` no
     existe; los dos sin enlaces de usuario por el camino. Lo que devuelve a su sitio un nombre que Arx quitó."""

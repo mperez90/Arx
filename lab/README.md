@@ -164,3 +164,12 @@ It shows that a `stat` inside hangs and that not even SIGKILL frees it once the 
 procid, the static analysis and a `/proc/self/fd/N` magic link refuse it at once; that fusefence sees it; and that
 hangguard spots a thread stuck on it, aborts that connection through fusectl and the thread comes back with ENOTCONN.
 Expected: `── 16 pasan, 0 fallan` (Debian 13, kernel 6.12).
+
+## 0.1.2 limits: moving without copying what does not fit in the vault (`lim-varios/vault_lab.py`)
+
+`sudo python3 lab/lim-varios/vault_lab.py <repo>` on a throwaway VM with `btrfs-progs` and Linux ≥ 5.18. With the
+per-file limit at 1 MiB and 2-3 MiB of random data owned by an account, it checks the four ways out: a tmpfs (into
+`<mount>/.arx-quarantine`), a Btrfs bind mount (EXDEV, then FICLONE, free space unchanged), the vault's own mount (a
+rename) and what cannot move (a read-only filesystem keeps its hash; a read-only bind of the same Btrfs keeps a free
+reflink copy; a mount root anyone writes is not used and the file is neutralized in place). Expected:
+`── 11 pasan, 0 fallan` (Debian 13, kernel 6.12).

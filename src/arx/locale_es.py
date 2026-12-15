@@ -8041,4 +8041,8 @@ ES = {
         "Arx libera su propio hilo (o se reinicia); el dueño del sistema de ficheros puede volver a montarlo",
     "served by a user's FUSE filesystem: not read":
         "lo sirve el sistema de ficheros FUSE de un usuario: no se lee",
+    "it did not fit in the vault ({why}): moved without copying to {where} (same filesystem, no extra disk), with no permissions and owned by root; arx restore {q} puts it back":
+        "no cabía en el vault ({why}): movido sin copiar a {where} (mismo sistema de ficheros, sin ocupar más disco), sin permisos y de root; arx restore {q} lo devuelve",
+    "{dest}: what Arx moved is no longer there: nothing to give back":
+        "{dest}: lo que Arx movió ya no está: no hay nada que devolver",
 }

@@ -1032,7 +1032,14 @@ would run is left in place. That is bounded: per containment, the account's cron
 was planted or changed among the files Arx watches (cron, units, `sudoers.d`, `profile.d`). While the quota stays
 exceeded, later evidence-only copies (a miner, a program running from memory) keep only their hash. Anything else leaves
 an eighth of the quota free for persistence, and the sweep after an intrusion copies up to half the quota. A file that
-takes more than 64 MB, or one that no longer fits, keeps **only its hash and metadata**. If it had to be removed:
+takes more than 64 MB, or one that no longer fits, is not copied: since 0.1.2, if it had to be removed, it is **moved
+without copying** (the same blocks, not one more byte of disk): into the vault when it is on the same mount; through a
+reflink (Btrfs, XFS with reflink, bcachefs) when it is the same filesystem through another mount; or into a root-only
+`.arx-quarantine` folder at the root of its own mount (when that root is root's and nobody else can write it, or it is
+sticky like `/tmp`). Moved files are left owned by root with no permissions, do not count against the quota and are
+never rotated; `arx restore` renames them back. Only what cannot be moved without copying (a read-only filesystem, a
+file bind-mounted on its own, a mount root someone else writes) keeps **only its hash and metadata** and, if it had to
+be removed:
 
 - a dropper or a webshell is **neutralized where it is**: no permissions at all and owned by root, so its account can
   neither run nor read it (root still can); a hard link of the same account gets the same treatment and that name is
@@ -1328,7 +1335,7 @@ The keys:
 | `recovery.enabled` | true / false | true | hourly versions of the data folders, to recover what ransomware encrypted |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutes a sensitive change requested from outside waits, so you can cancel it |
 | `remote.local_nets` | CIDR, CIDR… | — | networks that count as inside the server's network for arx remote (besides its own) |
-| `vault.max_file_mb` | 1–1024 | 64 | largest file (by the space it really takes) Arx copies to the vault, in MB; above it, only its hash, and what had to be removed is neutralized in place |
+| `vault.max_file_mb` | 1–1024 | 64 | largest file (by the space it really takes) Arx copies to the vault, in MB; above it, it is not copied: what had to be removed is moved without copying (same filesystem) or, if that cannot be done, neutralized in place |
 | `vault.quota_mb` | 64–1048576 | 2048 | space Arx's vault may use for evidence, in MB (the backups of watched files do not count) |
 
 ### 7.12 `arx account`: who governs Arx on this server

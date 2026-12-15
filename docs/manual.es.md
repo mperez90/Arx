@@ -1042,7 +1042,13 @@ mucho 500 tareas de `at`, más lo plantado o cambiado entre los ficheros que Arx
 `profile.d`). Mientras la cuota siga superada, las copias de solo evidencia que vengan después (un minero, un programa
 que corre desde memoria) guardan solo su hash. Lo demás le deja libre a la persistencia una octava parte de la cuota, y
 el barrido tras una intrusión copia hasta la mitad de la cuota. Un fichero que ocupa más de 64 MB, o uno que ya no cabe,
-guarda **solo su hash y sus metadatos**. Si había que retirarlo:
+no se copia: desde 0.1.2, si había que retirarlo, se **mueve sin copiar** (los mismos bloques, ni un byte más de disco):
+al vault cuando está en el mismo montaje; con un reflink (Btrfs, XFS con reflink, bcachefs) cuando es el mismo sistema
+de ficheros por otro montaje; o a una carpeta `.arx-quarantine` solo de root en la raíz de su montaje (si esa raíz es de
+root y nadie más la escribe, o tiene el bit pegajoso como `/tmp`). Lo movido queda de root y sin permisos, no cuenta en
+la cuota y nunca se rota; `arx restore` lo devuelve con un rename. Solo lo que no se puede mover sin copiar (un sistema
+de ficheros de solo lectura, un fichero montado por bind él solo, una raíz de montaje que escribe otro) guarda **solo su
+hash y sus metadatos** y, si había que retirarlo:
 
 - un dropper o una webshell se **neutraliza en su sitio**: sin ningún permiso y de root, su cuenta ya no lo puede
   ejecutar ni leer (root sí); un enlace duro de la misma cuenta recibe lo mismo y ese nombre se quita;
@@ -1343,7 +1349,7 @@ Las claves:
 | `recovery.enabled` | true / false | true | versiones cada hora de las carpetas de datos, para recuperar lo que cifre un ransomware |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutos que espera un cambio sensible pedido desde fuera, para que puedas cancelarlo |
 | `remote.local_nets` | CIDR, CIDR… | — | redes que cuentan como dentro de la red del servidor para arx remote (además de las suyas) |
-| `vault.max_file_mb` | 1–1024 | 64 | fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, solo su hash, y lo que había que retirar se neutraliza en su sitio |
+| `vault.max_file_mb` | 1–1024 | 64 | fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, no se copia: lo que había que retirar se mueve sin copiar (mismo sistema de ficheros) o, si no se puede, se neutraliza en su sitio |
 | `vault.quota_mb` | 64–1048576 | 2048 | espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan) |
 
 ### 7.12 `arx account`: quién gobierna Arx en este servidor
