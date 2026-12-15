@@ -7424,4 +7424,8 @@ ES = {
         'esa dirección trae una parte grande del tráfico: si es un proxy tuyo, añádelo a web.trusted_proxies',
     'the caller is not blocked ({why}): only a 2xx answer from an address that really connected to the web (conntrack), never a CDN or a configured proxy, is trusted for that':
         'quien lo llama no se bloquea ({why}): para eso solo vale una respuesta 2xx a una dirección que se conectó de verdad a la web (conntrack), nunca una CDN ni un proxy configurado',
+    'the 7-day learning window of the new 0.1.2 coverage closed; it learned: {items}':
+        'se cerró la ventana de aprendizaje de 7 días de la cobertura nueva de 0.1.2; aprendió: {items}',
+    'what this host already did when it was upgraded is taken as normal; review it once with  arx status (each one can be removed from the baseline). From now on, what is new alerts':
+        'lo que este host ya hacía al actualizarlo se toma como normal; revísalo una vez con  arx status (cada cosa se puede quitar de la base). Desde ahora, lo nuevo avisa',
 }

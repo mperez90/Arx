@@ -326,25 +326,34 @@ _fresh_seen: dict[str, str] = {}
 
 
 def _image_fresh(base: dict):
-    """¿Es una imagen en sus primeros minutos (lo que una imagen nueva hace al arrancar se aprende, como container_exec)?
-    Por el id (`meta.container_images`, lo que anota guard) o por el repositorio (`meta.container_repos`): la primera
-    vez que se ve un repositorio se anota (antes, uno sin anotar era «nuevo» siempre y se aprendía todo)."""
+    """La gracia de imagen (lo que hace en sus primeros minutos se aprende): ronda 3 (S-N3, O-N2), SOLO para un id nuevo
+    de un repositorio que ya se conocía (un `helm upgrade`), nunca para un repositorio que nunca se había visto: en un
+    host sellado, una imagen nueva que hablaba con docker.sock o pedía credenciales quedaba aprendida sin aviso.
+    `fresh(repo, image_id=None)`; con «image:<repo>» (IMDS, latidos) vale el último id visto de ese repositorio. La
+    primera vez que se ven un repositorio y un id se anotan (`meta.container_repos`; los id, con «id:»)."""
     from datetime import datetime, timedelta, timezone
 
-    from arx.modules import baseline
+    from arx.modules import baseline, ctrescape
     meta = base.get("meta") or {}
-    first = {**(meta.get("container_images") or {}), **(meta.get("container_repos") or {}), **_fresh_seen}
+    first = {**(meta.get("container_repos") or {}), **_fresh_seen}
+    ids = {**{f"id:{k}": v for k, v in (meta.get("container_images") or {}).items()}, **first}
     now = datetime.now(timezone.utc)
+    stamp = now.isoformat(timespec="seconds")
     grace = (now - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
 
-    def fresh(who: str) -> bool:
-        img = who.split(":", 1)[1] if who.startswith("image:") else ""
-        if not img:
+    def seen(table: dict, key: str) -> str:
+        if key not in table:
+            table[key] = first[key] = _fresh_seen[key] = stamp
+        return table[key]
+
+    def fresh(repo: str, image_id: str | None = None) -> bool:
+        repo = repo.split(":", 1)[1] if repo.startswith("image:") else repo
+        if not repo:
             return False
-        seen = first.get(img)
-        if seen is None:
-            seen = first[img] = _fresh_seen[img] = now.isoformat(timespec="seconds")
-        return seen >= grace
+        image_id = image_id or ctrescape.latest_id(repo)
+        known_before = seen(first, repo) < grace          # el repositorio ya estaba antes de estos 15 min
+        new_id = bool(image_id) and seen(ids, f"id:{image_id}") >= grace
+        return known_before and new_id
     return fresh
 
 
@@ -368,16 +377,63 @@ def _save_fresh_seen() -> None:
 
 # ── el barrido ───────────────────────────────────────────────────────────────
 def _learn(key: str, items) -> None:
-    """Lo visto mientras la base madura entra en su conjunto (se crea si una base anterior no lo tenía)."""
+    """Lo visto mientras la base madura entra en su conjunto (se crea si una base anterior no lo tenía). En la ventana
+    de 7 días tras actualizar, además se anota para listarlo una vez al cerrarla (ronda 3, como H9)."""
     from arx.modules import baseline
     items = sorted({str(i) for i in items or () if i})
     if not items:
         return
+    if _state.get("window"):
+        _quiet(lambda: _note_adopted(key, items), None)
     b = baseline.load() or {}
     if key in (b.get("sets") or {}):
         baseline.update_items(key, add=items)
     else:
         baseline.adopt_items(key, items)
+
+
+ADOPTED_MAX = 200
+
+
+def _note_adopted(key: str, items) -> None:
+    from arx import config
+    from arx.modules import baseline
+    with config.locked("baseline"):
+        b = baseline.load()
+        if not b:
+            return
+        adopted = b["meta"].setdefault("cobred_adopted", {})
+        cur = adopted.setdefault(key, [])
+        for i in items:
+            if i not in cur and len(cur) < ADOPTED_MAX:
+                cur.append(i)
+        baseline.save(b)
+
+
+def _window_closed(base: dict, window: bool) -> list[dict]:
+    """Al cerrar la ventana de 7 días tras actualizar, una vez: lo que se aprendió en ella, por conjunto (ronda 3)."""
+    from arx import config
+    from arx.i18n import tr
+    from arx.modules import baseline
+    meta = base.get("meta") or {}
+    if window or not meta.get("cobred_since") or meta.get("cobred_listed") or not meta.get("sealed"):
+        return []
+    adopted = meta.get("cobred_adopted") or {}
+    with config.locked("baseline"):
+        b = baseline.load()
+        if b:
+            b["meta"]["cobred_listed"] = baseline._now()
+            baseline.save(b)
+    if not adopted:
+        return []
+    parts = [f"{k}: {len(v)} ({', '.join(map(str, v[:3]))}{'…' if len(v) > 3 else ''})"
+             for k, v in sorted(adopted.items()) if v]
+    return [{"sev": "info", "kind": "cobred_adopted",
+             "detail": tr("the 7-day learning window of the new 0.1.2 coverage closed; it learned: {items}",
+                          items="; ".join(parts)),
+             "why": tr("what this host already did when it was upgraded is taken as normal; review it once with  arx "
+                       "status (each one can be removed from the baseline). From now on, what is new alerts"),
+             "target": {"adopted": {k: v[:50] for k, v in adopted.items()}}, "fp_key": "cobred_adopted"}]
 
 
 def _admins() -> set:
@@ -403,8 +459,11 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     if not meta.get("cobred_since"):
         _quiet(baseline.mark_cobred_since, None)
     # revisión O1: también en los 7 días desde el primer barrido de 0.1.2 (un host ya sellado que se actualiza)
-    learning = not meta.get("sealed") or baseline.in_maturation(base) or baseline.cobred_learning(base)
+    window = bool(meta.get("sealed")) and not baseline.in_maturation(base) and baseline.cobred_learning(base)
+    learning = not meta.get("sealed") or baseline.in_maturation(base) or window
+    _state["window"] = window
     out: list[dict] = []
+    out += _quiet(lambda: _window_closed(base, window), [])
     _quiet(_recheck_rules, None)
     admins = None
 
@@ -452,8 +511,7 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     _quiet(lambda: _learn("ssh_lateral", learn_lat), None)
     # H3 · contenedores
     fresh = _image_fresh(base)
-    found, learned = _quiet(lambda: ctrescape.sweep(learning, sets, images=lambda image: fresh(f"image:{image}")),
-                            ([], {}))
+    found, learned = _quiet(lambda: ctrescape.sweep(learning, sets, images=fresh), ([], {}))
     _quiet(_save_fresh_seen, None)
     out += found
     for key, items in (learned or {}).items():

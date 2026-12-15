@@ -213,6 +213,13 @@ class SshTunnelResponse(unittest.TestCase):
         self.assertTrue(f["target"]["alert_only"])
         self.assertEqual(response.classify(f)["tier"], 0)
         sensors._cpu_seen.clear()
+        # ronda 3 (S-N3): un ssh -R de una cuenta de persona no se aprende en silencio, ni aprendiendo
+        self.assertEqual(len([x for x in sensors.detect_miners(now=0.0, proc_root=self.root, ssh_learning=True)
+                              if x["kind"] == "attack_tool"]), 1)
+        self.assertEqual(sensors.take_ssh_learn(), [])
+        with open(os.path.join(self.root, "300", "cmdline"), "wb") as f:   # un proxy SOCKS (-D): sí se aprende
+            f.write(b"autossh\0-M\x000\0-N\0-D\x001080\0tunnel@bastion.example.net\0")
+        sensors._cpu_seen.clear()
         self.assertEqual([x for x in sensors.detect_miners(now=0.0, proc_root=self.root, ssh_learning=True)
                           if x["kind"] == "attack_tool"], [])
         self.assertEqual(sensors.take_ssh_learn(), ["ana|-|bastion.example.net"])

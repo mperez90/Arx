@@ -199,7 +199,10 @@ def classify(exe: str, argv: list[str] | str, ssh_as: str | None = None) -> dict
                 return _hit(cat, name, weak, tr("it is {what} ({name})", what=tr(CATEGORIES[cat][3]), name=name))
     ssh = _ssh_tunnel(names, args, ssh_as)   # 0.1.2 · cobertura-red (06-H12)
     if ssh:
-        return {**_hit("tunnel", names[0], ssh[0], ssh[1]), "ssh": ssh_target(args)[0] or "?"}
+        _f, valued = _ssh_options(args)
+        reverse = any(v[0] == "R" for v in valued) or any(
+            re.match(r"(?i)o\s*RemoteForward\s*[= ]\s*\S", v) for v in valued)
+        return {**_hit("tunnel", names[0], ssh[0], ssh[1]), "ssh": ssh_target(args)[0] or "?", "reverse": reverse}
     for cat, rx, weak in _BY_ARGS:
         if rx.search(" " + cmd):
             return _hit(cat, names[0], weak, tr("its command line is that of {what}", what=tr(CATEGORIES[cat][3])))

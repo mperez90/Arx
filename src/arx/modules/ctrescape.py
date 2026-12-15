@@ -478,22 +478,26 @@ def keys(d: dict) -> tuple[str, set]:
     return (repo or image), {image, *([repo] if repo else [])}
 
 
-def _fresh(image: str, first, now=None) -> bool:
-    """¿Una imagen en sus primeros minutos? `first`: {imagen: primera vez que se vio} (`meta.container_images`) o una
-    función (la de netcover, que anota lo que no se había visto)."""
-    if first is None:
-        return False
-    if callable(first):
-        try:
-            return bool(first(image))
-        except Exception:  # noqa: BLE001
-            return False
-    from datetime import datetime, timedelta, timezone
+_latest: dict[str, str] = {}   # repositorio → último id de imagen visto corriendo
 
-    from arx.modules import baseline
-    now = now or datetime.now(timezone.utc)
-    seen = first.get(image)
-    return seen is None or seen >= (now - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
+
+def latest_id(repo: str) -> str | None:
+    return _latest.get(repo)
+
+
+def _fresh(d: dict, first) -> bool:
+    """¿La gracia de imagen? Ronda 3 (O-N2): solo un id nuevo de un repositorio ya conocido (`first(repo, id)`, la de
+    netcover); un repositorio que nunca se vio no tiene gracia."""
+    if not callable(first):
+        return False
+    item, _names = keys(d)
+    image = _image(d)
+    if item == image:
+        return False   # sin repositorio conocido no hay «versión nueva» de nada
+    try:
+        return bool(first(item, image))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _age(start, proc: str = PROC) -> float | None:
@@ -534,6 +538,9 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
     drift_boxes: set[str] = set()
     for d in procs:
         by_box.setdefault(str(d["box"].get("id")), d)
+        item, _n = keys(d)
+        if item != _image(d):
+            _latest[item] = _image(d)
         if d.get("drift") and not d.get("admin"):
             drift_boxes.add(str(d["box"].get("id")))
     # 1 · riesgo, una vez por contenedor
@@ -542,7 +549,7 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
         item, names = keys(d)
         if not why or names & known_risky:
             continue
-        if learning or _fresh(_image(d), images):   # O2: lo que despliega una imagen nueva en sus primeros minutos
+        if learning or _fresh(d, images):   # O2: lo que despliega una versión nueva en sus primeros minutos
             learn["container_risky"].append(item)
             continue
         out.append({
@@ -664,7 +671,7 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
                 item, names = keys(d)
                 if not hit or names & known_sock:
                     continue
-                if learning or _fresh(_image(d), images):
+                if learning or _fresh(d, images):
                     learn["ctr_runtime_socket"].append(item)
                     continue
                 sock = pairs[min(hit)][0]

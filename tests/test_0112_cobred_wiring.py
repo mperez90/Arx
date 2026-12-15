@@ -63,6 +63,32 @@ class Wiring(unittest.TestCase):
         b = self._base(sealed=True, upgraded_days=8)
         self.assertFalse(baseline.cobred_learning(b))
 
+    def test_the_upgrade_window_lists_what_it_learned_once_when_it_closes(self):
+        """Ronda 3 (S-N3, O-N2): lo aprendido en la ventana se anota y se lista una vez al cerrarla, como H9."""
+        self._base(sealed=True, upgraded_days=1)
+        netcover._state["window"] = True
+        self.addCleanup(netcover._state.pop, "window", None)
+        netcover._learn("imds_access", ["unit:backup.service|cred"])
+        netcover._learn("ctr_runtime_socket", ["traefik"])
+        b = baseline.load()
+        self.assertEqual(b["meta"]["cobred_adopted"], {"imds_access": ["unit:backup.service|cred"],
+                                                       "ctr_runtime_socket": ["traefik"]})
+        self.assertEqual(netcover._window_closed(b, True), [])          # aún abierta
+        (f,) = netcover._window_closed(b, False)
+        self.assertEqual((f["kind"], f["sev"]), ("cobred_adopted", "info"))
+        self.assertIn("traefik", f["detail"])
+        self.assertEqual(netcover._window_closed(baseline.load(), False), [])   # una sola vez
+
+    def test_credentials_asked_from_a_session_are_never_learned_in_silence(self):
+        base = self._base(sealed=True, maturing=True)
+        real = netcover._imds_cgroups
+        netcover._imds_cgroups = lambda elems=None: {ME: f"user.slice/user-{ME}.slice"}
+        self.addCleanup(setattr, netcover, "_imds_cgroups", real)
+        imds.note(imds.PREFIX_OUT, ME, packet(CRED))
+        found = [f for f in netcover.sweep(base) if f["kind"] == "imds_access"]
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0]["item"].startswith("session:"))
+
     def test_while_learning_it_learns_into_the_baseline_and_says_nothing(self):
         base = self._base(sealed=True, maturing=True)
         imds.note(imds.PREFIX_OUT, ME, packet(CRED))

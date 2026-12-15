@@ -255,14 +255,43 @@ class Review(Base):
                                    peers=lambda: b"")
         self.assertEqual([f for f in found if f["kind"] == "container_risky"], [])
 
-    def test_a_new_image_in_its_first_minutes_is_learned_not_reported(self):
+    def test_only_a_new_version_of_a_known_repository_gets_the_grace(self):
+        """Ronda 3 (O-N2): la gracia de 15 min aprendía también repositorios nunca vistos (una imagen nueva con el socket
+        quedaba aprendida sin aviso). Ahora solo un id nuevo de un repositorio que ya se conocía."""
+        self._config("portainer/portainer-ce:2.21")
         self.fp.pid(301, ns=CTR_NS, mountinfo=CTR_MOUNTS + "503 500 0:23 /docker.sock /var/run/docker.sock rw - "
                                                           "tmpfs tmpfs rw\n", cgroup=CG)
         procs = [{"pid": 301, "exe": "/portainer", "box": self.box, "image": "sha256:new"}]
-        found, learned = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"", images=lambda i: True)
-        self.assertEqual((found, learned), ([], {"container_risky": ["sha256:new"]}))
-        found, _ = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"", images=lambda i: False)
+        asked = []
+
+        def fresh(repo, image_id=None):
+            asked.append((repo, image_id))
+            return repo == "portainer/portainer-ce"   # conocido de antes, y este id es nuevo
+        found, learned = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"", images=fresh)
+        self.assertEqual((found, learned), ([], {"container_risky": ["portainer/portainer-ce"]}))
+        self.assertEqual(asked[0], ("portainer/portainer-ce", "sha256:new"))
+        found, _ = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"",
+                                   images=lambda repo, image_id=None: False)   # un repositorio nunca visto
         self.assertEqual([f["kind"] for f in found], ["container_risky"])
+        containers._repo_cache.clear()
+        containers._cache.clear()
+        os.unlink(os.path.join(self.docker, CID, "config.v2.json"))
+        ctrescape._risky_cache.clear()
+        found, _ = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"", images=lambda r, i=None: True)
+        self.assertEqual([f["kind"] for f in found], ["container_risky"])   # sin repositorio no hay «versión nueva»
+
+    def test_the_grace_in_netcover_needs_a_repository_seen_before(self):
+        from datetime import datetime, timedelta, timezone
+
+        from arx.modules import netcover
+        netcover._fresh_seen.clear()
+        self.addCleanup(netcover._fresh_seen.clear)
+        old = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(timespec="seconds")
+        fresh = netcover._image_fresh({"meta": {"container_repos": {"acme/api": old, "id:sha256:aaa": old}}})
+        self.assertTrue(fresh("acme/api", "sha256:bbb"))        # id nuevo de un repositorio conocido
+        self.assertFalse(fresh("acme/api", "sha256:aaa"))       # el id de siempre: no está en sus primeros minutos
+        self.assertFalse(fresh("evil/new", "sha256:ccc"))       # repositorio nunca visto
+        self.assertFalse(fresh("image:evil/new"))
 
     def test_drift_from_a_volume_or_in_an_accepted_container_is_not_escalated(self):
         """O3: el workspace de un runner de CI con el socket montado seguía siendo medio antes de 0.1.2."""

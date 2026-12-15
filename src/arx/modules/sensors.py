@@ -2955,7 +2955,10 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
             ssh_item = f"{t.get('user') or '?'}|{t.get('unit') or '-'}|{t['ssh']}"
             if ssh_item in ssh_known:
                 continue
-            if ssh_learning:
+            from arx.modules import intrusion
+            # ronda 3 (S-N3): un ssh -R desde una cuenta de persona no se aprende en silencio, ni aprendiendo
+            loud = t.get("reverse") and t.get("user") and intrusion.privilege(t["user"]) == "user"
+            if ssh_learning and not loud:
                 _ssh_learn.append(ssh_item)
                 continue
             t = {**t, "alert_reason": t.get("alert_reason") or

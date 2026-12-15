@@ -498,9 +498,10 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r):
     item = _item(who, dst, port)
     if item in known:
         return None
-    if learning:
-        return "learn"
     rotating = r.get("rotating")
+    # ronda 3 (S-N3): un latido a una IP que nadie resolvió por DNS (o que rota entre varias) no se aprende en silencio
+    if learning and not rotating and _resolved(dst) is not False:
+        return "learn"
     fp = f"beacon|{who}|{dst}:{port}"
     if fp in told:
         return None

@@ -95,13 +95,22 @@ class Tunnel(unittest.TestCase):
             dnstunnel.note_query(110, query(f"{'ab' * 30}{i}.other.example", 16, qid=i), NOW)   # postfix
             dnstunnel.note_query(101, query(f"{'cd' * 30}{i}.relay.example", 16, qid=i), NOW)   # el resolutor
         self.assertEqual(dnstunnel.judge(False, now=NOW + 10)[0], [])
+        for i in range(60):   # solo volumen con NXDOMAIN (medio): se aprende mientras la base madura
+            name = f"h{i:03d}.dyn.company.com"
+            dnstunnel.note_query(1001, query(name, qid=1000 + i), NOW)
+            dnstunnel.note_response(response(name, qid=1000 + i, rcode=3), NOW)
+        found, learn = dnstunnel.judge(True, now=NOW + 20)
+        self.assertEqual((found, learn), ([], ["test|company.com"]))
+        self.assertEqual(dnstunnel.judge(False, known=set(learn), now=NOW + 30)[0], [])
+
+    def test_an_encoded_or_txt_tunnel_is_never_learned_in_silence(self):
+        """Ronda 3 (S-N3): ni mientras la base madura ni en la ventana de 7 días tras actualizar."""
         rng = random.Random(2)
         for i in range(60):
             label = "".join(rng.choice(string.ascii_lowercase) for _ in range(50))
             dnstunnel.note_query(1001, query(f"{label}.dyn.company.com", 16, qid=1000 + i), NOW)
         found, learn = dnstunnel.judge(True, now=NOW + 20)
-        self.assertEqual((found, learn), ([], ["test|company.com"]))
-        self.assertEqual(dnstunnel.judge(False, known=set(learn), now=NOW + 30)[0], [])
+        self.assertEqual(([f["sev"] for f in found], learn), (["high"], []))
 
     def tunnel(self, fmt, uid=1001, qtype=16, n=80, seed=3):
         rng = random.Random(seed)

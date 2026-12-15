@@ -168,6 +168,15 @@ class Findings(unittest.TestCase):
         found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: "system.slice/nginx.service", now=NOW, force=True)
         self.assertEqual(found, [])
 
+    def test_a_beacon_to_a_bare_ip_is_never_learned_in_silence(self):
+        """Ronda 3 (S-N3): ni mientras la base madura ni en la ventana tras actualizar."""
+        from arx.modules import dnstunnel
+        dnstunnel._state["listening"] = True
+        self.addCleanup(dnstunnel._state.update, {"listening": False})
+        self._beacon(("out", 1001, None, C2, 443))
+        found, learn, _w = beacon.analyze(True, now=NOW, force=True)
+        self.assertEqual(([f["sev"] for f in found], learn), (["high"], []))
+
     def test_a_destination_three_accounts_share_is_common_infrastructure(self):
         for uid in (1001, 1002, 1003):
             self._beacon(("out", uid, None, C2, 443))

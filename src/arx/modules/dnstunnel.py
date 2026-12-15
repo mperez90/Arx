@@ -413,7 +413,7 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
         nx = p["answered"] >= 10 and p["nx"] / p["answered"] >= NX_SHARE
         if not (encoded or txt or nx):
             continue
-        if learning:
+        if learning and not (encoded or txt):   # ronda 3 (S-N3): un túnel codificado o por TXT nunca en silencio
             learn.append(item)
             continue
         if item in told:

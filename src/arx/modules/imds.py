@@ -280,7 +280,9 @@ def judge(events: list[dict], known, learning: bool, cgroups: dict | None = None
         # credenciales. Lo aprendido antes de 0.1.2 (solo «quién») vale para los datos de la instancia
         if provider_agent(who) or key in known or (grp == "meta" and who in known) or key in learn:
             continue
-        if learning or (image_fresh is not None and who.startswith("image:") and image_fresh(who)):
+        # ronda 3 (S-N3): las credenciales pedidas desde una sesión no se aprenden en silencio, ni aprendiendo
+        loud = grp == "cred" and who.startswith("session:")
+        if not loud and (learning or (image_fresh is not None and who.startswith("image:") and image_fresh(who))):
             learn.append(key)
             continue
         if key in told:
