@@ -6,6 +6,7 @@ Segunda vuelta (47355193534): el aviso nombraba a Arx y no a la tormenta (se com
 antes), el freno general ya estaba agotado por otras acciones, y el hilo de fanotify se comía el techo de CPU leyendo
 /proc de exec que luego descartaba.
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -177,6 +178,7 @@ class ThrottleTests(unittest.TestCase):
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "s"), os.path.join(d, "c")
         self.runs = []
 
@@ -255,6 +257,7 @@ class ThrottleTests(unittest.TestCase):
 class MeasureTests(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         for target, name, value in ((pressure, "CGROUP_ROOT", self.d), (pressure, "_sleep", self._tick)):
             p = mock.patch.object(target, name, value)
             p.start()

@@ -11,6 +11,7 @@ piezas propias intactas; una pieza propia ALTERADA sí cuenta (el guardián aún
 Corre con:  python -m unittest discover -s tests
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -35,6 +36,7 @@ OLD_TIMER = ("[Unit]\nDescription=Arx - hourly auto-learn sample (random offset 
 class _Dirs(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.d, "c")
 

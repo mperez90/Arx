@@ -4,6 +4,7 @@ eventos no están sanos, o algo cambió debajo de una vigilancia (bind mount), t
 Corre con:  python -m unittest discover -s tests
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -82,6 +83,7 @@ class LightSweep(unittest.TestCase):
 class ChangedUnderTheWatch(unittest.TestCase):
     def test_a_directory_replaced_under_the_watch_is_rearmed_and_reported(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         w = events._Watcher(lambda r: None, {"inotify": False, "dpkg": False}, {d: None})
         st = os.stat(d)
         w.ids = {d: (st.st_dev, st.st_ino)}

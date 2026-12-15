@@ -5,7 +5,9 @@ El caso que motivó esto: Kimi (`kimi-k3`) analizó bien tres veces y ninguna te
 así que el análisis llegó y el veredicto no. Aquí el veredicto viaja por un canal propio para la máquina.
 Corre con:  python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -25,6 +27,7 @@ GOOD = {"id": FP, "verdict": "suspicion", "confidence": 71, "reason": "clave nue
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"

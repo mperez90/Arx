@@ -4,7 +4,9 @@ La puerta exige que la UNIDAD que lo arranca sea de un paquete (installed_only +
 buena, NO transitoria, NO dejada a mano); mientras la confianza esté pendiente se RETIENE el hallazgo. El reloj
 de pared no reabre la ventana. Spec §3; HZ#M3-1..4.
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -23,6 +25,7 @@ NOW = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
 
 def _state_dir():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
     os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)

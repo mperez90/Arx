@@ -5,6 +5,7 @@ entonces avanza el cursor: una caída no pierde nada. Si el seguidor muere o su 
 (por cursor) y el seguidor se rearranca. Se simula journalctl con un proceso que escribe JSON de verdad.
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -33,6 +34,7 @@ def _fake_journalctl(lines, then_sleep=30):
 class JournalFollower(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "s"), os.path.join(d, "c")
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
         self.cursor = os.path.join(os.environ["ARX_STATE_DIR"], "journal-sshd.cursor")

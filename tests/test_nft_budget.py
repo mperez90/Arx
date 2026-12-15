@@ -6,7 +6,9 @@ tables`, lo aprendido (`seen`) se lee cada 300 s (o ya si hay un servicio nuevo)
 escaneo en cada barrido, y los servicios fijados con UNA lectura de `watched2` cada 300 s. Un `nft` simulado cuenta cada
 orden y los barridos corren con reloj simulado. Corre con:  python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -26,6 +28,7 @@ SVC = ["app", "db", "web"]
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"
@@ -157,7 +160,9 @@ class _Sweeps(unittest.TestCase):
         self.now = [1000.0]
         self.enforce = False
         self.pinned: list = []
-        self.files_dir = os.path.join(tempfile.mkdtemp(), "arx-files")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.files_dir = os.path.join(tmp, "arx-files")
         self.cgroup_ids: dict = {}
         self.running = [f"system.slice/{n}.service" for n in SVC]
         profile._reset_cadence()

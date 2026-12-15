@@ -7,6 +7,7 @@ ahora solo se aprende desde el inicio del aprendizaje, `learn --status` dice qu√
 Corre con:  python -m unittest discover -s tests
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -29,6 +30,7 @@ EPOCH = int(datetime(2026, 12, 6, 18, 15, 10, tzinfo=timezone.utc).timestamp())
 class _Dirs(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
 

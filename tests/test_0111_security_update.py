@@ -11,6 +11,8 @@ B106: Kimi suspendida por saldo 36 h con el doctor en verde. El motor apunta lo 
 el doctor, `arx status` y `arx ai status` lo dicen; el guardián avisa una vez al caer y otra al volver.
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
+import atexit  # noqa: E402
 import io
 import os
 
@@ -36,6 +38,7 @@ T0 = 1_800_000_000.0   # un instante cualquiera, en el minuto 0 de una hora
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"

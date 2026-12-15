@@ -4,6 +4,7 @@ Spec: DevelopDocs/pistas/s/m1-explain-spec.md. El grueso vive en `arx.modules.ex
 tocar lo que comparte I). `response.handle` solo añade campos opcionales; `cli` solo añade el subcomando.
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -112,6 +113,7 @@ class ActionsResolveToRealTargets(unittest.TestCase):
     def setUp(self):
         import tempfile
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)

@@ -4,7 +4,9 @@ Un host sano simulado da todo ✓ y exit 0; cada avería simulada da el estado e
 estable; el código de salida es 0 / 1 / 2; ninguna comprobación tumba a las demás; solo lee (salvo `--model` y
 `--send-test`). Corre con:  python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 import re
 
 os.environ["ARX_LANG"] = "es"  # como el resto de la suite: el idioma se fija antes de importar nada (ver Host.setUp)
@@ -27,6 +29,7 @@ IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "ma
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"
@@ -361,7 +364,9 @@ class AuditdTests(Host):
         """doctor-lab tras files-lab (0.0.9.1): el señuelo se borró; el guardián no vigila lo que no existe, así que la
         regla no puede estar. Era un ✗ que mandaba reiniciar (no lo arregla); borrarlo ya dio su alerta alta."""
         from arx.modules import canaries
-        gone = os.path.join(tempfile.mkdtemp(), ".aws_credentials")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        gone = os.path.join(tmp, ".aws_credentials")
         with mock.patch.object(canaries, "_load", lambda: {"canaries": [{"path": gone}]}):
             c = self.check("auditd")
         self.assertEqual(c["status"], "warn")
@@ -1011,7 +1016,9 @@ class DpkgLockTests(unittest.TestCase):
         _isolate()
         from arx.modules import doctor
         self.doc = doctor
-        self.lock = os.path.join(tempfile.mkdtemp(), "lock-frontend")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.lock = os.path.join(tmp, "lock-frontend")
         open(self.lock, "w").close()
         p = mock.patch.object(doctor, "DPKG_LOCK", self.lock)
         p.start()

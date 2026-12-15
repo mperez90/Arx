@@ -218,6 +218,7 @@ class WebUidsCache(unittest.TestCase):
     def setUp(self):
         import tempfile
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         self.passwd = os.path.join(self.d, "passwd")
         with open(self.passwd, "w") as f:
             f.write("root:x:0:0::/root:/bin/sh\n")

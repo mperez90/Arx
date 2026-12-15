@@ -1,5 +1,6 @@
 """Pista Q · M2 parte B — el barrido envía una alerta por grupo y registra incident_group."""
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -22,6 +23,7 @@ class SweepGroupsTheBatch(unittest.TestCase):
 
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)

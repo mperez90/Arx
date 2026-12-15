@@ -6,6 +6,7 @@ contenedor solo cuentan las marcas inequívocas. Nunca el propio Arx. La respues
 borrar nada) y lo suspende.
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -25,6 +26,7 @@ HZ = 100
 class Miners(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
         sensors._cpu_seen.clear()
         sensors._verified_cache.clear()
         sensors._pid_key.clear()
@@ -114,6 +116,7 @@ class QuietCgroups(Miners):
     def setUp(self):
         super().setUp()
         self.cgroot = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.cgroot, True)
         for name, value in (("PREFILTER_PROC", self.root), ("CG_ROOT", self.cgroot)):
             p = mock.patch.object(sensors, name, value)
             p.start()

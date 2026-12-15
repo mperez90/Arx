@@ -61,6 +61,7 @@ esac
 class InstallShTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.bin = os.path.join(self.dir, "bin")
         os.mkdir(self.bin)
         for name, body in STUBS.items():
@@ -183,6 +184,7 @@ class RpmInstallTests(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.bin = os.path.join(self.dir, "bin")
         os.mkdir(self.bin)
         stubs = {k: v for k, v in STUBS.items() if k not in ("dpkg", "dpkg-query", "apt-get")}

@@ -2,6 +2,7 @@
 
 Medido con Atomic Red Team: un `chmod u+s` desde un servicio tardaba 16-20 s en verse (esperaba al barrido)."""
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -26,6 +27,7 @@ class Check(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.path = os.path.join(self.dir, "audit.log")
         with open(self.path, "w") as f:
             f.write(PRIVBIT)   # lo de antes de arrancar no es nuevo
@@ -88,6 +90,7 @@ class Live(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.path = os.path.join(self.dir, "audit.log")
         open(self.path, "w").close()
         self.ev = threading.Event()

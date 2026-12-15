@@ -6,6 +6,8 @@ responde a `dpkg-query -W` (inventario y un paquete, con el formato `-f=` que pi
 que dpkg «cambie» (`touch()`), falle (`fail`) o cambie a mitad de una consulta (`hook`).
 """
 from __future__ import annotations
+import shutil
+import atexit
 
 import fnmatch
 import os
@@ -25,6 +27,7 @@ class _R:
 class FakeDpkg:
     def __init__(self):
         self.dir = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, self.dir, True)
         self.status, self.updates = os.path.join(self.dir, "status"), os.path.join(self.dir, "updates")
         self.diversions = os.path.join(self.dir, "diversions")
         os.mkdir(self.updates)

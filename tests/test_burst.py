@@ -7,7 +7,9 @@ con el estado final si cambió desde lo último avisado.
 
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -26,6 +28,7 @@ _LINE = "nobody ALL=(ALL) NOPASSWD:ALL\n"
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
