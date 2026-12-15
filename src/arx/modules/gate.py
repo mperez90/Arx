@@ -660,6 +660,7 @@ class Gate:
         self.pid = os.getpid()
         self.wake_fd = -1                         # gatefix: la señal de parar despierta al bucle (set_wakeup_fd)
         self.releasing = -1                       # el grupo de permiso mientras release lo suelta
+        self.stop_signal = None                   # la señal que pidió parar (SIGTERM de systemd), si fue una
         self.release_begun = threading.Event()    # release empezó…
         self.released = threading.Event()         # …y terminó (el vigía deja de vigilar)
 
@@ -1925,7 +1926,8 @@ def _stop_on_signals(g: Gate) -> None:
         r = -1
     g.wake_fd = r
 
-    def stop(_signum, _frame) -> None:
+    def stop(signum, _frame) -> None:
+        g.stop_signal = signum   # parar lo pidió systemd (o tú): salir no es un fallo (ver _watch_stop)
         g.stop.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -2127,7 +2129,8 @@ def run_service(cfg: dict | None = None) -> int:
 
 def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     """El vigía, ya pedido parar: True si el bucle empezó a soltar los grupos en STOP_BUDGET_S y acabó en
-    RELEASE_BUDGET_S. Si no, suelta él el grupo de permiso (el núcleo contesta «permitir» a lo pendiente) y sale."""
+    RELEASE_BUDGET_S. Si no, suelta él el grupo de permiso (el núcleo contesta «permitir» a lo pendiente) y sale: con 0
+    si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
     if g.release_begun.wait(STOP_BUDGET_S) and g.released.wait(RELEASE_BUDGET_S):
         return True
     from arx.modules import fanfd
@@ -2135,7 +2138,7 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     print(tr("⚠ gate: stopping took too long; letting go of the permission group and leaving"), flush=True)
     if fd >= 0:
         fanfd.retire(fd)
-    exit_(4)
+    exit_(0 if getattr(g, "stop_signal", None) else 4)
     return False
 
 
