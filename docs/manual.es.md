@@ -584,7 +584,7 @@ quien nunca ha usado Telegram.
   `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, solo se avisa. Lo que solo tiene SYN como
   prueba nunca sale del servidor: ni a AbuseIPDB, ni a
   CrowdSec, ni en `arx forensics --indicators`.
-- **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-una-excepción-anterior).
+- **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-las-cuentas).
 
 **Paso 8: programa de mejora** (opcional, por defecto no). Sección 12.
 
@@ -886,6 +886,7 @@ sudo arx status --json     # lo mismo, para scripts
 | modo | `observar (lo inequívoco se sigue conteniendo)`, `proteger (--enforce)`, `solo observar` (nada automático, por `"observe_only": true`) o `aún no ha corrido` |
 | procesos, captura | el vigilante de procesos del kernel y la captura de procesos breves. `descartados` u `overflow` por encima de 0 significan que se perdieron eventos |
 | ficheros sensibles | la vigilancia con fanotify de shadow, claves y credenciales: `completa`, `parcial`, `degradada` o `no disponible` |
+| salud | la salud del propio guardián: los sensores en vivo que vigila, detectores o barridos que fallan y el sitio que queda para su estado (ver [11.8](#118-arx-doctor-de-verdad-está-protegiendo-arx-este-servidor)) |
 | alertas | canales configurados |
 | mejora | si este servidor está en el programa de mejora |
 | observación | servicios cuyo comportamiento se está aprendiendo, y servicios ya vigilados |
@@ -2645,7 +2646,7 @@ arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
 
 **La línea `vitals` es la salud del propio guardián** (desde 0.1.2): un hilo de sensor que murió o se colgó, un
-detector que falló tres barridos seguidos (`detector_failed`, alto; se cierra tras unos cuantos barridos buenos, no al
+detector que falló en tres de los últimos seis barridos (`detector_failed`, alto; se cierra tras unos cuantos barridos buenos, no al
 primero), barridos enteros que fallan y el sitio que queda donde Arx guarda su estado. `arx status` dice lo mismo en
 su línea `salud`. Cinco sensores en vivo tienen latido y el guardián los relanza si mueren, se cuelgan o pierden su
 suscripción al núcleo: el vigía de exec, el de DNS, el de puertos nuevos, el de conexiones nuevas y el seguidor del
@@ -2792,9 +2793,13 @@ poco sitio (`disk_low`). El estado que no se puede escribir espera en memoria co
 ficheros de estado de Arx que esperan en memoria; cualquier otra cosa que aparezca se descarta y se avisa). Llenar el
 disco no desactiva la contención: una cuenta se bloquea igual, con su registro primero en `/run/arx` y en el disco en
 cuanto hay sitio. Como ese bloqueo sobrevive a un reinicio y la copia de `/run` no, al arrancar Arx avisa de las
-cuentas cerradas como las cierra él pero sin registro, con el comando para abrirlas. Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como
-`<fichero>.corrupt-<fecha>`, vuelve a la copia anterior (`.bak`, que se guarda de la línea base, los bloqueos activos,
-los hallazgos, las cuentas y la configuración) y te avisa (`state_corrupt`, alto).
+cuentas cerradas como las cierra él pero sin registro, con el comando para abrirlas.
+
+Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como `<fichero>.corrupt-<fecha>`,
+vuelve a la copia anterior (`.bak`, que se guarda de la línea base, los bloqueos activos, los hallazgos y la
+configuración) y te avisa (`state_corrupt`, alto). El fichero de cuentas es la excepción: su copia podría traer de
+vuelta una cuenta borrada o una clave revocada, así que Arx lo aparta, no autoriza nada y te dice (crítico) la fecha de
+la copia, qué cambiaría al restaurarla y cómo ponerla si es la buena.
 
 ### 11.11 `arx gate`: pararlo antes de que corra
 
