@@ -22,7 +22,7 @@ cgroup: on ext4 (Debian 13) **no document lost** before or after the resume in a
 ## An account that explores the network from inside
 
 An account with a login shell that opens new connections to 15 machines, or to 20 ports of one, in two minutes is
-looking for where to jump (our decoy's bot sprayed passwords at the private network). It adds discovery to the
+looking for where to jump (a real bot sprayed passwords at the private network). It adds discovery to the
 account's story: with a login from an unknown place or a program run from a writable place, the account is contained.
 High against SSH, SMB, RDP, WinRM or database ports, medium otherwise; `arx accept` for an Ansible or a CI account that
 does it on purpose.
@@ -34,7 +34,7 @@ real sender (the kernel's `_EXE`) is sshd, sudo or su; password guessing from in
 holding one of the failed connections (never a proxy, never another user's tunnel); a bait linked or opened up by its
 owner stops nobody; a scan, which can be forged, never escalates nor blocks a whole network.
 
-The four changes asked for after the decoy pilot, and what a second look at the decoy taught us:
+The four changes asked for after rc6, and what a second look at a real intrusion taught us:
 
 ## Protected from minute zero
 
@@ -52,7 +52,7 @@ defense at all, and after sealing it only watched unless `--enforce` was set. No
 - **Clean learning:** nothing tied to an unequivocal sign, or to an account with points in its story, enters the
   baseline. The guard samples by itself; `arx setup` ends with the service already running.
 
-Measured with a fresh server, sealed nothing, a weak password open on purpose, and the decoy's own bot replayed: 25 of
+Measured with a fresh server, sealed nothing, a weak password open on purpose, and a real bot replayed: 25 of
 25 checks, contained 10 seconds after it logged in, nothing of it learned.
 
 ## A command-and-control channel stays cut until you decide
@@ -90,16 +90,16 @@ busy but listed by nobody. Light checks every sweep, medium every 5 minutes, the
 libprocesshider (`LD_PRELOAD`) in 17; each seen through at least two independent channels. The guard's unit no longer
 hides `/proc/kallsyms` from Arx (it could not resolve BPF helpers). More of this comes in rc9.
 
-## What a second look at the decoy found
+## What a second look at a real intrusion found
 
-Validating the decoy before this release, we found a second account the bot had taken two days earlier: running as
-`test`, it had tried passwords against the server's own private address and got into `backup` (a system account with
-a shell and a password); hours later its operator logged in as `backup` from the same network and tried `sudo` with a
-program dropped in `/var/tmp`. rc6 had eradicated `test` but never looked at `backup`. Fixed:
+Looking again at a real intrusion before this release, we found a second account the bot had taken two days earlier:
+running as `test`, it had tried passwords against the server's own private address and got into `backup` (a system
+account with a shell and a password); hours later its operator logged in as `backup` from the same network and tried
+`sudo` with a program dropped in `/var/tmp`. rc6 had eradicated `test` but never looked at `backup`. Fixed:
 
 - **The history is judged on install and on update.** The last 14 days of SSH, `sudo` and `su` go through the same
   rule as live: a password guessed after a burst of failures, the escalation that followed, and the accounts that
-  logged in from the origin of an intrusion. On the decoy's real journal it finds `backup` in 1.9 seconds. `arx triage`
+  logged in from the origin of an intrusion. On that intrusion's real journal it finds `backup` in 1.9 seconds. `arx triage`
   shows it under "history".
 - **Siblings:** when an intrusion is confirmed, the accounts that logged in by password from its origin (same public
   address or its /24) are contained with it.
@@ -111,7 +111,7 @@ program dropped in `/var/tmp`. rc6 had eradicated `test` but never looked at `ba
   has keys), so its service and its cron keep running. An account Arx locked that someone opens again outside
   `arx unlock` is locked again.
 - **No more inaction with repeat offenders:** a source that came back after its block expired waited for a human with
-  no block at all (29 pending on the decoy). It is now blocked again, for longer each time: 1 hour, 6 hours, 24 hours,
+  no block at all. It is now blocked again, for longer each time: 1 hour, 6 hours, 24 hours,
   7 days. Three addresses of the same network in a day block the whole network (24 hours, then 7 days), never a
   private one, one of yours or one someone known logged in from.
 - **One act, one alert:** a program that changes several identity files (`useradd`, `install`) is one alert with its

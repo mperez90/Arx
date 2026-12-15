@@ -65,7 +65,7 @@ shown above. Both only need Docker.
 | Attack | Arx's response | Verified by |
 |---|---|---|
 | Port scan (`nmap -sS`) | Blocks the source IP | Lab |
-| SSH brute force, also on key-only servers (invalid users, rejected keys, pre-auth disconnects), in bursts and slow (a patient attacker over 24 hours: rejected credentials, connections that never log in, invented account names) | Blocks the source IP, longer each time it comes back | Lab, decoy |
+| SSH brute force, also on key-only servers (invalid users, rejected keys, pre-auth disconnects), in bursts and slow (a patient attacker over 24 hours: rejected credentials, connections that never log in, invented account names) | Blocks the source IP, longer each time it comes back | Lab, Hetzner |
 | Brute force on web basic auth (401), FTP, Samba or PostgreSQL; a success right after failures (a guessed credential) | Blocks the source IP; a guessed credential is critical. A first login from a new origin is reported | Lab |
 | New service from a signed package (`apt install nginx`, `dnf install nginx`) | Alerts only: it proves it comes from a signed repository, intact, started by its own unit | VM |
 | New listening port, TCP or UDP, from software that can't prove that | Blocks the port within about 2 seconds | VM |
@@ -199,9 +199,8 @@ with its audit session) and two buttons: Unlock (with your one-time code) and We
 failed `sudo` and a session running something from `/tmp` or `/var/tmp` wake Arx at once, so the story is judged in
 seconds, not at the next sweep. What still waits for a word with strong signals from a normal or service account
 runs on its own after 60 seconds. At most 3 containments an hour. `"autonomy": {"mode": "assisted"}` brings back
-waiting for you, and `"observe_only": true` makes Arx only say what it would do. This comes from our decoys: servers we open to the
-internet with gaps left on purpose. A bot got in through one of them, a weak password, hid a program in `/var/tmp` and
-left a cron entry to bring it back. Arx tied its steps into one story and contained all of it: the account locked, its
+waiting for you, and `"observe_only": true` makes Arx only say what it would do. This comes from a real intrusion: a bot got in
+through a weak password, hid a program in `/var/tmp` and left a cron entry to bring it back. Arx tied its steps into one story and contained all of it: the account locked, its
 command-and-control cut, its programs kept as evidence and everything it left quarantined, the SSH key it planted
 included. Then the AI hunter, reading the server's history, found on its own a second account the bot had taken. In
 the lab, against a real attacker server, an intrusion like this is contained in 3 seconds.
@@ -217,7 +216,7 @@ is ambiguous and particular to your server it decides in **shadow mode**: it rec
 `arx ai` shows its record. The shadow lifts by itself when its measured precision earns it (95 % or more in at least
 30 cases you labeled, or 14 days without a single disagreement and at least 10 you confirmed), and Arx tells you,
 with a button to send it back. If its precision then drops, it goes back to the shadow on its own and tells you. Every 6 hours it hunts through
-the server's history for attack stories the rules did not connect; on our decoy it found, on its own, a second account
+the server's history for attack stories the rules did not connect; in a real intrusion it found, on its own, a second account
 a bot had taken. And nothing waits for a person forever: what has waited hours for you it investigates and resolves
 within rules code enforces, with a five-part report you can undo; it never unlocks an account, lifts a block or warns
 the Arx network on its own. What it may do on its own, per severity:

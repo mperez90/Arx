@@ -7,7 +7,7 @@ you let it, acts within limits set by code; another host notices if Arx goes sil
 accounts rather than a shared word; and it runs on Debian, Ubuntu and the Red Hat family, from signed repositories.
 
 Everything here was measured on virtual machines with real kernels (Ubuntu 24.04, Debian 13 and Rocky Linux 9 with
-SELinux enforcing), in CI, and on an internet-facing decoy that real attackers found. The figures below are those
+SELinux enforcing) and in CI. The figures below are those
 measurements, not targets. Arx Core stays free; everything in these notes is in Core.
 
 ## Measured
@@ -23,7 +23,7 @@ measurements, not targets. Arx Core stays free; everything in these notes is in 
 | Ransomware rewriting a data tree, with the kernel brake | on ext4 no document lost, even when an accomplice resumes the encryptor; on XFS 1 to 6 before the stop and none after |
 | Exfiltration at 5 MB/s from a service | limited to about 1 MB/s after two 5-minute windows; the service keeps working |
 | AI operator, 1,000 low findings queued ahead of a critical one | the critical one judged in 1.7 s |
-| CPU at rest, guard and gate together, 30 minutes by cgroup on 2-vCPU servers | 0.67 % of one core on Ubuntu 24.04 with self-protection on, 0.78 % on Debian 13, 0.70 % on Rocky 9; about 1 % on the decoy with everything on |
+| CPU at rest, guard and gate together, 30 minutes by cgroup on 2-vCPU servers | 0.67 % of one core on Ubuntu 24.04 with self-protection on, 0.78 % on Debian 13, 0.70 % on Rocky 9 |
 | Automated tests | 4,357, on Python 3.10 to 3.14 and in Rocky 9, Alma 10, Fedora and Amazon Linux 2023, plus labs with real containers, systemd and attacks in CI |
 
 ## Highlights

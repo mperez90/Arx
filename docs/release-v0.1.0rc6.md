@@ -1,6 +1,6 @@
 # Arx v0.1.0rc6
 
-The candidate for the decoy pilot, with everything planned for 0.1.0. rc5 contained an intrusion the moment the rules
+The candidate with everything planned for 0.1.0. rc5 contained an intrusion the moment the rules
 confirmed it; rc6 eradicates it: the account, its processes, everything it left, its persistence and the channel to
 its command-and-control server, on its own, without waiting for anyone. It also sees the whole server as one story,
 brings the AI operator and accounts under one doctrine, and adds the defenses that had been left for 0.1.x. This is a
@@ -8,7 +8,7 @@ prerelease: `install.sh` keeps installing v0.0.9.2.
 
 ## A confirmed intrusion is eradicated, on its own
 
-Found on our decoy server exposed to the internet: a bot got in with a weak password, Arx froze its programs, but its
+Found in a real intrusion: a bot got in with a weak password, Arx froze its programs, but its
 crontab kept calling its command-and-control server every 30 minutes. When the rules confirm an intrusion (never a
 model on its own), Arx now does all of this in the same step, with no approval:
 
@@ -24,10 +24,10 @@ model on its own), Arx now does all of this in the same step, with no approval:
 If something of the account runs again after that (you unlocked it and the attacker came back, or a web shell is
 exploited again on a service account), it is contained again. Everything is reversible except ending a process.
 
-Measured with `lab/intrusion-lab.sh` between two cloud servers, no model and nobody answering: the decoy's bot (password
+Measured with `lab/intrusion-lab.sh` between two cloud servers, no model and nobody answering: the replayed bot (password
 login, hidden program, `curl … | bash` to its server in cron, a dropped file it never ran) is eradicated **0.7 seconds
 after its second step**, 11 seconds after it logs in, with its channel cut and everything it left in quarantine (20 of
-20 checks). With the infection already on the server before Arx starts (our decoy's case after the upgrade), it is
+20 checks). With the infection already on the server before Arx starts, it is
 eradicated 18 seconds after Arx starts.
 
 
@@ -47,7 +47,7 @@ eradicated 18 seconds after Arx starts.
   whole, with the score as Arx's own data and each step marked as text an attacker could have written.
 - **Faster:** a login accepted by sshd, a failed `sudo` or `su`, and a session running something from `/tmp`,
   `/var/tmp` or `/dev/shm` (seen by `arx-gate`) wake Arx at once, at most once every 10 seconds per reason.
-- **Measured** with `lab/intrusion-lab.sh` between two cloud servers, no model, nobody answering: the decoy's bot
+- **Measured** with `lab/intrusion-lab.sh` between two cloud servers, no model, nobody answering: the replayed bot
   (password login, hidden program in `/var/tmp`, `curl … | bash` in cron) contained **3.1 seconds after its second
   step** (7 seconds after the login; 11 to 13 in rc5); intruder tools from another account, 2 seconds; a quieter bot
   with only a hidden program and an `@reboot` line, 8 seconds. 17 of 17 checks.
@@ -63,8 +63,8 @@ eradicated 18 seconds after Arx starts.
   locked an account at 70 % on the login alone is gone. Every containment of an intrusion comes with **Unlock** (with
   your one-time code) and **Well done** buttons.
 - **The right model for each decision.** Classifying what is minor uses a fast, cheap model; high incidents use the
-  most capable one; critical ones too, reasoning as much as needed (`ai.reasoning`). Measured with Kimi on the decoy's
-  case: `kimi-k3.1-pro-highspeed` answers in 1.7 s, `kimi-k3.1-pro` in 7.6 to 8.3 s; all four tested models called it
+  most capable one; critical ones too, reasoning as much as needed (`ai.reasoning`). Measured with Kimi on a real
+  intrusion: `kimi-k3.1-pro-highspeed` answers in 1.7 s, `kimi-k3.1-pro` in 7.6 to 8.3 s; all four tested models called it
   a threat at 95-99 %. `arx setup` writes this split for Kimi; Kimi K3 now uses strict structured output. Kimi's K2
   series is retired at the end of 2026.
 
@@ -137,6 +137,5 @@ Measured on three cloud servers, 10 minutes after 3 of warm-up: 0.50-0.59 % of o
 
 - From rc5 or earlier: in-place upgrade. With Kimi, run `arx setup` again (or set `ai.models` and `ai.reasoning` in
   `/etc/arx/config.json`) to use the per-role models; without it, the provider's model is used for every role.
-- An infection that was already on the server before the upgrade is judged like a new one: on our decoy, the bot that
-  rc4 had only frozen is the first thing rc6 deals with.
+- An infection that was already on the server before the upgrade is judged like a new one.
 - The vaccine channels open with this version (see above); they only download.

@@ -1,11 +1,11 @@
 # Arx v0.1.0rc5
 
-Fifth release candidate of Arx 0.1.0. rc4 held the bot on our decoy; rc5 stops waiting for a person when the
-evidence leaves no doubt. This is a prerelease: `install.sh` keeps installing v0.0.9.2.
+Fifth release candidate of Arx 0.1.0. rc4 holds what it suspends with clear signs of harm; rc5 stops waiting for a
+person when the evidence leaves no doubt. This is a prerelease: `install.sh` keeps installing v0.0.9.2.
 
 ## When the signals say intrusion, Arx contains it at once
 
-The decoy's intrusion on December 8 was seen step by step: a new login, the bot's program 38 seconds later, its
+A real intrusion was seen step by step: a new login, the bot's program, its
 crontab. Each step was a separate finding, and the serious responses (lock the account, remove the persistence)
 waited for someone who wasn't there. A program suspended for an hour is not a defense when the attacker still has the
 account.
@@ -25,7 +25,7 @@ account.
 - **Guardrails:** never root; an administrator's account needs three classes including execution, or an unambiguous
   signal plus another class; at most 3 containments an hour. `"autonomy": {"mode": "assisted"}` makes everything wait
   for you again; without `--enforce` Arx only says what it would have done.
-- **Measured:** `lab/intrusion-lab.sh` replays the decoy's intrusion against a server with Arx in `--enforce` and
+- **Measured:** `lab/intrusion-lab.sh` replays a real intrusion against a server with Arx in `--enforce` and
   nobody answering, from a second server: contained on its own in 11 to 13 seconds (account locked, its 8 processes ended including the `curl … | bash` cron had just started, the bot's program kept and moved to quarantine, the crontab quarantined, the source IP blocked). Two intruder tools from another normal account: a renamed tunnel with chisel's arguments and linpeas, contained in 2 to 7 seconds; a quieter bot with only a hidden program and an `@reboot` line, 4 to 7 seconds; 16 of 16 checks.
 
 ## Intruder tools
