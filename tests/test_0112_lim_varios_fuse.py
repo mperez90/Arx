@@ -144,8 +144,15 @@ class HangGuard(_Host):
             self.addCleanup(p.stop)
         hangguard._seen.clear()
         hangguard._events.clear()
+        self.emitted = []
+        p = mock.patch.object(hangguard, "_emit", side_effect=self.emitted.append)   # M7: se prueba aparte
+        p.start()
+        self.addCleanup(p.stop)
 
-    def fake_task(self, tid: int, wchan: str, cpu: int = 7):
+    def fake_task(self, tid: int, wchan: str, cpu: int = 7, mnt_id: int | None = None):
+        """Un hilo esperando en el núcleo, como lo cuenta /proc: su estado, su espera y su llamada al sistema (un read
+        sobre un descriptor cuyo fdinfo dice en qué montaje está). La atribución nunca mira las variables de Python."""
+        import platform
         d = os.path.join(self.task, str(tid))
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "stat"), "w") as f:
@@ -153,7 +160,15 @@ class HangGuard(_Host):
         with open(os.path.join(d, "wchan"), "w") as f:
             f.write(wchan)
         with open(os.path.join(d, "syscall"), "w") as f:
-            f.write("running\n")
+            if mnt_id is None:
+                f.write("running\n")
+            else:
+                nr = 0 if platform.machine() == "x86_64" else 63   # read(2)
+                fd = 900 + tid % 50
+                os.makedirs(os.path.join(self.proc, "self", "fdinfo"), exist_ok=True)
+                with open(os.path.join(self.proc, "self", "fdinfo", str(fd)), "w") as fi:
+                    fi.write(f"pos:\t0\nflags:\t0100000\nmnt_id:\t{mnt_id}\n")
+                f.write(f"{nr} {hex(fd)} 0x0 0x1000 0x0 0x0 0x0 0x0 0x0\n")
 
     def test_waits_are_told_apart(self):
         self.assertEqual(hangguard.fs_wait({"wchan": "request_wait_answer"}), "fuse")
@@ -166,14 +181,14 @@ class HangGuard(_Host):
         release, started = threading.Event(), threading.Event()
         target = os.path.join(self.point, "secret")
 
-        def victim(path=target):   # su pila de Python dice qué tocaba
+        def victim():
             started.set()
             release.wait(30)
         t = threading.Thread(target=victim, name="arx-exec", daemon=True)
         t.start()
         self.addCleanup(release.set)
         started.wait(5)
-        self.fake_task(t.native_id, "request_wait_answer")
+        self.fake_task(t.native_id, "request_wait_answer", mnt_id=101)   # el read sobre un fichero del FUSE de eve
         self.assertEqual(hangguard.scan(), [], "la primera vez solo se apunta")
         time.sleep(0.3)
         found = hangguard.scan()
@@ -191,35 +206,64 @@ class HangGuard(_Host):
     def test_a_roots_fuse_is_not_aborted_and_the_guard_does_not_exit_for_it(self):
         release, started = threading.Event(), threading.Event()
 
-        def victim(path="/var/lib/lxcfs/proc/meminfo"):
+        def victim():
             started.set()
             release.wait(30)
         t = threading.Thread(target=victim, name="arx-ports", daemon=True)
         t.start()
         self.addCleanup(release.set)
         started.wait(5)
-        self.fake_task(t.native_id, "request_wait_answer")
+        self.fake_task(t.native_id, "request_wait_answer", mnt_id=102)   # lxcfs, de root
         hangguard.scan()
         time.sleep(0.3)
         with mock.patch.object(hangguard, "RESTART_S", 0.0), mock.patch.object(os, "_exit") as exit_:
             found = hangguard.scan()
         self.assertEqual(len(found), 1)
-        self.assertFalse(found[0]["target"]["aborted"], "lxcfs es de root: no se aborta")
+        self.assertFalse(found[0]["target"]["aborted"], "lxcfs es de root: no se aborta al minuto")
         exit_.assert_not_called()   # una espera FUSE no la corta ni el reinicio: no se sale
+        self.assertIsNone(fusefence.risky("/var/lib/lxcfs/proc/meminfo"), "de root y sin abortar: se sigue leyendo")
+        # punto 9 (revisión): si tampoco contesta en ROOT_FUSE_ABORT_S, también el FUSE de root se aborta
+        with mock.patch.object(hangguard, "ROOT_FUSE_ABORT_S", 0.0):
+            os.makedirs(os.path.join(self.d, "fusectl", "64"), exist_ok=True)
+            with open(os.path.join(self.d, "fusectl", "64", "waiting"), "w") as f:
+                f.write("1\n")
+            open(os.path.join(self.d, "fusectl", "64", "abort"), "w").close()
+            found = hangguard.scan()
+        self.assertTrue(found and found[0]["target"]["aborted"])
         self.assertIsNotNone(fusefence.risky("/var/lib/lxcfs/proc/meminfo"))
+
+    def test_python_locals_never_decide_what_is_aborted(self):
+        """Revisión L4 (A1): la variable `path` de una función no dice en qué espera el hilo; la llamada al sistema sí."""
+        release, started = threading.Event(), threading.Event()
+
+        def victim(path=os.path.join(self.point, "decoy")):   # apunta al FUSE de eve, pero el hilo espera en «/»
+            started.set()
+            release.wait(30)
+        t = threading.Thread(target=victim, name="arx-x", daemon=True)
+        t.start()
+        self.addCleanup(release.set)
+        started.wait(5)
+        self.fake_task(t.native_id, "io_schedule", mnt_id=22)
+        hangguard.scan()
+        time.sleep(0.3)
+        found = hangguard.scan()
+        self.assertEqual(found[0]["target"]["mount"], "/")
+        self.assertFalse(found[0]["target"]["aborted"])
+        with open(self.abort_file) as fh:
+            self.assertEqual(fh.read(), "")
 
     def test_a_slow_local_disk_is_never_left_unread_nor_restarts_the_guard(self):
         """Una E/S lenta del disco local (o saturada a propósito) no puede dejar a Arx sin leer «/»: solo se avisa."""
         release, started = threading.Event(), threading.Event()
 
-        def victim(path="/var/log/syslog"):
+        def victim():
             started.set()
             release.wait(30)
         t = threading.Thread(target=victim, name="arx-journal", daemon=True)
         t.start()
         self.addCleanup(release.set)
         started.wait(5)
-        self.fake_task(t.native_id, "io_schedule")
+        self.fake_task(t.native_id, "io_schedule", mnt_id=22)   # el disco de «/»
         hangguard.scan()
         time.sleep(0.3)
         with mock.patch.object(hangguard, "RESTART_S", 0.0), mock.patch.object(os, "_exit") as exit_:
@@ -234,14 +278,14 @@ class HangGuard(_Host):
         self.mountinfo(ROOT_LINE, "110 22 0:70 / /srv/nfs rw,relatime - nfs4 10.0.0.5:/export rw,vers=4.2,hard")
         release, started = threading.Event(), threading.Event()
 
-        def victim(path="/srv/nfs/data/x"):
+        def victim():
             started.set()
             release.wait(30)
         t = threading.Thread(target=victim, name="arx-integrity", daemon=True)
         t.start()
         self.addCleanup(release.set)
         started.wait(5)
-        self.fake_task(t.native_id, "rpc_wait_bit_killable")
+        self.fake_task(t.native_id, "rpc_wait_bit_killable", mnt_id=110)
         hangguard.scan()
         time.sleep(0.3)
         restarts = []
@@ -253,11 +297,38 @@ class HangGuard(_Host):
         self.assertEqual(restarts, ["nfs"], "una espera de red la corta una señal fatal: reinicio ordenado")
 
     def test_after_a_restart_what_hung_arx_stays_out(self):
+        self.mountinfo(ROOT_LINE, "110 22 0:70 / /srv/nfs rw,relatime - nfs4 10.0.0.5:/export rw,vers=4.2,hard")
         hangguard._ledger("/srv/nfs", "nfs", "/srv/nfs/x")
         fusefence._hung.clear()
         self.assertIsNone(fusefence.risky("/srv/nfs/x"))
         hangguard.load_ledger()
         self.assertIsNotNone(fusefence.risky("/srv/nfs/x"))
+
+
+class SaysItAtOnce(unittest.TestCase):
+    """Revisión L4 (M7): hangguard lo dice por sí mismo, sin esperar al barrido (que puede ser lo colgado)."""
+
+    def test_journal_systemd_and_the_record(self):
+        import io
+        import socket
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "notify")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        srv.bind(path)
+        self.addCleanup(srv.close)
+        recorded = []
+        from arx.modules import response
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": path}), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(response, "record", side_effect=recorded.append):
+            hangguard._emit({"kind": "sensor_hung", "sev": "high", "detail": "colgado en /srv/x", "target": {}})
+            for t in [t for t in threading.enumerate() if t.name == "arx-hangguard-rec"]:
+                t.join(5)
+        self.assertTrue(err.getvalue().startswith("<2>arx hangguard: colgado en /srv/x"))
+        srv.settimeout(2)
+        self.assertEqual(srv.recv(512), "STATUS=colgado en /srv/x".encode())
+        self.assertEqual(recorded[0]["kind"], "sensor_hung")
 
 
 if __name__ == "__main__":

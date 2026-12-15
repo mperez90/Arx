@@ -8390,8 +8390,8 @@ class ProvenanceTests(unittest.TestCase):
         self._patch(self.p, "_ppid", lambda pid: None)
         self._patch(self.p, "_login_user", lambda pid: "alice")
         self._patch(response, "load_findings", lambda: {})
-        real_exists = os.path.exists
-        self._patch(self.p.os.path, "exists", lambda path: path.startswith(("/opt/", "/home/a/", "/var/tmp/"))
+        real_exists = self.p._exists   # revisión L4 (A1): la ruta del ejecutable se mira en el trabajador
+        self._patch(self.p, "_exists", lambda path: path.startswith(("/opt/", "/home/a/", "/var/tmp/"))
                     or real_exists(path))
         self.assertEqual(self.p.harm_signals("/opt/app/server", [10], {}), [])
         self.assertTrue(self.p.harm_signals("/home/a/.cache/.x/kworker", [10], {}))

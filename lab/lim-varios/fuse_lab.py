@@ -11,6 +11,12 @@ mínimo escrito aquí mismo (protocolo del núcleo, sin libfuse) contesta el INI
      FUSE), procid, el análisis estático, un enlace mágico /proc/self/fd/N, contestan al momento «no»/«desconocido»;
   C. fusefence ve el montaje (de quién es, allow_other) y el guardián lo avisaría;
   D. hangguard ve un hilo atrapado en el FUSE, aborta esa conexión (fusectl) y el hilo vuelve con ENOTCONN.
+  E. (revisión L4) nombres de montaje con espacio, salto de línea y «\\134»; un enlace simbólico o un enlace mágico hacia
+     el FUSE: el análisis estático, admins, la huella de la IA y el trabajador contestan al momento sin entrar.
+  F. (revisión L4) un hilo que entró por un ENLACE (o un enlace mágico) se atribuye al FUSE por su descriptor, no por
+     el texto de la ruta, y se aborta.
+  G. (revisión L4) un FUSE de root que no contesta: el trabajador desechable se tira a su plazo y el montaje queda fuera;
+     un hilo de Arx atrapado ahí no se aborta enseguida (es de root), pero sí pasado ROOT_FUSE_ABORT_S.
 
 Uso:  sudo python3 lab/lim-varios/fuse_lab.py /ruta/al/repo
 Debe salir:  ── N pasan, 0 fallan
@@ -61,10 +67,10 @@ def daemon(fd: int, stop: threading.Event):
         # el resto: sin respuesta (también los FUSE_INTERRUPT)
 
 
-def mount_hang(point: str) -> tuple[int, threading.Event]:
+def mount_hang(point: str, uid: int = 1000) -> tuple[int, threading.Event]:
     fd = os.open("/dev/fuse", os.O_RDWR)
     libc = ctypes.CDLL(None, use_errno=True)
-    opts = f"fd={fd},rootmode=40000,user_id=1000,group_id=1000,allow_other".encode()
+    opts = f"fd={fd},rootmode=40000,user_id={uid},group_id={uid},allow_other".encode()
     if libc.mount(b"hangfs", point.encode(), b"fuse.hangfs", 0, opts) != 0:
         raise OSError(ctypes.get_errno(), "mount")
     stop = threading.Event()
@@ -81,6 +87,111 @@ def quick(fn, limit=2.0):
     t.start()
     t.join(limit)
     return (out.get("r") if not t.is_alive() else "colgado"), time.monotonic() - t0
+
+
+MOUNTED: list[str] = []
+
+
+def fresh(name: str, uid: int = 1000) -> str:
+    point = os.path.join(WORK, name)
+    os.makedirs(point)
+    mount_hang(point, uid)
+    MOUNTED.append(point)
+    from arx.modules import fusefence
+    fusefence.invalidate()
+    return point
+
+
+def caught_by_hangguard(fn, thread: str, want_abort: bool = True, tries: int = 8):
+    """Lanza fn en un hilo con ese nombre y espera a que hangguard lo vea; (hallazgo, hilo, resultado)."""
+    from arx.modules import hangguard
+    out = {}
+
+    def run():
+        try:
+            fn()
+            out["r"] = "volvió"
+        except OSError as e:
+            out["r"] = e.errno
+    t = threading.Thread(target=run, name=thread, daemon=True)
+    t.start()
+    found = []
+    for _ in range(tries):
+        found += [f for f in hangguard.scan() if f["target"]["thread"] == thread]
+        if found and (found[-1]["target"]["aborted"] or not want_abort):
+            break
+        time.sleep(1)
+    return (found[-1] if found else None), t, out
+
+
+def review_cases() -> None:
+    import errno
+    from arx.ai import fingerprint
+    from arx.modules import admins, fsworker, fusefence, hangguard, sandbox
+    hangguard.HANG_S = 2.0
+    hangguard.LEDGER = os.path.join(WORK, "hung.json")
+
+    print("E · nombres raros, enlaces y enlaces mágicos hacia el FUSE")
+    weird = fresh("con espacio\ny\\134barra")
+    check("nombre con espacio, salto de línea y «\\134» literal: fusefence lo ve", fusefence.risky(weird + "/x") is not None)
+    lnk = os.path.join(WORK, "evil-link")
+    os.symlink(weird + "/payload", lnk)
+    for name, fn, want in (
+            ("sandbox.analyze por el enlace: «desconocido»", lambda: sandbox.analyze(lnk).get("verdict"), "unknown"),
+            ("admins: lo de un FUSE de usuario cuenta como reescribible", lambda: admins._others_can_write(lnk), True),
+            ("huella de la IA por el enlace: sin huella", lambda: fingerprint._hash_path(lnk, True), None),
+            ("trabajador: stat por el enlace, «no se sabe»", lambda: fsworker.stat(lnk), None),
+    ):
+        r, dt = quick(fn, 3.0)
+        check(f"{name}, al momento", r == want, f"{r!r} {dt * 1000:.0f} ms")
+    pfd = os.open(weird, getattr(os, "O_PATH"))
+    magic = f"/proc/{os.getpid()}/fd/{pfd}"
+    r, dt = quick(lambda: fusefence.safe_open(magic), 3.0)
+    check("enlace mágico /proc/<pid>/fd/N hacia el FUSE: safe_open no lo abre", r is None, f"{dt * 1000:.0f} ms")
+    r, dt = quick(lambda: fsworker.sample(magic, 64, 64), 3.0)
+    check("ni el trabajador", r is None, f"{dt * 1000:.0f} ms")
+
+    print("F · el hilo que entró por un enlace se atribuye al FUSE y se aborta")
+    via = fresh("via-link")
+    lnk2 = os.path.join(WORK, "enlace")
+    os.symlink(via, lnk2)
+    f, t, out = caught_by_hangguard(lambda: os.stat(lnk2 + "/x"), "lab-link")
+    check("detectado y atribuido al montaje del FUSE (no al de la ruta del enlace)",
+          bool(f) and f["target"]["mount"] == via, f["target"]["mount"] if f else "no detectado")
+    check("abortado y el hilo vuelve", bool(f) and f["target"]["aborted"] and (t.join(5) or not t.is_alive())
+          and out.get("r") in (errno.ENOTCONN, errno.ECONNABORTED), str(out.get("r")))
+    via2 = fresh("via-magic")
+    pfd2 = os.open(via2, getattr(os, "O_PATH"))
+    magic2 = f"/proc/{os.getpid()}/fd/{pfd2}"
+    f, t, out = caught_by_hangguard(lambda: os.open(magic2 + "/x", os.O_RDONLY), "lab-magic")
+    check("por un enlace mágico: atribuido al FUSE", bool(f) and f["target"]["mount"] == via2,
+          f["target"]["mount"] if f else "no detectado")
+    check("y abortado", bool(f) and f["target"]["aborted"] and (t.join(5) or not t.is_alive()), str(out.get("r")))
+
+    print("G · un FUSE de root que no contesta")
+    rootfs = fresh("rootfs", uid=0)
+    check("un FUSE de root es de fiar para fusefence (no se esquiva)", fusefence.risky(rootfs + "/x") is None)
+    fsworker.DEADLINE_S = 2.0
+    t0 = time.monotonic()
+    r = fsworker.call({"op": "stat", "path": rootfs + "/x"}, deadline_s=2.0)
+    check("el trabajador se tira a su plazo («no se sabe»)", r is None and time.monotonic() - t0 < 4,
+          f"{time.monotonic() - t0:.1f} s")
+    check("y ese montaje queda fuera para Arx", fusefence.risky(rootfs + "/y") is not None)
+    check("se dijo en el acto (hangguard lo apuntó)", any(e["target"]["wait"] == "worker" for e in hangguard._events))
+    rootfs2 = fresh("rootfs2", uid=0)
+    hangguard.ROOT_FUSE_ABORT_S = 3600.0
+    f, t, out = caught_by_hangguard(lambda: os.stat(rootfs2 + "/x"), "lab-root", want_abort=False, tries=4)
+    check("un hilo atrapado en el FUSE de root: detectado, sin abortar enseguida",
+          bool(f) and f["target"]["mount"] == rootfs2 and not f["target"]["aborted"])
+    hangguard.ROOT_FUSE_ABORT_S = 2.0
+    found = []
+    for _ in range(6):
+        found += [x for x in hangguard.scan() if x["target"]["thread"] == "lab-root" and x["target"]["aborted"]]
+        if found:
+            break
+        time.sleep(1)
+    t.join(5)
+    check("pasado ROOT_FUSE_ABORT_S, se aborta y el hilo vuelve", bool(found) and not t.is_alive(), str(out.get("r")))
 
 
 def main() -> int:
@@ -166,11 +277,20 @@ def main() -> int:
             check("y el proceso de A, imposible de matar, por fin muere (al abortar la conexión)", True)
         except subprocess.TimeoutExpired:
             check("y el proceso de A, imposible de matar, por fin muere (al abortar la conexión)", False)
+        review_cases()
     finally:
         stop.set()
         libc = ctypes.CDLL(None, use_errno=True)
         libc.umount2(point.encode(), 2)   # MNT_DETACH
         os.close(fd)
+        for c in os.listdir("/sys/fs/fuse/connections"):   # lo que quede de E-G
+            try:
+                with open(f"/sys/fs/fuse/connections/{c}/abort", "w") as f:
+                    f.write("1")
+            except OSError:
+                pass
+        for m in MOUNTED:
+            libc.umount2(m.encode(), 2)
         shutil.rmtree(WORK, ignore_errors=True)
     ok, bad = sum(results), len(results) - sum(results)
     print(f"── {ok} pasan, {bad} fallan")

@@ -8288,4 +8288,13 @@ ES = {
         "{dest}: lo que Arx movió ya no está: no hay nada que devolver",
     "Arx's {name} thread has been waiting for {s} s on the local filesystem at {mount} ({where}{at}): a slow or saturated disk; Arx keeps reading it and the thread goes on when the disk answers":
         "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros local de {mount} ({where}{at}): un disco lento o saturado; Arx lo sigue leyendo y el hilo continúa cuando el disco conteste",
+    # 0.1.2 · lim-varios · revisión
+    "reading {path} as root did not finish in time ({mount}, {fstype}): the helper process was discarded and Arx will not read that filesystem again{aborted}":
+        "leer {path} como root no terminó a tiempo ({mount}, {fstype}): el proceso auxiliar se tiró y Arx no volverá a leer ese sistema de ficheros{aborted}",
+    "; its FUSE connection was aborted":
+        "; su conexión FUSE se abortó",
+    "Arx's {name} thread has been stuck for {s} s waiting for the FUSE filesystem {mount} ({where}{at}): if it does not answer within {n} min, Arx aborts its connection":
+        "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros FUSE {mount} ({where}{at}): si no contesta en {n} min, Arx aborta su conexión",
+    "it could not be read in time (its filesystem did not answer)":
+        "no se pudo leer a tiempo (su sistema de ficheros no contestó)",
 }

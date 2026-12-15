@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 
 from arx.modules import statsig
 import re
@@ -32,22 +31,26 @@ _NUM_RE = re.compile(r"\b(?:0x[0-9a-f]+|\d+)\b", re.I)
 _HEX_RE = re.compile(r"\b[0-9a-f]{12,}\b", re.I)
 
 
-def _hash_fd(fd: int) -> str | None:
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode):
+def _hash_path(path: str, follow: bool) -> str | None:
+    """El sha256 de lo que hay en `path`, leído por el trabajador desechable (revisión L4, A1: nunca en un hilo de Arx;
+    dentro, sin llegar al demonio de un FUSE de usuario). Con caché por su firma (ctime incluida)."""
+    from arx.modules import fsworker
+    st = fsworker.stat(path, follow=follow)
+    if not st or not stat.S_ISREG(st["mode"]):
         return None
-    key = statsig.sig(st)  # con ctime y sin fiarse de lo recién cambiado: si no, reescribir con el mismo tamaño y
-    hit = None if statsig.racy(key) else _hash_cache.get(key)  # devolver el mtime heredaba un veredicto ajeno
+    key = (st["dev"], st["ino"], st["size"], st["mtime_ns"], st["ctime_ns"])
+    racy = st["ctime_ns"] >= statsig._clock() - statsig.RACY_NS   # lo recién cambiado no se guarda (statsig)
+    hit = None if racy else _hash_cache.get(key)
     if hit:
         return hit
-    if st.st_size > HASH_MAX_BYTES:
-        digest = f"size:{st.st_size}"
+    if st["size"] > HASH_MAX_BYTES:
+        digest = f"size:{st['size']}"
     else:
-        h = hashlib.sha256()
-        while chunk := os.read(fd, 1 << 20):
-            h.update(chunk)
-        digest = h.hexdigest()
-    if not statsig.racy(key):
+        got = fsworker.file_hash(path, "sha256", limit=HASH_MAX_BYTES, follow=follow)
+        if not got or not got.get("hex"):
+            return None
+        digest = got["hex"]
+    if not racy:
         if len(_hash_cache) >= _CACHE_MAX:
             _hash_cache.pop(next(iter(_hash_cache)))
         _hash_cache[key] = digest
@@ -58,30 +61,14 @@ def content_hash(path: str | None = None, pids=()) -> str | None:
     """sha256 del programa: del propio proceso si vive (lo que corre de verdad, aunque se haya borrado o cambiado
     en disco), si no del fichero sin seguir enlaces. None si no se puede leer."""
     for pid in pids or ():
-        if not isinstance(pid, int) or pid <= 0:
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
             continue
-        try:
-            fd = os.open(f"/proc/{pid}/exe", os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
-        except OSError:
-            continue
-        try:
-            return _hash_fd(fd)
-        except OSError:
-            continue
-        finally:
-            os.close(fd)
+        got = _hash_path(f"/proc/{pid}/exe", follow=True)
+        if got:
+            return got
     if not path or not path.startswith("/"):
         return None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
-        return None
-    try:
-        return _hash_fd(fd)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
+    return _hash_path(path, follow=False)
 
 
 def argv_shape(argv) -> str | None:

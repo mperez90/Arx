@@ -39,7 +39,9 @@ FUSE_CONF = ("/etc/fuse.conf", "/etc/fuse3.conf")
 TTL_S = 5.0   # la tabla se relee como mucho cada esto (o al cambiar su contenido: es barata de leer)
 _lock = threading.Lock()
 _cache: dict = {"at": None, "raw": None, "mounts": (), "untrusted": (), "devs": frozenset()}
-_hung: dict[str, float] = {}   # punto de montaje → hasta cuándo no se toca (lo dejó colgado a Arx: hangguard)
+# punto de montaje → (hasta cuándo no se toca, su dispositivo): lo dejó colgado a Arx (hangguard, fsworker). Revisión L4
+# (B3): por el MONTAJE, no por el texto de la ruta: si ese montaje desaparece (o en su sitio hay otro), la marca se va
+_hung: dict[str, tuple] = {}
 HUNG_TTL_S = 24 * 3600.0
 
 
@@ -92,7 +94,8 @@ def owner_of(m: dict) -> int | None:
 
 def untrusted(m: dict) -> bool:
     """¿Este montaje lo sirve alguien que no es root y root puede entrar (allow_other)? O ¿ya colgó a Arx?"""
-    if m.get("point") in _hung and _hung[m["point"]] > time.monotonic():
+    h = _hung.get(m.get("point"))
+    if h and h[0] > time.monotonic() and (h[1] is None or h[1] == m.get("dev")):
         return True
     if not is_fuse(m):
         return False
@@ -155,7 +158,7 @@ def _table() -> dict:
         return c
     try:
         with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
-            raw = f.read(4 << 20)
+            raw = f.read()   # entera (revisión L4, B4: cortarla a 4 MiB dejaba fuera montajes de un nodo grande)
     except OSError:
         raw = ""
     if raw == c["raw"] and c["at"] is not None:
@@ -194,15 +197,68 @@ def risky(path: str) -> dict | None:
     if not isinstance(path, str) or not path.startswith("/"):
         return None
     bad = _table()["untrusted"]
-    if not bad and not _hung:
+    if not bad:
         return None
     norm = os.path.normpath(path)
-    hit = next((m for m in bad if _under(norm, m["point"])), None)
-    if hit is None and _hung:   # lo que colgó a Arx, aunque ya no figure como montaje (o lo trajo el registro)
-        now = time.monotonic()
-        point = next((p for p, until in list(_hung.items()) if until > now and _under(norm, p)), None)
-        hit = {"point": point, "fstype": "?", "hung": True} if point else None
-    return hit
+    return next((m for m in bad if _under(norm, m["point"])), None)
+
+
+def resolve_mount(path: str) -> dict | None:
+    """El montaje en el que acaba de verdad `path`, siguiendo a mano sus enlaces (también un enlace mágico de /proc,
+    cuyo texto da el núcleo sin tocar el destino) y sin mirar nunca dentro de un FUSE: en cuanto un prefijo es un
+    montaje FUSE, ese es."""
+    import stat as _stat
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    if _magic(path):
+        try:
+            path = os.readlink(path)
+        except OSError:
+            return mount_for(path)
+    parts, done, links = [x for x in path.split("/") if x], "", 0
+    while parts:
+        name = parts.pop(0)
+        if name in ("", "."):
+            continue
+        if name == "..":
+            done = os.path.dirname(done) if done else ""
+            continue
+        cand = f"{done}/{name}"
+        m = mount_for(cand)
+        if m is not None and is_fuse(m):
+            return m
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            return mount_for(cand)
+        if _stat.S_ISLNK(st.st_mode) and links < MAX_LINKS:
+            links += 1
+            try:
+                target = os.readlink(cand)
+            except OSError:
+                return mount_for(cand)
+            parts = [x for x in target.split("/") if x] + parts
+            done = "" if target.startswith("/") else done
+            continue
+        done = cand
+    return mount_for(done or "/")
+
+
+def mount_for(path: str) -> dict | None:
+    """El montaje más profundo que contiene la ruta (por su texto normalizado)."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    norm = os.path.normpath(path)
+    deeper = [m for m in _table()["mounts"] if _under(norm, m["point"])]
+    return max(deeper, key=lambda m: len(m["point"])) if deeper else None
+
+
+def mount_by_id(mnt_id) -> dict | None:
+    """El montaje con ese mnt_id en la tabla de Arx (sin tocar el sistema de ficheros)."""
+    try:
+        return _table().get("by_id", {}).get(int(mnt_id))
+    except (TypeError, ValueError):
+        return None
 
 
 def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
@@ -270,6 +326,173 @@ def stat_proc_exe(pid: int) -> os.stat_result | None:
         os.close(fd)
 
 
+# ── abrir sin llegar nunca al demonio de un FUSE que no es de fiar (revisión L4, A1) ─────────────────────────────────
+# `risky(ruta)` mira el TEXTO de la ruta: un enlace simbólico del usuario (o un enlace mágico de /proc) hacia su FUSE
+# pasa sin verse, y el `open` que lo sigue ya pregunta al demonio. `safe_open` resuelve tramo a tramo como el núcleo, pero
+# mirando el montaje de cada directorio (por su mnt_id, sin preguntar) ANTES de buscar dentro de él y el de cada tramo
+# antes de su `fstat`: un enlace simbólico se lee (readlink de un enlace no pregunta al demonio de su destino) y se sigue
+# a mano; un enlace mágico (/proc/<pid>/exe, /proc/<pid>/fd/N) se abre con O_PATH (no pregunta) y se mira su montaje.
+MAX_LINKS = 40
+_MAGIC_RE = None
+_on_step = None   # fsworker lo pone: antes de cada llamada que puede esperar a un montaje, de qué montaje se trata
+
+
+def _step(fd: int, pid: int | None = None) -> None:
+    """Avisa (si alguien escucha) del montaje en el que va a entrar la siguiente llamada: si no vuelve, ese es el
+    montaje que no contesta, sabido por su mnt_id y no por el texto de la ruta (que pudo cruzar enlaces)."""
+    if _on_step is not None:
+        try:
+            _on_step(mount_of_fd(fd, pid))
+        except Exception:  # noqa: BLE001 - avisar nunca impide abrir
+            pass
+
+
+def _magic(path: str):
+    global _MAGIC_RE
+    import re
+    if _MAGIC_RE is None:
+        _MAGIC_RE = re.compile(r"/proc/(\d+|self|thread-self)/(?:exe|cwd|root|fd/\d+|map_files/[0-9a-f]+-[0-9a-f]+)")
+    return _MAGIC_RE.fullmatch(path)
+
+
+_why = threading.local()   # por qué safe_open dijo None la última vez en este hilo (last_why)
+
+
+def _no(why: str):
+    _why.v = why
+    return None
+
+
+def _errwhy(e: OSError) -> str:
+    import errno
+    return "missing" if e.errno in (errno.ENOENT, errno.ENOTDIR) else "error"
+
+
+def last_why() -> str | None:
+    """Por qué la última `safe_open`/`safe_stat` de este hilo dijo None: "missing" (no existe), "risky" (un FUSE que no
+    es de fiar en el camino), "link" (demasiados enlaces o no se sigue), "type" (no es un fichero), "error" o "bad"."""
+    return getattr(_why, "v", None)
+
+
+def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int | None:
+    """Un descriptor de `path` abierto con `flags` (O_NONBLOCK y O_NOCTTY siempre), o None si no existe, si el camino
+    o el destino es un FUSE que no es de fiar, o si no se puede abrir así. Nunca hace a nadie de Arx esperar a un
+    demonio FUSE de un usuario. `follow=False`: un enlace en el último tramo no se sigue (None)."""
+    o_path = getattr(os, "O_PATH", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    flags |= os.O_NONBLOCK | os.O_NOCTTY | cloexec
+    _why.v = None
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        return _no("bad")
+    if not o_path:   # fuera de Linux no hay FUSE de usuarios que mirar
+        try:
+            return os.open(path, flags | (0 if follow else getattr(os, "O_NOFOLLOW", 0)))
+        except OSError as e:
+            return _no(_errwhy(e))
+    m = _magic(path)
+    if m:
+        pid = None if m.group(1) in ("self", "thread-self") else int(m.group(1))
+        try:
+            pfd = os.open(path, o_path | cloexec)   # el enlace mágico se sigue sin preguntar a nadie
+        except OSError as e:
+            return _no(_errwhy(e))
+        return _reopen(pfd, flags, pid)
+    parts = [x for x in path.split("/") if x]
+    try:
+        dfd = os.open("/", o_path | os.O_DIRECTORY | cloexec)
+    except OSError:
+        return _no("error")
+    links = 0
+    try:
+        while True:
+            if not parts:
+                return _reopen(os.dup(dfd), flags, None)
+            name = parts.pop(0)
+            if name in ("", "."):
+                continue
+            if fd_risky(dfd):
+                return _no("risky")   # buscar un nombre dentro de este directorio ya es preguntar a su demonio
+            _step(dfd)
+            try:
+                pfd = os.open(name, o_path | getattr(os, "O_NOFOLLOW", 0) | cloexec, dir_fd=dfd)
+            except OSError as e:
+                return _no(_errwhy(e))
+            if fd_risky(pfd):   # cruzó a un montaje que no es de fiar: ni su fstat
+                os.close(pfd)
+                return _no("risky")
+            _step(pfd)
+            try:
+                st = os.fstat(pfd)
+            except OSError as e:
+                os.close(pfd)
+                return _no(_errwhy(e))
+            import stat as _stat
+            if _stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.readlink("", dir_fd=pfd)
+                except OSError:
+                    target = None
+                os.close(pfd)
+                links += 1
+                if target is None or links > MAX_LINKS or (not parts and not follow):
+                    return _no("link")
+                parts = [x for x in target.split("/") if x] + parts
+                if target.startswith("/"):
+                    os.close(dfd)
+                    dfd = os.open("/", o_path | os.O_DIRECTORY | cloexec)
+                continue
+            if parts and not _stat.S_ISDIR(st.st_mode):
+                os.close(pfd)
+                return _no("missing")
+            os.close(dfd)
+            dfd = pfd
+    except OSError as e:
+        return _no(_errwhy(e))
+    finally:
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
+
+
+def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
+    """De un O_PATH (cuyo montaje se mira primero) a un descriptor con `flags`. Cierra `pfd`. Para leer, solo un fichero
+    regular o un directorio (abrir un dispositivo ya tiene efecto: /dev/watchdog)."""
+    import stat as _stat
+    try:
+        if fd_risky(pfd, pid):
+            return _no("risky")
+        _step(pfd, pid)
+        if not flags & getattr(os, "O_PATH", 0):
+            mode = os.fstat(pfd).st_mode
+            if not (_stat.S_ISREG(mode) or (_stat.S_ISDIR(mode) and flags & os.O_DIRECTORY)):
+                return _no("type")
+        return os.open(f"/proc/self/fd/{pfd}", flags)
+    except OSError as e:
+        return _no(_errwhy(e))
+    finally:
+        os.close(pfd)
+
+
+def safe_stat(path: str, follow: bool = True) -> os.stat_result | None:
+    """El `stat` de `path` por `safe_open` (O_PATH: sin abrir de verdad ni preguntar a un FUSE que no es de fiar)."""
+    o_path = getattr(os, "O_PATH", 0)
+    if not o_path:
+        try:
+            return os.stat(path, follow_symlinks=follow)
+        except OSError as e:
+            return _no(_errwhy(e))
+    fd = safe_open(path, o_path, follow=follow)
+    if fd is None:
+        return None
+    try:
+        return os.fstat(fd)
+    except OSError as e:
+        return _no(_errwhy(e))
+    finally:
+        os.close(fd)
+
+
 def conf_allows_other(paths=FUSE_CONF) -> str | None:
     """La ruta de la configuración de FUSE que activa `user_allow_other`, o None."""
     for p in paths:
@@ -283,10 +506,14 @@ def conf_allows_other(paths=FUSE_CONF) -> str | None:
     return None
 
 
-def note_hung(point: str, ttl: float = HUNG_TTL_S) -> None:
-    """`hangguard`: este montaje dejó colgado a un hilo de Arx; nadie de Arx vuelve a entrar en él durante `ttl`."""
+def note_hung(point: str, ttl: float = HUNG_TTL_S, dev: int | None = None) -> None:
+    """Este montaje dejó colgado a Arx (hangguard, fsworker): nadie de Arx vuelve a entrar en él durante `ttl`, mientras
+    sea ESE montaje (su dispositivo)."""
+    if dev is None:
+        m = next((x for x in _table()["mounts"] if x["point"] == point), None)
+        dev = m["dev"] if m else None
     with _lock:
-        _hung[point] = time.monotonic() + ttl
+        _hung[point] = (time.monotonic() + ttl, dev)
         while len(_hung) > 256:
             _hung.pop(next(iter(_hung)))
         _cache["at"] = None
