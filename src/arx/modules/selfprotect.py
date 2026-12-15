@@ -460,6 +460,15 @@ class Keeper:
             with self.lock:
                 self.events += [{"at": time.time(), "action": "root_unexplained", **f} for f in found]
 
+    def _lineage_reply(self) -> dict:
+        """Para el guardián: lo marcado como de contenedor por el núcleo. «ok» solo si el linaje SIGUE contenedores de
+        verdad (cargado el tracepoint del exec y con la raíz del host; no dentro de un contenedor con su espacio de
+        pids): con «ok», el respaldo por el conector de procesos de lim-red (ctrescape.kernel_lineage_active) se calla."""
+        lin = self.lin
+        tracks = lin is not None and bool(getattr(lin, "loaded", {}).get("exec")) and \
+            "containers" not in (getattr(lin, "why", None) or {})
+        return {"ok": tracks, "contained": lin.contained()[:8192] if tracks else []}
+
     def _lin_counters(self) -> dict:
         lin = self.lin
         if lin is None:
@@ -881,7 +890,7 @@ class Keeper:
         elif op in ("hold_mark", "hold_family", "hold_clear") and pid in _procs_of("arx.service"):
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
         elif op == "lineage" and pid in _procs_of("arx.service"):   # 0.1.2 · lim-kernel (L1-9)
-            reply = {"ok": self.lin is not None, "contained": self.lin.contained()[:8192] if self.lin else []}
+            reply = self._lineage_reply()
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":

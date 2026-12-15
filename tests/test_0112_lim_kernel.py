@@ -927,6 +927,23 @@ class ValuableTrees(unittest.TestCase):
             self.assertEqual(kcover.valuable_snapshots(cfg, 1e9 + 4000), [])   # se dice una vez
 
 
+class LineageReply(unittest.TestCase):
+    def test_ok_only_when_the_kernel_really_follows_containers(self):
+        """El guardián (y el respaldo de lim-red) solo dan por bueno el linaje del núcleo si sigue contenedores: con el
+        exec cargado y la raíz del host; dentro de un contenedor con su espacio de pids, no (el respaldo sigue)."""
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        lin = mock.Mock(loaded={"fork": True, "exec": True}, why={})
+        lin.contained.return_value = [{"pid": 5}]
+        k.lin = lin
+        self.assertEqual(k._lineage_reply(), {"ok": True, "contained": [{"pid": 5}]})
+        lin.why = {"containers": "nested"}
+        self.assertEqual(k._lineage_reply(), {"ok": False, "contained": []})
+        lin.why, lin.loaded = {}, {"fork": True}
+        self.assertFalse(k._lineage_reply()["ok"])
+        k.lin = None
+        self.assertFalse(k._lineage_reply()["ok"])
+
+
 class GateOps(unittest.TestCase):
     class Lin:
         def __init__(self):
