@@ -273,6 +273,8 @@ d = dnsearly.store(force=True); assert d['same_boot'] and d['listening'] and d['
 step "F · desinstalar: no queda nada del vigía"
 # como lo haría quien administra con la protección puesta: la ventana de una cuenta y el permiso para quitarlo
 v systemctl disable --now lab-implant lab-resolved lab-c2srv lab-c2net >/dev/null 2>&1
+gate_answers() { vsh "arx protect 2>/dev/null | grep -q 'nobody outside Arx'"; }
+check "el gate contesta (su socket en /run/arx)" within 180 gate_answers
 acct protect unlock 2>&1 | tail -1 | sed 's/^/  /'
 acct authorize-upgrade --remove 2>&1 | tail -1 | sed 's/^/  /'
 v env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq arx 2>&1 | grep -iE "arx:|error" | sed 's/^/  /'
