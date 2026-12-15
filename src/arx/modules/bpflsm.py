@@ -737,73 +737,6 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
     ])
 
 
-def secret_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) -> bytes:
-    """file_open (revisión de L3): abrir, para lo que sea, el fichero de los secretos TOTP del gate (su inodo y su
-    dispositivo, en `secrets`) solo lo puede el gate. Ni root, ni el guardián, ni pid 1, ni con la ventana abierta:
-    nadie más que el gate necesita leerlos. Lo negado se anota en `tries` (SECRET_MARK) para el aviso."""
-    return assemble([
-        mov_reg(6, 1),
-        ldx_dw(1, 6, 0),                       # file
-        ldx_dw(2, 1, off["f_inode"]),
-        ldx_dw(8, 2, off["i_ino"]),
-        stx_dw(10, 8, -40),
-        ldx_dw(3, 2, off["i_sb"]),
-        ldx_w(9, 3, off["s_dev"]),             # r9 = dispositivo (sb->s_dev)
-        ld_map_fd(1, secrets_fd),
-        mov_reg(2, 10), add_imm(2, -40),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "allow"),
-        ldx_w(3, 0, 0),
-        ("jne_reg", 3, 9, "allow"),            # el mismo número de inodo en otro sistema de ficheros: no es él
-        call(HELPER_PID_TGID),
-        rsh_imm(0, 32),
-        stx_w(10, 0, -12),
-        ld_map_fd(1, protect_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "record"),
-        ldx_w(5, 0, 0),
-        ("jeq_imm", 5, ROLE_GATE, "allow"),
-        "record",
-        mov_imm(7, SECRET_MARK),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "new"),
-        mov_reg(6, 0),
-        mov_imm(1, 1),
-        atomic_add_dw(6, 1, 0),
-        stx_dw(6, 7, 8),
-        stx_dw(6, 8, 16),
-        call(HELPER_UID_GID),
-        stx_dw(6, 0, 24),
-        mov_reg(1, 6), add_imm(1, 32),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ("ja", "deny"),
-        "new",
-        st_dw(10, -88, 1),
-        stx_dw(10, 7, -80),
-        stx_dw(10, 8, -72),
-        call(HELPER_UID_GID),
-        stx_dw(10, 0, -64),
-        mov_reg(1, 10), add_imm(1, -56),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        mov_reg(3, 10), add_imm(3, -88),
-        mov_imm(4, BPF_ANY),
-        call(HELPER_MAP_UPDATE),
-        "deny",
-        mov_imm(0, -EPERM),
-        exit_(),
-        "allow",
-        mov_imm(0, 0),
-        exit_(),
-    ])
-
-
 # ── los secretos TOTP del gate, en el núcleo y fijados en bpffs (verificación de 0c8abc4, punto 2) ──────────────────
 # Antes el programa vivía con el descriptor del gate: `systemctl stop arx-gate` y root leía el fichero. Ahora es un
 # CONJUNTO propio fijado en bpffs (/sys/fs/bpf/arx-sec-<n>): sobrevive a la parada del gate, y el propio LSM lo protege.
@@ -1053,8 +986,6 @@ class SelfGuard:
             self.fds.append(self.tries_fd)
             self.files_fd = map_create(8, 4, MAX_SELF, b"arx_self_cgf")
             self.fds.append(self.files_fd)
-            self.secrets_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_sec")
-            self.fds.append(self.secrets_fd)
             for prog, hook, name in ((kill_program, "kill", b"arx_self_kill"),
                                      (ptrace_program, "ptrace", b"arx_self_trace"),
                                      (cgfile_program, "open", b"arx_self_cgf")):
@@ -1063,17 +994,11 @@ class SelfGuard:
                 fd, _log = prog_load(prog(*args), self.off[hook], name)
                 self.fds.append(fd)
                 self.fds.append(attach(fd))
-            # revisión de L3: el fichero de los secretos TOTP, solo del gate
-            fd, _log = prog_load(secret_program(self.off, self.protect_fd, self.tries_fd, self.secrets_fd),
-                                 self.off["open"], b"arx_self_sec")
-            self.fds.append(fd)
-            self.fds.append(attach(fd))
         except BaseException:
             self.close()
             raise
         self.procs: dict[int, int] = {}
         self.cgfiles: dict[int, int] = {}
-        self.secrets: dict[tuple[int, int], bool] = {}
         self.seen: dict[int, int] = {}
         self.unlock_until_ns = 0
         self.pid1_ok = False
@@ -1099,16 +1024,6 @@ class SelfGuard:
             if self.cgfiles.get(i) != role:
                 map_update(self.files_fd, struct.pack("<Q", i), struct.pack("<I", role))
             self.cgfiles[i] = role
-
-    def protect_secrets(self, files) -> None:
-        """Exactamente esos ficheros de secretos [(dispositivo del núcleo, inodo)] (revisión de L3)."""
-        want = {(int(d), int(i)) for d, i in list(files)[:MAX_SECRETS] if i}
-        for key in [k for k in self.secrets if k not in want]:
-            map_delete(self.secrets_fd, struct.pack("<Q", key[1]))
-            self.secrets.pop(key, None)
-        for key in want - set(self.secrets):
-            map_update(self.secrets_fd, struct.pack("<Q", key[1]), struct.pack("<I", key[0] & 0xFFFFFFFF))
-            self.secrets[key] = True
 
     def _state(self) -> None:
         map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<QQ", self.unlock_until_ns, int(self.pid1_ok)))

@@ -1937,6 +1937,7 @@ def _verifier_only(cfg: dict | None) -> int:
     autoprotección (si el núcleo la admite), con su vigía de systemd."""
     from arx.modules import selfprotect
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
+    selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
     keeper.serve()
     keeper.sync()
@@ -2003,6 +2004,7 @@ def run_service(cfg: dict | None = None) -> int:
     g.bpf_sync()
     g.brake_sync()
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
+    selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
     # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
     keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + [
@@ -2163,6 +2165,10 @@ TasksMax=64
 # It reads /proc and the marked places and writes its state; nothing else.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/arx
+# The secrets of the accounts' codes stay guarded in the kernel when the gate stops: pinned in bpffs.
+ReadWritePaths=-/sys/fs/bpf
+# What the gate holds (the secrets of the accounts' codes) is locked in memory: never written to swap.
+LimitMEMLOCK=infinity
 ProtectHome=read-only
 NoNewPrivileges=true
 ProtectKernelTunables=true

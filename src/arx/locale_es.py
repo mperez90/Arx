@@ -7493,8 +7493,20 @@ ES = {
         'editarlo es como alguien con root conseguiría que un guardián reiniciado se fiara de un gate del que ya no se fiaba. No lo consigue: el guardián se rige por lo que selló en su registro',
     "read the secrets of the Arx accounts' codes":
         'leer los secretos de los códigos de las cuentas de Arx',
-    "  code secrets   while the gate runs, the kernel lets only the gate open them; with the gate stopped, or reading the raw disk, root can still read them (not encrypted)":
-        '  secretos TOTP   mientras el gate corre, el núcleo solo le deja abrirlos a él; con el gate parado, o leyendo el disco en crudo, root aún puede leerlos (no van cifrados)',
+    "  code secrets   guarded in the kernel for the previous gate; this one waits for the guardian to hand them over (meanwhile no account code can be checked)":
+        '  secretos TOTP   guardados en el núcleo para el gate anterior; este espera a que el guardián se los pase (mientras, no se puede comprobar ningún código de cuenta)',
+    "  code secrets   only the gate opens them; the kernel keeps refusing them to everyone else, also with the gate stopped (pinned in bpffs)":
+        '  secretos TOTP   solo los abre el gate; el núcleo se los sigue negando a todos los demás, también con el gate parado (fijado en bpffs)',
+    "  code secrets   while the gate runs, the kernel lets only the gate open them; with the gate stopped, root can read them (bpffs not available to pin them)":
+        '  secretos TOTP   mientras el gate corre, el núcleo solo le deja abrirlos a él; con el gate parado, root puede leerlos (sin bpffs donde fijarlos)',
+    "  on disk        encrypted with a key sealed by the TPM":
+        '  en el disco     cifrados con una llave sellada por el TPM',
+    "  on disk        not encrypted (no TPM): whoever reads the raw disk as root can read them":
+        '  en el disco     sin cifrar (sin TPM): quien lea el disco en crudo como root puede leerlos',
+    "  gate memory    locked (never written to swap)":
+        '  memoria del gate bloqueada (nunca va al swap)',
+    "  gate memory    not locked: what it holds can reach the swap":
+        '  memoria del gate sin bloquear: lo que guarda puede acabar en el swap',
     "  code secrets   in the gate's file; self-protection is off: root can read them":
         '  secretos TOTP   en el fichero del gate; la autoprotección está apagada: root puede leerlos',
     "  code secrets   in the gate's file; without the bpf LSM, root can still read them":
@@ -8669,4 +8681,29 @@ ES = {
         "{tool} parece una herramienta de copias o un antivirus que recorre /var/lib. Excluye ese fichero: solo lo lee el gate de Arx, y las copias nunca llevan esos secretos (al restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Si {tool} no es tuyo, trátalo como un intento",
     "reading them is how someone with root would make valid codes for an Arx account and loosen Arx with it; only Arx's gate reads them":
         "leerlos es como alguien con root fabricaría códigos válidos de una cuenta de Arx y con ella aflojaría Arx; solo los lee el gate de Arx",
+    # verificación de 0c8abc4, punto 2: el conjunto fijado de los secretos
+    "Arx's gate is down and the secrets of the accounts' codes ({path}) are on disk: {state}":
+        "el gate de Arx está parado y los secretos de los códigos de las cuentas ({path}) están en el disco: {state}",
+    "the kernel still refuses them to everyone (pinned)":
+        "el núcleo se los sigue negando a todos (fijado)",
+    "NOTHING guards them now: root can read them":
+        "NADA los guarda ahora: root puede leerlos",
+    "stopping the gate is the first step to take those secrets (with them, valid codes for an Arx account). If nobody stopped it on purpose, start it and look at:  journalctl -u arx-gate":
+        "parar el gate es el primer paso para llevarse esos secretos (con ellos, códigos válidos de una cuenta de Arx). Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
+    "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate that was running, and the guardian could not hand them over ({why})":
+        "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda para el gate que corría, y el guardián no pudo pasárselos ({why})",
+    "while this lasts nobody can use an Arx account's code. It happens when the gate and the guardian were both killed (not stopped): restarting the server frees them. If you did not kill them, someone did":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando al gate y al guardián los mataron a los dos (no los pararon): reiniciar el servidor los libera. Si no los mataste tú, lo hizo alguien",
+    "remove or unmount what keeps those secrets guarded in the kernel":
+        "quitar o desmontar lo que guarda esos secretos en el núcleo",
+    "write into the kernel maps that guard those secrets":
+        "escribir en los mapas del núcleo que guardan esos secretos",
+    "taking that guard away (or registering itself in it) is how someone with root would get to read the accounts' code secrets; only Arx's gate and guardian touch it":
+        "quitar esa guarda (o registrarse en ella) es como alguien con root llegaría a leer los secretos de los códigos; solo la tocan el gate y el guardián de Arx",
+    "the file with the secrets of the accounts' codes ({path}) was removed behind the gate's back: the gate wrote it again from what it holds":
+        "el fichero de los secretos de los códigos de las cuentas ({path}) se borró a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
+    "the file with the secrets of the accounts' codes ({path}) was replaced behind the gate's back: the gate wrote it again from what it holds":
+        "el fichero de los secretos de los códigos de las cuentas ({path}) se sustituyó a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
+    "swapping it is how someone with root would slip in codes of their own; restoring it from a backup does the same (backups do not carry those secrets)":
+        "cambiarlo es como alguien con root colaría códigos suyos; restaurarlo de una copia hace lo mismo (las copias no llevan esos secretos)",
 }

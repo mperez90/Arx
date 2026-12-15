@@ -88,7 +88,7 @@ check "y el guardián los quita de secrets.json" waitfor 90 disk_gone "$ACCT"
 
 step "3. nadie más puede leerlo"
 check "root no puede abrirlo (el núcleo lo niega)" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
-check "arx protect lo dice" on "arx protect | grep -q 'only the gate reads them'"
+check "arx protect lo dice (fijado en bpffs)" on "arx protect | grep -q 'also with the gate stopped (pinned in bpffs)'"
 check "el intento es un aviso crítico" waitfor 60 on "grep -q \"read the secrets of the Arx accounts' codes\" /var/lib/arx/incidents.jsonl"
 
 check "el gate no lanza ningún proceso (10 s mirando su cgroup)" on "g=\$(systemctl show -p MainPID --value arx-gate); \
@@ -119,13 +119,19 @@ from arx import accounts
 c = accounts.authorize_creds('operate', 'lab check', ask=lambda p: '$SUB' if 'ccount' in p else '$C', ask_secret=lambda p: '$SUBKEY')
 sys.exit(0 if c is not None else 1)\""
 
-if [ "${ARX_LAB_RESTART:-0}" = 1 ]; then
-    step "6. reiniciar el gate: lo lee de su fichero"
-    on "systemctl restart arx-gate"
-    check "el gate vuelve" waitfor 60 on "systemctl is-active -q arx-gate"
-    R=$(acct config set lang en)
-    check "el código del superadmin sigue valiendo" bash -c "echo \"$R\" | grep -q 'lang'"
-fi
+step "6. verificación de 0c8abc4 (punto 2): el conjunto fijado sobrevive al gate"
+check "el conjunto está fijado en bpffs" on "ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"
+check "root no quita lo fijado" on "! rm -f /sys/fs/bpf/arx-sec-*/who 2>/dev/null && ls /sys/fs/bpf/arx-sec-*/who >/dev/null"
+check "ni desmonta /sys/fs/bpf" on "! umount /sys/fs/bpf 2>/dev/null"
+on "systemctl stop arx-gate"
+check "con el gate PARADO, root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+on "systemctl start arx-gate"
+check "el gate vuelve" waitfor 60 on "systemctl is-active -q arx-gate"
+check "el guardián le pasa los secretos (relevo)" waitfor 120 on "arx protect | grep -q 'pinned in bpffs'"
+R=$(acct config set lang en)
+check "el código del superadmin sigue valiendo tras el relevo" bash -c "echo \"$R\" | grep -q 'lang'"
+check "y root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+check "la memoria del gate, fuera del swap" on "arx protect | grep -q 'locked (never written to swap)'"
 
 echo
 echo "totp-gate-lab: $PASS ok, $FAIL fallos"

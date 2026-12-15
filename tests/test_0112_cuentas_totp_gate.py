@@ -125,39 +125,42 @@ class WithATpm(_Held):
         self.addCleanup(p.stop)
 
     def test_the_file_is_sealed_and_unsealed(self):
+        """Verificación de 0c8abc4: el TPM sella solo la llave de datos (32 bytes: cabe en un objeto sellado); el
+        cuerpo va cifrado con ella (ChaCha20-Poly1305) y la llave en claro solo vive en la memoria del gate."""
         self.held_and_scrubbed()
         raw = json.loads((config.state_dir() / selfprotect.TOTP_FILE).read_text())
-        self.assertTrue(raw["tpm"])
+        self.assertEqual(raw["v"], 2)
         self.assertNotIn("secrets", raw)
         self.assertNotIn(self.secrets["mperez"], json.dumps(raw))
-        self.assertTrue(base64.b64decode(raw["blob"]).startswith(b"SEALED"))
+        sealed = base64.b64decode(raw["key"]["tpm"])
+        self.assertTrue(sealed.startswith(b"SEALED"))
+        self.assertEqual(len(sealed), len(b"SEALED") + 32)
         self.assertEqual(selfprotect.load_totp()["mperez"], self.secrets["mperez"])
+
+    def test_a_box_changed_on_disk_does_not_open(self):
+        self.held_and_scrubbed()
+        path = config.state_dir() / selfprotect.TOTP_FILE
+        raw = json.loads(path.read_text())
+        box = bytearray(base64.b64decode(raw["box"]))
+        box[0] ^= 1
+        raw["box"] = base64.b64encode(bytes(box)).decode()
+        path.write_text(json.dumps(raw))
+        self.assertEqual(selfprotect.load_totp(), {})
 
 
 class TheKernelRefusesEveryoneButTheGate(unittest.TestCase):
     OFF = {"f_inode": 32, "i_ino": 64, "i_sb": 40, "s_dev": 16, "tgid": 0}
 
-    def test_the_program_assembles_with_its_mark(self):
-        code = bpflsm.secret_program(self.OFF, 3, 4, 5)
-        imms = {struct.unpack_from("<i", code, i + 4)[0] for i in range(0, len(code), 8)}
-        self.assertIn(bpflsm.SECRET_MARK, imms)
-        self.assertIn(bpflsm.ROLE_GATE, imms)
-        n = len(code) // 8
-        for i in range(n):
-            op = code[8 * i]
-            if op & 0x07 == 0x05 and op not in (0x85, 0x95):
-                rel = struct.unpack_from("<h", code, 8 * i + 2)[0]
-                self.assertTrue(0 <= i + 1 + rel < n)
-
     def test_the_map_follows_the_file(self):
-        g = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
-        g.secrets_fd, g.secrets = 9, {}
+        """Verificación de 0c8abc4: el fichero vive en el conjunto fijado; su mapa `files` sigue al inodo (dispositivo
+        e inodo en la CLAVE)."""
+        g = bpflsm.SecretGuard(None, {"files": 9}, {}, True)
         calls = []
-        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: calls.append(("+", struct.unpack("<Q", k)[0]))), \
-                mock.patch.object(bpflsm, "map_delete", lambda fd, k: calls.append(("-", struct.unpack("<Q", k)[0]))):
-            g.protect_secrets([(2049, 111)])
-            g.protect_secrets([(2049, 222)])
-        self.assertEqual(calls, [("+", 111), ("-", 111), ("+", 222)])
+        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: calls.append(("+", struct.unpack("<QII", k)[:2]))), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: calls.append(("-", struct.unpack("<QII", k)[:2]))):
+            g.set_files([(2049, 111)])
+            g.set_files([(2049, 222)])
+        self.assertEqual(calls, [("+", (111, 2049)), ("-", (111, 2049)), ("+", (222, 2049))])
 
     def test_the_kernel_device_number(self):
         st_dev = os.makedev(8, 1)
@@ -232,3 +235,237 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
 def struct_pack(fmt, *a):
     import struct
     return struct.pack(fmt, *a)
+
+
+class FakeSet:
+    """Un conjunto fijado de mentira (lo que haría el núcleo, sin el núcleo)."""
+    made: list = []
+
+    def __init__(self, path="/sys/fs/bpf/arx-sec-1", pinned=True):
+        self.path = path if pinned else None
+        self.files, self.who, self.ids = set(), set(), {"who": 11}
+        self.unpinned = self.closed = False
+        self.vacated = None
+
+    @property
+    def pinned(self):
+        return self.path is not None
+
+    def set_who(self, e):
+        self.who = set(e)
+
+    def set_files(self, f):
+        self.files = set(f)
+
+    def add_file(self, d, i):
+        self.files.add((d, i))
+
+    def attempts(self):
+        return []
+
+    def vacate(self, me):
+        self.vacated = me
+        self.who.discard(me)
+        return not self.who
+
+    def unpin(self):
+        self.unpinned = True
+
+    def close(self):
+        self.closed = True
+
+
+class V0c8_PinnedSecretsInTheGate(_Held):
+    """Verificación de 0c8abc4, punto 2: el gate con el conjunto fijado (núcleo simulado)."""
+
+    def setUp(self):
+        super().setUp()
+        self.sets = []                       # lo que hay en /sys/fs/bpf
+        self.occupied = set()
+        self.created, self.adopted, self.discarded = [], [], []
+        for p in (mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(self.sets)),
+                  mock.patch.object(bpflsm, "discard_set", self.discard),
+                  mock.patch.object(bpflsm.SecretGuard, "create", self.create),
+                  mock.patch.object(bpflsm.SecretGuard, "adopt", self.adopt),
+                  mock.patch.object(selfprotect, "_set_occupied", lambda p: p in self.occupied),
+                  mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def held_and_scrubbed(self):
+        self.start()
+        self.k._sync_secrets()
+        self.k._sync_totp()
+        with self.as_guardian():
+            selfprotect.gate_restart_findings(self.ask({"op": "status"}))
+
+    def create(self, me, root=None, btf_path=None, pin=True):
+        g = FakeSet(f"/sys/fs/bpf/arx-sec-{len(self.created) + 2}")
+        g.who = {(me[0], bpflsm.ROLE_GATE, me[1])}
+        self.created.append(g)
+        return g
+
+    def adopt(self, path, ids):
+        if path not in self.sets:
+            raise OSError(1, "EPERM")
+        g = FakeSet(path)
+        self.adopted.append((path, ids))
+        return g
+
+    def discard(self, path):
+        if path in self.occupied:
+            raise OSError(1, "EPERM")
+        self.discarded.append(path)
+        self.sets.remove(path)
+
+    def test_nothing_is_written_without_the_kernel_guard_when_it_should_be_there(self):
+        self.start()
+        path = config.state_dir() / selfprotect.TOTP_FILE
+        self.k._sync_totp()
+        self.assertFalse(path.exists())              # sin conjunto, no se escribe (debía guardarlo el núcleo)
+        self.k._sync_secrets()
+        self.assertEqual(len(self.created), 1)
+        self.k._sync_totp()
+        self.assertTrue(path.exists())
+        self.assertIn(selfprotect._totp_ident(), self.created[0].files)
+
+    def test_a_restart_with_the_file_already_there_does_not_rewrite_it(self):
+        self.held_and_scrubbed()
+        path = config.state_dir() / selfprotect.TOTP_FILE
+        before = os.stat(path).st_ino
+        self.start()
+        self.k._sync_secrets()
+        self.k._sync_totp()
+        self.assertEqual(os.stat(path).st_ino, before)
+        self.assertEqual(self.created[-1].files, {selfprotect._totp_ident()})   # su inodo, antes de nada
+
+    def test_a_file_it_cannot_open_is_waited_for_never_overwritten(self):
+        self.held_and_scrubbed()
+        path = config.state_dir() / selfprotect.TOTP_FILE
+        before = path.read_bytes()
+        self.sets, self.occupied = ["/sys/fs/bpf/arx-sec-1"], {"/sys/fs/bpf/arx-sec-1"}
+        real = selfprotect.load_totp
+
+        def guarded(p=None, strict=False):
+            if strict and not self.adopted:
+                raise selfprotect.TotpUnreadable("EPERM")
+            return real(p, strict)
+        with mock.patch.object(selfprotect, "load_totp", guarded):
+            self.start()
+            self.assertTrue(self.k.totp_wait)
+            self.k._sync_secrets()
+            self.k._sync_totp()
+            self.assertEqual(self.k.sec_state, "waiting")
+            self.assertEqual(path.read_bytes(), before)
+            st = self.ask({"op": "status"})
+            self.assertTrue(st["totp_wait"])
+            self.ask({"op": "secrets_handover", "path": "/sys/fs/bpf/arx-sec-1", "ids": {"who": 11}})   # no es el servicio
+            self.assertEqual(self.adopted, [])
+            self.assertTrue(self.k.totp_wait)
+            with self.as_guardian():
+                r = self.ask({"op": "secrets_handover", "path": "/sys/fs/bpf/arx-sec-1", "ids": {"who": 11}})
+            self.assertTrue(r["ok"])
+            self.assertFalse(self.k.totp_wait)
+            self.assertEqual(self.adopted, [("/sys/fs/bpf/arx-sec-1", {"who": 11})])
+            self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_vacant_sets_go_after_the_new_one_guards_the_file(self):
+        self.held_and_scrubbed()
+        self.sets = ["/sys/fs/bpf/arx-sec-1"]
+        self.start()
+        self.k._sync_secrets()
+        self.assertEqual(self.discarded, ["/sys/fs/bpf/arx-sec-1"])
+        self.assertEqual(self.created[0].files, {selfprotect._totp_ident()})
+
+    def test_how_the_gate_leaves(self):
+        self.start()
+        self.k._sync_secrets()
+        g = self.created[0]
+        self.k.leave_secrets("window")
+        self.assertIsNotNone(g.vacated)
+        self.assertFalse(g.unpinned)
+        self.k._sync_secrets()
+        g2 = self.created[1]
+        self.k.leave_secrets("off")
+        self.assertTrue(g2.unpinned)
+        self.k._sync_secrets()
+        g3 = self.created[2]
+        with mock.patch.object(selfprotect, "package_transaction", lambda: False):
+            self.k.leave_secrets()              # una parada sin razón: sigue fijado y ocupado
+        self.assertFalse(g3.unpinned)
+        self.assertIsNone(g3.vacated)
+        self.assertTrue(g3.closed)
+
+    def test_a_replaced_file_is_written_again_and_said(self):
+        self.start()
+        self.k._sync_secrets()
+        self.k._sync_totp()
+        path = config.state_dir() / selfprotect.TOTP_FILE
+        tmp = path.with_name("x")
+        tmp.write_text('{"v": 1, "secrets": {"mperez": "AAAA"}}')
+        os.replace(tmp, path)
+        self.k._sync_totp()
+        self.assertIn("self_totp_replaced", self.events())
+        self.assertNotEqual(selfprotect.load_totp().get("mperez"), "AAAA")
+        f = [x for x in selfprotect.findings(self.k.events) if x["fp_key"].startswith("self_tamper|totp_replaced")]
+        self.assertEqual(f[0]["sev"], "crit")
+
+
+class V0c8_TheGuardianHandsOver(_Held):
+    def test_while_the_gate_waits_its_accounts_are_not_compared(self):
+        st = {"started": 123.0, "accounts": "otra", "totp_wait": True}
+        with mock.patch.object(selfprotect, "secrets_handover", lambda s: []) as _h:
+            self.assertEqual(selfprotect.gate_restart_findings(st), [])
+        self.assertFalse(selfprotect._gate_seen.get("tainted"))
+
+    def test_an_unverified_gate_gets_nothing_and_after_a_minute_it_is_critical(self):
+        st = {"started": 77.0, "totp_wait": True}
+        with mock.patch.object(selfprotect, "_main_pid", lambda u: None), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: 1000.0):
+            self.assertEqual(selfprotect.secrets_handover(st), [])
+        with mock.patch.object(selfprotect, "_main_pid", lambda u: None), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: 1000.0 + selfprotect.HANDOVER_GRACE_S + 1):
+            f = selfprotect.secrets_handover(st)
+            self.assertEqual(f[0]["sev"], "crit")
+            self.assertEqual(selfprotect.secrets_handover(st), [])      # una vez
+
+    def test_the_verified_gate_is_registered_and_told(self):
+        calls, told = [], []
+        with mock.patch.object(selfprotect, "_main_pid", lambda u: 600), \
+                mock.patch.object(selfprotect, "_stat", lambda p: (1, 4000)), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda u: ([], [])), \
+                mock.patch.object(bpflsm, "secret_sets", lambda root=None: ["/sys/fs/bpf/arx-sec-9"]), \
+                mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 50 if p.endswith("/who") and not f else 51), \
+                mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
+                mock.patch.object(bpflsm, "map_update", lambda fd, k, v: calls.append((fd, k))), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}):
+            self.assertEqual(selfprotect.secrets_handover({"started": 5.0, "totp_wait": True}), [])
+        self.assertEqual(calls, [(50, bpflsm.who_key(600, bpflsm.ROLE_GATE, 4000))])
+        self.assertEqual(told[0]["op"], "secrets_handover")
+        self.assertEqual(told[0]["path"], "/sys/fs/bpf/arx-sec-9")
+
+    def test_a_gate_with_foreign_lines_in_its_unit_gets_nothing(self):
+        with mock.patch.object(selfprotect, "_main_pid", lambda u: 600), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda u: (["/etc/systemd/system/arx-gate.service.d/x.conf"], [])), \
+                mock.patch.object(bpflsm, "secret_sets", side_effect=AssertionError("no debía mirar")):
+            self.assertEqual(selfprotect.secrets_handover({"started": 6.0, "totp_wait": True}), [])
+
+    def test_the_guardian_leaves_and_vacates_when_nobody_is_left(self):
+        deleted = []
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: ["/sys/fs/bpf/arx-sec-9"]), \
+                mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 60 if p.endswith("/who") else 61), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: deleted.append(fd) or True), \
+                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n=0: {}), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            selfprotect.guardian_leave_secrets()
+        self.assertEqual(deleted, [60, 61])
+
+    def test_the_gate_down_with_the_file_there_is_critical(self):
+        self.held_and_scrubbed()
+        selfprotect._gate_seen["down"] = False
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: []):
+            f = selfprotect.gate_restart_findings(None)
+        self.assertEqual(f[0]["sev"], "crit")
+        self.assertIn("NADA", f[0]["detail"])
