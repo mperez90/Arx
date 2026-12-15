@@ -223,7 +223,13 @@ class UntouchableAfterTheFact(Isolated):
         """Verificación O-N5: getaddrinfo no tiene plazo; la primera resolución va en un hilo y se espera solo su
         presupuesto. Un DNS colgado no retiene la decisión (ni el arranque) más que eso."""
         gate = threading.Event()
-        self.addCleanup(gate.set)
+
+        def release():   # el hilo colgado termina antes de la prueba siguiente (si no, la siguiente lo encontraba vivo)
+            gate.set()
+            th = selfnet._worker.get("thread")
+            if th is not None:
+                th.join(5)
+        self.addCleanup(release)
         self.patch(selfnet, "_may_resolve", lambda: True)
         self.patch(selfnet, "FIRST_BUDGET_S", 0.3)
         self.patch(selfnet, "hosts", lambda cfg=None: {"api.telegram.org": "Telegram"})

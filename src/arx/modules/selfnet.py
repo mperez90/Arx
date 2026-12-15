@@ -381,10 +381,10 @@ def destinations(kick: bool = True, now: float | None = None) -> dict[str, str]:
             _worker["first"] = True
             # en un hilo con plazo: getaddrinfo no tiene timeout, y un DNS caído no puede retener la primera decisión
             # ni el arranque del servicio (verificación O-N5)
-            if refresh(budget=FIRST_BUDGET_S):
-                th = _worker.get("thread")
-                if th is not None:
-                    th.join(FIRST_BUDGET_S)
+            refresh(budget=FIRST_BUDGET_S)
+            th = _worker.get("thread")   # el que se acaba de lanzar o el que ya estaba resolviendo
+            if th is not None and th.is_alive():
+                th.join(FIRST_BUDGET_S)
             try:
                 sig = os.stat(_state_path()).st_mtime_ns
             except OSError:
