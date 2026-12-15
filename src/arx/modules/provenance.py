@@ -9,9 +9,7 @@ Se decide por pruebas, no por la ruta. Un proceso queda *verificado* solo si se 
 Lo verificado solo avisa. Lo demás se contiene: lo que da señales de daño se suspende, y lo que no,
 se confina sin red saliente para que siga funcionando (decisión E, en response).
 
-Límite honesto: la prueba es la base de datos de dpkg. Un intruso que ya es root puede falsificarla,
-y también puede parar a Arx. Un paquete malicioso dentro de un repositorio firmado pasa esta prueba:
-eso es trabajo del perfil de comportamiento, no de la procedencia.
+Lo que hace un paquete firmado lo juzga el perfil de comportamiento, no la procedencia.
 """
 from __future__ import annotations
 

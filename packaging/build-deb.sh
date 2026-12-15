@@ -118,7 +118,19 @@ MARK=/run/arx/package-upgrade-active
 if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
   # El proceso de permisos (arx-gate, 0.1.0) tampoco corre sobre un archive que cambia: el postinst lo vuelve a
   # arrancar con el código nuevo (service refresh-maintenance); un unpack fallido, el postrm abort-upgrade.
-  systemctl stop arx-gate.service 2>/dev/null || true
+  # 0.1.2 (gatefix): un arx-gate anterior a 0.1.2 podía quedarse colgado al pararlo (un hilo en D en
+  # fsnotify_destroy_group, y detrás sudo y systemctl) si alguien esperaba su respuesta a una apertura. Desde esas
+  # versiones lo para packaging/gate-rescue.py (aquí en base64: el paquete nuevo aún no está en el disco), que contesta
+  # por él o, si no puede, mata solo a quien lo retiene y lo anota.
+  TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
+  if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.1.2 2>/dev/null && command -v python3 >/dev/null 2>&1 \
+     && $TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
+@ARX_GATE_RESCUE@
+ARXRESCUE
+  then :
+  else
+    systemctl stop arx-gate.service 2>/dev/null || true
+  fi
   state=$(systemctl show -p ActiveState --value arx.service 2>/dev/null) || state=""
   case "$state" in
     inactive|failed)
@@ -157,6 +169,18 @@ fi
 exit 0
 EOF
 sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/preinst" && rm -f "$PKG/DEBIAN/preinst.bak"
+# gatefix: el auxiliar que para un arx-gate anterior a 0.1.2, en base64 (líneas de 76: ni $ ni comillas ni %)
+python3 - "$PKG/DEBIAN/preinst" "$ROOT/packaging/gate-rescue.py" <<'PY'
+import base64, sys
+path, src = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f:
+    b64 = base64.encodebytes(f.read()).decode()
+with open(path) as f:
+    text = f.read()
+assert text.count("@ARX_GATE_RESCUE@\n") == 1
+with open(path, "w") as f:
+    f.write(text.replace("@ARX_GATE_RESCUE@\n", b64))
+PY
 chmod 0755 "$PKG/DEBIAN/preinst"
 
 cat > "$PKG/DEBIAN/postinst" <<'EOF'

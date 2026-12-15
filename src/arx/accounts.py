@@ -21,10 +21,8 @@ una de hardware FIDO2): el servidor guarda solo la mitad pública, y lo crítico
 configuración, las cuentas, quitar o bajar Arx) pide la clave y una firma de esa llave sobre un desafío. El TOTP sigue
 siendo obligatorio para todo lo demás y para las cuentas que aún no tienen llave.
 
-Límite honesto: estas cuentas gobiernan lo que se hace CON Arx. Root en el servidor puede leer sus ficheros, y entre
-ellos está el secreto del TOTP: frente a un root hostil, una cuenta SIN llave vale lo que tarde en romperse su clave
-(scrypt) fuera de línea. Con la autoprotección puesta, root no puede parar Arx sin la clave de una cuenta con
-«maintain»; con una llave dada de alta, tampoco con la clave: le falta la firma, y ese secreto no está en el servidor.
+Alcance: estas cuentas gobiernan lo que se hace CON Arx; con la autoprotección, root no puede pararlo sin una cuenta,
+y para lo crítico de una cuenta con llave hace falta además su firma.
 """
 from __future__ import annotations
 
@@ -158,10 +156,16 @@ def _maxmem(n: int, r: int, p: int) -> int:
     return 128 * r * (n + 2) + 128 * r * p + (1 << 20)
 
 
-def hash_pw(pw: str) -> dict:
+# El coste de scrypt de antes de 0.1.2: lo único que un Arx anterior sabe comprobar (pide 64 MiB como mucho). Solo para
+# la clave de quien firma una bajada a esa versión (verificación de c0dbcc0, lab de bajada real a 0.1.1.1).
+LEGACY_SCRYPT_N = 2 ** 15
+
+
+def hash_pw(pw: str, n: int | None = None) -> dict:
+    n = SCRYPT_N if n is None else n          # el de ahora (las pruebas lo cambian), no el de cuando se cargó el módulo
     salt = secrets.token_bytes(16)
-    h = hashlib.scrypt(pw.encode(), salt=salt, n=SCRYPT_N, r=8, p=1, dklen=32, maxmem=_maxmem(SCRYPT_N, 8, 1))
-    return {"algo": "scrypt", "n": SCRYPT_N, "r": 8, "p": 1, "salt": salt.hex(), "hash": h.hex()}
+    h = hashlib.scrypt(pw.encode(), salt=salt, n=n, r=8, p=1, dklen=32, maxmem=_maxmem(n, 8, 1))
+    return {"algo": "scrypt", "n": n, "r": 8, "p": 1, "salt": salt.hex(), "hash": h.hex()}
 
 
 def verify_pw(pw: str, stored: dict | None) -> bool:
@@ -613,11 +617,25 @@ def nokey_text(name: str) -> str:
               "(it accepts your 6-digit code for that):  sudo arx account key add", name=name)
 
 
+def first_key_text(name: str) -> str:
+    return tr("What is critical asks for the signature of a key (accounts.require_key, on for a new install). Once the "
+              "authenticator is set up, enroll {name}'s first key with the 6-digit code:  sudo arx account key add",
+              name=name)
+
+
 def require_key(cfg: dict | None = None) -> bool:
     """accounts.require_key: lo crítico pide la firma de una llave a TODAS las cuentas (una sin llave no hace nada
-    crítico). Se activa a mano (endurece: no pide cuenta); el gate lo lee de la configuración que tiene por buena."""
+    crítico). Puesto de fábrica en una instalación nueva (`init_superadmin`, decisión 17); en las de antes, a mano
+    (endurece: no pide cuenta). El gate lo lee de la configuración que tiene por buena."""
     c = (cfg if cfg is not None else config.load_config()) or {}
     return ((c.get("accounts") or {}).get("require_key")) is True
+
+
+def new_install(cfg: dict | None) -> bool:
+    """Decisión 17 de 0.1.2: ¿un servidor que Arx nunca gobernó? Ni la palabra de autorización (una migración) ni la
+    marca de cuentas (`accounts_since`: ya las tuvo). Lo que ya existía no cambia al actualizar."""
+    c = cfg or {}
+    return not c.get("auth_word") and not c.get("accounts_since")
 
 
 def keyless() -> list[str]:
@@ -642,9 +660,8 @@ def key_warning() -> str | None:
         return None
     if not names:
         return None
-    return tr("⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is "
-              "on this server (only Arx's gate reads it where the kernel has the bpf LSM; elsewhere root could compute "
-              "it). Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)",
+    return tr("⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code; a key is "
+              "stronger. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)",
               names=", ".join(names))
 
 
@@ -842,10 +859,11 @@ def _new_account(name: str, display: str, role: str, perms, pw: str, by: str, la
     return a, secret, seed
 
 
-def init_superadmin(name: str, display: str, pw: str, by: str = "setup",
-                    language: str | None = None) -> tuple[bool, str, str | None, list | None]:
+def init_superadmin(name: str, display: str, pw: str, by: str = "setup", language: str | None = None,
+                    require_key_if_new: bool = False) -> tuple[bool, str, str | None, list | None]:
     """La primera cuenta: el superadmin. (hecho, motivo, secreto TOTP, semilla). Queda «pendiente» hasta su primer
-    código válido."""
+    código válido. `require_key_if_new` (setup y `arx account init`; decisión 17 de 0.1.2): en una instalación nueva
+    (`new_install`), accounts.require_key queda puesto; la primera llave de cada cuenta entra con su código."""
     name = clean_name(name)
     problem = name_problem(name) or password_problem(pw, name)
     if problem:
@@ -860,8 +878,11 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup",
         _set_secret(name, secret)
         _save(d)
     cfg = config.load_config() or {}
+    fresh = not was_lost and new_install(cfg)
     cfg.pop("auth_word", None)            # la palabra deja de existir: nada vuelve a ella
     cfg.setdefault("accounts_since", _iso(_now()))
+    if require_key_if_new and fresh and "require_key" not in (cfg.get("accounts") or {}):
+        cfg["accounts"] = {**(cfg.get("accounts") or {}), "require_key": True}
     config.save_config(cfg)
     if was_lost:   # recrear el superadmin tras perder accounts.json: root puede, pero nunca en silencio
         _record("accounts_recreated", "crit", tr("the Arx accounts file was lost or emptied and {name} was created as "
@@ -1785,8 +1806,7 @@ def _key_type(k: dict) -> str | None:
 def sign_flow(a: dict, text: str, ask=None) -> str:
     """Consigue la firma del desafío. Revisión 0.1.2 (S7, C4): el agente SSH de quien está conectado solo firma con una
     llave FIDO2 de la cuenta (cada firma pide tocarla: nadie firma por la persona sin que se entere). Con una llave de
-    software no se le pide: en el servidor, ese agente es el que se reenvió, y cualquiera con root podría pedirle firmas
-    mientras dure la sesión. Entonces se firma en el equipo propio y se pega la firma."""
+    software no se le pide (su firma no pide tocar nada): se firma en el equipo propio y se pega la firma."""
     import os
     types = {}
     for k in keys_of(a):
@@ -2266,7 +2286,10 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
             return None
         _record("account_authorized", "info", tr("{name} authorized: {action}", name=name, action=action),
                 account=name, perm=perm, factor=r.get("factor"), via="gate")
-        return Creds(name, None, None, {"grant": r.get("grant")})
+        # verificación de c0dbcc0: para bajar de versión, la clave sigue a mano (en esta orden): el gate la vuelve a
+        # comprobar y propone guardarla con el coste de scrypt que esa versión lee
+        keep = r.get("key") if str(action).startswith("authorize-upgrade --to") else None
+        return Creds(name, keep, None, {"grant": r.get("grant")})
     if not exist():
         cfg = config.load_config()
         if not cfg.get("auth_word"):

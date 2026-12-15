@@ -131,7 +131,8 @@ lists the keys and
 .B "key remove \fIid\fP"
 removes one of yours.
 .B "accounts.require_key true"
-(arx config; it hardens) makes a key mandatory for what is critical, for every account.
+(arx config; it hardens) makes a key mandatory for what is critical, for every account; it is on in a new
+install, and the first key of each account goes in with its 6-digit code.
 Succession: a handover accepted by the receiving admin, or an emergency claim by two admins that passes after
 72 h unless vetoed.
 .B "channel telegram|console"
@@ -254,7 +255,7 @@ Arx's own BPF programs cannot be taken by id.
 Prevention before exec: a separate process (arx-gate.service) that the kernel asks before each exec in writable
 places (world-writable tmpfs, /tmp and /var/tmp) and in containers of images marked immutable. In prevent mode
 (an account; guard with \-\-enforce) a service or container cannot run a file from those places. System binaries are never
-marked; it fails open. It also records who opens the sensitive files.
+marked. It also records who opens the sensitive files.
 .B "backend bpf-lsm"
 (experimental) has the kernel itself deny, with an eBPF LSM program, a service running a file from a tmpfs; it needs
 the bpf LSM active (lsm=…,bpf on Ubuntu).

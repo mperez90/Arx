@@ -1,16 +1,14 @@
 # Arx v0.1.0rc4
 
 Fourth and last planned release candidate of Arx 0.1.0. It is what came out of measuring Arx against Atomic Red
-Team's Linux tests and against a real intrusion on our internet-facing decoy, plus the documentation of 0.1.0. This is
+Team's Linux tests and against a real intrusion, plus the documentation of 0.1.0. This is
 a prerelease: `install.sh` keeps installing v0.0.9.2.
 
 ## A real intrusion, and what changed because of it
 
-On December 8 a bot logged into our decoy server through a weak password (on purpose), dropped its program in
-`/var/tmp/.update-logs`, and left persistence in cron: two scripts that restart it if it is not running, and
-`curl … | bash` every 30 minutes. Arx 0.0.9.2 saw all of it and suspended the program within 38 seconds. Sixty minutes
-later the suspension expired by design, Arx escalated to "your call", and, with nobody there to decide, the bot ran
-for 19 hours (the decoy's firewall kept it from reaching anything).
+A bot logged in through a weak password, dropped its program in `/var/tmp/.update-logs`, and left persistence in cron:
+two scripts that restart it if it is not running, and `curl … | bash` every 30 minutes. Arx 0.0.9.2 saw all of it and
+suspended the program; when the suspension expired, it escalated to "your call" and waited for a person. Now:
 
 - **A program suspended with clear signs of harm stays suspended until you decide.** That covers programs running from
   memory or after deleting their file, miners, `ptrace`, reverse shells, and droppers in a temporary or hidden place
@@ -20,7 +18,6 @@ for 19 hours (the decoy's firewall kept it from reaching anything).
   it as alive and does not start another.
 - **What already escaped comes back under control:** a threat with those same signs that is still there after its
   block expired (or that escaped with an earlier version) is suspended again and held, instead of only being escalated.
-  Upgrading the decoy, still running the bot from December 8, is the field test of this.
 - **A download piped into an interpreter from cron or at** (`curl … | bash`, `base64 -d | sh`) is high and frozen at
   once.
 
@@ -63,6 +60,6 @@ execution lab and the AI operator flood test (a critical incident judged in 1.7 
 
 ## Upgrading
 
-- From rc3 or earlier: in-place upgrade. From 0.0.9.2: the field upgrade of this candidate is being tested on our
-  decoy and on Ubuntu, Debian and Rocky servers before 0.1.0.
+- From rc3 or earlier: in-place upgrade. From 0.0.9.2: the field upgrade of this candidate is being tested on
+  Ubuntu, Debian and Rocky servers before 0.1.0.
 - Nothing new needs configuring; suspensions already registered keep their old expiry.

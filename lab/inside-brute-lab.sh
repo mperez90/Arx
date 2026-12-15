@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lab de la fuerza bruta DESDE DENTRO (señuelo HTV-FS01, 8-dic): un bot que ya corre en una cuenta normal prueba
+# Lab de la fuerza bruta DESDE DENTRO (una intrusión real): un bot que ya corre en una cuenta normal prueba
 # contraseñas contra el SSH del propio servidor (su IP privada) y entra en una cuenta de sistema con shell (backup).
 # Lo que mide, con Arx ya instalado como servicio:
 #   · la ráfaga se atribuye al PROCESO (attack_tool brute, crítico), no se «protege» la IP propia sin hacer nada;
@@ -39,7 +39,7 @@ echo "* * * * * $SVC true" > /etc/cron.d/arx-lab-inside
     sshd -T 2>/dev/null | grep -qi '^persourcepenalties' && echo "PerSourcePenalties no"
     printf 'Match Address 127.0.0.1,%s\n    PasswordAuthentication yes\n    KbdInteractiveAuthentication yes\n' "$IP"
 } > "$DROPIN"
-# la sesión del bot: una entrada SSH de verdad (su loginuid es el suyo, como el cron de test en el señuelo)
+# la sesión del bot: una entrada SSH de verdad (su loginuid es el suyo, como el cron de la cuenta asaltada)
 mkdir -p /home/$BOT/.ssh /root/.ssh && rm -f /root/.ssh/arx-lab-bot*
 ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/arx-lab-bot && cp /root/.ssh/arx-lab-bot.pub /home/$BOT/.ssh/authorized_keys
 chown -R $BOT: /home/$BOT/.ssh && chmod 700 /home/$BOT/.ssh && chmod 600 /home/$BOT/.ssh/authorized_keys

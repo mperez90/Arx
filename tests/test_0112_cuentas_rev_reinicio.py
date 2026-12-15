@@ -267,8 +267,8 @@ class VF_N2_OnlyAnAccountFromBeforeVouches(_RootsGate):
         self.assertEqual(self.ask({"op": "trust", **creds.gate}), {"ok": False, "why": "account"})
 
     def test_restarting_the_guardian_does_not_clear_it(self):
-        """Root puede reiniciar al guardián (p. ej. con MemoryMax= el núcleo lo mata por memoria). Lo que el guardián
-        dejó dicho vive en la memoria del gate; el fichero de estado lo escribe root y no basta para fiarse."""
+        """Un reinicio del guardián no lo borra: lo que el guardián dejó dicho vive en la memoria del gate, y el fichero
+        de estado no basta para fiarse."""
         self.roots_gate()
         with self.as_guardian():
             self.sweep()
@@ -520,3 +520,42 @@ class S4_RemovingArxWithTheGateStopped(_Restart):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V0c8_TheSealIsFoundInTheWholeLog(unittest.TestCase):
+    """Verificación de 0c8abc4, punto 4: el sello de gate-seen.json se buscaba en los últimos 2 MiB del registro."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.path = os.path.join(self.d, "incidents.jsonl")
+        p = mock.patch("arx.modules.response._incidents_path", lambda: self.path)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_behind_many_megabytes_of_other_records(self):
+        import json
+        with open(self.path, "w") as f:
+            f.write(json.dumps({"kind": "self_gate_seen", "seal": "viejo", "tainted": False}) + "\n")
+            f.write(json.dumps({"kind": "self_gate_seen", "seal": "este", "tainted": True}) + "\n")
+            filler = json.dumps({"kind": "other", "detail": "x" * 900}) + "\n"
+            for _ in range(5000):                       # ~4,5 MiB después del sello
+                f.write(filler)
+        with mock.patch.object(selfprotect, "SEEN_SCAN_CHUNK", 65536):
+            rec = selfprotect._last_seen_record()
+        self.assertEqual(rec["seal"], "este")
+
+    def test_a_line_across_two_chunks(self):
+        import json
+        line = json.dumps({"kind": "self_gate_seen", "seal": "partido", "pad": "y" * 3000})
+        with open(self.path, "w") as f:
+            f.write("z" * 1000 + "\n" + line + "\n" + "w" * 500 + "\n")
+        with mock.patch.object(selfprotect, "SEEN_SCAN_CHUNK", 1024):
+            self.assertEqual(selfprotect._last_seen_record()["seal"], "partido")
+
+    def test_none_without_a_seal(self):
+        with open(self.path, "w") as f:
+            f.write('{"kind": "other"}\n')
+        self.assertIsNone(selfprotect._last_seen_record())

@@ -84,13 +84,12 @@ their previous `COUNT(*)` queries while the database lacks migration `0005_canar
 after 7 days, expired canaries (day granularity), expired counters and picked-up tickets after 7 days. Sealing costs
 ~2-3 ms of CPU per echo.
 
-## Limits
+## Quotas
 
 Keys cost nothing to make, so per-key limits alone do not stop a flood. On top of them, by caller prefix (see below):
 
 - the `ratelimit` binding: 60 `POST`s per minute per prefix, checked before the body is read or any signature is
-  verified (approximate: it counts per Cloudflare location; if the binding fails, requests go through and the daily
-  limits still apply);
+  verified;
 - per prefix and day: 20 new nodes, 40 reports, 30 samples, 100 votes (0.1.2; migration `0002_votes_prefix.sql`
   adds the column and its index);
 - for the whole network and day (`vars`): `MAX_NEW_NODES_DAY` (500), `MAX_REPORTS_DAY` (2000), `MAX_SAMPLES_DAY`

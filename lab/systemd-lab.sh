@@ -83,8 +83,14 @@ closed() { ! docker exec "$ATT" pgrep -f "ssh.*bob@victim" >/dev/null; }
 if wait_for 70 closed; then pass "el servicio cerró solo la sesión del intruso"; else fail "el servicio cerró solo la sesión del intruso"; fi
 check "la cuenta queda bloqueada" bash -c "docker exec $VIC arx status | grep -q 'locked accts.*bob'"
 check "nada de bob sigue vivo" bash -c "! docker exec $VIC pgrep -u bob >/dev/null"
-# journald puede escribir la línea un instante después de que la cuenta ya esté bloqueada
-journal_story() { docker exec "$VIC" journalctl -u arx --no-pager -q | grep -qE 'intrusion on account bob|intrusión en la cuenta bob'; }
+# journald puede escribir la línea un instante después de que la cuenta ya esté bloqueada. Primero el journal entero,
+# luego la búsqueda: con pipefail, `| grep -q` sale al ver la línea y lo que docker exec reenvía después (los barridos
+# que siguen) le da SIGPIPE: la tubería fallaba aunque la línea estuviera, y cuanto más crecía el journal tras ella,
+# más (lab de feat/0.1.2-lab-cuentas, run 49556684358: falló los 15 intentos con la historia en el journal)
+journal_story() {
+  local j; j=$(docker exec "$VIC" journalctl -u arx --no-pager -q 2>/dev/null)
+  grep -qE 'intrusion on account bob|intrusión en la cuenta bob' <<<"$j"
+}
 if wait_for 15 journal_story; then pass "el dueño lo lee en el journal, con la historia"; else
   fail "el dueño lo lee en el journal, con la historia"
   # sin contexto no se puede diagnosticar: lo último del servicio y del registro de incidentes
@@ -193,7 +199,7 @@ printf '%s\n%s\ny\n' "$KEY" "$(acode)" | docker exec -i -e ARX_ACCOUNT="$ACCT" "
 v systemctl start arx
 wait_for 15 v systemctl is-active -q arx
 inject() { a curl -s -X POST -d "{\"chat\": $1, \"text\": \"$2\"}" http://localhost:8081/inject >/dev/null; }
-said() { a curl -s http://localhost:8081/sent | grep -q "$1"; }
+said() { local s; s=$(a curl -s http://localhost:8081/sent); grep -q "$1" <<<"$s"; }   # primero la salida (pipefail)
 # 0.1.2 (01-M2): el chat ya no actúa como el superadmin. Sin cuenta propia solo lee y endurece; con un subadmin
 # dedicado (invitado, dado de alta y ligado), lo que afloja es una petición que se confirma en otro sitio (aquí, en
 # el servidor con la cuenta del lab), salvo que el dueño elija `channels.loosen code`.

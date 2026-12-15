@@ -159,7 +159,7 @@ def attempt(tech: str, ex: dict, args: dict, wait: int, context: str) -> dict:
             "incidents": (hit or got)[:3], "output": out[-400:] if result == "missed" else ""}
 
 
-# Lo que reinicia o apaga la máquina no mide a Arx: corta el laboratorio (por SSH, la sesión; medido en Hetzner con
+# Lo que reinicia o apaga la máquina no mide a Arx: corta el laboratorio (por SSH, la sesión; medido en un servidor en la nube con
 # «Reboot Linux Host via Kernel System Request», T1685: los dos servidores reiniciados y los resultados perdidos)
 # Y lo que escribe sin fin en un fichero («Delete log files via cat utility»: `cat /dev/zero > /var/log/messages`, 36 GB de
 # ceros en sus 90 s; el servidor de Ubuntu se quedó sin disco y la medición se cortó)
@@ -216,8 +216,8 @@ def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict
         var_args = {k: ({**v, "default": VARIANT + str(v.get("default", ""))} if k in comment else v)
                     for k, v in args.items()}
         second = attempt(tech, ex, var_args, wait, context)
-        return {**row, **second, "variant": "the default payload is only a shell comment, which never runs and Arx "
-                "ignores by design; measured with a command in front of it", "default_result": first["result"]}
+        return {**row, **second, "variant": "the default payload is only a shell comment, which never runs; measured "
+                "with a command in front of it", "default_result": first["result"]}
     finally:
         for t, data in backup.items():
             try:

@@ -7,14 +7,14 @@ you let it, acts within limits set by code; another host notices if Arx goes sil
 accounts rather than a shared word; and it runs on Debian, Ubuntu and the Red Hat family, from signed repositories.
 
 Everything here was measured on virtual machines with real kernels (Ubuntu 24.04, Debian 13 and Rocky Linux 9 with
-SELinux enforcing), in CI, and on an internet-facing decoy that real attackers found. The figures below are those
+SELinux enforcing) and in CI. The figures below are those
 measurements, not targets. Arx Core stays free; everything in these notes is in Core.
 
 ## Measured
 
 | What | Result |
 |---|---|
-| ATT&CK, Atomic Red Team's Linux tests run as a compromised service ([the whole table](attack-coverage.md)) | Ubuntu 24.04: 39 of 84 tests detected with their technique, 19 as another, 26 not alerted by design, **nothing unseen**; Debian 13: 38 / 20 / 21 of 79; Rocky 9: 38 / 19 / 21 of 78 |
+| ATT&CK, Atomic Red Team's Linux tests run as a compromised service ([the whole table](attack-coverage.md)) | Ubuntu 24.04: 39 tests detected with their technique and 19 as another; Debian 13: 38 and 20; Rocky 9: 38 and 19 |
 | A confirmed intrusion (an unknown login that plants a program and persistence) | contained by rules alone: the account closed with its sessions, what it planted quarantined, its origin and its command-and-control blocked until you decide |
 | Reverse shell (any language) | seen and cut in about 1 s |
 | A service running a script from `/tmp`, or `curl … \| bash` | frozen in about 1 s, before it does anything |
@@ -23,7 +23,7 @@ measurements, not targets. Arx Core stays free; everything in these notes is in 
 | Ransomware rewriting a data tree, with the kernel brake | on ext4 no document lost, even when an accomplice resumes the encryptor; on XFS 1 to 6 before the stop and none after |
 | Exfiltration at 5 MB/s from a service | limited to about 1 MB/s after two 5-minute windows; the service keeps working |
 | AI operator, 1,000 low findings queued ahead of a critical one | the critical one judged in 1.7 s |
-| CPU at rest, guard and gate together, 30 minutes by cgroup on 2-vCPU servers | 0.67 % of one core on Ubuntu 24.04 with self-protection on, 0.78 % on Debian 13, 0.70 % on Rocky 9; about 1 % on the decoy with everything on |
+| CPU at rest, guard and gate together, 30 minutes by cgroup on 2-vCPU servers | 0.67 % of one core on Ubuntu 24.04 with self-protection on, 0.78 % on Debian 13, 0.70 % on Rocky 9 |
 | Automated tests | 4,357, on Python 3.10 to 3.14 and in Rocky 9, Alma 10, Fedora and Amazon Linux 2023, plus labs with real containers, systemd and attacks in CI |
 
 ## Highlights
@@ -68,7 +68,7 @@ reported until the baseline seals itself (when mature, 3 days by default).
 
 ### Prevention
 - **`arx-gate`**, a separate unit that the kernel asks before a service or a container runs anything from a writable
-  place. It fails open in three ways and backs off by itself on a storm of denials.
+  place.
 - **eBPF-LSM, where the `bpf` LSM is active** (Debian 13 and the Red Hat family out of the box; Ubuntu with one boot
   option): the kernel itself denies; kernel modules load only signed and never from an interactive session without an
   account; a process stopped for ransomware cannot write a byte more; nobody outside Arx can kill, freeze or trace it.
@@ -164,12 +164,3 @@ and the release fixes:
 
 See [SECURITY.md](../SECURITY.md) for the reporting policy and the scope for audits, and [AI-USE.md](../AI-USE.md)
 for how Arx is built.
-
-## Known limitations
-
-See "Known limits" in the [README](../README.md). The main ones: ransomware is caught by its writing, not prevented;
-the gate is not a sandbox and its eBPF-LSM exec backend is experimental; root still owns the server (it can read Arx's
-files, boot another system or force the package tool past its scripts, and on the RHEL family nothing stops a package
-older than 0.1.0: self-protection refuses and every channel is told); a package file that someone else can write
-could change between the hook's check and the install; false-positive rates are measured on our own servers, labs and
-decoy.

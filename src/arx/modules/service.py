@@ -67,9 +67,17 @@ def _default_exec() -> str:
     """ExecStart según cómo se invoca Arx ahora (binario en PATH, .pyz, o módulo)."""
     argv0 = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
     if argv0.endswith(".pyz"):
-        # el mismo intérprete con el que corre ahora: en EL9 `python3` es 3.9 y Arx corre con python3.11 (W9)
-        return f"{sys.executable or '/usr/bin/env python3'} {argv0}"
+        # el mismo intérprete con el que corre ahora: en EL9 `python3` es 3.9 y Arx corre con python3.11 (W9). Con -I
+        # (verificación de c0dbcc0): ni PYTHON* del entorno ni el site del usuario; con -S (de e8f946b), tampoco los .pth
+        # ni sitecustomize del sistema. Arx solo usa la biblioteca estándar (el arsenal, si está, solo añade órdenes
+        # a la CLI, que no corre con -S)
+        return f"{sys.executable or '/usr/bin/python3'} -I -S {argv0}"
     return shutil.which("arx") or f"{sys.executable} -m arx.cli"
+
+
+# Verificación de c0dbcc0 (media): lo que meterían código en Arx desde el entorno que systemd pasa a sus servicios
+UNSET_ENV = ("LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GLIBC_TUNABLES PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE "
+             "PYTHONINSPECT PYTHONEXECUTABLE PYTHONPLATLIBDIR PYTHONBREAKPOINT PYTHONWARNINGS")
 
 
 def unit_text(exec_start: str, enforce: bool = False) -> str:
@@ -85,6 +93,8 @@ OnFailure=arx-down.service
 [Service]
 Type=simple
 ExecStart={exec_start} guard{' --enforce' if enforce else ''}
+# Nothing from the manager's environment loads code into Arx (systemctl set-environment LD_PRELOAD=…, PYTHONPATH=…).
+UnsetEnvironment={UNSET_ENV}
 # A guard that stops sweeping (hung, or frozen with SIGSTOP) stops telling systemd; after 15 min systemd restarts it
 # (OnFailure records it). The external witness (arx witness) notices within 3 minutes.
 WatchdogSec=15min
@@ -516,7 +526,7 @@ def refresh_maintenance() -> int:
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
         m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
         if m:
-            _install_gate(m.group(1))
+            _install_gate(isolated(m.group(1)))
     else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo
         try:
             subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
@@ -529,6 +539,18 @@ def refresh_maintenance() -> int:
         # Un refresco opcional no puede retener dpkg para siempre si D-Bus/systemd no responde.
         return 1
     return 0
+
+
+def isolated(exec_start: str) -> str:
+    """El ExecStart de un zipapp con el intérprete aislado y sin site (-I -S): las instalaciones de antes lo reciben al
+    actualizar (verificación de c0dbcc0 y de e8f946b). `/usr/bin/env python3 /usr/lib/arx/arx.pyz` → `… python3 -I -S …`."""
+    parts = exec_start.split()
+    if not parts or not parts[-1].endswith(".pyz"):
+        return exec_start
+    if not any(os.path.basename(p).startswith("python") for p in parts[:-1]):
+        return exec_start
+    flags = [f for f in ("-I", "-S") if f not in parts]
+    return " ".join(parts[:-1] + flags + [parts[-1]]) if flags else exec_start
 
 
 # B91: el ExecStart de una instalación por paquete es «/usr/bin/env python3 /usr/lib/arx/arx.pyz» (con espacios); con
@@ -549,7 +571,7 @@ def _refresh_own_units(sealed: dict) -> list[str]:
         print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)",
                  path=UNIT_PATH))
         return []
-    exec_start, enforce = m.group(1), bool(m.group(2))
+    exec_start, enforce = isolated(m.group(1)), bool(m.group(2))
     from arx.modules import gate
     wanted = {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
               DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(),
@@ -944,6 +966,11 @@ def uninstall() -> int:
                  "apt remove arx  (or dnf remove arx)"))
     else:
         systemctl("disable", "--now", "arx-gate", check=False)
+        try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
+            from arx.modules import kshield
+            kshield.PinStore(create=False).clear()
+        except Exception:  # noqa: BLE001
+            pass
     maintenance.stop_all()
     try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
         from arx.modules import ransomcanary

@@ -3866,8 +3866,8 @@ ES = {
         'el servicio (lo lanza systemd)',
     '✓ Gate observing: it records what it WOULD deny and denies nothing. After {d} days, review arx gate log and, if all is in order, arx gate prevent.':
         '✓ Gate observando: anota lo que DENEGARÍA y no deniega nada. Pasados {d} días, revisa arx gate log y, si todo está en orden, arx gate prevent.',
-    '✓ Gate in prevent mode: services, containers and accounts without administration can no longer run files from writable places (what you allowed still runs; root and administrators, always). A storm of denials puts it back to observing and tells you.':
-        '✓ Gate en modo prevenir: servicios, contenedores y cuentas sin administración ya no pueden ejecutar ficheros desde sitios escribibles (lo que permitiste sigue corriendo; root y quien administra, siempre). Una tormenta de denegaciones lo devuelve a observar y te avisa.',
+    '✓ Gate in prevent mode: services, containers and accounts without administration can no longer run files from writable places (what you allowed still runs; root and administrators, always).':
+        '✓ Gate en modo prevenir: servicios, contenedores y cuentas sin administración ya no pueden ejecutar ficheros desde sitios escribibles (lo que permitiste sigue corriendo; root y quien administra, siempre).',
     '✓ Allowed ({n}). The gate applies it within 15 s.':
         '✓ Permitido ({n}). El gate lo aplica en 15 s.',
     '✓ That file is denied in every marked place (applies within 15 s).':
@@ -3946,6 +3946,14 @@ ES = {
         'contenedor {c}',
     'not part of the image of an immutable container ({image})':
         'no venía en la imagen de un contenedor inmutable ({image})',
+    '⚠ gate: stopping took too long; letting go of the permission group and leaving':
+        '⚠ gate: parar tardaba demasiado; suelta el grupo de permiso y sale',
+    '⚠ gate: the permission group could not take its high descriptor ({why})':
+        '⚠ gate: el grupo de permiso no pudo quedarse en su descriptor alto ({why})',
+    '⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is':
+        '⚠ gate: la barrera del núcleo contra procesos nuevos no está puesta ({why}); queda la de Python',
+    '⚠ gate: {where} tried to run {what}; the gate never runs processes':
+        '⚠ gate: {where} intentó ejecutar {what}; el gate nunca lanza procesos',
     '⚠ gate: a decision got stuck; releasing every pending exec and restarting':
         '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
     ' (decided too late: allowed)':
@@ -7028,7 +7036,7 @@ ES = {
         'La autoprotección de Arx la abrió la cuenta {a} hasta las {t} UTC',
     '{fp} accepted by {by}: it no longer counts in the attack story of {user}':
         '{fp} aceptado por {by}: deja de contar en la historia de ataque de {user}',
-    # 0.1.1.1 · B104, B105 y B106 (señuelo HTV-FS01, 2026-12-13)
+    # 0.1.1.1 · B104, B105 y B106 (servidor de pruebas, 2026-12-13)
     "  AI provider    ✗ {v}":
         "  proveedor IA   ✗ {v}",
     "  AI             ✗ no provider answers: no hunts, verdicts or pending decisions (rules go on)  ⚠ arx doctor":
@@ -7176,12 +7184,12 @@ ES = {
         'esa firma no es de esa llave para este desafío ({why}): no se dio de alta nada',
     'say which key:  arx account key remove <id>  (arx account key lists them)':
         'di qué llave:  arx account key remove <id>  (arx account key las lista)',
-    'No account has a key yet. Its second factor is the 6-digit code, whose secret is on this server (root can read it). Add one:  sudo arx account key add':
-        'Ninguna cuenta tiene llave todavía. Su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor (root puede leerlo). Añade una:  sudo arx account key add',
+    'No account has a key yet. For what is critical, a key is stronger than the 6-digit code. Add one:  sudo arx account key add':
+        'Ninguna cuenta tiene llave todavía. Para lo crítico, una llave es más fuerte que el código de 6 dígitos. Añade una:  sudo arx account key add',
     'PIN required':
         'pide PIN',
-    "⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is on this server (only Arx's gate reads it where the kernel has the bpf LSM; elsewhere root could compute it). Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)":
-        '⚠ Sin llave: {names}. Para lo crítico su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor (donde el núcleo tiene el LSM bpf solo lo lee el gate de Arx; en otro caso root podría calcularlo). Cada una:  sudo arx account key add  (una llave SSH o, mejor, una llave de hardware FIDO2)',
+    "⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code; a key is stronger. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)":
+        '⚠ Sin llave: {names}. Para lo crítico su segundo factor es el código de 6 dígitos; una llave es más fuerte. Cada una:  sudo arx account key add  (una llave SSH o, mejor, una llave de hardware FIDO2)',
     "Arx's gate did not answer: nothing was authorized (is arx-gate running?  systemctl status arx-gate)":
         'El gate de Arx no contestó: no se autorizó nada (¿corre arx-gate?  systemctl status arx-gate)',
     'unknown or disabled account, or it has no permission for this':
@@ -7406,8 +7414,8 @@ ES = {
         '   El chat actúa como su propia cuenta de subadmin ({a}): sus códigos, y solo lo que ella puede. Lo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición que confirmas desde otro sitio (sudo arx confirm <id>); para que baste el código del chat:  sudo arx config set channels.loosen code',
     'nobody yet: arx account channel telegram <account>':
         'ninguna todavía: arx account channel telegram <cuenta>',
-    'what is critical needs the signature of a key for every account (an account without a key then does nothing critical)':
-        'lo crítico pide la firma de una llave a todas las cuentas (una cuenta sin llave no hace entonces nada crítico)',
+    'what is critical needs the signature of a key for every account (an account without a key then does nothing critical; on for a new install)':
+        'lo crítico pide la firma de una llave a todas las cuentas (una cuenta sin llave no hace entonces nada crítico; activado en una instalación nueva)',
     "ℹ Arx, from this version: what loosens asked from Telegram or the web console (unlock, accept, observe, pause, mute, undo, lift, and authorize unless it only blocks) is no longer done with the channel's code alone. It becomes a request you confirm from somewhere else within 10 min: on the server  sudo arx confirm <id>  · with arx remote · or from your other channel. Whoever steals the chat and sees a code can ask, not act. Each channel acts as its own subadmin account (sudo arx account channel). To go back to «the channel's code is enough» (a step down):  sudo arx config set channels.loosen code":
         'ℹ Arx, desde esta versión: lo que afloja pedido desde Telegram o la consola web (desbloquear, aceptar, observar, pausar, silenciar, deshacer, levantar, y autorizar salvo que solo bloquee) ya no se hace solo con el código del canal. Pasa a ser una petición que confirmas desde otro sitio en 10 min: en el servidor  sudo arx confirm <id>  · con arx remote · o desde tu otro canal. Quien robe el chat y vea un código puede pedir, no actuar. Cada canal actúa como su propia cuenta de subadmin (sudo arx account channel). Para volver a «basta el código del canal» (un paso atrás):  sudo arx config set channels.loosen code',
     "systemd says Arx's main process is {pid} ({what}), not the guardian ({me})":
@@ -7440,10 +7448,12 @@ ES = {
         'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva ({cmd})',
     "Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} (pids {pids})":
         'el gate de Arx mató {n} proceso(s) que no eran de Arx dentro del cgroup de {unit} (pids {pids})',
-    "putting processes in Arx's cgroup is how someone with root would use up its tasks and CPU (a fork bomb) so that it cannot contain anything":
-        'meter procesos en el cgroup de Arx es como alguien con root le gastaría las tareas y la CPU (una bomba de fork) para que no pueda contener nada',
+    "only Arx runs in Arx's cgroups: anything else there uses up the tasks and CPU it keeps for containing an attack":
+        'en los cgroups de Arx solo corre Arx: cualquier otra cosa ahí gasta las tareas y la CPU que guarda para contener un ataque',
     'accounts.require_key is on: what is critical needs a key, and {name} has none. Enroll the first one (it accepts your 6-digit code for that):  sudo arx account key add':
         'accounts.require_key está activo: lo crítico pide una llave, y {name} no tiene ninguna. Da de alta la primera (para eso vale tu código de 6 dígitos):  sudo arx account key add',
+    "What is critical asks for the signature of a key (accounts.require_key, on for a new install). Once the authenticator is set up, enroll {name}'s first key with the 6-digit code:  sudo arx account key add":
+        'Lo crítico pide la firma de una llave (accounts.require_key, activado en una instalación nueva). Con el autenticador listo, da de alta la primera llave de {name} con el código de 6 dígitos:  sudo arx account key add',
     'accounts.require_key cannot be turned on while {names} have no key: each of them first:  sudo arx account key add':
         'accounts.require_key no se puede activar mientras {names} no tengan llave: antes, cada una:  sudo arx account key add',
     "⚠ The gate opened the window, but Arx's guardian does not trust this gate since it was restarted with other Arx accounts: Arx will not stop. If that restart was yours, vouch for the gate with an account with the «accounts» permission that existed before the restart (its same key or security key):  sudo arx protect trust. If none is left (for example, all the accounts were recreated), restart the server":
@@ -7477,8 +7487,8 @@ ES = {
         'una orden añadida a la unidad de Arx (ExecReload=, ExecStartPre=…) es como alguien con root mantendría ahí un proceso. Mira:  systemctl cat {unit}',
     '{unit} carries what Arx did not put there: {what}':
         '{unit} lleva lo que Arx no puso: {what}',
-    "a drop-in or an Exec*= line in Arx's own unit (ExecReload=/bin/sleep infinity, TimeoutSec=infinity, other limits) is how someone with root would keep a process in its cgroup or starve it. If it was not you, remove it and run  sudo systemctl daemon-reload":
-        'un drop-in o una línea Exec*= en la propia unidad de Arx (ExecReload=/bin/sleep infinity, TimeoutSec=infinity, otros límites) es como alguien con root mantendría un proceso en su cgroup o lo dejaría sin recursos. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
+    "a drop-in or an Exec*= line in Arx's own unit changes how systemd runs Arx, and Arx did not put it there. If it was not you, remove it and run  sudo systemctl daemon-reload":
+        'un drop-in o una línea Exec*= en la propia unidad de Arx cambia cómo la ejecuta systemd, y no lo puso Arx. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
     "{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian did not know that account from before the restart: refused":
         '{a} respondió del gate de Arx tras su reinicio con otras cuentas, y el guardián de Arx no conocía esa cuenta de antes del reinicio: rechazado',
     'only an account the guardian saw in the gate before the restart, with the same key or security key, can vouch for it; one written in after the restart is how someone with root would get Arx to stop. If none is left, restart the server':
@@ -7493,10 +7503,24 @@ ES = {
         'editarlo es como alguien con root conseguiría que un guardián reiniciado se fiara de un gate del que ya no se fiaba. No lo consigue: el guardián se rige por lo que selló en su registro',
     "read the secrets of the Arx accounts' codes":
         'leer los secretos de los códigos de las cuentas de Arx',
-    "  code secrets   only the gate reads them (the kernel refuses everyone else, root included)":
-        '  secretos TOTP   solo los lee el gate (el núcleo se lo niega a todos los demás, root incluido)',
-    "  code secrets   in the gate's file; without the bpf LSM, root can still read them":
-        '  secretos TOTP   en el fichero del gate; sin el LSM bpf, root aún puede leerlos',
+    "  code secrets   guarded in the kernel for the previous gate; this one waits for the guardian to hand them over (meanwhile no account code can be checked)":
+        '  secretos TOTP   guardados en el núcleo para el gate anterior; este espera a que el guardián se los pase (mientras, no se puede comprobar ningún código de cuenta)',
+    "  code secrets   only the gate opens them; the kernel keeps refusing them to everyone else, also with the gate stopped (pinned in bpffs)":
+        '  secretos TOTP   solo los abre el gate; el núcleo se los sigue negando a todos los demás, también con el gate parado (fijado en bpffs)',
+    "  code secrets   only the gate opens them while it runs (mount bpffs at /sys/fs/bpf to keep them guarded when it stops)":
+        '  secretos TOTP   solo los abre el gate mientras corre (monta bpffs en /sys/fs/bpf para que sigan guardados cuando se pare)',
+    "  on disk        encrypted with a key sealed by the TPM":
+        '  en el disco     cifrados con una llave sellada por el TPM',
+    "  on disk        not encrypted (no TPM2 here)":
+        '  en el disco     sin cifrar (aquí no hay TPM2)',
+    "  gate memory    locked (never written to swap)":
+        '  memoria del gate bloqueada (nunca va al swap)',
+    "  gate memory    not locked":
+        '  memoria del gate sin bloquear',
+    "  code secrets   in the gate's file (self-protection is off:  arx protect on)":
+        '  secretos TOTP   en el fichero del gate (la autoprotección está apagada:  arx protect on)',
+    "  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)":
+        '  secretos TOTP   en el fichero del gate (la guarda del núcleo necesita el LSM bpf:  arx doctor)',
     # 0.1.2 · cobertura-kernel
     "the kernel refuses becoming root or taking a group with an abused capability, from sessions that do not administer and from services (bpf-lsm); reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent are recorded":
         "el núcleo niega hacerse root o tomar un grupo con una capacidad abusada, a las sesiones de quien no administra y a los servicios (bpf-lsm); leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona se apuntan",
@@ -8280,12 +8304,23 @@ ES = {
         'Las lecturas no se limitan. Tiene efecto en su próximo reinicio; si entonces no arranca por culpa de Landlock, Arx lo deja como estaba una vez y te avisa',
     'no program can run code from an anonymous memory file (vm.memfd_noexec = 2)':
         'ningún programa puede ejecutar código desde un fichero anónimo en memoria (vm.memfd_noexec = 2)',
-    'Landlock decides which files a service may run, but a program copied into memory (memfd) and run from there escapes it. No container runtime is installed here (they need it). If something of yours stops starting, undo it':
-        'Landlock decide qué ficheros puede ejecutar un servicio, pero un programa copiado a memoria (memfd) y ejecutado desde ahí se le escapa. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
-    'It uses a shell (PHP mail() does), so a web shell could still start one.':
-        'Usa una shell (mail() de PHP la usa), así que un webshell aún podría abrirla.',
-    'It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.':
-        'Es un intérprete: el código cargado en memoria (memfd) aún puede ejecutarse; mira la propuesta de memfd.',
+    'running code from anonymous memory files is not something a server needs, and this closes it for the whole host. No container runtime is installed here (they need it). If something of yours stops starting, undo it':
+        'ejecutar código desde ficheros anónimos en memoria no lo necesita un servidor, y esto lo cierra para todo el host. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
+    'It uses a shell (PHP mail() does): the confinement allows one.':
+        'Usa una shell (mail() de PHP la usa): el confinamiento la permite.',
+    "It is an interpreter: Arx's kernel shield refuses to run code it loads into memory (memfd) on this server.":
+        'Es un intérprete: el escudo del núcleo de Arx niega ejecutar el código que cargue en memoria (memfd) en este '
+        'servidor.',
+    "It is an interpreter: Arx's kernel shield records code it loads into memory (memfd), in observe mode on this "
+    "server; the memfd proposal covers it too.":
+        'Es un intérprete: el escudo del núcleo de Arx apunta el código que cargue en memoria (memfd), en modo '
+        'observación en este servidor; la propuesta de memfd también lo cubre.',
+    "It is an interpreter: code it loads into memory (memfd) is covered by the memfd proposal and by Arx's kernel shield "
+    "once it is loaded (arx doctor).":
+        'Es un intérprete: el código que cargue en memoria (memfd) lo cubren la propuesta de memfd y el escudo del núcleo '
+        'de Arx cuando esté cargado (arx doctor).',
+    "It is an interpreter: code it loads into memory (memfd) is covered by the memfd proposal.":
+        'Es un intérprete: el código que cargue en memoria (memfd) lo cubre la propuesta de memfd.',
     '{unit} runs a program that was replaced on disk: its Landlock rules still point to the old one, so a hot upgrade (USR2) would be denied':
         '{unit} ejecuta un programa que se sustituyó en el disco: sus reglas de Landlock siguen apuntando al viejo, así que una actualización en caliente (USR2) se negaría',
     'restart it so the confinement follows the new program:  systemctl restart {unit}':
@@ -8342,8 +8377,6 @@ ES = {
         'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla, Arx lo quita y te avisa. Deshacer:  arx proposals revert {pid}',
     '{unit} may not create anonymous memory files (SystemCallFilter=~memfd_create)':
         '{unit} no podrá crear ficheros anónimos en memoria (SystemCallFilter=~memfd_create)',
-    'a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails, Arx removes it once and tells you':
-        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla, Arx lo quita una vez y te avisa',
     '{unit} did not start with the memfd filter: Arx removed the filter and started it again (its Landlock confinement stays)':
         '{unit} no arrancó con el filtro de memfd: Arx quitó el filtro y lo volvió a arrancar (su confinamiento Landlock se queda)',
     'the service needs memfd_create; the filter is not proposed again for it':
@@ -8380,8 +8413,8 @@ ES = {
         '{n} nombres distintos de aspecto aleatorio',
     'done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first start fails and the kernel shows the filter stopped it, Arx removes it; otherwise it tells you. Undo with:  arx proposals revert {pid}':
         'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla y el núcleo muestra que lo paró el filtro, Arx lo quita; si no, te avisa. Deshacer:  arx proposals revert {pid}',
-    "a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails because of it (the kernel's audit says so), Arx removes it once":
-        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla por su culpa (lo dice la auditoría del núcleo), Arx lo quita una vez',
+    "running code from anonymous memory files is not something this service needs; this kernel cannot close it for the whole host (it needs Linux 6.3 and no container runtime), so Arx proposes it per service. If its first start after applying fails because of it (the kernel's audit says so), Arx removes it once":
+        'ejecutar código desde ficheros anónimos en memoria no lo necesita este servicio; este núcleo no puede cerrarlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores), así que Arx lo propone por servicio. Si su primer arranque tras aplicarlo falla por su culpa (lo dice la auditoría del núcleo), Arx lo quita una vez',
     '{unit} is failing with the memfd filter, with nothing showing that the filter caused it: the filter stays':
         '{unit} está fallando con el filtro de memfd, sin nada que muestre que lo causa el filtro: el filtro se queda',
     'a kill -9 or a failure an intruder provokes would otherwise remove it. If the service needs memfd_create:  arx proposals revert memfd-filter:{unit}':
@@ -8853,6 +8886,8 @@ ES = {
         "ℹ TPM: Arx también se lo deja a estos usuarios de este servidor: {names}",
     "ℹ TPM: these also use it; Arx will warn when they open it (protect.tpm_strict would deny them): {names}":
         "ℹ TPM: estos también lo usan; Arx avisará cuando lo abran (protect.tpm_strict los negaría): {names}",
+    "only Arx and the known TPM users of this server use it":
+        "solo lo usan Arx y los usuarios conocidos del TPM de este servidor",
     "read the key that unlocks what Arx seals in the TPM":
         "leer la llave que abre lo que Arx sella en el TPM",
     "the TPM did not answer when the gate started: its saved state is checked as soon as it does; meanwhile the "
@@ -8879,6 +8914,135 @@ ES = {
         "este testigo tiene un Arx anterior a 0.1.2: no puede seguir la llave del registro de este servidor y daría "
         "por falsificada cada línea nueva. Actualiza antes Arx en el testigo (primero los testigos, después los "
         "servidores); desde su latido siguiente sigue el registro",
+    # 0.1.2 · lim-kernel
+    "root and namespaces (the kernel tracked it from inside the container)":
+        "raíz y espacios de nombres (el núcleo lo siguió desde dentro del contenedor)",
+    "root filesystem (it mounted the host's disk from inside the container)":
+        "sistema de ficheros raíz (montó el disco del host desde dentro del contenedor)",
+    "loaded without the content check of runtimes (this kernel cannot hash a file from BPF): runc is recognised by its program":
+        "cargado sin la comprobación del contenido de los runtimes (este núcleo no puede resumir un fichero desde BPF): a runc se le reconoce por su programa",
+    "loaded without the login session on this kernel":
+        "cargado sin la sesión de inicio en este núcleo",
+    "its maps could not be created":
+        "no se pudieron crear sus mapas",
+    "needs the lineage tracepoints":
+        "necesita los tracepoints del linaje",
+    "needs root and BTF":
+        "necesita root y BTF",
+    "▸ gate: process lineage in the kernel: {parts}":
+        "▸ gate: linaje de procesos en el núcleo: {parts}",
+    "⚠ gate: the process lineage could not load ({e})":
+        "⚠ gate: el linaje de procesos no se pudo cargar ({e})",
+    "an operation that kernel lockdown would refuse ({reason})":
+        "una operación que el lockdown del núcleo negaría ({reason})",
+    "the swap file (inode {ino})":
+        "el fichero de swap (inodo {ino})",
+    "the swap device {major}:{minor}":
+        "el dispositivo de swap {major}:{minor}",
+    "this kernel's BTF lacks what the lineage needs":
+        "al BTF de este núcleo le falta lo que necesita el linaje",
+    "{who} tried to run a program that only exists in memory ({name}, no file on disk): {verdict}":
+        "{who} intentó ejecutar un programa que solo existe en memoria ({name}, sin fichero en disco): {verdict}",
+    "{who} tried to load a program that only exists in memory ({name}) through the loader, without execve (ld.so /proc/self/fd/N): {verdict}":
+        "{who} intentó cargar con el cargador un programa que solo existe en memoria ({name}), sin execve (ld.so /proc/self/fd/N): {verdict}",
+    "{who} opened its own memory for writing (/proc/self/mem): rewriting its own code to run something without a file (DDexec): {verdict}":
+        "{who} abrió su propia memoria para escribir (/proc/self/mem): reescribir su propio código para ejecutar algo sin fichero (DDexec): {verdict}",
+    "running code without a file on disk is how intruders dodge every check that reads files; on a server nothing legitimate does it (container runtimes run a sealed copy of themselves, which is let through)":
+        "ejecutar código sin fichero en disco es como un intruso esquiva todo lo que mira ficheros; en un servidor nada legítimo lo hace (los runtimes de contenedores ejecutan una copia sellada de sí mismos, y esa pasa)",
+    "{who}, a set-uid root program running for uid {uid}, tried to load code from a file that someone other than root can write ({name}, owner uid {owner}): {verdict}":
+        "{who}, un programa set-uid de root que corre para el uid {uid}, intentó cargar código de un fichero que puede escribir alguien que no es root ({name}, dueño uid {owner}): {verdict}",
+    "a set-uid program only loads root's libraries; loading one a user controls is how PwnKit, Looney Tunables and sudo --chroot (CVE-2025-32463) become root, and the kernel stopped it before that code ran":
+        "un programa set-uid solo carga bibliotecas de root; cargar una que controla un usuario es como PwnKit, Looney Tunables y sudo --chroot (CVE-2025-32463) se hacen root, y el núcleo lo paró antes de que ese código corriera",
+    "{who} holds a root credential it never obtained (it was uid {legit}: no setuid, no set-uid program, no root parent gave it root): {verdict}":
+        "{who} tiene una credencial de root que nunca obtuvo (era el uid {legit}: ningún setuid, ningún programa set-uid ni ningún padre root se la dio): {verdict}",
+    "a credential that changes in memory without any of the kernel's paths is a kernel exploit (DirtyCred, a commit_creds(prepare_kernel_cred(0)) or a direct write into the credential)":
+        "una credencial que cambia en memoria sin pasar por ningún camino del núcleo es un exploit del núcleo (DirtyCred, un commit_creds(prepare_kernel_cred(0)) o una escritura directa en la credencial)",
+    "{who} asked for {what}: {verdict}":
+        "{who} pidió {what}: {verdict}",
+    "with root, these are the ways around every file permission: they read the keys, passwords and sessions of every process, or let code into the kernel":
+        "con root, estas son las vías que saltan todos los permisos de ficheros: leen las llaves, contraseñas y sesiones de todos los procesos, o meten código en el núcleo",
+    "{who} opened {where} for reading: {verdict}":
+        "{who} abrió {where} para leer: {verdict}",
+    "the swap holds pages of every process's memory (keys, passwords, sessions)":
+        "en el swap hay páginas de la memoria de cualquier proceso (llaves, contraseñas, sesiones)",
+    "the lineage could not load: {why}":
+        "el linaje no se pudo cargar: {why}",
+    "it tried to run a program from memory":
+        "intentó ejecutar un programa desde memoria",
+    "it tried to become root by injecting code into a set-uid program":
+        "intentó hacerse root metiendo código en un programa set-uid",
+    "it became root through a kernel exploit":
+        "se hizo root con un exploit del núcleo",
+    "the kernel's memory through /proc/kcore":
+        "la memoria del núcleo por /proc/kcore",
+    "physical memory through /dev/mem or /dev/port":
+        "la memoria física por /dev/mem o /dev/port",
+    "kernel memory from a BPF program (bpf_probe_read_kernel)":
+        "memoria del núcleo desde un programa BPF (bpf_probe_read_kernel)",
+    "the memory of other processes from a BPF program (bpf_probe_write_user)":
+        "la memoria de otros procesos desde un programa BPF (bpf_probe_write_user)",
+    "{exe} (pid {pid}) deleted {n} files in {d} directories over the last hour, slowly, while writing little or nothing ({dirs})":
+        "{exe} (pid {pid}) borró {n} ficheros en {d} directorios en la última hora, despacio, sin escribir casi nada ({dirs})",
+    "the kernel stopped it before it ran anything with it":
+        "el núcleo lo paró antes de que ejecutara nada con ello",
+    "without the task_fix_setgroups hook on this kernel: watched at commit_creds, it stops the process before it uses the group instead of refusing it":
+        "sin el gancho task_fix_setgroups en este núcleo: se mira en commit_creds y, en vez de negarlo, para el proceso antes de que use el grupo",
+    "not armed: its trackers did not load ({missing})":
+        "sin armar: no cargaron sus rastreadores ({missing})",
+    "{who} ran a sealed copy of itself from memory, a container runtime Arx did not know: the first try was refused, from now on it is let through":
+        "{who} ejecutó desde memoria una copia sellada de sí mismo, un runtime de contenedores que Arx no conocía: el primer intento se negó, desde ahora pasa",
+    "container runtimes run a sealed copy of themselves (CVE-2019-5736); this one lives outside the usual places, and its content is the program it already is, on disk":
+        "los runtimes de contenedores ejecutan una copia sellada de sí mismos (CVE-2019-5736); este vive fuera de los sitios de siempre, y su contenido es el programa que ya es, en disco",
+    "shield {ok}/{total} verified":
+        "escudo {ok}/{total} verificado",
+    "missing: {h} → {why}":
+        "falta: {h} → {why}",
+    "link no longer its own: {h}":
+        "enlace que ya no es el suyo: {h}",
+    "the credential canary was not refused":
+        "el canario de credenciales no se negó",
+    "the kernel shield is incomplete: {parts}":
+        "el escudo del núcleo está incompleto: {parts}",
+    "what did not load or no longer answers leaves that limit open again on this server":
+        "lo que no cargó o ya no responde deja ese límite abierto otra vez en este servidor",
+    "a shell or an interpreter running on the host from inside a container is how an escape is used. Its image was already running while the baseline matured (or its escape was accepted) and nothing was dropped in the container, so it is not frozen. If this image does it by design: arx accept":
+        "una shell o un intérprete que corre en el host desde dentro de un contenedor es como se aprovecha un escape. Su imagen ya corría mientras la base maduraba (o se aceptó su escape) y no se soltó nada en el contenedor, así que no se congela. Si esta imagen lo hace a propósito: arx accept",
+    "Arx runs inside a container with its own pid namespace: the kernel's pids are not the ones it sees, so escapes and holds are left to the sweep":
+        "Arx corre dentro de un contenedor con su propio espacio de pids: los pids del núcleo no son los que ve, así que los escapes y la retención quedan para el barrido",
+    "the host's root could not be read: escapes are left to the sweep":
+        "no se pudo leer la raíz del host: los escapes quedan para el barrido",
+    "kernel marks that did not fit (map full): holds {h}, containers {c}":
+        "marcas del núcleo que no cupieron (mapa lleno): retención {h}, contenedores {c}",
+    "could not pin the lineage in bpffs ({p}): a restart of the gate starts it afresh":
+        "no se pudo clavar el linaje en bpffs ({p}): un reinicio del gate lo empieza de cero",
+    "the pinned lineage is not guarded on this kernel (it needs the shield maps and the inode and bpf_map hooks)":
+        "el linaje clavado no queda protegido en este núcleo (necesita los mapas del escudo y los ganchos de inodos y bpf_map)",
+    "▸ gate: the lineage continues from the previous gate (pinned in bpffs){gap}":
+        "▸ gate: el linaje sigue desde el gate anterior (clavado en bpffs){gap}",
+    ": its tracepoints had been released, credforge starts afresh":
+        ": sus tracepoints se habían soltado, credforge empieza de cero",
+    "▸ gate: {n} process(es) already running in containers or chroots were marked from /proc":
+        "▸ gate: {n} proceso(s) que ya corrían en contenedores o chroots se marcaron desde /proc",
+    "the kernel stopped {who} when it tried to remove Arx's pinned process lineage or take one of its maps ({n} time(s))":
+        "el núcleo paró a {who} cuando intentó quitar el linaje de procesos que Arx deja clavado o tomar uno de sus mapas ({n} vez/veces)",
+    "without it, a restart of Arx would start blind: whoever does this prepares to escalate without being seen":
+        "sin él, un reinicio de Arx empezaría a ciegas: quien hace esto se prepara para escalar sin que se vea",
+    "without fentry on commit_creds: a setuid that the hook lets through and then fails is taken as applied ({e})":
+        "sin fentry en commit_creds: un setuid que el gancho deja pasar y luego falla se toma por aplicado ({e})",
+    "{exe} (pid {pid}) was already running as root when the kernel shield armed, and nothing explains it: its parent {parent} (uid {uid}) is not root, it is not a set-uid program and no elevation was logged":
+        "{exe} (pid {pid}) ya corría como root cuando se armó el escudo del núcleo y nada lo explica: su padre {parent} (uid {uid}) no es root, no es un programa set-uid y no consta ninguna elevación",
+    "a root obtained before Arx was watching (a kernel exploit, a backdoor) keeps it: from now on it counts as legitimate. Look at it; if it is a tool of yours that elevates without logging it: arx accept":
+        "un root conseguido antes de que Arx vigilara (un exploit del núcleo, una puerta trasera) lo conserva: desde ahora cuenta como legítimo. Revísalo; si es una herramienta tuya que eleva sin apuntarlo: arx accept",
+    "Docker inside a container runs a runc that is not the one its image shipped ({why}): it may not start containers from memory":
+        "Docker dentro de un contenedor ejecuta un runc que no es el que trae su imagen ({why}): puede que no arranque contenedores desde memoria",
+    "the kernel braked account {user} in {tree}: more than {budget} files deleted, renamed or truncated in {window} s ({n} more refused)":
+        "el núcleo frenó a la cuenta {user} en {tree}: más de {budget} ficheros borrados, renombrados o truncados en {window} s ({n} más negados)",
+    "a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most that many per window while you look. If it is a cleanup of yours, raise the budget in kernel.valuable or wait for the window":
+        "un borrador o un ransomware vacía una carpeta valiosa fichero a fichero; el freno le deja como mucho esos por ventana mientras miras. Si es una limpieza tuya, sube el presupuesto en kernel.valuable o espera a que pase la ventana",
+    "no snapshots of {tree}: {why}":
+        "sin instantáneas de {tree}: {why}",
+    "the brake still limits a wiper; to keep the state from before an attack, put this folder on a btrfs subvolume or a ZFS dataset":
+        "el freno sigue limitando a un borrador; para guardar el estado de antes de un ataque, pon esta carpeta en un subvolumen de btrfs o un dataset de ZFS",
     # 0.1.2 · lim-varios
     "too many AI queries are in flight at once ({n}); this one did not go out":
         "hay demasiadas consultas a la IA en vuelo a la vez ({n}); esta no salió",
@@ -9058,6 +9222,57 @@ ES = {
     "the attack again":
         "se quitó algo que Arx había dejado en el sistema sin registro ({what}: {who}); si hacía falta, Arx volverá a "
         "ver el ataque",
+    # verificación de 0c8abc4 (pista cuentas): identidad de antes del lanzamiento y systemd sin contestar
+    "the only process that passes for the main process of {unit} ({what}) was born before systemd started the unit: it is not taken as Arx":
+        "el único proceso que pasa por el principal de {unit} ({what}) nació antes de que systemd arrancara la unidad: no se toma por Arx",
+    "a copy of Arx's program started just before a restart is how someone with root would pass for Arx while the real one is not there yet (or its unit runs something else). Find that process and stop it; look at:  systemctl cat {unit}":
+        "una copia del programa de Arx arrancada justo antes de un reinicio es como alguien con root pasaría por Arx mientras el de verdad aún no está (o su unidad ejecuta otra cosa). Busca ese proceso y páralo; mira:  systemctl cat {unit}",
+    "Arx's gate cannot ask systemd about {units}: until it can, it takes no new process as Arx and does not sweep their cgroups":
+        "el gate de Arx no puede preguntar a systemd por {units}: hasta que pueda, no toma ningún proceso nuevo por Arx ni barre sus cgroups",
+    "systemd not answering on its private socket (/run/systemd/private) for seconds is a systemd in trouble, or someone in the way. Check:  systemctl status":
+        "que systemd no conteste en su socket privado (/run/systemd/private) durante segundos es un systemd con problemas, o alguien en medio. Revisa:  systemctl status",
+    "the kernel did not let {comm} (pid {pid}) read {path}, the secrets of the Arx accounts' codes ({n} time(s))":
+        "el núcleo no dejó a {comm} (pid {pid}) leer {path}, los secretos de los códigos de las cuentas de Arx ({n} vez/veces)",
+    "{tool} looks like a backup or antivirus tool walking /var/lib. Exclude that file from it: only Arx's gate reads it, and backups never carry those secrets (after restoring on another server, the accounts enrol their codes again). If {tool} is not yours, treat it as an attempt":
+        "{tool} parece una herramienta de copias o un antivirus que recorre /var/lib. Excluye ese fichero: solo lo lee el gate de Arx, y las copias nunca llevan esos secretos (al restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Si {tool} no es tuyo, trátalo como un intento",
+    "reading them is how someone with root would make valid codes for an Arx account and loosen Arx with it; only Arx's gate reads them":
+        "leerlos es como alguien con root fabricaría códigos válidos de una cuenta de Arx y con ella aflojaría Arx; solo los lee el gate de Arx",
+    # verificación de 0c8abc4, punto 2: el conjunto fijado de los secretos
+    "Arx's gate is down and the secrets of the accounts' codes ({path}) are on disk: {state}":
+        "el gate de Arx está parado y los secretos de los códigos de las cuentas ({path}) están en el disco: {state}",
+    "the kernel still refuses them to everyone (pinned)":
+        "el núcleo se los sigue negando a todos (fijado)",
+    "nothing guards them in the kernel now":
+        "el núcleo no los guarda ahora",
+    "stopping the gate is the first step to take those secrets (with them, valid codes for an Arx account). If nobody stopped it on purpose, start it and look at:  journalctl -u arx-gate":
+        "parar el gate es el primer paso para llevarse esos secretos (con ellos, códigos válidos de una cuenta de Arx). Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
+    "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate that was running before, and the guardian could not hand them over ({why})":
+        "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda para el gate que corría antes, y el guardián no pudo pasárselos ({why})",
+    "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), or when the gate may carry foreign code. Way out: restart the server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are then left behind)":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando el gate volvió sin el guardián allí para responder por él (parado, caído o muerto), o cuando el gate puede llevar código ajeno. Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras:  sudo arx account recover <nombre>  (los códigos de las demás se quedan atrás)",
+    "Arx's gate cannot open the secrets of the accounts' codes: the TPM does not open the key they are encrypted with (no TPM support, the TPM not ready yet, or another machine); nothing is overwritten":
+        "el gate de Arx no puede abrir los secretos de los códigos de las cuentas: el TPM no abre la llave con que van cifrados (sin soporte de TPM, el TPM aún no listo, u otra máquina); no se sobrescribe nada",
+    "while this lasts nobody can use an Arx account's code. If the TPM is back, restart the gate:  sudo systemctl restart arx-gate. If it is not coming back, each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Si el TPM vuelve, reinicia el gate:  sudo systemctl restart arx-gate. Si no va a volver, cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover <nombre>",
+    "remove or unmount what keeps those secrets guarded in the kernel":
+        "quitar o desmontar lo que guarda esos secretos en el núcleo",
+    "write into the kernel maps that guard those secrets":
+        "escribir en los mapas del núcleo que guardan esos secretos",
+    "taking that guard away (or registering itself in it) is how someone with root would get to read the accounts' code secrets; only Arx's gate and guardian touch it":
+        "quitar esa guarda (o registrarse en ella) es como alguien con root llegaría a leer los secretos de los códigos; solo la tocan el gate y el guardián de Arx",
+    "the file with the secrets of the accounts' codes ({path}) was removed behind the gate's back: the gate wrote it again from what it holds":
+        "el fichero de los secretos de los códigos de las cuentas ({path}) se borró a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
+    "the file with the secrets of the accounts' codes ({path}) was replaced behind the gate's back: the gate wrote it again from what it holds":
+        "el fichero de los secretos de los códigos de las cuentas ({path}) se sustituyó a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
+    "swapping it is how someone with root would slip in codes of their own; restoring it from a backup does the same (backups do not carry those secrets)":
+        "cambiarlo es como alguien con root colaría códigos suyos; restaurarlo de una copia hace lo mismo (las copias no llevan esos secretos)",
+    # verificación de 0c8abc4: bajar de versión sin perder los secretos de los códigos
+    "Arx's gate handed the secrets of the accounts' codes ({n}) back to /etc/arx/secrets.json for the permit of {a} to go back to Arx {to}":
+        "el gate de Arx devolvió los secretos de los códigos de las cuentas ({n}) a /etc/arx/secrets.json por el permiso de {a} para volver a Arx {to}",
+    "that version reads them only from there. If nobody goes back to that version, the guardian takes them out again when the permit ends":
+        "esa versión solo los lee de ahí. Si nadie vuelve a esa versión, el guardián los vuelve a quitar cuando acaba el permiso",
+    " The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that version.":
+        " Los secretos de los códigos de las cuentas ({n}) vuelven a estar en /etc/arx/secrets.json para esa versión.",
     # 0.1.2 · canarios
     'canary echo key on disk in clear although this machine has a TPM':
         'llave del eco de los canarios en claro en disco aunque esta máquina tiene TPM',
@@ -9228,6 +9443,10 @@ ES = {
         'arx: el guardián recogió la petición pero no respondió a tiempo',
     '{bait} planted on {when}':
         '{bait} plantado el {when}',
+    "{tree} is not taken as a valuable tree: it is a system directory":
+        "{tree} no se toma como árbol valioso: es un directorio del sistema",
+    "packages, logs and caches are deleted and renamed by their owners all the time; name the data folders instead":
+        "paquetes, registros y cachés los borran y renombran sus dueños a todas horas; nombra las carpetas de datos",
     # 0.1.2 · lim-varios · ronda 3
     "what Arx had covered on a read-only filesystem is no longer covered and could not be covered again ({why}): review it":
         "lo que Arx había tapado en un sistema de ficheros de solo lectura ya no está tapado y no se pudo volver a tapar ({why}): revísalo",
@@ -9235,4 +9454,22 @@ ES = {
         "ya no es el mismo fichero",
     "the mount failed":
         "el montaje falló",
+    # verificación de c0dbcc0
+    "the account {a} made its code again with its 12 words; Arx's gate left behind the code secrets it could not open and starts a new file. Accounts that must make theirs again: {lost}":
+        "la cuenta {a} rehízo su código con sus 12 palabras; el gate de Arx dejó atrás los secretos de los códigos que no podía abrir y empieza un fichero nuevo. Cuentas que deben rehacer el suyo: {lost}",
+    "each of them:  sudo arx account recover <name>  (with its 12 words). If it was not {a}, someone has their words":
+        "cada una:  sudo arx account recover <nombre>  (con sus 12 palabras). Si no fue {a}, alguien tiene sus palabras",
+    "  code secrets   the TPM does not open their key: nothing is overwritten and no account code can be checked (restart the gate when the TPM is back, or  arx account recover <name>)":
+        "  secretos TOTP   el TPM no abre su llave: no se sobrescribe nada y no se puede comprobar ningún código de cuenta (reinicia el gate cuando vuelva el TPM, o  arx account recover <nombre>)",
+    " Your account's key is stored so that version can check it.":
+        " La clave de tu cuenta queda guardada para que esa versión pueda comprobarla.",
+    # 0.1.2 · refactors
+    "HIGH":
+        "ALTO",
+    "MEDIUM":
+        "MEDIO",
+    "LOW":
+        "BAJO",
+    "INFO":
+        "INFO",
 }

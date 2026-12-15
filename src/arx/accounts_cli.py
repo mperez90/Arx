@@ -222,8 +222,8 @@ def run(args: argparse.Namespace) -> int:
                 print(f"  {n:<20} {k.get('id')}  {k.get('type'):<34} {k.get('fp')}  {k.get('label') or ''}"
                       + (f"  [{tr('PIN required')}]" if k.get("pin") else ""))
         if not any_key:
-            print(tr("No account has a key yet. Its second factor is the 6-digit code, whose secret is on this server "
-                     "(root can read it). Add one:  sudo arx account key add"))
+            print(tr("No account has a key yet. For what is critical, a key is stronger than the 6-digit code. Add one:  "
+                     "sudo arx account key add"))
         return 0
     if cmd != "list" and not response._is_linux_root():
         print(tr("This needs root:  sudo arx account …"))
@@ -279,11 +279,14 @@ def run(args: argparse.Namespace) -> int:
         key = _new_key(args.name)
         if not key:
             return 1
-        ok, why, secret, seed = accounts.init_superadmin(args.name, args.display or args.name, key, by="cli")
+        ok, why, secret, seed = accounts.init_superadmin(args.name, args.display or args.name, key, by="cli",
+                                                         require_key_if_new=True)
         if not ok:
             print("⚠ " + why)
             return 1
         print(tr("✓ {name} is the superadmin of Arx on this server.", name=args.name))
+        if accounts.require_key():   # decisión 17 de 0.1.2: una instalación nueva
+            print(accounts.first_key_text(args.name))
         from arx.modules import selfprotect
         if (warn := selfprotect.adopt_accounts(word)):   # el gate en marcha las adopta con esa misma palabra
             print(warn)

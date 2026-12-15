@@ -88,8 +88,8 @@ stopping it by hand.
 - **The package scripts.** The `.deb` and `.rpm` refuse to go back or uninstall without a permit.
 - **Debian and Ubuntu.** A dpkg hook stops a package that installs an older Arx before anything is unpacked, even an
   old package that knows nothing about permits. The version is read from inside the package, not from its name.
-- **RHEL-family systems.** There is no such hook. A package older than 0.1.0 cannot be stopped there; with
-  self-protection on, the guard still refuses to stop for it and every channel is told.
+- **RHEL-family systems.** With self-protection on, the guard refuses to stop for an older package and every
+  channel is told.
 
 ## Moving on from the word
 
@@ -114,7 +114,7 @@ needs the superadmin's name and key. If the server still has a word, the answers
   process restarted. Creating the superadmin now hands the word that was just checked to the running protection, which
   then takes the accounts (only that word can make it take them). If that could not happen, the first
   `arx protect unlock` asks for the previous word once.
-- **On our public decoy server, the AI treated the author of a change as an intruder.** The account that made the
+- **The AI treated the author of a change as an intruder.** The account that made the
   change counted as "part of an intrusion" whenever its story had any signal, and the change being judged is itself a
   signal in its author's story, so no change made by a person could ever be accepted. Only locked accounts, contained
   accounts and stories that the intrusion rules confirm count now.

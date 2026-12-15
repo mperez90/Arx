@@ -16,10 +16,8 @@ y al decidir un bloqueo. Escritor de confianza:
 Cualquier otro que escriba en el registro: aviso alto `web_log_forged` (una señal de la historia de esa cuenta: forjar
 registros, T1685) y NINGUNA línea de ese tramo bloquea a nadie. Cola desbordada o pid ilegible: tramo sin confianza.
 
-Imposible de verdad (dicho en el diseño): con código en el MISMO proceso que escribe el registro (mod_php, mod_perl,
-mod_wsgi embebido, lua o njs en nginx), el pid, el descriptor, la cuenta y el cgroup son los del servidor, y la única
-observación independiente, el flujo TCP cifrado, tiene metadatos que el atacante también ve (`ss -ti`). Se detecta
-(`inprocess`) y su registro se trata como escribible por la web (bloqueo de 60 min fijos, sin reincidencia ni red,
+Código en el MISMO proceso que escribe el registro (mod_php, mod_perl, mod_wsgi embebido, lua o njs en nginx): se
+detecta (`inprocess`) y su registro se trata como escribible por la web (bloqueo de 60 min fijos, sin reincidencia ni red,
 nunca un origen de inicio de sesión conocido, dos conexiones establecidas en conntrack).
 """
 from __future__ import annotations

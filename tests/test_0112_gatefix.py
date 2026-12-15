@@ -10,6 +10,7 @@
    cuenta con la que lee sudoers (setresuid(-1, 1, -1): EPERM). Ahora no lanza nada: quién administra según sudoers se
    lo dice el guardián por su socket, y la unidad sigue sin CAP_SETUID.
 """
+import json
 import os
 import signal
 import socket
@@ -73,16 +74,39 @@ class OpenOrder(unittest.TestCase):
         self.assertEqual(classes, [gate.FAN_CLASS_NOTIF, gate.FAN_CLASS_NOTIF, gate.FAN_CLASS_CONTENT])
         self.assertGreater(self.g.fd, max(self.g.dirwatch_fd, self.g.bait_fd))
 
-    def test_a_lower_hole_does_not_put_it_below(self):
+    def test_it_takes_the_fixed_high_slot(self):
+        """Segunda pasada: en el número más alto que deja RLIMIT_NOFILE (≤ 1023, por select), por encima de todo lo
+        que el gate abra después, no solo de los dos de notificación."""
+        self.g.open()
+        self.assertEqual(self.g.fd, gate.high_fd_slot())
+        self.assertLessEqual(gate.high_fd_slot(), 1023)
+        self.assertEqual(self.g.failed, [])
+        later = _devnull()   # lo que se abre después queda por debajo
+        self.addCleanup(os.close, later)
+        self.assertLess(later, self.g.fd)
+
+    def test_a_taken_slot_is_never_stolen_and_it_is_said(self):
+        hi = _devnull()
+        self.addCleanup(os.close, hi)
+        taken = _devnull()
+        self.addCleanup(os.close, taken)
+        fd, why = gate._place_high(_devnull(), [hi], slot=taken)
+        self.addCleanup(os.close, fd)
+        self.assertGreater(fd, hi)          # por encima de los de notificación igualmente
+        self.assertIn("taken", why)
+        os.fstat(taken)                     # y el que estaba ahí sigue abierto
+
+    def test_a_slot_beyond_the_limit_is_said_and_the_order_kept(self):
+        import resource
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
         lo = _devnull()
         hi = _devnull()
-        try:
-            os.close(lo)   # un hueco por debajo: lo recibiría el siguiente descriptor
-            moved = gate._above(_devnull(), [hi])
-            self.addCleanup(os.close, moved)
-            self.assertGreater(moved, hi)
-        finally:
-            os.close(hi)
+        self.addCleanup(os.close, hi)
+        os.close(lo)                        # un hueco por debajo: lo recibiría el siguiente descriptor
+        fd, why = gate._place_high(_devnull(), [hi], slot=soft + 10)
+        self.addCleanup(os.close, fd)
+        self.assertGreater(fd, hi)
+        self.assertIn("F_DUPFD", why)
 
     def test_without_a_permission_group_nothing_is_left_open(self):
         self.g.libc = FakeLibc(fail_perm=True)
@@ -95,7 +119,7 @@ class OpenOrder(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
-    """Soltar los grupos: el de permiso primero, sin marcas, con «permitir» a todo lo que esperaba en su cola."""
+    """Soltar los grupos: el de permiso primero, sin marcas, contestando todo lo que esperaba en su cola."""
 
     def setUp(self):
         with mock.patch.object(gate, "_libc", lambda: None):
@@ -180,18 +204,153 @@ class StopSignal(unittest.TestCase):
         self.assertGreaterEqual(g.wake_fd, 0)
         os.kill(os.getpid(), signal.SIGTERM)
         self.assertTrue(g.stop.wait(2))
+        self.assertEqual(g.stop_signal, signal.SIGTERM)
         import select
         r, _, _ = select.select([g.wake_fd], [], [], 2)
         self.assertEqual(r, [g.wake_fd])
 
     def test_the_unit_waits_little_for_a_clean_stop(self):
         u = gate.unit_text("/usr/bin/arx")
-        self.assertIn("TimeoutStopSec=15s", u)
+        self.assertIn("TimeoutStopSec=5s", u)
+        self.assertIn("WatchdogSignal=SIGKILL", u)   # congelado, sin volcado de memoria: el núcleo lo suelta ya
         # lo que impide a sudo leer sudoers dentro del gate sigue así: el arreglo no lo afloja
         self.assertIn("NoNewPrivileges=true", u)
         caps = next(line for line in u.splitlines() if line.startswith("CapabilityBoundingSet="))
         self.assertNotIn("CAP_SETUID", caps)
         self.assertNotIn("CAP_SETGID", caps)
+
+
+class StopWatch(unittest.TestCase):
+    """El vigía, ya pedido parar: si el bucle no empieza a soltar los grupos, o soltarlos no acaba, suelta él el de
+    permiso (retire: el núcleo contesta todo) y sale."""
+
+    def setUp(self):
+        with mock.patch.object(gate, "_libc", lambda: None):
+            self.g = gate.Gate({}, mode="observe")
+        self.g.fd = _devnull()
+        self.addCleanup(lambda: os.close(self.g.fd) if self.g.fd >= 0 else None)
+        for name, v in (("STOP_BUDGET_S", 0.2), ("RELEASE_BUDGET_S", 0.2)):
+            p = mock.patch.object(gate, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        from arx.modules import fanfd
+        self.retired = []
+        p = mock.patch.object(fanfd, "retire", self.retired.append)
+        p.start()
+        self.addCleanup(p.stop)
+        self.exits = []
+
+    def test_a_release_that_finishes_is_left_alone(self):
+        self.g.release_begun.set()
+        self.g.released.set()
+        self.assertTrue(gate._watch_stop(self.g, exit_=self.exits.append))
+        self.assertEqual((self.retired, self.exits), ([], []))
+
+    def test_a_loop_that_never_gets_to_release(self):
+        self.assertFalse(gate._watch_stop(self.g, exit_=self.exits.append))
+        self.assertEqual((self.retired, self.exits), ([self.g.fd], [4]))
+
+    def test_a_stop_asked_by_a_signal_is_not_a_failure(self):
+        """Revisión de gatefix2: con SIGTERM (systemctl stop) sale con 0; con 4 solo si nadie pidió parar."""
+        self.g.stop_signal = signal.SIGTERM
+        self.assertFalse(gate._watch_stop(self.g, exit_=self.exits.append))
+        self.assertEqual(self.exits, [0])
+
+    def test_a_release_that_hangs(self):
+        self.g.release_begun.set()
+        self.g.releasing, fd = self.g.fd, self.g.fd
+        self.g.fd = -1                      # release ya lo quitó de g.fd
+        self.assertFalse(gate._watch_stop(self.g, exit_=self.exits.append))
+        self.assertEqual((self.retired, self.exits), ([fd], [4]))
+        self.g.fd = fd
+
+    def test_release_marks_both_moments(self):
+        self.g.release()
+        self.assertTrue(self.g.release_begun.is_set() and self.g.released.is_set())
+        self.assertEqual(self.g.releasing, -1)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "run_service solo arranca en Linux")
+class ServiceOrder(unittest.TestCase):
+    """Segunda pasada: el try/finally empieza justo tras open() (un error al arrancar también suelta los grupos en
+    orden) y las marcas de PERMISO van lo último antes del bucle (nadie espera al gate mientras arranca lo demás)."""
+
+    def run_service(self, keeper_fails=False):
+        calls = []
+
+        def rec(name, ret=None):
+            def f(*a, **k):
+                calls.append(name)
+                return ret
+            return f
+
+        class Keeper:
+            def __init__(self, *a, **k):
+                if keeper_fails:
+                    raise RuntimeError("boom")
+                calls.append("keeper")
+                self.extra_fds = None
+
+            serve = rec("keeper.serve")
+            sync = rec("keeper.sync")
+            poll = rec("keeper.poll", [])
+            close = rec("keeper.close")
+
+        def loop_once(g):
+            calls.append("loop_once")
+            g.stop.set()
+        from arx.modules import provenance
+        def release(g):
+            calls.append("release")
+            g.release_begun.set()
+            g.released.set()
+        # el vigía de verdad corre en su hilo: sin release real saldría del proceso (os._exit) a los 2 s
+        watched = []
+        patches = [mock.patch.object(gate, "_libc", lambda: None),
+                   mock.patch.object(gate, "_watch_stop", lambda g, exit_=None: watched.append(g) or True),
+                   mock.patch.object(gate.Gate, "open", rec("open")),
+                   mock.patch.object(gate.Gate, "release", release),
+                   mock.patch.object(gate.Gate, "mark_files", rec("mark_files", 0)),
+                   mock.patch.object(gate.Gate, "mark_canaries", rec("mark_canaries", 0)),
+                   mock.patch.object(gate.Gate, "mark_zones", rec("mark_zones", 0)),
+                   mock.patch.object(gate.Gate, "mark_data", rec("mark_data", 0)),
+                   mock.patch.object(gate.Gate, "bpf_sync", rec("bpf_sync")),
+                   mock.patch.object(gate.Gate, "brake_sync", rec("brake_sync")),
+                   mock.patch.object(gate.Gate, "bpf_poll", rec("bpf_poll")),
+                   mock.patch.object(gate.Gate, "loop_once", loop_once),
+                   mock.patch.object(selfprotect, "Keeper", Keeper),
+                   mock.patch.object(provenance, "system_root", lambda: ""),
+                   mock.patch.object(gate, "_sd_notify", lambda m: calls.append(m)),
+                   mock.patch.object(gate, "_stop_on_signals", rec("signals")),
+                   mock.patch.object(gate, "_no_core_dumps", rec("no_core")),
+                   mock.patch.object(gate, "_forbid_processes", rec("no_processes")),
+                   # gatefix4: el filtro seccomp no se quita nunca: en el proceso de la suite, jamás
+                   mock.patch.object(gate, "_seccomp_no_processes", lambda: rec("seccomp")() or True),
+                   mock.patch.object(gate, "_save_status", lambda g: None),
+                   mock.patch.object(gate, "_append_events", lambda *a, **k: None),
+                   mock.patch.object(gate, "effective_mode", lambda cfg=None: "observe"),
+                   mock.patch.object(gate.sys, "setswitchinterval", lambda v: None)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        try:
+            gate.run_service({"gate": {"mode": "observe"}})
+        except RuntimeError:
+            pass
+        return calls
+
+    def test_permission_marks_go_last_before_the_loop(self):
+        calls = self.run_service()
+        for early in ("mark_data", "keeper.sync", "signals"):
+            self.assertLess(calls.index(early), calls.index("mark_files"), (early, calls))
+        self.assertLess(calls.index("mark_zones"), calls.index("READY=1"))
+        self.assertLess(calls.index("READY=1"), calls.index("loop_once"))
+        self.assertEqual(calls[calls.index("loop_once") + 2], "release")   # tras la vuelta (bpf_poll), lo primero
+
+    def test_a_failure_while_starting_still_releases(self):
+        calls = self.run_service(keeper_fails=True)
+        self.assertIn("release", calls)
+        self.assertNotIn("mark_files", calls)       # ninguna apertura retenida sin quien la conteste
 
 
 class NoSudoInTheGate(unittest.TestCase):
@@ -242,6 +401,29 @@ class NoSudoInTheGate(unittest.TestCase):
         self.assertFalse(acc.refresh()[2])
         acc.tell([1000, 1001], [])                     # el guardián cambia de opinión (una regla nueva en sudoers)
         self.assertEqual((set(acc.refresh()[0]), acc.refresh()[1]), ({1000, 1001}, set()))
+
+    def test_what_is_certain_here_beats_a_no_from_the_guard(self):
+        """Segunda pasada: un «no administra» del guardián puede ser de antes de un cambio de grupos; lo inmediato de
+        aquí que dice «administra» manda (nunca se niega a quien quizá administra)."""
+        acc = kguard.Accounts(cgroup_root=self.root, judge=lambda uid: True if uid == 1000 else None, local_only=True)
+        acc.tell([], [1000, 1001])
+        admins_, nonadmins, _ = acc.refresh()
+        self.assertEqual((set(admins_), nonadmins), ({1000}, {1001}))
+
+    def test_the_guard_verdicts_expire_without_news(self):
+        now = [1000.0]
+        with mock.patch.object(kguard.time, "monotonic", lambda: now[0]):
+            acc = kguard.Accounts(cgroup_root=self.root, judge=lambda uid: None, local_only=True)
+            acc.tell([1000], [1001])
+            self.assertEqual(acc.refresh()[1], {1001})
+            now[0] += kguard.TOLD_TTL_S - 10
+            acc.tell([1000], [1001])                   # lo mismo otra vez: sigue vivo
+            now[0] += kguard.TOLD_TTL_S - 10
+            self.assertEqual(acc.refresh()[1], {1001})
+            now[0] += 20                               # ya sin noticias más de TOLD_TTL_S
+            admins_, nonadmins, changed = acc.refresh()
+        self.assertTrue(changed)
+        self.assertEqual((admins_, nonadmins, acc.told), ({}, set(), {}))
 
     def test_a_verdict_in_both_lists_is_admin(self):
         acc = kguard.Accounts(cgroup_root=self.root, judge=lambda uid: None, local_only=True)
@@ -335,6 +517,32 @@ class GuardToGate(unittest.TestCase):
         self.assertEqual(len(told), 1)
         self.assertEqual(reply["kcover_accounts"], {"admins": 1, "nonadmins": 1, "unknown": 1, "from_guard": 2})
 
+    def test_a_trickling_client_gets_a_total_deadline(self):
+        """Segunda pasada: el plazo es de la petición entera, no de cada trozo."""
+        import time as _t
+        k, told = self._keeper()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        stop = threading.Event()
+
+        def trickle():
+            while not stop.is_set():
+                try:
+                    b.send(b" ")
+                except OSError:
+                    return
+                stop.wait(0.1)
+        t = threading.Thread(target=trickle)
+        t.start()
+        self.addCleanup(lambda: (stop.set(), t.join(2)))
+        t0 = _t.monotonic()
+        with mock.patch.object(selfprotect, "REQUEST_DEADLINE_S", 0.5), \
+                mock.patch.object(selfprotect, "_peer_pid", lambda c: 999):
+            k._handle(a)
+        self.assertLess(_t.monotonic() - t0, 2.0)
+        self.assertEqual(told, [])
+
     def test_the_guard_state_fits_even_when_large(self):
         """Antes se leían 4 KiB: con cientos de pids escalados o de cuentas, la petición llegaba cortada."""
         import json
@@ -349,3 +557,270 @@ class GuardToGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _rescue_module():
+    import importlib.util
+    path = os.path.join(os.path.dirname(__file__), "..", "packaging", "gate-rescue.py")
+    spec = importlib.util.spec_from_file_location("gate_rescue_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.LOG = os.path.join(_TMP, "gate-upgrade.jsonl")
+    return mod
+
+
+class GateRescue(unittest.TestCase):
+    """Segunda pasada: actualizar desde un gate anterior a 0.1.2 (packaging/gate-rescue.py, en el preinst y el %pre).
+    La parte del núcleo (A con pidfd_getfd, B de verdad) la prueba lab/fanotify-order.py como root."""
+
+    def setUp(self):
+        self.gr = _rescue_module()
+        self.t = [0.0]
+        self.killed = []
+        self.gone = [False]
+
+    def clock(self):
+        self.t[0] += 0.05
+        return self.t[0]
+
+    def patch(self, **kw):
+        for name, value in kw.items():
+            p = mock.patch.object(self.gr, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def kill(self, pid, tid, start, switches):
+        self.killed.append((pid, tid, start))
+        self.gone[0] = True
+        return True
+
+    GATE_M = {"ino": {(1, 10): 0x10000}, "sb": {}, "mnt": {}}
+    OTHER_M = {"ino": {(1, 20): 0x10000}, "sb": {}, "mnt": {}}
+    FILES = {"gate": {"file": (1, 10), "parent": (1, 2), "mnt": 5, "exec": False},
+             "other": {"file": (1, 20), "parent": (1, 2), "mnt": 5, "exec": False},
+             "unknown": {"uncertain": True}}
+
+    def b_path(self, waiters, verdicts=None, inits=(), others=True, other_unknown=False, rounds_until_gone=None,
+               ambiguous_s=30.0, late=(), switches=None, gate_ok=True):
+        """La vía B con un gate retenido en fsnotify_destroy_group y estas tareas esperando; `verdicts`: pid → lo que
+        abre según las marcas («gate», «other», «unknown»); `late`: las que solo aparecen después del primer barrido."""
+        verdicts = verdicts or {}
+        loops, sweeps = [0], [0]
+
+        def exited(pid, start=None):
+            loops[0] += 1
+            return self.gone[0] or (rounds_until_gone is not None and loops[0] > rounds_until_gone)
+
+        def waiting(skip):
+            sweeps[0] += 1
+            return {(w, w): {"pid": w, "tid": w} for w in waiters if w not in skip
+                    and (w not in late or sweeps[0] > 2)}
+        self.patch(perm_fd=lambda pid: 3 if pid == 777 else None, start_of=lambda pid: 1, tasks=lambda pid: [pid],
+                   exited=exited, stack=lambda pid, tid: ["fsnotify_destroy_group", "fanotify_release"],
+                   process_marks=lambda pid: (self.GATE_M, True, gate_ok),
+                   other_groups=lambda skip: (self.OTHER_M, others, other_unknown),
+                   fanotify_waiters=waiting,
+                   target_of=lambda pid, tid: self.FILES.get(verdicts.get(pid), {"uncertain": True}),
+                   ctx_switches=(switches or (lambda pid, tid: 7)),
+                   container_init=lambda pid: pid in inits,
+                   _kthread=lambda pid: False, _who=lambda pid: {"pid": pid, "comm": "sudo", "cgroup": "/x"})
+        with mock.patch.object(self.gr.time, "sleep", lambda s: None):
+            return self.gr.rescue(777, lambda: None, use_getfd=False, kill=self.kill, now=self.clock, stuck_s=1.0,
+                                  ambiguous_s=ambiguous_s, exit_s=90)
+
+    def test_b_kills_who_waits_for_the_old_gate_and_logs_only_comm_pid_cgroup(self):
+        me = os.getpid()
+        res = self.b_path([4242, me], verdicts={4242: "gate", me: "gate"})
+        self.assertEqual(res["how"], "B")
+        self.assertTrue(res["exited"])
+        self.assertEqual(self.killed, [(4242, 4242, 1)])          # nunca este proceso ni sus padres
+        with open(self.gr.LOG) as f:
+            rec = [json.loads(line) for line in f if '"killed_waiter"' in line][-1]
+        self.assertEqual({k for k in rec if k not in ("at", "msg", "action")}, {"pid", "comm", "cgroup", "why"})
+
+    def test_b_never_kills_who_waits_for_another_product(self):
+        """Revisión: fapolicyd, un antivirus en acceso… que tarda en contestar; quien le espera fija la marca del gate
+        un rato, pero no lo retiene: nunca se le mata."""
+        res = self.b_path([4242], verdicts={4242: "other"}, rounds_until_gone=3000)
+        self.assertEqual(self.killed, [])
+        self.assertEqual(res["spared"], 1)
+
+    def test_an_unreadable_other_group_is_never_no_other_group(self):
+        """Comprobación final: un error leyendo /proc de otro producto (EACCES, EPERM) era «no hay otro grupo» y
+        llevaba al atajo de 1 s. Ahora es «no se sabe»: 30 s como poco."""
+        killed_at = []
+
+        def kill(pid, tid, start, switches):
+            killed_at.append(self.t[0])
+            self.gone[0] = True
+            return True
+        self.kill = kill
+        self.b_path([4242], verdicts={4242: "unknown"}, others=False, other_unknown=True)
+        self.assertEqual(len(killed_at), 1)
+        self.assertGreaterEqual(killed_at[0], 30.0)
+
+    def test_b_waits_much_longer_when_it_cannot_say_who_is_waited_for(self):
+        killed_at = []
+
+        def kill(pid, tid, start, switches):
+            killed_at.append(self.t[0])
+            self.gone[0] = True
+            return True
+        self.kill = kill
+        self.b_path([4242], verdicts={4242: "unknown"}, ambiguous_s=30.0)
+        self.assertGreaterEqual(killed_at[0], 30.0)
+
+    def test_without_other_permission_groups_anyone_waiting_waits_for_the_gate(self):
+        self.b_path([4242], verdicts={4242: "unknown"}, others=False)
+        self.assertEqual([k[0] for k in self.killed], [4242])
+        self.assertLess(self.t[0], 10)
+
+    def test_only_who_already_waited_when_the_gate_got_stuck(self):
+        """Comprobación final (5): candidatos, solo los del primer barrido (+100 ms) tras verlo retenido."""
+        self.b_path([4243, 4242], verdicts={4242: "gate", 4243: "gate"}, late=(4243,))
+        self.assertEqual([k[0] for k in self.killed], [4242])
+
+    def test_a_task_that_woke_up_is_another_wait(self):
+        """Comprobación final (4): si cambian sus cambios de contexto voluntarios, despertó: deja de ser candidata."""
+        n = [0]
+
+        def switches(pid, tid):
+            n[0] += 1
+            return n[0]
+        self.b_path([4242], verdicts={4242: "gate"}, switches=switches, rounds_until_gone=200)
+        self.assertEqual(self.killed, [])
+
+    def test_a_container_init_only_with_certainty(self):
+        self.b_path([4242], verdicts={4242: "unknown"}, inits=(4242,), rounds_until_gone=3000)
+        self.assertEqual(self.killed, [])
+        self.gone[0] = False
+        self.b_path([4243], verdicts={4243: "gate"}, inits=(4243,))
+        self.assertEqual([k[0] for k in self.killed], [4243])
+
+    def test_b_never_kills_while_the_gate_just_passes_through_destroy(self):
+        seen = []
+
+        def stack(pid, tid):
+            seen.append(1)
+            return ["fsnotify_destroy_group"] if len(seen) == 1 else ["do_exit"]
+        self.patch(perm_fd=lambda pid: None, start_of=lambda pid: 1, tasks=lambda pid: [pid],
+                   exited=lambda pid, start=None: len(seen) >= 3, stack=stack,
+                   process_marks=lambda pid: (self.GATE_M, True, True),
+                   other_groups=lambda skip: (self.OTHER_M, False, False),
+                   fanotify_waiters=lambda skip: {(4242, 4242): {"pid": 4242, "tid": 4242}},
+                   target_of=lambda pid, tid: {"uncertain": True}, ctx_switches=lambda pid, tid: 1,
+                   container_init=lambda pid: False,
+                   _kthread=lambda pid: False, _who=lambda pid: {"pid": pid, "comm": "x", "cgroup": ""})
+        with mock.patch.object(self.gr.time, "sleep", lambda s: None):
+            res = self.gr.rescue(777, lambda: None, kill=self.kill, now=self.clock, stuck_s=1.0)
+        self.assertTrue(res["exited"])
+        self.assertEqual(self.killed, [])
+
+    def test_the_marks_of_a_group_come_from_its_whole_fdinfo(self):
+        text = ("pos:\t0\nflags:\t02\nmnt_id:\t20\nino:\t401\n"
+                "fanotify flags:5 event-flags:8000\n"
+                "fanotify ino:4029e sdev:fe00001 mflags:0 mask:10000 ignored_mask:0 fhandle-bytes:8 fhandle-type:1 "
+                "f_handle:9e020400\n"
+                "fanotify ino:1b sdev:24 mflags:0 mask:8040000 ignored_mask:0\n"
+                "fanotify sdev:36 mflags:0 mask:40000 ignored_mask:0\n"
+                "fanotify mnt_id:1f mflags:0 mask:10000 ignored_mask:0\n")
+        m = self.gr.parse_marks(text)
+        self.assertEqual(m, {"ino": {(0xfe00001, 0x4029e): 0x10000, (0x24, 0x1b): 0x8040000},
+                             "sb": {0x36: 0x40000}, "mnt": {0x1f: 0x10000}})
+        with self.assertRaises(self.gr.Unknown):          # una línea cortada no se da por buena
+            self.gr.parse_marks("fanotify flags:5\nfanotify ino:4029e sdev:fe0")
+        hit = self.gr._hits
+        self.assertTrue(hit({"file": (0xfe00001, 0x4029e), "parent": None, "mnt": 1, "exec": False}, m))
+        # una carpeta de las zonas (exec, con EVENT_ON_CHILD): ejecutar algo dentro sí, leerlo no
+        self.assertTrue(hit({"file": (0x24, 5), "parent": (0x24, 0x1b), "mnt": 1, "exec": True}, m))
+        self.assertFalse(hit({"file": (0x24, 5), "parent": (0x24, 0x1b), "mnt": 1, "exec": False}, m))
+        self.assertFalse(hit({"file": (0x36, 5), "parent": None, "mnt": 1, "exec": False}, m))  # sb solo de exec
+        self.assertTrue(hit({"file": (0x99, 5), "parent": None, "mnt": 0x1f, "exec": False}, m))
+        v, gate = self.gr.verdict, (m, True)
+        none, some, unknown = (m, False, False), (self.gr._empty_marks(), True, False), (m, False, True)
+        t = {"file": (0xfe00001, 0x4029e), "parent": None, "mnt": 1, "exec": False}
+        self.assertEqual(v({"uncertain": True}, gate, none), "gate")   # sin otros grupos, seguro: solo el gate
+        self.assertEqual(v({"uncertain": True}, gate, some), "maybe")
+        self.assertEqual(v(t, gate, some), "gate")
+        self.assertEqual(v(t, gate, unknown), "maybe")                   # ilegible: nunca el atajo
+        self.assertEqual(v(dict(t, exec=True), gate, some), "maybe")     # ejecutar, con otro grupo
+        self.assertEqual(v(t, (m, False), some), "maybe")                # las marcas del gate, ilegibles
+        self.assertEqual(v({"file": (9, 9), "parent": None, "mnt": 1, "exec": False}, gate, some), "other")
+
+    def test_only_fanotify_groups_count_not_paths_that_say_fanotify(self):
+        links = {"3": "anon_inode:[fanotify]", "6": "/mnt/arx-fanotify-order/secret"}
+        infos = {"3": "fanotify flags:5 event-flags:8000\n"}
+        self.patch(_listdir=lambda path: list(links), _read_all=lambda path: infos.get(path.rsplit("/", 1)[1]))
+        with mock.patch.object(self.gr.os, "readlink", lambda path: links[path.rsplit("/", 1)[1]]):
+            self.assertEqual([(fd, fl) for fd, fl, _ in self.gr.fanotify_groups(1)], [(3, 5)])
+
+    def test_errors_reading_proc_are_unknown_never_nothing(self):
+        def boom(path):
+            raise PermissionError(13, "denied")
+        with mock.patch.object(self.gr.os, "listdir", boom):
+            marks, any_perm, unknown = self.gr.other_groups(set())
+        self.assertTrue(unknown)
+        self.assertEqual(self.gr._read_all("/nonexistent/arx-gatefix"), None)   # ya no está: no es un error
+
+    def test_a_pid_taken_by_another_process_counts_as_exited(self):
+        self.patch(start_of=lambda pid: 99, tasks=lambda pid: [pid], task_state=lambda pid, tid: "S")
+        self.assertTrue(self.gr.exited(777, start=1))
+        self.assertFalse(self.gr.exited(777, start=99))
+
+    def test_no_gate_running_just_stops_the_unit(self):
+        stops = []
+        self.patch(main_pid=lambda: 0, _stop=lambda no_block=True: stops.append(no_block))
+        with mock.patch.object(self.gr.sys, "platform", "linux"):
+            self.assertEqual(self.gr.main(), 0)
+        self.assertEqual(stops, [False])
+
+    def test_the_packages_carry_it_and_fall_back_to_a_plain_stop(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "packaging", "build-deb.sh")) as f:
+            deb = f.read()
+        pre = deb.split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]
+        self.assertEqual(pre.count("@ARX_GATE_RESCUE@\n"), 1)
+        self.assertIn('dpkg --compare-versions "$2" lt 0.1.2', pre)
+        self.assertIn("systemctl stop arx-gate.service", pre.split("@ARX_GATE_RESCUE@", 1)[1])
+        self.assertIn('packaging/gate-rescue.py"', deb)
+        with open(os.path.join(root, "packaging", "build-rpm.sh")) as f:
+            rpm = f.read()
+        self.assertIn("$GATE_RESCUE_B64\nARXRESCUE\n", rpm)
+        self.assertIn("rpm.vercmp('\\$OLD', '0.1.2')", rpm)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and __import__("shutil").which("python3"),
+                         "el preinst de verdad, en Linux")
+    def test_the_real_preinst_runs_the_helper_only_from_before_0_1_2(self):
+        import base64
+        import shutil
+        import subprocess
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "packaging", "build-deb.sh")) as f:
+            pre = f.read().split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0] + "\n"
+        with open(os.path.join(root, "packaging", "gate-rescue.py"), "rb") as f:
+            pre = pre.replace("@ARX_GATE_RESCUE@\n", base64.encodebytes(f.read()).decode())
+        d = tempfile.mkdtemp(dir=_TMP)
+        self.addCleanup(shutil.rmtree, d, True)
+        pre = pre.replace("@ARX_DEB_VERSION@", "0.1.2").replace("/run/", d + "/run/").replace("/etc/", d + "/etc/")
+        os.makedirs(os.path.join(d, "run", "systemd", "system"))
+        os.makedirs(os.path.join(d, "bin"))
+        with open(os.path.join(d, "bin", "systemctl"), "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "%s/calls"\ncase "$*" in *ActiveState*) echo inactive ;; esac\n'
+                    'exit 0\n' % d)
+        with open(os.path.join(d, "bin", "dpkg"), "w") as f:   # 0.1.1.1 < 0.1.2; 0.1.2 no
+            f.write('#!/bin/sh\n[ "$2" = 0.1.1.1 ] && [ "$3" = lt ] && exit 0\nexit 1\n')
+        for n in ("systemctl", "dpkg"):
+            os.chmod(os.path.join(d, "bin", n), 0o755)
+        with open(os.path.join(d, "preinst"), "w") as f:
+            f.write(pre)
+        env = {"PATH": d + "/bin:/usr/bin:/bin"}
+        for old, helper in (("0.1.1.1", True), ("0.1.2", False)):
+            if os.path.exists(os.path.join(d, "calls")):
+                os.unlink(os.path.join(d, "calls"))
+            r = subprocess.run(["/bin/sh", os.path.join(d, "preinst"), "upgrade", old], env=env,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(os.path.join(d, "calls")) as f:
+                calls = f.read().splitlines()
+            self.assertEqual("show -p MainPID --value arx-gate.service" in calls, helper, (old, calls))
+            self.assertIn("stop arx-gate.service", calls)

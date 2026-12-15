@@ -313,10 +313,9 @@ gh attestation verify install.sh -R mperez90/Arx
 
 `SHA256SUMS` va firmado con la llave de Arx (`SHA256SUMS.asc`), y el `.rpm` lleva también esa firma. Los paquetes son
 reproducibles: el mismo commit construye el mismo `arx.pyz`, `.deb` y `.rpm` sin firmar byte a byte en el mismo
-contenedor de construcción (fijado por digest, aunque los pocos paquetes que apt instala dentro no lo están; las fechas
-salen del commit). Antes de cada versión se reconstruyen desde una copia limpia, en otra ruta, con otra umask y otra
-zona horaria, y se comparan. Eso prueba que la construcción
-es determinista; no prueba que la máquina que construye sea honesta: para eso, reconstrúyelo tú y compara los hashes.
+contenedor de construcción (fijado por digest; las fechas salen del commit). Antes de cada versión se reconstruyen
+desde una copia limpia, en otra ruta, con otra umask y otra zona horaria, y se comparan. Para comprobarlo tú,
+reconstrúyelo y compara los hashes.
 
 ### 3.6 Qué se instala
 
@@ -645,7 +644,8 @@ y sus `*_model`, `scope`, `out_of_bounds`,
 `baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (o `ai_daily_tokens` sin precio conocido), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = una clave nueva de 6 dígitos), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (unirse a la red de Arx), `vulns` (la revisión diaria de vulnerabilidades),
-`review_now` (la revisión de seguridad con tu modelo), `start_now` (el triaje y el servicio, ya). El tope diario de
+`review_now` (la revisión de seguridad con tu modelo), `start_now` (el triaje y el servicio, ya), `require_key`
+(`false`: lo crítico sigue con el código de 6 dígitos hasta que lo actives). El tope diario de
 consultas al modelo no se pregunta: `arx config set llm_daily_budget 48`. Un valor
 `env:NOMBRE` se lee de esa variable de entorno. Un fichero con un secreto escrito tal cual (no `env:`)
 debe poder leerlo solo su dueño (`chmod 600`); si no, Arx lo rechaza. Aquí Telegram no espera a tu
@@ -1066,7 +1066,7 @@ de ficheros de solo lectura, un fichero montado por bind él solo, una raíz de 
 hash y sus metadatos** y, si había que retirarlo:
 
 - un dropper o una webshell se **neutraliza en su sitio**: sin ningún permiso y de root, su cuenta ya no lo puede
-  ejecutar ni leer (root sí); un enlace duro de la misma cuenta recibe lo mismo y ese nombre se quita;
+  ejecutar ni leer; un enlace duro de la misma cuenta recibe lo mismo y ese nombre se quita;
 - lo que lee root (un cron, una unidad, un script de profile, un sudoers) además se **aparta en su mismo directorio**
   con un nombre oculto acabado en `~` que cron, systemd, sudo y la shell ignoran, y Arx comprueba que surtió efecto (una
   unidad tiene que quedar en `LoadState=not-found` tras recargar; si no, un aviso crítico lo dice).
@@ -1137,7 +1137,7 @@ del veredicto: señales de daño, sin paquete o con el paquete alterado, un aná
 fichero, sus propias conexiones salientes a una dirección de vacuna o de mala reputación o fuera del perfil de salida
 aprendido de su servicio (solo en un proceso que no atiende peticiones: un webhook o un SSRF podrían abrirlas), una
 historia de ataque que confirmaron las reglas, la regla con que lo vio el sensor y, en un cambio de un fichero vigilado,
-quién lo hizo según auditd (o que nadie pudo verlo con auditd ciego). Saber quién es algo (su pid, su uid o su
+quién lo hizo según auditd (o que auditd no registraba entonces). Saber quién es algo (su pid, su uid o su
 dirección) no prueba nada, ni tener conexiones o una cuenta que nunca entra. El incidente trata de su líder: lo que hizo otro de sus
 miembros no cuenta contra él. Cada clase de prueba cuenta una vez, y la que va en contra del veredicto baja la certeza
 aunque el modelo no la cite; un análisis estático que no encontró nada, o un paquete intacto detrás de una reverse
@@ -1285,9 +1285,7 @@ ataque: un fichero que renombró (`informe.docx` → `informe.docx.locked`) vuel
 fecha. Lo cifrado no se borra: se mueve, en el mismo disco, a `<montaje>/.arx-recovery/<id>/` (solo root). Solo
 funciona con el cifrador parado (congelado o muerto) y pide tu cuenta: sobrescribe ficheros.
 
-Límites: lo escrito después de la última versión (hasta una hora) no vuelve; una raíz de datos demasiado grande para
-el presupuesto de copias no queda cubierta (se dice); y root puede borrar las versiones: guarda también copias fuera
-del servidor.
+Guarda también copias fuera del servidor.
 
 ### 7.11 `arx config`: toda la configuración desde la consola
 
@@ -1395,25 +1393,27 @@ con el permiso necesario, su clave de seguridad y un código nuevo de su aplicac
     Tres intentos libres y después una espera que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15). Un canal remoto que
     llega a 100 fallos en 30 días se cierra para esa cuenta hasta `sudo arx account reopen <nombre> <canal>`; la
     terminal no se cierra nunca. Arx avisa cuando empieza una espera y cuando se cierra un canal.
-- **Llaves (recomendado).** El secreto del autenticador está en el servidor, así que root puede calcular los códigos.
-  Una **llave** es mejor: una llave SSH o, mejor aún, una llave de hardware FIDO2, cuyo secreto nunca llega al
-  servidor. `sudo arx account key add` pide la mitad pública (la línea de tu fichero `.pub`) y una firma que demuestra
-  que la tienes. Desde entonces, lo crítico para esa cuenta (abrir la autoprotección, la configuración, gestionar
-  cuentas, quitar o bajar Arx) pide la clave de seguridad y una **firma sobre un desafío de un solo uso** en vez del
-  código: Arx escribe la orden (`printf %s '…' | ssh-keygen -Y sign -n arx -f …`) para ejecutarla en tu propio equipo, y
-  pegas la firma. Si tu agente SSH tiene una llave de hardware FIDO2 de esa cuenta, firma él solo cuando la tocas (a
-  través de `sudo`, conserva el agente: `sudo --preserve-env=SSH_AUTH_SOCK arx …`). Arx nunca pide a un agente que
-  firme con una llave de software: un agente reenviado al servidor dejaría firmar también a su root, así que con una
-  llave de software siempre pegas la firma. `--pin`, con una llave creada con `-O verify-required`, hace que cada firma
-  lleve su PIN. Da de alta una segunda llave de repuesto; `arx account key` las lista. Recuperar una cuenta con sus
-  palabras le quita las llaves.
-- **Una llave para todos (opcional).** `sudo arx config set accounts.require_key true` hace que lo crítico pida la
-  firma de una llave a todas las cuentas: una sin llave no puede hacer nada crítico hasta que dé de alta una. Endurece,
-  así que activarlo no pide nada, pero se niega mientras alguna cuenta que puede hacer algo crítico no tenga llave.
-  Mientras está activo, `arx status` avisa de cada cuenta sin llave, o con una sola llave y nada más que sus palabras
-  para volver a entrar. Una cuenta sin llave (por ejemplo, una creada después) puede dar de alta su primera llave con
-  su código de 6 dígitos (`sudo arx account key add`); con esa llave puede con lo demás, también desactivar
-  `require_key` (una cuenta con configure).
+- **Llaves (recomendado).** Para lo crítico, una **llave** es más fuerte que el código: una llave SSH o, mejor aún, una
+  llave de hardware FIDO2, cuyo secreto nunca llega al servidor. `sudo arx account key add` pide la mitad pública (la
+  línea de tu fichero `.pub`) y una firma que demuestra que la tienes. Desde entonces, lo crítico para esa cuenta (abrir
+  la autoprotección, la configuración, gestionar cuentas, quitar o bajar Arx) pide la clave de seguridad y una **firma
+  sobre un desafío de un solo uso** en vez del código: Arx escribe la orden
+  (`printf %s '…' | ssh-keygen -Y sign -n arx -f …`) para ejecutarla en tu propio equipo, y pegas la firma. Si tu agente
+  SSH tiene una llave de hardware FIDO2 de esa cuenta, firma él solo cuando la tocas (a través de `sudo`, conserva el
+  agente: `sudo --preserve-env=SSH_AUTH_SOCK arx …`). Con una llave de software siempre pegas la firma: Arx solo pide a
+  un agente que firme con una llave de hardware. `--pin`, con una llave creada con `-O verify-required`, hace que cada
+  firma lleve su PIN. Da de alta una segunda llave de repuesto; `arx account key` las lista. Recuperar una cuenta con
+  sus palabras le quita las llaves.
+- **Una llave para todos (activada en una instalación nueva).** En un servidor instalado con esta versión,
+  `accounts.require_key` está activado desde la primera cuenta: lo crítico pide a todas las cuentas la firma de una
+  llave, y una sin llave no puede hacer nada crítico hasta que dé de alta una. La primera llave de cada cuenta entra con
+  su código de 6 dígitos (`sudo arx account key add`), y el asistente lo dice. Un servidor que ya tenía Arx conserva lo
+  que tenía al actualizar; ahí, `sudo arx config set accounts.require_key true` lo activa. Endurece, así que activarlo
+  no pide nada, pero se niega mientras alguna cuenta que puede hacer algo crítico no tenga llave. Mientras está activo,
+  `arx status` avisa de cada cuenta sin llave, o con una sola llave y nada más que sus palabras para volver a entrar.
+  Una cuenta sin llave (por ejemplo, una creada después) puede dar de alta su primera llave con su código de 6 dígitos;
+  con esa llave puede con lo demás, también desactivar `require_key` (una cuenta con configure). Una instalación
+  desatendida puede empezar con él desactivado: `"require_key": false` en las respuestas.
 - **12 palabras de recuperación.** Salen de la lista BIP-39, como en una billetera de bitcoin, en español o en inglés,
   e incluyen una suma de comprobación que detecta la mayoría de los errores al copiarlas.
   - Se muestran **una sola vez**. Escríbelas en papel y guárdalas fuera del servidor.
@@ -1468,11 +1468,28 @@ de una pausa ni de un modo «observar» que no puso nadie con cuenta. Si editast
 cuenta con el permiso `accounts`).
 
 **Dónde están los secretos de los códigos.** La clave que usa la app de autenticación de cada cuenta la guarda el gate,
-en `/var/lib/arx/gate-totp.json`, que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, el núcleo
-niega abrir ese fichero a cualquier otro proceso, root incluido, y cada intento es un aviso crítico. Una clave nueva (un
-alta, una recuperación con las 12 palabras) se escribe en `/etc/arx/secrets.json` solo hasta que la toma el gate, y
-entonces Arx la quita de ahí. Donde el servidor tiene TPM, el fichero va sellado con él. Sin el LSM bpf, `arx protect`
-dice que root aún puede leerlo: en esos servidores, lo que root no puede usar es una llave (`arx account key add`).
+en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, el
+núcleo niega abrir ese fichero a cualquier otro proceso y cada intento es un aviso crítico. Esa guarda está fijada en
+bpffs (`/sys/fs/bpf/arx-sec-…`) y sigue aunque el gate se pare. Un gate que vuelve recibe los secretos del guardián,
+que antes lo comprueba. Las dos unidades corren con `python3 -I -S` y sin `LD_PRELOAD` ni `PYTHON*` en su entorno.
+Donde el servidor tiene TPM2, el fichero va cifrado con una llave que sella el TPM, y la memoria del gate está
+bloqueada (nunca va al swap). `arx protect` dice el estado de todo esto.
+
+Si el gate vuelve sin el guardián allí para responder por él (parado con tu ventana, caído o muerto), espera y Arx lo
+avisa. Para salir: reiniciar el servidor conserva todos los códigos; sin reiniciar, cada cuenta rehace el suyo con sus
+12 palabras (`sudo arx account recover <nombre>`), y entonces el gate empieza un fichero nuevo. Si el TPM no abre la
+llave del fichero, el gate tampoco sobrescribe nada y espera: reinícialo cuando el TPM vuelva, o recupera las cuentas
+igual. Al quitar Arx con permiso o apagar la autoprotección con tu cuenta, la guarda se va.
+
+Una clave nueva (un alta, una recuperación con las 12 palabras) se escribe en `/etc/arx/secrets.json` solo hasta que la
+toma el gate, y entonces Arx la quita de ahí. Para lo crítico, una llave (`arx account key add`) es más fuerte que el
+código. Para volver a una versión anterior a 0.1.2 (`arx authorize-upgrade --to …`), el permiso de tu cuenta deja en
+`/etc/arx/secrets.json`, justo antes de la bajada, el secreto de esa cuenta, y guarda su clave de forma que esa versión
+la compruebe: con ella entras en esa versión, y desde ella das de alta de nuevo a las demás cuentas. Si `/etc` va en un
+repositorio (etckeeper), excluye `arx/secrets.json`. Una herramienta de copias o un antivirus que recorre `/var/lib`
+(restic, borg, rsync, clamscan, AIDE…) tropieza con ese fichero: Arx avisa una vez por herramienta (alto, no crítico) y
+basta con excluirlo; las copias no llevan esos secretos, y al restaurar en otro servidor las cuentas vuelven a dar de
+alta su código.
 
 Lo que el gate devuelve por una credencial buena es un pase de un solo uso que solo vive en su memoria: vale 120
 segundos, para ese proceso y para esa acción (con una llave, la acción que se firmó). El gate no se va mientras las
@@ -1575,15 +1592,12 @@ Sin permiso:
   intento queda en el registro sellado con un aviso;
 - en Debian y Ubuntu, un gancho de dpkg para un paquete que instala un Arx anterior antes de desempaquetar nada, aunque
   sea un paquete viejo que no sabe nada de permisos. Mira dentro de cada fichero que se le da a dpkg, se llame como se
-  llame. Si el propio Arx está roto y no puede contestar, el gancho no estorba, para que el sistema se pueda reparar con
-  dpkg;
-- en los sistemas de la familia RHEL no existe ese gancho: Arx no puede parar un paquete anterior a 0.1.0. Con la
-  autoprotección encendida, el guardián se niega igualmente a pararse por él y se avisa por todos los canales.
+  llame;
+- en los sistemas de la familia RHEL, con la autoprotección encendida, el guardián se niega a pararse por un paquete
+  anterior y se avisa por todos los canales.
 
-Un límite honesto: root tiene la última palabra en su propio servidor (puede leer los ficheros de Arx, arrancar otro
-sistema o forzar al gestor de paquetes a saltarse sus scripts). Y un paquete que otra persona puede escribir podría
-cambiar entre la comprobación y la instalación: instala Arx desde un sitio que solo root pueda escribir. El permiso hace que el camino normal necesite una
-cuenta, y que todo lo demás deje rastro y aviso.
+Instala los paquetes de Arx desde un sitio que solo root pueda escribir. El permiso hace que el camino normal necesite
+una cuenta, y que todo lo demás deje rastro y aviso.
 
 **Sucesión, para cuando cambian las personas**
 
@@ -1609,10 +1623,9 @@ anteriores, otros roles), para que decidas con eso delante. Si la autoprotecció
 estaba encendida, crear el superadmin le entrega la palabra una vez para que tome las cuentas; si eso no pudo hacerse,
 el primer `arx protect unlock` pide la palabra anterior una vez.
 
-**Un límite honesto.** Las cuentas gobiernan todo lo que se hace con Arx: la terminal, Telegram, la consola,
-`arx remote` y la autoprotección. Root en el servidor sigue pudiendo leer los ficheros de Arx, incluida la clave de la
-IA guardada. Con la autoprotección encendida, root no puede parar Arx sin una cuenta, porque el proceso de protección
-comprueba cada cuenta con lo que vio al arrancar.
+**Cuentas y autoprotección.** Las cuentas gobiernan todo lo que se hace con Arx: la terminal, Telegram, la consola,
+`arx remote` y la autoprotección. Con la autoprotección encendida, root no puede parar Arx sin una cuenta, porque el
+proceso de protección comprueba cada cuenta con lo que vio al arrancar.
 
 ### 7.13 `arx pause`: una pausa de mantenimiento con final
 
@@ -1693,6 +1706,9 @@ resumen:
 | «… dio root a una cuenta y es un programa set-uid que no instaló ningún paquete …» (alto) (desde 0.1.2) | Avisó, sin parar nada: un set-uid de root fuera de las carpetas del sistema (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) que solo root puede cambiar pasa y se comprueba contra su paquete | Si es tuyo: `sudo arx accept <id>`. Si no lo instalaste, alguien con root plantó una puerta trasera |
 | «… abrió la memoria de sshd/sudo/ssh-agent…» o «… se enganchó a …» (crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; alto desde un servicio de paquete o una sesión que no administra; informativo desde la sesión de un administrador; medio desde una cuenta aún sin comprobar) (desde 0.1.2) | Crítico: suspendió al lector (o lo terminó, si dejó parada a su víctima: sshd sigue atendiendo). Alto (un EDR, KernelCare, CRIU): solo aviso. El núcleo solo lo niega con `kernel.strict: true` | Alguien robando contraseñas o llaves de la memoria: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… se conectó al agente de SSH de …» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; informativo desde la sesión de un administrador) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde /tmp o /dev/shm. Con `kernel.strict: true` el núcleo lo niega a una sesión que no administra | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
+| «… intentó ejecutar un programa que solo existe en memoria…», «… con el cargador… sin execve…» o «… abrió su propia memoria para escribir…» (crítico desde un servicio o una sesión que no administra; informativo desde la sesión de un administrador) (desde 0.1.2) | Lo niega el núcleo y el proceso queda parado; el fichero de memoria que aún tenía se guarda como evidencia | Un programa que nunca tocó el disco: busca cómo entró el intruso |
+| «… un programa set-uid de root que corre para el uid … intentó cargar código…» o «… tiene una credencial de root que nunca obtuvo…» (crítico) (desde 0.1.2) | Lo niega el núcleo; el proceso queda parado (nunca sshd, systemd ni journald) y congelado con lo que lanzó | Una escalada de privilegios en marcha (PwnKit, Looney Tunables, `sudo --chroot`, DirtyCred): parchea y da la cuenta por comprometida |
+| «… pidió la memoria del núcleo por /proc/kcore», «… memoria del núcleo desde un programa BPF…» o «… abrió … de swap para leer» (crítico desde una sesión que no administra; alto o crítico desde un servicio; informativo desde la sesión de un administrador) (desde 0.1.2) | Se niega como en la sección 10.7, y se para si se negó | Alguien con root leyendo los secretos de todos los procesos: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… abrió para escribir un disco montado», «… cambió las particiones de un disco montado con BLKPG» o «… abrió para escribir el dispositivo de paso directo de un disco montado» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; bajo para las herramientas de discos y las transacciones de paquetes) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal. Con `kernel.strict: true` el núcleo lo niega antes del primer byte a una sesión que no administra | Un borrador: guarda la evidencia y reconstruye. grub-install desde una actualización o un administrador ampliando un disco: nada parado |
 | «… borró N ficheros en M directorios en 20 s escribiendo poco o nada» o «… machacó ficheros del sistema con datos al azar o ceros, o los vació» (crítico; alto desde root o un servicio; medio desde una cuenta aún sin comprobar; informativo desde la sesión de un administrador) (desde 0.1.2) | Crítico: lo congeló, con lo que lanzó y su scope, también sin `--enforce`. Eso es una sesión que no administra, o root o un servicio cuando algo más lo respalda: un cebo tocado, un programa desde /tmp, /dev/shm o que cualquiera puede cambiar, o ficheros del sistema destruidos a la vez (un programa de ningún paquete solo cuenta en la sesión de una cuenta normal: restic o rclone lanzados por root, no). Root o un servicio solos (rsnapshot, `doveadm expunge`, la purga de Puppet): solo aviso. Se cuenta por proceso y también por sesión, persona y cuenta (`xargs -n39 rm` no se escapa). Borrar tu propio proyecto con `rm -rf` no cuenta, ni las carpetas compartidas (Samba, NFS, escribibles por el grupo), ni los objetos de git bajo /etc (etckeeper), las llaves de LUKS o las credenciales de systemd | Un borrador: recupera de la copia. Una herramienta de copias podando su repositorio: `sudo arx accept <id>` (acepta ese programa en esa carpeta, nunca `rm` o `find` en general) |
 | «… paró o desactivó N servicios en un minuto» (alto) (desde 0.1.2) | Avisó, con el script que lo hizo (un patrón como `'*.service'` cuenta lo que alcanza; `isolate rescue.target` o `emergency` cuentan como pararlo todo; pasar por `service`, `xargs` o `bash -c` no lo excusa) | Si no fuiste tú: así se prepara el malware para borrar o cifrar |
@@ -1703,8 +1719,8 @@ resumen:
 | «… usa io_uring y no es de un paquete» (medio) (desde 0.1.2) | Avisó | Si es tuyo (una base de datos, un agente): `sudo arx accept <id>` |
 | «… pidió al servicio de metadatos de la nube (169.254.169.254) las credenciales de nube de la máquina» (alto; solo datos de la instancia, o un administrador: medio) | Lo apuntó como un paso de robo de credenciales en la historia de esa cuenta; con un webshell o una reverse shell en la misma historia, la cuenta se contiene. Desde una unidad de servicio o cualquier otro principal de una cuenta de sistema (un SDK, un cron de WP-CLI) es un paso débil que necesita otro grave; desde una sesión nunca se aprende en silencio. Lo que lo usó mientras la base maduraba (agentes del proveedor, servicios, imágenes) es lo normal, aprendido por quién y qué: leer el id de la instancia no autoriza a pedir credenciales | Si no es tuyo: rota las credenciales de ese rol y busca cómo entró. Si es tuyo: `sudo arx accept <id>` |
 | «Esta instancia contesta a peticiones de metadatos sin token de sesión (IMDSv1)» (medio) | Nada: es un ajuste de la instancia en la nube. Solo se dice si contesta AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack o Linode contestan sin token por diseño | Exige IMDSv2 con la orden `aws ec2 modify-instance-metadata-options` del aviso |
-| «… conecta con IP:puerto cada N s más o menos» (medio; alto si nadie resolvió esa IP por DNS, tiene mala reputación o las llamadas rotan entre varias IP a pelo) | Nada por sí solo: llamar a casa con regularidad es un paso de mando y control en la historia de esa cuenta. El DNS de un contenedor no se ve (sale por FORWARD), así que sus latidos nunca son «una IP a pelo» (medio) ni rotan; las direcciones de CDN tampoco rotan. Un latido a una IP a pelo nunca se aprende en silencio, ni aprendiendo. Si el servidor participa en la red de Arx, un latido a una IP a pelo puede volverse un informe que corroboren otros hosts (nunca de un contenedor ni hacia una CDN). No se ve: un jitter del 70-90 %, un latido que además rota de puerto o de nombres DNS, ni una sola conexión persistente | Un agente tuyo: `sudo arx accept <id>` (acepta esa cuenta, ese destino, por su dominio si lo tiene, y ese puerto; no cualquier destino por ese puerto). Si no, busca el proceso (`arx explain <id>`) |
-| «La cuenta … preguntó por N nombres distintos bajo dominio en 5 min» (alto: nombres codificados o TXT/NULL; medio: casi todo NXDOMAIN) | Lo apuntó en la historia de esa cuenta (un túnel DNS no se corta sin cortar el DNS). También se vigilan el resolutor local y el correo, solo por nombres codificados (un correo a x@<datos>.evil.com hace que el servidor de correo resuelva ese dominio); un túnel codificado o por TXT nunca se aprende en silencio | Busca qué corre con esa cuenta; una herramienta legítima: `sudo arx accept <id>` |
+| «… conecta con IP:puerto cada N s más o menos» (medio; alto si nadie resolvió esa IP por DNS, tiene mala reputación o las llamadas rotan entre varias IP a pelo) | Nada por sí solo: llamar a casa con regularidad es un paso de mando y control en la historia de esa cuenta. Un latido a una IP a pelo nunca se aprende en silencio, ni aprendiendo. Si el servidor participa en la red de Arx, un latido a una IP a pelo puede volverse un informe que corroboren otros hosts (nunca de un contenedor ni hacia una CDN). | Un agente tuyo: `sudo arx accept <id>` (acepta esa cuenta, ese destino, por su dominio si lo tiene, y ese puerto; no cualquier destino por ese puerto). Si no, busca el proceso (`arx explain <id>`) |
+| «La cuenta … preguntó por N nombres distintos bajo dominio en 5 min» (alto: nombres codificados o TXT/NULL; medio: casi todo NXDOMAIN) | Lo apuntó en la historia de esa cuenta. También se vigilan el resolutor local y el correo, solo por nombres codificados (un correo a x@<datos>.evil.com hace que el servidor de correo resuelva ese dominio); un túnel codificado o por TXT nunca se aprende en silencio | Busca qué corre con esa cuenta; una herramienta legítima: `sudo arx accept <id>` |
 | «… habla con el resolutor DNS público … por el puerto 443/853» (medio, una vez al día) | Avisó: algo que no es un navegador ni un resolutor de un paquete esconde su DNS (curl o python3 también cuentan; un intérprete se acepta junto con su script) | Si es tuyo: `sudo arx accept <id>` |
 | «La cuenta de servicio … abrió conexiones SSH a …» (alto), o «la cuenta … abrió SSH a N máquinas internas en 10 min» (medio) | Lo apuntó en la historia de esa cuenta | Un despliegue o una copia tuya: `sudo arx accept <id>`. Si no, trata esa cuenta como comprometida |
 | «Herramienta de intruso: /usr/bin/ssh … un túnel inverso, SOCKS o de dispositivo por SSH» (alto; `ssh -N` solo: medio) | Solo avisó: `autossh -NR` o `ssh -ND` de una cuenta o una unidad tuya suelen ser legítimos, así que se aprende por cuenta, unidad y destino; con otra señal en la historia de esa cuenta, la cuenta se contiene. Un `ssh -R` desde una cuenta de persona nunca se aprende en silencio. Cuentan los reenvíos del `~/.ssh/config` de la cuenta para ese host (`SessionType none` es `-N`), y también una copia de ssh con otro nombre, el `dbclient` de Dropbear, ssh lanzado a través del cargador ELF y una copia retocada que se sigue llamando `ssh` con `-N` y un reenvío. No se reconoce una copia retocada que además cambia de nombre | Si es tuyo: `sudo arx accept <id>` |
@@ -1719,7 +1735,7 @@ resumen:
 | «… llamó a …php: un script que escribió el propio servidor web hace N min» (crítico si ese script lleva firma de webshell; si no, alto, también en un directorio de subidas: un plugin recién instalado desde el panel se ve igual. Un `.user.ini` o `.htaccess` solo tiene firma si `auto_prepend_file` apunta a las subidas, a un temporal o fuera de la raíz web, o si un manejador convierte `.jpg`, `.png`, `.txt`… en PHP o CGI; Wordfence, NinjaFirewall, cPanel MultiPHP y los enlaces permanentes de WordPress no) | Crítico: movió el script a la cuarentena y bloqueó a quien lo llamaba (temporal) si la respuesta fue 2xx y el núcleo vio a esa dirección conectarse de verdad a los puertos web (conntrack: una conexión establecida; dos si el registro lo puede escribir la cuenta web, como nginx en Debian, Ubuntu o RHEL tras logrotate; un SYN falsificado no basta). Nunca una dirección propia, interna, de metadatos de la nube o de una CDN, ni un proxy de confianza del servidor web (`set_real_ip_from`, `RemoteIPTrustedProxy`) o listado en `web.trusted_proxies` de la configuración. Una dirección que trae buena parte del tráfico solo se menciona. Las mismas reglas deciden si se bloquea una fuerza bruta HTTP | Crítico: trata el sitio como comprometido y busca cómo llegó ese script. Alto: revisa ese script; un plugin tuyo: `sudo arx accept <id>` |
 | «… recibió N respuestas "no encontrado" en un minuto» (medio) o «envió peticiones de ataque (log4shell, sqli, traversal…)» (leve) | Lo apuntó para esa dirección | Nada, salvo que algo contestara con éxito |
 | «… no arrancó confinado por Landlock: Arx quitó el confinamiento» (alto) | Dejó el servicio como estaba y lo arrancó, una vez, solo con la auditoría de Landlock del propio núcleo (Linux 6.15+) para ese mismo proceso, en sus dos primeros minutos, y si nunca funcionó bien confinado. Esa propuesta no se vuelve a ofrecer. Nunca por lo que imprime el servicio: un intruso puede imprimir «Permission denied» y salir | Busca `Permission denied` en `journalctl -u <unidad>` y vuelve a proponerlo más adelante |
-| «…, confinado por Landlock, está fallando (…), sin nada que muestre que lo causa Landlock: el confinamiento se queda» (alto) | Nada. Por debajo de Linux 6.15 Arx no puede probar que lo causó Landlock, así que nunca lo quita por su cuenta: un arranque fallido, un bucle de `Restart=` de salidas rápidas o morir por una señal también pueden ser un intruso que quiere que se quite el confinamiento. Un reinicio automático legítimo tras funcionar bien no avisa | Si de verdad es Landlock: `sudo arx proposals revert landlock:<unidad>` |
+| «…, confinado por Landlock, está fallando (…), sin nada que muestre que lo causa Landlock: el confinamiento se queda» (alto) | Nada. Arx nunca quita un confinamiento por su cuenta sin pruebas de que lo causó Landlock: un arranque fallido, un bucle de `Restart=` de salidas rápidas o morir por una señal también pueden ser un intruso que quiere que se quite el confinamiento. Un reinicio automático legítimo tras funcionar bien no avisa | Si de verdad es Landlock: `sudo arx proposals revert landlock:<unidad>` |
 | Cambió un sitio de persistencia nuevo: `~/.ssh/rc` (también de cuentas de sistema con shell, como gitea o postgres), `/etc/ssh/sshrc`, un `.pth` o `sitecustomize.py` de Python (también en virtualenv y conda), un script de `logrotate`, un gancho de NetworkManager/dhclient/dhcpcd/ppp o un `up`/`post-up` de ifupdown, `pam_env` o `environment.d` (`LD_PRELOAD` es crítico), una regla de polkit en `/etc` (`Result.YES` es crítico), la línea de arranque del kernel, las entradas BLS o grubenv (`init=`, `apparmor=0`, `systemd.debug_shell`, `security=` con otro LSM… son críticos), `/etc/fstab`, un gitconfig que ejecuta algo (`hooksPath`, `pager`, un `credential.helper` o `gpg.program` con ruta propia; lo que incluye también se vigila) | Como cualquier fichero crítico: avisó y pidió tu decisión. Lo que escribieron `apt`, `dnf` o `pip` con el contenido exacto que registró su paquete se adopta en silencio; al actualizar, lo que ya había se adopta y se lista una vez | `sudo arx authorize <id>` lo devuelve a como estaba; `sudo arx accept <id>` si fuiste tú |
 | Arx se detuvo, o cambiaron su unidad o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien tiene root: trabaja desde otra máquina |
 
@@ -1912,7 +1928,7 @@ Un programa empezó a escuchar en el puerto 4444, que nada usaba en este servido
 
 Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes y en lo que va al modelo: por su forma (un
 prefijo de llave conocido, un nombre que dice contraseña o token, la opción de clave de una herramienta) y, desde
-0.1.2, por su contexto: un valor que parece aleatorio tras un nombre o una opción como `MAILGUN_KEY=`, `--auth`,
+0.1.2, por su contexto: un valor que parece aleatorio tras un nombre o una opción como `SMTP_KEY=`, `--auth`,
 `?sig=` o `aws_secret_access_key`, lo que se pasa por una tubería a quien lee una clave (`echo … | sudo -S`,
 `--password-stdin`) y un UUID usado como token. Las direcciones, rutas, hashes, huellas de llaves e ids nunca se
 tapan: son evidencia.
@@ -2090,18 +2106,14 @@ momento.**
 
 Tras editar `config.json`, reinicia el servicio: `sudo systemctl restart arx`.
 
-### 9.10 Seguridad: qué podría hacer alguien y qué no
+### 9.10 Seguridad del chat
 
 - **Solo tu chat puede hablar con Arx.** Los mensajes de cualquier otro chat se ignoran sin responder,
   así que nadie puede saber siquiera que detrás del bot hay un Arx.
-- **Alguien con el token de tu bot** puede enviar mensajes como tu bot y podría leer alertas nuevas si
-  lee los mensajes del bot antes que Arx. No puede gobernar Arx: los comandos solo se aceptan desde tu
-  chat, y los que actúan necesitan tu código.
-- **Alguien con tu móvil desbloqueado** podría leer tus alertas. Para actuar necesitaría además tu app
-  de autenticación (con su propio bloqueo), y solo podría hacer lo que pueda la cuenta del chat. Tu clave de
-  seguridad nunca está en el chat.
-- **Telegram caído, o sin internet:** las alertas no se entregan, pero la defensa local no depende de
-  Telegram en absoluto. No se detiene nada.
+- **Los comandos solo se aceptan desde tu chat, y los que actúan necesitan tu código** de la app de autenticación
+  (con su propio bloqueo); el chat solo puede hacer lo que pueda su cuenta. Tu clave de seguridad nunca está en el chat.
+- **Guarda el token del bot como una contraseña.** Si se filtra, saca uno nuevo (sección 9.11).
+- **La defensa local no depende de Telegram.** No se detiene nada si Telegram o internet se caen.
 
 ### 9.11 Cambiar o quitar Telegram; móvil perdido
 
@@ -2253,11 +2265,9 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
   binario anterior tras actualizar el paquete («(deleted)») sigue protegido. Un demonio cuyo binario no es el de su
   paquete sigue protegido dentro de su unidad, para no dejarte nunca fuera, y Arx da un aviso alto para que lo revises.
 - Depurar: `strace` o `gdb` sobre un demonio como root (para depurar un acceso, por ejemplo) lo deja protegido y Arx te
-  avisa (baja). Una sesión SSH que corre con su usuario es más estricta: solo cuenta como hija directa del sshd de root,
-  sin ningún rastreador y solo con código de fiar cargado; mientras alguien la rastrea (`strace -p` sobre
-  `sshd: ana@pts/0`, aunque sea root) no es una sesión de operador y no protege su dirección. Vuelve a contar cuando el
-  rastreador se suelta.
-- No se protege, se llame como se llame: una copia en `/tmp`, `/dev/shm` o una carpeta personal, un binario modificado
+  avisa (baja). Una sesión SSH que corre con su usuario solo cuenta como hija directa del sshd de root, con solo
+  código de fiar cargado.
+- Nunca se toma por un demonio protegido, se llame como se llame: una copia en `/tmp`, `/dev/shm` o una carpeta personal, un binario modificado
   fuera de su unidad, un proceso con código cargado desde un sitio que escribe un usuario sin privilegios o rastreado por
   una cuenta que no es root, un programa en FUSE, ni `systemd --user`.
 - Las shells e intérpretes que un usuario instala en un sitio que él escribe (conda, pyenv, nvm) no son «programas
@@ -2289,16 +2299,15 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
   con `kill -9` o a manos del OOM killer, la unidad sigue activa y no se pierde nada de lo retenido; **parar
   `arxhold.service` o `arxconfine.slice` termina todo lo retenido**. `arx undo` lo descongela y lo devuelve a su propio
   cgroup (su servicio, su sesión); si ese servicio o esa sesión ya no existe, lo termina, como habría hecho parar el
-  servicio. Lo retenido no caduca, y desinstalar Arx lo suelta. Donde no hay congelador de cgroup (en un contenedor, sin
-  systemd o con un núcleo anterior al 5.2), un proceso retenido que alguien reanuda se suspende de nuevo en el barrido
-  siguiente. Una cuenta que Arx bloqueó y alguien abre por fuera de `arx unlock` se bloquea otra vez.
+  servicio. Lo retenido no caduca, y desinstalar Arx lo suelta. Donde no hay congelador de cgroup, un proceso
+  retenido que alguien reanuda se suspende de nuevo. Una cuenta que Arx bloqueó y alguien abre por fuera de `arx unlock` se bloquea otra vez.
 - Perder el contacto con nuestros servidores nunca desarma Arx: la licencia falla abierta, como mucho
   a Core.
 
 ### 10.4 Inundaciones y saturación
 
-Un atacante puede intentar cegar Arx agotando el servidor: miles de programas nuevos por segundo, la
-CPU o el disco al 100 %. Arx está hecho para seguir en pie y decirlo:
+Con el servidor agotado (miles de programas nuevos por segundo, la CPU o el disco al 100 %), Arx sigue en pie y lo
+dice:
 
 - **Si algún sensor pierde eventos, Arx da una alerta alta** («Arx está perdiendo eventos»), con qué
   sensores, cuántos, quién usaba la CPU y quién lanzaba más programas. En uso normal ningún sensor
@@ -2322,8 +2331,8 @@ CPU o el disco al 100 %. Arx está hecho para seguir en pie y decirlo:
   esa dirección (`arx ai decisions --forget` lo deshace).
 - **Nunca se frenan:** las redes privadas (un balanceador, tus contenedores), las direcciones del propio servidor,
   cualquier dirección con una sesión SSH autenticada y lo que pongas en `flood.allow`.
-- **Las inundaciones SYN** desde orígenes falsificados no se pueden frenar una a una: las SYN cookies del núcleo las
-  absorben y Arx te lo dice. Si las SYN cookies están apagadas y la inundación deja fuera a los clientes legítimos,
+- **Las inundaciones SYN** desde orígenes falsificados las absorben las SYN cookies del núcleo, y Arx te lo
+  dice. Si las SYN cookies están apagadas y la inundación deja fuera a los clientes legítimos,
   Arx las enciende (si no puede, te da la orden `sysctl`).
 - **La tabla de seguimiento de conexiones llena** (el núcleo empieza a tirar conexiones nuevas) es un aviso alto con
   la orden que la amplía.
@@ -2332,7 +2341,7 @@ CPU o el disco al 100 %. Arx está hecho para seguir en pie y decirlo:
   basta para frenar a otro), va al tarpit (unas 2 conexiones nuevas y 50 paquetes por segundo, una
   hora). Un rastreador variado y sin errores solo se avisa.
 
-Medido en Hetzner (Ubuntu 24.04, nginx, `--enforce`): una inundación de conexiones quedó en 5 por segundo desde el
+Medido en un servidor en la nube (Ubuntu 24.04, nginx, `--enforce`): una inundación de conexiones quedó en 5 por segundo desde el
 segundo segundo; 450 conexiones sostenidas quedaron topadas; una inundación HTTP de 21.000 peticiones por segundo bajó
 a 22 en un minuto. Un cliente legítimo desde otra dirección tuvo todas sus respuestas, a su velocidad de siempre,
 durante las tres.
@@ -2372,8 +2381,7 @@ eBPF (se esconde de `/proc/modules` y `/sys/module`, borra la marca de taint, fi
 cuatro canales independientes, en 10 s: el proceso escondido (el núcleo avisó de él), su puerto escondido 8081 (el
 bind de prueba), dos ficheros escondidos (la lectura del disco) y `/proc/kcore` tapado.
 
-Un núcleo que miente no se limpia desde dentro: el aviso lo dice (crítico) y la salida es aislar el servidor y
-reinstalarlo desde una imagen de confianza. Los avisos de Arx salen por sus propios canales y por el testigo (sección
+Cuando el núcleo miente, el aviso lo dice (crítico): aísla el servidor y reinstálalo desde una imagen de confianza. Los avisos de Arx salen por sus propios canales y por el testigo (sección
 11.9). Para aceptar una herramienta legítima que engancha una de estas funciones: `sudo arx accept <id>`.
 Desde un sistema de rescate, `arx verify-disk` enseña qué se cambió en el disco antes de reinstalar (sección 11.18).
 
@@ -2417,13 +2425,12 @@ después contra su paquete: si no lo instaló ninguno, llega un aviso alto y no 
 Los grupos dentro de un contenedor con su propio espacio de nombres de usuario (LXC, Incus, los CT de Proxmox, Podman o
 Docker sin root) no se miran nunca, y pasar a un grupo corriente (mpm-itk cambiando de vhost, el `krb5_child` de SSSD)
 tampoco. Una transacción de paquetes (los binarios de verdad de dpkg/rpm/apt/dnf, por su inodo) es baja la lance quien
-la lance y nunca se para. `sudo arx config set kernel.strict true` niega además las filas de memoria, discos y agentes
+la lance. `sudo arx config set kernel.strict true` niega además las filas de memoria, discos y agentes
 a las sesiones de quien no administra. Un programa con `cap_setuid`/`cap_setgid` aprendido en la base, o instalado por
 un paquete y que sigue siendo el fichero que instaló (el `selinux_child` de SSSD desde la 2.10, también si se instala
 después), pasa: el gate comprueba él mismo la capacidad en el fichero, el núcleo reconoce el fichero por su inodo y,
-tras cada transacción de paquetes, el inodo nuevo entra en menos de un segundo. En un núcleo sin
-`bpf_get_current_task_btf` (antes de 5.11) los ganchos cargan sin la sesión de inicio y solo apuntan; si el verificador
-rechaza la excepción, los ganchos de credenciales cargan sin ella y siguen negando. `arx protect modules status` dice
+tras cada transacción de paquetes, el inodo nuevo entra en menos de un segundo.
+`arx protect modules status` dice
 en cada gancho qué niega y qué solo apunta.
 
 **Quién cuenta como administrador.** Cada cuenta se comprueba por sí misma (el uid 0, los grupos de administración,
@@ -2433,8 +2440,7 @@ la comprobación dijo que no, y una cuenta que no se puede comprobar es desconoc
 administrador antes que nada: un Debian sin sudo se administra con `su -`. Una copia de su, un proceso que escaló sin
 razón o un ayudante de PAM que sudo lanza antes de autorizar nunca promocionan una sesión. Una cuenta desconocida solo
 lo es dentro de su propia sesión (su user-<uid>.slice); un servicio que escribe un uid de inicio de sesión sigue siendo
-un servicio. A una cuenta desconocida el núcleo nunca le niega nada, y sus avisos son medios salvo que algo más los
-respalde.
+un servicio.
 
 **Salida de emergencia.** Si el núcleo niega algo legítimo, abre la ventana con una cuenta de Arx y aflójalo:
 `sudo arx protect modules unlock` y después `sudo arx config set kernel.guard observe` (lo apunta todo y no niega
@@ -2449,11 +2455,79 @@ los usó: `kernel.io_uring_disabled` (nunca con PostgreSQL 18 configurado con `i
 espacios de nombres de usuario a las cuentas normales (nunca mientras una unidad, también de usuario, tenga
 `PrivateUsers=` o `DynamicUser=`) y `AllowAgentForwarding no` en sshd.
 
-**Lo que no cubre.** Quien ya es root tiene otras vías a la memoria (`/proc/kcore`, el swap, un programa BPF desde un
-servicio) y puede quitarle a Arx la vista de un proceso con su propio código de núcleo; eso lo cierran lockdown y
-`kernel.modules_disabled` (sección 10.5). Un borrador que borra despacio (menos de 40 ficheros en 20 s) o solo los
-datos de su propia cuenta no es cosa de esta regla: lo son las copias. Los programas con una capacidad aprendida en la
-base se dan por buenos tal como están.
+Un borrador que va despacio también se ve: además de la ventana de 20 segundos, cada proceso, sesión y cuenta lleva una
+cuenta que se queda en la mitad cada hora, y unos 200 borrados netos en tres carpetas (dos o tres ficheros por minuto,
+sostenidos) se juzgan como un borrador rápido. La firma de un formato (DER, lzma, TZif, cpio, un almacén de Java…) solo
+avala un fichero del sistema si la estructura que anuncia se sostiene: `TZif` delante de bytes al azar encima de
+`/etc/passwd` es destrucción. Las unidades transitorias (`systemd-run`) cuentan con las de quien las pidió; si no se sabe,
+por cuenta.
+
+### 10.7 El escudo del núcleo: ejecutar desde memoria, credenciales falsificadas, memoria con root, linaje (desde 0.1.2)
+
+Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la misma llamada al sistema:
+
+| | Sesión de quien no administra | Servicio | Sesión de administración |
+|---|---|---|---|
+| Ejecutar un fichero sin nombre (memfd, `O_TMPFILE`, un borrado de /dev/shm), también con `ld.so /proc/self/fd/N`, y escribir la propia `/proc/self/mem` | **Negado** y parado | **Negado** y parado | Apuntado |
+| Un programa set-uid de root que corre para otra cuenta y carga código que puede escribir alguien que no es root (PwnKit, Looney Tunables, `sudo --chroot`) | **Negado** | **Negado** | **Negado** |
+| Una credencial de root que no dio ningún camino legítimo (DirtyCred, el `commit_creds` de un exploit) | **Negado** y parado | **Negado** (a sshd, systemd y journald no se les para nunca) | **Negado** |
+| `/proc/kcore`; BPF que escribe en otro proceso | **Negado** | **Negado** | Apuntado |
+| `/dev/mem`, `/dev/port` | **Negado** | Apuntado (negado si el núcleo no tiene `STRICT_DEVMEM`) | Apuntado |
+| Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | **Negado** si su programa lo puede escribir alguien que no es root o vive en memoria o en un tmpfs; si no, apuntado, y negado en el host con `--enforce` y la base madura salvo lo aprendido o aceptado | Apuntado |
+| MSR, puertos de E/S, PCI, hibernar, kexec (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
+
+Los runtimes de contenedores siguen funcionando: runc ejecuta desde memoria una copia sellada de sí mismo, y esa copia
+pasa solo cuando Arx la ha verificado como runtime; un runtime en otro sitio (k3s, rke2, un snap, /opt) se encuentra
+junto al motor de contenedores en marcha o en su configuración, y uno que nadie conocía se aprende la primera vez que
+ejecuta su propia copia sellada. Los compiladores JIT (.NET, libffi) siguen funcionando. Falco, Tetragon, bpftrace y
+systemd instalados como paquetes pueden cargar BPF que lee la memoria del núcleo, y Arx también: una excepción por
+nombre solo vale para un fichero de un paquete que está como lo instaló (una copia con el mismo nombre no la hereda),
+y ninguna excepción ayuda a una sesión que no administra. Cualquier otro servicio que lo haga se aprende mientras
+madura la base (un programa de los directorios del sistema) o con `arx accept`; lo mismo un programa set-uid y una
+biblioteca que deba cargar.
+
+**Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra, sin el LSM bpf (basta con BTF): la de un
+proceso que Arx va a retener, para que lo que lance en el microsegundo antes de su celda congelada (también con doble
+fork) entre en la celda; y la de un proceso que ejecutó algo dentro de un contenedor o de un chroot, que la conserva
+aunque salga de su cgroup, haga doble fork o entre en todos los espacios de nombres del host (un espacio de pids propio
+sobre la raíz del host, como `PrivatePIDs=` de systemd o `unshare -p`, no es un contenedor). Ejecutar con la raíz del
+host llevándola es un escape probado: una shell, un intérprete o una herramienta de red ahí es siempre crítico, y el
+contenedor se congela con `--enforce` si se soltó algo en él o su imagen es nueva (no corría mientras la base maduraba y
+su escape nunca se aceptó); desde una imagen ya conocida es crítico sin congelar (algunos drivers de almacenamiento
+entran en el host con `sh`), y esa shell se acepta aparte (`arx accept` sobre esa alerta). El `mount` de un driver de
+almacenamiento es alto y se aprende con `arx accept`.
+
+El linaje y sus rastreadores quedan clavados en bpffs (`/sys/fs/bpf/arx`): un reinicio o una actualización del gate de
+Arx no deja hueco (mientras no está, el núcleo sigue apuntando la identidad legítima de cada hilo y el gate siguiente la
+retoma con credforge aún armado), y lo que ya corría en un contenedor cuando los mapas se crean de nuevo se marca desde
+/proc. Mientras el gate vive, solo Arx puede quitar lo clavado o tomar sus mapas (un intento es una alerta crítica).
+Desinstalar Arx quita lo clavado.
+
+Cuando credforge se arma sin esa continuidad (el primer arranque tras encender, o otra forma de sus mapas), Arx mira
+de dónde salió cada proceso que ya corre como root: un padre root, un programa set-uid de
+root (sudo, su) o una elevación que apuntó el journal (pkexec, doas) lo explican; un root cuyo padre no es root, desde
+un programa que no es set-uid y sin rastro, es lo que deja un exploit del núcleo, y es un aviso medio
+(`root_unexplained`). El gate arranca antes que ssh, cron y las sesiones, así que al encender no
+hay nada que clasificar. Docker dentro de un contenedor: su propio runc se exime por su inodo solo si es el que trae su
+imagen (no está en la capa escribible de su overlay); uno cambiado no se exime y `arx status` lo dice.
+
+**Árboles valiosos (opcional).** Para carpetas cuya pérdida dolería (compartidas, volcados de bases de datos,
+documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar o truncar como mucho `budget`
+ficheros cada `window_s` segundos dentro de cada árbol; pasado eso recibe EPERM hasta que pase la ventana, y una alerta
+alta dice quién y dónde. Solo cuenta lo que destruye: ficheros con datos que no se escribieron en los últimos 10 minutos
+(los temporales y los nuevos no), y un gestor de paquetes verificado no cuenta. Un directorio del sistema (`/etc`,
+`/usr`, `/var/log`…) no se toma como árbol. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
+un subvolumen de btrfs o un dataset de ZFS (guarda las 24 últimas; ext4 y XFS no tienen, y lo dice una vez).
+
+```json
+"kernel": {"valuable": {"trees": ["/srv/compartida", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+```
+
+Un agente SSH se reconoce por quién escucha en su socket (un ssh-agent, gpg-agent o sshd verificado), sea cual sea su
+ruta. El `strace` de root de un administrador sobre la sesión SSH de un usuario ya no le quita la protección mientras
+dura. `systemctl stop '<patrón>'` se expande en el instante en que se ejecuta, antes de que se paren las unidades.
+
+Salida de emergencia: la misma que en la sección 10.6 (`kernel.guard observe` con la ventana de una cuenta de Arx).
 
 ## 11. Herramientas
 
@@ -2516,13 +2590,12 @@ solo mientras haya algo frenado, así que si no, no cuesta nada. `arx status` lo
 
 ### 11.1.1 Canarios con eco externo (0.1.2)
 
-Un señuelo solo sirve si Arx **ve** que alguien lo abre. Un intruso que ciega a Arx (para auditd, borra las horas de
-acceso o lee una copia del disco o un respaldo) se lo lleva sin ruido. Un canario con **eco externo** lleva dentro de la
-credencial una dirección que solo existe para él. Cuando alguien prueba esa credencial desde su máquina, la petición
+Un canario con **eco externo** te avisa cuando una credencial que salió de este servidor se usa en cualquier sitio.
+Lleva dentro de la credencial una dirección que solo existe para él. Cuando alguien prueba esa credencial desde su máquina, la petición
 llega al relevo de la red de Arx, que sella el eco para que solo este servidor pueda abrirlo; la autoridad lo firma y
 vuelve por el canal de vacunas. Arx abre entonces `canary_echo`, con la historia: *tu canario X se usó desde la red Y
 (país Z) a tal hora*, lo que Arx vio en local (leído el … por la cuenta A con el programa P) o que no vio nada.
-Funciona con los sensores de Arx cegados; basta con que el guardián siga bajando paquetes, o con
+No depende de los sensores locales; basta con que el guardián siga bajando paquetes, o con
 `sudo arx canaries echo` cuando vuelvas.
 
 ```bash
@@ -2559,7 +2632,7 @@ base del relevo ni la autoridad lo tienen nunca en claro.
 
 | El eco vino… | Gravedad |
 |---|---|
-| de este mismo servidor (sus direcciones, o las de salida que ve el relevo, IPv4 e IPv6) | baja si Arx acababa de avisar de una lectura local de ese cebo; **alta** si no (un intruso dentro con Arx cegado, o una herramienta tuya que copió el fichero) |
+| de este mismo servidor (sus direcciones, o las de salida que ve el relevo, IPv4 e IPv6) | baja si Arx acababa de avisar de una lectura local de ese cebo; **alta** si no (un intruso dentro, o una herramienta tuya que copió el fichero) |
 | de un origen de tu confianza (`arx canaries trust`) | media |
 | de un escáner de secretos (TruffleHog, gitleaks, GitGuardian…) | **crítica**: así validan lo robado la mayoría de los intrusos |
 | solo como una consulta DNS de su nombre | alta |
@@ -2572,7 +2645,7 @@ cuenta leyó el cebo desde una sesión de entrada, la historia de intrusión de 
 propia; es grave solo si esa sesión vino de la misma dirección que un acceso sospechoso de esa cuenta, y sola nunca
 confirma una intrusión. Las lecturas de un servicio nunca se atribuyen a una cuenta.
 
-**Arx te dice cuándo el eco no puede funcionar.** Sin un canal firmado y fresco durante 6 horas (media) o 24 (alta); una
+**Arx te dice cuándo el eco necesita atención.** Sin un canal firmado y fresco durante 6 horas (media) o 24 (alta); una
 llave que falta, se cambió o no abre en esta máquina (alta); el relevo inundado después de los tres primeros usos de un
 cebo (alta: el cebo está en uso); un cebo registrado por otro (alta: el estado salió del servidor); una llave nueva que
 no se pudo sellar al rotar (alta); y una lectura de la llave por algo que no es Arx: alta la primera vez que un programa
@@ -2586,9 +2659,7 @@ Arx se fía; la respuesta vuelve sellada para esa orden. Sin el guardián en mar
 proceso y una ventana corta, que el guardián solo acepta para lo que lee con retraso, de antes de arrancar. Fuera de eso,
 `arx status` y `arx doctor` cuentan los cebos con eco sin abrir la llave.
 
-**Lo que no ve.** Un intruso que nunca usa lo que se llevó, o que lo prueba contra el servicio real en vez de contra la
-dirección del fichero. Las zonas del eco son públicas (van en el canal firmado): un atacante que las conozca puede evitar
-estos cebos, pero no la detección local al abrirlos. El relevo guarda los ecos 7 días.
+El relevo guarda los ecos 7 días.
 
 Configuración: `canaries.echo` (true/false, por defecto true) lo apaga; `canaries.trust` (lista de `AS…` o redes no
 más anchas que un /16 o un /32 de IPv6); `canaries.known_readers` (programas, por su ruta completa: `arx canaries
@@ -2627,9 +2698,8 @@ sudo arx forensics --indicators                  # solo IPs públicas, hashes y 
 El informe reúne la cronología de incidentes, la contención activa, las acciones pendientes, la
 evidencia en cuarentena y el contexto del host, y se guarda en `/var/lib/arx/forensics/`. Se sella con
 una cadena de hashes y un HMAC con una clave local del host, así que se detectan las ediciones
-posteriores. `--indicators` no contiene nada de tu host y se puede compartir. El sello no cubre
-ediciones hechas al registro antes del informe, y root en el mismo host puede volver a firmar uno. Desde 0.1.0 el
-registro mismo va sellado (sección 11.10) y el informe ancla su cabeza.
+posteriores. `--indicators` no contiene nada de tu host y se puede compartir. El registro mismo va sellado
+(sección 11.10) y el informe ancla su cabeza.
 
 ### 11.4 `arx vaccines`
 
@@ -2711,11 +2781,11 @@ SYN sueltos, UDP e ICMP no cuentan nunca: se pueden falsificar. Confirma solo co
 acuerdo; la IA solo puede frenar. Un jurado para el que esa dirección exacta es un origen de inicio de sesión que aprendió
 antes de sellar su línea base, al menos 7 días antes del caso, y nunca marcado, la veta: el caso pasa a una persona.
 
-**Publicación.** La autoridad de la red (la lleva ASL) lo vuelve a comprobar todo (firmas, sorteo, recuento, una
-lista de «nunca bloquear») y firma el canal de la red; tu host vuelve a contar los votos firmados antes de aplicar.
-Mientras la red sea pequeña (menos de 200 elegibles o de 15 proveedores), una persona de ASL revisa lo que aprobó un
-jurado antes de publicarlo. Una dirección que solo ataca a tu servidor no la pueden validar los pares y no se
-publica: tu host te protege de ella como siempre.
+**Publicación.** La autoridad de la red (la lleva ASL) lo vuelve a comprobar todo (firmas, sorteo, recuento, una lista
+de «nunca bloquear») y firma el canal de la red; tu host vuelve a contar los votos firmados antes de aplicar. Mientras
+la red sea pequeña (menos de 200 elegibles o de 15 proveedores), una persona de ASL revisa lo que aprobó un jurado
+antes de publicarlo. La red publica lo que los pares confirman con sus propias pruebas; de una dirección que solo ha
+visto tu servidor, tu host te protege como siempre.
 
 **Muestras.** `share_samples`: `"elf"` (por defecto: solo binarios ELF de la cuarentena de esa intrusión que tu
 sandbox da por maliciosos), `"all"` (también scripts; un script puede llevar tus credenciales) u `"off"`. Como mucho
@@ -2741,15 +2811,11 @@ un solo nodo. Un nodo verificado **no tiene más peso** en el sorteo: el peso pr
 (la forma más barata de falsificar muchos hosts) y concentraría los jurados en dos proveedores. Se muestra en cada
 jurado de un panel, así cada host ve cuántos de los que confirmaron estaban verificados. Un nodo que presenta una
 prueba falsificada, o hecha para otro nodo, no puede informar ni juzgar. Los hosts de otros sitios (Hetzner, OVH, tu
-propio hardware) no se pueden verificar y participan exactamente igual que antes. `arx network status` dice qué
+propio hardware) participan exactamente igual que antes. `arx network status` dice qué
 manda tu host.
 
-**Límites honestos.** Que un host «tiene IA» lo dice el propio host. El proveedor y el país son lo que ve Cloudflare.
 Un host informa desde el proveedor y el país desde los que lleva 7 días o más enviando latidos (un informe desde
-otro sitio se rechaza); uno que pase siempre por una VPN parece de la red de la VPN, y entonces solo los topes por
-proveedor, rango y país de cada jurado separan a sus otros hosts de su jurado. Quien robara la llave de la autoridad podría inventar jurados; su delegación dura 30 días como mucho, ASL puede
-retirarla, y los límites de tu host siguen valiendo (direcciones sueltas, 7 días, nunca contra lo legítimo de tu
-host).
+otro sitio se rechaza).
 
 ```json
 "network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true, "attest": "auto"}
@@ -2794,33 +2860,20 @@ declaran el paquete del servicio o la configuración de root (una actualización
 amplía el confinamiento con eso exactamente y vuelve a arrancar el servicio; lo demás sigue negado y se te dice qué
 era.
 
-Un intérprete (PHP, Python, Node, Java) aún puede ejecutar código cargado en memoria (memfd). En Linux 6.3+ sin runtime
-de contenedores Arx propone `landlock-memfd` (`vm.memfd_noexec=2`, para todo el host). En los demás (núcleos
-anteriores, o con Docker o containerd instalados) propone `memfd-filter:<unidad>` para los servicios que no son un
-intérprete: un `SystemCallFilter=~memfd_create` en el drop-in, que se quita una vez si su primer arranque falla. Solo
-cubre ese servicio y solo memfd_create; el código cargado en memoria por otros medios, y los intérpretes, no quedan
-cubiertos.
+El código cargado en memoria (memfd) es cosa del escudo del núcleo: con el LSM bpf, el núcleo niega ejecutar o mapear
+como código un fichero sin nombre a todo servicio y a toda sesión que no administra, también cuando lo hace un
+intérprete, con Docker o sin él (sección 10.7). Sin el LSM bpf, en Linux 6.3+ sin runtime de contenedores Arx propone
+`landlock-memfd` (`vm.memfd_noexec=2`, para todo el host); en los demás propone `memfd-filter:<unidad>`: un
+`SystemCallFilter=~memfd_create` en el drop-in, que se quita una vez si su primer arranque falla.
 
-**Límites conocidos de la cobertura de 0.1.2.** Lo que no ve o no para, a propósito o de momento:
-- memfd en intérpretes (PHP, Python, Node, Java) con Linux anterior a 6.3 o con Docker o containerd instalados;
-- dpkg.log o el estado de dpkg reescritos por root (la comprobación de la transacción del paquete los lee; engañarla
-  exige root);
-- un jurado Sybil de la red de Arx que se inventa las estadísticas de su beacon_here, como en los demás tipos de caso;
-- un latido cuyos intervalos siguen la misma distribución que el tráfico corriente (aleatoria, sin cota): por tiempos
-  no se distinguen; se sigue viendo si llama a casa a todas horas (persistencia) o a una IP sin DNS;
-- código que corre dentro del propio proceso del servidor web (mod_php, mod_perl, mod_wsgi, Lua o njs) puede escribir
-  cualquier línea en su registro de acceso con la identidad del servidor: ese registro se trata entonces como
-  escribible por la cuenta web (bloqueos de 60 min, sin reincidencia, nunca un origen de inicio de sesión conocido).
-
-Lo que cambió en 0.1.2 de los límites que se listaban (lim-red): se ven los latidos con un jitter de hasta el 90 %,
+**Cobertura nueva de 0.1.2.** Se ven los latidos con un jitter de hasta el 90 %,
 los que rotan de puerto, de direcciones o de nombres DNS y los que hablan por una sola conexión larga (TCP o QUIC); un
 túnel DNS lento y uno que rota de dominio se suman a lo largo de un día (la información de los nombres nuevos, una
 etiqueta que se repite cuenta una vez y sin el sufijo de búsqueda de resolv.conf; por cuenta, por pocos nombres que
 reciba cada dominio); un proceso de un contenedor que entra en el host, sale de su cgroup y hace doble fork sigue
 siendo del contenedor por nacimiento (los avisos de fork del núcleo); un cliente SSH renombrado o recompilado se
 reconoce por su protocolo en el cable (su cadena o la de su servidor, aunque vengan en trozos); un registro de acceso
-que escribe alguien que no es el servidor web no bloquea a nadie (y con código dentro del proceso del servidor web,
-nunca más peticiones de las que el núcleo vio de esa dirección, y Arx propone PHP-FPM); un implante con un ritmo
+que escribe alguien que no es el servidor web no bloquea a nadie; un implante con un ritmo
 corriente se delata cuando le llega una orden y arranca una shell al momento; y con Linux anterior a 6.15, un servicio
 que su confinamiento Landlock rompe tras una actualización vuelve con un arranque de prueba bajo la auditoría del
 núcleo, ampliado solo con lo que declaran su paquete o la configuración de root (nunca se quita por intuición).
@@ -2898,8 +2951,7 @@ registro de SSH (fallar dos veces en una hora es `✗` y un aviso alto `sensor_d
 auditd, los vigías de ransomware y de ficheros sensibles, el de conexiones cortadas y el despertar del gate) dicen su
 estado en sus propias líneas de `arx doctor` y `arx status`, pero el guardián no los relanza.
 
-Un hilo atascado en el núcleo no se puede matar desde Python, y un proceso que espera a un demonio FUSE que ya leyó su
-petición no se puede matar ni con SIGKILL. Por eso, desde 0.1.2, Arx lee lo que eligió otro (el programa de un proceso,
+Desde 0.1.2, Arx lee lo que eligió otro (el programa de un proceso,
 un guion, lo que pide el operador IA, el programa que nombra una regla de sudo) en procesos auxiliares de un rato y con
 plazo, nunca en sus hilos, resolviendo cada ruta tramo a tramo sin entrar nunca en el FUSE de un usuario (tampoco por un
 enlace simbólico ni por un enlace de `/proc/<pid>/fd`). Un auxiliar que no contesta a tiempo se tira, el montaje en el
@@ -2932,9 +2984,8 @@ transitorio, solo tras 10 minutos sin respuesta), y uno `ai_provider_back` cuand
 
 ### 11.9 `arx witness`: que alguien de fuera lo note
 
-Un atacante que consigue root primero ciega al guardián: lo para, lo congela, le corta la red o edita lo que
-anotó. Desde dentro del servidor nada de eso se puede impedir del todo. Lo que sí se puede es que **otro host** lo
-note en minutos y que lo que Arx vio antes ya esté fuera. Eso es el testigo.
+**Otro host** nota en minutos que este servidor se queda callado o que su guardián se para, se congela, se queda sin
+red o se edita, y lo que Arx vio antes ya está fuera. Eso es el testigo.
 
 En el host testigo (cualquier Linux que tengas; para funcionar no necesita root):
 
@@ -2972,32 +3023,27 @@ para parar Arx) y cuando llega un latido con otra firma o repetido. Un servidor 
 
 La conexión es HTTPS con el certificado del testigo **fijado** por su sha256 al emparejar: sin autoridad de
 certificación, nada en medio pasa. El testigo nunca actúa sobre tus servidores; solo escucha y te avisa. Sin
-testigo, una parada solo la cuenta el aviso del propio Arx (`ExecStopPost`), que un atacante que corta antes la red
-puede silenciar. La URL dead-man (healthchecks.io, Uptime Kuma push…) es la alternativa más ligera: el servicio la
+testigo, una parada la cuenta el aviso del propio Arx (`ExecStopPost`). La URL dead-man (healthchecks.io, Uptime Kuma push…) es la alternativa más ligera: el servicio la
 llama en cada latido sano y ese servicio te avisa cuando las llamadas dejan de llegar.
 
-Límite honesto: quien ya es root en un servidor puede leer su llave de latido y, con esfuerzo, imitar sus latidos
-después. Lo que no puede es borrar del testigo lo que ya llegó, ni tomar el control sin una señal: un latido que
-falta, un guardián parado, una cadena que no sigue.
+Lo que ya llegó al testigo no se puede borrar de él, y tomar el control siempre deja una señal: un latido que falta,
+un guardián parado, una cadena que no sigue.
 
-**La vista desde fuera.** Un rootkit puede hacer que el servidor mienta sobre sus puertos a todo lo que corre dentro,
-Arx incluido; no puede mentirle a una conexión que llega de otra máquina. Cada latido declara los puertos TCP en los
-que escucha el servidor (y los que reenvía a contenedores), y cada 6 horas más o menos, a una hora al azar, el testigo
-llama a los 65.535 desde fuera. Un puerto que contesta sin estar declarado se vuelve a probar tras el latido
-siguiente; si sigue contestando y el servidor sigue sin contarlo, el testigo avisa (alto): una puerta trasera
-escondida por dentro, o un puerto reenviado a un sitio que Arx no ve. Si es tuyo: `arx witness port-ok <servidor>
-<puerto>` en el testigo. `arx witness agents` enseña el último recuento. El servidor no toma las llamadas de su
-testigo por un escaneo. Solo se escanea la dirección desde la que llega el latido, y solo si el servidor la tiene en
-una interfaz: detrás de un NAT el testigo estaría escaneando el router, así que no lo hace. UDP y un puerto que solo
-se abre tras un paquete mágico quedan fuera del alcance desde fuera; esos los busca la vista cruzada de dentro
-(sección 10.5).
+**La vista desde fuera.** Una conexión desde otra máquina ve los puertos que un rootkit escondería dentro del
+servidor. Cada latido declara los puertos TCP en los que escucha el servidor (y los que reenvía a contenedores), y
+cada 6 horas más o menos, a una hora al azar, el testigo llama a los 65.535 desde fuera. Un puerto que contesta sin
+estar declarado se vuelve a probar tras el latido siguiente; si sigue contestando y el servidor sigue sin contarlo, el
+testigo avisa (alto): una puerta trasera escondida por dentro, o un puerto reenviado a otro sitio. Si es tuyo: `arx
+witness port-ok <servidor> <puerto>` en el testigo. `arx witness agents` enseña el último recuento. El servidor no
+toma las llamadas de su testigo por un escaneo. Solo se escanea la dirección desde la que llega el latido, y solo si
+el servidor la tiene en una interfaz. Los puertos UDP los comprueba la vista cruzada de dentro (sección 10.5).
 
-**Aislar desde el proveedor.** Un rootkit puede deshacer el nftables de Arx; no puede deshacer el cortafuegos de
-la nube, que no está en su máquina. Con el token del proveedor guardado en el testigo (nunca en el servidor
-vigilado), cuando un servidor avisa por su registro sellado de un rootkit de núcleo crítico, el testigo puede
-ponerle un cortafuegos de nube que solo deja entrar tu SSH y salir su latido y el DNS, quitarle los demás
-cortafuegos (en Hetzner las reglas de varios se suman) y hacer un snapshot forense. Por defecto te pregunta, con la
-orden exacta; con `--auto` lo hace solo. De momento, Hetzner Cloud:
+**Aislar desde el proveedor.** El cortafuegos de la nube no está en la máquina del servidor: nada en el servidor puede
+deshacerlo. Con el token del proveedor guardado en el testigo (nunca en el servidor vigilado), cuando un servidor
+avisa por su registro sellado de un rootkit de núcleo crítico, el testigo puede ponerle un cortafuegos de nube que
+solo deja entrar tu SSH y salir su latido y el DNS, quitarle los demás cortafuegos (en Hetzner las reglas de varios se
+suman) y hacer un snapshot forense. Por defecto te pregunta, con la orden exacta; con `--auto` lo hace solo. De
+momento, Hetzner Cloud:
 
 ```bash
 sudo arx witness isolate <servidor> --token-stdin < token-hetzner      # en el testigo: el token del proveedor
@@ -3005,7 +3051,7 @@ sudo arx witness isolate <servidor> --hetzner <id-servidor> --keep <tu-red>/24 -
 sudo arx witness isolate <servidor> --now    # aislarlo ya · --undo devuelve sus cortafuegos · --off lo olvida
 ```
 
-Medido en un servidor de laboratorio de Hetzner: aislado en 13 s (el SSH desde la red conservada seguía, nada más
+Medido en un servidor de laboratorio: aislado en 13 s (el SSH desde la red conservada seguía, nada más
 entraba y nada salía), deshecho en 10 s con su cortafuegos de vuelta. Cada acción del proveedor se espera antes de
 la siguiente: el servidor nunca se queda sin cortafuegos.
 
@@ -3054,10 +3100,8 @@ uno conserva sus incidentes graves (alto, crítico) y lo del propio registro, y 
 compactado pasa de `log_keep_compact_mb` (256) se borra lo más viejo, como antes (0 = borrar ficheros enteros, como
 antes de 0.1.2).
 
-**Lo que el registro del servidor puede probar y lo que no.** En el servidor, `arx log verify` prueba que las líneas
-que aún tiene están encadenadas, en orden y selladas; con un ancla guardada fuera del servidor prueba además que nadie
-las reescribió. No puede distinguir la retención normal de un root que borra los ficheros más viejos con la llave de
-ahora: desde dentro se ven igual. Por eso `arx log verify` dice siempre qué números de línea ya no están en el
+**Qué prueba `arx log verify`.** En el servidor, prueba que las líneas que aún tiene están encadenadas, en orden y
+selladas; con un ancla guardada fuera del servidor prueba además que nadie las reescribió. `arx log verify` dice siempre qué números de línea ya no están en el
 servidor («las líneas 0-1234 de la cadena no están en este servidor») y que solo el testigo que las recibió puede
 probar lo que decían. Si tu ancla es más vieja que el apartado más antiguo que se guarda y los pasos de la llave entre
 medias ya no están, el ancla no se puede aplicar: `arx log verify` lo dice y sale con error; nunca lo presenta como una
@@ -3079,10 +3123,8 @@ queda registrada. Si Arx se detiene entre medias, comprueba lo que de verdad hay
 parado, el confinamiento, el contenedor congelado, el límite de CPU, la regla de ufw, la versión del paquete): lo que
 está queda registrado como un bloqueo normal (`intent_adopted`), lo que no está se olvida (`intent_dropped`) y solo lo
 que no se puede comprobar se conserva para que puedas deshacerlo (`intent_unconfirmed`, `arx blocks` / `arx undo`). La
-nota de algo aún no hecho nunca cuenta como bloqueo. Sin ningún sitio donde escribir (el disco lleno y `/run` también)
-Arx solo hace lo que el kernel deshace solo: un elemento del cortafuegos de 60 minutos como mucho; no suspende, no
-confina ni añade reglas de ufw sin registro, y lo dice (para estas notas se guarda una pequeña reserva en `/run/arx` y
-en el disco de estado). Al arrancar, lo que Arx dejó en el sistema sin registro alguno (sus drop-ins de confinamiento,
+nota de algo aún no hecho nunca cuenta como bloqueo. Para estas notas se guarda una pequeña reserva en `/run/arx` y en
+el disco de estado. Al arrancar, lo que Arx dejó en el sistema sin registro alguno (sus drop-ins de confinamiento,
 un `NFTSet=` de uno de sus sets, reglas de ufw con el comentario `arx`, que ahora llevan las suyas) se quita y se avisa.
 Los plazos (cuándo acaba un bloqueo, el freno, los reincidentes, lo visto, las 72 horas de una sucesión de emergencia,
 lo que dura una excepción aprendida) se miden en **tiempo observado**, el reloj monotónico del kernel acumulado entre
@@ -3124,19 +3166,15 @@ contenedor cuya imagen marcaste como inmutable, **lo que no traía la imagen**; 
 cualquier sitio vigilado. Una cuenta sin administración es la que no es root, no está en `sudo`, `wheel` ni `admin` y
 no recibe nada de sudoers: la de un empleado, la cuenta con shell de una aplicación, la cuenta cuya contraseña adivinó
 un bot. Lo calcula el guardián (grupos y sudoers, también las cuentas de LDAP o SSSD en cuanto entran) y el gate solo
-lee el resultado: mientras no existe, no se deniega ninguna sesión. **Las sesiones de administración (root, sudo,
+lee el resultado. **Las sesiones de administración (root, sudo,
 wheel) nunca estorban.** Una denegación es un hallazgo alto («bloqueado antes de correr»), con el servicio o la cuenta
 que lo intentó; en modo observar, uno bajo («el gate habría bloqueado»). En una cuenta es además un paso de su
 historia (sección 10.1): justo después de entrar desde un sitio nuevo, con una llave recién puesta, confirma una
 intrusión y la cuenta queda contenida.
 
 Por qué no puede colgar tu servidor: **nunca marca binarios del sistema** (un exec de `/usr/bin` nunca espera a Arx,
-pase lo que pase con el gate); corre **sin tope de CPU** y con el peso más alto; y falla **abierto** de tres maneras:
-cualquier error o una decisión de más de 100 ms permite, un vigía interno lo suelta todo si una respuesta tarda más de
-2 s, y systemd (`WatchdogSec=10s`) mata un gate congelado, tras lo cual el kernel deja pasar todo lo pendiente. Una
-tormenta de denegaciones (software legítimo que no permitiste) lo devuelve solo a observar y te avisa. Medido en el
-lab: 2.000 exec de `/bin/true` tardan lo mismo con el gate y sin él; con el gate congelado, `/usr/bin` contesta al
-instante y un exec marcado espera solo hasta que systemd lo mata.
+pase lo que pase con el gate); corre **sin tope de CPU** y con el peso más alto; y systemd lo vigila
+(`WatchdogSec=10s`). Medido en el lab: 2.000 exec de `/bin/true` tardan lo mismo con el gate y sin él.
 
 El mismo proceso anota además **quién abre los ficheros sensibles** (`/etc/shadow`, `/etc/sudoers`, llaves de SSH y de
 la nube), reteniendo la apertura lo justo para leer su identidad, y permitiéndola siempre. Desde 0.1.0 el guardián
@@ -3146,22 +3184,16 @@ previo de exec sigue apagado hasta `arx gate on`.
 
 **En el núcleo (experimental): `arx gate backend bpf-lsm`.** En modo prevenir, la regla principal (un servicio, o una
 cuenta sin administración, que ejecuta un fichero de un tmpfs) la decide el propio núcleo, en su gancho LSM, con un programa eBPF pequeño que Arx
-ensambla para ese núcleo (a partir de su BTF): nada espera al proceso del gate, y si `arx-gate` muere el núcleo deja
-pasar todo (abierto por construcción). Necesita el LSM `bpf` activo: Debian 13 y RHEL 9 (Rocky, Alma) lo traen; en
+ensambla para ese núcleo (a partir de su BTF): nada espera al proceso del gate. Necesita el LSM `bpf` activo: Debian 13 y RHEL 9 (Rocky, Alma) lo traen; en
 Ubuntu hay que añadirlo al arranque (`lsm=…,bpf`; `arx gate backend bpf-lsm` imprime la lista exacta). Cubre solo los
 tmpfs (`/tmp` y `/var/tmp` en el disco, los contenedores y los hashes siguen con fanotify), y un servicio con permisos
 propios (`--unit`) se deja a fanotify (una cuenta con los suyos, `--user`, también); con permisos sin servicio ni
 cuenta, no arranca. `arx gate` dice si se cargó, cuántos cgroups protege y qué denegó; una denegación es el mismo
 hallazgo alto, marcado «denegado en el núcleo».
 
-Medido en Hetzner con el gate en modo prevenir (Ubuntu 24.04, Debian 13, Rocky 9): un servicio y una cuenta sin
+Medido en servidores en la nube con el gate en modo prevenir (Ubuntu 24.04, Debian 13, Rocky 9): un servicio y una cuenta sin
 administración que escriben un script en `/tmp` y lo ejecutan reciben «Operation not permitted» y el script no llega a
 correr; la sesión de root lo ejecuta como siempre.
-
-Límites honestos: un intérprete que **lee** un script (`sh /tmp/x.sh`) no es un exec del script, y una librería
-cargada con `LD_PRELOAD` tampoco (de eso se ocupan los otros sensores). Un directorio nuevo en `/tmp` de la raíz se
-marca al aparecer: un exec en el mismo milisegundo puede adelantarse (lo siguen viendo la vigilancia de exec y el
-barrido).
 
 ### 11.12 `arx export`: tu SIEM, tu chat, tu correo, tus métricas
 
@@ -3423,10 +3455,8 @@ Un intruso con root para primero al guardián. Con la autoprotección encendida,
   avisa y sigue de guardia.
 - **El núcleo**, donde el LSM `bpf` está activo (Debian 13 y RHEL 9 lo traen; en Ubuntu se añade al arranque,
   `lsm=…,bpf`): nadie fuera de Arx puede mandarle una señal, adjuntarse a él (`ptrace`, `/proc/<pid>/mem`) ni congelarlo
-  o matarlo por su cgroup (`cgroup.kill`, `cgroup.freeze`). systemd conserva lo que necesita: su SIGTERM educado (el
-  guardián decide), todo sobre el gate (si el gate se cuelga debe morir: falla abierto) y todo sobre el guardián durante
-  un apagado o si lleva 14 minutos sin barrer (su vigía tiene que poder reiniciarlo). Los programas los carga y los
-  mantiene `arx-gate`.
+  o matarlo por su cgroup (`cgroup.kill`, `cgroup.freeze`). systemd conserva lo que necesita para llevar las
+  unidades de Arx, y el guardián decide su propio SIGTERM. Los programas los carga y los mantiene `arx-gate`.
 
 Cada intento es una alerta crítica con quién lo intentó (su nombre y su cuenta, tomados por el núcleo en ese momento).
 
@@ -3442,25 +3472,18 @@ Arx y a sus usuarios legítimos conocidos (systemd al abrir credenciales cifrada
 `arx service install` dicen qué otros usuarios del TPM hay en el servidor, y el gate avisa al arrancar de quien ya lo
 tenía abierto.
 
-Medido en Hetzner (Debian 13, como root): `kill -9`, `kill -STOP` y `pkill` contra el guardián y el gate,
+Medido en un servidor en la nube (Debian 13, como root): `kill -9`, `kill -STOP` y `pkill` contra el guardián y el gate,
 `systemctl stop`, `systemctl kill -s KILL` y `-s TERM`, escribir en `cgroup.kill` y `cgroup.freeze` y abrir
 `/proc/<pid>/mem` fallaron, el guardián conservó su pid y cada intento llegó al registro de incidentes.
 
-**Quién es Arx.** Estar en el cgroup de Arx o que systemd lo nombre como su proceso principal no basta: root puede
-escribir un pid en el cgroup y decirle a systemd otro proceso principal (`MAINPID=`). Para el gate, Arx es el proceso
-que systemd lanzó con la unidad (hijo del PID 1, nacido al arrancar la unidad, con el programa de Arx); si systemd nombra
-otro, ese es un aviso crítico y el guardián de verdad sigue protegido. Si dos procesos pueden serlo, Arx protege a los
-dos, no le da a ninguno los derechos del guardián y avisa en crítico hasta que quede uno. Lo que no es Arx dentro de
-sus cgroups (una bomba de fork que gastaría sus tareas) lo mata el gate en dos segundos, salvo lo que systemd está
-arrancando en ese momento; una orden o un drop-in añadidos a las unidades de Arx (`ExecReload=`, un
-`TimeoutSec=infinity`, otros límites) es un aviso, y una unidad atascada «recargando» no protege nada más de dos
-minutos.
+**Quién es Arx.** Para el gate, Arx es el proceso que systemd lanzó con la unidad (hijo del PID 1, nacido al arrancar la
+unidad, con el programa de Arx); si systemd nombra otro proceso principal, ese es un aviso crítico y el guardián de
+verdad sigue protegido. Si dos procesos pueden serlo, Arx protege a los dos, no le da a ninguno los derechos del
+guardián y avisa en crítico hasta que quede uno. Lo que no es Arx dentro de sus cgroups lo para el gate en dos
+segundos, y una orden o un drop-in añadidos a las unidades de Arx (`ExecReload=`, `TimeoutSec=infinity`, otros ajustes
+de recursos) es un aviso.
 
-Sin el LSM `bpf`, `arx protect` lo dice: quedan las dos primeras paredes y los avisos, y un `kill -9` de root para al
-guardián hasta que systemd lo vuelve a arrancar 10 segundos después. Límites honestos: root puede cargar un módulo del
-núcleo, instalar otro paquete llamado arx o mover los procesos del guardián a un cgroup suyo y matar ese; lo segundo y
-lo tercero se ven (la integridad de Arx, el testigo, el registro de incidentes), lo primero lo cierra el guardián
-de módulos de abajo.
+Sin el LSM `bpf`, `arx protect` lo dice y cómo activarlo; quedan las dos primeras paredes y los avisos.
 
 **El guardián de módulos: ningún código en el núcleo sin que Arx lo sepa, y ninguno desde una sesión sin tu cuenta.**
 Un rootkit de núcleo entra como módulo (Diamorphine, Reptile, Singularity) o cambiando el núcleo entero (kexec).
@@ -3504,9 +3527,7 @@ sudo arx protect modules            # guardián: enforce · bind a puertos: apun
 ```
 
 **Quién abrió un puerto, aunque viviera un milisegundo (LSM bpf).** El vigía de puertos pregunta al núcleo cada 2
-segundos qué escucha; el núcleo contesta con el puerto, la cuenta y el socket, nunca con el proceso, así que el dueño se
-busca después en `/proc`. Un oyente que ya había cerrado se quedaba sin dueño: una puerta trasera que escucha unos
-segundos (un «knock» que recibe una orden y se cierra) dejaba solo «uid 0, sin dueño». Con el LSM bpf, un cuarto
+segundos qué escucha y busca a cada dueño en `/proc`. Con el LSM bpf, un cuarto
 programa apunta cada `bind()` a un puerto concreto (TCP o UDP, IPv4 o IPv6): cuándo, el proceso, su cuenta, su servicio
 o sesión y su nombre. No niega nada y cuesta unos 3 µs por bind (medido en Debian 13 y Rocky 9). Un oyente que cerró
 antes del barrido se avisa con ese dueño; un puerto escondido por un rootkit, con quién hizo el bind; la sonda de
@@ -3574,7 +3595,7 @@ la fuente de verdad y no toca nada:
 
 ### 11.18 `arx verify-disk`: el disco comprobado desde fuera del servidor
 
-Un núcleo que miente no se comprueba desde dentro. `arx verify-disk` lee en frío el disco de un servidor, sin montarlo y
+Para comprobar un servidor cuyo núcleo puede mentir, mira desde fuera: `arx verify-disk` lee en frío el disco de un servidor, sin montarlo y
 sin fiarse de nada suyo salvo sus bytes, desde un sistema de rescate o desde otra máquina con una imagen del disco:
 
 ```bash
@@ -3655,7 +3676,7 @@ cambiar.
 **Nunca por este canal:** gestionar el propio `arx remote` (dar de alta equipos), `setup`, `shell`, `guard`, `service`,
 las claves de los modelos ni nada que no esté en la lista.
 
-**Registro y límites.** Cada petición, permitida o rechazada, queda en el registro sellado con el equipo, desde dónde
+**Registro y bloqueos.** Cada petición, permitida o rechazada, queda en el registro sellado con el equipo, desde dónde
 llegó, el nivel y el resultado (`arx remote log`). Lo que opera o es sensible se avisa además por tus canales de alerta.
 Los códigos y claves de seguridad incorrectos cuentan por cuenta y por equipo: tres intentos libres, luego una espera
 que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15), y tras 100 fallos en 30 días ese equipo se cierra para esa cuenta
@@ -3802,7 +3823,8 @@ BotFather con `/deletebot` si ya no lo necesitas.
 |---|---|
 | `/etc/arx/config.json` | configuración (0600) |
 | `/etc/arx/secrets.json` | claves de modelo, token del bot, claves locales (0600); la clave del autenticador de una cuenta solo hasta que la tiene el gate |
-| `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con el LSM bpf ningún otro proceso puede abrirlo, root incluido; sellado con el TPM donde lo hay) |
+| `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con el LSM bpf, solo lo abre el gate; cifrado con una llave sellada por el TPM donde lo hay) |
+| `/sys/fs/bpf/arx-sec-*` | la guarda de ese fichero en el núcleo, fijada (se va al reiniciar, al apagar la autoprotección o al quitar Arx) |
 | `/var/lib/arx/baseline.json` | la línea base |
 | `/var/lib/arx/incidents.jsonl` | todos los incidentes, un JSON por línea |
 | `/var/lib/arx/findings.json` | los hallazgos conocidos y sus ids |

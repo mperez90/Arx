@@ -43,6 +43,7 @@ class FakeProcs:
         self.types = {"arx.service": "simple", "arx-gate.service": "notify"}
         self.members = {}
         self.cgroup = {}
+        self.age, self.threads, self.comm = {}, {}, {}   # por defecto: viejo, un hilo, sin nombre
 
     def add(self, pid, ppid, exe="/usr/bin/python3.12", argv=GUARD_ARGV, start=None):
         self.procs[pid] = (ppid, start if start is not None else pid * 10, exe, argv)
@@ -67,6 +68,9 @@ class FakeProcs:
                 mock.patch.object(selfprotect, "_clk_tck", lambda: TCK),
                 mock.patch.object(selfprotect, "_suspended", lambda: 0.0),
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.cgroup.get(pid)),
+                mock.patch.object(selfprotect, "_age", lambda pid: self.age.get(pid, 3600.0)),
+                mock.patch.object(selfprotect, "_threads", lambda pid: self.threads.get(pid, 1)),
+                mock.patch.object(selfprotect, "_comm", lambda pid: self.comm.get(pid)),
                 mock.patch.object(selfprotect, "_cgroup_members", lambda unit, root=None: list(self.members.get(unit, []))))
 
 
@@ -551,9 +555,8 @@ class VF_N1_TheSweepNeverKillsTheGuardian(_SweepBase):
         self.assertEqual(self.killed, [])
 
 
-class VF_N3_TheExemptionsHaveLimits(_SweepBase):
-    """Verificación final N3 (vm_sn3b.py): un drop-in con `ExecReload=/bin/sleep infinity` y `TimeoutSec=infinity` dejaba
-    la unidad recargando para siempre, y el barrido no actuaba."""
+class VF_N3_TheExemptionsAreBounded(_SweepBase):
+    """Verificación final N3 (vm_sn3b.py): una unidad que se queda «recargando» solo exime lo suyo TRANSIENT_MAX_S."""
 
     def reload_forever(self, age_s):
         import time as _t
@@ -670,11 +673,130 @@ class VF_N4_OnlyTheGuardianSendsTheKernelState(_Base):
     def test_a_child_is_refused(self):
         k = selfprotect.Keeper({})
         got = []
-        with mock.patch.object(k, "set_kernel_state", lambda *a: got.append(a)):
+        with mock.patch.object(k, "set_kernel_state", lambda *a, **kw: got.append(a)):
             k._dispatch("kcover_state", {"sessions": [], "marked": []}, 501)
             self.assertEqual(got, [])
             k._dispatch("kcover_state", {"sessions": [], "marked": []}, 500)
         self.assertEqual(len(got), 1)
+
+EXECUTOR = "/usr/lib/systemd/systemd-executor"
+
+
+class V0c8_OnlyDoubtFromTheLaunchMargin(_Base):
+    """Verificación de 0c8abc4, punto 4 (sonda test_probe_preexec.py del revisor): entre el fork de systemd y el exec, el
+    proceso principal aún es systemd-executor (no parece Arx). Una copia nacida en el margen de lanzamiento (Type=notify)
+    o en la ventana de «active» (Type=simple) era entonces el ÚNICO candidato y se llevaba la identidad, y la caché."""
+
+    def test_the_gate_before_its_exec_is_nobody_yet_and_nothing_is_cached(self):
+        self.f.active["arx-gate.service"] = 30.0               # rearrancando: «active» es el de antes
+        self.f.add(600, 1, exe=EXECUTOR, argv=[EXECUTOR, "--deserialize", "3"], start=4000)
+        self.f.age[600] = 0.01
+        self.f.add(950, 1, argv=GATE_ARGV, start=3800)          # la copia, 2 s antes del lanzamiento
+        self.assertIsNone(selfprotect._main_pid("arx-gate.service"))
+        self.assertNotIn("arx-gate.service", selfprotect._main_cache)
+        self.assertNotIn("arx-gate.service", selfprotect._unresolved)     # sin caché: la siguiente lo vuelve a mirar
+        self.f.add(600, 1, argv=GATE_ARGV, start=4000)          # el de verdad ya hizo exec: dos candidatos, la duda
+        self.assertIsNone(selfprotect._main_pid("arx-gate.service"))
+        self.assertEqual(selfprotect._ambiguous["arx-gate.service"], [950, 600])
+        self.assertNotEqual(selfprotect.arx_procs().get(950), bpflsm.ROLE_GATE)
+
+    def test_the_guardian_before_its_exec_neither(self):
+        self.f.active["arx.service"] = 50.0
+        self.f.add(500, 1, exe=EXECUTOR, argv=[EXECUTOR, "--deserialize", "3"], start=5000)
+        self.f.age[500] = 0.01
+        self.f.add(950, 1, start=4980)                          # la copia, 0,2 s antes
+        self.assertIsNone(selfprotect._main_pid("arx.service"))
+        self.assertNotEqual(selfprotect.arx_procs().get(950), bpflsm.ROLE_GUARD)
+
+    def test_systemd_before_255_forks_itself_with_the_name_in_brackets(self):
+        self.f.add(500, 1, exe="/usr/lib/systemd/systemd", argv=["/sbin/init"], start=5000)
+        self.f.age[500] = 0.01
+        self.f.comm[500] = "(arx)"
+        self.f.add(950, 1, start=4990)
+        self.assertIsNone(selfprotect._main_pid("arx.service"))
+        self.assertNotIn("arx.service", selfprotect._main_cache)
+
+    def test_an_old_executor_is_not_a_launch(self):
+        """Un systemd-executor que no hace exec en 10 s no deja a la unidad sin resolver para siempre."""
+        self.f.add(600, 1, exe=EXECUTOR, argv=[EXECUTOR], start=4000)
+        self.f.age[600] = 30.0
+        self.assertIsNone(selfprotect._main_pid("arx-gate.service"))
+        self.assertIn("arx-gate.service", selfprotect._unresolved)
+
+    def test_a_single_candidate_born_before_the_launch_is_doubt_not_identity(self):
+        """El ExecStart cambiado (no es Arx) y una copia nacida justo antes del lanzamiento: un solo candidato."""
+        self.f.add(600, 1, exe="/usr/bin/sleep", argv=["sleep", "infinity"], start=4000)
+        self.f.add(950, 1, argv=GATE_ARGV, start=3990)          # 0,1 s antes
+        self.assertIsNone(selfprotect._main_pid("arx-gate.service"))
+        self.assertEqual(selfprotect._ambiguous["arx-gate.service"], [950])
+        self.assertEqual(selfprotect._doubt["arx-gate.service"], "early")
+        self.assertEqual(selfprotect._forged["arx-gate.service"], 600)
+        self.assertEqual(selfprotect.arx_procs().get(950), bpflsm.ROLE_CHILD)
+        k = selfprotect.Keeper({})
+        k._identity_events({})
+        f = [x for x in selfprotect.findings(k.events) if "nació antes" in x["detail"]]
+        self.assertEqual(len(f), 1)
+        self.assertEqual(f[0]["sev"], "crit")
+
+    def test_the_real_one_a_tick_early_on_proc_keeps_its_identity(self):
+        """/proc trunca a ticks y systemd apunta la salida de «inactive» 0,2 ms después de lanzarlo: el de verdad
+        aparece hasta un tick «antes». Eso no es nacer antes."""
+        self.f.started["arx-gate.service"] = 40.0098
+        self.f.add(600, 1, argv=GATE_ARGV, start=4000)          # nació a los 40,0096 s: /proc dice 40,00
+        self.assertEqual(selfprotect._main_pid("arx-gate.service"), 600)
+        self.assertNotIn("arx-gate.service", selfprotect._ambiguous)
+
+
+class V0c8_TheGateCacheExpires(unittest.TestCase):
+    """Verificación de 0c8abc4, punto 1: la caché de systemd del gate no caducaba nunca."""
+
+    def setUp(self):
+        self.addCleanup(selfprotect._unit_cache.update, {"on": False, "data": {}, "at": {}})
+        selfprotect.forget_identity()
+        self.addCleanup(selfprotect.forget_identity)
+
+    def test_what_is_older_than_the_limit_is_not_known(self):
+        import time
+        now = time.monotonic()
+        selfprotect._unit_cache.update(on=True, data={"arx.service": {"MainPID": "500"},
+                                                      "arx-gate.service": {"MainPID": "600"}},
+                                       at={"arx.service": now, "arx-gate.service": now - selfprotect.UNIT_STALE_S - 1})
+        self.assertEqual(selfprotect._systemd_show("arx.service", ("MainPID",)), {"MainPID": "500"})
+        self.assertEqual(selfprotect._systemd_show("arx-gate.service", ("MainPID",)), {})
+        self.assertEqual(selfprotect.unit_cache_stale(), ["arx-gate.service"])
+        self.assertIsNone(selfprotect._systemd_main("arx-gate.service"))
+
+    def test_the_gate_says_it_once_per_episode(self):
+        import time
+        selfprotect._unit_cache.update(on=True, data={}, at={})
+        k = selfprotect.Keeper({})
+        k._identity_events({})
+        k._identity_events({})
+        ev = [e for e in k.events if e["action"] == "self_systemd_unreachable"]
+        self.assertEqual(len(ev), 1)
+        f = selfprotect.findings(ev)
+        self.assertEqual(f[0]["sev"], "high")
+        now = time.monotonic()
+        selfprotect._unit_cache["at"].update({"arx.service": now, "arx-gate.service": now})
+        k._identity_events({})
+        selfprotect._unit_cache["at"].clear()
+        k._identity_events({})
+        self.assertEqual(len([e for e in k.events if e["action"] == "self_systemd_unreachable"]), 2)
+
+    def test_one_connection_for_both_units(self):
+        calls = []
+        with mock.patch("arx.sdbus.show_many", lambda units, props: calls.append(units) or
+                        {u: {"MainPID": "1"} for u in units}):
+            selfprotect._refresh_units()
+        self.assertEqual(calls, [("arx.service", "arx-gate.service")])
+
+    def test_an_unknown_unit_asks_for_fresh_news(self):
+        selfprotect._unit_cache.update(on=True, data={}, at={})
+        selfprotect._unit_wake.clear()
+        with mock.patch.object(selfprotect, "_systemd_main", lambda unit: None):
+            selfprotect._main_pid("arx.service")
+        self.assertTrue(selfprotect._unit_wake.is_set())
+
 
 def _jumps_in_range(tc, code):
     n = len(code) // 8

@@ -288,33 +288,23 @@ class B2_TheSealedCopyWhenTheDiskKeyringIsOverTheCap(unittest.TestCase):
         self.assertIsNotNone(both[0].revoked_at)                                       # dentro del tope, todo cuenta
 
 
-class A1_TheTotpFileIsNotOverwrittenOnATransientFailure(Base):
-    """El fichero de secretos TOTP del gate (pista cuentas), sellado con el TPM: un fallo pasajero al abrirlo al
-    arrancar dejaba al gate sin esos secretos y, en su repaso, reescribía el fichero sin ellos (perdidos)."""
+class A1_TheTotpKeyIsNotReplacedOnATransientFailure(Base):
+    """La llave de datos del fichero de secretos TOTP del gate (pista cuentas: 32 octetos sellados con tpmseal en
+    gate-totp.key): un fallo pasajero del TPM al abrirla no la sustituye por otra (se perderían los secretos); al volver
+    el TPM, abre la misma."""
 
-    def test_load_flags_it_and_the_writer_does_not_overwrite(self):
-        import base64
+    def test_the_sealed_key_survives_a_transient_failure(self):
         from arx.modules import selfprotect
-        path = selfprotect._totp_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        blob = T.seal(selfprotect.TOTP_SEAL, json.dumps({"mperez": "JBSWY3DPEHPK3PXP"}).encode())
-        path.write_text(json.dumps({"v": 1, "tpm": True, "blob": base64.b64encode(blob).decode()}))
-        self.net.rc, self.net.cc, self.net.times = 0x922, T.CC_CREATE_PRIMARY, None
-        self.assertEqual(selfprotect.load_totp(), {})
-        self.assertTrue(selfprotect._totp_unread[0])
-        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
-        k.accts, k._totp_sig, k.totp_inode, k.totp_saved, k.sg = {"accounts": {"mperez": {}}, "secrets": {}}, None, \
-            None, {}, None
+        key = selfprotect.totp_data_key(create=True)
+        self.assertEqual(len(key), 32)
+        path = selfprotect._totp_key_path()
         before = path.read_bytes()
-        k._sync_totp()
-        self.assertEqual(path.read_bytes(), before)                       # no se pisa
+        self.assertEqual(T.sealed_kind(before), "tpm2")
+        self.net.rc, self.net.cc, self.net.times = 0x922, T.CC_CREATE_PRIMARY, None     # RETRY, sin fin
+        self.assertIsNone(selfprotect.totp_data_key(create=True))                        # sin llave AHORA…
+        self.assertEqual(path.read_bytes(), before)                                       # …y la de antes, intacta
         self.net.rc = None
-        k._sync_totp()                                                     # vuelve el TPM: se recuperan
-        self.assertFalse(selfprotect._totp_unread[0])
-        self.assertEqual(k.accts["secrets"], {"mperez": "JBSWY3DPEHPK3PXP"})
-        self.assertEqual(selfprotect.load_totp(), {"mperez": "JBSWY3DPEHPK3PXP"})
-        with mock.patch.object(selfprotect, "_tpm", lambda: None):        # sin TPM: nunca en claro encima
-            self.assertFalse(k._write_totp({"mperez": "OTRO"}))
+        self.assertEqual(selfprotect.totp_data_key(create=True), key)                    # vuelve el TPM: la misma
 
 
 if __name__ == "__main__":

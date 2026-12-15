@@ -1,4 +1,4 @@
-"""Lab B2 en Hetzner: tras contener una cuenta, el `usermod -L` del propio Arx salía como cuatro «auditd · identity»
+"""Lab B2: tras contener una cuenta, el `usermod -L` del propio Arx salía como cuatro «auditd · identity»
 altos. Lo que Arx escribe en los ficheros de identidad (contener, deshacer, restaurar del vault) se anota antes y el
 lector de auditd lo reconoce por su padre (o su pid), su programa y su hora."""
 import os

@@ -676,6 +676,160 @@ def _pe_ok(head: bytes) -> bool:
     return table + 40 <= len(head)
 
 
+# ── 0.1.2 · lim-kernel (L1-6): una firma corta no avala lo que va detrás ─────────────────────────────────────────
+# DER (\x30\x82), lzma (\x5d\x00\x00), TZif, cpio, un almacén de Java… servían de disfraz: «TZif» delante de bytes al azar
+# encima de /etc/passwd contaba como un fichero de zona horaria y no como destruido. Ahora cada firma de SYSTEM_MAGIC solo
+# vale si la estructura que anuncia se sostiene (sus contadores, sus longitudes, lo que descomprime); lo que no tiene
+# validador solo vale si lo que sigue a la firma no es azar.
+def _der_ok(head: bytes, size: int | None) -> bool:
+    """Un DER de verdad: SEQUENCE con longitud de dos bytes que cuadra con el tamaño del fichero (un certificado o una
+    llave es un solo SEQUENCE) y, dentro, otro elemento ASN.1 bien formado."""
+    if len(head) < 8:
+        return False
+    total = 4 + int.from_bytes(head[2:4], "big")
+    if size is not None and total != size:
+        return False
+    tag, ln = head[4], head[5]
+    if tag not in (0x30, 0x02, 0xA0, 0x06, 0x31, 0x04):
+        return False
+    if ln & 0x80:
+        n = ln & 0x7F
+        if not 1 <= n <= 2 or len(head) < 6 + n:
+            return False
+        inner = int.from_bytes(head[6:6 + n], "big")
+        return 0 < inner <= total - 6 - n
+    return ln <= total - 6
+
+
+def _lzma_alone_ok(head: bytes) -> bool:
+    """lzma «alone» (.lzma): un byte de propiedades válido (lc/lp/pb < 225), un diccionario de 4 KiB a 1,5 GiB, y que lo
+    que descomprime (con tope de memoria: un diccionario al azar de 4 GiB no se reserva) sea algo."""
+    import lzma
+    if len(head) < 13 or head[0] >= 225:
+        return False
+    dict_size = int.from_bytes(head[1:5], "little")
+    if not 4096 <= dict_size <= 3 << 29:
+        return False
+    try:
+        return _plausible(lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=1 << 26).decompress(head,
+                                                                                                    INFLATE_MAX))
+    except (lzma.LZMAError, MemoryError):
+        return False
+
+
+def _tzif_ok(head: bytes, size: int | None) -> bool:
+    """La cabecera de tzfile(5): versión, 15 bytes reservados a cero y seis contadores coherentes con el tamaño."""
+    if len(head) < 44 or head[4] not in (0, 0x32, 0x33, 0x34) or any(head[5:20]):
+        return False
+    isut, isstd, leap, times, types, chars = struct.unpack(">6I", head[20:44])
+    if types == 0 or chars == 0 or isut not in (0, types) or isstd not in (0, types) or types > 256:
+        return False
+    body = times * 5 + types * 6 + chars + leap * 8 + isstd + isut
+    return size is None or 44 + body <= size
+
+
+def _cpio_ok(head: bytes) -> bool:
+    """cpio «newc»: los 104 bytes que siguen a la firma son números en hexadecimal ASCII."""
+    hexd = b"0123456789abcdefABCDEF"
+    return len(head) >= 110 and all(c in hexd for c in head[6:110])
+
+
+def _jks_ok(head: bytes) -> bool:
+    if len(head) < 16:
+        return False
+    version, count, tag = struct.unpack(">III", head[4:16])
+    return version in (1, 2) and count < 100000 and (count == 0 or tag in (1, 2))
+
+
+def _squashfs_ok(head: bytes) -> bool:
+    if len(head) < 32:
+        return False
+    block_size = struct.unpack_from("<I", head, 12)[0]
+    comp, block_log, _flags, _ids, major = struct.unpack_from("<HHHHH", head, 20)
+    return 4096 <= block_size <= 1 << 20 and block_size == 1 << block_log and 1 <= comp <= 6 and major == 4
+
+
+def _hwdb_ok(head: bytes, size: int | None) -> bool:
+    """El hwdb.bin de udev (firma «KSLPHHRH»): su cabecera dice el tamaño del propio fichero."""
+    if len(head) < 24:
+        return False
+    file_size = struct.unpack_from("<Q", head, 16)[0]
+    return size is None or file_size == size
+
+
+def _selinux_ok(head: bytes) -> bool:
+    """Una política de SELinux: tras la firma, la longitud y el texto «SE Linux» (o «XenFlask»)."""
+    if len(head) < 16:
+        return False
+    n = struct.unpack_from("<I", head, 4)[0]
+    return 8 <= n <= 16 and head[8:8 + n] in (b"SE Linux", b"XenFlask", b"SELinux")
+
+
+def _ldcache_ok(head: bytes, size: int | None) -> bool:
+    """/etc/ld.so.cache: el formato nuevo («glibc-ld.so.cache1.1») y el viejo («ld.so-1.7.0») con su número de
+    bibliotecas coherente con el tamaño."""
+    if head.startswith(b"glibc-ld.so.cache1.1") and len(head) >= 28:
+        n = struct.unpack_from("<I", head, 20)[0]
+        return n < 1 << 20 and (size is None or 48 + n * 24 <= size)
+    if head.startswith(b"ld.so-1.7.0") and len(head) >= 16:
+        n = struct.unpack_from("<I", head, 12)[0]
+        return n < 1 << 20 and (size is None or 16 + n * 12 <= size)
+    return False
+
+
+def _luks_ok(head: bytes) -> bool:
+    if len(head) < 48 or head[4:6] != b"\xba\xbe" or head[6:8] not in (b"\x00\x01", b"\x00\x02"):
+        return False
+    name = head[8:40].split(b"\0", 1)[0]
+    return bool(name) and all(32 < c < 127 for c in name)
+
+
+def _hdf5_ok(head: bytes) -> bool:
+    return len(head) >= 9 and head[:8] == b"\x89HDF\r\n\x1a\n" and head[8] in (0, 1, 2, 3)
+
+
+def _rest_not_random(head: bytes, skip: int) -> bool:
+    rest = head[skip:]
+    return len(rest) < MIN_SAMPLE_BYTES // 2 or entropy(rest) < SYSTEM_ENTROPY_MIN
+
+
+def system_magic_ok(head: bytes, path: str, size: int | None = None) -> bool | None:
+    """¿La firma de SYSTEM_MAGIC con la que empieza `head` se sostiene? None si no empieza por ninguna."""
+    if size is None:
+        try:
+            size = os.stat(path).st_size
+        except OSError:
+            size = None
+    if head.startswith(b"\x30\x82"):
+        return _der_ok(head, size)
+    if head.startswith(b"\x5d\x00\x00"):
+        return _lzma_alone_ok(head)
+    if head.startswith(b"TZif"):
+        return _tzif_ok(head, size)
+    if head.startswith((b"070701", b"070702")):
+        return _cpio_ok(head)
+    if head.startswith(b"\xfe\xed\xfe\xed"):
+        return _jks_ok(head)
+    if head.startswith(b"hsqs"):
+        return _squashfs_ok(head)
+    if head.startswith(b"KSLPHHRH"):
+        return _hwdb_ok(head, size)
+    if head.startswith((b"\x8c\xff\x7c\xf9", b"\x8a\xff\x7c\xf9")):
+        return _selinux_ok(head)
+    if head.startswith((b"glibc-ld.so", b"ld.so-")):
+        return _ldcache_ok(head, size)
+    if head.startswith(b"LUKS"):
+        return _luks_ok(head)
+    if head.startswith(b"\x89HDF"):
+        return _hdf5_ok(head)
+    if head.startswith(b"\x02\x21\x4c\x18"):
+        return path.startswith("/boot/")      # lz4 antiguo: los initramfs
+    for magic in SYSTEM_MAGIC:
+        if head.startswith(magic):
+            return _rest_not_random(head, len(magic) + 16)
+    return None
+
+
 def _structured(head: bytes, path: str) -> bool | None:
     """Tercera ronda (S15): la cabecera de un formato no basta, también su estructura. True si de verdad es ELF, PE
     (MZ con su «PE»), gzip, zlib o xz (se descomprime un trozo); False si lo dice al principio y no lo es (un prefijo
@@ -722,9 +876,12 @@ def destroyed_system(path: str, head: bytes | None = None) -> bool | None:
     shape = _structured(head, path)
     if shape is True:
         return False
-    if shape is None and (known_format(head) or head.startswith(SYSTEM_MAGIC) or _openpgp(head)
-                          or b"HdrS" in head[0x200:0x210]):
-        return False
+    if shape is None:
+        magic = system_magic_ok(head, path)   # L1-6: una firma corta solo vale con su estructura
+        if magic is True:
+            return False
+        if magic is None and (known_format(head) or _openpgp(head) or b"HdrS" in head[0x200:0x210]):
+            return False
     text = sum(32 <= b < 127 or b in (9, 10, 13) for b in head) / len(head)
     if text >= HEAD_TEXT_MAX:
         return False
@@ -758,6 +915,14 @@ def parse_fid(data: bytes) -> list[tuple[int, int, bytes | None, bytes | None]]:
 
 DELETE_BUCKET_S = 5.0
 FLAGGED_MAX = 4096
+# 0.1.2 · lim-kernel (L1-6): el presupuesto lento. Un borrador que va despacio (menos de 40 en 20 s) no cruzaba nunca la
+# ventana corta. Cada clave lleva además una cuenta que decae a la mitad cada SLOW_HALF_S: borrar a un ritmo sostenido de
+# unos 2-3 ficheros por minuto (o 200 de golpe en una hora) la lleva a SLOW_MIN, y desde ahí se juzga igual que lo
+# rápido (los mismos directorios, las mismas clases, el mismo congelar). Por debajo de eso, borrar un millón de ficheros
+# llevaría años: las copias llegan antes.
+SLOW_HALF_S = 3600.0
+SLOW_MIN = 200
+SLOW_DIRS_MAX = 32
 
 
 class Deletes:
@@ -776,6 +941,40 @@ class Deletes:
         self.flagged: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._dirs: dict[str, set] = {}   # la unión de directorios de la ventana, mientras no cambie
         self._tot: dict[str, list] = {}   # [borrados, salidas por renombrado, llegadas] de la ventana, al día
+        # L1-6: [instante, borrados, salidas, llegadas (las tres con decaimiento), directorios] por clave
+        self.slow: collections.OrderedDict[str, list] = collections.OrderedDict()
+
+    def _slow(self, key: str, t: float, gone: bool, moved_from: bool, dirkey: bytes) -> tuple[str, set] | None:
+        """El presupuesto lento de una clave (ver SLOW_MIN): decae, suma y dice si cruzó."""
+        st = self.slow.get(key)
+        if st is None:
+            st = self.slow[key] = [t, 0.0, 0.0, 0.0, set()]
+            while len(self.slow) > MAX_TRACKED * 3:
+                self.slow.popitem(last=False)
+        else:
+            self.slow.move_to_end(key)
+            k = 0.5 ** (max(0.0, t - st[0]) / SLOW_HALF_S)
+            st[1] *= k
+            st[2] *= k
+            st[3] *= k
+            st[0] = t
+            if st[1] < 1.0:
+                st[4].clear()
+        if gone:
+            st[1] += 1.0
+            if moved_from:
+                st[2] += 1.0
+            if len(st[4]) < SLOW_DIRS_MAX:
+                st[4].add(dirkey)
+        else:
+            st[3] += 1.0
+        if gone and st[1] - min(st[2], st[3]) >= SLOW_MIN and len(st[4]) >= DELETE_DIRS:
+            return key, set(st[4])
+        return None
+
+    def slow_net(self, key: str) -> int:
+        st = self.slow.get(key)
+        return int(st[1] - min(st[2], st[3])) if st else 0
 
     def _bucket(self, key: str, t: float) -> collections.deque:
         q = self.by.get(key)
@@ -830,6 +1029,9 @@ class Deletes:
             else:
                 b[3] += 1
                 tot[2] += 1
+            slow = self._slow(key, t, gone, bool(mask & FAN_MOVED_FROM), dirkey)
+            if hit is None and slow is not None:
+                hit = (*slow, "slow")
             if not gone or hit is not None or tot[0] - min(tot[1], tot[2]) < DELETE_MIN:
                 continue
             dirs = self._dirs.get(key)
@@ -841,6 +1043,7 @@ class Deletes:
             for key in keys:   # lo mismo, contado por el proceso, la sesión y la cuenta: un solo aviso
                 self.flagged[key] = t
                 self.flagged.move_to_end(key)
+                self.slow.pop(key, None)
             while len(self.flagged) > FLAGGED_MAX:
                 self.flagged.popitem(last=False)
         return hit
@@ -1066,6 +1269,28 @@ class Watch:
         self._canary_sig = sig
         return True
 
+    def _requester_key(self, cgroup: str) -> str | None:
+        """La sesión de quien pidió la unidad transitoria de ese cgroup (kexec.requester_of), con caché por cgroup."""
+        cache = self.__dict__.setdefault("_req_cache", collections.OrderedDict())
+        if cgroup in cache:
+            return cache[cgroup]
+        m = _TRANSIENT.search(cgroup)
+        unit = m.group(0).strip("/").rsplit("/", 1)[-1] if m else ""
+        try:
+            born = os.stat(f"/sys/fs/cgroup/{cgroup}").st_ctime
+        except OSError:
+            born = None
+        try:
+            from arx.modules import kexec
+            r = kexec.requester_of(unit, born)
+        except Exception:  # noqa: BLE001
+            r = None
+        key = f"{r.get('loginuid')}|{r.get('cgroup')}|{r.get('uid')}" if r else None
+        cache[cgroup] = key
+        while len(cache) > 512:
+            cache.popitem(last=False)
+        return key
+
     def _who_is(self, pid: int, proc) -> dict:
         """Para contar por sesión basta saber quién es el pid hace unos segundos. Para juzgar y congelar, `note`
         lee /proc de nuevo: congelar va por pid, nacimiento y ejecutable, nunca por algo de caché."""
@@ -1187,8 +1412,10 @@ class Watch:
                 keys.append(f"u:{info['uid']}")
             if _TRANSIENT.search(info.get("cgroup") or ""):
                 # tercera ronda (S15): una unidad transitoria por cada 39 borrados (systemd-run) ya no escapa: todas las
-                # transitorias de la misma cuenta en la ventana cuentan juntas (también las de root)
-                keys.append(f"t:{info.get('uid')}")
+                # transitorias de la misma cuenta en la ventana cuentan juntas (también las de root). 0.1.2 · lim-kernel
+                # (L1-6): si se sabe quién la pidió (el systemd-run de su exec), cuentan juntas las de ESE solicitante
+                # (su sesión), no las de toda la cuenta; si no se sabe, como antes
+                keys.append(f"t:{self._requester_key(info.get('cgroup') or '') or info.get('uid')}")
             keys = info["_keys"] = tuple(keys)
         return keys
 
@@ -1202,9 +1429,9 @@ class Watch:
                 continue
             hit = self.deletes.add(self._keys_of(pid, proc), mask, key)
             if hit:
-                self.judge_deletes(pid, hit[1], proc, admins, via=hit[0])
+                self.judge_deletes(pid, hit[1], proc, admins, via=hit[0], slow=len(hit) > 2)
 
-    def judge_deletes(self, pid: int, dirkeys, proc=None, admins=None, via: str = "") -> dict | None:
+    def judge_deletes(self, pid: int, dirkeys, proc=None, admins=None, via: str = "", slow: bool = False) -> dict | None:
         """Revisión 0.1.2 (O3, S15): un borrado masivo de datos de OTRA cuenta (fuera de los árboles compartidos: Samba,
         NFS, directorios g+w) o en dos árboles de las raíces. Se congela solo la sesión de quien se comprobó que no
         administra; root o un servicio sin sesión solo avisan, salvo que algo más lo corrobore (un cebo tocado, un
@@ -1221,7 +1448,7 @@ class Watch:
             return None
         # tercera ronda (S15): escribir la mitad de lo que borra ya no evita el juicio (antes, escribir n/2 ficheros
         # de basura lo tapaba); lo que además cifra lo juzga también la vía del cifrado, con otra huella
-        n = max(0, self.deletes.net(via)) or DELETE_MIN
+        n = max(0, self.deletes.slow_net(via) if slow else self.deletes.net(via)) or (SLOW_MIN if slow else DELETE_MIN)
         info = proc(pid)
         uids = set(info.get("uids") or ([info["uid"]] if isinstance(info.get("uid"), int) else []))
         shared = shared_trees(self.roots)
@@ -1267,9 +1494,12 @@ class Watch:
                 _state["errors"] += 1
         sev = "info" if cls == "admin" else "crit" if freeze else "med" if cls == "unknown" else "high"
         f = {"kind": "data_destruction", "sev": sev, "set": "bulk_writers", "item": item,
-             "detail": tr("{exe} (pid {pid}) deleted {n} files in {d} directories in {s} s while writing little or nothing "
-                          "({dirs})", exe=exe or "?", pid=pid, n=n, d=len(dirs), s=int(DELETE_WINDOW_S),
-                          dirs=", ".join(sorted(dirs)[:4]))
+             "detail": (tr("{exe} (pid {pid}) deleted {n} files in {d} directories over the last hour, slowly, while "
+                           "writing little or nothing ({dirs})", exe=exe or "?", pid=pid, n=n, d=len(dirs),
+                           dirs=", ".join(sorted(dirs)[:4])) if slow else
+                        tr("{exe} (pid {pid}) deleted {n} files in {d} directories in {s} s while writing little or "
+                           "nothing ({dirs})", exe=exe or "?", pid=pid, n=n, d=len(dirs), s=int(DELETE_WINDOW_S),
+                           dirs=", ".join(sorted(dirs)[:4])))
              + (tr(" · from an administrator's session") if cls == "admin" else ""),
              "why": tr("deleting other accounts' data, or across several data folders, without creating anything is what "
                        "a wiper does; a backup tool pruning its repository: arx accept"),
@@ -1277,7 +1507,8 @@ class Watch:
              "target": {**{k: info[k] for k in ("pid", "start", "exe", "unit", "uid", "cgroup", "stopped", "family",
                                                  "scope", "scope_frozen") if k in info},
                         "dirs": sorted(dirs)[:16], "count": n, "loginuid": lu, "session": cls, "tree": tree,
-                        "corroborated": corroborated, "counted_by": via, "admin": cls == "admin"},
+                        "corroborated": corroborated, "counted_by": via, "admin": cls == "admin",
+                        **({"slow": True} if slow else {})},
              "fp_key": f"data_destruction|{item}"}
         with _lock:
             _pending.append(f)

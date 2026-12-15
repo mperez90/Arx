@@ -57,7 +57,7 @@ vb 'systemctl disable --now arx arx-gate arx-firewall 2>/dev/null; pkill -9 -f "
 check "paquete de este árbol instalado" vb "cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && \
     DEBIAN_FRONTEND=noninteractive dpkg -i ./dist/arx_all.deb >/dev/null 2>&1"
 limactl shell "$VM" sudo bash -c "umask 077; cat > /root/answers.json" <<JSON
-{"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "baseline_days": 1, "tier": "core",
+{"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "require_key": false, "baseline_days": 1, "tier": "core",
  "min_sev": "high", "ip_response": "block"}
 JSON
 check "arx setup desatendido (superadmin del lab)" vb "arx setup --answers /root/answers.json >/dev/null 2>&1"
@@ -66,6 +66,12 @@ vb "rm -f /root/answers.json; arx recon >/dev/null 2>&1; arx learn >/dev/null 2>
 check "arx gate on (observar)" vb "bash /var/tmp/arxlab-gr/acct.sh gate on >/dev/null 2>&1"
 sleep 3
 check "arx protect on" vb "arx protect on >/dev/null 2>&1"
+# gatefix5: con ProtectSystem=strict, /run era de solo lectura en la unidad (desde L1) y el socket no se creaba
+SOCK='import sys; sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+from arx.modules import selfprotect
+sys.exit(0 if selfprotect.ask_gate({"op": "status"}) else 1)'
+check "el gate contesta en /run/arx/gate.sock (la autoprotección y el canal del guardián)" \
+    vb "for i in \$(seq 20); do python3 -c '$SOCK' && exit 0; sleep 1; done; exit 1"
 check "guardián y gate activos, el núcleo protege" vb "sleep 5; systemctl is-active -q arx && systemctl is-active -q arx-gate \
     && arx protect | grep -q 'bpf-lsm: nobody outside Arx'"
 T0=$(vb "date +%s" | tr -d '\r')
@@ -87,19 +93,48 @@ step "4. $CYCLES veces de «off» a «on» (arx protect on reinicia el guardián
 OUT=$(v timeout 3000 python3 /var/tmp/arxlab-gr/restart.py protect "$CYCLES" 2>&1); echo "$OUT" | sed 's/^/  /'
 check "$CYCLES/$CYCLES ciclos limpios, ninguno colgado" grep -q "RESULTADO protect: $CYCLES/$CYCLES" <<<"$OUT"
 
-step "5. el gate no lanza sudo y sabe quién administra"
+step "5. el gate no lanza procesos (ni sudo, ni zpool, ni dpkg-query) y sabe quién administra"
 # solo lo que registró un sudo del cgroup del gate (la propia orden de esta consulta también sale en el registro de sudo)
 N=$(vb "journalctl --no-pager -o cat --since @$T0 -t sudo _SYSTEMD_UNIT=arx-gate.service | grep -c 'unable to open'" \
     | tr -d '\r')
 B=$(vb "journalctl --no-pager -o cat -t sudo _SYSTEMD_UNIT=arx-gate.service | grep -c 'unable to open'" | tr -d '\r')
 echo "  «unable to open /etc/sudoers» de un sudo lanzado por el gate: ${N:-?} desde el paso 2 (${B:-?} en todo el diario)"
 check "ninguno" test "${N:-1}" = 0
-# revisión de gatefix (9): ningún hijo, no solo sudo. El gate ya no lanza `systemctl show` (pregunta a systemd por
-# D-Bus, en su hilo): en su cgroup no puede haber otro proceso que él
-check "ningún proceso hijo del gate (10 s mirando)" vb "g=\$(systemctl show -p MainPID --value arx-gate); \
-    for i in \$(seq 50); do \
-      for p in \$(cat /sys/fs/cgroup/system.slice/arx-gate.service/cgroup.procs); do \
-        [ \"\$p\" = \"\$g\" ] || { echo \"  hijo: \$p \$(cat /proc/\$p/comm 2>/dev/null)\"; exit 1; }; done; sleep 0.2; done; exit 0"
+# gatefix3: ningún hijo del gate, nunca: su cgroup solo tiene al gate. Mirando cada 50 ms, en reposo y mientras alguien
+# intenta cargar un módulo desde una sesión (el guardián de módulos lo niega y el gate lo apunta)
+NOKIDS='G=$(systemctl show -p MainPID --value arx-gate); for i in $(seq 200); do
+    for p in $(cat /sys/fs/cgroup/system.slice/arx-gate.service/cgroup.procs); do
+      [ "$p" = "$G" ] || { echo "    hijo del gate: $p $(tr "\0" " " < /proc/$p/cmdline)"; exit 1; }; done; sleep 0.05; done; exit 0'
+check "ningún hijo del gate (10 s mirando)" vb "$NOKIDS"
+MOD=$(vb "for m in dummy loop vcan nlmon; do modinfo \$m >/dev/null 2>&1 && ! grep -q \"^\$m \" /proc/modules && { echo \$m; break; }; done" \
+    | tr -d '\r')
+echo "  módulo de prueba: ${MOD:-ninguno disponible}"
+if [ -n "$MOD" ]; then
+    # desde user.slice (como una sesión): el guardián de módulos lo niega en el núcleo y el gate lo apunta
+    vb "systemctl stop arxlab-modprobe 2>/dev/null; systemctl reset-failed arxlab-modprobe 2>/dev/null
+        systemd-run -q --unit=arxlab-modprobe --slice=user.slice sh -c 'sleep 1; for i in 1 2 3 4 5 6; do \
+        modprobe $MOD; modprobe -r $MOD; sleep 0.5; done'"
+    check "ningún hijo del gate mientras se intenta cargar $MOD" vb "$NOKIDS"
+    vb "journalctl -u arxlab-modprobe --no-pager -o cat | tail -2 | sed 's/^/    modprobe: /'; modprobe -r $MOD 2>/dev/null; true"
+fi
+# gatefix4: la barrera del núcleo (seccomp, en todos los hilos del gate de la unidad real), además de la de Python
+check "la barrera del núcleo contra procesos nuevos está puesta en el gate (seccomp en todos sus hilos)" vb \
+    "python3 -c 'import json, sys; st = json.load(open(\"/var/lib/arx/gate_state.json\")); \
+print(\"    \", st.get(\"no_processes\")); sys.exit(0 if (st.get(\"no_processes\") or {}).get(\"kernel\") else 1)' && \
+    G=\$(systemctl show -p MainPID --value arx-gate) && for t in /proc/\$G/task/*; do \
+      grep -q 'Seccomp:[[:space:]]*2' \$t/status || exit 1; done"
+R=$(vb "journalctl --no-pager -o cat --since @$T0 -u arx-gate | grep -c 'never runs processes'" | tr -d '\r')
+echo "  intentos del gate de lanzar un proceso (rechazados): ${R:-?}"
+check "ninguno: nada en el gate intenta lanzar un proceso" test "${R:-1}" = 0
+# ZFS no está en la VM: la misma ruta del gate (discos montados con un montaje zfs en mountinfo), con el código del
+# paquete instalado y la red de seguridad puesta: si intentara `zpool`, lo diría
+ZFS='import sys; sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+from arx.modules import gate, kguard
+gate._forbid_processes()
+mi = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n40 22 0:52 / /tank rw - zfs tank rw\n"
+kguard.mounted_devs(mi, zfs_devices=[])
+sys.exit(1 if gate._refused_where else 0)'
+check "con ZFS montado, el gate no lanza zpool (los discos se los pasa el guardián)" vb "python3 -c '$ZFS'"
 # una cuenta sin administración con su user-<uid>.slice: el guardián la comprueba (con sudo, que allí sí puede) y se lo
 # dice al gate; el gate no pregunta a nadie
 vb "useradd -m arxlabuser 2>/dev/null; systemd-run -q --uid=arxlabuser --unit=arxlab-session -p Slice=user-\$(id -u arxlabuser).slice sleep 600"

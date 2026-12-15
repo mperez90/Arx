@@ -108,6 +108,8 @@ LEARNING_KINDS = frozenset({
     "hidden_mount", "system_binary_modified", "bpf_load",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
+    # revisión de L1 (#7): el escudo del núcleo incompleto se avisa también al aprender
+    "kernel_shield_degraded",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
     "canary_key_read"})
@@ -886,11 +888,35 @@ def _maturation_decide(finding: dict, kind: str, strict, unit_ok, starting_unit)
     return strict(exe)  # el binario también: paquete firmado, intacto, de confianza
 
 
+def _adopt_kernel_exempt(f: dict) -> bool:
+    """Revisión de L1 (#4): mientras se aprende o madura la base, un servicio que lee la memoria del núcleo (kcore, BPF
+    que la lee, /dev/mem) o el swap con un programa de root de un directorio del sistema que nadie más puede reescribir
+    (un agente de eBPF, kdump) se aprende: conjunto kernel_exempt. Lo de un contenedor o un programa escribible no."""
+    if f.get("set") != "kernel_exempt" or not f.get("item"):
+        return False
+    path = str(f["item"]).rpartition("|")[0]
+    from arx.modules import procid
+    if not path.startswith(procid.SYSTEM_DIRS + ("/usr/local/", "/opt/")) or procid.trusted_file(path) is None:
+        return False
+    try:
+        if baseline.accept("kernel_exempt", str(f["item"])):
+            response.record({"kind": "adopted_while_maturing", "sev": "info",
+                             "detail": tr("new {kind} adopted while the baseline matures: {item}", kind=f.get("kind"),
+                                          item=f.get("item"))})
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
     """Adopta lo «ok» (info, al resumen diario), RETIENE lo «pending» (postponed, vuelve otro barrido), deja
     pasar («no») el resto para que alerte. Un fallo nunca convierte un hallazgo en no-hallazgo."""
     kept = []
+    learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
     for f in findings:
+        if learning and _adopt_kernel_exempt(f):
+            continue
         try:
             d = maturation_decision(f, base)
         except Exception:  # noqa: BLE001
@@ -914,7 +940,7 @@ def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
 
 
 def _only_arx_runs_it(finding: dict) -> bool:
-    """B82 (señuelo HTV-FS01): tras sellar, el `journalctl -f` que lanza el propio Arx salía como «nuevo en
+    """B82 (servidor de pruebas): tras sellar, el `journalctl -f` que lanza el propio Arx salía como «nuevo en
     executables»: mientras se aprendía no había guardián que lo lanzara. Un ejecutable nuevo que SOLO corre dentro de
     Arx (su pid o su cgroup) no es del sistema vigilado. Solo se mira cuando aparece un ejecutable nuevo."""
     if finding.get("kind") != "executables":
@@ -1540,6 +1566,12 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
+    try:   # 0.1.2 · lim-kernel: con --enforce y la base madura, kshield niega también a los servicios no aprendidos
+        from arx.modules import kcover
+        kcover.set_shield_mode(bool(enforce) and bool((base.get("meta") or {}).get("sealed"))
+                               and not baseline.in_maturation(base))
+    except Exception:  # noqa: BLE001
+        pass
     findings += _detectors_010(base, snap, sets)
     # ¿pierde eventos algún sensor (una inundación que lo ciega), o está el host saturado? (laboratorio de saturación)
     findings += _quietly(lambda: pressure.check(_sensor_counters()), [])
@@ -2336,7 +2368,7 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
 
 def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
     """B106: cuando NINGÚN proveedor del modelo contesta, se dice una vez (incidente alto en el registro, y por los
-    canales si los hay) y otra cuando vuelven. Señuelo HTV-FS01: Kimi suspendida por saldo 36 h sin que nada lo
+    canales si los hay) y otra cuando vuelven. Servidor de pruebas: Kimi suspendida por saldo 36 h sin que nada lo
     dijera. Barato: un JSON pequeño por barrido; la llamada real la hacen la caza, los veredictos y los pendientes."""
     from arx.ai import health
     if not (cfg or {}).get("providers"):
@@ -2996,6 +3028,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _protect_cfg[0] = cfg
         _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
+        if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
+            _quietly(selfprotect.start_secrets_relay, None)
     if not once:
         _gate_admins_bg[0] = True            # 04-M6: quién administra (para el gate), en su hilo, no en el del barrido
         sensors.defer_window_writes(True)    # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho

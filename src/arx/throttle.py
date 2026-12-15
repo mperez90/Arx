@@ -13,8 +13,8 @@ Aquí el estado es de cada (cuenta, canal): un canal no bloquea a otro. Dentro d
   · no más de WINDOW_MAX fallos en WINDOW_DAYS días, se acierte entre medias o no (NIST SP 800-63B §5.2.2: como mucho
     100 intentos fallidos; OWASP ASVS V2.2.1). Con eso, adivinar un código de 6 dígitos con sus dos vecinos queda en
     3·10⁻⁴ por canal y mes. Al llegar, el canal se cierra para esa cuenta hasta que los fallos salen de la ventana o
-    alguien lo reabre en el servidor. La terminal local no tiene este tope (`hard=False`): ahí solo llega root, que ya
-    puede leer el fichero, y cerrarla sería dejar al dueño fuera.
+    alguien lo reabre en el servidor. La terminal local no tiene este tope (`hard=False`): es la vía del dueño en el servidor, y
+    cerrarla lo dejaría fuera.
 
 Funciones puras sobre un dict pequeño (`{"streak": n, "until": t, "days": {"AAAAMMDD": n}}`) que guarda quien llama:
 las cuentas en accounts.json, el gate en su memoria, la consola en su fichero.

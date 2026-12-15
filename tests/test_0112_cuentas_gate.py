@@ -411,10 +411,10 @@ class AdoptingChanges(_Gate):
 
     def test_the_emergency_succession_passes_when_the_gate_says_it_is_due(self):
         self.emergency()
-        self.now += accounts.EMERGENCY_WAIT_S + 60
-        # 0.1.2 · estado (revisión R): las 72 h pasan también en tiempo observado: se mueven los dos relojes del kernel
+        # las 72 h, también en tiempo observado (release 0.1.2 · estado, revisión R): los dos relojes del kernel
         from arx import obstime
         w0, b0, bid = obstime._readings()
+        self.now += accounts.EMERGENCY_WAIT_S + 60
         later = self.now
         with self.as_guardian(), mock.patch.dict(accounts._GATE, {"seen": True, "grant": None}), \
                 mock.patch.object(obstime, "_readings", lambda: (later, b0 + (later - w0) + 60, bid)):
@@ -584,7 +584,7 @@ class FilesWrittenByHand(_Gate):
 
 
 class TheGateRestarted(_Gate):
-    """El límite declarado (root puede reiniciar el gate, que arranca con lo que haya en disco) deja de ser silencioso."""
+    """Un reinicio del gate (arranca con lo que haya en disco) se ve y se avisa."""
 
     def setUp(self):
         super().setUp()

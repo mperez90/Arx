@@ -31,7 +31,14 @@ TIMEOUT = 8  # segundos por comando; los colectores lentos lo suben explícitame
 # ── severidad ────────────────────────────────────────────────────────────────
 SEV_ORDER = {"crit": 0, "high": 1, "med": 2, "low": 3, "info": 4}
 SEV_COLOR = {"crit": "91;1", "high": "91", "med": "93", "low": "90", "info": "90"}
-SEV_LABEL = {"crit": tr("CRITICAL"), "high": "ALTO", "med": "MEDIO", "low": "BAJO", "info": "INFO"}
+
+
+def sev_label(sev: str) -> str:
+    """La etiqueta de una gravedad en el informe, en el idioma de la salida. Revisión 0.1.2, 05-B P3: antes era una
+    tabla de módulo donde solo «CRITICAL» pasaba por tr (y al importar); las demás estaban fijas en español y salían así
+    también en inglés. Se traduce al escribir."""
+    labels = {"crit": tr("CRITICAL"), "high": tr("HIGH"), "med": tr("MEDIUM"), "low": tr("LOW"), "info": tr("INFO")}
+    return labels.get(sev, str(sev))
 
 
 # ── helpers de E/S robustos ──────────────────────────────────────────────────
@@ -212,9 +219,8 @@ PORTS_REFRESH_S = 300
 # arranca con el socket de systemd) no cambia el inodo ni mata a nadie de los que nombra `ss`: antes la lista de dueños podía
 # tener hasta 5 min. Ahora, en cada barrido, se mira qué pids hay que no estaban en el anterior y, de esos pocos, si tienen
 # algún socket de los que escuchan (leer los descriptores de un proceso son unos microsegundos; `ss` los de todos). Una
-# avalancha de procesos nuevos (más de NEW_PIDS_SCAN_MAX) pregunta a `ss` directamente. Lo que queda fuera: un listener que
-# se PASA por un socket unix a un proceso que ya existía (SCM_RIGHTS), que sigue pendiente de los 5 min, y un pid que muere y
-# renace con el mismo número entre dos barridos.
+# avalancha de procesos nuevos (más de NEW_PIDS_SCAN_MAX) pregunta a `ss` directamente. La lectura completa de cada
+# 5 min recoge el resto.
 NEW_PIDS_SCAN_MAX = 256
 PROC_ROOT = "/proc"
 _ports_cache: dict = {}
@@ -1280,7 +1286,7 @@ def render_console(inv: dict, findings: list[dict], plan: list[tuple[str, str]])
     print(tr("\n▸ Attack surface: {n} findings ({n2} high priority)",
              n=len(findings), n2=len(highs)))
     for x in findings:
-        print(f"  {_c(SEV_LABEL[x['sev']].ljust(8), x['sev'])} [{x['area']}] {x['detail']}")
+        print(f"  {_c(sev_label(x['sev']).ljust(8), x['sev'])} [{x['area']}] {x['detail']}")
         print(f"           ↳ {x['why']}")
     if not findings:
         print(tr("  (no deterministic findings; the engine will do the fine review)"))

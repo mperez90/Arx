@@ -218,11 +218,13 @@ class GateSocket(Base):
                                          "code": "000000"})["why"], "account", "sin «maintain»")
         self.assertEqual(self.handle(k, {"op": "unlock", "account": "mperez", "key": "mala",
                                          "code": self._code(secret)})["why"], "denied")   # 0.1.2: no dice cuál
-        r = self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad",
-                            "code": self._code(secret)})
+        # el MISMO código dos veces: calcularlo otra vez podía caer en la ventana de 30 s siguiente y dar uno nuevo,
+        # válido (en la CI, KeyError 'why': el segundo abría)
+        code = self._code(secret)
+        r = self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad", "code": code})
         self.assertTrue(r["ok"])
         self.assertEqual(self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad",
-                                         "code": self._code(secret)})["why"], "used", "un código, una vez")
+                                         "code": code})["why"], "used", "un código, una vez")
         st = self.handle(k, {"op": "status"})
         pol = selfprotect.StopPolicy(self.cfg)
         with mock.patch.object(selfprotect, "shutting_down", lambda: False), \

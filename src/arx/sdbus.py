@@ -13,6 +13,12 @@ protocolo, solo con la biblioteca estándar:
 Devuelve las propiedades con los mismos nombres que `systemctl show`, como texto, para que quien llama no cambie: los
 números como número, las listas de rutas separadas por espacios y las órdenes Exec* como `{ path=… ; argv[]=… }`.
 Si algo falla (otro init, sin permiso, un systemd que contesta otra cosa), None: quien llama usa `systemctl show`.
+
+Verificación de 0c8abc4: lo que contesta el otro lado nunca cuelga a quien pregunta (en el gate, el hilo de la caché).
+Una consulta tiene un plazo TOTAL (DEADLINE_S, con sus reintentos), no uno por lectura: un par que manda señales sin
+parar o un byte cada medio segundo ya no la alarga sin fin. La línea de AUTH, como mucho AUTH_MAX bytes; un mensaje,
+como mucho REPLY_MAX; la lectura es estricta: cada elemento de un array tiene que avanzar (un «a()» de longitud 8 eran
+elementos de cero bytes, un bucle sin fin), nada se lee fuera del mensaje y el anidamiento tiene tope (D-Bus: 64).
 """
 from __future__ import annotations
 
@@ -22,9 +28,13 @@ import struct
 import time
 
 PRIVATE = "/run/systemd/private"
-TIMEOUT_S = 1.0
+TIMEOUT_S = 0.8                # lo que se espera una respuesta en cada intento (la carrera de BEGIN: otro intento)
+DEADLINE_S = 2.5               # lo que puede durar una consulta entera, con sus intentos
 BEGIN_PAUSE_S = 0.02
 TRIES = 3
+AUTH_MAX = 512
+REPLY_MAX = 1 << 20
+MAX_DEPTH = 64
 _ALIGN = {"y": 1, "b": 4, "n": 2, "q": 2, "i": 4, "u": 4, "x": 8, "t": 8, "d": 8, "s": 4, "o": 4, "g": 1, "h": 4,
           "a": 4, "(": 8, "{": 8, "v": 1}
 _FIXED = {"y": ("<B", 1), "b": ("<I", 4), "n": ("<h", 2), "q": ("<H", 2), "i": ("<i", 4), "u": ("<I", 4),
@@ -41,72 +51,118 @@ class Closed(Error):
 
 # ── el formato ───────────────────────────────────────────────────────────────
 def _one_type(sig: str, i: int) -> int:
-    """Dónde acaba el tipo completo que empieza en sig[i]."""
+    """Dónde acaba el tipo completo que empieza en sig[i] (Error si no es un tipo completo y válido)."""
+    if i >= len(sig):
+        raise Error("signature")
     c = sig[i]
     if c == "a":
         return _one_type(sig, i + 1)
     if c in "({":
         close = ")" if c == "(" else "}"
-        j = i + 1
-        while sig[j] != close:
+        j, n = i + 1, 0
+        while j < len(sig) and sig[j] != close:
+            if c == "{" and n == 0 and sig[j] not in _FIXED and sig[j] not in "sog":
+                raise Error("signature")       # la clave de un diccionario es un tipo básico
             j = _one_type(sig, j) + 1
+            n += 1
+        if j >= len(sig) or n == 0 or (c == "{" and n != 2):
+            raise Error("signature")
         return j
-    return i
+    if c in _FIXED or c in "sogv":
+        return i
+    raise Error("signature")
 
 
 def _types(sig: str) -> list[str]:
     out, i = [], 0
-    while i < len(sig):
-        j = _one_type(sig, i)
-        out.append(sig[i:j + 1])
-        i = j + 1
+    try:
+        while i < len(sig):
+            j = _one_type(sig, i)
+            out.append(sig[i:j + 1])
+            i = j + 1
+    except (IndexError, RecursionError):
+        raise Error("signature") from None
     return out
 
 
 class _Reader:
     def __init__(self, data: bytes, pos: int = 0):
-        self.d, self.p = data, pos
+        self.d, self.p, self.depth = data, pos, 0
 
     def align(self, n: int) -> None:
         self.p += (-self.p) % n
+        self.need(0)
+
+    def need(self, n: int) -> None:
+        if n < 0 or self.p + n > len(self.d):
+            raise Error("short")
 
     def read(self, t: str):
+        self.depth += 1
+        if self.depth > MAX_DEPTH:
+            raise Error("too deep")
+        try:
+            return self._read(t)
+        finally:
+            self.depth -= 1
+
+    def _read(self, t: str):
         c = t[0]
+        if c not in _ALIGN:
+            raise Error(f"type {t}")
         self.align(_ALIGN[c])
         if c in _FIXED:
             fmt, size = _FIXED[c]
+            self.need(size)
             v = struct.unpack_from(fmt, self.d, self.p)[0]
             self.p += size
             return bool(v) if c == "b" else v
         if c in "so":
+            self.need(4)
             n = struct.unpack_from("<I", self.d, self.p)[0]
             self.p += 4
+            self.need(n + 1)
             v = self.d[self.p:self.p + n].decode("utf-8", "replace")
             self.p += n + 1
             return v
         if c == "g":
+            self.need(1)
             n = self.d[self.p]
             self.p += 1
+            self.need(n + 1)
             v = self.d[self.p:self.p + n].decode("ascii", "replace")
             self.p += n + 1
             return v
         if c == "v":
             sig = self.read("g")
-            return self.read(sig) if len(_types(sig)) == 1 else tuple(self.read(x) for x in _types(sig))
+            kinds = _types(sig)
+            if len(kinds) != 1:
+                raise Error("variant")
+            return self.read(sig)
         if c == "a":
+            self.need(4)
             n = struct.unpack_from("<I", self.d, self.p)[0]
             self.p += 4
             inner = t[1:]
+            if _one_type(inner, 0) != len(inner) - 1:
+                raise Error("array")
             self.align(_ALIGN[inner[0]])
+            self.need(n)
             end = self.p + n
             out = []
             while self.p < end:
+                before = self.p
                 out.append(self.read(inner))
+                if self.p <= before:          # elementos que no ocupan nada: un bucle sin fin
+                    raise Error("empty element")
+            if self.p != end:
+                raise Error("array")
             if inner[0] == "{":
                 return dict(out)
             return out
         if c in "({":
-            self.align(8)
+            if _one_type(t, 0) != len(t) - 1:
+                raise Error("struct")
             return tuple(self.read(x) for x in _types(t[1:-1]))
         raise Error(f"type {t}")
 
@@ -164,27 +220,37 @@ def _message(serial: int, path: str, iface: str, member: str, sig: str, args: li
     return bytes(h.b) + bytes(body.b)
 
 
-def _recv_message(s: socket.socket) -> tuple[int, dict, bytes]:
+def _left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("deadline")
+    return left
+
+
+def _recv_message(s: socket.socket, deadline: float) -> tuple[int, dict, bytes]:
     """(tipo, campos de cabecera, cuerpo) del siguiente mensaje."""
-    head = _recv_exact(s, 16)
+    head = _recv_exact(s, 16, deadline)
     if head[0:1] != b"l":
         raise Error("big endian")
     mtype = head[1]
     body_len, _serial, fields_len = struct.unpack_from("<III", head, 4)
     rest_len = fields_len + ((-(16 + fields_len)) % 8) + body_len
-    if rest_len > (64 << 20):
+    if rest_len > REPLY_MAX:
         raise Error("too big")
-    data = head + _recv_exact(s, rest_len)
+    data = head + _recv_exact(s, rest_len, deadline)
     r = _Reader(data, 12)
     fields = dict(r.read("a(yv)"))
     r.align(8)
+    if r.p + body_len != len(data):
+        raise Error("length")
     return mtype, fields, data[r.p:r.p + body_len]
 
 
-def _recv_exact(s: socket.socket, n: int) -> bytes:
+def _recv_exact(s: socket.socket, n: int, deadline: float) -> bytes:
     out = b""
     while len(out) < n:
-        chunk = s.recv(n - len(out))
+        s.settimeout(min(TIMEOUT_S, _left(deadline)))
+        chunk = s.recv(min(n - len(out), 65536))
         if not chunk:
             raise Closed("closed")
         out += chunk
@@ -203,37 +269,48 @@ def unit_path(unit: str) -> str:
 
 
 # ── lo que se pregunta ───────────────────────────────────────────────────────
-def _connect(path: str) -> socket.socket:
+def _connect(path: str, deadline: float) -> socket.socket:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(TIMEOUT_S)
-    s.connect(path)
-    s.sendall(b"\0AUTH EXTERNAL " + str(os.geteuid()).encode().hex().encode() + b"\r\n")
-    line = b""
-    while not line.endswith(b"\r\n"):
-        chunk = s.recv(256)
-        if not chunk:
+    try:
+        s.settimeout(min(TIMEOUT_S, _left(deadline)))
+        s.connect(path)
+        s.sendall(b"\0AUTH EXTERNAL " + str(os.geteuid()).encode().hex().encode() + b"\r\n")
+        line = b""
+        while not line.endswith(b"\r\n"):
+            if len(line) > AUTH_MAX:
+                raise Error("auth")
+            s.settimeout(min(TIMEOUT_S, _left(deadline)))
+            chunk = s.recv(AUTH_MAX + 1 - len(line))
+            if not chunk:
+                raise Error("auth")
+            line += chunk
+        if not line.startswith(b"OK ") or len(line) > AUTH_MAX:
             raise Error("auth")
-        line += chunk
-    if not line.startswith(b"OK "):
-        raise Error("auth")
-    s.sendall(b"BEGIN\r\n")
-    # medido en systemd 257: si el primer mensaje llega con BEGIN o justo detrás, a veces no contesta nunca (3 de 10
-    # llamadas); con una pausa breve, todas. Y si aun así no contesta, `show` lo intenta otra vez con otra conexión
-    time.sleep(BEGIN_PAUSE_S)
+        s.sendall(b"BEGIN\r\n")
+        # medido en systemd 257: si el primer mensaje llega con BEGIN o justo detrás, a veces no contesta nunca (3 de 10
+        # llamadas); con una pausa breve, todas. Y si aun así no contesta, `show` lo intenta otra vez con otra conexión
+        time.sleep(min(BEGIN_PAUSE_S, _left(deadline)))
+    except BaseException:
+        s.close()
+        raise
     return s
 
 
-def _get_all(s: socket.socket, serial: int, path: str, iface: str) -> dict:
+def _get_all(s: socket.socket, serial: int, path: str, iface: str, deadline: float) -> dict:
+    s.settimeout(min(TIMEOUT_S, _left(deadline)))
     s.sendall(_message(serial, path, "org.freedesktop.DBus.Properties", "GetAll", "s", [iface]))
     while True:
-        mtype, fields, body = _recv_message(s)
+        mtype, fields, body = _recv_message(s, deadline)   # el plazo es de la consulta: un río de señales no la alarga
         if fields.get(5) != serial:
             continue                    # una señal u otra cosa: no es nuestra respuesta
         if mtype == 3:
             raise Error(str(fields.get(4) or "error"))
         if mtype != 2:
             raise Error("reply")
-        return _Reader(body).read("a{sv}")
+        got = _Reader(body).read("a{sv}")
+        if not isinstance(got, dict):
+            raise Error("reply")
+        return got
 
 
 def _text(name: str, v) -> str:
@@ -257,25 +334,42 @@ def _text(name: str, v) -> str:
     return ""
 
 
-def _show_once(unit: str, props: tuple[str, ...], path: str) -> dict:
-    with _connect(path) as s:
-        obj = unit_path(unit)
-        got = _get_all(s, 1, obj, "org.freedesktop.systemd1.Unit")
-        if any(p not in got for p in props):
-            try:
-                got = {**_get_all(s, 2, obj, "org.freedesktop.systemd1.Service"), **got}
-            except Error:
-                pass
-    return {p: _text(p, got[p]) for p in props if p in got}
+def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadline: float) -> dict:
+    out = {}
+    with _connect(path, deadline) as s:
+        serial = 0
+        for unit in units:
+            obj = unit_path(unit)
+            serial += 1
+            got = _get_all(s, serial, obj, "org.freedesktop.systemd1.Unit", deadline)
+            if any(p not in got for p in props):
+                serial += 1
+                try:
+                    got = {**_get_all(s, serial, obj, "org.freedesktop.systemd1.Service", deadline), **got}
+                except Error:
+                    pass
+            out[unit] = {p: _text(p, got[p]) for p in props if p in got}
+    return out
+
+
+def show_many(units, props: tuple[str, ...], path: str = PRIVATE) -> dict | None:
+    """{unidad: {propiedad: texto}} de varias unidades por una sola conexión (la caché del gate); None si no se pudo.
+    Todo dentro de DEADLINE_S, con los reintentos."""
+    units = tuple(units)
+    deadline = time.monotonic() + DEADLINE_S
+    for _ in range(TRIES):
+        try:
+            return _show_once(units, props, path, deadline)
+        except (TimeoutError, socket.timeout, Closed, ConnectionError):
+            if time.monotonic() >= deadline:
+                return None
+            continue                    # la carrera de BEGIN (o una conexión cortada): otra conexión
+        except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
+            return None
+    return None
 
 
 def show(unit: str, props: tuple[str, ...], path: str = PRIVATE) -> dict | None:
     """{propiedad: texto} de esas propiedades de la unidad, sin lanzar ningún proceso; None si no se pudo."""
-    for _ in range(TRIES):
-        try:
-            return _show_once(unit, props, path)
-        except (TimeoutError, socket.timeout, Closed, ConnectionError):
-            continue                    # la carrera de BEGIN (o una conexión cortada): otra conexión
-        except (OSError, ValueError, IndexError, KeyError, struct.error, Error):
-            return None
-    return None
+    got = show_many((unit,), props, path)
+    return None if got is None else got.get(unit, {})

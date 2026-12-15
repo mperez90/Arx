@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # rc11 · La red de Arx por pares, de punta a punta y de verdad (equipo rojo y azul).
 #
-# Un ATACANTE real entra por SSH con contraseña en el NODO 1 (el patrón del bot del señuelo, B83) y prueba contraseñas
+# Un ATACANTE real entra por SSH con contraseña en el NODO 1 (el patrón de una intrusión real, B83) y prueba contraseñas
 # contra los NODOS 2 y 3. El nodo 1 lo contiene solo (--enforce); su IA (Kimi) revisa la intrusión y manda el informe
 # firmado al Worker de pruebas (workers.dev, net = lab). La autoridad de laboratorio (aquí, en esta máquina) sortea
 # con drand y publica el panel por el Worker. Con net = lab el jurado es de 1, sorteado entre los nodos 2 y 3: el que

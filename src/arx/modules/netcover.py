@@ -30,7 +30,7 @@ COPY_RANGE = 512
 NFULA_UID = 11
 READ_EVERY_S = 60.0
 _stop = threading.Event()
-_state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": 0.0,
+_state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": float("-inf"),
           "wake": None, "imds": False, "dns": False, "beacon": False}
 _cg_cache: dict = {"at": 0.0, "map": {}}
 
@@ -294,19 +294,28 @@ def _subscribe() -> socket.socket:
 
 
 def _listen(sock: socket.socket) -> None:
-    from arx.modules import beacon
+    from arx.modules import beacon, dnstunnel
     while not _stop.is_set():
-        if _state["beacon"] and time.monotonic() - _state["last_read"] >= READ_EVERY_S:
+        # la primera vuelta, en cuanto arranca (last_read empieza en -inf: con el host recién arrancado, el reloj
+        # monotónico va por debajo de READ_EVERY_S y el primer muestreo esperaba hasta un minuto)
+        if time.monotonic() - _state["last_read"] >= READ_EVERY_S:
             _state["last_read"] = time.monotonic()
+            if _state["beacon"]:
+                try:
+                    beacon.read_kernel()
+                except Exception:  # noqa: BLE001 - una lectura fallida no para la escucha
+                    pass
+            # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC). Aunque las reglas de
+            # latidos no carguen: su muestreo (por sock_diag) dice también cuándo apareció cada conexión
             try:
-                beacon.read_kernel()
-            except Exception:  # noqa: BLE001 - una lectura fallida no para la escucha
-                pass
-            try:   # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC)
                 from arx.modules import flowwatch
                 flowwatch.sample()
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            dnstunnel.heartbeat()   # el tramo en que se mira el DNS sigue abierto (y se guarda cada 10 s)
+        except Exception:  # noqa: BLE001
+            pass
         try:   # 0.1.2 · lim-red (L2-3): los avisos del registro web, cada segundo (quien escribió aún vive)
             from arx.modules import weblog
             if weblog._state["fd"] >= 0:
@@ -443,7 +452,7 @@ def start(wake=None) -> str:
         _state.update(mode="unavailable", error=type(e).__name__)
         return tr("not available here")
     _state.update(mode="on", error=None, wake=wake, imds=got["imds"], dns=got["dns"], beacon=got["beacon"])
-    dnstunnel._state["listening"] = bool(got["dns"])
+    dnstunnel.set_listening(bool(got["dns"]))
     beacon._state["mode"] = "on" if got["beacon"] else "unavailable"
     _stop.clear()
     threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()
@@ -589,6 +598,50 @@ def _image_fresh(base: dict):
         new_id = bool(image_id) and seen(ids, f"id:{image_id}") >= grace
         return known_before and new_id
     return fresh
+
+
+def _image_matured(base: dict, now=None):
+    """Revisión de L1 (#10): `known(repo, image_id)`, ¿se vio esa imagen mientras la base maduraba? Se vio si su
+    repositorio o su id se anotaron por primera vez antes de que acabase la maduración (7 días desde el sellado), o si
+    ya estaba en lo aprendido de lo que ejecutan los contenedores sin fecha (una base anterior a 0.1.0). Sin sellar,
+    todo es maduración."""
+    from datetime import datetime, timedelta, timezone
+
+    from arx.modules import baseline
+    meta = base.get("meta") or {}
+    sealed = baseline._parse(meta.get("sealed_at")) if meta.get("sealed") else None
+    if sealed is not None and sealed.tzinfo is None:
+        sealed = sealed.replace(tzinfo=timezone.utc)
+    end = sealed + timedelta(days=baseline.MATURATION_DAYS) if sealed else None
+    since = baseline._parse(meta.get("cobred_since"))
+    if end is not None and since is not None:
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        end = max(end, since + timedelta(days=baseline.COBRED_LEARN_DAYS))   # al actualizar un host ya sellado
+    repos = meta.get("container_repos") or {}
+    images = meta.get("container_images") or {}
+    learned = {str(i).partition("|")[0] for i in ((base.get("sets") or {}).get("container_exec") or ())}
+    now = now or datetime.now(timezone.utc)
+
+    def before(stamp) -> bool:
+        t = baseline._parse(stamp)
+        if t is None:
+            return False
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        return end is None or t <= end
+
+    def known(repo: str, image_id=None) -> bool:
+        if end is None:
+            return True
+        if end >= now:
+            return True   # aún madura: lo que corre ahora es parte de lo normal
+        for key, table in ((repo, repos), (image_id, images), (f"id:{image_id}", repos)):
+            if key and key in table:
+                if before(table[key]):
+                    return True
+        return bool(image_id) and str(image_id) in learned and str(image_id) not in images
+    return known
 
 
 def _save_fresh_seen() -> None:
@@ -756,7 +809,7 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     _quiet(lambda: _learn("ssh_lateral", learn_lat), None)
     # H3 · contenedores
     fresh = _image_fresh(base)
-    found, learned = _quiet(lambda: ctrescape.sweep(learning, sets, images=fresh), ([], {}))
+    found, learned = _quiet(lambda: ctrescape.sweep(learning, sets, images=fresh, known=_image_matured(base)), ([], {}))
     _quiet(_save_fresh_seen, None)
     out += found
     for key, items in (learned or {}).items():
