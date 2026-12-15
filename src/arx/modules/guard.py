@@ -1539,6 +1539,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(response.protected_notices, []) or []   # 0.1.2 (O3): un demonio protegido modificado
     _quietly(response.note_inbound_peers, 0)   # 0.1.2 (S6): quién ya completó conexiones con el servidor
     _quietly(lambda: response.sync_public_ports(cfg), False)   # 0.1.2 · lim-red (L2-9): lo público pasa un escaneo
+    _quietly(response.sync_c2u_peers, False)   # 0.1.2 · lim-red (revisión #13): lo levantado deja de tirarse
     if response.save_net_memory(force=False):   # 0.1.2 · lim-red (L2-8): a disco cada pocos minutos
         from arx.modules import netnew as _netnew
         _quietly(_netnew.save_memory, False)
@@ -2816,6 +2817,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
         from arx.modules import netnew as _netnew, selfnet
         _quietly(selfnet.mark_own_sockets, False)
+        # la exención va atada al cgroup de ESTE arranque del servicio (su id cambia en cada uno): se repone
+        _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
         # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
         _quietly(response.load_net_memory, 0)
         _quietly(_netnew.load_memory, 0)

@@ -135,7 +135,8 @@ class OnlyWhatTheKernelSaw(Kernel):
         intrusion._cut_c2(ME.pw_name, self.actor())
         # 0.1.2 · lim-red (L2-6): el par que usa otra cuenta (apt, como root) ya no queda abierto para el actor: se
         # corta SOLO para su cuenta (c2u_out); para todo el host, solo su C2. Root nunca se corta por cuenta.
-        scoped = [("c2u_out4", f"{ME.pw_uid} . {MIRROR} . 443")] if ME.pw_uid > 0 else []
+        scoped = [("c2u_out4", f"{ME.pw_uid} . {MIRROR} . 443"), ("c2u_peer4", f"{MIRROR} . 443")] \
+            if ME.pw_uid > 0 else []
         self.assertEqual(sorted(self.kernel), sorted([("c2_out4", f"{C2} . 80"), *scoped]))
         why = response.c2_keep_reason(MIRROR, 443, ME.pw_uid)
         self.assertIn("otra cuenta o un servicio", why)

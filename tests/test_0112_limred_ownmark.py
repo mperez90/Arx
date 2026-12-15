@@ -83,49 +83,65 @@ class OwnSocketsAreMarked(unittest.TestCase):
 
 
 class TheTableAcceptsArxFirst(unittest.TestCase):
-    def setUp(self):
-        _isolate(self)
-        self.calls, self.listing = [], None
-        test = self
+    """Revisión #1: la marca sola no basta (CAP_NET_RAW la pone desde 5.17): marca Y cgroup del servicio de Arx, en
+    cabeza, repuesta en cada arranque por su handle."""
+    CG = "system.slice/arx.service"
+    MARK = f"0x{selfnet.OWN_MARK:08x}"
 
-        def fake_run(argv, **kw):
-            test.calls.append(" ".join(argv))
+    def test_the_exemption_needs_the_mark_and_arx_cgroup(self):
+        cmds = [" ".join(c) for c in selfnet.mark_rules("table inet arx {\n}\n", self.CG)]
+        self.assertIn(f'nft insert rule inet arx output socket cgroupv2 level 2 "{self.CG}" meta mark {self.MARK} '
+                      f"accept", cmds)
+        self.assertIn(f'nft insert rule inet arx input socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} '
+                      f"accept", cmds)
 
-            class R:
-                stderr = ""
-                table = argv[:3] == ["nft", "list", "table"] or argv[:4] == ["nft", "-t", "list", "table"]
-                stdout = (test.listing or "") if table else ""
-                returncode = (0 if test.listing else 1) if table else 0
-            return R()
-        p = mock.patch.object(response.subprocess, "run", fake_run)
-        p.start()
-        self.addCleanup(p.stop)
+    def test_without_its_own_cgroup_there_is_no_exemption(self):
+        handled = (" chain input {\n  socket mark " + self.MARK + " accept # handle 7\n }\n"
+                   " chain output {\n  meta mark " + self.MARK + " accept # handle 8\n }\n")
+        cmds = [" ".join(c) for c in selfnet.mark_rules(handled, None, handled)]
+        self.assertEqual(sorted(cmds), ["nft delete rule inet arx input handle 7",
+                                        "nft delete rule inet arx output handle 8"])   # la de antes, sin cgroup, fuera
 
-    def test_the_accept_goes_at_the_head_of_input_and_output(self):
-        self.assertTrue(response._nft_setup())
-        mark = f"0x{selfnet.OWN_MARK:08x}"
-        out = [c for c in self.calls if f"meta mark {mark} accept" in c]
-        inp = [c for c in self.calls if f"socket mark {mark} accept" in c]
-        self.assertTrue(out and out[0].startswith("nft insert rule inet arx output"), self.calls)
-        self.assertTrue(inp and inp[0].startswith("nft insert rule inet arx input"), self.calls)
-        # antes que cualquier bloqueo: la regla del set de bloqueos va después en la misma tanda
-        i_acc = self.calls.index(inp[0])
-        i_blk = next(i for i, c in enumerate(self.calls) if "input ip saddr @block_ipv4 drop" in c)
-        self.assertLess(i_blk, i_acc)   # «insert» la pone en cabeza aunque se ejecute después de los «add»
+    def test_it_must_be_the_first_rule_and_is_renewed_on_each_start(self):
+        rule_in = f'socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} accept'
+        rule_out = f'socket cgroupv2 level 2 "{self.CG}" meta mark {self.MARK} accept'
+        handled = (" chain input {\n  ip saddr @crowdsec drop # handle 3\n  " + rule_in + " # handle 7\n }\n"
+                   " chain output {\n  " + rule_out + " # handle 8\n }\n")
+        cmds = [" ".join(c) for c in selfnet.mark_rules(handled, self.CG, handled)]
+        self.assertIn("nft delete rule inet arx input handle 7", cmds)        # CrowdSec quedó delante
+        self.assertTrue(any(c.startswith("nft insert rule inet arx input") for c in cmds))
+        self.assertFalse(any("output" in c for c in cmds))                   # la de salida sí está en cabeza
+        fresh = [" ".join(c) for c in selfnet.mark_rules(handled, self.CG, handled, fresh=True)]
+        self.assertIn("nft delete rule inet arx output handle 8", fresh)     # otro arranque: otro id de cgroup
 
-    def test_not_twice(self):
-        mark = f"0x{selfnet.OWN_MARK:08x}"
-        self.listing = ("table inet arx {\n chain input {\n  socket mark " + mark + " accept\n }\n"
-                        " chain output {\n  meta mark " + mark + " accept\n }\n}\n")
-        response._nft_setup()
-        self.assertFalse(any("insert rule" in c and "mark" in c for c in self.calls))
+    def test_its_own_cgroup(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "cg")
+        for text, want in (("0::/system.slice/arx.service\n", "system.slice/arx.service"),
+                           ("0::/user.slice/user-1000.slice/session-3.scope\n", None),     # a mano, en una sesión
+                           ("12:pids:/system.slice/arx.service\n0::/\n", None)):          # sistema híbrido
+            with open(p, "w") as f:
+                f.write(text)
+            self.assertEqual(selfnet.own_cgroup(p), want, text)
 
     def test_the_scoped_c2_cut_has_its_set_and_rules(self):
-        response._nft_setup()
-        self.assertTrue(any("c2u_out4" in c and "add set" in c for c in self.calls))
-        self.assertTrue(any("output meta skuid . ip daddr . tcp dport @c2u_out4" in c and "drop" in c
-                            for c in self.calls))
-        self.assertTrue(any("input ct mark" in c and "drop" in c for c in self.calls))
+        calls, test = [], self
+
+        def fake_run(argv, **kw):
+            calls.append(" ".join(argv))
+
+            class R:
+                stderr, returncode = "", (1 if argv[:3] == ["nft", "-t", "list"] else 0)
+                stdout = ""
+            return R()
+        _isolate(self)
+        with mock.patch.object(response.subprocess, "run", fake_run):
+            response._nft_setup()
+        self.assertTrue(any("c2u_out4" in c and "add set" in c for c in calls))
+        self.assertTrue(any("output meta skuid . ip daddr . tcp dport @c2u_out4" in c and "drop" in c for c in calls))
+        self.assertTrue(any("input ip saddr . tcp sport @c2u_peer4 ct mark" in c and "drop" in c for c in calls), calls)
+        del test
 
 
 class ScopedC2Cut(unittest.TestCase):
@@ -156,13 +172,13 @@ class ScopedC2Cut(unittest.TestCase):
         # otra cuenta (1001) habla ahora con ese destino: antes, «no se corta»; ahora, solo para la del actor (1002)
         self.flows = [{"state": "ESTABLISHED", "remote_ip": C2, "remote_port": 443, "pid": 501, "inode": "9"}]
         out = response.cut_c2(C2, 443, "web", ttl_min=None, uid=1002, pids=[777], proven=True)
-        self.assertEqual(self.puts, [("c2u_out4", f"1002 . {C2} . 443")], out)
+        self.assertEqual(self.puts, [("c2u_out4", f"1002 . {C2} . 443"), ("c2u_peer4", f"{C2} . 443")], out)
 
     def test_an_arx_destination_is_cut_only_for_the_actor(self):
         with mock.patch.object(selfnet, "untouchable", lambda ip, min_seen=1: "a destination Arx itself needs"), \
                 mock.patch.object(selfnet, "arx_destination", lambda ip: True):
             response.cut_c2(C2, 443, "web", ttl_min=None, uid=1002, pids=[777], proven=True)
-        self.assertEqual(self.puts, [("c2u_out4", f"1002 . {C2} . 443")])
+        self.assertEqual(self.puts, [("c2u_out4", f"1002 . {C2} . 443"), ("c2u_peer4", f"{C2} . 443")])
 
     def test_a_resolver_or_gateway_is_never_cut(self):
         with mock.patch.object(selfnet, "untouchable", lambda ip, min_seen=1: "a DNS resolver of this host"), \
@@ -188,6 +204,17 @@ class ScopedC2Cut(unittest.TestCase):
                          ["nft", "delete", "element", "inet", "arx", "c2u_out4", f"{{ 1002 . {C2} . 443 }}"])
         self.assertEqual(response._NFT_ELEMENT["nft_c2u"](rv), ("c2u_out4", f"1002 . {C2} . 443"))
         self.assertTrue(response._never_lift({"revert": rv}))
+
+    def test_a_foreign_socket_with_arx_mark_is_reported(self):
+        from arx.modules import flowwatch
+        flowwatch._foreign_marks.clear()
+        with mock.patch.object(flowwatch, "_own_socket_inodes", lambda: {"11"}), \
+                mock.patch.object(flowwatch, "_owner_pid", lambda inode, proc="/proc": None):
+            flowwatch.note([{"cookie": 1, "uid": 65534, "dst": C2, "dport": 443, "sport": 41000, "inode": 99,
+                             "mark": selfnet.OWN_MARK, "data_segs_out": 1, "bytes_acked": 1}], 1000.0, listening=set())
+            (f,) = flowwatch.foreign_mark_findings(1000.0)
+        self.assertEqual((f["kind"], f["sev"]), ("own_mark_foreign", "high"))
+        self.assertEqual(flowwatch._flows, {})
 
 
 class Concurrency(unittest.TestCase):

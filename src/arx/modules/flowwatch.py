@@ -186,8 +186,16 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
     listening = _listening_ports() if listening is None else set(listening)
     seen, hits = set(), 0
     entries = []
+    own = None
     for s in socks or ():
-        if s.get("mark") == selfnet.OWN_MARK or s.get("sport") in listening or _skip(s["dst"], s["dport"]):
+        if s.get("mark") == selfnet.OWN_MARK:
+            # revisión #1: la marca de Arx en un socket que no es de Arx (CAP_NET_RAW basta para ponerla desde 5.17)
+            own = _own_socket_inodes() if own is None else own
+            if s.get("inode") and str(s["inode"]) not in own and len(_foreign_marks) < 64:
+                _foreign_marks.append({"uid": s.get("uid"), "inode": s.get("inode"), "dst": s.get("dst"),
+                                       "port": s.get("dport"), "netns": s.get("netns")})
+            continue
+        if s.get("sport") in listening or _skip(s["dst"], s["dport"]):
             continue
         entries.append((("tcp", s["cookie"], s["uid"]), s["uid"], s["dst"], s["dport"], s.get("inode"),
                         s.get("data_segs_out"), s.get("bytes_acked"), s.get("netns"), s.get("ns_pid")))
@@ -225,6 +233,53 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
             _flows.pop(k, None)   # cerrado (se le da un margen por si un muestreo falla)
     _state["samples"] += 1
     return hits
+
+
+_foreign_marks: list[dict] = []
+
+
+def _own_socket_inodes() -> set[str]:
+    out = set()
+    try:
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                t = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                continue
+            if t.startswith("socket:["):
+                out.add(t[8:-1])
+    except OSError:
+        pass
+    return out
+
+
+def foreign_mark_findings(now: float | None = None) -> list[dict]:
+    """Los sockets con la marca de Arx que no son de Arx: alguien intenta pasar por Arx (la exención exige además su
+    cgroup, así que no pasa; pero intentarlo ya dice mucho)."""
+    from arx.i18n import tr
+    now = time.time() if now is None else now
+    out = []
+    told = _state.setdefault("told_marks", {})
+    while _foreign_marks:
+        e = _foreign_marks.pop(0)
+        pid = _owner_pid(e.get("inode"))
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe") if pid else "?"
+        except OSError:
+            exe = "?"
+        key = f"{e.get('uid')}|{exe}"
+        if key in told and now - told[key] < 3600:
+            continue
+        told[key] = now
+        out.append({"sev": "high", "kind": "own_mark_foreign",
+                    "detail": tr("{exe} (pid {pid}, uid {uid}) marks its connection to {ip}:{port} with Arx's own mark",
+                                 exe=exe, pid=pid or "?", uid=e.get("uid"), ip=e.get("dst"), port=e.get("port")),
+                    "why": tr("only Arx's service marks its sockets so its channels survive its own blocks; anyone else "
+                              "doing it is trying to slip past them (it does not work: the exemption also requires "
+                              "Arx's cgroup)"),
+                    "target": {"pid": pid, "exe": exe, "uid": e.get("uid"), "ip": e.get("dst"), "port": e.get("port")},
+                    "fp_key": f"own_mark_foreign|{key}"})
+    return out
 
 
 def _owner_pid(inode, proc: str = "/proc") -> int | None:
@@ -308,7 +363,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         cand = [(k, dict(f, m=array("I", f["m"]), b=array("f", f["b"]))) for k, f in _flows.items()
                 if now - f["first"] >= LONG_MIN * 60 and len(f["m"]) >= beacon.MIN_BEATS]
     own = beacon._own_destinations()
-    out, learn = [], []
+    out, learn = foreign_mark_findings(now), []
     for key, f in cand:
         if f["dst"] in own:
             continue

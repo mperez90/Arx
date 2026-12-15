@@ -8298,4 +8298,10 @@ ES = {
         "un intruso con la cuenta del servicio puede hacer que falle y pedir cualquier cosa, pero no que un paquete o la configuración de root lo declaren. Si es legítimo:  arx proposals revert landlock:{unit}",
     "process and mount namespaces; it was born in the container (its parent's fork, as the kernel reported it), whatever it did afterwards":
         "espacios de procesos y de montaje; nació en el contenedor (el fork de su padre, como lo avisó el núcleo), haga lo que haya hecho después",
+    "{exe} (pid {pid}, uid {uid}) marks its connection to {ip}:{port} with Arx's own mark":
+        "{exe} (pid {pid}, uid {uid}) marca su conexión con {ip}:{port} con la marca propia de Arx",
+    "only Arx's service marks its sockets so its channels survive its own blocks; anyone else doing it is trying to slip past them (it does not work: the exemption also requires Arx's cgroup)":
+        "solo el servicio de Arx marca sus sockets para que sus canales sobrevivan a sus propios bloqueos; que otro lo haga es intentar colarse (no sirve: la exención exige además el cgroup de Arx)",
+    "a process outside Arx sets Arx's own socket mark: it gains nothing, but it tried":
+        "un proceso fuera de Arx pone la marca de sockets de Arx: no gana nada, pero lo intentó",
 }

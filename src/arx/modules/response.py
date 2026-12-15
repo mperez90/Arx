@@ -302,6 +302,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "profile_doc": (0, tr("log and alert"), True, tr("the model compared what it did with its documentation")),
     "log_injection": (0, tr("log and alert: nothing in those lines is acted upon"), True,
                       tr("fake log lines are an attempt to steer the defense: you decide")),
+    "own_mark_foreign": (0, tr("log and alert"), True,
+                         tr("a process outside Arx sets Arx's own socket mark: it gains nothing, but it tried")),
     # 0.1.2 · lim-red (L2-3): alguien que no es el servidor web escribió en su registro de acceso
     "web_log_forged": (0, tr("log and alert: nothing in those lines is acted upon"), True,
                        tr("fake log lines are an attempt to steer the defense: you decide")),
@@ -4604,6 +4606,8 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid:
     r = _nft_put(name, element, ttl_min)
     if r.returncode != 0:
         return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
+    if scoped:   # y el par, para tirar lo que entra por esa conexión (sync_c2u_peers lo mantiene)
+        _nft_put(f"c2u_peer{addr.version}", f"{addr} . {port}", ttl_min)
     f = {"kind": "c2_contact", "sev": "crit", "target": {"ip": str(addr), "port": port, "user": user},
          "detail": tr("C2 of the intrusion on {user}: {ip}:{port}", user=user, ip=addr, port=port),
          "fp_key": f"c2_contact|{user}|{addr}|{port}"}
@@ -6274,6 +6278,13 @@ def _nft_setup() -> bool:
                   "{", "typeof", "meta", "skuid", ".", "ip", "daddr", ".", "tcp", "dport;", "flags", "timeout;", "}"],
                  ["nft", "add", "set", "inet", "arx", "c2u_out6",
                   "{", "typeof", "meta", "skuid", ".", "ip6", "daddr", ".", "tcp", "dport;", "flags", "timeout;", "}"]]
+    # revisión #13: la entrada se tira solo si el par sigue cortado (al levantar el corte, una conexión que ya llevaba la
+    # marca de conntrack vuelve a recibir); c2u_peer = los pares (dirección . puerto) de los cortes por cuenta vigentes
+    if "c2u_peer4" not in ruleset:
+        cmds += [["nft", "add", "set", "inet", "arx", "c2u_peer4",
+                  "{", "type", "ipv4_addr", ".", "inet_service;", "flags", "timeout;", "}"],
+                 ["nft", "add", "set", "inet", "arx", "c2u_peer6",
+                  "{", "type", "ipv6_addr", ".", "inet_service;", "flags", "timeout;", "}"]]
     # W2 (0.1.0): un contenedor aislado de la red (sus IP propias, en las dos direcciones, por FORWARD)
     if "ctr_iso4" not in ruleset:
         cmds += [["nft", "add", "set", "inet", "arx", "ctr_iso4",
@@ -6309,7 +6320,10 @@ def _nft_setup() -> bool:
                   "dport", "@c2u_out4", "ct", "mark", "set", cut, "drop"],
                  ["nft", "add", "rule", "inet", "arx", "output", "meta", "skuid", ".", "ip6", "daddr", ".", "tcp",
                   "dport", "@c2u_out6", "ct", "mark", "set", cut, "drop"],
-                 ["nft", "add", "rule", "inet", "arx", "input", "ct", "mark", cut, "drop"]]
+                 ["nft", "add", "rule", "inet", "arx", "input", "ip", "saddr", ".", "tcp", "sport", "@c2u_peer4", "ct",
+                  "mark", cut, "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "input", "ip6", "saddr", ".", "tcp", "sport", "@c2u_peer6", "ct",
+                  "mark", cut, "drop"]]
     # W2 (0.1.0): la reverse shell de un contenedor con red bridge sale por FORWARD, no por OUTPUT: sin esto, el canal
     # «cortado» seguía abierto. Comprobado aparte para que una instalación que ya tenía las de input/output las reciba.
     if "@c2_out4" not in _nft_chain(ruleset, "forward"):
@@ -6377,9 +6391,61 @@ def _nft_setup() -> bool:
                   "meter", "arx_tpq6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second", "}", "drop"]]
     if "arx_tpp4" in ruleset or "arx_tpp6" in ruleset:
         cmds += _old_tarpit_rules()
-    # 0.1.2 · lim-red (L2-6, L2-7): lo del propio Arx (sus sockets marcados) se acepta en cabeza, antes de todo bloqueo
-    cmds += selfnet.mark_rules(ruleset)
-    return _run_nft_cmds(cmds)
+    ok = _run_nft_cmds(cmds)
+    # 0.1.2 · lim-red (L2-6, L2-7; revisión #1 y #13): lo del propio Arx (marca Y cgroup de su servicio) en cabeza, en
+    # su propio lote (si este núcleo no lo admite, lo demás ya está puesto)
+    ensure_own_exemption(ruleset)
+    return ok
+
+
+def sync_c2u_peers() -> bool:
+    """Revisión #13: c2u_peer4/6 = los pares de los cortes por cuenta vigentes (al levantar uno, su par sale si ningún
+    otro lo usa). En una transacción."""
+    if not (_is_linux_root() and _nft_available()):
+        return False
+    listing = _table_listing()
+    if not listing or "set c2u_peer4 " not in listing:
+        return False
+    peers = {4: set(), 6: set()}
+    for b in blocks_in_force():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        if rv.get("tool") == "nft_c2u":
+            try:
+                a = _ip_of(rv)
+                peers[a.version].add(f"{a} . {_port_of(rv)}")
+            except ValueError:
+                continue
+    script = "".join(f"flush set inet arx c2u_peer{v}\n" + (f"add element inet arx c2u_peer{v} {{ {', '.join(sorted(p))} }}\n"
+                                                            if p else "") for v, p in peers.items())
+    try:
+        return subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True,
+                              timeout=15).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def ensure_own_exemption(ruleset: str | None = None, fresh: bool = False) -> bool:
+    """La exención de los sockets de Arx en cabeza de input y output. `fresh`: un arranque del servicio (el id de su
+    cgroup cambió), se repone aunque esté."""
+    if not (_is_linux_root() and _nft_available()):
+        return False
+    ruleset = _table_listing() if ruleset is None else ruleset
+    if ruleset is None:
+        return False
+    cgroup = selfnet.own_cgroup()
+    needs = fresh or not cgroup or f'cgroupv2 level 2 "{cgroup}"' not in ruleset or \
+        f"mark 0x{selfnet.OWN_MARK:08x}" not in ruleset
+    handled = None
+    if needs or "crowdsec" in ruleset:
+        try:   # con handles: lo de antes se quita por su handle y se comprueba que siga en cabeza (CrowdSec inserta)
+            handled = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True,
+                                     text=True, timeout=15).stdout + \
+                subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "output"], capture_output=True,
+                               text=True, timeout=15).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            handled = None
+    cmds = selfnet.mark_rules(ruleset, cgroup, handled, fresh)
+    return _run_nft_cmds(cmds) if cmds else True
 
 
 def _old_tarpit_rules() -> list[list[str]]:
