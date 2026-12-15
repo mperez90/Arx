@@ -174,5 +174,53 @@ class LegacyPendingsReconciled(_State):
         self.assertTrue(p.get("fp_unknown"))
 
 
+class ReviewL4Pendings(_State):
+    """Revisión L4 (M8 y punto 9 de L4-4)."""
+
+    def test_m8_a_unique_prefix_of_another_kind_or_target_is_not_its_finding(self):
+        """Un atacante fuerza 24 bits con un hallazgo suyo (otro tipo u otro objetivo): ya no se le asigna el pendiente
+        de otro, aunque sea el único con ese prefijo."""
+        legit = _fp("executables|/usr/local/bin/good-and-gone")
+        forged_kind = legit[:6] + "f" * 4
+        for finding in ({"kind": "suid_new", "detail": "x", "target": {"exe": "/tmp/evil"}},
+                        {"kind": "executables", "detail": "x", "target": {"exe": "/tmp/evil"}},
+                        {"kind": "executables", "detail": "x", "target": {"exe": "/tmp/evil", "pid": 4242}}):
+            self.write({forged_kind: finding},
+                       [{"id": legit[:6], "kind": "executables", "detail": "nuevo: /usr/local/bin/good-and-gone",
+                         "fp_key": "cambiado", "remediation": "r", "target": {"exe": "/usr/local/bin/good-and-gone",
+                                                                              "pid": 4242}}])
+            p = response._load_pending()[0]
+            self.assertIsNone(p.get("fp"), finding)
+            self.assertTrue(p.get("fp_unknown"))
+        self.assertNotIn("pid", response._TARGET_KEYS)
+
+    def test_m8_same_kind_and_stable_target_is_its_finding(self):
+        fp = _fp("executables|/usr/local/bin/tool") + "0"
+        self.write({fp: {"kind": "executables", "detail": "y", "target": {"exe": "/usr/local/bin/tool", "pid": 1}}},
+                   [{"id": fp[:6], "kind": "executables", "detail": "nuevo: /usr/local/bin/tool", "fp_key": "otro",
+                     "remediation": "r", "target": {"exe": "/usr/local/bin/tool", "pid": 999}}])
+        self.assertEqual(response._load_pending()[0].get("fp"), fp)
+
+    def test_point9_an_unknown_pending_is_linked_when_its_finding_comes_back(self):
+        fp = _fp("executables|/opt/app/run") + "1"
+        pend = [{"id": fp[:6], "kind": "executables", "detail": "nuevo: /opt/app/run", "fp_key": "otro",
+                 "remediation": "r", "target": {"exe": "/opt/app/run"}}]
+        self.write({}, pend)
+        migrated = response._load_pending()
+        self.assertTrue(migrated[0].get("fp_unknown"))
+        response._save_pending(migrated)
+        st = response.load_findings()
+        st[fp[:6] + "9" * 4] = {"kind": "executables", "detail": "z", "target": {"exe": "/tmp/otro"}}   # no es él
+        response._save_findings(st)
+        self.assertTrue(config.read_json(response._pending_path(), [])[0].get("fp_unknown"))
+        st[fp] = {"kind": "executables", "detail": "nuevo: /opt/app/run", "target": {"exe": "/opt/app/run"}}
+        response._save_findings(st)
+        p = config.read_json(response._pending_path(), [])[0]
+        self.assertEqual(p.get("fp"), fp, "vuelve su hallazgo: enlazado")
+        self.assertFalse(p.get("fp_unknown"))
+        with open(response._incidents_path(), encoding="utf-8") as f:
+            self.assertIn("pending_linked", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

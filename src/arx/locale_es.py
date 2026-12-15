@@ -8297,4 +8297,6 @@ ES = {
         "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros FUSE {mount} ({where}{at}): si no contesta en {n} min, Arx aborta su conexión",
     "it could not be read in time (its filesystem did not answer)":
         "no se pudo leer a tiempo (su sistema de ficheros no contestó)",
+    "{n} pending action(s) from before 0.1.2 found their finding again and were linked to it":
+        "{n} acción(es) pendiente(s) de antes de 0.1.2 volvieron a encontrar su hallazgo y quedaron enlazadas a él",
 }

@@ -849,6 +849,10 @@ def _save_findings(st: dict) -> None:
     config.write_json(_findings_path(), st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
+    try:
+        link_unknown_pendings(st)   # revisión L4 (punto 9 de L4-4): al reaparecer el hallazgo, su pendiente se enlaza
+    except Exception:  # noqa: BLE001 - enlazar nunca impide guardar
+        pass
 
 
 def flush_seen() -> None:
@@ -5289,8 +5293,10 @@ def _migrate_pending(pend: list[dict]) -> list[dict]:
                 # y si no, por el registro de incidentes, que llevó la huella entera desde el principio
                 p["fp"] = _legacy_fp_by_content(p)
                 if not p["fp"] and isinstance(p.get("id"), str) and len(p["id"]) >= 6 and not p.get("ai_action"):
-                    keys = list(load_findings()) if keys is None else keys
-                    hits = [k for k in keys if k.startswith(p["id"])]
+                    # revisión L4 (M8): 24 bits de prefijo se fuerzan; además, el MISMO tipo y el mismo objetivo
+                    # estable (ruta, IP, cuenta, unidad, puerto: nunca un pid, que se reutiliza)
+                    keys = load_findings() if keys is None else keys
+                    hits = [k for k, f in keys.items() if k.startswith(p["id"]) and _same_finding(p, f)]
                     p["fp"] = hits[0] if len(hits) == 1 else None
                 if not p["fp"]:
                     log = _legacy_incidents() if log is None else log
@@ -5371,7 +5377,47 @@ def _legacy_incidents() -> list[dict]:
     return out
 
 
-_TARGET_KEYS = ("path", "file", "exe", "ip", "user", "unit", "port", "pid")
+_TARGET_KEYS = ("path", "file", "exe", "ip", "user", "unit", "port")   # revisión L4 (M8): sin pid (se reutiliza)
+
+
+def _same_finding(p: dict, f) -> bool:
+    """¿Es este hallazgo el de ese pendiente? El mismo tipo y el mismo objetivo estable (todas las claves que el
+    pendiente tiene), o el mismo detalle exacto. Sin objetivo ni detalle, no se puede decir: no."""
+    if not isinstance(f, dict) or f.get("kind") != p.get("kind"):
+        return False
+    target = p.get("target") if isinstance(p.get("target"), dict) else {}
+    wanted = {k: target.get(k) for k in _TARGET_KEYS if target.get(k) not in (None, "", [])}
+    ft = f.get("target") if isinstance(f.get("target"), dict) else {}
+    if wanted and all(ft.get(k) == v for k, v in wanted.items()):
+        return True
+    return bool(p.get("detail")) and f.get("detail") == p.get("detail")
+
+
+def link_unknown_pendings(st: dict) -> int:
+    """Punto 9 de la revisión (L4-4): un pendiente antiguo sin huella probada se enlaza SOLO cuando su hallazgo vuelve:
+    uno (y solo uno) con el prefijo de su id, el mismo tipo y el mismo objetivo estable. Lo llama quien guarda los
+    hallazgos; no hace nada si no hay pendientes así. Devuelve cuántos enlazó."""
+    pend = config.read_json(_pending_path(), [])
+    if not isinstance(pend, list) or not any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
+        return 0
+    linked = 0
+    for p in pend:
+        if not (isinstance(p, dict) and p.get("fp_unknown") and not p.get("fp")):
+            continue
+        prefix = _legacy_prefix(p)
+        if prefix is None:
+            continue
+        hits = [k for k, f in st.items() if isinstance(k, str) and k.startswith(prefix) and _same_finding(p, f)]
+        if len(hits) == 1:
+            p["fp"] = hits[0]
+            p.pop("fp_unknown", None)
+            p.pop("fp_checked", None)
+            linked += 1
+    if linked:
+        _save_pending(pend)
+        record({"kind": "pending_linked", "detail": tr("{n} pending action(s) from before 0.1.2 found their finding "
+                                                      "again and were linked to it", n=linked)})
+    return linked
 
 
 def _legacy_fp_from_log(p: dict, log: list[dict]) -> str | None:
