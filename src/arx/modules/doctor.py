@@ -953,6 +953,11 @@ def check_dns_boot(c: dict) -> dict:
     parts = [tr("listening"), tr("{n} DNS answer(s) since it started", n=data["answers"])]
     if data.get("boot_s") is not None:   # medido con el reloj del núcleo (el de pared se corrige al arrancar)
         parts.append(tr("since {age} after boot", age=_human_age(data["boot_s"])))
+    if data.get("new_code_since"):
+        return _check("dns_boot", WARN, " · ".join(parts + [tr("it still runs the code from before the update ({age})",
+                                                              age=_human_age(now - data["new_code_since"]))]),
+                      tr("it moves to the new code by itself when the guard watches DNS (at most in 15 min):  "
+                         "systemctl status arx"))
     if data["net_up"]:
         return _check("dns_boot", WARN, " · ".join(parts + [tr("it started when this boot already had network")]),
                       tr("from the next boot on it starts before the network"))

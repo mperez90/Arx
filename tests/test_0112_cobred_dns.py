@@ -43,6 +43,7 @@ class Tunnel(unittest.TestCase):
     def setUp(self):
         dnstunnel._pairs.clear()
         dnstunnel._pending.clear()
+        dnstunnel._asked.clear()
         dnstunnel._resolved.clear()
         dnstunnel._state.update(told={}, listening=True)
         self.addCleanup(dnstunnel._state.update, {"listening": False})
@@ -238,6 +239,31 @@ class Tunnel(unittest.TestCase):
         dnstunnel._state["listening"] = False
         self.assertIsNone(dnstunnel.resolved("198.51.100.7", NOW + 60))
 
+    def test_an_answer_nobody_here_asked_for_is_not_adopted(self):
+        """Una respuesta forjada desde la red (origen 53 hacia un puerto UDP abierto) no convierte una IP en «resuelta»;
+        la respuesta a una consulta de este host, sí (el mismo servidor, el mismo puerto, el mismo id y nombre)."""
+        dnstunnel.note_response(response("wordpress.org", qid=0x1234, ips=("45.9.148.99",)), NOW)
+        self.assertFalse(dnstunnel.resolved("45.9.148.99", NOW + 1))
+        dnstunnel.note_query(1001, query("wordpress.org", qid=77), NOW)
+        dnstunnel.note_response(response("wordpress.org", qid=78, ips=("45.9.148.98",)), NOW)   # otro id
+        self.assertFalse(dnstunnel.resolved("45.9.148.98", NOW + 1))
+        dnstunnel.note_response(response("wordpress.org", qid=77, ips=("45.9.148.97",)), NOW + 1)
+        self.assertTrue(dnstunnel.resolved("45.9.148.97", NOW + 2))
+        dnstunnel.note_response(response("wordpress.org", qid=77, ips=("45.9.148.96",)), NOW + 2)   # ya contestada
+        self.assertFalse(dnstunnel.resolved("45.9.148.96", NOW + 3))
+        self.assertEqual(dnstunnel.domain_of("45.9.148.99", NOW + 3), None)
+
+    def test_the_answer_comes_from_the_server_and_to_the_port_that_asked(self):
+        dnstunnel.note_query(1001, query("api.example.com", qid=5), NOW)
+        other = bytearray(response("api.example.com", qid=5, ips=("198.51.100.9",)))
+        other[12:16] = socket.inet_aton("9.9.9.9")                       # otro servidor
+        dnstunnel.note_response(bytes(other), NOW)
+        self.assertFalse(dnstunnel.resolved("198.51.100.9", NOW + 1))
+        moved = bytearray(response("api.example.com", qid=5, ips=("198.51.100.8",)))
+        moved[22:24] = struct.pack("!H", 50001)                            # otro puerto de este host
+        dnstunnel.note_response(bytes(moved), NOW)
+        self.assertFalse(dnstunnel.resolved("198.51.100.8", NOW + 1))
+
     def test_nflog_dispatch(self):
         def attr(t, v):
             raw = struct.pack("=HH", 4 + len(v), t) + v
@@ -255,19 +281,30 @@ class Tunnel(unittest.TestCase):
              'log prefix "arxdnsq:" group 9')
         self.assertIn(f"output udp dport 53 {q}", text)
         self.assertIn(f"output tcp dport 53 tcp flags & psh == psh {q}", text)
-        self.assertIn("input udp sport 53 update @dns_rlr { socket cgroupv2 level 2 limit rate", text)
-        self.assertIn("input tcp sport 53 tcp flags & psh == psh update @dns_rlr", text)
+        # las respuestas, solo de una conversación que empezó este host
+        self.assertIn("input ct state established ct direction reply udp sport 53 update @dns_rlr { socket cgroupv2 "
+                      "level 2 limit rate", text)
+        self.assertIn("input ct state established ct direction reply tcp sport 53 tcp flags & psh == psh "
+                      "update @dns_rlr", text)
         self.assertIn("add element inet arx dns_quiet { 101, 110 }", text)
-        self.assertIn("input udp sport 53 limit rate 100/second", dnstunnel.rules_text("", 9, cgroup_key=False))
+        self.assertIn("input ct state established ct direction reply udp sport 53 limit rate 100/second",
+                      dnstunnel.rules_text("", 9, cgroup_key=False))
         self.assertNotIn("cgroupv2", dnstunnel.rules_text("", 9, cgroup_key=False))
         present = ("set dns_quiet {\nset dns_rl {\nset dns_rlr {\nset dns_rlq {\ntable inet arx {\n\tchain output {\n"
                    f'\t\tudp dport 53 {q} # handle 5\n\t\ttcp dport 53 {q} # handle 6\n'
                    '\t\tudp dport 53 meta skuid @dns_quiet update @dns_rlq { x } log prefix "arxdnsm:" # handle 9\n'
                    '\t\ttcp dport 53 meta skuid @dns_quiet update @dns_rlq { x } log prefix "arxdnsm:" # handle 10\n'
                    '\t}\n\tchain input {\n'
-                   '\t\tudp sport 53 update @dns_rlr { x } log prefix "arxdnsr:" # handle 7\n'
-                   '\t\ttcp sport 53 update @dns_rlr { x } log prefix "arxdnsr:" # handle 8\n\t}\n}\n')
+                   '\t\tct state established ct direction reply udp sport 53 update @dns_rlr { x } '
+                   'log prefix "arxdnsr:" # handle 7\n'
+                   '\t\tct state established ct direction reply tcp sport 53 update @dns_rlr { x } '
+                   'log prefix "arxdnsr:" # handle 8\n\t}\n}\n')
         self.assertEqual(dnstunnel.rules_text(present, 9), "")
+        # las de antes (cualquier UDP con origen 53) se sustituyen por su handle
+        before = present.replace("ct state established ct direction reply ", "")
+        again = dnstunnel.rules_text(before, 9)
+        self.assertIn("delete rule inet arx input handle 7", again)
+        self.assertIn("delete rule inet arx input handle 8", again)
 
     def test_the_rules_of_before_are_replaced_by_their_handle(self):
         old = ("table inet arx {\n\tchain output {\n\t\tudp dport 53 limit rate 100/second burst 200 packets "

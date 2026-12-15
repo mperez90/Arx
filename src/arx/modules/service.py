@@ -949,6 +949,15 @@ def uninstall() -> int:
         except OSError:
             pass
     _seal_extra([gate.UNIT_PATH, DNSEARLY_UNIT_PATH], add=False)
+    for d in DROPIN_DIRS:   # sin sus drop-ins, sus directorios vacíos tampoco quedan
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    try:   # lo que vio el vigía del DNS es de esta instalación: una posterior empieza de cero
+        (config.state_dir() / "dns_early.json").unlink()
+    except OSError:
+        pass
     from arx.modules import sensors
     sensors.remove_audit_rules_file()  # las reglas cargadas se quedan hasta que auditd se reinicie: no estorban
     systemctl("daemon-reload", check=False)

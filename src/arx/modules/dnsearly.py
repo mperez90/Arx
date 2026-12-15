@@ -32,9 +32,11 @@ from arx import config
 from arx.i18n import tr
 
 GROUP = 10
-PREFIX = "arxdnse:"
+PREFIX = "arxdnse:"        # las respuestas que llegan
+PREFIX_Q = "arxdnseq:"     # las consultas que salen (una respuesta solo se adopta si contesta a una de ellas)
 COPY_RANGE = 512
 RL_SET = "dnse_rl"
+RLQ_SET = "dnse_rlq"
 UNIT = "arx-dnsearly.service"
 UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"
 STORE = "dns_early.json"
@@ -59,6 +61,8 @@ CHECK_MIN_S = 0.25        # con avisos seguidos, la regla se mira como mucho cad
 RETRY_S = 15.0            # sin el grupo de NFLOG, se reintenta
 CODE_EVERY_S = 30.0       # ¿hay código nuevo instalado?
 GUARD_LIVE_S = 20.0       # el guardián mira el DNS si su tramo llegó hasta hace menos de esto
+NEW_CODE_MAX_S = 900.0    # con código nuevo y sin el guardián mirando el DNS, como mucho esto con el de antes
+FUTURE_S = 5.0            # una hora de lo guardado más allá de ahora (más esto) no se cree
 WATCHDOG_EVERY_S = 5.0
 BEFORE_MAX = 20000
 SPANS_KEEP = 64
@@ -70,22 +74,30 @@ RATE_EACH = "100/second burst 200 packets"     # y con cgroup, uno por cgroup de
 
 # ── la regla ─────────────────────────────────────────────────────────────────
 def rules_text(present: str, cgroup_key: bool = True) -> str:
-    """Lo que falta en la tabla (idempotente; `present` con handles): las respuestas DNS (UDP y TCP/53) que entran, a
-    su grupo, con un límite por cgroup del socket que las recibe (5.13+) o común. Si las de antes no son estas, se
-    quitan por su handle y se ponen enteras."""
+    """Lo que falta en la tabla (idempotente; `present` con handles), a su grupo y con un límite por cgroup del socket
+    (5.13+) o común: las consultas DNS (UDP y TCP/53) que salen y sus respuestas, solo las de una conversación que
+    empezó este host (`ct direction reply`). Si las de antes no son estas, se quitan por su handle y se ponen enteras."""
     from arx.modules.netcover import rule_handles
-    rules = rule_handles(present, lambda t: f'"{PREFIX}"' in t)
-    ok = len(rules) == 2 and all(f"group {GROUP}" in t and (f"@{RL_SET} " in t) == bool(cgroup_key)
-                                 for _c, _h, t in rules)
-    lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
-    if cgroup_key and f"set {RL_SET} " not in present:
-        lines.append(f"add set inet arx {RL_SET} {{ typeof socket cgroupv2 level 2; flags dynamic, timeout; "
-                     f"timeout 1m; size 4096; }}")
+    resp = rule_handles(present, lambda t: f'"{PREFIX}"' in t)
+    asks = rule_handles(present, lambda t: f'"{PREFIX_Q}"' in t)
+    ok = (len(resp) == 2 and all(f"group {GROUP}" in t and (f"@{RL_SET} " in t) == bool(cgroup_key)
+                                 and "ct direction reply" in t for _c, _h, t in resp)
+          and len(asks) == 2 and all(f"group {GROUP}" in t and (f"@{RLQ_SET} " in t) == bool(cgroup_key)
+                                     for _c, _h, t in asks))
+    lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in resp + asks]
+    for name in (RL_SET, RLQ_SET):
+        if cgroup_key and f"set {name} " not in present:
+            lines.append(f"add set inet arx {name} {{ typeof socket cgroupv2 level 2; flags dynamic, timeout; "
+                         f"timeout 1m; size 4096; }}")
     if not ok:
-        lim = (f"update @{RL_SET} {{ socket cgroupv2 level 2 limit rate {RATE_EACH} }}" if cgroup_key
-               else f"limit rate {RATE}")
+        def lim(rl_set: str) -> str:
+            return (f"update @{rl_set} {{ socket cgroupv2 level 2 limit rate {RATE_EACH} }}" if cgroup_key
+                    else f"limit rate {RATE}")
+        for match in ("udp dport 53", "tcp dport 53 tcp flags & psh == psh"):
+            lines.append(f"add rule inet arx output {match} {lim(RLQ_SET)} log prefix \"{PREFIX_Q}\" group {GROUP}")
         for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):
-            lines.append(f"add rule inet arx input {match} {lim} log prefix \"{PREFIX}\" group {GROUP}")
+            lines.append(f"add rule inet arx input ct state established ct direction reply {match} {lim(RL_SET)} "
+                         f"log prefix \"{PREFIX}\" group {GROUP}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -179,6 +191,21 @@ def _nla(atype: int, value: bytes) -> bytes:
     return raw + b"\0" * ((-len(raw)) % 4)
 
 
+def _rule_handles(chain: bytes, needle: bytes) -> list[int] | None:
+    rules = _nft_request(NFT_MSG_GETRULE, _nla(NFTA_RULE_TABLE, b"arx\0") + _nla(NFTA_RULE_CHAIN, chain + b"\0"),
+                         dump=True)
+    if isinstance(rules, int):
+        return None
+    mine = []
+    for typ, body in rules:
+        if typ != NFT_MSG_NEWRULE or needle not in body:
+            continue
+        h = _attrs(body, 0, len(body)).get(NFTA_RULE_HANDLE)
+        if h and len(h) >= 8:
+            mine.append(struct.unpack("!Q", h[:8])[0])
+    return sorted(mine)
+
+
 def rule_identity() -> tuple | None:
     """(handle de la tabla inet arx, handles de las reglas de este vigía) tal como los tiene el núcleo, o None si la
     tabla o las reglas no están. Un handle no se reutiliza: misma identidad = las mismas reglas, sin pausa entre medias."""
@@ -187,23 +214,13 @@ def rule_identity() -> tuple | None:
         if isinstance(got, int) or not got:
             return None
         table = _attrs(got[0][1], 0, len(got[0][1])).get(NFTA_TABLE_HANDLE)
-        rules = _nft_request(NFT_MSG_GETRULE, _nla(NFTA_RULE_TABLE, b"arx\0") + _nla(NFTA_RULE_CHAIN, b"input\0"),
-                             dump=True)
+        answers = _rule_handles(b"input", PREFIX.encode() + b"\0")
+        asks = _rule_handles(b"output", PREFIX_Q.encode() + b"\0")
     except OSError:
         return None
-    if isinstance(rules, int) or table is None:
+    if table is None or answers is None or asks is None or len(answers) != 2 or len(asks) != 2:
         return None
-    mine = []
-    needle = PREFIX.encode()
-    for typ, body in rules:
-        if typ != NFT_MSG_NEWRULE or needle not in body:
-            continue
-        h = _attrs(body, 0, len(body)).get(NFTA_RULE_HANDLE)
-        if h and len(h) >= 8:
-            mine.append(struct.unpack("!Q", h[:8])[0])
-    if len(mine) != 2:
-        return None
-    return (struct.unpack("!Q", table[:8])[0] if len(table) >= 8 else table, tuple(sorted(mine)))
+    return (struct.unpack("!Q", table[:8])[0] if len(table) >= 8 else table, tuple(answers), tuple(asks))
 
 
 # ── lo que dice el host al empezar ───────────────────────────────────────────
@@ -389,6 +406,8 @@ class Watch:
         self.now = now
         self.boot = boot_id()
         self.resolved: collections.OrderedDict = collections.OrderedDict()
+        self.asked: collections.OrderedDict = collections.OrderedDict()
+        self.unasked = 0
         self.spans: list[list[float]] = []
         self.span: list[float] | None = None
         self.sock = None
@@ -412,6 +431,7 @@ class Watch:
         self.restart: str | None = None
         self.code = code_id()
         self.code_at = float("-inf")
+        self.new_code_since: float | None = None
         self._load()
 
     # lo de antes: respuestas en plazo (de cualquier arranque) y, del mismo arranque, tramos y conexiones de entonces
@@ -432,7 +452,8 @@ class Watch:
                             if isinstance(a, (int, float)) and isinstance(b, (int, float)) and a <= b <= now
                             and now - b <= dnstunnel.COVERAGE_KEEP_S)[-SPANS_KEEP:]
         if self.boot and data.get("boot") == self.boot:
-            if isinstance(data.get("before_at"), (int, float)) and isinstance(data.get("before"), list):
+            if isinstance(data.get("before_at"), (int, float)) and data["before_at"] <= now \
+                    and isinstance(data.get("before"), list):
                 self.before_at = float(data["before_at"])
                 self.before = [int(c) for c in data["before"] if isinstance(c, int)][:BEFORE_MAX]
             self.net_up = data.get("net_up") if isinstance(data.get("net_up"), bool) else None
@@ -543,13 +564,23 @@ class Watch:
                 return False
             now = self.now()
             for prefix, _uid, payload in netcover.packets(data):
+                if prefix == PREFIX_Q:   # una consulta de este host: su respuesta se podrá adoptar
+                    try:
+                        dnstunnel.note_asked(payload, now, self.asked)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
                 if prefix != PREFIX:
                     continue
                 try:
                     r = dnstunnel.response_of(payload)
+                    asked = bool(r) and dnstunnel.was_asked(payload, now, self.asked)
                 except Exception:  # noqa: BLE001 - un paquete que no se entiende no para la escucha
-                    r = None
+                    r, asked = None, False
                 if not r:
+                    continue
+                if not asked:   # nadie de este host lo preguntó: no se adopta
+                    self.unasked += 1
                     continue
                 dom = dnswatch.registrable(r[1])
                 for ip in r[3][:8]:
@@ -605,6 +636,7 @@ class Watch:
         return {"v": FORMAT, "boot": self.boot, "pid": os.getpid(), "code": self.code, "started": round(self.started, 3),
                 "at": round(now, 3), "listening": self.span is not None, "bound": self.sock is not None,
                 "rule": self.ident is not None, "error": self.bound_error, "answers": self.answers,
+                "unasked": self.unasked, "new_code_since": self.new_code_since,
                 "coverage": [[round(a, 3), round(b, 3)] for a, b in self.spans
                              if now - b <= dnstunnel.COVERAGE_KEEP_S],
                 "before_at": round(self.before_at, 3) if self.before_at is not None else None,
@@ -642,11 +674,22 @@ class Watch:
             return False
         self.code_at = now
         if code_id() == self.code:
+            self.new_code_since = None
             return False
+        if self.new_code_since is None:
+            self.new_code_since = now
+            self.dirty = True
         try:
-            return guard_watching(now)
+            if guard_watching(now):
+                return True
         except Exception:  # noqa: BLE001
-            return False
+            pass
+        # sin el guardián mirando el DNS, como mucho NEW_CODE_MAX_S con el código de antes: luego se releva igual
+        # (el tramo vigilado se corta un instante y se dice)
+        if now - self.new_code_since >= NEW_CODE_MAX_S:
+            self.restart = "code-late"
+            return True
+        return False
 
     def close(self) -> None:
         self._close()
@@ -714,7 +757,7 @@ def run_service(cfg: dict | None = None) -> int:
                 last_dog = time.monotonic()
                 gate._sd_notify("WATCHDOG=1")
             if w.new_code():
-                w.restart = "code"
+                w.restart = w.restart or "code"
                 print(tr("DNS watch: new Arx code installed; restarting while the guard watches DNS"), flush=True)
                 return 0
     except SystemExit:
@@ -755,24 +798,32 @@ def store(force: bool = False) -> dict | None:
     return c["data"]
 
 
-def parse(raw: dict, boot: str | None = None) -> dict | None:
-    """Lo guardado, con tipos comprobados. Los tramos y las conexiones de antes solo si son de este arranque."""
+def parse(raw: dict, boot: str | None = None, now: float | None = None) -> dict | None:
+    """Lo guardado, con tipos comprobados. Los tramos y las conexiones de antes solo si son de este arranque; nada con
+    una hora posterior a ahora (ni a cuando se escribió)."""
     from arx.modules import selfnet
     if not isinstance(raw, dict) or raw.get("v") != FORMAT:
         return None
     boot = boot_id() if boot is None else boot
+    now = time.time() if now is None else now
     same = bool(boot) and raw.get("boot") == boot
     at = raw.get("at") if isinstance(raw.get("at"), (int, float)) else None
+    if at is not None and at > now + FUTURE_S:
+        at, same = None, False   # escrito «en el futuro»: no dice nada de ahora
+    limit = min(now, at if at is not None else now) + FUTURE_S
     res = {}
     for ip, v in (raw.get("resolved") or {}).items() if isinstance(raw.get("resolved"), dict) else ():
-        if isinstance(v, list) and len(v) == 2 and isinstance(v[1], (int, float)) and selfnet.canon(ip) == ip:
+        if isinstance(v, list) and len(v) == 2 and isinstance(v[1], (int, float)) and selfnet.canon(ip) == ip \
+                and v[1] <= limit:
             res[ip] = (str(v[0])[:253], float(v[1]))
     spans = []
     if same:
         for x in raw.get("coverage") or () if isinstance(raw.get("coverage"), list) else ():
-            if isinstance(x, list) and len(x) == 2 and all(isinstance(v, (int, float)) for v in x) and x[0] <= x[1]:
+            if isinstance(x, list) and len(x) == 2 and all(isinstance(v, (int, float)) for v in x) \
+                    and x[0] <= x[1] <= limit:
                 spans.append((float(x[0]), float(x[1])))
-    before_at = raw.get("before_at") if same and isinstance(raw.get("before_at"), (int, float)) else None
+    before_at = raw.get("before_at") if same and isinstance(raw.get("before_at"), (int, float)) \
+        and raw["before_at"] <= limit else None
     before = frozenset(c for c in raw.get("before") or () if isinstance(c, int)) \
         if before_at is not None and isinstance(raw.get("before"), list) else frozenset()
     return {"same_boot": same, "at": at, "listening": bool(raw.get("listening")) and same,
@@ -784,7 +835,9 @@ def parse(raw: dict, boot: str | None = None) -> dict | None:
             "refused_at": raw.get("refused_at") if isinstance(raw.get("refused_at"), (int, float)) else None,
             "started": raw.get("started") if isinstance(raw.get("started"), (int, float)) else None,
             "answers": raw.get("answers") if isinstance(raw.get("answers"), int) else 0,
-            "restart": raw.get("restart"), "pid": raw.get("pid"), "code": raw.get("code")}
+            "restart": raw.get("restart"), "pid": raw.get("pid"), "code": raw.get("code"),
+            "new_code_since": raw.get("new_code_since") if isinstance(raw.get("new_code_since"), (int, float))
+            else None}
 
 
 def live(data: dict | None, now: float | None = None) -> bool:
@@ -804,7 +857,7 @@ def resolved_at(ip: str, now: float | None = None) -> float | None:
     data = store()
     hit = data["resolved"].get(ip) if data else None
     now = time.time() if now is None else now
-    return hit[1] if hit and now - hit[1] <= dnstunnel.RESOLVED_TTL_S else None
+    return hit[1] if hit and -FUTURE_S <= now - hit[1] <= dnstunnel.RESOLVED_TTL_S else None
 
 
 def domain_of(ip: str, now: float | None = None) -> str | None:
@@ -812,7 +865,7 @@ def domain_of(ip: str, now: float | None = None) -> str | None:
     data = store()
     hit = data["resolved"].get(ip) if data else None
     now = time.time() if now is None else now
-    return hit[0] if hit and now - hit[1] <= dnstunnel.RESOLVED_TTL_S else None
+    return hit[0] if hit and -FUTURE_S <= now - hit[1] <= dnstunnel.RESOLVED_TTL_S else None
 
 
 def before() -> tuple[float, frozenset] | None:

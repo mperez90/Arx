@@ -256,6 +256,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \
         /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \
         /etc/audit/rules.d/50-arx.rules
+      rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d 2>/dev/null || true
+      rm -f /var/lib/arx/dns_early.json
       systemctl daemon-reload 2>/dev/null || true
     fi
   fi

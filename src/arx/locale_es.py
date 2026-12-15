@@ -8802,6 +8802,10 @@ ES = {
         "empezó cuando este arranque ya tenía red",
     "⚠ {label}: {where} tried to run {what}; it never runs processes":
         "⚠ {label}: {where} intentó ejecutar {what}; nunca lanza procesos",
+    "it still runs the code from before the update ({age})":
+        "sigue con el código de antes de la actualización ({age})",
+    "it moves to the new code by itself when the guard watches DNS (at most in 15 min):  systemctl status arx":
+        "pasa al código nuevo él solo cuando el guardián mira el DNS (como mucho en 15 min):  systemctl status arx",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":

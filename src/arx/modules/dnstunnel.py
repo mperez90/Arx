@@ -62,6 +62,8 @@ NX_SHARE = 0.5
 PAIRS_MAX = 512         # (cuenta, dominio) en una ventana
 NAMES_MAX = 2000        # subdominios distintos que se cuentan por par (más ya no cambia nada)
 PENDING_MAX = 4096      # consultas esperando su respuesta
+ASKED_MAX = 8192        # consultas de este host que esperan su respuesta (las que se adoptan como «resuelto»)
+ASKED_TTL_S = 30.0
 RESOLVED_MAX = 8192     # IP → (dominio, cuándo) de las respuestas
 RESOLVED_TTL_S = 24 * 3600
 TELL_EVERY_S = 6 * 3600
@@ -152,6 +154,9 @@ _long: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (u
 _uidlong: "collections.OrderedDict[int, dict]" = collections.OrderedDict()   # uid → etiquetas aleatorias de 24 h
 _pairs: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → estadística de la ventana
 _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  # (id, nombre) → (uid, dominio, cuándo)
+# (servidor, puerto de este host, id, nombre) → cuándo: una respuesta solo cuenta como «resuelto» si contesta a una
+# consulta que salió de este host (la misma conversación con el mismo servidor)
+_asked: "collections.OrderedDict[tuple, float]" = collections.OrderedDict()
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
 _state = {"queries": 0, "responses": 0, "listening": False, "since": None, "told": {}, "told_doh": {}}
 _doh_nets: list = []
@@ -223,6 +228,49 @@ def query_of(packet: bytes) -> tuple[int, str, int] | None:
     if not name or off + 4 > len(dns):
         return None
     return struct.unpack_from("!H", dns, 0)[0], name, struct.unpack_from("!H", dns, off)[0]
+
+
+def _addresses(packet: bytes) -> tuple[str, str] | None:
+    """(origen, destino) de un paquete IPv4/IPv6."""
+    try:
+        v = packet[0] >> 4
+        if v == 4 and len(packet) >= 20:
+            return socket.inet_ntop(socket.AF_INET, packet[12:16]), socket.inet_ntop(socket.AF_INET, packet[16:20])
+        if v == 6 and len(packet) >= 40:
+            return socket.inet_ntop(socket.AF_INET6, packet[8:24]), socket.inet_ntop(socket.AF_INET6, packet[24:40])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def exchange_of(packet: bytes, answer: bool) -> tuple | None:
+    """Lo que empareja una consulta con su respuesta: (servidor, puerto de este host, id, nombre)."""
+    u, ends = _udp(packet), _addresses(packet)
+    if not u or not ends:
+        return None
+    if answer:
+        r = response_of(packet)
+        return (ends[0], u[1], r[0], r[1]) if r else None
+    q = query_of(packet)
+    return (ends[1], u[0], q[0], q[1]) if q else None
+
+
+def note_asked(packet: bytes, now: float, asked: "collections.OrderedDict[tuple, float]") -> None:
+    """Una consulta que sale de este host: su respuesta, cuando llegue, se podrá adoptar."""
+    key = exchange_of(packet, answer=False)
+    if key is None:
+        return
+    asked.pop(key, None)
+    asked[key] = now
+    while len(asked) > ASKED_MAX:
+        asked.popitem(last=False)
+
+
+def was_asked(packet: bytes, now: float, asked: "collections.OrderedDict[tuple, float]") -> bool:
+    """¿Contesta esta respuesta a una consulta que salió de este host hace poco? (se consume)"""
+    key = exchange_of(packet, answer=True)
+    at = asked.pop(key, None) if key is not None else None
+    return at is not None and 0 <= now - at <= ASKED_TTL_S
 
 
 def response_of(packet: bytes) -> tuple[int, str, int, list[str]] | None:
@@ -392,6 +440,7 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
     qid, name, qtype = q
     bare = strip_search(name)
     with _lock:
+        note_asked(packet, now, _asked)
         _state["queries"] += 1
         if exempt(bare):
             return q
@@ -781,6 +830,9 @@ def note_response(packet: bytes, now: float | None = None) -> tuple | None:
                 p["answered"] += 1
                 if rcode == 3:
                     p["nx"] += 1
+        if not was_asked(packet, now, _asked):   # nadie de este host lo preguntó: no se adopta
+            _state["unasked"] = _state.get("unasked", 0) + 1
+            return r
         dom = dnswatch.registrable(name)
         for ip in ips[:8]:
             _resolved.pop(ip, None)
@@ -1133,7 +1185,7 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
     r = [t for _c, _h, t in rules if PREFIX_R in t]
     ok = (len(q) == 2 and all(f"@{RL_SET} " in t and f"@{QUIET_SET}" in t for t in q)
           and len(m) == 2 and all(f"@{QUIET_SET}" in t and f"@{RLQ_SET} " in t for t in m)
-          and len(r) == 2 and all((f"@{RLR_SET} " in t) == bool(cgroup_key) for t in r))
+          and len(r) == 2 and all((f"@{RLR_SET} " in t) == bool(cgroup_key) and "ct direction reply" in t for t in r))
     lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
     if f"set {QUIET_SET} " not in present:
         lines.append(f"add set inet arx {QUIET_SET} {{ type uid; }}")
@@ -1155,8 +1207,9 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
             lines.append(f"add rule inet arx output {match} meta skuid @{QUIET_SET} "
                          f"update @{RLQ_SET} {{ meta skuid limit rate {RATE_QUIET} }} "
                          f"log prefix \"{PREFIX_M}\" group {group}")
-        for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):
-            lines.append(f"add rule inet arx input {match} {lim_r} log prefix \"{PREFIX_R}\" group {group}")
+        for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):   # la respuesta a una consulta de aquí
+            lines.append(f"add rule inet arx input ct state established ct direction reply {match} {lim_r} "
+                         f"log prefix \"{PREFIX_R}\" group {group}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 

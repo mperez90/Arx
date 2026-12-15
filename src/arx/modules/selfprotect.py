@@ -42,7 +42,7 @@ DROPIN_DNS_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx-dnse
                    "off\n[Unit]\nRefuseManualStop=yes\n")
 # las unidades de Arx que el núcleo protege y su papel (el vigía del DNS, como el guardián: systemd le manda SIGTERM y
 # él decide; lo demás, solo en un apagado)
-PROTECTED_UNITS = (("arx.service", 1), ("arx-gate.service", 2), ("arx-dnsearly.service", 1))
+PROTECTED_UNITS = (("arx.service", 1), ("arx-gate.service", 2), ("arx-dnsearly.service", 3))   # bpflsm.ROLE_*
 SOCK_DIR = "/run/arx"
 SOCK = "/run/arx/gate.sock"
 CGROUP = "/sys/fs/cgroup/system.slice"
@@ -148,7 +148,6 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
     from arx.modules import bpflsm
     out: dict[int, int] = {}
     for unit, role in PROTECTED_UNITS:
-        role = bpflsm.ROLE_GATE if role == 2 else bpflsm.ROLE_GUARD
         for dirpath, _dirs, files in os.walk(os.path.join(root, unit)):
             for name in bpflsm.CG_FILES:
                 if name in files:
@@ -165,11 +164,10 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
 
 
 def arx_procs(root: str = CGROUP) -> dict[int, int]:
-    """{tgid: rol} de los procesos de Arx (el guardián y lo que lanza, y el vigía del DNS, rol 1; el gate, rol 2)."""
-    from arx.modules import bpflsm
+    """{tgid: rol} de los procesos de Arx (el guardián y lo que lanza, rol 1; el gate, rol 2; el vigía del DNS, rol 3)."""
     out = {}
     for unit, role in PROTECTED_UNITS:
-        out.update({p: bpflsm.ROLE_GATE if role == 2 else bpflsm.ROLE_GUARD for p in _procs_of(unit, root)})
+        out.update({p: role for p in _procs_of(unit, root)})
     return out
 
 

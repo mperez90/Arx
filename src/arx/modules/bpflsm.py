@@ -590,6 +590,7 @@ PTRACE_MODE_ATTACH = 0x02
 PTRACE_MARK = 255          # en `tries`, «señal» 255 = un ptrace
 CG_MARK = 254              # 254 = escribir en cgroup.kill/freeze/procs de Arx
 ROLE_GUARD, ROLE_GATE = 1, 2
+ROLE_WATCH = 3   # 0.1.2: el vigía del DNS: protegido como el guardián, sin poder sobre los demás procesos de Arx
 MAX_SELF = 512
 TRIES_VALUE = 48           # veces, señal, destino, uid/gid, comm[16]
 
@@ -614,7 +615,10 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
         ld_map_fd(1, protect_fd),
         mov_reg(2, 10), add_imm(2, -12),
         call(HELPER_MAP_LOOKUP),
-        ("jne_imm", 0, 0, "allow"),             # otro proceso de Arx
+        ("jeq_imm", 0, 0, "not_arx"),
+        ldx_w(1, 0, 0),
+        ("jne_imm", 1, ROLE_WATCH, "allow"),    # otro proceso de Arx (el vigía del DNS, no: se le trata como a otro)
+        "not_arx",
         call(HELPER_KTIME),
         stx_dw(10, 0, -24),
         st_w(10, -28, 0),

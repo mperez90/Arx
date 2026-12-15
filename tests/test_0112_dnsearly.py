@@ -29,6 +29,13 @@ def qname(name: str) -> bytes:
     return b"".join(bytes([len(x)]) + x.encode() for x in name.split(".")) + b"\0"
 
 
+def query(name: str, qid=1) -> bytes:
+    dns = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + qname(name) + struct.pack("!HH", 1, 1)
+    udp = struct.pack("!HHHH", 50000, 53, 8 + len(dns), 0) + dns
+    return struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0, socket.inet_aton("10.0.0.4"),
+                       socket.inet_aton("9.9.9.9")) + udp
+
+
 def response(name: str, ips=(), qid=1) -> bytes:
     dns = struct.pack("!HHHHHH", qid, 0x8180, 1, len(ips), 0, 0) + qname(name) + struct.pack("!HH", 1, 1)
     for ip in ips:
@@ -94,33 +101,42 @@ def _isolate(test):
 
 # ── la regla ─────────────────────────────────────────────────────────────────
 class Rules(unittest.TestCase):
-    def test_both_answers_to_their_group_with_a_limit_per_cgroup(self):
+    def test_queries_out_and_only_their_answers_in(self):
         text = dnsearly.rules_text("table inet arx {\n}\n")
         self.assertIn("add set inet arx dnse_rl { typeof socket cgroupv2 level 2;", text)
+        self.assertIn("add set inet arx dnse_rlq { typeof socket cgroupv2 level 2;", text)
         rules = [ln for ln in text.splitlines() if ln.startswith("add rule")]
-        self.assertEqual(len(rules), 2)
-        self.assertTrue(all(r.startswith("add rule inet arx input ") and 'log prefix "arxdnse:" group 10' in r
-                            and "@dnse_rl" in r for r in rules), rules)
-        self.assertIn("udp sport 53", rules[0])
-        self.assertIn("tcp sport 53 tcp flags & psh == psh", rules[1])
+        asks = [r for r in rules if 'log prefix "arxdnseq:" group 10' in r]
+        answers = [r for r in rules if 'log prefix "arxdnse:" group 10' in r]
+        self.assertEqual((len(asks), len(answers), len(rules)), (2, 2, 4))
+        self.assertTrue(all(r.startswith("add rule inet arx output ") and "@dnse_rlq" in r for r in asks), asks)
+        self.assertTrue(all(r.startswith("add rule inet arx input ct state established ct direction reply ")
+                            and "@dnse_rl " in r for r in answers), answers)
+        self.assertIn("udp dport 53", asks[0])
+        self.assertIn("tcp sport 53 tcp flags & psh == psh", answers[1])
 
     def test_without_cgroups_one_common_limit(self):
         text = dnsearly.rules_text("", cgroup_key=False)
         self.assertNotIn("dnse_rl", text)
-        self.assertEqual(text.count("limit rate 100/second burst 200 packets"), 2)
+        self.assertEqual(text.count("limit rate 100/second burst 200 packets"), 4)
 
     def test_idempotent_and_replaces_what_is_not_its_own(self):
-        present = ("table inet arx {\n\tset dnse_rl {\n\t}\n\tchain input {\n"
-                   '\t\tudp sport 53 update @dnse_rl { socket cgroupv2 level 2 limit rate 100/second burst 200 packets }'
-                   ' log prefix "arxdnse:" group 10 # handle 41\n'
-                   '\t\ttcp sport 53 tcp flags & psh == psh update @dnse_rl { socket cgroupv2 level 2 limit rate '
-                   '100/second burst 200 packets } log prefix "arxdnse:" group 10 # handle 42\n\t}\n}\n')
+        lim = "update @{s} {{ socket cgroupv2 level 2 limit rate 100/second burst 200 packets }}"
+        present = ("table inet arx {\n\tset dnse_rl {\n\t}\n\tset dnse_rlq {\n\t}\n\tchain output {\n"
+                   f'\t\tudp dport 53 {lim.format(s="dnse_rlq")} log prefix "arxdnseq:" group 10 # handle 51\n'
+                   f'\t\ttcp dport 53 tcp flags & psh == psh {lim.format(s="dnse_rlq")} log prefix "arxdnseq:" '
+                   'group 10 # handle 52\n\t}\n\tchain input {\n'
+                   f'\t\tct state established ct direction reply udp sport 53 {lim.format(s="dnse_rl")} '
+                   'log prefix "arxdnse:" group 10 # handle 41\n'
+                   f'\t\tct state established ct direction reply tcp sport 53 tcp flags & psh == psh '
+                   f'{lim.format(s="dnse_rl")} log prefix "arxdnse:" group 10 # handle 42\n\t}}\n}}\n')
         self.assertEqual(dnsearly.rules_text(present), "")
-        moved = present.replace("group 10 # handle 42", "group 11 # handle 42")
-        text = dnsearly.rules_text(moved)
-        self.assertIn("delete rule inet arx input handle 41", text)
-        self.assertIn("delete rule inet arx input handle 42", text)
-        self.assertEqual(text.count("add rule"), 2)
+        for broken in (present.replace("group 10 # handle 42", "group 11 # handle 42"),
+                       present.replace("ct state established ct direction reply udp", "udp")):   # la de antes
+            text = dnsearly.rules_text(broken)
+            for h in ("input handle 41", "input handle 42", "output handle 51", "output handle 52"):
+                self.assertIn(f"delete rule inet arx {h}", text)
+            self.assertEqual(text.count("add rule"), 4)
 
 
 # ── el proceso ───────────────────────────────────────────────────────────────
@@ -155,6 +171,7 @@ class Listening(unittest.TestCase):
         w = self._watch()
         self.assertEqual(w.spans, [[1000.0, 1000.0]])
         self.assertEqual((w.before_at, w.before, w.net_up), (1000.0, [101, 102], False))
+        self.sock.q.append(nflog("arxdnseq:", query("c2.example.net")))
         self.sock.q.append(nflog("arxdnse:", response("c2.example.net", ips=(C2,))))
         self.sock.q.append(nflog("arxdnsr:", response("otro.example.org", ips=("1.2.3.4",))))   # de otro grupo
         self.clock.t = 1010.0
@@ -167,6 +184,18 @@ class Listening(unittest.TestCase):
         self.assertEqual(data["spans"], [(1000.0, 1010.0)])
         self.assertEqual((data["before_at"], data["before"], data["boot_s"]), (1000.0, frozenset({101, 102}), 4.5))
         self.assertEqual(data["resolved"][C2], ("example.net", 1010.0))
+
+    def test_an_answer_nobody_here_asked_for_is_not_adopted(self):
+        w = self._watch()
+        self.sock.q.append(nflog("arxdnse:", response("wordpress.org", ips=(C2,), qid=0x1234)))   # forjada
+        self.sock.q.append(nflog("arxdnseq:", query("api.example.com", qid=7)))
+        self.sock.q.append(nflog("arxdnse:", response("api.example.com", ips=("198.51.100.7",), qid=8)))  # otro id
+        self.sock.q.append(nflog("arxdnse:", response("api.example.com", ips=("198.51.100.6",), qid=7)))
+        self.clock.t = 1004.0
+        w.step()
+        self.assertEqual(set(w.resolved), {"198.51.100.6"})
+        self.assertEqual((w.answers, w.unasked), (1, 2))
+        self.assertEqual(self._saved()["resolved"].get(C2), None)
 
     def test_with_the_network_already_up_nothing_is_claimed_from_before(self):
         self.net[0] = True
@@ -227,6 +256,7 @@ class Listening(unittest.TestCase):
 
     def test_a_restart_in_the_same_boot_keeps_what_was_seen_and_when_it_started(self):
         w = self._watch()
+        self.sock.q.append(nflog("arxdnseq:", query("c2.example.net")))
         self.sock.q.append(nflog("arxdnse:", response("c2.example.net", ips=(C2,))))
         self.clock.t = 1010.0
         w.step()
@@ -241,6 +271,7 @@ class Listening(unittest.TestCase):
 
     def test_another_boot_keeps_the_answers_but_not_the_spans(self):
         w = self._watch()
+        self.sock.q.append(nflog("arxdnseq:", query("c2.example.net")))
         self.sock.q.append(nflog("arxdnse:", response("c2.example.net", ips=(C2,))))
         w.step()
         w.persist(force=True)
@@ -275,6 +306,21 @@ class Listening(unittest.TestCase):
         self.clock.t += dnsearly.CODE_EVERY_S
         with mock.patch.object(dnsearly, "guard_watching", lambda now=None: True):
             self.assertTrue(w.new_code())
+
+    def test_new_code_waits_for_the_guard_but_not_for_ever(self):
+        w = self._watch()
+        w.code = "antes"
+        with mock.patch.object(dnsearly, "guard_watching", lambda now=None: False):
+            self.clock.t += dnsearly.CODE_EVERY_S
+            self.assertFalse(w.new_code())
+            self.assertEqual(self._saved_after(w)["new_code_since"], self.clock.t)
+            self.clock.t += dnsearly.NEW_CODE_MAX_S
+            self.assertTrue(w.new_code())
+        self.assertEqual(w.restart, "code-late")
+
+    def _saved_after(self, w):
+        w.persist(force=True)
+        return self._saved()
 
     def test_the_guard_watches_dns_if_its_span_is_recent(self):
         path = config.state_dir() / "dns_seen.json"
@@ -347,6 +393,17 @@ class StoreFile(unittest.TestCase):
         self.assertEqual(set(got["resolved"]), {C2})
         self.assertEqual(got["before"], frozenset({1, 3}))
         self.assertIsNone(dnsearly.parse({**raw, "v": 2}, boot="b1"))
+
+    def test_nothing_from_the_future_is_believed(self):
+        raw = {"v": 1, "boot": "b1", "at": 100.0, "listening": True, "coverage": [[10.0, 90.0], [95.0, 5000.0]],
+               "resolved": {C2: ["example.net", 99.0], "1.2.3.4": ["x", 4000.0]}, "before_at": 50.0, "before": []}
+        got = dnsearly.parse(raw, boot="b1", now=200.0)
+        self.assertEqual((got["spans"], set(got["resolved"]), got["listening"]), ([(10.0, 90.0)], {C2}, True))
+        late = dnsearly.parse({**raw, "at": 9999.0}, boot="b1", now=200.0)   # escrito «en el futuro»
+        self.assertEqual((late["spans"], late["listening"], late["before_at"]), ([], False, None))
+        with mock.patch.object(dnsearly, "store", lambda force=False: {"resolved": {C2: ("example.net", 500.0)}}):
+            self.assertIsNone(dnsearly.resolved_at(C2, now=200.0))
+            self.assertEqual(dnsearly.resolved_at(C2, now=600.0), 500.0)
 
     def test_store_reads_from_the_state_and_follows_changes(self):
         with mock.patch.object(dnsearly, "boot_id", lambda: "b1"):
@@ -484,10 +541,11 @@ class Protection(unittest.TestCase):
             open(os.path.join(root, unit, "cgroup.kill"), "w").close()
             with open(os.path.join(root, unit, "cgroup.stat"), "w") as f:
                 f.write("nr_descendants 0\n")
-        self.assertEqual(selfprotect.arx_procs(root), {100: 1, 200: 2, 300: 1})
+        # su propio papel: protegido como el guardián, sin poder sobre los demás procesos de Arx
+        self.assertEqual(selfprotect.arx_procs(root), {100: 1, 200: 2, 300: 3})
         roles = selfprotect._arx_cgfiles(root)
         ino = os.stat(os.path.join(root, "arx-dnsearly.service", "cgroup.kill")).st_ino
-        self.assertEqual(roles[ino], 1)
+        self.assertEqual(roles[ino], 3)
         self.assertIn(("arx-dnsearly.service", os.stat(os.path.join(root, "arx-dnsearly.service")).st_ino),
                       selfprotect._cgfiles_key(root))
 
@@ -584,8 +642,13 @@ class Unit(unittest.TestCase):
     def test_uninstall_stops_it_with_the_guard_while_the_gate_still_answers(self):
         d = _isolate(self)
         calls = []
+        dirs = (os.path.join(d, "arx.service.d"), os.path.join(d, "arx-dnsearly.service.d"))
+        for x in dirs:
+            os.makedirs(x)
+        config.write_json(config.state_dir() / dnsearly.STORE, {"v": 1})
         with mock.patch.object(service, "_systemd_available", lambda: True), \
                 mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(service, "DROPIN_DIRS", dirs), \
                 mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), \
                 mock.patch.object(selfprotect, "remove_dropin", lambda: True), \
                 mock.patch.object(service, "systemctl", lambda *a, **k: calls.append(a)), \
@@ -604,6 +667,9 @@ class Unit(unittest.TestCase):
         self.assertIn("arx-dnsearly", stops[0])
         self.assertIn("arx", stops[0])
         self.assertEqual(stops[1][2:], ("arx-gate",))
+        # nada queda: ni sus directorios de drop-ins vacíos ni lo que vio el vigía (una instalación posterior no lo adopta)
+        self.assertFalse(any(os.path.exists(x) for x in dirs))
+        self.assertFalse((config.state_dir() / dnsearly.STORE).exists())
 
     def test_the_drop_in_directory_is_watched_like_the_guards(self):
         self.assertIn("/etc/systemd/system/arx-dnsearly.service.d", service.DROPIN_DIRS)
@@ -698,7 +764,7 @@ class NoProcesses(unittest.TestCase):
             pol.on_term(15, None)
             print("answers:", w.answers)
         """)
-        pkt = nflog("arxdnse:", response("c2.example.net", ips=(C2,))).hex()
+        pkt = (nflog("arxdnseq:", query("c2.example.net")) + nflog("arxdnse:", response("c2.example.net", ips=(C2,)))).hex()
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         r = subprocess.run([sys.executable, "-c", code, SRC, pkt, d], capture_output=True, text=True, timeout=120)
