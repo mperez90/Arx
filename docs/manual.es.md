@@ -1486,8 +1486,8 @@ cuenta, y que todo lo demás deje rastro y aviso.
   con `arx account accept` y su propia clave y código. Sin las dos partes no cambia nada. El superadmin anterior queda
   como admin.
 - **Emergencia.** Si el superadmin ya no está y nadie tiene sus palabras, dos admins ejecutan `arx account claim`.
-  A las 72 horas, con avisos por todos los canales, el puesto pasa al primero, salvo que el superadmin lo vete con
-  `arx account veto`.
+  A las 72 horas (72 horas que pasaron de verdad con el servidor encendido: un salto del reloj no las acorta), con
+  avisos por todos los canales, el puesto pasa al primero, salvo que el superadmin lo vete con `arx account veto`.
 - Si solo existe una cuenta, `arx account` y el resumen diario lo recuerdan: si esa persona pierde su teléfono y sus
   palabras, nadie podrá gobernar Arx aquí. Invita a un admin.
 
@@ -2795,14 +2795,23 @@ ficheros de estado de Arx que esperan en memoria; cualquier otra cosa que aparez
 disco no desactiva la contención: una cuenta se bloquea igual, con su registro primero en `/run/arx` y en el disco en
 cuanto hay sitio. Como ese bloqueo sobrevive a un reinicio y la copia de `/run` no, al arrancar Arx avisa de las
 cuentas cerradas como las cierra él pero sin registro, con el comando para abrirlas. Cada acción (un elemento del
-cortafuegos, una suspensión, un confinamiento, una regla de ufw, un límite de CPU) se anota **antes** de hacerla y se
-marca como hecha después; si Arx se detiene entre medias, al arrancar mira el kernel: lo que está queda registrado como
-un bloqueo normal (`intent_adopted`), lo que no está se olvida (`intent_dropped`) y lo que no se puede comprobar se
-conserva para que puedas deshacerlo (`intent_unconfirmed`, `arx blocks` / `arx undo`). Sin ningún sitio donde escribir
-(el disco lleno y `/run` también) Arx solo hace lo que el kernel deshace solo: un elemento del cortafuegos de 60 minutos
-como mucho; no suspende, no confina ni añade reglas de ufw sin registro, y lo dice. Si el reloj del sistema salta (NTP
-que lo corrige de golpe, una máquina virtual restaurada de una instantánea), Arx mueve sus plazos lo mismo y lo dice
-(`clock_jump`): ningún bloqueo acaba antes ni dura más de lo decidido.
+cortafuegos, una suspensión, también las instantáneas de los vigías de exec, del gate y de ransomware, un confinamiento,
+una regla de ufw, un límite de CPU, la actualización de un paquete) se anota **antes** de hacerla, en un fichero pequeño
+propio en `/run/arx/intents` (y también en disco si la acción sobrevive a un reinicio), y se retira cuando la acción
+queda registrada. Si Arx se detiene entre medias, comprueba lo que de verdad hay (el cortafuegos, la cuenta, el proceso
+parado, el confinamiento, el contenedor congelado, el límite de CPU, la regla de ufw, la versión del paquete): lo que
+está queda registrado como un bloqueo normal (`intent_adopted`), lo que no está se olvida (`intent_dropped`) y solo lo
+que no se puede comprobar se conserva para que puedas deshacerlo (`intent_unconfirmed`, `arx blocks` / `arx undo`). La
+nota de algo aún no hecho nunca cuenta como bloqueo. Sin ningún sitio donde escribir (el disco lleno y `/run` también)
+Arx solo hace lo que el kernel deshace solo: un elemento del cortafuegos de 60 minutos como mucho; no suspende, no
+confina ni añade reglas de ufw sin registro, y lo dice (para estas notas se guarda una pequeña reserva en `/run/arx` y
+en el disco de estado). Al arrancar, lo que Arx dejó en el sistema sin registro alguno (sus drop-ins de confinamiento,
+un `NFTSet=` de uno de sus sets, reglas de ufw con el comentario `arx`, que ahora llevan las suyas) se quita y se avisa.
+Los plazos (cuándo acaba un bloqueo, el freno, los reincidentes, lo visto, las 72 horas de una sucesión de emergencia,
+lo que dura una excepción aprendida) se miden en **tiempo observado**, el reloj monotónico del kernel acumulado entre
+reinicios, así que ningún salto del reloj (NTP que lo corrige de golpe, la primera sincronización tras arrancar con el
+reloj meses atrás, una máquina virtual restaurada de una instantánea) acaba antes un bloqueo, lo alarga o completa una
+sucesión; cuando la hora del sistema se aparta de él, Arx lo dice (`clock_jump`).
 
 Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como `<fichero>.corrupt-<fecha>`,
 vuelve a la copia anterior (`.bak`, que se guarda de la línea base, los bloqueos activos, los hallazgos y la
