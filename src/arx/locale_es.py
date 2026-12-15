@@ -8045,4 +8045,6 @@ ES = {
         "no cabía en el vault ({why}): movido sin copiar a {where} (mismo sistema de ficheros, sin ocupar más disco), sin permisos y de root; arx restore {q} lo devuelve",
     "{dest}: what Arx moved is no longer there: nothing to give back":
         "{dest}: lo que Arx movió ya no está: no hay nada que devolver",
+    "Arx's {name} thread has been waiting for {s} s on the local filesystem at {mount} ({where}{at}): a slow or saturated disk; Arx keeps reading it and the thread goes on when the disk answers":
+        "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros local de {mount} ({where}{at}): un disco lento o saturado; Arx lo sigue leyendo y el hilo continúa cuando el disco conteste",
 }

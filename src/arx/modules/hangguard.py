@@ -40,6 +40,9 @@ RESTART_S = 15 * 60.0  # colgado y sin remedio tanto tiempo: reinicio ordenado
 LEAK_MAX = 8           # hilos atrapados a la vez: reinicio ordenado
 RESTART_EXIT = 75      # EX_TEMPFAIL: systemd (Restart=always) lo vuelve a arrancar
 LEDGER = "/run/arx/hung.json"
+# lo que se puede dejar de leer si cuelga a Arx (lo sirve otro proceso u otra máquina); un disco local, nunca
+REMOTE_FS = ("fuse", "nfs", "cifs", "smb", "9p", "ceph", "glusterfs", "afs", "lustre", "gfs2", "ocfs2", "beegfs")
+KILLABLE_WAITS = frozenset({"nfs", "cifs", "smb", "9p", "p9_client", "ceph", "afs"})
 # lo que en la espera del núcleo dice «sistema de ficheros que no contesta»
 _FS_WAITS = ("request_wait_answer", "fuse_", "nfs", "rpc_wait", "rpc_", "__rpc", "io_schedule", "folio_wait",
              "wait_on_page", "wait_on_buffer", "cifs", "smb", "9p", "p9_client", "ceph", "afs_")
@@ -226,12 +229,13 @@ def scan(now: float | None = None) -> list[dict]:
                 _seen[tid]["acted"] = True
         if ev:
             out.append(ev)
-        if blocked >= RESTART_S and kind != "fuse":
-            # una espera FUSE cuya petición ya leyó el demonio no la corta ni SIGKILL (el lab lo demuestra): salir
-            # dejaría el proceso a medio morir y systemd sin poder rearrancarlo. Para FUSE el remedio es abortar la
-            # conexión (arriba); si no se pudo (un FUSE de root), queda fuera para Arx y avisado
+        if blocked >= RESTART_S and kind in KILLABLE_WAITS:
+            # Solo las esperas de red (NFS, CIFS, 9p, Ceph) las corta una señal fatal: ahí reiniciar libera el hilo.
+            # Una espera FUSE cuya petición ya leyó el demonio no la corta ni SIGKILL (el lab lo demuestra), ni una
+            # E/S de un disco local: salir dejaría el proceso a medio morir y systemd sin poder rearrancarlo. Para FUSE
+            # el remedio es abortar la conexión (arriba); para un disco, solo avisar
             _restart(th.name, kind, where, path, mount, blocked)
-        if kind != "fuse":
+        if kind in KILLABLE_WAITS:
             killable += 1
     if killable >= LEAK_MAX:
         _restart("*", "leak", f"{killable} threads", None, None, 0.0)
@@ -247,14 +251,21 @@ def _remedy(name: str, kind: str, where: str, path: str | None, mount: dict | No
     from arx.modules import fusefence
     aborted = False
     point = mount["point"] if mount else None
-    if mount is not None:
+    # Solo un FUSE o un sistema de ficheros de red queda fuera para Arx: un disco local lento (o saturado a propósito)
+    # nunca, ni la raíz: dejar de leer «/» sería cegarse uno mismo, justo lo que querría quien satura la E/S
+    remote = mount is not None and str(mount.get("fstype", "")).startswith(REMOTE_FS) and point not in ("/", None)
+    if remote:
         fusefence.note_hung(point)
         _ledger(point, kind, path)
         if fusefence.is_fuse(mount) and fusefence.untrusted({**mount, "point": None}) \
                 and (fusefence.waiting(mount) or 0) > 0:
             aborted = fusefence.abort(mount)
     owner = fusefence.owner_of(mount) if mount else None
-    if aborted:
+    if mount is not None and not remote:
+        detail = tr("Arx's {name} thread has been waiting for {s} s on the local filesystem at {mount} ({where}{at}): a "
+                    "slow or saturated disk; Arx keeps reading it and the thread goes on when the disk answers",
+                    name=name, s=int(blocked), mount=point, where=where, at=f", {path}" if path else "")
+    elif aborted:
         detail = tr("the FUSE filesystem at {point} (served by uid {uid}) left Arx's {name} thread waiting for {s} s: "
                     "Arx aborted its connection, the thread came back, and Arx will not read it again (its owner can "
                     "mount it again: fusermount -u {point})", point=point, uid=owner, name=name, s=int(blocked))
@@ -268,7 +279,8 @@ def _remedy(name: str, kind: str, where: str, path: str | None, mount: dict | No
                     "{mount} again until it answers; if the thread does not come back, the guard restarts itself",
                     name=name, s=int(blocked), kind=kind, where=where,
                     at=f", {path}" if path else "", mount=point or tr("that filesystem"))
-    return {"sev": "high", "kind": "sensor_hung", "item": point or name, "detail": detail,
+    return {"sev": "med" if mount is not None and not remote else "high", "kind": "sensor_hung",
+            "item": point or name, "detail": detail,
             "why": tr("a thread stuck in the kernel cannot be killed from Python; whoever serves that filesystem can "
                       "leave a part of Arx blind"),
             "target": {"thread": name, "wait": kind, "where": where, "path": path, "mount": point, "uid": owner,

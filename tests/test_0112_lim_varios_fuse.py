@@ -208,6 +208,50 @@ class HangGuard(_Host):
         exit_.assert_not_called()   # una espera FUSE no la corta ni el reinicio: no se sale
         self.assertIsNotNone(fusefence.risky("/var/lib/lxcfs/proc/meminfo"))
 
+    def test_a_slow_local_disk_is_never_left_unread_nor_restarts_the_guard(self):
+        """Una E/S lenta del disco local (o saturada a propósito) no puede dejar a Arx sin leer «/»: solo se avisa."""
+        release, started = threading.Event(), threading.Event()
+
+        def victim(path="/var/log/syslog"):
+            started.set()
+            release.wait(30)
+        t = threading.Thread(target=victim, name="arx-journal", daemon=True)
+        t.start()
+        self.addCleanup(release.set)
+        started.wait(5)
+        self.fake_task(t.native_id, "io_schedule")
+        hangguard.scan()
+        time.sleep(0.3)
+        with mock.patch.object(hangguard, "RESTART_S", 0.0), mock.patch.object(os, "_exit") as exit_:
+            found = hangguard.scan()
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["sev"], "med")
+        self.assertIsNone(fusefence.risky("/var/log/syslog"), "la raíz se sigue leyendo")
+        self.assertFalse(found[0]["target"]["aborted"])
+        exit_.assert_not_called()
+
+    def test_a_dead_nfs_is_left_out_and_a_long_wait_restarts_the_guard(self):
+        self.mountinfo(ROOT_LINE, "110 22 0:70 / /srv/nfs rw,relatime - nfs4 10.0.0.5:/export rw,vers=4.2,hard")
+        release, started = threading.Event(), threading.Event()
+
+        def victim(path="/srv/nfs/data/x"):
+            started.set()
+            release.wait(30)
+        t = threading.Thread(target=victim, name="arx-integrity", daemon=True)
+        t.start()
+        self.addCleanup(release.set)
+        started.wait(5)
+        self.fake_task(t.native_id, "rpc_wait_bit_killable")
+        hangguard.scan()
+        time.sleep(0.3)
+        restarts = []
+        with mock.patch.object(hangguard, "RESTART_S", 0.0), \
+                mock.patch.object(hangguard, "_restart", lambda *a, **k: restarts.append(a[1])):
+            found = hangguard.scan()
+        self.assertEqual((len(found), found[0]["sev"]), (1, "high"))
+        self.assertIsNotNone(fusefence.risky("/srv/nfs/data/y"), "el NFS caído queda fuera")
+        self.assertEqual(restarts, ["nfs"], "una espera de red la corta una señal fatal: reinicio ordenado")
+
     def test_after_a_restart_what_hung_arx_stays_out(self):
         hangguard._ledger("/srv/nfs", "nfs", "/srv/nfs/x")
         fusefence._hung.clear()
