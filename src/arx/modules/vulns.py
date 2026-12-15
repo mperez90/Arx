@@ -713,10 +713,15 @@ def _listening(exposed: list[str]) -> bool:
     return want <= ports
 
 
-def upgrade(target: dict, run=None, wait_s: float = 30.0) -> tuple[str, dict | None]:
+def upgrade(target: dict, run=None, wait_s: float = 30.0, guard=None) -> tuple[str, dict | None]:
     """Del repositorio de tu distribución, solo si la versión que arregla ya está ahí. Antes, la versión de ahora;
     después, que lo que escuchaba siga escuchando; si no, vuelta atrás (rpm: `dnf history undo`; dpkg: la versión de
-    antes si sigue en la caché o en el repositorio). Nunca el kernel ni un reinicio."""
+    antes si sigue en la caché o en el repositorio). Nunca el kernel ni un reinicio.
+
+    `guard(plan)` (0.1.2 · estado, revisión b): un contexto de write-ahead (response._write_ahead) que anota la vuelta
+    atrás ANTES de tocar el gestor de paquetes; si Arx muere a mitad, reconcile_intents la encuentra y compara
+    versiones (upgrade_applied). Con la actualización hecha y comprobada, el contexto la registra."""
+    import contextlib
     import subprocess
 
     from arx.modules import maintenance, pkgdb
@@ -734,25 +739,57 @@ def upgrade(target: dict, run=None, wait_s: float = 30.0) -> tuple[str, dict | N
     kind = (ecosystem() or {}).get("kind")
     argv = ["dnf", "-y", "-q", "upgrade", *names] if kind == "rpm" else \
         ["apt-get", "-y", "-q", "-o", "Dpkg::Options::=--force-confold", "install", "--only-upgrade", *names]
-    try:
-        r = run(argv)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return tr("the update could not run ({e})", e=type(e).__name__), None
-    if getattr(r, "returncode", 1) != 0:
-        return tr("the package manager refused the update ({e}): nothing changed",
-                  e=(getattr(r, "stderr", "") or "").strip()[:120]), None
-    pkgdb.clear()
-    deadline = time.monotonic() + wait_s
-    while time.monotonic() < deadline and not _listening(target.get("exposed") or []):
-        time.sleep(2)
-    if _listening(target.get("exposed") or []):
-        after = {n: (pkgdb.lookup(n).version if pkgdb.lookup(n) else None) for n in names}
-        return tr("{src} updated ({a} → {b}); what it served still answers", src=src,
-                  a=before.get(binary) or "?", b=after.get(binary) or "?"), {"tool": "pkg_rollback", "kind": kind,
-                                                                               "versions": before}
-    back = rollback({"kind": kind, "versions": before}, run)
+    plan = {"tool": "pkg_rollback", "kind": kind, "versions": before}
+    with (guard(plan) if guard else contextlib.nullcontext()) as w:
+        if w is not None and not w.ok:
+            return w.refusal, None
+        try:
+            r = run(argv)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return tr("the update could not run ({e})", e=type(e).__name__), None
+        if getattr(r, "returncode", 1) != 0:
+            return tr("the package manager refused the update ({e}): nothing changed",
+                      e=(getattr(r, "stderr", "") or "").strip()[:120]), None
+        pkgdb.clear()
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline and not _listening(target.get("exposed") or []):
+            time.sleep(2)
+        if _listening(target.get("exposed") or []):
+            after = {n: (pkgdb.lookup(n).version if pkgdb.lookup(n) else None) for n in names}
+            if w is not None:
+                w.commit(plan)
+            return tr("{src} updated ({a} → {b}); what it served still answers", src=src,
+                      a=before.get(binary) or "?", b=after.get(binary) or "?"), plan
+        back = rollback({"kind": kind, "versions": before}, run)
     return tr("{src} updated but {svc} stopped answering: {back}", src=src,
               svc=", ".join(target.get("exposed") or []), back=back), None
+
+
+def upgrade_applied(revert: dict) -> bool | None:
+    """¿Llegó a hacerse la actualización que anunciaba esta vuelta atrás? True si algún paquete ya no está en la
+    versión de antes; False si todos siguen igual; None si no se sabe (sin base de paquetes, o con dpkg a medias:
+    `dpkg --audit` no vacío, que hay que mirar)."""
+    import subprocess
+
+    from arx.modules import pkgdb
+    vers = {n: v for n, v in (revert.get("versions") or {}).items() if isinstance(n, str) and v}
+    if not vers:
+        return None
+    if revert.get("kind") != "rpm":
+        try:
+            audit = subprocess.run(["dpkg", "--audit"], capture_output=True, text=True, timeout=60).stdout or ""
+        except (OSError, subprocess.TimeoutExpired):
+            audit = ""
+        if audit.strip():
+            return None
+    try:
+        pkgdb.clear()
+        now = {n: (pkgdb.lookup(n).version if pkgdb.lookup(n) else None) for n in vers}
+    except Exception:  # noqa: BLE001
+        return None
+    if any(v is None for v in now.values()):
+        return None
+    return any(now[n] != v for n, v in vers.items())
 
 
 def rollback(revert: dict, run=None) -> str:
