@@ -1006,7 +1006,9 @@ def _cgi_impostors(main: int, port: int) -> None:
     other = "/var/www/lr-other.conf"
     with open(other, "w") as f:
         f.write('server.document-root = "/var/www"\nserver.port = 8098\nserver.bind = "127.0.0.1"\n')
-    variants = [("lighttpd con otra configuración", [shutil.which("lighttpd"), "-D", "-f", other])]
+    # el de la prueba del revisor (caddy). Un lighttpd lanzado así sale al momento y lighttpd responde 500: el caso de
+    # «el mismo fichero con otra orden» lo cubren las pruebas unitarias (test_0112_limred_weblog)
+    variants = []
     if shutil.which("caddy"):
         variants.append(("caddy", [shutil.which("caddy"), "run", "--adapter", "caddyfile", "--config",
                                    "/var/www/lr-cf"]))
@@ -1016,13 +1018,12 @@ def _cgi_impostors(main: int, port: int) -> None:
         for what, argv in variants:
             with open("/var/www/lr-x.py", "w") as f:
                 f.write(f"import os\nos.environ['XDG_DATA_HOME'] = os.environ['XDG_CONFIG_HOME'] = '/tmp'\n"
-                        "os.dup2(os.open('/dev/null', os.O_RDWR), 0)\n"
-                        "os.dup2(os.open('/tmp/lr-impostor.err', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666), 1)\n"
-                        "os.dup2(1, 2)\n"
+                        "os.dup2(os.open('/dev/null', os.O_RDWR), 0)\n"   # la salida, abierta: lighttpd espera
+                        "os.dup2(os.open('/tmp/lr-impostor.err', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666), 2)\n"
                         f"os.execv({argv[0]!r}, {argv!r})\n")
             os.chmod("/var/www/lr-x.py", 0o755)
-            subprocess.Popen(["curl", "-s", "-m", "8", f"http://127.0.0.1:{port}/lr-x.py"], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+            req = subprocess.Popen(["curl", "-s", "-i", "-m", "8", f"http://127.0.0.1:{port}/lr-x.py"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             evil = None
             for _ in range(30):
                 kids = [int(x) for x in sh(f"pgrep -P {main}").stdout.split()]
@@ -1033,10 +1034,16 @@ def _cgi_impostors(main: int, port: int) -> None:
                 time.sleep(0.2)
             weblog._state["verdicts"].clear()
             v = weblog.writer(evil)[0] if evil else None
-            check(f"un CGI de lighttpd que hace exec de {what} no es de fiar", v == "foreign",
-                  f"pid {evil}: {v} {sh('tail -3 /tmp/lr-impostor.err').stdout}")
+            seen = sh(f"pgrep -a -P {main}").stdout
             if evil:
                 sh(f"kill {evil}")
+            try:
+                answer = (req.communicate(timeout=10)[0] or "")[:120]
+            except subprocess.TimeoutExpired:
+                req.kill()
+                answer = "(sin respuesta)"
+            check(f"un CGI de lighttpd que hace exec de {what} no es de fiar", v == "foreign",
+                  f"pid {evil}: {v} · hijos: {seen!r} · {answer!r} · {sh('tail -3 /tmp/lr-impostor.err').stdout}")
     finally:
         sh("rm -f /var/www/lr-x.py /var/www/lr-other.conf /var/www/lr-cf /tmp/lr-impostor.err")
         if enforcing:
