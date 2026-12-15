@@ -576,7 +576,7 @@ def _units_matching(pattern: str, sys_cgroup: str = "/sys/fs/cgroup", unit_dirs=
     return {n for n in names if fnmatch.fnmatchcase(n, pattern) and not n.endswith((".wants", ".requires", ".d"))}
 
 
-def _stop_units(argv: list[str], expand=_units_matching) -> tuple[str | None, list[str]]:
+def _stop_units(argv: list[str], expand=_units_matching, expanded: dict | None = None) -> tuple[str | None, list[str]]:
     """El verbo de parada y las unidades que para: un patrón (`'*.service'`) cuenta lo que alcanza (revisión 0.1.2,
     S21); `isolate rescue.target`/`emergency` y `systemctl rescue`/`emergency` paran casi todo: cuentan como una parada
     masiva."""
@@ -591,7 +591,10 @@ def _stop_units(argv: list[str], expand=_units_matching) -> tuple[str | None, li
         return None, []
     units: list[str] = []
     for u in words[1:]:
-        hit = sorted(expand(u))[:256] if _GLOB.search(u) else []
+        # 0.1.2 · lim-kernel (L1-11): lo que el patrón alcanzaba en el instante del exec (kexec, en un hilo aparte) y,
+        # si no llegó a calcularse, lo que alcanza ahora
+        now_ = (expanded or {}).get(u) if _GLOB.search(u) else None
+        hit = (sorted(now_)[:256] if now_ else sorted(expand(u))[:256]) if _GLOB.search(u) else []
         units += hit or [u]
     return verb, units
 
@@ -614,7 +617,7 @@ def _requester(r: dict) -> str:
 
 
 def _stops(r: dict, admins, now: float) -> list[dict]:
-    verb, units = _stop_units(r.get("argv") or [])
+    verb, units = _stop_units(r.get("argv") or [], expanded=r.get("expanded"))
     if not verb or not units:
         return []
     ctx = _context(r, admins)

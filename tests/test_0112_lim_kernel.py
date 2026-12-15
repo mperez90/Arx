@@ -496,6 +496,39 @@ class Wipers(unittest.TestCase):
         self.assertIn("t:0", keys)                                              # sin saberlo: por cuenta, como antes
 
 
+class ServiceStops(unittest.TestCase):
+    """L1-11: la expansión del patrón, en el instante del exec."""
+
+    def test_expanded_at_exec_wins_over_the_sweep(self):
+        from arx.modules import kcover
+        verb, units = kcover._stop_units(["systemctl", "stop", "app*"], expand=lambda p: set(),
+                                         expanded={"app*": ["app1.service", "app2.service", "app3.service"]})
+        self.assertEqual((verb, units), ("stop", ["app1.service", "app2.service", "app3.service"]))
+        verb, units = kcover._stop_units(["systemctl", "stop", "app*"], expand=lambda p: {"app9.service"})
+        self.assertEqual(units, ["app9.service"])
+
+    def test_the_exec_expands_in_a_worker_thread(self):
+        import threading
+        from arx.modules import kcover, kexec
+        rec = {"argv": ["systemctl", "stop", "db*", "web.service"]}
+        done = threading.Event()
+
+        def fake(pattern, *a, **k):
+            done.set()
+            return {"db1.service", "db2.service"}
+        with mock.patch.object(kcover, "_units_matching", side_effect=fake):
+            kexec._expand_now(rec)
+            self.assertTrue(done.wait(5))
+            for _ in range(100):
+                if "expanded" in rec:
+                    break
+                __import__("time").sleep(0.01)
+        self.assertEqual(rec.get("expanded"), {"db*": ["db1.service", "db2.service"]})
+        rec2 = {"argv": ["systemctl", "stop", "web.service"]}
+        kexec._expand_now(rec2)
+        self.assertNotIn("expanded", rec2)                                      # sin patrón, nada que calcular
+
+
 class FileCapabilities(unittest.TestCase):
     """L1-7: el primer arranque, sin barrido aún, ya no deja vacío el mapa de fcaps."""
 

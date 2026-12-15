@@ -34,6 +34,9 @@ _enforce: list = [None]   # si se puede actuar ahora (lo pone execwatch al arran
 # sesiones distintas), se sigue sumando por cuenta: repartir el borrado en unidades no escapa.
 RUNS_MAX = 256
 _runs: collections.deque = collections.deque(maxlen=RUNS_MAX)
+# L1-11: la expansión de `systemctl stop '<patrón>'` en el instante del exec (las unidades aún existen), en un hilo
+# aparte (nunca en el del conector), con tope de hilos a la vez
+_EXPANDING = threading.BoundedSemaphore(4)
 
 
 def set_enforce(fn) -> None:
@@ -119,6 +122,8 @@ def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dic
             rec["cwd"] = os.readlink(f"{proc}/{pid}/cwd")
         except OSError:
             pass
+    elif base == "systemctl":
+        _expand_now(rec)
     with _lock:
         q = _seen[base]
         if len(q) == q.maxlen:
@@ -164,6 +169,31 @@ def requester_of(unit: str, born: float | None, slack: float = 3.0) -> dict | No
     near = [r for r in runs if not r.get("unit") and born - slack <= r["at"] <= born + 0.5]
     who = {(r.get("loginuid"), r.get("cgroup"), r.get("uid")) for r in near}
     return near[-1] if len(who) == 1 else None
+
+
+def _expand_now(rec: dict) -> None:
+    """L1-11: si es una parada con patrón, lo que alcanza AHORA (antes de que systemctl lo pare)."""
+    argv = rec.get("argv") or []
+    words = [a for a in argv[1:] if not a.startswith("-")]
+    if len(words) < 2 or not any(c in "*?[" for w in words[1:] for c in w):
+        return
+    if not _EXPANDING.acquire(blocking=False):
+        return   # demasiadas a la vez: el barrido lo calculará con lo que quede
+
+    def work():
+        try:
+            from arx.modules import kcover
+            out = {}
+            for w in words[1:]:
+                if any(c in "*?[" for c in w):
+                    out[w] = sorted(kcover._units_matching(w))[:256]
+            with _lock:
+                rec["expanded"] = out
+        except Exception:  # noqa: BLE001 - sin expansión, el barrido hace la suya
+            pass
+        finally:
+            _EXPANDING.release()
+    threading.Thread(target=work, name="arx-kexec-expand", daemon=True).start()
 
 
 def drain() -> list[dict]:
