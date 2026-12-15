@@ -614,7 +614,7 @@ def connection_owners(all_netns: bool = False) -> list[dict]:
 
     Es la base de la detección de reverse shell (L6): un intérprete que posee un
     socket de red saliente es la anomalía. Sin dueño resoluble, pid/exe quedan None
-    (degradación honesta: sin root no se ve el fd de otros procesos). Los inodos de socket son únicos en todo el
+    (sin root, solo los procesos propios). Los inodos de socket son únicos en todo el
     sistema: con `all_netns`, las conexiones de un contenedor se unen a sus procesos igual.
     """
     owners = _socket_inode_owners()

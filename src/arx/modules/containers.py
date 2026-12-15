@@ -273,9 +273,8 @@ def verify(pid: int, box: dict | None, proc_root: str | None = None) -> dict | N
 
 
 # ── ejecutar desde un montaje escribible (volumen, bind mount, emptyDir, tmpfs) ─
-# El drift por capa escribible no ve lo que vive en un volumen: `curl -o /data/x; /data/x` tras un RCE no estaba en la
-# capa y se perdía. Lo que se ejecuta desde un montaje escribible que no es la raíz del contenedor tampoco venía en la
-# imagen. Los montajes de un contenedor no cambian mientras vive: se leen una vez por contenedor.
+# Lo que se ejecuta desde un montaje escribible que no es la raíz del contenedor (`curl -o /data/x; /data/x` tras un
+# RCE, en un volumen) tampoco venía en la imagen: se juzga aquí, aparte del drift por capa escribible. Los montajes de un contenedor no cambian mientras vive: se leen una vez por contenedor.
 _PSEUDO_FS = {"proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "securityfs", "debugfs", "tracefs", "bpf",
               "fusectl", "configfs", "pstore", "binfmt_misc", "autofs", "hugetlbfs", "nsfs", "devtmpfs"}
 _mounts_cache: dict[str, list[tuple[str, bool]]] = {}

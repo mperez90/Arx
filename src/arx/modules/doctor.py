@@ -903,8 +903,8 @@ def check_fuse(c: dict) -> dict:
     mounts = [m for m in fusefence.untrusted_mounts() if fusefence.is_fuse(m)]
     if not conf and not mounts:
         return _check("fuse", OK, tr("no user may mount a FUSE filesystem that root can read"))
-    detail = tr("{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now); Arx does "
-                "not read or trust what they serve", conf=conf or tr("a FUSE mount option"), n=len(mounts))
+    detail = tr("{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now)",
+                conf=conf or tr("a FUSE mount option"), n=len(mounts))
     return _check("fuse", WARN, detail, tr("unless a user needs it, remove the line user_allow_other from {conf}",
                                            conf=conf or "/etc/fuse.conf"))
 

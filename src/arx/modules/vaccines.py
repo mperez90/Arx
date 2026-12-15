@@ -12,7 +12,7 @@ canal así es exactamente lo que un atacante querría controlar:
     Resultado: válida, insuficiente u hostil, con la razón.
   · Despliegue escalonado, retirada firmada y retirada automática si el operador la desmiente.
 
-Fail-open: sin red, sin clave o sin canal, la defensa local sigue igual. Del host no sale nada: es
+Sin red, sin clave o sin canal, la defensa local sigue igual. Del host no sale nada: es
 una descarga y nada más. Lo que se comparte, solo a mano (`arx forensics --indicators`).
 """
 from __future__ import annotations
@@ -732,7 +732,7 @@ def _fetch(url: str, timeout: int = 15) -> bytes:
 
 
 def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: datetime | None = None) -> dict:
-    """Descarga, verifica y aplica lo que valide este host. Nunca lanza: fail-open."""
+    """Descarga, verifica y aplica lo que valide este host. Nunca lanza."""
     fetch = fetch or _fetch   # al llamar, no al definir: se puede sustituir (y probar sin red)
     cfg = cfg if cfg is not None else config.load_config()
     now = now or _now()
@@ -861,7 +861,7 @@ def _delegated(outer: dict, master: str, st: dict, now: datetime, kind: str, key
 
 # 0.1.2, tercera ronda (02-H6): estos topes solo acotan la memoria. El productor compacta la lista (lo que ya no puede
 # volver a valer sale de ella, tools/vaccines/feed.py) y nunca firma más de 64 llaves o 2000 ids; aquí se admite mucho
-# más, para que una lista algo más larga nunca deje sin aplicar una revocación nueva (rechazarla entera falla abierto)
+# más, para que una lista algo más larga nunca deje sin aplicar una revocación nueva (rechazarla entera las dejaría todas)
 REVOCATIONS_MAX_KEYS = 1024
 REVOCATIONS_MAX_IDS = 20000
 

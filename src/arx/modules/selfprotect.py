@@ -3495,8 +3495,8 @@ def _holds_arx_package(proc: str, pid: str) -> bool:
 
 def package_transaction(proc: str = "/proc") -> bool:
     """¿Se está instalando, actualizando o quitando el paquete de Arx ahora? (un gestor de paquetes con «arx» en sus
-    argumentos, o con un paquete de Arx abierto). Quien sea root puede instalar otro paquete llamado arx: eso es una
-    actualización, y se juzga como tal."""
+    argumentos, o con un paquete de Arx abierto). Un paquete llamado arx que se instala es una actualización, y se
+    juzga como tal."""
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -3707,8 +3707,7 @@ def findings(events: list[dict]) -> list[dict]:
                      "with it; only Arx's gate reads them") if e.get("sig") == 253 else \
                 tr("taking that guard away (or registering itself in it) is how someone with root would get to read "
                    "the accounts' code secrets; only Arx's gate and guardian touch it") if e.get("sig") in (251, 252) \
-                else tr("killing or tracing the guard is how an intruder blinds it; nobody legitimate does it without "
-                        "the word")
+                else tr("nobody legitimate kills or traces the guard without the word")
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),

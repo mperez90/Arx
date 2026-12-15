@@ -1349,9 +1349,8 @@ ES = {
         "  No se bloquea ningún origen: acceso sin IP utilizable",
     "  No live session from {origin} was found to close":
         "  No se encontró ninguna sesión viva desde {origin} que cerrar",
-    "  This does not cover what is already installed as root or reached through other doors: review it (arx "
-    "forensics).":
-        "  Esto no cubre lo que ya esté instalado como root o alcanzado por otras puertas: revísalo (arx forensics).",
+    "  Then review the server (arx forensics).":
+        "  Después revisa el servidor (arx forensics).",
     "  If it was you:  arx unblock {origin}":
         "  Si eras tú:  arx unblock {origin}",
     "\n  To block its origin and close that session:  arx authorize {v}":
@@ -1374,8 +1373,9 @@ ES = {
         "    · y {v} más (arx forensics)",
     "  ⚠ STILL ALIVE: {v}. Check them by hand.":
         "  ⚠ SIGUEN VIVOS: {v}. Revísalos a mano.",
-    "  This does not cover what does not go through the account: API tokens, keys stolen from other services, or persistence already installed as root.":
-        "  No cubre lo que no pasa por la cuenta: tokens de API, claves robadas de otros servicios o persistencia ya instalada como root.",
+    "  Also rotate the API tokens and keys this account could reach, and review the server (arx forensics).":
+        "  Rota también los tokens de API y las claves a los que llegaba esta cuenta, y revisa el servidor (arx "
+        "forensics).",
     "  Your call:  arx unlock {user}   ·   if it was legitimate, then:  arx accept":
         "  Decide tú:  arx unlock {user}   ·   si era legítima, después:  arx accept",
     "observe mode: with --enforce its access would have been closed":
@@ -2798,8 +2798,9 @@ ES = {
     'user {user} ({unit})': 'usuario {user} ({unit})',
     'Arx is losing events ({what}): a flood can hide a program among them · using the CPU: {who}':
         'Arx está perdiendo eventos ({what}): una inundación puede esconder un programa entre ellos · usando la CPU: {who}',
-    'in normal use no sensor loses a single event; a flood that makes them overflow is how Arx would be blinded':
-        'en uso normal ningún sensor pierde un solo evento; una inundación que los desborde es como se dejaría ciego a Arx',
+    "in normal use no sensor loses a single event; slowing the flood's source lets them see everything again":
+        "en uso normal ningún sensor pierde un solo evento; frenar el origen de la inundación les deja verlo todo "
+        "otra vez",
     'Arx is still losing events ({what}) · now using the CPU: {who}':
         'Arx sigue perdiendo eventos ({what}) · ahora usando la CPU: {who}',
     'host saturated ({what} of the time stalled, last minute)':
@@ -2813,8 +2814,8 @@ ES = {
         'decide quién es',
     "limit the CPU of the flood's source (reversible, expires by itself); never a system service":
         'limitar la CPU del origen de la inundación (reversible, caduca sola); nunca un servicio del sistema',
-    'a flood that makes Arx lose events blinds it: slowing its source lets it see again':
-        'una inundación que hace perder eventos a Arx lo deja ciego: frenar su origen le devuelve la vista',
+    "slowing the flood's source lets every sensor see everything again":
+        "frenar el origen de la inundación deja a cada sensor verlo todo otra vez",
     'saturation alone can be legitimate: who causes it decides':
         'la saturación sola puede ser legítima: decide quién la causa',
     'no source of the flood could be identified: observed only':
@@ -3209,8 +3210,8 @@ ES = {
         'Clave de API (no se muestra): ',
     '✗ {prov}: no key':
         '✗ {prov}: sin clave',
-    'a port that answers from outside and is yours (forwarded somewhere the server cannot see): stop alerting on it':
-        'un puerto que contesta desde fuera y es tuyo (reenviado a un sitio que el servidor no ve): deja de avisar',
+    "a port that answers from outside and is yours (forwarded to another machine): stop alerting on it":
+        "un puerto que contesta desde fuera y es tuyo (reenviado a otra máquina): deja de avisar",
     'No single server with that name or id (arx witness agents), or the port is not valid.':
         'No hay un único servidor con ese nombre o id (arx witness agents), o el puerto no es válido.',
     '✓ {host}: port {p} no longer alerts from outside':
@@ -3221,10 +3222,12 @@ ES = {
         'desde fuera: sin escanear (llega a este testigo a través de NAT)',
     'from outside: {o} open, {u} undeclared · {ago} min ago':
         'desde fuera: {o} abiertos, {u} sin declarar · hace {ago} min',
-    'port {p}/tcp answers from outside, but the server does not list it among its own: a backdoor a rootkit hides from inside, or a port forwarded somewhere Arx cannot see. Check it from another machine: nc -vz {addr} {p}  ·  if it is yours:  arx witness port-ok {host} {p}':
-        'el puerto {p}/tcp contesta desde fuera, pero el servidor no lo cuenta entre los suyos: una puerta trasera que '
-        'un rootkit esconde por dentro, o un puerto reenviado a un sitio que Arx no ve. Compruébalo desde otra '
-        'máquina: nc -vz {addr} {p}  ·  si es tuyo:  arx witness port-ok {host} {p}',
+    "port {p}/tcp answers from outside, but the server does not list it among its own: a backdoor a rootkit hides "
+    "from inside, or a port forwarded to another machine. Check it from another machine: nc -vz {addr} {p}  ·  if "
+    "it is yours:  arx witness port-ok {host} {p}":
+        "el puerto {p}/tcp contesta desde fuera, pero el servidor no lo cuenta entre los suyos: una puerta trasera "
+        "que un rootkit esconde por dentro, o un puerto reenviado a otra máquina. Compruébalo desde otra máquina: "
+        "nc -vz {addr} {p}  ·  si es tuyo:  arx witness port-ok {host} {p}",
     "the system call table has {n} entries that point outside the kernel's code (numbers {nums}): something replaced them":
         'la tabla de llamadas al sistema tiene {n} entradas que apuntan fuera del código del kernel (números {nums}): '
         'algo las sustituyó',
@@ -3452,8 +3455,8 @@ ES = {
         'Arx ya contuvo esa cuenta',
     'a unit that no longer exists':
         'una unidad que ya no existe',
-    '{who} loaded {what} from {unit} (a short-lived unit: how someone in a session would get around the module guard)':
-        '{who} cargó {what} desde {unit} (una unidad efímera: como alguien en una sesión esquivaría el guardián de módulos)',
+    "{who} loaded {what} from {unit} (a short-lived unit)":
+        "{who} cargó {what} desde {unit} (una unidad efímera)",
     'Docker, udev and the kernel load modules from units that stay; a transient one (systemd-run) is unusual':
         'Docker, udev y el kernel cargan módulos desde unidades que se quedan; una efímera (systemd-run) es rara',
     'the AI operator: autonomy, shadow mode, history, spend':
@@ -3966,8 +3969,8 @@ ES = {
         'arx-gate',
     'arx-gate is not running: sensitive-file reads are only noticed (not held) and exec prevention is off':
         'arx-gate no está en marcha: las lecturas de ficheros sensibles solo se notan (no se retienen) y el bloqueo previo está apagado',
-    "stopping Arx's permission process is a way to blind it before acting":
-        'parar el proceso de permisos de Arx es una manera de cegarlo antes de actuar',
+    "nobody legitimate stops Arx's permission process without an account":
+        "nadie legítimo para el proceso de permisos de Arx sin una cuenta",
     'done: {unit} can no longer run files from /tmp, /var/tmp or /dev/shm. It takes effect the next time it restarts (systemctl restart {unit} when it suits you). Undo with:  arx proposals revert {pid}':
         'hecho: {unit} ya no puede ejecutar ficheros de /tmp, /var/tmp ni /dev/shm. Tiene efecto la próxima vez que se reinicie (systemctl restart {unit} cuando te venga bien). Deshazlo con:  arx proposals revert {pid}',
     'undone: NoExecPaths for {unit} (from its next restart)':
@@ -5042,8 +5045,10 @@ ES = {
         '{path} tiene otros enlaces duros (el mismo fichero con otro nombre): no se toca',
     'auditd stopped writing its log: {msg}':
         'auditd dejó de escribir su registro: {msg}',
-    'with the disk of its log full, auditd suspends logging: authorship, canaries and denied reads go blind; filling the disk is a way to blind Arx':
-        'con el disco de su registro lleno, auditd suspende el registro: la autoría, los señuelos y las lecturas denegadas quedan ciegos; llenar el disco es una forma de cegar a Arx',
+    "with the disk of its log full, auditd suspends logging: free space there so that authorship, canaries and "
+    "denied reads are recorded again":
+        "con el disco de su registro lleno, auditd suspende el registro: libera espacio ahí para que la autoría, "
+        "los señuelos y las lecturas denegadas se vuelvan a registrar",
     'only {mb} MB left for the audit log ({path}): auditd is about to stop writing':
         'solo quedan {mb} MB para el registro de auditoría ({path}): auditd está a punto de dejar de escribir',
     'auditd suspends logging when its disk fills up: free space, or move its log':
@@ -5262,8 +5267,8 @@ ES = {
         'El gate no abrió la ventana (¿está arx-gate en marcha?).',
     '▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it':
         '▸ gate: autoprotección en el núcleo (bpf-lsm): nadie fuera de Arx puede matarlo ni trazarlo',
-    'killing or tracing the guard is how an intruder blinds it; nobody legitimate does it without the word':
-        'matar o trazar al guardián es como un intruso lo deja ciego; nadie legítimo lo hace sin la palabra',
+    "nobody legitimate kills or traces the guard without the word":
+        "nadie legítimo mata ni traza al guardián sin la palabra",
     '⚠ gate: self-protection could not load ({e})':
         '⚠ gate: la autoprotección no pudo cargarse ({e})',
     'someone tried to stop Arx without the authorization word (SIGTERM from systemd: systemctl stop or kill): Arx keeps guarding':
@@ -8190,8 +8195,6 @@ ES = {
         'Landlock para {unit}',
     'confine {unit} with Landlock to what it does: run only {n} known programs, write only in its own directories, {net}':
         'confinar {unit} con Landlock a lo que hace: ejecutar solo {n} programas conocidos, escribir solo en sus directorios, {net}',
-    'it listens on the network (port {ports}): a web shell or an exploit inside it could no longer start a shell, drop and run a binary, write outside its data or open a reverse shell. Reads are not limited. It takes effect the next time it restarts':
-        'escucha en la red (puerto {ports}): un webshell o un exploit dentro de él ya no podría abrir una shell, soltar y ejecutar un binario, escribir fuera de sus datos ni abrir una reverse shell. Las lecturas no se limitan. Tiene efecto en su próximo reinicio',
     '{unit} failed to start confined by Landlock: Arx removed the confinement and started it again ({state})':
         '{unit} no arrancó confinado por Landlock: Arx quitó el confinamiento y lo volvió a arrancar ({state})',
     "something it needs was not in what Arx learned (a program, a directory, a port): look at journalctl -u {unit} for 'Permission denied' and propose it again later":
@@ -8300,8 +8303,6 @@ ES = {
         'soltar y ejecutar un binario, escribir fuera de sus datos ni abrir una reverse shell',
     'drop and run a binary or write outside its data':
         'soltar y ejecutar un binario ni escribir fuera de sus datos',
-    'Reads are not limited. It takes effect the next time it restarts; if it then fails to start because of Landlock, Arx puts it back once and tells you':
-        'Las lecturas no se limitan. Tiene efecto en su próximo reinicio; si entonces no arranca por culpa de Landlock, Arx lo deja como estaba una vez y te avisa',
     'no program can run code from an anonymous memory file (vm.memfd_noexec = 2)':
         'ningún programa puede ejecutar código desde un fichero anónimo en memoria (vm.memfd_noexec = 2)',
     'running code from anonymous memory files is not something a server needs, and this closes it for the whole host. No container runtime is installed here (they need it). If something of yours stops starting, undo it':
@@ -8371,8 +8372,6 @@ ES = {
         'hecho: {unit} correrá confinado por Landlock desde su próximo reinicio (systemctl restart {unit} cuando te venga bien, y compruébalo con systemctl status {unit}). Si no arranca, Arx te avisa (y lo quita por su cuenta solo con la auditoría de Landlock del núcleo, Linux 6.15+). Deshacer:  arx proposals revert {pid}',
     'undone: {pid} (from its next restart)':
         'deshecho: {pid} (desde su próximo reinicio)',
-    "Reads are not limited. It takes effect the next time it restarts. If it then fails to start, Arx removes it by itself only with the kernel's Landlock audit for that process (Linux 6.15+); otherwise it tells you and you decide":
-        'Las lecturas no se limitan. Tiene efecto en su próximo reinicio. Si entonces no arranca, Arx lo quita por su cuenta solo con la auditoría de Landlock del núcleo para ese proceso (Linux 6.15+); si no, te avisa y decides tú',
     'done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first start fails, Arx removes it and tells you. Undo with:  arx proposals revert {pid}':
         'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla, Arx lo quita y te avisa. Deshacer:  arx proposals revert {pid}',
     '{unit} may not create anonymous memory files (SystemCallFilter=~memfd_create)':
@@ -8381,10 +8380,17 @@ ES = {
         '{unit} no arrancó con el filtro de memfd: Arx quitó el filtro y lo volvió a arrancar (su confinamiento Landlock se queda)',
     'the service needs memfd_create; the filter is not proposed again for it':
         'el servicio necesita memfd_create; el filtro no se le vuelve a proponer',
-    "Arx removes the confinement by itself only with the kernel's Landlock audit for that very process (Linux 6.15+), never with what the service prints: an intruder can print 'Permission denied' and exit. If it is Landlock:  arx proposals revert landlock:{unit}":
-        'Arx quita el confinamiento por su cuenta solo con la auditoría de Landlock del núcleo para ese mismo proceso (Linux 6.15+), nunca por lo que imprime el servicio: un intruso puede imprimir «Permission denied» y salir. Si es Landlock:  arx proposals revert landlock:{unit}',
-    "this kernel cannot prove that Landlock caused it (its Landlock audit needs Linux 6.15+), and what the service prints proves nothing (an intruder can print 'Permission denied' and exit), so Arx never removes it by itself here. Look at journalctl -u {unit}; if it is Landlock:  arx proposals revert landlock:{unit}":
-        'este núcleo no puede probar que lo causó Landlock (su auditoría de Landlock necesita Linux 6.15+), y lo que imprime el servicio no prueba nada (un intruso puede imprimir «Permission denied» y salir), así que aquí Arx nunca lo quita por su cuenta. Mira journalctl -u {unit}; si es Landlock:  arx proposals revert landlock:{unit}',
+    "Arx removes the confinement by itself only with the kernel's Landlock audit for that very process (Linux "
+    "6.15+), never because of what the service prints. If it is Landlock:  arx proposals revert landlock:{unit}":
+        "Arx quita el confinamiento por su cuenta solo con la auditoría de Landlock del núcleo para ese mismo "
+        "proceso (Linux 6.15+), nunca por lo que imprime el servicio. Si es Landlock:  arx proposals revert "
+        "landlock:{unit}",
+    "this kernel cannot prove that Landlock caused it (its Landlock audit needs Linux 6.15+), and what the service "
+    "prints is not proof, so Arx never removes it by itself here. Look at journalctl -u {unit}; if it is Landlock: "
+    " arx proposals revert landlock:{unit}":
+        "este núcleo no puede probar que lo causó Landlock (su auditoría de Landlock necesita Linux 6.15+), y lo "
+        "que imprime el servicio no es una prueba, así que aquí Arx nunca lo quita por su cuenta. Mira journalctl "
+        "-u {unit}; si es Landlock:  arx proposals revert landlock:{unit}",
     'that address brings a large share of the traffic: if it is a proxy of yours, add it to web.trusted_proxies':
         'esa dirección trae una parte grande del tráfico: si es un proxy tuyo, añádelo a web.trusted_proxies',
     'the caller is not blocked ({why}): only a 2xx answer from an address that really connected to the web (conntrack), never a CDN or a configured proxy, is trusted for that':
@@ -8449,8 +8455,8 @@ ES = {
         'Arx: el barrido vuelve a funcionar tras {n} barrido(s) fallido(s).',
     '{name} failed {n} times in a row ({error}): what it watches is not seen until it works again':
         '{name} falló {n} veces seguidas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
-    'a broken detector leaves a blind spot while the guard keeps reporting that it sweeps':
-        'un detector roto deja un punto ciego mientras el guardián sigue diciendo que barre',
+    "a detector that keeps failing is reported, never left silent":
+        "un detector que sigue fallando se avisa, nunca se queda en silencio",
     "the guard's sweep failed {n} times in a row ({error}): Arx is not seeing this server":
         'el barrido del guardián falló {n} veces seguidas ({error}): Arx no está viendo este servidor',
     "the guard's sweep works again after {n} failed sweep(s)":
@@ -8461,8 +8467,8 @@ ES = {
         'su hilo se paró',
     'little room left where Arx keeps its state ({path}): {free} MB free':
         'queda poco sitio donde Arx guarda su estado ({path}): {free} MB libres',
-    'with the disk full Arx can no longer note what it does or sees; filling the disk is a way to blind it':
-        'con el disco lleno Arx ya no puede anotar lo que hace ni lo que ve; llenar el disco es una forma de cegarlo',
+    "with the disk full Arx can no longer note what it does or sees: free space there":
+        "con el disco lleno Arx ya no puede anotar lo que hace ni lo que ve: libera espacio ahí",
     'Arx could not write its state ({code} on {file}): it keeps watching and acting, keeps the newest incidents in memory and writes them when there is room again':
         'Arx no pudo escribir su estado ({code} en {file}): sigue vigilando y actuando, guarda en memoria los incidentes más recientes y los escribe cuando vuelva a haber sitio',
     'Arx can write its state again':
@@ -8477,8 +8483,8 @@ ES = {
         'el sensor {name} se paró ({error}) y no se pudo volver a arrancar',
     'the {name} sensor failed twice within an hour ({error}): until it holds, what it sees live is only seen at each sweep, or not at all':
         'el sensor {name} falló dos veces en una hora ({error}): hasta que aguante, lo que ve al instante solo se ve en cada barrido, o nada',
-    'a sensor that dies or hangs in silence is a blind spot an attacker can cause':
-        'un sensor que muere o se cuelga en silencio es un punto ciego que un atacante puede provocar',
+    "a sensor that dies or hangs is reported, never left silent":
+        "un sensor que muere o se cuelga se avisa, nunca se queda en silencio",
     '{name} was damaged (a power cut or a full disk?): Arx went back to its previous copy; the damaged file is kept as {aside}':
         '{name} estaba dañado (¿un corte de luz o el disco lleno?): Arx volvió a su copia anterior; el dañado se guarda como {aside}',
     '{name} was damaged and there was no copy to go back to: Arx starts that part empty; the damaged file is kept as {aside}':
@@ -8765,8 +8771,8 @@ ES = {
         "▸ gate: {n} proceso(s) que ya corrían en contenedores o chroots se marcaron desde /proc",
     "the kernel stopped {who} when it tried to remove Arx's pinned process lineage or take one of its maps ({n} time(s))":
         "el núcleo paró a {who} cuando intentó quitar el linaje de procesos que Arx deja clavado o tomar uno de sus mapas ({n} vez/veces)",
-    "without it, a restart of Arx would start blind: whoever does this prepares to escalate without being seen":
-        "sin él, un reinicio de Arx empezaría a ciegas: quien hace esto se prepara para escalar sin que se vea",
+    "Arx keeps its pinned lineage across its own restarts; nothing legitimate removes it":
+        "Arx conserva su linaje fijado entre sus propios reinicios; nada legítimo lo quita",
     "without fentry on commit_creds: a setuid that the hook lets through and then fails is taken as applied ({e})":
         "sin fentry en commit_creds: un setuid que el gancho deja pasar y luego falla se toma por aplicado ({e})",
     "{exe} (pid {pid}) was already running as root when the kernel shield armed, and nothing explains it: its parent {parent} (uid {uid}) is not root, it is not a set-uid program and no elevation was logged":
@@ -8796,8 +8802,9 @@ ES = {
         "la regla {id} de la vacuna {vid} también es lenta con los ficheros normales de este servidor: deja de aplicarse aquí ({why})",
     "it did not finish on ordinary files either":
         "tampoco terminó con ficheros normales",
-    "the account with uid {uid} mounted a FUSE filesystem ({fstype}) at {point} that root can enter (allow_other): Arx does not read or trust what it serves":
-        "la cuenta con uid {uid} montó un sistema de ficheros FUSE ({fstype}) en {point} en el que root puede entrar (allow_other): Arx no lee ni se fía de lo que sirve",
+    "the account with uid {uid} mounted a FUSE filesystem ({fstype}) at {point} that root can enter (allow_other)":
+        "la cuenta con uid {uid} montó un sistema de ficheros FUSE ({fstype}) en {point} en el que root puede "
+        "entrar (allow_other)",
     "whoever serves a FUSE filesystem chooses what root sees there (owners, contents) and can leave a reader waiting forever":
         "quien sirve un sistema de ficheros FUSE elige lo que root ve ahí (dueños, contenidos) y puede dejar esperando para siempre a quien lee",
     "the FUSE filesystem at {point} (served by uid {uid}) left Arx's {name} thread waiting for {s} s: Arx aborted its connection, the thread came back, and Arx will not read it again (its owner can mount it again: fusermount -u {point})":
@@ -8806,24 +8813,21 @@ ES = {
         "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros FUSE {mount} ({where}{at}): Arx no lo volverá a leer; no es de una cuenta que Arx pueda abortar, así que el hilo sigue ahí hasta que conteste o alguien lo desmonte",
     "Arx's {name} thread has been stuck for {s} s in a {kind} wait ({where}{at}): Arx will not read {mount} again until it answers; if the thread does not come back, the guard restarts itself":
         "el hilo {name} de Arx lleva {s} s atascado en una espera de {kind} ({where}{at}): Arx no volverá a leer {mount} hasta que conteste; si el hilo no vuelve, el guardián se reinicia",
-    "a thread stuck in the kernel cannot be killed from Python; whoever serves that filesystem can leave a part of Arx blind":
-        "un hilo atascado en el núcleo no se puede matar desde Python; quien sirve ese sistema de ficheros puede dejar ciega una parte de Arx",
+    "a read that never finishes is set aside so the rest of Arx keeps working":
+        "una lectura que no termina nunca se aparta para que el resto de Arx siga funcionando",
     "that filesystem":
         "ese sistema de ficheros",
-    "{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now); Arx does not read or trust what they serve":
-        "{conf} deja a cualquier usuario montar un sistema de ficheros FUSE en el que root puede entrar ({n} montaje(s) así ahora); Arx no lee ni se fía de lo que sirven",
+    "{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now)":
+        "{conf} deja a cualquier usuario montar un sistema de ficheros FUSE en el que root puede entrar ({n} "
+        "montaje(s) así ahora)",
     "unless a user needs it, remove the line user_allow_other from {conf}":
         "salvo que un usuario lo necesite, quita la línea user_allow_other de {conf}",
     "no user may mount a FUSE filesystem that root can read":
         "ningún usuario puede montar un sistema de ficheros FUSE que root pueda leer",
     "a FUSE mount option":
         "una opción de montaje de FUSE",
-    "log and alert: Arx does not read or trust what that filesystem serves":
-        "registrar y avisar: Arx no lee ni se fía de lo que sirve ese sistema de ficheros",
     "an account's FUSE filesystem that root can enter may answer anything, or never answer":
         "el sistema de ficheros FUSE de una cuenta en el que root puede entrar puede contestar cualquier cosa, o no contestar nunca",
-    "log and alert; the filesystem that left Arx waiting is no longer read":
-        "registrar y avisar; el sistema de ficheros que dejó esperando a Arx ya no se lee",
     "Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again":
         "Arx libera su propio hilo (o se reinicia); el dueño del sistema de ficheros puede volver a montarlo",
     "served by a user's FUSE filesystem: not read":
@@ -8888,8 +8892,6 @@ ES = {
         "solo el servidor web escribe su registro de acceso; que otro escriba en él es inventar líneas (para que se bloquee a un visitante o para esconder sus propias peticiones). Nada de ese tramo del registro se usa para actuar",
     "Reads: everything except the homes of people (/home, /root), other than the ones it uses.":
         "Lecturas: todo menos las casas de las personas (/home, /root), salvo las que usa.",
-    "Reads are not limited.":
-        "Las lecturas no se limitan.",
     "UDP and IP addresses are limited by Arx's outbound profile of this service, already cutting.":
         "UDP y las direcciones IP las limita el perfil de salida de Arx de este servicio, que ya corta.",
     "UDP (before Linux with Landlock ABI 10) and IP addresses are limited by Arx's outbound profile of this service once it finishes learning; Landlock only knows ports.":
@@ -9042,8 +9044,10 @@ ES = {
         'quien la lee sabe qué ficheros son cebos y puede calcular sus tokens; un respaldo de /var/lib/arx también la copia (excluye canary.keys de los respaldos). {action}',
     'it came from this server itself, right after a read seen here: the local alert says who':
         'vino de este mismo servidor, justo después de una lectura vista aquí: el aviso local dice quién',
-    'it came from this server itself and no read was seen here: an intruder already inside with Arx blinded, or a tool of yours that copied the file; check who runs secret scanners or backups here':
-        'vino de este mismo servidor y aquí no se vio ninguna lectura: un intruso ya dentro con Arx cegado, o una herramienta tuya que copió el fichero; mira quién ejecuta escáneres de secretos o respaldos aquí',
+    "it came from this server itself and no read was seen here: an intruder already inside, or a tool of yours "
+    "that copied the file; check who runs secret scanners or backups here":
+        "vino de este mismo servidor y aquí no se vio ninguna lectura: un intruso ya dentro, o una herramienta "
+        "tuya que copió el fichero; mira quién ejecuta escáneres de secretos o respaldos aquí",
     'it came from a source you marked as yours (arx canaries trust): a scanner of your backups or repositories':
         'vino de un origen que marcaste como tuyo (arx canaries trust): un escáner de tus respaldos o repositorios',
     'no rotation: it was already rotated less than a week ago':
@@ -9104,8 +9108,10 @@ ES = {
         '  ecos (30 d)    {n}',
     'seen here before: {events}':
         'visto aquí antes: {events}',
-    'no access to it was seen here: Arx may have been blinded, or the file left in a copy of the disk or a backup':
-        'aquí no se vio ningún acceso: Arx pudo estar cegado, o el fichero salió en una copia del disco o un respaldo',
+    "no access to it was seen here: the file may have left in a copy of the disk or a backup; check Arx's log (arx "
+    "log verify)":
+        "aquí no se vio ningún acceso: el fichero pudo salir en una copia del disco o en un respaldo; revisa el "
+        "registro de Arx (arx log verify)",
     'canary checked by a secret scanner: {path} · {where}':
         'canario comprobado por un escáner de secretos: {path} · {where}',
     'that address has a connection open to this server right now ({links}): if it is not yours, cut it:  sudo arx block {ip}':

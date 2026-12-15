@@ -508,7 +508,7 @@ def verify_file(path: str, deep: bool = False) -> dict:
     # sin esperar: si las pruebas de confianza aún no están, manda la procedencia, y el resultado llega
     # por la vigilancia del servicio (que confina lo que no pase)
     t = trust.assess_async(pkg, deep=deep)
-    if t["state"] == "done" and not t["trusted"]:  # firmado pero envenenado: la procedencia sola no lo ve
+    if t["state"] == "done" and not t["trusted"]:  # firmado pero envenenado: lo decide la confianza por capas
         return {"verified": False, "package": pkg, "origin": where, "trust": t["score"], "reason": t["reason"]}
     return {"verified": True, "package": pkg, "origin": where, "trust": t.get("score"),
             "reason": tr("package {pkg} from a signed repository, intact", pkg=pkg)}

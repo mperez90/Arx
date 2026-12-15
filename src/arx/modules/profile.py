@@ -1,7 +1,7 @@
 """Arx · observación de comportamiento: qué hace normalmente cada servicio, y cortar lo que no.
 
-Defensa ante una versión firmada con código malicioso: la procedencia (provenance) no la ve, porque
-viene de un repositorio legítimo. Su comportamiento sí.
+Defensa ante una versión firmada con código malicioso: viene de un repositorio legítimo, así que se
+juzga por su comportamiento.
 
 Cada servicio del sistema se observa un tiempo antes de vigilarlo. Mientras, el kernel anota cada
 conexión nueva (servicio, protocolo, destino, puerto) sin coste para el programa. Al terminar, lo

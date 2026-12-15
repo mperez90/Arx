@@ -586,7 +586,7 @@ def _quiet_inprocess(now: float, told: dict) -> list[dict]:
 def forgeable_log(path: str | None) -> bool:
     """0.1.2 · lim-red (L2-3): ¿puede una línea de este registro estar inventada por alguien que no es el servidor web?
     No, si el núcleo vigila quién lo escribe y en este tramo solo escribieron root o el servidor (weblog), salvo que el
-    servidor ejecute código en su propio proceso (mod_php, lua, njs: imposible de separar; se trata como escribible).
+    servidor ejecute código en su propio proceso (mod_php, lua, njs: se trata como escribible).
     Sin esa vigilancia, lo de antes: si la cuenta web puede escribirlo. Con True, un bloqueo que sale de él es de 60 min
     fijos, sin reincidencia, sin red y nunca contra un origen de inicio de sesión conocido."""
     from arx.modules import weblog

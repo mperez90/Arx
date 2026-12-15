@@ -13,10 +13,10 @@ que gana el servidor: un webshell o un RCE dentro de nginx/php-fpm ya no puede e
 en /tmp, ni escribir fuera de los directorios de datos del servicio, ni abrir una reverse shell a un puerto que el
 servicio nunca usó, ni escuchar en uno nuevo (bind shell).
 
-Lo que NO hace (dicho en la propuesta): las LECTURAS no se limitan (no se sabe todo lo que un servicio lee: limitarlas lo
-rompería), ni UDP (hasta ABI 10), ni las direcciones IP (Landlock solo sabe de puertos), ni un `include()` de PHP de un
-fichero subido (eso es leer). systemd todavía no tiene una directiva para Landlock (`LandlockConfig=`, PR #39174,
-borrador sin fusionar a 2026-12): por eso el lanzador.
+Las lecturas se limitan a todo menos las casas de las personas que el servicio no usa (0.1.2); UDP (antes de la ABI 10)
+y las direcciones IP los limita el perfil de salida de Arx para ese servicio (Landlock solo sabe de puertos). systemd
+todavía no tiene una directiva para Landlock (`LandlockConfig=`, PR #39174, borrador sin fusionar a 2026-12): por eso el
+lanzador.
 
 El lanzador se escribe junto al drop-in (`/etc/systemd/system/<unidad>.d/arx-landlock.py`) y no depende de Arx: si Arx
 se actualiza o se desinstala, el servicio sigue arrancando. Lleva la política dentro y hace solo esto: pregunta la ABI,
@@ -880,8 +880,6 @@ def proposal_text(unit: str, policy: dict, ports, abi: int, shield: str | None =
                             "proposal.")
     if policy.get("reads") is not None:   # 0.1.2 · lim-red (L2-4)
         why += " " + tr("Reads: everything except the homes of people (/home, /root), other than the ones it uses.")
-    else:
-        why += " " + tr("Reads are not limited.")
     why += " " + (tr("UDP and IP addresses are limited by Arx's outbound profile of this service, already cutting.")
                   if policy.get("egress_enforced") else
                   tr("UDP (before Linux with Landlock ABI 10) and IP addresses are limited by Arx's outbound profile "
@@ -1385,10 +1383,9 @@ def _journal_json(args: list[str]) -> list[dict]:
 #   3. solo cuenta lo LEGITIMADO por algo que solo root escribe: la política vuelta a aprender ahora (la unidad, la
 #      configuración de root del servicio, nginx -T) lo cubre, o es un fichero o directorio del paquete del propio
 #      programa (dpkg/rpm). Entonces el confinamiento NO se quita: se amplía con eso y el servicio arranca.
-# Lo que el atacante puede (con la cuenta del servicio: la web, sus subidas, su código) es hacer que el arranque falle y
-# que se niegue lo que quiera; pero eso no estará legitimado por un fichero de root o del paquete que no estuviera ya en
-# la política: lo que sí lo está solo cambia con root (una actualización, el administrador), el caso legítimo. Y nunca
-# se quita nada: como mucho se añade lo que el paquete o root declararon. Una prueba por invocación fallida.
+# Una negación solo amplía la política si la legitima un fichero de root o del paquete, y eso solo cambia con root (una
+# actualización, el administrador), el caso legítimo. Y nunca se quita nada: como mucho se añade lo que el paquete o
+# root declararon. Una prueba por invocación fallida.
 TRIAL_WAIT_S = 15
 TRIAL_ROUNDS = 3
 TRIAL_KEY = "arx-lltrial"
@@ -1619,7 +1616,7 @@ def _covering(policy: dict, d: dict) -> list | None:
 def _widened(new: dict, legit: list[dict], learned: dict | None = None) -> dict:
     """Revisión #6: la política de ANTES (`new`) más exactamente lo legitimado: la regla de la política vuelta a
     aprender (`learned`) que cubre cada negación, o el fichero o el directorio del paquete. Lo demás que se aprendió de
-    nuevo (las escrituras en las raíces web, que el atacante puede sembrar) no entra."""
+    nuevo (las escrituras en las raíces web) no entra."""
     out = dict(new, paths=[list(p) for p in new.get("paths") or []])
     for d in legit:
         if _covers(out, d):
@@ -1838,13 +1835,12 @@ def sweep(now: float | None = None, journal=None) -> list[dict]:
                                  "Landlock caused it: the confinement stays", unit=unit, state=sub or state,
                                  result=show.get("Result") or "?"),
                     "why": (tr("Arx removes the confinement by itself only with the kernel's Landlock audit for that "
-                               "very process (Linux 6.15+), never with what the service prints: an intruder can print "
-                               "'Permission denied' and exit. If it is Landlock:  arx proposals revert landlock:{unit}",
-                               unit=unit) if abi >= 7 else
+                               "very process (Linux 6.15+), never because of what the service prints. If it is "
+                               "Landlock:  arx proposals revert landlock:{unit}", unit=unit) if abi >= 7 else
                             tr("this kernel cannot prove that Landlock caused it (its Landlock audit needs Linux "
-                               "6.15+), and what the service prints proves nothing (an intruder can print 'Permission "
-                               "denied' and exit), so Arx never removes it by itself here. Look at journalctl -u {unit}; "
-                               "if it is Landlock:  arx proposals revert landlock:{unit}", unit=unit)),
+                               "6.15+), and what the service prints is not proof, so Arx never removes it by itself "
+                               "here. Look at journalctl -u {unit}; if it is Landlock:  arx proposals revert "
+                               "landlock:{unit}", unit=unit)),
                     "target": {"unit": unit, "result": show.get("Result"), "substate": sub}})
             continue
         _remove(unit)

@@ -321,7 +321,7 @@ def official_copy(pkg: str, version: str, arch: str, workdir: str, run) -> str |
 
 def compare_with_official(rpm_path: str, budget_s: float = 240.0) -> tuple[list[str], int, bool]:
     """(lo que difiere, cuántos comparados, completo) entre lo instalado y los digests de la cabecera FIRMADA del
-    paquete oficial (no la base local, que un root puede rehacer)."""
+    paquete oficial (la referencia, no la base local)."""
     import stat as _stat
     import time as _time
     h = rpmdb.rpm_file_header(rpm_path)

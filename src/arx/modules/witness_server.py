@@ -852,7 +852,7 @@ class Witness:
                         alerts += self.alert(
                             a, "high", f"hidden_port:{port}",
                             tr("port {p}/tcp answers from outside, but the server does not list it among its own: a "
-                               "backdoor a rootkit hides from inside, or a port forwarded somewhere Arx cannot see. "
+                               "backdoor a rootkit hides from inside, or a port forwarded to another machine. "
                                "Check it from another machine: nc -vz {addr} {p}  ·  if it is yours:  arx witness "
                                "port-ok {host} {p}", p=port, addr=addr, host=printable(a.get("host") or aid)[:40]),
                             throttle=HIDDEN_REALERT_S)
@@ -886,7 +886,7 @@ TIER_FILE = f"{TIER_DIR}/tier.json"
 TIER_TTL_S = 15 * 86400          # lo que root dijo vale como la gracia de la licencia (14 días) y un margen
 
 
-# los puertos que contestan desde fuera y son tuyos (un reenvío que el servidor no ve): en su propio fichero, porque los
+# los puertos que contestan desde fuera y son tuyos (un reenvío a otra máquina): en su propio fichero, porque los
 # escribe la CLI mientras el servicio guarda agents.json
 def ports_ok(base: Path, aid: str) -> set[int]:
     d = config.read_json(base / "ports_ok.json", {})

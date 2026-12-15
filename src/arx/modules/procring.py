@@ -13,15 +13,15 @@ de procesos de `execwatch` (cada `exec` y cada salida del kernel), antes de su t
 milisegundos.
 
 `ancestry(pid, ppid, instante)` contesta, para lo que auditd vio escribir, si el padre era un proceso del anillo vivo en ese
-instante: desde su exec (con 2 s de margen de reloj hacia atrás) hasta su salida, sin margen. Límites:
+instante: desde su exec (con 2 s de margen de reloj hacia atrás) hasta su salida, sin margen. Notas:
   · Si el kernel tira eventos del conector (ENOBUFS en una avalancha), puede haber tirado una salida: todo lo que el anillo
     daba por vivo se da por salido en ese instante (`lost()`), y lo que escriban después sus hijos ya no se prueba. Es un
     falso positivo posible bajo carga, nunca un falso negativo.
   · Solo se prueba lo que el vigilante leyó a tiempo: un ayudante que muere antes de que se le lea no figura, y lo que
     cuelgue de él no se prueba. Lo habitual (el chown, el chmod, el sed del propio script) cuelga directamente del script.
   · El anillo vive en el proceso: tras un reinicio de Arx no hay nada de antes (lo que esperaba en `pkgtx` sí se guarda).
-  · Quien sea root puede editar `/var/lib/dpkg/info/P.postinst` y lanzar `dpkg --configure P`: sus hijos saldrían como del
-    paquete. Lo que cambien de contenido o permisos lo ve la comprobación de integridad.
+  · Lo que los hijos de un script de mantenimiento cambien de contenido o permisos lo juzga además la comprobación de
+    integridad.
 """
 from __future__ import annotations
 

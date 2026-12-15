@@ -62,8 +62,8 @@ def register(sub) -> None:
     s.add_parser("agents", help=tr("the servers this witness watches"))
     pv = s.add_parser("verify", help=tr("verify this witness's copy of a server's log, from its anchor"))
     pv.add_argument("server", help=tr("host name or agent id"))
-    po = s.add_parser("port-ok", help=tr("a port that answers from outside and is yours (forwarded somewhere the "
-                                         "server cannot see): stop alerting on it"))
+    po = s.add_parser("port-ok", help=tr("a port that answers from outside and is yours (forwarded to another "
+                                         "machine): stop alerting on it"))
     po.add_argument("server", help=tr("host name or agent id"))
     po.add_argument("port", type=int)
     po.add_argument("--remove", action="store_true")
