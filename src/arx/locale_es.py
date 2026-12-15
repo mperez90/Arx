@@ -955,8 +955,6 @@ ES = {
         "no enrolado o sin Business",
     "could not reach the console: {e}":
         "no se pudo contactar la consola: {e}",
-    "Commands:\n/status · /findings · /pending · /report\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nAny other text goes to the model, if there is one. It cannot act.":
-        "Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.",
     "Too many failed codes: none accepted for another {v} min.":
         "Demasiados códigos fallidos: no acepto ninguno hasta dentro de {v} min.",
     "Wrong or already used code. Nothing was done.":
@@ -4778,10 +4776,6 @@ ES = {
         'las acciones desde la consola están apagadas en este host (arx console actions on, allí)',
     'the console asked to {a} {r}: {why}':
         'la consola pidió {a} {r}: {why}',
-    "🖥 Arx console: 5 wrong codes, login locked for 15 min. If it wasn't you, someone is trying to get into the console.":
-        '🖥 Consola de Arx: 5 códigos equivocados, acceso bloqueado 15 min. Si no fuiste tú, alguien intenta entrar en la consola.',
-    'Add this to your authenticator app (it is the ONLY way into the screen; shown once):':
-        'Añade esto a tu app de autenticación (es la ÚNICA forma de entrar en la pantalla; se muestra una vez):',
     '  secret: {s}':
         '  secreto: {s}',
     '  screen: http://{ui}  (only on this host: ssh -L 8446:127.0.0.1:8446 <this host>)':
@@ -6700,16 +6694,12 @@ ES = {
         'clave de seguridad cambiada',
     'unknown or disabled account':
         'cuenta desconocida o desactivada',
-    'wrong key':
-        'clave incorrecta',
     'Security key: ':
         'Clave de seguridad: ',
     '{name} authorized: {action}':
         '{name} autorizó: {action}',
     'unknown account':
         'cuenta desconocida',
-    'too many failed codes for {name}: none accepted for another {m} min':
-        'demasiados códigos fallidos para {name}: no se acepta ninguno durante {m} min más',
     'wrong or already used code':
         'código incorrecto o ya usado',
     'the role is admin or subadmin (there is only one superadmin: use transfer)':
@@ -6718,8 +6708,6 @@ ES = {
         '🚨 Arx: {a} pide el puesto de superadmin ({n} de {m} admins). El superadmin puede vetarlo con  arx account veto',
     'nobody is asking for the role':
         'nadie está pidiendo el puesto',
-    'account {name}: wrong security key':
-        'cuenta {name}: clave de seguridad incorrecta',
     '⛔ {name} has no «{perm}» permission for this':
         '⛔ {name} no tiene el permiso «{perm}» para esto',
     '{name} has no «{perm}» permission for {action}':
@@ -6756,8 +6744,6 @@ ES = {
         'cuenta {name}: semilla de recuperación incorrecta',
     'the recovery words do not match':
         'las palabras de recuperación no coinciden',
-    'account {name}: too many failed codes, locked for 15 min':
-        'cuenta {name}: demasiados códigos fallidos, bloqueada 15 min',
     'It passes at {at} UTC unless vetoed.':
         'Pasa a las {at} UTC si nadie lo veta.',
     'Arx account: ':
@@ -6890,8 +6876,8 @@ ES = {
         'no hay cuenta',
     'no active account {name}':
         'no hay ninguna cuenta activa {name}',
-    'which account Telegram or the web console act as (by default, the superadmin)':
-        'como qué cuenta actúan Telegram o la consola web (por defecto, el superadmin)',
+    'which account Telegram or the web console act as (a dedicated subadmin; with none, the channel only reads and hardens)':
+        'como qué cuenta actúan Telegram o la consola web (un subadmin dedicado; sin ninguno, el canal solo lee y endurece)',
     'the account; without it, shows the current one':
         'la cuenta; sin ella, muestra la actual',
     'No Arx accounts yet: create the superadmin first (sudo arx account init <name>).':
@@ -7010,8 +6996,6 @@ ES = {
         'Palabra de autorización anterior: ',
     "Arx's self-protection now works with the Arx accounts ({names}); the authorization word no longer opens it":
         'La autoprotección de Arx ya funciona con las cuentas de Arx ({names}); la palabra de autorización ya no la abre',
-    '  ⚠ self-protection did not take the change yet ({why}): the next valid  arx protect unlock  will.':
-        '  ⚠ la autoprotección aún no tomó el cambio ({why}): lo tomará la siguiente apertura válida de  arx protect unlock.',
     "Arx's self-protection took the account changes made by {by} (accounts: {names})":
         'La autoprotección de Arx tomó los cambios de cuentas que hizo {by} (cuentas: {names})',
     '🚨 This server is governed by Arx accounts and their file is missing or damaged: nothing can be authorized. Put /etc/arx/accounts.json back from a backup, or  sudo arx account init <name>':
@@ -7121,6 +7105,422 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · cuentas
+    '{channel} is closed for {name} until {date} UTC ({n} failed attempts in {d} days). Reopen it on the server:  sudo arx account reopen {name} {channel}':
+        '{channel} está cerrado para {name} hasta el {date} UTC ({n} intentos fallidos en {d} días). Reábrelo en el servidor:  sudo arx account reopen {name} {channel}',
+    'account {name}: {n} failed attempts through {channel} in {d} days; that channel is closed for it until someone reopens it on the server':
+        'cuenta {name}: {n} intentos fallidos por {channel} en {d} días; ese canal queda cerrado para ella hasta que alguien lo reabra en el servidor',
+    'account {name}: {n} failed attempts in a row through {channel}; next try in {t}':
+        'cuenta {name}: {n} intentos fallidos seguidos por {channel}; el siguiente, dentro de {t}',
+    'every channel':
+        'todos los canales',
+    'account {name}: {channel} reopened after failed attempts':
+        'cuenta {name}: {channel} reabierto tras los intentos fallidos',
+    '{channel} is open again for {name}':
+        '{channel} vuelve a estar abierto para {name}',
+    'the handover no longer stands: {o} is not the superadmin any more, or {t} is not an active admin':
+        'la entrega ya no vale: {o} ya no es el superadmin, o {t} no es un admin activo',
+    'wrong security key or code':
+        'clave de seguridad o código incorrecto',
+    'account {name}: failed authentication through {channel}':
+        'cuenta {name}: autenticación fallida por {channel}',
+    'reopen a channel closed for an account after too many failed attempts':
+        'reabrir un canal cerrado para una cuenta por demasiados intentos fallidos',
+    'telegram, console or remote; without it, every channel':
+        'telegram, console o remote; sin él, todos los canales',
+    'you can only reopen your own account or the accounts below yours':
+        'solo puedes reabrir tu propia cuenta o las que están por debajo de la tuya',
+    'account {name}: key {id} enrolled ({type}, {fp})':
+        'cuenta {name}: llave {id} dada de alta ({type}, {fp})',
+    '🔑 Arx: the account {name} enrolled a key ({type}, {fp}). From now on its critical actions need a signature from it. If it was not {name}, act now.':
+        '🔑 Arx: la cuenta {name} dio de alta una llave ({type}, {fp}). Desde ahora sus acciones críticas piden una firma de esa llave. Si no fue {name}, actúa ya.',
+    'account {name}: key {id} removed ({n} left)':
+        'cuenta {name}: llave {id} quitada (quedan {n})',
+    'key {id} removed':
+        'llave {id} quitada',
+    'account {name}: security key stored again with the current scrypt cost':
+        'cuenta {name}: la clave de seguridad se guardó otra vez con el coste de scrypt de ahora',
+    'Sign this challenge with your Arx key, on the computer that holds it (never copy the key here):':
+        'Firma este desafío con tu llave de Arx, en el equipo donde la tienes (nunca copies la llave aquí):',
+    'Paste the signature (from -----BEGIN SSH SIGNATURE----- to -----END SSH SIGNATURE-----):':
+        'Pega la firma (desde -----BEGIN SSH SIGNATURE----- hasta -----END SSH SIGNATURE-----):',
+    'only a FIDO2 hardware key can require its PIN':
+        'solo una llave de hardware FIDO2 puede exigir su PIN',
+    '🔑 Arx: a key of the account {name} was removed ({n} left).':
+        '🔑 Arx: se quitó una llave de la cuenta {name} (quedan {n}).',
+    'that is not a valid public key ({why})':
+        'eso no es una llave pública válida ({why})',
+    'an account holds up to {n} keys: remove one first':
+        'una cuenta tiene como mucho {n} llaves: quita una antes',
+    'the account {name} has no key {id}':
+        'la cuenta {name} no tiene la llave {id}',
+    'not an accepted public key: ssh-ed25519, ecdsa-sha2-nistp256 or a FIDO2 key (sk-ssh-ed25519, sk-ecdsa-sha2-nistp256)':
+        'no es una llave pública aceptada: ssh-ed25519, ecdsa-sha2-nistp256 o una llave FIDO2 (sk-ssh-ed25519, sk-ecdsa-sha2-nistp256)',
+    'that key is already enrolled (account {name})':
+        'esa llave ya está dada de alta (cuenta {name})',
+    'Its critical actions are back to the authenticator code, which does not resist root on the server.':
+        'Sus acciones críticas vuelven al código del autenticador, que no resiste a root en el servidor.',
+    'Its {n} enrolled key(s) were removed: enroll again with  sudo arx account key add':
+        'Se quitaron sus {n} llave(s): dalas de alta otra vez con  sudo arx account key add',
+    'Prove you hold that key: sign this with it on your computer.':
+        'Demuestra que tienes esa llave: firma esto con ella en tu equipo.',
+    'key {id} enrolled ({type}). From now on, what is critical for {name} (opening self-protection, the configuration, the accounts, removing or downgrading Arx) asks for your security key and a signature from one of your keys instead of the 6-digit code. Enroll a second key as a spare.':
+        'llave {id} dada de alta ({type}). Desde ahora, lo crítico para {name} (abrir la autoprotección, la configuración, las cuentas, quitar o bajar Arx) pide tu clave de seguridad y una firma de una de tus llaves en vez del código de 6 dígitos. Da de alta una segunda llave de repuesto.',
+    "your account's keys (an SSH or FIDO2 key): the factor whose secret is not on the server":
+        'las llaves de tu cuenta (una llave SSH o FIDO2): el factor cuyo secreto no está en el servidor',
+    'remove: the id of the key':
+        'remove: el id de la llave',
+    'the public key line (ssh-ed25519 AAAA… or sk-ssh-ed25519@openssh.com AAAA…)':
+        'la línea de la llave pública (ssh-ed25519 AAAA… o sk-ssh-ed25519@openssh.com AAAA…)',
+    'a name for it (laptop, yubikey…)':
+        'un nombre para ella (portátil, yubikey…)',
+    'a FIDO2 key made with -O verify-required: every signature must carry its PIN':
+        'una llave FIDO2 creada con -O verify-required: cada firma tiene que llevar su PIN',
+    'Paste the PUBLIC key (the line of your .pub file: ssh-ed25519 AAAA… or sk-ssh-ed25519@openssh.com AAAA…). To make one:  ssh-keygen -t ed25519-sk -O verify-required  (a FIDO2 key)  ·  ssh-keygen -t ed25519  (a key file, with a passphrase)':
+        'Pega la llave PÚBLICA (la línea de tu fichero .pub: ssh-ed25519 AAAA… o sk-ssh-ed25519@openssh.com AAAA…). Para crear una:  ssh-keygen -t ed25519-sk -O verify-required  (una llave FIDO2)  ·  ssh-keygen -t ed25519  (una llave en fichero, con contraseña)',
+    'Public key: ':
+        'Llave pública: ',
+    'that signature is not from that key for this challenge ({why}): nothing was enrolled':
+        'esa firma no es de esa llave para este desafío ({why}): no se dio de alta nada',
+    'say which key:  arx account key remove <id>  (arx account key lists them)':
+        'di qué llave:  arx account key remove <id>  (arx account key las lista)',
+    'No account has a key yet. For what is critical, a key is stronger than the 6-digit code. Add one:  sudo arx account key add':
+        'Ninguna cuenta tiene llave todavía. Para lo crítico, una llave es más fuerte que el código de 6 dígitos. Añade una:  sudo arx account key add',
+    'PIN required':
+        'pide PIN',
+    "⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code; a key is stronger. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)":
+        '⚠ Sin llave: {names}. Para lo crítico su segundo factor es el código de 6 dígitos; una llave es más fuerte. Cada una:  sudo arx account key add  (una llave SSH o, mejor, una llave de hardware FIDO2)',
+    "Arx's gate did not answer: nothing was authorized (is arx-gate running?  systemctl status arx-gate)":
+        'El gate de Arx no contestó: no se autorizó nada (¿corre arx-gate?  systemctl status arx-gate)',
+    'unknown or disabled account, or it has no permission for this':
+        'cuenta desconocida o desactivada, o sin permiso para esto',
+    '⚠ Self-protection still holds the accounts from before and does not take this one: nothing can be authorized with it yet. If those accounts are really gone, restart the gate (every channel is told):  sudo systemctl restart arx-gate':
+        '⚠ La autoprotección sigue con las cuentas de antes y no toma esta: todavía no se puede autorizar nada con ella. Si esas cuentas se perdieron de verdad, reinicia el gate (se avisa por todos los canales):  sudo systemctl restart arx-gate',
+    'Changed by hand, without an Arx account:':
+        'Cambiado a mano, sin una cuenta de Arx:',
+    '✓ Adopted: self-protection now holds what is on disk.':
+        '✓ Adoptado: la autoprotección ya tiene lo que hay en disco.',
+    "make yours what was changed by hand in Arx's files (an account with configure)":
+        'hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)',
+    'Nothing to adopt: the gate is not checking the Arx accounts here.':
+        'Nada que adoptar: aquí el gate no está comprobando las cuentas de Arx.',
+    '  accounts: {v}':
+        '  cuentas: {v}',
+    '  configuration: {v}':
+        '  configuración: {v}',
+    '  mode: {v}':
+        '  modo: {v}',
+    '  a maintenance pause by {v}':
+        '  una pausa de mantenimiento de {v}',
+    '✓ Nothing was changed by hand: what is on disk is what self-protection holds.':
+        '✓ Nada se cambió a mano: lo que hay en disco es lo que tiene la autoprotección.',
+    'Nothing was adopted. Put the files back, or run this again.':
+        'No se adoptó nada. Devuelve los ficheros a como estaban, o vuelve a ejecutar esto.',
+    "{by} made theirs what was changed by hand in Arx's files ({what})":
+        '{by} hizo suyo lo que se cambió a mano en los ficheros de Arx ({what})',
+    '⚠ Not adopted (your account cannot make that change): {v}':
+        '⚠ No se adoptó (tu cuenta no puede hacer ese cambio): {v}',
+    'the Arx accounts (accounts.json, secrets.json)':
+        'las cuentas de Arx (accounts.json, secrets.json)',
+    "Arx's configuration (config.json)":
+        'la configuración de Arx (config.json)',
+    "Arx's mode (mode.json)":
+        'el modo de Arx (mode.json)',
+    'the maintenance pause (pause.json)':
+        'la pausa de mantenimiento (pause.json)',
+    "writing Arx's files by hand is how someone with root would loosen it or give themselves an account. If it was you, make it yours:  sudo arx protect adopt":
+        'escribir a mano los ficheros de Arx es como alguien con root lo aflojaría o se daría una cuenta. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt',
+    'Make these changes yours? [y/N] ':
+        '¿Hacer tuyos estos cambios? [s/N] ',
+    '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
+        '{file} cambió sin una cuenta de Arx detrás del cambio ({what}): la autoprotección no lo toma',
+    '{file}: the account {by} made a change, and with it came others that account cannot make ({what}): self-protection does not take those':
+        '{file}: la cuenta {by} hizo un cambio, y con él venían otros que esa cuenta no puede hacer ({what}): la autoprotección no los toma',
+    "Arx's gate refused the credentials of {a} through {c} (from {comm})":
+        'El gate de Arx rechazó las credenciales de {a} por {c} (desde {comm})',
+    'a typo, or someone trying an Arx account':
+        'un error al teclear, o alguien probando una cuenta de Arx',
+    'account {a}: too many failed attempts through {c} in 30 days; that channel is closed for it':
+        'cuenta {a}: demasiados intentos fallidos por {c} en 30 días; ese canal queda cerrado para ella',
+    'someone is guessing its codes. Reopen it on the server:  sudo arx account reopen {a} {c}':
+        'alguien está adivinando sus códigos. Reábrelo en el servidor:  sudo arx account reopen {a} {c}',
+    "Arx's gate checked {a} for «{p}» through {c} ({f}): {what}":
+        'El gate de Arx comprobó a {a} para «{p}» por {c} ({f}): {what}',
+    "Arx's gate holds a 15-minute permit from {a} to {what}":
+        'El gate de Arx guarda un permiso de 15 minutos de {a} para {what}',
+    'remove Arx':
+        'quitar Arx',
+    'go back to Arx {to}':
+        'volver a Arx {to}',
+    '«observe» was written into mode.json without an Arx account: Arx ignores it and keeps the mode it started with':
+        'se escribió «observar» en mode.json sin una cuenta de Arx: Arx no hace caso y sigue con el modo con el que arrancó',
+    '🚨 Arx: someone wrote the mode «observe» by hand, without an Arx account. Arx ignores it.':
+        '🚨 Arx: alguien escribió a mano el modo «observar», sin una cuenta de Arx. Arx no hace caso.',
+    'the gate did not take the permit ({why}): nothing was allowed':
+        'el gate no tomó el permiso ({why}): no se permitió nada',
+    'a maintenance pause was written into pause.json without an Arx account ({by}, until {t} UTC): Arx ignores it and keeps acting':
+        'se escribió una pausa de mantenimiento en pause.json sin una cuenta de Arx ({by}, hasta las {t} UTC): Arx no hace caso y sigue actuando',
+    '🚨 Arx: someone wrote a maintenance pause by hand, without an Arx account. Arx ignores it and keeps acting. A pause is started with  sudo arx pause  (an account with «maintain»).':
+        '🚨 Arx: alguien escribió a mano una pausa de mantenimiento, sin una cuenta de Arx. Arx no hace caso y sigue actuando. Una pausa se empieza con  sudo arx pause  (una cuenta con «maintain»).',
+    'Commands:\n/status · /findings · /pending · /report\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
+        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
+    'a channel acts as a dedicated subadmin account with just the permissions it needs, never as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide':
+        'un canal actúa como una cuenta de subadmin dedicada, con los permisos justos, nunca como el superadmin ni un admin (sus códigos no se teclean en un chat). Crea una:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide',
+    'This needs root:  sudo arx confirm …':
+        'Esto necesita root:  sudo arx confirm …',
+    'confirm (with an account) what was asked from Telegram or the console and loosens; without an id, what is waiting':
+        'confirmar (con una cuenta) lo que se pidió desde Telegram o la consola y afloja; sin id, lo que está esperando',
+    'the id of the request':
+        'el id de la petición',
+    'discard it instead (asks for nothing)':
+        'descartarla (no pide nada)',
+    'Usage: /confirm <id> <6-digit code>':
+        'Uso: /confirm <id> <código de 6 dígitos>',
+    'a maintenance pause of {m} min':
+        'una pausa de mantenimiento de {m} min',
+    'accept the finding {id} as normal':
+        'aceptar el hallazgo {id} como normal',
+    'switch Arx to observe mode':
+        'pasar Arx al modo observar',
+    'silence non-critical alerts for {hours} h':
+        'silenciar las alertas no críticas durante {hours} h',
+    'confirm what was asked through another channel ({ref})':
+        'confirmar lo que se pidió por otro canal ({ref})',
+    '⏳ Asked, not done yet: {what}.\nConfirm it from somewhere else within 10 min (id {id}): on the server  sudo arx confirm {id}  · with arx remote · or from your other channel.':
+        '⏳ Pedido, aún no hecho: {what}.\nConfírmalo desde otro sitio en 10 min (id {id}): en el servidor  sudo arx confirm {id}  · con arx remote · o desde tu otro canal.',
+    'asked through {via} (account {a}): {what}. Waiting for a confirmation from somewhere else (id {id})':
+        'pedido por {via} (cuenta {a}): {what}. Espera una confirmación desde otro sitio (id {id})',
+    '🔐 Arx: asked through {via}: {what}.\nIt is NOT done yet. Confirm it from somewhere else within 10 min: on the server  sudo arx confirm {id}  · or the button below, from the other channel.\nIf you did not ask for it, someone has that channel and one of its codes.':
+        '🔐 Arx: pedido por {via}: {what}.\nAún NO está hecho. Confírmalo desde otro sitio en 10 min: en el servidor  sudo arx confirm {id}  · o con el botón de abajo, desde el otro canal.\nSi no lo pediste tú, alguien tiene ese canal y uno de sus códigos.',
+    '{by} confirmed through {via} what was asked through {asked}: {what} → {res}':
+        '{by} confirmó por {via} lo que se pidió por {asked}: {what} → {res}',
+    '{by} discarded the request {id}: {what}':
+        '{by} descartó la petición {id}: {what}',
+    'discarded: {what}':
+        'descartada: {what}',
+    'Asked through {via} ({a}): {what}':
+        'Pedido por {via} ({a}): {what}',
+    'Confirm one:  sudo arx confirm <id>   ·   discard it:  sudo arx confirm <id> --discard':
+        'Confirmar una:  sudo arx confirm <id>   ·   descartarla:  sudo arx confirm <id> --discard',
+    'No request waiting with id {id} (it expires after 10 min).':
+        'No hay ninguna petición esperando con el id {id} (caduca a los 10 min).',
+    'A request is confirmed from ANOTHER place than where it was asked ({via}): on the server  sudo arx confirm {id}  · with arx remote · or from your other channel.':
+        'Una petición se confirma desde un sitio DISTINTO del que la pidió ({via}): en el servidor  sudo arx confirm {id}  · con arx remote · o desde tu otro canal.',
+    'Nothing is waiting for a confirmation.':
+        'Nada espera una confirmación.',
+    '  {id}  through {via} ({a}), {m} min left: {what}':
+        '  {id}  por {via} ({a}), quedan {m} min: {what}',
+    '🖥 Arx console: 100 failed logins with the key and code in 30 days. That way in is closed until you set a new key (arx console password); a passkey still works. Someone is trying to get into the console.':
+        '🖥 Consola de Arx: 100 entradas fallidas con la clave y el código en 30 días. Esa forma de entrar queda cerrada hasta que pongas una clave nueva (arx console password); con una passkey se sigue entrando. Alguien está intentando entrar en la consola.',
+    'Add this to your authenticator app (shown once). The code alone does not open the screen: it goes with the console key.':
+        'Añade esto a tu app de autenticación (se enseña una vez). El código solo no abre la pantalla: va con la clave de la consola.',
+    '  then choose how you get in:  arx console passkey  (a passkey: recommended)  ·  arx console password  (a key, used together with this code)':
+        '  después elige cómo entras:  arx console passkey  (una passkey: lo recomendado)  ·  arx console password  (una clave, que se usa junto con este código)',
+    'Open the console screen in your browser BY NAME (http://localhost:8446 through the SSH tunnel, or its https name; browsers refuse passkeys on an IP address), choose «Add a passkey» and type this code. It works once, for 15 minutes:':
+        'Abre la pantalla de la consola en tu navegador POR SU NOMBRE (http://localhost:8446 por el túnel SSH, o su nombre con https; los navegadores no admiten passkeys en una dirección IP), elige «Añadir una passkey» y escribe este código. Vale una vez, durante 15 minutos:',
+    'The passkey must ask for your PIN, fingerprint or face (user verification): that is its second factor.':
+        'La passkey tiene que pedirte tu PIN, tu huella o tu cara (verificación de usuario): ese es su segundo factor.',
+    'a one-time code to add a passkey to the screen from your browser':
+        'un código de un solo uso para añadir una passkey a la pantalla desde tu navegador',
+    'the passkeys enrolled':
+        'las passkeys dadas de alta',
+    'remove the passkey number N':
+        'quitar la passkey número N',
+    'set the console key: with the 6-digit code, the other way into the screen':
+        'poner la clave de la consola: con el código de 6 dígitos, la otra forma de entrar en la pantalla',
+    'New console key (12-128 characters; a phrase is fine): ':
+        'Clave nueva de la consola (12-128 caracteres; vale una frase): ',
+    '✓ Console key set (every session was closed). You get in with it AND the 6-digit code of the console.':
+        '✓ Clave de la consola puesta (se cerraron todas las sesiones). Se entra con ella Y con el código de 6 dígitos de la consola.',
+    'No passkey yet:  arx console passkey':
+        'Aún no hay ninguna passkey:  arx console passkey',
+    '✓ passkey removed.':
+        '✓ passkey quitada.',
+    'No passkey with that number:  arx console passkey --list':
+        'No hay ninguna passkey con ese número:  arx console passkey --list',
+    'added {a} · {label}':
+        'añadida el {a} · {label}',
+    'the console key needs 12 to 128 characters and cannot be one character repeated':
+        'la clave de la consola necesita de 12 a 128 caracteres y no puede ser un mismo carácter repetido',
+    "Arx's gate was restarted and came back with different Arx accounts than it held (it takes them from /etc/arx when it starts)":
+        'El gate de Arx se reinició y volvió con otras cuentas de Arx que las que tenía (las toma de /etc/arx al arrancar)',
+    'restarting the gate after writing the accounts file by hand is how someone with root would give themselves an account. If you restarted it after recreating the accounts, this is that.':
+        'reiniciar el gate después de escribir a mano el fichero de cuentas es como alguien con root se daría una cuenta. Si lo reiniciaste tú tras recrear las cuentas, es eso.',
+    '  accounts       checked by the gate against what it holds ({n}): what is written by hand in /etc/arx authorizes nothing':
+        '  cuentas        las comprueba el gate contra lo que él tiene ({n}): lo que se escriba a mano en /etc/arx no autoriza nada',
+    '  accounts       checked on this side, against the files (the gate is not running or holds none)':
+        '  cuentas        se comprueban aquí, contra los ficheros (el gate no corre o no tiene ninguna)',
+    'the use of this code could not be recorded (is the disk full?): nothing was done':
+        'no se pudo apuntar el uso de este código (¿el disco está lleno?): no se hizo nada',
+    'the Arx accounts file could not be written ({e}): codes and failures are kept in memory and what depends on them is refused':
+        'no se pudo escribir el fichero de cuentas de Arx ({e}): los códigos y los fallos se guardan en memoria y se rechaza lo que depende de ellos',
+    'The use of this code could not be recorded (is the disk full?). Nothing was done.':
+        'No se pudo apuntar el uso de este código (¿el disco está lleno?). No se hizo nada.',
+    'not done ({name})':
+        'no se hizo ({name})',
+    "what loosens, asked from Telegram or the console: confirmed from somewhere else (confirm) or done with the channel's code alone (code)":
+        'lo que afloja, pedido desde Telegram o la consola: se confirma desde otro sitio (confirm) o basta el código del canal (code)',
+    'that code was already used: wait for the next one (every 30 s) and try again':
+        'ese código ya se usó: espera al siguiente (cada 30 s) y vuelve a probar',
+    'that signature is for another challenge or another action, or it came too late: run the command again and sign the new challenge':
+        'esa firma es de otro desafío o de otra acción, o llegó tarde: vuelve a ejecutar la orden y firma el desafío nuevo',
+    "Arx's gate is not answering: the account checks and self-protection are down until it is back":
+        'El gate de Arx no contesta: la comprobación de las cuentas y la autoprotección están caídas hasta que vuelva',
+    "Arx's gate now checks the Arx accounts itself; it took these from /etc/arx: {names}":
+        'El gate de Arx comprueba ahora él mismo las cuentas de Arx; tomó estas de /etc/arx: {names}',
+    'anything written by hand before this version came in with them. If one of them is not yours, remove it:  sudo arx account remove <name>':
+        'lo que se escribiera a mano antes de esta versión entró con ellas. Si alguna no es tuya, bórrala:  sudo arx account remove <nombre>',
+    'its gate was restarted and came back with different Arx accounts: someone with root may have given themselves an account':
+        'su gate se reinició y volvió con otras cuentas de Arx: puede que alguien con root se haya dado una cuenta',
+    "the change to {names} is in the accounts file, but Arx's gate did not take it ({why}): there it is still as it was":
+        'el cambio de {names} está en el fichero de cuentas, pero el gate de Arx no lo tomó ({why}): para él sigue como estaba',
+    'it did not answer':
+        'no contestó',
+    'it refused it':
+        'lo rechazó',
+    'Try again:  sudo arx protect adopt  (or the same command)':
+        'Vuelve a intentarlo:  sudo arx protect adopt  (o la misma orden)',
+    '▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)':
+        '▸ Gate de Arx: solo la comprobación de las cuentas y la autoprotección (lo demás está apagado o no está disponible aquí)',
+    '{c} is not linked to an Arx account of its own, so it only reads and hardens. To decide from it, on the server: 1) sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  (add maintain for /pause and /mute); 2) sudo arx account enroll {c}-ops  (its own entry in an authenticator and its 12 words); 3) sudo arx account channel {c} {c}-ops':
+        '{c} no está ligado a una cuenta de Arx propia, así que solo lee y endurece. Para decidir desde ahí, en el servidor: 1) sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  (añade maintain para /pause y /mute); 2) sudo arx account enroll {c}-ops  (su propia entrada en un autenticador y sus 12 palabras); 3) sudo arx account channel {c} {c}-ops',
+    "The request could not be noted (Arx's gate is not answering, or the disk is full): nothing was done.":
+        'No se pudo apuntar la petición (el gate de Arx no contesta, o el disco está lleno): no se hizo nada.',
+    'undo {ref}':
+        'deshacer {ref}',
+    'That button changed after it was asked: nothing was done.':
+        'Ese botón cambió después de pedirlo: no se hizo nada.',
+    "⚠ Your SSH agent holds this account's software key: Arx does not ask it to sign (an agent forwarded to a server can be used by anyone with root there, without you noticing). Sign on your own computer and paste it.":
+        '⚠ Tu agente SSH tiene la llave de software de esta cuenta: Arx no le pide la firma (un agente reenviado a un servidor lo puede usar cualquiera con root allí, sin que te enteres). Firma en tu propio equipo y pégala.',
+    '(With a FIDO2 key, your SSH agent can sign for you here: connect with your agent and keep it through sudo:  sudo --preserve-env=SSH_AUTH_SOCK arx …)':
+        '(Con una llave FIDO2, tu agente SSH puede firmar por ti aquí: conéctate con tu agente y consérvalo a través de sudo:  sudo --preserve-env=SSH_AUTH_SOCK arx …)',
+    'Asking your SSH agent to sign: touch your security key when it blinks…':
+        'Pidiendo la firma a tu agente SSH: toca tu llave de seguridad cuando parpadee…',
+    'too many failed attempts for {name}: wait {t} and try again (each way in has its own count: arx remote from a known device is not waiting)':
+        'demasiados intentos fallidos para {name}: espera {t} y vuelve a probar (cada vía de entrada lleva su propia cuenta: arx remote desde un equipo conocido no está esperando)',
+    '⚠ accounts.require_key is on and {names} have no key: they cannot do anything critical until they enroll one (sudo arx account key add)':
+        '⚠ accounts.require_key está activado y {names} no tienen llave: no pueden hacer nada crítico hasta que den de alta una (sudo arx account key add)',
+    '⚠ accounts.require_key is on and {names} have a single key: if it is lost, only their 12 recovery words get them back. Enroll a spare:  sudo arx account key add':
+        '⚠ accounts.require_key está activado y {names} tienen una sola llave: si la pierden, solo sus 12 palabras de recuperación les devuelven el acceso. Da de alta una de repuesto:  sudo arx account key add',
+    'nobody (reads and hardens only)':
+        'nadie (solo lee y endurece)',
+    'Changes to the accounts: your account again, for managing accounts.':
+        'Cambios en las cuentas: tu cuenta otra vez, para gestionar cuentas.',
+    'arx remote ({name}, {origin}): failed authentication for «{cmd}»':
+        'arx remote ({name}, {origin}): autenticación fallida para «{cmd}»',
+    '⚠ arx remote: failed authentication from {name} ({origin}) for «{cmd}».':
+        '⚠ arx remote: autenticación fallida desde {name} ({origin}) para «{cmd}».',
+    "   The chat acts as its own subadmin account ({a}): its codes, and only what it may. What loosens (unlock, accept, observe, pause, mute) is a request you confirm from somewhere else (sudo arx confirm <id>); to make the chat's code enough:  sudo arx config set channels.loosen code":
+        '   El chat actúa como su propia cuenta de subadmin ({a}): sus códigos, y solo lo que ella puede. Lo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición que confirmas desde otro sitio (sudo arx confirm <id>); para que baste el código del chat:  sudo arx config set channels.loosen code',
+    'nobody yet: arx account channel telegram <account>':
+        'ninguna todavía: arx account channel telegram <cuenta>',
+    'what is critical needs the signature of a key for every account (an account without a key then does nothing critical; on for a new install)':
+        'lo crítico pide la firma de una llave a todas las cuentas (una cuenta sin llave no hace entonces nada crítico; activado en una instalación nueva)',
+    "ℹ Arx, from this version: what loosens asked from Telegram or the web console (unlock, accept, observe, pause, mute, undo, lift, and authorize unless it only blocks) is no longer done with the channel's code alone. It becomes a request you confirm from somewhere else within 10 min: on the server  sudo arx confirm <id>  · with arx remote · or from your other channel. Whoever steals the chat and sees a code can ask, not act. Each channel acts as its own subadmin account (sudo arx account channel). To go back to «the channel's code is enough» (a step down):  sudo arx config set channels.loosen code":
+        'ℹ Arx, desde esta versión: lo que afloja pedido desde Telegram o la consola web (desbloquear, aceptar, observar, pausar, silenciar, deshacer, levantar, y autorizar salvo que solo bloquee) ya no se hace solo con el código del canal. Pasa a ser una petición que confirmas desde otro sitio en 10 min: en el servidor  sudo arx confirm <id>  · con arx remote · o desde tu otro canal. Quien robe el chat y vea un código puede pedir, no actuar. Cada canal actúa como su propia cuenta de subadmin (sudo arx account channel). Para volver a «basta el código del canal» (un paso atrás):  sudo arx config set channels.loosen code',
+    "systemd says Arx's main process is {pid} ({what}), not the guardian ({me})":
+        'systemd dice que el proceso principal de Arx es {pid} ({what}), no el guardián ({me})',
+    'someone told systemd another main process (MAINPID=) to pass for Arx before its gate. The gate does not take it; find and stop that process':
+        'alguien le dio a systemd otro proceso principal (MAINPID=) para pasar por Arx ante su gate. El gate no lo toma; busca ese proceso y páralo',
+    "Arx's guardian was moved out of its cgroup (it is in {cg}, not {want})":
+        'sacaron al guardián de Arx de su cgroup (está en {cg}, no en {want})',
+    "moving it is how someone with root would get it out of systemd's reach and its limits. Arx still guards; put it back with a restart:  sudo arx protect unlock, then  sudo systemctl restart arx":
+        'moverlo es como alguien con root lo sacaría del alcance de systemd y de sus límites. Arx sigue vigilando; vuelve a su sitio con un reinicio:  sudo arx protect unlock, y luego  sudo systemctl restart arx',
+    "Arx's gate was restarted while the guardian kept running (the Arx accounts are the same)":
+        'el gate de Arx se reinició mientras el guardián seguía en marcha (las cuentas de Arx son las mismas)',
+    'a gate that hung and systemd restarted, or someone with root restarting it: while it is down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u arx-gate':
+        'un gate que se colgó y systemd reinició, o alguien con root reiniciándolo: mientras está caído nada protege a Arx en el núcleo. Si no fue nadie, mira:  journalctl -u arx-gate',
+    'systemd names {pid} ({what}) as the main process of {unit}, and it is not Arx: the gate does not take it':
+        'systemd da {pid} ({what}) como proceso principal de {unit}, y no es Arx: el gate no lo toma',
+    'telling systemd another main process (MAINPID=) is how someone with root would pass for Arx before its gate. Find and stop that process':
+        'darle a systemd otro proceso principal (MAINPID=) es como alguien con root pasaría por Arx ante su gate. Busca ese proceso y páralo',
+    'a process of Arx ({unit}, pid {pid}) was moved out of its cgroup, to {cg}':
+        'sacaron un proceso de Arx ({unit}, pid {pid}) de su cgroup, a {cg}',
+    "moving it is how someone with root would get it out of systemd's reach and its limits. Arx still protects it; a restart puts it back":
+        'moverlo es como alguien con root lo sacaría del alcance de systemd y de sus límites. Arx lo sigue protegiendo; un reinicio lo devuelve a su sitio',
+    "Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Fix:  {cmd}":
+        'El gate de Arx no contesta, y es él quien comprueba las cuentas: no se autorizó nada. Arreglo:  {cmd}',
+    'someone may have stopped it, or it stopped answering. Fix:  {cmd}  (meanwhile, what loosens is refused)':
+        'puede que alguien lo parara, o que dejara de contestar. Arreglo:  {cmd}  (mientras, lo que afloja se niega)',
+    "arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it ({cmd}) and ask for the permit again":
+        'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arréglalo ({cmd}) y vuelve a pedir el permiso',
+    "Arx's gate is not answering: the maintenance pause it has not seen is ignored until it is back ({cmd})":
+        'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva ({cmd})',
+    "Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} (pids {pids})":
+        'el gate de Arx mató {n} proceso(s) que no eran de Arx dentro del cgroup de {unit} (pids {pids})',
+    "only Arx runs in Arx's cgroups: anything else there uses up the tasks and CPU it keeps for containing an attack":
+        'en los cgroups de Arx solo corre Arx: cualquier otra cosa ahí gasta las tareas y la CPU que guarda para contener un ataque',
+    'accounts.require_key is on: what is critical needs a key, and {name} has none. Enroll the first one (it accepts your 6-digit code for that):  sudo arx account key add':
+        'accounts.require_key está activo: lo crítico pide una llave, y {name} no tiene ninguna. Da de alta la primera (para eso vale tu código de 6 dígitos):  sudo arx account key add',
+    "What is critical asks for the signature of a key (accounts.require_key, on for a new install). Once the authenticator is set up, enroll {name}'s first key with the 6-digit code:  sudo arx account key add":
+        'Lo crítico pide la firma de una llave (accounts.require_key, activado en una instalación nueva). Con el autenticador listo, da de alta la primera llave de {name} con el código de 6 dígitos:  sudo arx account key add',
+    'accounts.require_key cannot be turned on while {names} have no key: each of them first:  sudo arx account key add':
+        'accounts.require_key no se puede activar mientras {names} no tengan llave: antes, cada una:  sudo arx account key add',
+    "⚠ The gate opened the window, but Arx's guardian does not trust this gate since it was restarted with other Arx accounts: Arx will not stop. If that restart was yours, vouch for the gate with an account with the «accounts» permission that existed before the restart (its same key or security key):  sudo arx protect trust. If none is left (for example, all the accounts were recreated), restart the server":
+        '⚠ El gate abrió la ventana, pero el guardián de Arx no se fía de este gate desde que se reinició con otras cuentas de Arx: Arx no se parará. Si ese reinicio fue tuyo, responde del gate con una cuenta con el permiso «accounts» que existiera antes del reinicio (con su misma clave o su llave de seguridad):  sudo arx protect trust. Si no queda ninguna (por ejemplo, se recrearon todas las cuentas), reinicia el servidor',
+    '✓ Done: within a sweep (30 s) the guardian trusts the gate again, and every channel is told.':
+        '✓ Hecho: en un barrido (30 s) el guardián vuelve a fiarse del gate, y se avisa por todos los canales.',
+    'vouch for the gate after a restart with other accounts, so that Arx accepts its windows again (an account with the accounts permission)':
+        'responder del gate tras un reinicio con otras cuentas, para que Arx vuelva a aceptar sus ventanas (una cuenta con el permiso accounts)',
+    "Arx's guardian trusts the gate: nothing to do.":
+        'El guardián de Arx se fía del gate: nada que hacer.',
+    'The gate did not take it ({why}): nothing changed.':
+        'El gate no lo tomó ({why}): no cambió nada.',
+    "Arx's guardian trusts the gate again: {a} vouched for it after its restart with other accounts":
+        'el guardián de Arx vuelve a fiarse del gate: {a} respondió de él tras su reinicio con otras cuentas',
+    'its windows can stop Arx again. If {a} did not do it, the accounts in the gate are not yours':
+        'sus ventanas vuelven a poder parar a Arx. Si no fue {a}, las cuentas del gate no son las tuyas',
+    'its gate was restarted and came back with its record of used codes set back (or without the mark that the server is governed by Arx accounts): someone with root edited it while the gate was stopped':
+        'su gate se reinició y volvió con el registro de códigos usados hacia atrás (o sin la marca de que el servidor se gobierna con cuentas de Arx): alguien con root lo editó con el gate parado',
+    'its gate was restarted and now trusts a different configuration, mode or pause than before: they may have been written while it was stopped':
+        'su gate se reinició y ahora da por buena otra configuración, otro modo u otra pausa que antes: puede que se escribieran con él parado',
+    'arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo apt remove arx  (or dnf remove arx)':
+        'arx-gate sigue en marcha hasta que se quite el paquete: guarda el permiso de quitar Arx. Ahora:  sudo apt remove arx  (o dnf remove arx)',
+    # 0.1.2 · cuentas (verificación final)
+    'more than one process passes for the main process of {unit} ({what}): none of them is taken as Arx':
+        'más de un proceso pasa por el proceso principal de {unit} ({what}): ninguno se da por Arx',
+    "a second copy of Arx's program started like systemd starts it is how someone with root would pass for Arx. Arx protects all of them and gives none the guardian's rights until only one is left; find the one that is not Arx's and stop it":
+        'una segunda copia del programa de Arx lanzada como la lanza systemd es como alguien con root se haría pasar por Arx. Arx los protege a todos y no le da a ninguno los derechos del guardián hasta que quede uno; busca el que no es de Arx y páralo',
+    '{n} process(es) that are not Arx run inside the cgroup of {unit} and were left alone because systemd runs them for the unit ({what})':
+        '{n} proceso(s) que no son de Arx corren dentro del cgroup de {unit} y se dejaron porque systemd los corre para la unidad ({what})',
+    "a command added to Arx's unit (ExecReload=, ExecStartPre=…) is how someone with root would keep a process there. Look at:  systemctl cat {unit}":
+        'una orden añadida a la unidad de Arx (ExecReload=, ExecStartPre=…) es como alguien con root mantendría ahí un proceso. Mira:  systemctl cat {unit}',
+    '{unit} carries what Arx did not put there: {what}':
+        '{unit} lleva lo que Arx no puso: {what}',
+    "a drop-in or an Exec*= line in Arx's own unit changes how systemd runs Arx, and Arx did not put it there. If it was not you, remove it and run  sudo systemctl daemon-reload":
+        'un drop-in o una línea Exec*= en la propia unidad de Arx cambia cómo la ejecuta systemd, y no lo puso Arx. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
+    "{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian did not know that account from before the restart: refused":
+        '{a} respondió del gate de Arx tras su reinicio con otras cuentas, y el guardián de Arx no conocía esa cuenta de antes del reinicio: rechazado',
+    'only an account the guardian saw in the gate before the restart, with the same key or security key, can vouch for it; one written in after the restart is how someone with root would get Arx to stop. If none is left, restart the server':
+        'solo puede responder una cuenta que el guardián vio en el gate antes del reinicio, con la misma clave o llave de seguridad; una escrita después del reinicio es como alguien con root conseguiría que Arx se parase. Si no queda ninguna, reinicia el servidor',
+    "The gate did not take it: Arx's guardian did not know that account from before the restart (or not with that key). Only an account with «accounts» from before the restart, with its same key or security key, can vouch for the gate. If none is left, restart the server:  sudo reboot":
+        'El gate no lo tomó: el guardián de Arx no conocía esa cuenta de antes del reinicio (o no con esa clave). Solo puede responder del gate una cuenta con «accounts» de antes del reinicio, con su misma clave o llave de seguridad. Si no queda ninguna, reinicia el servidor:  sudo reboot',
+    "what Arx's guardian knows of its gate (gate-seen.json), sealed":
+        'lo que el guardián de Arx sabe de su gate (gate-seen.json), sellado',
+    "gate-seen.json, what Arx's guardian knows of its gate, is not what it sealed in its log: someone edited or removed it":
+        'gate-seen.json, lo que el guardián de Arx sabe de su gate, no es lo que selló en su registro: alguien lo editó o lo borró',
+    'editing it is how someone with root would make a restarted guardian trust a gate it no longer trusted. It does not: the guardian follows what it sealed in its log':
+        'editarlo es como alguien con root conseguiría que un guardián reiniciado se fiara de un gate del que ya no se fiaba. No lo consigue: el guardián se rige por lo que selló en su registro',
+    "read the secrets of the Arx accounts' codes":
+        'leer los secretos de los códigos de las cuentas de Arx',
+    "  code secrets   guarded in the kernel for the previous gate; this one waits for the guardian to hand them over (meanwhile no account code can be checked)":
+        '  secretos TOTP   guardados en el núcleo para el gate anterior; este espera a que el guardián se los pase (mientras, no se puede comprobar ningún código de cuenta)',
+    "  code secrets   only the gate opens them; the kernel keeps refusing them to everyone else, also with the gate stopped (pinned in bpffs)":
+        '  secretos TOTP   solo los abre el gate; el núcleo se los sigue negando a todos los demás, también con el gate parado (fijado en bpffs)',
+    "  code secrets   only the gate opens them while it runs (mount bpffs at /sys/fs/bpf to keep them guarded when it stops)":
+        '  secretos TOTP   solo los abre el gate mientras corre (monta bpffs en /sys/fs/bpf para que sigan guardados cuando se pare)',
+    "  on disk        encrypted with a key sealed by the TPM":
+        '  en el disco     cifrados con una llave sellada por el TPM',
+    "  on disk        not encrypted (no TPM2 here)":
+        '  en el disco     sin cifrar (aquí no hay TPM2)',
+    "  gate memory    locked (never written to swap)":
+        '  memoria del gate bloqueada (nunca va al swap)',
+    "  gate memory    not locked":
+        '  memoria del gate sin bloquear',
+    "  code secrets   in the gate's file (self-protection is off:  arx protect on)":
+        '  secretos TOTP   en el fichero del gate (la autoprotección está apagada:  arx protect on)',
+    "  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)":
+        '  secretos TOTP   en el fichero del gate (la guarda del núcleo necesita el LSM bpf:  arx doctor)',
     # 0.1.2 · cobertura-kernel
     "the kernel refuses becoming root or taking a group with an abused capability, from sessions that do not administer and from services (bpf-lsm); reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent are recorded":
         "el núcleo niega hacerse root o tomar un grupo con una capacidad abusada, a las sesiones de quien no administra y a los servicios (bpf-lsm); leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona se apuntan",
@@ -8562,6 +8962,57 @@ ES = {
     "the attack again":
         "se quitó algo que Arx había dejado en el sistema sin registro ({what}: {who}); si hacía falta, Arx volverá a "
         "ver el ataque",
+    # verificación de 0c8abc4 (pista cuentas): identidad de antes del lanzamiento y systemd sin contestar
+    "the only process that passes for the main process of {unit} ({what}) was born before systemd started the unit: it is not taken as Arx":
+        "el único proceso que pasa por el principal de {unit} ({what}) nació antes de que systemd arrancara la unidad: no se toma por Arx",
+    "a copy of Arx's program started just before a restart is how someone with root would pass for Arx while the real one is not there yet (or its unit runs something else). Find that process and stop it; look at:  systemctl cat {unit}":
+        "una copia del programa de Arx arrancada justo antes de un reinicio es como alguien con root pasaría por Arx mientras el de verdad aún no está (o su unidad ejecuta otra cosa). Busca ese proceso y páralo; mira:  systemctl cat {unit}",
+    "Arx's gate cannot ask systemd about {units}: until it can, it takes no new process as Arx and does not sweep their cgroups":
+        "el gate de Arx no puede preguntar a systemd por {units}: hasta que pueda, no toma ningún proceso nuevo por Arx ni barre sus cgroups",
+    "systemd not answering on its private socket (/run/systemd/private) for seconds is a systemd in trouble, or someone in the way. Check:  systemctl status":
+        "que systemd no conteste en su socket privado (/run/systemd/private) durante segundos es un systemd con problemas, o alguien en medio. Revisa:  systemctl status",
+    "the kernel did not let {comm} (pid {pid}) read {path}, the secrets of the Arx accounts' codes ({n} time(s))":
+        "el núcleo no dejó a {comm} (pid {pid}) leer {path}, los secretos de los códigos de las cuentas de Arx ({n} vez/veces)",
+    "{tool} looks like a backup or antivirus tool walking /var/lib. Exclude that file from it: only Arx's gate reads it, and backups never carry those secrets (after restoring on another server, the accounts enrol their codes again). If {tool} is not yours, treat it as an attempt":
+        "{tool} parece una herramienta de copias o un antivirus que recorre /var/lib. Excluye ese fichero: solo lo lee el gate de Arx, y las copias nunca llevan esos secretos (al restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Si {tool} no es tuyo, trátalo como un intento",
+    "reading them is how someone with root would make valid codes for an Arx account and loosen Arx with it; only Arx's gate reads them":
+        "leerlos es como alguien con root fabricaría códigos válidos de una cuenta de Arx y con ella aflojaría Arx; solo los lee el gate de Arx",
+    # verificación de 0c8abc4, punto 2: el conjunto fijado de los secretos
+    "Arx's gate is down and the secrets of the accounts' codes ({path}) are on disk: {state}":
+        "el gate de Arx está parado y los secretos de los códigos de las cuentas ({path}) están en el disco: {state}",
+    "the kernel still refuses them to everyone (pinned)":
+        "el núcleo se los sigue negando a todos (fijado)",
+    "nothing guards them in the kernel now":
+        "el núcleo no los guarda ahora",
+    "stopping the gate is the first step to take those secrets (with them, valid codes for an Arx account). If nobody stopped it on purpose, start it and look at:  journalctl -u arx-gate":
+        "parar el gate es el primer paso para llevarse esos secretos (con ellos, códigos válidos de una cuenta de Arx). Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
+    "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate that was running before, and the guardian could not hand them over ({why})":
+        "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda para el gate que corría antes, y el guardián no pudo pasárselos ({why})",
+    "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), or when the gate may carry foreign code. Way out: restart the server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are then left behind)":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando el gate volvió sin el guardián allí para responder por él (parado, caído o muerto), o cuando el gate puede llevar código ajeno. Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras:  sudo arx account recover <nombre>  (los códigos de las demás se quedan atrás)",
+    "Arx's gate cannot open the secrets of the accounts' codes: the TPM does not open the key they are encrypted with (no TPM support, the TPM not ready yet, or another machine); nothing is overwritten":
+        "el gate de Arx no puede abrir los secretos de los códigos de las cuentas: el TPM no abre la llave con que van cifrados (sin soporte de TPM, el TPM aún no listo, u otra máquina); no se sobrescribe nada",
+    "while this lasts nobody can use an Arx account's code. If the TPM is back, restart the gate:  sudo systemctl restart arx-gate. If it is not coming back, each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Si el TPM vuelve, reinicia el gate:  sudo systemctl restart arx-gate. Si no va a volver, cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover <nombre>",
+    "remove or unmount what keeps those secrets guarded in the kernel":
+        "quitar o desmontar lo que guarda esos secretos en el núcleo",
+    "write into the kernel maps that guard those secrets":
+        "escribir en los mapas del núcleo que guardan esos secretos",
+    "taking that guard away (or registering itself in it) is how someone with root would get to read the accounts' code secrets; only Arx's gate and guardian touch it":
+        "quitar esa guarda (o registrarse en ella) es como alguien con root llegaría a leer los secretos de los códigos; solo la tocan el gate y el guardián de Arx",
+    "the file with the secrets of the accounts' codes ({path}) was removed behind the gate's back: the gate wrote it again from what it holds":
+        "el fichero de los secretos de los códigos de las cuentas ({path}) se borró a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
+    "the file with the secrets of the accounts' codes ({path}) was replaced behind the gate's back: the gate wrote it again from what it holds":
+        "el fichero de los secretos de los códigos de las cuentas ({path}) se sustituyó a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
+    "swapping it is how someone with root would slip in codes of their own; restoring it from a backup does the same (backups do not carry those secrets)":
+        "cambiarlo es como alguien con root colaría códigos suyos; restaurarlo de una copia hace lo mismo (las copias no llevan esos secretos)",
+    # verificación de 0c8abc4: bajar de versión sin perder los secretos de los códigos
+    "Arx's gate handed the secrets of the accounts' codes ({n}) back to /etc/arx/secrets.json for the permit of {a} to go back to Arx {to}":
+        "el gate de Arx devolvió los secretos de los códigos de las cuentas ({n}) a /etc/arx/secrets.json por el permiso de {a} para volver a Arx {to}",
+    "that version reads them only from there. If nobody goes back to that version, the guardian takes them out again when the permit ends":
+        "esa versión solo los lee de ahí. Si nadie vuelve a esa versión, el guardián los vuelve a quitar cuando acaba el permiso",
+    " The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that version.":
+        " Los secretos de los códigos de las cuentas ({n}) vuelven a estar en /etc/arx/secrets.json para esa versión.",
     # 0.1.2 · canarios
     'canary echo key on disk in clear although this machine has a TPM':
         'llave del eco de los canarios en claro en disco aunque esta máquina tiene TPM',
@@ -8743,6 +9194,15 @@ ES = {
         "ya no es el mismo fichero",
     "the mount failed":
         "el montaje falló",
+    # verificación de c0dbcc0
+    "the account {a} made its code again with its 12 words; Arx's gate left behind the code secrets it could not open and starts a new file. Accounts that must make theirs again: {lost}":
+        "la cuenta {a} rehízo su código con sus 12 palabras; el gate de Arx dejó atrás los secretos de los códigos que no podía abrir y empieza un fichero nuevo. Cuentas que deben rehacer el suyo: {lost}",
+    "each of them:  sudo arx account recover <name>  (with its 12 words). If it was not {a}, someone has their words":
+        "cada una:  sudo arx account recover <nombre>  (con sus 12 palabras). Si no fue {a}, alguien tiene sus palabras",
+    "  code secrets   the TPM does not open their key: nothing is overwritten and no account code can be checked (restart the gate when the TPM is back, or  arx account recover <name>)":
+        "  secretos TOTP   el TPM no abre su llave: no se sobrescribe nada y no se puede comprobar ningún código de cuenta (reinicia el gate cuando vuelva el TPM, o  arx account recover <nombre>)",
+    " Your account's key is stored so that version can check it.":
+        " La clave de tu cuenta queda guardada para que esa versión pueda comprobarla.",
     # 0.1.2 · refactors
     "HIGH":
         "ALTO",

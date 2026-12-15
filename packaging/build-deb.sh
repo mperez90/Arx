@@ -189,6 +189,10 @@ if [ -f "$KR" ] && [ -f /usr/lib/arx/keys/arx-archive-keyring.gpg ] && ! cmp -s 
   cp /usr/lib/arx/keys/arx-archive-keyring.gpg "$KR.arx-new" && chmod 0644 "$KR.arx-new" && mv -f "$KR.arx-new" "$KR"
 fi
 MARK=/run/arx/package-upgrade-active
+# Relevo de cuentas 0.1.2: dpkg también llama al postinst con «abort-remove» cuando el prerm se niega a quitar Arx (sin
+# permiso). Nada se sustituyó, y refresh-maintenance reiniciaba arx-gate: un reinicio sin explicación (aviso alto) y
+# unos segundos en los que el gate no contesta, justo cuando el dueño va a pedir el permiso (lab de systemd, 0.1.2).
+case "$1" in abort-remove|abort-deconfigure) exit 0 ;; esac
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
 # el zipapp; aquí vuelve a arrancar con un único archive coherente.
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
@@ -242,7 +246,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
   [ "$rc" = 3 ] && exit 1
   if [ -d /run/systemd/system ]; then
-    rc=0; arx service uninstall >/dev/null 2>&1 || rc=$?
+    rc=0; ARX_PKG_SCRIPT=1 arx service uninstall >/dev/null 2>&1 || rc=$?
     if [ "$rc" = 3 ]; then
       echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
       exit 1

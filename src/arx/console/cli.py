@@ -7,6 +7,8 @@ En el host de la consola (uno aparte, o el menos expuesto):
   arx console pair [--url URL]                   un código de un solo uso para emparejar un servidor
   arx console sessions [--revoke ID | --revoke-all]
   arx console code --reset                       un código nuevo para entrar (cierra todas las sesiones)
+  arx console passkey [--list | --remove N]      un código de alta para añadir una passkey desde el navegador (0.1.2)
+  arx console password                           la clave de la consola: con el código, la otra forma de entrar (0.1.2)
 En cada servidor protegido:
   arx witness add URL --pin … --code …          emparejar (la consola se reconoce sola)
   arx console actions on|off [--url URL]         aceptar acciones de esa consola (con tu palabra)
@@ -44,6 +46,10 @@ def register(sub) -> None:
     pse.add_argument("--revoke-all", action="store_true")
     pc = s.add_parser("code", help=tr("a new code to log into the screen"))
     pc.add_argument("--reset", action="store_true")
+    pk = s.add_parser("passkey", help=tr("a one-time code to add a passkey to the screen from your browser"))
+    pk.add_argument("--list", action="store_true", help=tr("the passkeys enrolled"))
+    pk.add_argument("--remove", type=int, default=None, metavar="N", help=tr("remove the passkey number N"))
+    s.add_parser("password", help=tr("set the console key: with the 6-digit code, the other way into the screen"))
     pa = s.add_parser("actions", help=tr("on a protected server: accept actions from a console (with your word)"))
     pa.add_argument("state", choices=("on", "off"))
     pa.add_argument("--url", default=None, help=tr("which console (if this server has more than one)"))
@@ -53,7 +59,7 @@ def register(sub) -> None:
 def run(args: argparse.Namespace) -> int:
     cmd = getattr(args, "console_cmd", None) or "status"
     return {"init": _init, "serve": _serve, "pair": _pair, "sessions": _sessions, "code": _code,
-            "actions": _actions, "status": _status}[cmd](args)
+            "passkey": _passkey, "password": _password, "actions": _actions, "status": _status}[cmd](args)
 
 
 # ── el host de la consola ────────────────────────────────────────────────────
@@ -79,9 +85,12 @@ def ensure(base: Path, hosts: list[str] | None = None, behind_tls: bool | None =
 def show_code(c: dict) -> None:
     import socket
     uri = totp.uri(c["totp"], f"arx-console@{socket.gethostname()}")
-    print(tr("Add this to your authenticator app (it is the ONLY way into the screen; shown once):"))
+    print(tr("Add this to your authenticator app (shown once). The code alone does not open the screen: it goes with "
+             "the console key."))
     print(f"  {uri}")
     print(tr("  secret: {s}", s=c["totp"]))
+    print(tr("  then choose how you get in:  arx console passkey  (a passkey: recommended)  ·  arx console password  "
+             "(a key, used together with this code)"))
 
 
 def serve(listen: str | None = None, ui: str | None = None, base: Path | None = None, ready=None) -> int:
@@ -177,6 +186,49 @@ def _sessions(args) -> int:
                                       b=time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last"])),
                                       ua=printable(r.get("agent") or "")[:60]))
     return 0
+
+
+def _passkey(args) -> int:
+    """0.1.2 (01-M3): una passkey se da de alta desde el navegador con un código de un solo uso que sale aquí, en el
+    host de la consola (quien puede ejecutar esto ya manda en ella)."""
+    a = _auth()
+    if args.list or args.remove is not None:
+        if args.remove is not None:
+            ok = a.remove_passkey(args.remove - 1)
+            print(tr("✓ passkey removed.") if ok else tr("No passkey with that number:  arx console passkey --list"))
+            return 0 if ok else 1
+        keys = a.passkeys()
+        if not keys:
+            print(tr("No passkey yet:  arx console passkey"))
+        for i, k in enumerate(keys, start=1):
+            print(f"  {i}  {k.get('alg'):<6} {k.get('rp'):<24} " + tr("added {a} · {label}",
+                  a=time.strftime("%Y-%m-%d", time.localtime(float(k.get("added") or 0))),
+                  label=printable(k.get("label") or "—")[:40]))
+        return 0
+    code = a.enroll_code()
+    print(tr("Open the console screen in your browser BY NAME (http://localhost:8446 through the SSH tunnel, or its "
+             "https name; browsers refuse passkeys on an IP address), choose «Add a passkey» and type this code. It "
+             "works once, for 15 minutes:"))
+    print(f"\n    {code}\n")
+    print(tr("The passkey must ask for your PIN, fingerprint or face (user verification): that is its second factor."))
+    return 0
+
+
+def _password(_args) -> int:
+    """0.1.2 (01-M3): la clave de la consola. Con el código de 6 dígitos es la forma de entrar donde no hay passkeys."""
+    a = _auth()
+    for _ in range(3):
+        k1 = config.read_word(tr("New console key (12-128 characters; a phrase is fine): "))
+        if config.read_word(tr("Repeat it: ")) != k1:
+            print("⚠ " + tr("they do not match"))
+            continue
+        if a.set_password(k1):
+            print("⚠ " + tr("the console key needs 12 to 128 characters and cannot be one character repeated"))
+            continue
+        a.revoke(None)
+        print(tr("✓ Console key set (every session was closed). You get in with it AND the 6-digit code of the console."))
+        return 0
+    return 1
 
 
 def _code(args) -> int:

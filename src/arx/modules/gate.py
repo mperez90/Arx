@@ -536,7 +536,8 @@ def container_zones(immutable: set[str]) -> list[dict]:
 
 
 def _real_safe(path: str) -> str:
-    """La ruta real, resuelta por el trabajador con plazo (un fuse-overlayfs de usuario no retiene a Arx: ronda 2, N8)."""
+    """La ruta real, resuelta por el trabajador con plazo (un fuse-overlayfs de usuario no retiene a Arx: ronda 2, N8).
+    En el gate, el trabajador es un hilo con el mismo plazo (gatefix5)."""
     from arx.modules import fsworker
     return fsworker.realpath(path) or path
 
@@ -1976,6 +1977,42 @@ def _cfg_sig() -> tuple:
     return tuple(out)
 
 
+def keeps_verifier() -> bool:
+    """¿Este servidor se gobierna con cuentas? Entonces el gate es quien las comprueba y no puede irse aunque lo demás
+    esté apagado: la CLI no vuelve al disco si el gate mandaba (revisión 0.1.2, O5)."""
+    from arx import accounts
+    return accounts.exist() or accounts.governs_mark()
+
+
+def _verifier_only(cfg: dict | None) -> int:
+    """Lo mínimo del gate cuando lo demás está apagado o no puede arrancar aquí: el socket de las cuentas y la
+    autoprotección (si el núcleo la admite), con su vigía de systemd."""
+    from arx.modules import selfprotect
+    _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
+    selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
+    selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
+    keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+    keeper.serve()
+    keeper.sync()
+    _sd_notify("READY=1")
+    print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
+          flush=True)
+    try:
+        while True:
+            time.sleep(2.0)
+            keeper.sync()
+            got = keeper.poll()
+            if got:
+                _append_events(_kernel_paths(got))
+            if keeper.accept_ok():        # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+                _sd_notify("WATCHDOG=1")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        keeper.close()
+    return 0
+
+
 def run_service(cfg: dict | None = None) -> int:
     """`arx gate run` (lo lanza arx-gate.service): siempre la identidad de quien abre ficheros sensibles; el bloqueo
     previo de exec, solo si lo activaste."""
@@ -1987,15 +2024,13 @@ def run_service(cfg: dict | None = None) -> int:
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
             and not ransomcanary.load():   # rc8: con cebos que vigilar, el gate corre aunque lo demás esté apagado
+        if keeps_verifier():
+            return _verifier_only(cfg)
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
         _sd_notify("READY=1")
         return 0
     sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
-    _no_core_dumps()
-    _forbid_processes()
-    if not _seccomp_no_processes():
-        print(tr("⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is",
-                 why=_seccomp_state["why"]), flush=True)
+    _barriers()
     g = Gate(cfg, mode)
     try:
         g.open()
@@ -2007,6 +2042,8 @@ def run_service(cfg: dict | None = None) -> int:
         st = config.read_json(_state_path(), {}) or {}
         st.update(unavailable={"at": time.time(), "why": str(e)[:200]}, files={"mode": "unavailable"})
         config.write_json(_state_path(), st)
+        if keeps_verifier():
+            return _verifier_only(cfg)
         _sd_notify("READY=1")
         return 0
     keeper = None
@@ -2017,6 +2054,8 @@ def run_service(cfg: dict | None = None) -> int:
             g.mark_data()   # rc8: el camino rápido contra lo destruido (notificación: no retiene a nadie)
         g.bpf_sync()
         g.brake_sync()
+        selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
+        selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + [
@@ -2105,7 +2144,8 @@ def run_service(cfg: dict | None = None) -> int:
             if time.monotonic() - last_ping >= WATCHDOG_PING_S:
                 last_ping = time.monotonic()
                 with sec("gate.2s.watchdog_ping"):
-                    _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
+                    if keeper.accept_ok():     # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+                        _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
             if time.monotonic() - last_mark > REMARK_EVERY_S:
                 last_mark = time.monotonic()
                 if g.bpf is not None:
@@ -2175,6 +2215,19 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
 
 
 _refused_where: set = set()
+
+
+def _barriers() -> None:
+    """Sin volcados de memoria y sin procesos nuevos (gatefix3/4: la red de Python y seccomp), en run_service y en
+    _verifier_only. Antes, lo único que el gate lanza y solo al arrancar: abrir (o crear) con el TPM la llave de datos
+    de los secretos de las cuentas (systemd-creds). Se puede llamar dos veces (_verifier_only tras un fallo de abrir)."""
+    from arx.modules import selfprotect
+    _no_core_dumps()
+    selfprotect.prepare_gate()
+    _forbid_processes()
+    if not _seccomp_state.get("on") and not _seccomp_no_processes():
+        print(tr("⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is",
+                 why=_seccomp_state["why"]), flush=True)
 
 
 def _forbid_processes() -> None:
@@ -2373,6 +2426,11 @@ def _no_core_dumps() -> None:
 UNIT_PATH = "/etc/systemd/system/arx-gate.service"
 
 
+def _unset_env() -> str:
+    from arx.modules import service
+    return service.UNSET_ENV
+
+
 def unit_text(exec_start: str) -> str:
     return f"""[Unit]
 Description=Arx gate - stops what services and containers try to run from writable places, before it runs
@@ -2385,6 +2443,8 @@ Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions
 Type=notify
 NotifyAccess=main
 ExecStart={exec_start} gate run
+# Nothing from the manager's environment loads code into the gate (systemctl set-environment LD_PRELOAD=…).
+UnsetEnvironment={_unset_env()}
 Restart=on-failure
 RestartSec=2
 # It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
@@ -2403,11 +2463,12 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=0
 OOMScoreAdjust=-1000
 MemoryMin=32M
-MemoryMax=256M
-TasksMax=16
+MemoryMax=512M
+TasksMax=64
 # It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
-# that a restart or an update of the gate leaves no gap. What ProtectKernelTunables=true does, written out: with it, /sys
-# stays read-only even under ReadWritePaths (measured, systemd 252 and 257), and nothing could be pinned.
+# that a restart or an update of the gate leaves no gap, and the guard of the accounts' code secrets, which stays in the
+# kernel when the gate stops. What ProtectKernelTunables=true does, written out: with it, /sys stays read-only even under
+# ReadWritePaths (measured, systemd 252 and 257), and nothing could be pinned.
 ProtectSystem=strict
 # /run/arx is writable: the self-protection socket (your word, and what the guard tells the gate) and the stop intents
 # live there. strict leaves /run read-only; ProtectKernelTunables= and ProtectControlGroups= used to leave it writable
@@ -2424,6 +2485,8 @@ ReadOnlyPaths=-/sys/module -/sys/power -/sys/firmware -/sys/firmware/efi/efivars
 ReadOnlyPaths=/sys/fs/cgroup
 InaccessiblePaths=-/proc/kallsyms -/proc/kcore
 ReadWritePaths=/var/lib/arx -/sys/fs/bpf
+# What the gate holds (the secrets of the accounts' codes) is locked in memory: never written to swap.
+LimitMEMLOCK=infinity
 ProtectHome=read-only
 NoNewPrivileges=true
 ProtectKernelModules=true
@@ -2470,7 +2533,7 @@ def _main_exec() -> str | None:
             m = service._EXEC_RE.search(f.read())
     except OSError:
         return None
-    return m.group(1) if m else None
+    return service.isolated(m.group(1)) if m else None
 
 
 def systemctl(*args: str) -> bool:

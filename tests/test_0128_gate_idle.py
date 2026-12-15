@@ -39,18 +39,18 @@ class ArxProcs(unittest.TestCase):
         _cg(self.root, "arx.service", (10, 11), descendants=0)
         with mock.patch.object(selfprotect.os, "walk", side_effect=AssertionError("os.walk")), \
                 mock.patch.object(selfprotect.os, "scandir", side_effect=AssertionError("scandir")):
-            self.assertEqual(sorted(selfprotect._procs_of("arx.service", self.root)), [10, 11])
+            self.assertEqual(sorted(selfprotect._cgroup_members("arx.service", self.root)), [10, 11])
 
     def test_children_are_still_found(self):
         _cg(self.root, "arx.service", (10,), descendants=2)
         _cg(self.root, "arx.service/helper", (20,), descendants=1)
         _cg(self.root, "arx.service/helper/inner", (30,), descendants=0)
-        self.assertEqual(sorted(selfprotect._procs_of("arx.service", self.root)), [10, 20, 30])
+        self.assertEqual(sorted(selfprotect._cgroup_members("arx.service", self.root)), [10, 20, 30])
 
     def test_without_cgroup_stat_it_walks_like_before(self):
         _cg(self.root, "arx.service", (10,))
         _cg(self.root, "arx.service/x", (40,))
-        self.assertEqual(sorted(selfprotect._procs_of("arx.service", self.root)), [10, 40])
+        self.assertEqual(sorted(selfprotect._cgroup_members("arx.service", self.root)), [10, 40])
 
 
 class PublishedIds(unittest.TestCase):

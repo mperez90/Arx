@@ -57,7 +57,7 @@ vb 'systemctl disable --now arx arx-gate arx-firewall 2>/dev/null; pkill -9 -f "
 check "paquete de este árbol instalado" vb "cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && \
     DEBIAN_FRONTEND=noninteractive dpkg -i ./dist/arx_all.deb >/dev/null 2>&1"
 limactl shell "$VM" sudo bash -c "umask 077; cat > /root/answers.json" <<JSON
-{"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "baseline_days": 1, "tier": "core",
+{"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "require_key": false, "baseline_days": 1, "tier": "core",
  "min_sev": "high", "ip_response": "block"}
 JSON
 check "arx setup desatendido (superadmin del lab)" vb "arx setup --answers /root/answers.json >/dev/null 2>&1"

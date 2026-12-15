@@ -238,7 +238,7 @@ if [ "\$1" -eq 0 ]; then
   [ "\$rc" = 3 ] && exit 1
 fi
 if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
-  rc=0; /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
+  rc=0; ARX_PKG_SCRIPT=1 /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
   if [ "\$rc" = 3 ]; then
     echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
     exit 1

@@ -34,6 +34,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -216,6 +217,7 @@ def _write_keys(d: dict) -> None:
     with os.fdopen(fd, "w") as f:
         f.write(text)
     integrity.register_own(AUTH_KEYS, text)
+    _write_sudoers(d)   # 01-L5: la regla de sudo nombra a cada equipo; cambia con ellos
 
 
 def _arx_path() -> str:
@@ -262,7 +264,7 @@ def inside(ip: str, nets: list) -> bool:
 # ── qué es cada comando ──────────────────────────────────────────────────────
 READ, OPERATE, SENSITIVE = "read", "operate", "sensitive"
 BREAKGLASS_OK = ("unlock", "blocks lift", "accept", "authorize", "undo", "unblock", "ai pending undo",
-                 "ai pending choose")
+                 "ai pending choose")   # «confirm» no: una petición caduca a los 10 min, antes que la espera
 
 
 def classify(argv: list[str]) -> tuple[str | None, str]:
@@ -316,6 +318,10 @@ def classify(argv: list[str]) -> tuple[str | None, str]:
         return READ, "pause"
     if h == "pause" and (n == 2 or (n == 4 and a[2] == "--reason")):   # rc14: aflojar con plazo
         return SENSITIVE, "pause"
+    if a == ["confirm"]:
+        return READ, "confirm"
+    if h == "confirm" and n == 2:   # 0.1.2 (01-M2): confirmar lo pedido desde un canal
+        return SENSITIVE, "confirm"
     if a == ["resume"]:
         return OPERATE, "resume"
     if h == "config":
@@ -331,8 +337,14 @@ def classify(argv: list[str]) -> tuple[str | None, str]:
     return None, tr("not available remotely: do it on the server")
 
 
-def perm_for(level: str, name: str) -> str:
-    """El permiso de cuenta que pide un comando remoto (rc14)."""
+def perm_for(level: str, name: str, argv: list | None = None) -> str:
+    """El permiso de cuenta que pide un comando remoto (rc14). `confirm <id>`: el de esa petición (revisión O10: una
+    pausa se confirma con «maintain», no con «decide»)."""
+    if name == "confirm" and level == SENSITIVE and argv and len(argv) == 2:
+        from arx.modules import confirm
+        entry = confirm.find(argv[1])
+        from arx import accounts
+        return entry["perm"] if entry and entry.get("perm") in accounts.PERMS else "decide"
     if level == READ:
         return "read"
     if level == OPERATE:
@@ -409,11 +421,44 @@ def _run_cli(argv: list[str], word: str | None) -> int:
         sys.stdin = old
 
 
+_CODE_FLAGS = ("--code", "-c")
+_SIX = re.compile(r"\d{6}")
+
+
+def _split_code(argv: list[str]) -> tuple[str | None, list[str]]:
+    """`--code 123456 status` → («123456», [«status»]). Lo usa la orden forzada y la consola restringida."""
+    if len(argv) >= 2 and argv[0] == "--code":
+        return argv[1], argv[2:]
+    return None, argv
+
+
+def _shown(argv: list[str], refused: bool = False) -> str:
+    """El comando tal como va al registro sellado y a los avisos, sin códigos. Revisión 0.1.2 (01-L7): el argv
+    rechazado iba íntegro al registro (y de ahí al testigo); un `--code 123456` mal colocado en la consola quedaba
+    escrito. Lo que sigue a `--code`/`-c` se tapa siempre; en un comando rechazado, también cualquier palabra de seis
+    dígitos (un código tecleado donde no tocaba)."""
+    out, hide = [], False
+    for a in argv:
+        if hide:
+            out.append("******")
+            hide = False
+        elif a in _CODE_FLAGS:
+            out.append(a)
+            hide = True
+        elif a.startswith("--code="):
+            out.append("--code=******")
+        elif refused and _SIX.fullmatch(a):
+            out.append("******")
+        else:
+            out.append(shlex.quote(a))
+    return " ".join(out)[:200]
+
+
 def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: str | None = None,
            nets: list | None = None, stdin=None, now: float | None = None) -> int:
     """Un comando de un equipo: clasificar, decidir, pedir lo que haga falta, ejecutar o programar, registrar."""
     level, name = classify(argv)
-    shown = " ".join(shlex.quote(x) for x in argv)[:200]
+    shown = _shown(argv, refused=level is None)
     where = inside(origin, nets if nets is not None else local_nets(cfg))
     base = {"device": did, "device_name": dev.get("name"), "origin": origin, "inside": where, "command": shown}
     if level is None:
@@ -428,8 +473,8 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
         a = accounts.load()["accounts"].get(acct or "")
         if not a or a.get("status") not in ("active",):
             action, why = "deny", tr("this device belongs to no active account (arx remote add … --account)")
-        elif perm_for(level, name) not in accounts.perms_of(a):
-            action, why = "deny", tr("the account {a} has no «{p}» permission", a=acct, p=perm_for(level, name))
+        elif perm_for(level, name, argv) not in accounts.perms_of(a):
+            action, why = "deny", tr("the account {a} has no «{p}» permission", a=acct, p=perm_for(level, name, argv))
         else:
             action, why = decide(dev, level, name, where)
     else:
@@ -441,19 +486,40 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
         print("⛔ " + why)
         return 2
     word = None
-    if level in (OPERATE, SENSITIVE):
+    grant = None
+    if acct and level == SENSITIVE:
+        # 0.1.2 (01-H2): la clave y el segundo factor de la cuenta se comprueban JUNTOS (los comprueba el gate si
+        # manda; antes, el código y luego la clave contra accounts.json). 01-M1: los fallos cuentan por (cuenta,
+        # equipo). Con una cuenta con llaves y algo crítico, el segundo factor es la firma de una de ellas
+        problem, grant = accounts.session_auth(
+            acct, perm_for(level, name, argv), shown, lambda: code or _ask(tr("Your 6-digit code: "), False, stdin),
+            lambda: _ask(tr("Security key: "), True, stdin), lambda prompt: _ask(prompt, False, stdin),
+            channel=f"remote:{did}")
+        if problem:
+            # revisión 0.1.2 (O1): con cuentas ya no hay «tres fallos y el equipo queda desactivado»: contaba también un
+            # código ya usado, una espera o el gate caído, y obligaba a ir al servidor. Lo cubren la espera por equipo
+            # y el tope de 100 fallos en 30 días de la cuenta (arx.throttle)
+            _record("remote_command", "high", tr("arx remote ({name}, {origin}): failed authentication for «{cmd}»",
+                                                 name=dev.get("name"), origin=origin, cmd=shown),
+                    allowed=False, level=level, **base)
+            _notify(tr("⚠ arx remote: failed authentication from {name} ({origin}) for «{cmd}».", name=dev.get("name"),
+                       origin=origin, cmd=shown), cfg)
+            print("⛔ " + problem)
+            return 2
+    elif level in (OPERATE, SENSITIVE):
         typed = code or _ask(tr("Your 6-digit code: "), False, stdin)
-        problem = accounts.check_code(acct, typed) if acct else _code_ok(typed)
+        # 01-M1: los fallos cuentan por (cuenta, equipo): una llave robada no bloquea la terminal ni a otro equipo
+        problem = accounts.check_code(acct, typed, channel=f"remote:{did}", perm=perm_for(level, name, argv)) if acct \
+            else _code_ok(typed)
         if problem:
             _record("remote_command", "med", tr("arx remote ({name}, {origin}): wrong code for «{cmd}»",
                                                 name=dev.get("name"), origin=origin, cmd=shown),
                     allowed=False, level=level, **base)
             print("⛔ " + problem)
             return 2
-    if level == SENSITIVE:
-        word = _ask(tr("Security key: ") if acct else tr("Authorization word: "), True, stdin)
-        ok_word = accounts.verify_pw(word, accounts.load()["accounts"][acct].get("pw")) if acct else \
-            bool(cfg.get("auth_word")) and config.verify_word(word, cfg.get("auth_word", {}))
+    if level == SENSITIVE and not acct:
+        word = _ask(tr("Authorization word: "), True, stdin)
+        ok_word = bool(cfg.get("auth_word")) and config.verify_word(word, cfg.get("auth_word", {}))
         if not ok_word:
             _record("remote_command", "high", tr("arx remote ({name}, {origin}): wrong word for «{cmd}»",
                                                  name=dev.get("name"), origin=origin, cmd=shown),
@@ -485,7 +551,7 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
     if argv[:2] in (["remote", "queue"], ["remote", "log"]):
         return print_queue() if argv[1] == "queue" else print_log()
     if acct:   # ya autenticado: los comandos no vuelven a preguntar, y solo para lo que su rol permite
-        with accounts.preauthorized(acct):
+        with accounts.preauthorized(acct, grant or accounts._GATE.get("grant")):
             return _run_cli(argv, None)
     return _run_cli(argv, word)
 
@@ -509,9 +575,7 @@ def serve(did: str, env: dict | None = None, stdin=None) -> int:
         except ValueError:
             print("⛔ " + tr("could not read the command"))
             return 2
-        code = None
-        if len(argv) >= 2 and argv[0] == "--code":
-            code, argv = argv[1], argv[2:]
+        code, argv = _split_code(argv)
         if argv and argv[0] == "arx":
             argv = argv[1:]
         return handle(argv, dev, did, origin, cfg, code, nets, stdin)
@@ -545,9 +609,10 @@ def _console(dev: dict, did: str, origin: str, cfg: dict, nets: list, stdin=None
         except ValueError:
             print("⛔ " + tr("could not read the command"))
             continue
+        code, argv = _split_code(argv)   # 01-L7: en la consola, `--code 123456 <comando>` vale como en una orden
         if argv and argv[0] == "arx":
             argv = argv[1:]
-        handle(argv, dev, did, origin, cfg, None, nets, stdin)
+        handle(argv, dev, did, origin, cfg, code, nets, stdin)
 
 
 def help_text() -> str:
@@ -645,7 +710,7 @@ def _still_allowed(o: dict) -> str | None:
     if accounts.exist():
         a = accounts.load()["accounts"].get(o.get("account") or dev.get("account") or "")
         level, name = classify(list(o.get("argv") or []))
-        if not a or a.get("status") != "active" or level is None or perm_for(level, name) not in accounts.perms_of(a):
+        if not a or a.get("status") != "active" or level is None or perm_for(level, name, list(o.get("argv") or [])) not in accounts.perms_of(a):
             return tr("its account no longer exists, is not active or lost the permission meanwhile")
     return None
 
@@ -713,10 +778,48 @@ def _open_identity_findings() -> set[str]:
             and not e.get("gone_at")}
 
 
-def sudoers_text(arx_path: str) -> str:
-    return ("# Arx · arx remote: arx-admin can only run the remote gateway (its keys force this exact command)\n"
-            f'Defaults:{ACCOUNT} !requiretty, env_keep += "SSH_CONNECTION SSH_CLIENT SSH_ORIGINAL_COMMAND"\n'
-            f"{ACCOUNT} ALL=(root) NOPASSWD: {arx_path} remote serve --device *\n")
+_DEVICE_ID = re.compile(r"[0-9a-f]{8}")
+
+
+def sudoers_text(arx_path: str, d: dict | None = None) -> str:
+    """La regla de sudo de `arx-admin`: la pasarela con el id EXACTO de cada equipo dado de alta y activo. Revisión
+    0.1.2 (01-L5): antes era `--device *`, y en sudoers ese comodín casa con cualquier resto de la línea: quien llegara
+    a ejecutar algo como arx-admin podía hacerse pasar por cualquier equipo o añadir argumentos. Sin equipos no hay
+    regla: arx-admin no puede ejecutar nada."""
+    d = load() if d is None else d
+    ids = sorted(did for did, dev in (d.get("devices") or {}).items()
+                 if isinstance(did, str) and _DEVICE_ID.fullmatch(did) and not (dev or {}).get("disabled"))
+    text = ("# Arx · arx remote: arx-admin can only run the remote gateway, once per enrolled device (its keys force "
+            "this exact command); generated from /etc/arx/remote.json, do not edit\n"
+            f'Defaults:{ACCOUNT} !requiretty, env_keep += "SSH_CONNECTION SSH_CLIENT SSH_ORIGINAL_COMMAND"\n')
+    if ids:
+        cmds = ", \\\n    ".join(f"{arx_path} remote serve --device {did}" for did in ids)
+        text += f"Cmnd_Alias ARX_REMOTE = {cmds}\n{ACCOUNT} ALL=(root) NOPASSWD: ARX_REMOTE\n"
+    return text
+
+
+def _write_sudoers(d: dict, run=subprocess.run) -> bool:
+    """Deja la regla de sudo al día con los equipos (solo si `arx remote init` ya la instaló). Lo que visudo no
+    acepta no se instala: se queda la anterior."""
+    if not os.path.exists(SUDOERS):
+        return False
+    text = sudoers_text(_arx_path(), d)
+    tmp = "/etc/sudoers.d/.arx-remote-check"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o440)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        ok = shutil.which("visudo") is None or run(["visudo", "-cf", tmp], capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    if ok:
+        _write_root_file(SUDOERS, text, 0o440)
+    return ok
 
 
 def sshd_text() -> str:
@@ -771,8 +874,8 @@ def init(cfg: dict, run=subprocess.run) -> tuple[bool, list[str]]:
         os.chown(p, 0, 0)
         os.chmod(p, 0o755)
     _write_keys(load())
-    # 2) sudoers: solo la pasarela
-    text = sudoers_text(arx_path)
+    # 2) sudoers: solo la pasarela, y solo para los equipos dados de alta
+    text = sudoers_text(arx_path, load())
     tmp = "/etc/sudoers.d/.arx-remote-check"
     with open(tmp, "w") as f:
         f.write(text)

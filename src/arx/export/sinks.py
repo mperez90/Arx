@@ -46,7 +46,7 @@ def validate(spec: dict) -> list[str]:
     """Lo que está mal en la definición de un destino (vacío si nada)."""
     errs = []
     name, typ = spec.get("name"), spec.get("type")
-    if not isinstance(name, str) or not NAME_RE.match(name):
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):   # fullmatch: «$» dejaba pasar un \n final (07-#5)
         errs.append("name: 1-32 of a-z 0-9 _ - (starting with a letter or digit)")
     if typ not in TYPES:
         errs.append(f"type: one of {', '.join(TYPES)}")
