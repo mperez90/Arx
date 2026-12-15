@@ -175,13 +175,14 @@ class SlowRules(_Vaccines):
             self.assertIn("vaccine_rule_quarantined", f.read())
 
     def test_rules_left_unchecked_by_the_total_budget_are_continued_next_sweep(self):
-        self.apply({f"v.{c}": [(c, SLOW.replace("Q", c.upper()), "malicious")] for c in "qrstuvwxyz"})
+        # 25 reglas lentas: con un tope total de 1 s de CPU no caben en un barrido en ninguna máquina
+        self.apply({f"v.{c}": [(c, SLOW.replace("Q", c.upper()), "malicious")] for c in "bcdefghijklmnoprstuvwxyz0"})
         path = self.file(b"a" * (3 << 20))
         with mock.patch.object(vaccines, "RULES_HIT_CPU_S", 1):
             first = self.off_main(lambda: sandbox._analyze_cached(path))
             self.assertEqual(first["verdict"], "unknown", first)
             self.assertTrue(first.get("rules_pending"))
-            for _ in range(6):
+            for _ in range(12):
                 rep = self.off_main(lambda: sandbox._analyze_cached(path))
                 if not rep.get("rules_pending"):
                     break

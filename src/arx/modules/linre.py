@@ -47,6 +47,8 @@ _POSSESSIVE = getattr(_c, "POSSESSIVE_REPEAT", None)
 _REPEATS = {_c.MAX_REPEAT, _c.MIN_REPEAT} | ({_POSSESSIVE} if _POSSESSIVE is not None else set())
 _CHARS = [chr(i) for i in range(256)]
 _UNKNOWN, _MATCHED = -1, -2
+# Python < 3.14: \B no casa nunca con el texto vacío (3.14 lo cambió); se reproduce el del intérprete que corre
+_NB_EMPTY = re.search(r"\B", "") is not None
 
 
 class Unsupported(ValueError):
@@ -243,7 +245,7 @@ class Matcher:
                 elif code == _BOUND:
                     ok = wp != wn
                 elif code == _NBOUND:
-                    ok = wp == wn
+                    ok = wp == wn and (_NB_EMPTY or not (at_start and cls is None))
                 else:   # _NOTIN: una posesiva solo para antes si lo que viene no es de su clase
                     ok = cls is None or sid not in members
                 if ok:
