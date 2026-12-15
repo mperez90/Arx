@@ -365,6 +365,8 @@ class DnsBootTests(Host):
         self.assertIn("inactive", c["detail"])
 
     def test_what_it_wrote_must_be_fresh_and_of_this_boot(self):
+        self.dns["at"] = NOW.timestamp() + 0.4             # escrito mientras doctor miraba: es de ahora
+        self.assertEqual(self.check("dns_boot")["status"], "ok")
         self.dns["at"] = NOW.timestamp() - 600
         self.assertEqual(self.check("dns_boot")["status"], "fail")
         self.dns.update(at=NOW.timestamp() - 2, same_boot=False)

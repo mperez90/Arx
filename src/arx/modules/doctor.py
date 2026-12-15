@@ -939,7 +939,8 @@ def check_dns_boot(c: dict) -> dict:
                       tr("sudo systemctl start arx-dnsearly  ·  if it does not stay up:  journalctl -u arx-dnsearly -n 50"))
     data = dnsearly.store(force=True)
     now = c["now"].timestamp()
-    if not data or not data["same_boot"] or data["at"] is None or not 0 <= now - data["at"] <= dnsearly.LIVE_S:
+    if not data or not data["same_boot"] or data["at"] is None \
+            or not -dnsearly.FUTURE_S <= now - data["at"] <= dnsearly.LIVE_S:   # escrito mientras se mira: es de ahora
         age = tr("this boot") if not data or data["at"] is None else _human_age(now - data["at"])
         return _check("dns_boot", FAIL, tr("the DNS watch has not written what it sees for {age}", age=age),
                       "journalctl -u arx-dnsearly -n 50")

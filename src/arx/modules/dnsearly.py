@@ -843,7 +843,8 @@ def parse(raw: dict, boot: str | None = None, now: float | None = None) -> dict 
 def live(data: dict | None, now: float | None = None) -> bool:
     """¿Escucha ahora (de este arranque, con la regla y el grupo, y lo guardado es reciente)?"""
     now = time.time() if now is None else now
-    return bool(data and data["listening"] and data["at"] is not None and 0 <= now - data["at"] <= LIVE_S)
+    # lo escrito un instante después de tomar `now` (el fichero cambia mientras se pregunta) también es de ahora
+    return bool(data and data["listening"] and data["at"] is not None and -FUTURE_S <= now - data["at"] <= LIVE_S)
 
 
 def spans(now: float | None = None) -> list[tuple[float, float]]:
