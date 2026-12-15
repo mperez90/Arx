@@ -375,6 +375,125 @@ def drain() -> list[dict]:
     return out
 
 
+# ── 0.1.2 · lim-kernel (L1-9): el linaje del núcleo ──────────────────────────
+# Un proceso que ejecutó algo dentro de un contenedor (o de un chroot) lleva una marca que el núcleo hereda en cada fork
+# (kshield, tracepoints): salir de su cgroup, hacer doble fork o entrar en todos los espacios del host no se la quita.
+# Lo que ejecuta con la raíz del host teniéndola es un escape probado, haya drift o no. Para distinguir el nsenter de
+# serie de un driver CSI (mount, iscsiadm, mkfs en el host) del que abre una shell del host, cuenta QUÉ ejecuta fuera:
+# una shell, un intérprete o una herramienta de red sube a crítico y se congela; lo demás, alto y se aprende por imagen.
+HOST_SHELLS = re.compile(r"^(?:sh|bash|dash|zsh|ksh|mksh|ash|fish|busybox|python[\d.]*|perl[\d.]*|ruby[\d.]*|node|"
+                         r"php[\d.]*|lua[\d.]*|tclsh[\d.]*|nc|ncat|netcat|socat|telnet|curl|wget|ssh|scp|sshd|"
+                         r"crontab|at|systemd-run|chroot|nsenter|unshare|setsid|nohup|script|expect)$")
+_cg_paths: dict = {}
+
+
+def cgroup_path_of(cg_id: int, root: str = "/sys/fs/cgroup", depth: int = 8) -> str | None:
+    """La ruta (relativa) del cgroup con ese id (su número de inodo), o None si ya no existe. Con caché."""
+    if not isinstance(cg_id, int) or cg_id <= 1:
+        return None
+    hit = _cg_paths.get(cg_id)
+    if hit and os.path.isdir(os.path.join(root, hit)):
+        return hit
+    todo = [("", 0)]
+    seen = 0
+    while todo and seen < 20000:
+        rel, d = todo.pop()
+        try:
+            with os.scandir(os.path.join(root, rel) if rel else root) as it:
+                for e in it:
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                    seen += 1
+                    sub = f"{rel}/{e.name}" if rel else e.name
+                    if e.inode() == cg_id:
+                        _cg_paths[cg_id] = sub
+                        while len(_cg_paths) > 512:
+                            _cg_paths.pop(next(iter(_cg_paths)))
+                        return sub
+                    if d + 1 < depth:
+                        todo.append((sub, d + 1))
+        except OSError:
+            continue
+    return None
+
+
+def note_lineage(events, proc: str = PROC) -> int:
+    """Del gate (acción kshield_escape): lo que ejecutó con la raíz del host llevando la marca de contenedor, a la cola
+    del barrido (que tiene el contexto: imágenes aprendidas, drift, congelar). Devuelve cuántos entraron."""
+    n = 0
+    for e in events or ():
+        pid = e.get("pid")
+        if not isinstance(pid, int) or pid <= 1:
+            continue
+        path = cgroup_path_of(int(e.get("cgroup") or 0))
+        box = containers.identify(path) if path else None
+        exe = str(e.get("exe") or "")
+        ev = {"pid": pid, "exe": exe, "box": box or {"id": f"cgroup-{e.get('cgroup')}", "cgroup": path},
+              "escaped": "lineage" if e.get("full") else "lineage_root", "tool": False, "at": time.time(),
+              "host_shell": bool(HOST_SHELLS.match(os.path.basename(exe))), "lineage": True}
+        try:
+            from arx.modules import execwatch
+            st = execwatch._stat(pid)
+            if st:
+                ev["start"] = st[1]
+        except Exception:  # noqa: BLE001
+            pass
+        _events.append(ev)
+        n += 1
+    return n
+
+
+def lineage_findings(events) -> list[dict]:
+    """Para gate.findings: el escape se apunta al momento y lo juzga el barrido (no hay hallazgo aquí)."""
+    note_lineage(events)
+    return []
+
+
+def lineage_candidates(marks, proc: str = PROC, host: dict | None = None, in_box=None) -> list[dict]:
+    """Del barrido: los procesos marcados por el núcleo que hoy están fuera (raíz o espacio de montaje del host) y ya
+    no cuelgan del cgroup de un contenedor (lo que sí cuelga lo ve la regla de siempre). Aunque no hayan ejecutado nada
+    después de salir (un setns desde Python) y aunque Arx no viera la salida del cgroup (estaba parado)."""
+    host = host or host_ns(proc)
+    in_box = set(in_box or ())
+    out = []
+    for m in list(marks or ())[:8192]:
+        pid = m.get("pid")
+        if not isinstance(pid, int) or pid <= 1 or pid in in_box:
+            continue
+        where = escaped(pid, proc, host)
+        if not where:
+            continue
+        if containers.identify(_read(f"{proc}/{pid}/cgroup")):
+            continue
+        try:
+            exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+        path = cgroup_path_of(int(m.get("cgroup") or 0))
+        box = containers.identify(path) if path else None
+        ev = {"pid": pid, "exe": exe, "box": box or {"id": f"cgroup-{m.get('cgroup')}", "cgroup": path},
+              "escaped": "lineage", "tool": False, "lineage": True,
+              "host_shell": bool(HOST_SHELLS.match(os.path.basename(exe)))}
+        try:
+            from arx.modules import execwatch
+            st = execwatch._stat(pid)
+            if st:
+                ev["start"] = st[1]
+        except Exception:  # noqa: BLE001
+            pass
+        out.append(ev)
+    return out
+
+
+def _gate_lineage() -> list[dict]:
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "lineage"}, timeout=2.0) or {}
+    except Exception:  # noqa: BLE001
+        return []
+    return list(r.get("contained") or []) if r.get("ok") else []
+
+
 # ── 4 · el socket del runtime ────────────────────────────────────────────────
 NETLINK_SOCK_DIAG = 4
 SOCK_DIAG_BY_FAMILY = 20
@@ -514,7 +633,7 @@ def _comm(pid, proc: str = PROC) -> str:
 
 
 def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, images: dict | None = None,
-          moved=None) -> tuple[list[dict], dict]:
+          moved=None, lineage=None) -> tuple[list[dict], dict]:
     """(hallazgos, {conjunto: imágenes que se aprenden}). `procs`: sensors.container_processes(); `images`: la primera
     vez que se vio correr cada imagen (gracia de imagen); `moved`: procesos que salieron del cgroup de su contenedor."""
     from arx.i18n import tr
@@ -600,6 +719,12 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
         if age is None or age >= ESCAPE_MIN_AGE_S:
             candidates.append({**m, "escaped": "cgroup", "tool": False})
             drift_boxes.add(str((m.get("box") or {}).get("id")))   # salir a mano del cgroup ya es un acto hostil
+    # 0.1.2 · lim-kernel (L1-9): lo que el núcleo marcó al ejecutar dentro y hoy está fuera, aunque haya salido de su
+    # cgroup, haya hecho doble fork o no haya ejecutado nada después
+    seen_pids = {c.get("pid") for c in candidates}
+    for c in lineage_candidates(_gate_lineage() if lineage is None else lineage, proc, host,
+                                {d["pid"] for d in procs} | seen_pids):
+        candidates.append(c)
     candidates.sort(key=lambda ev: ev.get("escaped") != "cgroup")   # lo más grave primero: no lo tapa otro igual
     for ev in candidates:
         box = ev["box"]
@@ -615,14 +740,18 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
             seen_escape.add(key)
             # O2: congelar solo con drift (lo soltado en el contenedor, o un proceso suyo que no venía en la imagen) o
             # si salió de su cgroup a mano; sin eso (el nsenter de serie de un driver CSI), alto, aviso y se aprende
-            drift = bool(ev.get("drift")) or str(box.get("id")) in drift_boxes or ev["escaped"] in ("cgroup", "helper")
+            drift = bool(ev.get("drift")) or str(box.get("id")) in drift_boxes or ev["escaped"] in ("cgroup", "helper") \
+                or bool(ev.get("host_shell"))   # lim-kernel: una shell o un intérprete en el host, sin drift también
             if not drift and names & known_escape:
                 continue
             # verificación final (N3): un escape, aun sin drift, no se aprende en silencio (alto, sin congelar: se acepta
             # con arx accept si es un driver de almacenamiento o de red)
             what = {"mnt": tr("mount namespace"), "root": tr("root directory"),
                     "cgroup": tr("host's cgroups (it moved itself out of the container)"),
-                    "helper": tr("kernel helper (release_agent)")}.get(ev["escaped"], ev["escaped"])
+                    "helper": tr("kernel helper (release_agent)"),
+                    "lineage": tr("root and namespaces (the kernel tracked it from inside the container)"),
+                    "lineage_root": tr("root filesystem (it mounted the host's disk from inside the container)")
+                    }.get(ev["escaped"], ev["escaped"])
             out.append({
                 "sev": "crit" if drift else "high", "kind": "container_escape", "set": "container_escape",
                 "item": item,

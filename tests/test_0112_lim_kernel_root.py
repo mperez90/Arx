@@ -389,6 +389,28 @@ except b.BpfError as e:
             p.kill()
             sh("pkill -f 'sleep 30'")
 
+    def test_escape_back_to_the_host_is_recorded(self):
+        """Un «contenedor» con el espacio de pids del host (hostPID) y su propia raíz (un overlay sobre /, como una
+        imagen): lo que ejecuta dentro recibe la marca; `nsenter -t 1 -m` hacia una orden del host es el escape."""
+        base = tempfile.mkdtemp(dir=self.tmp)
+        root, up, work = (os.path.join(base, n) for n in ("root", "up", "work"))
+        for d in (root, up, work):
+            os.mkdir(d)
+        try:
+            rc, out = sh(f"unshare -m sh -c 'mount -t overlay ov -o lowerdir=/,upperdir={up},workdir={work} {root} && "
+                         f"mount -t proc proc {root}/proc && chroot {root} /bin/sh -c "
+                         f"\"/bin/true; nsenter -t 1 -m -- /bin/true\"'")
+            self.assertEqual(rc, 0, out)
+            time.sleep(0.2)
+            esc = self.lin.escapes()
+            self.assertTrue(esc and esc[0]["full"], esc)
+            # dentro de su raíz, nada
+            sh(f"unshare -m sh -c 'mount -t overlay ov -o lowerdir=/,upperdir={up},workdir={work} {root} && "
+               f"chroot {root} /bin/sh -c /bin/true'")
+            time.sleep(0.2)
+            self.assertEqual(self.lin.escapes(), [])
+        finally:
+            shutil.rmtree(base, True)
 
 
 if __name__ == "__main__":

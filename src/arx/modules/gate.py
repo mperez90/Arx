@@ -2211,6 +2211,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             for f in kguard.findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
+        if action == "kshield_escape":   # 0.1.2 · lim-kernel (L1-9): salió de un contenedor (lo dice su linaje)
+            from arx.modules import ctrescape
+            for f in ctrescape.lineage_findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
             from arx.modules import selfprotect
             for f in selfprotect.findings([e]):

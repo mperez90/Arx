@@ -22,7 +22,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import bpflsm as b  # noqa: E402
-from arx.modules import kguard, kshield, procid, response, safepath, selfprotect  # noqa: E402
+from arx.modules import ctrescape, kguard, kshield, procid, response, safepath, selfprotect  # noqa: E402
 
 # desplazamientos de mentira (el ensamblador no los mira; el verificador sí, en la prueba de root)
 OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000, "tgid": 1200, "comm": 1800,
@@ -291,6 +291,41 @@ class ProcessIdentity(unittest.TestCase):
 
 
 
+class ContainerLineage(unittest.TestCase):
+    def test_what_runs_on_the_host_decides(self):
+        ctrescape._events.clear()
+        with mock.patch.object(ctrescape, "cgroup_path_of", return_value="system.slice/docker-abc.scope"):
+            n = ctrescape.note_lineage([{"pid": 77, "cgroup": 999, "full": True, "exe": "/usr/bin/bash"},
+                                        {"pid": 78, "cgroup": 999, "full": True, "exe": "/usr/bin/mount"},
+                                        {"pid": 79, "cgroup": 999, "full": False, "exe": "/bin/sh"}])
+        self.assertEqual(n, 3)
+        evs = ctrescape.drain()
+        self.assertEqual([(e["pid"], e["host_shell"], e["escaped"]) for e in evs],
+                         [(77, True, "lineage"), (78, False, "lineage"), (79, True, "lineage_root")])
+        self.assertEqual(ctrescape.lineage_findings([]), [])
+
+    def test_marked_and_outside_is_a_candidate_even_out_of_its_cgroup(self):
+        root = tempfile.mkdtemp(dir=_TMP)
+        os.makedirs(os.path.join(root, "50"))
+        with open(os.path.join(root, "50", "cgroup"), "w") as f:
+            f.write("0::/user.slice\n")
+        os.symlink("/usr/bin/bash", os.path.join(root, "50", "exe"))
+        with mock.patch.object(ctrescape, "escaped", return_value="mnt"), \
+                mock.patch.object(ctrescape, "cgroup_path_of", return_value=None):
+            got = ctrescape.lineage_candidates([{"pid": 50, "cgroup": 9, "birth_ns": 1}], proc=root, host={})
+        self.assertEqual([(g["pid"], g["escaped"], g["host_shell"]) for g in got], [(50, "lineage", True)])
+        with mock.patch.object(ctrescape, "escaped", return_value=None):
+            self.assertEqual(ctrescape.lineage_candidates([{"pid": 50, "cgroup": 9}], proc=root, host={}), [])
+
+    def test_cgroup_path_by_id(self):
+        root = tempfile.mkdtemp(dir=_TMP)
+        os.makedirs(os.path.join(root, "system.slice", "docker-abc.scope"))
+        cg = os.stat(os.path.join(root, "system.slice", "docker-abc.scope")).st_ino
+        ctrescape._cg_paths.clear()
+        self.assertEqual(ctrescape.cgroup_path_of(cg, root), "system.slice/docker-abc.scope")
+        self.assertIsNone(ctrescape.cgroup_path_of(1, root))
+
+
 class Holding(unittest.TestCase):
     def test_the_mark_goes_before_the_sigstop(self):
         asked = []
@@ -344,6 +379,12 @@ class GateOps(unittest.TestCase):
         self.assertFalse(k._hold_op({"op": "hold_family", "id": "7"})["ok"])
         k.lin = None
         self.assertFalse(k._hold_op({"op": "hold_mark", "pids": [10]})["ok"])
+
+    def test_escapes_become_gate_events(self):
+        k = selfprotect.Keeper({})
+        k.lin = self.Lin()
+        k._lineage_tick()
+        self.assertEqual([e["action"] for e in k.events], ["kshield_escape"])
 
     def test_learned_exemptions_reach_the_shield(self):
         k = selfprotect.Keeper({})

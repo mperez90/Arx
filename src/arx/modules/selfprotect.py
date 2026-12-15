@@ -359,12 +359,12 @@ class Keeper:
             print(tr("⚠ gate: the process lineage could not load ({e})", e=self.lin_why), flush=True)
 
     def _lineage_tick(self) -> None:
-        """Cada 30 s, las marcas de procesos muertos."""
+        """Lo que escapó de un contenedor (al momento, con su contador) y, cada 30 s, las marcas de procesos muertos."""
         lin = self.lin
         if lin is None:
             return
-        esc = []
         try:
+            esc = lin.escapes()
             now = time.monotonic()
             at = getattr(self, "_lin_at", None) or {"prune": now}
             if now - at.get("prune", now) >= 30.0:
@@ -761,6 +761,8 @@ class Keeper:
             reply = {"ok": True}
         elif op in ("hold_mark", "hold_family", "hold_clear") and pid in _procs_of("arx.service"):
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
+        elif op == "lineage" and pid in _procs_of("arx.service"):   # 0.1.2 · lim-kernel (L1-9)
+            reply = {"ok": self.lin is not None, "contained": self.lin.contained()[:8192] if self.lin else []}
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
