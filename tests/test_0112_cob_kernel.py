@@ -700,7 +700,25 @@ class LoginRecords(unittest.TestCase):
         with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/sbin/sshd" if "999999901" in p
                                else "/usr/sbin/php-fpm8.2"):
             got = kcover.login_records([pam, forged])
-        self.assertEqual([(f["kind"], f["sev"], f["target"]["loginuid"]) for f in got], [("self_tamper", "high", 0)])
+        self.assertEqual([(f["kind"], f["sev"], f["target"]["loginuid"]) for f in got], [("self_tamper", "med", 0)])
+        # O-N4: Teleport, xinetd o Webmin (un script de perl: por su comm) abren sesiones con pam_loginuid
+        webmin = ['type=LOGIN msg=audit(1700000000.3:7): pid=999999903 uid=0 old-auid=4294967295 auid=1000 '
+                  'tty=(none) old-ses=4294967295 ses=11 comm="miniserv.pl" res=1']
+        with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/bin/perl"):
+            self.assertEqual(kcover.login_records([webmin]), [])
+
+    def test_auditd_and_the_connector_agree_on_the_same_act(self):
+        """O-N3: el `sudo strace -p sshd` de quien administra, por auditd, es informativo como por el conector."""
+        from arx.modules import sensors
+        privwatch.reset()
+        self.addCleanup(privwatch.reset)
+        privwatch.set_admins({0, 1000}, nonadmins=set())
+        line = ('type=SYSCALL msg=audit(1765000000.1:42): arch=c000003e syscall=101 success=yes exit=0 a0=10 a1=4d2 '
+                'a2=0 a3=0 pid=999999777 auid=1000 uid=0 comm="strace" exe="/usr/bin/strace" key="arx_ptrace"')
+        with mock.patch.object(sensors, "_proc_cgroup", lambda pid: ""), \
+                mock.patch.object(sensors.os, "readlink", lambda path: "/usr/sbin/sshd" if "/1234/" in path else "x"):
+            ev = sensors.read_ptrace_events([line])
+        self.assertEqual(ev[0]["sev"], "info")
 
 
 class Intrusion(unittest.TestCase):

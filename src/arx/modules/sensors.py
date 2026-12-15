@@ -991,11 +991,14 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
         login = f.get("auid", "4294967295") not in ("4294967295", "-1")
         quiet = False
         if _PTRACE_SENSITIVE.match(vname):
-            # 0.1.2 · cobertura-kernel, bloque 7 (O10): un servicio de paquete (EDR, KernelCare/libcare, CRIU) que lee
-            # la memoria de sshd es aviso alto, sin suspenderlo; lo de una sesión o de fuera de un paquete, crítico
+            # 0.1.2 · cobertura-kernel (bloque 7, O10; tercera ronda, O-N3): la misma gravedad que el conector y el
+            # núcleo para el mismo acto: una sesión de administración, informativo (el `sudo strace -p sshd` de un
+            # admin ya no es crítico por aquí); un servicio de paquete (EDR, KernelCare/libcare, CRIU), alto sin
+            # suspender; de fuera de un paquete o desde un sitio temporal, crítico
             from arx.modules import privwatch
-            sev = "crit" if login else privwatch.memory_sev(None, exe)
-            quiet = sev != "crit"
+            auid = int(f["auid"]) if login and str(f.get("auid", "")).isdigit() else None
+            sev = privwatch.memory_sev(auid, exe, int(tracer) if str(tracer).isdigit() else None)
+            quiet = sev != "crit" and auid is None
         elif (str(tracer).isdigit() and _in_a_container(cg, int(tracer))) or \
                 (cg.startswith("system.slice/") and cg.endswith(".service")):
             sev = "high"

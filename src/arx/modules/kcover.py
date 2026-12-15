@@ -282,14 +282,18 @@ def packaged_fcaps(now: float | None = None, scan=FCAP_SCAN) -> list[str]:
 
 
 # ── S5: quién cambia un loginuid ─────────────────────────────────────────────
-PAM_PROGRAMS = frozenset({"sshd", "sshd-session", "login", "cron", "crond", "atd", "systemd", "gdm-session-worker",
-                          "gdm-session-wor", "lightdm", "sddm-helper", "xrdp-sesman", "systemd-logind", "vsftpd",
-                          "proftpd", "run0", "systemd-run", "cockpit-session", "dovecot", "screen", "tmux"})
+PAM_PROGRAMS = frozenset({"sshd", "sshd-session", "sshd-auth", "login", "cron", "crond", "atd", "systemd",
+                          "gdm-session-worker", "gdm-session-wor", "lightdm", "sddm-helper", "xrdp-sesman",
+                          "systemd-logind", "vsftpd", "proftpd", "pure-ftpd", "run0", "systemd-run", "cockpit-session",
+                          "dovecot", "screen", "tmux", "runuser",
+                          # tercera ronda (O-N4): lo que también abre sesiones con pam_loginuid
+                          "teleport", "xinetd", "in.telnetd", "in.rlogind", "in.rexecd", "in.rshd", "miniserv.pl",
+                          "usermin", "dropbear", "openvpn", "guacd"})
 
 
 def login_records(events=None) -> list[dict]:
     """Los registros type=LOGIN de auditd (el núcleo los escribe cada vez que cambia un loginuid): de algo que no es un
-    programa de inicio de sesión (PAM), alto. Un servicio o un webshell que escribe 0 o la cuenta de otro en
+    programa de inicio de sesión (PAM), medio. Un servicio o un webshell que escribe 0 o la cuenta de otro en
     /proc/self/loginuid se hace pasar por una sesión (revisión 0.1.2, S5)."""
     from arx.modules import sensors
     out = []
@@ -307,9 +311,11 @@ def login_records(events=None) -> list[dict]:
         except OSError:
             pass
         comm = os.path.basename(exe) or (f.get("comm") or "")
-        if comm in PAM_PROGRAMS:
+        if comm in PAM_PROGRAMS or (f.get("comm") or "") in PAM_PROGRAMS:   # un script (Webmin): su comm
             continue
-        out.append({"kind": "self_tamper", "sev": "high",
+        # tercera ronda (O-N4): medio; escribir un loginuid ya no hace a nadie administrador (fuera de su user-<lu>.slice
+        # cuenta como servicio: S5)
+        out.append({"kind": "self_tamper", "sev": "med",
                     "detail": tr("{exe} (pid {pid}) changed its login session (loginuid) from {old} to {new}, and it "
                                  "is not a login program", exe=exe or comm or "?", pid=pid,
                                  old="-" if old in (None, 4294967295) else old, new=new),
