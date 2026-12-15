@@ -1561,14 +1561,15 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sweepcache.end_sweep()  # las respuestas (bloquear, cerrar una sesión) preguntan de nuevo, no leen lo del barrido
     _quietly(lambda: intel.prefetch(findings), None)  # W11: la reputación de las IP, ya, en otro hilo
     outcomes = []
-    for f in findings:
-        try:
-            with selfprofile.section("guard:response.handle (each finding)"):
-                outcomes.append(response.handle(f, enforce=acts_on(f, enforce, protect), cfg=cfg))
-        except Exception as e:  # un hallazgo hostil no puede dejar el host sin guardia
-            outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
-                             "status": tr("error processing the finding ({name})",
-                                          name=type(e).__name__)})
+    with response.findings_batch():   # 04-M3: findings.json se escribe una vez por barrido, no una por hallazgo
+        for f in findings:
+            try:
+                with selfprofile.section("guard:response.handle (each finding)"):
+                    outcomes.append(response.handle(f, enforce=acts_on(f, enforce, protect), cfg=cfg))
+            except Exception as e:  # un hallazgo hostil no puede dejar el host sin guardia
+                outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
+                                 "status": tr("error processing the finding ({name})",
+                                              name=type(e).__name__)})
     if scopes:  # después de registrar lo de ahora: lo que se va hoy y vuelve mañana avisa otra vez
         _quietly(lambda: response.settle_state(
             present | {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}, scopes), 0)

@@ -32,6 +32,7 @@ host destino. Fuera de eso se decide y se registra el plan, nunca se finge hecho
 from __future__ import annotations
 
 import atexit
+import contextlib
 import errno
 import glob
 import hashlib
@@ -47,6 +48,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -789,9 +791,24 @@ def _read_findings() -> dict:
 # rc12: lo de una IP de internet (escaneos, fuerza bruta) dejaba una entrada para siempre: en un servidor expuesto,
 # decenas al día, y el fichero entero se lee en cada barrido. Lo que lleva FINDINGS_KEEP_DAYS sin verse, sin bloqueo
 # activo, sin decisión pendiente y sin que una persona lo revisara, se olvida (net_strikes guarda lo mismo: 30 días).
+# Revisión 0.1.2, 04-M3: lo del host no tenía cota (integridad, ejecutables, accesos: ~57 al día en el señuelo, ~20.000
+# al año, y el fichero entero se reescribe con cada hallazgo nuevo). Ahora se olvida también lo de estado que se fue
+# (`gone_at`) hace más de FINDINGS_KEEP_DAYS (si vuelve, es nuevo otra vez: lo mismo que ya pasaba con `gone_at`), y
+# un tope duro, FINDINGS_MAX: pasado, se olvida lo que lleva más tiempo sin verse. Nunca lo que tiene un bloqueo, una
+# decisión pendiente, la revisión de una persona o espera a que acabe una transacción de paquetes. Lo de comportamiento
+# del host que sigue sin irse (un ejecutable no aceptado) se queda mientras quepa: olvidarlo lo haría «nuevo» otra vez.
 FINDINGS_KEEP_DAYS = 30
+FINDINGS_MAX = 5000
 PRUNE_EVERY_S = 3600.0
 _pruned_at = [-PRUNE_EVERY_S]
+
+
+def _when(s) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(s))
+    except ValueError:
+        return None
+    return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t
 
 
 def _prune_findings(st: dict, now: datetime) -> bool:
@@ -799,19 +816,24 @@ def _prune_findings(st: dict, now: datetime) -> bool:
     blocked = {b.get("fp") for b in _load_blocks() if isinstance(b, dict)}
     pend = [p for p in _load_pending() if isinstance(p, dict)]
     pending = {p.get("id") for p in pend} | {p.get("fp") for p in pend if p.get("fp")}
-    drop = []
+
+    def kept(fp: str, e: dict) -> bool:
+        return bool(e.get("human_cleared") or e.get("recheck_tx") or fp in blocked or fp in pending
+                    or fp[:6] in pending or fp in _pending_seen)
+
+    drop, rest = [], []
     for fp, e in st.items():
-        if not isinstance(e, dict) or not e.get("ip") or e.get("human_cleared"):
+        if not isinstance(e, dict) or kept(fp, e):
             continue
-        try:
-            last = datetime.fromisoformat(str(e.get("last_seen") or e.get("first_seen")))
-        except ValueError:
-            continue
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
-        if last >= cutoff or fp in blocked or fp in pending or fp[:6] in pending or fp in _pending_seen:
-            continue
-        drop.append(fp)
+        last = _when(e.get("last_seen") or e.get("first_seen"))
+        gone = _when(e.get("gone_at")) if e.get("gone_at") else None
+        if (e.get("ip") and last is not None and last < cutoff) or (gone is not None and gone < cutoff):
+            drop.append(fp)
+        else:
+            rest.append((last or cutoff, fp))
+    over = len(st) - len(drop) - FINDINGS_MAX
+    if over > 0:   # tope duro: lo que lleva más tiempo sin verse
+        drop += [fp for _t, fp in sorted(rest)[:over]]
     for fp in drop:
         st.pop(fp, None)
     return bool(drop)
@@ -823,6 +845,55 @@ def _save_findings(st: dict) -> None:
         config.write_json(_findings_path(), st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
+
+
+# Revisión 0.1.2, 04-M3: cada hallazgo nuevo reescribía findings.json entero con fsync (con 10.000 entradas, 25 ms por
+# escritura: 20 hallazgos en un barrido, ~1 s de CPU). Dentro de `findings_batch()` (el guardián lo pone alrededor de
+# los hallazgos de un barrido) lo cambiado se guarda en memoria y se escribe UNA vez al cerrar, bajo el cerrojo y
+# releyendo: lo que otro proceso borró mientras (arx accept, olvidar) no vuelve, y lo que marcó (levantado por una
+# persona, `blocked_before`) se conserva. Si el servicio muere antes de cerrar el lote, lo de ese barrido se vuelve a
+# ver como nuevo (un aviso repetido, nunca uno perdido).
+_batch_tl = threading.local()
+
+
+def _batch_state() -> dict:
+    st = getattr(_batch_tl, "st", None)
+    if st is None:
+        st = _batch_tl.st = {"depth": 0, "entries": {}}
+    return st
+
+
+@contextlib.contextmanager
+def findings_batch():
+    st = _batch_state()
+    st["depth"] += 1
+    try:
+        yield
+    finally:
+        st["depth"] -= 1
+        if not st["depth"] and st["entries"]:
+            entries, st["entries"] = st["entries"], {}
+            _flush_batch(entries)
+
+
+_KEEP_FLAGS = ("blocked_before", "human_cleared")
+
+
+def _flush_batch(entries: dict) -> None:
+    with config.locked():
+        cur = _read_findings()
+        for fp, (e, existed) in entries.items():
+            now = cur.get(fp)
+            if now is None and existed:
+                continue   # otro proceso la quitó mientras (aceptada u olvidada): manda lo suyo
+            e = dict(e)
+            if isinstance(now, dict):
+                for k in _KEEP_FLAGS:
+                    if now.get(k) and not e.get(k):
+                        e[k] = now[k]
+            cur[fp] = e
+        _merge_pending(cur)
+        _save_findings(cur)
 
 
 def flush_seen() -> None:
@@ -8573,9 +8644,13 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         "why": finding.get("why"),
     }
     from arx.modules.selfprofile import section
+    batch = _batch_state()
     with config.locked():
         with section("handle.read_findings"):
             st = _read_findings()  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
+        if batch["depth"] and batch["entries"]:   # 04-M3: lo de este barrido que aún no está en disco
+            st.update({k: dict(v[0]) for k, v in batch["entries"].items()})
+        on_disk = fp in st and fp not in batch["entries"]
         entry = st.get(fp)
         if isinstance(entry, dict):
             entry = dict(entry)   # se cambia abajo: una copia (la de `_read_findings` es la de su caché)
@@ -8751,8 +8826,12 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             prior = _pending_seen.pop(fp, None)  # lo que este hallazgo llevaba sin volcar, a su cuenta (con la hora de ahora)
             if prior:
                 entry["seen"] += prior["n"]
-            _merge_pending(st)                    # y lo de los demás
-            _save_findings(st)
+            if batch["depth"]:   # 04-M3: una escritura por barrido, al cerrar el lote
+                was = batch["entries"].get(fp)
+                batch["entries"][fp] = (entry, was[1] if was else on_disk)
+            else:
+                _merge_pending(st)                    # y lo de los demás
+                _save_findings(st)
         else:  # un hallazgo conocido, con el mismo estado: una vista más, sin tocar el disco
             p = _pending_seen.setdefault(fp, {"n": 0, "last": entry["last_seen"]})
             p["n"] += 1
