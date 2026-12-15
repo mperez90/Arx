@@ -44,6 +44,9 @@ SOCK = "/run/arx/gate.sock"
 CGROUP = "/sys/fs/cgroup/system.slice"
 CGROUP_ROOT = "/sys/fs/cgroup"
 UNLOCK_MAX_MIN = 30
+# lo más que se lee de una petición al socket del gate. Antes 4 KiB: el estado del guardián (hasta 4096 pids
+# escalados, 1024 sesiones y, desde gatefix, quién administra) no cabía y llegaba cortado, sin poder leerse
+REQUEST_MAX = 1 << 20
 STALE_GUARD_S = 14 * 60
 SHUTDOWN_TARGETS = re.compile(r"\b(?:shutdown|reboot|poweroff|halt|kexec|final|soft-reboot)\.target\b")
 PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
@@ -318,7 +321,8 @@ class Keeper:
             return None
         try:
             self.maps = kguard.SessionMaps()
-            self.accounts = kguard.Accounts()
+            # gatefix: sin lanzar procesos (el gate no puede preguntar a sudo); lo de sudoers lo dice el guardián
+            self.accounts = kguard.Accounts(local_only=True)
         except (OSError, ValueError):
             self.maps = None
             return None
@@ -448,8 +452,8 @@ class Keeper:
         if getattr(kc, "continued", False):
             return   # la identidad legítima viene del gate anterior: no hubo TOFU
         from arx.modules import kshield
-        try:
-            found = kshield.unexplained_root()
+        try:   # sin journalctl aquí (el gate no lanza procesos: gatefix); el journal lo mira el guardián
+            found = kshield.unexplained_root(journal=lambda pid: False)
         except Exception:  # noqa: BLE001
             return
         if found:
@@ -566,14 +570,18 @@ class Keeper:
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
-    def set_kernel_state(self, sessions, marked, fcaps=None, exempt=None, strict_services=None,
-                         suid_pairs=None) -> None:
+    def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None, exempt=None,
+                         strict_services=None, suid_pairs=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
-        autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón y los programas con
-        cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno)."""
+        autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón, los programas con
+        cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno) y
+        (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar."""
         maps = self._session_maps()
         if maps is None:
             return
+        if (admins is not None or nonadmins is not None) and getattr(self, "accounts", None) is not None:
+            self.accounts.tell(admins if isinstance(admins, list) else [],
+                               nonadmins if isinstance(nonadmins, list) else [])
         ids = set()
         for path in list(sessions or [])[:1024]:
             if isinstance(path, str) and re.fullmatch(r"user\.slice/user-\d+\.slice/[A-Za-z0-9@_.:-]+\.scope", path):
@@ -843,8 +851,8 @@ class Keeper:
     def _handle(self, c: socket.socket) -> None:
         pid = _peer_pid(c)
         data = b""
-        while not data.endswith(b"\n") and len(data) < 4096:
-            chunk = c.recv(1024)
+        while not data.endswith(b"\n") and len(data) < REQUEST_MAX:
+            chunk = c.recv(65536)
             if not chunk:
                 break
             data += chunk
@@ -866,8 +874,9 @@ class Keeper:
         elif op == "adopt_accounts":   # rc14: migrar de la palabra a cuentas con el gate en marcha
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
         elif op == "kcover_state" and pid in _procs_of("arx.service"):   # 0.1.2: sesiones de su/sudo, escaladas
-            self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("exempt"),
-                                  req.get("strict_services"), req.get("suid_pairs"))
+            self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
+                                  req.get("nonadmins"), exempt=req.get("exempt"),
+                                  strict_services=req.get("strict_services"), suid_pairs=req.get("suid_pairs"))
             reply = {"ok": True}
         elif op in ("hold_mark", "hold_family", "hold_clear") and pid in _procs_of("arx.service"):
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
@@ -906,8 +915,19 @@ class Keeper:
                      "kcover_missing": self.kc.missing() if self.kc is not None else {},
                      "shield_verified": getattr(self, "shield_verified", None),
                      "shield_sleepable": dict(getattr(self.kc, "sleepable", {}) or {}) if self.kc is not None else {},
+                     "kcover_accounts": self._accounts_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         c.sendall((json.dumps(reply) + "\n").encode())
+
+    def _accounts_status(self) -> dict | None:
+        """Quién administra en los mapas del núcleo (gatefix): cuántas cuentas, y cuántas dijo el guardián."""
+        acc = getattr(self, "accounts", None)
+        if acc is None:
+            return None
+        known = dict(getattr(acc, "known", None) or {})
+        return {"admins": sum(1 for v in known.values() if v), "nonadmins": sum(1 for v in known.values() if v is False),
+                "unknown": sum(1 for v in known.values() if v is None),
+                "from_guard": len(getattr(acc, "told", None) or {})}
 
     def _adopt_accounts(self, word: str, pid) -> dict:
         """rc14: el gate arrancó sin cuentas (protegía la palabra) y ya existe el superadmin. Solo la palabra de SU

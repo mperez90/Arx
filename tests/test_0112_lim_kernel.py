@@ -969,7 +969,7 @@ class GateOps(unittest.TestCase):
         k = selfprotect.Keeper({})
         k.maps = mock.Mock()
         with mock.patch.object(k, "_shield_refresh") as refresh:
-            k.set_kernel_state([], [], None, {"/usr/bin/falco": kshield.X_BPFREAD}, True)
+            k.set_kernel_state([], [], None, exempt={"/usr/bin/falco": kshield.X_BPFREAD}, strict_services=True)
             refresh.assert_called_once()
         self.assertEqual(k.shield_learned, {"/usr/bin/falco": kshield.X_BPFREAD})
         self.assertTrue(k.shield_strict)

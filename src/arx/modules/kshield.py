@@ -1880,38 +1880,42 @@ class Lineage:
 
 
 def canary(lin: "Lineage", timeout: float = 5.0) -> bool | None:
-    """Revisión de L1 (punto 5a): credforge funciona de verdad. Un hijo (root, como el gate) espera; se le escribe en el
-    núcleo una identidad legítima que no es root (lo que vería tras un DirtyCred) y abre /etc/hostname: tiene que darle
-    EPERM. True si se negó, False si no, None si no se pudo probar. Su registro es del propio Arx: no da hallazgo."""
-    import subprocess
-    import sys
+    """Revisión de L1 (punto 5a): credforge funciona de verdad. Un hilo propio (root, como el gate: la identidad
+    legítima va por hilo) se pone en el núcleo una identidad legítima que no es root (lo que vería tras un DirtyCred) y
+    abre /etc/hostname: tiene que darle EPERM; luego se le devuelve la suya. Sin lanzar ningún proceso (el gate no lanza
+    nada: gatefix). True si se negó, False si no, None si no se pudo probar. Su registro es del propio Arx: no da
+    hallazgo ni se para (should_stop nunca para al propio proceso)."""
+    import threading
     if getattr(lin, "nested", False):
-        return None   # el pid del hijo en el núcleo no es el que ve Arx: no se puede escribir su identidad
-    code = ("import os, sys\nprint('r', flush=True)\nsys.stdin.readline()\ntry:\n"
-            "    os.close(os.open('/etc/hostname', os.O_RDONLY))\n"
-            "    print('o', flush=True)\nexcept PermissionError:\n    print('d', flush=True)\nexcept OSError:\n"
-            "    print('e', flush=True)\n")
-    try:
-        p = subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             text=True)
-    except OSError:
-        return None
-    out = ""
-    try:
-        import select
-        ready, _, _ = select.select([p.stdout], [], [], timeout)   # que arranque antes (abre muchos ficheros)
-        if not ready or p.stdout.readline().strip() != "r":
-            raise OSError("canary did not start")
-        b.map_update(lin.credexp_fd, struct.pack("<I", p.pid), struct.pack("<II", 0, 65534))
-        out, _ = p.communicate("go\n", timeout=timeout)
-    except (b.BpfError, OSError, subprocess.TimeoutExpired):
-        p.kill()
-        p.wait()
-    finally:
-        b.map_delete(lin.credexp_fd, struct.pack("<I", p.pid))
-    out = (out or "").strip()
-    return True if out == "d" else False if out == "o" else None
+        return None   # el tid del núcleo no es el que ve Arx: no se puede escribir su identidad
+    res: dict = {}
 
+    def probe() -> None:
+        key = struct.pack("<I", threading.get_native_id())
+        try:
+            old = b._elem(b.BPF_MAP_LOOKUP_ELEM, lin.credexp_fd, key, b"\0" * 8)
+            b.map_update(lin.credexp_fd, key, struct.pack("<II", 0, 65534))
+        except (b.BpfError, OSError):
+            return
+        try:
+            os.close(os.open("/etc/hostname", os.O_RDONLY))
+            res["v"] = False
+        except PermissionError:
+            res["v"] = True
+        except OSError:
+            res["v"] = None
+        finally:
+            try:
+                if old:
+                    b.map_update(lin.credexp_fd, key, old)
+                else:
+                    b.map_delete(lin.credexp_fd, key)
+            except (b.BpfError, OSError):
+                pass
+    t = threading.Thread(target=probe, name="arx-canary", daemon=True)
+    t.start()
+    t.join(timeout)
+    return res.get("v")
 
 
 def _alive_with_birth(pid: int, birth_ns: int) -> bool:
