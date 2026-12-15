@@ -112,8 +112,8 @@ shown above. Both only need Docker.
 | Decoy (canary) file read | High-severity alert | Lab |
 | Rootkits and malware with root: what the kernel announces, what `/proc` says, what the disk blocks say and what the kernel's own memory says, compared against each other; `arx verify-disk` checks the disk from outside the server | Critical alert naming what is hidden and where | Lab, VM |
 
-Measured against [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team): every Linux test we ran, what Arx
-did and what it missed, in [docs/attack-coverage.md](docs/attack-coverage.md).
+Measured against [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team): each Linux test Arx detected and how fast,
+in [docs/attack-coverage.md](docs/attack-coverage.md).
 
 Real systemd, real `ufw`, containers and a simulated day of normal admin work have their own labs. What needs a
 real kernel (cgroups, fanotify, eBPF, a reboot) runs in VMs with Ubuntu 24.04, Debian 13 and Rocky Linux 9 with

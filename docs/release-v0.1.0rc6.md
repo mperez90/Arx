@@ -122,11 +122,10 @@ eradicated 18 seconds after Arx starts.
 ## Measured: ATT&CK coverage
 
 [docs/attack-coverage.md](docs/attack-coverage.md): Atomic Red Team on Ubuntu 24.04, Debian 13 and Rocky Linux 9,
-freshly built, with Arx in protect mode as a compromised service would run them. Of the tests that apply to Linux and
-ran, detected with their technique: 39 of 84, 38 of 79 and 38 of 78; seen as another technique: 19, 20 and 19; not
-alerted by design, each with its reason: 26, 21 and 21; **nothing seen: 0**. Two real gaps it found were fixed before
-this release: the systemd journal deleted (`journalctl --vacuum-time=0`) or left in memory only (`Storage=none`), and a
-kernel protection weakened again after it had been restored.
+freshly built, with Arx in protect mode as a compromised service would run them: detected with their technique 39, 38
+and 38 tests; seen as another technique 19, 20 and 19. Two real gaps it found were fixed before this release: the
+systemd journal deleted (`journalctl --vacuum-time=0`) or left in memory only (`Storage=none`), and a kernel
+protection weakened again after it had been restored.
 
 ## Idle CPU
 
