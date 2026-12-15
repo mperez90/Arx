@@ -1429,31 +1429,9 @@ def _sev(e: dict, hook: str) -> str:
         return "crit" if hook in CREDENTIAL_HOOKS or e.get("denied") else "high"
     if hook in CREDENTIAL_HOOKS:
         return "crit"
-    changed = _changed_after_install(e.get("exe"))
-    if hook in ("blk", "blkpg") and _disk_tool(e.get("exe")) and not changed:
+    if hook in ("blk", "blkpg") and _disk_tool(e.get("exe")):
         return "low"
-    return "crit" if _packaged(e.get("exe")) is False or changed else "high"
-
-
-def _changed_after_install(exe: str | None, info_dir: str | None = None) -> bool:
-    """Revisión de gatefix3 (5): ¿cambió el programa después de que dpkg lo instalara? Su ctime, posterior a la lista de
-    su paquete (y a sus md5sums): un binario de paquete reescrito (o con otros permisos) en su sitio. Solo SUBE la
-    gravedad de un hallazgo (aquí, en el guardián); nunca decide parar a nadie (should_stop no lo mira). Un chmod o un
-    dpkg-statoverride también lo cambian: por eso no es más que una señal."""
-    if not exe or temp_exe(exe):
-        return False
-    try:
-        from arx.modules import pkgdb
-        if pkgdb.backend() != "dpkg":
-            return False
-        pkg = pkgdb.owner(exe)
-        if not pkg:
-            return False
-        base = os.path.join(info_dir or pkgdb.INFO_DIR, pkg)
-        refs = [os.stat(base + ext).st_mtime for ext in (".list", ".md5sums") if os.path.exists(base + ext)]
-        return bool(refs) and os.stat(exe).st_ctime > max(refs) + 2
-    except Exception:  # noqa: BLE001 - una señal que no se puede leer no sube nada
-        return False
+    return "crit" if _packaged(e.get("exe")) is False else "high"
 
 
 def _disk_tool(exe: str | None) -> bool:

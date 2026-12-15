@@ -154,32 +154,6 @@ class OwnersWithoutDpkgQuery(unittest.TestCase):
             pkgdb._search_lists(["/usr/bin/cat"])
 
 
-class ChangedAfterInstall(unittest.TestCase):
-    """(5, opcional) Un programa de paquete con ctime posterior a la lista de su paquete: solo sube la gravedad."""
-
-    def test_only_severity_never_stopping(self):
-        d = tempfile.mkdtemp(dir=_TMP)
-        exe = os.path.join(d, "disk-tool")
-        open(exe, "w").close()
-        lst = os.path.join(d, "pkg.list")
-        open(lst, "w").close()
-        old = os.stat(exe).st_ctime - 3600
-        os.utime(lst, (old, old))                       # la lista, de antes del último cambio del programa
-        with mock.patch.object(pkgdb, "backend", lambda: "dpkg"), mock.patch.object(pkgdb, "owner", lambda p: "pkg"), \
-                mock.patch.object(kguard, "temp_exe", lambda e: False):   # (el temporal de las pruebas es /tmp)
-            self.assertTrue(kguard._changed_after_install(exe, info_dir=d))
-            os.utime(lst, None)                         # la lista, posterior: nada
-            self.assertFalse(kguard._changed_after_install(exe, info_dir=d))
-            os.utime(lst, (old, old))
-            with mock.patch.object(kguard, "_packaged", lambda e: True), \
-                    mock.patch.object(kguard, "INFO_DIR", d, create=True), \
-                    mock.patch.object(pkgdb, "INFO_DIR", d), \
-                    mock.patch.object(kguard, "_disk_tool", lambda e: True):
-                ev = {"class": "service", "exe": exe, "hook": "blk"}
-                self.assertEqual(kguard._sev(ev, "blk"), "crit")      # sube
-                self.assertFalse(kguard.should_stop({**ev, "pid": 4242}))   # nunca para por esto
-
-
 if __name__ == "__main__":
     unittest.main()
 
