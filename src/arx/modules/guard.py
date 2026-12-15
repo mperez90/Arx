@@ -1715,7 +1715,7 @@ def build_dossier(new: list[tuple[dict, dict]], base: dict) -> dict:
     }
 
 
-def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str) -> str:
+def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, fence: str | None = None) -> str:
     """El expediente (datos NO fiables, con el bloque sin poder cerrarse desde dentro) y la petición. El redactor de
     secretos va SIEMPRE antes de mandar nada al LLM."""
     # 02-H8: las líneas de órdenes y los detalles (texto que escribe cualquiera) sin contraseñas ni blobs de llave; lo
@@ -1729,7 +1729,8 @@ def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str) -
     data = json.dumps(dossier, ensure_ascii=False, indent=1)
     data = data.encode("utf-8", "backslashreplace").decode("utf-8")  # rutas no UTF-8
     # que nadie cierre el bloque desde dentro: se escapa DESPUÉS del filtro de secretos (tercera ronda, S-N1)
-    return redact.untrusted("telemetry", data) + f"\n\n{request}"
+    # y con el sufijo aleatorio de esta petición, que citan las instrucciones del sistema (0.1.2, ia, verificación final)
+    return redact.untrusted("telemetry", data, fence) + f"\n\n{request}"
 
 
 def _text_budget_role(new: list[tuple[dict, dict]]) -> str | None:
@@ -1743,9 +1744,10 @@ def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> 
         eng = engine.Engine(cfg, budget_role=_text_budget_role(new))
         if not eng.providers_in_order():
             return None
-        content = _request_for_model(new, base, ANALYSIS_REQUEST)
+        fence = redact.nonce()
+        content = _request_for_model(new, base, ANALYSIS_REQUEST, fence)
         _spend_budget()
-        ans, _ = eng.ask([{"role": "user", "content": content}], system=SYSTEM_PROMPT)
+        ans, _ = eng.ask([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence))
         return ans
     except engine.ProviderError:
         return None
@@ -1768,9 +1770,10 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
         _count_verdicts(None, len(ids), 0, None)
         return []
     try:
-        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)))
+        fence = redact.nonce()
+        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)), fence)
         _spend_budget()
-        obj, prov, how = eng.ask_json([{"role": "user", "content": content}], system=SYSTEM_PROMPT,
+        obj, prov, how = eng.ask_json([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence),
                                       schema=VERDICT_SCHEMA, name="verdicts")
     except engine.ProviderError:
         _count_verdicts(None, len(ids), 0, None)

@@ -909,11 +909,13 @@ def _doc_ask(s: dict, cfg: dict) -> dict | None:
     data = json.dumps({"service": s["unit"], "package": s["package"], "observed": observed}, ensure_ascii=False)
     docs = _package_docs(s["package"])
     # que nadie cierre un bloque desde dentro, después del filtro de secretos (0.1.2, S-N1)
-    content = (redact.untrusted("telemetry", data) + "\n" + redact.untrusted("package-docs", docs) + "\n\n"
-               + DOC_REQUEST)
+    fence = redact.nonce()   # 0.1.2 (ia, verificación final): el sufijo aleatorio que citan las instrucciones
+    content = (redact.untrusted("telemetry", data, fence) + "\n" + redact.untrusted("package-docs", docs, fence)
+               + "\n\n" + DOC_REQUEST)
     guard._spend_budget()
     try:
-        ans, _ = eng.ask([{"role": "user", "content": content}], system=guard.SYSTEM_PROMPT)
+        ans, _ = eng.ask([{"role": "user", "content": content}],
+                         system=redact.fenced(guard.SYSTEM_PROMPT, fence, ("telemetry", "package-docs")))
     except engine.ProviderError:
         return None
     return parse_doccheck(ans, set(s["dest"]))

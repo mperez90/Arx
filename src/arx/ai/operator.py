@@ -149,9 +149,10 @@ def _second_opinion(d: dossier.Dossier, cfg: dict, first_prov: str | None, anon:
     eng = make("second")
     if not eng.providers_in_order() or steps_left(cfg, sev) <= 0:
         return None
-    messages = [{"role": "user", "content": _request(d, 1, anon)}]
+    fence = redact.nonce()
+    messages = [{"role": "user", "content": _request(d, 1, anon, fence)}]
     try:
-        obj, prov, _how = eng.ask_json(messages, system_prompt(), _STEP_SCHEMA, name="step")
+        obj, prov, _how = eng.ask_json(messages, redact.fenced(system_prompt(), fence), _STEP_SCHEMA, name="step")
     except engine.BudgetExhausted:
         return None
     except engine.ProviderError:
@@ -184,10 +185,11 @@ def deliberate(dec: dict, first: dict, second: dict | None) -> tuple[dict, dict 
                           a=second["action"])}, info
 
 
-def _request(d: dossier.Dossier, left: int, anon: priv.Anonymizer) -> str:
+def _request(d: dossier.Dossier, left: int, anon: priv.Anonymizer, fence: str | None = None) -> str:
     tool_list = "; ".join(f"{k}: {v}" for k, v in tools.TOOLS.items())
-    # tercera ronda (S-N1): el bloque se escapa DESPUÉS del filtro de secretos (`redact.untrusted`)
-    return redact.untrusted("telemetry", anon.text(dossier.render(d))) + f"\n\nTools: {tool_list}.\n" + (
+    # tercera ronda (S-N1): el bloque se escapa DESPUÉS del filtro de secretos (`redact.untrusted`); verificación final:
+    # con el sufijo aleatorio de esta conversación (`fence`), que citan las instrucciones del sistema
+    return redact.untrusted("telemetry", anon.text(dossier.render(d)), fence) + f"\n\nTools: {tool_list}.\n" + (
         f"Steps left: {left}. " if left > 1 else "This is your last step: give your final verdict now (next=final). ")
 
 
@@ -389,11 +391,13 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         steps = min(STEPS.get(sev or "", 4), steps_left(cfg, sev))   # 02-H1: lo que queda de la hora
         if steps <= 0:
             return None
-        messages = [{"role": "user", "content": _request(d, steps, anon)}]
+        fence = redact.nonce()
+        messages = [{"role": "user", "content": _request(d, steps, anon, fence)}]
         obj = None
         for i in range(steps):
             try:
-                obj, prov, _how = eng.ask_json(messages, system_prompt(), _STEP_SCHEMA, name="step")
+                obj, prov, _how = eng.ask_json(messages, redact.fenced(system_prompt(), fence), _STEP_SCHEMA,
+                                               name="step")
             except engine.BudgetExhausted:
                 return None   # no salió: no gasta un paso de la hora
             except engine.ProviderError:
@@ -408,7 +412,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
                 shown = [d.by_id[i_] for i_ in ids]
                 messages += [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:4000]},
                              {"role": "user", "content": redact.untrusted(
-                                 "telemetry", anon.text(json.dumps({"facts": shown}, ensure_ascii=False))) + "\n"
+                                 "telemetry", anon.text(json.dumps({"facts": shown}, ensure_ascii=False)), fence) + "\n"
                                  + (f"Steps left: {steps - i - 1}." if steps - i - 1 > 1 else
                                     "This is your last step: give your final verdict now (next=final).")}]
                 continue

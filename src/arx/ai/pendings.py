@@ -520,10 +520,11 @@ def _dossier(c: dict, opts: list[dict], human: list[dict], base: dict | None, pr
     return d
 
 
-def _request(d: dos.Dossier, steps_left: int, anon: priv.Anonymizer) -> str:
+def _request(d: dos.Dossier, steps_left: int, anon: priv.Anonymizer, fence: str | None = None) -> str:
     tool_list = "; ".join(f"{k}: {v}" for k, v in tools.TOOLS.items())
-    # tercera ronda (S-N1): el bloque se escapa DESPUÉS del filtro de secretos (`redact.untrusted`)
-    return redact.untrusted("telemetry", anon.text(dos.render(d))) + f"\n\nTools: {tool_list}.\n" + (
+    # tercera ronda (S-N1): el bloque se escapa DESPUÉS del filtro de secretos (`redact.untrusted`); verificación final:
+    # con el sufijo aleatorio de esta conversación (`fence`), que citan las instrucciones del sistema
+    return redact.untrusted("telemetry", anon.text(dos.render(d)), fence) + f"\n\nTools: {tool_list}.\n" + (
         f"Steps left: {steps_left}. " if steps_left > 1 else
         "This is your last step: give your final answer now (next=final). ")
 
@@ -556,11 +557,12 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
         return None
     anon = priv.Anonymizer(bool((cfg.get("ai") or {}).get("anonymize")))
     schema = _schema(ids)
-    messages = [{"role": "user", "content": _request(d, STEPS, anon)}]
+    fence = redact.nonce()
+    messages = [{"role": "user", "content": _request(d, STEPS, anon, fence)}]
     obj, prov_name, model, steps_used = None, None, None, 0
     for i in range(STEPS):
         try:
-            obj, prov_name, _how = eng.ask_json(messages, system_prompt(), schema, name="step")
+            obj, prov_name, _how = eng.ask_json(messages, redact.fenced(system_prompt(), fence), schema, name="step")
         except engine.ProviderError:
             return None
         steps_used, model = i + 1, (eng.last or {}).get("model")
@@ -571,7 +573,7 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
             shown = [d.by_id[x] for x in ids_new]
             messages += [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:4000]},
                          {"role": "user", "content": redact.untrusted(
-                             "telemetry", anon.text(json.dumps({"facts": shown}, ensure_ascii=False))) + "\n"
+                             "telemetry", anon.text(json.dumps({"facts": shown}, ensure_ascii=False)), fence) + "\n"
                              + (f"Steps left: {STEPS - i - 1}." if STEPS - i - 1 > 1 else
                                 "This is your last step: give your final answer now (next=final).")}]
             continue

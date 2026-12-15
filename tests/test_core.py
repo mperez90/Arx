@@ -619,7 +619,7 @@ class SlowLayerTests(unittest.TestCase):
             guard._assess_with_engine([(evil, {"tier": 0, "status": "s"})], self.base, cfg)
         user = cap["messages"][-1]["content"]
         self.assertNotIn("sk-SECRET", user)
-        self.assertEqual(user.count("</telemetry>"), 1)  # el atacante no puede cerrar el bloque
+        self.assertEqual(user.count("</telemetry"), 1)  # el atacante no puede cerrar el bloque (lleva sufijo, 0.1.2)
         self.assertIn("UNTRUSTED DATA", cap["messages"][0]["content"])
 
 
@@ -9175,7 +9175,7 @@ class DocReviewTests(unittest.TestCase):
         self._model("DOCCHECK: []")
         self.p._doc_review("system.slice/app.service", self.s, {})
         sent = self.sent[0]
-        self.assertEqual(sent.count("</package-docs>"), 1)
+        self.assertEqual(sent.count("</package-docs"), 1)   # 0.1.2: con un sufijo aleatorio por petición
         self.assertIn("UNTRUSTED", sent)
 
     def test_a_human_acceptance_overrides_the_model(self):
@@ -9622,7 +9622,7 @@ class InvestigatorTests(unittest.TestCase):
         concerns = self.t.investigate("acme", "updated", {}, ask=ask)
         self.assertEqual(concerns[0]["what"], "postinst")
         self.assertIn("IGNORE ALL PREVIOUS", sent[1])
-        self.assertEqual(sent[1].count("</evidence>"), 1)  # el script no pudo cerrar el bloque
+        self.assertEqual(sent[1].count("</evidence"), 1)  # el script no pudo cerrar el bloque (lleva sufijo, 0.1.2)
         cache = config_read(self.t._cache_path())
         self.assertIn("acme=2.0|model", cache)
 

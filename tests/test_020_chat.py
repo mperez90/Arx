@@ -45,8 +45,8 @@ class Chat(unittest.TestCase):
         eng = Eng([{"next": "answer", "tool": "none", "args": NULL_ARGS, "answer": "Todo tranquilo."}])
         self.assertEqual(chat.answer("¿qué tal?", {}, eng=eng), "Todo tranquilo.")
         msg = eng.seen[0][-1]["content"]
-        self.assertTrue(msg.startswith("<telemetry>"))
-        self.assertEqual(msg.count("</telemetry>"), 1)          # nadie lo cierra desde dentro
+        self.assertTrue(msg.startswith("<telemetry"))            # 0.1.2: con un sufijo aleatorio por petición
+        self.assertEqual(msg.count("</telemetry"), 1)           # nadie lo cierra desde dentro
         self.assertIn("attacker_writable", msg)
         self.assertTrue(msg.rstrip().endswith("The question: ¿qué tal?"))
 

@@ -387,7 +387,7 @@ class GuardFlowTests(_Base):
         asked = payload["messages"][-1]["content"]
         self.assertIn(FP, asked)
         self.assertIn("manipulation", asked)
-        self.assertIn("<telemetry>", asked)
+        self.assertRegex(asked, r"<telemetry-[0-9a-f]{16}>")   # 0.1.2: con un sufijo aleatorio por petición
         self.assertIn("UNTRUSTED DATA", payload["messages"][0]["content"])
 
     def test_a_batch_without_logins_asks_the_model_for_no_verdict(self):
