@@ -351,6 +351,22 @@ class SignedReleaseTests(unittest.TestCase):
         self.assertIn("NOT installing", r.stdout)
         self.assertEqual(self.installs(), [])
 
+    def test_an_expired_or_revoked_sibling_subkey_does_not_void_a_good_signature(self):
+        """Verificación 0.1.2 (S-N1): gpgv avisa con KEYEXPIRED por una subclave HERMANA caducada (la del año 1, unos 15
+        meses después de la ceremonia) aunque la firma sea buena y de la subclave viva. Solo cuenta la subclave que
+        firma (EXPKEYSIG, REVKEYSIG, EXPSIG); una hermana caducada o revocada no anula nada."""
+        g = ck.GPG("Arx TEST siblings", past=ck.years_ago(2))       # su primera subclave caducó hace un año
+        self.addCleanup(g.close)
+        revoked = g.add_subkey("5y", past=ck.years_ago(2))
+        g.add_subkey("1y")                                          # la viva, la que firma
+        g.revoke_subkey(revoked, compromised=True)
+        self.script = ck.install_sh_with_key(g.armored(), os.path.join(self.dir, "install.sh"))
+        self.publish(DEB_BYTES, signer=g)
+        r = self.run_install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Signed by Arx's key and intact", r.stdout)
+        self.assertEqual(len(self.installs()), 1)
+
     def test_only_the_primaries_of_the_embedded_key_count(self):
         """Un VALIDSIG de una llave que no es la de Arx no vale aunque esté en el llavero (lista de huellas)."""
         with open(self.script) as f:

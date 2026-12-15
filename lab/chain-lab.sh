@@ -13,6 +13,7 @@
 #   · revocación (S-H2, S-H5): se revoca la subclave de la CI como «comprometida»; el cliente se actualiza con la
 #     siguiente (publicada desde init); en dnf, el servicio (repokeys) pone al día la base de rpm; después, lo firmado con
 #     la subclave revocada (la copia del atacante) se rechaza;
+#   · S-N1: un llavero con una subclave hermana caducada y otra revocada verifica igual (repositorio y release);
 #   · purge (deb) / remove (rpm) quitan lo que puso install.sh.
 #
 #   bash lab/chain-lab.sh IMAGE
@@ -162,14 +163,41 @@ build rev "$W/g-ci2" "$SIGNERS2" "$W/pub2.asc" newer && pass "repositorio 9.0.2 
     ARX_REPO_INSECURE_URL=1 packaging/build-repos.sh "$W/pkg/newer/arx_all.deb" "$W/pkg/newer/arx.noarch.rpm" "$W/www/rev-bad" \
     >"$W/build-rev-bad.log" 2>&1 ) || { fail "build rev-bad"; cat "$W/build-rev-bad.log"; }
 
-# install.sh con la llave del lab (la heredada y la nueva) en lugar de la de Arx
-python3 - "$ROOT/packaging/install.sh" "$W/pub.asc" "$W/install.sh" <<'PY'
+# S-N1: el llavero de dentro de ~15 meses, cuando caduque la subclave del año 1: una llave con una subclave hermana
+# caducada y otra revocada; firma la viva. gpgv avisa KEYEXPIRED por la hermana y la firma tiene que valer igual (gpgv
+# 2.2/2.4, sqv, apt, rpm 4.16/4.19/6).
+mkdir -m 700 "$W/g-sib"
+gsib() { gpg --homedir "$W/g-sib" --batch --pinentry-mode loopback --passphrase '' "$@" 2>/dev/null; }
+PAST=$(python3 -c 'import time; print(time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - 2 * 365.25 * 86400)))')
+gsib --faked-system-time "$PAST!" --quick-gen-key "Arx repository key (lab, siblings)" rsa3072 cert 5y
+SIBP=$(gsib --with-colons --list-keys | awk -F: '/^fpr/ {print $10; exit}')
+gsib --faked-system-time "$PAST!" --quick-add-key "$SIBP" rsa3072 sign 1y    # caducó hace un año
+gsib --faked-system-time "$PAST!" --quick-add-key "$SIBP" rsa3072 sign 5y    # se revoca
+gsib --quick-add-key "$SIBP" rsa3072 sign 1y                                  # la viva, la que firma
+SIBS=$(gsib --with-colons --list-keys | awk -F: '/^fpr/ {print $10}' | tr '\n' ' ')
+set -- $SIBS
+printf 'key %s\nrevkey\ny\n1\n\ny\nsave\n' "$3" | gsib --command-fd 0 --edit-key "$SIBP"
+SIGNSIB="$4!"
+set --
+gsib --armor --export > "$W/sib.asc"
+[ "$(gsib --with-colons --list-keys | awk -F: '/^sub/ {printf "%s", $2}' | cut -c1-2)" = "er" ] \
+  && pass "llave con una subclave caducada y otra revocada (S-N1)" || fail "llave sib: $(gsib --with-colons --list-keys | grep ^sub)"
+build sib "$W/g-sib" "$SIGNSIB" "$W/sib.asc" new || { fail "repositorio sib"; cat "$W/build-sib.log"; }
+mkrel rel-sib "$W/g-sib" "$SIGNSIB" "$W/sib.asc" "$W/www/sib/rpm/arx.noarch.rpm" \
+  || { fail "release sib"; cat "$W/rel-rel-sib.log"; }
+
+# install.sh con la llave del lab (la heredada y la nueva) en lugar de la de Arx; install-sib.sh, con la de S-N1
+embed_key() {  # embed_key LLAVERO SALIDA
+  python3 - "$ROOT/packaging/install.sh" "$1" "$2" <<'PY'
 import sys
 sys.path.insert(0, "packaging")
 import pgp
 armored = pgp.armored_keyring_text(sys.argv[2])
 open(sys.argv[3], "w").write(pgp.embed(open(sys.argv[1]).read(), armored, pgp.parse(pgp.dearmor(armored))))
 PY
+}
+embed_key "$W/pub.asc" "$W/install.sh"
+embed_key "$W/sib.asc" "$W/www/install-sib.sh"
 python3 packaging/pgp.py dearmor "$W/legacy.asc" "$W/www/legacy.gpg"
 cp "$W/install.sh" "$W/www/install.sh"
 if [ -n "${CHAIN_LAB_BUILD_ONLY:-}" ]; then   # en una máquina sin docker: solo los pasos de la CI
@@ -320,7 +348,21 @@ else
     echo RESULT=\$rc"
 fi
 
+# S-N1, con apt o dnf: el llavero con una hermana caducada y otra revocada sirve para el repositorio
+run "llavero con una subclave caducada y otra revocada: el repositorio instala (S-N1)" 0 "$GET
+  curl -fsS \$BASE/install-sib.sh -o /is.sh
+  ARX_REPO_URL=\$BASE/sib ARX_REPO_INSECURE_URL=1 sh /is.sh > /out 2>&1; rc=\$?; cat /out
+  arx --version >/dev/null || rc=10
+  echo RESULT=\$rc"
+
 step "4. paquete de la release, verificado ($IMG)"
+if [ "$FAM" = deb ]; then SIBURL="ARX_DEB_URL=\$BASE/rel-sib/arx_all.deb"; else SIBURL="ARX_RPM_URL=\$BASE/rel-sib/arx.noarch.rpm"; fi
+run "release firmada con una llave con una subclave caducada y otra revocada: se instala (S-N1)" 0 "$GET
+  curl -fsS \$BASE/install-sib.sh -o /is.sh
+  ARX_FROM=release $SIBURL sh /is.sh > /out 2>&1; rc=\$?; cat /out
+  grep -q \"Signed by Arx's key\" /out || rc=10
+  arx --version >/dev/null || rc=11
+  echo RESULT=\$rc"
 if [ "$FAM" = deb ]; then
   run "release buena (sqv en Debian 13, gpgv con su canal de estado en los demás)" 0 "$GET
     ARX_FROM=release ARX_DEB_URL=\$BASE/rel/arx_all.deb sh /i.sh > /out 2>&1; rc=\$?; cat /out

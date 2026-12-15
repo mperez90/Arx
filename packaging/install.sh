@@ -165,7 +165,10 @@ verify() {
     gpgv --homedir "$TMP/gpgv" --status-fd 3 --keyring "$TMP/arx-archive-keyring.gpg" "$1" "$2" \
       3>"$TMP/gpgv.status" >>"$LOG" 2>&1 || return 1
     cat "$TMP/gpgv.status" >> "$LOG"
-    if grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY|KEYREVOKED|KEYEXPIRED)' "$TMP/gpgv.status"; then
+    # Solo lo que dice de LA FIRMA y de la subclave que firmó. KEYEXPIRED/KEYREVOKED hablan de cualquier subclave del
+    # llavero (una hermana caducada o revocada): con ellos, toda verificación fallaría ~15 meses después de la
+    # ceremonia, al caducar la subclave del año 1 (S-N1). apt tampoco los mira.
+    if grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY)( |$)' "$TMP/gpgv.status"; then
       return 1
     fi
     for f in $(awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" {print $NF}' "$TMP/gpgv.status"); do

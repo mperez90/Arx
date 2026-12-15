@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "packaging"))
@@ -20,6 +21,11 @@ INSTALL_SH = os.environ.get("ARX_INSTALL_SH") or os.path.join(ROOT, "packaging",
 
 def have(*tools: str) -> bool:
     return all(shutil.which(t) for t in tools)
+
+
+def years_ago(n: float) -> str:
+    """La fecha de hace `n` años en el formato de --faked-system-time."""
+    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - n * 365.25 * 86400))
 
 
 def short_tmp(prefix: str = "g") -> str:
@@ -38,14 +44,25 @@ class GPG:
     """Un GNUPGHOME desechable. `modern=True`: primaria solo para certificar y subclave de firma (como tras la
     ceremonia); `modern=False`: una primaria que firma, sin subclaves (la llave heredada)."""
 
-    def __init__(self, name: str = "Arx TEST", modern: bool = True, algo: str = "rsa3072"):
+    def __init__(self, name: str = "Arx TEST", modern: bool = True, algo: str = "rsa3072", past: str = ""):
+        """`past` (AAAAMMDDTHHMMSS): la primaria y su primera subclave se crean en esa fecha (la subclave, de 1 año,
+        puede estar ya caducada)."""
         self.home = short_tmp()
+        self.algo = algo
         uid = f"{name} <test@arx.invalid>"
-        self.run("--quick-gen-key", uid, algo, "cert" if modern else "sign,cert", "5y")
+        when = ("--faked-system-time", past + "!") if past else ()
+        self.run(*when, "--quick-gen-key", uid, algo, "cert" if modern else "sign,cert", "5y")
         self.primary = self.fprs()[0]
         if modern:
-            self.run("--quick-add-key", self.primary, algo, "sign", "1y")
+            self.run(*when, "--quick-add-key", self.primary, algo, "sign", "1y")
         self.signer = (self.fprs()[-1] if modern else self.primary) + "!"
+
+    def add_subkey(self, expiry: str = "1y", past: str = "") -> str:
+        """Una subclave de firma más (en `past`, si se da); pasa a ser la que firma. Devuelve su huella."""
+        when = ("--faked-system-time", past + "!") if past else ()
+        self.run(*when, "--quick-add-key", self.primary, self.algo, "sign", expiry)
+        self.signer = self.fprs()[-1] + "!"
+        return self.signer[:-1]
 
     def run(self, *args: str, **kw) -> subprocess.CompletedProcess:
         return subprocess.run(["gpg", "--homedir", self.home, "--batch", "--pinentry-mode", "loopback",
