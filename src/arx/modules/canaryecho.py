@@ -405,7 +405,7 @@ def plan(locations: list[str], now: float | None = None) -> list[dict]:
     se escribe antes (si alguien viera el token sin registrar, podría registrarlo él y quedarse con el eco)."""
     now = time.time() if now is None else now
     k = key()
-    with config.locked("canary_echo"):
+    with config.locked(_canaries().LOCK):
         st = load()
         cs = _canaries()._load()
         busy = {c.get("home") for c in _live(cs)} | {p.get("home") for p in st.get("pending") or []}
@@ -658,7 +658,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
         out["why"].append("disabled (canaries.echo)")
         return out
     canaries = _canaries()
-    with config.locked("canary_echo"):
+    with config.locked(_canaries().LOCK):
         st = load()
         cs = canaries._load()
         mach = _machine()
@@ -674,7 +674,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
         return out
     if st.get("replant"):
         plan(st["replant"], now)
-        with config.locked("canary_echo"):
+        with config.locked(_canaries().LOCK):
             st = load()
             st.pop("replant", None)
             _save(st)
@@ -695,7 +695,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
             from arx.modules import response
             response.record({"kind": "vaccine_rejected", "sev": "high",
                              "detail": tr("canary echo channel rejected: {why}", why=why)})
-    with config.locked("canary_echo"):
+    with config.locked(_canaries().LOCK):
         st = load()
         cs = canaries._load()
         if doc:
@@ -712,7 +712,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
                   if isinstance(r, dict) and now - float(r.get("retired_at") or 0) < RETIRED_KEEP_S
                   and now - float(r.get("registered_at") or 0) >= RENEW_EVERY_S]
     status = _register(s, pending + renew, post, st, now) if (pending or renew) else {}
-    with config.locked("canary_echo"):
+    with config.locked(_canaries().LOCK):
         fresh = load()
         for f in ("egress",):
             if f in st:
@@ -760,14 +760,14 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
         _save(st)
     # 3) los ecos
     if doc:
-        with config.locked("canary_echo"):
+        with config.locked(_canaries().LOCK):
             st = load()
             tracked = _tracked(st, canaries._load(), now)
         entries, why = open_pages(doc, set(tracked), s, fetch) if tracked else ([], "")
         if entries is None:
             out["why"].append(why)
         else:
-            with config.locked("canary_echo"):
+            with config.locked(_canaries().LOCK):
                 st = load()
                 new = process(entries, tracked, k, s["net"], doc["_issued"], now, st)
                 _save(st)
@@ -938,7 +938,7 @@ def rotate(new_key: bool = False, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     canaries = _canaries()
     homes, rotated, kept = [], 0, 0
-    with config.locked("canary_echo"):
+    with config.locked(_canaries().LOCK):
         st = load()
         cs = canaries._load()
         stay = []

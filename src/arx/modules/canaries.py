@@ -105,7 +105,19 @@ def _same_content(p: Path, c: dict) -> bool:
         os.close(fd)
 
 
+# 0.1.2 · canarios: canaries.json lo escriben el barrido (check), `plant` y el hilo del eco (canaryecho.sync); con un
+# mismo cerrojo, una vuelta no pisa lo que añadió la otra (un cebo de eco plantado y olvidado en el registro)
+LOCK = "canary_echo"
+
+
 def plant(locations: list[str]) -> list[dict]:
+    with config.locked(LOCK):
+        planted = _plant_local(locations)
+    _plan_echo(locations)
+    return planted
+
+
+def _plant_local(locations: list[str]) -> list[dict]:
     st = _load()
     planted = st.get("canaries", [])
     known = {c["path"] for c in planted}
@@ -135,7 +147,6 @@ def plant(locations: list[str]) -> list[dict]:
     from arx.modules import sensors
 
     sensors.ensure_audit_rules([c["path"] for c in planted])
-    _plan_echo(locations)
     return planted
 
 
@@ -183,6 +194,17 @@ def _read_finding(c: dict, cur: dict) -> dict:
 
 
 def check() -> list[dict]:
+    with config.locked(LOCK):
+        findings = _check_local()
+    try:   # 0.1.2 · canarios: los ecos externos que llegaron por el canal (canaryecho.sync), con su historia
+        from arx.modules import canaryecho
+        findings += canaryecho.findings()
+    except Exception:  # noqa: BLE001 - un estado del eco ilegible no deja sin los hallazgos locales
+        pass
+    return findings
+
+
+def _check_local() -> list[dict]:
     findings: list[dict] = []
     st = _load()
     dirty = False
@@ -245,11 +267,6 @@ def check() -> list[dict]:
             dirty = True
     if dirty:
         _save(st)
-    try:   # 0.1.2 · canarios: los ecos externos que llegaron por el canal (canaryecho.sync), con su historia
-        from arx.modules import canaryecho
-        findings += canaryecho.findings()
-    except Exception:  # noqa: BLE001 - un estado del eco ilegible no deja sin los hallazgos locales
-        pass
     return findings
 
 
