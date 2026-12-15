@@ -213,16 +213,27 @@ def _cgroup_members(unit: str, root: str = CGROUP) -> list[int]:
     return out
 
 
-# ── quién es Arx: el MainPID de systemd y su descendencia (revisión 0.1.2, S2) ──
+# ── quién es Arx: el MainPID de systemd y su descendencia (revisión 0.1.2, S2; verificación S-N1, S-N2, S-N4) ──
 # La pertenencia al cgroup la escribe cualquiera con root (cgroup.procs, un subgrupo, un ExecReload). La identidad es:
-#   · el MainPID que systemd da para la unidad (`NotifyAccess=main`: solo ese proceso lo puede cambiar), con el
-#     ejecutable (un intérprete de Python) y los argumentos de Arx (`… arx … guard` o `… gate run`): un drop-in que
-#     cambie ExecStart no hace «Arx» a su programa;
-#   · y lo que desciende de él por ppid (lo que lanza: nft, journalctl…). Nadie se hace hijo de un proceso ajeno.
-# El número del MainPID se pide a systemd solo cuando cambia (el que se recuerda murió, o su comienzo ya no cuadra:
-# un pid reciclado); en cada repaso solo se leen /proc/<pid>/stat de los miembros del cgroup.
-_main_cache: dict = {}
+#   · el MainPID que systemd da para la unidad, con el ejecutable (un intérprete de Python) y los argumentos de Arx
+#     (`… arx … guard` o `… gate run`): un drop-in que cambie ExecStart no hace «Arx» a su programa;
+#   · que ese proceso arrancara con la unidad (InactiveExitTimestampMonotonic, el arranque de la UNIDAD). Verificación N1:
+#     root manda `MAINPID=<suyo>` a systemd con las credenciales del guardián y systemd lo acepta (a root le acepta un pid
+#     de fuera de la unidad) y mueve con ello ExecMainStartTimestamp (v249: a la hora del aviso; v257: al arranque del
+#     pid nuevo); el arranque de la unidad no lo mueve nadie sin reiniciarla;
+#   · que no siga vivo otro proceso de esa unidad de Arx, hijo de pid 1, más antiguo (el guardián de verdad, aunque lo
+#     hayan sacado de su cgroup);
+#   · y, en un gate que ya lo aceptó, que es el mismo de antes: si systemd pasa a decir otro mientras el aceptado vive,
+#     el aceptado sigue siendo Arx y el otro se apunta como falsificado (`_forged`), con su aviso.
+# Lo que desciende de él por ppid (nft, journalctl…) se sigue por /proc, no por el cgroup (N2: sacar al guardián de su
+# cgroup lo dejaba fuera del mapa del núcleo). Esos hijos se protegen, pero NO son el servicio (N4): un nft cambiado o un
+# ld.so.preload no da permisos de servicio en el socket ni deja trazar al gate (rol propio en el núcleo, ROLE_CHILD).
+_main_cache: dict = {}         # unidad → (pid, comienzo en ticks, cuándo se preguntó a systemd)
+_forged: dict = {}             # unidad → el pid que systemd da y no es Arx (N1)
 _ROLE_ARGS = {"arx.service": ("guard",), "arx-gate.service": ("gate", "run")}
+MAIN_RECHECK_S = 10.0          # cada cuánto, con el MainPID ya aceptado, se mira si systemd dice otro
+START_SLACK_S = 30.0           # margen entre el arranque de la unidad y el de su proceso principal
+LINEAGE_DEPTH = 16
 
 
 def _stat(pid: int) -> tuple[int, int] | None:
@@ -246,14 +257,57 @@ def _exe_argv(pid: int) -> tuple[str, list[str]] | None:
         return None
 
 
+def _clk_tck() -> int:
+    try:
+        return int(os.sysconf("SC_CLK_TCK")) or 100
+    except (OSError, ValueError, AttributeError):
+        return 100
+
+
+def _suspended() -> float:
+    """Segundos que el sistema ha pasado suspendido (CLOCK_BOOTTIME − CLOCK_MONOTONIC): el comienzo de un proceso en
+    /proc cuenta la suspensión y el reloj de systemd no."""
+    try:
+        return max(0.0, time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC))
+    except (AttributeError, OSError):
+        return 0.0
+
+
+def _quiet_env() -> dict:
+    """El entorno para preguntar a systemd: sin NOTIFY_SOCKET (verificación O-N7: `systemctl show` lo heredaba y el
+    journal se llenaba de «Got notification message from PID …»)."""
+    return {k: v for k, v in os.environ.items() if k not in ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")}
+
+
+def _systemd_show(unit: str, props: tuple[str, ...]) -> dict:
+    try:
+        r = subprocess.run(["systemctl", "show", "-p", ",".join(props), unit], capture_output=True, text=True,
+                           timeout=5, env=_quiet_env())
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out = {}
+    for line in (r.stdout or "").splitlines():
+        k, _, v = line.partition("=")
+        if k in props:
+            out[k] = v.strip()
+    return out
+
+
 def _systemd_main(unit: str) -> int | None:
     try:
-        r = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", unit], capture_output=True, text=True,
-                           timeout=5)
-        pid = int((r.stdout or "").strip() or 0)
-        return pid if pid > 0 else None
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pid = int(_systemd_show(unit, ("MainPID",)).get("MainPID") or 0)
+    except ValueError:
         return None
+    return pid if pid > 0 else None
+
+
+def _unit_started(unit: str) -> float | None:
+    """Cuándo arrancó la unidad (InactiveExitTimestampMonotonic, en segundos del reloj monotónico); None si no se sabe."""
+    try:
+        us = int(_systemd_show(unit, ("InactiveExitTimestampMonotonic",)).get("InactiveExitTimestampMonotonic") or 0)
+    except ValueError:
+        return None
+    return us / 1e6 if us > 0 else None
 
 
 def _looks_like_arx(pid: int, unit: str) -> bool:
@@ -270,46 +324,170 @@ def _looks_like_arx(pid: int, unit: str) -> bool:
     return all(w in argv for w in want)
 
 
-def _main_pid(unit: str) -> int | None:
-    """El MainPID de la unidad, comprobado (Arx de verdad y el mismo proceso que la última vez)."""
+def _all_pids() -> list[int]:
+    try:
+        return [int(d) for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return []
+
+
+def _start_fits(start_ticks: int, unit: str) -> bool:
+    """¿Ese proceso arrancó con la unidad? Sin el dato de systemd no se niega nada."""
+    began = _unit_started(unit)
+    if began is None:
+        return True
+    at = start_ticks / _clk_tck()
+    return began - 2.0 <= at <= began + START_SLACK_S + _suspended()
+
+
+def _older_twin(pid: int, start_ticks: int, unit: str) -> bool:
+    """¿Vive otro proceso de esa unidad de Arx, hijo de pid 1, que arrancó antes? (el de verdad, aunque esté fuera de su
+    cgroup). Un `arx guard` lanzado a mano desde una shell no cuenta: su padre no es pid 1."""
+    for other in _all_pids():
+        if other == pid:
+            continue
+        st = _stat(other)
+        if st and st[0] == 1 and st[1] < start_ticks and _looks_like_arx(other, unit):
+            return True
+    return False
+
+
+def _main_pid(unit: str, now: float | None = None) -> int | None:
+    """El MainPID de la unidad, comprobado (Arx de verdad, arrancado con la unidad, y el mismo que la última vez)."""
+    now = time.monotonic() if now is None else now
     hit = _main_cache.get(unit)
     if hit:
-        st = _stat(hit[0])
-        if st and st[1] == hit[1]:
-            return hit[0]
+        pid, start, asked = hit
+        st = _stat(pid)
+        if st and st[1] == start:
+            if now - asked >= MAIN_RECHECK_S:
+                claimed = _systemd_main(unit)
+                _main_cache[unit] = (pid, start, now)
+                if claimed and claimed != pid:
+                    _forged[unit] = claimed        # N1: systemd dice otro mientras el aceptado vive
+                else:
+                    _forged.pop(unit, None)
+            return pid
         _main_cache.pop(unit, None)
     pid = _systemd_main(unit)
     st = _stat(pid) if pid else None
     if not st or not _looks_like_arx(pid, unit):
         return None
-    _main_cache[unit] = (pid, st[1])
+    if not _start_fits(st[1], unit) or _older_twin(pid, st[1], unit):
+        _forged[unit] = pid
+        return None
+    _forged.pop(unit, None)
+    _main_cache[unit] = (pid, st[1], now)
     return pid
 
 
-def _descends(pid: int, main: int, depth: int = 32) -> bool:
-    p = pid
-    for _ in range(depth):
-        if p == main:
-            return True
-        st = _stat(p)
-        if not st or st[0] <= 1:
-            return False
-        p = st[0]
-    return False
+def _children(pid: int) -> list[int]:
+    """Los hijos de un proceso: /proc/<pid>/task/*/children (cada hilo los suyos); sin ese fichero (CONFIG_PROC_CHILDREN
+    apagado), recorriendo los ppid de /proc."""
+    try:
+        tids = os.listdir(f"/proc/{int(pid)}/task")
+    except OSError:
+        return []
+    out: list[int] = []
+    supported = False
+    for t in tids:
+        try:
+            with open(f"/proc/{int(pid)}/task/{t}/children") as f:
+                out += [int(x) for x in f.read().split() if x.isdigit()]
+            supported = True
+        except OSError:
+            continue
+    if supported:
+        return out
+    return [p for p in _all_pids() if (st := _stat(p)) and st[0] == pid and p != pid]
 
 
-def _procs_of(unit: str, root: str = CGROUP) -> list[int]:
-    """Los procesos que SON esa unidad de Arx: su MainPID (de systemd, comprobado) y lo que desciende de él, entre los
-    que están en su cgroup."""
-    main = _main_pid(unit)
+def _lineage(main: int) -> list[int]:
+    seen = [main]
+    frontier = [main]
+    for _ in range(LINEAGE_DEPTH):
+        nxt = []
+        for p in frontier:
+            for c in _children(p):
+                if c not in seen and len(seen) < 512:
+                    seen.append(c)
+                    nxt.append(c)
+        if not nxt:
+            break
+        frontier = nxt
+    return seen
+
+
+def _proc_cgroup(pid: int) -> str | None:
+    """El cgroup (v2) de un proceso, p. ej. «/system.slice/arx.service»; None si no se sabe."""
+    try:
+        with open(f"/proc/{int(pid)}/cgroup") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    return line[3:].strip()
+    except OSError:
+        return None
+    return None
+
+
+def _unit_cgroup(unit: str, root: str = CGROUP) -> str:
+    return "/" + os.path.relpath(os.path.join(root, unit), "/sys/fs/cgroup")
+
+
+def _procs_of(unit: str, root: str = CGROUP, now: float | None = None) -> list[int]:
+    """Los procesos que SON esa unidad de Arx: su MainPID (de systemd, comprobado) y lo que desciende de él, estén o no
+    en su cgroup."""
+    main = _main_pid(unit, now)
     if main is None:
         return []
-    return [p for p in _cgroup_members(unit, root) if _descends(p, main)]
+    return _lineage(main)
 
 
 def is_service(pid) -> bool:
-    """¿Ese pid es el guardián o algo que él lanzó?"""
-    return pid is not None and pid in _procs_of("arx.service")
+    """¿Ese pid es el guardián? Solo su proceso principal (verificación N4: sus hijos se protegen, pero no hablan por él)."""
+    procs = _procs_of("arx.service") if pid is not None else []
+    return bool(procs) and pid == procs[0]          # el primero del linaje es el MainPID comprobado
+
+
+_identity_seen: dict = {}
+
+
+def self_identity_findings(env=None) -> list[dict]:
+    """En cada barrido del guardián que corre como servicio (N1, N2): ¿systemd dice que el proceso principal de
+    arx.service es él? ¿sigue en su cgroup? Si no, crítico (una vez por valor)."""
+    env = os.environ if env is None else env
+    if not env.get("INVOCATION_ID"):
+        return []
+    me = os.getpid()
+    out: list[dict] = []
+    main = _systemd_main("arx.service")
+    if main is not None and main != me:
+        if _identity_seen.get("main") != main:
+            _identity_seen["main"] = main
+            got = _exe_argv(main)
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("systemd says Arx's main process is {pid} ({what}), not the guardian ({me})",
+                                     pid=main, what=" ".join((got or ("", ["?"]))[1][:3])[:120], me=me),
+                        "why": tr("someone told systemd another main process (MAINPID=) to pass for Arx before its "
+                                  "gate. The gate does not take it; find and stop that process"),
+                        "target": {"pid": main},
+                        "fp_key": f"self_tamper|mainpid|{main}"})
+    else:
+        _identity_seen.pop("main", None)
+    cg, want = _proc_cgroup(me), _unit_cgroup("arx.service")
+    if cg is not None and cg != want:
+        if _identity_seen.get("cgroup") != cg:
+            _identity_seen["cgroup"] = cg
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's guardian was moved out of its cgroup (it is in {cg}, not {want})", cg=cg,
+                                     want=want),
+                        "why": tr("moving it is how someone with root would get it out of systemd's reach and its limits. "
+                                  "Arx still guards; put it back with a restart:  sudo arx protect unlock, then  sudo "
+                                  "systemctl restart arx"),
+                        "fp_key": f"self_tamper|cgroup|{cg}"})
+    else:
+        _identity_seen.pop("cgroup", None)
+    return out
 
 
 CGFILES_EVERY_S = 60.0
@@ -354,8 +532,7 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
             for name in bpflsm.CG_FILES:
                 if name in files:
                     try:
-                        out[os.stat(os.path.join(dirpath, name)).st_ino] = \
-                            bpflsm.ROLE_PROCS if name in bpflsm.CG_PROCS_FILES else role
+                        out[os.stat(os.path.join(dirpath, name)).st_ino] = role
                     except OSError:
                         continue
     for name in ("cgroup.kill", "cgroup.freeze"):
@@ -367,10 +544,13 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
 
 
 def arx_procs(root: str = CGROUP) -> dict[int, int]:
-    """{tgid: rol} de los procesos de Arx (el guardián y lo que lanza, rol 1; el gate, rol 2)."""
+    """{tgid: rol} de los procesos de Arx: el guardián (rol 1), el gate (rol 2) y lo que lanzan (ROLE_CHILD: protegidos
+    como objetivo, sin poder actuar sobre el guardián ni el gate; verificación N4)."""
     from arx.modules import bpflsm
-    out = {p: bpflsm.ROLE_GUARD for p in _procs_of("arx.service", root)}
-    out.update({p: bpflsm.ROLE_GATE for p in _procs_of("arx-gate.service", root)})
+    out: dict[int, int] = {}
+    for unit, role in (("arx.service", bpflsm.ROLE_GUARD), ("arx-gate.service", bpflsm.ROLE_GATE)):
+        for i, p in enumerate(_procs_of(unit, root)):
+            out.setdefault(p, role if i == 0 else bpflsm.ROLE_CHILD)
     return out
 
 
@@ -427,6 +607,31 @@ class Keeper:
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
 
+    def _identity_events(self, procs: dict[int, int]) -> None:
+        """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
+        una vez por valor; el guardián lo convierte en un aviso crítico."""
+        from arx.modules import bpflsm
+        told = self.__dict__.setdefault("_told", set())
+        for unit, pid in list(_forged.items()):
+            key = ("forged", unit, pid)
+            if key not in told:
+                told.add(key)
+                got = _exe_argv(pid)
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_mainpid_forged", "unit": unit, "pid": pid,
+                                        "what": " ".join((got or ("", ["?"]))[1][:3])[:120]})
+        for pid, role in procs.items():
+            if role == bpflsm.ROLE_CHILD:
+                continue
+            unit = "arx.service" if role == bpflsm.ROLE_GUARD else "arx-gate.service"
+            cg, want = _proc_cgroup(pid), _unit_cgroup(unit)
+            key = ("moved", pid, cg)
+            if cg is not None and cg != want and key not in told:
+                told.add(key)
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_moved_cgroup", "unit": unit, "pid": pid,
+                                        "cgroup": cg})
+
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
         from arx.modules import bpflsm
@@ -435,6 +640,11 @@ class Keeper:
             self.cfg = cfg
         with section("keeper.arx_procs"):
             procs = arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
+        with section("keeper.identity"):
+            try:
+                self._identity_events(procs)
+            except Exception:  # noqa: BLE001 - mirar la identidad nunca tumba al gate
+                pass
         with section("keeper.binds"):
             self._sync_binds()
         with section("keeper.modules"):
@@ -1307,7 +1517,7 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK) -> dict | None:
             s.settimeout(timeout)
             s.connect(path)
             peer = _peer_pid(s)
-            if peer is None or peer not in _procs_of("arx-gate.service"):
+            if peer is None or peer != _main_pid("arx-gate.service"):
                 return None
             s.sendall((json.dumps(req) + "\n").encode())
             data = b""
@@ -1610,6 +1820,22 @@ def findings(events: list[dict]) -> list[dict]:
                                      "holds the word from when it started"),
                         "why": tr("use the previous word once: Arx then takes the new one"),
                         "fp_key": f"self_tamper|stale|{int(float(e.get('at') or 0)) // 600}"})
+        elif a == "self_mainpid_forged":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("systemd names {pid} ({what}) as the main process of {unit}, and it is not Arx: the "
+                                     "gate does not take it", pid=e.get("pid"), what=e.get("what") or "?",
+                                     unit=e.get("unit") or "?"),
+                        "why": tr("telling systemd another main process (MAINPID=) is how someone with root would pass "
+                                  "for Arx before its gate. Find and stop that process"),
+                        "target": {"pid": e.get("pid")},
+                        "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_moved_cgroup":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("a process of Arx ({unit}, pid {pid}) was moved out of its cgroup, to {cg}",
+                                     unit=e.get("unit") or "?", pid=e.get("pid"), cg=e.get("cgroup") or "?"),
+                        "why": tr("moving it is how someone with root would get it out of systemd's reach and its "
+                                  "limits. Arx still protects it; a restart puts it back"),
+                        "fp_key": f"self_tamper|moved|{e.get('pid')}|{e.get('cgroup')}"})
         elif a == "self_config_off_refused":
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's configuration says self-protection off, without the word: it stays on"),
@@ -1932,6 +2158,16 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     elif prev_started != st.get("started") and prev_accounts != st.get("accounts"):
         _gate_seen["tainted"] = True
         out.append(_restart_finding(st))
+    elif prev_started != st.get("started"):
+        # verificación S-N1: con el guardián corriendo, nada explica un reinicio del gate (ni el arranque del servidor ni
+        # una actualización: ahí se reinician los dos). Es el primer paso para hacerse pasar por Arx: sin gate no hay bpf
+        out.append({"sev": "high", "kind": "self_tamper",
+                    "detail": tr("Arx's gate was restarted while the guardian kept running (the Arx accounts are the "
+                                 "same)"),
+                    "why": tr("a gate that hung and systemd restarted, or someone with root restarting it: while it is "
+                              "down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u "
+                              "arx-gate"),
+                    "fp_key": f"self_tamper|gate_restart|{st.get('started')}"})
     if (prev_started, prev_accounts) != (st.get("started"), st.get("accounts")):
         _gate_seen.update(started=st.get("started"), accounts=st.get("accounts"))
         _save_seen()
@@ -1969,6 +2205,10 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         extra = gate_restart_findings(ask_gate({"op": "status"}))
     except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
         extra = []
+    try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?
+        extra += self_identity_findings()
+    except Exception:  # noqa: BLE001
+        pass
     return extra + _keep_dropin(cfg_at_start)
 
 

@@ -7422,4 +7422,24 @@ ES = {
         'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva (sudo systemctl start arx-gate)',
     "ℹ Arx, from this version: what loosens asked from Telegram or the web console (unlock, accept, observe, pause, mute, undo, lift, and authorize unless it only blocks) is no longer done with the channel's code alone. It becomes a request you confirm from somewhere else within 10 min: on the server  sudo arx confirm <id>  · with arx remote · or from your other channel. Whoever steals the chat and sees a code can ask, not act. Each channel acts as its own subadmin account (sudo arx account channel). To go back to «the channel's code is enough» (a step down):  sudo arx config set channels.loosen code":
         'ℹ Arx, desde esta versión: lo que afloja pedido desde Telegram o la consola web (desbloquear, aceptar, observar, pausar, silenciar, deshacer, levantar, y autorizar salvo que solo bloquee) ya no se hace solo con el código del canal. Pasa a ser una petición que confirmas desde otro sitio en 10 min: en el servidor  sudo arx confirm <id>  · con arx remote · o desde tu otro canal. Quien robe el chat y vea un código puede pedir, no actuar. Cada canal actúa como su propia cuenta de subadmin (sudo arx account channel). Para volver a «basta el código del canal» (un paso atrás):  sudo arx config set channels.loosen code',
+    "systemd says Arx's main process is {pid} ({what}), not the guardian ({me})":
+        'systemd dice que el proceso principal de Arx es {pid} ({what}), no el guardián ({me})',
+    'someone told systemd another main process (MAINPID=) to pass for Arx before its gate. The gate does not take it; find and stop that process':
+        'alguien le dio a systemd otro proceso principal (MAINPID=) para pasar por Arx ante su gate. El gate no lo toma; busca ese proceso y páralo',
+    "Arx's guardian was moved out of its cgroup (it is in {cg}, not {want})":
+        'sacaron al guardián de Arx de su cgroup (está en {cg}, no en {want})',
+    "moving it is how someone with root would get it out of systemd's reach and its limits. Arx still guards; put it back with a restart:  sudo arx protect unlock, then  sudo systemctl restart arx":
+        'moverlo es como alguien con root lo sacaría del alcance de systemd y de sus límites. Arx sigue vigilando; vuelve a su sitio con un reinicio:  sudo arx protect unlock, y luego  sudo systemctl restart arx',
+    "Arx's gate was restarted while the guardian kept running (the Arx accounts are the same)":
+        'el gate de Arx se reinició mientras el guardián seguía en marcha (las cuentas de Arx son las mismas)',
+    'a gate that hung and systemd restarted, or someone with root restarting it: while it is down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u arx-gate':
+        'un gate que se colgó y systemd reinició, o alguien con root reiniciándolo: mientras está caído nada protege a Arx en el núcleo. Si no fue nadie, mira:  journalctl -u arx-gate',
+    'systemd names {pid} ({what}) as the main process of {unit}, and it is not Arx: the gate does not take it':
+        'systemd da {pid} ({what}) como proceso principal de {unit}, y no es Arx: el gate no lo toma',
+    'telling systemd another main process (MAINPID=) is how someone with root would pass for Arx before its gate. Find and stop that process':
+        'darle a systemd otro proceso principal (MAINPID=) es como alguien con root pasaría por Arx ante su gate. Busca ese proceso y páralo',
+    'a process of Arx ({unit}, pid {pid}) was moved out of its cgroup, to {cg}':
+        'sacaron un proceso de Arx ({unit}, pid {pid}) de su cgroup, a {cg}',
+    "moving it is how someone with root would get it out of systemd's reach and its limits. Arx still protects it; a restart puts it back":
+        'moverlo es como alguien con root lo sacaría del alcance de systemd y de sus límites. Arx lo sigue protegiendo; un reinicio lo devuelve a su sitio',
 }

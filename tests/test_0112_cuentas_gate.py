@@ -604,11 +604,12 @@ class TheGateRestarted(_Gate):
         self.assertEqual((f[0]["sev"], f[0]["kind"]), ("crit", "self_tamper"))
         self.assertEqual(self.sweep(), [], "una vez")
 
-    def test_a_restart_with_the_same_accounts_says_nothing(self):
+    def test_a_restart_with_the_same_accounts_is_high_not_critical(self):
+        """Verificación S-N1: antes no decía nada; ahora un reinicio con el guardián corriendo se avisa en alto."""
         self.start()
         self.sweep()
         self.start().started += 5
-        self.assertEqual(self.sweep(), [])
+        self.assertEqual([x["sev"] for x in self.sweep()], ["high"])
 
     def test_changes_made_with_an_account_say_nothing(self):
         self.start()

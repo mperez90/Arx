@@ -543,18 +543,20 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 # del destino.
 CGROUP2_MAGIC = 0x63677270
 FMODE_WRITE = 0x2
-CG_FILES = ("cgroup.kill", "cgroup.freeze", "cgroup.procs", "cgroup.threads")
-# Revisión 0.1.2 (S2): `cgroup.procs` y `cgroup.threads` también. Root metía su pid en el cgroup de Arx y pasaba por
-# Arx (la identidad ya no depende de eso: es el MainPID de systemd y su linaje), y además gastaría la memoria y las
-# tareas del techo de Arx. Escribirlos solo puede systemd, que coloca ahí los procesos al arrancar la unidad (negárselo
-# dejaría a Arx sin volver tras un fallo): su rol propio, ROLE_PROCS, deja pasar al pid 1 siempre.
-CG_PROCS_FILES = ("cgroup.procs", "cgroup.threads")
+CG_FILES = ("cgroup.kill", "cgroup.freeze")
+# Verificación 0.1.2 (S-N6): `cgroup.procs` y `cgroup.threads` NO. En systemd 249-257 el hijo de pid 1 se mete él mismo
+# en el cgroup antes del exec (cg_attach_everywhere con pid 0; si falla, 219/CGROUP), y también lo hacen ExecStartPre,
+# ExecStopPost y ExecReload: negarlo a quien no es pid 1 dejaba a Arx sin volver tras un fallo. Estar en el cgroup ya no
+# hace a nadie Arx (la identidad es el MainPID comprobado y su linaje), y lo ajeno que aparezca dentro lo mata el gate.
 HARMLESS_SIGNALS = (0, 17, 18, 23, 28)
 SIGTERM = 15
 PTRACE_MODE_ATTACH = 0x02
 PTRACE_MARK = 255          # en `tries`, «señal» 255 = un ptrace
 CG_MARK = 254              # 254 = escribir en cgroup.kill/freeze/procs de Arx
-ROLE_GUARD, ROLE_GATE, ROLE_PROCS = 1, 2, 3
+ROLE_GUARD, ROLE_GATE = 1, 2
+# Verificación N4: lo que lanzan el guardián y el gate se protege igual (nadie de fuera lo mata ni lo traza), pero
+# como actor solo puede con otros hijos: un nft cambiado o un ld.so.preload no traza al gate ni le manda señales.
+ROLE_CHILD = 4
 MAX_SELF = 512
 TRIES_VALUE = 48           # veces, señal, destino, uid/gid, comm[16]
 
@@ -579,7 +581,12 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
         ld_map_fd(1, protect_fd),
         mov_reg(2, 10), add_imm(2, -12),
         call(HELPER_MAP_LOOKUP),
-        ("jne_imm", 0, 0, "allow"),             # otro proceso de Arx
+        ("jeq_imm", 0, 0, "outsider"),
+        ldx_w(5, 0, 0),
+        ("jne_imm", 5, ROLE_CHILD, "allow"),    # el guardián o el gate
+        ldx_w(4, 10, -8),
+        ("jeq_imm", 4, ROLE_CHILD, "allow"),    # un hijo, sobre otro hijo (timeout, una tubería)
+        "outsider",
         call(HELPER_KTIME),
         stx_dw(10, 0, -24),
         st_w(10, -28, 0),
@@ -598,7 +605,6 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
             out += [("jeq_imm", 7, SIGTERM, "allow")]
         out += [
             ldx_w(4, 10, -8),
-            ("jeq_imm", 4, ROLE_PROCS, "allow"),   # cgroup.procs/threads: systemd coloca los procesos de la unidad
             ("jeq_imm", 4, ROLE_GATE, "allow"),
             ("jne_imm", 3, 0, "allow"),
         ]

@@ -141,6 +141,27 @@ class S3_TheGuardianRemembersAcrossRestarts(_Restart):
         self.assertEqual(alerts, [])
 
 
+class N1_EveryUnexplainedRestartOfTheGateIsTold(_Restart):
+    """Verificación S-N1: reiniciar el gate es el primer paso para hacerse pasar por el guardián (sin gate no hay bpf).
+    Con las mismas cuentas no avisaba nada. Un reinicio que no explica un arranque del guardián (el servidor, una
+    actualización del paquete) se avisa."""
+
+    def test_a_restart_while_the_guardian_runs(self):
+        self.start()
+        self.sweep()
+        self.restart_gate()
+        f = self.sweep()
+        self.assertEqual([x["sev"] for x in f], ["high"])
+        self.assertEqual(self.sweep(), [])
+
+    def test_not_one_the_guardian_was_also_restarted_for(self):
+        self.start()
+        self.sweep()
+        selfprotect._gate_seen.update(started=None, accounts=None)       # arranque del servidor o actualización
+        self.restart_gate()
+        self.assertEqual(self.sweep(), [])
+
+
 class S3_TheVerifierStateSurvivesARestart(_Restart):
     def test_a_used_code_stays_used_and_a_wait_stays(self):
         self.start()
