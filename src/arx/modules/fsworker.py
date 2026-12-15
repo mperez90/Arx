@@ -34,6 +34,15 @@ HASH_CAP = 256 << 20   # el sha256 entero, como mucho de esto (revisión L4 rond
 HB_S = 1.0
 MAX_REPLY = 16 << 20
 INPROC = False         # solo las pruebas: la misma lógica en el propio proceso (para poder sustituir piezas)
+# Revisión 0.1.2 (gatefix5): arx-gate no crea procesos (gate._forbid_processes y su filtro seccomp). Allí el trabajador
+# es un HILO del gate con el mismo plazo y los mismos latidos (forbid_processes): quien pregunta nunca espera más que el
+# plazo y el montaje que no contestó queda fuera para Arx, como con un proceso; como mucho MAX_STUCK hilos esperando a
+# la vez (los hilos cuentan en el TasksMax de la unidad). El hilo no entra en ningún FUSE (fusefence.worker_thread) y
+# las esperas de NFS, CIFS o 9p ceden a SIGKILL: el gate siempre puede salir.
+NO_PROCESSES = False
+MAX_STUCK = 2
+_tl = threading.local()   # en modo hilo: lo que el hilo trabajador va diciendo (montaje, latido) a quien espera
+_stuck: list = []
 _BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import fsworker; fsworker._serve()")
 _HDR = struct.Struct("!I")
 
@@ -98,6 +107,10 @@ _hb = {"out": None, "t": 0.0}
 
 def _beat() -> None:
     """Un latido hacia Arx (como mucho uno por HB_S): sigue trabajando, no está colgado."""
+    box = getattr(_tl, "box", None)
+    if box is not None:   # modo hilo (el gate): el latido es la hora, que mira quien espera
+        box["beat"] = time.monotonic()
+        return
     out = _hb["out"]
     now = time.monotonic()
     if out is not None and now - _hb["t"] >= HB_S:
@@ -270,6 +283,11 @@ def _discard(p, at: str | None, mount: dict | None = None) -> None:
             act()
         except (OSError, ValueError):
             pass
+    _fence(at, mount)
+
+
+def _fence(at: str | None, mount: dict | None) -> None:
+    """El montaje que dejó sin respuesta a un trabajador (proceso o hilo) queda fuera para Arx y se dice."""
     if (not at and not mount) or (at and not at.startswith("/") and not mount):
         return   # un nombre de máquina (resolve), no una ruta: no hay montaje que dejar fuera
     try:
@@ -353,27 +371,82 @@ def _exchange(p, req: dict, deadline: float, step_s: float = DEADLINE_S):
         return head.get("meta"), data
 
 
+def forbid_processes() -> None:
+    """El gate (gatefix5): desde aquí, el trabajador es un hilo con plazo (ver NO_PROCESSES)."""
+    global NO_PROCESSES
+    NO_PROCESSES = True
+
+
+def _thread_step(m) -> None:
+    """En un hilo trabajador: el montaje en el que va a entrar (si no vuelve, ese es el que no contesta)."""
+    box = getattr(_tl, "box", None)
+    if box is not None and m:
+        box["mount"] = {k: m.get(k) for k in ("id", "dev", "point", "fstype", "source")}
+
+
+def _call_thread(req: dict, deadline_s: float) -> tuple[dict | None, bytes] | None:
+    """`call` en un hilo del propio proceso (el gate): mismo plazo, mismos latidos, el montaje que no contestó fuera."""
+    _stuck[:] = [t for t in _stuck if t.is_alive()]
+    if len(_stuck) >= MAX_STUCK:
+        return None   # ya hay MAX_STUCK hilos esperando a montajes que no contestan
+    dns = req.get("op") in ("resolve", "fqdn")
+    box = {"beat": time.monotonic(), "mount": None, "out": None, "done": threading.Event()}
+
+    def work():
+        from arx.modules import fusefence
+        _tl.box = box
+        fusefence.worker_thread(on_step=_thread_step)
+        try:
+            box["out"] = _do(req)
+        except Exception as e:  # noqa: BLE001 - una petición mala no tumba al gate
+            box["out"] = ({"error": type(e).__name__}, b"")
+        finally:
+            box["done"].set()
+
+    t = threading.Thread(target=work, name="arx-fsworker", daemon=True)
+    try:
+        t.start()
+    except RuntimeError:   # sin hilos (TasksMax): no se sabe
+        return None
+    hard = time.monotonic() + max(MAX_TOTAL_S, deadline_s)
+    while True:
+        now = time.monotonic()
+        wait = min(hard, box["beat"] + deadline_s) - now
+        if box["done"].wait(max(0.0, min(wait, HB_S))):
+            return box["out"]
+        now = time.monotonic()
+        if now >= hard:   # da señales pero no acaba: lento, se deja sin marcar nada
+            _stuck.append(t)
+            return None
+        if now - box["beat"] >= deadline_s:   # ni una señal en el plazo: colgado
+            _stuck.append(t)
+            if not dns:
+                _fence(req.get("path") if isinstance(req.get("path"), str) else None, box["mount"])
+            return None
+
+
 def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tuple[dict | None, bytes] | None:
     """La respuesta del trabajador (meta, datos), o None si no contestó a tiempo o no se pudo (entonces «no se sabe»).
     `anyos`: también fuera de Linux en otro proceso (la resolución de nombres se cuelga en cualquier sistema)."""
     if INPROC or (not anyos and not sys.platform.startswith("linux") and os.environ.get("ARX_FSWORKER") != "1"):
         meta, data = _do(req)   # fuera de Linux no hay FUSE de usuarios que esperar: en el propio proceso
         return meta, data
-    from arx.modules import pkgdb
-    if pkgdb.NO_PROCESSES:
-        # en arx-gate (gatefix3/4) no se lanza el trabajador, que es un proceso, ni se hace la E/S en sus hilos (el que
-        # contesta al núcleo no espera a un montaje): «no se sabe», como cuando vence el plazo
-        return None
     deadline = time.monotonic() + deadline_s
     path = req.get("path")
     if req.get("op") not in ("resolve", "fqdn"):
         from arx.modules import fusefence
         if isinstance(path, str) and path.startswith("/") and fusefence.risky(path) is not None:
             return None   # revisión L4 ronda 2 (N7): a un montaje que no se lee no se manda a nadie
-        req = {**req, "hung": fusefence.hung_list()}   # y el trabajador sabe cuáles son (es otro proceso)
+        if not NO_PROCESSES:
+            req = {**req, "hung": fusefence.hung_list()}   # y el trabajador sabe cuáles son (es otro proceso)
     slots = _dns_slots if req.get("op") in ("resolve", "fqdn") else _slots   # ronda 3: la DNS, con sus propios
     if not slots.acquire(timeout=deadline_s):
         return None
+    if NO_PROCESSES:
+        try:
+            return _call_thread(req, deadline_s)
+        finally:
+            slots.release()
     try:
         p = None
         while _idle:

@@ -21,7 +21,7 @@ A rootkit has to lie the same way through every path at once. rc10 adds paths a 
 - **Ports through two kernel paths:** sock_diag against `/proc/net`, every 5 minutes.
 - **Hidden processes contained:** moved to their own scope, cut from the network and frozen.
 
-Measured on Hetzner lab servers: no false alarm on clean Ubuntu 24.04 (6.8), Debian 13 (6.12) and Rocky 9 (5.14),
+Measured on cloud lab servers: no false alarm on clean Ubuntu 24.04 (6.8), Debian 13 (6.12) and Rocky 9 (5.14),
 also with legitimate ftrace tracing on; Diamorphine on Rocky 9: the system call table names the three calls it
 replaced (62, 78, 217) and the disk read finds the files it hides; **Singularity on Debian 13: five critical alerts
 through four independent channels in 10 seconds** (the hidden process, its hidden port, two hidden files, kcore
@@ -72,13 +72,13 @@ Every 6 hours, with a model configured, the AI reads the whole server (72 hours 
 privileges, new outbound destinations, recent alerts) and proposes the stories the rules did not connect. Code checks
 what it cites: at least two trusted facts of different kinds and the account named, or it stays as something to
 watch. A verified story adds to that account's history (medium at most); the rules decide what to do. Run dry on the
-real history of our internet-facing decoy, it found on its own the second compromised account that a previous
+real history of a server with an intrusion, it found on its own the second compromised account that a previous
 release had missed.
 
 `arx ai key set openai|anthropic|kimi` stores your own key (asked without echo, or from standard input), adds the
 provider to the fallback chain and tests it; the key is never shown, not even in a provider's error.
 
-## What rc9 taught us on the internet-facing decoy
+## What rc9 taught us
 
 - **Locking an account now locks its Samba access too** (`smbpasswd -d`; `arx unlock` gives it back): Samba keeps its
   own passwords, and an infected PC could have reconnected.
@@ -87,8 +87,7 @@ provider to the fallback chain and tests it; the key is never shown, not even in
   NetworkManager-dispatcher). The lock is read from `/proc/locks`, not guessed from a process name.
 - **Arx's own confinement drop-in is not reported as persistence** (systemd older than 254).
 - **An administrator's configuration changes are not a «high» attack story** without execution, C2 or impact.
-- **The AI operator doesn't spend on what is already settled** (a brute force or a scan already blocked): on the decoy
-  that was most of its queries.
+- **The AI operator doesn't spend on what is already settled** (a brute force or a scan already blocked).
 - **Stale pending decisions retire themselves:** a program that is neither on disk nor running, or an account Arx
   already contained (a deleted binary that still runs is kept).
 - **CPU:** the flood allowlist in one nft transaction that keeps the block verification; admin accounts remembered
@@ -111,6 +110,6 @@ how: `lockdown=integrity`, `kernel.modules_disabled=1` after boot and the bpf LS
 
 ## Performance
 
-On the decoy, the flood allowlist was rewritten with four `nft` processes and four ruleset generations, and every new
+The flood allowlist was rewritten with four `nft` processes and four ruleset generations, and every new
 generation made Arx ask again for each block: now one transaction that keeps the verification. Admin accounts are
 remembered while passwd, group and sudoers do not change (it was one `sudo -l` per account and per intrusion signal).

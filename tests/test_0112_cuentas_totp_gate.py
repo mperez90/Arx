@@ -921,17 +921,15 @@ class E8_AGuardedInodeIsNeverFreedWhileListed(_Held):
 
 class Merge466_TheGateNeverStartsTheFileWorker(unittest.TestCase):
     """Fusión con release 466460d (gate-restart-lab en cobr-d13, con containerd): al arrancar con un contenedor vivo, el
-    gate intentaba lanzar el trabajador de ficheros de L4 (y la red de gatefix lo negaba y lo decía)."""
+    gate intentaba lanzar el trabajador de ficheros de L4. Con gatefix5, en el gate es un hilo: la ruta real llega igual
+    y ningún proceso se intenta."""
 
-    def test_in_the_gate_the_proc_path_as_is(self):
-        from arx.modules import gate, pkgdb
-        with mock.patch.object(pkgdb, "NO_PROCESSES", True), \
-                mock.patch("arx.modules.fsworker.realpath", side_effect=AssertionError("lanzaría un proceso")):
-            self.assertEqual(gate._real_safe("/proc/4242/root"), "/proc/4242/root")
-
-    def test_nor_any_other_file_worker_call(self):
-        from arx.modules import fsworker, pkgdb
-        with mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch.object(fsworker, "INPROC", False), \
+    def test_the_container_path_is_resolved_by_a_thread(self):
+        from arx.modules import fsworker, fusefence, gate
+        with mock.patch.object(fsworker, "NO_PROCESSES", True), mock.patch.object(fsworker, "INPROC", False), \
+                mock.patch.object(fsworker, "_stuck", []), mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(fusefence, "risky", return_value=None), \
+                mock.patch.object(fusefence, "worker_thread", lambda on_step=None: None), \
                 mock.patch.object(fsworker, "_spawn", side_effect=AssertionError("lanzaría un proceso")), \
-                mock.patch.object(fsworker.sys, "platform", "linux"):
-            self.assertIsNone(fsworker.call({"op": "stat", "path": "/etc/hostname"}))
+                mock.patch.object(fsworker, "_do", return_value=({"path": "/var/lib/containerd/x/rootfs"}, b"")):
+            self.assertEqual(gate._real_safe("/proc/4242/root"), "/var/lib/containerd/x/rootfs")

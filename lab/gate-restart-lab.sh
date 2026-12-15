@@ -66,6 +66,12 @@ vb "rm -f /root/answers.json; arx recon >/dev/null 2>&1; arx learn >/dev/null 2>
 check "arx gate on (observar)" vb "bash /var/tmp/arxlab-gr/acct.sh gate on >/dev/null 2>&1"
 sleep 3
 check "arx protect on" vb "arx protect on >/dev/null 2>&1"
+# gatefix5: con ProtectSystem=strict, /run era de solo lectura en la unidad (desde L1) y el socket no se creaba
+SOCK='import sys; sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+from arx.modules import selfprotect
+sys.exit(0 if selfprotect.ask_gate({"op": "status"}) else 1)'
+check "el gate contesta en /run/arx/gate.sock (la autoprotección y el canal del guardián)" \
+    vb "for i in \$(seq 20); do python3 -c '$SOCK' && exit 0; sleep 1; done; exit 1"
 check "guardián y gate activos, el núcleo protege" vb "sleep 5; systemctl is-active -q arx && systemctl is-active -q arx-gate \
     && arx protect | grep -q 'bpf-lsm: nobody outside Arx'"
 T0=$(vb "date +%s" | tr -d '\r')

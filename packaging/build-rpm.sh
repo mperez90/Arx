@@ -112,7 +112,7 @@ if [ "\$1" -ge 2 ]; then
   # (a una variable primero: dentro de "\$(…)" el sh de bash 3.2 partía las llaves por la coma)
   CMP=\$(rpm --eval "%%{lua: print(rpm.vercmp('$RPMVER-$RELEASE', '\$OLD'))}" 2>/dev/null) || CMP=""
   if [ -n "\$OLD" ] && [ "\$CMP" = "1" ]; then NEWER=1; fi
-  # gatefix: ¿desde una versión anterior a 0.1.2? (su arx-gate puede colgarse al pararlo: ver más abajo)
+  # gatefix: ¿desde una versión anterior a 0.1.2? (su arx-gate se para con el auxiliar: ver más abajo)
   C2=\$(rpm --eval "%%{lua: print(rpm.vercmp('\$OLD', '0.1.2'))}" 2>/dev/null) || C2=""
   if [ -n "\$OLD" ] && [ "\$C2" = "-1" ]; then OLDGATE=1; fi
 fi
@@ -131,8 +131,8 @@ fi
 MARK=/run/arx/package-upgrade-active
 if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/arx.service ]; }; then
   # 0.1.2 (gatefix): un arx-gate anterior a 0.1.2 podía quedarse colgado al pararlo (D en fsnotify_destroy_group) si
-  # alguien esperaba su respuesta a una apertura: desde esas versiones lo para packaging/gate-rescue.py (en base64), y
-  # si el auxiliar falla, como siempre (el preinst del .deb hace lo mismo)
+  # alguien esperaba su respuesta a una apertura: desde esas versiones lo para packaging/gate-rescue.py (en base64), como
+  # el preinst del .deb
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
      && \$TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
