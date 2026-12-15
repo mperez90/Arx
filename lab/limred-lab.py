@@ -242,7 +242,47 @@ def part_scanpass() -> None:
         sh("nft delete table inet arx")
 
 
-PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass}
+# ── L2-8: conntrack por /proc y por ctnetlink; un «contenedor» enrutado hace compartido un destino ──────────────
+def part_ctdump() -> None:
+    from arx.modules import ctdump, response
+    print("── ctdump (L2-8)")
+    sh("nft delete table inet arx")
+    netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
+    netns_pair("lrctr", "lrv2", "lrv3", "10.78.0.1", "10.78.0.2")
+    fwd_old = sh("sysctl -n net.ipv4.ip_forward").stdout.strip() or "0"
+    sh("sysctl -qw net.ipv4.ip_forward=1")
+    sh("ip netns exec lrctr ip route add default via 10.78.0.1")
+    sh("ip netns exec lrpeer ip route add 10.78.0.0/24 via 10.77.0.1")
+    srv = serve_in("lrpeer", "10.77.0.2", 8443)
+    hold = None
+    try:
+        response._nft_setup()   # carga conntrack (las reglas con ct state)
+        hold = subprocess.Popen(["ip", "netns", "exec", "lrctr", sys.executable, "-c",
+                                 "import socket,time\ns=socket.create_connection(('10.77.0.2',8443),timeout=3)\n"
+                                 "time.sleep(20)\n"])
+        time.sleep(1.5)
+        proc = [f for f in ctdump.flows() if f.get("dst") == "10.77.0.2" and f.get("dport") == 8443]
+        nl = [f for f in (ctdump._dump_netlink() or []) if f.get("dst") == "10.77.0.2" and f.get("dport") == 8443]
+        check("conntrack por /proc ve el flujo del «contenedor»", any(f["src"] == "10.78.0.2" for f in proc),
+              str(proc))
+        check("ctnetlink (sin /proc) ve el mismo flujo, con su estado", any(f["src"] == "10.78.0.2" and f["state"] in
+                                                                            ("ESTABLISHED", "TIME_WAIT", "CLOSE_WAIT",
+                                                                             "FIN_WAIT") for f in nl), str(nl))
+        check("un destino que usa un «contenedor» enrutado es compartido (no se corta para todo el host)",
+              response._forwarded_flow("10.77.0.2", 8443))
+        check("…y uno que no usa nadie más, no", not response._forwarded_flow("10.77.0.2", 9999))
+    finally:
+        if hold:
+            hold.kill()
+        srv.kill()
+        sh(f"sysctl -qw net.ipv4.ip_forward={fwd_old}")
+        for ns, link in (("lrpeer", "lrv0"), ("lrctr", "lrv2")):
+            sh(f"ip netns del {ns}")
+            sh(f"ip link del {link}")
+        sh("nft delete table inet arx")
+
+
+PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump}
 
 
 def main() -> int:

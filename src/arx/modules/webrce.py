@@ -426,6 +426,14 @@ def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
         return n
     except OSError:
         pass
+    # 0.1.2 · lim-red (L2-8): sin /proc/net/nf_conntrack (CONFIG_NF_CONNTRACK_PROCFS apagado), el mismo dato por
+    # ctnetlink; solo si eso tampoco se puede, los sockets del propio núcleo
+    if conntrack == CONNTRACK and conns is None:
+        from arx.modules import ctdump
+        flows = ctdump._dump_netlink() if hasattr(os, "geteuid") and os.geteuid() == 0 else None
+        if flows:
+            return sum(1 for f in flows if f.get("proto") == "tcp" and str(f.get("src")).removeprefix("::ffff:") == want
+                       and f.get("dport") in WEB_PORTS and (f.get("state") in _DONE_STATES or f.get("assured")))
     if conns is None:
         from arx.modules import recon
         try:

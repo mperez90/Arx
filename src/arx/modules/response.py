@@ -1658,6 +1658,75 @@ def note_inbound_peers(now: float | None = None) -> int:
     return n
 
 
+# 0.1.2 · lim-red (L2-8): la memoria de pares entrantes y la de puertos públicos vivían solo en RAM; tras reiniciar
+# Arx (una actualización, un reinicio del servidor) un balanceador que hablaba con él desde hacía semanas volvía a ser
+# un desconocido diez minutos, y los puertos públicos se perdían. Se guardan en disco (escritura atómica, 0600, con las
+# mismas cotas que en RAM) cada pocos minutos y al parar, y al arrancar se recargan validando cada campo: lo que viene
+# con forma rara o caducado no se carga. Solo exime lo mismo que en RAM (trato largo: barridos y tiempo).
+NET_MEMORY_EVERY_S = 300
+_net_memory = {"saved": 0.0}
+
+
+def _net_memory_path():
+    return config.state_dir() / "netmemory.json"
+
+
+def save_net_memory(now: float | None = None, force: bool = True) -> bool:
+    now = time.time() if now is None else now
+    if not force and now - _net_memory["saved"] < NET_MEMORY_EVERY_S:
+        return False
+    inbound = sorted(_inbound.items(), key=lambda kv: (_long_peer(kv[1]), float(kv[1].get("last") or 0)),
+                     reverse=True)[:INBOUND_MAX]
+    public = {str(p): dict(sorted(nets.items(), key=lambda kv: -float(kv[1]))[:PUBLIC_NETS_MAX])
+              for p, nets in list(_public.items())[:PUBLIC_PORTS_MAX]}
+    ok = config.write_json(_net_memory_path(), {"v": 1, "at": now, "inbound": dict(inbound), "public": public},
+                           soft=True)
+    _net_memory["saved"] = now
+    return bool(ok) if ok is not None else True
+
+
+def load_net_memory(now: float | None = None) -> int:
+    """Recarga lo guardado (validado). Devuelve cuántas entradas se cargaron."""
+    now = time.time() if now is None else now
+    data = config.read_json(_net_memory_path(), {}) or {}
+    if not isinstance(data, dict):
+        return 0
+    n = 0
+    for key, e in list((data.get("inbound") or {}).items())[:INBOUND_MAX] if isinstance(data.get("inbound"), dict) \
+            else []:
+        if not isinstance(e, dict) or _inbound_key(str(key).split("/")[0]) != key:
+            continue
+        try:
+            first, last, sweeps = float(e["first"]), float(e["last"]), int(e["sweeps"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (0 < first <= last <= now + 60) or now - last > INBOUND_KEEP_S or not 0 < sweeps < 10 ** 7:
+            continue
+        cur = _inbound.get(key)
+        _inbound[key] = {"first": min(first, float(cur["first"])) if cur else first,
+                         "last": max(last, float(cur["last"])) if cur else last,
+                         "sweeps": max(sweeps, int(cur["sweeps"])) if cur else sweeps}
+        n += 1
+    for port, nets in list((data.get("public") or {}).items())[:PUBLIC_PORTS_MAX] \
+            if isinstance(data.get("public"), dict) else []:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            continue
+        if not 0 < port < 65536 or not isinstance(nets, dict):
+            continue
+        for net, t in list(nets.items())[:PUBLIC_NETS_MAX]:
+            try:
+                ok_net = str(ipaddress.ip_network(str(net), strict=True)) == net and "/" in net
+                t = float(t)
+            except (TypeError, ValueError):
+                continue
+            if ok_net and 0 < t <= now + 60 and now - t <= PUBLIC_KEEP_S:
+                _public.setdefault(port, {})[net] = max(t, float(_public.get(port, {}).get(net, 0)))
+                n += 1
+    return n
+
+
 def _handshaked_before(ip: str, now: float | None = None) -> bool:
     """¿Tráfico SOSTENIDO desde esa IP antes de estos SYN? Vista en al menos dos barridos, a lo largo de al menos
     HANDSHAKE_BEFORE_S, y la primera hace más de eso."""
@@ -4342,6 +4411,11 @@ def _c2_keep(ip: str, port: int, uid: int | None = None, pids=(), since: float |
             owner = _proc_uid(pid) if isinstance(pid, int) else None
             return tr("another account or a system service also has a connection to it now: cutting it would cut "
                       "it for them too"), owner is not None and owner != uid
+    # 0.1.2 · lim-red (L2-8): lo que conntrack ve y los sockets del host no: un contenedor con su red (FORWARD) que usa
+    # ese destino. Cortarlo para todo el host (c2_out también corta en FORWARD) lo cortaría a él; por cuenta, no
+    if _forwarded_flow(c, port):
+        return tr("a container or a host routed through this one also has a connection to it now: cutting it would "
+                  "cut it for them too"), True
     if uid is not None:
         from arx.modules import netnew
         window = time.time() - netnew.KEEP_S   # revisión S5: todo lo que se recuerda, no solo desde la primera señal
@@ -4349,6 +4423,25 @@ def _c2_keep(ip: str, port: int, uid: int | None = None, pids=(), since: float |
             return tr("another account or a system service talked to it recently: cutting it would cut it for them "
                       "too"), True   # netnew.shared solo mira OTRAS cuentas
     return None, False
+
+
+def _forwarded_flow(ip: str, port: int) -> bool:
+    """¿Tiene conntrack un flujo vivo hacia ese destino cuyo origen NO es este host (un contenedor con su red, una VM, un
+    equipo enrutado a través de este)? Lo de este host ya lo dicen sus sockets."""
+    from arx.modules import ctdump
+    try:
+        own = {selfnet.canon(x) for x in recon.local_ips()}
+    except Exception:  # noqa: BLE001
+        own = set()
+    for f in ctdump.flows():
+        if f.get("dport") != port or selfnet.canon(f.get("dst")) != ip:
+            continue
+        if f.get("state") not in (None, "ESTABLISHED", "SYN_SENT", "SYN_RECV") and not f.get("assured"):
+            continue
+        src = selfnet.canon(f.get("src"))
+        if src and src not in own and not ipaddress.ip_address(src).is_loopback:
+            return True
+    return False
 
 
 def _actor_tree(pids) -> tuple[set[int], set[str], set[str]]:

@@ -8009,4 +8009,6 @@ ES = {
         "puertos públicos: un escaneo (SYN falsificables) nunca corta las conexiones nuevas hacia ellos (separados por comas; los que alcanzan muchas redes se descubren solos)",
     "{p} is not a port (1-65535)":
         "{p} no es un puerto (1-65535)",
+    "a container or a host routed through this one also has a connection to it now: cutting it would cut it for them too":
+        "un contenedor o un equipo enrutado a través de este también tiene ahora una conexión con él: cortarlo lo cortaría también para ellos",
 }

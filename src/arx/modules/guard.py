@@ -1528,6 +1528,9 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(response.protected_notices, []) or []   # 0.1.2 (O3): un demonio protegido modificado
     _quietly(response.note_inbound_peers, 0)   # 0.1.2 (S6): quién ya completó conexiones con el servidor
     _quietly(lambda: response.sync_public_ports(cfg), False)   # 0.1.2 · lim-red (L2-9): lo público pasa un escaneo
+    if response.save_net_memory(force=False):   # 0.1.2 · lim-red (L2-8): a disco cada pocos minutos
+        from arx.modules import netnew as _netnew
+        _quietly(_netnew.save_memory, False)
     # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
     scopes = {"files", *(["suid"] if include_suid else [])} if full and drift is not None else set()
     if any(str(f.get("fp_key", "")).startswith("integrity|overflow|") for f in findings):
@@ -2798,8 +2801,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
-        from arx.modules import selfnet
+        from arx.modules import netnew as _netnew, selfnet
         _quietly(selfnet.mark_own_sockets, False)
+        # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
+        _quietly(response.load_net_memory, 0)
+        _quietly(_netnew.load_memory, 0)
     if not once:  # el servicio ya corre: ninguna operación de paquete tiene que volver a arrancarlo
         # 04-A1: con el disco lleno, una escritura de estado devuelve False y se avisa una vez, en vez de matar al
         # servicio (desde el arranque: también lo que se escribe antes del bucle)
@@ -2938,6 +2944,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         sensors.defer_window_writes(True)    # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho
         import atexit
         atexit.register(lambda: _quietly(sensors.flush_windows, None))
+        from arx.modules import netnew as _netnew   # 0.1.2 · lim-red (L2-8): y al parar
+        atexit.register(lambda: (_quietly(response.save_net_memory, False), _quietly(_netnew.save_memory, False)))
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
     while True:
