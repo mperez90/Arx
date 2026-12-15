@@ -28,7 +28,11 @@ on() { limactl shell "$VM" sudo env ARX_LANG=en bash -c "$1"; }
 # un código NUEVO de una cuenta, con su secreto tomado como lo haría la persona: el fichero de alta de `arx setup` o el
 # que el lab guardó al dar de alta al subadmin (secrets.json ya no lo tiene en cuanto el gate lo toma)
 fresh() {
-    local who=$1 w; w=$(( $(date +%s) / 30 ))
+    local who=$1 w
+    # al final de una ventana, la siguiente: el código se calcula en la VM un poco después y caería en otra ventana que la
+    # apuntada (la próxima orden reusaría ese código: «already used»; invitación vacía en el lab del 15-dic)
+    if [ $(( $(date +%s) % 30 )) -ge 26 ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); fi
+    w=$(( $(date +%s) / 30 ))
     if [ "$w" = "$(cat "$W/win-$who" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
     echo "$w" > "$W/win-$who"
     on "python3 -c \"import base64,time,hmac,hashlib,struct,os,re
@@ -106,8 +110,10 @@ step "4. el código del superadmin sigue valiendo (lo comprueba el gate)"
 check "una orden con su clave y su código (protect unlock: «Open for»)" code_ok
 
 step "5. un subadmin nuevo: su secreto pasa por secrets.json y se queda en el gate"
-ENR=$(acct account invite "$SUB" --role subadmin --perms read,operate | sed -nE 's/.*\(valid 48 h, once\): ([A-Z0-9-]+).*/\1/p')
+INV=$(acct account invite "$SUB" --role subadmin --perms read,operate)
+ENR=$(sed -nE 's/.*\(valid 48 h, once\): ([A-Z0-9-]+).*/\1/p' <<<"$INV")
 check "invitación" test -n "$ENR"
+[ -n "$ENR" ] || sed 's/^/    · /' <<<"$INV" | tail -4
 on "python3 - <<'PY'
 import base64, os, sys, time
 sys.path.insert(0, '/usr/lib/arx/arx.pyz')
