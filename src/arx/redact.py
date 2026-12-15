@@ -143,7 +143,9 @@ _LDAP_TOOLS = {"ldapsearch", "ldapmodify", "ldapadd", "ldapdelete", "ldapwhoami"
                "ldapmodrdn", "ldapexop"}
 _LOGIN_TOOLS = {"docker", "podman", "buildah", "skopeo", "nerdctl", "helm", "oras", "crane"}
 _ALL_TOOLS = _MYSQL_TOOLS | _MONGO_TOOLS | _LDAP_TOOLS | _LOGIN_TOOLS | {"sshpass", "curl", "wget", "redis-cli",
-                                                                         "openssl", "htpasswd"}
+                                                                         "openssl", "htpasswd", "ssh-keygen", "zip",
+                                                                         "unzip", "7z", "7za", "7zr", "lftp", "az",
+                                                                         "net", "vault", "heroku", "expect"}
 # un programa nombrado como ARGUMENTO de otro no es la orden: `find /var/lib/mysql -perm -4000` (revisor de operación)
 _PATH_UTILS = {"find", "ls", "cd", "cat", "grep", "egrep", "rm", "cp", "mv", "chown", "chmod", "du", "stat", "tar",
                "rsync", "scp", "less", "more", "tail", "head", "vi", "vim", "nano", "test", "file", "which", "whereis",
@@ -201,30 +203,41 @@ def known_secrets() -> list[str]:
     return out
 
 
-def _value_ok(value: str, colon: bool, quoted: bool = False) -> bool:
+_ADDR_NAME = re.compile(r"(?i)host|addr|(?:^|[_.-])ip(?:$|[_.-]|v[46])|server|endpoint|url|uri|proxy|bind|listen|peer")
+
+
+def _value_ok(value: str, colon: bool, quoted: bool = False, name: str = "") -> bool:
     """¿Este valor de una asignación es (o puede ser) un secreto? Sin variables, sin marcadores, sin rutas. Entre
     comillas, o como valor entero de una línea (YAML), cualquier texto: una frase de letras también es una clave."""
     quoted = quoted or value[:1] in "\"'"
     v = value.strip("\"'")
     if v.lower() in _NOT_SECRET or v.startswith(("$", "%", "<", "{{", "«")) or v == redacted() or len(v) < 3:
         return False
-    if _PATHISH.match(v) or _is_address(v):
-        return False   # L4-1: una dirección nunca se tapa, se llame como se llame el campo (es evidencia)
+    if _PATHISH.match(v):
+        return False
+    # L4-1 y revisión L4 (M9): una dirección es evidencia, pero bajo un nombre de secreto solo se deja si el nombre
+    # habla de una dirección (`auth_server_ip=…`): `password=10.0.0.1` o `password=dead::beef` SÍ son la clave
+    if _is_address(v) and (not name or _ADDR_NAME.search(name)):
+        return False
     if colon and not quoted and (_WORDISH.match(v) or len(v) < 6):
         return False
     return True
 
 
 def _is_address(v: str) -> bool:
-    """¿Es una dirección IP (con su puerto, o entre corchetes)?"""
+    """¿Es una dirección IP (con su puerto, o entre corchetes)? Una IPv6 cuenta solo con al menos 4 grupos o con una
+    IPv4 dentro (revisión L4, M9): `dead::beef` o `face:b00c::1` también son claves posibles."""
     import ipaddress
     core = v.strip("[]")
     for cand in (core, core.rsplit(":", 1)[0] if core.count(":") == 1 else core, v.split("]")[0].strip("[")):
         try:
-            ipaddress.ip_address(cand)
-            return True
+            ip = ipaddress.ip_address(cand)
         except ValueError:
             continue
+        if ip.version == 6 and ip.ipv4_mapped is None and "." not in cand \
+                and len([g for g in cand.split(":") if g]) < 4:
+            continue
+        return True
     return False
 
 
@@ -244,10 +257,16 @@ def _assign(m: re.Match) -> str:
     # entre comillas (también las que ya se comió el separador, en un JSON) o el valor entero hasta el final de la
     # línea (YAML): «password: correcthorse…» sí; «passwd: password updated successfully» (un registro) no
     whole = sep.rstrip()[-1:] in ("\"", "'") or after in ("", "\n", "\r", "\"", "'", ",", "}", "]")
-    if not _value_ok(value, colon, quoted=whole):
+    if _NOT_SECRET_NAME.search(name):   # revisión L4 (B8): la clave de una caché o de idempotencia es evidencia
+        return m.group(0)
+    if not _value_ok(value, colon, quoted=whole, name=name):
         return m.group(0)
     q = value[0] if value[:1] in "\"'" else ""
     return f"{name}{sep}{q}{redacted()}{q}"
+
+
+_NOT_SECRET_NAME = re.compile(r"(?i)(?:^|[_.-])(?:cache|idempotency|object|partition|sort|primary|foreign|routing)"
+                              r"[_.-]?key$")
 
 
 def _keep_first(m: re.Match) -> str:
@@ -269,8 +288,8 @@ def _segment(seg: str) -> str:
     allt = [(t.start(), t.end(), t.group(0)) for t in _TOKEN.finditer(seg)]
     start = None
     for k, (_a, _b, t) in enumerate(allt):
-        base = t.strip("\"'`(").rsplit("/", 1)[-1]
-        prev = allt[k - 1][2].strip("\"'`(").rsplit("/", 1)[-1] if k else ""
+        base = t.strip("\"'`($").rsplit("/", 1)[-1]
+        prev = allt[k - 1][2].strip("\"'`($").rsplit("/", 1)[-1] if k else ""
         if base in _ALL_TOOLS and prev not in _PATH_UTILS:
             start, cmd = k, base
             break
@@ -278,6 +297,9 @@ def _segment(seg: str) -> str:
         return seg
     toks = allt[start + 1:]
     out = {}   # índice del token (en toks) → texto nuevo
+    if cmd == "expect":   # revisión L4 (M10): lo que un guion de expect «envía» (send clave\r) es la clave
+        at = allt[start][1]
+        return seg[:at] + re.sub(r"(\bsend\s+)(?![\$\[])([^\s\\\"']+)", lambda mm: mm.group(1) + redacted(), seg[at:])
 
     def nxt(k):
         if k + 1 < len(toks) and not toks[k + 1][2].startswith("-"):
@@ -320,6 +342,44 @@ def _segment(seg: str) -> str:
             src, sep, pw = toks[k + 1][2].partition(":")
             if src == "pass" and sep and pw:
                 out[k + 1] = f"pass:{redacted()}"
+        # revisión L4 (M10): más herramientas que llevan la clave en la línea de órdenes
+        elif cmd == "ssh-keygen" and t in ("-N", "-P"):
+            nxt(k)
+        elif cmd == "ssh-keygen" and t[:2] in ("-N", "-P") and len(t) > 2:
+            attached(k, t[:2])
+        elif cmd in ("zip", "unzip") and t in ("-P", "--password"):
+            nxt(k)
+        elif cmd in ("7z", "7za", "7zr") and t.startswith("-p") and len(t) > 2:
+            attached(k, "-p")
+        elif cmd == "lftp" and t == "-u" and k + 1 < len(toks):
+            user, sep, pw = toks[k + 1][2].strip("\"'").partition(",")
+            if sep and pw:
+                out[k + 1] = f"{user},{redacted()}"
+        elif cmd == "az" and t in ("-p", "--password") and any(x[2] == "login" for x in toks[:k]):
+            nxt(k)
+        elif cmd == "vault" and "=" in t and any(x[2] in ("put", "write", "patch") for x in toks[:k]):
+            key, _e, val = t.partition("=")
+            if val and not val.startswith("@") and _value_ok(val, False):
+                out[k] = f"{key}={_redact_value(val)}"
+        elif cmd == "heroku" and "=" in t and any(x[2].startswith("config:set") for x in toks[:k]):
+            key, _e, val = t.partition("=")
+            if val:
+                out[k] = f"{key}={_redact_value(val)}"
+    if cmd == "net" and len(toks) >= 3 and toks[0][2].lower() == "user":   # net user NOMBRE CLAVE [/add]
+        if not toks[2][2].startswith("/") and toks[2][2] != "*":
+            out[2] = _redact_value(toks[2][2])
+    if cmd == "openssl" and toks and toks[0][2] == "passwd":   # openssl passwd [-1|-5|-6] [-salt S] CLAVE
+        skip, pos = False, []
+        for k, (_a, _b, t) in enumerate(toks[1:], 1):
+            if skip:
+                skip = False
+            elif t in ("-salt", "-in"):
+                skip = True
+            elif not t.startswith("-"):
+                pos.append(k)
+        for k in pos:
+            tok = toks[k][2].rstrip(")\"'`")
+            out[k] = _redact_value(tok) + toks[k][2][len(tok):]
     if cmd == "htpasswd":   # htpasswd -b[c|n…] [fichero] usuario clave
         flags = "".join(t[1:] for _a, _b, t in toks if t.startswith("-"))
         pos = [k for k, (_a, _b, t) in enumerate(toks) if not t.startswith("-")]
@@ -384,7 +444,8 @@ def _assign_all(text: str) -> str:
 
 
 _TOOLS_HINT = ("mysql", "mariadb", "sshpass", "curl", "wget", "redis-cli", "docker", "podman", "buildah", "skopeo",
-               "nerdctl", "helm", "oras", "crane", "mongo", "ldap", "openssl", "htpasswd")
+               "nerdctl", "helm", "oras", "crane", "mongo", "ldap", "openssl", "htpasswd", "ssh-keygen", "zip", "7z",
+               "lftp", "az ", "net ", "vault", "heroku", "expect")
 
 
 # ── secretos sin forma conocida: contexto + entropía (0.1.2 · límites, L4-1) ──────────────────────────────────────────
@@ -445,7 +506,9 @@ _MORE_PREFIXES = [(m, re.compile(rx)) for m, rx in (
     ("FLWSECK", r"\bFLWSECK(?:_TEST)?-[a-h0-9]{32}-X\b"),                        # Flutterwave
 )]
 _MORE_MARKERS = tuple(m for m, _p in _MORE_PREFIXES)
-_CTX_TRIGGERS = ("sig", "salt", "hmac", "licen", "bearer", "pw", "sudo -", "<<<", "kinit", "cryptsetup", "stdin")
+_CTX_TRIGGERS = ("sig", "salt", "hmac", "licen", "bearer", "pw", "sudo -", "<<<", "kinit", "cryptsetup", "stdin",
+                 "ssh-keygen", "zip ", "7z", "lftp", "az login", "net user", "openssl", "vault", "heroku", "expect",
+                 "wg ")
 # dónde puede haber un nombre con raíz de secreto (se busca y se mira alrededor, como `_assign_all`)
 _CTX_KW = re.compile(r"(?i)key|auth|sig|sess|cred|salt|hmac|licen[cs]e|bearer|pw|token|secret|pass")
 _CTX_NAMECH = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
@@ -499,6 +562,9 @@ def _strength(parts: list[str]) -> int:
     return 0
 
 
+_FQDN = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\.?$")
+
+
 def _looks_random(value: str) -> bool:
     """¿Este valor parece una llave aleatoria y no evidencia ni una palabra? Para cuando el contexto ya apunta a un
     secreto: un UUID o un hex largo SÍ lo son ahí. Nunca: una IP (también dentro), una ruta o URL, una huella o llave
@@ -510,6 +576,8 @@ def _looks_random(value: str) -> bool:
     if low in _NOT_SECRET or v == redacted() or redacted() in v or v.startswith(("$", "%", "<", "{{", "«", "@")) \
             or v.startswith(_HOST_KEY_EVIDENCE) or _PATHISH.match(v) or "://" in v or _HAS_IP.search(v):
         return False
+    if _FQDN.match(v):
+        return False   # revisión L4 (B8): un nombre de dominio (`--key x7k2p9q4z.duckdns.org`) es evidencia
     if _UUID.match(v):
         return True
     if _VERSIONISH.match(v) or v.isdigit():
@@ -548,6 +616,8 @@ def _contextual(text: str) -> str:
         name = text[st:en]
         bare = name.lstrip("-")
         option = len(bare) < len(name)
+        if _NOT_SECRET_NAME.search(bare.rstrip(".-")):
+            continue   # revisión L4 (B8): la clave de una caché o de idempotencia es evidencia
         strength = _strength(_name_parts(bare.rstrip(".-")))
         if not strength:
             continue
@@ -574,13 +644,18 @@ def _contextual(text: str) -> str:
 
 
 # lo que una orden pasa por la entrada estándar a una herramienta que lee de ahí una clave
+# Revisión L4: los argumentos van SEPARADOS por blancos (antes, «a{n}x» se podía repartir entre las 8 repeticiones de
+# todas las formas: retroceso exponencial); y más herramientas que leen una clave de la entrada (M10)
+_STDIN_ARG = r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[^\s|;&\"']{1,200})"
+_STDIN_READERS = (r"\bsudo\s+(?:-[A-Za-z]+\s+)*(?:-[A-Za-z]*S|--stdin)\b|--password-stdin|--passin\s+stdin|"
+                  r"-passin\s+stdin|--with-token|\bc?h?passwd\b|\bchpasswd\b|\bkinit\b|\bhtpasswd\s+-[A-Za-z]*i|"
+                  r"\bcryptsetup\b|\bsmbpasswd\s+-s\b|\bvault\s+login\s+-(?:\s|$)|\bldappasswd\b[^;&|\n]*-S\b|"
+                  r"\bwg\s+pubkey\b|\bopenssl\s+passwd\b[^;&|\n]*-stdin")
 _STDIN_SECRET = re.compile(
-    r"\b(echo|printf)\s+(?:-[enE]+\s+)?((?:(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[^\s|;&\"']{1,200})[ \t]*){1,8})\|\s*"
-    r"(?=[^;&|\n]{0,200}?(?:\bsudo\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*S|--password-stdin|--passin\s+stdin|-passin\s+stdin|"
-    r"--with-token|\bpasswd\b[^;&|\n]*--stdin|\bkinit\b|\bhtpasswd\s+-[A-Za-z]*i|\bcryptsetup\b|\bsmbpasswd\s+-s\b|"
-    r"\bvault\s+login\s+-(?:\s|$)|\bldappasswd\b[^;&|\n]*-S\b))")
+    r"\b(echo|printf)\s+(?:-[enE]+\s+)?(" + _STDIN_ARG + r"(?:[ \t]+" + _STDIN_ARG + r"){0,7})[ \t]*\|\s*"
+    r"(?=[^;&|\n]{0,200}?(?:" + _STDIN_READERS + r"))")
 _HERESTR_SECRET = re.compile(
-    r"((?:\bsudo\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*S|--password-stdin|--with-token|\bkinit\b)[^;&|\n<]{0,200}<<<\s*)"
+    r"((?:" + _STDIN_READERS + r")[^;&|\n<]{0,200}<<<\s*)"
     r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|[^\s|;&\"']{1,200})")
 
 
@@ -638,7 +713,8 @@ def _structural(text: str, decode_urls: bool = True) -> str:
     text = _assign_all(text)
     if ("echo" in low or "printf" in low or "<<<" in text) and ("stdin" in low or "sudo" in low or "kinit" in low
                                                                 or "token" in low or "cryptsetup" in low
-                                                                or "passwd" in low):
+                                                                or "passwd" in low or "wg " in low
+                                                                or "ldappasswd" in low or "vault" in low):
         text = _stdin_secrets(text)   # L4-1: lo que se le pasa por la entrada a quien lee de ahí una clave
     text = _contextual(text)          # L4-1: un nombre o una opción de secreto con un valor que parece una llave
     if decode_urls and "%" in text:   # una cabecera o un parámetro URL-codificados: se mira lo decodificado

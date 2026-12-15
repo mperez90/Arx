@@ -132,12 +132,49 @@ class ContextualSecrets(unittest.TestCase):
             self.assertEqual(redact.scrub(text), text)
             self.assertEqual(redact.scrub_free(text), text)
 
-    def test_an_address_is_never_hidden_behind_a_secret_name(self):
-        """Lo que se tapa nunca se lleva una IP: ni sola ni pegada a otra cosa."""
-        for text in ("api_key=203.0.113.9", "session=10.0.0.5:8080", "--key 2001:db8::7", "SIG=198.51.100.1x7Zq"):
+    def test_an_address_is_never_hidden_unless_it_is_the_secret_itself(self):
+        """Lo que se tapa por contexto nunca se lleva una IP (ni sola ni pegada a otra cosa); bajo un nombre de clave
+        explícito, la IP ES la clave (revisión L4, M9), salvo que el nombre hable de una dirección."""
+        for text in ("session=10.0.0.5:8080", "--key 2001:db8:0:0::7", "SIG=198.51.100.1x7Zq",
+                     "auth_server_ip=203.0.113.9", "proxy_password_host=10.0.0.1"):
             out = redact.scrub(text)
-            for ip in re.findall(r"(?:\d{1,3}\.){3}\d{1,3}|2001:db8::7", text):
+            for ip in re.findall(r"(?:\d{1,3}\.){3}\d{1,3}|2001:db8:0:0::7", text):
                 self.assertIn(ip, out, text)
+        for text in ("password=10.0.0.1", "DB_PASSWORD=10.0.0.1", "password=dead::beef", "PASSWORD=face:b00c::1",
+                     "api_key=::ffff:10.0.0.1"):
+            self.assertEqual(redact.scrub(text), text.split("=")[0] + "=" + redact.redacted(), text)
+
+
+# Las fugas que encontró la revisión independiente (M10) y lo que tapaba siendo evidencia (B8). Las claves de prueba se
+# arman al correr (la protección de empujes de GitHub no distingue una clave de mentira).
+PW = "Xy7pQ2" + "mnRt8"
+REVIEW_LEAKS = (f'chpasswd <<< "root:{PW}"', f"openssl passwd -6 '{PW}!'", f'useradd -p "$(openssl passwd -1 {PW})" bob',
+         f'echo -e "{PW}\\n{PW}" | passwd root', f"echo {PW} | sudo --stdin id", f"lftp -u bob,{PW} ftp://h",
+         f'echo "{PW}yAnz5TF+lXXJte14tji3zl=" | wg pubkey', f'ssh-keygen -N "{PW}" -f k', f"zip -P {PW} a.zip f",
+         f"7z a -p{PW} a.7z f", f"unzip -P {PW} a.zip", f"net user bob {PW} /add", f'expect -c "send {PW}\\r"',
+         f"vault kv put secret/x value={PW}", f"az login -u u -p {PW}",
+         "heroku config:set API=3f2504e0-4f89-11d3-9a0c-" + "0305e82c3301", f"echo {PW} | chpasswd")
+EVIDENCE = ("--key x7k2p9q4z.duckdns.org", "cache_key=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "idempotency-key: 3f2504e0-4f89-11d3-9a0c-0305e82c3301", "object_key=uploads/2024/a.png")
+
+
+class ReviewL4Secrets(unittest.TestCase):
+    def test_what_goes_to_a_password_reader_or_a_password_option_is_hidden(self):
+        for text in REVIEW_LEAKS:
+            out = redact.scrub(text)
+            self.assertNotIn(PW, out, text)
+            self.assertNotIn("0305e82c3301", out, text)
+
+    def test_evidence_is_not_hidden(self):
+        for text in EVIDENCE:
+            self.assertEqual(redact.scrub(text), text)
+
+    def test_no_backtracking_blowup_in_what_is_piped_to_a_reader(self):
+        for n in (30, 60, 200):
+            for text in ("sudo echo " + "a" * n + "x", "echo " + "a" * n + "x | sudo -S id", "echo " + "a " * n + "|cat"):
+                t0 = time.perf_counter()
+                redact.scrub(text)
+                self.assertLess(time.perf_counter() - t0, 0.5, (n, text[:40]))
 
     def test_a_uuid_without_context_is_an_id_and_with_context_a_token(self):
         self.assertEqual(redact.scrub(f"heroku apps:info --app {UUID}"), f"heroku apps:info --app {UUID}")

@@ -575,7 +575,7 @@ class VaccineRules(_State):
         self.assertEqual(out["r"]["verdict"], "clean", out["r"])
         self.assertFalse([h for h in out["r"]["hits"] if h["sev"] == "suspicious"], out["r"]["hits"])
 
-    def test_a_vaccine_rule_out_of_budget_gives_no_verdict_on_the_main_thread(self):
+    def test_a_slow_vaccine_rule_on_the_main_thread_is_resolved_not_left_without_verdict(self):
         from arx.modules import sandbox
         self.apply(self.SLOW)
         r = sandbox.analyze(self.big(), budget=1.0)
