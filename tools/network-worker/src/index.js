@@ -462,8 +462,13 @@ const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 const CANARY_ROUTES = { "/canary/v1/register": canaryRegister, "/canary/v1/export": exportEchoes,
   "/canary/v1/dns": dnsEcho };
 
+// La zona del eco nunca puede cubrir el nombre del relevo: con CANARY_ZONE = "adsyslabs.com" por error, cada latido,
+// informe o voto se contestaría como un disparo y la red se quedaría sin relevo. Así configurada, el eco no se atiende.
+const OWN_HOST = "telemetry.adsyslabs.com";
+
 function isCanaryHost(hostname, zone) {
-  return typeof zone === "string" && zone.length > 0 && hostname.toLowerCase().replace(/\.$/, "").endsWith(`.${zone}`);
+  if (typeof zone !== "string" || zone.length === 0 || OWN_HOST === zone || OWN_HOST.endsWith(`.${zone}`)) return false;
+  return hostname.toLowerCase().replace(/\.$/, "").endsWith(`.${zone}`);
 }
 
 export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1000)) {

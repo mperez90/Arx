@@ -301,3 +301,10 @@ test("sin la migración 0003: la red sigue (purga incluida) y el disparo respond
   const r = await hit(e, `${T0.token}.${ZONE}`);
   assert.equal(r.status, 403);
 });
+
+test("una zona del eco que cubre el nombre del relevo no se atiende: la red sigue", async () => {
+  const e = env({ CANARY_ZONE: "adsyslabs.com" });
+  const res = await handle(new Request("https://telemetry.adsyslabs.com/network/v1/stats"), e, {}, NOW);
+  assert.equal(res.status, 200);
+  assert.ok("online_3h" in (await res.json()));
+});
