@@ -1,0 +1,224 @@
+"""0.1.2 · pista «estado» · 03-H7 / 04-M2: toda mutación de active_blocks.json, pending_tier2.json y findings.json
+(y de los contadores del freno y la reincidencia) va bajo el cerrojo de estado, leyendo y escribiendo dentro.
+
+Las pruebas de concurrencia usan DOS PROCESOS de verdad (no hilos: el cerrojo es un `flock` entre procesos, y lo que se
+perdía era lo que escribía uno entre la lectura y la escritura del otro).
+Corre con:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import ast  # noqa: E402
+import pathlib  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import textwrap  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+
+SRC = os.path.join(os.path.dirname(__file__), "..", "src")
+sys.path.insert(0, SRC)
+
+from arx import config  # noqa: E402
+from arx.modules import response  # noqa: E402
+
+
+class TwoProcesses(unittest.TestCase):
+    N = 40
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.env = {**os.environ, "ARX_LANG": "es", "ARX_STATE_DIR": os.path.join(self.tmp, "state"),
+                    "ARX_CONFIG_DIR": os.path.join(self.tmp, "cfg"), "PYTHONPATH": os.path.abspath(SRC)}
+        os.makedirs(self.env["ARX_STATE_DIR"])
+        self.go = os.path.join(self.tmp, "go")
+        self.old = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
+        os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = self.env["ARX_STATE_DIR"], self.env["ARX_CONFIG_DIR"]
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        for k, v in self.old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _race(self, *bodies):
+        """Lanza un proceso por cuerpo; todos esperan al mismo «ya» y corren a la vez."""
+        procs = []
+        for body in bodies:
+            code = textwrap.dedent(f"""
+                import os, sys, time
+                from arx.modules import response
+                while not os.path.exists({self.go!r}):
+                    time.sleep(0.001)
+            """) + textwrap.dedent(body)
+            procs.append(subprocess.Popen([sys.executable, "-c", code], env=self.env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True))
+        time.sleep(0.3)
+        open(self.go, "w").close()
+        for p in procs:
+            out, err = p.communicate(timeout=120)
+            self.assertEqual(p.returncode, 0, err[-2000:])
+
+    def test_registering_blocks_while_someone_lifts_others_loses_nothing(self):
+        """El escenario de la revisión: `_lock_account`/`register_block` (contención, sin cerrojo) a la vez que
+        `arx unblock` (con cerrojo): una entrada nueva se perdía (una cuenta cerrada por usermod sin registro, un C2 sin
+        plazo en el kernel sin registro) o una levantada volvía."""
+        now = response._now()
+        response._save_blocks([{"fp": f"seed-{i}", "revert": {"tool": "nft_ip", "ip": f"198.51.100.{i + 1}"},
+                                "applied_at": response._iso(now), "expires_at": response._iso(now.replace(year=now.year + 1))}
+                               for i in range(self.N)])
+        self._race(f"""
+            for i in range({self.N}):
+                response.register_block({{"kind": "auth_bruteforce", "fp_key": f"new-{{i}}", "detail": "x"}},
+                                        {{"tool": "nft_ip", "ip": f"203.0.113.{{i + 1}}"}})
+        """, f"""
+            for i in range({self.N}):
+                ok, msg = response.unblock(f"seed-{{i}}", exact=True)
+                assert ok, msg
+        """)
+        blocks = config.read_json(response._blocks_path(), [])
+        self.assertEqual(sorted(b["revert"]["ip"] for b in blocks),
+                         sorted(f"203.0.113.{i + 1}" for i in range(self.N)))
+
+    def test_intents_and_registrations_from_two_processes_all_stay(self):
+        """La intención de un bloqueo de cuenta (write-ahead de robustez) y su sustitución, en dos procesos a la vez:
+        ninguna se pierde ni queda una intención huérfana."""
+        self._race(*[f"""
+            for i in range({self.N // 2}):
+                rv = {{"tool": "usermod", "user": f"u{tag}{{i}}", "uid": 2000 + i, "was_locked": False, "expire": ""}}
+                f = {{"kind": "login_users", "fp_key": f"acct-{tag}-{{i}}", "detail": "x"}}
+                token = response._intend_block(f, rv)
+                assert token
+                response.register_block(f, rv, ttl_min=None, replaces=token)
+        """ for tag in ("a", "b")])
+        blocks = config.read_json(response._blocks_path(), [])
+        self.assertEqual(len(blocks), self.N)
+        self.assertFalse([b for b in blocks if b.get("intent")])
+
+    def test_pending_decisions_added_from_two_processes_all_stay(self):
+        self._race(f"""
+            for i in range({self.N}):
+                response._add_pending({{"kind": "listen_ports", "sev": "med", "fp_key": f"p-{{i}}", "detail": "x"}},
+                                      {{"action": "x"}})
+        """, f"""
+            for i in range({self.N}):
+                assert response.restore_pending({{"id": f"r{{i}}", "fp": f"r{{i}}", "detail": "y"}})
+        """)
+        pend = config.read_json(response._pending_path(), [])
+        self.assertEqual(len(pend), 2 * self.N, sorted(p["id"] for p in pend))
+
+    def test_the_brake_and_the_ladder_count_every_action_of_both_processes(self):
+        """El freno (`_note_action`) y la reincidencia (`_strike`) también son leer-modificar-escribir: el origen de
+        una intrusión (sin cerrojo, desde intrusion) y el barrido a la vez se comían acciones del cupo."""
+        self._race(*[f"""
+            for i in range({self.N // 2}):
+                response._note_action(finding={{"kind": "auth_bruteforce", "target": {{"ip": "198.51.100.{tag}"}}}})
+                response._strike("198.51.100.{tag}", response._now())
+        """ for tag in (7, 8)])
+        self.assertEqual(len(response.recent_actions()), self.N)
+        st = config.read_json(response._strikes_path(), {})
+        self.assertEqual(st["ip"]["198.51.100.7"]["n"] + st["ip"]["198.51.100.8"]["n"], self.N)
+
+
+# ── estructural: ninguna mutación de esos ficheros fuera del cerrojo ─────────────────────────────────────────────
+SAVES = {"_save_blocks": "blocks", "_save_pending": "pending", "_save_findings": "findings"}
+LOADS = {"_load_blocks": "blocks", "_load_pending": "pending", "load_findings": "findings",
+         "_read_findings": "findings", "_action_entries": "actions"}
+PATHS = {"_blocks_path": "blocks", "_pending_path": "pending", "_findings_path": "findings",
+         "_strikes_path": "strikes", "_actions_path": "actions"}
+
+
+def _name(call):
+    f = call.func
+    return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+
+
+def _locked_with(node):
+    return isinstance(node, ast.With) and any(
+        isinstance(it.context_expr, ast.Call) and _name(it.context_expr) == "locked"
+        and (not it.context_expr.args or (isinstance(it.context_expr.args[0], ast.Constant)
+                                          and it.context_expr.args[0].value == "state"))
+        for it in node.items)
+
+
+def unlocked_state_writes(root: str) -> list[str]:
+    """Cada escritura de un fichero de estado vigilado (por su función de guardar o por write_json con su ruta) tiene
+    que estar dentro de un `with config.locked()` de la misma función que, dentro, también lo lee antes (leer fuera y
+    escribir dentro es la misma carrera). Las funciones de guardar se exceptúan (toman el cerrojo ellas mismas)."""
+    out = []
+    for path in sorted(pathlib.Path(root).rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        own = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+        local = {k for k in PATHS if k in own and path.name != "response.py"}   # otra ruta con el mismo nombre
+        parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+
+        def kind(call, table, writes):
+            n = _name(call)
+            if n in table and not (n in local and isinstance(call.func, ast.Name)):
+                return table[n]
+            if n in (("write_json", "write_json_or_run") if writes else ("read_json",)) and call.args \
+                    and isinstance(call.args[0], ast.Call):
+                a = _name(call.args[0])
+                if a in PATHS and not (a in local and isinstance(call.args[0].func, ast.Name)):
+                    return PATHS[a]
+            return None
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not (k := kind(node, SAVES, True)):
+                continue
+            cur, withs, func = node, [], None
+            while cur in parents:
+                cur = parents[cur]
+                if _locked_with(cur):
+                    withs.append(cur)
+                if isinstance(cur, ast.FunctionDef):
+                    func = cur
+                    break
+            if func is not None and func.name in SAVES:
+                continue
+            where = f"{path.name}:{node.lineno} {func.name if func else '?'}"
+            if not withs:
+                out.append(f"{where}: {k} sin cerrojo")
+            elif not any(isinstance(c, ast.Call) and kind(c, LOADS, False) == k and c.lineno <= node.end_lineno
+                         for c in ast.walk(withs[-1])):
+                out.append(f"{where}: {k} guardado sin releer dentro del cerrojo")
+    return out
+
+
+class Structural(unittest.TestCase):
+    def test_every_state_write_reads_and_writes_inside_the_lock(self):
+        self.assertEqual(unlocked_state_writes(os.path.join(SRC, "arx")), [])
+
+    def test_the_save_functions_take_the_lock_themselves(self):
+        """Por si alguien llama a una de ellas desde fuera: la escritura en sí, siempre serializada."""
+        seen = []
+        real = config.locked
+
+        def spy(name="state", timeout=None):
+            seen.append(name)
+            return real(name, timeout)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        old = os.environ.get("ARX_STATE_DIR")
+        os.environ["ARX_STATE_DIR"] = tmp
+        try:
+            from unittest import mock
+            with mock.patch.object(config, "locked", spy):
+                response._save_blocks([])
+                response._save_pending([])
+                response._save_findings({})
+        finally:
+            if old is None:
+                os.environ.pop("ARX_STATE_DIR", None)
+            else:
+                os.environ["ARX_STATE_DIR"] = old
+        self.assertEqual(seen.count("state"), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

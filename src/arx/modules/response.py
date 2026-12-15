@@ -808,7 +808,8 @@ def _prune_findings(st: dict, now: datetime) -> bool:
 
 def _save_findings(st: dict) -> None:
     """Quien guarda lo que cargó con `load_findings` ya lleva lo pendiente dentro: no se cuenta dos veces."""
-    config.write_json(_findings_path(), st, soft=True)
+    with config.locked():   # 03-H7
+        config.write_json(_findings_path(), st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
 
@@ -1204,12 +1205,25 @@ def _blocks_path():
     return config.state_dir() / "active_blocks.json"
 
 
+# Revisión 0.1.2, 03-H7 / 04-M2: active_blocks.json, pending_tier2.json y findings.json (y los contadores del freno y
+# de la reincidencia) se cambian SIEMPRE leyendo y escribiendo dentro del cerrojo de estado (`config.locked()`, un
+# `flock` entre procesos, reentrante por hilo desde robustez). Antes `register_block`, la intención de un bloqueo de
+# cuenta, `_add_pending`, el freno y lo que guardaba `intrusion.contain` leían y escribían sin él: a la vez que un
+# `arx unblock` (con cerrojo, otro proceso) se perdía una de las dos escrituras (comprobado con dos procesos: de 40
+# bloqueos nuevos quedaban 17 y volvían los levantados). Una cuenta quedaba cerrada por `usermod` sin registro y
+# `arx unlock` decía «no había»; un C2 quedaba en el kernel sin registro. Las funciones que cambian estos ficheros
+# toman el cerrojo ellas mismas; las de guardar también (por si alguien las llama sueltas), y una prueba estructural
+# (tests/test_0112_estado_locks.py) exige que cada escritura relea dentro de su `with config.locked()`.
+# Sin «compare-and-swap» por firma: todos los escritores de Arx (servicio, CLI, Telegram, consola) toman el mismo
+# `flock`, así que no le quedaría nada que detectar; y para un escritor ajeno (alguien editando el JSON a mano) no
+# hay una fusión correcta que hacer.
 def _load_blocks() -> list[dict]:
     return config.read_json(_blocks_path(), [])
 
 
 def _save_blocks(blocks: list[dict]) -> None:
-    config.write_json(_blocks_path(), blocks, soft=True)
+    with config.locked():
+        config.write_json(_blocks_path(), blocks, soft=True)
 
 
 def _reverted_by_you(finding: dict) -> dict | None:
@@ -1330,7 +1344,8 @@ def _intend_block(finding: dict, revert: dict) -> str | None:
     try:
         # verificación final N3: con el disco lleno, estricta en /run/arx (memoria) y al disco en cuanto quepa:
         # llenar el disco no desactiva la contención. Al arrancar, orphan_account_locks avisa de lo que se perdiera
-        config.write_json_or_run(_blocks_path(), [*_load_blocks(), rec])
+        with config.locked():   # 03-H7
+            config.write_json_or_run(_blocks_path(), [*_load_blocks(), rec])
     except OSError:
         return None
     return token
@@ -1338,7 +1353,8 @@ def _intend_block(finding: dict, revert: dict) -> str | None:
 
 def _drop_intent(token: str) -> None:
     """La acción no se hizo: fuera su intención."""
-    _save_blocks([b for b in _load_blocks() if b.get("intent") != token])
+    with config.locked():   # 03-H7
+        _save_blocks([b for b in _load_blocks() if b.get("intent") != token])
 
 
 def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None,
@@ -1347,11 +1363,13 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
     junta los de una misma intrusión para decidirlos de una vez (botones del aviso). `replaces`: la intención anotada
     antes de actuar (_intend_block), que este registro sustituye."""
     now = now or _now()
-    blocks = _load_blocks()
-    if replaces:
-        blocks = [b for b in blocks if b.get("intent") != replaces]
-    blocks.append(_block_record(finding, revert, ttl_min, now, decision, group))
-    _save_blocks(blocks)
+    rec = _block_record(finding, revert, ttl_min, now, decision, group)
+    with config.locked():   # 03-H7: leer y escribir dentro, o un `arx unblock` a la vez se lo come
+        blocks = _load_blocks()
+        if replaces:
+            blocks = [b for b in blocks if b.get("intent") != replaces]
+        blocks.append(rec)
+        _save_blocks(blocks)
 
 
 def _block_record(finding: dict, revert: dict, ttl_min: int | None, now, decision: str | None,
@@ -1420,12 +1438,13 @@ def slow_ttl(ip: str, now=None) -> int:
 def _strike(ip: str, now) -> dict:
     """Anota un bloqueo más de esta IP; devuelve el estado podado ({"ip": …, "net": …})."""
     t = now.timestamp()
-    st = config.read_json(_strikes_path(), {}) or {}
-    ips = _fresh(st.get("ip"), t, REPEAT_MEMORY_S)
-    e = ips.pop(str(ip), None) or {"n": 0}
-    ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t}   # al final: lo más antiguo es lo que se poda
-    st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, REPEAT_MEMORY_S)}
-    config.write_json(_strikes_path(), st, soft=True)
+    with config.locked():   # 03-H7
+        st = config.read_json(_strikes_path(), {}) or {}
+        ips = _fresh(st.get("ip"), t, REPEAT_MEMORY_S)
+        e = ips.pop(str(ip), None) or {"n": 0}
+        ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t}   # al final: lo más antiguo es lo que se poda
+        st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, REPEAT_MEMORY_S)}
+        config.write_json(_strikes_path(), st, soft=True)
     return st
 
 
@@ -1642,8 +1661,11 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
          "detail": tr("network {net}: {n} addresses attacking in 24 h ({ips})", net=net, n=len(members),
                       ips=", ".join(members[:6]))}
     register_block(f, {"tool": "nft_net", "net": net}, ttl_min=ttl, now=now)
-    st.setdefault("net", {})[net] = {"n": int(e.get("n") or 0) + 1, "last": t}
-    config.write_json(_strikes_path(), st, soft=True)
+    with config.locked():   # 03-H7: lo de ahora, no lo que se leyó antes del bloqueo
+        cur = config.read_json(_strikes_path(), {}) or {}
+        nets = cur.setdefault("net", {})
+        nets[net] = {"n": int((nets.get(net) or e).get("n") or 0) + 1, "last": t}
+        config.write_json(_strikes_path(), cur, soft=True)
     record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": net, "ttl_min": ttl})
     return tr("its whole network {net} blocked too: {n} addresses in 24 h ({d})", net=net, n=len(members),
               d=_span_text(ttl))
@@ -2550,7 +2572,8 @@ def _note_action(now=None, budget: str = "", finding: dict | None = None) -> Non
     now = now or _now()
     entry = {"at": _iso(now), "cls": brake_class(finding) if finding else "other",
              "origin": brake_origin(finding) if finding else ""}
-    config.write_json(_actions_path(budget), _action_entries(now, budget) + [entry], soft=True)
+    with config.locked():   # 03-H7: el origen de una intrusión (sin cerrojo) y el barrido a la vez se comían acciones
+        config.write_json(_actions_path(budget), _action_entries(now, budget) + [entry], soft=True)
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -3936,8 +3959,9 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     if prior:
         record({"kind": "lock_reapplied", "sev": "high", "detail": tr("account '{user}' was locked by Arx and is "
                                                                        "open again: locked again", user=user)})
-        _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user
-                                                        and b.get("intent") != intent)])
+        with config.locked():   # 03-H7
+            _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user
+                                                            and b.get("intent") != intent)])
     # Samba autentica con su propia base: sin esto, un PC infectado vuelve a entrar. Al volver a cerrarla, lo que Arx
     # ya deshabilitó la primera vez sigue siendo suyo (unlock lo devuelve)
     samba = _samba_disable(user) or bool(prior and prior["revert"].get("samba"))
@@ -5015,7 +5039,8 @@ def _migrate_pending(pend: list[dict]) -> list[dict]:
 
 
 def _save_pending(pend: list[dict]) -> None:
-    config.write_json(_pending_path(), pend, soft=True)
+    with config.locked():   # 03-H7
+        config.write_json(_pending_path(), pend, soft=True)
 
 
 def pending_id_for(fp: str, pend: list[dict], prefix: str = "") -> str:
@@ -5047,29 +5072,30 @@ def pending_id_of(fp: str) -> str:
 def _add_pending(finding: dict, plan: dict) -> str:
     fp = fingerprint(finding)   # estable por amenaza → dedup natural (por la huella completa, 02-H9)
     finding = _with_seen_pids(finding)   # los pids de cuando se pidió (contención-acciones): «terminar» termina esos
-    pend = _load_pending()
-    mine = next((p for p in pend if pending_is(p, fp) and not p.get("ai_action")), None)
-    if mine is not None:
-        if finding.get("burst"):  # una ráfaga del mismo fichero: el pendiente cuenta el último estado (el mismo incidente)
-            mine.update(sev=finding.get("sev"), detail=finding.get("detail", ""), target=finding.get("target"))
-            mine.setdefault("fp", fp)
-            _save_pending(pend)
-        return mine["id"]
-    pid = pending_id_for(fp, pend)
-    pend.append(
-        {
-            "id": pid,
-            "fp": fp,
-            "sev": finding.get("sev"),
-            "kind": finding.get("kind"),
-            "detail": finding.get("detail", ""),
-            "target": finding.get("target"),  # el ejecutor Tier 2 lo necesita
-            "fp_key": finding.get("fp_key"),  # sin ella, lo contenido no se reconocería después
-            "remediation": plan["action"],
-            "at": _iso(_now()),
-        }
-    )
-    _save_pending(pend)
+    with config.locked():   # 03-H7: leer y escribir dentro (dos procesos añadiendo a la vez perdían la mitad)
+        pend = _load_pending()
+        mine = next((p for p in pend if pending_is(p, fp) and not p.get("ai_action")), None)
+        if mine is not None:
+            if finding.get("burst"):  # una ráfaga del mismo fichero: el pendiente cuenta el último estado (el mismo incidente)
+                mine.update(sev=finding.get("sev"), detail=finding.get("detail", ""), target=finding.get("target"))
+                mine.setdefault("fp", fp)
+                _save_pending(pend)
+            return mine["id"]
+        pid = pending_id_for(fp, pend)
+        pend.append(
+            {
+                "id": pid,
+                "fp": fp,
+                "sev": finding.get("sev"),
+                "kind": finding.get("kind"),
+                "detail": finding.get("detail", ""),
+                "target": finding.get("target"),  # el ejecutor Tier 2 lo necesita
+                "fp_key": finding.get("fp_key"),  # sin ella, lo contenido no se reconocería después
+                "remediation": plan["action"],
+                "at": _iso(_now()),
+            }
+        )
+        _save_pending(pend)
     return pid
 
 
@@ -6947,8 +6973,9 @@ def _extend_containment(blk: dict) -> int:
             revert["stopped"] = list(revert.get("stopped") or []) + [pid]
             new.append(pid)
     if new:
-        _save_blocks([{**b, "revert": revert} if b.get("fp") == blk.get("fp") else b
-                      for b in _load_blocks()])
+        with config.locked():   # 03-H7
+            _save_blocks([{**b, "revert": revert} if b.get("fp") == blk.get("fp") else b
+                          for b in _load_blocks()])
         record({"kind": "containment_extended", "detail": blk.get("detail"), "result": new})
     return len(new)
 
