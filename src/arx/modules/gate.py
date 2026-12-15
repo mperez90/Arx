@@ -2224,6 +2224,11 @@ def _no_core_dumps() -> None:
 UNIT_PATH = "/etc/systemd/system/arx-gate.service"
 
 
+def _unset_env() -> str:
+    from arx.modules import service
+    return service.UNSET_ENV
+
+
 def unit_text(exec_start: str) -> str:
     return f"""[Unit]
 Description=Arx gate - stops what services and containers try to run from writable places, before it runs
@@ -2233,6 +2238,8 @@ After=local-fs.target
 Type=notify
 NotifyAccess=main
 ExecStart={exec_start} gate run
+# Nothing from the manager's environment loads code into the gate (systemctl set-environment LD_PRELOAD=…).
+UnsetEnvironment={_unset_env()}
 Restart=on-failure
 RestartSec=2
 TimeoutStartSec=60
@@ -2308,7 +2315,7 @@ def _main_exec() -> str | None:
             m = service._EXEC_RE.search(f.read())
     except OSError:
         return None
-    return m.group(1) if m else None
+    return service.isolated(m.group(1)) if m else None
 
 
 def systemctl(*args: str) -> bool:

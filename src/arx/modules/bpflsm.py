@@ -349,9 +349,13 @@ def _attr(fields: list[tuple[int, str, int]], size: int = 128) -> bytes:
     return bytes(b)
 
 
-def map_create(key_size: int, value_size: int, max_entries: int, name: bytes, kind: int = BPF_MAP_TYPE_HASH) -> int:
+BPF_F_RDONLY_PROG = 1 << 7    # ningún programa BPF escribe en el mapa (solo las llamadas al sistema, con un fd de escritura)
+
+
+def map_create(key_size: int, value_size: int, max_entries: int, name: bytes, kind: int = BPF_MAP_TYPE_HASH,
+               flags: int = 0) -> int:
     a = bytearray(_attr([(0, "I", kind), (4, "I", key_size), (8, "I", value_size),
-                         (12, "I", max_entries)]))
+                         (12, "I", max_entries), (16, "I", flags)]))
     a[28:28 + 16] = name[:15].ljust(16, b"\0")
     return _sys(BPF_MAP_CREATE, bytes(a))
 
@@ -447,8 +451,8 @@ def obj_info(fd: int, size: int = 88) -> bytes:
 
 def map_info(fd: int) -> dict:
     raw = obj_info(fd, 88)
-    kind, mid, ks, vs, n = struct.unpack_from("<IIIII", raw, 0)
-    return {"type": kind, "id": mid, "key": ks, "value": vs, "max": n,
+    kind, mid, ks, vs, n, flags = struct.unpack_from("<IIIIII", raw, 0)
+    return {"type": kind, "id": mid, "key": ks, "value": vs, "max": n, "flags": flags,
             "name": raw[24:40].split(b"\0", 1)[0].decode("ascii", "replace")}
 
 
@@ -766,7 +770,8 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 #   · inode_unlink e inode_rename: quitar o mover lo fijado (`pins`: cada fichero del conjunto y su directorio) solo el
 #     gate registrado, o nadie registrado (vacante);
 #   · sb_umount: desmontar el bpffs que lo guarda (`pins`, inodo 0), lo mismo;
-#   · bpf_map: un descriptor PARA ESCRIBIR en uno de sus mapas (`ids`) solo el gate o el guardián registrados, o vacante.
+#   · bpf_map: un descriptor PARA ESCRIBIR en uno de sus mapas (`ids`) solo el gate o el guardián registrados (vacante,
+#     nadie: solo se descarta).
 #     Para leer, cualquiera (bpftool sigue listando). Lo que manda va siempre en las CLAVES (un iterador de mapas puede
 #     cambiar valores con un descriptor de solo lectura, nunca claves).
 # «Registrado» = la clave {tgid, rol, comienzo en ticks} en `who`: el número del proceso y cuándo nació (el comienzo del
@@ -949,7 +954,8 @@ def sec_umount_program(off: dict, m: dict) -> bytes:
 
 def sec_map_program(off: dict, m: dict) -> bytes:
     """bpf_map: un descriptor para escribir en un mapa del conjunto (su id en `ids`) solo el gate o el guardián
-    registrados, o vacante. Para leer, cualquiera."""
+    registrados. Vacante, nadie (verificación de c0dbcc0, baja: un conjunto vacante solo se descarta). Para leer,
+    cualquiera."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(2, 6, 8),                       # fmode
@@ -963,7 +969,6 @@ def sec_map_program(off: dict, m: dict) -> bytes:
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD), "allow"),
-        *_sec_vacant(m["occupied"], "allow"),
         mov_imm(7, MAPW_MARK),
         *_sec_tail(m["tries"]),
     ])
@@ -1092,10 +1097,14 @@ GATE_PIN_ROOT = "/run/arx/bpffs"
 def pin_root() -> str:
     return GATE_PIN_ROOT if os.path.ismount(GATE_PIN_ROOT) else PIN_ROOT
 PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
-# nombre, tamaño de clave, de valor, máximo, nombre en el núcleo
+# nombre, tamaño de clave, de valor, máximo, nombre en el núcleo. Verificación de c0dbcc0 (alta, medido en 6.12): un
+# programa BPF escribe en un mapa a través de un descriptor de SOLO LECTURA (root lo pedía con OBJ_GET, con el gate
+# parado, y se apuntaba en `who` o borraba `files`/`occupied`). Esos mapas se crean con BPF_F_RDONLY_PROG: ningún
+# programa escribe en ellos (los nuestros solo los leen); `tries` sí lo escriben nuestros programas.
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied")
 
 
 def secret_sets(root: str | None = None) -> list[str]:
@@ -1150,7 +1159,8 @@ class SecretGuard:
         path = None
         try:
             for name, (ks, vs, n, kname) in SEC_MAP_SPECS.items():
-                fds[name] = map_create(ks, vs, n, kname)
+                fds[name] = map_create(ks, vs, n, kname,
+                                       flags=BPF_F_RDONLY_PROG if name in SEC_RDONLY_PROG else 0)
             ids = {name: map_info(fd)["id"] for name, fd in fds.items()}
             for mid in ids.values():
                 map_update(fds["ids"], struct.pack("<I", mid), struct.pack("<I", 1))
@@ -1195,7 +1205,8 @@ class SecretGuard:
                 fds[name] = obj_get(os.path.join(path, name))
                 got = map_info(fds[name])
                 ks, vs, n, kname = SEC_MAP_SPECS[name]
-                if got["id"] != int((ids or {}).get(name) or -1) or (got["key"], got["value"]) != (ks, vs):
+                if got["id"] != int((ids or {}).get(name) or -1) or (got["key"], got["value"]) != (ks, vs) or \
+                        (name in SEC_RDONLY_PROG and not got["flags"] & BPF_F_RDONLY_PROG):
                     raise BpfError(0, f"{name}: not the set the guardian named")
         except BaseException:
             for fd in fds.values():

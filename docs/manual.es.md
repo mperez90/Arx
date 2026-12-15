@@ -1461,8 +1461,14 @@ cuenta con el permiso `accounts`).
 en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, el
 núcleo niega abrir ese fichero a cualquier otro proceso y cada intento es un aviso crítico. Esa guarda está fijada en
 bpffs (`/sys/fs/bpf/arx-sec-…`): sigue aunque el gate se pare, y el propio núcleo niega quitarla, desmontar bpffs o
-escribir en sus mapas. Un gate que vuelve no lee los secretos hasta que el guardián lo comprueba y se los pasa; si al
-gate y al guardián los matan a los dos, nadie los lee hasta reiniciar el servidor (y Arx lo avisa). Al quitar Arx con
+escribir en sus mapas (tampoco un programa BPF). Un gate que vuelve no lee los secretos hasta que el guardián lo
+comprueba y se los pasa; antes, el guardián mira que el gate no lleve código ajeno (su entorno, lo que tiene cargado,
+`/etc/ld.so.preload`), y las dos unidades corren con `python3 -I` y sin `LD_PRELOAD` ni `PYTHON*` en su entorno. Cambiar
+el código de Arx o el intérprete en el disco esquiva eso: lo ve la integridad, no el relevo. Si el gate vuelve sin el
+guardián allí para responder por él (parado con tu ventana, caído o muerto), espera y Arx lo avisa: reiniciar el
+servidor conserva todos los códigos; sin reiniciar, cada cuenta rehace el suyo con sus 12 palabras
+(`sudo arx account recover <nombre>`), y entonces el gate empieza un fichero nuevo y los de las demás se quedan atrás.
+Si el TPM no abre la llave del fichero, tampoco se sobrescribe nada: el gate espera igual. Al quitar Arx con
 permiso o apagar la autoprotección con tu cuenta, la guarda se va. Para volver a una versión anterior a 0.1.2
 (`arx authorize-upgrade --to …`), que solo los busca en `/etc/arx/secrets.json`, el permiso de tu cuenta los
 devuelve ahí justo antes de la bajada: los códigos siguen valiendo en esa versión. La memoria del gate está bloqueada: lo que guarda

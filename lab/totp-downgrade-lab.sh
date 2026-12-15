@@ -35,6 +35,9 @@ print(str((struct.unpack('>I',h[o:o+4])[0]&0x7FFFFFFF)%10**6).zfill(6))\""
 acct() { local c; c=$(fresh "$ACCT"); printf '%s\n%s\n' "$KEY" "$c" | limactl shell "$VM" sudo env ARX_LANG=en ARX_ACCOUNT="$ACCT" arx "$@" 2>&1; }
 disk_has() { on "python3 -c \"import json,sys; d=json.load(open('/etc/arx/secrets.json')).get('accounts_totp') or {}; sys.exit(0 if '$1' in d else 1)\""; }
 disk_gone() { ! disk_has "$1"; }
+# verificación de c0dbcc0: «config set lang» fallaba («unknown key lang») y el grep casaba con el error. Una orden que
+# de verdad pide clave y código y dice si se hizo: abrir la ventana («Open for») y cerrarla en seguida
+code_ok() { local R; R=$(acct protect unlock); on "arx protect lock >/dev/null 2>&1"; grep -q 'Open for' <<<"$R"; }
 
 wipe() {
     on "dpkg -l arx 2>/dev/null | grep -q '^.[iU]' && test -s /etc/arx/enroll-$ACCT.txt" >/dev/null 2>&1 \
@@ -98,8 +101,7 @@ check "sin el fichero del gate ni su guarda en el núcleo" on "! test -e /var/li
     ! ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"
 check "el guardián de 0.1.1.1 en marcha" waitfor 60 on "systemctl is-active -q arx"
 check "el secreto sigue en secrets.json" disk_has "$ACCT"
-R=$(acct config set lang en)
-check "en 0.1.1.1, el código del superadmin vale" bash -c "echo \"$R\" | grep -q 'lang'"
+check "en 0.1.1.1, el código del superadmin vale (protect unlock: «Open for»)" code_ok
 
 echo
 echo "totp-downgrade-lab: $PASS ok, $FAIL fallos"

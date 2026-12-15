@@ -1447,9 +1447,14 @@ asks, in addition, for an account with the `accounts` permission).
 `/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM, the
 kernel refuses to open that file to every other process, and each attempt is a critical alert. That guard is pinned in
 bpffs (`/sys/fs/bpf/arx-sec-…`): it stays when the gate stops, and the kernel itself refuses to remove it, to unmount
-bpffs or to write into its maps. A gate that comes back does not read the secrets until the guardian checks it and
-hands them over; if the gate and the guardian are both killed, nobody reads them until the server restarts (and Arx
-alerts). Removing Arx with a permit, or turning self-protection off with your account, takes the guard away. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), which only looks for them in `/etc/arx/secrets.json`, your account's permit puts them back there right before the downgrade: the codes keep working in that version. The
+bpffs or to write into its maps (a BPF program cannot either). A gate that comes back does not read the secrets until
+the guardian checks it and hands them over; first the guardian checks that the gate carries no foreign code (its
+environment, what it has loaded, `/etc/ld.so.preload`), and both units run with `python3 -I` and without `LD_PRELOAD` or
+`PYTHON*` in their environment. Changing Arx's code or the interpreter on disk gets around that: integrity sees it, the
+handover does not. If the gate comes back with no guardian there to vouch for it (stopped with your window, failed or
+killed), it waits and Arx alerts: restarting the server keeps every code; without a restart, each account makes its
+code again with its 12 words (`sudo arx account recover <name>`), and then the gate starts a new file and the others'
+codes are left behind. If the TPM does not open the file's key, nothing is overwritten either: the gate waits. Removing Arx with a permit, or turning self-protection off with your account, takes the guard away. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), which only looks for them in `/etc/arx/secrets.json`, your account's permit puts them back there right before the downgrade: the codes keep working in that version. The
 gate's memory is locked: what it holds never goes to swap. Where the server has a TPM (with the track that brings it),
 the file is encrypted with a key the TPM seals; without a TPM it is in clear, and whoever reads the raw disk as root (or
 all of memory through `/proc/kcore`, which Arx does not close because it reads it to look for rootkits) can read it:

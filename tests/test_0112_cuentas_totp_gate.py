@@ -468,6 +468,7 @@ class V0c8_TheGuardianHandsOver(_Held):
         with mock.patch.object(selfprotect, "_main_pid", lambda u: 600), \
                 mock.patch.object(selfprotect, "_stat", lambda p: (1, 4000)), \
                 mock.patch.object(selfprotect, "unit_foreign", lambda u: ([], [])), \
+                mock.patch.object(selfprotect, "_gate_tampered", lambda pid: None), \
                 mock.patch.object(bpflsm, "secret_sets", lambda root=None: ["/sys/fs/bpf/arx-sec-9"]), \
                 mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 50 if p.endswith("/who") and not f else 51), \
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
@@ -512,7 +513,8 @@ class V0c8_TheRelayIsQuick(_Held):
         self.start()
         self.k.totp_wait = True
         st = self.ask({"op": "secrets_state"})
-        self.assertEqual(st, {"totp_wait": True, "started": self.k.started})
+        self.assertEqual(st, {"totp_wait": True, "why": None, "started": self.k.started,
+                              "accounts": selfprotect._accounts_print(self.k.accts)})
 
     def test_the_relay_hands_over_and_leaves_the_alert_to_the_sweep(self):
         tried = []
@@ -651,3 +653,171 @@ class L3_TheSuperblockDeviceNotStatsOne(unittest.TestCase):
             ino = os.stat(os.path.join(d, selfprotect.TOTP_FILE)).st_ino
             self.assertEqual(g.files, {(4242, ino)})
             self.assertEqual(selfprotect._totp_ident(), (4242, ino))
+
+
+class C0d_MapsNoProgramWrites(unittest.TestCase):
+    """Verificación de c0dbcc0 (alta, medido en 6.12): un programa BPF escribía en un mapa por un descriptor de solo
+    lectura. who, files, pins, ids y occupied se crean con BPF_F_RDONLY_PROG; un conjunto vacante solo se descarta."""
+
+    def test_the_guard_maps_are_read_only_for_programs(self):
+        made = []
+
+        def fake_create(ks, vs, n, name, kind=bpflsm.BPF_MAP_TYPE_HASH, flags=0):
+            made.append((name, flags))
+            raise bpflsm.BpfError(1, "stop")             # basta con ver cómo se piden
+        with mock.patch.object(bpflsm, "map_create", fake_create), \
+                mock.patch.object(bpflsm, "sec_offsets", lambda btf: {"x": 1}), \
+                mock.patch.object(bpflsm, "BTF", lambda data: None), \
+                mock.patch("builtins.open", mock.mock_open(read_data=b"")):
+            with self.assertRaises(bpflsm.BpfError):
+                bpflsm.SecretGuard.create((1, 2))
+        self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
+        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied"})
+
+    def test_a_vacant_set_gives_no_write_descriptor(self):
+        import struct as st
+        maps = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
+        code = bpflsm.sec_map_program(V0c8_ThePinnedSetAssembles.OFF, maps)
+        loads = [st.unpack_from("<i", code, i + 4)[0] for i in range(0, len(code), 8)
+                 if code[i] == 0x18 and (code[i + 1] >> 4) == bpflsm.BPF_PSEUDO_MAP_FD]
+        self.assertNotIn(maps["occupied"], loads)
+
+    def test_a_set_whose_maps_programs_can_write_is_not_adopted(self):
+        infos = {n: {"id": i, "key": ks, "value": vs, "flags": 0}
+                 for i, (n, (ks, vs, _m, _k)) in enumerate(bpflsm.SEC_MAP_SPECS.items(), 1)}
+        with mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 9), \
+                mock.patch.object(bpflsm, "map_info", lambda fd, _it=iter(infos.values()): next(_it)), \
+                mock.patch.object(bpflsm.os, "close", lambda fd: None):
+            with self.assertRaises(bpflsm.BpfError):
+                bpflsm.SecretGuard.adopt("/sys/fs/bpf/arx-sec-1", {n: v["id"] for n, v in infos.items()})
+
+
+class C0d_ASealedFileThatDoesNotOpenIsNeverOverwritten(_Held):
+    """Verificación de c0dbcc0 (media, sonda test_probe_tpm_loss.py): un fichero v2 cuyo TPM no abre la llave daba
+    «vacío» y el gate lo reescribía sin nada."""
+
+    def test_the_gate_waits_and_keeps_the_file(self):
+        from arx import tpmseal
+
+        def seal(name, data):
+            return tpmseal.HEADER + b" tpm2\n" + bytes(reversed(data))
+
+        def unseal(name, blob):
+            return bytes(reversed(blob.partition(b"\n")[2]))
+        with mock.patch.object(tpmseal, "available", lambda: True), mock.patch.object(tpmseal, "seal", seal), \
+                mock.patch.object(tpmseal, "unseal", unseal):
+            self.held_and_scrubbed()
+        path = config.state_dir() / selfprotect.TOTP_FILE
+        before = path.read_bytes()
+        self.assertEqual(json.loads(before)["v"], 2)
+        with mock.patch.object(selfprotect, "_tpm", lambda: None):    # el TPM no está (o no abre)
+            with self.assertRaises(selfprotect.TotpSealed):
+                selfprotect.load_totp(strict=True)
+            self.start()
+            self.assertTrue(self.k.totp_wait)
+            self.assertEqual(self.k.totp_wait_why, "sealed")
+            self.k._sync_totp()
+            self.assertEqual(path.read_bytes(), before)             # nada se sobrescribe
+            st = self.ask({"op": "status"})
+            self.assertEqual(st["totp_wait_why"], "sealed")
+        f = selfprotect.secrets_handover({"started": 3.0, "totp_wait": True, "totp_wait_why": "sealed"})
+        self.assertEqual(f, [])                                      # al minuto, no antes
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: 1e12):
+            f = selfprotect.secrets_handover({"started": 3.0, "totp_wait": True, "totp_wait_why": "sealed"})
+        self.assertEqual(f[0]["sev"], "crit")
+        self.assertIn("TPM", f[0]["detail"])
+
+
+class C0d_ASeedRecoveryIsTheWayOutWithoutARestart(_Held):
+    """Verificación de c0dbcc0 (media): un admin legítimo (ventana, parar el guardián, reiniciar el gate) dejaba los
+    códigos inservibles hasta reiniciar. Rehacer el código con las 12 palabras y la clave (comprobadas en el gate) es
+    la salida: conjunto y fichero nuevos, y lo de las demás cuentas se queda atrás (lo dice)."""
+
+    def test_the_waiting_gate_starts_over_with_the_recovered_account(self):
+        self.held_and_scrubbed()
+        self.k.totp_wait, self.k.totp_wait_why = True, "kernel"     # el gate espera un relevo que nadie da
+        self.k.accts["secrets"] = {}
+        ok, why, secret, _seed = accounts.recover("mperez", " ".join(self.seed), "otra clave bien larga")
+        self.assertTrue(ok, why)
+        self.assertFalse(self.k.totp_wait)
+        ev = [e for e in self.k.events if e["action"] == "self_totp_abandoned"]
+        self.assertEqual(ev[0]["account"], "mperez")
+        self.assertEqual(ev[0]["lost"], ["ana", "luis"])
+        self.k._sync_totp()
+        self.assertEqual(selfprotect.load_totp(), {"mperez": secret})
+        f = [x for x in selfprotect.findings(self.k.events) if x["fp_key"].startswith("self_accounts|totp_abandoned")]
+        self.assertIn("ana, luis", f[0]["detail"])
+
+    def test_without_the_words_nothing_changes(self):
+        self.held_and_scrubbed()
+        self.k.totp_wait = True
+        ok, _why, _s, _seed = accounts.recover("mperez", "estas no son las palabras " * 2, "otra clave bien larga")
+        self.assertFalse(ok)
+        self.assertTrue(self.k.totp_wait)
+
+
+class C0d_TheGateMustNotCarryForeignCode(unittest.TestCase):
+    """Verificación de c0dbcc0 (media): antes del relevo, el entorno del gate, lo que tiene cargado y ld.so.preload."""
+
+    def setUp(self):
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.d, True)
+        os.makedirs(os.path.join(self.d, "600"))
+        self.preload = os.path.join(self.d, "ld.so.preload")
+        self.write(env=b"NOTIFY_SOCKET=/run/x\0INVOCATION_ID=1\0",
+                   maps="5555-6666 r-xp 0 08:01 12 /usr/bin/python3.13\n7777-8888 r--p 0 08:01 13 /tmp/data\n")
+
+    def write(self, env=None, maps=None):
+        if env is not None:
+            with open(os.path.join(self.d, "600", "environ"), "wb") as f:
+                f.write(env)
+        if maps is not None:
+            with open(os.path.join(self.d, "600", "maps"), "w") as f:
+                f.write(maps)
+
+    def check(self):
+        return selfprotect._gate_tampered(600, proc=self.d, preload=self.preload)
+
+    def test_clean(self):
+        self.assertIsNone(self.check())
+
+    def test_ld_preload_or_pythonpath_in_its_environment(self):
+        self.write(env=b"LD_PRELOAD=/tmp/x.so\0PATH=/usr/bin\0")
+        self.assertIn("LD_PRELOAD", self.check())
+        self.write(env=b"PYTHONPATH=/tmp\0")
+        self.assertIn("PYTHONPATH", self.check())
+
+    def test_code_loaded_from_elsewhere(self):
+        self.write(maps="5555-6666 r-xp 0 08:01 12 /usr/bin/python3.13\n9999-aaaa r-xp 0 08:01 14 /dev/shm/x.so\n")
+        self.assertIn("/dev/shm/x.so", self.check())
+
+    def test_ld_so_preload(self):
+        with open(self.preload, "w") as f:
+            f.write("/lib/x.so\n")
+        self.assertEqual(self.check(), "ld.so.preload")
+
+    def test_the_units_take_it_out(self):
+        from arx.modules import gate, service
+        for text in (gate.unit_text("/usr/bin/python3 -I /usr/lib/arx/arx.pyz"),
+                     service.unit_text("/usr/bin/python3 -I /usr/lib/arx/arx.pyz")):
+            self.assertIn("UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GLIBC_TUNABLES PYTHONPATH", text)
+        self.assertEqual(service.isolated("/usr/bin/env python3 /usr/lib/arx/arx.pyz"),
+                         "/usr/bin/env python3 -I /usr/lib/arx/arx.pyz")
+
+
+class C0d_Small(_Held):
+    def test_the_relay_takes_the_new_print_of_the_same_gate(self):
+        """Una cuenta pasa de pendiente a activa (misma huella de arranque): el relevo lo apunta ya."""
+        selfprotect._gate_seen.update(started=5.0, accounts="vieja", tainted=False)
+        with mock.patch.object(selfprotect, "_save_seen", lambda: None):
+            selfprotect._refresh_seen({"started": 5.0, "accounts": "nueva", "totp_wait": False})
+            self.assertEqual(selfprotect._gate_seen["accounts"], "nueva")
+            selfprotect._refresh_seen({"started": 6.0, "accounts": "otra", "totp_wait": False})
+        self.assertEqual(selfprotect._gate_seen["accounts"], "nueva")   # otro arranque: lo decide el barrido
+
+    def test_no_sweep_without_news_from_systemd(self):
+        k = selfprotect.Keeper({"protect": {"enabled": True}})
+        with mock.patch.object(selfprotect, "unit_cache_stale", lambda: ["arx.service"]), \
+                mock.patch.object(selfprotect, "_main_pid", side_effect=AssertionError("no debía mirar")):
+            k._sweep_foreign({})

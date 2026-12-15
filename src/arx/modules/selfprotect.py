@@ -1155,6 +1155,11 @@ class TotpUnreadable(Exception):
     verificación de 0c8abc4, punto 2). No es «no hay secretos»: nada se reescribe hasta poder leerlo."""
 
 
+class TotpSealed(TotpUnreadable):
+    """El fichero está cifrado con la llave que sella el TPM y no abre (sin arx.tpmseal, el TPM aún no listo, otra
+    máquina, un fallo). Verificación de c0dbcc0: antes daba «vacío» y el gate lo reescribía sin nada."""
+
+
 def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None = None) -> dict:
     """{cuenta: secreto} del fichero del gate (vacío si no hay o no se puede leer/abrir el sello). Con `strict`, un
     fichero que está y el núcleo no deja abrir es TotpUnreadable, no un vacío. `key`: la llave de datos ya abierta (el
@@ -1173,13 +1178,15 @@ def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None 
     box = raw.get("secrets")
     if raw.get("v") == 2:                 # verificación de 0c8abc4: cifrado con la llave de datos sellada por el TPM
         key = key if key is not None else totp_data_key()
-        if key is None:
-            return {}
         try:
+            if key is None:
+                raise ValueError("no key")
             from arx import sealbox
             box = json.loads(sealbox.aead_decrypt(key, base64.b64decode(str(raw.get("nonce") or "")),
                                                   base64.b64decode(str(raw.get("box") or "")), TOTP_AAD))
         except Exception:  # noqa: BLE001
+            if strict:
+                raise TotpSealed(str(path)) from None
             return {}
     return {str(k): v for k, v in (box or {}).items() if isinstance(v, str) and v} if isinstance(box, dict) else {}
 
@@ -1273,13 +1280,15 @@ class Keeper:
         self.sec_state = "off"
         self._handover: dict | None = None
         self.totp_wait = False
+        self.totp_wait_why: str | None = None            # "kernel" (guardado para el gate anterior) o "sealed" (TPM)
         # la llave de datos (TPM), una vez y aquí: al arrancar, antes de las marcas de permiso; después nada se lanza
         self._totp_key = totp_data_key(create=True)
         held: dict = {}
         try:
             held = load_totp(strict=True, key=self._totp_key)
-        except TotpUnreadable:
+        except TotpUnreadable as e:
             self.totp_wait = True
+            self.totp_wait_why = "sealed" if isinstance(e, TotpSealed) else "kernel"
         except Exception:  # noqa: BLE001
             held = {}
         try:
@@ -1432,7 +1441,9 @@ class Keeper:
         if self.totp_wait:
             self._load_held()
 
-    def _establish_secrets(self) -> None:
+    def _establish_secrets(self, force: bool = False) -> None:
+        """`force`: un conjunto nuevo aunque otro siga ocupado (se dejan atrás los secretos que guarda: ver
+        _abandon_locked)."""
         from arx.modules import bpflsm
         sets = bpflsm.secret_sets()
         if self._handover:
@@ -1446,7 +1457,7 @@ class Keeper:
             except (OSError, ValueError, TypeError) as e:
                 self.sec_state = f"waiting: handover refused ({type(e).__name__})"
         occupied = [p for p in sets if (self.sec is None or p != self.sec.path) and _set_occupied(p)]
-        if self.sec is None and occupied:
+        if self.sec is None and occupied and not force:
             self.sec_state = "waiting"
             return
         if self.sec is None:
@@ -1472,13 +1483,31 @@ class Keeper:
                     bpflsm.discard_set(p)
         self._load_held()
 
+    def _abandon_locked(self, by: str) -> None:
+        """Verificación de c0dbcc0 (media): el gate espera unos secretos que nadie le puede dar (el guardián no estaba
+        para el relevo, o el TPM no abre la llave) y una cuenta acaba de rehacer su código con sus 12 palabras y su
+        clave (comprobadas aquí). Salida sin reiniciar que no afloja nada: un conjunto nuevo y un fichero nuevo con lo
+        que el gate tiene ahora; los secretos guardados para el gate anterior se quedan atrás (las demás cuentas rehacen
+        el suyo igual, o se reinicia el servidor antes, que los conserva)."""
+        lost = sorted(n for n in (self.accts.get("accounts") or {}) if not (self.accts.get("secrets") or {}).get(n))
+        why = self.totp_wait_why
+        self.totp_wait = False
+        self.totp_wait_why = None
+        self._totp_sig = None
+        self.totp_saved = {}
+        self.totp_inode = None
+        if self.sec is None and self._secrets_expected():
+            self._establish_secrets(force=True)
+        self._event("self_totp_abandoned", account=by, lost=lost, why=why)
+
     def _load_held(self) -> None:
         """Ya con acceso: lo del fichero, por encima de lo de secrets.json (como al arrancar con `prefer_held`)."""
         if not self.totp_wait:
             return
         try:
             held = load_totp(strict=True, key=getattr(self, "_totp_key", None))
-        except TotpUnreadable:
+        except TotpUnreadable as e:
+            self.totp_wait_why = "sealed" if isinstance(e, TotpSealed) else "kernel"
             return
         except Exception:  # noqa: BLE001
             held = {}
@@ -1490,6 +1519,7 @@ class Keeper:
         self.totp_saved = dict(held)
         self.totp_inode = _totp_ident()
         self.totp_wait = False
+        self.totp_wait_why = None
 
     def _totp_handed_back(self) -> bool:
         p = self.permits.get("downgrade")
@@ -1585,6 +1615,8 @@ class Keeper:
         """Verificación S-N3 y final N3: mata lo que no es de Arx en sus cgroups (ver arriba). Solo con la
         autoprotección puesta, y nunca con la identidad de la unidad en disputa (verificación final N1)."""
         if not settings(self.cfg)["enabled"]:
+            return
+        if unit_cache_stale():       # verificación de c0dbcc0 (baja): sin noticias de systemd, no se barre nada
             return
         for unit in ("arx.service", "arx-gate.service"):
             main = _main_pid(unit)
@@ -2245,7 +2277,8 @@ class Keeper:
         elif op == "trust" and has_accounts:
             reply = self._trust(req, pid)
         elif op == "secrets_state":
-            return {"totp_wait": self.totp_wait, "started": self.started}
+            return {"totp_wait": self.totp_wait, "why": self.totp_wait_why, "started": self.started,
+                    "accounts": _accounts_print(self.accts)}
         elif op == "secrets_handover" and is_service(pid):
             # verificación de 0c8abc4, punto 2: el guardián registró a este gate en el conjunto fijado de antes
             with self.state_lock:
@@ -2303,7 +2336,7 @@ class Keeper:
                      "totp_held": {} if self._totp_handed_back() else totp_prints(self.totp_saved),
                      "totp_kernel": bool(self.sec is not None and self.totp_inode is not None
                                          and self.totp_inode in self.sec.files),
-                     "totp_wait": self.totp_wait, "secrets": self.sec_state,
+                     "totp_wait": self.totp_wait, "totp_wait_why": self.totp_wait_why, "secrets": self.sec_state,
                      "secrets_pinned": bool(self.sec is not None and self.sec.pinned),
                      "secrets_set": self.sec.path if self.sec is not None else None,
                      "totp_sealed": getattr(self, "_totp_key", None) is not None, "memory_locked": _memory["locked"],
@@ -2494,9 +2527,13 @@ class Keeper:
                 with self.state_lock:
                     (self.auth.get("counters") or {}).pop(n, None)
                     (self.auth.get("fails") or {}).pop(n, None)
+            renewed = [n for n in new.get("secrets") or {} if (self.accts.get("secrets") or {}).get(n) !=
+                       (new.get("secrets") or {}).get(n)]
             self.accts = new
             self._persist_auth()
             w.update(sig=_watch_sig(key), since=0.0)
+            if self.totp_wait and g and g.get("factor") == "seed" and g["account"] in renewed:
+                self._abandon_locked(g["account"])   # rehizo su código con sus 12 palabras: salida sin reiniciar
             if refused:
                 self._event("self_state_tampered", file="accounts", what=refused[:12], by=g["account"] if g else None)
             if changed:
@@ -3395,6 +3432,15 @@ def findings(events: list[dict]) -> list[dict]:
                                   "Find that process and stop it; look at:  systemctl cat {unit}", unit=e.get("unit") or "?"),
                         "target": {"pids": e.get("pids")},
                         "fp_key": f"self_tamper|early|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
+        elif a == "self_totp_abandoned":   # verificación de c0dbcc0: la salida sin reiniciar
+            lost = ", ".join(e.get("lost") or []) or "—"
+            out.append({"sev": "high", "kind": "self_accounts",
+                        "detail": tr("the account {a} made its code again with its 12 words; Arx's gate left behind the "
+                                     "code secrets it could not open and starts a new file. Accounts that must make "
+                                     "theirs again: {lost}", a=e.get("account") or "?", lost=lost),
+                        "why": tr("each of them:  sudo arx account recover <name>  (with its 12 words). If it was not "
+                                  "{a}, someone has their words", a=e.get("account") or "?"),
+                        "fp_key": f"self_accounts|totp_abandoned|{int(float(e.get('at') or 0))}"})
         elif a == "self_totp_handed_back":   # verificación de 0c8abc4: bajar a un Arx que no los guarda en el gate
             out.append({"sev": "high", "kind": "self_permit",
                         "detail": tr("Arx's gate handed the secrets of the accounts' codes ({n}) back to /etc/arx/"
@@ -3708,6 +3754,9 @@ def run(args) -> int:
             # verificación de 0c8abc4, puntos 2 y 4: lo que es verdad, también con la autoprotección apagada
             if not st["enabled"]:
                 print(tr("  code secrets   in the gate's file; self-protection is off: root can read them"))
+            elif gst.get("totp_wait") and gst.get("totp_wait_why") == "sealed":
+                print(tr("  code secrets   the TPM does not open their key: nothing is overwritten and no account code "
+                         "can be checked (restart the gate when the TPM is back, or  arx account recover <name>)"))
             elif gst.get("totp_wait"):
                 print(tr("  code secrets   guarded in the kernel for the previous gate; this one waits for the guardian "
                          "to hand them over (meanwhile no account code can be checked)"))
@@ -4056,15 +4105,61 @@ def _secrets_down_finding() -> dict:
             "fp_key": f"self_tamper|secrets_down|{int(time.time()) // 3600}"}
 
 
+# Verificación de c0dbcc0 (media): el relevo autenticaba al gate solo por su identidad; un LD_PRELOAD o un PYTHONPATH
+# metidos con `systemctl set-environment` (o /etc/ld.so.preload) ponen código ajeno DENTRO del gate de verdad. Las dos
+# unidades corren con python3 -I y quitan esas variables (UnsetEnvironment), y antes de pasarle los secretos el guardián
+# mira el entorno del gate, lo que tiene cargado y /etc/ld.so.preload. Cambiar el código de Arx o el intérprete en el
+# disco lo esquiva: eso lo ve la integridad, no esto.
+INJECT_ENV = re.compile(r"^(?:LD_[A-Z_]+|PYTHON[A-Z_]+|GLIBC_TUNABLES)$")
+CODE_PREFIXES = ("/usr/", "/lib/", "/lib64/", "/lib32/")
+
+
+def _gate_tampered(pid: int, proc: str = "/proc", preload: str = "/etc/ld.so.preload") -> str | None:
+    """Por qué el gate puede llevar código ajeno dentro (su entorno, lo que tiene cargado, ld.so.preload); None si no."""
+    try:
+        with open(f"{proc}/{int(pid)}/environ", "rb") as f:
+            names = [e.split(b"=", 1)[0].decode("ascii", "replace") for e in f.read().split(b"\0") if e]
+    except OSError:
+        return "environ"
+    bad = [n for n in names if INJECT_ENV.match(n)]
+    if bad:
+        return "environment: " + ",".join(sorted(bad)[:4])
+    try:
+        with open(preload, "rb") as f:
+            if f.read().strip():
+                return "ld.so.preload"
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return "ld.so.preload"
+    try:
+        with open(f"{proc}/{int(pid)}/maps") as f:
+            for line in f:
+                parts = line.split(None, 5)
+                if len(parts) < 6 or "x" not in parts[1]:
+                    continue
+                path = parts[5].strip()
+                if path.startswith("/") and not path.startswith(CODE_PREFIXES):
+                    return "maps: " + path[:120]
+    except OSError:
+        return "maps"
+    return None
+
+
 def _try_handover(st: dict) -> str | None:
     """El relevo, si se puede: None si el gate ya tiene los secretos; si no, por qué no."""
     from arx.modules import bpflsm
+    if st.get("why") == "sealed" or st.get("totp_wait_why") == "sealed":
+        return "sealed"                 # lo que falta es la llave del TPM: un relevo no lo arregla
     gate = _main_pid("arx-gate.service")
     if gate is None or "arx-gate.service" in _ambiguous or _forged.get("arx-gate.service"):
         return "unverified"
     dropins, execs = unit_foreign("arx-gate.service")
     if dropins or execs:
         return "foreign"
+    tampered = _gate_tampered(gate)
+    if tampered:
+        return tampered
     st_g = _stat(gate)
     for path in bpflsm.secret_sets():
         try:
@@ -4105,12 +4200,23 @@ def secrets_handover(st: dict) -> list[dict]:
     if now - first < HANDOVER_GRACE_S or _gate_seen.get("wait_told") == st.get("started"):
         return []
     _gate_seen["wait_told"] = st.get("started")
+    if why == "sealed":
+        return [{"sev": "crit", "kind": "self_tamper",
+                 "detail": tr("Arx's gate cannot open the secrets of the accounts' codes: the TPM does not open the key "
+                              "they are encrypted with (no TPM support, the TPM not ready yet, or another machine); "
+                              "nothing is overwritten"),
+                 "why": tr("while this lasts nobody can use an Arx account's code. If the TPM is back, restart the "
+                           "gate:  sudo systemctl restart arx-gate. If it is not coming back, each account makes its "
+                           "code again with its 12 words:  sudo arx account recover <name>"),
+                 "fp_key": f"self_tamper|secrets_sealed|{st.get('started')}"}]
     return [{"sev": "crit", "kind": "self_tamper",
              "detail": tr("Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate "
-                          "that was running, and the guardian could not hand them over ({why})", why=why),
-             "why": tr("while this lasts nobody can use an Arx account's code. It happens when the gate and the "
-                       "guardian were both killed (not stopped): restarting the server frees them. If you did not "
-                       "kill them, someone did"),
+                          "that was running before, and the guardian could not hand them over ({why})", why=why),
+             "why": tr("while this lasts nobody can use an Arx account's code. It happens when the gate came back while "
+                       "the guardian was not there to vouch for it (stopped, failed or killed), or when the gate may "
+                       "carry foreign code. Way out: restart the server (keeps every code), or each account makes its "
+                       "code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are "
+                       "then left behind)"),
              "fp_key": f"self_tamper|secrets_wait|{st.get('started')}"}]
 
 
@@ -4133,11 +4239,24 @@ def start_secrets_relay() -> None:
                 st = ask_gate({"op": "secrets_state"}, timeout=2.0) or {}
                 if st.get("totp_wait") and st.get("started"):
                     _try_handover(st)          # los avisos, del barrido (secrets_handover)
+                _refresh_seen(st)
             except Exception:  # noqa: BLE001 - nunca tumba al guardián
                 pass
     t = threading.Thread(target=loop, name="arx-secrets-relay", daemon=True)
     _relay["thread"] = t
     t.start()
+
+
+def _refresh_seen(st: dict) -> None:
+    """Verificación de c0dbcc0 (baja): el mismo gate (mismo arranque) cambió su huella de cuentas (una cuenta pasó de
+    pendiente a activa, un alta adoptada): se apunta ya, no en el barrido siguiente. Si no, una actualización justo
+    después comparaba la huella vieja con el gate nuevo y daba «volvió con otras cuentas» (crítico falso)."""
+    started, accts = st.get("started"), st.get("accounts")
+    if not started or not accts or st.get("totp_wait") or _gate_seen.get("tainted"):
+        return
+    if _gate_seen.get("started") == started and _gate_seen.get("accounts") != accts:
+        _gate_seen["accounts"] = accts
+        _save_seen()
 
 
 def guardian_leave_secrets() -> None:

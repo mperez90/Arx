@@ -8842,10 +8842,14 @@ ES = {
         "NADA los guarda ahora: root puede leerlos",
     "stopping the gate is the first step to take those secrets (with them, valid codes for an Arx account). If nobody stopped it on purpose, start it and look at:  journalctl -u arx-gate":
         "parar el gate es el primer paso para llevarse esos secretos (con ellos, códigos válidos de una cuenta de Arx). Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
-    "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate that was running, and the guardian could not hand them over ({why})":
-        "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda para el gate que corría, y el guardián no pudo pasárselos ({why})",
-    "while this lasts nobody can use an Arx account's code. It happens when the gate and the guardian were both killed (not stopped): restarting the server frees them. If you did not kill them, someone did":
-        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando al gate y al guardián los mataron a los dos (no los pararon): reiniciar el servidor los libera. Si no los mataste tú, lo hizo alguien",
+    "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate that was running before, and the guardian could not hand them over ({why})":
+        "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda para el gate que corría antes, y el guardián no pudo pasárselos ({why})",
+    "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), or when the gate may carry foreign code. Way out: restart the server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are then left behind)":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando el gate volvió sin el guardián allí para responder por él (parado, caído o muerto), o cuando el gate puede llevar código ajeno. Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras:  sudo arx account recover <nombre>  (los códigos de las demás se quedan atrás)",
+    "Arx's gate cannot open the secrets of the accounts' codes: the TPM does not open the key they are encrypted with (no TPM support, the TPM not ready yet, or another machine); nothing is overwritten":
+        "el gate de Arx no puede abrir los secretos de los códigos de las cuentas: el TPM no abre la llave con que van cifrados (sin soporte de TPM, el TPM aún no listo, u otra máquina); no se sobrescribe nada",
+    "while this lasts nobody can use an Arx account's code. If the TPM is back, restart the gate:  sudo systemctl restart arx-gate. If it is not coming back, each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Si el TPM vuelve, reinicia el gate:  sudo systemctl restart arx-gate. Si no va a volver, cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover <nombre>",
     "remove or unmount what keeps those secrets guarded in the kernel":
         "quitar o desmontar lo que guarda esos secretos en el núcleo",
     "write into the kernel maps that guard those secrets":
@@ -9042,4 +9046,11 @@ ES = {
         "ya no es el mismo fichero",
     "the mount failed":
         "el montaje falló",
+    # verificación de c0dbcc0
+    "the account {a} made its code again with its 12 words; Arx's gate left behind the code secrets it could not open and starts a new file. Accounts that must make theirs again: {lost}":
+        "la cuenta {a} rehízo su código con sus 12 palabras; el gate de Arx dejó atrás los secretos de los códigos que no podía abrir y empieza un fichero nuevo. Cuentas que deben rehacer el suyo: {lost}",
+    "each of them:  sudo arx account recover <name>  (with its 12 words). If it was not {a}, someone has their words":
+        "cada una:  sudo arx account recover <nombre>  (con sus 12 palabras). Si no fue {a}, alguien tiene sus palabras",
+    "  code secrets   the TPM does not open their key: nothing is overwritten and no account code can be checked (restart the gate when the TPM is back, or  arx account recover <name>)":
+        "  secretos TOTP   el TPM no abre su llave: no se sobrescribe nada y no se puede comprobar ningún código de cuenta (reinicia el gate cuando vuelva el TPM, o  arx account recover <nombre>)",
 }

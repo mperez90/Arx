@@ -6315,7 +6315,9 @@ class SelfProtectionTests(unittest.TestCase):
             self.assertEqual(self.s.refresh_maintenance(), 0)
         now = open(self.unit).read()
         self.assertIn("OOMScoreAdjust=-900", now)
-        self.assertIn(f"ExecStart={exe} guard --enforce", now)
+        # verificación de c0dbcc0: y el intérprete, en modo aislado (-I)
+        self.assertIn("ExecStart=/usr/bin/env python3 -I /usr/lib/arx/arx.pyz guard --enforce", now)
+        self.assertIn("UnsetEnvironment=LD_PRELOAD", now)
 
     def test_an_upgrade_never_rewrites_a_unit_someone_changed(self):
         text = open(self.unit).read() + "# local change\n"
