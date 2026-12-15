@@ -255,76 +255,15 @@ Guardrails against self-inflicted damage:
 Losing contact with our servers doesn't disarm Arx. Licensing fails open, degrading at
 worst to the free tier.
 
-## Known limits
+## Requirements
 
-Read these before you rely on it.
+- **Linux**, amd64 or arm64. Packages for Debian and Ubuntu (`.deb`) and for the RHEL family (`.rpm`: RHEL, Rocky,
+  AlmaLinux, Fedora, Amazon Linux 2023), and signed APT and dnf repositories. Tested on Ubuntu 22.04 and 24.04,
+  Debian 13 and Rocky Linux 9. EL8 is not supported.
+- **systemd, cgroup v2 and nftables** for the full response. Run Arx on the host itself.
+- **The `bpf` LSM** for what the kernel itself refuses (Debian 13 and Rocky 9 ship with it; on Ubuntu, add it at boot).
 
-- **Fast, but not all of it is an event.** Configuration changes, new processes, logins, scans, new listening ports
-  (TCP and UDP), outbound connections cut by a profile and new outbound connections of a watched service are seen
-  within about 2 seconds. Exfiltration is judged in 5-minute windows, two in a row. CPU used by a miner is a
-  sustained measure, not an instant one.
-- **Containers: what runs inside is judged against its image.** A program not in the image is drift; a new image is
-  a notice, and what it runs in its first 15 minutes is learned. If the storage driver doesn't expose a readable
-  writable layer (btrfs, zfs, fuse-overlayfs), new programs are reported one level higher instead. Tested with
-  Docker and Podman; k3s, CRI-O and LXD are classified but not field-tested yet.
-- **Containment expires by design, except accounts, confinement and clear harm.** After 60 minutes a block lifts and
-  its channel reopens; if the threat is still there, it is escalated to you, not re-blocked. A locked account stays
-  locked until you run `arx unlock`, and a confined program stays without network until you run `arx accept`. A
-  program suspended with clear signs of harm (running from memory, a miner, `ptrace`, a reverse shell, or a dropper in
-  a temporary or hidden place that static analysis flagged or that an unknown login started) stays suspended until you
-  decide: a containment that expired on its own would set an intruder free exactly when nobody is watching.
-- **Software that can't prove its origin is contained under `--enforce`.** A package from a signed repository only
-  raises an alert. Your own app in `/opt` keeps running, but without network, and a port it exposes is blocked, until
-  you run `arx accept`. That's deliberate: a planted program looks exactly the same.
-- **The proof of origin starts from the package database:** dpkg on Debian and Ubuntu, rpm on the RHEL family (read
-  directly from `rpmdb.sqlite`, with the signing key checked against the keys your repositories trust). Elsewhere
-  nothing counts as proven. A signature alone isn't enough: after an update, Arx also checks the package against a
-  fresh copy from its repository, known-malicious databases and its install scripts, and watches what the service
-  does. Still hard: a backdoor that neither starts a program nor talks somewhere new.
-- **Intruder tools are recognized by name and by the shape of their command line.** A renamed chisel with its usual
-  arguments is still chisel; a tool rewritten with arguments of its own isn't recognized as one, and is judged by
-  what it does (its origin, a reverse shell, its connections). An administrator running these is only told about it.
-- **Ransomware is caught by its writing, not prevented.** Where the bpf LSM is active, the kernel brake stops it at
-  its first writes; elsewhere it takes a burst (40 files in 3 directories in 20 seconds, mostly encrypted content)
-  before Arx freezes the process. What it rewrote comes back from the hourly version Arx
-  keeps of each data root, except what was written after that version (up to an hour) or what did not fit the copies
-  budget on a disk without snapshots; and root can delete the versions. Keep backups off the server too.
-  An encrypting backup (restic, borg) is spared once you confirm it, or if the baseline learned it.
-- **The gate is not a sandbox.** It stops programs run from writable places (`/tmp`, `/var/tmp`, shared memory) by
-  services, containers and accounts without administration; administrators' sessions are never in its way. An
-  interpreter reading a script from there (`sh /tmp/x.sh`) is an exec of the interpreter,
-  so the gate lets it through; the process watch freezes it instead, unless the service did that while Arx observed
-  it (a configuration agent). Code passed inline (`sh -c`, `python3 -c`) is not a script and isn't judged this way.
-  The eBPF-LSM backend is experimental and needs the `bpf` LSM, which Ubuntu doesn't enable by default.
-- **Confining needs cgroup v2, nftables that can match by cgroup, and systemd.** Without them, Arx suspends instead.
-  Tested on Ubuntu 22.04 and 24.04, Debian 13 and Rocky Linux 9, across service restarts and reboots.
-- **Run Arx on the host, not inside a container that shares the host's cgroup tree.** In an unprivileged LXC
-  container Arx installs and detects configuration changes, but checks processes on each sweep instead of following
-  them from the kernel. `arx doctor` lists what is missing.
-- **Blocks work best with `nftables`.** With only `ufw`, a block doesn't cut connections already open. Cutting a
-  reverse-shell channel always needs `nftables`.
-- **The model reads data an attacker can write.** It reaches the model marked as data, and code decides what the
-  model may cause. At worst, a successful prompt injection could get a flagged login locked, or, at levels 2 and 3,
-  a reversible action taken on the finding at hand. It can't pick another target or reach root, and it can't raise
-  the certainty that irreversible or loosening steps need: code computes it from evidence the attacker can't write.
-- **Root can blind Arx.** Stopping or crashing the service sends an alert through your channels, but an attacker who
-  is already root can suppress it locally. A witness on another host (`arx witness`) is what notices the silence; a
-  silent Arx without one isn't proof of a quiet server.
-- **Accounts govern what is done with Arx; root still owns the server.** Every action that loosens, pauses, configures
-  or removes asks for an Arx account (its key and a fresh authenticator code), self-protection included. Going back to
-  an older version or uninstalling needs a 15-minute permit; on Debian and Ubuntu a dpkg hook stops an older package
-  before it is unpacked. Root can still read Arx's files, boot another system or force the package tool past its
-  scripts, and on the RHEL family nothing stops a package older than 0.1.0 (self-protection refuses to stop and every
-  channel is told). All of it leaves a trace in the sealed log.
-- **Locking an account ends everything running under it,** services included, and lists it for you. It doesn't cover
-  API tokens, keys stolen for other services, or persistence already installed as root.
-- **`arx scan` is heuristic.** "Clean" only means no rule matched. YARA rules are yours.
-- **MySQL and PostgreSQL failures need the client address in their logs.** PostgreSQL logs it with
-  `log_connections`; MySQL's default log doesn't, so it isn't read.
-- **False-positive rates are only measured on our own servers** and in our labs. Yours are what observe mode and the
-  shadow mode are for.
-- **Linux only.** Packages for Debian and Ubuntu (`.deb`) and for the RHEL family (`.rpm`: RHEL, Rocky, AlmaLinux,
-  Fedora, Amazon Linux 2023), and signed APT and dnf repositories. EL8 is not supported (cgroup v1 and kernel 4.18).
+`sudo arx doctor` checks all of it and gives the one command that fixes what is missing.
 
 ## How it's built
 

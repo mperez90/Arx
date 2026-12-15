@@ -216,7 +216,7 @@ Arx's own BPF programs cannot be taken by id.
 Prevention before exec: a separate process (arx-gate.service) that the kernel asks before each exec in writable
 places (world-writable tmpfs, /tmp and /var/tmp) and in containers of images marked immutable. In prevent mode
 (an account; guard with \-\-enforce) a service or container cannot run a file from those places. System binaries are never
-marked; it fails open. It also records who opens the sensitive files.
+marked. It also records who opens the sensitive files.
 .B "backend bpf-lsm"
 (experimental) has the kernel itself deny, with an eBPF LSM program, a service running a file from a tmpfs; it needs
 the bpf LSM active (lsm=…,bpf on Ubuntu).

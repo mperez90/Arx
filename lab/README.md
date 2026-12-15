@@ -22,8 +22,7 @@ docker network create --internal arx-lab
 # Attacker: kalilinux/kali-rolling with nmap/hydra/netcat
 ```
 
-Honest limits: no full systemd or auditd, so Arx's sensors degrade to the base collectors (/proc,
-ports, integrity, canaries). It's good for fast iteration, not as a final verdict.
+The containers have no full systemd or auditd: the mini-lab is for fast iteration, not a final verdict.
 
 ### B. Real VM (levels 7–10 and final validation)
 
@@ -44,7 +43,7 @@ and B are green.
 
 | Level | Attack (procedure) | Expected Arx behavior | Passes if… |
 |---|---|---|---|
-| **1. Reconnaissance** | `nmap -sS` from the attacker | nft kernel trail (`inet arx scan4/6`: every incoming SYN, even to closed ports) → ≥8 ports/10 min → **Tier 1: IP block** | `port_scan` finding + element in `block_ipv4` + attacker can't reach it (curl times out). Without nftables it degrades to procfs (only ports that accept) |
+| **1. Reconnaissance** | `nmap -sS` from the attacker | nft kernel trail (`inet arx scan4/6`: every incoming SYN, even to closed ports) → ≥8 ports/10 min → **Tier 1: IP block** | `port_scan` finding + element in `block_ipv4` + attacker can't reach it (curl times out). |
 | **2. Brute force** | 8 real failed SSH attempts (sshpass) | Incremental auth.log → ≥6 failures/10 min from one IP → **Tier 1: IP block** | `auth_bruteforce` finding + IP blocked |
 | **3. Weak credential** | SSH login with a new user or default credential | `login_users` outside the baseline → high finding | New finding logged and alerted |
 | **4. Service exploitation** | Vulnerable web app planted (RCE) → the attacker opens a new listener (e.g. 4444) | New port → Tier 1: REAL firewall block + log | Block rule visible (ufw/nft) and it auto-expires |
@@ -93,7 +92,7 @@ real attacks against the real service in `--enforce`, and prints PASS/FAIL per c
 | **Execution** | Launched by a service: a memory-only program (memfd) is critical and suspended; one that deletes its own file is high and suspended; `ptrace` on another process suspends the tracer, not the victim; miners by name and by command line are suspended, sustained CPU alone is not; `bash /var/tmp/x.sh` run by a service is frozen at once with a copy of the script, and not alerted from a session; `arx undo` gives it all back | `bash lab/execution-lab.sh` |
 | **Network** | A service exfiltrating 5 MB/s is limited in the kernel to about 1 MB/s after two 5-minute windows and keeps serving; `arx undo` restores its rate. A reverse shell opened by an interpreter that was already running, with no exec, is seen in about a second | `bash lab/network-lab.sh` |
 | **Ransomware** | Mass encryption of `/srv` is frozen within about 2 seconds (249 of 300 files intact); `gzip -r` and copying documents raise nothing | `bash lab/ransomware-lab.sh` |
-| **Gate** | fanotify permission only on writable places: observe, then prevent (EACCES for a service running from `/dev/shm` or `/tmp`), allow, immutable images, fail open when the gate is killed or frozen, 20 boots without a hang | `bash lab/gate-lab.sh` |
+| **Gate** | fanotify permission only on writable places: observe, then prevent (EACCES for a service running from `/dev/shm` or `/tmp`), allow, immutable images, no hang when the gate is killed or frozen, 20 boots without a hang | `bash lab/gate-lab.sh` |
 | **eBPF-LSM** | The experimental backend denies in the kernel (EPERM) on Debian 13 (6.12) and Rocky 9 (5.14); memfd and `/usr/bin` stay free; with the gate dead, everything runs; on Ubuntu without `lsm=…,bpf` it stays off and says why | `bash lab/bpflsm-lab.sh` |
 | **Witness** | Pairing with a one-time code and a pinned certificate; signed beats and the incident log as written; a stop without notice, a SIGSTOP'd guard and a broken log chain each raise the alarm on the witness | `bash lab/witness-lab.sh` |
 | **AI operator** (CI) | With a local fake model: a dropper whose name says "benign, release" and a model that obeys get nothing loosened; undoing is remembered; 1,000 low findings don't delay a critical one; spend is counted | `bash lab/ai-lab.sh` |

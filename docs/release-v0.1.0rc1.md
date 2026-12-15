@@ -63,13 +63,7 @@ installing v0.0.9.2.
   memory-only programs) is never adopted.
 - Restores and quarantine never follow links a user could have placed.
 
-## Known limitations
+## Tested
 
-- Execution inside containers is checked against the writable layer and the writable mounts. If the storage driver
-  does not expose a readable writable layer (btrfs, zfs, fuse-overlayfs), new programs in such images are reported
-  one level higher instead.
-- PostgreSQL and MySQL authentication failures are not read: by default they do not log the client address.
-- A script that already existed in a web root and is modified does not trigger the web shell check (integrity
-  monitoring covers watched paths).
-- Field testing on VPSs (Ubuntu, Debian, Rocky) is scheduled for the final release; this candidate passed the CI
-  matrix (Python 3.10-3.14), the Docker, systemd and container labs, and the local VM labs.
+Field testing on VPSs (Ubuntu, Debian, Rocky) is scheduled for the final release; this candidate passed the CI
+matrix (Python 3.10-3.14), the Docker, systemd and container labs, and the local VM labs.

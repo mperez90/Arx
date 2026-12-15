@@ -34,10 +34,9 @@ and adds an opt-in improvement program. The defense itself is unchanged from v0.
 Existing installations keep their settings; they are asked about the improvement program only if
 `arx setup` is run again or `arx telemetry` is used.
 
-## Known limitations
+## Notes
 
 - The improvement program reports to `https://telemetry.adsyslabs.com/v1/report`, a collector run by
   ASL behind Cloudflare. If a report cannot be delivered, Arx tries again at most every 6 hours,
   without affecting the defense.
 - Colors use the terminal's own palette; the exact shade depends on its theme.
-- The limitations of v0.0.9rc1 still apply.

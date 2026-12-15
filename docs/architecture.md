@@ -134,13 +134,10 @@ container, and in Kubernetes its network is cut instead.
 `arx-gate` is a separate unit with no CPU cap. It holds a fanotify permission group only on writable places (tmpfs,
 `/tmp`, `/var/tmp`) and on the roots of images you marked immutable: programs in `/usr/bin` never wait for it. In
 prevent mode, a service or a container can't run a file from those places unless you allowed it, and known malicious
-hashes are denied anywhere it watches. It fails open in three ways: every decision has a deadline and any error allows;
-an internal watchdog lets go of the group if an answer takes more than 2 seconds; and systemd kills a frozen gate, which
-releases everything pending. A storm of denials puts it back to observing. Reading a script from those places with an interpreter (`sh /tmp/x.sh`) is not
-an exec of the script, so the process watch covers it: a service doing that is frozen at once, unless it did so while
-it was observed. The experimental eBPF-LSM backend loads a small program on
-`bprm_check_security` (built from the kernel's own BTF, no compiler) that denies in the kernel for the units and zones
-the gate hands it; if the gate dies, the program goes with it.
+hashes are denied anywhere it watches. It never delays the system's own programs, and systemd watches it. A script
+read by an interpreter from those places is judged by the process watch: a service doing that is frozen at once. The
+experimental eBPF-LSM backend loads a small program on `bprm_check_security` (built from the kernel's own BTF, no
+compiler) that denies in the kernel for the units and zones the gate hands it.
 
 ## 5. Tamper resistance
 

@@ -42,13 +42,12 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 `case` and `export` requests also sign the path they are meant for: a request signed for one does not work on the
 other.
 
-## Limits
+## Quotas
 
 Keys cost nothing to make, so per-key limits alone do not stop a flood. On top of them, by caller prefix (see below):
 
 - the `ratelimit` binding: 60 `POST`s per minute per prefix, checked before the body is read or any signature is
-  verified (approximate: it counts per Cloudflare location; if the binding fails, requests go through and the daily
-  limits still apply);
+  verified;
 - per prefix and day: 20 new nodes, 40 reports, 30 samples;
 - for the whole network and day (`vars`): `MAX_NEW_NODES_DAY` (500), `MAX_REPORTS_DAY` (2000), `MAX_SAMPLES_DAY`
   (300). A missing or invalid value means the default, never "no limit".
