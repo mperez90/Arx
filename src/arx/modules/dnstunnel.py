@@ -800,9 +800,8 @@ def domain_of(ip: str, now: float | None = None) -> str | None:
 
 
 # Lo que se vio del DNS sobrevive a un reinicio de Arx (revisión de flakes5, punto 1): las respuestas de las últimas 24 h
-# y los tramos en que se miraba, en el estado (0600, de root). Así, tras una actualización o un reinicio del servicio,
-# una conexión abierta mientras el Arx de antes miraba se sigue juzgando con lo que él vio; solo queda sin juicio lo que
-# se abrió en el hueco de verdad (Arx parado, o el arranque del host antes de que Arx mire).
+# y los tramos en que se miraba, en el estado (0600, de root), y se cargan al arrancar. Tras una actualización o un
+# reinicio del servicio, una conexión abierta mientras el Arx de antes miraba se juzga con lo que él vio.
 COVERAGE_KEEP_S = RESOLVED_TTL_S + 3600
 PERSIST_EVERY_S = 10.0
 _coverage: list[list[float]] = []   # [[desde, hasta], …] en que se miraban las respuestas (el último, el de ahora)
@@ -853,7 +852,7 @@ def persist(now: float | None = None, force: bool = False) -> None:
         cov = [[round(a, 3), round(b, 3)] for a, b in _coverage if now - b <= COVERAGE_KEEP_S]
     try:
         config.write_json(_store_path(), {"resolved": res, "coverage": cov}, soft=True)
-    except Exception:  # noqa: BLE001 - perder esto solo deja sin juicio lo de antes del próximo reinicio
+    except Exception:  # noqa: BLE001 - sin disco, sigue lo de memoria
         pass
 
 

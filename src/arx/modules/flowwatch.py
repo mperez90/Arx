@@ -390,16 +390,14 @@ def _persist_openings(now: float) -> None:
                    for c, v in (f.get("c") or {}).items() if isinstance(c, int)}
     try:
         config.write_json(_open_path(), {"boot": boot, "last_round": now, "cookies": cookies}, soft=True)
-    except Exception:  # noqa: BLE001 - sin esto, tras reiniciar Arx lo de antes queda sin juicio
+    except Exception:  # noqa: BLE001 - sin disco, sigue lo de memoria
         pass
 
 
 def _dns_saw_opening(cookies, now: float | None = None) -> bool:
-    """¿Miraba Arx las respuestas DNS durante toda la ventana en que se abrió ALGUNA de estas conexiones? Solo así
-    «nadie resolvió esa dirección» es un hecho: una conexión abierta en un hueco (Arx parado, o el host arrancando antes de
-    que Arx mire) se resolvió cuando nadie miraba, y su falta de DNS no prueba nada. Basta una: una conexión de antes no
-    tapa las que se abrieron después con el DNS a la vista. Una conexión que el muestreo anterior no traía se abrió
-    después de él."""
+    """¿Miraba Arx las respuestas DNS durante toda la ventana en que se abrió ALGUNA de estas conexiones? «Nadie resolvió
+    esa dirección» se afirma con lo que Arx vio mientras la conexión se abría (basta una de ellas). Una conexión que el
+    muestreo anterior no traía se abrió después de él."""
     from arx.modules import dnstunnel
     now = time.time() if now is None else now
     cookies = [c for c in cookies or () if c is not None]

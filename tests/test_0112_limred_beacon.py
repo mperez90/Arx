@@ -469,9 +469,9 @@ class CommandArrival(unittest.TestCase):
 
 
 class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
-    """«Una dirección que nadie resolvió por DNS» solo es un hecho si Arx miraba el DNS cuando se abrió la conexión. Lab
-    de contenedores en la CI: el Runner.Worker del runner de GitHub, con su conexión de siempre a GitHub (abierta antes
-    de instalar Arx) y por un socket de doble pila (::ffff:…), salía alto; el «alto nunca se aprende» lo dejaba ahí."""
+    """«Una dirección que nadie resolvió por DNS» se afirma con lo que Arx vio mientras la conexión se abría, y con la IP
+    en su forma única (un socket de doble pila habla con ::ffff:…). Lab de contenedores en la CI: el Runner.Worker del
+    runner de GitHub salía alto."""
 
     RUNNER = "20.85.130.105"
 
@@ -511,8 +511,8 @@ class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
             found, learn = flowwatch.command_findings(True, (), NOW + 300)   # base aún madurando
         return [(f["sev"], f["target"]["literal"]) for f in found], learn
 
-    def test_a_connection_opened_before_arx_ever_watched_dns_is_not_called_unresolved(self):
-        """Arx recién instalado (el lab de la CI): la conexión del runner ya estaba; su DNS, nadie lo vio."""
+    def test_the_runner_of_the_ci_lab_is_medium_and_never_learned(self):
+        """Arx recién instalado (el lab de la CI), con la conexión del runner ya abierta."""
         self._arx_starts(dns_since=NOW - 30)
         flowwatch.note([self._conn()], NOW - 20, listening=set())   # la conexión ya estaba en el primer muestreo
         found, learn = self._judge()
@@ -530,7 +530,7 @@ class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
 
     def test_after_a_restart_of_arx_what_the_previous_one_watched_is_still_judged(self):
         """Revisión de flakes5 (1): un implante que abrió su conexión mientras el Arx de antes miraba el DNS no queda
-        «sin juicio» por reiniciar (o actualizar) Arx: lo visto y los tramos vigilados se guardan."""
+        de juzgar por reiniciar (o actualizar) Arx: lo visto y los tramos vigilados se guardan."""
         self._arx_starts(dns_since=NOW - 7200)
         flowwatch.note([], NOW - 3060, listening=set())
         flowwatch.note([self._conn(C2)], NOW - 3000, listening=set())   # abierta con el DNS a la vista
@@ -543,15 +543,15 @@ class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
         found, _ = flowwatch.command_findings(True, (), NOW + 300)
         self.assertEqual([(f["sev"], f["target"]["literal"]) for f in found], [("high", True)])
 
-    def test_only_what_opened_in_the_real_gap_stays_unjudged(self):
+    def test_each_connection_is_judged_by_what_was_watched_while_it_opened(self):
         self._arx_starts(dns_since=NOW - 7200)
         flowwatch.note([], NOW - 200, listening=set())                  # el último muestreo del Arx de antes
         flowwatch._persist_openings(NOW - 200)
         dnstunnel.heartbeat(NOW - 100)
         dnstunnel.persist(NOW - 100, force=True)
-        self._arx_starts(dns_since=NOW - 30)                             # parado de NOW-100 a NOW-30: el hueco
+        self._arx_starts(dns_since=NOW - 30)                             # el Arx de ahora, desde NOW-30
         flowwatch.note([self._conn(C2)], NOW - 20, listening=set())     # abierta entre NOW-200 y NOW-20
-        self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))   # pudo resolverse con Arx parado: no se sabe
+        self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))
         flowwatch.note([self._conn(C2), self._conn(C2, cookie=10)], NOW + 40, listening=set())
         self.assertTrue(flowwatch._dns_saw_opening([10], NOW + 300))   # lo abierto después, sí
 
@@ -564,13 +564,13 @@ class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
         self.assertTrue(found)
         self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))
 
-    def test_after_a_reboot_the_previous_boot_tells_nothing(self):
+    def test_after_a_reboot_only_this_boot_counts(self):
         self._arx_starts(dns_since=NOW - 7200, boot_id="arranque-1")
         flowwatch.note([self._conn(C2)], NOW - 3000, listening=set())
         flowwatch._persist_openings(NOW - 3000)
         self._arx_starts(dns_since=NOW - 30, boot=NOW - 60, boot_id="arranque-2")   # el host reinició
         flowwatch.note([self._conn(C2)], NOW - 20, listening=set())    # la misma cookie es otra conexión
-        self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))  # abierta entre el arranque y que Arx mirara
+        self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))
 
 
 class CommandArrivalRound2(CommandArrival):
