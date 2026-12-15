@@ -119,6 +119,28 @@ class LogicalDestinations(unittest.TestCase):
         self.assertEqual(found[0]["target"]["group"], "ports")
         self.assertTrue(found[0]["item"].endswith(f"|{C2}|*"))
 
+    def test_ftp_passive_and_a_monitor_get_no_rotation_bonus(self):
+        # revisión #13: tres horas (sin persistencia aún): solo el ritmo, y la rotación de puertos no suma
+        rng = random.Random(33)
+        minutes = jittered(10, 0.2, 3, rng)
+        feed(("out", 1001, None, C2, 21), minutes[:1], NOW - 3 * 3600)              # el control, una vez
+        for i, m in enumerate(minutes[1:]):                                          # un puerto de datos por vuelta
+            feed(("out", 1001, None, C2, 40000 + i), [m], NOW - 3 * 3600)
+        self.assertEqual(beacon.analyze(False, now=NOW, force=True)[0], [])
+        reset(self)
+        for p in (22, 80, 443):                                                      # un monitor: todos en cada vuelta
+            feed(("out", 1001, None, C2, p), minutes, NOW - 3 * 3600)
+        self.assertEqual([f for f in beacon.analyze(False, now=NOW, force=True)[0]
+                          if f["target"].get("group") == "ports"], [])
+
+    def test_rotating_one_port_at_a_time_keeps_the_bonus(self):
+        rng = random.Random(34)
+        minutes = jittered(10, 0.2, 3, rng)
+        for i, m in enumerate(minutes):
+            feed(("out", 1001, None, C2, 8443 + 1000 * (i % 4)), [m], NOW - 3 * 3600)
+        found = beacon.analyze(False, now=NOW, force=True)[0]
+        self.assertEqual([f["target"].get("group") for f in found], ["ports"])
+
     def test_rotating_addresses_of_one_domain_even_on_a_cdn(self):
         ips = ["13.32.1.10", "13.32.99.20", "54.230.7.30", "99.86.4.40"]   # CloudFront: la red no vale, el nombre sí
         for ip in ips:

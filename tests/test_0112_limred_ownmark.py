@@ -229,5 +229,37 @@ class Concurrency(unittest.TestCase):
         self.assertFalse(getattr(getattr(socket.socket.connect, "__wrapped__", None), "_arx_marked", False))
 
 
+
+class CrowdSecGoesBehindArx(unittest.TestCase):
+    """Revisión #13: CrowdSec insertaba sus drops en cabeza, delante de la exención de Arx."""
+
+    def _run(self, listing):
+        from arx.modules import crowdsec
+        sent = []
+
+        def fake_run(argv, **kw):
+            class R:
+                returncode, stderr, stdout = 0, "", listing
+            return R()
+        with mock.patch.object(crowdsec.subprocess, "run", fake_run), \
+                mock.patch.object(response, "_nft_setup", lambda: True), \
+                mock.patch.object(crowdsec, "_nft", lambda script: sent.append(script) or True):
+            self.assertTrue(crowdsec.ensure_sets())
+        return sent[0]
+
+    def test_its_drops_go_right_after_the_exemption(self):
+        listing = ('table inet arx { # handle 1\n\tchain input { # handle 2\n'
+                   '\t\tsocket cgroupv2 level 2 "system.slice/arx.service" socket mark 0x000030a5 accept # handle 7\n'
+                   '\t\tip saddr @block_ipv4 drop # handle 9\n\t}\n\tchain forward { # handle 3\n\t}\n}\n')
+        script = self._run(listing)
+        self.assertIn("add rule inet arx input position 7 ip saddr @cs_block4 drop", script)
+        self.assertIn("add rule inet arx input position 7 ip6 saddr @cs_block6 drop", script)
+        self.assertIn("insert rule inet arx forward ip saddr @cs_block4 drop", script)   # sin exención: en cabeza
+
+    def test_without_the_exemption_at_the_head(self):
+        script = self._run("table inet arx {\n\tchain input {\n\t}\n\tchain forward {\n\t}\n}\n")
+        self.assertIn("insert rule inet arx input ip saddr @cs_block4 drop", script)
+
+
 if __name__ == "__main__":
     unittest.main()

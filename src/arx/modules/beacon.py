@@ -38,6 +38,7 @@ cuando lo ven varios que no se conocen.
 """
 from __future__ import annotations
 
+import collections
 import ipaddress
 import math
 import os
@@ -546,7 +547,11 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         ports = sorted({k[-1] for k in gkeys})
         boxed = _boxed(key, who)
         if kind == "ports":    # rotar de puerto hacia la misma IP no lo hace un cliente legítimo: cuenta como prueba
-            dst, port, bonus = ips[0], "*", 1
+            # revisión #13: salvo FTP (el pasivo abre un puerto de datos nuevo en cada transferencia) y lo que habla
+            # con varios puertos A LA VEZ (un monitor que comprueba 22, 80 y 443 en cada vuelta): rotar es uno cada vez
+            per_minute = collections.Counter(m for k in gkeys for m in snapshot[k]["m"])
+            one_at_a_time = sum(1 for c in per_minute.values() if c == 1) >= ROTATE_SINGLE_SHARE * len(per_minute)
+            dst, port, bonus = ips[0], "*", int(one_at_a_time and not set(ports) & FTP_PORTS)
             literal = _resolved(ips[0]) is False and not boxed
         elif kind == "domain":
             dst, port, bonus, literal = _dest_name(ips[0]), (ports[0] if len(ports) == 1 else "*"), 0, False
@@ -596,6 +601,10 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
 def _prefix(ip: str) -> str:
     a = ipaddress.ip_address(ip)
     return str(ipaddress.ip_network(f"{ip}/{24 if a.version == 4 else 48}", strict=False))
+
+
+ROTATE_SINGLE_SHARE = 0.8
+FTP_PORTS = frozenset({20, 21, 989, 990})
 
 
 def _logical_groups(snapshot: dict, names: dict, own: set, by_dest: dict, cdn) -> list[tuple[str, list]]:
