@@ -35,7 +35,9 @@ def reset(test):
     for m in (flowwatch._per_uid, flowwatch._overflow, flowwatch._cg_of):
         m.clear()
     flowwatch._foreign_marks.clear()
-    flowwatch._state.update(analyzed=0.0, told={}, told_marks={}, told_over={})
+    # Arx ya muestreaba (un muestreo en t=0) y miraba el DNS desde entonces: lo que se abre en la prueba se abrió con el
+    # DNS a la vista (las que prueban una conexión de antes de mirarlo lo cambian)
+    flowwatch._state.update(analyzed=0.0, told={}, told_marks={}, told_over={}, last_round=0.0)
     d = tempfile.mkdtemp()
     test.addCleanup(shutil.rmtree, d, True)
     env = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
@@ -47,10 +49,11 @@ def reset(test):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        dnstunnel._state["listening"] = False
+        dnstunnel.set_listening(False)
         dnstunnel._resolved.clear()
+        flowwatch._state.pop("last_round", None)
     test.addCleanup(restore)
-    dnstunnel._state["listening"] = True   # se ve el DNS: lo no resuelto es una IP sin DNS
+    dnstunnel.set_listening(True, now=0.0)   # se ve el DNS (desde siempre): lo no resuelto es una IP sin DNS
 
 
 def jittered(period: float, jitter: float, hours: float, rng: random.Random) -> list[int]:
@@ -459,6 +462,48 @@ class CommandArrival(unittest.TestCase):
             self.assertEqual([f["sev"] for f in found], ["med"])
 
 
+class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
+    """«Una dirección que nadie resolvió por DNS» solo es un hecho si Arx miraba el DNS cuando se abrió la conexión. Lab
+    de contenedores en la CI: el Runner.Worker del runner de GitHub, con su conexión de siempre a GitHub (abierta antes
+    de instalar Arx) y por un socket de doble pila (::ffff:…), salía alto; el «alto nunca se aprende» lo dejaba ahí."""
+
+    RUNNER = "20.85.130.105"
+
+    def _commands_from(self, dst):
+        self._proc(2999, 1, "/home/runner/actions-runner/bin/Runner.Worker", sockets=(777,))
+        for i in range(2):
+            self._proc(3000 + i, 2999, "/usr/bin/python3.14")
+            flowwatch._cmd_budget.update(t=0.0, n=0, by={})
+            flowwatch.note_exec(3000 + i, proc=self.root, now=NOW + i * 60, socks=self._sock(300, dst))
+
+    def test_a_dual_stack_socket_is_compared_with_what_dns_answered(self):
+        dnstunnel._resolved[self.RUNNER] = ("broker.actions.githubusercontent.com", time.time())
+        self.assertIs(dnstunnel.resolved("::ffff:" + self.RUNNER), True)
+        self._commands_from("::ffff:" + self.RUNNER)
+        self.assertEqual(flowwatch.command_findings(False, (), NOW + 300)[0], [])   # de un paquete, resuelto: nada
+
+    def test_a_connection_opened_before_arx_watched_dns_is_not_called_unresolved(self):
+        flowwatch._state["last_round"] = None           # aún ningún muestreo desde que arrancó Arx
+        dnstunnel.set_listening(True, now=NOW - 30)     # y el DNS, mirado desde hace nada
+        flowwatch.note([dict(self._sock(300, self.RUNNER)[0], data_segs_out=5, bytes_acked=500)], NOW - 20,
+                       listening=set())                 # la conexión ya estaba en el primer muestreo
+        with mock.patch.object(flowwatch, "_foreign_program", lambda pid, exe, proc="/proc": True):   # el runner
+            self._commands_from(self.RUNNER)
+            found, learn = flowwatch.command_findings(True, (), NOW + 300)   # base aún madurando
+        self.assertEqual([(f["sev"], f["target"]["literal"]) for f in found], [("med", False)])
+        self.assertEqual(learn, [])   # de ningún paquete: medio y a la vista, nunca aprendido en silencio
+
+    def test_a_connection_opened_while_arx_watched_dns_is_still_high(self):
+        # lo de siempre, sin aflojar: abierta con el DNS a la vista y sin respuesta que la nombre → alto
+        flowwatch._state["last_round"] = None
+        dnstunnel.set_listening(True, now=NOW - 600)
+        flowwatch.note([], NOW - 120, listening=set())   # un muestreo sin ella: se abrió después
+        flowwatch.note([dict(self._sock(300)[0], data_segs_out=5, bytes_acked=500)], NOW - 60, listening=set())
+        self._commands()
+        found, _ = flowwatch.command_findings(True, (), NOW + 300)
+        self.assertEqual([(f["sev"], f["target"]["literal"]) for f in found], [("high", True)])
+
+
 class CommandArrivalRound2(CommandArrival):
     """Revisión (ronda 2): agentes de gestión de verdad (conexión que dura, destino con DNS) no dan alto; se aprenden
     por (unidad, programa, destino) mientras madura la base; la IP virtual de Azure es de la plataforma; el tope es
@@ -466,7 +511,7 @@ class CommandArrivalRound2(CommandArrival):
 
     def _lasting(self):
         flowwatch._flows[("tcp", 1001, C2)] = {"uid": 1001, "dst": C2, "port": 443, "first": NOW - 7200,
-                                               "seen": NOW, "c": {9: [5, 500, NOW - 7200]}, "m": array("I"),
+                                               "seen": NOW, "c": {9: [5, 500, NOW - 7200, 0.0]}, "m": array("I"),
                                                "b": array("f")}
 
     def test_a_lasting_connection_to_a_resolved_name_is_medium_not_high(self):

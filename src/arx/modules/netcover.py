@@ -443,7 +443,7 @@ def start(wake=None) -> str:
         _state.update(mode="unavailable", error=type(e).__name__)
         return tr("not available here")
     _state.update(mode="on", error=None, wake=wake, imds=got["imds"], dns=got["dns"], beacon=got["beacon"])
-    dnstunnel._state["listening"] = bool(got["dns"])
+    dnstunnel.set_listening(bool(got["dns"]))
     beacon._state["mode"] = "on" if got["beacon"] else "unavailable"
     _stop.clear()
     threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()

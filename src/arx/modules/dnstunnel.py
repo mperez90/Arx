@@ -153,7 +153,7 @@ _uidlong: "collections.OrderedDict[int, dict]" = collections.OrderedDict()   # u
 _pairs: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → estadística de la ventana
 _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  # (id, nombre) → (uid, dominio, cuándo)
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
-_state = {"queries": 0, "responses": 0, "listening": False, "told": {}, "told_doh": {}}
+_state = {"queries": 0, "responses": 0, "listening": False, "since": None, "told": {}, "told_doh": {}}
 _doh_nets: list = []
 
 
@@ -799,10 +799,24 @@ def domain_of(ip: str, now: float | None = None) -> str | None:
     return hit[0] if hit and now - hit[1] <= RESOLVED_TTL_S else None
 
 
+def set_listening(on: bool, now: float | None = None) -> None:
+    """Se empiezan (o se dejan) de mirar las respuestas DNS. `since`: desde cuándo; lo de antes no se pudo ver."""
+    _state["listening"] = bool(on)
+    _state["since"] = (time.time() if now is None else now) if on else None
+
+
+def listening_since() -> float | None:
+    return _state.get("since") if _state["listening"] else None
+
+
 def resolved(ip: str, now: float | None = None) -> bool | None:
-    """¿Salió esa IP de una respuesta DNS en 24 h? None si no se miran las respuestas (no se sabe)."""
+    """¿Salió esa IP de una respuesta DNS en 24 h? None si no se miran las respuestas (no se sabe). La IP en su forma
+    única: un socket de doble pila (.NET, Java) habla con `::ffff:a.b.c.d`, y la respuesta DNS dio `a.b.c.d` (antes no
+    casaban y un agente de CI resuelto de verdad salía como «una dirección que nadie resolvió»)."""
     if not _state["listening"]:
         return None
+    from arx.modules import selfnet
+    ip = selfnet.canon(ip) or str(ip)
     now = time.time() if now is None else now
     with _lock:
         hit = _resolved.get(ip)

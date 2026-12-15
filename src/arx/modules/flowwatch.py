@@ -281,7 +281,9 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
             if prev is None:
                 if len(conns) >= CONNS_PER_FLOW:
                     conns.pop(min(conns, key=lambda c: conns[c][2]), None)   # la conexión más vieja de ese flujo
-                conns[cookie] = [segs, nbytes, now]
+                # [segmentos, bytes, visto por primera vez, abierto después de (el muestreo anterior; None en el
+                # primero tras arrancar: pudo abrirse antes de que Arx mirara nada)]
+                conns[cookie] = [segs, nbytes, now, _state.get("last_round")]
                 continue
             if segs is None or prev[0] is None or segs < prev[0]:
                 prev[0], prev[1] = segs, nbytes
@@ -311,7 +313,28 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
             if f is not None and _per_uid.get(f["uid"]):
                 _per_uid[f["uid"]] -= 1
     _state["samples"] += 1
+    _state["last_round"] = now
     return hits
+
+
+def _dns_saw_opening(cookies) -> bool:
+    """¿Miraba Arx las respuestas DNS cuando se abrieron estas conexiones? Solo así «nadie resolvió esa dirección» es un
+    hecho: una conexión abierta antes (un agente de CI o de gestión con su conexión de siempre, al instalar o reiniciar
+    Arx) se resolvió cuando nadie miraba, y su falta de DNS no prueba nada (no se sabe). Una conexión que el muestreo
+    anterior no traía se abrió después de él."""
+    from arx.modules import dnstunnel
+    since = dnstunnel.listening_since()
+    cookies = [c for c in cookies or () if c is not None]
+    if since is None or not cookies:
+        return False
+    with _lock:
+        last = _state.get("last_round")
+        opened = {c: (v[3] if len(v) > 3 else None) for f in _flows.values() for c, v in (f.get("c") or {}).items()}
+    for c in cookies:
+        after = opened[c] if c in opened else last
+        if after is None or after < since:
+            return False
+    return True
 
 
 _foreign_marks: list[dict] = []
@@ -513,7 +536,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         if who.startswith("unit:") or _ssh_client(pid):
             continue
         # en un contenedor con su red, su DNS no se ve (sale por FORWARD): «nadie la resolvió» no vale ahí
-        literal = not f.get("netns") and beacon._resolved(f["dst"]) is False
+        literal = not f.get("netns") and beacon._resolved(f["dst"]) is False and _dns_saw_opening(f.get("c"))
         r = {**r, "group": "flow", "ip": f["dst"], "literal": literal,
              "shown": f"{f['dst']} ({'QUIC' if key[0] == 'udp' else 'TCP'}, "
                       f"{int((now - f['first']) // 60)} min{', container' if f.get('netns') else ''})"}
@@ -865,7 +888,7 @@ def command_findings(learning: bool, known=(), now: float | None = None, sealed_
         item = f"{f'unit:{unit}' if unit else user}|{exe}|{dst}:{port}"
         if item in known or f"{user}|{exe}|{dst}:{port}" in known:
             continue
-        literal = beacon._resolved(dst) is False
+        literal = beacon._resolved(dst) is False and _dns_saw_opening(e.get("cookies"))
         bad = beacon._bad_reputation(dst)
         lasting = any(c in long_cookies for c in e["cookies"])
         first = _first_seen(uid, dst, port, now)
