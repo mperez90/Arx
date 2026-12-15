@@ -1126,7 +1126,7 @@ del veredicto: señales de daño, sin paquete o con el paquete alterado, un aná
 fichero, sus propias conexiones salientes a una dirección de vacuna o de mala reputación o fuera del perfil de salida
 aprendido de su servicio (solo en un proceso que no atiende peticiones: un webhook o un SSRF podrían abrirlas), una
 historia de ataque que confirmaron las reglas, la regla con que lo vio el sensor y, en un cambio de un fichero vigilado,
-quién lo hizo según auditd (o que nadie pudo verlo con auditd ciego). Saber quién es algo (su pid, su uid o su
+quién lo hizo según auditd (o que auditd no registraba entonces). Saber quién es algo (su pid, su uid o su
 dirección) no prueba nada, ni tener conexiones o una cuenta que nunca entra. El incidente trata de su líder: lo que hizo otro de sus
 miembros no cuenta contra él. Cada clase de prueba cuenta una vez, y la que va en contra del veredicto baja la certeza
 aunque el modelo no la cite; un análisis estático que no encontró nada, o un paquete intacto detrás de una reverse
@@ -2173,8 +2173,8 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
 
 ### 10.4 Inundaciones y saturación
 
-Un atacante puede intentar cegar Arx agotando el servidor: miles de programas nuevos por segundo, la
-CPU o el disco al 100 %. Arx está hecho para seguir en pie y decirlo:
+Con el servidor agotado (miles de programas nuevos por segundo, la CPU o el disco al 100 %), Arx sigue en pie y lo
+dice:
 
 - **Si algún sensor pierde eventos, Arx da una alerta alta** («Arx está perdiendo eventos»), con qué
   sensores, cuántos, quién usaba la CPU y quién lanzaba más programas. En uso normal ningún sensor
@@ -2292,7 +2292,7 @@ después contra su paquete: si no lo instaló ninguno, llega un aviso alto y no 
 Los grupos dentro de un contenedor con su propio espacio de nombres de usuario (LXC, Incus, los CT de Proxmox, Podman o
 Docker sin root) no se miran nunca, y pasar a un grupo corriente (mpm-itk cambiando de vhost, el `krb5_child` de SSSD)
 tampoco. Una transacción de paquetes (los binarios de verdad de dpkg/rpm/apt/dnf, por su inodo) es baja la lance quien
-la lance y nunca se para. `sudo arx config set kernel.strict true` niega además las filas de memoria, discos y agentes
+la lance. `sudo arx config set kernel.strict true` niega además las filas de memoria, discos y agentes
 a las sesiones de quien no administra. Un programa con `cap_setuid`/`cap_setgid` aprendido en la base, o instalado por
 un paquete y que sigue siendo el fichero que instaló (el `selinux_child` de SSSD desde la 2.10, también si se instala
 después), pasa: el gate comprueba él mismo la capacidad en el fichero, el núcleo reconoce el fichero por su inodo y,
@@ -2344,14 +2344,14 @@ Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la
 | MSR, puertos de E/S, PCI, hibernar, kexec (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
 
 Los runtimes de contenedores siguen funcionando: runc ejecuta desde memoria una copia sellada de sí mismo, y esa copia
-pasa solo si es, byte a byte, un runtime verificado (el núcleo la resume) o, en núcleos que no pueden resumir desde BPF
-(antes de 5.18), si la lanza un runtime verificado; un runtime en otro sitio (k3s, rke2, un snap, /opt) se encuentra
+pasa solo cuando Arx la ha verificado como runtime; un runtime en otro sitio (k3s, rke2, un snap, /opt) se encuentra
 junto al motor de contenedores en marcha o en su configuración, y uno que nadie conocía se aprende la primera vez que
-ejecuta su propia copia sellada. Los compiladores JIT (.NET, libffi) siguen
-funcionando. Falco, Tetragon, bpftrace y systemd instalados como paquetes pueden cargar BPF que lee la memoria del
-núcleo, y Arx también: una excepción por nombre solo vale para un fichero de un paquete que está como lo instaló (una
-copia con el mismo nombre no la hereda), y ninguna excepción ayuda a una sesión que no administra. Cualquier otro servicio que lo haga se aprende mientras madura la base (un programa de los
-directorios del sistema) o con `arx accept`; lo mismo un programa set-uid y una biblioteca que deba cargar.
+ejecuta su propia copia sellada. Los compiladores JIT (.NET, libffi) siguen funcionando. Falco, Tetragon, bpftrace y
+systemd instalados como paquetes pueden cargar BPF que lee la memoria del núcleo, y Arx también: una excepción por
+nombre solo vale para un fichero de un paquete que está como lo instaló (una copia con el mismo nombre no la hereda),
+y ninguna excepción ayuda a una sesión que no administra. Cualquier otro servicio que lo haga se aprende mientras
+madura la base (un programa de los directorios del sistema) o con `arx accept`; lo mismo un programa set-uid y una
+biblioteca que deba cargar.
 
 **Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra, sin el LSM bpf (basta con BTF): la de un
 proceso que Arx va a retener, para que lo que lance en el microsegundo antes de su celda congelada (también con doble
@@ -2648,11 +2648,11 @@ SYN sueltos, UDP e ICMP no cuentan nunca: se pueden falsificar. Confirma solo co
 acuerdo; la IA solo puede frenar. Un jurado para el que esa dirección exacta es un origen de inicio de sesión que aprendió
 antes de sellar su línea base, al menos 7 días antes del caso, y nunca marcado, la veta: el caso pasa a una persona.
 
-**Publicación.** La autoridad de la red (la lleva ASL) lo vuelve a comprobar todo (firmas, sorteo, recuento, una
-lista de «nunca bloquear») y firma el canal de la red; tu host vuelve a contar los votos firmados antes de aplicar.
-Mientras la red sea pequeña (menos de 200 elegibles o de 15 proveedores), una persona de ASL revisa lo que aprobó un
-jurado antes de publicarlo. Una dirección que solo ataca a tu servidor no la pueden validar los pares y no se
-publica: tu host te protege de ella como siempre.
+**Publicación.** La autoridad de la red (la lleva ASL) lo vuelve a comprobar todo (firmas, sorteo, recuento, una lista
+de «nunca bloquear») y firma el canal de la red; tu host vuelve a contar los votos firmados antes de aplicar. Mientras
+la red sea pequeña (menos de 200 elegibles o de 15 proveedores), una persona de ASL revisa lo que aprobó un jurado
+antes de publicarlo. La red publica lo que los pares confirman con sus propias pruebas; de una dirección que solo ha
+visto tu servidor, tu host te protege como siempre.
 
 **Muestras.** `share_samples`: `"elf"` (por defecto: solo binarios ELF de la cuarentena de esa intrusión que tu
 sandbox da por maliciosos), `"all"` (también scripts; un script puede llevar tus credenciales) u `"off"`. Como mucho
@@ -2896,22 +2896,21 @@ llama en cada latido sano y ese servicio te avisa cuando las llamadas dejan de l
 Lo que ya llegó al testigo no se puede borrar de él, y tomar el control siempre deja una señal: un latido que falta,
 un guardián parado, una cadena que no sigue.
 
-**La vista desde fuera.** Un rootkit puede hacer que el servidor mienta sobre sus puertos a todo lo que corre dentro,
-Arx incluido; no puede mentirle a una conexión que llega de otra máquina. Cada latido declara los puertos TCP en los
-que escucha el servidor (y los que reenvía a contenedores), y cada 6 horas más o menos, a una hora al azar, el testigo
-llama a los 65.535 desde fuera. Un puerto que contesta sin estar declarado se vuelve a probar tras el latido
-siguiente; si sigue contestando y el servidor sigue sin contarlo, el testigo avisa (alto): una puerta trasera
-escondida por dentro, o un puerto reenviado a otro sitio. Si es tuyo: `arx witness port-ok <servidor>
-<puerto>` en el testigo. `arx witness agents` enseña el último recuento. El servidor no toma las llamadas de su
-testigo por un escaneo. Solo se escanea la dirección desde la que llega el latido, y solo si el servidor la tiene en
-una interfaz. Los puertos UDP los comprueba la vista cruzada de dentro (sección 10.5).
+**La vista desde fuera.** Una conexión desde otra máquina ve los puertos que un rootkit escondería dentro del
+servidor. Cada latido declara los puertos TCP en los que escucha el servidor (y los que reenvía a contenedores), y
+cada 6 horas más o menos, a una hora al azar, el testigo llama a los 65.535 desde fuera. Un puerto que contesta sin
+estar declarado se vuelve a probar tras el latido siguiente; si sigue contestando y el servidor sigue sin contarlo, el
+testigo avisa (alto): una puerta trasera escondida por dentro, o un puerto reenviado a otro sitio. Si es tuyo: `arx
+witness port-ok <servidor> <puerto>` en el testigo. `arx witness agents` enseña el último recuento. El servidor no
+toma las llamadas de su testigo por un escaneo. Solo se escanea la dirección desde la que llega el latido, y solo si
+el servidor la tiene en una interfaz. Los puertos UDP los comprueba la vista cruzada de dentro (sección 10.5).
 
-**Aislar desde el proveedor.** Un rootkit puede deshacer el nftables de Arx; no puede deshacer el cortafuegos de
-la nube, que no está en su máquina. Con el token del proveedor guardado en el testigo (nunca en el servidor
-vigilado), cuando un servidor avisa por su registro sellado de un rootkit de núcleo crítico, el testigo puede
-ponerle un cortafuegos de nube que solo deja entrar tu SSH y salir su latido y el DNS, quitarle los demás
-cortafuegos (en Hetzner las reglas de varios se suman) y hacer un snapshot forense. Por defecto te pregunta, con la
-orden exacta; con `--auto` lo hace solo. De momento, Hetzner Cloud:
+**Aislar desde el proveedor.** El cortafuegos de la nube no está en la máquina del servidor: nada en el servidor puede
+deshacerlo. Con el token del proveedor guardado en el testigo (nunca en el servidor vigilado), cuando un servidor
+avisa por su registro sellado de un rootkit de núcleo crítico, el testigo puede ponerle un cortafuegos de nube que
+solo deja entrar tu SSH y salir su latido y el DNS, quitarle los demás cortafuegos (en Hetzner las reglas de varios se
+suman) y hacer un snapshot forense. Por defecto te pregunta, con la orden exacta; con `--auto` lo hace solo. De
+momento, Hetzner Cloud:
 
 ```bash
 sudo arx witness isolate <servidor> --token-stdin < token-hetzner      # en el testigo: el token del proveedor
@@ -3261,10 +3260,8 @@ Un intruso con root para primero al guardián. Con la autoprotección encendida,
   cuenta añadida o cambiada a sus espaldas no abre nada hasta que una cuenta válida haya abierto una ventana. Si no, anota el intento, te avisa y sigue de guardia.
 - **El núcleo**, donde el LSM `bpf` está activo (Debian 13 y RHEL 9 lo traen; en Ubuntu se añade al arranque,
   `lsm=…,bpf`): nadie fuera de Arx puede mandarle una señal, adjuntarse a él (`ptrace`, `/proc/<pid>/mem`) ni congelarlo
-  o matarlo por su cgroup (`cgroup.kill`, `cgroup.freeze`). systemd conserva lo que necesita: su SIGTERM educado (el
-  guardián decide), todo sobre el gate y todo sobre el guardián durante
-  un apagado o si lleva 14 minutos sin barrer (su vigía tiene que poder reiniciarlo). Los programas los carga y los
-  mantiene `arx-gate`.
+  o matarlo por su cgroup (`cgroup.kill`, `cgroup.freeze`). systemd conserva lo que necesita para llevar las
+  unidades de Arx, y el guardián decide su propio SIGTERM. Los programas los carga y los mantiene `arx-gate`.
 
 Cada intento es una alerta crítica con quién lo intentó (su nombre y su cuenta, tomados por el núcleo en ese momento).
 Quitar el paquete también pide una cuenta: sin un permiso de desinstalación (`sudo arx authorize-upgrade --remove`,
