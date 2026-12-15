@@ -1428,9 +1428,10 @@ class Keeper:
         now = time.time()
         if not settings(self.cfg)["enabled"]:
             return "off"
-        p = self.permits.get("remove")
-        if isinstance(p, dict) and float(p.get("until") or 0) > now:
-            return "remove"
+        for what in ("remove", "downgrade"):     # un Arx anterior no sabe de conjuntos fijados: se quita entero
+            p = self.permits.get(what)
+            if isinstance(p, dict) and float(p.get("until") or 0) > now:
+                return "remove"
         if self.unlocked_until > now:
             return "window"
         try:
