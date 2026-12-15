@@ -1417,6 +1417,7 @@ class StopPolicy:
     def on_term(self, signum, frame) -> None:
         why = self.decide()
         if why:
+            self.left = why   # por qué se fue (el vigía del DNS lo dice en su diario)
             raise SystemExit(0)
         self.refused += 1
         if self.record and self.why_refused:   # una bajada de versión sin permiso: ya se apuntó y se avisó

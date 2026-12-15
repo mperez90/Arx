@@ -306,25 +306,58 @@ def _dbus_call(path: str, iface: str, member: str, sock_path: str = SYSTEMD_PRIV
                 line += chunk
             if not line.startswith(b"OK "):
                 return None
-            s.sendall(b"BEGIN\r\n" + msg)
-            data = b""
-            need = 16
-            while len(data) < need:
-                chunk = s.recv(65536)
-                if not chunk:
-                    return None
-                data += chunk
-                if len(data) >= 16:
-                    end = "<" if data[:1] == b"l" else ">"
-                    body_len, _serial, flen = struct.unpack_from(end + "III", data, 4)
-                    need = 16 + flen + ((-(16 + flen)) % 8) + body_len
-                    if need > 1 << 22:
-                        return None
-            if data[1] != 2:   # METHOD_RETURN
+            # el mensaje va cuando systemd ya leyó el BEGIN (medido en systemd 257: si llegan juntos, no contesta). Su
+            # lectura se ve en la cola de salida de este socket (SIOCOUTQ = 0)
+            s.sendall(b"BEGIN\r\n")
+            if not _peer_read(s, timeout):
                 return None
-            return data[need - body_len:need]
+            s.sendall(msg)
+            # systemd también manda señales por esta conexión (PropertiesChanged…): se saltan hasta la respuesta
+            data, read = b"", 0
+            while read < 1 << 24:
+                while len(data) < 16:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        return None
+                    data += chunk
+                    read += len(chunk)
+                end = "<" if data[:1] == b"l" else ">"
+                body_len, _serial, flen = struct.unpack_from(end + "III", data, 4)
+                need = 16 + flen + ((-(16 + flen)) % 8) + body_len
+                if need > 1 << 22:
+                    return None
+                while len(data) < need:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        return None
+                    data += chunk
+                    read += len(chunk)
+                kind, body, data = data[1], data[need - body_len:need], data[need:]
+                if kind == 2:   # METHOD_RETURN: la única llamada de esta conexión
+                    return body
+                if kind == 3:   # ERROR
+                    return None
+            return None
     except (OSError, struct.error):
         return None
+
+
+def _peer_read(s: socket.socket, timeout: float) -> bool:
+    """¿Ha leído el otro extremo todo lo enviado por este socket Unix? Espera (sondeando su cola) hasta `timeout`."""
+    import fcntl
+    import termios
+    buf = bytearray(4)
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.ioctl(s.fileno(), getattr(termios, "TIOCOUTQ", 0x5411), buf)
+        except OSError:
+            return True   # sin la cola a la vista, se manda como siempre
+        if struct.unpack("=i", bytes(buf))[0] == 0:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.002)
 
 
 def shutting_down() -> bool:
@@ -620,8 +653,8 @@ def _close_quiet(s) -> None:
 
 # todo lo que usa el bucle, cargado antes de empezar: el código instalado puede cambiar bajo este proceso (una
 # actualización) y lo que se cargara después vendría de otra versión
-PRELOAD = ("arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch", "arx.modules.netcover",
-           "arx.modules.dnstunnel", "arx.modules.selfnet", "arx.modules.flowwatch", "arx.modules.selfprotect",
+PRELOAD = ("fcntl", "termios", "arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch",
+           "arx.modules.netcover", "arx.modules.dnstunnel", "arx.modules.selfnet", "arx.modules.flowwatch", "arx.modules.selfprotect",
            "arx.modules.upgrade_permit", "arx.modules.gate", "arx.modules.pkgdb", "arx.modules.safepath",
            "arx.modules.response")
 
@@ -671,6 +704,9 @@ def run_service(cfg: dict | None = None) -> int:
                 w.restart = "code"
                 print(tr("DNS watch: new Arx code installed; restarting while the guard watches DNS"), flush=True)
                 return 0
+    except SystemExit:
+        print(tr("DNS watch: stopping ({why})", why=getattr(policy, "left", None) or "?"), flush=True)
+        raise
     finally:
         w._drain_answers()
         w.close()

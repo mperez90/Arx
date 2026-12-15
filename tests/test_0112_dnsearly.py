@@ -395,10 +395,13 @@ class SystemdBus(unittest.TestCase):
                         if len(msg) >= total:
                             break
                 self.got["msg"] = msg[:total]
-                fields = bytes([5, 1]) + b"u\0" + struct.pack("<I", 1)
-                reply = struct.pack("<cBBBIII", b"l", 2, 1, 1, len(body), 7, len(fields)) + fields
-                reply += b"\0" * ((-len(reply)) % 8) + body
-                c.sendall(reply)
+
+                def message(kind, payload, serial):
+                    fields = bytes([5, 1]) + b"u\0" + struct.pack("<I", 1)
+                    out = struct.pack("<cBBBIII", b"l", kind, 1, 1, len(payload), serial, len(fields)) + fields
+                    return out + b"\0" * ((-len(out)) % 8) + payload
+                # systemd manda señales por la conexión privada antes de la respuesta (medido en Debian 13)
+                c.sendall(message(4, b"\x05" * 37, 5) + message(4, b"", 6) + message(2, body, 7))
         t = threading.Thread(target=run, daemon=True)
         t.start()
         return t

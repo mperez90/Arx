@@ -8791,6 +8791,8 @@ ES = {
         "empezó cuando este arranque ya tenía red",
     "⚠ {label}: {where} tried to run {what}; it never runs processes":
         "⚠ {label}: {where} intentó ejecutar {what}; nunca lanza procesos",
+    "DNS watch: stopping ({why})":
+        "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":
         "vigilar las respuestas DNS que recibe este host, desde el arranque (lo lanza systemd)",
 }
