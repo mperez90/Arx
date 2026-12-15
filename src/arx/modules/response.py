@@ -8694,12 +8694,15 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("protected ({reason}): observed only", reason=reason)
         elif tier == 1 and (blk := _active_block(fp, now)):
             status = tr("already contained (active block {blk})", blk=_until(blk))
-            if enforce and (n := _extend_containment(blk)):
+            with config.released():   # 04-M2: la acción, sin retener el cerrojo (cada paso toma el suyo)
+                n = _extend_containment(blk) if enforce else 0
+            if n:
                 status += tr(" · and {n} new process(es) of the same program", n=n)
             pid = (finding.get("target") or {}).get("pid")
             if enforce and finding.get("kind") == "unexpected_exec" and \
                     pid not in _contained_pids(fp):  # otro proceso del mismo hijo: también, bajo el mismo aviso
-                more, revert = _contain_process(finding.get("target") or {}, finding)
+                with config.released():
+                    more, revert = _contain_process(finding.get("target") or {}, finding)
                 if revert:
                     status += f" · {more}"
         elif tier in (1, 2) and (exc := _learned_exception(finding)):
@@ -8725,7 +8728,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             # HTV-FS01, 2026-12-10). Antes quedaba como Tier 2 pendiente y sin bloqueo.
             ttl = repeat_ttl((finding.get("target") or {})["ip"], now) if finding.get("kind") in ESCALATE_KINDS \
                 else DEFAULT_TTL_MIN
-            status, revert = _net_block(finding, cfg, now, ttl)
+            with config.released():   # 04-M2
+                status, revert = _net_block(finding, cfg, now, ttl)
             if revert and revert.get("existing"):
                 # 07-#7: sigue bloqueada (el mismo ataque, con otra cuenta de fallos): ni ha vuelto ni es otra acción
                 outcome["revert"] = revert
@@ -8749,7 +8753,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             pid = _add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
                                                       action=plan['action'])})
             outcome["pending_id"] = pid
-            done, revert = _execute_tier1(finding, cfg)
+            with config.released():   # 04-M2
+                done, revert = _execute_tier1(finding, cfg)
             if revert:
                 _note_action(now, finding=finding)
                 for b in (blocks := _load_blocks()):
@@ -8784,10 +8789,11 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("SAFETY BRAKE: too many automatic actions in the last hour for {what} → observing only",
                         what=brake_origin(finding) or brake_class(finding))
         elif tier == 1:
-            if finding.get("kind") in NET_ORIGIN_KINDS and (finding.get("target") or {}).get("ip"):
-                status, revert = _net_block(finding, cfg, now, DEFAULT_TTL_MIN)
-            else:
-                status, revert = _execute_tier1(finding, cfg)
+            with config.released():   # 04-M2: nft, systemctl o usermod, sin que la CLI y Telegram esperen detrás
+                if finding.get("kind") in NET_ORIGIN_KINDS and (finding.get("target") or {}).get("ip"):
+                    status, revert = _net_block(finding, cfg, now, DEFAULT_TTL_MIN)
+                else:
+                    status, revert = _execute_tier1(finding, cfg)
             if revert:
                 outcome["revert"] = revert
                 try:   # W11: a AbuseIPDB, solo si lo activaste (en otro hilo; nunca espera)
@@ -8830,8 +8836,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 was = batch["entries"].get(fp)
                 batch["entries"][fp] = (entry, was[1] if was else on_disk)
             else:
-                _merge_pending(st)                    # y lo de los demás
-                _save_findings(st)
+                # releyendo (04-M2): mientras se actuaba, con el cerrojo suelto, otro proceso pudo cambiar el fichero
+                _flush_batch({fp: (entry, on_disk)})
         else:  # un hallazgo conocido, con el mismo estado: una vista más, sin tocar el disco
             p = _pending_seen.setdefault(fp, {"n": 0, "last": entry["last_seen"]})
             p["n"] += 1

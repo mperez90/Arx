@@ -20,13 +20,14 @@ import time  # noqa: E402
 import unittest  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
+_REAL_RUN = subprocess.run   # las pruebas sustituyen subprocess.run de response (el mismo módulo): el otro proceso, con el de verdad
 sys.path.insert(0, SRC)
 
 from arx import config  # noqa: E402
 from arx.modules import response  # noqa: E402
 
 
-class TwoProcesses(unittest.TestCase):
+class ProcBase(unittest.TestCase):
     N = 40
 
     def setUp(self):
@@ -65,6 +66,8 @@ class TwoProcesses(unittest.TestCase):
             out, err = p.communicate(timeout=120)
             self.assertEqual(p.returncode, 0, err[-2000:])
 
+
+class TwoProcesses(ProcBase):
     def test_registering_blocks_while_someone_lifts_others_loses_nothing(self):
         """El escenario de la revisión: `_lock_account`/`register_block` (contención, sin cerrojo) a la vez que
         `arx unblock` (con cerrojo): una entrada nueva se perdía (una cuenta cerrada por usermod sin registro, un C2 sin
@@ -124,6 +127,75 @@ class TwoProcesses(unittest.TestCase):
         self.assertEqual(len(response.recent_actions()), self.N)
         st = config.read_json(response._strikes_path(), {})
         self.assertEqual(st["ip"]["198.51.100.7"]["n"] + st["ip"]["198.51.100.8"]["n"], self.N)
+
+
+class ActionsDoNotHoldTheLock(ProcBase):
+    """04-M2: `handle` retenía el cerrojo de estado durante toda la acción (nft, systemctl daemon-reload, usermod: hasta
+    30 s cada una) y la CLI, Telegram y la consola esperaban detrás. Ahora la acción va con el cerrojo suelto
+    (`config.released()`), y lo que se escribe después se relee: lo que otro proceso cambió mientras no se pierde."""
+
+    def other_process(self, code):
+        return _REAL_RUN([sys.executable, "-c", "from arx import config\nfrom arx.modules import response\n"
+                               + textwrap.dedent(code)], env=self.env, capture_output=True, text=True, timeout=60)
+
+    def test_another_process_gets_the_lock_while_arx_acts_and_its_change_survives(self):
+        from unittest import mock
+        seen = {}
+        test = self
+        response.handle({"sev": "med", "kind": "port_scan", "target": {"ip": "198.51.100.40"},
+                         "detail": "otra", "fp_key": "port_scan|otra"}, cfg={})
+
+        def fake_run(argv, **kw):
+            if list(argv[:3]) == ["nft", "get", "element"]:
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            if list(argv[:3]) == ["nft", "add", "element"] and "lock" not in seen:
+                r = test.other_process("""
+                    with config.locked(timeout=2):
+                        st = response.load_findings()
+                        st.pop(response.fingerprint({"fp_key": "port_scan|otra"}))
+                        config.write_json(response._findings_path(), st)
+                    print("tomado")
+                """)
+                seen["lock"] = r.stdout.strip() or r.stderr[-300:]
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        brute = {"sev": "high", "kind": "auth_bruteforce", "target": {"ip": "198.51.100.41", "user": "root"},
+                 "detail": "8 fallos", "fp_key": "auth_bruteforce|8 fallos 198.51.100.41"}
+        for obj, name, value in ((response.subprocess, "run", fake_run), (response, "_is_linux_root", lambda: True),
+                                 (response, "_nft_available", lambda: True), (response, "_nft_setup", lambda: True),
+                                 (response, "_never_block_ips", lambda: set())):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        out = response.handle(brute, enforce=True, cfg={})
+        self.assertTrue(out.get("revert"), out.get("status"))
+        self.assertEqual(seen.get("lock"), "tomado")   # otro proceso tuvo el cerrojo mientras Arx actuaba
+        st = response.load_findings()
+        self.assertNotIn(response.fingerprint({"fp_key": "port_scan|otra"}), st)   # su cambio no se pisó
+        self.assertIn(response.fingerprint(brute), st)
+        self.assertFalse(config.holds("state"))
+
+    def test_released_only_lets_go_of_a_single_hold(self):
+        with config.locked():
+            with config.locked():
+                with config.released():
+                    self.assertTrue(config.holds("state"))   # anidado: no se sabe qué protege el de fuera
+            with config.released():
+                self.assertFalse(config.holds("state"))
+                r = self.other_process("""
+                    with config.locked(timeout=2):
+                        print("tomado")
+                """)
+                self.assertEqual(r.stdout.strip(), "tomado", r.stderr[-300:])
+            self.assertTrue(config.holds("state"))
+            r = self.other_process("""
+                try:
+                    with config.locked(timeout=0.3):
+                        print("tomado")
+                except config.LockTimeout:
+                    print("esperando")
+            """)
+            self.assertEqual(r.stdout.strip(), "esperando")
+        self.assertFalse(config.holds("state"))
 
 
 # ── estructural: ninguna mutación de esos ficheros fuera del cerrojo ─────────────────────────────────────────────
