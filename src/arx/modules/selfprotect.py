@@ -1065,12 +1065,13 @@ class Backoff:
 # ── los secretos TOTP de las cuentas, solo del gate (revisión de L3, 0.1.2) ─────────────────────────────────────
 # Hasta aquí vivían en /etc/arx/secrets.json, que root lee: con ellos calculaba el código de cualquier cuenta sin llave.
 # Ahora los tiene el gate en su fichero (/var/lib/arx/gate-totp.json, 0600), y con la autoprotección puesta el núcleo
-# (bpf-lsm) niega abrirlo a todo proceso que no sea el gate MIENTRAS EL GATE CORRE (verificación de 0c8abc4, punto 2:
-# con el gate parado o leyendo el disco en crudo, root lo lee; el conjunto fijado en bpffs y el cifrado con la llave
-# sellada por TPM están en curso); la CLI, el guardián y los canales comprueban los códigos preguntándole al gate. Un
-# alta o una recuperación escriben el secreto nuevo en secrets.json, el gate lo adopta como cualquier cambio de cuentas
-# y, cuando dice tenerlo, el guardián lo quita de secrets.json. Con arx.tpmseal (pista L3) el gancho sella el fichero.
-# Sin bpf-lsm el fichero lo lee root, como antes secrets.json: `arx protect` lo dice.
+# (bpf-lsm) niega abrirlo a todo proceso que no sea el gate, también con el gate parado: un conjunto fijado en bpffs
+# (bpflsm.SecretGuard; verificación de 0c8abc4, punto 2), con relevo del guardián al gate que vuelve. La CLI, el
+# guardián y los canales comprueban los códigos preguntándole al gate. Un alta o una recuperación escriben el secreto
+# nuevo en secrets.json, el gate lo adopta como cualquier cambio de cuentas y, cuando dice tenerlo, el guardián lo quita
+# de secrets.json. Con arx.tpmseal (pista L3), el cuerpo va cifrado con una llave de datos sellada por el TPM; sin TPM,
+# en claro (el disco en crudo lo revela) y `arx protect` lo dice. Sin bpf-lsm el fichero lo lee root, como antes
+# secrets.json: `arx protect` lo dice.
 TOTP_FILE = "gate-totp.json"
 
 
@@ -1371,8 +1372,11 @@ class Keeper:
         sets = bpflsm.secret_sets()
         if self._handover:
             ho, self._handover = self._handover, None
+            name = os.path.basename(str(ho.get("path") or ""))   # el guardián lo ve en /sys/fs/bpf; el gate, donde lo ata
             try:
-                self.sec = bpflsm.SecretGuard.adopt(str(ho.get("path") or ""), ho.get("ids") or {})
+                if not name.startswith(bpflsm.PIN_PREFIX) or not name[len(bpflsm.PIN_PREFIX):].isdigit():
+                    raise ValueError(name)
+                self.sec = bpflsm.SecretGuard.adopt(os.path.join(bpflsm.pin_root(), name), ho.get("ids") or {})
                 self.sec_state = "kernel"
             except (OSError, ValueError, TypeError) as e:
                 self.sec_state = f"waiting: handover refused ({type(e).__name__})"
@@ -1388,7 +1392,7 @@ class Keeper:
             except OSError as e:
                 try:                       # sin bpffs donde fijarlo: con el gate, como antes
                     self.sec = bpflsm.SecretGuard.create(me, pin=False)
-                    self.sec_state = "unpinned"
+                    self.sec_state = f"unpinned ({type(e).__name__}: {str(e)[:120]})"
                 except OSError as e2:
                     self.sec_state = f"error: {type(e2).__name__}: {str(e2)[:120]} ({type(e).__name__})"
                     return

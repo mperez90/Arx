@@ -1446,13 +1446,18 @@ de una pausa ni de un modo «observar» que no puso nadie con cuenta. Si editast
 cuenta con el permiso `accounts`).
 
 **Dónde están los secretos de los códigos.** La clave que usa la app de autenticación de cada cuenta la guarda el gate,
-en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, y
-mientras el gate corre, el núcleo niega abrir ese fichero a los demás procesos y cada intento es un aviso crítico.
-Hoy eso tiene límites que se están cerrando: con el gate parado (`systemctl stop arx-gate`), root puede leerlo; quien
-lea el disco en crudo, también; y el fichero no va cifrado. Una clave nueva (un alta, una recuperación con las 12
-palabras) se escribe en `/etc/arx/secrets.json` solo hasta que la toma el gate, y entonces Arx la quita de ahí. Sin el
-LSM bpf o con la autoprotección apagada, root puede leerlo, y `arx protect` lo dice: en esos servidores, lo que root no
-puede usar es una llave (`arx account key add`). Una herramienta de copias o un antivirus que recorre `/var/lib`
+en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, el
+núcleo niega abrir ese fichero a cualquier otro proceso y cada intento es un aviso crítico. Esa guarda está fijada en
+bpffs (`/sys/fs/bpf/arx-sec-…`): sigue aunque el gate se pare, y el propio núcleo niega quitarla, desmontar bpffs o
+escribir en sus mapas. Un gate que vuelve no lee los secretos hasta que el guardián lo comprueba y se los pasa; si al
+gate y al guardián los matan a los dos, nadie los lee hasta reiniciar el servidor (y Arx lo avisa). Al quitar Arx con
+permiso o apagar la autoprotección con tu cuenta, la guarda se va. La memoria del gate está bloqueada: lo que guarda
+nunca va al swap. Donde el servidor tiene TPM (con la pista que lo trae), el fichero va cifrado con una llave que el TPM
+sella; sin TPM va en claro, y quien lea el disco en crudo como root (o la memoria entera por `/proc/kcore`, que Arx no
+cierra porque la usa para buscar rootkits) puede leerlo: `arx protect` dice cuál es tu caso. Una clave nueva (un alta,
+una recuperación con las 12 palabras) se escribe en `/etc/arx/secrets.json` solo hasta que la toma el gate, y entonces
+Arx la quita de ahí. Sin el LSM bpf o con la autoprotección apagada, root puede leerlo, y `arx protect` lo dice: en
+esos servidores, lo que root no puede usar es una llave (`arx account key add`). Una herramienta de copias o un antivirus que recorre `/var/lib`
 (restic, borg, rsync, clamscan, AIDE…) tropieza con ese fichero: el núcleo se lo niega, Arx avisa una vez por
 herramienta (alto, no crítico) y basta con excluirlo; las copias no llevan esos secretos, y al restaurar en otro
 servidor las cuentas vuelven a dar de alta su código.
@@ -3616,7 +3621,8 @@ BotFather con `/deletebot` si ya no lo necesitas.
 |---|---|
 | `/etc/arx/config.json` | configuración (0600) |
 | `/etc/arx/secrets.json` | claves de modelo, token del bot, claves locales (0600); la clave del autenticador de una cuenta solo hasta que la tiene el gate |
-| `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con el LSM bpf y el gate corriendo, el núcleo niega abrirlo a los demás procesos) |
+| `/var/lib/arx/gate-totp.json` | las claves del autenticador de las cuentas, del gate (0600; con el LSM bpf, el núcleo niega abrirlo a los demás procesos, también con el gate parado; cifrado con una llave sellada por el TPM donde lo hay) |
+| `/sys/fs/bpf/arx-sec-*` | la guarda de ese fichero en el núcleo, fijada (se va al reiniciar, al apagar la autoprotección o al quitar Arx) |
 | `/var/lib/arx/baseline.json` | la línea base |
 | `/var/lib/arx/incidents.jsonl` | todos los incidentes, un JSON por línea |
 | `/var/lib/arx/findings.json` | los hallazgos conocidos y sus ids |

@@ -120,9 +120,16 @@ c = accounts.authorize_creds('operate', 'lab check', ask=lambda p: '$SUB' if 'cc
 sys.exit(0 if c is not None else 1)\""
 
 step "6. verificación de 0c8abc4 (punto 2): el conjunto fijado sobrevive al gate"
-check "el conjunto está fijado en bpffs" on "ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"
-check "root no quita lo fijado" on "! rm -f /sys/fs/bpf/arx-sec-*/who 2>/dev/null && ls /sys/fs/bpf/arx-sec-*/who >/dev/null"
-check "ni desmonta /sys/fs/bpf" on "! umount /sys/fs/bpf 2>/dev/null"
+gate_secrets() { on "python3 -c \"import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.modules import selfprotect as s; print((s.ask_gate({'op': 'status'}) or {}).get('secrets'))\""; }
+if on "ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"; then
+    pass "el conjunto está fijado en bpffs"
+    # lo destructivo, solo con el conjunto fijado (si no, un umount que pasa deja la VM sin bpffs hasta reiniciar)
+    check "root no quita lo fijado" on "! rm -f /sys/fs/bpf/arx-sec-*/who 2>/dev/null && ls /sys/fs/bpf/arx-sec-*/who >/dev/null"
+    check "ni desmonta /sys/fs/bpf" on "! umount /sys/fs/bpf 2>/dev/null"
+else
+    fail "el conjunto está fijado en bpffs (el gate dice: $(gate_secrets))"
+fi
 on "systemctl stop arx-gate"
 check "con el gate PARADO, root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
 on "systemctl start arx-gate"

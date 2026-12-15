@@ -2165,8 +2165,10 @@ TasksMax=64
 # It reads /proc and the marked places and writes its state; nothing else.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/arx
-# The secrets of the accounts' codes stay guarded in the kernel when the gate stops: pinned in bpffs.
-ReadWritePaths=-/sys/fs/bpf
+# The secrets of the accounts' codes stay guarded in the kernel when the gate stops: pinned in bpffs. Not through
+# ReadWritePaths=/sys/fs/bpf (ProtectKernelTunables keeps all of /sys read-only, measured in systemd 257): the same
+# bpffs, bound where the gate can write.
+BindPaths=-/sys/fs/bpf:/run/arx/bpffs
 # What the gate holds (the secrets of the accounts' codes) is locked in memory: never written to swap.
 LimitMEMLOCK=infinity
 ProtectHome=read-only

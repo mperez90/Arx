@@ -1063,6 +1063,13 @@ class SelfGuard:
 
 # ── el conjunto fijado de los secretos del gate (verificación de 0c8abc4, punto 2) ─────────────────────────────────
 PIN_ROOT = "/sys/fs/bpf"
+# En el gate, el mismo bpffs atado donde puede escribir (BindPaths en su unidad: ProtectKernelTunables deja /sys entero
+# de solo lectura). El guardián y la CLI lo ven en PIN_ROOT; un conjunto se nombra por su nombre, no por la ruta.
+GATE_PIN_ROOT = "/run/arx/bpffs"
+
+
+def pin_root() -> str:
+    return GATE_PIN_ROOT if os.path.ismount(GATE_PIN_ROOT) else PIN_ROOT
 PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 # nombre, tamaño de clave, de valor, máximo, nombre en el núcleo
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
@@ -1070,8 +1077,9 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries")}
 
 
-def secret_sets(root: str = PIN_ROOT) -> list[str]:
+def secret_sets(root: str | None = None) -> list[str]:
     """Los conjuntos fijados que hay (del más viejo al más nuevo)."""
+    root = root or pin_root()
     try:
         names = [n for n in os.listdir(root) if n.startswith(PIN_PREFIX)]
     except OSError:
@@ -1109,7 +1117,7 @@ class SecretGuard:
         return self.path is not None
 
     @classmethod
-    def create(cls, me: tuple[int, int], root: str = PIN_ROOT, btf_path: str = BTF_PATH,
+    def create(cls, me: tuple[int, int], root: str | None = None, btf_path: str = BTF_PATH,
                pin: bool = True) -> "SecretGuard":
         """Un conjunto nuevo, con `me` = (tgid, comienzo en ticks) registrado como gate y ocupado ANTES de fijar nada
         (nadie más llega a tener un descriptor para escribir). Sin bpffs (pin=False), vive con el gate, como antes."""
@@ -1132,7 +1140,7 @@ class SecretGuard:
                 fds["p_" + hook] = pfd
                 fds[link] = attach(pfd)
             if pin:
-                path = os.path.join(root, f"{PIN_PREFIX}{time.monotonic_ns()}")
+                path = os.path.join(root or pin_root(), f"{PIN_PREFIX}{time.monotonic_ns()}")
                 os.mkdir(path, 0o700)
                 st = os.stat(path)
                 kdev = kernel_dev(st.st_dev)

@@ -1430,13 +1430,19 @@ hand, `sudo arx protect adopt` shows what changed and, with your account, makes 
 asks, in addition, for an account with the `accounts` permission).
 
 **Where the codes' secrets live.** The key each account's authenticator app uses lives with the gate, in
-`/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM, and
-while the gate runs, the kernel refuses to open that file to other processes, and each attempt is a critical alert.
-Today that has limits being closed: with the gate stopped (`systemctl stop arx-gate`), root can read it; so can whoever
-reads the raw disk; and the file is not encrypted. A new key (an enrollment, a recovery with the 12 words) is written
-into `/etc/arx/secrets.json` only until the gate takes it, and then Arx removes it from there. Without the bpf LSM or
-with self-protection off, root can read it, and `arx protect` says so: for those servers, a key (`arx account key add`)
-is what root cannot use. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsync, clamscan, AIDE…) runs
+`/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM, the
+kernel refuses to open that file to every other process, and each attempt is a critical alert. That guard is pinned in
+bpffs (`/sys/fs/bpf/arx-sec-…`): it stays when the gate stops, and the kernel itself refuses to remove it, to unmount
+bpffs or to write into its maps. A gate that comes back does not read the secrets until the guardian checks it and
+hands them over; if the gate and the guardian are both killed, nobody reads them until the server restarts (and Arx
+alerts). Removing Arx with a permit, or turning self-protection off with your account, takes the guard away. The
+gate's memory is locked: what it holds never goes to swap. Where the server has a TPM (with the track that brings it),
+the file is encrypted with a key the TPM seals; without a TPM it is in clear, and whoever reads the raw disk as root (or
+all of memory through `/proc/kcore`, which Arx does not close because it reads it to look for rootkits) can read it:
+`arx protect` says which is your case. A new key (an enrollment, a recovery with the 12 words) is written into
+`/etc/arx/secrets.json` only until the gate takes it, and then Arx removes it from there. Without the bpf LSM or with
+self-protection off, root can read it, and `arx protect` says so: for those servers, a key (`arx account key add`) is
+what root cannot use. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsync, clamscan, AIDE…) runs
 into that file: the kernel refuses it, Arx alerts once per tool (high, not critical), and excluding it is enough;
 backups do not carry those secrets, and after restoring on another server the accounts enroll their code again.
 
@@ -3553,7 +3559,8 @@ BotFather with `/deletebot` if you no longer need it.
 |---|---|
 | `/etc/arx/config.json` | configuration (0600) |
 | `/etc/arx/secrets.json` | model keys, bot token, local keys (0600); an account's authenticator key only until the gate holds it |
-| `/var/lib/arx/gate-totp.json` | the accounts' authenticator keys, the gate's (0600; with the bpf LSM and the gate running, the kernel refuses to open it to other processes) |
+| `/var/lib/arx/gate-totp.json` | the accounts' authenticator keys, the gate's (0600; with the bpf LSM, the kernel refuses to open it to other processes, also with the gate stopped; encrypted with a key sealed by the TPM where there is one) |
+| `/sys/fs/bpf/arx-sec-*` | that file's guard in the kernel, pinned (it goes at reboot, when self-protection is turned off, or when Arx is removed) |
 | `/var/lib/arx/baseline.json` | the baseline |
 | `/var/lib/arx/incidents.jsonl` | every incident, one JSON per line |
 | `/var/lib/arx/findings.json` | known findings and their ids |
