@@ -121,6 +121,25 @@ class OneWritePerSweep(Base):
         self.assertTrue(st[fp31].get("blocked_before"))
         self.assertIn(response.fingerprint(scan("198.51.100.32")), st)
 
+    def test_a_busy_lock_at_the_end_of_the_sweep_does_not_lose_it(self):
+        real = response._flush_batch
+        calls = []
+
+        def busy_once(entries):
+            calls.append(len(entries))
+            if len(calls) == 1:
+                raise config.LockTimeout(110, "ocupado")
+            return real(entries)
+        with mock.patch.object(response, "_flush_batch", busy_once):
+            with response.findings_batch():
+                response.handle(scan("198.51.100.50"), cfg={})
+            with response.findings_batch():
+                response.handle(scan("198.51.100.51"), cfg={})
+        self.assertEqual(calls, [1, 2])
+        st = response.load_findings()
+        self.assertIn(response.fingerprint(scan("198.51.100.50")), st)
+        self.assertIn(response.fingerprint(scan("198.51.100.51")), st)
+
 
 if __name__ == "__main__":
     unittest.main()

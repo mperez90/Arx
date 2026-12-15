@@ -873,7 +873,13 @@ def findings_batch():
         st["depth"] -= 1
         if not st["depth"] and st["entries"]:
             entries, st["entries"] = st["entries"], {}
-            _flush_batch(entries)
+            try:
+                _flush_batch(entries)
+            except OSError:
+                # el cerrojo ocupado demasiado tiempo (LockTimeout) o un fallo de escritura estricta: lo de este
+                # barrido espera al siguiente lote en vez de tumbar el barrido (sus avisos ya salieron)
+                for fp, v in entries.items():
+                    st["entries"].setdefault(fp, v)
 
 
 _KEEP_FLAGS = ("blocked_before", "human_cleared")
