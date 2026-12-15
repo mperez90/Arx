@@ -314,6 +314,8 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
                   for req in PTRACE_REQUESTS]
         rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"{arg}&0xc00", "-F", "success=1",
                    "-k", PRIVBIT_KEY] for sc, arg in PRIVBIT_SYSCALLS]
+        from arx.modules import kcover   # 0.1.2 · cobertura-kernel: process_vm_readv/writev y CLONE_NEWUSER
+        rules += kcover.audit_rules(arch)
     from arx.modules import filewatch  # perezoso: los mismos ficheros que vigila fanotify
     for path in filewatch.sensitive_files()[:DENIED_MAX_PATHS]:
         rules += [["-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall, "-F", f"path={path}",
@@ -331,6 +333,9 @@ def _rule_present(rule: list[str], current: str) -> bool:
         arch = next(v for v in fields if v.startswith("arch="))
         req = next(v for v in fields if v.startswith("a0="))
         return f"-S ptrace -F {req} " in f"{current} " and f"key={PTRACE_KEY}" in current and arch in current
+    if key in ("arx_procmem", "arx_userns"):   # 0.1.2 · cobertura-kernel: la llamada, la clave y la arquitectura
+        from arx.modules import kcover
+        return kcover.rule_present(rule, current)
     if key == PRIVBIT_KEY:   # auditctl -l reescribe la máscara a su manera: basta la llamada, la clave y la arquitectura
         arch = next(v for v in fields if v.startswith("arch="))
         sc = rule[rule.index("-S") + 1]
@@ -356,6 +361,11 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     # `auditctl -s` (rc3 en Rocky 9: 0,70 % de CPU en reposo). Otra vez al cabo de una hora o si auditd se reinicia.
     bad: dict = _audit_watch.setdefault("unloadable", {})
     mono = time.monotonic()
+    from arx.modules import kcover   # 0.1.2 · cobertura-kernel (O11): lo que ya ve el núcleo sale de auditd
+    for arch in sorted({_audit_arch(), "b32"}):
+        for rule in kcover.retired_rules(arch):
+            if _rule_present(rule, current):
+                subprocess.run(["auditctl", "-d", *rule[1:]], capture_output=True, text=True, timeout=10)
     for rule in wanted:
         ident = " ".join(rule)
         if _rule_present(rule, current):
@@ -616,7 +626,8 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
 AUDIT_CONF = "/etc/audit/auditd.conf"
 AUDIT_LOG = "/var/log/audit/audit.log"
 AUDIT_TAIL_STATE = "audit-tail.json"
-AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBIT_KEY)
+AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBIT_KEY,
+              "arx_procmem", "arx_userns")   # 0.1.2 · cobertura-kernel (kcover)
 _WRITER_KEYS = ("arx_ident", CFG_KEY)  # las que dicen quién escribió un fichero vigilado
 AUDIT_READ_MAX = 8 << 20   # por barrido: un atasco se drena en varios barridos, no se salta
 AUDIT_QUEUE_MAX = 200      # eventos pendientes por clave
@@ -719,6 +730,10 @@ def _audit_poll(now: float | None = None) -> None:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
             if k and e and k.group(1) in AUDIT_KEYS:
                 keyed[e.group(0)] = k.group(1)
+        elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
+            queue = _audit_pending.setdefault("arx_login", [])
+            queue.append([text])
+            del queue[:-AUDIT_QUEUE_MAX]
     if keyed:
         grouped: dict[str, list[str]] = {}
         for text in lines:
@@ -1086,8 +1101,16 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
         tname, vname = os.path.basename(exe), os.path.basename(target_exe)
         cg = _proc_cgroup(int(tracer)) if str(tracer).isdigit() else ""
         login = f.get("auid", "4294967295") not in ("4294967295", "-1")
+        quiet = False
         if _PTRACE_SENSITIVE.match(vname):
-            sev = "crit"
+            # 0.1.2 · cobertura-kernel (bloque 7, O10; tercera ronda, O-N3): la misma gravedad que el conector y el
+            # núcleo para el mismo acto: una sesión de administración, informativo (el `sudo strace -p sshd` de un
+            # admin ya no es crítico por aquí); un servicio de paquete (EDR, KernelCare/libcare, CRIU), alto sin
+            # suspender; de fuera de un paquete o desde un sitio temporal, crítico
+            from arx.modules import privwatch
+            auid = int(f["auid"]) if login and str(f.get("auid", "")).isdigit() else None
+            sev = privwatch.memory_sev(auid, exe, int(tracer) if str(tracer).isdigit() else None)
+            quiet = sev != "crit" and auid is None
         elif (str(tracer).isdigit() and _in_a_container(cg, int(tracer))) or \
                 (cg.startswith("system.slice/") and cg.endswith(".service")):
             sev = "high"
@@ -1106,7 +1129,7 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             "why": tr("attaching to another process reads or changes its memory: it is how passwords are stolen "
                       "from sshd or sudo and how code is injected into a service"),
             "target": {"pid": int(tracer) if str(tracer).isdigit() else None, "exe": exe, "victim_pid": victim,
-                       "victim_exe": target_exe, "uid": f.get("uid"),
+                       "victim_exe": target_exe, "uid": f.get("uid"), **({"service_packaged": True} if quiet else {}),
                        # 02-H3: contra sshd, sudo, un agente de claves…: la prueba que el operador puede citar
                        **({"rule": "sensitive_victim"} if _PTRACE_SENSITIVE.match(vname) else {})},
             "fp_key": f"ptrace_attach|{exe}|{target_exe or victim}"})
