@@ -12,16 +12,15 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
-import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import admins, execcaps  # noqa: E402
+from _system_fake import plain_tmpdir  # noqa: E402
 
 HEAD = "User x may run the following commands on h:\n"
 
@@ -70,8 +69,10 @@ class GrantIsRoot(unittest.TestCase):
     def setUp(self):
         old = os.umask(0o022)   # con umask 002 (lo habitual en una cuenta normal) el grupo podría reescribirlos
         self.addCleanup(os.umask, old)
-        self.d = os.path.realpath(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.d, True)
+        # el «sistema» de mentira, donde nadie más que root (o quien corre la prueba) escriba por encima: con un TMPDIR
+        # bajo el home y escribible por el grupo (~/tmp con umask 0002), admins tomaba por reescribible cada binario de
+        # debajo y cada concesión por root, con razón (13 de 19 en una VM Debian 13)
+        self.d = plain_tmpdir(self, trusted_chain=True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.d, "c")
         self.bin = os.path.join(self.d, "bin")

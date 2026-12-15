@@ -7908,8 +7908,19 @@ ES = {
         'ejecutar código desde ficheros anónimos en memoria no lo necesita un servidor, y esto lo cierra para todo el host. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
     'It uses a shell (PHP mail() does): the confinement allows one.':
         'Usa una shell (mail() de PHP la usa): el confinamiento la permite.',
-    'It is an interpreter: see the memfd proposal too.':
-        'Es un intérprete: mira también la propuesta de memfd.',
+    "It is an interpreter: Arx's kernel shield refuses to run code it loads into memory (memfd) on this server.":
+        'Es un intérprete: el escudo del núcleo de Arx niega ejecutar el código que cargue en memoria (memfd) en este '
+        'servidor.',
+    "It is an interpreter: Arx's kernel shield records code it loads into memory (memfd), in observe mode on this "
+    "server; the memfd proposal covers it too.":
+        'Es un intérprete: el escudo del núcleo de Arx apunta el código que cargue en memoria (memfd), en modo '
+        'observación en este servidor; la propuesta de memfd también lo cubre.',
+    "It is an interpreter: code it loads into memory (memfd) is covered by the memfd proposal and by Arx's kernel shield "
+    "once it is loaded (arx doctor).":
+        'Es un intérprete: el código que cargue en memoria (memfd) lo cubren la propuesta de memfd y el escudo del núcleo '
+        'de Arx cuando esté cargado (arx doctor).',
+    "It is an interpreter: code it loads into memory (memfd) is covered by the memfd proposal.":
+        'Es un intérprete: el código que cargue en memoria (memfd) lo cubre la propuesta de memfd.',
     '{unit} runs a program that was replaced on disk: its Landlock rules still point to the old one, so a hot upgrade (USR2) would be denied':
         '{unit} ejecuta un programa que se sustituyó en el disco: sus reglas de Landlock siguen apuntando al viejo, así que una actualización en caliente (USR2) se negaría',
     'restart it so the confinement follows the new program:  systemctl restart {unit}':
