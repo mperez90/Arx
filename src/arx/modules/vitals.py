@@ -80,6 +80,11 @@ def _queue(finding: dict) -> None:
             _pending.append((_here(), finding))
 
 
+def report(finding: dict) -> None:
+    """Un hallazgo de la salud del guardián que sale en el barrido siguiente (lo usa el arranque)."""
+    _queue(finding)
+
+
 def _note(entry: dict) -> None:
     with _lock:
         if len(_records) < 128:

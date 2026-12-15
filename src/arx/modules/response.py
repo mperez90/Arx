@@ -987,7 +987,9 @@ def _intend_block(finding: dict, revert: dict) -> str | None:
     rec = _block_record(finding, revert, None, _now(), None, None)
     rec["intent"] = token
     try:
-        config.write_json(_blocks_path(), [*_load_blocks(), rec])
+        # verificación final N3: con el disco lleno, estricta en /run/arx (memoria) y al disco en cuanto quepa:
+        # llenar el disco no desactiva la contención. Al arrancar, orphan_account_locks avisa de lo que se perdiera
+        config.write_json_or_run(_blocks_path(), [*_load_blocks(), rec])
     except OSError:
         return None
     return token
@@ -2464,10 +2466,13 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
                n=len(restored), key=key, n2=len(quarantined)))
 
 
+SHADOW_PATH = "/etc/shadow"
+
+
 def _shadow_entry(user: str) -> list[str] | None:
     """Campos de la cuenta en /etc/shadow. None si no se puede leer."""
     try:
-        with open("/etc/shadow", encoding="utf-8", errors="replace") as f:
+        with open(SHADOW_PATH, encoding="utf-8", errors="replace") as f:
             for line in f:
                 fields = line.rstrip("\n").split(":")
                 if fields[0] == user and len(fields) >= 8:
@@ -2475,6 +2480,35 @@ def _shadow_entry(user: str) -> list[str] | None:
     except OSError:
         pass
     return None
+
+
+def orphan_account_locks() -> list[dict]:
+    """Verificación final N3: al arrancar, las cuentas cerradas como las cierra Arx (`usermod -L -e 1`: un hash con «!»
+    delante y caducidad 1) sin un bloqueo suyo registrado. Pasa si Arx la cerró con el disco lleno y el servidor se
+    reinició antes de que el registro, que esperaba en /run, llegara al disco. No se reconstruye (pudo cerrarla otro con
+    el mismo comando): se avisa con cómo abrirla."""
+    try:
+        with open(SHADOW_PATH, encoding="utf-8", errors="replace") as f:
+            rows = [line.rstrip("\n").split(":") for line in f]
+    except OSError:
+        return []
+    mine = {b["revert"].get("user") for b in _load_blocks() if _is_account_lock(b)}
+    out = []
+    for fields in rows:
+        if len(fields) < 8 or fields[0] in mine or fields[0] == "root":
+            continue
+        pw, expire = fields[1], fields[7]
+        if not (pw.startswith("!$") and len(pw) > 4 and expire == "1"):
+            continue
+        user = fields[0]
+        out.append({"sev": "high", "kind": "account_lock_orphan", "item": user, "target": {"user": user},
+                    "fp_key": f"account_lock_orphan|{user}",
+                    "detail": tr("the account '{user}' is locked the way Arx locks accounts but Arx has no record of "
+                                 "it (locked with the disk full and restarted before the record reached the disk?). "
+                                 "If you want it open:  sudo usermod -U {user} && sudo chage -E -1 {user}", user=user),
+                    "why": tr("a lock without its record cannot be undone with arx unlock; it can also be someone "
+                              "else's lock")})
+    return out
 
 
 def _shadow_state(user: str) -> tuple[bool, str] | None:

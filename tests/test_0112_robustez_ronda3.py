@@ -658,12 +658,53 @@ class AccountLockIntent(Base):
     def usermods(self):
         return [c for c in self.calls if c and c[0] == "usermod"]
 
-    def test_rn6_with_the_disk_full_an_account_is_not_locked_without_its_record(self):
+    def test_n3_with_the_disk_full_the_account_is_locked_and_its_record_waits_in_run(self):
+        """Verificación final N3 (decisión del integrador): llenar el disco no desactiva la contención. El registro va
+        a /run/arx (estricto ahí) y al disco en cuanto cabe."""
+        os.environ["ARX_RUN_DIR"] = str(self.d / "run")
+        self.addCleanup(os.environ.pop, "ARX_RUN_DIR", None)
+        for name in ("state", "own-writes"):   # en un servidor los ficheros de cerrojo ya existen antes de llenarse
+            with config.locked(name):
+                pass
+        with FullDisk(os.environ["ARX_STATE_DIR"], free=0):
+            ok, msg = response._lock_account("ana", {"kind": "login_users", "detail": "x"})
+            self.assertTrue(ok, msg)
+            self.assertEqual(len(self.usermods()), 1)
+            self.assertTrue(config._run_file(str(response._blocks_path())).exists())   # el registro, en /run
+        self.assertEqual([b["revert"]["user"] for b in response._load_blocks()], ["ana"])
+        config._overlay.clear()          # el servicio muere y vuelve (con sitio ya): lo recupera de /run
+        config.degrade_when_unwritable(False)
+        config.degrade_when_unwritable(True)
+        self.assertGreaterEqual(config.flush_overlays(), 1)   # el bloqueo (y lo demás que esperaba)
+        with open(response._blocks_path()) as fh:
+            self.assertEqual([b["revert"]["user"] for b in json.load(fh)], ["ana"])
+
+    def test_n3_if_not_even_run_takes_it_the_account_is_not_locked(self):
+        os.environ["ARX_RUN_DIR"] = str(self.d / "run-ro")
+        self.addCleanup(os.environ.pop, "ARX_RUN_DIR", None)
+        (self.d / "run-ro").write_text("no es un directorio")   # /run/arx no admite nada
+        for name in ("state", "own-writes"):
+            with config.locked(name):
+                pass
         with FullDisk(os.environ["ARX_STATE_DIR"], free=0):
             ok, msg = response._lock_account("ana", {"kind": "login_users", "detail": "x"})
         self.assertFalse(ok)
         self.assertIn("NO se bloqueó", msg)
         self.assertEqual(self.usermods(), [])
+
+    def test_n3_at_start_a_lock_without_its_record_is_said(self):
+        shadow = self.d / "shadow"
+        shadow.write_text("root:$6$r:19000:0:99999:7:::\n"
+                          "ana:!$6$salt$hash:19000:0:99999:7::1:\n"        # como la deja `usermod -L -e 1`
+                          "bob:$6$salt$hash:19000:0:99999:7:::\n"
+                          "daemon:*:19000:0:99999:7:::\n"
+                          "eva:!$6$salt$hash:19000:0:99999:7::1:\n")
+        config.write_json(response._blocks_path(), [{"fp": "x", "revert": {"tool": "usermod", "user": "eva"}}])
+        with mock.patch.object(response, "SHADOW_PATH", str(shadow)):
+            got = response.orphan_account_locks()
+        self.assertEqual([f["target"]["user"] for f in got], ["ana"])
+        self.assertEqual(got[0]["kind"], "account_lock_orphan")
+        self.assertIn("usermod -U ana", got[0]["detail"])
 
     def test_rn6_the_record_is_on_disk_before_usermod_runs_and_is_replaced_after(self):
         seen = []

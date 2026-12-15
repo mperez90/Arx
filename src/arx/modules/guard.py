@@ -2691,6 +2691,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         config.degrade_when_unwritable(True)
         from arx.modules import service
         _quietly(service.clear_upgrade_mark, False)
+        if response._is_linux_root():   # N3: una cuenta cerrada por Arx cuyo registro se perdió (disco lleno + reinicio)
+            for f in _quietly(response.orphan_account_locks, []) or []:
+                vitals.report(f)
         # rc8: el vigía de ransomware compite por el intérprete con los demás hilos; un cifrador rápido escribe un
         # fichero por milisegundo, así que el turno pasa cada 1 ms (5 por defecto). Solo cuesta si hay hilos en
         # espera a la vez: en reposo, nada. B6 (revisión 0.1.2): medido, ver SWITCH_INTERVAL_S.

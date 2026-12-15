@@ -490,6 +490,27 @@ def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
     _run_mirror(key, raw, sig)
 
 
+def write_json_or_run(path: Path, data) -> bool:
+    """Verificación final N3: estricta en el disco y, si no cabe (disco lleno, en el servicio), estricta en /run/arx: la
+    copia en memoria (tmpfs) tiene que quedar o lanza. True si quedó en el disco; False si espera en /run (y en la capa
+    en memoria, que la escribe en el disco en cuanto cabe). Para lo que no puede esperar a que haya sitio pero tampoco
+    puede hacerse sin registro (bloquear una cuenta)."""
+    path = Path(path)
+    try:
+        return write_json(path, data)
+    except OSError as e:
+        if not (_degrade[0] and getattr(e, "errno", None) in UNWRITABLE_ERRNOS):
+            raise
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8", "backslashreplace")
+        key, sig = str(path), _file_sig(path)
+        if not _run_mirror(key, raw, sig):
+            raise
+        with _events_lock:
+            _overlay.pop(key, None)
+            _overlay[key] = (raw, sig)
+        return False
+
+
 def _forget_overlay(key: str) -> None:
     """Lo del disco vuelve a mandar: fuera de la capa en memoria y de su copia en /run."""
     with _events_lock:
@@ -584,16 +605,17 @@ def _run_file(key: str) -> Path | None:
                                        + ".json")
 
 
-def _run_mirror(key: str, raw: bytes, sig: tuple | None) -> None:
+def _run_mirror(key: str, raw: bytes, sig: tuple | None) -> bool:
+    """True si la copia quedó en /run."""
     f = _run_file(key)
     if f is None or len(raw) > RUN_OVERLAY_MAX_BYTES or not _run_allowed(key):
-        return
+        return False
     try:
         f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         _run_seen.pop(str(f.parent), None)
         used = sum(p.stat().st_size for p in f.parent.iterdir() if p.name != f.name)
         if used + len(raw) > RUN_OVERLAY_MAX_BYTES:
-            return
+            return False
         head = json.dumps({"path": key, "sig": list(sig) if sig is not None else None}).encode() + b"\n"
         tmp = f.with_name(f".{f.name}.{os.getpid()}.{secrets.token_hex(4)}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -606,7 +628,8 @@ def _run_mirror(key: str, raw: bytes, sig: tuple | None) -> None:
                 os.unlink(tmp)
             raise
     except OSError:
-        return
+        return False
+    return True
 
 
 def _run_forget(key: str) -> None:

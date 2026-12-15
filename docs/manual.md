@@ -2346,9 +2346,11 @@ its copy: for what the server deleted, `arx witness verify <server>` on the witn
 **With the disk full** Arx keeps watching and acting: what it cannot write (up to 256 incidents) waits in memory and is
 written, in order, as soon as there is room; it tells you once (`disk_full`, high) and warns before that when little
 room is left (`disk_low`). State that cannot be written waits in memory with a copy in `/run/arx/overlay` (RAM, not
-the full disk): if the service restarts it picks it up again, and the `arx` commands see it. Locking an account is the
-exception, because the lock outlives a reboot and that copy does not: its record is written to disk before the account
-is locked, and if it cannot be written the account is not locked (the rest of the containment still applies). A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as
+the full disk): if the service restarts it picks it up again, and the `arx` commands see it (only Arx's own
+memory-only state files go there; anything else found there is discarded and reported). Filling the disk does not
+switch off containment: an account is still locked, with its record written first to `/run/arx` and to disk as soon as
+there is room. Because that lock outlives a reboot and the copy in `/run` does not, at start Arx reports any account
+locked the way it locks accounts but without a record, with the command to open it. A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as
 `<file>.corrupt-<date>`, goes back to the previous copy (`.bak`, kept for the baseline, the active blocks, the
 findings, the accounts and the configuration) and tells you (`state_corrupt`, high).
 

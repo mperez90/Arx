@@ -2381,9 +2381,11 @@ línea falsificada. El testigo guarda su copia: para lo que el servidor borró, 
 **Con el disco lleno** Arx sigue vigilando y actuando: lo que no puede escribir (hasta 256 incidentes) espera en
 memoria y se escribe, en orden, en cuanto hay sitio; te lo dice una vez (`disk_full`, alto) y avisa antes, cuando queda
 poco sitio (`disk_low`). El estado que no se puede escribir espera en memoria con una copia en `/run/arx/overlay`
-(RAM, no el disco lleno): si el servicio se reinicia lo recupera, y los comandos `arx` lo ven. La excepción es bloquear
-una cuenta, porque el bloqueo sobrevive a un reinicio y esa copia no: su registro se escribe en disco antes de cerrar
-la cuenta y, si no se puede, la cuenta no se cierra (el resto de la contención sigue). Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como
+(RAM, no el disco lleno): si el servicio se reinicia lo recupera, y los comandos `arx` lo ven (ahí solo van los
+ficheros de estado de Arx que esperan en memoria; cualquier otra cosa que aparezca se descarta y se avisa). Llenar el
+disco no desactiva la contención: una cuenta se bloquea igual, con su registro primero en `/run/arx` y en el disco en
+cuanto hay sitio. Como ese bloqueo sobrevive a un reinicio y la copia de `/run` no, al arrancar Arx avisa de las
+cuentas cerradas como las cierra él pero sin registro, con el comando para abrirlas. Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como
 `<fichero>.corrupt-<fecha>`, vuelve a la copia anterior (`.bak`, que se guarda de la línea base, los bloqueos activos,
 los hallazgos, las cuentas y la configuración) y te avisa (`state_corrupt`, alto).
 

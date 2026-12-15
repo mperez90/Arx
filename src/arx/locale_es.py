@@ -7317,4 +7317,8 @@ ES = {
         'ahí solo escribe root: alguien con root intentó colar un fichero a Arx',
     'lines missing: {a}-{b} of its incident log never reached the witness (the server says they are gone: skipped or removed before they were sent); the witness checks the chain again from line {c}':
         'faltan líneas: las {a}-{b} de su registro de incidentes no llegaron nunca al testigo (el servidor dice que ya no están: saltadas o borradas antes de salir); el testigo vuelve a comprobar la cadena desde la línea {c}',
+    "the account '{user}' is locked the way Arx locks accounts but Arx has no record of it (locked with the disk full and restarted before the record reached the disk?). If you want it open:  sudo usermod -U {user} && sudo chage -E -1 {user}":
+        "la cuenta '{user}' está cerrada como las cierra Arx pero Arx no tiene registro de ello (¿cerrada con el disco lleno y reiniciado antes de que el registro llegara al disco?). Si la quieres abierta:  sudo usermod -U {user} && sudo chage -E -1 {user}",
+    "a lock without its record cannot be undone with arx unlock; it can also be someone else's lock":
+        'un bloqueo sin su registro no se deshace con arx unlock; también puede ser el bloqueo de otra persona',
 }
