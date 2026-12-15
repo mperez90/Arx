@@ -22,9 +22,10 @@ from arx.modules import netcover, sensors  # noqa: E402
 NOW = 1_765_400_000.0
 
 
-def _tcp_packet(dst: str, sport: int, dport: int, payload: bytes = b"SSH-2.0-OpenSSH_9.6\r\n") -> bytes:
-    tcp = struct.pack("!HHIIBBHHH", sport, dport, 1, 1, 5 << 4, 0x18, 64240, 0, 0) + payload
-    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 0, 0, 64, 6, 0, socket.inet_aton("10.0.0.4"),
+def _tcp_packet(dst: str, sport: int, dport: int, payload: bytes = b"SSH-2.0-OpenSSH_9.6\r\n", seq: int = 1,
+                src: str = "10.0.0.4") -> bytes:
+    tcp = struct.pack("!HHIIBBHHH", sport, dport, seq, 1, 5 << 4, 0x18, 64240, 0, 0) + payload
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 0, 0, 64, 6, 0, socket.inet_aton(src),
                      socket.inet_aton(dst))
     return ip + tcp
 
@@ -42,6 +43,30 @@ class Rules(unittest.TestCase):
         text = netcover.sshwire_rules_text("", ih=False)
         self.assertIn("@th,160,32 0x5353482d", text)   # cabecera TCP de 20 bytes
         self.assertIn("@th,256,32 0x5353482d", text)   # con marcas de tiempo (32)
+        self.assertIn("tcp doff 15 @th,480,32 0x5353482d", text)   # opciones TCP (MD5…) no lo mueven fuera
+
+    def test_split_banners_and_the_server_side_are_covered(self):
+        # revisión #10: sin PSH (MSG_MORE), la cadena del servidor en la respuesta y los trozos de 1 a 3 bytes
+        text = netcover.sshwire_rules_text("", ih=True)
+        self.assertNotIn("psh", text)
+        self.assertIn('input meta l4proto tcp ct direction reply @ih,0,32 0x5353482d', text)
+        self.assertIn('log prefix "arxsshr:"', text)
+        self.assertIn("add rule inet arx arxssh_o @ih,24,8 != 0 return", text)
+        self.assertIn("add rule inet arx arxssh_o @ih,24,8 0 return", text)
+        self.assertIn("@ih,0,8 { 0x53, 0x48, 0x2d } add @sshsplit4 { ip saddr . tcp sport . ip daddr . tcp dport }",
+                      text)
+        self.assertIn("add @sshsplit4 { ip daddr . tcp dport . ip saddr . tcp sport }", text)   # misma orientación
+        self.assertIn('@sshsplit4 limit rate 200/second burst 100 packets log prefix "arxsshi:"', text)
+        self.assertLess(text.index("add chain inet arx arxssh_o"), text.index("jump arxssh_o"))
+
+    def test_the_old_rules_are_replaced_by_handle(self):
+        old = ("table inet arx {\n\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n"
+               "\t\tmeta l4proto tcp ct direction original tcp flags & psh == psh @ih,0,32 0x5353482d update @ssh_rl "
+               "{ meta skuid limit rate 30/minute burst 10 packets } log prefix \"arxssh:\" group 9 # handle 41\n"
+               "\t}\n\tset ssh_rl {\n\t\ttype uid\n\t}\n}\n")
+        text = netcover.sshwire_rules_text(old)
+        self.assertIn("delete rule inet arx output handle 41", text)
+        self.assertNotIn("add set inet arx ssh_rl", text)
 
 
 class Events(unittest.TestCase):
@@ -56,6 +81,33 @@ class Events(unittest.TestCase):
     def test_a_packet_that_does_not_start_with_the_banner_is_ignored(self):
         netcover.dispatch([("arxssh:", 1003, _tcp_packet("203.0.114.9", 40122, 2222, b"GET / HTTP/1.1"))], NOW)
         self.assertEqual(netcover._ssh_wire, {})
+
+    def test_the_server_banner_in_the_reply_names_the_local_client(self):
+        pkt = _tcp_packet("10.0.0.4", 2222, 40122, src="203.0.114.9")   # entra: del servidor al puerto local
+        netcover.dispatch([("arxsshr:", None, pkt)], NOW)
+        self.assertIn((40122, "203.0.114.9", 2222), netcover._ssh_wire)
+
+    def test_a_banner_split_by_the_client_is_joined_by_sequence(self):
+        netcover._ssh_pieces.clear()
+        self.addCleanup(netcover._ssh_pieces.clear)
+        pieces = [(b"SH-2.0-Go\r\n", 1001), (b"S", 1000)]   # desordenados
+        for data, seq in pieces:
+            netcover.dispatch([("arxssho:", 1003, _tcp_packet("203.0.114.9", 40123, 2222, data, seq=seq))], NOW)
+        self.assertEqual(netcover._ssh_wire.get((40123, "203.0.114.9", 2222), (None,))[0], 1003)
+        # en los dos extremos y en trozos de un byte, con la secuencia dando la vuelta
+        for i, ch in enumerate(b"SSH-"):
+            seq = (0xFFFFFFFE + i) & 0xFFFFFFFF
+            pkt = _tcp_packet("10.0.0.4", 2222, 40124, bytes([ch]), seq=seq, src="203.0.114.9")
+            netcover.dispatch([("arxsshi:", None, pkt)], NOW)
+        self.assertIn((40124, "203.0.114.9", 2222), netcover._ssh_wire)
+
+    def test_small_pieces_of_other_protocols_are_not_ssh(self):
+        netcover._ssh_pieces.clear()
+        self.addCleanup(netcover._ssh_pieces.clear)
+        for data, seq in ((b"S", 5), (b"ELECT 1", 6), (b"H", 900), (b"ELO x", 901)):
+            netcover.dispatch([("arxssho:", 1003, _tcp_packet("203.0.114.9", 40125, 3306, data, seq=seq))], NOW)
+        self.assertEqual(dict(netcover._ssh_wire), {})
+        self.assertLessEqual(len(netcover._ssh_pieces), netcover.SSH_PIECES_FLOWS)
 
     def test_the_owner_pid_is_found_by_its_socket(self):
         netcover.note_ssh_wire(1003, _tcp_packet("203.0.114.9", 40122, 2222), NOW)

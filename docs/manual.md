@@ -2555,7 +2555,8 @@ rotates its port, its addresses or its DNS names, and one that talks over a sing
 seen; a slow DNS tunnel and one that rotates its domains add up over a day (the information in new names, a label that
 repeats counted once and the resolv.conf search suffix taken off; per account, however few names each domain gets); a container process that enters the
 host, leaves its cgroup and double-forks is still the container's by birth (the kernel's fork notices); a renamed or
-rebuilt SSH client is recognised by its protocol on the wire; an access log written by anyone but the web server
+rebuilt SSH client is recognised by its protocol on the wire (its own banner or its server's, even split into
+pieces); an access log written by anyone but the web server
 blocks nobody; and with Linux before 6.15 a service broken by its Landlock confinement after an update is brought
 back by a trial start under the kernel's audit, widened only with what its package or root's configuration declares
 (never removed on a hunch).

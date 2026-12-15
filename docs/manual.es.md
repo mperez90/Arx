@@ -2594,7 +2594,8 @@ túnel DNS lento y uno que rota de dominio se suman a lo largo de un día (la in
 etiqueta que se repite cuenta una vez y sin el sufijo de búsqueda de resolv.conf; por cuenta, por pocos nombres que
 reciba cada dominio); un proceso de un contenedor que entra en el
 host, sale de su cgroup y hace doble fork sigue siendo del contenedor por nacimiento (los avisos de fork del núcleo);
-un cliente SSH renombrado o recompilado se reconoce por su protocolo en el cable; un registro de acceso que escribe
+un cliente SSH renombrado o recompilado se reconoce por su protocolo en el cable (su cadena o la de su servidor,
+aunque vengan en trozos); un registro de acceso que escribe
 alguien que no es el servidor web no bloquea a nadie; y con Linux anterior a 6.15, un servicio que su confinamiento
 Landlock rompe tras una actualización vuelve con un arranque de prueba bajo la auditoría del núcleo, ampliado solo con
 lo que declaran su paquete o la configuración de root (nunca se quita por intuición).

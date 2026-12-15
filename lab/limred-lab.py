@@ -386,6 +386,7 @@ def part_sshwire() -> None:
     shutil.copy(sys.executable, fake)   # otro programa, otro nombre: ningún hash de ssh casa
     client = None
     sock = None
+    extra = []
     try:
         response._nft_setup()
         check("la regla del cable carga (@ih o desplazamientos)", netcover._nft_text(
@@ -416,8 +417,36 @@ def part_sshwire() -> None:
               bool(tool) and tool["category"] == "tunnel", str(tool))
         check("sin el cable, nada (el límite de antes)",
               sensors._classify_tool(client.pid, fake, [a.decode() for a in argv]) is None)
+        # revisión #10: el cliente parte su cadena («S» + «SH-2.0-…»): la del servidor, en la respuesta, lo dice; y si
+        # el servidor también la parte, los trozos se juntan por secuencia
+        server2 = subprocess.Popen(["ip", "netns", "exec", "lrpeer", sys.executable, "-c",
+                                    "import socket,time\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+                                    "s.bind(('10.77.0.2',2223));s.listen(4)\n"
+                                    "while True:\n c,_=s.accept();c.setsockopt(6,1,1);c.send(b'S');time.sleep(0.3)\n"
+                                    " c.send(b'SH-2.0-X\\r\\n');c.recv(64)\n"])
+        extra.append(server2)
+        time.sleep(0.5)
+        split = ("import os,socket,time,sys\nos.setgid(65534);os.setuid(65534)\n"
+                 "s=socket.create_connection(('10.77.0.2',int(sys.argv[1])));s.setsockopt(6,1,1)\n"
+                 "b=b''\nwhile b'\\n' not in b: b+=s.recv(64)\n"
+                 "s.send(b'S');time.sleep(0.3);s.send(b'SH-2.0-Go\\r\\n')\ntime.sleep(30)\n")
+        for port, want, what in ((2222, {netcover.SSH_PREFIX_R}, "la cadena del servidor (respuesta)"),
+                                 (2223, {netcover.SSH_PREFIX_O, netcover.SSH_PREFIX_I}, "los trozos de los dos extremos")):
+            cli = subprocess.Popen([fake, "-c", split, str(port)])
+            extra.append(cli)
+            seen, t0 = [], time.time()
+            while time.time() - t0 < 6 and not want <= {x[0] for x in seen}:
+                try:
+                    seen += netcover.packets(sock.recv(1 << 16))
+                except OSError:
+                    continue
+            netcover._ssh_pids.clear()
+            netcover.dispatch(seen)
+            pids = netcover.ssh_wire_pids()
+            check(f"cadena partida a :{port}: {what} lo dice", want <= {x[0] for x in seen} and cli.pid in pids,
+                  f"{sorted({x[0] for x in seen})} {pids} vs {cli.pid}")
     finally:
-        for p in (client, server):
+        for p in [client, server] + extra:
             if p:
                 p.kill()
         if sock:

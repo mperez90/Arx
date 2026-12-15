@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import collections
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -66,7 +67,7 @@ def packets(data: bytes) -> list[tuple[str, int | None, bytes]]:
 # Una copia retocada de ssh que además cambia de nombre y de comm no casaba ni por nombre ni por contenido. El
 # protocolo no se puede cambiar: RFC 4253 §4.2, el cliente manda primero su cadena de identificación, que empieza por
 # «SSH-2.0-» (o «SSH-1.99-»); un servidor no habla con quien no la manda. Una regla de salida mira solo los 4 primeros
-# bytes de los datos de lo que INICIA este host (`ct direction original`, con PSH) y, si son «SSH-», lo manda por NFLOG
+# bytes de los datos de lo que INICIA este host (`ct direction original`) y, si son «SSH-», lo manda por NFLOG
 # con su cuenta y un límite por cuenta. El dueño del socket ES un cliente SSH, se llame como se llame. No se guarda nada
 # del contenido: la 5-tupla y la cuenta.
 SSH_PREFIX = "arxssh:"
@@ -75,24 +76,83 @@ SSH_RATE = "30/minute burst 10 packets"
 SSH_WIRE_MAX, SSH_WIRE_TTL_S = 512, 6 * 3600
 _ssh_wire: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()   # (sport, dst, dport) → (uid, cuándo)
 _ssh_pids: dict = {}   # pid → (sport, dst, dport)
+# 0.1.2 · lim-red (revisión #10): un cliente retocado que parte su cadena en «S» + «SH-2.0-…» (o la manda sin PSH, con
+# MSG_MORE) no casaba. Tres cosas: la regla de salida ya no exige PSH; la cadena del SERVIDOR, que llega en
+# `ct direction reply` (un sshd de serie no la parte); y si alguno de los dos extremos manda un trozo de 1 a 3 bytes que
+# puede empezar «SSH-», el flujo entra unos segundos en un set y sus trozos van por NFLOG (solo los primeros bytes):
+# Arx los junta por su número de secuencia. Partir en los dos extremos ya no sirve.
+SSH_PREFIX_R = "arxsshr:"   # la cadena del servidor (entrada)
+SSH_PREFIX_O = "arxssho:"   # trozos que salen
+SSH_PREFIX_I = "arxsshi:"   # trozos que entran
+SSH_SPLIT_SET = "sshsplit"
+SSH_SPLIT_S = 10
+SSH_PIECES_MAX, SSH_PIECES_FLOWS, SSH_PIECES_TTL_S = 16, 256, 30
+_ssh_pieces: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (clave, sentido) → trozos
+
+
+def _ssh_old_rules(present: str) -> list[str]:
+    """Las reglas del cable de antes (con PSH, sin la del servidor) por handle, para cambiarlas."""
+    from arx.modules import response
+    out = []
+    for chain in ("output", "input"):
+        for line in response._nft_chain(present, chain).splitlines():
+            m = re.search(r"# handle (\d+)", line)
+            if m and ('prefix "arxssh' in line or "jump arxssh_" in line or f"@{SSH_SPLIT_SET}" in line):
+                out.append(f"delete rule inet arx {chain} handle {m.group(1)}")
+    return out
 
 
 def sshwire_rules_text(present: str, ih: bool = True) -> str:
-    """El set de límite y la regla (o las dos de desplazamiento TCP, sin `@ih`: núcleos antiguos) si faltan."""
-    if f'"{SSH_PREFIX}"' in present:
+    """Los sets, las dos cadenas de trozos y las reglas, si faltan (con `@ih`, o por cada desplazamiento TCP posible en
+    núcleos sin él: un atacante mueve el comienzo de los datos con opciones TCP)."""
+    if f'"{SSH_PREFIX_R}"' in present and f'"{SSH_PREFIX_O}"' in present:
         return ""
-    lines = []
+    lines = _ssh_old_rules(present)
     if f"set {SSH_RL_SET} " not in present:
         lines.append(f"add set inet arx {SSH_RL_SET} {{ type uid; flags dynamic, timeout; timeout 1m; size 4096; }}")
-    head = "add rule inet arx output meta l4proto tcp ct direction original tcp flags & psh == psh"
-    tail = f'update @{SSH_RL_SET} {{ meta skuid limit rate {SSH_RATE} }} log prefix "{SSH_PREFIX}" group {GROUP}'
-    for match in (["@ih,0,32 0x5353482d"] if ih else ["@th,160,32 0x5353482d", "@th,256,32 0x5353482d"]):
-        lines.append(f"{head} {match} {tail}")
+    for fam, addr in (("4", "ipv4_addr"), ("6", "ipv6_addr")):
+        if f"set {SSH_SPLIT_SET}{fam} " not in present:
+            lines.append(f"add set inet arx {SSH_SPLIT_SET}{fam} {{ type {addr} . inet_service . {addr} . inet_service; "
+                         f"flags dynamic, timeout; timeout {SSH_SPLIT_S}s; size 4096; }}")
+    offs = [(None, 0)] if ih else [(d, d * 32) for d in range(5, 16)]
+
+    def at(doff, base, bit, width):
+        return f"@ih,{bit},{width}" if doff is None else f"tcp doff {doff} @th,{base + bit},{width}"
+    rl = f"update @{SSH_RL_SET} {{ meta skuid limit rate {SSH_RATE} }}"
+    log = "log prefix \"{p}\" group " + str(GROUP) + " snaplen 160"
+    keys = {"o": {"4": "ip saddr . tcp sport . ip daddr . tcp dport", "6": "ip6 saddr . tcp sport . ip6 daddr . tcp dport"},
+            "r": {"4": "ip daddr . tcp dport . ip saddr . tcp sport", "6": "ip6 daddr . tcp dport . ip6 saddr . tcp sport"}}
+    for way in ("o", "r"):
+        chain = f"arxssh_{way}"
+        lines += [f"add chain inet arx {chain}", f"flush chain inet arx {chain}"]
+        for doff, base in offs:   # 4 bytes o más: no es un trozo (vuelve a la cadena que llamó)
+            lines += [f"add rule inet arx {chain} {at(doff, base, 24, 8)} != 0 return",
+                      f"add rule inet arx {chain} {at(doff, base, 24, 8)} 0 return"]
+        for doff, base in offs:   # de 1 a 3 bytes y empieza por S, H o «-»: el flujo, unos segundos al set
+            for fam in ("4", "6"):
+                nf = "ipv4" if fam == "4" else "ipv6"
+                lines.append(f"add rule inet arx {chain} meta nfproto {nf} {at(doff, base, 0, 8)} {{ 0x53, 0x48, 0x2d }} "
+                             f"add @{SSH_SPLIT_SET}{fam} {{ {keys[way][fam]} }}")
+    head_o = "add rule inet arx output meta l4proto tcp ct direction original"
+    head_r = "add rule inet arx input meta l4proto tcp ct direction reply"
+    lines.append(f"{head_o} jump arxssh_o")
+    for doff, base in offs:
+        lines.append(f"{head_o} {at(doff, base, 0, 32)} 0x5353482d {rl} {log.format(p=SSH_PREFIX)}")
+    for fam in ("4", "6"):
+        lines.append(f"{head_o} {keys['o'][fam]} @{SSH_SPLIT_SET}{fam} limit rate 200/second burst 100 packets "
+                     f"{log.format(p=SSH_PREFIX_O)}")
+    lines.append(f"{head_r} jump arxssh_r")
+    for doff, base in offs:
+        lines.append(f"{head_r} {at(doff, base, 0, 32)} 0x5353482d limit rate 20/second burst 50 packets "
+                     f"{log.format(p=SSH_PREFIX_R)}")
+    for fam in ("4", "6"):
+        lines.append(f"{head_r} {keys['r'][fam]} @{SSH_SPLIT_SET}{fam} limit rate 200/second burst 100 packets "
+                     f"{log.format(p=SSH_PREFIX_I)}")
     return "\n".join(lines) + "\n"
 
 
-def _tcp_tuple(packet: bytes) -> tuple[str, int, str, int, bytes] | None:
-    """(origen, puerto origen, destino, puerto destino, datos) de un paquete IPv4/IPv6 TCP."""
+def _tcp_tuple(packet: bytes) -> tuple | None:
+    """(origen, puerto origen, destino, puerto destino, datos, secuencia) de un paquete IPv4/IPv6 TCP."""
     if not packet:
         return None
     v = packet[0] >> 4
@@ -105,22 +165,67 @@ def _tcp_tuple(packet: bytes) -> tuple[str, int, str, int, bytes] | None:
         return None
     if len(packet) < u + 20:
         return None
-    sport, dport = struct.unpack_from("!HH", packet, u)
+    sport, dport, seq = struct.unpack_from("!HHI", packet, u)
     doff = (packet[u + 12] >> 4) * 4
-    return src, sport, dst, dport, packet[u + doff:]
+    return src, sport, dst, dport, packet[u + doff:], seq
 
 
-def note_ssh_wire(uid, packet: bytes, now: float | None = None) -> tuple | None:
+def _ssh_seen(key: tuple, uid, now: float) -> tuple:
+    old = _ssh_wire.pop(key, None)
+    _ssh_wire[key] = (uid if uid is not None else (old[0] if old else None), now)
+    while len(_ssh_wire) > SSH_WIRE_MAX:
+        _ssh_wire.popitem(last=False)
+    return key
+
+
+def note_ssh_wire(uid, packet: bytes, now: float | None = None, reply: bool = False) -> tuple | None:
+    """La cadena «SSH-» al comienzo de un paquete: la del cliente (sale) o, `reply`, la del servidor (entra: el puerto
+    local es entonces el de destino)."""
     t = _tcp_tuple(packet)
     if not t or not t[4].startswith(b"SSH-"):
         return None   # la regla ya lo filtra; aquí se comprueba otra vez (un paquete hostil no cuela otra cosa)
     now = time.time() if now is None else now
-    key = (t[1], t[2], t[3])
-    _ssh_wire.pop(key, None)
-    _ssh_wire[key] = (uid, now)
-    while len(_ssh_wire) > SSH_WIRE_MAX:
-        _ssh_wire.popitem(last=False)
-    return key
+    return _ssh_seen((t[3], t[0], t[1]) if reply else (t[1], t[2], t[3]), None if reply else uid, now)
+
+
+def _ssh_join(pieces: dict) -> bytes:
+    """Los primeros bytes del flujo, juntando los trozos por su secuencia (desde el que no tiene ninguno delante)."""
+    seqs = list(pieces)
+    base = next((s for s in seqs if not any(0 < (s - o) & 0xFFFFFFFF < 0x80000000 for o in seqs)), None)
+    out, pos = b"", base
+    while base is not None and len(out) < 8:
+        hit = next(((s, d) for s, d in pieces.items() if 0 <= (pos - s) & 0xFFFFFFFF < len(d)), None)
+        if hit is None:
+            break
+        s, d = hit
+        chunk = d[(pos - s) & 0xFFFFFFFF:]
+        out += chunk
+        pos = (pos + len(chunk)) & 0xFFFFFFFF
+    return out
+
+
+def note_ssh_piece(uid, packet: bytes, now: float | None = None, reply: bool = False) -> tuple | None:
+    """Un trozo de un flujo que mandó de 1 a 3 bytes con el comienzo posible de «SSH-»."""
+    t = _tcp_tuple(packet)
+    if not t or not t[4]:
+        return None
+    now = time.time() if now is None else now
+    key = (t[3], t[0], t[1]) if reply else (t[1], t[2], t[3])
+    for k in [k for k, e in _ssh_pieces.items() if now - e["t"] > SSH_PIECES_TTL_S]:
+        _ssh_pieces.pop(k, None)
+    e = _ssh_pieces.get((key, reply))
+    if e is None:
+        while len(_ssh_pieces) >= SSH_PIECES_FLOWS:
+            _ssh_pieces.popitem(last=False)
+        e = _ssh_pieces[(key, reply)] = {"t": now, "p": {}, "uid": None}
+    if uid is not None and not reply:
+        e["uid"] = uid
+    if len(e["p"]) < SSH_PIECES_MAX:
+        e["p"].setdefault(t[5], bytes(t[4][:8]))
+    if _ssh_join(e["p"]).startswith(b"SSH-"):
+        _ssh_pieces.pop((key, reply), None)
+        return _ssh_seen(key, e["uid"], now)
+    return None
 
 
 def ssh_wire_pids(now: float | None = None) -> set[int]:
@@ -161,6 +266,10 @@ def dispatch(items: list[tuple[str, int | None, bytes]], now: float | None = Non
                 dnstunnel.note_response(payload, now)
             elif prefix == SSH_PREFIX:   # 0.1.2 · lim-red (L2-5)
                 note_ssh_wire(uid, payload, now)
+            elif prefix == SSH_PREFIX_R:   # revisión #10: la cadena del servidor
+                note_ssh_wire(uid, payload, now, reply=True)
+            elif prefix in (SSH_PREFIX_O, SSH_PREFIX_I):
+                note_ssh_piece(uid, payload, now, reply=prefix == SSH_PREFIX_I)
         except Exception:  # noqa: BLE001 - un paquete hostil no para la escucha
             continue
     return urgent
