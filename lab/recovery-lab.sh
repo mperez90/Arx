@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lab de recuperación tras ransomware (B3) en un servidor real (Hetzner, Ubuntu 24.04), con el servicio en --enforce:
+# Lab de recuperación tras ransomware (B3) en un servidor real (un VPS, Ubuntu 24.04), con el servicio en --enforce:
 #   1. cuatro raíces de datos, cada una en el sistema de ficheros de un camino: btrfs, ZFS y LVM thin (sobre ficheros
 #      de bucle) y ext4 (copias protegidas);
 #   2. Arx guarda su primera versión de cada una;

@@ -1,6 +1,6 @@
 """Arx · tamper: lo que un intruso apaga para que no le estorbe ni le vean (A4, 0.1.0)
 
-Atomic Red Team en Hetzner (Ubuntu 24.04, Debian 13, Rocky 9) dejó sin ver tres cosas que un intruso hace casi siempre
+Atomic Red Team (Ubuntu 24.04, Debian 13, Rocky 9) dejó sin ver tres cosas que un intruso hace casi siempre
 y que no dependen de ningún servicio:
 
   · El cortafuegos del host: `iptables -F`, `nft flush ruleset`, una política que pasa de drop a accept, la regla que

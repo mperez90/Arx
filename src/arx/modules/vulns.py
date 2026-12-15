@@ -41,7 +41,7 @@ from arx.i18n import tr
 
 OSV = "https://osv-vulnerabilities.storage.googleapis.com"
 UBUNTU_OVAL = "https://security-metadata.canonical.com/oval"
-# CISA está detrás de Akamai, que niega las IP de centros de datos (403 desde Hetzner): su espejo oficial en GitHub
+# CISA está detrás de Akamai, que niega las IP de centros de datos (403 desde la nube): su espejo oficial en GitHub
 KEV_URLS = ("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
             "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json")
 EPSS_URLS = ("https://epss.empiricalsecurity.com/epss_scores-current.csv.gz",

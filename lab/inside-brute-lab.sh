@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lab de la fuerza bruta DESDE DENTRO (señuelo HTV-FS01, 8-dic): un bot que ya corre en una cuenta normal prueba
+# Lab de la fuerza bruta DESDE DENTRO (servidor de pruebas, 8-dic): un bot que ya corre en una cuenta normal prueba
 # contraseñas contra el SSH del propio servidor (su IP privada) y entra en una cuenta de sistema con shell (backup).
 # Lo que mide, con Arx ya instalado como servicio:
 #   · la ráfaga se atribuye al PROCESO (attack_tool brute, crítico), no se «protege» la IP propia sin hacer nada;

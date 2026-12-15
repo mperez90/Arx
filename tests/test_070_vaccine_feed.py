@@ -59,10 +59,10 @@ class Producer(Base):
             feed.keygen(self.d)
 
     def test_candidates_keep_only_public_single_addresses_and_hashes(self):
-        cands = feed.candidates([INDICATORS], "htv-fs01", now=NOW)
+        cands = feed.candidates([INDICATORS], "d1", now=NOW)
         self.assertEqual(len(cands), 1)
         v = cands[0]
-        self.assertEqual(v["id"], "decoy.htv-fs01.20261209")
+        self.assertEqual(v["id"], "decoy.d1.20261209")
         self.assertNotIn("10.0.0.5", v["iocs"]["ips"])
         self.assertNotIn("203.0.113.7", v["iocs"]["ips"])   # rango de documentación: no es de nadie en internet
         self.assertEqual(len(v["iocs"]["ips"]), len(set(v["iocs"]["ips"])))
@@ -74,9 +74,9 @@ class Producer(Base):
     def test_a_rebuild_the_same_day_reaches_the_hosts(self):
         """Revisión de código: rehecha a las 18:00 con más IPs, la vacuna del día seguía en la versión 1 y los hosts que
         ya tenían la de las 09:00 la saltaban."""
-        morning = feed.candidates([INDICATORS], "htv-fs01", now=NOW.replace(hour=9))
+        morning = feed.candidates([INDICATORS], "d1", now=NOW.replace(hour=9))
         more = dict(INDICATORS, ips=INDICATORS["ips"] + ["1.1.1.1"])
-        evening = feed.candidates([more], "htv-fs01", now=NOW)
+        evening = feed.candidates([more], "d1", now=NOW)
         self.assertEqual(morning[0]["id"], evening[0]["id"])
         self.assertGreater(evening[0]["version"], morning[0]["version"])
         first = feed.build(morning, self.secret, now=NOW)
@@ -91,7 +91,7 @@ class Producer(Base):
         brute = [f"45.{i // 250}.{i % 250}.7" for i in range(300)]
         ind = {"arx_indicators": 1, "ips": brute + ["91.92.93.94", "77.239.124.217"],
                "ips_by_kind": {"auth_bruteforce": brute, "c2_contact": ["91.92.93.94"], "intrusion": ["77.239.124.217"]}}
-        v = feed.candidates([ind], "htv-fs01", now=NOW, ttl_hours=48, max_ips=50)[0]
+        v = feed.candidates([ind], "d1", now=NOW, ttl_hours=48, max_ips=50)[0]
         self.assertEqual(len(v["iocs"]["ips"]), 50)
         self.assertIn("91.92.93.94", v["iocs"]["ips"])
         self.assertIn("77.239.124.217", v["iocs"]["ips"])
@@ -100,10 +100,10 @@ class Producer(Base):
 
     def test_bad_input_is_refused(self):
         with self.assertRaises(ValueError):
-            feed.candidates([{"ips": ["1.2.3.4"]}], "htv-fs01", now=NOW)
+            feed.candidates([{"ips": ["1.2.3.4"]}], "d1", now=NOW)
         with self.assertRaises(ValueError):
             feed.candidates([INDICATORS], "../x", now=NOW)
-        self.assertEqual(feed.candidates([{"arx_indicators": 1, "ips": ["10.1.1.1"]}], "htv-fs01", now=NOW), [])
+        self.assertEqual(feed.candidates([{"arx_indicators": 1, "ips": ["10.1.1.1"]}], "d1", now=NOW), [])
 
     def test_what_does_not_validate_is_never_signed(self):
         bad = {"id": "x", "version": 1, "description": "d", "iocs": {"ips": ["10.0.0.0/8"]}}
@@ -116,26 +116,26 @@ class Producer(Base):
 
 class EndToEnd(Base):
     def test_what_a_decoy_confirms_protects_another_host(self):
-        sealed = feed.build(feed.candidates([INDICATORS], "htv-fs01", now=NOW), self.secret, now=NOW)
+        sealed = feed.build(feed.candidates([INDICATORS], "d1", now=NOW), self.secret, now=NOW)
         out = self.receive(sealed)
         self.assertTrue(out["ok"], out)
-        self.assertEqual(out["applied"], ["decoy.htv-fs01.20261209"])
+        self.assertEqual(out["applied"], ["decoy.d1.20261209"])
         active = vaccines._active()
         self.assertIn("185.220.101.4", active["ips"])
         self.assertIn("ab" * 32, active["sha"])
 
     def test_serial_grows_and_an_old_package_is_a_replay(self):
-        first = feed.build(feed.candidates([INDICATORS], "htv-fs01", now=NOW), self.secret, now=NOW)
-        second = feed.build([], self.secret, previous=first, revoked=["decoy.htv-fs01.20261209"], now=NOW)
+        first = feed.build(feed.candidates([INDICATORS], "d1", now=NOW), self.secret, now=NOW)
+        second = feed.build([], self.secret, previous=first, revoked=["decoy.d1.20261209"], now=NOW)
         self.assertEqual(feed.verify(second, self.pub)["serial"], 2)
         self.assertTrue(self.receive(first)["ok"])
         out = self.receive(second)
-        self.assertEqual(out["revoked"], ["decoy.htv-fs01.20261209"])
+        self.assertEqual(out["revoked"], ["decoy.d1.20261209"])
         self.assertFalse(self.receive(first)["ok"])   # repetir el antiguo no deshace la retirada
 
     def test_a_package_from_another_key_is_discarded_unopened(self):
         other = os.urandom(32)
-        sealed = feed.build(feed.candidates([INDICATORS], "htv-fs01", now=NOW), other, now=NOW)
+        sealed = feed.build(feed.candidates([INDICATORS], "d1", now=NOW), other, now=NOW)
         self.assertIsNone(feed.verify(sealed, self.pub))
         out = self.receive(sealed)
         self.assertFalse(out["ok"])
@@ -149,7 +149,7 @@ class EndToEnd(Base):
     def test_cli_reads_the_key_from_standard_input_only(self):
         cands = os.path.join(self.d, "c.json")
         with open(cands, "w") as f:
-            json.dump(feed.candidates([INDICATORS], "htv-fs01", now=NOW), f)
+            json.dump(feed.candidates([INDICATORS], "d1", now=NOW), f)
         out = os.path.join(self.d, "feed.signed.json")
         with mock.patch.object(sys, "stdin", __import__("io").StringIO(self.secret.hex() + "\n")):
             self.assertEqual(feed.main(["build", "--vaccines", cands, "--out", out]), 0)
@@ -180,7 +180,7 @@ class DecoyChannel(Base):
         self.addCleanup(c.stop)
 
     def pkg(self, serial=1, now=NOW, inds=None, deleg=None, secret=None):
-        return feed.decoy_feed([inds or INDICATORS], "htv-fs01", secret or self.nas, deleg or self.deleg, serial, now=now)
+        return feed.decoy_feed([inds or INDICATORS], "d1", secret or self.nas, deleg or self.deleg, serial, now=now)
 
     def receive_decoy(self, outer, now=NOW):
         raw = json.dumps(outer).encode()
@@ -223,11 +223,11 @@ class DecoyChannel(Base):
     def test_a_decoy_finding_reaches_a_host(self):
         out = self.receive_decoy(self.pkg())
         self.assertTrue(out["ok"], out)
-        self.assertEqual(out["applied"], ["decoy.htv-fs01.20261209"])
+        self.assertEqual(out["applied"], ["decoy.d1.20261209"])
         a = vaccines._active()
         self.assertIn("185.220.101.4", a["ips"])
         self.assertIn("ab" * 32, a["sha"])
-        st = vaccines._load()["applied"]["decoy.htv-fs01.20261209"]
+        st = vaccines._load()["applied"]["decoy.d1.20261209"]
         self.assertEqual(st["channel"], "decoy")
         self.assertLessEqual(vaccines._parse(st["expires"]), NOW + timedelta(hours=72))
 
@@ -240,7 +240,7 @@ class DecoyChannel(Base):
 
     def test_networks_rules_and_foreign_ids_are_refused(self):
         for bad in ({"iocs": {"ips": ["185.220.101.0/24"]}}, {"rules": [{"id": "r"}]}, {"id": "x.otra"}):
-            v = {"id": "decoy.htv-fs01.1", "version": 1, "description": "d", "iocs": {"ips": ["8.8.4.4"]}, **bad}
+            v = {"id": "decoy.d1.1", "version": 1, "description": "d", "iocs": {"ips": ["8.8.4.4"]}, **bad}
             self.assertIsNotNone(vaccines._decoy_problem(v), bad)
 
     def test_delegation_rules(self):
@@ -268,7 +268,7 @@ class DecoyChannel(Base):
         self.assertTrue(vaccines._active()["ips"])
         manual = feed.build([], self.secret, now=NOW, decoy_revoked=[self.nas_pub])
         out = self.receive(manual)
-        self.assertIn("decoy.htv-fs01.20261209", out["revoked"])
+        self.assertIn("decoy.d1.20261209", out["revoked"])
         self.assertEqual(vaccines._active()["ips"], {})
         self.assertFalse(self.receive_decoy(self.pkg(serial=2))["ok"])               # y ya no vale
 

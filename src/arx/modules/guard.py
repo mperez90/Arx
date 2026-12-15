@@ -940,7 +940,7 @@ def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
 
 
 def _only_arx_runs_it(finding: dict) -> bool:
-    """B82 (señuelo HTV-FS01): tras sellar, el `journalctl -f` que lanza el propio Arx salía como «nuevo en
+    """B82 (servidor de pruebas): tras sellar, el `journalctl -f` que lanza el propio Arx salía como «nuevo en
     executables»: mientras se aprendía no había guardián que lo lanzara. Un ejecutable nuevo que SOLO corre dentro de
     Arx (su pid o su cgroup) no es del sistema vigilado. Solo se mira cuando aparece un ejecutable nuevo."""
     if finding.get("kind") != "executables":
@@ -2362,7 +2362,7 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
 
 def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
     """B106: cuando NINGÚN proveedor del modelo contesta, se dice una vez (incidente alto en el registro, y por los
-    canales si los hay) y otra cuando vuelven. Señuelo HTV-FS01: Kimi suspendida por saldo 36 h sin que nada lo
+    canales si los hay) y otra cuando vuelven. Servidor de pruebas: Kimi suspendida por saldo 36 h sin que nada lo
     dijera. Barato: un JSON pequeño por barrido; la llamada real la hacen la caza, los veredictos y los pendientes."""
     from arx.ai import health
     if not (cfg or {}).get("providers"):
