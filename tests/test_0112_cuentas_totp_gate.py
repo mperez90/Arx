@@ -209,7 +209,20 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class V0c8_BackupToolsAreHighNotCritical(unittest.TestCase):
+class _Isolated(unittest.TestCase):
+    """Su propio estado y configuración: lo que escriba no cae en el directorio de la prueba anterior (ya borrado)."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(d, "s"), "ARX_CONFIG_DIR": os.path.join(d, "c")})
+        p.start()
+        self.addCleanup(p.stop)
+
+
+class V0c8_BackupToolsAreHighNotCritical(_Isolated):
     """Verificación de 0c8abc4, punto 3: restic, borg, rsync, clamscan o AIDE recorren /var/lib y tropiezan con el
     fichero de los secretos: el núcleo lo niega igual, pero el aviso es alto, uno por herramienta y con qué hacer."""
 
@@ -533,7 +546,7 @@ class V0c8_TheRelayIsQuick(_Held):
         self.assertNotIn("wait_told", selfprotect._gate_seen)
 
 
-class V0c8_TheGuardiansOwnFanotifyReadIsNotAnAttack(unittest.TestCase):
+class V0c8_TheGuardiansOwnFanotifyReadIsNotAnAttack(_Isolated):
     """Lab de totp-gate: el vigía de ransomware del guardián (fanotify) recibe un descriptor de cada fichero escrito;
     el del fichero de los secretos se lo niega el núcleo. Sin aviso por eso; el de cualquier otro, crítico."""
 

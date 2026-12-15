@@ -137,7 +137,7 @@ class LabSystemd_UninstallingKeepsThePermit(unittest.TestCase):
         calls = []
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
-        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, **env}), \
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, "ARX_CONFIG_DIR": os.path.join(d, "c"), **env}), \
                 mock.patch.object(service, "_systemd_available", lambda: True), \
                 mock.patch.object(service, "_is_root", lambda: True), \
                 mock.patch.object(service, "PLANNED_STOP", os.path.join(d, "planned")), \
