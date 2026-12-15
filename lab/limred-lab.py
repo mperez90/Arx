@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""0.1.2 · lim-red · lab de núcleo real: lo que las pruebas unitarias no pueden demostrar sin un núcleo de verdad.
+
+Cada parte (`ownmark`, `scanpass`, `sshwire`, `flows`, `weblog`, `landlock`) crea lo suyo en espacios de red propios y lo
+deshace al acabar. Como root, en una VM o un servidor DESECHABLE: borra y rehace la tabla inet arx. Se niega a correr
+si Arx está en marcha (arx.service, un cgroup arx*.service o un «arx guard») o si la tabla tiene elementos.
+
+  sudo python3 lab/limred-lab.py [/ruta/al/repo] [parte ...]
+
+Necesita: nftables, iproute2, python3 ≥ 3.10 (y para `weblog`/`landlock`, systemd).
+"""
+from __future__ import annotations
+
+import glob
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+REPO = sys.argv[1] if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else \
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PARTS = [a for a in sys.argv[1:] if not os.path.isdir(a)]
+sys.path.insert(0, os.path.join(REPO, "src"))
+os.environ["ARX_LANG"] = "es"
+os.environ["ARX_STATE_DIR"] = tempfile.mkdtemp(prefix="limred-state-")
+os.environ["ARX_CONFIG_DIR"] = tempfile.mkdtemp(prefix="limred-config-")
+RESULTS = {"pass": 0, "fail": 0}
+
+
+def ok(what: str) -> None:
+    print(f"[PASS] {what}", flush=True)
+    RESULTS["pass"] += 1
+
+
+def ko(what: str, why: str = "") -> None:
+    print(f"[FAIL] {what}{(': ' + why) if why else ''}", flush=True)
+    RESULTS["fail"] += 1
+
+
+def check(what: str, cond: bool, why: str = "") -> None:
+    (ok if cond else lambda w: ko(w, why))(what)
+
+
+def sh(cmd: str, check_rc: bool = False) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
+    if check_rc and r.returncode != 0:
+        raise RuntimeError(f"{cmd}: {r.stderr.strip()}")
+    return r
+
+
+def safety() -> None:
+    if os.geteuid() != 0:
+        sys.exit("hace falta root")
+    if sh("systemctl is-active --quiet arx.service").returncode == 0:
+        sys.exit("ABORTO: arx.service está activo y este lab borra su tabla de nftables")
+    if sh("pgrep -f 'arx guard'").returncode == 0:
+        sys.exit("ABORTO: hay un «arx guard» corriendo")
+    for path in glob.glob("/proc/[0-9]*/cgroup"):
+        try:
+            with open(path) as f:
+                if "/arx" in f.read() and ".service" in f.read():
+                    sys.exit("ABORTO: procesos en un cgroup arx*.service")
+        except OSError:
+            continue
+    if "elements = {" in sh("nft list table inet arx").stdout:
+        sys.exit("ABORTO: la tabla inet arx tiene elementos (bloqueos de verdad)")
+
+
+def netns_pair(ns: str, host_if: str, peer_if: str, host_ip: str, peer_ip: str) -> None:
+    sh(f"ip netns del {ns}")
+    sh(f"ip link del {host_if}")
+    sh(f"ip netns add {ns}", True)
+    sh(f"ip link add {host_if} type veth peer name {peer_if}", True)
+    sh(f"ip link set {peer_if} netns {ns}", True)
+    sh(f"ip addr add {host_ip}/24 dev {host_if}", True)
+    sh(f"ip link set {host_if} up", True)
+    sh(f"ip netns exec {ns} ip addr add {peer_ip}/24 dev {peer_if}", True)
+    sh(f"ip netns exec {ns} ip link set {peer_if} up", True)
+    sh(f"ip netns exec {ns} ip link set lo up", True)
+
+
+def serve_in(ns: str, ip: str, port: int) -> subprocess.Popen:
+    code = ("import socket,sys\n"
+            f"s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('{ip}',{port}));"
+            "s.listen(64)\n"
+            "while True:\n c,_=s.accept();c.sendall(b'hola\\n');c.close()\n")
+    p = subprocess.Popen(["ip", "netns", "exec", ns, sys.executable, "-c", code])
+    time.sleep(0.5)
+    return p
+
+
+def try_connect(ip: str, port: int, uid: int | None = None, mark: bool = False, timeout: float = 2.0) -> bool:
+    """Conecta y lee el saludo, en un proceso aparte (como `uid` y, con `mark`, con los sockets de Arx marcados)."""
+    code = ("import os,socket,sys\n"
+            f"sys.path.insert(0,{os.path.join(REPO, 'src')!r})\n"
+            + ("from arx.modules import selfnet\nselfnet.mark_own_sockets(force=True)\n" if mark else "")
+            + (f"os.setgid({uid});os.setuid({uid})\n" if uid is not None else "")
+            + f"s=socket.create_connection(({ip!r},{port}),timeout={timeout})\n"
+            "print('OK' if s.recv(16).startswith(b'hola') else 'NO')\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout + 10)
+    return r.stdout.strip() == "OK"
+
+
+# ── L2-6 / L2-7: los sockets de Arx pasan cualquier bloqueo de Arx ───────────────────────────────────────────────
+def part_ownmark() -> None:
+    from arx.modules import response, selfnet
+    print("── ownmark (L2-6, L2-7)")
+    sh("nft delete table inet arx")
+    netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
+    srv = serve_in("lrpeer", "10.77.0.2", 8443)
+    try:
+        check("antes de bloquear, todos conectan", try_connect("10.77.0.2", 8443))
+        check("la tabla de Arx se monta (con la marca en cabeza)", response._nft_setup())
+        listing = sh("nft -a list table inet arx").stdout
+        mark = f"0x{selfnet.OWN_MARK:08x}"
+        check("salida: «meta mark … accept» es la primera regla", _first_rule(listing, "output") ==
+              f"meta mark {mark} accept", _first_rule(listing, "output"))
+        check("entrada: «socket mark … accept» es la primera regla", _first_rule(listing, "input") ==
+              f"socket mark {mark} accept", _first_rule(listing, "input"))
+        sh("nft add element inet arx block_ipv4 '{ 10.77.0.2 }'", True)
+        sh("nft add element inet arx c2_out4 '{ 10.77.0.2 . 8443 }'", True)
+        check("IP bloqueada y C2 cortado: un proceso cualquiera (root) no conecta", not try_connect("10.77.0.2", 8443))
+        check("…y un socket de Arx (marcado) SÍ conecta, sin saber que esa IP es suya",
+              try_connect("10.77.0.2", 8443, mark=True))
+        check("un proceso sin CAP_NET_ADMIN no puede marcar su socket (sigue cortado)",
+              not try_connect("10.77.0.2", 8443, uid=65534, mark=True))
+        sh("nft flush set inet arx block_ipv4")
+        sh("nft flush set inet arx c2_out4")
+        # el corte solo para una cuenta: 65534 cortada, 65533 no
+        sh("nft add element inet arx c2u_out4 '{ 65534 . 10.77.0.2 . 8443 }'", True)
+        check("corte por cuenta: la cuenta del actor no conecta", not try_connect("10.77.0.2", 8443, uid=65534))
+        check("corte por cuenta: otra cuenta sí", try_connect("10.77.0.2", 8443, uid=65533))
+        check("corte por cuenta: Arx sí", try_connect("10.77.0.2", 8443, mark=True))
+        # un canal YA abierto de esa cuenta (una reverse shell): tras el corte no recibe más órdenes (la entrada se
+        # tira por la marca de conntrack que pone el primer paquete de salida cortado)
+        sh("nft flush set inet arx c2u_out4")
+        talker = subprocess.Popen(["ip", "netns", "exec", "lrpeer", sys.executable, "-c",
+                                   "import socket,time\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,"
+                                   "socket.SO_REUSEADDR,1);s.bind(('10.77.0.2',8444));s.listen(1)\nc,_=s.accept()\n"
+                                   "for i in range(40):\n  c.sendall(b'cmd\\n');time.sleep(0.25)\n"])
+        time.sleep(0.5)
+        client = subprocess.Popen([sys.executable, "-c",
+                                   "import os,socket,time\nos.setgid(65534);os.setuid(65534)\n"
+                                   "s=socket.create_connection(('10.77.0.2',8444),timeout=3);s.settimeout(0.5)\n"
+                                   "t0=time.time();n=0;late=0\n"
+                                   "while time.time()-t0<8:\n  try:\n    d=s.recv(64)\n  except OSError:\n    continue\n"
+                                   "  if not d: break\n  n+=1\n  late+=time.time()-t0>3\n"
+                                   "print(n,late)\n"], stdout=subprocess.PIPE, text=True)
+        time.sleep(2.5)
+        sh("nft add element inet arx c2u_out4 '{ 65534 . 10.77.0.2 . 8444 }'", True)
+        out = client.communicate(timeout=20)[0].split()
+        talker.kill()
+        late = int(out[1]) if len(out) == 2 else -1
+        check("un canal ya abierto de esa cuenta deja de recibir tras el corte (≤ 2 trozos tarde)",
+              0 <= late <= 2, f"recibidos {out}")
+        # la renovación de Arx (el mismo camino que usa para c2u) en una transacción
+        r = response._nft_put("c2u_out4", "65534 . 10.77.0.2 . 8443", 10080)
+        check("el plazo del corte por cuenta se cambia en una transacción (_nft_put)", r.returncode == 0, r.stderr)
+    finally:
+        srv.kill()
+        sh("ip netns del lrpeer")
+        sh("ip link del lrv0")
+        sh("nft delete table inet arx")
+
+
+def _first_rule(listing: str, chain: str) -> str:
+    inside = False
+    for line in listing.splitlines():
+        s = line.strip()
+        if s.startswith(f"chain {chain} "):
+            inside = True
+            continue
+        if inside and s and not s.startswith(("type ", "}")):
+            return s.split(" # handle")[0]
+        if inside and s.startswith("}"):
+            return ""
+    return ""
+
+
+PARTS_ALL = {"ownmark": part_ownmark}
+
+
+def main() -> int:
+    safety()
+    print(f"kernel {os.uname().release} · {sh('nft --version').stdout.strip()} · python {sys.version.split()[0]}")
+    for name in PARTS or list(PARTS_ALL):
+        fn = PARTS_ALL.get(name)
+        if fn is None:
+            print(f"(parte desconocida: {name})")
+            continue
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            ko(f"{name}: excepción", repr(e))
+    for d in (os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"]):
+        shutil.rmtree(d, True)
+    print(f"── {RESULTS['pass']} pasan, {RESULTS['fail']} fallan")
+    return 1 if RESULTS["fail"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

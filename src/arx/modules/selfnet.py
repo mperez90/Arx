@@ -472,3 +472,90 @@ def resolutions(ip: str) -> int:
 def raw() -> set[str]:
     """Solo las direcciones (sin motivo), canónicas."""
     return set(static()) | set(destinations())
+
+
+def arx_destination(ip) -> bool:
+    """¿Es (solo) un destino que el propio Arx necesita (Telegram, IA, testigos, red, espejos…), y no algo del host que
+    usa todo el sistema (sus IP, pasarelas, resolvers)? Lo segundo nunca se corta; lo primero, con la marca de los
+    sockets de Arx (L2-6), se puede cortar para la cuenta de un actor sin que Arx pierda su canal."""
+    c = canon(ip)
+    return bool(c) and c not in static() and c in destinations(kick=False)
+
+
+# ── la marca de los sockets del propio Arx (0.1.2 · lim-red, L2-6 y L2-7) ──────
+# Antes, lo intocable de un destino de Arx dependía de haberlo resuelto: una CDN rota sus IP entre dos resoluciones
+# horarias, y con el DNS colgado la primera decisión solo protegía las IP propias. Si un C2 o el origen de una intrusión
+# compartían una IP anycast con Telegram, la IA o la red de Arx, o el corte no se hacía o Arx se quedaba sin ese canal
+# hasta que decidiera una persona. De raíz: los sockets del guardián llevan una marca (SO_MARK) y las cadenas de Arx
+# aceptan lo marcado antes de cualquier bloqueo (salida `meta mark`, entrada `socket mark`: la búsqueda del socket del
+# paquete de respuesta, que no depende de la marca del paquete). Así ningún corte de Arx toca sus propios canales, sepa
+# o no que esa IP es suya.
+#   · Solo pone SO_MARK quien tiene CAP_NET_ADMIN (socket(7)): un proceso sin privilegios no puede hacerse pasar por Arx;
+#     quien la tiene ya puede borrar la tabla.
+#   · Se compara el valor ENTERO: sin bits de kube-proxy y flannel (0xC000: masquerade y drop), Cilium (0x0F00), Calico
+#     (0xFFFF0000) ni Tailscale (0xFF0000), y distinto de wg-quick (0xCA6C) e Istio (0x539): ni lo interpretan como suyo
+#     ni sus marcas casan con la de Arx. Sin reglas `ip rule fwmark` para este valor, no cambia el enrutado.
+#   · Se pone en `connect`/`connect_ex` de los sockets AF_INET/AF_INET6 del proceso del servicio (urllib, http.client y
+#     ssl acaban ahí). Los hijos de Arx (nft, systemctl) no abren red; la resolución de nombres de libc no se marca (va a
+#     los resolvers, que son intocables por fichero local, sin DNS).
+SO_MARK = getattr(socket, "SO_MARK", 36)
+OWN_MARK = 0x000030A5
+_mark_lock = threading.Lock()
+
+
+def _set_mark(sock) -> None:
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, SO_MARK, OWN_MARK)
+    except (OSError, ValueError):
+        pass   # sin CAP_NET_ADMIN o fuera de Linux: el socket sale sin marca (lo de antes)
+
+
+def mark_own_sockets(force: bool = False) -> bool:
+    """Marca desde ya cada socket de red que abra este proceso. Solo el servicio (root en Linux), salvo `force`
+    (pruebas). Idempotente y segura entre hilos."""
+    if not force and not _may_resolve():
+        return False
+    with _mark_lock:
+        cls = socket.socket
+        if getattr(cls.connect, "_arx_marked", False):
+            return True
+        inet = (socket.AF_INET, getattr(socket, "AF_INET6", socket.AF_INET))
+        orig_connect, orig_connect_ex = cls.connect, cls.connect_ex
+
+        def connect(self, address):
+            if self.family in inet:
+                _set_mark(self)
+            return orig_connect(self, address)
+
+        def connect_ex(self, address):
+            if self.family in inet:
+                _set_mark(self)
+            return orig_connect_ex(self, address)
+
+        for fn, orig in ((connect, orig_connect), (connect_ex, orig_connect_ex)):
+            fn._arx_marked = True
+            fn.__wrapped__ = orig
+        cls.connect, cls.connect_ex = connect, connect_ex
+    return True
+
+
+def unmark_own_sockets() -> None:
+    """Deshace `mark_own_sockets` (pruebas)."""
+    with _mark_lock:
+        cls = socket.socket
+        for name in ("connect", "connect_ex"):
+            fn = getattr(cls, name)
+            if getattr(fn, "_arx_marked", False):
+                setattr(cls, name, fn.__wrapped__)
+
+
+def mark_rules(ruleset: str) -> list[list[str]]:
+    """Las dos reglas que aceptan lo de Arx en cabeza de sus cadenas, si faltan (`ruleset`: el listado de la tabla).
+    `insert` las pone delante de todo, también de lo que se añadió antes."""
+    mark = f"0x{OWN_MARK:08x}"
+    cmds = []
+    if f"meta mark {mark} accept" not in ruleset:
+        cmds.append(["nft", "insert", "rule", "inet", "arx", "output", "meta", "mark", mark, "accept"])
+    if f"socket mark {mark} accept" not in ruleset:
+        cmds.append(["nft", "insert", "rule", "inet", "arx", "input", "socket", "mark", mark, "accept"])
+    return cmds

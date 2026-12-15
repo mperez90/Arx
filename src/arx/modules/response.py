@@ -1770,6 +1770,12 @@ def _revert_argv(revert) -> list[str] | None:
             return None
         return ["nft", "delete", "element", "inet", "arx", f"c2_out{fam}",
                 f"{{ {revert['ip']} . {port} }}"]
+    if isinstance(revert, dict) and revert.get("tool") == "nft_c2u":   # 0.1.2 · lim-red (L2-6)
+        try:
+            name, element = _NFT_ELEMENT["nft_c2u"](revert)
+        except (ValueError, TypeError):
+            return None
+        return ["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"]
     if isinstance(revert, dict) and revert.get("tool") == "nft_ctr_iso":
         try:
             fam = ipaddress.ip_address(str(revert.get("ip", ""))).version
@@ -4213,6 +4219,10 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True,
 # el C2 de una intrusión confirmada: SIN plazo (decisión de Mauricio, 2026-12-10: a los 7 días volverían, y con algo
 # peor). Queda hasta que una persona lo mantenga, lo haga permanente o lo levante; se le recuerda cada semana.
 C2_TTL_MIN = None
+# 0.1.2 · lim-red (L2-6): la marca de conntrack de una conexión que se corta solo para la cuenta del actor. Valor exacto
+# (no por bits) y en bits que no usan kube-proxy, Cilium, Calico ni Tailscale (como selfnet.OWN_MARK): solo la llevan
+# los flujos que se están cortando.
+C2U_CTMARK = 0x000030A6
 
 
 def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: float | None = None,
@@ -4229,11 +4239,20 @@ def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: f
       nunca; un flujo de servicio de esa cuenta anterior a la primera señal sí se respeta. Root nunca es del actor salvo
       por sus procesos.
     · Que otra cuenta lo haya usado según la memoria de conexiones nuevas del kernel (netnew)."""
+    return _c2_keep(ip, port, uid, pids, since, proven)[0]
+
+
+def _c2_keep(ip: str, port: int, uid: int | None = None, pids=(), since: float | None = None,
+             proven: bool = True) -> tuple[str | None, bool]:
+    """(por qué no se corta para todo el host, ¿se puede cortar solo para la cuenta del actor?). 0.1.2 · lim-red (L2-6):
+    un destino de Arx (con sus sockets marcados, cortarlo no le quita el canal) o un destino que comparten OTRAS cuentas
+    (nunca la misma) se corta solo para la cuenta del actor (`c2u_out`); lo del host (sus IP, pasarelas, resolvers, el
+    operador) y lo que la misma cuenta usaba antes, nunca."""
     c = selfnet.canon(ip)
     if c is None:
-        return tr("not an IP address")
+        return tr("not an IP address"), False
     if (why := _untouchable_peer(c)):
-        return why
+        return why, selfnet.arx_destination(c) and (selfnet.canon(c) or c) not in _never_block_ips()
     mine, inodes, units = _actor_tree(pids)
     try:
         flows = recon.connection_owners()
@@ -4247,15 +4266,16 @@ def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: f
         if (isinstance(pid, int) and pid in mine) or (f.get("inode") and str(f.get("inode")) in inodes):
             continue
         if not _actors_flow(pid, uid, units, since, c, port, proven):
+            owner = _proc_uid(pid) if isinstance(pid, int) else None
             return tr("another account or a system service also has a connection to it now: cutting it would cut "
-                      "it for them too")
+                      "it for them too"), owner is not None and owner != uid
     if uid is not None:
         from arx.modules import netnew
         window = time.time() - netnew.KEEP_S   # revisión S5: todo lo que se recuerda, no solo desde la primera señal
         if netnew.shared(c, port, uid, min(since, window) if since is not None else window):
             return tr("another account or a system service talked to it recently: cutting it would cut it for them "
-                      "too")
-    return None
+                      "too"), True   # netnew.shared solo mira OTRAS cuentas
+    return None, False
 
 
 def _actor_tree(pids) -> tuple[set[int], set[str], set[str]]:
@@ -4360,20 +4380,29 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid:
     if not addr.is_global or not (isinstance(port, int) and 0 < port < 65536):
         return None
     proven = ttl_min is None if proven is None else proven
-    if (why := c2_keep_reason(c, port, uid, pids, since=since, proven=proven)):
+    why, scopable = _c2_keep(c, port, uid, pids, since=since, proven=proven)
+    # 0.1.2 · lim-red (L2-6): compartido con otra cuenta o con Arx → solo para la cuenta del actor (nunca root: con ella
+    # corren el sistema y sus servicios)
+    scoped = bool(why) and scopable and isinstance(uid, int) and not isinstance(uid, bool) and uid > 0
+    if why and not scoped:
         record({"kind": "c2_not_cut", "sev": "info", "detail": tr("C2 of the intrusion on {user}: {ip}:{port}",
                                                                    user=user, ip=c, port=port), "why": why})
         return tr("the channel to {ip}:{port} is not cut: {why}", ip=c, port=port, why=why)
     if not (_nft_available() and _nft_setup()):
         return tr("the channel to {ip}:{port} is STILL OPEN (no usable nftables)", ip=ip, port=port)
-    r = _nft_put(f"c2_out{addr.version}", f"{addr} . {port}", ttl_min)
+    revert = {"tool": "nft_c2u", "ip": str(addr), "port": port, "uid": uid} if scoped else \
+        {"tool": "nft_c2", "ip": str(addr), "port": port}
+    name, element = _NFT_ELEMENT[revert["tool"]](revert)
+    r = _nft_put(name, element, ttl_min)
     if r.returncode != 0:
         return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
     f = {"kind": "c2_contact", "sev": "crit", "target": {"ip": str(addr), "port": port, "user": user},
          "detail": tr("C2 of the intrusion on {user}: {ip}:{port}", user=user, ip=addr, port=port),
          "fp_key": f"c2_contact|{user}|{addr}|{port}"}
-    register_block(f, {"tool": "nft_c2", "ip": str(addr), "port": port}, ttl_min=ttl_min,
-                   decision=None if ttl_min else "pending", group=f"intrusion:{user}")
+    register_block(f, revert, ttl_min=ttl_min, decision=None if ttl_min else "pending", group=f"intrusion:{user}")
+    if scoped:
+        return tr("channel to {ip}:{port} cut only for the account {user} ({why}; the rest of the host and Arx keep "
+                  "it)", ip=addr, port=port, user=user, why=why)
     if ttl_min:
         return tr("channel to {ip}:{port} cut (it spoke with it; {d} days, arx undo lifts it)", ip=addr, port=port,
                   d=max(1, ttl_min // 1440))
@@ -5512,6 +5541,13 @@ def _port_of(r: dict) -> int:
     return port
 
 
+def _uid_of(r: dict) -> int:
+    uid = r.get("uid")
+    if not isinstance(uid, int) or isinstance(uid, bool) or not 0 < uid < 2 ** 32 - 1:
+        raise ValueError("uid")
+    return uid
+
+
 def _proto_of(r: dict) -> str:
     if r.get("proto") not in ("tcp", "udp"):
         raise ValueError("proto")
@@ -5521,6 +5557,7 @@ def _proto_of(r: dict) -> str:
 _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
                 "nft_ip": lambda r: (f"block_ipv{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_c2": lambda r: (f"c2_out{_ip_of(r).version}", f"{_ip_of(r)} . {_port_of(r)}"),
+                "nft_c2u": lambda r: (f"c2u_out{_ip_of(r).version}", f"{_uid_of(r)} . {_ip_of(r)} . {_port_of(r)}"),
                 "nft_tarpit": lambda r: (f"tarpit{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_flood": lambda r: (f"{_flood_set(r)}{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_ctr_iso": lambda r: (f"ctr_iso{_ip_of(r).version}", str(_ip_of(r))),
@@ -5605,7 +5642,7 @@ def _never_lift(b: dict) -> bool:
     suspenso solo, y quien controlara la resolución de un nombre configurado (un repositorio de terceros, un webhook)
     sacaba del kernel su propio bloqueo permanente. Se avisa y decide una persona."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-    return rv.get("tool") == "nft_c2" or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:") \
+    return rv.get("tool") in ("nft_c2", "nft_c2u") or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:") \
         or b.get("decision") == "permanent"
 
 
@@ -6019,6 +6056,14 @@ def _nft_setup() -> bool:
                   "{", "type", "ipv4_addr", ".", "inet_service;", "flags", "timeout;", "}"],
                  ["nft", "add", "set", "inet", "arx", "c2_out6",
                   "{", "type", "ipv6_addr", ".", "inet_service;", "flags", "timeout;", "}"]]
+    # 0.1.2 · lim-red (L2-6): el corte de un C2 SOLO para la cuenta del actor (cuenta . destino . puerto), cuando ese
+    # destino lo comparte otra cuenta o es un destino de Arx. Solo en salida (`meta skuid` no existe en entrada): el
+    # paquete que se corta marca su conexión en conntrack con un valor exacto y la entrada tira lo de esa conexión.
+    if "c2u_out4" not in ruleset:
+        cmds += [["nft", "add", "set", "inet", "arx", "c2u_out4",
+                  "{", "typeof", "meta", "skuid", ".", "ip", "daddr", ".", "tcp", "dport;", "flags", "timeout;", "}"],
+                 ["nft", "add", "set", "inet", "arx", "c2u_out6",
+                  "{", "typeof", "meta", "skuid", ".", "ip6", "daddr", ".", "tcp", "dport;", "flags", "timeout;", "}"]]
     # W2 (0.1.0): un contenedor aislado de la red (sus IP propias, en las dos direcciones, por FORWARD)
     if "ctr_iso4" not in ruleset:
         cmds += [["nft", "add", "set", "inet", "arx", "ctr_iso4",
@@ -6048,6 +6093,13 @@ def _nft_setup() -> bool:
                   "sport", "@c2_out4", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "input", "ip6", "saddr", ".", "tcp",
                   "sport", "@c2_out6", "drop"]]
+    if "@c2u_out4" not in ruleset:
+        cut = f"0x{C2U_CTMARK:08x}"
+        cmds += [["nft", "add", "rule", "inet", "arx", "output", "meta", "skuid", ".", "ip", "daddr", ".", "tcp",
+                  "dport", "@c2u_out4", "ct", "mark", "set", cut, "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "output", "meta", "skuid", ".", "ip6", "daddr", ".", "tcp",
+                  "dport", "@c2u_out6", "ct", "mark", "set", cut, "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "input", "ct", "mark", cut, "drop"]]
     # W2 (0.1.0): la reverse shell de un contenedor con red bridge sale por FORWARD, no por OUTPUT: sin esto, el canal
     # «cortado» seguía abierto. Comprobado aparte para que una instalación que ya tenía las de input/output las reciba.
     if "@c2_out4" not in _nft_chain(ruleset, "forward"):
@@ -6115,6 +6167,8 @@ def _nft_setup() -> bool:
                   "meter", "arx_tpq6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second", "}", "drop"]]
     if "arx_tpp4" in ruleset or "arx_tpp6" in ruleset:
         cmds += _old_tarpit_rules()
+    # 0.1.2 · lim-red (L2-6, L2-7): lo del propio Arx (sus sockets marcados) se acepta en cabeza, antes de todo bloqueo
+    cmds += selfnet.mark_rules(ruleset)
     return _run_nft_cmds(cmds)
 
 

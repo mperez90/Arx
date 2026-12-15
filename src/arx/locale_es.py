@@ -8001,4 +8001,6 @@ ES = {
         "su origen {ip} sale de utmp, que puede escribir cualquier usuario local: solo se bloquea si sshd o el núcleo lo confirman al ejecutarlo",
     "its IP {origin} is not blocked: that origin is not proven (utmp can be written by any local user; neither sshd nor the kernel confirm a session from it)":
         "su IP {origin} no se bloquea: ese origen no está probado (utmp lo puede escribir cualquier usuario local; ni sshd ni el núcleo confirman una sesión desde ahí)",
+    "channel to {ip}:{port} cut only for the account {user} ({why}; the rest of the host and Arx keep it)":
+        "canal hacia {ip}:{port} cortado solo para la cuenta {user} ({why}; el resto del host y Arx lo conservan)",
 }

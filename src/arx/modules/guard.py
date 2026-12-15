@@ -2794,6 +2794,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         return 1
     if chat:
         return _chat(cfg)
+    if not once and response._is_linux_root():
+        # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
+        # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
+        from arx.modules import selfnet
+        _quietly(selfnet.mark_own_sockets, False)
     if not once:  # el servicio ya corre: ninguna operación de paquete tiene que volver a arrancarlo
         # 04-A1: con el disco lleno, una escritura de estado devuelve False y se avisa una vez, en vez de matar al
         # servicio (desde el arranque: también lo que se escribe antes del bucle)
