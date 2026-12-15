@@ -5864,9 +5864,16 @@ def _hold_area() -> str | None:
 
     Tercera ronda (O-N5): el guardián lo arranca systemd, no Arx. Antes era un `sleep` hijo de Arx: nacía dentro del
     sandbox de arx.service (mantenía vivo su espacio de montajes) y, si moría con Arx en marcha, quedaba de zombi. Ahora
-    es un servicio transitorio (`ExecStart=sleep infinity`, Delegate=yes, RemainAfterExit=yes: si el guardián muere, la
-    zona y lo retenido siguen), y su `sleep` pasa al subgrupo `keep` para que las celdas cuelguen limpias. Parar
-    arxhold.service (o arxconfine.slice) termina todo lo retenido."""
+    es un servicio transitorio (`ExecStart=sleep infinity`, Delegate=yes, RemainAfterExit=yes) y su `sleep` pasa al
+    subgrupo `keep` para que las celdas cuelguen limpias. Parar arxhold.service (o arxconfine.slice) termina todo lo
+    retenido.
+
+    Verificación final (N1): RemainAfterExit solo bastaba si el guardián salía «bien» (SIGTERM, SIGHUP…). Con un
+    `killall -9 sleep` o el OOM, systemd daba la unidad por fallida, la paraba y se llevaba todo lo retenido (en systemd
+    255, en dos segundos). Por eso cualquier salida del guardián cuenta como éxito (SuccessExitStatus con todas las
+    señales): la unidad queda «active (exited)» y la zona y lo retenido siguen. ExitType=cgroup (systemd >= 250) se
+    valoró y no se usa: con él la unidad sigue viva, pero anota el fallo, y una propiedad que un systemd 247 o 249
+    (Debian 11, Ubuntu 22.04) no conoce haría fallar StartTransientUnit y dejaría ese servidor sin congelador."""
     path = _confine_root() + _HOLD_UNIT
     try:
         if os.stat(f"{CGROUP_FS}/{path}/cgroup.procs").st_uid == 0:
@@ -5876,10 +5883,12 @@ def _hold_area() -> str | None:
     sleep = shutil.which("sleep")
     if not sleep:
         return None
+    sigs = [str(int(s)) for s in sorted(signal.valid_signals()) if 0 < int(s) < 65]
     start = ["busctl", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-             "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", _HOLD_UNIT, "fail", "5",
+             "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", _HOLD_UNIT, "fail", "6",
              "Description", "s", "Arx holding area: held processes (stopping it ends them)",
              "Slice", "s", _CONFINE_SLICE, "Delegate", "b", "true", "RemainAfterExit", "b", "true",
+             "SuccessExitStatus", "(aiai)", "0", str(len(sigs)), *sigs,   # muera como muera el guardián (N1)
              "ExecStart", "a(sasb)", "1", sleep, "2", sleep, "infinity", "false", "0"]
     try:
         r = subprocess.run(start, capture_output=True, text=True, timeout=15)
