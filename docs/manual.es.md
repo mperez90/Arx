@@ -634,7 +634,8 @@ y sus `*_model`, `scope`, `out_of_bounds`,
 `baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (o `ai_daily_tokens` sin precio conocido), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = una clave nueva de 6 dígitos), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (unirse a la red de Arx), `vulns` (la revisión diaria de vulnerabilidades),
-`review_now` (la revisión de seguridad con tu modelo), `start_now` (el triaje y el servicio, ya). El tope diario de
+`review_now` (la revisión de seguridad con tu modelo), `start_now` (el triaje y el servicio, ya), `require_key`
+(`false`: lo crítico sigue con el código de 6 dígitos hasta que lo actives). El tope diario de
 consultas al modelo no se pregunta: `arx config set llm_daily_budget 48`. Un valor
 `env:NOMBRE` se lee de esa variable de entorno. Un fichero con un secreto escrito tal cual (no `env:`)
 debe poder leerlo solo su dueño (`chmod 600`); si no, Arx lo rechaza. Aquí Telegram no espera a tu
@@ -1393,13 +1394,16 @@ con el permiso necesario, su clave de seguridad y un código nuevo de su aplicac
   un agente que firme con una llave de hardware. `--pin`, con una llave creada con `-O verify-required`, hace que cada
   firma lleve su PIN. Da de alta una segunda llave de repuesto; `arx account key` las lista. Recuperar una cuenta con
   sus palabras le quita las llaves.
-- **Una llave para todos (opcional).** `sudo arx config set accounts.require_key true` hace que lo crítico pida la
-  firma de una llave a todas las cuentas: una sin llave no puede hacer nada crítico hasta que dé de alta una. Endurece,
-  así que activarlo no pide nada, pero se niega mientras alguna cuenta que puede hacer algo crítico no tenga llave.
-  Mientras está activo, `arx status` avisa de cada cuenta sin llave, o con una sola llave y nada más que sus palabras
-  para volver a entrar. Una cuenta sin llave (por ejemplo, una creada después) puede dar de alta su primera llave con
-  su código de 6 dígitos (`sudo arx account key add`); con esa llave puede con lo demás, también desactivar
-  `require_key` (una cuenta con configure).
+- **Una llave para todos (activada en una instalación nueva).** En un servidor instalado con esta versión,
+  `accounts.require_key` está activado desde la primera cuenta: lo crítico pide a todas las cuentas la firma de una
+  llave, y una sin llave no puede hacer nada crítico hasta que dé de alta una. La primera llave de cada cuenta entra con
+  su código de 6 dígitos (`sudo arx account key add`), y el asistente lo dice. Un servidor que ya tenía Arx conserva lo
+  que tenía al actualizar; ahí, `sudo arx config set accounts.require_key true` lo activa. Endurece, así que activarlo
+  no pide nada, pero se niega mientras alguna cuenta que puede hacer algo crítico no tenga llave. Mientras está activo,
+  `arx status` avisa de cada cuenta sin llave, o con una sola llave y nada más que sus palabras para volver a entrar.
+  Una cuenta sin llave (por ejemplo, una creada después) puede dar de alta su primera llave con su código de 6 dígitos;
+  con esa llave puede con lo demás, también desactivar `require_key` (una cuenta con configure). Una instalación
+  desatendida puede empezar con él desactivado: `"require_key": false` en las respuestas.
 - **12 palabras de recuperación.** Salen de la lista BIP-39, como en una billetera de bitcoin, en español o en inglés,
   e incluyen una suma de comprobación que detecta la mayoría de los errores al copiarlas.
   - Se muestran **una sola vez**. Escríbelas en papel y guárdalas fuera del servidor.

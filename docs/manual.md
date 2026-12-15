@@ -625,7 +625,8 @@ their `*_model`, `scope`, `out_of_bounds`,
 `baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (or `ai_daily_tokens` without a known price), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = a new 6-digit code key), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (join the Arx network), `vulns` (the daily vulnerability check), `review_now`
-(the security review with your model), `start_now` (triage and the service, right away). The daily budget of model
+(the security review with your model), `start_now` (triage and the service, right away), `require_key` (`false`:
+what is critical keeps the 6-digit code until you turn it on). The daily budget of model
 queries is not asked: `arx config set llm_daily_budget 48`. A value
 `env:NAME` is read from that environment variable. A file that holds a secret written out (not `env:`)
 must be readable only by its owner (`chmod 600`), or Arx refuses it. Telegram does not wait for your
@@ -1380,13 +1381,16 @@ right permission, its security key and a fresh code from its authenticator app.
   agent to sign only with a hardware key. `--pin` with a key made with `-O verify-required` makes every signature carry
   its PIN. Enroll a second key as a spare; `arx account key` lists them. Recovering an account with its words removes
   its keys.
-- **A key for everyone (optional).** `sudo arx config set accounts.require_key true` makes what is critical ask for a
-  key's signature from every account: one without a key can do nothing critical until it enrolls one. It hardens, so
-  turning it on asks nothing, but it is refused while an account that can do something critical has no key. While
-  it is on, `arx status` warns about any account with no key, or with a single key and only its words to get back
-  in. An account with no key (for example, one created later) can still enroll its first key with its 6-digit code
-  (`sudo arx account key add`); with that key it can do the rest, including turning `require_key` off (an account
-  with configure).
+- **A key for everyone (on in a new install).** On a server installed with this version, `accounts.require_key` is on
+  from the first account: what is critical asks every account for a key's signature, and one without a key can do
+  nothing critical until it enrolls one. The first key of each account goes in with its 6-digit code
+  (`sudo arx account key add`), and setup says so. A server that already ran Arx keeps what it had after the update;
+  there, `sudo arx config set accounts.require_key true` turns it on. It hardens, so turning it on asks nothing, but it
+  is refused while an account that can do something critical has no key. While it is on, `arx status` warns about any
+  account with no key, or with a single key and only its words to get back in. An account with no key (for example, one
+  created later) can still enroll its first key with its 6-digit code; with that key it can do the rest, including
+  turning `require_key` off (an account with configure). An unattended install can start with it off:
+  `"require_key": false` in the answers.
 - **12 recovery words.** They come from the BIP-39 list, as in a bitcoin wallet, in English or Spanish, and include a
   checksum that catches most copying mistakes.
   - They are shown **once**. Write them on paper and keep them off the server.

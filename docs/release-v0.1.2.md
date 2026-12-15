@@ -120,11 +120,11 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   the server stores only the public half. Once an account has a key, what is **critical** (opening self-protection,
   the configuration, managing accounts, removing or downgrading Arx) asks for its security key and a signature over a
   one-time challenge that says what it is for (`ssh-keygen -Y sign -n arx` on your own computer, or a FIDO2 key in
-  your SSH agent after a touch). Arx never asks an agent to sign with a software key: an agent forwarded to the server
-  would let its root sign too. A key enrolled with `--pin` must carry its PIN; a signature whose counter goes backwards
+  your SSH agent after a touch); with a software key you paste the signature. A key enrolled with `--pin` must carry its PIN; a signature whose counter goes backwards
   is refused (a cloned key). What only loosens a block (unblock, undo, accept) keeps the code. Recovering an account
-  with its 12 words removes its keys and says so. `accounts.require_key` (off by default) makes every account sign
-  what is critical; it cannot be turned on while an account that can do something critical has no key. The security
+  with its 12 words removes its keys and says so. `accounts.require_key` makes every account sign what is critical:
+  on in a new install (the first key of each account goes in with its 6-digit code), and an upgraded server keeps what
+  it had; turned on by hand, it is refused while an account that can do something critical has no key. The security
   key is stored with scrypt N=2^17 (128 MiB per guess); older hashes are upgraded on the next valid login.
 - **The gate is the only one that checks credentials.** Every command outside the gate read `accounts.json` at that
   moment: root wrote an account into it and Arx accepted it without an alert. Now the gate checks every credential

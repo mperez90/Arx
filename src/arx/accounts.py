@@ -546,11 +546,25 @@ def nokey_text(name: str) -> str:
               "(it accepts your 6-digit code for that):  sudo arx account key add", name=name)
 
 
+def first_key_text(name: str) -> str:
+    return tr("What is critical asks for the signature of a key (accounts.require_key, on for a new install). Once the "
+              "authenticator is set up, enroll {name}'s first key with the 6-digit code:  sudo arx account key add",
+              name=name)
+
+
 def require_key(cfg: dict | None = None) -> bool:
     """accounts.require_key: lo crítico pide la firma de una llave a TODAS las cuentas (una sin llave no hace nada
-    crítico). Se activa a mano (endurece: no pide cuenta); el gate lo lee de la configuración que tiene por buena."""
+    crítico). Puesto de fábrica en una instalación nueva (`init_superadmin`, decisión 17); en las de antes, a mano
+    (endurece: no pide cuenta). El gate lo lee de la configuración que tiene por buena."""
     c = (cfg if cfg is not None else config.load_config()) or {}
     return ((c.get("accounts") or {}).get("require_key")) is True
+
+
+def new_install(cfg: dict | None) -> bool:
+    """Decisión 17 de 0.1.2: ¿un servidor que Arx nunca gobernó? Ni la palabra de autorización (una migración) ni la
+    marca de cuentas (`accounts_since`: ya las tuvo). Lo que ya existía no cambia al actualizar."""
+    c = cfg or {}
+    return not c.get("auth_word") and not c.get("accounts_since")
 
 
 def keyless() -> list[str]:
@@ -774,10 +788,11 @@ def _new_account(name: str, display: str, role: str, perms, pw: str, by: str, la
     return a, secret, seed
 
 
-def init_superadmin(name: str, display: str, pw: str, by: str = "setup",
-                    language: str | None = None) -> tuple[bool, str, str | None, list | None]:
+def init_superadmin(name: str, display: str, pw: str, by: str = "setup", language: str | None = None,
+                    require_key_if_new: bool = False) -> tuple[bool, str, str | None, list | None]:
     """La primera cuenta: el superadmin. (hecho, motivo, secreto TOTP, semilla). Queda «pendiente» hasta su primer
-    código válido."""
+    código válido. `require_key_if_new` (setup y `arx account init`; decisión 17 de 0.1.2): en una instalación nueva
+    (`new_install`), accounts.require_key queda puesto; la primera llave de cada cuenta entra con su código."""
     name = clean_name(name)
     problem = name_problem(name) or password_problem(pw, name)
     if problem:
@@ -792,8 +807,11 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup",
         _set_secret(name, secret)
         _save(d)
     cfg = config.load_config() or {}
+    fresh = not was_lost and new_install(cfg)
     cfg.pop("auth_word", None)            # la palabra deja de existir: nada vuelve a ella
     cfg.setdefault("accounts_since", _iso(_now()))
+    if require_key_if_new and fresh and "require_key" not in (cfg.get("accounts") or {}):
+        cfg["accounts"] = {**(cfg.get("accounts") or {}), "require_key": True}
     config.save_config(cfg)
     if was_lost:   # recrear el superadmin tras perder accounts.json: root puede, pero nunca en silencio
         _record("accounts_recreated", "crit", tr("the Arx accounts file was lost or emptied and {name} was created as "

@@ -279,11 +279,14 @@ def run(args: argparse.Namespace) -> int:
         key = _new_key(args.name)
         if not key:
             return 1
-        ok, why, secret, seed = accounts.init_superadmin(args.name, args.display or args.name, key, by="cli")
+        ok, why, secret, seed = accounts.init_superadmin(args.name, args.display or args.name, key, by="cli",
+                                                         require_key_if_new=True)
         if not ok:
             print("⚠ " + why)
             return 1
         print(tr("✓ {name} is the superadmin of Arx on this server.", name=args.name))
+        if accounts.require_key():   # decisión 17 de 0.1.2: una instalación nueva
+            print(accounts.first_key_text(args.name))
         from arx.modules import selfprotect
         if (warn := selfprotect.adopt_accounts(word)):   # el gate en marcha las adopta con esa misma palabra
             print(warn)

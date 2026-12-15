@@ -7414,8 +7414,8 @@ ES = {
         '   El chat actúa como su propia cuenta de subadmin ({a}): sus códigos, y solo lo que ella puede. Lo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición que confirmas desde otro sitio (sudo arx confirm <id>); para que baste el código del chat:  sudo arx config set channels.loosen code',
     'nobody yet: arx account channel telegram <account>':
         'ninguna todavía: arx account channel telegram <cuenta>',
-    'what is critical needs the signature of a key for every account (an account without a key then does nothing critical)':
-        'lo crítico pide la firma de una llave a todas las cuentas (una cuenta sin llave no hace entonces nada crítico)',
+    'what is critical needs the signature of a key for every account (an account without a key then does nothing critical; on for a new install)':
+        'lo crítico pide la firma de una llave a todas las cuentas (una cuenta sin llave no hace entonces nada crítico; activado en una instalación nueva)',
     "ℹ Arx, from this version: what loosens asked from Telegram or the web console (unlock, accept, observe, pause, mute, undo, lift, and authorize unless it only blocks) is no longer done with the channel's code alone. It becomes a request you confirm from somewhere else within 10 min: on the server  sudo arx confirm <id>  · with arx remote · or from your other channel. Whoever steals the chat and sees a code can ask, not act. Each channel acts as its own subadmin account (sudo arx account channel). To go back to «the channel's code is enough» (a step down):  sudo arx config set channels.loosen code":
         'ℹ Arx, desde esta versión: lo que afloja pedido desde Telegram o la consola web (desbloquear, aceptar, observar, pausar, silenciar, deshacer, levantar, y autorizar salvo que solo bloquee) ya no se hace solo con el código del canal. Pasa a ser una petición que confirmas desde otro sitio en 10 min: en el servidor  sudo arx confirm <id>  · con arx remote · o desde tu otro canal. Quien robe el chat y vea un código puede pedir, no actuar. Cada canal actúa como su propia cuenta de subadmin (sudo arx account channel). Para volver a «basta el código del canal» (un paso atrás):  sudo arx config set channels.loosen code',
     "systemd says Arx's main process is {pid} ({what}), not the guardian ({me})":
@@ -7452,6 +7452,8 @@ ES = {
         'en los cgroups de Arx solo corre Arx: cualquier otra cosa ahí gasta las tareas y la CPU que guarda para contener un ataque',
     'accounts.require_key is on: what is critical needs a key, and {name} has none. Enroll the first one (it accepts your 6-digit code for that):  sudo arx account key add':
         'accounts.require_key está activo: lo crítico pide una llave, y {name} no tiene ninguna. Da de alta la primera (para eso vale tu código de 6 dígitos):  sudo arx account key add',
+    "What is critical asks for the signature of a key (accounts.require_key, on for a new install). Once the authenticator is set up, enroll {name}'s first key with the 6-digit code:  sudo arx account key add":
+        'Lo crítico pide la firma de una llave (accounts.require_key, activado en una instalación nueva). Con el autenticador listo, da de alta la primera llave de {name} con el código de 6 dígitos:  sudo arx account key add',
     'accounts.require_key cannot be turned on while {names} have no key: each of them first:  sudo arx account key add':
         'accounts.require_key no se puede activar mientras {names} no tengan llave: antes, cada una:  sudo arx account key add',
     "⚠ The gate opened the window, but Arx's guardian does not trust this gate since it was restarted with other Arx accounts: Arx will not stop. If that restart was yours, vouch for the gate with an account with the «accounts» permission that existed before the restart (its same key or security key):  sudo arx protect trust. If none is left (for example, all the accounts were recreated), restart the server":

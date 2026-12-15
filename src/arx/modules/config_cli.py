@@ -53,7 +53,7 @@ def _schema() -> dict[str, dict]:
         # basta el código del canal (code, lo de antes)? Volver a «code» afloja: pide una cuenta
         "accounts.require_key": {"type": "bool", "default": False, "harden": [True],
                                  "doc": tr("what is critical needs the signature of a key for every account (an account "
-                                           "without a key then does nothing critical)")},
+                                           "without a key then does nothing critical; on for a new install)")},
         "channels.loosen": {"type": "choice", "choices": ["confirm", "code"], "default": "confirm",
                             "harden": ["confirm"],
                             "doc": tr("what loosens, asked from Telegram or the console: confirmed from somewhere else "

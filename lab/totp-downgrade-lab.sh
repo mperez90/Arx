@@ -80,7 +80,7 @@ check "paquete construido e instalado (0.1.2~rc90)" on "cd /tmp/arxsrc && packag
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq ./dist/arx_all.deb >/dev/null 2>&1 && \
     dpkg -l arx | grep -q '^ii  arx  *0.1.2~rc90'"
 on "umask 077; cat > /root/answers.json" <<JSON
-{"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "baseline_days": 1, "tier": "core", "min_sev": "high",
+{"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "require_key": false, "baseline_days": 1, "tier": "core", "min_sev": "high",
  "ip_response": "block"}
 JSON
 on "arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json"
