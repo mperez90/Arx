@@ -109,7 +109,7 @@ class Samba(_Logs):
 class Cost(_Logs):
     def test_nothing_new_writes_nothing(self):
         written = []
-        with mock.patch.object(authsvc.config, "write_json", lambda p, d: written.append(p)):
+        with mock.patch.object(authsvc.config, "write_json", lambda p, d, **k: written.append(p)):
             self.scan()
         self.assertEqual(written, [])
 

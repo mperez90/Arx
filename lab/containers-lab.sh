@@ -15,8 +15,9 @@ cd "$(dirname "$0")/.."
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
 W=$(mktemp -d /var/tmp/arx-ctr-lab.XXXXXX)
 export PYTHONPATH="$PWD/src" ARX_STATE_DIR="$W/state" ARX_CONFIG_DIR="$W/cfg" ARX_LANG=en
-IMG=docker.io/library/debian:stable-slim
-WEB=docker.io/library/nginx:alpine
+# por digest (revisión 0.1.2, S-H12), con el registro entero: podman no adivina nombres cortos
+IMG=docker.io/library/$(scripts/ci-image debian_slim)
+WEB=docker.io/library/$(scripts/ci-image nginx_alpine)
 PASS=0; FAIL=0
 pass() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }

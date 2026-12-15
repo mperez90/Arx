@@ -8,6 +8,7 @@ como tal (y a las rutas les faltaba la «/»). Las pruebas usaban dos espacios: 
 Líneas copiadas tal cual de dpkg 1.22.6 en Ubuntu 24.04 (`dpkg --verify nginx nginx-common | sed -n l`).
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -65,6 +66,7 @@ class TrustCacheAge(unittest.TestCase):
     def setUp(self):
         import tempfile
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "s"), os.path.join(d, "c")
         self.runs = 0
 

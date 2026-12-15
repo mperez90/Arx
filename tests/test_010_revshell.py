@@ -169,7 +169,12 @@ class ResponseProtection(unittest.TestCase):
         self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/bin/apt-get", [4244]), {}))
 
     def test_critical_daemons_stay_protected_by_name(self):
+        # 0.1.2, 03-H1: por su identidad (el sshd del sistema, como en un servidor; sin depender del equipo que corre
+        # la prueba: un contenedor de la CI no trae openssh-server); el mismo nombre desde /tmp, no
+        from _system_fake import system_binaries
+        system_binaries(self)
         self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/sbin/sshd", [4245]), {}))
+        self.assertIsNone(self.r.protected_reason(self.finding("/tmp/.x/sshd", [4246]), {}))
 
 
 class WebshellInterpreters(unittest.TestCase):

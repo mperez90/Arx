@@ -294,8 +294,12 @@ SYSCTLS = {
     "fs.protected_fifos": ("ge", "low", "FIFOs in shared directories"),
     "kernel.core_pattern": ("same", "high", "the program the kernel runs, as root, on every crash"),
     "kernel.modprobe": ("same", "high", "the program the kernel runs, as root, to load a module"),
+    # 0.1.2 · cobertura-red (revisión S10): el ayudante de uevent (/sys/kernel/uevent_helper), que un contenedor con
+    # /sys escribible usa para que el núcleo ejecute su programa como root en el host
+    "kernel.hotplug": ("same", "high", "the program the kernel runs, as root, on every device event"),
 }
 PROC_SYS = "/proc/sys"
+ADOPT_ON_UPGRADE = frozenset({"kernel.hotplug"})
 
 
 def sysctl_items(proc_sys: str = PROC_SYS) -> list[str]:
@@ -351,13 +355,20 @@ def sysctl_check(known, now_items: list[str] | None = None) -> tuple[list[dict],
         key, _, cur = item.partition("=")
         rule = SYSCTLS.get(key)
         vals = known_vals.get(key)
+        if rule and not vals and key in ADOPT_ON_UPGRADE:
+            # una clave que una base anterior no tenía (revisión S10): lo de ahora se adopta si no es un programa que
+            # ningún paquete trajo; si lo es, se dice como cualquier cambio
+            if _program_risk(cur) != "crit":
+                adopt.append(item)
+                continue
+            vals = [""]
         if not rule or not vals or cur in vals:
             continue
         way, sev, what = rule
         if way == "same":
             # un programa que no es de un paquete, o que vive donde escribe cualquiera: una puerta de root (crit); el de
             # un paquete (instalar systemd-coredump o apport lo cambia): medio; core_pattern a un fichero: bajo
-            pipe = key == "kernel.modprobe" or cur.startswith("|")
+            pipe = key in ("kernel.modprobe", "kernel.hotplug") or cur.startswith("|")
             sev = (_program_risk(cur) or "med") if pipe else "low"
             out.append(_sysctl_finding(sev, key, cur, vals, what))
             continue
@@ -521,7 +532,7 @@ def journald_storage(paths=JOURNALD_CONF) -> list[dict]:
     before = st.get("storage")
     n = int(st.get("changes") or 0) + (before is not None and before != now)
     if before != now:
-        config.write_json(path, {"storage": now, "changes": n})
+        config.write_json(path, {"storage": now, "changes": n}, soft=True)
     if before is None or now == before or now not in ("none", "volatile") or before in ("none", "volatile"):
         return []
     return [{"sev": "high", "kind": "log_tamper",

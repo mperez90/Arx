@@ -5,6 +5,7 @@ El relevo (Worker), drand y el reloj son de mentira; las firmas, no. Cada Arx qu
 
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -315,6 +316,7 @@ def mature(test: unittest.TestCase, count: int = 20, **node_kwargs) -> World:
     """Una red de `count` nodos que han latido lo bastante para ser jurados. Se construye una vez y se copia."""
     if count not in _MATURE:
         root = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, root, True)   # la copia de partida dura toda la ejecución: se borra al salir
         world = World(root, [Node(i) for i in range(count)])
         world.beat_all()
         world.cycle()

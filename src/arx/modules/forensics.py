@@ -40,7 +40,9 @@ _TIMELINE_FIELDS = ("at", "kind", "sev", "detail", "tier", "status", "remediatio
                     "finding_kind", "why")
 _SEV_RANK = {"crit": 0, "high": 1, "med": 2, "low": 3, "info": 4}
 # solo lo que señala a alguien de fuera; un login dice demasiado sobre este host
-_SHAREABLE_KINDS = ("port_scan", "auth_bruteforce", "reverse_shell", "intel_ip", "intrusion")
+# 0.1.2 (contención-identidad, revisión D2): un escaneo, o una vacuna vista solo por SYN, no: son paquetes que cualquiera
+# falsifica con la IP de otro, y publicarla sería acusar a quien el atacante eligió
+_SHAREABLE_KINDS = ("auth_bruteforce", "reverse_shell", "intel_ip", "intrusion")
 
 
 def _now() -> str:
@@ -89,7 +91,10 @@ def _incidents(since: str | None) -> list[dict]:
             continue
         if since and str(e.get("at", "")) < since:
             continue
-        out.append({k: e[k] for k in _TIMELINE_FIELDS if k in e})
+        row = {k: e[k] for k in _TIMELINE_FIELDS if k in e}
+        if isinstance(e.get("target"), dict) and e["target"].get("syn_only"):
+            row["syn_only"] = True
+        out.append(row)
     return out
 
 
@@ -154,7 +159,7 @@ def indicators(since: str | None = None) -> dict:
             ips.add(str(addr))
             by_kind.setdefault(kind, set()).add(str(addr))
     for e in timeline:
-        if e.get("sev") not in ("high", "crit") or e.get("finding_kind") not in _SHAREABLE_KINDS:
+        if e.get("sev") not in ("high", "crit") or e.get("finding_kind") not in _SHAREABLE_KINDS or e.get("syn_only"):
             continue
         kinds.add(e["finding_kind"])
         for raw in ip_re.findall(str(e.get("detail") or "")):

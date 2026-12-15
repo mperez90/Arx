@@ -4,6 +4,7 @@ Piloto C (u24 y d13, 2026-12-01): un stop/start de auditd borró las reglas de A
 ni lecturas denegadas, sin un aviso. Y el apt hook nuevo salía «por /usr/bin/rm»: la limpieza de cuatro días antes.
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -264,6 +265,7 @@ class UnloadableRulesTests(unittest.TestCase):
 class AuditdIdentityTests(unittest.TestCase):
     def test_the_pidfile_and_proc_identify_the_daemon_without_a_process(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         pidfile = os.path.join(d, "auditd.pid")
         open(pidfile, "w").write(f"{os.getpid()}\n")
         own = open(f"/proc/{os.getpid()}/stat").read() if os.path.exists("/proc/self/stat") else None

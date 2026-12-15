@@ -131,15 +131,8 @@ def sync(post=_post) -> dict:
     if not (enabled() and st.get("agent_id")):
         return {"ok": False, "reason": tr("not enrolled or no Business license")}
     heartbeat(status_summary(), post=post)
-    events = []
-    try:
-        for line in (config.state_dir() / "incidents.jsonl").read_text().splitlines()[-50:]:
-            try:
-                events.append(json.loads(line))
-            except ValueError:
-                pass
-    except OSError:
-        pass
+    from arx.modules import logcursor   # 0.1.2 (04-M9): los 50 últimos desde el final, no el fichero entero
+    events = logcursor.recent(config.state_dir() / "incidents.jsonl", n=50)
     if events:
         report(events, post=post)
     return {"ok": True, "events": len(events)}

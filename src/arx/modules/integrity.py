@@ -84,12 +84,16 @@ GROUPS_0_1_0 = ("systemd_user", "motd", "pam", "pam_modules", "udev", "kmod_conf
                 "rpm_repos", "rpm_keys", "dnf_conf", "dnf_plugins", "cron_spool", "rc_local_rhel", "shell_init_rhel",
                 # W12: reglas, configuración y plugins de auditd
                 "audit_conf")
+# 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9): persistencias que ningún grupo veía. Como en 0.1.0, cada lugar va en
+# un grupo NUEVO: lo que ya hubiera al actualizar se adopta una vez y se dice (no sale como «nuevo»).
+GROUPS_0_1_2 = ("sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "polkit", "boot", "boot_menu", "fstab",
+                "gitconfig", "net_ifupdown")
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
-               *GROUPS_0_1_0)
+               *GROUPS_0_1_0, *GROUPS_0_1_2)
 # Grupos que se vigilan desde después de la primera base por fichero (0.0.9rc3): una base de entonces no guarda
 # `meta.integrity_groups` y no los conocía. Sus ficheros no son «nuevos» al actualizar: ya estaban (piloto A).
-ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca", *GROUPS_0_1_0})
+ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca", *GROUPS_0_1_0, *GROUPS_0_1_2})
 
 
 def known_groups(meta: dict) -> set[str]:
@@ -131,7 +135,13 @@ def _systemd_user_paths() -> list[str]:
     for d in dirs:
         for ext in _UNIT_EXT:
             out += glob.glob(f"{d}/*{ext}")
-        out += glob.glob(f"{d}/*.d/*.conf") + glob.glob(f"{d}/*.wants/*")
+        # revisión de la pista (TOCTOU/kernel, 4): `glob` recorría un `x.wants` que es un enlace del usuario (a /proc,
+        # a /etc): sus «unidades» eran /proc/sysrq-trigger o /etc/shadow. Un .wants/.d que es un enlace no se recorre
+        for sub in glob.glob(f"{d}/*.d") + glob.glob(f"{d}/*.wants"):
+            if os.path.islink(sub):
+                out.append(sub)   # el enlace en sí se vigila (su destino cambia = la persistencia cambia)
+                continue
+            out += glob.glob(f"{sub}/*.conf") if sub.endswith(".d") else glob.glob(f"{sub}/*")
     return out
 
 
@@ -330,6 +340,179 @@ def groups() -> dict[str, list[str]]:
         "audit_conf": ["/etc/audit/auditd.conf", *glob.glob("/etc/audit/rules.d/*"),
                        *glob.glob("/etc/audit/plugins.d/*"), "/etc/audisp/audispd.conf",
                        *glob.glob("/etc/audisp/plugins.d/*")],
+        **_groups_0_1_2(),
+    }
+
+
+# ── 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9) ────────────────────────────
+# Las rutas de las cuentas se nombran a partir de su directorio (no con glob sobre /home/*/…): lo que se lee pasa por
+# `_read_safely` (sin seguir el último enlace, sin bloquearse, acotado), como todo lo demás de este módulo.
+_PY_SITE_GLOBS = ("/usr/lib/python3/dist-packages", "/usr/lib/python3*/site-packages", "/usr/lib/python3*/dist-packages",
+                  "/usr/lib64/python3*/site-packages", "/usr/local/lib/python3*/dist-packages",
+                  "/usr/local/lib/python3*/site-packages", "/usr/local/lib64/python3*/site-packages")
+
+
+def _py_site_dirs() -> list[str]:
+    out = []
+    for pattern in _PY_SITE_GLOBS:
+        out += [d for d in sorted(glob.glob(pattern)) if os.path.isdir(d) and not os.path.islink(d)]
+    return list(dict.fromkeys(out))
+
+
+_NOLOGIN = ("nologin", "false", "sync", "shutdown", "halt", "true")
+_NOT_HOMES = ("/", "/nonexistent", "/dev/null", "/var/empty", "/root", "/bin", "/sbin", "/usr/bin", "/usr/sbin")
+
+
+PASSWD = "/etc/passwd"
+_local_cache: dict = {"sig": None, "rows": []}
+
+
+def local_accounts(path: str = PASSWD) -> list:
+    """Las cuentas LOCALES de /etc/passwd, en caché mientras el fichero no cambie. Ronda 3 (O-N9): `getpwall()` en cada
+    barrido es caro con SSSD en modo enumerate, y las cuentas de sistema que importan aquí son locales."""
+    import pwd
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if _local_cache["sig"] == sig:
+        return _local_cache["rows"]
+    rows = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.rstrip("\n").split(":")
+                if len(p) >= 7 and p[2].isdigit():
+                    rows.append(pwd.struct_passwd((p[0], "x", int(p[2]), int(p[3]) if p[3].isdigit() else 0,
+                                                   p[4], p[5], p[6])))
+    except OSError:
+        return []
+    _local_cache.update(sig=sig, rows=rows)
+    return rows
+
+
+def _service_homes() -> list[str]:
+    """Revisión S12: las cuentas de sistema con una shell de verdad o un ~/.ssh (el git de Gitea en /var/lib/gitea,
+    postgres): su ~/.ssh/rc, su .local de Python o su .gitconfig también corren solos. Fuera de /home y de /root."""
+    out = []
+    accounts = local_accounts()
+    for p in accounts:
+        h = os.path.normpath(p.pw_dir or "/")
+        if h in _NOT_HOMES or h.startswith("/home/") or h.startswith(("/proc", "/sys", "/dev", "/run")):
+            continue
+        shell = os.path.basename(p.pw_shell or "")
+        if (shell and shell not in _NOLOGIN) or os.path.isdir(f"{h}/.ssh"):
+            if os.path.isdir(h) and not os.path.islink(h):
+                out.append(h)
+    return sorted(set(out))[:64]
+
+
+_VENV_BASES = ("/opt", "/srv", "/usr/local")
+_CONDA = ("miniconda3", "anaconda3", "miniforge3", "mambaforge", "conda")
+
+
+_venv_cache: dict = {"key": None, "at": 0.0, "dirs": []}
+VENV_EVERY_S = 600
+
+
+def _venv_site_dirs(homes: list[str]) -> list[str]:
+    """Revisión S12: los site-packages de los virtualenv y de conda (acotado): un .pth ahí corre con cada Python de esa
+    aplicación. Ronda 3 (O-N5): en caché 10 min (recorrer dos niveles de cada casa en cada barrido costaba segundos
+    en un hosting con miles de cuentas)."""
+    key = tuple(homes)
+    now = time.monotonic()
+    if _venv_cache["key"] == key and now - _venv_cache["at"] < VENV_EVERY_S:
+        return list(_venv_cache["dirs"])
+    dirs = _venv_scan(homes)
+    _venv_cache.update(key=key, at=now, dirs=dirs)
+    return list(dirs)
+
+
+def _venv_scan(homes: list[str]) -> list[str]:
+    pats = []
+    for b in (*_VENV_BASES, *homes):
+        pats += [f"{b}/*/lib/python3*/site-packages", f"{b}/*/*/lib/python3*/site-packages",
+                 f"{b}/.venv/lib/python3*/site-packages", f"{b}/venv/lib/python3*/site-packages"]
+        pats += [f"{b}/{c}/lib/python3*/site-packages" for c in _CONDA]
+        pats += [f"{b}/{c}/envs/*/lib/python3*/site-packages" for c in _CONDA]
+    out: list[str] = []
+    for pat in pats:
+        out += glob.glob(pat)
+        if len(out) >= 128:
+            break
+    return [d for d in dict.fromkeys(out) if os.path.isdir(d) and not os.path.islink(d)][:64]
+
+
+def _git_includes(files: list[str]) -> list[str]:
+    """Revisión S12: los ficheros que incluye una configuración de git (`[include] path`): se vigilan como ella."""
+    out = []
+    for f in files:
+        _meta, data = _read_safely(f)
+        if not data:
+            continue
+        parsed = cfgsem.gitconfig_lines(data.decode("utf-8", errors="replace"))
+        home = os.path.dirname(f) if not f.endswith("/.config/git/config") else f[:-len("/.config/git/config")]
+        for item in parsed.canon or ():
+            if cfgsem._GIT_INCLUDE.match(item):
+                p = item.split("=", 1)[1].strip().strip('"')
+                p = (home + p[1:]) if p.startswith("~/") else p if p.startswith("/") else os.path.join(os.path.dirname(f), p)
+                out.append(os.path.normpath(p))
+    return list(dict.fromkeys(out))[:32]
+
+
+def _groups_0_1_2() -> dict[str, list[str]]:
+    homes = [h for _u, h in _account_homes()]
+    service = _service_homes()
+    py = _py_site_dirs()
+    user_py = [d for h in homes + service for d in glob.glob(f"{h}/.local/lib/python3*/site-packages")]
+    user_py += [d for d in _venv_site_dirs(homes + service) if d not in py and d not in user_py]
+    git = ["/etc/gitconfig", *(f"{h}/.gitconfig" for h in homes + service),
+           *(f"{h}/.config/git/config" for h in homes + service)]
+    homes = homes + service
+    return {
+        # sshd ejecuta /etc/ssh/sshrc (o ~/.ssh/rc) en cada inicio de sesión SSH, antes de la shell (T1546.004)
+        "sshrc": ["/etc/ssh/sshrc", *(f"{h}/.ssh/rc" for h in homes)],
+        # Python ejecuta las líneas «import» de cada .pth y sitecustomize/usercustomize en CADA arranque (T1546.018)
+        "python_startup": [*(p for d in py + user_py for p in glob.glob(f"{d}/*.pth")),
+                           *(f"{d}/{n}" for d in py + user_py for n in ("sitecustomize.py", "usercustomize.py")),
+                           *glob.glob("/etc/python3*/sitecustomize.py")],
+        # postrotate/prerotate corren como root cada día
+        "logrotate": ["/etc/logrotate.conf", *glob.glob("/etc/logrotate.d/*")],
+        # scripts que corren como root con cada evento de red: NetworkManager, dhclient, networkd-dispatcher, ifupdown
+        "net_hooks": [*glob.glob("/etc/NetworkManager/dispatcher.d/*"), *glob.glob("/etc/NetworkManager/dispatcher.d/*/*"),
+                      *glob.glob("/etc/dhcp/dhclient-enter-hooks.d/*"), *glob.glob("/etc/dhcp/dhclient-exit-hooks.d/*"),
+                      *glob.glob("/etc/dhcp/dhclient.d/*"), "/etc/dhclient-enter-hooks", "/etc/dhclient-exit-hooks",
+                      *glob.glob("/etc/networkd-dispatcher/*.d/*"),
+                      *(p for d in ("if-up.d", "if-down.d", "if-pre-up.d", "if-post-down.d")
+                        for p in glob.glob(f"/etc/network/{d}/*")),
+                      # revisión S12: dhcpcd y ppp
+                      "/etc/dhcpcd.enter-hook", "/etc/dhcpcd.exit-hook", "/etc/ppp/ip-up", "/etc/ppp/ip-down",
+                      *(p for d in ("ip-up.d", "ip-down.d", "ipv6-up.d", "ipv6-down.d")
+                        for p in glob.glob(f"/etc/ppp/{d}/*"))],
+        # revisión S12: up/post-up… de ifupdown, en /etc/network/interfaces y sus interfaces.d
+        "net_ifupdown": ["/etc/network/interfaces", *glob.glob("/etc/network/interfaces.d/*")],
+        # variables de entorno de cada inicio de sesión (LD_PRELOAD en pam_env.conf es una puerta trasera)
+        "pam_env": ["/etc/security/pam_env.conf", *(f"{h}/.pam_environment" for h in homes),
+                    # revisión S12: el entorno de las unidades de usuario de systemd (environment.d)
+                    *glob.glob("/etc/environment.d/*.conf"),
+                    *(p for h in homes for p in glob.glob(f"{h}/.config/environment.d/*.conf"))],
+        # una regla de polkit que devuelve YES da privilegios sin contraseña
+        # /usr/share/polkit-1/rules.d es de los paquetes: lo ve verify-disk (revisión O5: `apt install fwupd` era crítico)
+        "polkit": [*glob.glob("/etc/polkit-1/rules.d/*"),
+                   *glob.glob("/etc/polkit-1/localauthority/*/*.pkla"),
+                   *glob.glob("/var/lib/polkit-1/localauthority/*/*.pkla")],
+        # el arranque: init=, apagar AppArmor/SELinux o la firma de módulos; y la línea con la que arrancó este kernel
+        "boot": ["/etc/default/grub", *glob.glob("/etc/default/grub.d/*"), *glob.glob("/etc/grub.d/*"), "/proc/cmdline",
+                 "/etc/kernel/cmdline"],   # revisión S12: la línea de los BLS (RHEL, Fedora, systemd-boot)
+        # el menú que genera update-grub: solo cuenta una opción peligrosa (cambia con cada kernel). Revisión S12: las
+        # entradas BLS (`grubby --args`) y grubenv (kernelopts en RHEL 8)
+        "boot_menu": ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg", *glob.glob("/boot/loader/entries/*.conf"),
+                      "/boot/grub/grubenv", "/boot/grub2/grubenv", *glob.glob("/boot/efi/EFI/*/grubenv")],
+        # montajes: quitar noexec/nosuid de /tmp, o tapar /proc/<pid> con un bind (T1564.013)
+        "fstab": ["/etc/fstab"],
+        # core.hooksPath o core.fsmonitor: código que corre en cada git de quien lo usa (root incluido)
+        "gitconfig": [*git, *_git_includes(git)],
     }
 
 
@@ -352,19 +535,32 @@ def _read_safely(path: str) -> tuple[dict | None, bytes | None]:
     if not stat.S_ISREG(st.st_mode):
         meta["special"] = stat.S_IFMT(st.st_mode)  # un FIFO o un dispositivo donde va configuración
         return meta, None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
+    from arx.modules import safepath
+    if safepath.virtual_fs(st):
+        # revisión de la pista (TOCTOU/kernel, 4): `~/.config/systemd/user/x.wants → /proc` hacía leer como root
+        # /proc/sysrq-trigger (EIO: el barrido entero caía) o /proc/kmsg (se consume). Un fichero de /proc o /sys donde
+        # va configuración no se abre: es «especial»
+        meta["special"] = "virtual"
         return meta, None
-    with os.fdopen(fd, "rb") as f:
+    # Revisión 0.1.2, 03-H4: entre el lstat y el open, un directorio del camino (`~/.config/systemd/user/x.wants`) se
+    # puede cambiar por un enlace a /dev, y el open de `…/x.wants/watchdog` abría el dispositivo del servidor (abrirlo
+    # arma el watchdog). Se abre con O_PATH, se mira que sea un fichero regular y ESE inodo, y solo entonces se lee.
+    got = safepath.open_regular(path, expect=(st.st_dev, st.st_ino), strict=False)
+    if got is None:
+        return meta, None
+    with os.fdopen(got[0], "rb") as f:
         fst = os.fstat(f.fileno())
         if not stat.S_ISREG(fst.st_mode):
             return meta, None
-        data = f.read(cfgsem.MAX_TEXT + 1)
-        h, seen = hashlib.sha256(data), len(data)
-        while seen < MAX_HASH and (chunk := f.read(min(1 << 20, MAX_HASH - seen))):
-            h.update(chunk)
-            seen += len(chunk)
+        try:   # un error de lectura de UN fichero no deja sin integridad a todos los demás
+            data = f.read(cfgsem.MAX_TEXT + 1)
+            h, seen = hashlib.sha256(data), len(data)
+            while seen < MAX_HASH and (chunk := f.read(min(1 << 20, MAX_HASH - seen))):
+                h.update(chunk)
+                seen += len(chunk)
+        except OSError:
+            meta["unreadable"] = True
+            return meta, None
     meta["size"] = fst.st_size
     meta["full_sha"] = h.hexdigest()
     return meta, data
@@ -621,9 +817,68 @@ def who(w: dict) -> str:
               uid=w.get("uid", "?"), session=_session(w))
 
 
+def pip_recorded(path: str, data: bytes | None = None) -> str | None:
+    """Revisión O5: ¿un .pth o un sitecustomize que pip instaló tal cual? El RECORD de un *.dist-info del mismo
+    site-packages lo lista con su sha256. «root» si ese directorio es de root y nadie más escribe en él (pip como root:
+    se adopta), «user» si es de otra cuenta (un virtualenv: esa cuenta podría haber escrito también el RECORD: se dice,
+    en bajo), None si no está o no coincide."""
+    import base64
+    d, name = os.path.split(path)
+    try:
+        st = os.stat(d)
+    except OSError:
+        return None
+    if data is None:
+        _meta, data = _read_safely(path)
+        if data is None:
+            return None
+    digest = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+    for rec in sorted(glob.glob(f"{glob.escape(d)}/*.dist-info/RECORD"))[:2000]:
+        _m, text = _read_safely(rec)
+        for line in (text or b"").decode("utf-8", "replace").splitlines():
+            f = line.split(",")
+            if len(f) >= 2 and f[0] == name:
+                if f[1] != digest:
+                    return None
+                return "root" if st.st_uid == 0 and not st.st_mode & 0o022 else "user"
+    return None
+
+
+# las plantillas de .pth que escribe pip, con su forma (ronda 3): un .pth cualquiera con su línea en el RECORD no basta
+_PIP_TEMPLATES = (
+    (re.compile(r"^distutils-precedence\.pth$"),
+     re.compile(rb"^import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os\.environ\.get\(var, '(?:local|stdlib)'\) "
+                rb"== '(?:local|stdlib)'; enabled and __import__\('_distutils_hack'\)\.add_shim\(\); ?\s*$")),
+    (re.compile(r"^[\w.]+-nspkg\.pth$"),
+     # la línea de setuptools para cada espacio de nombres, entera (nada pegado detrás)
+     re.compile(rb"^(?:import sys, types, os;has_mfs = sys\.version_info > \(3, 5\);p = os\.path\.join\(sys\._getframe\(1\)"
+                rb"\.f_locals\['sitedir'\], \*\('[\w.]+'(?:,\s*'[\w.]+')*,?\)\);importlib = has_mfs and __import__\('importlib\.util'\);"
+                rb"has_mfs and __import__\('importlib\.machinery'\);m = has_mfs and sys\.modules\.setdefault\('[\w.]+', "
+                rb"importlib\.util\.module_from_spec\(importlib\.machinery\.PathFinder\.find_spec\('[\w.]+', "
+                rb"\[os\.path\.dirname\(p\)\]\)\)\);m = m or sys\.modules\.setdefault\('[\w.]+', types\.ModuleType\('[\w.]+'\)\);"
+                rb"mp = \(m or \[\]\) and m\.__dict__\.setdefault\('__path__',\[\]\);\(p not in mp\) and mp\.append\(p\)"
+                rb"(?:;m and setattr\(sys\.modules\['[\w.]+'\], '\w+', m\))?\n?)+$")),
+    (re.compile(r"^__editable__\.[\w.+-]+\.pth$"),
+     re.compile(rb"^(?:/[^\n;]*|import __editable___[\w]+_finder; __editable___[\w]+_finder\.install\(\))\s*$")),
+)
+
+
+def pip_template(path: str, data: bytes | None = None) -> bool:
+    """¿Es una de las plantillas de .pth que escribe pip (setuptools, paquetes de espacio de nombres, instalaciones
+    editables), por su nombre Y su contenido?"""
+    name = os.path.basename(path)
+    if data is None:
+        _meta, data = _read_safely(path)
+    for rx_name, rx_body in _PIP_TEMPLATES:
+        if rx_name.match(name):
+            return bool(data) and bool(rx_body.match(data.strip() + b"\n" if b"nspkg" in name.encode() else
+                                                     data.strip()))
+    return False
+
+
 def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | None = None,
           vault_read=None, skip=(), writers=None, package_wrote=None,
-          package_enabled=None) -> tuple[list[dict], dict[str, dict]]:
+          package_enabled=None, package_content=None) -> tuple[list[dict], dict[str, dict]]:
     """(hallazgos, adopciones) del estado actual contra el sellado, fichero a fichero.
 
     `adopciones` son lo que se incorpora a la base sin alertar: piezas propias de Arx que coinciden con lo
@@ -631,7 +886,10 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     enlace de habilitación que un paquete verificado creó para su propia unidad al instalarse
     (`package_enabled(path, meta)`).
     `vault_read(path) -> bytes|None` da la copia buena para el diff; `writers(path, since)` dice quién escribió
-    el fichero según auditd, y eso viaja en la alerta."""
+    el fichero según auditd, y eso viaja en la alerta.
+    Revisión O5: en los grupos de 0.1.2 (sin autoría de auditd en muchos hosts), `package_content(path)` dice si el
+    contenido es el que registró el paquete (md5sums, conffiles, rpm -V) o pip (RECORD): True se adopta; «user» (el
+    RECORD de un virtualenv de otra cuenta) se dice en bajo."""
     own = own or {}
     skip = set(skip)
     findings, adopt = [], {}
@@ -687,8 +945,20 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
         if ws and package_wrote and a is not None and all(w.get("exe") == DPKG for w in ws) and package_wrote(path):
             adopt[path] = {**a, "by_package": True}  # una actualización de paquete firmada y verificada
             continue
-        f = _finding(change.sev, group, path, a, f"{path}: {change.summary}",
-                     tr("critical file altered → possible tampering or persistence"))
+        pc = None
+        if package_content is not None and a is not None and group in GROUPS_0_1_2:
+            try:
+                pc = package_content(path)
+            except Exception:  # noqa: BLE001 - sin respuesta, no se adopta
+                pc = None
+            if pc is True:
+                adopt[path] = {**a, "by_package": True}   # lo que instaló apt, dnf o pip, tal cual
+                continue
+        f = _finding("low" if pc == "user" else change.sev, group, path, a, f"{path}: {change.summary}",
+                     tr("critical file altered → possible tampering or persistence") if pc != "user" else
+                     tr("its content matches what its package or pip recorded, but it was not written inside a "
+                        "package transaction (or it is not a file pip itself writes): whoever wrote it could have "
+                        "changed the record too"))
         if ws:
             f["by"] = ws[-3:]
             f["detail"] += f" — {who(ws[-1])}"

@@ -8,8 +8,17 @@
 # · Lo que no se puede leer sin consumirlo (una tubería) no se instala: no se puede comprobar.
 # · Si Arx no puede contestar (falta o está roto), no estorba: hay que poder reparar el sistema con dpkg. Solo
 #   «negado» (código 3) aborta.
+# · Con un tope de tiempo (revisión 0.1.2, 05-A10): corre antes de CADA operación de dpkg, y un Arx que no contesta
+#   (colgado, un disco que no responde) no puede dejar colgado a dpkg. Pasado el tope, la regla es la de siempre: si
+#   no contesta, no estorba; se avisa por stderr y al registro del sistema.
 [ -x /usr/bin/arx ] || exit 0
 case "${DPKG_HOOK_ACTION:-}" in remove|purge|configure|triggers|trigproc) exit 0 ;; esac
+GUARD_TIMEOUT=20
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 $GUARD_TIMEOUT"
+# Con cuentas (revisión 0.1.2, S-H3), un tope agotado es «negado»: la lentitud se puede provocar (un DNS lento, la
+# salida retenida) y «no estorba» solo vale para un Arx roto o ausente. Arx decide antes de avisar, así que el tope solo
+# se agota si Arx de verdad no contesta: se arregla Arx (systemctl status arx) y se repite.
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
 
 # la línea de órdenes del dpkg que nos llama (este script es hijo de un sh que es hijo de dpkg)
 pid=$PPID
@@ -32,10 +41,24 @@ done
 [ -n "$args" ] || exit 0
 
 check() {   # $1: un fichero regular; 3 si es un Arx anterior sin permiso
-  [ "$(dpkg-deb -f "$1" Package 2>/dev/null)" = arx ] || return 0
-  v=$(dpkg-deb -f "$1" Version 2>/dev/null) || return 0
+  [ "$($T dpkg-deb -f "$1" Package 2>/dev/null)" = arx ] || return 0
+  v=$($T dpkg-deb -f "$1" Version 2>/dev/null) || return 0
+  # O-N1: a una versión mayor que la instalada no se pregunta (con cuentas, un Arx colgado impediría instalar justo la
+  # que lo arregla). Si no se sabe la instalada, se pregunta.
+  cur=$($T dpkg-query -W -f='${Version}' arx 2>/dev/null) || cur=""
+  if [ -n "$cur" ] && dpkg --compare-versions "$v" gt "$cur" 2>/dev/null; then return 0; fi
   rc=0
-  /usr/bin/arx authorize-upgrade --check upgrade --to "$v" || rc=$?
+  $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" || rc=$?
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+    if governed; then
+      msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)"
+      rc=3
+    else
+      msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s; not blocking dpkg"
+    fi
+    echo "$msg" >&2
+    command -v logger >/dev/null 2>&1 && logger -t arx-dpkg-guard -p auth.warning "$msg" 2>/dev/null
+  fi
   [ "$rc" = 3 ] && return 3
   return 0
 }

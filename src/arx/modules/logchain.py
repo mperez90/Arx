@@ -11,12 +11,26 @@ su sha256. El estado (`logchain.json`: id, seq, cabeza, tamaño, inodo) deja not
 fichero entre dos escrituras (recortado, sustituido, editado al final, líneas añadidas por otro): se registra
 `log_tamper` (crítico) en la propia cadena, y el testigo lo recibe en segundos.
 
+Rotación sellada (revisión 0.1.2, 04-M9): el fichero no crece sin fin. Cuando pasa de ROTATE_BYTES, o cambia el mes y
+pasa de ROTATE_MIN_BYTES, se aparta como `incidents-<fecha UTC>.jsonl` y la cadena SIGUE en un `incidents.jsonl` nuevo: su
+primera línea es la siguiente de la cadena (mismo id, seq + 1, `prev` = cabeza de la última del fichero anterior) y lleva
+en su sello `cont` = {id, fichero anterior, sus bytes y su sha256}. Quien solo lee el fichero de ahora empieza a media
+cadena desde ahí; `arx log verify` recorre los ficheros apartados y el actual como una sola cadena y comprueba que cada
+uno ancla exactamente el anterior. Para un testigo, el paso de un fichero a otro es una línea más de la cadena (uno de
+una versión anterior no nota nada). Se guardan ROTATE_KEEP ficheros apartados; el más viejo se borra y queda dicho en la
+cadena.
+
+Con el disco lleno (04-A1) una línea a medias se deshace (un trozo sin salto sería un «alguien escribió aquí» falso), y
+lo que no cabe espera en una cola en memoria acotada (`record`) que se vuelca en orden cuando vuelve a haber sitio.
+
 Lo que no promete: root en este host puede borrar el fichero entero o impedir que Arx escriba. Para eso está el testigo
 (witness.py): lo de antes del ataque ya salió del host. En sistemas de ficheros con copia en escritura (btrfs, ZFS)
 sobrescribir la llave no garantiza que el bloque viejo desaparezca del disco.
 """
 from __future__ import annotations
 
+import collections
+import errno
 import hashlib
 import hmac
 import json
@@ -24,6 +38,7 @@ import os
 import secrets
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from arx import config
@@ -39,6 +54,10 @@ MAX_KEY_STEPS = 24 * 366 * 20        # un verificador nunca deriva más de veint
 MAX_LINE = 4 * 1024 * 1024           # una línea de incidente mide como mucho 16 KiB; esto es solo un tope de lectura
 MAX_FOREIGN = 8 * 1024 * 1024        # lo que se analiza de bytes añadidos por otro antes de declararlo sin más
 CLOCK_BACK_S = 600
+ROTATE_BYTES = 32 * 1024 * 1024      # un fichero de incidentes no pasa de esto (lectores, verificación, disco)
+ROTATE_MIN_BYTES = 1024 * 1024       # el cambio de mes solo aparta un fichero que ya pesa algo
+ROTATE_KEEP = 12                     # ficheros apartados que se guardan (los más nuevos)
+QUEUE_MAX = 256                      # incidentes que esperan en memoria con el disco lleno
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 written = threading.Event()          # algo grave se acaba de escribir: el latido (witness) lo envía ya
@@ -83,12 +102,56 @@ def canonical(entry: dict) -> bytes:
 
 
 def normalize(entry: dict) -> dict:
-    """Lo que se escribe es exactamente lo que se relee: claves de texto, listas en vez de tuplas, lo raro como texto."""
+    """Lo que se escribe es exactamente lo que se relee: claves de texto, listas en vez de tuplas, lo raro como texto.
+    Y nunca más de ENTRY_MAX_BYTES (cap_entry)."""
     try:
         text = json.dumps(entry, ensure_ascii=True, default=str)
     except TypeError:  # una clave que no es texto ni número (una tupla): fuera, antes que perder el incidente
         text = json.dumps(entry, ensure_ascii=True, default=str, skipkeys=True)
+    if len(text) > ENTRY_MAX_BYTES:
+        return cap_entry(json.loads(text), text)
     return json.loads(text)
+
+
+# Verificación final (punto 2): ninguna línea fuerza un salto en el testigo. Las de Arx miden como mucho unos 16 KiB;
+# con este tope (y el sello, ~300 bytes) cualquier línea cabe holgada en un latido (SEND_MAX_BODY = 1,5 MiB). Lo que
+# pase del tope se recorta campo a campo y la línea dice cuánto medía y su sha256 (lo recortado no se puede recuperar:
+# queda dicho, no escondido).
+ENTRY_MAX_BYTES = 64 * 1024
+FIELD_MAX_CHARS = 4096
+LIST_MAX_ITEMS = 50
+DICT_MAX_KEYS = 100
+_KEEP_FIELDS = ("at", "kind", "sev", "detail", "fp_key", "item", "why", "target")
+
+
+def _shrink(v, depth: int = 0):
+    if isinstance(v, str):
+        return v if len(v) <= FIELD_MAX_CHARS else v[:FIELD_MAX_CHARS] + f"…[+{len(v) - FIELD_MAX_CHARS}]"
+    if depth >= 4 and isinstance(v, (list, dict)):
+        return f"…[{type(v).__name__} of {len(v)}]"
+    if isinstance(v, list):
+        out = [_shrink(x, depth + 1) for x in v[:LIST_MAX_ITEMS]]
+        return out + ([f"…[+{len(v) - LIST_MAX_ITEMS}]"] if len(v) > LIST_MAX_ITEMS else [])
+    if isinstance(v, dict):
+        items = list(v.items())
+        out = {k: _shrink(x, depth + 1) for k, x in items[:DICT_MAX_KEYS]}
+        if len(items) > DICT_MAX_KEYS:
+            out["…"] = f"+{len(items) - DICT_MAX_KEYS} keys"
+        return out
+    return v
+
+
+def cap_entry(entry: dict, text: str | None = None) -> dict:
+    """La entrada recortada a ENTRY_MAX_BYTES, con `truncated` = {bytes, sha256} de la original."""
+    text = text if text is not None else json.dumps(entry, ensure_ascii=True, default=str)
+    info = {"bytes": len(text), "sha256": hashlib.sha256(text.encode("ascii", "backslashreplace")).hexdigest()}
+    out = _shrink(entry)
+    out["truncated"] = info
+    if len(json.dumps(out, ensure_ascii=True)) > ENTRY_MAX_BYTES:   # muchos campos: solo lo que dice qué pasó
+        out = {k: _shrink(entry[k], 3) for k in _KEEP_FIELDS if k in entry}
+        out["omitted"] = sorted(str(k) for k in entry if k not in _KEEP_FIELDS)[:50]
+        out["truncated"] = info
+    return out
 
 
 def head_of(body: dict) -> str:
@@ -161,9 +224,13 @@ def _save_state(st: dict) -> None:
 
 
 def _maybe_evolve(st: dict, k: tuple[int, bytes], now: float) -> tuple[int, bytes]:
-    """Una época por llamada como mucho; un reloj que va hacia atrás no la retrasa ni la adelanta."""
+    """Una época por llamada como mucho; un reloj que va hacia atrás no la retrasa ni la adelanta. Con el disco lleno
+    no avanza (04-A1): la llave se sobrescribe en su sitio y cabe, pero el estado que dice desde qué cabeza avanzó
+    puede no caber, y una llave más nueva que el estado haría pasar por ajenas las líneas propias aún sin anotar."""
     ep, key = k
     at = float(st.get("ep_at") or 0)
+    if config.unwritable().get("since") is not None:
+        return k
     if now - at < EPOCH_S:
         if now < at - CLOCK_BACK_S:  # el reloj volvió atrás: la época cuenta desde ahora
             st["ep_at"] = now
@@ -209,6 +276,28 @@ def parse(raw: bytes) -> dict | None:
 
 def _line_bytes(body: dict) -> bytes:
     return (json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Todo o nada: con el disco lleno `write` puede escribir solo una parte (y solo da ENOSPC si no escribió nada). Un
+    trozo de línea sin su salto quedaría como «alguien escribió en el registro» (04-A1): se recorta a como estaba y se
+    lanza ENOSPC."""
+    pre = os.fstat(fd).st_size
+    try:
+        done = os.write(fd, data)
+        while done < len(data):
+            n = os.write(fd, data[done:])
+            if n <= 0:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            done += n
+        os.fsync(fd)
+    except OSError:
+        try:
+            os.ftruncate(fd, pre)
+            os.fsync(fd)
+        except OSError:
+            pass
+        raise
 
 
 # ── sellar ───────────────────────────────────────────────────────────────────
@@ -323,16 +412,21 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
             fst = os.fstat(fd)
             size = fst.st_size
             st, k = _load_state(), _read_key()
+            seq_loaded = st.get("seq")
             out: list[bytes] = []
             tampers: list[dict] = []
             extra = None
             restarted = False
+            clean = False          # el fichero es exactamente lo que Arx dejó: se puede avanzar la llave y rotar
             if entry is None and (not st or k is None):
                 return {}            # sin cadena todavía: la primera línea la empieza
+            if st and k is not None and st.get("rotating"):
+                st = _finish_rotation(st, fst, path)
             if not st or k is None:
                 lines, st, k, extra = _genesis(fd, size, st, now)
                 out += lines
                 restarted = extra is None
+                clean = True
             else:
                 found = {"size": size, "ino": fst.st_ino}
                 expected = int(st.get("size") or 0)
@@ -348,10 +442,27 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                     last = parse(_last_line(fd, size) or b"")
                     if last is None or head_of(last) != st.get("head"):
                         tampers.append(_tamper(tr("the end of the incident log was edited"), st, found))
+                    else:
+                        clean = True
                 if _needs_nl(fd, size):
                     out.append(b"\n")
+            rot_dirty = False
+            if entry is None and st.get("id"):   # el repaso de cada minuto mira también los apartados (R4)
+                listed = json.dumps(st.get("rotated"), sort_keys=True)
+                tampers += _check_rotated(st, path)
+                rot_dirty = json.dumps(st.get("rotated"), sort_keys=True) != listed
             before = (st.get("seq"), st.get("ep_at"))
-            k = _maybe_evolve(st, k, now)
+            if st.get("seq") == seq_loaded:
+                # sin líneas selladas propias por anotar (04-A1): si se acaban de adoptar, la llave avanzaría desde una
+                # cabeza que el estado del disco aún no tiene, y si el estado no cabe, la siguiente escritura las haría
+                # pasar por ajenas. Las sin sellar no cuentan (no llevan sello; las ata la siguiente sellada)
+                k = _maybe_evolve(st, k, now)
+            st.setdefault("month", time.strftime("%Y-%m", time.gmtime(now)))
+            if (entry is not None and clean and not out and extra is None and not tampers
+                    and _rotation_due(st, size, now)):
+                info = _rotate(path, fd, st, k, entry, now)
+                if info is not None:
+                    return info
             for t in tampers:
                 out.append(_seal(t, st, k, extra))
                 extra = None
@@ -362,7 +473,8 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
             if not any(x != b"\n" for x in out):
                 # solo comprobar y todo en orden. Si adoptó líneas propias (murió antes de anotarlas), se anota; si
                 # hay líneas sin sellar esperando, se dejan para la próxima sellada, que las ata
-                if extra is None and (size != int(st.get("size") or 0) or (st.get("seq"), st.get("ep_at")) != before):
+                if extra is None and (size != int(st.get("size") or 0) or (st.get("seq"), st.get("ep_at")) != before
+                                      or rot_dirty):
                     st.update(size=size, ino=fst.st_ino, dev=fst.st_dev)
                     _save_state(st)
                 elif extra is not None and st.get("ep_at") != before[1]:
@@ -372,16 +484,34 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                     saved["ep_at"] = st["ep_at"]
                     _save_state(saved)
                 return info
-            os.write(fd, b"".join(out))
-            os.fsync(fd)
+            pre = os.fstat(fd).st_size
+            _write_all(fd, b"".join(out))
             post = os.fstat(fd)
             st.update(size=post.st_size, ino=post.st_ino, dev=post.st_dev)
-            _save_state(st)
+            if not _save_state_or_raise(st):
+                # la línea sin su estado: se deshace (04-A1). Con el estado del disco y el fichero de acuerdo, la
+                # siguiente escritura no ve nada raro; la entrada vuelve al que llamó (la cola en memoria)
+                try:
+                    os.ftruncate(fd, pre)
+                    os.fsync(fd)
+                except OSError:
+                    pass
+                raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends"))
+            config._note_written(path)   # el registro vuelve a caber (para «disco lleno», por ruta)
             appended.notify()
             return {"seq": st["seq"], "head": st["head"], "ep": k[0], "id": st["id"],
                     "tamper": bool(tampers) or restarted}
         finally:
             os.close(fd)
+
+
+def _save_state_or_raise(st: dict) -> bool:
+    try:
+        return config.write_json(_state_path(), st) is not False
+    except OSError as e:
+        if config.note_unwritable(_state_path(), e):
+            return False
+        raise
 
 
 def append_unsealed(path: Path, entry: dict, error: str) -> None:
@@ -390,10 +520,719 @@ def append_unsealed(path: Path, entry: dict, error: str) -> None:
     entry[FIELD] = {"error": str(error)[:200]}
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
     try:
-        os.write(fd, _line_bytes(entry))
+        _write_all(fd, _line_bytes(entry))
     finally:
         os.close(fd)
+    config._note_written(path)
     appended.notify()
+
+
+# ── la cola en memoria (disco lleno) ─────────────────────────────────────────
+# Revisión de la pista (R2, R7, R8, R10):
+#   · solo en el servicio. Una CLI o un gancho de dpkg que encolara perdería el incidente al salir: fuera del servicio
+#     `record` lanza, como siempre (quien escribe a mano tiene que saber que no se anotó);
+#   · lo repetido se agrupa (misma `fp_key`, o mismo kind+detail) con un contador: un bloqueo que vence en cada barrido
+#     con el disco lleno era una línea más por barrido, y 300 barridos echaban de la cola el `reverse_shell` crítico;
+#   · llena, sale lo menos grave y más viejo; nunca un high/crit para meter un low/info (lo nuevo y leve se descarta y
+#     se cuenta);
+#   · un cerrojo vencido (LockTimeout) también encola: escribir sin sellar mientras otro escribe daba `log_tamper` falsos.
+_queue: collections.deque = collections.deque()   # [{"when", "entry", "n", "last", "key"}] en orden de llegada
+_qindex: dict = {}                                 # clave de agrupación → elemento de la cola
+_queue_dropped = [0]
+_queue_lock = threading.Lock()
+_SEV_ORDER = {"info": 0, "low": 1, "med": 2, "medium": 2, "high": 3, "crit": 4}
+
+
+def _rank(entry: dict) -> int:
+    return _SEV_ORDER.get(str(entry.get("sev") or "info"), 1)
+
+
+def _qkey(entry: dict):
+    return entry.get("fp_key") or (entry.get("kind"), entry.get("detail"))
+
+
+def record(path: Path, entry: dict) -> dict:
+    """Lo que usa `response.record`: sellada; si la cadena falla, sin sellar (la siguiente la ata); en el servicio, si no
+    cabe en el disco o el cerrojo no llega, a una cola en memoria de QUEUE_MAX que se vuelca en orden en cuanto se
+    puede. Devuelve la información de la línea, {"queued": True} si espera, o {} si se escribió sin sellar."""
+    flush_queued(path)
+    if _queue and config.in_service():   # aún no cabe lo de antes: esto va detrás, para no desordenar
+        _enqueue(entry)
+        return {"queued": True}
+    return _record_one(path, entry)
+
+
+def _record_one(path: Path, entry: dict) -> dict:
+    service = config.in_service()
+    try:
+        return append(path, entry)
+    except config.LockTimeout:
+        if service:
+            _enqueue(entry)
+            return {"queued": True}
+        raise
+    except Exception as e:  # noqa: BLE001 - la cadena puede fallar por cualquier cosa; el incidente no se pierde
+        first = e
+    if service and isinstance(first, OSError) and config.note_unwritable(path, first):
+        _enqueue(entry)
+        return {"queued": True}
+    try:
+        append_unsealed(path, entry, f"{type(first).__name__}: {first}")
+        return {}
+    except OSError as e:
+        if service and config.note_unwritable(path, e):
+            _enqueue(entry)
+            return {"queued": True}
+        raise
+
+
+def _enqueue(entry: dict) -> None:
+    now = time.time()
+    key = _qkey(entry)
+    with _queue_lock:
+        hit = _qindex.get(key)
+        if hit is not None:
+            hit["n"] += 1
+            hit["last"] = now
+            if _rank(entry) > _rank(hit["entry"]):
+                hit["entry"] = dict(entry)   # la misma cosa, ahora más grave: se guarda la más grave
+            return
+        if len(_queue) >= QUEUE_MAX:
+            low = min(range(len(_queue)), key=lambda i: (_rank(_queue[i]["entry"]), i))
+            if _rank(_queue[low]["entry"]) > _rank(entry):
+                _queue_dropped[0] += 1     # lo de la cola es más grave que lo nuevo: se pierde lo nuevo (y se dice)
+                return
+            gone = _queue[low]
+            del _queue[low]
+            _qindex.pop(gone["key"], None)
+            _queue_dropped[0] += gone["n"]
+        item = {"when": now, "entry": dict(entry), "n": 1, "last": now, "key": key}
+        _queue.append(item)
+        _qindex[key] = item
+
+
+def queued() -> dict:
+    with _queue_lock:
+        return {"waiting": len(_queue), "dropped": _queue_dropped[0],
+                "repeats": sum(i["n"] - 1 for i in _queue)}
+
+
+_flush_lock = threading.Lock()
+
+
+def flush_queued(path: Path) -> int:
+    """Vuelca lo que esperaba en memoria, en orden, mientras quepa. Devuelve cuántas líneas escribió. Un solo hilo a la
+    vez (dos a la vez escribirían dos veces la misma entrada); el otro no espera: lo suyo queda en la cola y sale con
+    este o en el barrido siguiente."""
+    if not _queue and not _queue_dropped[0]:
+        return 0
+    if not _flush_lock.acquire(blocking=False):
+        return 0
+    try:
+        return _flush(path)
+    finally:
+        _flush_lock.release()
+
+
+def _flush(path: Path) -> int:
+    written_n = 0
+    with _queue_lock:
+        dropped = _queue_dropped[0]
+    if dropped:
+        try:
+            append(path, {"at": _now_iso(), "kind": "log_queue_overflow", "sev": "high", "dropped": dropped,
+                          "fp_key": "log_queue_overflow",
+                          "detail": tr("{n} incident(s) could not be kept while the disk was full: Arx kept the "
+                                       "most serious {m} in memory and wrote them late", n=dropped, m=QUEUE_MAX)})
+        except Exception:  # noqa: BLE001 - sin sitio o sin cerrojo todavía: en la vuelta siguiente
+            return 0
+        with _queue_lock:
+            _queue_dropped[0] -= dropped
+        written_n += 1
+    serious = False
+    while True:
+        with _queue_lock:
+            if not _queue:
+                break
+            item = _queue[0]
+        e = item["entry"]
+        line = {**e, "late": True, "late_s": int(max(0, time.time() - item["when"]))}
+        if item["n"] > 1:
+            line.update(repeats=item["n"],
+                        last_at=datetime.fromtimestamp(item["last"], timezone.utc).isoformat(timespec="seconds"))
+        try:
+            append(path, line)
+        except config.LockTimeout:
+            break
+        except OSError as err:
+            if config.note_unwritable(path, err):
+                break
+            if not _unsealed_or_stop(path, line, err):
+                break
+        except Exception as err:  # noqa: BLE001 - R8: un fallo de la cadena no deja la cola atascada para siempre
+            if not _unsealed_or_stop(path, line, err):
+                break
+        with _queue_lock:
+            if _queue and _queue[0] is item:
+                _queue.popleft()
+                _qindex.pop(item["key"], None)
+        written_n += 1
+        serious = serious or _rank(e) >= _SEV_ORDER["high"]
+    if serious:
+        written.set()
+    return written_n
+
+
+def _unsealed_or_stop(path: Path, line: dict, err: Exception) -> bool:
+    """La cadena falla con esta entrada por algo que no es el disco: se escribe sin sellar (la siguiente sellada la ata),
+    como haría `_record_one`. False si tampoco así (se para y se reintenta luego)."""
+    try:
+        append_unsealed(path, line, f"{type(err).__name__}: {err}")
+        return True
+    except OSError as e2:
+        config.note_unwritable(path, e2)
+        return False
+
+
+# ── rotación sellada (04-M9) ─────────────────────────────────────────────────
+# Revisión de la pista (R3, R4, R5, R12):
+#   · el nombre de un apartado lleva un contador que solo crece (`incidents-000007-20261214.jsonl`), y el orden se saca
+#     de la propia cadena (el `cont` de la primera línea de cada fichero dice cuál le precede), nunca del reloj: con la
+#     hora en el nombre, un reloj que volvía atrás desordenaba los apartados y el cursor se saltaba uno;
+#   · la retención escribe `log_rotated` (sellado) ANTES de borrar y, si no puede, no borra; ese registro lleva los
+#     nombres borrados y los pasos de la llave que había en ellos (época → cabeza con la que avanzó), para que un ancla
+#     anterior al fichero más viejo que queda siga verificando;
+#   · el estado lleva la lista de apartados (nombre, inodo, tamaño): si uno desaparece o cambia sin la retención, el
+#     repaso de cada minuto lo dice como `log_tamper`;
+#   · borrar un apartado de menos de RETENTION_EARLY_DAYS es raro (alguien llenando el registro para empujar fuera las
+#     pruebas): sale como aviso medio;
+#   · una rotación que falla siempre (p. ej. `link` no permitido) espera cada vez más entre intentos.
+RETENTION_EARLY_DAYS = 30
+KEY_STEPS_MAX = 20000
+_rot_backoff: dict = {"until": 0.0, "fails": 0}
+_early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
+
+
+def _rotation_due(st: dict, size: int, now: float) -> bool:
+    if time.monotonic() < _rot_backoff["until"]:
+        return False
+    if size >= ROTATE_BYTES:
+        return True
+    return size >= ROTATE_MIN_BYTES and st.get("month") != time.strftime("%Y-%m", time.gmtime(now))
+
+
+def _rot_number(name: str, stem: str) -> int | None:
+    import re
+    m = re.fullmatch(re.escape(stem) + r"-(\d{6,})-\d{8}(?:-\d+)?\.jsonl", name)
+    return int(m.group(1)) if m else None
+
+
+def _first_cont(path: Path) -> dict | None:
+    try:
+        with open(path, "rb") as f:
+            first = f.readline(MAX_LINE).rstrip(b"\n")
+    except OSError:
+        return None
+    chain = (parse(first) or {}).get(FIELD)
+    cont = chain.get("cont") if isinstance(chain, dict) else None
+    return cont if isinstance(cont, dict) else None
+
+
+def _candidates(path: Path) -> list[Path]:
+    path = Path(path)
+    stem, suffix = path.stem, path.suffix
+    try:
+        cur = os.stat(path)
+        cur_id = (cur.st_dev, cur.st_ino)
+    except OSError:
+        cur_id = None
+    try:
+        names = [n for n in os.listdir(path.parent)
+                 if n.startswith(stem + "-") and n.endswith(suffix) and not n.startswith(".")]
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        p = path.parent / n
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if not (st.st_mode & 0o170000 == 0o100000) or (st.st_dev, st.st_ino) == cur_id:
+            continue
+        out.append(p)
+    return out
+
+
+def rotated_files(path: Path) -> list[Path]:
+    """Los ficheros apartados de `path`, del más viejo al más nuevo, por la cadena: desde el actual, el `cont` de la
+    primera línea de cada uno dice cuál le precede. Lo que no esté en esa cadena (un resto, un fichero ajeno con el
+    mismo patrón) va delante, por su contador. Sin el actual, aunque un corte haya dejado un enlace suyo con nombre de
+    apartado."""
+    path = Path(path)
+    cands = {p.name: p for p in _candidates(path)}
+    chain: list[Path] = []
+    seen: set[str] = set()
+    cont = _first_cont(path)
+    while cont and cont.get("file") in cands and cont["file"] not in seen:
+        name = cont["file"]
+        seen.add(name)
+        chain.insert(0, cands[name])
+        cont = _first_cont(cands[name])
+    # R-N5: fuera de la cadena solo cuentan los nombres con contador (de Arx); un fichero ajeno con el mismo patrón
+    # (una copia del administrador) no se verifica como parte del registro ni lo borra la retención: se avisa
+    rest = sorted((p for n, p in cands.items() if n not in seen and _rot_number(n, path.stem) is not None),
+                  key=lambda p: (_rot_number(p.name, path.stem) or 0, p.name))
+    return rest + chain
+
+
+def foreign_files(path: Path) -> list[str]:
+    """Ficheros con el patrón de los apartados que no son de Arx (ni con contador ni en la cadena)."""
+    path = Path(path)
+    mine = {p.name for p in rotated_files(path)}
+    return sorted(p.name for p in _candidates(path) if p.name not in mine)
+
+
+def _sha_of(fd: int, size: int) -> str:
+    h = hashlib.sha256()
+    off = 0
+    while off < size:
+        chunk = os.pread(fd, min(1 << 20, size - off), off)
+        if not chunk:
+            break
+        h.update(chunk)
+        off += len(chunk)
+    return h.hexdigest()
+
+
+def _cleanup_rotation_leftovers(path: Path) -> None:
+    """Lo que dejó una rotación cortada a medias: el temporal y un enlace del fichero actual con nombre de apartado."""
+    try:
+        cur = os.stat(path)
+    except OSError:
+        return
+    stem, suffix = path.stem, path.suffix
+    try:
+        names = os.listdir(path.parent)
+    except OSError:
+        return
+    for n in names:
+        p = path.parent / n
+        if n.startswith(f".{path.name}.rot."):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        elif n.startswith(stem + "-") and n.endswith(suffix):
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) == (cur.st_dev, cur.st_ino):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+
+def _next_rotated_name(path: Path, st: dict, now: float) -> Path:
+    numbers = [n for n in (_rot_number(p.name, path.stem) for p in _candidates(path)) if n is not None]
+    n = max([int(st.get("rot_n") or 0), *numbers]) + 1
+    day = time.strftime("%Y%m%d", time.gmtime(now))
+    name = path.with_name(f"{path.stem}-{n:06d}-{day}{path.suffix}")
+    extra = 1
+    while name.exists():
+        name = path.with_name(f"{path.stem}-{n:06d}-{day}-{extra}{path.suffix}")
+        extra += 1
+    st["rot_n"] = n
+    return name
+
+
+def _file_ident(p: Path) -> dict | None:
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return {"name": p.name, "ino": st.st_ino, "size": st.st_size}
+
+
+def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, now: float) -> dict | None:
+    """Aparta el fichero de ahora y empieza uno nuevo cuya primera línea es `entry`, la siguiente de la cadena, con
+    `cont` en el sello. None si no se pudo (se sigue escribiendo en el de ahora, como si no tocara).
+
+    Orden pensado para un corte en cualquier punto: (1) el nuevo, completo y con fsync, en un temporal; (2) un enlace
+    del actual con su nombre de apartado; (3) el estado dice «rotando a este inodo» con lo que tendrá; (4) el temporal
+    ocupa el sitio del actual de una vez (`rename`: el nombre nunca falta); (5) el estado definitivo. Si se corta antes
+    de (4), lo que queda se limpia y no ha pasado nada; después, el estado de (3) deja terminar la rotación sin que
+    parezca una sustitución del registro."""
+    path = Path(path)
+    _cleanup_rotation_leftovers(path)
+    size = os.fstat(fd).st_size
+    draft = dict(st)
+    rotated = _next_rotated_name(path, draft, now)
+    tmp = path.with_name(f".{path.name}.rot.{os.getpid()}.{secrets.token_hex(4)}")
+    cont = {"id": st["id"], "file": rotated.name, "bytes": size, "sha256": _sha_of(fd, size)}
+    line = _seal(entry, draft, k, {"cont": cont})
+    linked = False
+    try:
+        tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
+        try:
+            _write_all(tfd, line)
+            tst = os.fstat(tfd)
+        finally:
+            os.close(tfd)
+        os.link(path, rotated, follow_symlinks=False)
+        linked = True
+        config._fsync_dir(path.parent)
+        pending = {**st, "rot_n": draft["rot_n"],
+                   "rotating": {"ino": tst.st_ino, "dev": tst.st_dev, "size": tst.st_size,
+                                "seq": draft["seq"], "head": draft["head"], "file": rotated.name}}
+        if not _save_state_or_raise(pending):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        os.replace(tmp, path)
+    except OSError:
+        for leftover in ([tmp] + ([rotated] if linked else [])):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
+        if st.get("rotating"):
+            st.pop("rotating", None)
+        _save_quietly(st)
+        _rot_backoff["fails"] += 1
+        _rot_backoff["until"] = time.monotonic() + min(3600.0, 60.0 * 2 ** (_rot_backoff["fails"] - 1))
+        return None
+    _rot_backoff.update(fails=0, until=0.0)
+    config._fsync_dir(path.parent)
+    listed = [e for e in (st.get("rotated") or []) if isinstance(e, dict)]
+    ident = _file_ident(rotated)
+    final = {**draft, "size": tst.st_size, "ino": tst.st_ino, "dev": tst.st_dev,
+             "month": time.strftime("%Y-%m", time.gmtime(now)),
+             "rotated": listed + ([ident] if ident else [])}
+    final.pop("rotating", None)
+    _save_quietly(final)   # si no cabe, el «rotando» del estado deja terminarla en la escritura siguiente
+    st.clear()
+    st.update(final)
+    appended.notify()
+    _trim_rotated(path, now)
+    return {"seq": final["seq"], "head": final["head"], "ep": k[0], "id": final["id"], "tamper": False,
+            "rotated": rotated.name}
+
+
+def _save_quietly(st: dict) -> None:
+    try:
+        _save_state_or_raise(st)
+    except OSError:
+        pass
+
+
+def _finish_rotation(st: dict, fst: os.stat_result, path: Path) -> dict:
+    """El estado quedó en «rotando» (un corte entre el cambio de fichero y el estado definitivo): si el fichero que hay
+    es el nuevo, se da por hecha; si sigue el de antes, no llegó a pasar."""
+    rot = st.get("rotating") or {}
+    st = dict(st)
+    st.pop("rotating", None)
+    if (rot.get("ino"), rot.get("dev")) == (fst.st_ino, fst.st_dev) and fst.st_size >= int(rot.get("size") or 0):
+        st.update(seq=rot["seq"], head=rot["head"], size=rot["size"], ino=rot["ino"], dev=rot["dev"],
+                  month=time.strftime("%Y-%m", time.gmtime()))
+        ident = _file_ident(Path(path).with_name(str(rot.get("file") or "")))
+        if ident and not any(e.get("name") == ident["name"] for e in st.get("rotated") or [] if isinstance(e, dict)):
+            st["rotated"] = [*(st.get("rotated") or []), ident]
+    else:
+        _cleanup_rotation_leftovers(Path(path))
+    _save_quietly(st)
+    return st
+
+
+def _keysteps_path() -> Path:
+    return config.state_dir() / "logchain-keysteps.json"
+
+
+def _load_keysteps() -> tuple[list, str | None]:
+    """Los pasos de llave guardados aparte y el sha256 de lo leído (None si no hay fichero)."""
+    try:
+        raw = _keysteps_path().read_bytes()
+    except OSError:
+        return [], None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return [], hashlib.sha256(raw).hexdigest()
+    steps = data.get("steps") if isinstance(data, dict) else None
+    return ([s for s in steps if isinstance(s, list) and len(s) == 3] if isinstance(steps, list) else []), \
+        hashlib.sha256(raw).hexdigest()
+
+
+def _key_steps_of(files: list[Path], following: Path | None = None) -> list[list]:
+    """Los pasos de la llave dentro de estos ficheros (del más viejo al más nuevo): [época desde, época hasta, cabeza]
+    = las llaves de esas épocas avanzaron con esa cabeza (la de la última línea escrita antes), y el paso hasta la
+    primera línea de `following` (el fichero que queda): sin huecos entre un borrado y el siguiente."""
+    steps: list[list] = []
+    prev_ep, prev_head = None, None
+    for f in [*files, *([following] if following is not None else [])]:
+        last_file = following is not None and f == following
+        try:
+            for _n, raw in lines_of(f):
+                obj = parse(raw)
+                chain = (obj or {}).get(FIELD)
+                if not isinstance(chain, dict) or not isinstance(chain.get("ep"), int) or "seq" not in chain:
+                    continue
+                ep = chain["ep"]
+                if prev_ep is not None and ep > prev_ep:
+                    steps.append([prev_ep, ep, prev_head])
+                prev_ep, prev_head = ep, head_of(obj)
+                if last_file:
+                    break   # del que queda, solo su primera línea: el paso desde lo borrado
+        except OSError:
+            continue
+    return steps
+
+
+RESYNC_STEPS_MAX = 4000   # ~350 KiB: siempre cabe en un latido
+
+
+def _first_ep(f: Path) -> int | None:
+    try:
+        with open(f, "rb") as fh:
+            chain = (parse(fh.readline(MAX_LINE).rstrip(b"\n")) or {}).get(FIELD)
+    except OSError:
+        return None
+    return chain.get("ep") if isinstance(chain, dict) and isinstance(chain.get("ep"), int) else None
+
+
+def resync_steps(path: Path, from_ep: int | None, upto_seq: int) -> list[list]:
+    """Verificación final N1: los pasos de la llave [desde, hasta, cabeza] desde la época `from_ep` (la de la llave
+    del testigo) hasta la línea `upto_seq` (la primera que recibe tras un hueco). Con ellos el testigo deriva la llave
+    buena aunque no tenga las líneas cuyas cabezas la hicieron avanzar: lo borrado, de `logchain-keysteps.json`; lo
+    que sigue en disco, de las propias líneas (sin leer los ficheros que acaban antes de `from_ep`)."""
+    path = Path(path)
+    files = [*rotated_files(path), path]
+    start = 0
+    if from_ep is not None:
+        firsts = [_first_ep(f) for f in files]
+        for i in range(len(files) - 1):
+            if firsts[i + 1] is not None and firsts[i + 1] <= from_ep:
+                start = i + 1
+    steps: list[list] = []
+    prev_ep, prev_head = None, None
+    done = False
+    for f in files[start:]:
+        try:
+            for _n, raw in lines_of(f):
+                obj = parse(raw)
+                chain = (obj or {}).get(FIELD)
+                if not isinstance(chain, dict) or not isinstance(chain.get("ep"), int) \
+                        or not isinstance(chain.get("seq"), int):
+                    continue
+                ep = chain["ep"]
+                if prev_ep is not None and ep > prev_ep:
+                    steps.append([prev_ep, ep, prev_head])
+                prev_ep, prev_head = ep, head_of(obj)
+                if chain["seq"] >= upto_seq:
+                    done = True
+                    break
+        except OSError:
+            continue
+        if done:
+            break
+    removed, _sha = _load_keysteps()
+    out = _merge_steps(removed, steps)
+    if from_ep is not None:
+        out = [st for st in out if st[1] > from_ep]
+    return out[-RESYNC_STEPS_MAX:]
+
+
+def _merge_steps(*lists) -> list[list]:
+    out: list[list] = []
+    for st in sorted((s for lst in lists for s in lst), key=lambda s: (s[0], s[1])):
+        if not out or st[0] >= out[-1][1]:
+            out.append(st)
+    return out[-KEY_STEPS_MAX:]
+
+
+def _removed_range(files: list[Path], chain_id: str | None, following: Path | None = None) -> dict:
+    """Qué líneas selladas de la cadena se van con estos ficheros: primer y último seq, cuántas, su sha256 (de los
+    bytes de cada línea con su salto, en orden: lo mismo que guarda el testigo) y la cabeza de la última. Con esto el
+    testigo coteja lo borrado con su copia (R-N1: en el servidor, un borrado de root y la retención no se distinguen).
+    Además se comprueba que siguen encadenadas (cada `prev` es la cabeza de la anterior, también con la primera línea
+    del fichero que queda): una cambiada a mano rompe la cadena aunque nadie pueda ya comprobar su sello, y la cabeza
+    de la última (que el testigo coteja aunque solo tenga parte del rango) responde por todas las de antes."""
+    h = hashlib.sha256()
+    first = last = last_head = broken = None
+    n = 0
+    cur = None
+    for f in files:
+        try:
+            for _n, raw in lines_of(f):
+                obj = parse(raw)
+                chain = (obj or {}).get(FIELD)
+                if not isinstance(chain, dict):
+                    continue
+                if chain.get("id"):
+                    cur = chain["id"]
+                elif isinstance(chain.get("cont"), dict) and chain["cont"].get("id"):
+                    cur = chain["cont"]["id"]
+                if not isinstance(chain.get("seq"), int) or cur != chain_id:
+                    continue
+                if last_head is not None and chain.get("prev") != last_head and broken is None:
+                    broken = chain["seq"]
+                h.update(raw + b"\n")
+                first = chain["seq"] if first is None else first
+                last, last_head = chain["seq"], head_of(obj)
+                n += 1
+        except OSError:
+            continue
+    if following is not None and last_head is not None and broken is None:
+        try:
+            for _n, raw in lines_of(following):
+                chain = (parse(raw) or {}).get(FIELD)
+                if isinstance(chain, dict) and isinstance(chain.get("seq"), int):
+                    if chain.get("seq") == last + 1 and chain.get("prev") != last_head:
+                        broken = chain["seq"]
+                    break
+        except OSError:
+            pass
+    return {"chain": chain_id, "from": first, "to": last, "lines": n, "sha256": h.hexdigest(), "last_head": last_head,
+            "broken": broken}
+
+
+_trimming = [False]   # la retención escribe en el registro (y eso puede rotar): una sola a la vez, sin anidarse
+
+
+def _trim_rotated(path: Path, now: float | None = None) -> list[str]:
+    if _trimming[0]:
+        return []   # una rotación dentro de la retención (su propia línea llenó el fichero): la de fuera sigue
+    _trimming[0] = True
+    try:
+        return _trim_rotated_once(path, now)
+    finally:
+        _trimming[0] = False
+
+
+def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
+    """Lo que la retención quita, por la cadena (los más viejos). Antes de borrar:
+      · los pasos de la llave de lo que se va se suman a `logchain-keysteps.json` (aparte: en el registro hacían una
+        línea cada vez mayor que acababa por no caber en el latido del testigo, R-N2);
+      · se escribe `log_rotated` sellado con los nombres, el rango de seq borrado con su sha256 (el testigo lo coteja con
+        su copia) y el sha256 del fichero de pasos; si no se puede escribir, no se borra nada;
+      · el estado anota la intención (`removing`): un corte entre borrar y anotar no es un `log_tamper` falso (R-N4)."""
+    now = time.time() if now is None else now
+    files = rotated_files(path)
+    keep = ROTATE_KEEP
+    try:
+        keep = max(1, int((config.load_config() or {}).get("log_keep_files") or ROTATE_KEEP))
+    except (TypeError, ValueError):
+        keep = ROTATE_KEEP
+    gone = files[:-keep]
+    if not gone:
+        return []
+    early = []
+    for p in gone:
+        try:
+            if now - os.stat(p).st_mtime < RETENTION_EARLY_DAYS * 86400:
+                early.append(p.name)
+        except OSError:
+            continue
+    names = [p.name for p in gone]
+    following = files[len(gone)] if len(files) > len(gone) else Path(path)
+    st0 = _load_state()
+    old_steps, _sha = _load_keysteps()
+    steps = _merge_steps(old_steps, _key_steps_of(gone, following))
+    try:
+        config.write_json(_keysteps_path(), {"chain": st0.get("id"), "steps": steps})
+    except OSError:
+        return []   # sin los pasos guardados no se borra: un ancla vieja dejaría de poder comprobarse
+    _steps, steps_sha = _load_keysteps()
+    rng = _removed_range(gone, st0.get("id"), following)
+    if rng["broken"] is not None:
+        # R-N1: lo que la retención va a borrar se cambió después de escrito. Queda sellado antes de borrarlo (la copia
+        # del testigo tiene el original); la retención sigue: pararla por esto sería otra forma de llenar el disco
+        try:
+            append(path, _tamper(tr("a set-aside incident log file was changed before the retention removed it: the "
+                                    "chain breaks at line {seq} ({files}); the witness copy keeps the original",
+                                    seq=rng["broken"], files=", ".join(names)), st0,
+                                 {"files": names, "seq": rng["broken"]}))
+        except Exception:  # noqa: BLE001 - sin poder sellarlo no se borra nada
+            return []
+    entry = {"at": _now_iso(), "kind": "log_rotated", "sev": "med" if early else "info", "removed": names,
+             "removed_seq": [rng["from"], rng["to"]], "removed_lines": rng["lines"],
+             "removed_sha256": rng["sha256"], "removed_last_head": rng["last_head"], "removed_chain": rng["chain"],
+             "removed_linked": rng["broken"] is None,
+             "key_steps_sha256": steps_sha, "fp_key": f"log_rotated|{names[-1]}",
+             "detail": (tr("the incident log retention removed {removed} although it was less than {d} days old: "
+                           "someone may be filling the log to push evidence out", removed=", ".join(early),
+                           d=RETENTION_EARLY_DAYS) if early else
+                        tr("the incident log retention removed the oldest set-aside file(s): {removed}",
+                           removed=", ".join(names)))}
+    if early:
+        entry["early"] = early
+    try:
+        append(path, entry)
+    except Exception:  # noqa: BLE001 - sin el registro sellado no se borra nada (se reintenta en la próxima rotación)
+        return []
+    with config.locked("logchain"):   # la intención, antes de borrar (R-N4)
+        st = _load_state()
+        if st:
+            st["removing"] = names
+            _save_quietly(st)
+    removed = []
+    for p in gone:
+        try:
+            os.unlink(p)
+            removed.append(p.name)
+        except OSError:
+            continue
+    if early:
+        _early_removals.append({"at": now, "files": early, "dir": str(Path(path).parent)})
+        del _early_removals[:-16]
+    with config.locked("logchain"):
+        st = _load_state()
+        if st:
+            st["rotated"] = [e for e in (st.get("rotated") or []) if isinstance(e, dict)
+                             and e.get("name") not in removed]
+            st.pop("removing", None)
+            _save_quietly(st)
+    return removed
+
+
+def _check_rotated(st: dict, path: Path) -> list[dict]:
+    """El repaso de cada minuto: los apartados que el estado conoce siguen ahí y como Arx los dejó. Una lista vieja
+    (sin `rotated`) se rellena con lo que hay, sin avisar."""
+    listed = st.get("rotated")
+    if listed is None:
+        st["rotated"] = [i for i in (_file_ident(p) for p in rotated_files(path)) if i]
+        return []
+    out, keep = [], []
+    removing = set(st.get("removing") or [])
+    for e in listed:
+        if not isinstance(e, dict):
+            continue
+        now = _file_ident(Path(path).with_name(str(e.get("name"))))
+        if now is None and e.get("name") in removing:
+            continue   # la retención lo estaba borrando cuando se cortó (lo dice su log_rotated sellado)
+        if now is None:
+            out.append(_tamper(tr("a set-aside incident log file disappeared without Arx's retention: {name}",
+                                  name=e.get("name")), st, {"file": e.get("name")}))
+            continue
+        if (now["ino"], now["size"]) != (e.get("ino"), e.get("size")):
+            out.append(_tamper(tr("a set-aside incident log file was replaced or changed: {name}", name=e.get("name")),
+                               st, {"file": e.get("name"), "size": now["size"]}))
+        keep.append(now)
+    st["rotated"] = keep
+    if removing:   # lo ya borrado sale de la intención; lo que la retención aún no ha borrado sigue en ella
+        left = [n for n in removing if _file_ident(Path(path).with_name(str(n))) is not None]
+        if left:
+            st["removing"] = left
+        else:
+            st.pop("removing", None)
+    return out
+
+
+def take_early_removals() -> list[dict]:
+    """Los borrados tempranos de la retención en el registro de este directorio de estado (en la suite cambia)."""
+    here = str(config.state_dir())
+    out, _early_removals[:] = [e for e in _early_removals if e.get("dir") == here], []
+    return out
 
 
 def tick(now: float | None = None, path: Path | None = None) -> int | None:
@@ -454,10 +1293,24 @@ class Verifier:
         self._all_bytes = 0
         self._pending = 0                 # líneas sin sellar desde la última sellada
         self._pending_hash = hashlib.sha256()
+        self.continued: dict | None = None   # el fichero empieza a media cadena (rotación, 04-M9): de dónde viene
+        self.key_steps: list = []            # [desde, hasta, cabeza] de las épocas de ficheros ya borrados (R3)
+        self._first_in_file = True
+        self.file: str | None = None         # el fichero que se está leyendo (verify_all), para los problemas
+        self._prev_file: dict | None = None  # {"name", "bytes", "sha256"} del fichero anterior (verify_all)
 
     def _problem(self, n: int, seq, what: str) -> None:
         if len(self.problems) < 200:
-            self.problems.append({"line": n, "seq": seq, "what": what})
+            self.problems.append({"line": n, "seq": seq, "what": what, **({"file": self.file} if self.file else {})})
+
+    def new_file(self, name: str, previous: dict | None) -> None:
+        """verify_all: empieza otro fichero de la misma cadena. Lo que ancla el principio de una cadena (las líneas de
+        antes de su primera línea sellada) se cuenta por fichero, como lo cuenta Arx al empezarla."""
+        self.file = name
+        self._prev_file = previous
+        self._all = hashlib.sha256()
+        self._all_bytes = 0
+        self._first_in_file = True
 
     def _key(self, ep: int) -> bytes | None:
         """La llave de la época `ep` para la línea que se está leyendo: se avanza desde la conocida con la cabeza de la
@@ -467,18 +1320,57 @@ class Verifier:
         if self.kkey is None or ep < self.kep or ep - self.kep > MAX_KEY_STEPS:
             return None
         while self.kep < ep:
-            self.kkey = evolve(self.kkey, self.head or "")
+            self.kkey = evolve(self.kkey, self._step_head(self.kep) or self.head or "")
             self.kep += 1
         return self.kkey
+
+    def _step_head(self, ep: int) -> str | None:
+        """La cabeza con la que avanzó la llave de la época `ep` si eso pasó en un fichero que la retención ya borró
+        (lo dice el `log_rotated` sellado que lo borró)."""
+        for a, b, head in self.key_steps:
+            if a <= ep < b:
+                return head
+        return None
 
     def _consume(self, raw: bytes) -> None:
         self._all.update(raw + b"\n")
         self._all_bytes += len(raw) + 1
 
+    def _continuation(self, chain: dict, n: int, first: bool) -> None:
+        """La primera línea de un fichero tras una rotación (04-M9): `cont` dice de qué cadena viene y qué fichero
+        ancla. Leyendo solo este fichero, la cadena empieza aquí a medias (lo de antes está en el apartado); leyendo
+        todos (verify_all), tiene que anclar exactamente el anterior."""
+        cont = chain.get("cont")
+        seq = chain.get("seq")
+        if not isinstance(cont, dict):
+            self._problem(n, seq, tr("a continuation mark in the middle of a file"))
+            return
+        if not first:
+            # línea a línea (el testigo) no hay ficheros: el paso de uno a otro es una línea más, y su continuidad la
+            # comprueban el número y la cabeza como en cualquier otra. Leyendo ficheros (verify), a mitad de uno no
+            if self.file is not None:
+                self._problem(n, seq, tr("a continuation mark in the middle of a file"))
+            return
+        if self.id is None:
+            if isinstance(cont.get("id"), str) and isinstance(seq, int) and isinstance(chain.get("prev"), str):
+                self.id, self.seq, self.head = cont["id"], seq - 1, chain["prev"]
+                self.continued = {k: cont.get(k) for k in ("file", "bytes", "sha256")}
+            return
+        if cont.get("id") != self.id:
+            self._problem(n, seq, tr("this file continues another chain ({id})", id=str(cont.get("id"))[:12]))
+        prev = self._prev_file
+        if prev is not None and (cont.get("file") != prev["name"] or cont.get("bytes") != prev["bytes"]
+                                 or cont.get("sha256") != prev["sha256"]):
+            self._problem(n, seq, tr("the set-aside file {name} is not the one this file continues (edited, "
+                                     "replaced or out of order)", name=prev["name"]))
+
     def feed(self, raw: bytes, n: int) -> None:
         self.lines += 1
         obj = parse(raw)
         chain = (obj or {}).get(FIELD)
+        first, self._first_in_file = self._first_in_file, False
+        if isinstance(chain, dict) and "cont" in chain:
+            self._continuation(chain, n, first)
         if self.id is None and not (isinstance(chain, dict) and "id" in chain):
             if isinstance(chain, dict) and set(chain) != {"error"}:
                 self._problem(n, chain.get("seq"), tr("a sealed line before the start of the chain"))
@@ -557,35 +1449,156 @@ def lines_of(path: Path, limit: int | None = None):
             yield n, raw.rstrip(b"\n")
 
 
-def verify(path: Path, anchor_key: tuple | None = None, local: bool = True) -> dict:
+def _lines_of_fd(fd: int, limit: int | None = None):
+    """Como `lines_of`, desde un descriptor ya abierto (sin moverlo: pread). Lo abierto dentro del cerrojo sigue siendo
+    ese fichero aunque una rotación lo aparte mientras se lee (R12)."""
+    off, n, buf = 0, 0, b""
+    end = os.fstat(fd).st_size if limit is None else limit
+    while off < end:
+        chunk = os.pread(fd, min(1 << 20, end - off), off)
+        if not chunk:
+            break
+        off += len(chunk)
+        buf += chunk
+        *lines, buf = buf.split(b"\n")
+        for raw in lines:
+            n += 1
+            yield n, raw
+    if buf:
+        yield n + 1, buf
+
+
+def _digest_fd(fd: int, name: str) -> dict:
+    size = os.fstat(fd).st_size
+    return {"name": name, "bytes": size, "sha256": _sha_of(fd, size)}
+
+
+def _file_digest(path: Path) -> dict | None:
+    h, n = hashlib.sha256(), 0
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+                n += len(chunk)
+    except OSError:
+        return None
+    return {"name": Path(path).name, "bytes": n, "sha256": h.hexdigest()}
+
+
+def _sealed_meta(opened: list[tuple[str, int]]) -> tuple[set, str | None, int | None, int | None]:
+    """Lo que los `log_rotated` sellados de los ficheros que quedan dicen: qué borró la retención y el sha256 de los pasos
+    de llave guardados aparte (el del último); y la época y el seq de la primera línea sellada del fichero más viejo."""
+    removed: set = set()
+    steps_sha = None
+    first_ep = first_seq = None
+    for _name, fd in opened:
+        for _n, raw in _lines_of_fd(fd):
+            if b'"log_rotated"' not in raw and first_ep is not None:
+                continue
+            obj = parse(raw)
+            chain = (obj or {}).get(FIELD)
+            if first_ep is None and isinstance(chain, dict) and isinstance(chain.get("ep"), int) \
+                    and isinstance(chain.get("seq"), int):
+                first_ep, first_seq = chain["ep"], chain["seq"]
+            if (obj or {}).get("kind") == "log_rotated" and isinstance(chain, dict) and "mac" in chain:
+                removed.update(str(x) for x in obj.get("removed") or [])
+                if obj.get("key_steps_sha256"):
+                    steps_sha = str(obj["key_steps_sha256"])
+    return removed, steps_sha, first_ep, first_seq
+
+
+def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, history: bool = False) -> dict:
     """El fichero entero. Con `anchor_key` (id o None, época, llave) se comprueban los sellos desde esa época; en local,
     además, los de la época de ahora con la llave del disco. Compara el final con lo que Arx anotó (recortes,
-    sustituciones)."""
+    sustituciones). Con `history` (04-M9), antes los ficheros apartados por la rotación, del más viejo al más nuevo,
+    como una sola cadena: cada uno tiene que anclar exactamente el anterior, y el más viejo que quede tiene que
+    continuar uno que la retención dijo (sellado) que borraba."""
+    path = Path(path)
     st, k, limit, ino = {}, None, None, None
-    if local:  # estado, llave y tamaño a la vez: una línea escrita mientras se lee no parece un recorte
-        with config.locked("logchain"):
-            st, k = _load_state(), _read_key()
+    opened: list[tuple[str, int]] = []
+
+    def _open(p: Path) -> int | None:
+        try:
+            return os.open(p, os.O_RDONLY | NOFOLLOW | CLOEXEC)
+        except OSError:
+            return None
+    try:
+        if local:  # estado, llave, lista de ficheros y descriptores a la vez: ni una línea ni una rotación a medias
+            with config.locked("logchain"):
+                st, k = _load_state(), _read_key()
+                for f in (rotated_files(path) if history else []):
+                    fd = _open(f)
+                    if fd is not None:
+                        opened.append((f.name, fd))
+                cur_fd = _open(path)
+                if cur_fd is not None:
+                    pst = os.fstat(cur_fd)
+                    limit, ino = pst.st_size, pst.st_ino
+        else:
+            for f in (rotated_files(path) if history else []):
+                fd = _open(f)
+                if fd is not None:
+                    opened.append((f.name, fd))
+            cur_fd = _open(path)
+        if cur_fd is not None:
+            opened.append((path.name, cur_fd))
+        removed, steps_sha, first_ep, first_seq = _sealed_meta(opened) if history else (set(), None, None, None)
+        steps: list = []
+        if history and steps_sha:
+            saved, sha_now = _load_keysteps()
+            if sha_now == steps_sha:   # los pasos guardados aparte son los que dice el último log_rotated sellado
+                steps = saved
+        mid = _starts_mid_chain(opened)
+        keys: dict[int, bytes] = {}
+        keys_for = None
+        anchor_note = None
+        if anchor_key:
+            keys_for, ep, key = anchor_key
+            covered = any(a <= ep for a, _b, _h in steps)
+            if first_ep is not None and ep < first_ep and not covered and mid:
+                # El ancla es de un fichero que ya no está y no quedan los pasos de su llave: NO se puede aplicar.
+                # Revisión R-N1: eso no es un «todo bien» (antes salía ✓ con salida 0): ok=False; los sellos de lo que
+                # queda se comprueban con la llave local, que root tiene.
+                anchor_note = tr("the anchor could not be applied: it is older than the oldest log file kept and the "
+                                 "key steps in between are not on this server; only the witness can vouch for this "
+                                 "history")
+                keys_for, keys = None, {}
+            else:
+                keys[ep] = key
+        if k and st and (keys_for in (None, st.get("id"))):
+            keys_for = st.get("id")
+            keys.setdefault(k[0], k[1])
+        v = Verifier(keys, keys_for=keys_for)
+        v.key_steps = sorted(steps)
+        prev = None
+        for name, fd in opened:
+            is_current = fd == cur_fd
+            v.new_file(name, prev)
+            for n, raw in _lines_of_fd(fd, limit if is_current else None):
+                v.feed(raw, n)
+            if not is_current:
+                prev = _digest_fd(fd, name)
+        if cur_fd is None:
+            v._problem(0, None, tr("there is no incident log"))
+        v.finish()
+    finally:
+        for _name, fd in opened:
             try:
-                pst = os.stat(path)
-                limit, ino = pst.st_size, pst.st_ino
+                os.close(fd)
             except OSError:
                 pass
-    keys: dict[int, bytes] = {}
-    keys_for = None
-    if anchor_key:
-        keys_for, ep, key = anchor_key
-        keys[ep] = key
-    if k and st and (keys_for in (None, st.get("id"))):
-        keys_for = st.get("id")
-        keys.setdefault(k[0], k[1])
-    v = Verifier(keys, keys_for=keys_for)
-    try:
-        for n, raw in lines_of(path, limit):
-            v.feed(raw, n)
-    except FileNotFoundError:
-        v._problem(0, None, tr("there is no incident log"))
-    v.finish()
     rep = v.report()
+    if history and mid and first_seq is not None and first_seq > 0:
+        # R-N1: lo que no está en el servidor se dice SIEMPRE. La retención y un root que borra con la llave de ahora no
+        # se distinguen aquí: solo el testigo (que recibió esas líneas) puede decir si lo borrado era lo que se envió
+        rep["missing"] = {"from": 0, "to": first_seq - 1, "chain": rep.get("id"),
+                          "note": tr("lines {a}-{b} of the chain are not on this server (retention, or someone): only "
+                                     "the witness that received them can prove what they said", a=0, b=first_seq - 1)}
+    if history and v.continued and str(v.continued.get("file")) not in removed:
+        # R4: el más viejo que queda continúa uno que ninguna retención sellada borró: lo borró otro
+        rep["problems"].append({"line": 1, "seq": None, "file": opened[0][0] if opened else None,
+                                "what": tr("the oldest log file kept continues {name}, which Arx's retention never "
+                                           "removed: something else deleted it", name=v.continued.get("file"))})
     if st:
         if st.get("id") != rep["id"] or st.get("seq") != rep["seq"] or st.get("head") != rep["head"]:
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
@@ -594,9 +1607,25 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True) -> d
         elif limit is not None and (ino != st.get("ino") or limit != st.get("size")):
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
                                     "what": tr("the log file is not the one Arx left (size or inode)")})
-        rep["ok"] = not rep["problems"] and not rep["tampers"]
-    rep["anchored"] = bool(anchor_key)
+    rep["ok"] = not rep["problems"] and not rep["tampers"] and anchor_note is None
+    rep["anchored"] = bool(anchor_key) and anchor_note is None
+    if anchor_note:
+        rep["anchor_note"] = anchor_note
+    rep["files"] = [name for name, _fd in opened]
+    if v.continued:
+        rep["continued_from"] = v.continued
     return rep
+
+
+def _starts_mid_chain(opened: list[tuple[str, int]]) -> bool:
+    if not opened:
+        return False
+    try:
+        first = os.pread(opened[0][1], MAX_LINE, 0).split(b"\n", 1)[0]
+    except OSError:
+        return False
+    chain = (parse(first) or {}).get(FIELD)
+    return isinstance(chain, dict) and isinstance(chain.get("cont"), dict)
 
 
 def format_anchor(a: dict) -> str:

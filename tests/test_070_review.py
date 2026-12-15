@@ -354,7 +354,8 @@ class Run(Tmp):
         self.assertEqual(res["risks"][0]["proposals"], ["upgrade:openssl"])
         self.assertEqual(res["model"], "kimi-k2")
         content = eng.sent[0][0][0]["content"]
-        self.assertTrue(content.startswith("<telemetry>") and content.rstrip().endswith("</telemetry>"))
+        name = content.split(">", 1)[0][1:]   # 0.1.2: telemetry-<sufijo aleatorio de la petición>
+        self.assertTrue(name.startswith("telemetry") and content.rstrip().endswith(f"</{name}>"))
         self.assertIn("[vuln:DSA-1-1:openssl]", content)
         self.assertIn("[posture:ssh_pw]", content)
         self.assertIn("CATALOG", content)

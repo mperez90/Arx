@@ -30,8 +30,14 @@ ROOTS_MAX = 16
 DIRS_MAX = 20000          # directorios por raíz que se siguen; más (un sitio enorme) se dice y se recorta
 READ_MAX = 256 * 1024     # lo que se lee de un script para buscar firmas
 NEW_PER_SWEEP_MAX = 50    # hallazgos por barrido como mucho (una restauración masiva no inunda)
-SCRIPT_EXT = re.compile(r"\.(?:php\d?|phtml|pht|phar|inc|jspx?|aspx?|ashx|cgi|pl)$", re.I)
-UPLOAD_DIRS = re.compile(r"/(?:uploads?|images?|img|media|files|attachments)(?:/|$)", re.I)
+# 0.1.2 · cobertura-red (revisión 0.1.2, S7): también los PHP de Drupal (.module, .theme, .install) y lo que hace que
+# PHP cargue otro fichero en cada petición (.user.ini y .htaccess con auto_prepend_file, o un manejador PHP para .jpg)
+SCRIPT_EXT = re.compile(r"(?:\.(?:php\d?|phtml|pht|phar|inc|jspx?|aspx?|ashx|cgi|pl|module|theme|install)|"
+                        r"(?:^|/)\.user\.ini|(?:^|/)\.htaccess)$", re.I)
+# Revisión 0.1.2 (S5): «subidas» solo donde un CMS guarda lo que suben sus usuarios, nunca dentro de un plugin, un tema o
+# vendor (vendor/intervention/image/… o core/media/… son código del plugin, no subidas)
+UPLOAD_DIRS = re.compile(r"^/(?:wp-content/uploads|sites/[^/]+/files|storage/app/public|pub/media|images|uploads|"
+                         r"media/uploads|files|attachments)/(?!.*/(?:plugins|themes|vendor|node_modules)/)", re.I)
 # Cachés de frameworks que el propio servidor web regenera con código PHP (Laravel bootstrap/cache y storage/framework,
 # Symfony var/cache, Twig de Drupal en files/php/twig, Smarty templates_c): ahí solo cuenta un fichero con firma.
 CACHE_DIRS = re.compile(r"/(?:cache|caches|tmp|temp|templates_c|compiled|twig|storage/framework|var/cache)(?:/|$)",
@@ -47,6 +53,77 @@ SIGNATURES = (
     re.compile(rb"Runtime\s*\.\s*getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(\s*request\.getParameter", re.I),
     re.compile(rb"eval\s*\(\s*Request(?:\.Form|\.QueryString|\.Item)?\s*[\(\[]", re.I),
 )
+# Ronda 3 (O-N1): .user.ini y .htaccess se leen con su significado, no con una expresión: el WAF de Wordfence escribe
+# `auto_prepend_file = '/var/www/html/wordfence-waf.php'` y cPanel MultiPHP `AddHandler application/x-httpd-ea-php81
+# .php`, y con la firma de antes los dos acababan en cuarentena (el WAF apagado). Firma solo si:
+#   · auto_prepend_file/auto_append_file apunta a las subidas, a un temporal o fuera de la raíz (y no es un WAF conocido);
+#   · AddHandler/AddType/SetHandler convierten en PHP (o CGI) extensiones que no lo son (.jpg, .png, .txt…), o un
+#     SetHandler de PHP sin restringir a qué ficheros;
+#   · AddHandler cgi-script (S7): ejecutar como CGI lo que se sube.
+CONFIG_NAMES = re.compile(r"(?:^|/)(?:\.user\.ini|\.htaccess)$", re.I)
+# verificación final (nuevo 4): el WAF por su ruta exacta bajo la raíz del sitio, no solo por su nombre (un
+# /tmp/wordfence-waf.php o uno con ese nombre en las subidas quedaban exentos)
+KNOWN_WAF_PATHS = frozenset({"wordfence-waf.php", ".htninja", "wp-content/plugins/ninjafirewall/lib/firewall.php",
+                             "wp-content/nfwlog/ninjafirewall.php"})
+_INCLUDE_PATH = re.compile(r"^\s*(?:php_(?:admin_)?value\s+)?include_path\s*[=\s]\s*[\"']?([^\"'\n;]*)", re.I | re.M)
+_PHP_EXT = re.compile(r"^\.?(?:php\d*|phtml|pht|phar)$", re.I)
+_PREPEND = re.compile(r"^\s*(?:php_(?:admin_)?value\s+)?auto_(?:prepend|append)_file\s*[=\s]\s*[\"']?([^\"'\s;]*)",
+                      re.I | re.M)
+_HANDLER = re.compile(r"^\s*(AddHandler|AddType|SetHandler)\s+(\S+)\s*([^\n#]*)", re.I | re.M)
+_FILESMATCH = re.compile(r"<\s*Files(?:Match)?\s+([^>]+)>", re.I)
+
+
+def config_signature(path: str, data: bytes, root: str | None = None) -> bool:
+    """¿Este .user.ini o .htaccess hace que el servidor ejecute lo que no debe? (ver arriba)"""
+    text = data.decode("utf-8", "replace")
+    root = (root or os.path.dirname(path)).rstrip("/")
+    here = os.path.dirname(path)
+    # un auto_prepend_file relativo PHP lo busca en include_path (el de este mismo fichero, si lo pone; si no, «.»)
+    inc = [x.strip() for m in _INCLUDE_PATH.finditer(text) for x in m.group(1).split(":") if x.strip()] or ["."]
+    for m in _PREPEND.finditer(text):
+        target = m.group(1).strip()
+        if not target or target.lower() == "none":
+            continue
+        cands = [target] if target.startswith("/") else \
+            [os.path.normpath(os.path.join(here if d == "." else d if d.startswith("/") else os.path.join(here, d),
+                                           target)) for d in inc]
+        for full in cands:
+            rel = full[len(root):] if full.startswith(root + "/") else None
+            if rel is not None and rel.lstrip("/") in KNOWN_WAF_PATHS:
+                continue
+            if rel is None or full.startswith(("/tmp/", "/var/tmp/", "/dev/shm/")) or UPLOAD_DIRS.match(rel or ""):
+                return True
+    context = None
+    for line in text.splitlines():
+        fm = _FILESMATCH.search(line)
+        if fm:
+            context = fm.group(1)
+        elif re.match(r"\s*</\s*Files", line, re.I):
+            context = None
+        h = _HANDLER.match(line)
+        if not h:
+            continue
+        what, handler, exts = h.group(1).lower(), h.group(2).lower(), h.group(3).split()
+        runs = "php" in handler or "x-httpd" in handler or handler == "cgi-script"
+        if not runs:
+            continue
+        if handler == "cgi-script" and what == "addhandler":
+            return True
+        if what == "sethandler":
+            if context is None or re.search(r"jpe?g|png|gif|txt|ico|svg|css|js|html?|webp|bmp|pdf|zip", context, re.I):
+                return True
+            continue
+        if any(not _PHP_EXT.match(e) for e in exts):
+            return True
+    return False
+
+
+def has_signature(path: str, data: bytes, root: str | None = None) -> bool:
+    """La firma de un fichero escrito por el servidor web: el código de un webshell, o la configuración que convierte
+    otra cosa en PHP o la carga en cada petición."""
+    if CONFIG_NAMES.search(path or ""):
+        return config_signature(path, data, root)
+    return any(rx.search(data) for rx in SIGNATURES)
 _CONF_GLOBS = {
     "nginx": ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*"),
     "apache": ("/etc/apache2/sites-enabled/*", "/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf",
@@ -125,7 +202,7 @@ def _web_uids(now: float | None = None) -> set[int]:
     return out
 
 
-def signature(path: str) -> bool:
+def signature(path: str, root: str | None = None) -> bool:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
@@ -138,7 +215,7 @@ def signature(path: str) -> bool:
         return False
     finally:
         os.close(fd)
-    return any(rx.search(data) for rx in SIGNATURES)
+    return has_signature(path, data, root)
 
 
 def _walk(root: str, dirs: dict, budget: list) -> list[str]:
@@ -208,9 +285,17 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 present.add(e.path)
-                if e.path in files:
-                    continue
-                files[e.path] = st.st_uid
+                known = files.get(e.path)
+                if known is not None:
+                    # renombrar encima (index.txt → index.php: otro inodo en la misma ruta) es escribir un script nuevo
+                    # (S7); antes, una ruta conocida no se miraba más
+                    if not isinstance(known, list) or len(known) < 2 or known[1] == st.st_ino or \
+                            st.st_uid not in uids:
+                        files[e.path] = [st.st_uid, st.st_ino]
+                        continue
+                files[e.path] = [st.st_uid, st.st_ino]
+                if seeded and st.st_uid in uids:   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h
+                    _fresh(e.path, signature(e.path, root))   # sin firma de webshell no se actúa (S5)
                 if seeded and st.st_uid in uids and len(out) < NEW_PER_SWEEP_MAX:
                     if (f := _finding(e.path, root)) is not None:
                         out.append(f)
@@ -221,13 +306,23 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
         new_state[root] = {"dirs": dirs, "files": files, "truncated": budget[0] <= 0}
         dirty = dirty or bool(changed) or len(dirs) != len(prev.get("dirs") or {})
     if dirty:
-        config.write_json(_state_path(), new_state)
+        config.write_json(_state_path(), new_state, soft=True)
     return out
 
 
+def _fresh(path: str, risky: bool) -> None:
+    from arx.modules import webrce
+    try:
+        webrce.note_fresh(path, risky=risky)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _finding(path: str, root: str) -> dict | None:
-    sig = signature(path)
+    sig = signature(path, root)
     rel = path[len(root):]
+    if not sig and CONFIG_NAMES.search(path):
+        return None   # ronda 3 (O-N1): un .htaccess de WordPress o el .user.ini de un WAF, sin nada peligroso
     if not sig and CACHE_DIRS.search(rel):
         return None  # una caché que el framework regenera: sin firma no es noticia
     upload = bool(UPLOAD_DIRS.search(rel))

@@ -7,6 +7,7 @@ manipulado nunca desactiva una protección ni cierra una cuenta sin sesión viva
 Ejecutar:  python3 -m pytest tests/test_adv_verdicts_injection.py -q
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"  # fijar el idioma antes de importar arx (no contaminar la suite)
 
@@ -88,6 +89,7 @@ class ManipulatedVerdictCannotActWithoutLiveSession(unittest.TestCase):
 
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)

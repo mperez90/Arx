@@ -249,9 +249,9 @@ def _run(seconds: int, gate: bool = False) -> None:
         path = _path(f"{prefix}{stamp}.txt")
         path.write_text(report, encoding="utf-8")
         os.chmod(path, 0o600)
-        config.write_json(_path(last), {"file": str(path), "at": time.time()})
+        config.write_json(_path(last), {"file": str(path), "at": time.time()}, soft=True)
     except Exception as e:  # noqa: BLE001 - un perfilado fallido nunca tumba al guardián
-        config.write_json(_path(last), {"error": f"{type(e).__name__}: {e}"[:300], "at": time.time()})
+        config.write_json(_path(last), {"error": f"{type(e).__name__}: {e}"[:300], "at": time.time()}, soft=True)
     finally:
         _running.clear()
 

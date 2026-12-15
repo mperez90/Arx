@@ -17,6 +17,7 @@ Sin el conector (un contenedor sin CAP_NET_ADMIN) se mira /proc en cada barrido:
 from __future__ import annotations
 
 import collections
+import errno
 import os
 import re
 import shutil
@@ -149,6 +150,16 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
           "admin": admin, "seen": time.time(), "volume": volume}
     _ctr_events.append(ev)
     return ev
+
+
+def _escape_check(pid: int) -> None:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H3): un exec dentro de un contenedor que es nsenter, mount, un cliente
+    de runtime… o de un proceso que ya vive en el espacio de montaje del host. Solo se anota (ctrescape)."""
+    from arx.modules import ctrescape
+    try:
+        ctrescape.on_exec(pid)
+    except Exception:  # noqa: BLE001 - el hilo de netlink no se para por esto
+        pass
 
 
 def drain_containers() -> list[dict]:
@@ -823,6 +834,18 @@ def _piped(ev: dict) -> str | None:
     return "| " + " ".join(title.split())[:200]
 
 
+def script_root(pid) -> str:
+    """«host» si el proceso ve el mismo sistema de ficheros que Arx (mismo espacio de montajes y misma raíz), «own» si
+    no (un contenedor, un chroot, un servicio con PrivateTmp), «unknown» si ya no se puede saber. Se mira al detectarlo,
+    mientras vive: después, la ruta de su script en el host puede ser OTRO fichero (tercera ronda, S-7)."""
+    try:
+        same_ns = os.readlink(f"/proc/{pid}/ns/mnt") == os.readlink("/proc/self/ns/mnt")
+        a, b = os.stat(f"/proc/{pid}/root"), os.stat("/")
+    except (OSError, TypeError):
+        return "unknown"
+    return "host" if same_ns and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else "own"
+
+
 def writable_script(ev: dict) -> str | None:
     """La ruta del script que este intérprete lee de un sitio escribible; «| <orden>» si lo que lee le llega por una
     tubería (o una sustitución de procesos) desde una descarga o una decodificación; si no, None."""
@@ -855,9 +878,11 @@ def writable_script(ev: dict) -> str | None:
             if age is None:
                 return None
             ev["script_fresh"] = age   # B101: bajado y ejecutado, aunque no sea en /tmp
+            ev["script_root"] = script_root(ev.get("pid"))
             return path
     if ppid and procring.package_manager(ppid):
         return None
+    ev["script_root"] = script_root(ev.get("pid"))
     return path
 
 
@@ -1161,21 +1186,55 @@ def retry_pending(pending: collections.deque, root: str, enforce, now: float | N
             continue
 
 
-def _listen(sock: socket.socket, root: str, enforce) -> None:
+# Revisión 0.1.2, 04-A2: todo OSError era «ENOBUFS, se cuenta y se sigue», sin pausa. Un socket roto (EBADF, un error
+# que se repite) giraba al 100 % de un núcleo contando «eventos perdidos». ENOBUFS sigue igual (el socket está bien y
+# los datos siguen llegando); lo demás espera con retroceso y, al tercero seguido, se rehace la suscripción. El recv
+# despierta cada IDLE_BEAT_S sin exec: el latido dice al guardián que el hilo no está colgado.
+IDLE_BEAT_S = 60.0
+STALE_S = 300.0
+RECREATE_AFTER = 3
+_ENOBUFS = frozenset({errno.ENOBUFS, 105})   # 105: el de Linux, el único sitio con este conector
+_gen = [0]
+_thread: list = [None]
+_listen_args: list = [None]
+
+
+def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> None:
+    gen = _gen[0] if gen is None else gen   # sin generación: la de ahora (las pruebas lo llaman así)
     pending: collections.deque = collections.deque(maxlen=PENDING_MAX)
     retried = 0.0
-    while True:
+    fails = 0
+    while _gen[0] == gen:
+        _state["beat"] = time.monotonic()
         try:
-            sock.settimeout(ASYNC_WAIT_S if pending else None)
+            sock.settimeout(ASYNC_WAIT_S if pending else IDLE_BEAT_S)
             data = sock.recv(1 << 16)
+            fails = 0
         except TimeoutError:
             data = b""
-        except OSError:  # ENOBUFS: el kernel tiró eventos; se cuenta y se sigue
-            _state["lost"] += 1
-            procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
+        except OSError as e:
+            if e.errno in _ENOBUFS:   # el kernel tiró eventos; se cuenta y se sigue
+                _state["lost"] += 1
+                procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
+                born.lost()
+                continue
+            fails += 1
+            _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
+            procring.lost()   # lo que no se leyó tampoco se vio salir
             born.lost()
             if not privwatch.has_reader():
                 privwatch.lost(enforce)   # 0.1.2 (H1): se vuelve a mirar /proc (sin lector propio)
+            time.sleep(min(30.0, 0.1 * 2 ** fails))
+            if fails % RECREATE_AFTER == 0:
+                try:
+                    new = _subscribe()
+                except (OSError, AttributeError):
+                    continue
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                sock = new
             continue
         try:
             born.feed(data)   # nacimientos y salidas: la vista cruzada de procesos escondidos (rootcheck)
@@ -1195,11 +1254,40 @@ def _listen(sock: socket.socket, root: str, enforce) -> None:
                     pending.append((pid, time.monotonic()))
                 if got is None or got is PENDING:
                     container_exec(pid)  # W2: no es (aún) de un servicio; ¿es drift en un contenedor?
+                    _escape_check(pid)  # 0.1.2 · cobertura-red (06-H3): herramientas de escape o ya fuera
             except Exception:
                 continue
         if pending and time.monotonic() - retried >= ASYNC_WAIT_S:
             retry_pending(pending, root, enforce)
             retried = time.monotonic()
+    try:
+        sock.close()
+    except Exception:  # noqa: BLE001 - cerrar lo que ya no se usa nunca falla hacia fuera
+        pass
+
+
+def health() -> dict:
+    t = _thread[0]
+    beat = _state.get("beat")
+    return {"alive": t is not None and t.is_alive(), "idle_s": None if beat is None else time.monotonic() - beat,
+            "stale_s": STALE_S, "error": _state.get("error")}
+
+
+def restart() -> bool:
+    """Un conector nuevo en otro hilo (el viejo, si sigue colgado, sale al despertar: ya no es su generación)."""
+    if _listen_args[0] is None:
+        return False
+    try:
+        sock = _subscribe()
+    except (OSError, AttributeError):
+        return False
+    _gen[0] += 1
+    root, enforce = _listen_args[0]
+    _state["beat"] = time.monotonic()
+    t = threading.Thread(target=_listen, args=(sock, root, enforce, _gen[0]), name="arx-exec", daemon=True)
+    _thread[0] = t
+    t.start()
+    return True
 
 
 def start(enforce) -> str:
@@ -1223,7 +1311,11 @@ def start(enforce) -> str:
     privwatch.start_reader(enforce)
     kexec.set_enforce(enforce)
     try:
-        threading.Thread(target=_listen, args=(sock, root, enforce), name="arx-exec", daemon=True).start()
+        _listen_args[0] = (root, enforce)
+        _state["beat"] = time.monotonic()
+        t = threading.Thread(target=_listen, args=(sock, root, enforce, _gen[0]), name="arx-exec", daemon=True)
+        _thread[0] = t
+        t.start()
     except (OSError, RuntimeError):
         sock.close()
         execfanwatch.stop()

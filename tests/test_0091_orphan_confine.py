@@ -16,6 +16,7 @@ toca la cadena de DNS ya no obliga a preguntar.
 
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -43,6 +44,7 @@ def _confine(path):
 class _State(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "s"), os.path.join(d, "c")
         self.reverted = []
         for obj, name, value in ((response, "_is_linux_root", lambda: True),
@@ -185,6 +187,7 @@ class OwnTransactionKeepsTheGate(unittest.TestCase):
 
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "s"), os.path.join(d, "c")
         response._kernel_verified.update(gen=None, sig=None, at=0.0)
         self.calls, self.gen = [], [7]

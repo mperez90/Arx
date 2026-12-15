@@ -45,6 +45,8 @@ class Base(unittest.TestCase):
         for p in (mock.patch.object(response.subprocess, "run", run),
                   mock.patch.object(response, "_nft_available", lambda: True),
                   mock.patch.object(response, "_nft_setup", lambda: True),
+                  # lo que se añade aquí no estaba antes en el kernel (las órdenes se miran una a una)
+                  mock.patch.object(response, "_nft_has", lambda name, el: False),
                   mock.patch.object(response, "_never_block_ips", lambda: set()),
                   mock.patch.object(response, "record", lambda e: None)):
             p.start()
@@ -60,9 +62,11 @@ class CutWithNoTimeLimit(Base):
         self.assertIn("sin plazo", msg)
         add = next(c for c in self.nft if c[:4] == ["nft", "add", "element", "inet"])
         self.assertEqual(add[5], "c2_out4")
-        self.assertNotIn("timeout", add[6])                    # en el kernel tampoco caduca
+        # 0.1.2, 03-H5: en el kernel, el plazo largo que Arx renueva (si Arx deja de correr, no se queda para siempre)
+        self.assertIn(f"timeout {response.LONG_NATIVE_MIN}m", add[6])
         (b,) = response._load_blocks()
         self.assertEqual((b["decision"], b["group"], b["expires_at"]), ("pending", "intrusion:test", None))
+        self.assertIsNotNone(response._parse_dt(b["native_until"]))
         self.assertTrue(response._holds_until_human(b))
         self.assertEqual(response.pending_decisions()[0]["group"], "intrusion:test")
 
@@ -82,7 +86,8 @@ class CutWithNoTimeLimit(Base):
             found = response.restore_kernel_blocks()
         self.assertEqual(found["kind"], "firewall_reset")
         back = [c for c in self.nft if c[:4] == ["nft", "add", "element", "inet"]][-1]
-        self.assertEqual(back[5:], ["c2_out4", "{ 45.9.148.4 . 443 }"])   # repuesto, y sin plazo
+        # repuesto, sin plazo para Arx (en el kernel, el largo que renueva)
+        self.assertEqual(back[5:], ["c2_out4", f"{{ 45.9.148.4 . 443 timeout {response.LONG_NATIVE_MIN}m }}"])
 
 
 class Decisions(Base):
@@ -184,7 +189,7 @@ class OriginOfAnIntrusion(Base):
             msg = response._block_origin("185.220.101.4", "test", {}, indefinite=True)
         self.assertIn("sin plazo", msg)
         add = next(c for c in self.nft if c[:4] == ["nft", "add", "element", "inet"])
-        self.assertEqual(add[5:], ["block_ipv4", "{ 185.220.101.4 }"])
+        self.assertEqual(add[5:], ["block_ipv4", f"{{ 185.220.101.4 timeout {response.LONG_NATIVE_MIN}m }}"])
         (b,) = response._load_blocks()
         self.assertEqual((b["decision"], b["group"]), ("pending", "intrusion:test"))
 

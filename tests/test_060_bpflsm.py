@@ -313,7 +313,7 @@ class Wiring(unittest.TestCase):
         with mock.patch.object(bpflsm, "LSM_LIST", str(p)), mock.patch.object(bpflsm, "BTF_PATH", str(p)):
             ok, why = bpflsm.available()
         self.assertFalse(ok)
-        self.assertIn("lsm=lockdown,capability,yama,apparmor,bpf", why)
+        self.assertIn("lsm=lockdown,capability,yama,apparmor,landlock,bpf", why)   # 0.1.2 (O5): conserva landlock
 
     def test_protect_keeps_the_kernel_map_in_step(self):
         calls = []

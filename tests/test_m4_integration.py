@@ -5,7 +5,9 @@ de dónde salen las claves conocidas (el `authorized_keys` SELLADO de esa cuenta
 decide la severidad de un acceso nuevo sin perder nunca un acceso peor, que el Tier 2 y el modelo sigan igual para
 los casos high, y el `ses`/`auid` del acceso (gancho de M2). Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -26,6 +28,7 @@ ORIGIN = "203.0.113.7"
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"

@@ -6,7 +6,9 @@ vigilada como el `authorized_keys`: una CA añadida después es crit. Y las lín
 sale la identidad, solo valen si las escribió el binario de sshd (`_EXE`, que pone el kernel), no un `/tmp/sshd`.
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -26,6 +28,7 @@ import _settled  # noqa: E402
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"

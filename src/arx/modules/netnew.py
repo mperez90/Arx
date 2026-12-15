@@ -21,6 +21,7 @@ Fallo abierto: sin NFLOG (un kernel sin nfnetlink_log, un contenedor sin permiso
 """
 from __future__ import annotations
 
+import errno
 import socket
 import struct
 import subprocess
@@ -123,11 +124,40 @@ def pushing() -> bool:
     return _state["mode"] == "on"
 
 
+# 0.1.2 (contención-identidad, verificación S-S1/O-O6): la PRIMERA vez que cada cuenta habló con cada destino (lo de
+# arriba guarda la última). Distingue lo que la aplicación ya usaba antes de un ataque de lo que apareció con él.
+# Verificación final B: por cuenta (uid → (destino, puerto) → [primera, última]), con tope por cuenta y caducidad. Antes
+# era un FIFO global: una cuenta que abriera miles de destinos borraba el historial de las demás. Dentro de una cuenta
+# se olvida antes lo que lleva más tiempo sin usarse, nunca lo que sigue usando.
+_first: "OrderedDict[int, OrderedDict[tuple[str, int], list[float]]]" = OrderedDict()
+MAX_FIRST_PER_UID = MAX_PER_UID
+FIRST_KEEP_S = 7 * 24 * 3600     # sin usarlo en una semana, ya no es «lo de siempre» de la cuenta
+
+
+def first_seen(uid: int, daddr: str, port: int, now: float | None = None) -> float | None:
+    now = time.time() if now is None else now
+    with _recent_lock:
+        hit = (_first.get(uid) or {}).get((daddr, port))
+        return hit[0] if hit and now - hit[1] < FIRST_KEEP_S else None
+
+
 def remember(uid: int | None, daddr: str | None, port: int | None, now: float | None = None) -> None:
     if uid is None or not daddr or not port:
         return
     now = time.time() if now is None else now
     with _recent_lock:
+        firsts = _first.pop(uid, None) or OrderedDict()
+        hit = firsts.pop((daddr, port), None)
+        if hit is None or now - hit[1] >= FIRST_KEEP_S:
+            hit = [now, now]
+        else:
+            hit = [min(hit[0], now), max(hit[1], now)]
+        firsts[(daddr, port)] = hit
+        while len(firsts) > MAX_FIRST_PER_UID:
+            firsts.popitem(last=False)
+        _first[uid] = firsts
+        while len(_first) > MAX_UIDS:
+            _first.popitem(last=False)
         per = _recent.pop(uid, None) or OrderedDict()
         per.pop((daddr, port), None)
         per[(daddr, port)] = now
@@ -255,6 +285,133 @@ def sweeps(now: float | None = None) -> list[dict]:
     return out
 
 
+# ── 0.1.2 · cobertura-red (revisión 0.1.2, 06-H12): SSH saliente ──────────────
+# Dos formas de saltar que el barrido de arriba no ve porque son pocas máquinas: una cuenta de persona que en 10 min abre
+# SSH a 3 o más máquinas INTERNAS distintas (prueba llaves o contraseñas robadas en la red privada) y una cuenta de
+# servicio (www-data, postgres…) que abre SSH a cualquier sitio: un servidor web no hace SSH, quien lo hace es el
+# intruso que ya ejecuta como él. Lo que se vio mientras Arx aprendía (un jenkins que despliega por SSH, un backup) es lo
+# normal y no se avisa; lo demás se acepta con `arx accept` (conjuntos `ssh_out` y `ssh_lateral`). Root nunca: su SSH es
+# de administración y su historia no se contiene.
+SSH_PORTS = frozenset({22, 2222})
+SSH_WINDOW_S = 600
+SSH_PORT_TTL_S = 7 * 86400
+_ssh_ports: dict[tuple[int, int], float] = {}   # (uid, puerto) → cuándo lo usó el cliente SSH (revisión S13)
+_ssh_owner = {"at": 0.0}
+SSH_INTERNAL_HOSTS = 3
+_ssh_told: dict[str, float] = {}   # «uid|regla» → cuándo se avisó (una vez por cuenta y ventana)
+
+
+def _account(uid: int) -> tuple[str, str] | None:
+    """(nombre, «service» | «person») de una cuenta que no es root, o None."""
+    import pwd
+    try:
+        pw = pwd.getpwuid(uid)
+    except KeyError:
+        return None
+    if uid == 0:
+        return None
+    nologin = not pw.pw_shell or pw.pw_shell.endswith(("nologin", "false", "/sync"))
+    return pw.pw_name, ("service" if uid < 1000 or nologin else "person")
+
+
+def note_ssh_port(uid: int, port: int, now: float | None = None) -> None:
+    """El puerto en el que habló el cliente SSH de una cuenta (`-p 2200`, o lo que tiene abierto ahora)."""
+    if port in SSH_PORTS or not 0 < int(port) < 65536:
+        return
+    now = time.time() if now is None else now
+    _ssh_ports[(int(uid), int(port))] = now
+    if len(_ssh_ports) > 4096:
+        for k in sorted(_ssh_ports, key=_ssh_ports.get)[:1024]:
+            _ssh_ports.pop(k, None)
+
+
+def _ssh_owner_ports(now: float, owners=None, identity=None) -> None:
+    """Revisión S13: cada 5 min, los puertos de las conexiones que tiene abiertas el cliente SSH de verdad (por la
+    identidad del fichero): un `Port 2200` del ~/.ssh/config no sale en la línea de órdenes."""
+    if owners is None and now - _ssh_owner["at"] < 300:
+        return
+    _ssh_owner["at"] = now
+    if owners is None:
+        try:
+            from arx.modules import recon
+            owners = recon.connection_owners(all_netns=False)
+        except Exception:  # noqa: BLE001
+            return
+    if identity is None:
+        from arx.modules.sensors import ssh_identity as identity
+    for c in owners:
+        if c.get("exe") and c.get("uid") is not None and c.get("remote_port") and c.get("state") == "ESTABLISHED" \
+                and identity(str(c["exe"])):
+            note_ssh_port(c["uid"], c["remote_port"], now)
+
+
+def _ssh_ports_of(uid: int, now: float) -> set[int]:
+    return set(SSH_PORTS) | {p for (u, p), t in _ssh_ports.items() if u == uid and now - t <= SSH_PORT_TTL_S}
+
+
+def ssh_lateral(learning: bool, known_out=(), known_lateral=(), now: float | None = None,
+                admins=None, window: bool = False) -> tuple[list[dict], list[str], list[str]]:
+    """(hallazgos, cuentas de servicio que se aprenden, cuentas de persona que se aprenden). `learning`: la base aún
+    madura (se aprende sin avisar). `admins`: las cuentas de administración (no se miran para la regla de personas)."""
+    from arx.i18n import tr
+    now = time.time() if now is None else now
+    known_out, known_lateral = set(known_out or ()), set(known_lateral or ())
+    try:
+        _ssh_owner_ports(now)
+    except Exception:  # noqa: BLE001 - sin los puertos de ahora, los de siempre
+        pass
+    with _recent_lock:
+        snap = {u: [(d, p) for (d, p), t in per.items() if p in _ssh_ports_of(u, now) and now - t <= SSH_WINDOW_S]
+                for u, per in _recent.items()}
+    out, learn_out, learn_lat = [], [], []
+    for uid, dests in snap.items():
+        acct = _account(uid) if dests else None
+        if not acct:
+            continue
+        user, kind = acct
+        hosts = sorted({d for d, _p in dests})
+        if kind == "service":
+            if user in known_out:
+                continue
+            # verificación final (N3): en la ventana de 7 días tras actualizar, una cuenta de servicio que sale por SSH
+            # (y no lo hacía antes: no está en la base) se dice, no se aprende en silencio
+            if learning and not window:
+                learn_out.append(user)
+                continue
+            if now - _ssh_told.get(f"{uid}|out", 0) < SSH_WINDOW_S:
+                continue
+            _ssh_told[f"{uid}|out"] = now
+            out.append({
+                "sev": "high", "kind": "ssh_lateral", "set": "ssh_out", "item": user,
+                "detail": tr("service account {user} opened SSH connections to {hosts}", user=user,
+                             hosts=", ".join(hosts[:6])),
+                "why": tr("a service account (a web server, a database) does not log into other machines: whoever does "
+                          "it is running as that service. If it is a deployment or a backup of yours: arx accept"),
+                "target": {"user": user, "uid": uid, "hosts": hosts[:16], "rule": "service"},
+                "fp_key": f"ssh_lateral|out|{user}"})
+            continue
+        inside = [h for h in hosts if _internal(h)]
+        if len(inside) < SSH_INTERNAL_HOSTS or user in known_lateral or user in set(admins or ()):
+            continue
+        if learning:
+            learn_lat.append(user)
+            continue
+        if now - _ssh_told.get(f"{uid}|lat", 0) < SSH_WINDOW_S:
+            continue
+        _ssh_told[f"{uid}|lat"] = now
+        out.append({
+            "sev": "med", "kind": "ssh_lateral", "set": "ssh_lateral", "item": user,
+            "detail": tr("account {user} opened SSH to {n} internal machines in {m} min: {hosts}", user=user,
+                         n=len(inside), m=SSH_WINDOW_S // 60, hosts=", ".join(inside[:6])),
+            "why": tr("jumping from machine to machine inside the network is how an intruder spreads; an administrator "
+                      "does it too, so it counts in that account's story and contains nothing by itself"),
+            "target": {"user": user, "uid": uid, "hosts": inside[:16], "rule": "internal"},
+            "fp_key": f"ssh_lateral|internal|{user}"})
+    for k in [k for k, t in _ssh_told.items() if now - t > 4 * SSH_WINDOW_S]:
+        _ssh_told.pop(k, None)
+    return out, sorted(set(learn_out)), sorted(set(learn_lat))
+
+
 def destinations(uid: int, since: float) -> list[tuple[str, int]]:
     """Los destinos (dirección, puerto) a los que habló la cuenta `uid` desde `since`."""
     cut = max(since, time.time() - KEEP_S)
@@ -333,20 +490,20 @@ def parse(data: bytes) -> int:
 
 
 def _subscribe() -> socket.socket:
-    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, dnswatch.NETLINK_NETFILTER)
-    sock.bind((0, 0))
-    attr = dnswatch._attr
-    # el manejador de NFLOG por familia ya lo enlaza dnswatch (y enlazarlo otra vez no cambia nada)
-    for fam in (socket.AF_INET, socket.AF_INET6):
-        dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
-    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_BIND)))
-    # las cabeceras (dirección y puerto) del SYN que se registra: ningún contenido de nadie
-    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", COPY_RANGE, 2,
-                                                                                            0)))
+    """Revisión G1, como dnswatch: el enlace del grupo y el modo piden ACK (un EPERM porque otro socket ya lo tiene
+    lanza, en vez de dejar este sordo)."""
+    sock = dnswatch._new_socket(1024 * 1024)   # G-N1: el buffer grande, antes de enlazar el grupo
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
-    except OSError:
-        pass
+        sock.bind((0, 0))
+        attr = dnswatch._attr
+        # el manejador de NFLOG por familia ya lo enlaza dnswatch (y enlazarlo otra vez no cambia nada)
+        for fam in (socket.AF_INET, socket.AF_INET6):
+            dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
+        # las cabeceras (dirección y puerto) del SYN que se registra: ningún contenido de nadie
+        dnswatch.bind_and_mode(sock, GROUP, struct.pack("!IBB", COPY_RANGE, 2, 0))
+    except BaseException:
+        sock.close()
+        raise
     sock.settimeout(1.0)
     return sock
 
@@ -372,17 +529,63 @@ def install() -> bool:
         return False
 
 
-def _listen(sock: socket.socket, wake) -> None:
+# Revisión 0.1.2, 04-A2: un error que se repite esperaba 0,5 s y volvía a intentar con el mismo socket, para siempre.
+# Ahora ENOBUFS (mensajes tirados; el socket sigue bien) se cuenta; lo demás espera con retroceso exponencial y al
+# tercero seguido se rehace la suscripción. Cada vuelta (el recv despierta cada segundo) deja el latido para el guardián.
+STALE_S = 120.0
+RECREATE_AFTER = 3
+_gen = [0]
+_thread: list = [None]
+_wake_fn: list = [None]
+_sock: list = [None]   # el socket suscrito ahora (restart lo cierra antes de suscribir otro: G1)
+
+
+_sub_lock = threading.RLock()   # G-N8: como en dnswatch, el hilo y el relanzado de vitals no se cruzan
+
+
+def _resubscribe(sock, gen: int | None = None):
+    """Cierra el viejo y suscribe uno nuevo, en ese orden (G1). None si no se pudo: «sordo», y vitals lo ve. Con `gen`,
+    solo si esa generación sigue siendo la de ahora (G-N8)."""
+    with _sub_lock:
+        if gen is not None and _gen[0] != gen:
+            if _sock[0] is not sock:
+                dnswatch._close(sock)
+            return None
+        dnswatch._close(sock)
+        try:
+            new = _subscribe()
+        except (OSError, AttributeError) as e:
+            _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
+            _sock[0] = None
+            return None
+        _state.update(deaf=False)
+        _sock[0] = new
+        return new
+
+
+def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
+    gen = _gen[0] if gen is None else gen   # sin generación: la de ahora (las pruebas lo llaman así)
     last_wake: float | None = None   # no 0.0: el reloj monótono empieza en el arranque y una VM recién encendida
                                      # (o un runner de CI) se saltaba el primer aviso
-    while not _stop.is_set():
+    fails = 0
+    while not _stop.is_set() and _gen[0] == gen:
+        _state["beat"] = time.monotonic()
         try:
+            if sock is None:
+                raise OSError(errno.EBADF, "no subscription")
             data = sock.recv(1 << 16)
+            fails = 0
         except socket.timeout:
             continue
         except OSError as e:
-            _state.update(error=type(e).__name__)
-            time.sleep(0.5)
+            if e.errno in (errno.ENOBUFS, 105):   # 105: ENOBUFS de Linux (las pruebas lo usan literal)
+                _state["lost"] = int(_state.get("lost") or 0) + 1
+                continue
+            fails += 1
+            _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
+            time.sleep(min(30.0, 0.5 * 2 ** (fails - 1)))
+            if (sock is None or fails % RECREATE_AFTER == 0) and _gen[0] == gen:
+                sock = _resubscribe(sock, gen)
             continue
         evs, egress = scan(data)
         if egress:
@@ -402,28 +605,63 @@ def _listen(sock: socket.socket, wake) -> None:
         if wake and (last_wake is None or now - last_wake >= WAKE_GAP_S):
             last_wake = now
             wake("conn")
-    _state["mode"] = "off"
+    if _gen[0] == gen:
+        _state["mode"] = "off"
+    if _sock[0] is not sock:
+        dnswatch._close(sock)
+
+
+def health() -> dict:
+    t = _thread[0]
+    beat = _state.get("beat")
+    return {"alive": t is not None and t.is_alive() and _state.get("mode") == "on" and not _state.get("deaf"),
+            "idle_s": None if beat is None else time.monotonic() - beat, "stale_s": STALE_S,
+            "error": _state.get("error"), "deaf": bool(_state.get("deaf"))}
+
+
+def restart(wake=None) -> bool:
+    """El socket viejo se cierra ANTES de suscribir otro (G1)."""
+    with _sub_lock:   # G-N8
+        _gen[0] += 1
+        _state["mode"] = "restarting"
+        dnswatch._close(_sock[0])
+        _sock[0] = None
+        return start(wake if wake is not None else _wake_fn[0])
 
 
 def start(wake) -> bool:
     """Desde el guardián (root, con nftables). False si no se puede: queda el barrido."""
-    if _state["mode"] == "on":
+    if _state["mode"] == "on" and _thread[0] is not None and _thread[0].is_alive():
         return True
+    _wake_fn[0] = wake
+    with _sub_lock:
+        return _start_locked(wake)
+
+
+def _start_locked(wake) -> bool:
     try:
         if not install():
             _state.update(mode="unavailable", error="nft")
             return False
         sock = _subscribe()
     except (OSError, AttributeError) as e:
-        _state.update(mode="unavailable", error=type(e).__name__)
+        # G-N1: las reglas están puestas y lo que falla es la suscripción (ENOBUFS, sin ACK, el grupo de otro programa):
+        # queda pedido, vitals lo reintenta y doctor lo dice
+        failed = isinstance(e, OSError) and dnswatch._is_root()
+        _state.update(mode="failed" if failed else "unavailable", error=f"{type(e).__name__}: {e}"[:120],
+                      deaf=failed)
         return False
+    _sock[0] = sock
     _stop.clear()
-    _state.update(mode="on", error=None)
+    _state.update(mode="on", error=None, deaf=False)
     try:
         seed_from_kernel()
     except Exception:  # noqa: BLE001 - sin semilla, la memoria empieza vacía como antes
         pass
-    threading.Thread(target=_listen, args=(sock, wake), name="arx-netnew", daemon=True).start()
+    _state["beat"] = time.monotonic()
+    t = threading.Thread(target=_listen, args=(sock, wake, _gen[0]), name="arx-netnew", daemon=True)
+    _thread[0] = t
+    t.start()
     return True
 
 

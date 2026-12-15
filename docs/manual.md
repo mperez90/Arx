@@ -105,7 +105,7 @@ The whole path, from nothing to Arx guarding 24/7. Each step is explained in det
 
 ```bash
 # 1. Install (read the installer first: it is a root installer for a security tool)
-curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh
 less install.sh
 sudo sh install.sh
 
@@ -137,16 +137,17 @@ their Telegram equivalents.
 ### 3.1 With the installer (recommended)
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh
 less install.sh          # a root installer for a security tool: read it first
 sudo sh install.sh
 ```
 
-The installer:
+The installer carries Arx's signing key inside (its fingerprint is at the top of the file: compare it with the one
+in [3.2](#32-signed-repository)) and trusts nothing it downloads until that key has verified it. It:
 
 1. checks that it runs as root on Debian or Ubuntu (`apt`) or on the RHEL family (`dnf`);
-2. downloads the latest release's package (`arx_all.deb` or `arx.noarch.rpm`) and its `SHA256SUMS`,
-   and refuses to install if the checksum does not match;
+2. sets up Arx's signed repository ([3.2](#32-signed-repository)) and lets `apt` or `dnf` verify it with that key.
+   If they cannot, it installs nothing and takes the repository files back out;
 3. installs the package in one `apt` or `dnf` step, which brings its dependencies (`python3`, or
    `python3.11` on EL9; `auditd` or `audit`; and `nftables` as a recommendation). Their own output is
    shown only if something fails;
@@ -156,30 +157,109 @@ The installer:
    default is no, and without a terminal it does not ask;
 6. prints one final message with the next steps.
 
+On a server where Arx is already installed without the repository, running it again updates Arx from the latest
+release instead, verified the same way, and tells you how to switch to the repository (`ARX_FROM=repo`): a new
+package source is something Arx itself reports. It never installs a version older than the one installed, and if
+nothing changed it says so instead of «installed». If Arx's repository is already configured in another file (one you
+wrote), it stops and names it: it never adds a second, conflicting source.
+
 Installer variables:
 
 | Variable | Use |
 |---|---|
-| `ARX_DEB_URL` | download the package from another URL (its `SHA256SUMS` must sit next to it) |
-| `ARX_DEB_PATH` | install a local `.deb` (offline or testing). Skips the download and the checksum |
-| `ARX_RPM_URL`, `ARX_RPM_PATH` | the same for the `.rpm` |
+| `ARX_FROM` | `release`: the package of the latest release instead of the repository. It is installed only after its `SHA256SUMS.asc` verifies with the key (`sqv` where there is one, as on Debian 13; otherwise `gpgv`, refusing a revoked or expired signing key) and, for the `.rpm`, its own signature (`rpmkeys`) |
+| `ARX_REPO_URL` | a mirror of the repository (`https://`) |
+| `ARX_DEB_URL`, `ARX_RPM_URL` | download the package from another URL, verified the same way (`SHA256SUMS` and `SHA256SUMS.asc` next to it) |
+| `ARX_DEB_PATH`, `ARX_RPM_PATH` | install a local package (offline or testing) as given: **not verified** |
 
-### 3.2 With the package
+### 3.2 Signed repository
 
-Download `arx_all.deb` and `SHA256SUMS` from [Releases](https://github.com/mperez90/Arx/releases),
-then:
+Arx publishes signed APT and dnf repositories at `https://mperez90.github.io/Arx/`. With them, `apt upgrade` and
+`dnf upgrade` keep Arx up to date and verify every download with Arx's key. The installer sets them up; this is the
+same by hand.
+
+Arx's signing key (fingerprint of the primary key; the same as in `install.sh` and in the README, published outside
+the repository's own site):
+
+<!-- arx-key -->`BE32 13E2 D5C9 AF81 6C30  283C D944 3626 F449 916A`<!-- /arx-key -->
+
+**Debian and Ubuntu:**
 
 ```bash
+curl -fsSL https://mperez90.github.io/Arx/arx-archive-keyring.gpg -o arx-archive-keyring.gpg
+gpg --show-keys arx-archive-keyring.gpg          # its fingerprint must be the one above
+sudo install -m 0644 arx-archive-keyring.gpg /usr/share/keyrings/arx-archive-keyring.gpg
+curl -fsSL https://mperez90.github.io/Arx/arx.sources | sudo tee /etc/apt/sources.list.d/arx.sources
+curl -fsSL https://mperez90.github.io/Arx/arx.pref | sudo tee /etc/apt/preferences.d/arx.pref
+sudo apt update && sudo apt install arx
+```
+
+`arx.sources` ties the repository to that keyring only (`Signed-By`). `arx.pref` takes `arx` from Arx's repository
+(priority 990, above any other source that offered an `arx`, and never a downgrade) and gives everything else from it
+priority 100, so it can never replace a package of your distribution. For apt, its `Release` file carries an expiry
+(`Valid-Until`, 30 days) and is signed again before then, so nobody can keep serving you an old one. If `apt update`
+ever says it has expired, that is an alarm: tell us, do not switch the check off. On Debian 13, where there is no
+`gpg`, `sq inspect arx-archive-keyring.gpg` shows the fingerprint.
+
+**RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux:**
+
+```bash
+curl -fsSL https://mperez90.github.io/Arx/RPM-GPG-KEY-arx -o RPM-GPG-KEY-arx
+gpg --show-keys RPM-GPG-KEY-arx                  # its fingerprint must be the one above
+sudo install -m 0644 RPM-GPG-KEY-arx /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
+sudo curl -fsSL https://mperez90.github.io/Arx/arx.repo -o /etc/yum.repos.d/arx.repo
+sudo dnf install arx
+```
+
+`arx.repo` checks the signature of the packages and of the repository metadata (`gpgcheck=1`, `repo_gpgcheck=1`)
+with that local key file (dnf never takes the key from where the packages come from), and only for the `arx` package
+(`includepkgs=arx`), ahead of any other repository that offered one (`priority=10`, like apt's 990). dnf shows a fingerprint the first time it imports the key: on EL9 and Amazon Linux 2023 it is the
+fingerprint of the signing subkey, which is listed above too. dnf has no expiry like apt's: it looks for news every 6
+hours (`metadata_expire`) and, if the repository does not answer or its signature does not verify, goes on with the
+others and only warns (`skip_if_unavailable=1`): nothing unverified is installed, but nothing stops either, so that
+warning matters.
+
+To see where Arx comes from: `apt-cache policy arx`, or `rpm -q --qf '%{RSAHEADER:pgpsig}\n' arx` for the key that
+signed the installed package. The signing key has one subkey per year, all published from the start. With apt, the
+`arx` package renews the keyring above in an update apt verified with the key you already have. With dnf, rpm on EL9,
+EL10 and Amazon Linux never learns a new subkey or a revocation of a key it imported, so the Arx service (when it is
+installed and running: `sudo arx service install`) brings the key in the rpm database in line with the one the package
+carries, and empties dnf's key cache for Arx's repository, every 6 hours; `arx doctor` (the `repo_keys` line) says when the keyring or the key is not the one of your version.
+`apt purge arx` and `dnf remove arx` remove these files when they carry the installer's header (the same header as
+the ones on the site).
+
+**An `arx.repo` from before 0.1.2** (the one from the site, which takes the key from the site: `gpgkey=https://…`)
+keeps trusting whatever key the site serves, and does not move to the new key reliably: in our tests dnf skipped
+Arx's repository without a word on Fedora and Amazon Linux, and rewriting the file during an update left dnf without
+the repository on EL9 and EL10. Run the installer once: it recognises that file, replaces it with the `arx.repo` above
+(local key file), empties dnf's cache for Arx's repository, and puts the old file back if dnf cannot use the new one
+(`arx doctor` warns while the old one is there):
+
+```bash
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh && sudo ARX_FROM=repo sh install.sh
+```
+
+If you edited that file, the installer leaves it alone and says so: remove it and run the installer again.
+
+### 3.3 With the package
+
+Download `arx_all.deb`, `SHA256SUMS` and `SHA256SUMS.asc` from [Releases](https://github.com/mperez90/Arx/releases),
+check the signature with Arx's key ([3.2](#32-signed-repository)), then:
+
+```bash
+gpgv --keyring /usr/share/keyrings/arx-archive-keyring.gpg SHA256SUMS.asc SHA256SUMS   # Good signature
+# Debian 13 has no gpgv: sqv --keyring /usr/share/keyrings/arx-archive-keyring.gpg SHA256SUMS.asc SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing    # must say: arx_all.deb: OK
 sudo apt install ./arx_all.deb
 ```
 
 `apt` resolves the dependencies. With `dpkg -i`, run `sudo apt-get install -f` afterwards.
 
-On the RHEL family, download `arx.noarch.rpm` and `SHA256SUMS`, then:
+On the RHEL family, download `arx.noarch.rpm`; the package carries its own signature:
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing    # must say: arx.noarch.rpm: OK
+sudo rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-arx    # the key of 3.2, fingerprint checked
+rpm -K arx.noarch.rpm                                 # must say: digests signatures OK
 sudo dnf install ./arx.noarch.rpm
 ```
 
@@ -194,7 +274,7 @@ is one your repositories trust (`gpgkey` in `/etc/yum.repos.d`, with `gpgcheck` 
 the comparison with a fresh copy is made with `dnf download` and the digests of its signed header,
 checked with `rpmkeys`. A repository that turns `gpgcheck` off, or a new one without it, is critical.
 
-### 3.3 Without a package (other distributions)
+### 3.4 Without a package (other distributions)
 
 Download `arx.pyz` from [Releases](https://github.com/mperez90/Arx/releases) and run it:
 
@@ -206,7 +286,7 @@ sudo python3 arx.pyz setup
 Every command in this manual works the same way with `python3 arx.pyz` in place of `arx`.
 Without dpkg nothing counts as proven, so every new program is contained under `--enforce`.
 
-### 3.4 Verifying the release
+### 3.5 Verifying the release
 
 Each release carries signed build provenance (who built it, from which commit, with which
 workflow). With the GitHub CLI:
@@ -214,15 +294,24 @@ workflow). With the GitHub CLI:
 ```bash
 gh attestation verify arx.pyz -R mperez90/Arx
 gh attestation verify arx_all.deb -R mperez90/Arx
+gh attestation verify install.sh -R mperez90/Arx
 ```
 
-### 3.5 What gets installed
+`SHA256SUMS` is signed with Arx's key (`SHA256SUMS.asc`), and the `.rpm` carries that signature too. The packages
+are reproducible: the same commit builds the same `arx.pyz`, `.deb` and unsigned `.rpm` byte for byte in the same
+build container (pinned by digest, though the few packages apt installs inside it are not; the dates come from the
+commit). Before each release they are rebuilt from a clean copy in another path, with another umask and time zone, and
+compared. That proves the build is deterministic; it does
+not prove the build machine is honest: for that, rebuild it yourself and compare the hashes.
+
+### 3.6 What gets installed
 
 | Path | What |
 |---|---|
 | `/usr/bin/arx` | the command |
 | `/usr/lib/arx/arx.pyz` | the program (a Python zip application) |
 | `/usr/share/man/man1/arx.1.gz` | `man arx` |
+| `/usr/lib/arx/keys/` | Arx's repository key, to update the one in `/usr/share/keyrings` or `/etc/pki/rpm-gpg` when it changes |
 | `/etc/arx/` | configuration and secrets, created by `arx setup` (root only) |
 | `/var/lib/arx/` | state: baseline, incidents, vault, quarantine, reports (root only) |
 | `/etc/audit/rules.d/50-arx.rules` | Arx's audit rules, written by `arx service install` so that they load at boot and when auditd restarts, also where the rules are immutable (`-e 2`, STIG and CIS profiles). It starts with `-c`, so a rule of Arx that stops loading never keeps your own rules from loading. Removed by `arx service uninstall` |
@@ -253,6 +342,9 @@ and webhooks, the text is plain.
 | `ARX_COLOR=never` | no colors |
 | `ARX_COLOR=always` | colors even through a pipe (for example `ARX_COLOR=always arx status \| less -R`) |
 | `TERM=dumb` | no colors |
+
+Output for machines never has colors, whatever the setting: `--json` (and `arx forensics --indicators`,
+`arx metrics --public`) is plain JSON even on a terminal or with `ARX_COLOR=always` (since 0.1.2).
 
 ### 4.2 Language
 
@@ -417,14 +509,19 @@ listing it.
 4) Learning and engine
    Minimum days of learning before Arx seals the baseline by itself [3]:
    Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical incidents go to the model) [0]:
+   Daily HARD cap for the AI operator, in USD (it also stops at 2000000 tokens; the last 20% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on) [2]:
    Shadow mode for what is ambiguous: the AI operator records what it would do until its measured precision earns acting (what is plainly harm it decides from the start) (y/n) [y]:
 ```
 
 The minimum days are how long `arx learn --auto` keeps learning before it may seal by itself (it also waits
 until the baseline is mature, section 5.3); `--days` overrides it for one run. The model is only asked when
-something new appears. The real cap on spend is the limit you set at your provider for a key dedicated to Arx;
-the soft budget keeps low and medium incidents away from the model once it is reached, and critical ones always
-go. Shadow mode is explained in section 7.9.
+something new appears. The soft budget keeps low and medium incidents away from the model once it is reached. The
+**hard cap** (2 USD a day by default, and also 2 million tokens and 400 queries) is a ceiling for every query to the
+model: once it is reached nothing more goes out that day, and the deterministic defense carries on the same. Its last
+20% is kept for critical incidents. It cannot be removed, only raised (`arx config set ai.daily_usd 5`). The question
+is asked in USD only when Arx knows the price of your models (Kimi, or yours in `ai.prices`); otherwise it is asked in
+tokens, because then the tokens cap is the one in force. A key dedicated to Arx with a spending limit at your provider
+is still a good idea. Shadow mode is explained in section 7.9.
 
 **Step 5: license.**
 
@@ -468,8 +565,15 @@ by step for someone who has never used Telegram.
    Allow it? (y/n) [y]:
 ```
 
-- **On a scan**: `block` cuts the scanning IP for an hour; `tarpit` slows it down instead, which is
-  kinder if the address may be shared (an office, a mobile carrier).
+- **On a scan**: `block` drops new connections from the scanning IP for an hour; `tarpit` slows it down instead,
+  which is kinder if the address may be shared (an office, a mobile carrier). A scan is only SYN packets, which
+  anyone can send with someone else's address, so it never cuts more than that: replies to this server's own
+  traffic and connections already open from that IP keep flowing (brute force, which needs a full connection, is
+  still cut whole). A scan from an address this server trusts, from one that kept real traffic with it before those
+  SYN packets (completed connections seen in at least two different sweeps, ten minutes or more apart: a load
+  balancer, a proxy, a health check; one handshake is not enough), or from a network you list with
+  `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, is only reported. What only has SYN
+  evidence is never sent out: not to AbuseIPDB, not to CrowdSec, not in `arx forensics --indicators`.
 - **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-one-older-exception).
 
 **Step 8: improvement program** (optional, default no). Section 12.
@@ -503,7 +607,7 @@ wizard's default:
 
 ```bash
 sudo arx setup --answers /root/arx-answers.json                 # the superadmin is in the file ("admin_name", "admin_key")
-echo "$ARX_KEY" | sudo arx setup --answers answers.json --word-stdin   # or its security key from standard input
+echo "$ARX_KEY" | sudo arx setup --answers answers.json --key-stdin    # or the superadmin's key from standard input
 ```
 
 ```json
@@ -515,7 +619,7 @@ echo "$ARX_KEY" | sudo arx setup --answers answers.json --word-stdin   # or its 
 
 Keys: `lang`, `admin_name`, `admin_display`, `admin_key`, `admin_enroll_file`, `openai_key`/`anthropic_key`/`kimi_key` and
 their `*_model`, `scope`, `out_of_bounds`,
-`baseline_days`, `ai_soft_budget_tokens`, `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
+`baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (or `ai_daily_tokens` without a known price), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = a new 6-digit code key), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (join the Arx network), `vulns` (the daily vulnerability check), `review_now`
 (the security review with your model), `start_now` (triage and the service, right away). The daily budget of model
@@ -592,6 +696,7 @@ sudo arx learn --auto             # a sample every hour; seals by itself when th
 sudo arx learn --auto --days 5    # and not before 5 days have passed (default: the minimum from arx setup, 3)
 sudo arx learn --status           # how far it is
 sudo arx learn --cancel           # stop it without sealing
+sudo arx learn --close-upgrade-window   # after upgrading to 0.1.2: end the 7-day window now (an Arx account)
 ```
 
 The baseline is **mature** when its samples span at least 24 hours, cover every part of the day (four
@@ -858,7 +963,22 @@ sudo arx blocks lift <ref>               # lift it (asks for your account)
 
 When an intrusion is confirmed, the channel to its command-and-control server, its origin address and the channel of
 a reverse shell are blocked **with no time limit**: cut for a week, the same server would be back after it, often with
-something worse. They stay until you decide: keep them, make them permanent or lift them. `<ref>` is the id, the IP,
+something worse. Only what the kernel saw the account connect to is cut, and only a proven command-and-control
+server has no time limit (the channel of a reverse shell, a miner's pool, a known command-and-control address or an
+address of a vaccine); anything else it merely talked to since the attack began is cut for one day, also when its
+own files name it (the attacker writes those files too). Without that proof Arx does not cut what the account
+already used before the first sign of the attack (its mail relay, its payment gateway, its storage), nor, in a
+service account, a destination no process of the attacker holds: those are listed for you. Addresses that only
+appear written in the files it left are listed in the report for you, and a destination another account or a system
+service also uses is never cut.
+
+If the address of a block later turns out to be one of Arx's own destinations (it shows up in at least two
+resolutions: a shared address of a CDN, for instance), the block of a command-and-control server, of an intrusion's
+origin or a permanent block is never lifted or suspended by itself: Arx tells you (medium, once a day), naming the
+destination and the shared address, and you decide. Other blocks on that address are lifted, with a notice. In the firewall each of these carries a 7-day timeout that Arx renews every day while
+it is in force, also once you keep it or make it permanent: if Arx stops running, they leave the firewall at most 7
+days later. If a renewal keeps failing, Arx tells you. With ufw instead of nftables there is no such timeout: a block
+with no time limit stays in ufw even if Arx stops, and `arx doctor` lists them (check `blocks`). They stay until you decide: keep them, make them permanent or lift them. `<ref>` is the id, the IP,
 `IP:port`, or `intrusion:<account>` for everything one intrusion left. The alert carries the three buttons (Telegram,
 webhook, console); keeping and making permanent harden, so they need no code; lifting loosens, so it asks for your account
 or your code. While anything waits, `arx status` says so and Arx reminds you once a week. A reboot or a flush of the
@@ -896,6 +1016,7 @@ restores its previous state. Closed sessions cannot be reopened. If the login wa
 ```bash
 sudo arx restore               # quarantined files, origin, date and hash
 sudo arx restore <id>          # put one back (asks for your account)
+sudo arx restore <id> --forget # drop it from the vault to free space (it can no longer be put back)
 ```
 
 Quarantined files are kept as evidence (0600, root only) in `/var/lib/arx/vault/`.
@@ -903,6 +1024,36 @@ Quarantined files are kept as evidence (0600, root only) in `/var/lib/arx/vault/
 Some entries are **evidence copies only**: a program that ran from memory, one that ran inside a
 container, a miner. Arx copied it without removing anything, so there is nothing to put back, and
 `restore` refuses. For a container, the path is the one inside the container, not on your host.
+
+Evidence never fills the disk. What counts is the space a file really takes (a 65 MB file that is one big hole takes a
+few KB and is moved as usual), and its full SHA-256 is still computed for reports and vaccines. Small persistence (a
+cron file, a unit, a sudoers drop-in of up to 1 MB) is always copied, **even past the quota**, so that nothing root
+would run is left in place. That is bounded: per containment, the account's crontab and at most 500 `at` jobs, plus what
+was planted or changed among the files Arx watches (cron, units, `sudoers.d`, `profile.d`). While the quota stays
+exceeded, later evidence-only copies (a miner, a program running from memory) keep only their hash. Anything else leaves
+an eighth of the quota free for persistence, and the sweep after an intrusion copies up to half the quota. A file that
+takes more than 64 MB, or one that no longer fits, keeps **only its hash and metadata**. If it had to be removed:
+
+- a dropper or a webshell is **neutralized where it is**: no permissions at all and owned by root, so its account can
+  neither run nor read it (root still can); a hard link of the same account gets the same treatment and that name is
+  removed;
+- something root reads (a cron file, a unit, a profile script, a sudoers drop-in) is also **renamed in its own
+  directory** to a hidden name ending in `~` that cron, systemd, sudo and the shell ignore, and Arx checks it took
+  effect (a unit must show `LoadState=not-found` after a reload; if not, a critical alert says so).
+
+`arx restore <id>` gives back its name, permissions, owner and file capabilities; deleting it is up to you once you
+have looked at it. To make room for what has to be removed, Arx first rotates the oldest evidence-only copies (their
+hash stays), never those of the incident it is containing and always keeping the two newest of each incident, with a
+high alert. The copy keeps the holes of a sparse file, and the same content is stored once. Both limits are
+`arx config` keys (`vault.max_file_mb`, `vault.quota_mb`); `arx doctor` warns from 80 % of the quota, sealed baseline or
+not. The backups of the files Arx watches do not count against the quota, but a watched file over the per-file limit
+is not backed up.
+
+A **link** planted as persistence (a unit enabled in `*.wants/`, a `systemctl link`) is quarantined as the link itself:
+its target is never opened, and `restore` puts the link back. Arx reads these files as root without ever opening
+something that is not a regular file (a pipe, a device, or a file in `/proc` or `/sys`) and without following a link
+someone else put in the path; where the kernel has `openat2` (Linux 5.6+), it resolves the paths Arx is going to move,
+remove or restore in one call that refuses any link (`arx doctor` says which way it is opening them).
 
 ### 7.8 `arx explain`: the whole story of an incident
 
@@ -939,11 +1090,32 @@ keeps going first; the rest are the fallback, in the order you added them. Use a
 spending limit at the provider. Without any key Arx defends exactly the same: the model adds judgement on top, it is
 never what stops an attack.
 
+A model of your own (Ollama, LM Studio, llama.cpp: provider `local`, its address in `local_url`) is used over plain
+http only on this same server (loopback, or one of the server's own addresses, such as Docker's bridge). On another
+machine it needs https; plain http there only with `ai.local_insecure_http: true`, because whoever is in between reads
+what the model sees and can write its verdicts. Since 0.1.2, Arx does not use it otherwise, and says so (`arx doctor`
+and the «no working provider» notice, with the fix). Answers are capped at 8 MiB and a total time, and a redirect is
+never followed.
+
 With a model configured, the operator investigates each new incident with read-only checks (process tree,
 connections, file and package, sessions, logins, history) and gives a verdict. The **certainty is computed by
 code** from what the detection proves and the trustworthy facts the model cites; the model's own confidence
-weighs little, and text an attacker could write (names, paths, log lines) never raises it. Loosening anything
-needs trustworthy evidence.
+weighs 10%, and text an attacker could write (names, paths, log lines) never raises it. A fact only counts if it is
+about the incident's own process, program, file, account or address, and if its value points the way of the verdict:
+harm signals, no package or a modified one, a suspicious static analysis of that same file, its own outbound
+connections to a vaccine or bad-reputation address or outside its service's learned egress profile (only for a process
+that serves no requests: a webhook or an SSRF could open them), an attack story the rules confirmed, the rule the sensor
+caught it with, and, for a change to a watched file, who made it as audit saw it (or that nobody could see it while
+audit was blind). Knowing who something is (its process id, user id or address) proves nothing, and neither does
+having connections or an account that never logs in. The incident is about its lead: what another of its members did does not count
+against it. Each kind of evidence counts once, and evidence against the verdict lowers the certainty even if the model
+does not cite it; a static analysis that found nothing, or an intact package behind a reverse shell, a miner or ptrace
+(they run packaged programs too) or in a configuration file, never lowers it. Loosening anything needs trustworthy
+evidence. On a high new login, the operator can at most block the origin on its own; locking the account is for a
+critical login, or for the attack story, which contains the account itself when the rules confirm it.
+
+When the operator does not act on its own, the alert says why, what it proposes and how to authorize it (`arx
+authorize ai…`, and a button that asks for your code).
 
 Levels, per severity: **0** explain · **1** ask (it proposes, you authorize) · **2** reversible (contain,
 block the origin, release what it contained) · **3** operator (also quarantine, restore and lock an account in
@@ -985,8 +1157,25 @@ model. Kimi's prices come measured against a real account balance (USD per milli
 `kimi-k3.1-pro` 2/10 and 0.20 for cached input, `kimi-k3.1-pro-highspeed` 4/20, `kimi-k3` 3/15, measured 2026-12-09;
 `arx ai spend` shows the date); yours in `ai.prices` always win (`{"kimi-*": [2, 10, 0.2]}`: input, output and,
 optionally, cached input). For other models, set them in `ai.prices` to see money. A daily soft cap in
-`ai.soft_budget_usd` or `ai.soft_budget_tokens`: above it, low and medium incidents are not sent to the model; high
-and critical always are. Use a key dedicated to Arx with a spending limit at your provider. Optional:
+`ai.soft_budget_usd` or `ai.soft_budget_tokens`: above it, low and medium incidents are not sent to the model.
+
+**Hard cap.** Every query to a provider, from every part of Arx (incidents, hunts, pending items, the chat, reviews),
+counts against one daily hard cap: `ai.daily_usd` (2 by default, for models with a known price), `ai.daily_tokens`
+(2 million) and `ai.daily_calls` (400). The last `ai.critical_reserve` (20%) of each is kept for critical incidents.
+Once reached, the query does not go out and the defense goes on; Arx says so once a day (alert and incident
+`ai_budget_exhausted`), says which measure ran out and which setting raises it, and says it again when the reserve
+for critical incidents is spent too; `arx ai spend`, `arx ai` and `arx doctor` show today's spend against the cap.
+Without a known price for your models, the cap in force is the tokens one, and they say so. What classifies low and
+medium incidents may use at most 30% of the day; a pending item, however old and critical, never uses the reserve; a
+critical incident's second opinion may. On top of that, at most `ai.serious_per_batch` (3) high or critical incidents
+of one batch go to the operator (the most severe first; verdicts it can reuse do not count; the rest are alerted
+without it, with Arx's usual response, and the alert says which cap it was), at most `ai.steps_per_hour` (60) operator
+queries an hour (30% for low and medium) and three judgements per kind of critical incident and account per hour
+(the next ones go to you citing the earlier incident, without the model; the deterministic defense acts as usual). A
+verdict is only reused for the same behavior, and the alert says so. With a cap reached, a verdict already given is
+still reused. When the 30% for low and medium is spent, a low-severity entry says so: serious and critical incidents
+still go to the model. Someone provoking alerts to spend your key meets these limits; the unusual-spend notice says so.
+Use a key dedicated to Arx with a spending limit at your provider as well. Optional:
 `ai.models.triage` and `ai.models.decision` (a cheap model to classify, a strong one to decide) and `ai.anonymize`
 (account names, host name and internal IPs go out as tokens). With `ai.deliberation: true`, high and critical
 incidents also go to a second model (another provider if you configured one; `ai.models.second` picks its model), with
@@ -1005,6 +1194,11 @@ The rules are enforced by code, whatever the model says:
   says which login session wrote it, sshd (or the console) opened that session, the account is in no intrusion, and
   the origin is one your baseline already knows. Then it still needs a benign verdict, the model's confidence ≥ 80 and
   three trustworthy facts cited (one about the author). A new login or a new program is never accepted by the AI.
+  **Nor is any file that grants access, privilege or persistence**: the AI may only accept changes to `/etc/hosts`;
+  every other watched group (sudoers, PAM, the SSH configuration and every `authorized_keys`, passwd/shadow/group,
+  cron, systemd units, `ld.so.preload`, shell start-up files of any account, package sources, keys and plugins, audit
+  rules…) is only yours to accept. The report says so, and who made the change as code verified it (account, origin,
+  audit session); when the AI could do nothing but leave it for you, the model is not even asked.
 - **Harden** (run a pending block, make a block permanent): needs a threat or suspicion verdict, certainty ≥ 70 and
   nothing protected.
 - **Amputate** (run a pending action that can affect the server: restore a file, quarantine, lock an account): only
@@ -1091,13 +1285,20 @@ The keys:
 | Key | Values | Default | What it does |
 |---|---|---|---|
 | `ai.anonymize` | true / false | false | account names, host name and internal IPs go to the model as tokens |
+| `ai.critical_reserve` | 0–0.9 | 0.2 | share of each daily cap that only critical incidents can use |
+| `ai.daily_calls` | 10–1000000 | 400 | the same hard cap in queries to the model a day |
+| `ai.daily_tokens` | 10000–1000000000000 | 2000000 | the same hard cap in tokens a day (every model, also those without a price) |
+| `ai.daily_usd` | 0.01–100000 | 2 | hard daily cap of the AI operator in USD (models with a known price); the last part is kept for critical incidents |
 | `ai.deliberation` | true / false | false | high and critical incidents also go to a second model; if they disagree, you are asked |
+| `ai.local_insecure_http` | true / false | false | allow the local model on another machine over plain http (whoever is in between reads and writes what the model sees and says) |
 | `ai.max_actions_per_hour` | 0–100 | 10 | at most this many automatic actions of the AI operator per hour |
 | `ai.pending` | auto / shadow / off | auto | the AI decides what has waited hours for you (auto), only reports (shadow) or nothing (off) |
 | `ai.pending_after_h` | 1–168 | 6 | hours something waits for you before the AI looks at it |
+| `ai.serious_per_batch` | 1–100 | 3 | high and critical incidents of one batch that go to the AI operator; the rest are alerted without it |
 | `ai.shadow_auto` | true / false | true | the AI operator may leave the shadow by itself when its measured precision earns it |
 | `ai.soft_budget_tokens` | 0–10000000000 | — | the same soft cap, in tokens a day |
 | `ai.soft_budget_usd` | 0–100000 | — | daily soft cap in USD: above it, low and medium incidents do not go to the model |
+| `ai.steps_per_hour` | 1–10000 | 60 | at most this many queries of the AI operator an hour |
 | `autonomy.decide_after_s` | 0–3600 | 60 | seconds Arx waits for you before deciding a held process on its own |
 | `autonomy.mode` | autonomous / assisted | autonomous | a confirmed intrusion: contained at once (autonomous) or after asking you (assisted) |
 | `crowdsec.lapi` | text | http://127.0.0.1:8080 | address of the CrowdSec API whose decisions Arx applies |
@@ -1127,6 +1328,8 @@ The keys:
 | `recovery.enabled` | true / false | true | hourly versions of the data folders, to recover what ransomware encrypted |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutes a sensitive change requested from outside waits, so you can cancel it |
 | `remote.local_nets` | CIDR, CIDR… | — | networks that count as inside the server's network for arx remote (besides its own) |
+| `vault.max_file_mb` | 1–1024 | 64 | largest file (by the space it really takes) Arx copies to the vault, in MB; above it, only its hash, and what had to be removed is neutralized in place |
+| `vault.quota_mb` | 64–1048576 | 2048 | space Arx's vault may use for evidence, in MB (the backups of watched files do not count) |
 
 ### 7.12 `arx account`: who governs Arx on this server
 
@@ -1272,7 +1475,11 @@ superadmin exists. `sudo arx account init <name>` asks for the word once and the
 it never works again. If the accounts file (`/etc/arx/accounts.json`) is later lost or damaged, Arx does not go back
 to the word: nothing can be authorized (not even going back to an older version or removing Arx) until you put the
 file back from a backup, or create the superadmin again with
-`arx account init`, which every channel is told about as critical. If self-protection was already on, creating the
+`arx account init`, which every channel is told about as critical. Arx keeps the previous version next to it
+(`accounts.json.bak`, from the very first write) but never restores it on its own, because it can bring back an
+account you removed or a key you revoked: the critical notice says the date of the copy and what it would change
+compared with the accounts as Arx last wrote them (accounts it would bring back or lack, older keys, other roles), so
+you decide with that in front of you. If self-protection was already on, creating the
 superadmin hands the word to it once so that it takes the accounts; if that could not happen, the first
 `arx protect unlock` asks for the previous word once.
 
@@ -1364,6 +1571,26 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "a BPF program … from a session of X, who does not administer" (critical if refused) (since 0.1.2) | The kernel refused it; what the program calls is checked at once | An eBPF rootkit being installed: treat the server as compromised |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
 | "… uses io_uring and is not from a package" (medium) (since 0.1.2) | Alerted | Yours (a database, an agent): `sudo arx accept <id>` |
+| "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a web shell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
+| "This instance answers metadata requests without a session token (IMDSv1)" (medium) | Nothing: it is a setting of the cloud instance. Only said when the answer comes from AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack or Linode answer without a token by design | Require IMDSv2 with the `aws ec2 modify-instance-metadata-options` command in the alert |
+| "… connects to IP:port every N s or so" (medium; high if nobody resolved that IP by DNS, it has a bad reputation, or the calls rotate among several bare IPs) | Nothing on its own: a regular call home is a command-and-control step in that account's story. A container's DNS is not seen (it goes through FORWARD), so its beacons are never "a bare IP" (medium) and never rotate; CDN addresses never rotate either. A beacon to a bare IP is never learned in silence, not even while learning. If the server takes part in the Arx network, a beacon to a bare IP can become a report that other hosts corroborate (never from a container or to a CDN). Not seen: a jitter of 70-90 %, a beacon that also rotates its port or its DNS names, and a single persistent connection | An agent of yours: `sudo arx accept <id>` (it accepts that account, that destination, by its domain when it has one, and that port; not every destination on that port). Otherwise find the process (`arx explain <id>`) |
+| "Account … asked for N different names under domain in 5 min" (high: encoded names or TXT/NULL; medium: mostly NXDOMAIN) | Recorded it in that account's story (a DNS tunnel cannot be cut without cutting DNS). The local resolver and the mail server are watched too, only for encoded names (mail to x@<data>.evil.com makes the mail server resolve that domain); an encoded or TXT tunnel is never learned in silence | Find what runs as that account; a legitimate tool: `sudo arx accept <id>` |
+| "… talks to the public DNS resolver … over port 443/853" (medium, once a day) | Alerted: something that is not a browser or a packaged resolver hiding its DNS (curl or python3 count too; an interpreter is accepted together with its script) | Yours: `sudo arx accept <id>` |
+| "Service account … opened SSH connections to …" (high), or "account … opened SSH to N internal machines in 10 min" (medium) | Recorded it in that account's story | A deployment or backup of yours: `sudo arx accept <id>`. Otherwise treat that account as compromised |
+| "Intruder tool: /usr/bin/ssh … a reverse, SOCKS or device tunnel over SSH" (high; `ssh -N` alone: medium) | Alerted only: `autossh -NR` or `ssh -ND` from an account or a unit of yours is usually legitimate, so it is learned by account, unit and destination; with another signal in that account's story, the account is contained. An `ssh -R` from a person's account is never learned in silence. The forwards of the account's `~/.ssh/config` for that host count (`SessionType none` is `-N`), and so do a copy of ssh under another name, Dropbear's `dbclient`, ssh run through the ELF loader, and a retouched copy still called `ssh` with `-N` and a forward. Not recognised: a retouched copy that also changes its name | Yours: `sudo arx accept <id>` |
+| sing-box, xray, v2ray, trojan, mihomo… | As any intruder tool: suspended it (an administrator: alert only) | Yours: `sudo arx undo <id>` and `arx accept <id>` |
+| "Container … can reach the host: privileged, pidns:host, socket:docker.sock, mount:host-run…" (medium, once) | Nothing: how it was deployed is your decision. A program dropped inside such a container is critical (not when it runs from a volume, such as a CI runner's workspace, nor in a container you accepted) | Deployed like that on purpose: `sudo arx accept <id>`. It accepts the image repository without tag or digest, so it survives `helm upgrade`, Watchtower or `compose pull`; what a new image does in its first 15 minutes is learned |
+| "Inside container … someone ran nsenter/mount/docker…" (high) | Alerted | An escape attempt unless the image does it by design (`arx accept <id>`) |
+| "A process of container … is outside it, in the host's mount namespace / root / cgroups" (critical with drift: something dropped in that container, a cgroup `release_agent`, or a process that moved itself out of the container's cgroup; high without it) | Critical: with `--enforce`, kept a copy and froze the whole container (Kubernetes: no network and the process suspended). High: alerted only, because storage and network drivers (Longhorn, OpenEBS, Cilium, NVIDIA) enter the host with what came in their image | Critical: treat the host as compromised. High and a driver of yours: `sudo arx accept <id>` (by image repository) |
+| "… in container … is talking to the host's docker.sock" (high) | Alerted | Not Portainer, Traefik or a tool of yours: stop that container |
+| "The web server wrote a new script …" with a webshell signature (critical) | Moved it to quarantine, also without `--enforce` | `sudo arx restore <id>` only if it was yours |
+| "The web server injected webshell code into an existing script" (critical) | Alerted; the quarantine waits for you (it would take that page down) | `sudo arx authorize <id>`, then restore the page from your deployment |
+| "The web server rewrote an existing script" (medium), or "rewrote N scripts (an update from the panel?)" (low) | Alerted | An update: `sudo arx accept <id>`. Otherwise compare the page with your deployment |
+| "… called …php: a script the web server itself wrote N min ago" (critical when that script carries a webshell signature; high otherwise, also in an upload directory: a plugin just installed from the panel looks the same. A `.user.ini` or `.htaccess` only has a signature when `auto_prepend_file` points into the uploads, a temporary directory or outside the web root, or when a handler turns `.jpg`, `.png`, `.txt`… into PHP or CGI; Wordfence, NinjaFirewall, cPanel MultiPHP and WordPress permalinks do not) | Critical: moved the script to quarantine and blocked the caller (temporary) when the answer was 2xx and the kernel saw that address really connect to the web ports (conntrack: an established connection, two when the access log can be written by the web account, as with nginx on Debian, Ubuntu or RHEL after logrotate; a forged SYN is not enough). Never an own, internal, cloud-metadata or CDN address, nor a proxy the web server trusts (`set_real_ip_from`, `RemoteIPTrustedProxy`) or listed in `web.trusted_proxies` in the configuration. An address that brings a large share of the traffic is only mentioned. The same rules decide whether an HTTP brute force is blocked | Critical: treat the site as compromised and find how the script got there. High: check that script; a plugin of yours: `sudo arx accept <id>` |
+| "… got N 'not found' answers in a minute" (medium) or "sent attack requests (log4shell, sqli, traversal…)" (low) | Recorded it for that address | Nothing, unless something answered with success |
+| "… failed to start confined by Landlock: Arx removed the confinement" (high) | Put the service back as it was and started it, once, only with the kernel's own Landlock audit (Linux 6.15+) for that very process, within its first two minutes, and if it never ran fine confined. That proposal is not offered again. Never because of what the service prints: an intruder can print "Permission denied" and exit | Look for `Permission denied` in `journalctl -u <unit>` and propose it again later |
+| "…, confined by Landlock, is failing (…), with nothing showing that Landlock caused it: the confinement stays" (high) | Nothing. Below Linux 6.15 Arx cannot prove that Landlock caused it, so it never removes it by itself: a failed start, a `Restart=` loop of quick exits, or a death by a signal can also be an intruder trying to get the confinement removed. A legitimate automatic restart after running fine is not an alert | If it really is Landlock: `sudo arx proposals revert landlock:<unit>` |
+| A new persistence place changed: `~/.ssh/rc` (also of system accounts with a shell, such as gitea or postgres), `/etc/ssh/sshrc`, a Python `.pth` or `sitecustomize.py` (also in virtualenvs and conda), a `logrotate` script, a NetworkManager/dhclient/dhcpcd/ppp hook or an ifupdown `up`/`post-up`, `pam_env` or `environment.d` (`LD_PRELOAD` is critical), a polkit rule in `/etc` (`Result.YES` is critical), the boot command line, BLS entries or grubenv (`init=`, `apparmor=0`, `systemd.debug_shell`, `security=` with another LSM… are critical), `/etc/fstab`, a gitconfig that runs something (`hooksPath`, `pager`, a `credential.helper` or `gpg.program` with its own path; included files are watched too) | As any changed critical file: alerted and asked for your decision. What `apt`, `dnf` or `pip` wrote, with the exact content their package recorded, is adopted silently; on upgrade, what was already there is adopted and listed once | `sudo arx authorize <id>` puts it back; `sudo arx accept <id>` if it was you |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it was not you, assume someone with root: work from another machine |
 
 ---
@@ -1752,14 +1979,19 @@ transformation.
 | Tier | What happens | Authority |
 |---|---|---|
 | **0** | Record evidence and alert | Automatic, always |
-| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate; slow down the source of a flood | Automatic for what is unequivocal, from the first minute; for what is only new, with `--enforce`. Each block undoes itself after 60 minutes (a flood slowdown after 30), except the channel of a reverse shell and, after a confirmed intrusion, its command-and-control server and its origin: those have no time limit and wait for you (`arx blocks`); confinement waits for you, and so does a program suspended with clear signs of harm (memory-only, a miner, `ptrace`, a reverse shell, a flagged dropper from a temporary or hidden place): it is still suspended at 60 minutes and `arx authorize` offers to end it. `arx undo` undoes any of them now |
+| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate; slow down the source of a flood | Automatic for what is unequivocal, from the first minute; for what is only new, with `--enforce`. Each block undoes itself after 60 minutes (a flood slowdown after 30), except the channel of a reverse shell and, after a confirmed intrusion, its command-and-control server and its origin: those have no time limit and wait for you (`arx blocks`); confinement waits for you, and so does a program suspended with clear signs of harm (memory-only, a miner, `ptrace`, a reverse shell, a flagged dropper from a temporary or hidden place): it is held in a frozen cgroup of its own, so a `kill -CONT` from its account does not resume it; it is still held at 60 minutes and `arx authorize` offers to end those processes. `arx undo` undoes any of them now |
 | **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back, remove a SUID bit | You, with your account (or its one-time code from Telegram, a webhook button or the console). The AI operator at level 3, within its limits (section 7.9) |
 
 New software is judged by proof, not by its path. A program from a package in a signed repository,
 intact, started by its own service, is only reported. One that cannot prove it is **confined**: it
 keeps running, without outbound network, until you decide. Only signs of harm **suspend** it: a
 temporary or hidden path, a static-analysis hit, being started by a web server, or coming from an
-unknown login.
+unknown login. Arx acts on the processes it saw, never on itself, and never on every process of a shared program (a
+shell, an interpreter, `sshd` in a system directory) by its name: a copy of `bash` or `node` dropped in `/tmp` is just
+another program. The processes of a program in a system directory are left without network rather than all suspended
+at once; where that is not possible, only one that no package installed and with strong signs of harm is suspended
+(the processes seen, by pid and start time); otherwise you get an alert, and `arx authorize` ends the processes listed
+in it.
 
 A package that was **just updated** is held without outbound network for a moment while Arx checks
 the update (medium). If it passes the checks, its network comes back on its own (`trust_confirmed`).
@@ -1824,8 +2056,49 @@ and closes that session. The account itself stays open.
 
 ### 10.3 Guardrails
 
-- Arx never acts on your SSH port, PID 1, itself, the host's own IPs, or an authenticated SSH
-  session it has seen persist.
+- Arx never acts on your SSH port, PID 1, itself, the host's own IPs (IPv4 and IPv6), its default gateways and DNS
+  resolvers, the destinations Arx itself needs (Telegram, your AI provider, your witnesses, the Arx network, your
+  package mirrors, resolved at start and every hour), or an authenticated SSH session of an administration account it
+  has seen persist (a session of any other account protects nothing).
+- "Administration account" is decided per account, also for directory accounts (sssd, FreeIPA, Active Directory):
+  uid 0, the sudo, wheel and admin groups, the group `pam_wheel` requires for `su`, a doas rule that lets it run
+  anything as root (the last rule that names it decides, so a later `deny` wins), or a sudoers grant equivalent to
+  root (`ALL`, or a shell), also for system accounts. Nothing else counts: a single command, even with `NOPASSWD`
+  (restarting a service, a backup), does not make an account an administrator, and neither does `sudo docker`,
+  `sudo systemctl` or `sudo vim`, although each of them can be turned into root. Such a session does not protect its
+  address; that is the safe direction (an attacker with that grant gains nothing from it), and if you administer the
+  server that way, grant yourself `ALL` or use an account in the sudo or wheel group.
+- The main sshd is the one started by PID 1, by the init of a child PID namespace or by a known supervisor
+  (supervisord, s6, runit, tini, dumb-init), and that sees the same files as PID 1 (the same mount namespace: a
+  container's root with the host's sshd mounted is not it); a listener of an SSH session (`ssh -R`, X11) never says
+  which port is SSH.
+- Your SSH port is read from sshd's effective configuration (`sshd -T`, including `sshd_config.d`), plus what the main
+  sshd actually listens on and what systemd listens on for `ssh.socket`. If the configuration cannot be read, Arx says
+  it does not know instead of assuming the defaults.
+- A protected daemon (sshd, systemd, journald, dbus, auditd…) is recognized by its identity, not its name: the system's
+  own binary (or one that runs in its own systemd unit, like an sshd built into `/usr/local/sbin` or osqueryd in
+  `/opt`), owned by root and not on a FUSE filesystem, the very file that runs right now, and the process itself:
+  running as root or as the daemon's system account, traced by nobody but root, and with no code from a place an
+  unprivileged user writes or from memory-only files (memfd). What is odd but legitimate in a root daemon (executable
+  anonymous memory from a JIT, an executable stack, a library in a group-writable directory) keeps it protected with a
+  notice for you to review. A daemon still running its old binary after a package update (shown as "(deleted)") stays
+  protected. A daemon whose binary differs from its package stays protected inside its unit, so you are never locked
+  out, and Arx raises a high alert for you to check it.
+- Debugging: `strace` or `gdb` on a daemon as root (debugging a login, say) keeps it protected and Arx tells you
+  (low). An SSH session running as its user is stricter: it counts only as the direct child of the root sshd, with no
+  tracer at all and only trusted code loaded, so while anyone traces it (`strace -p` on `sshd: ana@pts/0`, even as
+  root) it is not an operator session and does not protect its address. It counts again once the tracer detaches.
+- Not protected, whatever its name: a copy in `/tmp`, `/dev/shm` or a home directory, a modified binary outside its
+  unit, a process with code loaded from a place an unprivileged user writes or traced by an account other than root, a
+  program on FUSE, and `systemd --user`.
+- Shells and interpreters a user installed in a place they write (conda, pyenv, nvm) are not "shared programs": if one
+  is part of an intrusion it goes to quarantine and the containment reaches all of its processes.
+- A login is proven by the kernel (sshd's connection from that address) or by logind, never by `who`: utmp can be
+  written by local users on many systems. The origin of an intrusion is the address the root sshd logged, or the one
+  of the session its own processes belong to, and only if that session's login uid (`loginuid`) is the account's own;
+  never the other sessions of the same account. A process an administrator started with `sudo -u <account>` keeps the
+  administrator's login uid, so the administrator's address is never taken as the origin of that account's intrusion:
+  Arx leaves the origin unknown rather than block whoever ran `sudo`.
 - The safety brake caps automatic actions per hour at three levels, and past the cap Arx only observes:
   - per origin: at most 3 for the same unit, program or account (not for an attacker's IP: cutting it again
     adds no risk, and every step of an attack from one IP is contained);
@@ -1840,8 +2113,15 @@ and closes that session. The account itself stays open.
 - An account cannot be locked if that would leave nobody able to administer the server.
 - A network source that returns after its block expires is blocked again for longer (up to 7 days); any other threat
   that returns is escalated to you, not re-blocked in a loop, and one with clear signs of harm is suspended again and
-  held. A held process that someone resumes (`kill -CONT`) is suspended again; an account Arx locked that someone opens
-  outside `arx unlock` is locked again.
+  held. A held process sits in a frozen cgroup of its own: `kill -CONT` does not resume it, and neither does killing one
+  of its siblings or ending its main thread. These cells live in `arxhold.service` (under `arxconfine.slice`), a
+  transient unit systemd starts with a `sleep infinity` that keeps it in place. If that `sleep` dies, even with
+  `kill -9` or at the hands of the OOM killer, the unit stays active and nothing held is lost; **stopping
+  `arxhold.service` or `arxconfine.slice` ends every held process**. `arx undo` thaws it and puts it back in its own
+  cgroup (its service, its session); if that service or session no longer exists, it is ended instead, as stopping the
+  service would have done. Held processes do not expire, and uninstalling Arx releases them. Where there is no cgroup
+  freezer (in a container, without systemd, or a kernel older than 5.2), a held process that someone resumes is
+  suspended again on the next sweep. An account Arx locked that someone opens outside `arx unlock` is locked again.
 - Losing contact with our servers never disarms Arx: licensing fails open, at worst to Core.
 
 ### 10.4 Floods and saturation
@@ -1871,7 +2151,8 @@ the CPU or the disk at 100 %. Arx is built to stay up and say so:
 - **Never throttled:** private networks (a load balancer, your containers), the server's own addresses, any address
   with an authenticated SSH session, and what you list in `flood.allow`.
 - **SYN floods** from spoofed sources can't be throttled one by one: the kernel's SYN cookies absorb them and Arx
-  tells you. If SYN cookies are off and the flood is shutting legitimate clients out, Arx turns them on.
+  tells you. If SYN cookies are off and the flood is shutting legitimate clients out, Arx turns them on (if it
+  cannot, it gives you the `sysctl` command).
 - **A full connection tracking table** (the kernel starts dropping new connections) is a high alert with the command
   that enlarges it.
 - **HTTP floods**, from nginx or Apache logs: an address over 20 requests per second that hammers one page or keeps
@@ -2108,14 +2389,21 @@ server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
 - **From ASL's decoys** (every 15 minutes): what a decoy server exposed to the internet just confirmed (the address
   of an intruder, the hash of what it dropped), so it protects your server within minutes. It is signed by a key the
   master key delegates for at most 30 days, and your host sets its own limits: single addresses and hashes only (no
-  networks, no rules), at most 50 addresses, gone after 72 hours, and **never an address your server knows as
-  legitimate** (its own, an open SSH session, an origin you logged in from). An address is only acted on if it
-  connects or scans; blocking it is reversible.
+  networks, no rules), at most 5 vaccines of 50 addresses per package and 500 live addresses from this channel on
+  your server, gone after 72 hours. An address is only acted on if it connects or scans; blocking it is reversible.
 - **From the Arx network** (every 30 minutes): addresses that a randomly drawn jury of other Arx hosts confirmed with
   their own evidence (11.4.1). It is signed by the network authority with a key the master key delegates for at
   most 30 days; your host counts the signed votes again before applying anything, and sets its own limits: single
   addresses only, gone after 7 days at most, never an address your server knows as legitimate. What the authority
   stops publishing is withdrawn.
+
+In every channel, **an address your server knows as legitimate is never acted on** (its own, its gateways, an open
+SSH session, an origin you logged in from), also when it became legitimate after the vaccine arrived. A vaccine never
+covers a network wider than a /24 (IPv4) or a /48 (IPv6). Rules are checked on your host in a separate process with
+a CPU limit, and a rule whose backtracking could hang Arx is refused (since 0.1.2, a bounded cost of 1024). A rule
+that runs out of its time on a file leaves that file without a verdict, never «possible trap». If the master key
+withdraws a delegated key, the withdrawal travels inside every package of the delegated channels: it reaches your
+server within 15 to 30 minutes, not the next day.
 
 `"vaccines_decoy": false` in `/etc/arx/config.json` turns off the second; `"network": {"feed": false}`, the third;
 `"vaccines_enabled": false`, all of them. The channels open with the version that carries ASL's public key.
@@ -2203,6 +2491,16 @@ still apply (single addresses, 7 days, never against what is legitimate on your 
 "network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true, "attest": "auto"}
 ```
 
+**Beacon jury (0.1.2).** A periodic call home to a bare IP (a beacon that passed two of three tests) can become a
+report of kind `beacon` carrying only the IP, port, period, beats and tests; never from a container and never to a CDN
+address (the authority, the jurors and the vaccine receiver check that too). The authority opens the case only when
+hosts old enough to be jurors report the same IP and port with a compatible period within 72 h, from three different
+autonomous systems. Those reporters and their networks are never jurors of that case. Each juror re-checks the signed
+reports and looks at its own host: at least two jurors must see the same beacon themselves, and their vote carries the
+statistics of their own series (period, beats, regularity), which must make sense and match the case's period. A
+juror that learned or accepted that destination, or one of whose services uses it, vetoes; so does an established
+login from it. Approved beacons expire after 72 h.
+
 ### 11.5 `arx proposals`
 
 ```bash
@@ -2214,6 +2512,34 @@ sudo arx proposals revert <id>     # undo an applied one
 Two kinds: normalizing what has been seen for days without anyone objecting (never high severity),
 and closing what an attack showed was open (today, SSH settings). Nothing applies on its own, and an
 SSH change is never offered if it could lock you out.
+
+**Landlock (0.1.2).** For each service that listens on the network and that Arx has observed long enough, Arx
+proposes `landlock:<unit>`: the kernel confines that service to what it was seen doing (run only its own programs,
+write only in its own directories, listen and connect only on its learned ports from Linux 6.7). A web shell or an
+exploit inside it can no longer run a dropped binary, write outside its data or open a reverse shell, nor start a
+shell unless the service itself uses one (PHP's `mail()` always runs `/bin/sh`: the proposal then says so). Too broad
+places are never granted (`access_log /dev/stdout` does not give all of `/dev`). Reads are not limited. It applies
+through a small launcher in an `ExecStart=` drop-in that does not depend on Arx, takes effect at the next restart of the
+service, and on a kernel without Landlock the service starts unconfined (the journal says so). Arx removes the
+confinement by itself only with the kernel's Landlock audit for that very process (Linux 6.15+, where the launcher asks
+the kernel to log denials after the service starts), once, and does not propose it again. Below 6.15 it never removes
+it by itself: it alerts and you decide.
+
+An interpreter (PHP, Python, Node, Java) can still run code loaded into memory (memfd). On Linux 6.3+ without a container
+runtime Arx proposes `landlock-memfd` (`vm.memfd_noexec=2`, for the whole host). Elsewhere (older kernels, or Docker or
+containerd installed) it proposes `memfd-filter:<unit>` for services that are not an interpreter: a
+`SystemCallFilter=~memfd_create` in the drop-in, removed once if its first start fails. It only covers that service and
+only memfd_create; code mapped into memory by other means, and interpreters, are not covered.
+
+**Known limits of the 0.1.2 coverage.** What it does not see or stop, on purpose or for now:
+- memfd in interpreters (PHP, Python, Node, Java) on Linux before 6.3 or with Docker or containerd installed;
+- a process that enters all of the host's namespaces, moves out of its container's cgroup and double-forks;
+- a beacon with a jitter of 70-90 %, one that also rotates its port or its DNS names, and a single persistent
+  connection;
+- dpkg.log or dpkg's status rewritten by root (the package-transaction check reads them; it needs root to fool);
+- a Sybil juror of the Arx network that invents the statistics of its beacon_here, as in the other kinds of case;
+- with Linux before 6.15, a service that Landlock breaks after an unattended update stays down until a person acts
+  (Arx alerts; it never removes the confinement by itself there).
 
 ### 11.6 `arx metrics`: how much noise
 
@@ -2272,8 +2598,18 @@ It checks the version, the 24/7 service and the age of its last sweep, the proce
 sensitive-file watchers, auditd and its rules, the isolation of helpers, the baseline, that Arx itself
 was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
 mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
-the host (clock, disk, nftables, cgroup v2). Each problem comes with the one command that fixes it. Exit code: 0 everything
+the host (clock, disk, nftables, cgroup v2), and that the key of Arx's repository on this server is the one of this
+version (`repo_keys`). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
+
+**The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung, a detector that
+failed three sweeps in a row (`detector_failed`, high; closed after a few good sweeps, not at the first one), whole
+sweeps failing, and the room left where Arx keeps its state. `arx status` shows the same in its `guard health` line.
+Five live sensors have a heartbeat and are restarted by the guard when they die, hang or lose their kernel
+subscription: the exec watch, the DNS watch, the new-listener watch, the new-connection watch and the SSH log
+follower (failing twice within an hour is a `✗` and a high `sensor_down` notice). The others (the auditd wake-up, the
+ransomware and sensitive-file watchers, the outbound-cut watch and the gate's wake-up) report their own state in their
+lines of `arx doctor` and `arx status`, but the guard does not restart them.
 
 It only reads, except what `--model` and `--send-test` do on purpose, and one thing: to check the
 isolation of Arx's helpers it creates a short-lived systemd scope in `arx-maintenance.slice` (it runs
@@ -2384,6 +2720,37 @@ one for you). Arx also checks, every minute and on every write, that the file is
 replaced file, an edited end or lines added by something else are recorded as a critical `log_tamper` incident,
 which reaches the witness in seconds. Lines from versions before 0.1.0 are anchored by their hash in the first
 sealed line. Do not rotate or edit `incidents.jsonl` with other tools: Arx would report it as tampering.
+
+**Arx rotates it itself, sealed** (since 0.1.2). When the file passes 32 MB, or the month changes and it has more than
+1 MB, it is set aside as `incidents-<number>-<date>.jsonl` and the chain goes on in a new `incidents.jsonl`: its
+first line is the next line of the same chain and carries the name, size and SHA-256 of the file it continues.
+`arx log verify` checks the set-aside files and the current one as one chain, and that each file anchors exactly the
+one before; the witness sees one more line. The 12 newest set-aside files are kept (`log_keep_files` in the
+configuration). Before removing an older one, Arx writes a sealed `log_rotated` line with the files, the range of
+line numbers that goes with them, their SHA-256 and the hash of the last one; the witness compares that with its own
+copy and alerts (critical) if what the server says it removed is not what it received. A file with the same name
+pattern that Arx did not write (a copy of yours) is not verified as part of the log and is never removed: Arx tells
+you once (`log_foreign_file`).
+
+**What the log on the server can prove, and what it cannot.** On the server, `arx log verify` proves that the lines it
+still has are chained, in order, and sealed; with an anchor kept off the server it also proves that nobody rewrote
+them. It cannot tell a normal retention from a root user who deletes the oldest files with the current key: both look
+the same from inside. That is why `arx log verify` always says which line numbers are no longer on the server
+("lines 0-1234 of the chain are not on this server") and that only the witness that received them can prove what they
+said. If your anchor is older than the oldest file kept and the key steps in between are gone, the anchor cannot be
+applied: `arx log verify` says so and exits with an error; it never reports that as a forged line. The witness keeps
+its copy: for what the server deleted, `arx witness verify <server>` on the witness is the proof.
+
+**With the disk full** Arx keeps watching and acting: what it cannot write (up to 256 incidents) waits in memory and is
+written, in order, as soon as there is room; it tells you once (`disk_full`, high) and warns before that when little
+room is left (`disk_low`). State that cannot be written waits in memory with a copy in `/run/arx/overlay` (RAM, not
+the full disk): if the service restarts it picks it up again, and the `arx` commands see it (only Arx's own
+memory-only state files go there; anything else found there is discarded and reported). Filling the disk does not
+switch off containment: an account is still locked, with its record written first to `/run/arx` and to disk as soon as
+there is room. Because that lock outlives a reboot and the copy in `/run` does not, at start Arx reports any account
+locked the way it locks accounts but without a record, with the command to open it. A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as
+`<file>.corrupt-<date>`, goes back to the previous copy (`.bak`, kept for the baseline, the active blocks, the
+findings, the accounts and the configuration) and tells you (`state_corrupt`, high).
 
 ### 11.11 `arx gate`: stop it before it runs
 
@@ -2568,7 +2935,7 @@ sudo arx intel crowdsec --off                                                # s
 
 As a **bouncer**, Arx applies CrowdSec's `ban` decisions in its own nftables sets (`cs_block4`, `cs_block6`, with
 ranges and expiry), apart from what Arx blocks itself. They are outside data: never a range wider than /16 (IPv4) or
-/32 (IPv6), never an IP Arx never blocks (the host's own, your management SSH session, the out-of-bounds list), at
+/32 (IPv6), never an IP Arx never blocks (the host's own, its gateways and resolvers, the destinations Arx needs, your management SSH session, the out-of-bounds list), at
 most 7 days. As a **watcher** (export destination `crowdsec`, with a machine from `cscli machines add`), brute force,
 port scans, guessed passwords and reverse shells detected by Arx reach CrowdSec as alerts. The LAPI stores alerts
 as they come (CrowdSec's profiles run in its agent, before sending), so when Arx **blocked** a public IP here, the
@@ -2961,6 +3328,16 @@ leaves it alone and says so (`sudo arx service install` rewrites it). If the sta
 stays half-configured; fix the cause and run `sudo dpkg --configure -a`. If the stop fails, the
 upgrade is aborted and the old version keeps running.
 
+**Upgrading a sealed host to 0.1.2.** The network, container and web coverage of 0.1.2 has no baseline on a host
+sealed with an earlier version. For 7 days from its first sweep after the upgrade it learns what the host already does
+(a backup that asks the cloud metadata for credentials, a storage driver that enters the host, Traefik or Portainer
+with the Docker socket, an `autossh` tunnel, a monitoring agent's regular calls) instead of alerting; when the window
+closes it lists, once, everything it learned; then it alerts on what is new. High signals are never learned in silence,
+not even in the window: cloud credentials asked from a login session, beacons to a bare IP, encoded or TXT DNS tunnels
+and `ssh -R` from a person's account. What was learned or accepted for a container goes by image repository, so a new
+image version does not make it new again; the 15-minute grace of a new image applies only to a new version of a
+repository already known, never to one never seen.
+
 ### 14.2 Removing
 
 Before removing:
@@ -3022,7 +3399,7 @@ restart arx`.
 | `DO_NOT_TRACK` | `1` switches the improvement program off |
 | `ARX_OPENAI_API_KEY`, `ARX_ANTHROPIC_API_KEY`, `ARX_KIMI_API_KEY` | model keys without writing them to disk |
 | `ARX_CONFIG_DIR`, `ARX_STATE_DIR` | other configuration and state directories |
-| `ARX_DEB_URL`, `ARX_DEB_PATH` | installer only (see [3.1](#31-with-the-installer-recommended)) |
+| `ARX_FROM`, `ARX_REPO_URL`, `ARX_DEB_URL`, `ARX_DEB_PATH` | installer only (see [3.1](#31-with-the-installer-recommended)) |
 
 ---
 

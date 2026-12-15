@@ -280,7 +280,7 @@ def due(now: float | None = None, cfg: dict | None = None) -> bool:
     st = config.read_json(_state_path(), {})
     if "since" not in st:  # desde que hay permiso y guardián: el primer informe espera un día
         st["since"] = now
-        config.write_json(_state_path(), st)
+        config.write_json(_state_path(), st, soft=True)
         return False
     if now - st.get("last_attempt", 0) < RETRY_S:
         return False
@@ -315,7 +315,7 @@ def send(cfg: dict | None = None, now: float | None = None, post=None) -> str:
         st = config.read_json(_state_path(), {})
         st.setdefault("since", now)
         st["last_attempt"] = now
-        config.write_json(_state_path(), st)
+        config.write_json(_state_path(), st, soft=True)
         try:
             reply = (post or _post)(ENDPOINT, build(cfg, now))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
@@ -327,7 +327,7 @@ def send(cfg: dict | None = None, now: float | None = None, post=None) -> str:
             if isinstance(interval, int) and not isinstance(interval, bool):
                 st["interval_days"] = _clamp(interval)
         st["last_result"] = result
-        config.write_json(_state_path(), st)
+        config.write_json(_state_path(), st, soft=True)
         return result
     finally:
         _lock.release()

@@ -221,6 +221,9 @@ _ports_cache: dict = {}
 
 
 def _proc_pids() -> set[int]:
+    if PROC_ROOT == "/proc":   # 0.1.2 (04-M5): la lista de la pasada única del barrido
+        from arx.modules import proctable
+        return set(proctable.pids())
     try:
         return {int(n) for n in os.listdir(PROC_ROOT) if n.isdigit()}
     except OSError:
@@ -277,8 +280,34 @@ def _listen_signature() -> frozenset | None:
     return frozenset(entries)
 
 
+SNMP_FILE = "/proc/net/snmp"
+
+
+def _curr_estab() -> int | None:
+    """`CurrEstab` del MIB de TCP (RFC 1213 tcpCurrEstab: ESTABLISHED y CLOSE-WAIT, IPv4 e IPv6 juntos en Linux) de
+    /proc/net/snmp: un número que el kernel ya lleva, sin recorrer las conexiones."""
+    try:
+        with open(SNMP_FILE, encoding="ascii", errors="replace") as f:
+            rows = [line.split() for line in f if line.startswith("Tcp:")]
+    except OSError:
+        return None
+    if len(rows) < 2 or "CurrEstab" not in rows[0]:
+        return None
+    try:
+        return int(rows[1][rows[0].index("CurrEstab")])
+    except (ValueError, IndexError):
+        return None
+
+
 def count_established() -> int | None:
-    """Conexiones TCP establecidas (IPv4 e IPv6) de /proc/net, lo que cuenta `ss -tan state established`; None si no se puede."""
+    """Conexiones TCP establecidas (IPv4 e IPv6); None si no se puede. Revisión 0.1.2, 04-B5: antes se leía
+    /proc/net/tcp{,6} entero en cada barrido (en un servidor web con 10.000 conexiones, ~1 MB de texto que el kernel
+    genera y Python parte); ahora el contador del kernel (CurrEstab, que suma también las CLOSE-WAIT: para un rango
+    aprendido con margen, lo mismo), y la lectura de antes solo si no está."""
+    if Path(_NET_FILES["tcp"]).parent == Path(SNMP_FILE).parent:
+        n = _curr_estab()
+        if n is not None:
+            return n
     total = 0
     for kind in ("tcp", "tcp6"):
         try:
@@ -392,7 +421,12 @@ _TCP_STATES = {"01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV",
 
 
 def _procfs_ip(hexaddr: str) -> str:
-    """Hex de /proc/net/* → IP legible. v4 es little-endian; v6, 4 palabras LE."""
+    """Hex de /proc/net/* → IP legible. v4 es little-endian; v6, 4 palabras LE.
+
+    Revisión 0.1.2, 03-H6: una IPv4 que llega a un socket AF_INET6 de doble pila (sshd activado por socket en Ubuntu
+    ≥ 22.10, cualquier servicio que escucha en `[::]`) sale en /proc/net/tcp6 como `::ffff:a.b.c.d`. Se devuelve aquí,
+    en el único punto por el que entra, como la IPv4 que es: así la comparan bien la sesión del administrador, lo
+    propio del host, los cortes de C2 (al set `…4` de nftables, el que casa en el cable) y todo lo demás."""
     import ipaddress
     try:
         if len(hexaddr) == 8:
@@ -400,7 +434,8 @@ def _procfs_ip(hexaddr: str) -> str:
         if len(hexaddr) == 32:
             raw = bytes.fromhex(hexaddr)
             words = [raw[i:i + 4][::-1] for i in range(0, 16, 4)]
-            return str(ipaddress.IPv6Address(b"".join(words)))
+            a = ipaddress.IPv6Address(b"".join(words))
+            return str(a.ipv4_mapped) if a.ipv4_mapped is not None else str(a)
     except ValueError:
         pass
     return hexaddr
@@ -429,7 +464,8 @@ def _parse_procfs_conns(text: str, proto: str) -> list[dict]:
         inode = f[9] if len(f) > 9 else ""  # inode del socket: une la conexión a su proceso
         conns.append({"proto": proto, "local_port": lport, "remote_ip": rip,
                       "remote_port": rport,
-                      "state": _TCP_STATES.get(f[3], f[3]), "inode": inode})
+                      "state": _TCP_STATES.get(f[3], f[3]), "inode": inode,
+                      **({"uid": int(f[7])} if len(f) > 7 and f[7].isdigit() else {})})   # beacon sin cgroup (O10)
     return conns
 
 
@@ -475,7 +511,11 @@ def other_netns() -> dict[str, int]:
         own = _netns_of("self")
         out: dict[str, int] = {}
         try:
-            names = os.listdir(PROC_ROOT)
+            if PROC_ROOT == "/proc":   # 0.1.2 (04-M5)
+                from arx.modules import proctable
+                names = [str(p) for p in proctable.pids()]
+            else:
+                names = os.listdir(PROC_ROOT)
         except OSError:
             return out
         for name in names:
@@ -532,19 +572,17 @@ def _walk_socket_owners() -> dict[str, list[tuple[int, str]]]:
     stdio: dict[int, dict[int, str]] = {}
     ptmx: set[int] = set()
     pts: set[int] = set()
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return owners
-    for name in entries:
-        if not name.isdigit():
-            continue
-        pid = int(name)
+    from arx.modules import proctable   # 0.1.2 (04-M5): pids y ejecutables de la pasada única del barrido
+    for pid in proctable.pids():
+        name = str(pid)
+        link = proctable.exe_link(pid)
+        if link is None:
+            continue  # hilo del kernel, proceso ya muerto o sin permiso
+        exe = link.removesuffix(" (deleted)")
         try:
-            exe = os.readlink(f"/proc/{name}/exe").removesuffix(" (deleted)")
             fds = os.listdir(f"/proc/{name}/fd")
         except OSError:
-            continue  # hilo del kernel, proceso ya muerto o sin permiso
+            continue
         inodes = set()
         for fd in fds:
             try:
@@ -574,10 +612,35 @@ def connection_owners(all_netns: bool = False) -> list[dict]:
     sistema: con `all_netns`, las conexiones de un contenedor se unen a sus procesos igual.
     """
     owners = _socket_inode_owners()
+    conns = collect_connections(all_netns=True) if all_netns else collect_connections()
+    missing = {str(c.get("inode")) for c in conns if str(c.get("inode") or "0") != "0"
+               and str(c.get("inode")) not in owners}
+    if missing:   # G7: el dueño nació a mitad del barrido (no está en la foto): se mira solo lo nuevo
+        from arx.modules import proctable
+        owners = {**owners, **_owners_among(proctable.new_pids(), missing)}
     out = []
-    for c in (collect_connections(all_netns=True) if all_netns else collect_connections()):
+    for c in conns:
         for pid, exe in owners.get(c.get("inode", "")) or [(None, None)]:
             out.append({**c, "pid": pid, "exe": exe})
+    return out
+
+
+def _owners_among(pids, inodes: set[str]) -> dict[str, list[tuple[int, str]]]:
+    """inode → [(pid, exe)] de esos sockets, solo entre esos pids (un recorrido acotado de /proc/<pid>/fd)."""
+    out: dict[str, list[tuple[int, str]]] = {}
+    for pid in pids:
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link[8:-1] in inodes:
+                out.setdefault(link[8:-1], []).append((pid, exe))
     return out
 
 
@@ -603,17 +666,19 @@ def default_gateways(route: str = "/proc/net/route", route6: str = "/proc/net/ip
     return out
 
 
-def local_ips() -> set[str]:
-    """IPs propias del host (fib_trie, entradas /32 host LOCAL) + loopback.
+def local_ips(fib_trie: str = "/proc/net/fib_trie", if_inet6: str = "/proc/net/if_inet6") -> set[str]:
+    """IPs propias del host: IPv4 (fib_trie, entradas /32 host LOCAL), IPv6 (if_inet6) y loopback.
 
     Sin esto Arx podría autodenunciarse (healthchecks locales, proxies) o peor:
-    bloquear su propia IP de interfaz.
+    bloquear su propia IP de interfaz. Revisión 0.1.2 (07-#4, 03-H14): antes solo IPv4; con una IPv6 global, un proceso
+    local que hablaba con la propia dirección salía como reverse shell o escaneo, la IP propia era bloqueable y
+    `arx forensics --indicators` podía publicarla como «atacante».
     """
     out = {"127.0.0.1", "::1"}
     try:
-        lines = Path("/proc/net/fib_trie").read_text().splitlines()
+        lines = Path(fib_trie).read_text().splitlines()
     except OSError:
-        return out
+        lines = []
     candidate = None
     for line in lines:
         s = line.strip()
@@ -622,6 +687,20 @@ def local_ips() -> set[str]:
         elif "32 host LOCAL" in s and candidate:
             out.add(candidate)
             candidate = None
+    # «dirección índice prefijo ámbito flags interfaz», la dirección en 32 hex sin separadores; todas son propias
+    # (también las de enlace local y las que aún están en DAD: son de este host)
+    try:
+        lines6 = Path(if_inet6).read_text().splitlines()
+    except OSError:
+        lines6 = []
+    for line in lines6:
+        f = line.split()
+        if not f or len(f[0]) != 32:
+            continue
+        try:
+            out.add(str(ipaddress.IPv6Address(bytes.fromhex(f[0]))))
+        except ValueError:
+            continue
     return out
 
 
@@ -638,23 +717,154 @@ def collect_packages() -> dict:
     return d
 
 
-def collect_ssh() -> dict | None:
-    cfg = _read("/etc/ssh/sshd_config")  # puede requerir root → degrada a None
-    if not cfg:
-        return None
-    d: dict = {}
-    for raw in cfg.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+# Revisión 0.1.2, 07-#1: se leía solo /etc/ssh/sshd_config, línea a línea, sin `Include` ni la regla de sshd «vale el
+# primer valor». Ubuntu ≥ 22.04 y Debian 12/13 traen `Include /etc/ssh/sshd_config.d/*.conf` en la primera línea, y es
+# ahí donde se cambia el puerto: `ssh_ports()` devolvía {22} con sshd en el 2222, la sesión del operador no se
+# reconocía (su IP quedaba bloqueable), el puerto real no estaba protegido y confinar ssh.service cortaba las sesiones
+# abiertas. Ahora manda lo que sshd aplica de verdad (`sshd -T`, con sus Include y sus valores por defecto) y, si no se
+# puede preguntar (sin root, sin /run/sshd en la activación por socket), los ficheros con sus Include y la regla del
+# primer valor hasta el primer `Match`. Se guarda mientras ningún fichero de la configuración cambie.
+SSHD_DEFAULTS = {"permitrootlogin": "prohibit-password", "passwordauthentication": "yes",
+                 "kbdinteractiveauthentication": "yes"}
+_SSHD_KEYS = ("permitrootlogin", "passwordauthentication", "kbdinteractiveauthentication")
+SSHD_CHECK_S = 10.0     # entre dos lecturas de la firma de los ficheros (la piden muchas decisiones seguidas)
+_sshd_cache: dict = {"gen": None, "v": None, "checked": None}
+
+
+def _ssh_port_of(listen: str) -> int | None:
+    """El puerto de un `ListenAddress` (`0.0.0.0:22`, `[::]:2222`, `10.0.0.1:2200 rdomain x`); None sin puerto."""
+    addr = listen.split()[0] if listen.split() else ""
+    if addr.startswith("["):
+        host, _, rest = addr[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+    elif addr.count(":") == 1:
+        port = addr.partition(":")[2]
+    else:
+        port = ""
+    return int(port) if port.isdigit() and 0 < int(port) < 65536 else None
+
+
+def _sshd_from_effective(text: str) -> dict:
+    d: dict = {"source": "sshd -T", "ports": []}
+    for line in text.splitlines():
+        kw, _, val = line.strip().partition(" ")
+        kw, val = kw.lower(), val.strip()
+        if kw == "port" and val.isdigit():
+            d["ports"].append(int(val))
+        elif kw == "listenaddress" and (p := _ssh_port_of(val)):
+            d["ports"].append(p)
+        elif kw == "challengeresponseauthentication":   # el nombre de antes (OpenSSH < 8.7)
+            d.setdefault("kbdinteractiveauthentication", val.lower())
+        elif kw in _SSHD_KEYS and kw not in d:
+            d[kw] = val.lower()
+    return d
+
+
+def _sshd_walk(path: str, depth: int = 0, seen: set | None = None, unreadable: list | None = None,
+               conditional: bool = False):
+    """(palabra, valor, ¿condicional?) de sshd_config con sus `Include` en su sitio. Revisión O8: como sshd, un `Match`
+    vale hasta el siguiente `Match` o el FINAL DE SU FICHERO (un Match dentro de un drop-in no se come lo que sigue
+    del fichero principal); lo que se incluye dentro de un Match es condicional entero. Lo que no se puede leer va a
+    `unreadable`."""
+    from arx.modules import integrity
+    seen = set() if seen is None else seen
+    if path in seen or depth > 4 or len(seen) >= 64:
+        return
+    seen.add(path)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read(1 << 20).splitlines()
+    except FileNotFoundError:
+        return
+    except OSError:
+        if unreadable is not None:
+            unreadable.append(path)
+        return
+    in_match = conditional
+    for line in lines:
+        m = integrity._DIRECTIVE.match(line)
+        if not m or line.lstrip().startswith("#"):
             continue
-        low = line.lower()
-        if low.startswith("permitrootlogin"):
-            d["permit_root_login"] = line.split()[1]
-        elif low.startswith("passwordauthentication"):
-            d["password_auth"] = line.split()[1]
-        elif low.startswith("port "):
-            d.setdefault("ports", []).append(line.split()[1])
-    return d or None
+        kw, val = m.group(1).lower(), m.group(2).strip().strip('"')
+        if kw == "match":
+            in_match = True
+            continue
+        if kw == "include":
+            for pat in val.split():
+                pat = pat if os.path.isabs(pat) else os.path.join(integrity.SSHD_DIR, pat)
+                for inc in sorted(glob.glob(pat)):
+                    yield from _sshd_walk(inc, depth + 1, seen, unreadable, in_match)
+            continue
+        yield kw, val, in_match
+
+
+def _sshd_from_files() -> dict | None:
+    from arx.modules import integrity
+    d: dict = {"source": "sshd_config", "ports": []}
+    listen: list[int] = []
+    unreadable: list[str] = []
+    if not os.path.exists(integrity.SSHD_CONFIG):
+        return None
+    for kw, val, conditional in _sshd_walk(integrity.SSHD_CONFIG, unreadable=unreadable):
+        if conditional:
+            continue   # dentro de un Match: no es global
+        if kw == "port":
+            for v in val.split():
+                if v.isdigit() and 0 < int(v) < 65536:
+                    d["ports"].append(int(v))   # Port se acumula: cada línea es un puerto más
+        elif kw == "listenaddress" and (p := _ssh_port_of(val)):
+            listen.append(p)
+        elif kw == "challengeresponseauthentication" and val.split():
+            d.setdefault("kbdinteractiveauthentication", val.split()[0].lower())
+        elif kw in _SSHD_KEYS and kw not in d:
+            d[kw] = val.split()[0].lower() if val.split() else ""   # como sshd: vale el primer valor
+    if unreadable:
+        return None   # revisión O8: sin poder leerlo entero (sin root; en RHEL es 0600), no se inventan valores
+    d["ports"] = (d["ports"] or [22]) + listen
+    for kw, default in SSHD_DEFAULTS.items():
+        d.setdefault(kw, default)
+    return d
+
+
+def sshd_settings() -> dict | None:
+    """La configuración efectiva de sshd que le importa a Arx: {"ports": [...], "permitrootlogin", "passwordauthentication",
+    "source"}; None si no hay sshd configurado aquí."""
+    from arx.modules import integrity
+    now = time.monotonic()
+    checked = _sshd_cache["checked"]
+    if checked is not None and 0 <= now - checked < SSHD_CHECK_S and _sshd_cache["gen"] is not None:
+        return _sshd_cache["v"]
+    gen = integrity._generation()
+    if _sshd_cache["gen"] == gen:
+        _sshd_cache["checked"] = now
+        return _sshd_cache["v"]
+    text = integrity._sshd_T()
+    v = _sshd_from_effective(text) if text is not None else _sshd_from_files()
+    if v is not None:
+        v["ports"] = sorted(set(v["ports"]))
+        if v.get("permitrootlogin") == "without-password":   # el nombre antiguo con el que lo escribe `sshd -T`
+            v["permitrootlogin"] = "prohibit-password"
+    _sshd_cache.update(gen=gen, v=v, checked=now)
+    return v
+
+
+def clear_sshd_cache() -> None:
+    _sshd_cache.update(gen=None, v=None, checked=None)
+
+
+def collect_ssh() -> dict | None:
+    v = sshd_settings()
+    if not v:
+        return None
+    d: dict = {"ports": [str(p) for p in v.get("ports") or []]}
+    if v.get("permitrootlogin"):
+        d["permit_root_login"] = v["permitrootlogin"]
+    if v.get("passwordauthentication"):
+        d["password_auth"] = v["passwordauthentication"]
+    if v.get("kbdinteractiveauthentication"):
+        d["kbd_interactive"] = v["kbdinteractiveauthentication"]
+    d["source"] = v.get("source")
+    return d
 
 
 # B49: sistemas de ficheros locales donde un bit SUID da privilegios. Fuera: overlay (contenedores, llenos de
@@ -907,10 +1117,16 @@ def analyze_surface(inv: dict) -> list[dict]:
         )
 
     ssh = inv.get("ssh") or {}
-    if str(ssh.get("permit_root_login", "")).lower() in ("yes", "prohibit-password"):
+    # 07-#1: ahora es la configuración EFECTIVA (con sus valores por defecto), no solo lo escrito en sshd_config. root
+    # con contraseña es lo grave; solo con llave (el valor por defecto de OpenSSH) se dice, sin alarmar
+    root_login = str(ssh.get("permit_root_login", "")).lower()
+    # revisión D5: alto solo si root entra con contraseña (yes y contraseña o teclado activos); medio, yes solo con
+    # llave; bajo, solo con llave por diseño (prohibit-password, el valor por defecto de OpenSSH)
+    with_password = "yes" in (str(ssh.get("password_auth", "")).lower(), str(ssh.get("kbd_interactive", "")).lower())
+    if root_login in ("yes", "prohibit-password", "without-password", "forced-commands-only"):
         f.append(
             {
-                "sev": "high",
+                "sev": ("high" if with_password else "med") if root_login == "yes" else "low",
                 "area": "ssh",
                 "detail": f"PermitRootLogin = {ssh['permit_root_login']}",
                 "why": tr("Direct root login widens the impact of leaked credentials or brute "

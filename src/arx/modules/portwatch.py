@@ -210,24 +210,60 @@ def poll(prev: dict | None, wake=None, now: float | None = None) -> dict:
     return cur
 
 
-def _loop(wake) -> None:
+# Revisión 0.1.2, 04-A2: un OSError pasajero (ENOBUFS, ENOMEM en sock_diag) terminaba el hilo para siempre y nadie lo
+# relanzaba: las bind shells efímeras quedaban invisibles hasta reiniciar Arx. Ahora un error pasajero espera (retroceso
+# exponencial) y vuelve a intentarlo; tras OSERROR_GIVE_UP seguidos el hilo se para, y el guardián lo relanza (vitals).
+# Cada vuelta deja su latido: un hilo vivo pero colgado también se ve.
+OSERROR_GIVE_UP = 8
+STALE_S = max(120.0, 20 * PORTWATCH_S)
+_gen = [0]
+_thread: list = [None]
+
+
+def _loop(wake, gen: int | None = None) -> None:
+    gen = _gen[0] if gen is None else gen   # sin generación: la de ahora (las pruebas lo llaman así)
     prev = None
-    while not _stop.is_set():
+    fails = 0
+    while not _stop.is_set() and _gen[0] == gen:
+        _state["beat"] = time.monotonic()
         try:
             prev = poll(prev, wake)
+            fails = 0
         except OSError as e:
-            _state.update(mode="unavailable", error=type(e).__name__)
-            return
+            fails += 1
+            _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
+            if fails >= OSERROR_GIVE_UP:
+                _state.update(mode="unavailable")
+                return
+            _stop.wait(min(60.0, PORTWATCH_S * 2 ** fails))
+            continue
         except Exception as e:  # noqa: BLE001 - un fallo del vigía no tumba al guardián: se queda en el barrido
             _state.update(mode="failed", error=type(e).__name__)
             return
         _stop.wait(PORTWATCH_S)
-    _state.update(mode="off")
+    if _gen[0] == gen:
+        _state.update(mode="off")
+
+
+def health() -> dict:
+    """Para el vigía de hilos del guardián (vitals)."""
+    t = _thread[0]
+    beat = _state.get("beat")
+    return {"alive": t is not None and t.is_alive() and _state.get("mode") == "on",
+            "idle_s": None if beat is None else time.monotonic() - beat, "stale_s": STALE_S,
+            "error": _state.get("error")}
+
+
+def restart(wake) -> bool:
+    """Un hilo nuevo (el viejo, si sigue colgado, sale en cuanto despierte: ya no es su generación)."""
+    _gen[0] += 1
+    _state["mode"] = "restarting"
+    return start(wake)
 
 
 def start(wake) -> bool:
     """Arranca el vigía en un hilo si el núcleo responde a sock_diag."""
-    if _state["mode"] == "on":
+    if _state["mode"] == "on" and _thread[0] is not None and _thread[0].is_alive():
         return True
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):  # sin root no se ve de quién es cada socket
         _state.update(mode="unavailable", error="not root")
@@ -237,9 +273,11 @@ def start(wake) -> bool:
     except OSError as e:
         _state.update(mode="unavailable", error=type(e).__name__)
         return False
-    _state.update(mode="on", error=None)
+    _state.update(mode="on", error=None, beat=time.monotonic())
     _stop.clear()
-    threading.Thread(target=_loop, args=(wake,), name="arx-portwatch", daemon=True).start()
+    t = threading.Thread(target=_loop, args=(wake, _gen[0]), name="arx-portwatch", daemon=True)
+    _thread[0] = t
+    t.start()
     return True
 
 

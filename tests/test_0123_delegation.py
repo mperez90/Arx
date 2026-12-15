@@ -115,6 +115,15 @@ class Renewal(unittest.TestCase):
         with open(os.path.join(self.nas, name)) as f:
             return consensus.unseal(json.load(f), MASTER_PUB)
 
+    def test_a_revoked_key_is_never_renewed(self):
+        """0.1.2 (ia, verificación final): con la llave del NAS en el historial de retiradas, nada se firma ni se sube."""
+        self.conf()
+        with open(os.path.join(self.conf_dir, "revoked-keys.json"), "w") as f:
+            json.dump({"keys": [DECOY_PUB]}, f)
+        self.assertNotEqual(self.renew(), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.nas, "delegation.json")))
+        self.assertIn("revoked", self.log())
+
     def test_without_a_network_configured_it_renews_the_decoys_as_before(self):
         self.conf()
         self.assertEqual(self.renew(), 0, self.log())

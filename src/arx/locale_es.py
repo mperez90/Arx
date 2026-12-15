@@ -3476,8 +3476,6 @@ ES = {
         'el operador IA propone: {a}',
     'waiting for your word:  arx authorize {pid}':
         'espera tu palabra:  arx authorize {pid}',
-    'Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; details:  arx ai spend':
-        'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; detalle:  arx ai spend',
     '   Use a key only for Arx, with a monthly spending limit set at your provider: that limit is the real cap. Arx counts every token the provider charges (arx ai spend).':
         '   Usa una clave solo para Arx, con un límite de gasto mensual en tu proveedor: ese límite es el tope de verdad. Arx cuenta cada token que cobra el proveedor (arx ai spend).',
     '   Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical incidents go to the model)':
@@ -7356,4 +7354,887 @@ ES = {
         "casi todos los exploits locales de núcleo de 2023-2025 empiezan creando un espacio de nombres de usuario; aquí ninguna cuenta normal usó uno",
     "most local kernel exploits of 2023-2025 start by creating a user namespace; nothing here used one (not even a service with PrivateUsers=)":
         "casi todos los exploits locales de núcleo de 2023-2025 empiezan creando un espacio de nombres de usuario; aquí no usó uno nada (ni un servicio con PrivateUsers=)",
+    # 0.1.2 · contención-identidad
+    "addresses named in the files it left, not cut (the kernel never saw it connect to them; for your review): {list}":
+        "direcciones que nombran los ficheros que dejó, sin cortar (el kernel nunca la vio conectarse a ellas; para que las revises): {list}",
+    "a destination Arx itself needs ({what}: {host})":
+        "un destino que el propio Arx necesita ({what}: {host})",
+    "an address of this host": "una dirección de este servidor",
+    "a default gateway of this host": "una pasarela por defecto de este servidor",
+    "a DNS resolver of this host": "un resolutor DNS de este servidor",
+    "alert webhook": "webhook de avisos",
+    "AI provider": "proveedor de IA",
+    "external witness": "testigo externo",
+    "Arx network": "red de Arx",
+    "license": "licencia",
+    "event export": "exportación de eventos",
+    "package mirror": "espejo de paquetes",
+    "untouchable IP: {why}": "IP intocable: {why}",
+    "an address of this host, of the operator or one Arx itself needs is in it":
+        "contiene una dirección de este servidor, del operador o una que el propio Arx necesita",
+    "not an IP address": "no es una dirección IP",
+    "the channel to {ip}:{port} is not cut: {why}": "el canal hacia {ip}:{port} no se corta: {why}",
+    "IP {ip}: new connections from it dropped in nftables for {n} min (a scan is made of SYNs anyone can forge: replies to this server's own traffic and connections already open are never cut)":
+        "IP {ip}: sus conexiones nuevas se descartan en nftables durante {n} min (un escaneo son SYN que cualquiera puede falsificar: las respuestas al tráfico de este servidor y las conexiones ya abiertas nunca se cortan)",
+    "the peer is untouchable: {why}": "el otro extremo es intocable: {why}",
+    "another account or a system service also has a connection to it now: cutting it would cut it for them too":
+        "otra cuenta o un servicio del sistema también tiene ahora una conexión con él: cortarlo se lo cortaría también",
+    "another account or a system service talked to it recently: cutting it would cut it for them too":
+        "otra cuenta o un servicio del sistema habló con él hace poco: cortarlo se lo cortaría también",
+    "the scan set could not be prepared in nftables: {ip} is not blocked (a scan is only SYNs, and anyone can forge them with another's address)":
+        "no se pudo preparar el set de escaneos en nftables: {ip} no se bloquea (un escaneo son solo SYN, y cualquiera los falsifica con la dirección de otro)",
+    "someone this server knows logged in from that IP: a vaccine never blocks it":
+        "alguien que este servidor conoce entró desde esa IP: una vacuna nunca la bloquea",
+    "an address this host trusts (its own networks, sessions or learned logins): a vaccine never blocks it":
+        "una dirección de confianza para este servidor (sus redes, sesiones o accesos aprendidos): una vacuna nunca la bloquea",
+    # 0.1.2 · contención-identidad (revisión)
+    "log and alert: it stays protected": "registrar y avisar: sigue protegido",
+    "a protected daemon whose binary differs from its package: you decide":
+        "un demonio protegido cuyo binario no es el de su paquete: decides tú",
+    "{name} runs a binary that differs from its package ({path}): it stays protected so you are never locked out; check it":
+        "{name} corre un binario distinto del de su paquete ({path}): sigue protegido para no dejarte nunca fuera; revísalo",
+    "a patched build or a trojan: only a person can tell (debsums / rpm -V)":
+        "una compilación con parches o un troyano: solo una persona puede saberlo (debsums / rpm -V)",
+    "an address this host trusts (its own networks, sessions or learned logins), and a scan can be forged: alert only":
+        "una dirección de confianza para este servidor (sus redes, sesiones o accesos aprendidos), y un escaneo se puede falsificar: solo se avisa",
+    "that address completed connections with this server before these SYN packets, and a scan can be forged: alert only":
+        "esa dirección completó conexiones con este servidor antes de estos SYN, y un escaneo se puede falsificar: solo se avisa",
+    "lifted: it is a destination Arx itself needs (or this host's own address)":
+        "levantado: es un destino que el propio Arx necesita (o una dirección de este servidor)",
+    "Arx could not renew this block in the firewall {n} times in a row: if it is not fixed before {until} UTC, the kernel will drop it":
+        "Arx no pudo renovar este bloqueo en el cortafuegos {n} veces seguidas: si no se arregla antes del {until} UTC, el kernel lo quitará",
+    "no block that would outlive Arx": "ningún bloqueo que sobreviva a Arx",
+    "{n} ufw block(s) with no time limit: they stay even if Arx stops ({ips})":
+        "{n} bloqueo(s) de ufw sin plazo: se quedan aunque Arx se pare ({ips})",
+    "decide on them:  sudo arx blocks  (or install nftables: there they expire 7 days after Arx stops)":
+        "decide sobre ellos:  sudo arx blocks  (o instala nftables: allí caducan 7 días después de que Arx se pare)",
+    # 0.1.2 · contención-identidad (verificación)
+    "something unusual in a protected root daemon: you decide": "algo raro en un demonio de root protegido: decides tú",
+    "{name} runs code that is not backed by a file (a JIT, an executable stack): it stays protected; if you do not expect it, look at it":
+        "{name} ejecuta código que no viene de ningún fichero (un JIT, una pila ejecutable): sigue protegido; si no lo esperas, míralo",
+    "{name} loads a library from a directory its group can write: it stays protected; check that agent":
+        "{name} carga una biblioteca de un directorio que su grupo puede escribir: sigue protegido; revisa ese agente",
+    "{name} is being traced by root (strace, gdb): it stays protected":
+        "{name} está siendo depurado por root (strace, gdb): sigue protegido",
+    "a root process that only root can change: accepted, so you are never locked out":
+        "un proceso de root que solo root puede cambiar: se acepta, para no dejarte nunca fuera",
+    "destinations it already used before the first signal, or that no process of the attacker holds, not cut (for your review): {list}":
+        "destinos que ya usaba antes de la primera señal, o que no tiene ningún proceso del atacante, sin cortar (para que los revises): {list}",
+    "block lifted: {ip} is also {why}": "bloqueo levantado: {ip} es también {why}",
+    "kept, decide yourself: the blocked address {ip} is also {why} (a shared address: anycast, a CDN)":
+        "se mantiene, decide tú: la dirección bloqueada {ip} es también {why} (una dirección compartida: anycast, un CDN)",
+    "load balancer or proxy networks: a scan from them is only reported (comma-separated CIDRs)":
+        "redes de balanceadores o proxies: un escaneo que llega de ellas solo se avisa (CIDR separados por comas)",
+    "a load balancer or proxy network you configured (load_balancers), and a scan can be forged: alert only":
+        "una red de balanceadores o proxies que configuraste (load_balancers), y un escaneo se puede falsificar: solo se avisa",
+    # 0.1.2 · ia
+    'local_url must not carry credentials':
+        'local_url no puede llevar credenciales',
+    'local_url over plain http only to this server (127.0.0.1); for another machine use https or set ai.local_insecure_http':
+        'local_url por http en claro solo a este servidor (127.0.0.1); para otra máquina usa https o pon ai.local_insecure_http',
+    "the provider's answer is larger than {n} MiB: discarded":
+        'la respuesta del proveedor pasa de {n} MiB: descartada',
+    '  daily cap      {u} of {cu} USD · {t} of {ct} tokens · {c} of {cc} queries · the last {r}% only for critical incidents':
+        '  tope diario    {u} de {cu} USD · {t} de {ct} tokens · {c} de {cc} consultas · el último {r} % solo para incidentes críticos',
+    '  today by role: {v}':
+        '  hoy por papel: {v}',
+    'program {prog} · {ses}':
+        'programa {prog} · {ses}',
+    'account {user} · via {via} · from {origin} · audit session {ses} · program {prog}':
+        'cuenta {user} · por {via} · desde {origin} · sesión de auditoría {ses} · programa {prog}',
+    'Who made the change (checked by Arx)':
+        'Quién hizo el cambio (comprobado por Arx)',
+    'a change to a file that grants access, privilege or persistence is only yours to accept':
+        'un cambio en un fichero que da acceso, privilegios o persistencia solo lo puedes aceptar tú',
+    '{n} tokens':
+        '{n} tokens',
+    '{n} queries':
+        '{n} consultas',
+    'more than {n} large quantifiers (polynomial backtracking)':
+        'más de {n} cuantificadores grandes (retroceso polinómico)',
+    'too much backtracking (cost {cost} > {max})':
+        'demasiado retroceso (coste {cost} > {max})',
+    'invalid expiry date':
+        'fecha de caducidad no válida',
+    'its rules ran out of their time budget on this host':
+        'sus reglas agotaron su tiempo en este host',
+    'decoy channel package with {n} vaccines: only the first {m} are read':
+        'paquete del canal de señuelos con {n} vacunas: solo se leen las {m} primeras',
+    'decoy channel: {n} address(es) left out, the channel already has {m} live on this host':
+        'canal de señuelos: {n} dirección(es) fuera, el canal ya tiene {m} vivas en este host',
+    '  AI operator    {mode} · soft budget {soft} · hard cap {hard} USD/day':
+        '  operador IA    {mode} · tope blando {soft} · tope duro {hard} USD/día',
+    'hard daily cap of the AI operator in USD (models with a known price); the last part is kept for critical incidents':
+        'tope duro diario del operador IA en USD (modelos con precio conocido); la última parte se guarda para lo crítico',
+    'the same hard cap in tokens a day (every model, also those without a price)':
+        'el mismo tope duro en tokens al día (todos los modelos, también los que no tienen precio)',
+    'the same hard cap in queries to the model a day':
+        'el mismo tope duro en consultas al modelo al día',
+    'share of each daily cap that only critical incidents can use':
+        'parte de cada tope diario que solo pueden usar los incidentes críticos',
+    'at most this many queries of the AI operator an hour':
+        'como mucho estas consultas del operador IA por hora',
+    'high and critical incidents of one batch that go to the AI operator; the rest are alerted without it':
+        'incidentes altos y críticos de un lote que van al operador IA; el resto se avisan sin él',
+    'allow the local model on another machine over plain http (whoever is in between reads and writes what the model sees and says)':
+        'permitir el modelo local en otra máquina por http en claro (quien esté en medio lee y escribe lo que el modelo ve y dice)',
+    'Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; the daily cap stops it at {usd} USD or {tok} tokens; details:  arx ai spend':
+        'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; el tope diario lo para en {usd} USD o {tok} tokens; detalle:  arx ai spend',
+    'daily cap: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} queries':
+        'tope diario: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} consultas',
+    'the local model is reached over plain http on the network (ai.local_insecure_http): whoever is in between reads the dossier and can write the verdicts':
+        'al modelo local se llega por http en claro por la red (ai.local_insecure_http): quien esté en medio lee el expediente y puede escribir los veredictos',
+    'serve the local model over https, or run it on this server (127.0.0.1)':
+        'sirve el modelo local por https, o ponlo en este servidor (127.0.0.1)',
+    '                 no price known for your models: the cap in force is the tokens one (ai.daily_tokens); set ai.prices to cap it in USD':
+        '                 no se conoce el precio de tus modelos: el tope que manda es el de tokens (ai.daily_tokens); pon ai.prices para limitarlo en USD',
+    'triage':
+        'clasificar',
+    'decision':
+        'decidir',
+    'critical':
+        'crítico',
+    'second opinion':
+        'segunda opinión',
+    'review':
+        'revisión',
+    'network jury':
+        'jurado de la red',
+    'only you can accept it: that file grants access, privilege or persistence ({group})':
+        'solo lo puedes aceptar tú: ese fichero da acceso, privilegios o persistencia ({group})',
+    'the AI cannot do anything here but leave it for you':
+        'aquí la IA no puede hacer otra cosa que dejártelo',
+    'Not sent to the model: {why}':
+        'No se consultó al modelo: {why}',
+    "the AI operator's daily cap is reached ({used} of {cap}), the reserve for critical incidents too: nothing more goes to the model today (to raise it: arx config set {key} …)":
+        'el operador IA llegó a su tope diario ({used} de {cap}), y también a la reserva de lo crítico: hoy ya no va nada más al modelo (para subirlo: arx config set {key} …)',
+    "the AI operator's daily cap is reached ({used} of {cap}); only critical incidents still go to the model, from the reserve (to raise it: arx config set {key} …)":
+        'el operador IA llegó a su tope diario ({used} de {cap}); solo lo crítico sigue yendo al modelo, con la reserva (para subirlo: arx config set {key} …)',
+    'The AI cannot answer now: {why}':
+        'La IA no puede contestar ahora: {why}',
+    '   Daily HARD cap for the AI operator, in USD (it also stops at {tok} tokens; the last {r}% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on)':
+        '   Tope DURO diario del operador IA, en USD (también se para en {tok} tokens; el último {r} % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue)',
+    '   Daily HARD cap for the AI operator, in tokens (no price is known for your models, so the cap in force is this one; the last {r}% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on)':
+        '   Tope DURO diario del operador IA, en tokens (no se conoce el precio de tus modelos, así que manda este; el último {r} % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue)',
+    'the cap of {n} per batch':
+        'el tope de {n} por lote',
+    'the hourly cap':
+        'el tope por hora',
+    'the daily cap':
+        'el tope diario',
+    "{n} serious incident(s) of this batch went without the AI operator ({why}); Arx's usual response applies to them":
+        '{n} incidente(s) grave(s) de este lote quedaron sin el operador IA ({why}); se les aplica la respuesta de siempre de Arx',
+    'Defense goes on as usual; details:  arx ai spend':
+        'La defensa sigue igual; detalle:  arx ai spend',
+    'no price known for your models: the cap in force is the tokens one (ai.daily_tokens)':
+        'no se conoce el precio de tus modelos: el tope que manda es el de tokens (ai.daily_tokens)',
+    'if nothing explains the spend, look at  arx ai spend ; to raise the cap:  arx config set {key} …':
+        'si nada explica el gasto, mira  arx ai spend ; para subir el tope:  arx config set {key} …',
+    'its rules could not be checked on this host':
+        'sus reglas no se pudieron comprobar en este host',
+    'revocation list rejected: malformed or larger than allowed':
+        'lista de revocaciones rechazada: mal formada o mayor de lo permitido',
+    'decoy channel package issued in the future: rejected':
+        'paquete del canal de señuelos emitido en el futuro: rechazado',
+    'the provider took longer than {s} s to answer: discarded':
+        'el proveedor tardó más de {s} s en contestar: descartado',
+    "the provider's answer is not JSON":
+        'la respuesta del proveedor no es JSON',
+    'its local_url is not used (plain http to another machine)':
+        'su local_url no se usa (http en claro a otra máquina)',
+    'serve the local model over https or on this server; or, knowing the risk:  arx config set ai.local_insecure_http true':
+        'sirve el modelo local por https o en este servidor; o, sabiendo el riesgo:  arx config set ai.local_insecure_http true',
+    'set local_url to https, or to http://127.0.0.1:<port> on this server; or, knowing the risk (whoever is in between reads and writes what the model sees and says):  arx config set ai.local_insecure_http true':
+        'pon local_url en https, o en http://127.0.0.1:<puerto> de este servidor; o, sabiendo el riesgo (quien esté en medio lee y escribe lo que el modelo ve y dice):  arx config set ai.local_insecure_http true',
+    "not sent to the model: {n} incidents of this kind from this account were judged in the last hour (the last one: {ref}); it is up to you, and Arx's usual response applies":
+        'no se consultó al modelo: en la última hora ya se juzgaron {n} incidentes de este tipo de esta cuenta (el último: {ref}); te toca a ti, y Arx aplica su respuesta de siempre',
+    'look at it:  arx explain {id}':
+        'míralo:  arx explain {id}',
+    'verdict reused from the same behavior judged before ({ref})':
+        'veredicto reutilizado del mismo comportamiento, ya juzgado ({ref})',
+    "the AI operator's share for minor incidents is used up today ({used} of {limit}, {pct}% of the daily cap); serious and critical incidents still go to the model (to raise it: arx config set {key} …)":
+        'el operador IA gastó hoy su parte para lo leve ({used} de {limit}, el {pct} % del tope diario); lo grave y lo crítico siguen yendo al modelo (para subirlo: arx config set {key} …)',
+    'the vaccine rules ran out of their time budget on this file':
+        'las reglas de las vacunas agotaron su presupuesto de tiempo con este fichero: sin veredicto',
+    'the vaccine rules could not be checked on this file':
+        'las reglas de las vacunas no se pudieron comprobar con este fichero: sin veredicto',
+    'I left it for you: {why}':
+        'Lo dejé para ti: {why}',
+    # 0.1.2 · contención-acciones
+    "its root is unknown (the process already ended outside the host's view): no copy":
+        'su raíz es desconocida (el proceso ya terminó y no veía lo mismo que el host): sin copia',
+    'released, but its service or session ({origin}) no longer exists: ended instead of resuming it outside any unit':
+        'soltado, pero su servicio o su sesión ({origin}) ya no existe: terminado en vez de reanudarlo fuera de toda unidad',
+    '{n} held process(es) with no block left (the state was lost or emptied): ended when uninstalling, as stopping the holding area would have done':
+        '{n} proceso(s) retenido(s) sin bloqueo (el estado se perdió o se vació): terminado(s) al desinstalar, como habría hecho parar la zona de retención',
+    'the holding area did not stop within {s} s: everything in it was ended with SIGKILL':
+        'la zona de retención no se paró en {s} s: todo lo que había dentro se terminó con SIGKILL',
+    '{n} ended: their service or session no longer exists':
+        '{n} terminado(s): su servicio o su sesión ya no existe',
+    '{path} could not be kept in the vault: that name was removed, and the file (it has other names) was left with no permissions and owned by root (arx restore {q} puts it back)':
+        '{path} no cabía en el vault: ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root (arx restore {q} lo devuelve)',
+    'it did not fit in the vault ({why}): that name was removed, and the file (it has other names) was left with no permissions and owned by root; arx restore {q} puts it back':
+        'no cabía en el vault ({why}): ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root; arx restore {q} lo devuelve',
+    '      did not fit in the vault: that name was removed, and the file (it has other names) was left with no permissions and owned by root (restore puts it back)':
+        '      no cabía en el vault: ese nombre se quitó, y el fichero (tiene otros nombres) quedó sin permisos y de root (restore lo devuelve)',
+    '      did not fit in the vault: renamed in place to {v}, with no permissions and owned by root (restore puts it back)':
+        '      no cabía en el vault: apartado en su sitio como {v}, sin permisos y de root (restore lo devuelve)',
+    '{path} could not be kept in the vault: left where it is with no permissions and owned by root, so its account can neither run nor read it (arx restore {q} gives them back)':
+        '{path} no cabía en el vault: se quedó en su sitio sin permisos y de root, así que su cuenta ya no lo puede ejecutar ni leer (arx restore {q} se los devuelve)',
+    '{path} could not be kept in the vault: renamed in place to a name its reader ignores, with no permissions and owned by root (arx restore {q} puts it back)':
+        '{path} no cabía en el vault: apartado en su sitio con un nombre que su lector ignora, sin permisos y de root (arx restore {q} lo devuelve)',
+    'it did not fit in the vault ({why}): left where it is with no permissions and owned by root, so its account can neither run nor read it; arx restore {q} gives them back':
+        'no cabía en el vault ({why}): se quedó en su sitio sin permisos y de root, así que su cuenta ya no lo puede ejecutar ni leer; arx restore {q} se los devuelve',
+    'it did not fit in the vault ({why}): renamed in place to {name}, a name its reader ignores, with no permissions and owned by root; arx restore {q} puts it back':
+        'no cabía en el vault ({why}): apartado en su sitio como {name}, un nombre que su lector ignora, sin permisos y de root; arx restore {q} lo devuelve',
+    ' · CHECK IT: its reader still has it loaded ({effect})':
+        ' · REVÍSALO: su lector todavía lo tiene cargado ({effect})',
+    '{dest}: its other names are gone, so it cannot be given back':
+        '{dest}: sus otros nombres ya no están, así que no se puede devolver',
+    'it did not fit in the vault ({why}) and it is owned by root with other names (hard links): not touched, review it':
+        'no cabía en el vault ({why}) y es de root con otros nombres (enlaces duros): no se toca, revísalo',
+    '\nPut one back with:  arx restore <id>   ·   free its space:  arx restore <id> --forget':
+        '\nDevuelve uno con:  arx restore <id>   ·   libera su sitio:  arx restore <id> --forget',
+    'remove that entry and its copy from the vault (frees space; it can no longer be put back)':
+        'quitar esa entrada y su copia del vault (libera sitio; ya no se podrá devolver)',
+    'link to {v}':
+        'enlace a {v}',
+    '  {v}\n      from {v2}  ·  {v3} UTC  ·  {what}':
+        '  {v}\n      de {v2}  ·  {v3} UTC  ·  {what}',
+    'sha256 {v}…':
+        'sha256 {v}…',
+    'no full hash (too large)':
+        'sin hash completo (demasiado grande)',
+    '      did not fit in the vault: left where it is with no permissions and owned by root (restore gives them back)':
+        '      no cabía en el vault: se quedó en su sitio sin permisos y de root (restore se los devuelve)',
+    "{n} file(s) it left did not fit in the vault and were neutralized (no permissions and owned by root; renamed or with that name removed where needed; their hash is kept and arx restore gives them back): {paths}":
+        '{n} fichero(s) que dejó no cabían en el vault y se neutralizaron (sin permisos y de root; apartados o sin ese nombre donde hacía falta; su hash queda guardado y arx restore se los devuelve): {paths}',
+    "{n} file(s) it left could NOT be removed nor neutralized (they changed, or are root's with other names): {paths}":
+        '{n} fichero(s) que dejó NO se pudieron quitar ni neutralizar (cambiaron, o son de root con otros nombres): {paths}',
+    '{path} moved to quarantine (arx restore {q} puts it back)':
+        '{path} en cuarentena (arx restore {q} lo devuelve)',
+    '{q} forgotten: it is no longer in the vault':
+        '{q} olvidado: ya no está en el vault',
+    'copy kept in quarantine: {q}; the file could not be removed from {path}':
+        'copia guardada en cuarentena: {q}; el fichero no se pudo quitar de {path}',
+    'the copy limit of this containment was reached':
+        'se llegó al cupo de copias de esta contención',
+    '{dest} is no longer the file Arx neutralized: nothing to give back':
+        '{dest} ya no es el fichero que Arx neutralizó: no hay nada que devolver',
+    'rotated out of the vault to make room for something that had to be removed':
+        'sacado del vault para hacer sitio a algo que había que retirar',
+    '{n} evidence-only copies rotated out of the vault':
+        '{n} copias de solo evidencia sacadas del vault',
+    'a copy was kept, but the file could not be removed from its place (it changed, or the path is not safe)':
+        'se guardó una copia, pero el fichero no se pudo quitar de su sitio (cambió, o la ruta no es segura)',
+    ' (no confinement possible: the processes seen were suspended one by one, by pid and birth)':
+        ' (sin confinamiento posible: los procesos vistos se suspendieron uno a uno, por pid y nacimiento)',
+    'the vault uses {used} of its {quota} MiB':
+        'el vault usa {used} de sus {quota} MiB',
+    'see what is in it:  sudo arx restore  ·  free evidence you no longer need:  sudo arx restore --forget <id>  ·  or raise it:  sudo arx config set vault.quota_mb <MB>':
+        'mira qué hay:  sudo arx restore  ·  libera evidencia que ya no necesites:  sudo arx restore --forget <id>  ·  o súbela:  sudo arx config set vault.quota_mb <MB>',
+    'paths opened with openat2':
+        'rutas abiertas con openat2',
+    'paths opened by walking them (no openat2: {why})':
+        'rutas abiertas recorriéndolas (sin openat2: {why})',
+    'larger than the per-file limit of the vault ({n} MiB)':
+        'mayor que el tope por fichero del vault ({n} MiB)',
+    'the vault is at its quota ({n} MiB)':
+        'el vault está en su cuota ({n} MiB)',
+    'only its hash and metadata were kept ({why}); the file was not moved':
+        'solo se guardaron su hash y sus metadatos ({why}); el fichero no se movió',
+    '{dest}: only its hash was kept ({why}); the file was never moved, so nothing goes back':
+        '{dest}: solo se guardó su hash ({why}); el fichero nunca se movió, así que no hay nada que devolver',
+    ' · frozen in its cgroup: a kill -CONT does not resume it':
+        ' · congelado en su cgroup: un kill -CONT no lo reanuda',
+    '{base} is a shared program (a shell, an interpreter, a system service): nothing is contained by its name, only a concrete process':
+        '{base} es un programa compartido (una shell, un intérprete, un servicio del sistema): no se contiene nada por su nombre, solo un proceso concreto',
+    '{exe} lives in a system directory: its processes are not all suspended at once (other services may use it); review it':
+        '{exe} está en un directorio del sistema: no se suspenden todos sus procesos a la vez (pueden usarlo otros servicios); revísalo',
+    '{base} is a shared or system program: nothing is ended by its name, only the concrete processes Arx held':
+        '{base} es un programa compartido o del sistema: no se termina nada por su nombre, solo los procesos concretos que Arx retuvo',
+    'could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)':
+        'no se pudieron encender las SYN cookies ({e}): hazlo con  sysctl -w net.ipv4.tcp_syncookies=1  (y net.ipv4.tcp_syncookies = 1 en /etc/sysctl.d/ para que dure)',
+    'files left by {user}':
+        'ficheros que dejó {user}',
+    '      only its hash and metadata: too large or the vault was full; the file was not moved':
+        '      solo su hash y sus metadatos: demasiado grande o el vault estaba lleno; el fichero no se movió',
+    "space Arx's vault may use for evidence, in MB (the backups of watched files do not count)":
+        'espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan)',
+    'largest file (by the space it really takes) Arx copies to the vault, in MB; above it, only its hash, and what had to be removed is neutralized in place':
+        'fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, solo su hash, y lo que había que retirar se neutraliza en su sitio',
+    # 0.1.2 · cobertura-red
+    '{who} connects to {ip}:{port} every {p} s or so ({n} times, {t} of 3 tests)':
+        '{who} conecta con {ip}:{port} cada {p} s más o menos ({n} veces, {t} de 3 pruebas)',
+    'a call home with a fixed rhythm and size is what an implant does; this destination was never looked up by DNS here (a bare IP)':
+        'llamar a casa con un ritmo y un tamaño fijos es lo que hace un implante; este destino nunca se resolvió por DNS aquí (una IP a pelo)',
+    'a call home with a fixed rhythm and size is what an implant does; this destination has a bad reputation':
+        'llamar a casa con un ritmo y un tamaño fijos es lo que hace un implante; este destino tiene mala reputación',
+    "a call home with a fixed rhythm and size is what an implant does; legitimate agents do it too, so it only counts in that account's story. If it is yours: arx accept":
+        'llamar a casa con un ritmo y un tamaño fijos es lo que hace un implante; los agentes legítimos también lo hacen, así que solo cuenta en la historia de esa cuenta. Si es tuyo: arx accept',
+    'Python startup file lost entries: {items}':
+        'un fichero de arranque de Python perdió entradas: {items}',
+    'log rotation lost entries: {items}':
+        'la rotación de registros perdió entradas: {items}',
+    'login environment lost entries: {items}':
+        'el entorno de inicio de sesión perdió entradas: {items}',
+    'polkit rules lost entries: {items}':
+        'las reglas de polkit perdieron entradas: {items}',
+    'boot configuration lost entries: {items}':
+        'la configuración del arranque perdió entradas: {items}',
+    'mounts changed: {items}':
+        'cambiaron los montajes: {items}',
+    'git configuration changed: {items}':
+        'cambió la configuración de git: {items}',
+    'Python runs this at every start of any Python program: {items}':
+        'Python ejecuta esto cada vez que arranca cualquier programa en Python: {items}',
+    'Python startup file changed (.pth or sitecustomize): {items}':
+        'cambió un fichero de arranque de Python (.pth o sitecustomize): {items}',
+    'a log rotation script runs a new command as root: {items}':
+        'un script de la rotación de registros ejecuta una orden nueva como root: {items}',
+    'log rotation changed: {items}':
+        'cambió la rotación de registros: {items}',
+    'every login now gets this environment (a library or code injected into every program): {items}':
+        'cada inicio de sesión recibe ahora este entorno (una librería o código inyectado en todos los programas): {items}',
+    'login environment changed: {items}':
+        'cambió el entorno de inicio de sesión: {items}',
+    'a polkit rule grants privileges without a password: {items}':
+        'una regla de polkit concede privilegios sin contraseña: {items}',
+    'polkit rules changed (who may do what as root): {items}':
+        'cambiaron las reglas de polkit (quién puede hacer qué como root): {items}',
+    'the kernel boots with an option that bypasses or switches off a defense: {items}':
+        'el núcleo arranca con una opción que se salta o apaga una defensa: {items}',
+    'how the system boots changed: {items}':
+        'cambió cómo arranca el sistema: {items}',
+    'mounts changed so that a temporary place runs programs again, or a bind mount covers a system path: {items}':
+        'cambiaron los montajes: un sitio temporal vuelve a ejecutar programas, o un montaje bind tapa una ruta del sistema: {items}',
+    'git will run a command chosen in this file (hooks, fsmonitor, ssh, aliases with !): {items}':
+        'git ejecutará una orden elegida en este fichero (hooks, fsmonitor, ssh, alias con !): {items}',
+    'runs at every SSH login':
+        'se ejecuta en cada inicio de sesión SSH',
+    'runs as root at every network event':
+        'se ejecuta como root con cada evento de red',
+    'container {cid} ({image}) can reach the host: {why}':
+        'el contenedor {cid} ({image}) puede llegar al host: {why}',
+    "privileged, sharing the host's processes, with the runtime's socket or the host's disk inside: one command takes an intruder from the container to the host. If it was deployed like this on purpose: arx accept":
+        'privilegiado, compartiendo los procesos del host, con el socket del runtime o el disco del host dentro: una orden lleva a un intruso del contenedor al host. Si se desplegó así a propósito: arx accept',
+    "a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} (pid {pid})":
+        'un proceso del contenedor {cid} ({image}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
+    "from there it sees and changes the host's files as the host: a container escape (nsenter, a mounted host disk, a runtime socket). With --enforce the container is frozen whole":
+        'desde ahí ve y cambia los ficheros del host como el host: una huida del contenedor (nsenter, el disco del host montado, un socket del runtime). Con --enforce el contenedor se congela entero',
+    'inside container {cid} ({image}) someone ran {exe}: {argv}':
+        'dentro del contenedor {cid} ({image}) alguien ejecutó {exe}: {argv}',
+    'namespace tools, mount, chroot or a container runtime client inside a container are the steps of an escape to the host; an application does not need them. If this image does it by design: arx accept':
+        'las herramientas de espacios de nombres, mount, chroot o un cliente del runtime dentro de un contenedor son los pasos de una huida al host; una aplicación no los necesita. Si esta imagen lo hace por diseño: arx accept',
+    "{exe} in container {cid} ({image}) is talking to the host's {sock}":
+        '{exe} del contenedor {cid} ({image}) está hablando con el {sock} del host',
+    "whoever talks to the container runtime's socket can start a privileged container with the host's disk inside: it is root on the host. Some tools do it by design (Portainer, Traefik): if this one is yours, arx accept":
+        'quien habla con el socket del runtime de contenedores puede arrancar un contenedor privilegiado con el disco del host dentro: es root en el host. Algunas herramientas lo hacen por diseño (Portainer, Traefik): si es tuya, arx accept',
+    'mount namespace':
+        'espacio de montaje',
+    'root directory':
+        'directorio raíz',
+    'account {user} asked for {n} different names under {domain} in {m} min: {why}':
+        'la cuenta {user} preguntó por {n} nombres distintos bajo {domain} en {m} min: {why}',
+    'data hidden in DNS names goes out through any firewall that lets DNS out: that is a DNS tunnel (or a domain generator). Examples: {sample}. If it is yours: arx accept':
+        'los datos escondidos en nombres DNS salen por cualquier cortafuegos que deje salir el DNS: eso es un túnel DNS (o un generador de dominios). Ejemplos: {sample}. Si es tuyo: arx accept',
+    '{exe} (pid {pid}) talks to the public DNS resolver {ip} over port {port}':
+        '{exe} (pid {pid}) habla con el resolutor DNS público {ip} por el puerto {port}',
+    'a program from no package that hides its DNS inside HTTPS or TLS is how implants dodge DNS watching; a browser or the system resolver come from a package. If it is yours: arx accept':
+        'un programa de ningún paquete que esconde su DNS dentro de HTTPS o TLS es como un implante esquiva la vigilancia del DNS; un navegador o el resolutor del sistema vienen de un paquete. Si es tuyo: arx accept',
+    'long, random-looking names (encoded data)':
+        'nombres largos y de aspecto aleatorio (datos codificados)',
+    'TXT/NULL queries (the return channel of a tunnel)':
+        'consultas TXT/NULL (el canal de vuelta de un túnel)',
+    'most answers are NXDOMAIN':
+        'la mayoría de las respuestas son NXDOMAIN',
+    '  cloud metadata, DNS tunnels, beacons, web writes: {mode}':
+        '  metadatos de la nube, túneles DNS, latidos, escrituras web: {mode}',
+    'this instance answers metadata requests without a session token (IMDSv1): any web bug that makes the server fetch a URL (SSRF) can read its credentials':
+        'esta instancia contesta a peticiones de metadatos sin token de sesión (IMDSv1): cualquier fallo web que haga al servidor pedir una URL (SSRF) puede leer sus credenciales',
+    'require IMDSv2 and keep the answer on this host:  aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit {hop}  (hop limit 2 only if containers on a bridge network need it). If it is already planned: arx accept':
+        'exige IMDSv2 y que la respuesta no salga de este host:  aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit {hop}  (límite de saltos 2 solo si lo necesitan contenedores en una red bridge). Si ya está previsto: arx accept',
+    "the machine's cloud credentials":
+        'las credenciales de nube de la máquina',
+    "the instance's user-data or keys":
+        'el user-data o las llaves de la instancia',
+    'a metadata session token (the step before the credentials)':
+        'un token de sesión de metadatos (el paso previo a las credenciales)',
+    'instance data':
+        'datos de la instancia',
+    '{who} asked the cloud metadata service ({dst}) for {what}: {method} {path}':
+        '{who} pidió al servicio de metadatos de la nube ({dst}) {what}: {method} {path}',
+    "the metadata service hands the machine's credentials to anyone on the host who asks: it is the first thing an intruder or a web exploit (SSRF) reads. This one never used it while Arx learned. If it is yours: arx accept":
+        'el servicio de metadatos entrega las credenciales de la máquina a cualquiera del host que las pida: es lo primero que lee un intruso o un exploit web (SSRF). Esto no lo usó nunca mientras Arx aprendía. Si es tuyo: arx accept',
+    'done: {unit} will run confined by Landlock from its next restart (systemctl restart {unit} when it suits you, then check it with systemctl status {unit}). If it fails to start, Arx puts it back and tells you. Undo with:  arx proposals revert {pid}':
+        'hecho: {unit} correrá confinado por Landlock desde su próximo reinicio (systemctl restart {unit} cuando te venga bien, y compruébalo con systemctl status {unit}). Si no arranca, Arx lo deja como estaba y te avisa. Deshazlo con:  arx proposals revert {pid}',
+    'undone: Landlock for {unit} (from its next restart)':
+        'deshecho: Landlock para {unit} (desde su próximo reinicio)',
+    'not applied: this kernel has no Landlock (Linux 5.13 or later, with landlock in the LSM list)':
+        'no aplicado: este núcleo no tiene Landlock (Linux 5.13 o posterior, con landlock en la lista de LSM)',
+    'not applied: {why}':
+        'no aplicado: {why}',
+    'listen only on {b} and connect only to ports {c}':
+        'escuchar solo en {b} y conectar solo a los puertos {c}',
+    'network limits need Linux 6.7 or later (this kernel has Landlock ABI {abi})':
+        'los límites de red necesitan Linux 6.7 o posterior (este núcleo tiene la ABI {abi} de Landlock)',
+    'Landlock for {unit}':
+        'Landlock para {unit}',
+    'confine {unit} with Landlock to what it does: run only {n} known programs, write only in its own directories, {net}':
+        'confinar {unit} con Landlock a lo que hace: ejecutar solo {n} programas conocidos, escribir solo en sus directorios, {net}',
+    'it listens on the network (port {ports}): a web shell or an exploit inside it could no longer start a shell, drop and run a binary, write outside its data or open a reverse shell. Reads are not limited. It takes effect the next time it restarts':
+        'escucha en la red (puerto {ports}): un webshell o un exploit dentro de él ya no podría abrir una shell, soltar y ejecutar un binario, escribir fuera de sus datos ni abrir una reverse shell. Las lecturas no se limitan. Tiene efecto en su próximo reinicio',
+    '{unit} failed to start confined by Landlock: Arx removed the confinement and started it again ({state})':
+        '{unit} no arrancó confinado por Landlock: Arx quitó el confinamiento y lo volvió a arrancar ({state})',
+    "something it needs was not in what Arx learned (a program, a directory, a port): look at journalctl -u {unit} for 'Permission denied' and propose it again later":
+        "algo que necesita no estaba en lo que Arx aprendió (un programa, un directorio, un puerto): busca 'Permission denied' en journalctl -u {unit} y vuelve a proponerlo más adelante",
+    'running':
+        'en marcha',
+    'still failing':
+        'sigue fallando',
+    'on ({parts})':
+        'activo ({parts})',
+    'beacons':
+        'latidos',
+    'web writes':
+        'escrituras web',
+    'account {user} opened SSH to {n} internal machines in {m} min: {hosts}':
+        'la cuenta {user} abrió SSH a {n} máquinas internas en {m} min: {hosts}',
+    "jumping from machine to machine inside the network is how an intruder spreads; an administrator does it too, so it counts in that account's story and contains nothing by itself":
+        'saltar de máquina en máquina dentro de la red es como se extiende un intruso; un administrador también lo hace, así que cuenta en la historia de esa cuenta y no contiene nada por sí solo',
+    'service account {user} opened SSH connections to {hosts}':
+        'la cuenta de servicio {user} abrió conexiones SSH a {hosts}',
+    'a service account (a web server, a database) does not log into other machines: whoever does it is running as that service. If it is a deployment or a backup of yours: arx accept':
+        'una cuenta de servicio (un servidor web, una base de datos) no entra en otras máquinas: quien lo hace corre como ese servicio. Si es un despliegue o una copia de seguridad tuya: arx accept',
+    "asking for the machine's cloud credentials is one step: with a web shell or a reverse shell in the same story, it is an intrusion and the account is contained":
+        'pedir las credenciales de nube de la máquina es un paso: con un webshell o una reverse shell en la misma historia, es una intrusión y la cuenta se contiene',
+    'a setting of the cloud instance: only its owner can change it':
+        'un ajuste de la instancia en la nube: solo su dueño puede cambiarlo',
+    'a regular call home is a weak signal on its own (agents do it too): never contained alone':
+        'llamar a casa con regularidad es una señal débil por sí sola (los agentes también lo hacen): nunca se contiene solo',
+    "a DNS tunnel cannot be cut without cutting DNS: the account's story decides":
+        'un túnel DNS no se puede cortar sin cortar el DNS: decide la historia de la cuenta',
+    'hidden DNS is a weak signal on its own':
+        'el DNS escondido es una señal débil por sí sola',
+    'an SSH jump is one step: with an unknown login or a dropped program, the account is contained':
+        'un salto por SSH es un paso: con un acceso desconocido o un programa soltado, la cuenta se contiene',
+    "how a container was deployed is the owner's decision: Arx says what it allows":
+        'cómo se despliega un contenedor lo decide su dueño: Arx dice lo que permite',
+    'one escape tool is a step: the escape itself freezes the container':
+        'una herramienta de huida es un paso: la huida en sí congela el contenedor',
+    'keep a copy as evidence and freeze the whole container (like docker pause); in Kubernetes, cut its network and suspend the process (auto-expires)':
+        'guardar una copia como evidencia y congelar el contenedor entero (como docker pause); en Kubernetes, cortar su red y suspender el proceso (caduca solo)',
+    'a process already outside its container acts on the host: freezing is reversible':
+        'un proceso que ya está fuera de su contenedor actúa sobre el host: congelar es reversible',
+    'some tools talk to the runtime by design: if it is not one of yours, stop that container':
+        'algunas herramientas hablan con el runtime por diseño: si no es una tuya, para ese contenedor',
+    'move the script to quarantine and block the address that calls it (temporary, auto-expires)':
+        'mover el script a la cuarentena y bloquear la dirección que lo llama (temporal, caduca sola)',
+    'a web shell in use is unequivocal; both actions are reversible (arx restore, arx unblock)':
+        'un webshell en uso es inequívoco; las dos acciones son reversibles (arx restore, arx unblock)',
+    'move the script to quarantine, if you confirm (that page of the site stops working until it is restored or replaced)':
+        'mover el script a la cuarentena, si lo confirmas (esa página del sitio deja de funcionar hasta que se restaure o se sustituya)',
+    'code injected into an existing page: taking it out also takes the page down, so it is your call':
+        'código inyectado en una página que ya existía: quitarla también tumba esa página, así que lo decides tú',
+    'a scan of the site is noise until something answers it':
+        'un escaneo del sitio es ruido hasta que algo le contesta',
+    "attack attempts are recorded for that address's story":
+        'los intentos de ataque quedan para la historia de esa dirección',
+    'the confinement was removed so the service runs: propose it again later':
+        'se quitó el confinamiento para que el servicio funcione: vuelve a proponerlo más adelante',
+    'log and alert (a script of the site rewritten by the web server)':
+        'registrar y avisar (un script del sitio reescrito por el servidor web)',
+    'a plugin updated from the panel looks the same; no webshell signature':
+        'un plugin actualizado desde el panel se ve igual; sin firma de webshell',
+    'a reverse, SOCKS or device tunnel over SSH with no remote command: only the tunnel is left':
+        'un túnel inverso, SOCKS o de dispositivo por SSH sin orden remota: lo único que queda es el túnel',
+    'an SSH session that forwards a port or opens a SOCKS proxy':
+        'una sesión SSH que reenvía un puerto o abre un proxy SOCKS',
+    'a background SSH tunnel, or SSH going out through an HTTP proxy':
+        'un túnel SSH en segundo plano, o SSH saliendo por un proxy HTTP',
+    '{ip} called {url} ({status}): a script the web server itself wrote {m} min ago':
+        '{ip} llamó a {url} ({status}): un script que escribió el propio servidor web hace {m} min',
+    'the web server rewrote {n} scripts of {root} (an update from the panel?)':
+        'el servidor web reescribió {n} scripts de {root} (¿una actualización desde el panel?)',
+    'a CMS that updates itself does this; none of them carries a webshell signature':
+        'un CMS que se actualiza solo hace esto; ninguno lleva firma de webshell',
+    'the web server rewrote an existing script: {path}':
+        'el servidor web reescribió un script que ya existía: {path}',
+    'code injected into a page of the site runs with every visit and leaves no new file; a plugin updated from the panel looks the same. If it was an update: arx accept':
+        'el código inyectado en una página del sitio corre con cada visita y no deja ningún fichero nuevo; un plugin actualizado desde el panel se ve igual. Si fue una actualización: arx accept',
+    'a page that the web server wrote and someone then calls is a webshell being used: code chosen by the caller runs inside the server':
+        'una página que escribió el servidor web y que alguien llama después es un webshell en uso: dentro del servidor corre el código que elige quien llama',
+    "{ip} got {n} 'not found' answers in a minute from the web server":
+        '{ip} recibió {n} respuestas «no encontrado» del servidor web en un minuto',
+    'looking for files that do not exist, by the hundred, is a scanner mapping the site':
+        'buscar ficheros que no existen, a cientos, es un escáner cartografiando el sitio',
+    '{ip} sent attack requests to the web server ({kinds}): {example}':
+        '{ip} envió peticiones de ataque al servidor web ({kinds}): {example}',
+    "Log4Shell probes, directory traversal, SQL injection or a scanner's own name: logged for this address's story; the web server's answer decides whether it worked":
+        'sondeos de Log4Shell, recorrido de directorios, inyección SQL o el nombre de un escáner: queda para la historia de esta dirección; la respuesta del servidor web dice si funcionó',
+    'the web server injected webshell code into an existing script: {path}':
+        'el servidor web inyectó código de webshell en un script que ya existía: {path}',
+    "the caller's address is internal or this server's own (a reverse proxy?): it is not blocked":
+        'la dirección de quien llama es interna o de este servidor (¿un proxy inverso?): no se bloquea',
+    'an existing page of the site: moving it to quarantine would take that page down, so that is your call (arx authorize)':
+        'una página del sitio que ya existía: moverla a la cuarentena tumbaría esa página, así que lo decides tú (arx authorize)',
+    'lateral movement':
+        'movimiento lateral',
+    'a script the web server wrote and someone then calls: a web shell in use, or a plugin just installed from the panel (no webshell signature, not in an upload directory): look at it':
+        'un script que escribió el servidor web y que alguien llama después: un webshell en uso, o un plugin recién instalado desde el panel (sin firma de webshell, fuera de las subidas): míralo',
+    'log and alert (a recent script of the site, without webshell signature, was called)':
+        'registrar y avisar (se llamó a un script reciente del sitio, sin firma de webshell)',
+    'a plugin installed from the panel and then used looks the same: you decide':
+        'un plugin instalado desde el panel y después usado se ve igual: lo decides tú',
+    'it listens on the network (port {ports}): an exploit inside it could no longer {stops}.':
+        'escucha en la red (puerto {ports}): un exploit dentro de él ya no podría {stops}.',
+    'drop and run a binary, write outside its data or open a reverse shell':
+        'soltar y ejecutar un binario, escribir fuera de sus datos ni abrir una reverse shell',
+    'drop and run a binary or write outside its data':
+        'soltar y ejecutar un binario ni escribir fuera de sus datos',
+    'Reads are not limited. It takes effect the next time it restarts; if it then fails to start because of Landlock, Arx puts it back once and tells you':
+        'Las lecturas no se limitan. Tiene efecto en su próximo reinicio; si entonces no arranca por culpa de Landlock, Arx lo deja como estaba una vez y te avisa',
+    'no program can run code from an anonymous memory file (vm.memfd_noexec = 2)':
+        'ningún programa puede ejecutar código desde un fichero anónimo en memoria (vm.memfd_noexec = 2)',
+    'Landlock decides which files a service may run, but a program copied into memory (memfd) and run from there escapes it. No container runtime is installed here (they need it). If something of yours stops starting, undo it':
+        'Landlock decide qué ficheros puede ejecutar un servicio, pero un programa copiado a memoria (memfd) y ejecutado desde ahí se le escapa. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
+    'It uses a shell (PHP mail() does), so a web shell could still start one.':
+        'Usa una shell (mail() de PHP la usa), así que un webshell aún podría abrirla.',
+    'It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.':
+        'Es un intérprete: el código cargado en memoria (memfd) aún puede ejecutarse; mira la propuesta de memfd.',
+    '{unit} runs a program that was replaced on disk: its Landlock rules still point to the old one, so a hot upgrade (USR2) would be denied':
+        '{unit} ejecuta un programa que se sustituyó en el disco: sus reglas de Landlock siguen apuntando al viejo, así que una actualización en caliente (USR2) se negaría',
+    'restart it so the confinement follows the new program:  systemctl restart {unit}':
+        'reinícialo para que el confinamiento siga al programa nuevo:  systemctl restart {unit}',
+    '{unit}, confined by Landlock, is failing ({state}, {result}), with nothing showing that Landlock caused it: the confinement stays':
+        '{unit}, confinado por Landlock, está fallando ({state}, {result}) sin nada que muestre que lo causó Landlock: el confinamiento se queda',
+    'killed by a signal, failing after running fine, or failing without a Landlock denial in its journal: that can also be an intruder trying to get the confinement removed. If it is Landlock:  arx proposals revert landlock:{unit}':
+        'muerto por una señal, fallando tras funcionar bien, o fallando sin una negación de Landlock en su diario: también puede ser un intruso intentando que se le quite el confinamiento. Si es Landlock:  arx proposals revert landlock:{unit}',
+    'link-local address (the cloud metadata service lives there): never blocked':
+        'dirección de enlace local (ahí vive el servicio de metadatos de la nube): nunca se bloquea',
+    'a script the web server wrote and someone then calls: a web shell in use, or a plugin just installed from the panel (it carries no webshell signature): look at it':
+        'un script que escribió el servidor web y que alguien llama después: un webshell en uso, o un plugin recién instalado desde el panel (no lleva firma de webshell): míralo',
+    'the caller is not blocked ({why}): only a 2xx answer, an address the kernel saw talking to the web, and a log the web server cannot write are trusted for that':
+        'no se bloquea a quien llama ({why}): para eso solo valen una respuesta 2xx, una dirección que el núcleo vio hablar con la web y un registro que el servidor web no puede escribir',
+    'a program that is not a browser or a packaged resolver and hides its DNS inside HTTPS or TLS is how implants dodge DNS watching. If it is yours: arx accept':
+        'un programa que no es un navegador ni un resolutor de un paquete y esconde su DNS dentro de HTTPS o TLS es como los implantes esquivan la vigilancia del DNS. Si es tuyo: arx accept',
+    'container {cid} ({image}) set a cgroup release_agent the host kernel runs as root: {value} ({path})':
+        'el contenedor {cid} ({image}) puso un release_agent de cgroup que el núcleo del host ejecuta como root: {value} ({path})',
+    'the kernel runs that program on the host, as root, when the cgroup empties: a container escape. With --enforce the container is frozen whole':
+        'el núcleo ejecuta ese programa en el host, como root, cuando el cgroup se vacía: un escape del contenedor. Con --enforce el contenedor se congela entero',
+    "host's cgroups (it moved itself out of the container)":
+        'los cgroups del host (se sacó a sí mismo del contenedor)',
+    'kernel helper (release_agent)':
+        'ayudante del núcleo (release_agent)',
+    "from there it sees and changes the host's files as the host. It runs what came in its image and nothing was dropped in the container: some storage and network drivers do it by design, so it is not frozen. If this image does it on purpose: arx accept":
+        'desde ahí ve y cambia los ficheros del host como el host. Ejecuta lo que traía su imagen y no se soltó nada en el contenedor: algunos drivers de almacenamiento y de red lo hacen por diseño, así que no se congela. Si esta imagen lo hace a propósito: arx accept',
+    'log and alert: it runs what came in its image and nothing was dropped, so the container is not frozen':
+        'registrar y avisar: ejecuta lo que traía su imagen y no se soltó nada, así que el contenedor no se congela',
+    'storage and network drivers enter the host by design; with something dropped, it is frozen':
+        'los drivers de almacenamiento y de red entran en el host por diseño; con algo soltado, se congela',
+    'the bpf LSM is not active (now: {l}); add it at boot, keeping the list: lsm={want}':
+        'el LSM bpf no está activo (ahora: {l}); añádelo al arrancar, conservando la lista: lsm={want}',
+    'git now also reads another file (it is watched too): {items}':
+        'git ahora lee también otro fichero (también se vigila): {items}',
+    'the network configuration now reads other files: {items}':
+        'la configuración de red ahora lee otros ficheros: {items}',
+    'network interfaces changed: {items}':
+        'cambiaron las interfaces de red: {items}',
+    'it is exactly what pip installed in that environment (its RECORD lists it), but the account that owns the environment could have written both':
+        'es exactamente lo que pip instaló en ese entorno (lo lista su RECORD), pero la cuenta dueña del entorno pudo escribir las dos cosas',
+    'a call home with a fixed rhythm that rotates among several bare IPs nobody looked up by DNS: what an implant with several redirectors does':
+        'una llamada a casa con un ritmo fijo que rota entre varias IP sin DNS que nadie resolvió: lo que hace un implante con varios redirectores',
+    "an SSH tunnel is often a legitimate one (autossh to a bastion, a SOCKS proxy): it is said and learned, not stopped; with another signal in that account's story, the account is contained. If it is yours: arx accept":
+        'un túnel SSH suele ser legítimo (autossh a un bastión, un proxy SOCKS): se dice y se aprende, no se para; con otra señal en la historia de esa cuenta, la cuenta se contiene. Si es tuyo: arx accept',
+    'an SSH connection with no remote command: it only forwards what its configuration says':
+        'una conexión SSH sin orden remota: solo reenvía lo que dice su configuración',
+    "done: {unit} will run confined by Landlock from its next restart (systemctl restart {unit} when it suits you, then check it with systemctl status {unit}). If it fails to start, Arx tells you (and removes it by itself only with the kernel's Landlock audit, Linux 6.15+). Undo with:  arx proposals revert {pid}":
+        'hecho: {unit} correrá confinado por Landlock desde su próximo reinicio (systemctl restart {unit} cuando te venga bien, y compruébalo con systemctl status {unit}). Si no arranca, Arx te avisa (y lo quita por su cuenta solo con la auditoría de Landlock del núcleo, Linux 6.15+). Deshacer:  arx proposals revert {pid}',
+    'undone: {pid} (from its next restart)':
+        'deshecho: {pid} (desde su próximo reinicio)',
+    "Reads are not limited. It takes effect the next time it restarts. If it then fails to start, Arx removes it by itself only with the kernel's Landlock audit for that process (Linux 6.15+); otherwise it tells you and you decide":
+        'Las lecturas no se limitan. Tiene efecto en su próximo reinicio. Si entonces no arranca, Arx lo quita por su cuenta solo con la auditoría de Landlock del núcleo para ese proceso (Linux 6.15+); si no, te avisa y decides tú',
+    'done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first start fails, Arx removes it and tells you. Undo with:  arx proposals revert {pid}':
+        'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla, Arx lo quita y te avisa. Deshacer:  arx proposals revert {pid}',
+    '{unit} may not create anonymous memory files (SystemCallFilter=~memfd_create)':
+        '{unit} no podrá crear ficheros anónimos en memoria (SystemCallFilter=~memfd_create)',
+    'a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails, Arx removes it once and tells you':
+        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla, Arx lo quita una vez y te avisa',
+    '{unit} did not start with the memfd filter: Arx removed the filter and started it again (its Landlock confinement stays)':
+        '{unit} no arrancó con el filtro de memfd: Arx quitó el filtro y lo volvió a arrancar (su confinamiento Landlock se queda)',
+    'the service needs memfd_create; the filter is not proposed again for it':
+        'el servicio necesita memfd_create; el filtro no se le vuelve a proponer',
+    "Arx removes the confinement by itself only with the kernel's Landlock audit for that very process (Linux 6.15+), never with what the service prints: an intruder can print 'Permission denied' and exit. If it is Landlock:  arx proposals revert landlock:{unit}":
+        'Arx quita el confinamiento por su cuenta solo con la auditoría de Landlock del núcleo para ese mismo proceso (Linux 6.15+), nunca por lo que imprime el servicio: un intruso puede imprimir «Permission denied» y salir. Si es Landlock:  arx proposals revert landlock:{unit}',
+    "this kernel cannot prove that Landlock caused it (its Landlock audit needs Linux 6.15+), and what the service prints proves nothing (an intruder can print 'Permission denied' and exit), so Arx never removes it by itself here. Look at journalctl -u {unit}; if it is Landlock:  arx proposals revert landlock:{unit}":
+        'este núcleo no puede probar que lo causó Landlock (su auditoría de Landlock necesita Linux 6.15+), y lo que imprime el servicio no prueba nada (un intruso puede imprimir «Permission denied» y salir), así que aquí Arx nunca lo quita por su cuenta. Mira journalctl -u {unit}; si es Landlock:  arx proposals revert landlock:{unit}',
+    'that address brings a large share of the traffic: if it is a proxy of yours, add it to web.trusted_proxies':
+        'esa dirección trae una parte grande del tráfico: si es un proxy tuyo, añádelo a web.trusted_proxies',
+    'the caller is not blocked ({why}): only a 2xx answer from an address that really connected to the web (conntrack), never a CDN or a configured proxy, is trusted for that':
+        'quien lo llama no se bloquea ({why}): para eso solo vale una respuesta 2xx a una dirección que se conectó de verdad a la web (conntrack), nunca una CDN ni un proxy configurado',
+    'the 7-day learning window of the new 0.1.2 coverage closed; it learned: {items}':
+        'se cerró la ventana de aprendizaje de 7 días de la cobertura nueva de 0.1.2; aprendió: {items}',
+    'what this host already did when it was upgraded is taken as normal; review it once with  arx status (each one can be removed from the baseline). From now on, what is new alerts':
+        'lo que este host ya hacía al actualizarlo se toma como normal; revísalo una vez con  arx status (cada cosa se puede quitar de la base). Desde ahora, lo nuevo avisa',
+    'its content matches what its package or pip recorded, but it was not written inside a package transaction (or it is not a file pip itself writes): whoever wrote it could have changed the record too':
+        'su contenido coincide con lo que registró su paquete o pip, pero no se escribió dentro de una transacción del paquete (o no es un fichero que escriba el propio pip): quien lo escribió pudo cambiar también el registro',
+    'end now the 7-day learning window of the 0.1.2 coverage (needs an Arx account)':
+        'cerrar ya la ventana de aprendizaje de 7 días de la cobertura de 0.1.2 (necesita una cuenta de Arx)',
+    'This needs an Arx account (create the first one with:  arx account init <name>).':
+        'Esto necesita una cuenta de Arx (crea la primera con:  arx account init <nombre>).',
+    '✓ The learning window of the 0.1.2 coverage is closed: what it learned is listed in the next sweep, and from now on what is new alerts.':
+        '✓ La ventana de aprendizaje de la cobertura de 0.1.2 está cerrada: lo que aprendió se lista en el próximo barrido, y desde ahora lo nuevo avisa.',
+    'learning window of the 0.1.2 coverage closed':
+        'ventana de aprendizaje de la cobertura de 0.1.2 cerrada',
+    'No baseline yet: nothing to close.':
+        'Aún no hay base: nada que cerrar.',
+    'someone this server knows logged in from that IP, and the line comes from a log the web account can write: alert only':
+        'alguien que este servidor conoce entró desde esa IP, y la línea viene de un registro que la cuenta web puede escribir: solo aviso',
+    'the caller is not blocked: someone this server knows logs in from that address, and the line comes from a log the web account can write':
+        'quien lo llama no se bloquea: alguien que este servidor conoce entra desde esa dirección, y la línea viene de un registro que la cuenta web puede escribir',
+    '{n} different random-looking names':
+        '{n} nombres distintos de aspecto aleatorio',
+    'done: {unit} may not create memfd from its next restart (systemctl restart {unit}). If that first start fails and the kernel shows the filter stopped it, Arx removes it; otherwise it tells you. Undo with:  arx proposals revert {pid}':
+        'hecho: {unit} no podrá crear memfd desde su próximo reinicio (systemctl restart {unit}). Si ese primer arranque falla y el núcleo muestra que lo paró el filtro, Arx lo quita; si no, te avisa. Deshacer:  arx proposals revert {pid}',
+    "a program copied into memory (memfd) and run from there escapes Landlock, and this kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container runtime). It only covers this service and only memfd_create: code the intruder maps into memory by other means, or another service, are not covered. If its first start after applying fails because of it (the kernel's audit says so), Arx removes it once":
+        'un programa copiado a memoria (memfd) y ejecutado desde ahí escapa de Landlock, y este núcleo no puede prohibirlo para todo el host (necesita Linux 6.3 y ningún runtime de contenedores). Solo cubre este servicio y solo memfd_create: el código que el intruso cargue en memoria por otros medios, u otro servicio, no quedan cubiertos. Si su primer arranque tras aplicarlo falla por su culpa (lo dice la auditoría del núcleo), Arx lo quita una vez',
+    '{unit} is failing with the memfd filter, with nothing showing that the filter caused it: the filter stays':
+        '{unit} está fallando con el filtro de memfd, sin nada que muestre que lo causa el filtro: el filtro se queda',
+    'a kill -9 or a failure an intruder provokes would otherwise remove it. If the service needs memfd_create:  arx proposals revert memfd-filter:{unit}':
+        'si no, un kill -9 o un fallo que provoque un intruso lo quitarían. Si el servicio necesita memfd_create:  arx proposals revert memfd-filter:{unit}',
+    # 0.1.2 · robustez
+    "Arx's {name} lock is still held after {s} s{who}":
+        "el cerrojo {name} de Arx sigue tomado tras {s} s{who}",
+    "pid {pid}": "pid {pid}",
+    "pid {pid} ({comm})": "pid {pid} ({comm})",
+    "pid {pid} ({comm}, stopped)": "pid {pid} ({comm}, parado)",
+    'a continuation mark in the middle of a file':
+        'una marca de continuación a mitad de un fichero',
+    'this file continues another chain ({id})':
+        'este fichero continúa otra cadena ({id})',
+    'the set-aside file {name} is not the one this file continues (edited, replaced or out of order)':
+        'el fichero apartado {name} no es el que continúa este (editado, sustituido o fuera de orden)',
+    'no room to note where the incident log ends':
+        'no hay sitio para anotar dónde acaba el registro de incidentes',
+    '{n} incident(s) could not be kept while the disk was full: Arx kept the newest {m} in memory and wrote them late':
+        '{n} incidente(s) no se pudieron guardar mientras el disco estaba lleno: Arx guardó en memoria los {m} más recientes y los escribió después',
+    'the incident log was set aside as {name}; the oldest set-aside file(s) were removed: {removed}':
+        'el registro de incidentes se apartó como {name}; se borraron los apartados más viejos: {removed}',
+    'journalctl ended':
+        'journalctl terminó',
+    'its reading thread stopped':
+        'su hilo lector se paró',
+    'stuck: the journal has lines the follower never delivered':
+        'atascado: el journal tiene líneas que el seguidor nunca entregó',
+    '⚠ Arx: the sweep failed {n} times in a row ({error}). Arx is still running but is not seeing this server; see  journalctl -u arx -n 50  and  arx doctor':
+        '⚠ Arx: el barrido falló {n} veces seguidas ({error}). Arx sigue en marcha pero no está viendo este servidor; mira  journalctl -u arx -n 50  y  arx doctor',
+    'Arx: the sweep works again after {n} failed sweep(s).':
+        'Arx: el barrido vuelve a funcionar tras {n} barrido(s) fallido(s).',
+    '{name} failed {n} times in a row ({error}): what it watches is not seen until it works again':
+        '{name} falló {n} veces seguidas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
+    'a broken detector leaves a blind spot while the guard keeps reporting that it sweeps':
+        'un detector roto deja un punto ciego mientras el guardián sigue diciendo que barre',
+    "the guard's sweep failed {n} times in a row ({error}): Arx is not seeing this server":
+        'el barrido del guardián falló {n} veces seguidas ({error}): Arx no está viendo este servidor',
+    "the guard's sweep works again after {n} failed sweep(s)":
+        'el barrido del guardián vuelve a funcionar tras {n} barrido(s) fallido(s)',
+    'stuck: no activity for {s} s':
+        'atascado: sin actividad desde hace {s} s',
+    'its thread stopped':
+        'su hilo se paró',
+    'little room left where Arx keeps its state ({path}): {free} MB free':
+        'queda poco sitio donde Arx guarda su estado ({path}): {free} MB libres',
+    'with the disk full Arx can no longer note what it does or sees; filling the disk is a way to blind it':
+        'con el disco lleno Arx ya no puede anotar lo que hace ni lo que ve; llenar el disco es una forma de cegarlo',
+    'Arx could not write its state ({code} on {file}): it keeps watching and acting, keeps the newest incidents in memory and writes them when there is room again':
+        'Arx no pudo escribir su estado ({code} en {file}): sigue vigilando y actuando, guarda en memoria los incidentes más recientes y los escribe cuando vuelva a haber sitio',
+    'Arx can write its state again':
+        'Arx vuelve a poder escribir su estado',
+    'a state file Arx relies on was not what Arx wrote':
+        'un fichero de estado del que Arx depende no era lo que Arx escribió',
+    '{name} works again after failing {n} time(s) in a row':
+        '{name} vuelve a funcionar tras fallar {n} vez/veces seguidas',
+    'the {name} sensor stopped ({error}) and was restarted':
+        'el sensor {name} se paró ({error}) y se volvió a arrancar',
+    'the {name} sensor stopped ({error}) and could not be restarted':
+        'el sensor {name} se paró ({error}) y no se pudo volver a arrancar',
+    'the {name} sensor failed twice within an hour ({error}): until it holds, what it sees live is only seen at each sweep, or not at all':
+        'el sensor {name} falló dos veces en una hora ({error}): hasta que aguante, lo que ve al instante solo se ve en cada barrido, o nada',
+    'a sensor that dies or hangs in silence is a blind spot an attacker can cause':
+        'un sensor que muere o se cuelga en silencio es un punto ciego que un atacante puede provocar',
+    '{name} was damaged (a power cut or a full disk?): Arx went back to its previous copy; the damaged file is kept as {aside}':
+        '{name} estaba dañado (¿un corte de luz o el disco lleno?): Arx volvió a su copia anterior; el dañado se guarda como {aside}',
+    '{name} was damaged and there was no copy to go back to: Arx starts that part empty; the damaged file is kept as {aside}':
+        '{name} estaba dañado y no había copia a la que volver: Arx empieza esa parte vacía; el dañado se guarda como {aside}',
+    'the {name} sensor has been working for an hour again':
+        'el sensor {name} lleva otra vez una hora funcionando',
+    'process (exec) watch':
+        'vigía de procesos (exec)',
+    'DNS watch':
+        'vigía de DNS',
+    'new listeners watch':
+        'vigía de puertos nuevos',
+    'new outbound connections watch':
+        'vigía de conexiones salientes nuevas',
+    'SSH log follower (journal)':
+        'seguidor del registro de SSH (journal)',
+    '  guard health   {v}':
+        '  salud          {v}',
+    'the guard has not reported its health yet':
+        'el guardián aún no ha informado de su salud',
+    'free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and writes it when there is room':
+        'libera espacio donde Arx guarda su estado (/var/lib/arx): lo que no pudo escribir lo guarda en memoria y lo escribe cuando haya sitio',
+    'see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx':
+        'mira qué falló:  journalctl -u arx -n 100  ·  si sigue:  sudo systemctl restart arx',
+    'usually passing; if it repeats:  journalctl -u arx -n 100':
+        'suele ser pasajero; si se repite:  journalctl -u arx -n 100',
+    '{n} live sensor(s) watched':
+        '{n} sensor(es) en vivo vigilados',
+    'the sweep failed {n} times in a row ({error})':
+        'el barrido falló {n} veces seguidas ({error})',
+    'Arx could not write its state since {at}':
+        'Arx no puede escribir su estado desde {at}',
+    '{n} incident(s) waiting in memory to be written':
+        '{n} incidente(s) esperando en memoria a escribirse',
+    '{gb} GB free for its state':
+        '{gb} GB libres para su estado',
+    'the last sweep failed ({error})':
+        'el último barrido falló ({error})',
+    'sensor {name} down ({error})':
+        'sensor {name} caído ({error})',
+    '{name} failing ({error})':
+        '{name} falla ({error})',
+    "little disk space left for Arx's state ({free} MB)":
+        'queda poco disco para el estado de Arx ({free} MB)',
+    'sensor {name} restarted {n} time(s)':
+        'sensor {name} relanzado {n} vez/veces',
+    '{name} failed last time ({error})':
+        '{name} falló la última vez ({error})',
+    'with --answers: read the superadmin\'s key ("admin_key") from standard input':
+        'con --answers: lee de la entrada estándar la clave del superadmin («admin_key»)',
+    'unsigned license cache → Core (it is validated again online)':
+        'caché de licencia sin firma → Core (se valida otra vez en línea)',
+    '  files {n}: {first} … {last}':
+        '  ficheros {n}: {first} … {last}',
+    '  starts in the middle of the chain: it continues {name} (no longer on this server)':
+        '  empieza a mitad de la cadena: continúa {name} (ya no está en este servidor)',
+    'set-aside incident log files kept (the log rotates itself, sealed)':
+        'ficheros apartados del registro de incidentes que se guardan (el registro rota solo, sellado)',
+    '{n} incident(s) could not be kept while the disk was full: Arx kept the most serious {m} in memory and wrote them late':
+        '{n} incidente(s) no se pudieron guardar mientras el disco estaba lleno: Arx guardó en memoria los {m} más graves y los escribió después',
+    'license state not readable':
+        'estado de la licencia ilegible',
+    'export {name}: {n} incident line(s) were removed by the log retention before they could be sent':
+        'exportación {name}: la retención del registro borró {n} línea(s) de incidentes antes de que se pudieran enviar',
+    'the incident log retention removed {removed} although it was less than {d} days old: someone may be filling the log to push evidence out':
+        'la retención del registro de incidentes borró {removed} aunque tenía menos de {d} días: alguien puede estar llenando el registro para empujar fuera las pruebas',
+    'the incident log retention removed the oldest set-aside file(s): {removed}':
+        'la retención del registro de incidentes borró el/los apartado(s) más viejo(s): {removed}',
+    'the anchor is older than the oldest log file kept: the seals are checked with the local key only':
+        'el ancla es anterior al fichero más viejo que se guarda: los sellos se comprueban solo con la llave local',
+    "the oldest log file kept continues {name}, which Arx's retention never removed: something else deleted it":
+        'el fichero más viejo que se guarda continúa {name}, que la retención de Arx nunca borró: lo borró otro',
+    "a set-aside incident log file disappeared without Arx's retention: {name}":
+        'un fichero apartado del registro de incidentes desapareció sin la retención de Arx: {name}',
+    'a set-aside incident log file was replaced or changed: {name}':
+        'un fichero apartado del registro de incidentes se sustituyó o cambió: {name}',
+    'the incident log retention had to remove {files} although it was less than {d} days old: something is filling the log fast':
+        'la retención del registro de incidentes tuvo que borrar {files} aunque tenía menos de {d} días: algo está llenando el registro deprisa',
+    'filling the incident log is a way to push the evidence of an attack out of this server; what already reached the witness or an export is safe':
+        'llenar el registro de incidentes es una forma de sacar de este servidor las pruebas de un ataque; lo que ya llegó al testigo o a una exportación está a salvo',
+    '{name} was damaged: Arx did NOT go back to its previous copy on its own (it could bring back a removed account or a revoked key) and authorizes nothing until it is fixed. If the copy is right:  sudo cp {bak} {path}  ·  if not:  sudo arx account init <name>  ·  the damaged file is kept as {aside}':
+        '{name} estaba dañado: Arx NO volvió solo a su copia anterior (podría devolver una cuenta borrada o una clave revocada) y no autoriza nada hasta que se arregle. Si la copia está bien:  sudo cp {bak} {path}  ·  si no:  sudo arx account init <nombre>  ·  el dañado se guarda como {aside}',
+    '{name} was found damaged and set aside as {aside}':
+        '{name} estaba dañado y se apartó como {aside}',
+    'its subscription was refused':
+        'su suscripción fue rechazada',
+    'the anchor could not be applied: it is older than the oldest log file kept and the key steps in between are not on this server; only the witness can vouch for this history':
+        'no se pudo aplicar el ancla: es anterior al fichero más viejo que se guarda y los pasos de llave de entre medias no están en este servidor; solo el testigo puede responder de esta historia',
+    'lines {a}-{b} of the chain are not on this server (retention, or someone): only the witness that received them can prove what they said':
+        'las líneas {a}-{b} de la cadena no están en este servidor (la retención, o alguien): solo el testigo que las recibió puede probar lo que decían',
+    'the history it says its retention removed (lines {a}-{b}) is NOT what the witness received: it was changed before being removed. The witness keeps the original.':
+        'la historia que dice que borró su retención (líneas {a}-{b}) NO es la que recibió el testigo: se cambió antes de borrarla. El testigo guarda la original.',
+    'the last line it says its retention removed (line {b}) is NOT the one the witness received. The witness keeps the original.':
+        'la última línea que dice que borró su retención (la {b}) NO es la que recibió el testigo. El testigo guarda la original.',
+    'its log retention removed {n} line(s) less than 30 days old (lines {a}-{b}): something may be filling its log to push evidence out. The witness keeps them.':
+        'su retención del registro borró {n} línea(s) de menos de 30 días (líneas {a}-{b}): algo puede estar llenando su registro para sacar las pruebas. El testigo las guarda.',
+    'line {seq} of the incident log ({kb} KiB) does not fit in a heartbeat and was not sent to the witness {url}; it stays in the local log and the witness notes the gap':
+        'la línea {seq} del registro de incidentes ({kb} KiB) no cabe en un latido y no se envió al testigo {url}; sigue en el registro local y el testigo anota el hueco',
+    '{name} in {dir} looks like a set-aside incident log but Arx did not write it: it is not verified as part of the log and the retention never removes it':
+        '{name} en {dir} parece un apartado del registro de incidentes pero no lo escribió Arx: no se verifica como parte del registro y la retención nunca lo borra',
+    'if you copied it there, move it elsewhere; if you did not, look at who did':
+        'si lo copiaste tú, muévelo a otro sitio; si no, mira quién lo dejó ahí',
+    'a set-aside incident log file was changed before the retention removed it: the chain breaks at line {seq} ({files}); the witness copy keeps the original':
+        'un apartado del registro de incidentes se cambió antes de que lo borrara la retención: la cadena se rompe en la línea {seq} ({files}); la copia del testigo guarda el original',
+    "could not write the record of the account lock to disk (disk full?): '{user}' was NOT locked, so it can never stay locked without Arx knowing how to open it":
+        "no se pudo escribir en disco el registro del bloqueo de la cuenta (¿disco lleno?): '{user}' NO se bloqueó, para que nunca quede cerrada sin que Arx sepa cómo abrirla",
+    'There is no copy to go back to.':
+        'No hay copia a la que volver.',
+    'The copy is from {date}; Arx has no record of the accounts to compare it with: check it before restoring it.':
+        'La copia es del {date}; Arx no tiene un registro de las cuentas con el que compararla: revísala antes de restaurarla.',
+    'it brings back accounts removed after it: {names}':
+        'trae de vuelta cuentas borradas después: {names}',
+    'it has an older key for: {names} (changed or revoked after the copy)':
+        'tiene una clave anterior para: {names} (cambiada o revocada después de la copia)',
+    'other role, status or permissions for: {names}':
+        'otro rol, estado o permisos para: {names}',
+    'it lacks accounts created after it: {names}':
+        'le faltan cuentas creadas después: {names}',
+    'The copy is from {date} and matches the accounts as Arx last wrote them ({known}).':
+        'La copia es del {date} y coincide con las cuentas tal como Arx las escribió por última vez ({known}).',
+    'The copy is from {date}; compared with the accounts as Arx last wrote them ({known}): {diff}.':
+        'La copia es del {date}; comparada con las cuentas tal como Arx las escribió por última vez ({known}): {diff}.',
+    'DNS watch is not listening (NFLOG group {g}: {error})':
+        'el vigía de DNS no escucha (grupo NFLOG {g}: {error})',
+    'new connections watch is not listening (NFLOG group {g}: {error})':
+        'el vigía de conexiones nuevas no escucha (grupo NFLOG {g}: {error})',
+    'another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on its own; if it persists:  sudo systemctl restart arx':
+        'puede que otro programa tenga ese grupo NFLOG (¿ulogd?):  sudo ss -A netlink  ·  Arx lo reintenta solo; si sigue:  sudo systemctl restart arx',
+    '{name} works again after failing {n} time(s)':
+        '{name} vuelve a funcionar tras fallar {n} vez/veces',
+    '{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it works again':
+        '{name} falló {n} de sus últimas {m} vueltas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
+    "Arx's audit rules could not be loaded ({error}): writes to identity files, canaries, denied reads and authorship are not seen until they load; Arx retries every {m} min":
+        'no se pudieron cargar las reglas de audit de Arx ({error}): las escrituras en ficheros de identidad, los cebos, las lecturas negadas y la autoría no se ven hasta que carguen; Arx lo reintenta cada {m} min',
+    "auditctl hanging or failing leaves auditd without Arx's rules while everything else looks fine":
+        'un auditctl colgado o que falla deja auditd sin las reglas de Arx mientras todo lo demás parece en orden',
+    'a copy of {path} in /run/arx/overlay was not left there by Arx (only its memory-only state files go there): discarded without reading it':
+        'una copia de {path} en /run/arx/overlay no la dejó Arx (ahí solo van sus ficheros de estado que esperan en memoria): descartada sin leerla',
+    'only root can write there: someone with root tried to slip a file past Arx':
+        'ahí solo escribe root: alguien con root intentó colar un fichero a Arx',
+    'lines missing: {a}-{b} of its incident log never reached the witness (the server says they are gone: skipped or removed before they were sent); the witness checks the chain again from line {c}':
+        'faltan líneas: las {a}-{b} de su registro de incidentes no llegaron nunca al testigo (el servidor dice que ya no están: saltadas o borradas antes de salir); el testigo vuelve a comprobar la cadena desde la línea {c}',
+    "the account '{user}' is locked the way Arx locks accounts but Arx has no record of it (locked with the disk full and restarted before the record reached the disk?). If you want it open:  sudo usermod -U {user} && sudo chage -E -1 {user}":
+        "la cuenta '{user}' está cerrada como las cierra Arx pero Arx no tiene registro de ello (¿cerrada con el disco lleno y reiniciado antes de que el registro llegara al disco?). Si la quieres abierta:  sudo usermod -U {user} && sudo chage -E -1 {user}",
+    "a lock without its record cannot be undone with arx unlock; it can also be someone else's lock":
+        'un bloqueo sin su registro no se deshace con arx unlock; también puede ser el bloqueo de otra persona',
+    # 0.1.2 · cadena
+    "removed {fpr}":
+        "quitada {fpr}",
+    "imported {path}":
+        "importado {path}",
+    "could not import {path}":
+        "no se pudo importar {path}",
+    "emptied the dnf cache of Arx's repository":
+        "vaciada la caché de dnf del repositorio de Arx",
+    "Arx's repository keys in the rpm database were brought up to date: {what}":
+        "las llaves del repositorio de Arx en la base de rpm se pusieron al día: {what}",
+    "{path} is not the keyring this Arx brings: when the previous key retires, apt will stop seeing Arx's updates":
+        "{path} no es el llavero que trae este Arx: cuando se retire la llave anterior, apt dejará de ver las versiones de Arx",
+    "sudo cp {src} {dst}":
+        "sudo cp {src} {dst}",
+    "{path} is not the key this Arx brings":
+        "{path} no es la llave que trae este Arx",
+    "the rpm database has an outdated Arx key ({n}): the service renews it":
+        "la base de rpm tiene una llave de Arx desfasada ({n}): la renueva el servicio",
+    "sudo systemctl restart arx  (or wait: it checks every 6 h)":
+        "sudo systemctl restart arx  (o espera: lo mira cada 6 h)",
+    "no Arx repository configured here":
+        "aquí no hay un repositorio de Arx configurado",
+    "Arx's repository keys match this version ({where})":
+        "las llaves del repositorio de Arx son las de esta versión ({where})",
+    "{path} takes Arx's key from the network: whoever controls that site could slip in another one":
+        "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
+    "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
+        "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
 }

@@ -63,7 +63,7 @@ def _registry() -> dict[str, dict]:
 
 def _save() -> None:
     try:
-        config.write_json(_file(), _registry())
+        config.write_json(_file(), _registry(), soft=True)
     except OSError:
         pass  # sin disco la ráfaga sigue funcionando en memoria; solo se pierde al reiniciar
 

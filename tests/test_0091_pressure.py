@@ -6,6 +6,7 @@ Segunda vuelta (47355193534): el aviso nombraba a Arx y no a la tormenta (se com
 antes), el freno general ya estaba agotado por otras acciones, y el hilo de fanotify se comía el techo de CPU leyendo
 /proc de exec que luego descartaba.
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -177,6 +178,7 @@ class ThrottleTests(unittest.TestCase):
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "s"), os.path.join(d, "c")
         self.runs = []
 
@@ -255,6 +257,7 @@ class ThrottleTests(unittest.TestCase):
 class MeasureTests(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         for target, name, value in ((pressure, "CGROUP_ROOT", self.d), (pressure, "_sleep", self._tick)):
             p = mock.patch.object(target, name, value)
             p.start()
@@ -506,7 +509,8 @@ class NetlinkReaderTests(unittest.TestCase):
                 [p for p, _ in pending])), mock.patch.object(execwatch, "_observe", lambda what, pid: None):
             with self.assertRaises(Stop):
                 execwatch._listen(Sock(), "", lambda: False)
-        self.assertEqual(timeouts[:2], [None, execwatch.ASYNC_WAIT_S])  # bloqueante solo sin pendientes
+        # 0.1.2 (04-A2): sin pendientes ya no bloquea sin fin: despierta cada IDLE_BEAT_S para dejar su latido
+        self.assertEqual(timeouts[:2], [execwatch.IDLE_BEAT_S, execwatch.ASYNC_WAIT_S])
         self.assertEqual(retries[0], [4242])
 
     def test_fanotify_counts_who_starts_programs_and_marks_what_is_not_a_service(self):

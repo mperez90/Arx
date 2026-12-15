@@ -817,10 +817,25 @@ class Accounts:
         slices = self.slices()
         changed = slices != getattr(self, "last_slices", None)
         self.last_slices = slices
+        asked = self.__dict__.setdefault("asked", {})
+        now = time.monotonic()
+        asig = None
         for uid in set(slices) | {int(u) for u in extra if u is not None} | self.seen:
-            if uid not in self.known:
-                self.known[uid] = self.judge(uid)
+            if uid in self.known and (self.known[uid] is not None or now - asked.get(uid, -1e9) < UNKNOWN_RETRY_S):
+                continue
+            asked[uid] = now
+            if self.judge is _account_is_admin:
+                # admins.py de contención-identidad: sin esperar a sudo (block=False: lo guardado, o lo pregunta en
+                # segundo plano y contesta None mientras tanto); la firma de sudoers & co., una vez por vuelta
+                if asig is None:
+                    from arx.modules import admins
+                    asig = admins.signature()
+                value = _account_is_admin(uid, sig=asig, block=False)
+            else:
+                value = self.judge(uid)
+            if uid not in self.known or self.known[uid] != value:
                 changed = True
+            self.known[uid] = value
         self.seen |= set(slices) | {int(u) for u in extra if u is not None}
         # sin sesión abierta, 1 (ningún cgroup de nivel 2 tiene ese id): la cuenta administra pero ese proceso no está
         # en su slice, así que cuenta como servicio (un loginuid escrito por un servicio no lo hace administrador)
@@ -883,7 +898,12 @@ class SliceWatch:
             self.fd = -1
 
 
-def _account_is_admin(uid: int) -> bool | None:
+UNKNOWN_RETRY_S = 2.0   # lo que aún no se sabe se vuelve a mirar (en la caché de admins: sin coste)
+
+
+def _account_is_admin(uid: int, sig: tuple | None = None, block: bool = True) -> bool | None:
+    """admins.account_is_admin (contención-identidad: grupos por NSS también de sssd/LDAP, pam_wheel, doas y
+    `sudo -n -l -U`, y solo concesiones equivalentes a root: ALL o una shell). None: no se puede decidir."""
     import pwd
     try:
         name = pwd.getpwuid(uid).pw_name
@@ -891,7 +911,7 @@ def _account_is_admin(uid: int) -> bool | None:
         return None
     try:
         from arx.modules import admins
-        return admins.account_is_admin(name, uid)
+        return admins.account_is_admin(name, uid, block=block, sig=sig)
     except Exception:  # noqa: BLE001
         return None
 

@@ -10,7 +10,9 @@ una herramienta alterados, y cualquier escritura de una sesión de login.
 
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -37,6 +39,7 @@ OWNERS = {"/etc/sudoers": "sudo", "/etc/sudoers.d/README": "sudo", "/usr/bin/dpk
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"

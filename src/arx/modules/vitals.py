@@ -1,0 +1,628 @@
+"""Arx · vitals: lo que dice que el guardián sigue viendo (revisión 0.1.2: 04-A1, A2, A3 y M8).
+
+El latido decía «el guardián barrió» aunque media vigilancia estuviera ciega: un detector roto fallaba en cada barrido
+con una línea en el journal y nada más; un hilo de sensor muerto (el vigía de puertos tras un ENOBUFS, el seguidor del
+journal) no lo relanzaba nadie; con el disco lleno el servicio moría y rearrancaba en bucle sin un aviso. Aquí se lleva
+la cuenta y se dice, una vez por episodio:
+
+  · detectores (A3): cada parte del guardián que corre envuelta (`guard._quietly`) cuenta sus fallos seguidos; al
+    tercero, `detector_failed` (alto); al volver, `detector_recovered` en el registro. Un fallo por falta de sitio en el
+    disco no cuenta aquí: eso es `disk_full`.
+  · el barrido entero (A3): fallos seguidos; al tercero, aviso directo por los canales y al registro (sin pasar por el
+    barrido, que es lo que falla).
+  · hilos de sensores (A2): una tabla nombre → (sano, última actividad, cómo relanzarlo) que el guardián revisa en cada
+    barrido. Un hilo muerto o sin actividad se relanza; al segundo fallo en una hora, `sensor_down` (alto). Los
+    relanzados siguen con espera creciente (no en bucle) mientras fallen.
+  · disco (A1): `statvfs` del directorio de estado en cada barrido: `disk_low` (medio) antes de llegar a cero; cuando
+    una escritura no cupo, `disk_full` (alto). Al volver el sitio, lo que esperaba en memoria se escribe.
+  · estado corrupto (M8): lo que `config.read_json` apartó, como `state_corrupt` (alto).
+
+Todo vive en memoria (con el disco lleno también funciona) y sale a `watch.json` para `arx doctor` y `arx status`. Un
+episodio lleva su fecha en la huella: el siguiente vuelve a avisar, el mismo no se repite aunque `findings.json` no se
+pueda escribir.
+"""
+from __future__ import annotations
+
+import errno
+import itertools
+import os
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from arx import config
+from arx.i18n import tr
+
+DETECTOR_FAIL_AFTER = 3          # fallos de un detector en la ventana hasta avisar (G-N3: no solo seguidos)
+DETECTOR_WINDOW = 6              # las últimas vueltas que cuentan
+SWEEP_FAIL_AFTER = 3             # barridos fallidos seguidos hasta el aviso directo
+SENSOR_FAILS_WINDOW_S = 3600     # el segundo fallo de un sensor dentro de esto es `sensor_down`
+SENSOR_HEALTHY_S = 3600          # sano tanto tiempo seguido: el episodio se cierra
+RESTART_BACKOFF_S = (0, 60, 300, 900)   # espera antes de cada relanzado de un mismo sensor (0: el primero, ya)
+DISK_LOW_BYTES = 256 << 20       # por debajo, aviso: aún cabe todo, pero no por mucho
+DISK_LOW_INODES = 2000
+DETECTORS_MAX = 512              # etiquetas distintas que se recuerdan (acotado)
+
+_lock = threading.Lock()
+_detectors: dict[str, dict] = {}
+_sweep = {"consecutive": 0, "total": 0, "since": None, "error": None, "alerted": False}
+_sensors: dict[str, dict] = {}
+_disk: dict = {"low": False, "full_since": None, "alerted_full": None, "free": None, "size": None,
+               "inodes_free": None, "checked": None}
+_pending: list[dict] = []        # hallazgos de un solo uso para el barrido siguiente
+_records: list[dict] = []        # lo que va al registro (lo escribe el guardián desde su hilo)
+
+
+def _iso(t: float | None = None) -> str:
+    return datetime.fromtimestamp(time.time() if t is None else t, timezone.utc).isoformat(timespec="seconds")
+
+
+_episodes = itertools.count(1)
+
+
+def _episode(t: float) -> str:
+    """El comienzo de un episodio en la huella, con un número de este proceso: dos episodios nunca la comparten."""
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y%m%dT%H%M%S") + f"#{next(_episodes)}"
+
+
+def _here() -> str:
+    """Lo pendiente es del directorio de estado donde se vio (en el servicio no cambia nunca; en las pruebas, sí)."""
+    try:
+        return str(config.state_dir())
+    except (OSError, SystemExit):
+        return ""
+
+
+def _queue(finding: dict) -> None:
+    with _lock:
+        if len(_pending) < 64:
+            _pending.append((_here(), finding))
+
+
+def report(finding: dict) -> None:
+    """Un hallazgo de la salud del guardián que sale en el barrido siguiente (lo usa el arranque)."""
+    _queue(finding)
+
+
+def _note(entry: dict) -> None:
+    with _lock:
+        if len(_records) < 128:
+            _records.append((_here(), {"at": _iso(), **entry}))
+
+
+def take_findings() -> list[dict]:
+    """Los hallazgos de salud pendientes (cada uno sale una vez)."""
+    here = _here()
+    with _lock:
+        out, _pending[:] = [f for d, f in _pending if d == here], []
+    return out
+
+
+def take_records() -> list[dict]:
+    here = _here()
+    with _lock:
+        out, _records[:] = [r for d, r in _records if d == here], []
+    return out
+
+
+# ── detectores (A3) ──────────────────────────────────────────────────────────
+def _disk_error(e: BaseException | None) -> bool:
+    return isinstance(e, OSError) and getattr(e, "errno", None) in config.UNWRITABLE_ERRNOS
+
+
+# Revisión de la pista (G4, G8):
+#   · se cuenta por detector y por VUELTA del guardián, no por llamada: un envoltorio por elemento (`_prepare` de cada
+#     hallazgo, `response.record` de cada registro) mezclaba éxitos y fallos de un mismo barrido. En una vuelta, un
+#     detector «falló» si alguna de sus llamadas falló. Lo que corre en otros hilos sigue contando por llamada;
+#   · el episodio se cierra solo tras DETECTOR_OK_AFTER vueltas buenas seguidas que además duren DETECTOR_OK_S: uno que
+#     falla 3 de cada 4 barridos daba 10 avisos altos en 20 minutos; ahora, uno.
+DETECTOR_OK_AFTER = 3
+DETECTOR_OK_S = 600.0
+_cycle: dict = {"thread": None, "seen": {}}
+
+
+def cycle_begin() -> None:
+    """El guardián empieza una vuelta (en su hilo)."""
+    _cycle["thread"] = threading.get_ident()
+    _cycle["seen"] = {}
+
+
+def cycle_end() -> None:
+    """Acaba la vuelta: cada detector que corrió cuenta una vez, como fallo si alguna de sus llamadas falló."""
+    seen, _cycle["seen"], _cycle["thread"] = _cycle["seen"], {}, None
+    for label, r in seen.items():
+        _apply(label, r["name"], r["error"])
+
+
+def detector_result(label: str, name: str, error: BaseException | None) -> None:
+    """Lo llama `guard._quietly` tras cada llamada: `error` None si fue bien."""
+    if _cycle["thread"] == threading.get_ident():
+        rec = _cycle["seen"].get(label)
+        if rec is None:
+            if error is None and label not in _detectors:
+                return   # lo de siempre: nada que anotar
+            rec = _cycle["seen"][label] = {"name": name, "error": None}
+        if error is not None:
+            rec["name"], rec["error"] = name, error
+        return
+    if error is None and label not in _detectors:
+        return
+    _apply(label, name, error)
+
+
+def _apply(label: str, name: str, error: BaseException | None) -> None:
+    """G-N3 (0.1.2): se cuenta en una ventana (DETECTOR_FAIL_AFTER fallos de las últimas DETECTOR_WINDOW vueltas), no
+    solo seguidos: uno que falla una vuelta sí y otra no daba 0 avisos en 40 vueltas y doctor nunca marcaba ✗."""
+    now = time.time()
+    with _lock:
+        d = _detectors.get(label)
+        if error is None:
+            if d is None:
+                return
+            win = d["window"] = (d.get("window") or [])[-(DETECTOR_WINDOW - 1):] + [False]
+            d["n"] = 0
+            if not d["alerted"]:
+                if not any(win):
+                    d.update(since=None, error=None, ok=0, ok_since=None, fails_episode=0)
+                return
+            d["ok"] = int(d.get("ok") or 0) + 1
+            d["ok_since"] = d.get("ok_since") or now
+            if d["ok"] < DETECTOR_OK_AFTER or now - d["ok_since"] < DETECTOR_OK_S:
+                return
+            n, since = d["fails_episode"], d["since"]
+            d.update(alerted=False, since=None, error=None, ok=0, ok_since=None, fails_episode=0, window=[])
+            closing = True
+        else:
+            closing = False
+            if d is None:
+                if len(_detectors) >= DETECTORS_MAX:
+                    _detectors.pop(next(iter(_detectors)))
+                d = _detectors[label] = {"name": name, "n": 0, "since": None, "error": None, "alerted": False,
+                                         "total": 0, "ok": 0, "ok_since": None, "fails_episode": 0, "window": []}
+            d["window"] = (d.get("window") or [])[-(DETECTOR_WINDOW - 1):] + [True]
+            d["n"] += 1
+            d["total"] += 1
+            d["fails_episode"] = int(d.get("fails_episode") or 0) + 1
+            d["ok"], d["ok_since"] = 0, None
+            d["error"] = f"{type(error).__name__}: {error}"[:200]
+            if d["since"] is None:
+                d["since"] = now
+            fails = sum(d["window"])
+            if fails < DETECTOR_FAIL_AFTER or d["alerted"] or _disk_error(error):
+                return
+            d["alerted"] = True
+            since, n, err, runs = d["since"], fails, d["error"], len(d["window"])
+    if closing:
+        _note({"kind": "detector_recovered", "sev": "info", "detector": name, "failures": n,
+               "fp_key": f"detector_recovered|{name}",
+               "detail": tr("{name} works again after failing {n} time(s)", name=name, n=n)})
+        return
+    _queue({"sev": "high", "kind": "detector_failed", "item": name,
+            "detail": tr("{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it "
+                         "works again", name=name, n=n, m=runs, error=err),
+            "why": tr("a broken detector leaves a blind spot while the guard keeps reporting that it sweeps"),
+            "target": {"detector": name, "error": err},
+            "fp_key": f"detector_failed|{name}|{_episode(since)}"})
+
+
+def detectors_status() -> dict:
+    """`failing`: fallos en la ventana; `alerted`: el episodio sigue abierto (doctor marca ✗ hasta que se cierre)."""
+    with _lock:
+        return {d["name"]: {"failing": sum(d.get("window") or []), "in_a_row": d["n"],
+                            "alerted": bool(d["alerted"]), "since": _iso(d["since"]) if d["since"] else None,
+                            "error": d["error"], "total": d["total"]}
+                for d in _detectors.values() if d["n"] or d["total"]}
+
+
+# ── el barrido entero (A3) ───────────────────────────────────────────────────
+def sweep_failed(error: BaseException) -> str | None:
+    """Un barrido falló. Devuelve el texto del aviso directo cuando toca (el tercero seguido), si no None."""
+    with _lock:
+        s = _sweep
+        s["consecutive"] += 1
+        s["total"] += 1
+        s["error"] = f"{type(error).__name__}: {error}"[:200]
+        if s["since"] is None:
+            s["since"] = time.time()
+        if s["consecutive"] < SWEEP_FAIL_AFTER or s["alerted"]:
+            return None
+        s["alerted"] = True
+        n, err = s["consecutive"], s["error"]
+    _note({"kind": "sweep_failed", "sev": "high", "failures": n, "error": err, "fp_key": "sweep_failed",
+           "detail": tr("the guard's sweep failed {n} times in a row ({error}): Arx is not seeing this server",
+                        n=n, error=err)})
+    return tr("⚠ Arx: the sweep failed {n} times in a row ({error}). Arx is still running but is not seeing this "
+              "server; see  journalctl -u arx -n 50  and  arx doctor", n=n, error=err)
+
+
+def sweep_ok() -> str | None:
+    """Un barrido terminó. Si venía de fallar, lo anota; devuelve el aviso de vuelta si hubo aviso de caída."""
+    with _lock:
+        s = _sweep
+        if not s["consecutive"]:
+            return None
+        n, alerted = s["consecutive"], s["alerted"]
+        s.update(consecutive=0, since=None, error=None, alerted=False)
+    _note({"kind": "sweep_recovered", "sev": "info", "failures": n, "fp_key": "sweep_recovered",
+           "detail": tr("the guard's sweep works again after {n} failed sweep(s)", n=n)})
+    return tr("Arx: the sweep works again after {n} failed sweep(s).", n=n) if alerted else None
+
+
+def sweep_status() -> dict:
+    with _lock:
+        s = dict(_sweep)
+    return {"failing": s["consecutive"], "failures_total": s["total"], "error": s["error"],
+            "since": _iso(s["since"]) if s["since"] else None}
+
+
+# ── hilos de sensores (A2) ───────────────────────────────────────────────────
+def register_sensor(name: str, health, restart, label: str | None = None) -> None:
+    """`health()` → {"alive": bool, "idle_s": segundos sin actividad o None, "stale_s": desde cuánto es atasco o None,
+    "error": texto o None}; `restart()` → True si volvió a arrancar. Lo registra el guardián al arrancar cada sensor."""
+    with _lock:
+        prev = _sensors.get(name) or {}
+        _sensors[name] = {"health": health, "restart": restart, "label": label or name,
+                          "fails": list(prev.get("fails") or []), "restarts": int(prev.get("restarts") or 0),
+                          "down": bool(prev.get("down")), "next_try": 0.0, "healthy_since": time.monotonic(),
+                          "state": "ok", "error": None, "idle_s": None, "down_since": prev.get("down_since")}
+
+
+def check_sensors(now: float | None = None) -> None:
+    """Cada barrido: lo muerto o atascado se relanza; lo que falla dos veces en una hora es `sensor_down`."""
+    now = time.monotonic() if now is None else now
+    with _lock:
+        items = list(_sensors.items())
+    for name, s in items:
+        try:
+            h = s["health"]() or {}
+        except Exception as e:  # noqa: BLE001 - preguntar por la salud nunca tumba al guardián
+            h = {"alive": False, "error": f"{type(e).__name__}: {e}"}
+        idle, stale = h.get("idle_s"), h.get("stale_s")
+        if h.get("deaf"):   # G1: hilo vivo pero sin suscripción (el kernel la negó): también es un fallo
+            h = {**h, "alive": False, "error": h.get("error") or tr("its subscription was refused")}
+        stuck = h.get("alive") and idle is not None and stale is not None and idle > stale
+        s["idle_s"] = idle
+        if h.get("alive") and not stuck:
+            s["state"] = "down" if s["down"] else "ok"
+            if s["down"] and now - s["healthy_since"] >= SENSOR_HEALTHY_S:
+                s["down"] = False
+                s["state"] = "ok"
+                s["fails"].clear()
+                _note({"kind": "sensor_recovered", "sev": "info", "sensor": name, "fp_key": f"sensor_recovered|{name}",
+                       "detail": tr("the {name} sensor has been working for an hour again", name=s["label"])})
+            continue
+        s["healthy_since"] = now
+        s["error"] = h.get("error") or (tr("stuck: no activity for {s} s", s=int(idle)) if stuck else
+                                        tr("its thread stopped"))
+        if now < s["next_try"]:
+            s["state"] = "down" if s["down"] else "restarting"
+            continue
+        s["fails"] = [t for t in s["fails"] if now - t < SENSOR_FAILS_WINDOW_S] + [now]
+        s["restarts"] += 1
+        try:
+            ok = bool(s["restart"]())
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            s["error"] = f"{s['error']}; {type(e).__name__}: {e}"[:200]
+        wait = RESTART_BACKOFF_S[min(len(s["fails"]), len(RESTART_BACKOFF_S) - 1)]
+        s["next_try"] = now + wait
+        s["state"] = "restarted" if ok else "down"
+        _note({"kind": "sensor_restarted" if ok else "sensor_restart_failed", "sev": "low" if ok else "med",
+               "sensor": name, "error": s["error"], "fp_key": f"sensor_restarted|{name}",
+               "detail": tr("the {name} sensor stopped ({error}) and was restarted", name=s["label"],
+                            error=s["error"]) if ok else
+               tr("the {name} sensor stopped ({error}) and could not be restarted", name=s["label"],
+                  error=s["error"])})
+        if len(s["fails"]) >= 2 and not s["down"]:
+            s["down"] = True
+            s["down_since"] = time.time()
+            _queue({"sev": "high", "kind": "sensor_down", "item": name,
+                    "detail": tr("the {name} sensor failed twice within an hour ({error}): until it holds, what it "
+                                 "sees live is only seen at each sweep, or not at all", name=s["label"],
+                                 error=s["error"]),
+                    "why": tr("a sensor that dies or hangs in silence is a blind spot an attacker can cause"),
+                    "target": {"sensor": name, "error": s["error"]},
+                    "fp_key": f"sensor_down|{name}|{_episode(s['down_since'])}"})
+
+
+def sensors_status() -> dict:
+    with _lock:
+        return {n: {"state": s["state"], "restarts": s["restarts"], "error": s["error"] if s["state"] != "ok" else None,
+                    "idle_s": None if s["idle_s"] is None else int(s["idle_s"])}
+                for n, s in _sensors.items()}
+
+
+# ── disco (A1) ───────────────────────────────────────────────────────────────
+# Revisión de la pista (R11, G4): «disco lleno» era un indicador único que cualquier escritura que salía bien borraba;
+# con el disco casi lleno (caben las pequeñas, no la línea base) daba un `disk_full` alto cada dos barridos, o ninguno.
+# Ahora va por ruta (config lleva qué rutas no se pudieron escribir y las quita cuando se vuelven a escribir). Desde la
+# verificación (G-N4) el episodio acaba cuando no queda ninguna ruta pendiente durante DISK_CLOSE_S (no hace falta que
+# sobre sitio: eso lo dice disk_low), y uno nuevo tras un «recuperado» avisa otra vez.
+DISK_CLOSE_S = 300.0          # G-N4: «disco lleno» se cierra tras este tiempo sin nada pendiente de escribir
+DISK_STALE_PATH_S = 600.0     # una ruta que no ha vuelto a fallar en este tiempo se olvida
+
+
+def check_disk(path=None, now: float | None = None) -> None:
+    """Cada barrido: sitio libre en el directorio de estado y si alguna escritura no cupo."""
+    now = time.time() if now is None else now
+    path = path or config.state_dir()
+    try:
+        v = os.statvfs(path)
+        free, size = v.f_bavail * v.f_frsize, v.f_blocks * v.f_frsize
+        ifree = v.f_favail if v.f_files else None
+    except (OSError, AttributeError):
+        free = size = ifree = None
+    low_now = free is not None and (free < DISK_LOW_BYTES or (ifree is not None and ifree < DISK_LOW_INODES))
+    back = free is not None and free >= 2 * DISK_LOW_BYTES and (ifree is None or ifree >= 2 * DISK_LOW_INODES)
+    # G-N4 (0.1.2): una ruta que lleva DISK_STALE_PATH_S sin volver a fallar se olvida aunque quede poco sitio (lo que
+    # espera en memoria se reintenta en cada vuelta y, si sigue sin caber, vuelve a fallar): con 400 MB libres y todo
+    # escribiéndose bien, «disco lleno» no se cerraba nunca y doctor daba ✗ para siempre
+    config.forget_unwritable(DISK_STALE_PATH_S, now)
+    u = config.unwritable()
+    pending = bool(u.get("paths"))
+    with _lock:
+        _disk.update(free=free, size=size, inodes_free=ifree, checked=now)
+        was_low = _disk["low"]
+        if low_now and not was_low:
+            _disk["low"] = True
+        elif was_low and back:
+            _disk["low"] = False
+        episode = _disk.get("episode")
+        new_full = recovered = False
+        if pending:
+            _disk["clear_since"] = None
+            if episode is None:
+                # G-N4: cada episodio tras un «recuperado» avisa otra vez (antes, uno a menos de una hora se agrupaba
+                # con el anterior en silencio aunque el registro ya hubiera dicho «recuperado»). Un disco que oscila
+                # no avisa diez veces: el episodio solo se cierra tras DISK_CLOSE_S seguidos sin nada pendiente
+                episode = _disk["episode"] = now
+                new_full = True
+        elif episode is not None:
+            clear = _disk.get("clear_since")
+            if clear is None:
+                clear = _disk["clear_since"] = now
+            if now - clear >= DISK_CLOSE_S:   # nada pendiente durante unos minutos: el poco sitio ya lo dice disk_low
+                _disk["episode"], _disk["episode_last"], _disk["episode_end"] = None, episode, now
+                _disk["clear_since"] = None
+                recovered = True
+        _disk["full_since"] = _disk.get("episode")
+    if low_now and not was_low:
+        _queue({"sev": "med", "kind": "disk_low", "item": str(path),
+                "detail": tr("little room left where Arx keeps its state ({path}): {free} MB free", path=path,
+                             free=int((free or 0) >> 20)),
+                "why": tr("with the disk full Arx can no longer note what it does or sees; filling the disk is a "
+                          "way to blind it"),
+                "target": {"path": str(path), "free": free, "inodes_free": ifree},
+                "fp_key": f"disk_low|{path}|{_episode(now)}"})
+    if new_full:
+        code = errno.errorcode.get(u.get("errno") or 0, "?")
+        _queue({"sev": "high", "kind": "disk_full", "item": str(path),
+                "detail": tr("Arx could not write its state ({code} on {file}): it keeps watching and acting, keeps "
+                             "the newest incidents in memory and writes them when there is room again",
+                             code=code, file=u.get("path")),
+                "why": tr("with the disk full Arx can no longer note what it does or sees; filling the disk is a "
+                          "way to blind it"),
+                "target": {"path": str(path), "file": u.get("path"), "errno": code, "free": free,
+                           "files": sorted(u.get("paths") or {})[:20]},
+                "fp_key": f"disk_full|{path}|{_episode(episode)}"})
+    if recovered:
+        _note({"kind": "disk_recovered", "sev": "info", "fails": u.get("fails"), "fp_key": "disk_recovered",
+               "detail": tr("Arx can write its state again")})
+
+
+def disk_status() -> dict:
+    with _lock:
+        d = dict(_disk)
+    u = config.unwritable()
+    ep = d.get("episode")
+    return {"free": d["free"], "size": d["size"], "inodes_free": d["inodes_free"], "low": d["low"],
+            "full": ep is not None or bool(u.get("paths")), "full_since": _iso(ep) if ep else None,
+            "write_failures": u.get("fails") or 0, "files_pending": len(u.get("paths") or {})}
+
+
+# ── estado corrupto (M8) ─────────────────────────────────────────────────────
+def check_log_retention() -> None:
+    """R4: la retención del registro borró un apartado de menos de 30 días: alguien puede estar llenándolo para empujar
+    fuera las pruebas. Aviso medio (lo sellado ya lo dice en `log_rotated`)."""
+    from arx.modules import logchain
+    for ev in logchain.take_early_removals():
+        files = ", ".join(ev.get("files") or [])
+        _queue({"sev": "med", "kind": "log_flooded", "item": files,
+                "detail": tr("the incident log retention had to remove {files} although it was less than {d} days "
+                             "old: something is filling the log fast", files=files, d=logchain.RETENTION_EARLY_DAYS),
+                "why": tr("filling the incident log is a way to push the evidence of an attack out of this server; "
+                          "what already reached the witness or an export is safe"),
+                "target": {"files": ev.get("files")}, "fp_key": f"log_flooded|{files}"})
+    _check_foreign_logs()
+
+
+_foreign_reported: set[str] = set()
+FOREIGN_CHECK_S = 600.0   # leer la primera línea de cada apartado cada barrido no hace falta: cada 10 min
+_foreign_at: dict = {}
+
+
+def _check_foreign_logs() -> None:
+    """R-N5: un fichero con el patrón de los apartados del registro que no es de Arx (una copia del administrador, algo
+    dejado ahí): ni se verifica como parte del registro ni lo borra la retención. Se dice una vez, por si no es de
+    nadie que conozcas."""
+    from arx.modules import logchain, response
+    here, mono = _here(), time.monotonic()
+    if here in _foreign_at and mono - _foreign_at[here] < FOREIGN_CHECK_S:
+        return
+    _foreign_at[here] = mono
+    try:
+        log = response._incidents_path()
+        names = logchain.foreign_files(log)
+    except (OSError, SystemExit):
+        return
+    for n in names:
+        key = f"{log.parent}/{n}"
+        if key in _foreign_reported:
+            continue
+        _foreign_reported.add(key)
+        _queue({"sev": "low", "kind": "log_foreign_file", "item": n,
+                "detail": tr("{name} in {dir} looks like a set-aside incident log but Arx did not write it: it is not "
+                             "verified as part of the log and the retention never removes it", name=n, dir=log.parent),
+                "why": tr("if you copied it there, move it elsewhere; if you did not, look at who did"),
+                "target": {"file": str(log.parent / n)}, "fp_key": f"log_foreign_file|{n}"})
+
+
+_corrupt_reported: set[str] = set()   # copias `*.corrupt-*` ya avisadas en este proceso (y su huella, en findings)
+
+
+def check_state() -> None:
+    """Lo que se encontró dañado: lo de este proceso, lo que dejó la CLI (R6: si la primera en leerlo era la CLI, el
+    aviso se perdía) y cualquier copia `*.corrupt-*` nueva en los directorios de Arx."""
+    check_log_retention()
+    dirs = {}
+    for kind in (config.state_dir, config.config_dir):
+        try:
+            d = kind().resolve()
+            dirs[str(d)] = d
+        except (OSError, SystemExit):
+            continue
+    for ev in config.take_run_rejected():   # N2: una copia en /run/arx/overlay que Arx no dejó
+        _queue({"sev": "high", "kind": "run_overlay_refused", "item": ev.get("path"),
+                "detail": tr("a copy of {path} in /run/arx/overlay was not left there by Arx (only its memory-only "
+                             "state files go there): discarded without reading it", path=ev.get("path")),
+                "why": tr("only root can write there: someone with root tried to slip a file past Arx"),
+                "target": {"path": ev.get("path")}, "fp_key": f"run_overlay_refused|{ev.get('path')}|{ev.get('at')}"})
+    events = config.take_corrupt_events() + config.take_corrupt_markers()
+    for d in dirs.values():   # lo que nadie avisó (un proceso que murió antes, un marcador que no se pudo escribir)
+        try:
+            names = [n for n in os.listdir(d) if ".corrupt-" in n and not n.startswith(".")]
+        except OSError:
+            continue
+        for n in names:
+            if n not in _corrupt_reported:
+                base = n.split(".corrupt-", 1)[0]
+                events.append({"path": str(d / base), "aside": str(d / n), "restored": None,
+                               "fail_closed": base in config.NO_AUTO_RESTORE})
+    for ev in events:
+        try:
+            if str(os.path.realpath(os.path.dirname(str(ev.get("path"))))) not in dirs:
+                continue   # de otro directorio de estado (solo pasa en las pruebas)
+        except (OSError, TypeError):
+            continue
+        name = os.path.basename(str(ev.get("path")))
+        aside = os.path.basename(str(ev.get("aside")))
+        if aside in _corrupt_reported:
+            continue
+        _corrupt_reported.add(aside)
+        closed = bool(ev.get("fail_closed"))
+        if closed:
+            path, bak = str(ev.get("path")), str(ev.get("path")) + ".bak"
+            detail = tr("{name} was damaged: Arx did NOT go back to its previous copy on its own (it could bring back "
+                        "a removed account or a revoked key) and authorizes nothing until it is fixed. If the copy is "
+                        "right:  sudo cp {bak} {path}  ·  if not:  sudo arx account init <name>  ·  the damaged file "
+                        "is kept as {aside}", name=name, bak=bak, path=path, aside=aside)
+            if name == "accounts.json":
+                detail += " " + _bak_diff_text(ev.get("bak_diff") or config.accounts_bak_diff(Path(path)))
+        elif ev.get("restored"):
+            detail = tr("{name} was damaged (a power cut or a full disk?): Arx went back to its previous copy; the "
+                        "damaged file is kept as {aside}", name=name, aside=aside)
+        elif ev.get("restored") is None:
+            detail = tr("{name} was found damaged and set aside as {aside}", name=name, aside=aside)
+        else:
+            detail = tr("{name} was damaged and there was no copy to go back to: Arx starts that part empty; the "
+                        "damaged file is kept as {aside}", name=name, aside=aside)
+        _queue({"sev": "crit" if closed else "high", "kind": "state_corrupt", "item": name, "detail": detail,
+                "why": tr("a state file Arx relies on was not what Arx wrote"),
+                "target": {"path": ev.get("path"), "aside": ev.get("aside"), "restored": bool(ev.get("restored"))},
+                "fp_key": f"state_corrupt|{aside}"})
+
+
+def _bak_diff_text(diff: dict) -> str:
+    """Verificación 0.1.2 (accounts.json): qué traería la copia, para decidir con datos si se restaura."""
+    if not diff.get("bak"):
+        return tr("There is no copy to go back to.")
+    if not diff.get("known"):
+        return tr("The copy is from {date}; Arx has no record of the accounts to compare it with: check it before "
+                  "restoring it.", date=diff["bak"])
+    parts = []
+    if diff.get("revived"):
+        parts.append(tr("it brings back accounts removed after it: {names}", names=", ".join(diff["revived"])))
+    if diff.get("key"):
+        parts.append(tr("it has an older key for: {names} (changed or revoked after the copy)",
+                        names=", ".join(diff["key"])))
+    if diff.get("role"):
+        parts.append(tr("other role, status or permissions for: {names}", names=", ".join(diff["role"])))
+    if diff.get("missing"):
+        parts.append(tr("it lacks accounts created after it: {names}", names=", ".join(diff["missing"])))
+    if not parts:
+        return tr("The copy is from {date} and matches the accounts as Arx last wrote them ({known}).",
+                  date=diff["bak"], known=diff["known"])
+    return tr("The copy is from {date}; compared with the accounts as Arx last wrote them ({known}): {diff}.",
+              date=diff["bak"], known=diff["known"], diff="; ".join(parts))
+
+
+# ── todo junto ───────────────────────────────────────────────────────────────
+def status() -> dict:
+    """Para watch.json: lo que lee `arx doctor` y `arx status`."""
+    from arx.modules import logchain
+    return {"sensors": sensors_status(), "detectors": detectors_status(), "sweep": sweep_status(),
+            "disk": disk_status(), "log_queue": logchain.queued()}
+
+
+def reset() -> None:
+    """Para las pruebas."""
+    with _lock:
+        _detectors.clear()
+        _sensors.clear()
+        _pending.clear()
+        _records.clear()
+        _sweep.update(consecutive=0, total=0, since=None, error=None, alerted=False)
+        _disk.update(low=False, full_since=None, alerted_full=None, free=None, size=None, inodes_free=None,
+                     checked=None, episode=None, episode_end=None, episode_last=None, clear_since=None)
+        _cycle.update(thread=None, seen={})
+        _corrupt_reported.clear()
+        _foreign_reported.clear()
+        _foreign_at.clear()
+
+
+# ── para `arx status` y `arx doctor` ─────────────────────────────────────────
+def problems(v: dict | None) -> tuple[list[str], list[str]]:
+    """(graves, avisos) en texto, de lo que el guardián dejó en watch.json["vitals"]."""
+    v = v if isinstance(v, dict) else {}
+    bad: list[str] = []
+    warn: list[str] = []
+    sw = v.get("sweep") or {}
+    if int(sw.get("failing") or 0) >= SWEEP_FAIL_AFTER:
+        bad.append(tr("the sweep failed {n} times in a row ({error})", n=sw.get("failing"), error=sw.get("error")))
+    elif int(sw.get("failing") or 0):
+        warn.append(tr("the last sweep failed ({error})", error=sw.get("error")))
+    for name, st in sorted((v.get("sensors") or {}).items()):
+        if st.get("state") == "down":
+            bad.append(tr("sensor {name} down ({error})", name=name, error=st.get("error") or "?"))
+        elif st.get("state") in ("restarted", "restarting"):
+            warn.append(tr("sensor {name} restarted {n} time(s)", name=name, n=st.get("restarts") or 0))
+    for name, d in sorted((v.get("detectors") or {}).items()):
+        if d.get("alerted") or int(d.get("failing") or 0) >= DETECTOR_FAIL_AFTER:   # G-N3: ✗ mientras siga el episodio
+            bad.append(tr("{name} failing ({error})", name=name, error=d.get("error") or "?"))
+        elif int(d.get("in_a_row", d.get("failing")) or 0):
+            warn.append(tr("{name} failed last time ({error})", name=name, error=d.get("error")))
+    disk = v.get("disk") or {}
+    if disk.get("full"):
+        bad.append(tr("Arx could not write its state since {at}", at=disk.get("full_since")))
+    elif disk.get("low"):
+        warn.append(tr("little disk space left for Arx's state ({free} MB)", free=int((disk.get("free") or 0) >> 20)))
+    q = v.get("log_queue") or {}
+    if int(q.get("waiting") or 0) or int(q.get("dropped") or 0):
+        warn.append(tr("{n} incident(s) waiting in memory to be written", n=int(q.get("waiting") or 0)))
+    return bad, warn
+
+
+def summary(v: dict | None) -> str:
+    """Una línea para `arx status`."""
+    v = v if isinstance(v, dict) else {}
+    bad, warn = problems(v)
+    if bad or warn:
+        return ("⚠ " if bad else "") + " · ".join(bad + warn)
+    n = len(v.get("sensors") or {})
+    disk = v.get("disk") or {}
+    free = disk.get("free")
+    parts = [tr("ok"), tr("{n} live sensor(s) watched", n=n)]
+    if isinstance(free, int):
+        parts.append(tr("{gb} GB free for its state", gb=round(free / (1 << 30), 1)))
+    return " · ".join(parts)

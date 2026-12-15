@@ -4,7 +4,9 @@ una muerte seguidas comparten descriptor, y que nada llega por `os.kill`.
 
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 os.environ["ARX_PIDFD"] = "0"  # que ninguna prueba de este módulo abra un pidfd de verdad sobre un pid inventado
@@ -25,6 +27,7 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"
@@ -394,6 +397,8 @@ class ReverseShellOwner(SiteCase):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
+        from _system_fake import host_network   # 0.1.2: la red del runner (su DNS puede ser 10.0.0.2), fuera
+        host_network(self, own=("127.0.0.1",))
 
     def finding(self, births=None):
         target = {"ip": "10.0.0.2", "port": 4444, "exe": "/bin/bash", "pids": [4242, 5151]}

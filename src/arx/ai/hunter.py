@@ -23,7 +23,7 @@ import pwd
 import threading
 import time
 
-from arx import config
+from arx import config, redact
 from arx.ai import dossier as dos
 from arx.i18n import tr
 
@@ -177,7 +177,7 @@ def _signal_findings(h: dict, v: dict) -> list[dict]:
     sev = "high" if v["verified"] and int(h.get("confidence") or 0) >= 70 else "med"
     key = hashlib.sha256(json.dumps([h.get("summary"), v["cited"]], sort_keys=True).encode()).hexdigest()[:12]
     return [{"kind": "ai_hunt", "sev": sev,
-             "detail": tr("AI hunt: {summary}", summary=str(h.get("summary") or "")[:300]),
+             "detail": tr("AI hunt: {summary}", summary=redact.printable(str(h.get("summary") or ""))[:300]),
              "target": {"user": user, "cls": cls, "evidence": v["trusted"][:8]},
              "fp_key": f"ai_hunt|{user}|{key}"} for user in v["accounts"]]
 
@@ -197,12 +197,14 @@ def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = No
         if not d.facts:
             return []
         anon = privacy.Anonymizer(bool((cfg.get("ai") or {}).get("anonymize")))   # como el operador
-        data = anon.text(dos.render(d))   # cuentas e IP internas, con seudónimo; se deshace en la respuesta
-        make = eng_factory or (lambda r: engine.Engine(cfg, role=r, on_usage=lambda *a: usage.record(*a, cfg=cfg)))
+        # cuentas e IP internas, con seudónimo (se deshace en la respuesta); sin secretos (02-H8: aquí no pasaba)
+        fence = redact.nonce()   # verificación final: el bloque lleva un sufijo aleatorio que citan las instrucciones
+        data = redact.untrusted("telemetry", anon.text(dos.render(d)), fence)   # sin secretos y sin cerrar el bloque
+        make = eng_factory or (lambda r: engine.Engine(cfg, role=r))
         try:
             obj, prov, _how = make("decision").ask_json(
-                [{"role": "user", "content": f"<telemetry>\n{data}\n</telemetry>\nFind the stories the rules missed."}],
-                system_prompt(), _SCHEMA, name="hunt")
+                [{"role": "user", "content": f"{data}\nFind the stories the rules missed."}],
+                redact.fenced(system_prompt(), fence), _SCHEMA, name="hunt")
         except Exception as e:  # noqa: BLE001 - sin modelo, las reglas siguen
             response.record({"kind": "ai_hunt_error", "sev": "info", "detail": f"{type(e).__name__}: {str(e)[:200]}"})
             return []
@@ -211,11 +213,13 @@ def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = No
             if not isinstance(h, dict):
                 continue
             h = {k: anon.restore(x) for k, x in h.items()}
+            # 02-H11: lo que escribe el modelo va al registro, a la terminal y a los avisos: sin caracteres de control
+            h["accounts"] = [redact.printable(str(a))[:64] for a in (h.get("accounts") or []) if isinstance(a, str)]
             v = verify(h, d, owner)
             sigs = _signal_findings(h, v) if v["verified"] else []
             signals += sigs
             rec = {"kind": "incident", "finding_kind": "ai_hunt", "sev": sigs[0]["sev"] if sigs else "low",
-                   "tier": 0, "detail": tr("AI hunt: {summary}", summary=str(h.get("summary") or "")[:300]),
+                   "tier": 0, "detail": tr("AI hunt: {summary}", summary=redact.printable(str(h.get("summary") or ""))[:300]),
                    "status": (tr("verified ({n} trusted facts): added to the story of {who}", n=len(v["trusted"]),
                                  who=", ".join(v["accounts"])) if v["verified"] else
                               tr("not verified ({n} trusted facts cited): kept as something to watch",

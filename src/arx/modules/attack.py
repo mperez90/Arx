@@ -83,6 +83,7 @@ NAMES = {
     "T1572": "Protocol Tunneling",
     "T1574.006": "Hijack Execution Flow: Dynamic Linker Hijacking",
     "T1595": "Active Scanning",
+    "T1190": "Exploit Public-Facing Application",
     "T1498": "Network Denial of Service",
     "T1499": "Endpoint Denial of Service",
     "T1609": "Container Administration Command",
@@ -93,6 +94,17 @@ NAMES = {
     "T1685.006": "Disable or Modify Tools: Clear Linux or Mac System Logs",
     "T1686": "Disable or Modify System Firewall",
     "T1690": "Prevent Command History Logging",
+    # 0.1.2 · cobertura-red
+    "T1021.004": "Remote Services: SSH",
+    "T1048": "Exfiltration Over Alternative Protocol",
+    "T1071.001": "Application Layer Protocol: Web Protocols",
+    "T1071.004": "Application Layer Protocol: DNS",
+    "T1546.018": "Event Triggered Execution: Python Startup Hooks",
+    "T1552.005": "Unsecured Credentials: Cloud Instance Metadata API",
+    "T1542": "Pre-OS Boot",
+    "T1595.003": "Active Scanning: Wordlist Scanning",
+    "T1611": "Escape to Host",
+    "T1613": "Container and Resource Discovery",
 }
 
 # Por tipo de hallazgo (finding_kind, o el kind del registro si no es un incidente).
@@ -154,6 +166,21 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "service_stop": ("T1489",),
     "timestomp": ("T1070.006",),
     "system_binary_modified": ("T1554",),
+    # 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2…H12)
+    "imds_access": ("T1552.005",),
+    "imds_v1": ("T1552.005",),
+    "beacon": ("T1071",),
+    "dns_tunnel": ("T1071.004", "T1572", "T1048"),
+    "dns_over_https": ("T1071.004", "T1572"),
+    "ssh_lateral": ("T1021.004",),
+    "container_risky": ("T1611",),
+    "container_breakout_tool": ("T1611", "T1609"),
+    "container_escape": ("T1611",),
+    "ctr_runtime_socket": ("T1611", "T1609"),
+    "webshell_invoked": ("T1505.003",),
+    "web_script_modified": ("T1505.003",),
+    "web_scan": ("T1595.003",),
+    "web_attack": ("T1190",),
 }
 
 # Los cambios de integridad, por el grupo del fichero (integrity.groups).
@@ -194,6 +221,18 @@ BY_GROUP: dict[str, tuple[str, ...]] = {
     "initramfs": ("T1037",),
     "hosts": ("T1565.001",),
     "audit_conf": ("T1685.004",),
+    # 0.1.2 · cobertura-red (06-H9)
+    "sshrc": ("T1546.004",),
+    "python_startup": ("T1546.018",),
+    "logrotate": ("T1546",),
+    "net_hooks": ("T1546",),
+    "pam_env": ("T1574.006",),
+    "polkit": ("T1548",),
+    "boot": ("T1542",),
+    "boot_menu": ("T1542",),
+    "fstab": ("T1564.013",),
+    "gitconfig": ("T1546",),
+    "net_ifupdown": ("T1546",),
 }
 
 

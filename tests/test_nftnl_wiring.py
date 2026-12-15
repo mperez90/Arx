@@ -5,7 +5,9 @@ sale igual del netlink, y si el kernel no contesta se vuelve a `nft` sin que nad
 
 Corre con: python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -24,6 +26,7 @@ from arx.modules import nftnl  # noqa: E402
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"
@@ -477,6 +480,7 @@ class TheLiveCgroups(unittest.TestCase):
     def test_the_names_come_from_the_directories_two_levels_down(self):
         from arx.modules import profile
         root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
         os.makedirs(os.path.join(root, "system.slice", "ssh.service", "sub"))
         os.makedirs(os.path.join(root, "user.slice", "user-1000.slice"))
         open(os.path.join(root, "cgroup.controllers"), "w").close()
@@ -491,6 +495,7 @@ class TheLiveCgroups(unittest.TestCase):
         """Quién ha MUERTO no se decide con un mapa tomado al empezar el barrido: `fresh` se salta la memoria."""
         from arx.modules import profile, sweepcache
         root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
         os.makedirs(os.path.join(root, "a.slice", "x.service"))
         with mock.patch.object(profile, "CGROUP_ROOT", root):
             sweepcache.begin_sweep()
@@ -510,6 +515,7 @@ class TheLiveCgroups(unittest.TestCase):
     def test_it_is_read_once_per_sweep(self):
         from arx.modules import profile, sweepcache
         root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
         os.makedirs(os.path.join(root, "a.slice", "x.service"))
         calls = []
         real = os.scandir

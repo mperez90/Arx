@@ -11,6 +11,7 @@ momento limpio.
 
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -45,6 +46,7 @@ PORT = {"sev": "high", "kind": "listen_ports", "set": "listen_ports", "item": "t
 class _State(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "s"), os.path.join(d, "c")
         response._pending_seen.clear()
         burst.reset()

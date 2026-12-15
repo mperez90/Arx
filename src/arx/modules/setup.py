@@ -15,6 +15,7 @@ muestra la configuración actual con los secretos redactados.
 """
 from __future__ import annotations
 
+import copy
 import os
 import sys
 import socket
@@ -40,6 +41,15 @@ ROLE_MODELS = {"kimi": {"kimi-k3.1-pro": {"triage": "kimi-k3.1-pro-highspeed", "
                                           "critical": "kimi-k3.1-pro"}}}
 
 
+def _positive_usd(text: str, fallback: float) -> float:
+    """02-H1: el tope duro en USD que se escribió; si no es un número positivo, el que había (nunca «sin tope»)."""
+    try:
+        v = float(str(text).replace(",", ".").strip())
+    except ValueError:
+        return fallback
+    return v if 0.01 <= v <= 100000 else fallback
+
+
 def _role_models(prev: dict | None, providers: dict, prev_providers: dict | None = None) -> dict:
     """Lo que eligió arx setup para cada papel se rehace si cambias el modelo del proveedor (si no, kimi-k3.1-pro
     seguiría mandando aunque eligieras otro); lo que pusiste tú a mano se queda."""
@@ -62,9 +72,10 @@ _MIGRATION_WORD: str | None = None   # rc14: la palabra ya comprobada, para que 
 SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token", "admin_key")
 
 
-def load_answers(path: str, word_stdin: bool = False) -> dict:
+def load_answers(path: str, key_stdin: bool = False, word_stdin: bool = False) -> dict:
     """Lee el JSON de respuestas. Un fichero con secretos debe ser 0600 (o de solo el dueño); un valor
-    «env:NOMBRE» se toma de la variable de entorno; con word_stdin, la palabra llega por la entrada estándar."""
+    «env:NOMBRE» se toma de la variable de entorno; con key_stdin (`--key-stdin`, antes `--word-stdin`), la clave del
+    superadmin («admin_key») llega por la entrada estándar."""
     import json
     import stat
     try:
@@ -85,7 +96,7 @@ def load_answers(path: str, word_stdin: bool = False) -> dict:
         if isinstance(v, str) and v.startswith("env:"):
             v = os.environ.get(v[4:], "")
         out[k] = v
-    if word_stdin:   # rc14: la clave del superadmin (antes, la palabra)
+    if key_stdin or word_stdin:   # rc14: la clave del superadmin (antes, la palabra; 07-#9: `--key-stdin`)
         out["admin_key"] = sys.stdin.readline().strip()
     from arx import accounts
     if accounts.exist():
@@ -156,9 +167,11 @@ def show() -> int:
     print(tr("  baseline       seals by itself after at least {baseline_days} day(s)",
              baseline_days=cfg.get('baseline_days', baseline_defaults.AUTO_DAYS_DEFAULT)))
     ai = cfg.get("ai") or {}
-    print(tr("  AI operator    {mode} · soft budget {soft}",
+    from arx.ai import usage as ai_usage
+    print(tr("  AI operator    {mode} · soft budget {soft} · hard cap {hard} USD/day",
              mode=tr("shadow mode") if ai.get("shadow", True) is not False else tr("acting within its levels"),
-             soft=tr("{n} tokens/day", n=ai["soft_budget_tokens"]) if ai.get("soft_budget_tokens") else tr("none")))
+             soft=tr("{n} tokens/day", n=ai["soft_budget_tokens"]) if ai.get("soft_budget_tokens") else tr("none"),
+             hard=ai_usage.money(ai_usage.hard_caps(cfg)["usd"])))
     n = cfg.get("notify") or {}
     tg = tr("yes") if n.get("telegram_chat_id") and config.load_secrets().get("telegram_bot_token") else "no"
     print(tr("  alerts         telegram {tg} · webhook {v} · from sev {min_sev}",
@@ -173,11 +186,11 @@ def show() -> int:
     return 0
 
 
-def run(show_only: bool = False, answers: str | None = None, word_stdin: bool = False) -> int:
+def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = False, word_stdin: bool = False) -> int:
     global _ANSWERS
     if show_only:
         return show()
-    _ANSWERS = load_answers(answers, word_stdin) if answers else None
+    _ANSWERS = load_answers(answers, key_stdin or word_stdin) if answers else None
     try:
         return _run()
     finally:
@@ -241,10 +254,23 @@ def _write_enrollment(name: str, secret: str, seed: list) -> None:
              "over and delete it.", name=name, path=path))
 
 
+def _merge_secrets(current: dict, before: dict, wizard: dict) -> dict:
+    """Lo que hay ahora en disco, con lo que el asistente cambió desde `before` (y sin lo que quitó)."""
+    out = dict(current or {})
+    for k, v in wizard.items():
+        if before.get(k) != v:
+            out[k] = v
+    for k in before:
+        if k not in wizard:
+            out.pop(k, None)
+    return out
+
+
 def _run() -> int:
 
     cfg = config.load_config()
     store = config.load_secrets()
+    start_secrets = copy.deepcopy(store)   # para saber al final qué cambió el asistente (07-#3)
     chosen = _ask("Language / Idioma (en/es)", cfg.get("lang") or lang(), key="lang").lower()
     set_lang(chosen if chosen in SUPPORTED else lang())
     print(tr("\n═ Arx · configuration ═"))
@@ -291,6 +317,22 @@ def _run() -> int:
     soft = _ask(tr("   Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical "
                    "incidents go to the model)"), str(ai_prev.get("soft_budget_tokens") or 0),
                 key="ai_soft_budget_tokens")
+    from arx.ai import usage as ai_usage
+    # 02-H1: el tope duro en USD solo si se conoce el precio de los modelos; sin precio, el que manda es el de tokens
+    # (revisor de operación: con OpenAI o Anthropic sin `ai.prices`, los 2 USD no frenaban nada)
+    hard_caps = ai_usage.hard_caps(cfg)
+    if ai_usage.priced({**cfg, "providers": providers}):   # los proveedores de este asistente, no los de antes
+        hard_usd = _ask(tr("   Daily HARD cap for the AI operator, in USD (it also stops at {tok} tokens; the last {r}% "
+                           "only for critical incidents; at the cap nothing more goes to the model that day and the "
+                           "defense goes on)", tok=hard_caps["tokens"], r=round(hard_caps["reserve"] * 100)),
+                        f"{hard_caps['usd']:g}", key="ai_daily_usd")
+        hard_tokens = str(hard_caps["tokens"])
+    else:
+        hard_usd = f"{hard_caps['usd']:g}"
+        hard_tokens = _ask(tr("   Daily HARD cap for the AI operator, in tokens (no price is known for your models, so "
+                              "the cap in force is this one; the last {r}% only for critical incidents; at the cap "
+                              "nothing more goes to the model that day and the defense goes on)",
+                              r=round(hard_caps["reserve"] * 100)), str(hard_caps["tokens"]), key="ai_daily_tokens")
     from arx.ai import autonomy
     shadow_now = autonomy.settings(cfg)["shadow"]   # la real: la sombra pudo levantarse sola
     shadow = _ask(tr("   Shadow mode for what is ambiguous: the AI operator records what it would do until its measured "
@@ -452,6 +494,9 @@ def _run() -> int:
             "baseline_days": int(days) if days.isdigit() and 1 <= int(days) <= 60 else baseline_defaults.AUTO_DAYS_DEFAULT,
             "llm_daily_budget": int(cfg.get("llm_daily_budget", 48)),
             "ai": {**ai_prev, "soft_budget_tokens": int(soft) if soft.isdigit() else 0,
+                   "daily_usd": _positive_usd(hard_usd, ai_usage.hard_caps(cfg)["usd"]),
+                   "daily_tokens": int(hard_tokens) if hard_tokens.isdigit() and int(hard_tokens) >= 10000
+                   else ai_usage.hard_caps(cfg)["tokens"],
                    "shadow": shadow not in ("n", "no"),
                    "models": _role_models(ai_prev.get("models"), providers, cfg.get("providers"))},
             "notify": {k: v for k, v in notify_cfg.items() if v},
@@ -462,11 +507,11 @@ def _run() -> int:
     )
     config.save_config(cfg)
     # rc14 (lab de la CI): `store` se cargó al principio; el superadmin escribió su TOTP en secrets.json entre medias.
-    # Sin esto, guardar `store` lo borraba y nadie podía entrar.
-    current = config.load_secrets()
-    if current.get("accounts_totp"):
-        store["accounts_totp"] = current["accounts_totp"]
-    config.save_secrets(store)
+    # Sin esto, guardar `store` lo borraba y nadie podía entrar. Revisión 0.1.2, 07-#3: lo mismo con CUALQUIER secreto
+    # creado durante el asistente (la llave `license_cache_hmac` que crea activar la licencia: sin ella la caché de la
+    # licencia parecía manipulada y Pro/Business quedaban negados hasta la validación siguiente). Se relee lo que hay en
+    # disco y se le aplica solo lo que el asistente cambió (y lo que quitó).
+    config.save_secrets(_merge_secrets(config.load_secrets(), start_secrets, store))
 
     print(tr("\n✓ Configuration saved:"))
     print(f"    {config.config_path()}  (0600)")

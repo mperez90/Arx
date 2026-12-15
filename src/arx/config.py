@@ -9,15 +9,21 @@ Reglas de seguridad:
     de secrets.json — así se puede operar sin escribir la clave a disco.
   · Toda escritura de estado es ATÓMICA (temporal + rename) y nace con 0600: un corte
     a mitad no deja JSON corrupto, y un secreto nunca existe ni un instante legible.
-  · `locked()` serializa a los escritores concurrentes (servicio `guard` + CLI).
+  · `locked()` serializa a los escritores concurrentes (servicio `guard` + CLI); es reentrante en el mismo hilo y
+    nunca espera sin límite (revisión 0.1.2, 04-M2/03-H7).
+  · Un fichero de estado corrupto no es un fichero vacío: se aparta, se recupera su copia `.bak` y se avisa
+    (`state_corrupt`); con el disco lleno el servicio no muere: anota que no pudo escribir y avisa una vez (04-A1/M8).
 """
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import secrets
+import threading
+import time
 from pathlib import Path
 
 from arx.i18n import tr
@@ -90,12 +96,265 @@ def state_dir() -> Path:
 
 
 # ── E/S de estado: atómica, privada y con bloqueo ────────────────────────────
-def read_json(path: Path, default=None):
-    """Lee JSON; ante fichero ausente o corrupto devuelve `default` (copia nueva)."""
+# Revisión 0.1.2, 04-M8: tras un corte de luz `read_json` devolvía {} ante un JSON corrupto, en silencio. Con
+# `active_blocks.json` Arx olvidaba sus bloqueos; con `baseline.json`, tres días reaprendiendo; con `findings.json`, una
+# tormenta de avisos repetidos. Ahora «ausente» y «corrupto» son cosas distintas: lo corrupto se aparta como
+# `<fichero>.corrupt-<fecha>` (para quien quiera mirarlo), se vuelve a la copia `.bak` de la escritura anterior si la
+# hay, y se anota para que el guardián lo diga (`state_corrupt`, alto). Solo con los ficheros de Arx (su estado y su
+# configuración): un fichero de respuestas de otro no se mueve de su sitio.
+BACKUP_NAMES = frozenset({"baseline.json", "active_blocks.json", "findings.json", "accounts.json", "config.json"})
+# secrets.json NO lleva copia: tras rotar una clave o un secreto de autenticador, la copia guardaría el viejo en disco
+# hasta la escritura siguiente (que en secretos puede no llegar nunca)
+CORRUPT_KEEP = 3          # copias `.corrupt-*` que se guardan de cada fichero (las más nuevas)
+CORRUPT_EVENTS_MAX = 64
+_corrupt_events: list[dict] = []   # lo que este proceso encontró corrupto (el guardián lo recoge en cada barrido)
+_events_lock = threading.Lock()
+
+
+def _managed(path: Path) -> bool:
+    """¿Es un fichero de Arx (estado o configuración)? Solo con ellos se aparta lo corrupto y se recupera la copia."""
     try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
+        parent = path.parent.resolve()
+    except OSError:
+        return False
+    for kind, env, system, tail in (("state", "ARX_STATE_DIR", "/var/lib/arx", (".arx", "state")),
+                                    ("config", "ARX_CONFIG_DIR", "/etc/arx", (".arx",))):
+        try:
+            if parent == _resolved(kind, env, system, tail).resolve():
+                return True
+        except (OSError, SystemExit):
+            continue
+    return False
+
+
+def _parse(raw: bytes):
+    """El JSON de unos bytes; ValueError si no lo es (también un fichero vacío: la huella típica de un corte)."""
+    return json.loads(raw)
+
+
+def read_json(path: Path, default=None):
+    """Lee JSON. Ausente (o ilegible por permisos) → `default` (copia nueva). Corrupto → si es un fichero de Arx, se
+    aparta, se devuelve su copia `.bak` (que vuelve a su sitio) y queda anotado para el guardián; si no hay copia sana,
+    `default`, también anotado."""
+    path = Path(path)
+    if _overlay:
+        raw = _overlaid(path)
+        if raw is not None:
+            return _parse(raw)
+    if not _degrade[0] and _run_has_overlays():
+        # R-N6: la CLI ve lo que el servicio no pudo escribir (está en /run/arx mientras el disco no tenga sitio)
+        raw = _run_overlaid(path)
+        if raw is not None:
+            try:
+                return _parse(raw)
+            except ValueError:
+                pass
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
         return {} if default is None else default
+    try:
+        st = os.fstat(fd)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read()
+    except OSError:
+        return {} if default is None else default
+    finally:
+        os.close(fd)
+    try:
+        return _parse(raw)
+    except ValueError:
+        pass
+    return _recover_corrupt(path, st, raw, {} if default is None else default)
+
+
+# Revisión de la pista (R6, decisión G2): volver al `.bak` no vale para todo.
+#   · accounts.json NO se restaura solo: la copia anterior puede traer una cuenta que se acababa de borrar o el hash de
+#     una clave revocada. Se aparta y se falla cerrado (`accounts.lost()`: nada se autoriza, como en rc14 B3); el aviso
+#     es crítico y dice cómo recuperarlo a mano.
+#   · config.json sí, pero sin retroceder: si hay cuentas, manda el modo cuentas (`accounts_since`), y la palabra de
+#     autorización (`auth_word`) no vuelve.
+#   · el aviso no se pierde si quien lo encuentra es la CLI: deja un marcador en el directorio de estado que el guardián
+#     recoge (y el guardián busca además copias `*.corrupt-*` nuevas).
+NO_AUTO_RESTORE = frozenset({"accounts.json"})
+CORRUPT_MARKER_PREFIX = ".corrupt-event-"
+
+
+def _restorable(path: Path, restored):
+    """Lo que puede volver de la copia: nada para lo que da acceso; config.json, con sus invariantes."""
+    if path.name in NO_AUTO_RESTORE:
+        return None
+    if path.name == "config.json" and isinstance(restored, dict):
+        try:
+            acc = json.loads((path.parent / "accounts.json").read_bytes())
+        except (OSError, ValueError):
+            acc = None
+        has_accounts = isinstance(acc, dict) and bool(acc.get("accounts"))
+        if has_accounts or restored.get("accounts_since"):
+            restored = dict(restored)
+            restored.pop("auth_word", None)
+            restored.setdefault("accounts_since", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    return restored
+
+
+# 0.1.2 (verificación, accounts.json): el `.bak` es la versión anterior a la última escritura; si esa fue una
+# revocación, la revive. Para que quien la restaure a mano sepa qué trae, Arx guarda en el directorio de estado (otro
+# sitio que /etc/arx) un resumen de las cuentas tal como las dejó la última vez: nombres, rol, estado, permisos y una
+# huella corta de la clave (nunca la clave ni su hash). El aviso compara la copia con ese resumen.
+ACCOUNTS_SUMMARY = "accounts-summary.json"
+
+
+def _account_summary(d) -> dict:
+    accts = (d or {}).get("accounts") if isinstance(d, dict) else None
+    out = {}
+    for name, a in (accts or {}).items() if isinstance(accts, dict) else ():
+        if not isinstance(a, dict):
+            continue
+        pw = a.get("pw")
+        out[str(name)] = {"role": a.get("role"), "status": a.get("status"), "perms": sorted(a.get("perms") or []),
+                          "key": hashlib.sha256(json.dumps(pw).encode()).hexdigest()[:12] if pw else None}
+    return out
+
+
+def _remember_accounts(data) -> None:
+    """Solo si cambió algo de lo que resume (un código TOTP aceptado también escribe accounts.json: no reescribe esto)."""
+    try:
+        path = state_dir() / ACCOUNTS_SUMMARY
+        summary = _account_summary(data)
+        old = read_json(path, {})
+        if isinstance(old, dict) and old.get("accounts") == summary:
+            return
+        write_json(path, {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "accounts": summary})
+    except (OSError, SystemExit, TypeError, ValueError):
+        pass   # sin resumen, el aviso dice que no hay con qué comparar
+
+
+def accounts_bak_diff(path: Path) -> dict:
+    """Qué traería volver a `accounts.json.bak`, comparado con lo último que Arx escribió."""
+    bak = Path(path).with_name(Path(path).name + ".bak")
+    out: dict = {"bak": None, "known": None}
+    try:
+        st = os.stat(bak)
+        b = _account_summary(_parse(bak.read_bytes()))
+        out["bak"] = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(st.st_mtime))
+    except (OSError, ValueError):
+        return out
+    try:
+        known = read_json(state_dir() / ACCOUNTS_SUMMARY, {})
+        k = known.get("accounts") if isinstance(known, dict) else None
+        out["known"] = known.get("at") if isinstance(k, dict) else None
+    except (OSError, SystemExit):
+        k = None
+    if not isinstance(k, dict):
+        return out
+    out["revived"] = sorted(n for n in b if n not in k)
+    out["missing"] = sorted(n for n in k if n not in b)
+    out["key"] = sorted(n for n in b if n in k and b[n]["key"] != k[n]["key"])
+    out["role"] = sorted(n for n in b if n in k and (b[n]["role"], b[n]["status"], b[n]["perms"])
+                         != (k[n]["role"], k[n]["status"], k[n]["perms"]))
+    return out
+
+
+def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
+    if not _managed(path):
+        return default
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    aside = path.with_name(f"{path.name}.corrupt-{stamp}")
+    moved = False
+    try:
+        now = os.stat(path)
+        # solo si sigue siendo el fichero corrupto que se leyó: otro proceso pudo escribir uno bueno entre medias
+        if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) == (st.st_dev, st.st_ino, st.st_size,
+                                                                        st.st_mtime_ns):
+            os.replace(path, aside)
+            moved = True
+            _fsync_dir(path.parent)
+    except OSError:
+        moved = False
+    if not moved:
+        try:   # otro lo apartó o lo reescribió ya: lo de ahora, si es legible
+            return _parse(Path(path).read_bytes())
+        except (OSError, ValueError):
+            return default
+    _trim_corrupt(path)
+    restored = None
+    bak = path.with_name(path.name + ".bak")
+    try:
+        restored = _restorable(path, _parse(bak.read_bytes()))
+    except (OSError, ValueError):
+        restored = None
+    if restored is not None:
+        try:
+            write_json(path, restored)
+        except OSError:
+            pass   # sin poder devolverla a su sitio (disco lleno): se usa igual, y la siguiente escritura la deja
+    ev = {"path": str(path), "aside": str(aside), "size": len(raw), "restored": restored is not None,
+          "at": time.time(), "fail_closed": path.name in NO_AUTO_RESTORE}
+    if path.name == "accounts.json":
+        ev["bak_diff"] = accounts_bak_diff(path)
+    _note_corrupt(ev)
+    if not _degrade[0]:
+        _leave_marker(ev)
+    return restored if restored is not None else default
+
+
+def _leave_marker(ev: dict) -> None:
+    """La CLI no vive para avisar: deja el evento en el directorio de estado; el guardián lo recoge."""
+    try:
+        sdir = state_dir()
+        name = f"{CORRUPT_MARKER_PREFIX}{int(ev['at'] * 1000)}-{secrets.token_hex(3)}.json"
+        tmp = sdir / f".{name}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(ev, f)
+        os.replace(tmp, sdir / name)
+    except (OSError, SystemExit):
+        pass
+
+
+def take_corrupt_markers() -> list[dict]:
+    """Los eventos que dejaron otros procesos (la CLI); se borran al recogerlos."""
+    out = []
+    try:
+        sdir = state_dir()
+        names = [n for n in os.listdir(sdir) if n.startswith(CORRUPT_MARKER_PREFIX) and n.endswith(".json")]
+    except (OSError, SystemExit):
+        return out
+    for n in sorted(names)[:CORRUPT_EVENTS_MAX]:
+        p = sdir / n
+        try:
+            ev = json.loads(p.read_bytes())
+            if isinstance(ev, dict):
+                out.append(ev)
+        except (OSError, ValueError):
+            pass
+        with contextlib.suppress(OSError):
+            p.unlink()
+    return out
+
+
+def _trim_corrupt(path: Path) -> None:
+    """Las copias corruptas de un fichero, acotadas: un fallo que se repite no llena el disco."""
+    try:
+        olds = sorted(p for p in path.parent.iterdir() if p.name.startswith(path.name + ".corrupt-"))
+    except OSError:
+        return
+    for p in olds[:-CORRUPT_KEEP]:
+        with contextlib.suppress(OSError):
+            p.unlink()
+
+
+def _note_corrupt(ev: dict) -> None:
+    with _events_lock:
+        if len(_corrupt_events) < CORRUPT_EVENTS_MAX:
+            _corrupt_events.append(ev)
+
+
+def take_corrupt_events() -> list[dict]:
+    """Lo encontrado corrupto desde la última llamada (el guardián lo convierte en `state_corrupt`)."""
+    with _events_lock:
+        out, _corrupt_events[:] = list(_corrupt_events), []
+    return out
 
 
 # Lo último que ESTE proceso escribió en cada fichero (huella del contenido y firma del fichero tras escribirlo). El barrido
@@ -119,11 +378,435 @@ def _file_sig(path: Path) -> tuple | None:
 # `arx profile` (rc12): quién escribe qué fichero de estado (cada escritura real despierta al gate y hace fsync)
 _write_observers: list = []
 
+# Revisión 0.1.2, 04-A1: con /var/lib/arx lleno, la primera escritura fuera de un `try` mataba al servicio; systemd lo
+# rearrancaba, el arranque volvía a escribir y volvía a morir: un bucle cada 10 s, ciego y sin un aviso.
+# Revisión de la pista (R1, R2, G2): degradar TODAS las escrituras en silencio fue peor: el contador de códigos TOTP,
+# los fallos de una cuenta, el offset de Telegram o los hallazgos ya vistos dejaban de guardarse y el llamador seguía
+# como si nada (un código reutilizable, un mensaje atendido en bucle, el mismo aviso en cada barrido). Ahora:
+#   · `write_json` LANZA por defecto, también en el servicio: si se olvida clasificar una llamada sale una excepción
+#     visible (`_quietly` la cuenta), nunca un fallo silencioso;
+#   · solo degrada quien lo declara (`soft=True`) y solo en el servicio (`degrade_when_unwritable`): devuelve False,
+#     y lo que no se pudo escribir queda en una capa en memoria que `read_json` devuelve mientras el fichero siga siendo
+#     el que había (así, con el disco lleno, lo ya visto no se repite y los contadores siguen contando);
+#   · el fallo se anota por ruta (`unwritable()`) y el guardián lo avisa (`disk_full`).
+# La CLI (sin el modo servicio) sigue fallando a la vista siempre.
+UNWRITABLE_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS})
+_degrade = [False]
+_unwritable: dict = {"errno": None, "path": None, "since": None, "last": None, "fails": 0, "recovered": None}
+_unwritable_paths: dict[str, dict] = {}   # ruta → {"since", "last", "fails", "errno"}: lo que aún no se pudo escribir
+UNWRITABLE_PATHS_MAX = 256
+# La capa en memoria de lo `soft` que no cupo: ruta → (bytes del JSON, firma del fichero cuando falló)
+OVERLAY_MAX_BYTES = 64 << 20
+_overlay: dict[str, tuple[bytes, tuple | None]] = {}
+# R-N3 (0.1.2): un cerrojo por fichero (por franjas: memoria fija) que comparten write_json y el volcado de la capa. Sin
+# él, una escritura de otro hilo entre la lectura de la capa y el volcado se perdía (el volcado escribía lo de antes)
+_WRITE_STRIPES = tuple(threading.RLock() for _ in range(64))
 
-def write_json(path: Path, data) -> None:
-    """Escritura atómica: temporal 0600 en el mismo dir → fsync → rename. Si el contenido es el que este proceso dejó y el
-    fichero no ha cambiado desde entonces (otro proceso, la CLI, pudo tocarlo), no se escribe."""
+
+def _write_lock(key: str) -> threading.RLock:
+    return _WRITE_STRIPES[hash(key) % len(_WRITE_STRIPES)]
+
+
+def degrade_when_unwritable(on: bool = True) -> None:
+    """El servicio: una escritura `soft` que no cabe (disco lleno, cuota, sistema de ficheros de solo lectura) devuelve
+    False y queda en memoria, en vez de lanzar. Las demás lanzan siempre."""
+    _degrade[0] = bool(on)
+    if on:
+        adopt_run_overlays()
+
+
+def in_service() -> bool:
+    return _degrade[0]
+
+
+def note_unwritable(path, err: OSError) -> bool:
+    """Anota un fallo de escritura por falta de sitio (lo usan también el registro y las ventanas). True si el fallo es
+    de los que cuentan como «disco lleno»."""
+    if getattr(err, "errno", None) not in UNWRITABLE_ERRNOS:
+        return False
+    now = time.time()
+    key = str(path)
+    with _events_lock:
+        e = _unwritable_paths.get(key)
+        if e is None:
+            if len(_unwritable_paths) >= UNWRITABLE_PATHS_MAX:
+                _unwritable_paths.pop(next(iter(_unwritable_paths)))
+            e = _unwritable_paths[key] = {"since": now, "fails": 0}
+        e.update(last=now, errno=err.errno, fails=int(e["fails"]) + 1)
+        if _unwritable["since"] is None:
+            _unwritable.update(since=now, recovered=None)
+        _unwritable.update(errno=err.errno, path=key, last=now, fails=int(_unwritable["fails"]) + 1)
+    return True
+
+
+def _note_written(path=None) -> None:
+    """Esa ruta ya se escribió: deja de contar como no escrita. «Disco lleno» acaba cuando no queda ninguna (vitals
+    añade la histéresis: sitio de sobra y nada nuevo que falle)."""
+    if _unwritable["since"] is None and not _unwritable_paths:
+        return
+    with _events_lock:
+        if path is not None:
+            _unwritable_paths.pop(str(path), None)
+        else:
+            _unwritable_paths.clear()
+        if not _unwritable_paths and _unwritable["since"] is not None:
+            _unwritable.update(since=None, recovered=time.time())
+
+
+def forget_unwritable(older_than_s: float, now: float | None = None) -> list[str]:
+    """Olvida las rutas que llevan `older_than_s` sin volver a fallar (nadie las ha vuelto a escribir: un fichero que
+    solo se escribe una vez). Lo decide vitals, con sitio de sobra. Devuelve las olvidadas."""
+    now = time.time() if now is None else now
+    with _events_lock:
+        gone = [k for k, e in _unwritable_paths.items() if now - float(e.get("last") or 0) >= older_than_s]
+        for k in gone:
+            _unwritable_paths.pop(k, None)
+        if not _unwritable_paths and _unwritable["since"] is not None:
+            _unwritable.update(since=None, recovered=now)
+    return gone
+
+
+def unwritable() -> dict:
+    """{"errno", "path", "since", "last", "fails", "recovered", "paths"}: `since` no es None mientras quede alguna ruta
+    sin poder escribirse."""
+    with _events_lock:
+        out = dict(_unwritable)
+        out["paths"] = {k: dict(v) for k, v in _unwritable_paths.items()}
+    return out
+
+
+def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
+    sig = _file_sig(path)
+    evicted = []
+    with _events_lock:
+        _overlay.pop(key, None)
+        _overlay[key] = (raw, sig)
+        while sum(len(v[0]) for v in _overlay.values()) > OVERLAY_MAX_BYTES and len(_overlay) > 1:
+            old = next(iter(_overlay))
+            _overlay.pop(old)
+            evicted.append(old)
+    for old in evicted:
+        _run_forget(old)
+    _run_mirror(key, raw, sig)
+
+
+def write_json_or_run(path: Path, data) -> bool:
+    """Verificación final N3: estricta en el disco y, si no cabe (disco lleno, en el servicio), estricta en /run/arx: la
+    copia en memoria (tmpfs) tiene que quedar o lanza. True si quedó en el disco; False si espera en /run (y en la capa
+    en memoria, que la escribe en el disco en cuanto cabe). Para lo que no puede esperar a que haya sitio pero tampoco
+    puede hacerse sin registro (bloquear una cuenta)."""
     path = Path(path)
+    try:
+        return write_json(path, data)
+    except OSError as e:
+        if not (_degrade[0] and getattr(e, "errno", None) in UNWRITABLE_ERRNOS):
+            raise
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8", "backslashreplace")
+        key, sig = str(path), _file_sig(path)
+        if not _run_mirror(key, raw, sig):
+            raise
+        with _events_lock:
+            _overlay.pop(key, None)
+            _overlay[key] = (raw, sig)
+        return False
+
+
+def _forget_overlay(key: str) -> None:
+    """Lo del disco vuelve a mandar: fuera de la capa en memoria y de su copia en /run."""
+    with _events_lock:
+        had = _overlay.pop(key, None)
+    if had is not None:
+        _run_forget(key)
+
+
+def _overlaid(path: Path):
+    """Lo que un `soft` no pudo escribir, si el fichero sigue siendo el de entonces (si otro lo cambió, manda el disco)."""
+    key = str(path)
+    hit = _overlay.get(key)
+    if hit is None:
+        return None
+    if hit[1] != _file_sig(path):
+        _forget_overlay(key)
+        return None
+    return hit[0]
+
+
+# R-N6 (0.1.2): la capa en memoria moría con el servicio (un fallo con el disco lleno perdía, entre otras cosas, el
+# registro de un proceso retenido o un aislamiento: sin dueño) y la CLI no la veía (`arx unblock` no encontraba un
+# bloqueo nuevo). Ahora cada entrada tiene una copia en /run/arx/overlay (tmpfs: en memoria, no en el disco lleno, 0700
+# root): el servicio la recupera al volver a arrancar y la CLI la lee. Lo que la capa protege y sobrevive a un reinicio
+# (el bloqueo de una cuenta) no depende de esto: se escribe en disco antes de actuar (response.lock_account).
+RUN_OVERLAY_MAX_BYTES = 16 << 20   # /run es pequeño (un 10 % de la RAM): lo que no quepa se queda solo en memoria
+# Verificación final N2: solo estos ficheros (`soft`, del directorio de estado) tienen copia en /run, y solo de ellos se
+# lee o se adopta una. Una copia de otro (accounts.json, config, secretos, la cadena del registro, un permiso, la línea
+# base…) no la escribió Arx: se descarta y se avisa. Un `soft` nuevo del directorio de estado que no esté aquí sigue
+# en memoria, sin copia en /run (se degrada, no se abre nada).
+RUN_OVERLAY_NAMES = frozenset({
+    "findings.json", "active_blocks.json", "net_strikes.json", "pending_tier2.json", "tier1_actions.json",
+    "own-identity-writes.json", "block-decisions.json", "ssh-peers.json", "watch.json", "guard_mode.json",
+    "ai_notices.json", "ai_health_notice.json", "daily_report.json", "llm_usage.json", "learn-auto.json",
+    "maturation-hwm.json", "export.json", "export_prom.json", "authsvc-cursors.json", "authsvc-origins.json",
+    "authsvc-pg.json", "integrity_bursts.json", "canaries.json", "crowdsec.json", "exfil.json",
+    "gate_files_cursor.json", "intel.json", "verdict_stats.json", "audit-deferred.json", "rpm-ops.json",
+    "profiles.json", "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
+    "audit-tail.json", "cfg-writers.json", "sensor_cursors.json", "tamper-journald.json", "trust.json",
+    "webroots.json", "witness_state.json", "deferred-alerts.json", "notify_status.json", "telemetry.json",
+})
+RUN_OVERLAY_PREFIXES = ("sensor-window-", "tier1_actions-")
+_run_rejected: list[dict] = []   # copias de /run descartadas (las recoge vitals y las avisa)
+
+
+def _run_allowed(key: str) -> bool:
+    p = Path(key)
+    name = p.name
+    if not (name in RUN_OVERLAY_NAMES or (name.startswith(RUN_OVERLAY_PREFIXES) and name.endswith(".json"))):
+        return False
+    try:
+        return p.parent.resolve() == state_dir().resolve()
+    except (OSError, SystemExit):
+        return False
+
+
+def _run_reject(f: Path, key: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(f)
+    with _events_lock:
+        if len(_run_rejected) < 32:
+            _run_rejected.append({"path": key, "at": time.time()})
+
+
+def take_run_rejected() -> list[dict]:
+    with _events_lock:
+        out, _run_rejected[:] = list(_run_rejected), []
+    return out
+
+
+def run_dir() -> Path | None:
+    """$ARX_RUN_DIR; con $ARX_STATE_DIR (pruebas, instalaciones a medida), dentro de él; si no, /run/arx (root)."""
+    env = os.environ.get("ARX_RUN_DIR")
+    if env:
+        return Path(env)
+    if os.environ.get("ARX_STATE_DIR"):
+        try:
+            return state_dir() / ".run"
+        except SystemExit:
+            return None
+    return Path("/run/arx")
+
+
+def _run_overlay_dir() -> Path | None:
+    d = run_dir()
+    return None if d is None else d / "overlay"
+
+
+def _run_file(key: str) -> Path | None:
+    d = _run_overlay_dir()
+    return None if d is None else d / (hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+                                       + ".json")
+
+
+def _run_mirror(key: str, raw: bytes, sig: tuple | None) -> bool:
+    """True si la copia quedó en /run."""
+    f = _run_file(key)
+    if f is None or len(raw) > RUN_OVERLAY_MAX_BYTES or not _run_allowed(key):
+        return False
+    try:
+        f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _run_seen.pop(str(f.parent), None)
+        used = sum(p.stat().st_size for p in f.parent.iterdir() if p.name != f.name)
+        if used + len(raw) > RUN_OVERLAY_MAX_BYTES:
+            return False
+        head = json.dumps({"path": key, "sig": list(sig) if sig is not None else None}).encode() + b"\n"
+        tmp = f.with_name(f".{f.name}.{os.getpid()}.{secrets.token_hex(4)}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(head + raw)
+            os.replace(tmp, f)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    except OSError:
+        return False
+    return True
+
+
+def _run_forget(key: str) -> None:
+    f = _run_file(key)
+    if f is not None:
+        with contextlib.suppress(OSError):
+            os.unlink(f)
+
+
+def _run_read(f: Path) -> tuple[str, tuple | None, bytes] | None:
+    try:
+        st = os.lstat(f)
+        if not (st.st_mode & 0o170000 == 0o100000) or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
+            return None   # solo un fichero normal del mismo dueño (root): nada que otro haya dejado ahí
+        data = f.read_bytes()
+        head, raw = data.split(b"\n", 1)
+        meta = json.loads(head)
+        sig = tuple(meta["sig"]) if isinstance(meta.get("sig"), list) else None
+        return str(meta["path"]), sig, raw
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+_run_seen: dict = {}   # directorio → (cuándo se miró, si existe): un `stat` cada 2 s como mucho, no uno por lectura
+
+
+def _run_has_overlays() -> bool:
+    d = _run_overlay_dir()
+    if d is None:
+        return False
+    key, now = str(d), time.monotonic()
+    hit = _run_seen.get(key)
+    if hit is not None and now - hit[0] < 2.0:
+        return hit[1]
+    there = os.path.isdir(d)
+    if len(_run_seen) > 64:
+        _run_seen.clear()
+    _run_seen[key] = (now, there)
+    return there
+
+
+def _run_overlaid(path: Path) -> bytes | None:
+    """La copia en /run de lo que el servicio no pudo escribir en `path`, si el fichero sigue siendo el de entonces."""
+    if not _run_allowed(str(path)):
+        return None   # N2: de un fichero que no está en la lista no se lee nunca una copia de /run
+    f = _run_file(str(path))
+    got = _run_read(f) if f is not None else None
+    if got is None or got[0] != str(path):
+        return None
+    if got[1] != _file_sig(path):
+        return None   # el fichero cambió después: manda el disco (el servicio la borra al recuperarla)
+    return got[2]
+
+
+def adopt_run_overlays() -> int:
+    """Al arrancar el servicio: lo que la vez anterior no pudo escribir vuelve a la capa en memoria (y se escribe en
+    cuanto quepa). Lo que el disco ya cambió desde entonces se descarta."""
+    d = _run_overlay_dir()
+    if d is None:
+        return 0
+    n = 0
+    try:
+        files = [p for p in d.iterdir() if p.suffix == ".json" and not p.name.startswith(".")]
+    except OSError:
+        return 0
+    for f in files:
+        got = _run_read(f)
+        if got is None:
+            continue
+        key, sig, raw = got
+        if not _run_allowed(key) or f.name != _run_file(key).name:
+            _run_reject(f, key)   # N2: no la dejó Arx (otra ruta, o un nombre que no corresponde): fuera, y se avisa
+            continue
+        if sig != _file_sig(Path(key)) or key in _overlay:
+            if key not in _overlay:
+                with contextlib.suppress(OSError):
+                    os.unlink(f)
+            continue
+        with _events_lock:
+            _overlay[key] = (raw, sig)
+        n += 1
+    return n
+
+
+def flush_overlays() -> int:
+    """Lo que esperaba en memoria, a disco, cuando vuelve a caber (lo llama el guardián en cada vuelta). Solo lo que el
+    disco aún no ha cambiado; devuelve cuántos ficheros quedaron escritos."""
+    if not _overlay:
+        return 0
+    done = 0
+    for key in list(_overlay):
+        wrote = False
+        with _write_lock(key):   # R-N3: nadie escribe ese fichero mientras; y solo si la capa sigue siendo la misma
+            hit = _overlay.get(key)
+            if hit is None or _overlaid(Path(key)) is None:
+                continue
+            try:
+                data = _parse(hit[0])
+            except ValueError:
+                continue
+            if _overlay.get(key) is not hit or hit[1] != _file_sig(Path(key)):
+                continue   # alguien escribió entre medias (este mismo hilo, desde un observador): manda lo suyo
+            try:
+                ok, wrote = _write_json_locked(Path(key), data, soft=True)
+            except OSError:
+                continue
+            done += ok
+        if wrote:
+            _notify_written(Path(key))
+    return done
+
+
+def has_overlay(path) -> bool:
+    """¿Hay en memoria una versión de este fichero más nueva que la del disco? (para quien cachea por firma)"""
+    return _overlaid(Path(path)) is not None
+
+
+def _fsync_dir(directory: Path) -> None:
+    """El nombre nuevo, en disco: tras `os.replace`, sin esto un corte puede devolver el fichero anterior (o ninguno)
+    aunque los datos ya estuvieran escritos. POSIX solo garantiza el renombrado con el fsync del directorio; ext4 y XFS
+    lo cumplen así; btrfs registra el renombrado en el fsync del propio fichero y acepta también el del directorio. Donde
+    un sistema de ficheros no lo admita (EINVAL en alguno de red o FUSE) no es un error de Arx."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _keep_backup(path: Path) -> None:
+    """La versión que se va a sustituir queda como `<fichero>.bak` (un enlace al mismo inodo: sin copiar datos). Si el
+    fichero no existe o el sistema de ficheros no admite enlaces, no hay copia."""
+    tmp = path.with_name(f".{path.name}.bak.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        os.link(path, tmp, follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        return
+    try:
+        os.replace(tmp, path.with_name(path.name + ".bak"))
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def write_json(path: Path, data, soft: bool = False) -> bool:
+    """Escritura atómica: temporal 0600 en el mismo dir → fsync → rename → fsync del directorio. Si el contenido es el
+    que este proceso dejó y el fichero no ha cambiado desde entonces (otro proceso, la CLI, pudo tocarlo), no se
+    escribe. Los ficheros críticos (BACKUP_NAMES) guardan antes la versión anterior como `.bak`.
+
+    Devuelve True si el fichero quedó con `data`. Si no cabe (disco lleno, cuota, solo lectura) LANZA, salvo con
+    `soft=True` en el servicio: entonces devuelve False y `data` queda en memoria (read_json la devuelve) hasta que una
+    escritura salga bien o el fichero cambie. `soft` es para lo que puede esperar: memoria de lo ya visto, contadores
+    que se rehacen, cachés. Lo que protege (un código de un solo uso, un offset que evita repetir una orden, un permiso
+    que se gasta) nunca es `soft`: si no se guarda, quien llama no debe seguir."""
+    path = Path(path)
+    with _write_lock(str(path)):
+        ok, wrote = _write_json_locked(path, data, soft)
+    if wrote:
+        _notify_written(path)
+    return ok
+
+
+def _notify_written(path: Path) -> None:
+    for obs in list(_write_observers):
+        try:
+            obs(path)
+        except Exception:  # noqa: BLE001 - observar nunca rompe una escritura
+            pass
+
+
+def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
+    """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
@@ -135,51 +818,247 @@ def write_json(path: Path, data) -> None:
     key, digest = str(path), hashlib.sha256(raw).digest()
     prev = _last_written.get(key)
     if prev is not None and prev[0] == digest and prev[1] is not None and prev[1] == _file_sig(path):
-        return
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if _overlay:   # lo del disco vuelve a ser lo de ahora: lo que esperaba en memoria ya no vale
+            _forget_overlay(key)
+        return True, False
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            first = False
+            if path.name in BACKUP_NAMES:
+                # 0.1.2 (verificación, accounts.json): la primera escritura también deja copia (tras `account init`
+                # no había `.bak` y la única salida a un fichero dañado era empezar de cero)
+                first = not os.path.lexists(path) and not os.path.lexists(path.with_name(path.name + ".bak"))
+                _keep_backup(path)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    except OSError as e:
+        if note_unwritable(path, e) and soft and _degrade[0]:
+            _remember_unwritten(key, raw, path)
+            return False, False
         raise
+    _fsync_dir(path.parent)
+    if first:
+        _copy_backup(path)
+    if path.name == "accounts.json":
+        _remember_accounts(data)
+    _note_written(path)
+    if _overlay:
+        _forget_overlay(key)
     if key not in _last_written and len(_last_written) >= WRITE_MEMORY_MAX:
         _last_written.pop(next(iter(_last_written)))  # acotado: lo más antiguo se olvida y se vuelve a escribir una vez
     _last_written[key] = (digest, _file_sig(path))
-    for obs in list(_write_observers):
+    return True, True
+
+
+# ── el cerrojo de estado ─────────────────────────────────────────────────────
+# Revisión 0.1.2 (04-M2, 03-H7). Dos defectos del `flock` de antes:
+#   · No era reentrante: `flock` va por descripción de fichero abierto, y cada `locked()` abría el suyo, así que una
+#     llamada anidada en el MISMO hilo se esperaba a sí misma para siempre (comprobado). Ahora cada hilo lleva la
+#     cuenta de lo que ya tiene (threading.local): anidar solo sube el contador; el `flock` se suelta al salir del
+#     último. Entre hilos sigue siendo exclusivo (cada hilo abre su propia descripción) y entre procesos también.
+#   · Esperaba sin límite: un `arx …` de la CLI parado con Ctrl+Z (SIGSTOP) mientras tenía el cerrojo dejaba al
+#     guardián colgado hasta que el watchdog de systemd lo mataba, y al volver, igual. `flock` no tiene plazo; el patrón
+#     correcto (sin señales, que en un proceso con hilos son de todos) es `LOCK_EX | LOCK_NB` con reintentos y una
+#     espera creciente acotada (5 ms → 50 ms), hasta el plazo. Al vencer, `LockTimeout` dice quién lo tiene
+#     (/proc/locks) y en qué estado está.
+#
+# API (para quien mueva escrituras bajo el cerrojo, p. ej. la pista «estado» con response.py):
+#   with config.locked():                      # «state», el de siempre; espera como mucho LOCK_WAIT_S
+#   with config.locked("logchain", timeout=5)  # otro nombre, otro plazo (None = LOCK_WAIT_S)
+#   config.holds("state") → bool               # ¿lo tiene ya este hilo? (para afirmar precondiciones)
+# Reglas: no lanzar subprocesos lentos con el cerrojo tomado (lo retiene todo el mundo); anidar nombres distintos
+# siempre en el mismo orden (state → logchain) para no cruzarse con otro hilo; `LockTimeout` es un OSError
+# (TimeoutError): quien ya trata OSError lo trata.
+LOCK_WAIT_S = 120.0
+_LOCK_POLL_MIN_S = 0.005
+_LOCK_POLL_MAX_S = 0.05
+_held = threading.local()
+
+
+class LockTimeout(TimeoutError):
+    """No se obtuvo el cerrojo en el plazo."""
+
+
+def _held_locks() -> dict:
+    d = getattr(_held, "locks", None)
+    if d is None:
+        d = _held.locks = {}
+    return d
+
+
+def holds(name: str = "state") -> bool:
+    return (str(state_dir()), name) in _held_locks()
+
+
+def _holder(fd: int) -> dict | None:
+    """Quién tiene el `flock` de este fichero según /proc/locks: {"pid", "comm", "state", "start"}; None si no se sabe."""
+    try:
+        st = os.fstat(fd)
+        want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        with open("/proc/locks", encoding="ascii", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if "FLOCK" in parts and want in parts:
+                    pid = parts[parts.index(want) - 1]
+                    info = _proc_state(pid)
+                    return {"pid": pid, **(info or {})}
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _proc_state(pid) -> dict | None:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as s:
+            text = s.read()
+        rest = text[text.rindex(")") + 2:].split()
+        return {"comm": text[text.index("(") + 1:text.rindex(")")], "state": rest[0], "start": rest[19]}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _lock_holder(fd: int) -> str:
+    """«pid 123 (arx, parado)»; vacío si no se sabe."""
+    h = _holder(fd)
+    if not h:
+        return ""
+    if not h.get("comm"):
+        return tr("pid {pid}", pid=h["pid"])
+    if h.get("state") in ("T", "t"):
+        return tr("pid {pid} ({comm}, stopped)", pid=h["pid"], comm=h["comm"])
+    return tr("pid {pid} ({comm})", pid=h["pid"], comm=h["comm"])
+
+
+# R10 (revisión de la pista): con un `arx` parado (Ctrl+Z) que tiene el cerrojo, cada llamada esperaba sus 120 s; con
+# unos cuantos hallazgos por barrido, el watchdog de systemd mataba al guardián y al volver pasaba lo mismo. Vencido el
+# plazo por un titular PARADO, se recuerda: mientras siga siendo ese proceso y siga parado, la espera es casi cero.
+STOPPED_HOLDER_WAIT_S = 0.2
+_stopped_holders: dict[str, dict] = {}
+
+
+def _still_stopped(name: str) -> bool:
+    h = _stopped_holders.get(name)
+    if not h:
+        return False
+    now = _proc_state(h["pid"])
+    if now and now.get("state") in ("T", "t") and now.get("start") == h.get("start"):
+        return True
+    _stopped_holders.pop(name, None)
+    return False
+
+
+def _acquire(fd: int, timeout: float, name: str) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _stopped_holders.pop(name, None)
+        return
+    except BlockingIOError:
+        pass
+    if _still_stopped(name):
+        timeout = min(timeout, STOPPED_HOLDER_WAIT_S)
+    deadline = time.monotonic() + max(0.0, timeout)
+    delay = _LOCK_POLL_MIN_S
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            h = _holder(fd)
+            if h and h.get("state") in ("T", "t"):
+                _stopped_holders[name] = h
+            who = _lock_holder(fd)
+            raise LockTimeout(errno.ETIMEDOUT, tr("Arx's {name} lock is still held after {s} s{who}", name=name,
+                                                  s=round(timeout, 1), who=f" ({who})" if who else ""))
+        time.sleep(min(delay, deadline - now))
+        delay = min(delay * 2, _LOCK_POLL_MAX_S)
         try:
-            obs(path)
-        except Exception:  # noqa: BLE001 - observar nunca rompe una escritura
-            pass
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _stopped_holders.pop(name, None)
+            return
+        except BlockingIOError:
+            continue
 
 
 @contextlib.contextmanager
-def locked(name: str = "state"):
-    """Bloqueo exclusivo entre procesos sobre un fichero de estado (`flock`). rc12: abierto solo para leer (`flock` no
-    necesita más): abierto para escribir, cada cierre era un «cerrado tras escribir» que despertaba al gate, que vigila
-    los discos de datos contra ransomware (la mitad de lo que Arx escribía en reposo)."""
+def locked(name: str = "state", timeout: float | None = None):
+    """Bloqueo exclusivo entre procesos y entre hilos sobre un fichero de estado (`flock`), reentrante en el mismo hilo
+    y con espera máxima (`timeout`, por defecto LOCK_WAIT_S; al vencer, `LockTimeout`). rc12: abierto solo para leer
+    (`flock` no necesita más): abierto para escribir, cada cierre era un «cerrado tras escribir» que despertaba al gate,
+    que vigila los discos de datos contra ransomware (la mitad de lo que Arx escribía en reposo)."""
     if fcntl is None:
         yield
         return
-    fd = os.open(state_dir() / f".{name}.lock", os.O_RDONLY | os.O_CREAT, 0o600)
+    held = _held_locks()
+    sdir = state_dir()
+    key = (str(sdir), name)
+    entry = held.get(key)
+    if entry is not None:   # ya es de este hilo: solo se anida
+        entry[1] += 1
+        try:
+            yield
+        finally:
+            entry[1] -= 1
+        return
+    fd = os.open(sdir / f".{name}.lock", os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _acquire(fd, LOCK_WAIT_S if timeout is None else timeout, name)
+    except BaseException:
+        os.close(fd)
+        raise
+    held[key] = [fd, 1]
+    try:
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        held.pop(key, None)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def load_config() -> dict:
     return read_json(config_path())
 
 
+CREDENTIAL_KEYS = ("auth_word", "accounts_since")
+
+
 def save_config(d: dict) -> None:
-    write_json(config_path(), d)
+    """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
+    fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
+    path = config_path()
+    before = read_json(path, {}) if path.exists() else {}
+    write_json(path, d)
+    if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):
+        _copy_backup(path)
+
+
+def _copy_backup(path: Path) -> None:
+    """El `.bak` como copia aparte (no un enlace al mismo inodo: una edición en el sitio dañaría los dos)."""
+    try:
+        raw = Path(path).read_bytes()
+        bak = Path(path).with_name(Path(path).name + ".bak")
+        tmp = bak.with_name(f".{bak.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, bak)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        _fsync_dir(bak.parent)
+    except OSError:
+        pass
 
 
 def load_secrets() -> dict:
@@ -188,6 +1067,11 @@ def load_secrets() -> dict:
 
 def save_secrets(d: dict) -> None:
     write_json(secrets_path(), d)
+    try:   # el redactor relee los secretos ya, no al cabo de un segundo (0.1.2, 02-H8)
+        from arx import redact
+        redact.invalidate_known()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ── palabra de autorización (solo hash) ──────────────────────────────────────

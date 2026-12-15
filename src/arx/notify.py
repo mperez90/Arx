@@ -201,7 +201,7 @@ def _record_results(results: dict, failed_with: dict) -> None:
         at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         for ch, r in results.items():
             status[ch] = {"at": at, "ok": r == "ok", **({} if r == "ok" else {"error": failed_with.get(ch, "error")})}
-        config.write_json(_status_path(), status)
+        config.write_json(_status_path(), status, soft=True)
     except Exception:  # noqa: BLE001
         pass
 
@@ -256,7 +256,7 @@ def defer_findings(items: list) -> None:
     for f, o in items:
         cur.append({"at": o.get("at") or "", "sev": f.get("sev"), "detail": str(f.get("detail", ""))[:200],
                     "fp": o.get("fp")})
-    config.write_json(_deferred_path(), cur[-200:])
+    config.write_json(_deferred_path(), cur[-200:], soft=True)
 
 
 def take_deferred() -> list:
@@ -266,7 +266,7 @@ def take_deferred() -> list:
         try:
             _deferred_path().unlink()
         except OSError:
-            config.write_json(_deferred_path(), [])
+            config.write_json(_deferred_path(), [], soft=True)
     return cur
 
 

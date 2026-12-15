@@ -58,6 +58,10 @@ def _schema() -> dict[str, dict]:
                           "doc": tr("protection against connection floods")},
         "flood.allow": {"type": "cidrs", "default": [], "harden": [],
                         "doc": tr("networks the flood protection never limits (comma-separated CIDRs)")},
+        # 0.1.2 · contención-identidad (verificación S-N5, O-N3): redes de balanceadores o proxies; un escaneo que
+        # llega de ellas solo se avisa. Añadir afloja: pide tu cuenta
+        "load_balancers": {"type": "cidrs", "default": [], "harden": [],
+                           "doc": tr("load balancer or proxy networks: a scan from them is only reported (comma-separated CIDRs)")},
         "ransomware.kernel_brake": {"type": "choice", "choices": ["auto", "off"], "default": "auto", "harden": ["auto"],
                                     "doc": tr("the kernel brake that denies an encryptor any write (bpf-lsm)")},
         "ransomware.canaries": {"type": "bool", "default": True, "harden": [True],
@@ -108,11 +112,31 @@ def _schema() -> dict[str, dict]:
                                "doc": tr("daily soft cap in USD: above it, low and medium incidents do not go to the model")},
         "ai.soft_budget_tokens": {"type": "int", "min": 0, "max": 10 ** 10, "default": None,
                                   "doc": tr("the same soft cap, in tokens a day")},
+        # 0.1.2 · 02-H1: el tope DURO (no se puede quitar; se sube). Lo agotado no sale al modelo; la defensa sigue
+        "ai.daily_usd": {"type": "float", "min": 0.01, "max": 100000, "default": _usage_default("usd", 2.0),
+                         "doc": tr("hard daily cap of the AI operator in USD (models with a known price); the last "
+                                   "part is kept for critical incidents")},
+        "ai.daily_tokens": {"type": "int", "min": 10000, "max": 10 ** 12, "default": _usage_default("tokens", 2000000),
+                            "doc": tr("the same hard cap in tokens a day (every model, also those without a price)")},
+        "ai.daily_calls": {"type": "int", "min": 10, "max": 10 ** 6, "default": _usage_default("calls", 400),
+                           "doc": tr("the same hard cap in queries to the model a day")},
+        "ai.critical_reserve": {"type": "float", "min": 0, "max": 0.9, "default": 0.2,
+                                "doc": tr("share of each daily cap that only critical incidents can use")},
+        "ai.steps_per_hour": {"type": "int", "min": 1, "max": 10000, "default": _ai_op_default("STEPS_PER_HOUR", 60),
+                              "doc": tr("at most this many queries of the AI operator an hour")},
+        "ai.serious_per_batch": {"type": "int", "min": 1, "max": 100, "default": 3,
+                                 "doc": tr("high and critical incidents of one batch that go to the AI operator; the "
+                                           "rest are alerted without it")},
+        "ai.local_insecure_http": {"type": "bool", "default": False, "harden": [False],
+                                   "doc": tr("allow the local model on another machine over plain http (whoever is in "
+                                             "between reads and writes what the model sees and says)")},
         "ai.max_actions_per_hour": {"type": "int", "min": 0, "max": 100,
                                     "default": _ai_default("MAX_ACTIONS_PER_HOUR", 10),
                                     "doc": tr("at most this many automatic actions of the AI operator per hour")},
         "llm_daily_budget": {"type": "int", "min": 0, "max": 10000, "default": _d("guard", "LLM_DAILY_BUDGET", 48),
                              "doc": tr("at most this many incident queries to the model a day")},
+        "log_keep_files": {"type": "int", "min": 1, "max": 240, "default": _d("logchain", "ROTATE_KEEP", 12),
+                           "doc": tr("set-aside incident log files kept (the log rotates itself, sealed)")},
         "llm_min_interval_s": {"type": "int", "min": 0, "max": 3600, "default": _d("guard", "LLM_MIN_INTERVAL_S", 300),
                                "doc": tr("what is new within this many seconds goes to the model in one query")},
         "llm_lock_min_confidence": {"type": "int", "min": 0, "max": 100,
@@ -129,11 +153,35 @@ def _schema() -> dict[str, dict]:
                               "doc": tr("networks that count as inside the server's network for arx remote (besides its own)")},
         "remote.breakglass_delay_min": {"type": "int", "min": 5, "max": 240, "default": 15,
                                         "doc": tr("minutes a sensitive change requested from outside waits, so you can cancel it")},
+        # 0.1.2 (03-H11): la evidencia no llena el disco
+        "vault.quota_mb": {"type": "int", "min": 64, "max": 1 << 20, "default": _d("response", "VAULT_QUOTA_MB", 2048),
+                           "doc": tr("space Arx's vault may use for evidence, in MB (the backups of watched files "
+                                     "do not count)")},
+        "vault.max_file_mb": {"type": "int", "min": 1, "max": 1024,
+                              "default": _d("response", "VAULT_FILE_MAX_MB", 64),
+                              "doc": tr("largest file (by the space it really takes) Arx copies to the vault, in MB; "
+                                        "above it, only its hash, and what had to be removed is neutralized in place")},
     }
     for k, (lo, hi) in limits.items():
         s[f"flood.{k}"] = {"type": "int", "min": lo, "max": hi, "default": flood.get(k),
                            "doc": tr("flood protection threshold: {k}", k=k)}
     return dict(sorted(s.items()))
+
+
+def _usage_default(dim: str, fallback):
+    try:
+        from arx.ai import usage
+        return usage.HARD_DEFAULTS[dim]
+    except Exception:  # noqa: BLE001
+        return fallback
+
+
+def _ai_op_default(name: str, fallback):
+    try:
+        from arx.ai import operator
+        return getattr(operator, name)
+    except Exception:  # noqa: BLE001
+        return fallback
 
 
 def _ai_default(name: str, fallback):

@@ -5,6 +5,7 @@ deja usuarios inválidos, cierres antes de autenticar y llaves rechazadas, y Arx
 cuenta; cada conexión que acaba sin entrar cuenta una vez aunque deje varias líneas.
 Corre con:  python -m unittest discover -s tests
 """
+import shutil  # noqa: E402
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -24,6 +25,7 @@ IP = "203.0.113.7"
 class KeyOnly(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
         self.lines = []
@@ -101,6 +103,7 @@ class SudoSu(unittest.TestCase):
 
     def setUp(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
         sensors._local_auth.clear()

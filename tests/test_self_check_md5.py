@@ -5,7 +5,9 @@ cada 300 s). `dpkg --verify` solo da una alerta con el md5 distinto («5») o co
 `arx.md5sums` que guardó dpkg sin lanzar nada. `dpkg --verify` queda de respaldo para lo que no se puede probar en
 proceso. Corre con:  python -m unittest discover -s tests
 """
+import atexit
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -24,6 +26,7 @@ FILES = {"usr/lib/arx/arx.pyz": b"PK\x03\x04 el zipapp", "usr/bin/arx": b"#!/bin
 
 def _isolate():
     d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     return d

@@ -17,6 +17,13 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import ext4hash, gate, ransomcanary, ransomware  # noqa: E402
+from pidfd_shim import legacy_signals  # noqa: E402  (0.1.2, 03-H15: el gate señala por procsig, no por os.kill)
+
+
+# un descriptor que no puede estar abierto (por encima de cualquier RLIMIT_NOFILE): el gate hace fstat del cebo, y con
+# un número pequeño (9) veía lo que otra prueba dejara abierto en el proceso (en Fedora, como root, un fichero ya
+# borrado de una prueba de contención: «nlink» y la apertura se permitía)
+NO_FD = 1 << 30
 
 
 class Base(unittest.TestCase):
@@ -146,6 +153,7 @@ class Placement(Base):
         self.assertEqual(ransomcanary.mount_types(t.name), {"/": "ext4", "/srv/mis datos": "xfs"})
         self.assertEqual(ransomcanary.fs_of("/srv/mis datos/a/b", ransomcanary.mount_types(t.name)), "xfs")
 
+@legacy_signals
 class TheGateDecides(Base):
     def syscall(self, text):
         root = os.path.join(self.d, "proc")
@@ -177,7 +185,7 @@ class TheGateDecides(Base):
                 mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/.!Facturas_2026-00001.xlsx"), \
                 mock.patch.object(gate, "who", lambda pid: {"uid": 1000}), \
                 mock.patch.object(gate, "_start_of", lambda pid: 555):
-            g.handle_canary(9, 4242)
+            g.handle_canary(NO_FD, 4242)
         self.assertEqual(answers, [False])
         self.assertEqual(kills, [(4242, gate.signal.SIGSTOP)])
         self.assertEqual((g.queue[-1]["intent"], g.queue[-1]["stopped"]), ("write", True))
@@ -185,7 +193,7 @@ class TheGateDecides(Base):
         with mock.patch.object(gate, "open_intent", lambda pid: "read"), \
                 mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/.!x.pdf"), \
                 mock.patch.object(gate, "who", lambda pid: {}), mock.patch.object(gate, "_start_of", lambda pid: 1):
-            g.handle_canary(9, 5151)
+            g.handle_canary(NO_FD, 5151)
         self.assertEqual(answers, [True])
         self.assertEqual(g.queue[-1]["intent"], "read")
 
@@ -256,7 +264,7 @@ class TheGateDecides(Base):
             p.start()
         try:
             with mock.patch.object(gate, "fd_intent", lambda pid, ident: "write"):
-                g.handle_canary(9, 4242)
+                g.handle_canary(NO_FD, 4242)
             self.assertEqual(self.answers, [True])                       # se permitió, pero está parado
             self.assertEqual(self.kills, [(4242, gate.signal.SIGSTOP)])  # y sigue parado: no escribió nada
             self.assertEqual((g.queue[-1]["intent"], g.queue[-1]["stopped"], g.queue[-1]["how"]),
@@ -264,7 +272,7 @@ class TheGateDecides(Base):
             self.answers.clear()
             self.kills.clear()
             with mock.patch.object(gate, "fd_intent", lambda pid, ident: "read"):
-                g.handle_canary(9, 5151)
+                g.handle_canary(NO_FD, 5151)
             self.assertEqual(self.answers, [True])
             self.assertEqual(self.kills, [(5151, gate.signal.SIGSTOP), (5151, gate.signal.SIGCONT)])
             self.assertEqual((g.queue[-1]["intent"], g.queue[-1]["stopped"]), ("read", False))
@@ -360,8 +368,14 @@ class TheGateDecides(Base):
         self.assertEqual((f["sev"], f["fp_key"]), ("crit", "ransomware|session-3.scope|/tmp/.x/locker"))
         self.addCleanup(ransomware._baited.clear)
         self.kills.clear()
-        for name in ("c.pdf", "d.png"):                                      # journald con un descriptor ajeno: nunca
-            close_write(name, os.urandom(600), pid=77, exe="/usr/lib/systemd/systemd-journald")
+        # journald con un descriptor ajeno: nunca. 0.1.2, 03-H1: por su identidad (el binario del sistema que corre ese
+        # pid), que aquí se da por comprobada; un «journald» de /tmp sí se para (test_0112_cont_identity)
+        real = gate.procid.protected
+        with mock.patch.object(gate.procid, "protected",
+                               lambda exe, pid=None, **k: "systemd-journald"
+                               if (exe, pid) == ("/usr/lib/systemd/systemd-journald", 77) else real(exe, pid, **k)):
+            for name in ("c.pdf", "d.png"):
+                close_write(name, os.urandom(600), pid=77, exe="/usr/lib/systemd/systemd-journald")
         for name in ("e.pdf", "f.png"):                                      # lo destruido no es suyo: no se para
             close_write(name, os.urandom(600), pid=78, owner_uid=uid + 1)
         self.assertEqual(self.kills, [])
@@ -432,7 +446,7 @@ class TheGateDecides(Base):
         g = self.gate()
         with mock.patch.object(gate, "who", lambda pid: {"kind": "service", "cgroup": "system.slice/arx.service"}), \
                 mock.patch.object(gate, "open_intent", lambda pid: self.fail("no se mira")):
-            g.handle_canary(9, 4242)
+            g.handle_canary(NO_FD, 4242)
         self.assertEqual((self.answers, g.queue), ([True], []))
 
     def test_any_error_allows(self):
@@ -442,7 +456,7 @@ class TheGateDecides(Base):
         answers = []
         g._respond = lambda efd, allow: answers.append(allow)
         with mock.patch.object(gate, "open_intent", lambda pid: 1 / 0):
-            g.handle_canary(9, 4242)
+            g.handle_canary(NO_FD, 4242)
         self.assertEqual(answers, [True])
 
 

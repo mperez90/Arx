@@ -3,6 +3,7 @@
 El gate niega a un servicio EJECUTAR un fichero de /tmp; leerlo con un intérprete es un exec de /bin/sh, el rodeo de
 siempre. Medido con Atomic Red Team (T1059.004 «New script file in the tmp directory»): no lo veía nadie."""
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -192,6 +193,7 @@ class Finding(unittest.TestCase):
 class Evidence(unittest.TestCase):
     def test_copia_solo_de_un_fichero_normal_sin_seguir_enlaces(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         script, link = os.path.join(d, "x.sh"), os.path.join(d, "l.sh")
         Path(script).write_text("id\n")
         os.symlink("/etc/hostname", link)
@@ -203,7 +205,7 @@ class Evidence(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0][0], script)
         self.assertIs(kept[0][1]["remove"], False)                    # se copia, no se mueve
-        self.assertTrue(kept[0][1]["source"])                         # del descriptor ya abierto (sin seguir enlaces)
+        self.assertIsInstance(kept[0][1]["fd"], int)                  # del descriptor ya abierto (sin seguir enlaces)
 
 
 class EvidenceDevices(unittest.TestCase):
@@ -211,6 +213,7 @@ class EvidenceDevices(unittest.TestCase):
         """Revisión de seguridad de la fase 7: /tmp/d/p → /dev y `sh /tmp/d/p/pts/N` hacían que root abriera un
         dispositivo (un pty sin O_NOCTTY pasaría a ser el terminal de control de Arx). Se mira con O_PATH primero."""
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.symlink("/dev", os.path.join(d, "p"))
         kept = []
         with mock.patch.object(response, "quarantine_file", lambda p, **k: kept.append(p) or "/v/q"):
@@ -363,6 +366,7 @@ class ReviewPhase7(unittest.TestCase):
         profile._HOT.clear()
         self.addCleanup(profile._HOT.clear)
         self.state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.state, True)
         e = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.state, "ARX_CONFIG_DIR": self.state})
         e.start()
         self.addCleanup(e.stop)

@@ -63,17 +63,30 @@ def _executables() -> list[str]:
     su ruta es la de su imagen, no la del host (W2: se aprende aparte, por imagen)."""
     proc = Path("/proc")
     if proc.is_dir():
+        from arx.modules import proctable   # 0.1.2 (04-M5): la misma pasada por /proc que el resto del barrido
+        root = str(proc)
+        live = root == "/proc"   # las pruebas montan otra raíz: esa se lee como siempre
         exes = set()
         boxed = _container_pids()
-        for d in proc.iterdir():
-            if not d.name.isdigit() or int(d.name) in boxed:
+        if live:
+            pids = proctable.pids()
+        else:
+            pids = [int(d.name) for d in proc.iterdir() if d.name.isdigit()]
+        for pid in pids:
+            if pid in boxed:
                 continue
-            try:
-                exe = os.readlink(d / "exe")
-            except OSError:
+            if live:
+                exe = proctable.exe_link(pid)
+            else:
+                try:
+                    exe = os.readlink(f"{root}/{pid}/exe")
+                except OSError:
+                    exe = None
+            if exe is None:
                 continue  # hilo del kernel, proceso ya terminado o sin permiso
             path = exe.removesuffix(" (deleted)")
-            if path.startswith("/memfd:") or (exe.endswith(" (deleted)") and not os.path.exists(f"{d}/root{path}")):
+            if path.startswith("/memfd:") or (exe.endswith(" (deleted)")
+                                              and not os.path.exists(f"{root}/{pid}/root{path}")):
                 continue  # W3: sin fichero en disco; lo avisa sensors.detect_fileless con su gravedad, una vez
             exes.add(path)
         if exes:
@@ -291,9 +304,28 @@ def _h(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
+# Revisión 0.1.2, 03-H15: la huella leía cada fichero vigilado con `Path.read_text()` (recon._read), también los de los
+# homes: un FIFO en ~/.ssh/authorized_keys colgaba `arx learn --auto-tick` para siempre, un enlace a /dev/zero lo
+# dejaba sin memoria y uno a /dev/watchdog lo armaba. Ahora lo que no es un fichero regular (ni uno de /proc o /sys)
+# no se abre (O_PATH y fstat antes), la lectura tiene tope y el texto es el de antes. Un enlace del último tramo solo
+# se sigue si es de root en un directorio de root: el de una cuenta (`ln -sf /proc/kmsg ~/.ssh/authorized_keys`) no
+# (revisión de la pista); esa huella cambia una vez si alguien tenía su authorized_keys enlazado.
+WATCHED_READ_MAX = 16 << 20
+
+
+def _read_watched(path: str) -> str | None:
+    import io
+
+    from arx.modules import safepath
+    got = safepath.read_regular(path, WATCHED_READ_MAX, strict=False, trusted_link=True)
+    if got is None:
+        return None
+    return io.TextIOWrapper(io.BytesIO(got[0]), errors="replace").read()   # lo que daba Path.read_text(errors=…)
+
+
 def _hash_files(paths: list[str]) -> str | None:
     """Huella conjunta de varios ficheros (ruta + contenido). None si no hay ninguno legible."""
-    parts = [f"{p}\0{d}" for p in sorted(paths) if (d := recon._read(p)) is not None]
+    parts = [f"{p}\0{d}" for p in sorted(paths) if (d := _read_watched(p)) is not None]
     return _h("\0\0".join(parts)) if parts else None
 
 
@@ -386,7 +418,7 @@ def integrity_fingerprint(include_suid: bool = True) -> dict:
             if not paths:
                 continue
         if key in singles:
-            data = recon._read(paths[0])
+            data = _read_watched(paths[0])
             if data is not None:
                 fp[key] = _h(data)
         else:
@@ -424,8 +456,9 @@ def _attacker_marks() -> tuple[set, set, set]:
     try:
         from arx.modules import intrusion
         for user, actor in (intrusion.load().get("actors") or {}).items():
-            if actor.get("contained_at") or intrusion.score((actor.get("signals") or []) +
-                                                            (actor.get("history") or []))[0] >= intrusion.STORY_OPEN:
+            # 0.1.2 (02-H4): lo que diga el cazador con IA no marca una cuenta como de atacante
+            if actor.get("contained_at") or intrusion.score(intrusion._deterministic(
+                    (actor.get("signals") or []) + (actor.get("history") or [])))[0] >= intrusion.STORY_OPEN:
                 users.add(str(user))
     except Exception:  # noqa: BLE001 - sin el estado de intrusiones, se aprende como siempre
         pass
@@ -808,6 +841,12 @@ def learn_container_exec(items) -> None:
         save(b)
 
 
+# 0.1.2 · cobertura-red: los conjuntos que se aprenden (o se aceptan) de la cobertura de red, contenedores y web
+COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_clients", "ssh_out", "ssh_lateral",
+                "container_risky", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
+                "ssh_tunnels")
+
+
 def accept(key: str, item: str) -> bool:
     """Incorpora a la base un cambio legítimo (p. ej. instalaste nginx → 'tcp 80 all')."""
     with config.locked("baseline"):
@@ -835,7 +874,7 @@ def accept(key: str, item: str) -> bool:
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
-                   "service_logins") and b:
+                   "service_logins", *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False
@@ -873,7 +912,7 @@ def _maturation_hwm(now):
     # retrocede sigue sin poder encogerla, y lo que no se guardó son como mucho unos minutos de los 7 días
     if prev is None or hwm - prev >= timedelta(seconds=HWM_PERSIST_S):
         try:
-            config.write_json(path, {"hwm": hwm.isoformat()})
+            config.write_json(path, {"hwm": hwm.isoformat()}, soft=True)
         except OSError:
             pass
     return hwm
@@ -893,6 +932,53 @@ def in_maturation(base: dict, now=None) -> bool:
     if meta.get("sealed_immature"):
         return within and not maturity(base)["mature"]
     return within
+
+
+COBRED_LEARN_DAYS = 7
+
+
+def cobred_learning(base: dict, now=None) -> bool:
+    """0.1.2 · cobertura-red (revisión O1): ¿dentro de la ventana de aprendizaje de los conjuntos nuevos (COB_RED_SETS)?
+    Al actualizar un host ya sellado, lo que hacía antes de 0.1.2 (un driver CSI, Traefik con el socket, un backup que
+    pide credenciales a los metadatos) no tenía base: se aprende 7 días desde el primer barrido de 0.1.2
+    (`meta.cobred_since`, con la misma marca monótona que la maduración), como H9 adopta lo que ya había."""
+    meta = base.get("meta") or {}
+    since = _parse(meta.get("cobred_since"))
+    if since is None:
+        return True
+    now = now or datetime.now(timezone.utc)
+    return (_maturation_hwm(now) - since) <= timedelta(days=COBRED_LEARN_DAYS)
+
+
+def close_cobred_window(by: str) -> int:
+    """Cierra ya la ventana de aprendizaje de 0.1.2 (lab de campo, o un operador que no quiere esperar): lo aprendido
+    hasta ahora se lista en el próximo barrido y desde ahí lo nuevo avisa. Lo pide una cuenta (cli)."""
+    from arx.i18n import tr
+    from arx.modules import response
+    with config.locked("baseline"):
+        b = load()
+        if not b:
+            print(tr("No baseline yet: nothing to close."))
+            return 1
+        past = datetime.now(timezone.utc) - timedelta(days=COBRED_LEARN_DAYS + 1)
+        b["meta"]["cobred_since"] = past.isoformat(timespec="seconds")
+        b["meta"].pop("cobred_listed", None)
+        save(b)
+    response.record({"kind": "cobred_window_closed", "detail": tr("learning window of the 0.1.2 coverage closed"),
+                     "by": by})
+    print(tr("✓ The learning window of the 0.1.2 coverage is closed: what it learned is listed in the next sweep, and "
+             "from now on what is new alerts."))
+    return 0
+
+
+def mark_cobred_since() -> None:
+    """La primera vez que corre la cobertura de 0.1.2 con esta base: empieza su ventana de aprendizaje."""
+    with config.locked("baseline"):
+        b = load()
+        if not b or (b.get("meta") or {}).get("cobred_since"):
+            return
+        b["meta"]["cobred_since"] = _now()
+        save(b)
 
 
 def maturity(base: dict) -> dict:
@@ -960,7 +1046,7 @@ def configured_days() -> int:
 def auto_start(days: int | None = None) -> int:
     from arx.modules import service
     days = configured_days() if days is None else days
-    config.write_json(_auto_path(), {"started_at": _now(), "days": int(days)})
+    config.write_json(_auto_path(), {"started_at": _now(), "days": int(days)}, soft=True)
     run(samples=1)  # una primera muestra
     ok = service.install_auto_timer()
     print(tr("✓ Auto-learn started: a sample every hour; it seals by itself when mature and after {days} day(s).",
