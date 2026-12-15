@@ -122,6 +122,25 @@ class AgainstGnuPG(unittest.TestCase):
         soon = pgp.check(modern, now=time.time() + (730 - 10) * 86400)[1]
         self.assertTrue(any("rotate" in w for w in soon), soon)
 
+    def test_a_stable_release_needs_a_modern_key(self):
+        """S-N2/O-N4: «ceremonia antes del tag», forzado. Un llavero con solo la llave heredada pasa la política normal
+        (transición) pero no la de una versión estable (--require-modern), ni por la línea de órdenes."""
+        legacy = pgp.parse(pgp.dearmor(self.legacy.armored()))
+        modern = pgp.parse(pgp.dearmor(self.modern.armored()))
+        self.assertEqual(pgp.check(legacy)[0], [])
+        errors = pgp.check(legacy, require_modern=True)[0]
+        self.assertTrue(any("ceremony" in e for e in errors), errors)
+        self.assertEqual(pgp.check(modern + legacy, require_modern=True)[0], [])
+        d = ck.short_tmp("k")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "legacy.asc")
+        with open(path, "w") as f:
+            f.write(self.legacy.armored())
+        r = subprocess.run([sys.executable, os.path.join(ck.ROOT, "packaging", "pgp.py"), "check", "--require-modern",
+                            path], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("ceremony", r.stdout)
+
     def ci_view(self, *exports):
         home = ck.short_tmp()
         self.addCleanup(subprocess.run, ["gpgconf", "--homedir", home, "--kill", "gpg-agent"], capture_output=True)

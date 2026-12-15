@@ -75,6 +75,11 @@ class ReleaseGates(unittest.TestCase):
         for gate in ("build-package", "test-el", "reproducible", "chain"):
             self.assertIn(f"needs.{gate}.result == 'success'", cond)
 
+    def test_a_stable_tag_needs_the_key_ceremony_first(self):
+        """S-N2/O-N4: el job repos de un tag estable falla si el llavero publicado no tiene una llave moderna."""
+        stable = self.jobs["repos"].split("stable release only)", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("python3 packaging/pgp.py check --require-modern packaging/arx-archive-keyring.asc", stable)
+
     def test_the_tag_is_checked_before_anything_is_built(self):
         self.assertIn("Tag must match __version__", self.jobs["build-package"])
 

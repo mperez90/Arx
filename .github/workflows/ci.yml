@@ -405,7 +405,8 @@ jobs:
           for k in "${ARX_REPO_SIGNING_KEY:-}" "${ARX_REPO_SIGNING_SUBKEY:-}"; do
             [ -n "$k" ] && printf '%s\n' "$k" | gpg --batch --import 2>/dev/null
           done
-          python3 packaging/pgp.py check packaging/arx-archive-keyring.asc
+          # S-N2/O-N4: «ceremonia antes del tag», forzado: una versión estable no sale con solo la llave heredada
+          python3 packaging/pgp.py check --require-modern packaging/arx-archive-keyring.asc
           # quién firma: la subclave de la llave moderna (y la heredada durante la transición); se niega si la CI
           # tiene una primaria moderna o una llave que no es la publicada (05-A2)
           python3 packaging/pgp.py ci-signers packaging/arx-archive-keyring.asc >> "$GITHUB_ENV"

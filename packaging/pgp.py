@@ -9,7 +9,8 @@ apt, dnf y rpm; esto sirve para lo que ellos no dicen de forma portable:
   rpm-key IN OUT.asc          el llavero para rpm/dnf: sin las subclaves revocadas (rpm 4.16 no importa una revocada)
   show KEYRING                resumen legible: huellas, capacidades y caducidades
   fingerprints KEYRING        las huellas de las primarias, una por línea
-  check KEYRING               la política de la llave (05-A2): primaria solo para certificar y subclave de firma viva
+  check [--require-modern] KEYRING  la política de la llave (05-A2): primaria solo para certificar y subclave de firma
+                              viva; --require-modern (versión estable): sin llave moderna, error (S-N2)
   ci-signers KEYRING          con el gpg de la CI (GNUPGHOME): quién firma, y que la CI no tenga una primaria moderna
   sync [--check]              la llave de packaging/arx-archive-keyring.asc, embebida en install.sh y su huella en el
                               README y los manuales (un solo origen; --check: falla si algo no coincide)
@@ -49,12 +50,17 @@ def _day(t: int | None) -> str:
     return "never" if t is None else time.strftime("%Y-%m-%d", time.gmtime(t))
 
 
-def check(keys: list[Key], now: float | None = None) -> tuple[list[str], list[str]]:
-    """(errores, avisos). Error: lo que dejaría a los clientes sin poder verificar o a la llave sin sus garantías."""
+def check(keys: list[Key], now: float | None = None, require_modern: bool = False) -> tuple[list[str], list[str]]:
+    """(errores, avisos). Error: lo que dejaría a los clientes sin poder verificar o a la llave sin sus garantías.
+    `require_modern`: lo de una versión estable (S-N2/O-N4): sin llave moderna, la ceremonia no se ha hecho, y una
+    versión que la instale con solo la heredada dejaría fuera a los clientes dnf en el cambio de llave."""
     now = time.time() if now is None else now
     errors, warnings = [], []
     if not any(k.modern() or k.legacy() for k in keys):
         errors.append("no key in the keyring can sign")
+    if require_modern and not any(k.modern() and not k.revoked for k in keys):
+        errors.append("no modern key in the published keyring: run the key ceremony before tagging a stable release "
+                      "(DevelopDocs/coord/0.1.2-ceremonia-llave.md)")
     for k in keys:
         name = k.keyid
         if k.algo == "rsa" and k.bits < 3072:
@@ -266,8 +272,8 @@ def main(argv: list[str]) -> int:
         if cmd == "fingerprints" and len(args) == 1:
             print("\n".join(k.fpr for k in parse(read_keyring(args[0])) if not k.revoked))
             return 0
-        if cmd == "check" and len(args) == 1:
-            errors, warnings = check(parse(read_keyring(args[0])))
+        if cmd == "check" and (len(args) == 1 or (len(args) == 2 and args[0] == "--require-modern")):
+            errors, warnings = check(parse(read_keyring(args[-1])), require_modern=len(args) == 2)
             for w in warnings:
                 print(f"warning: {w}")
             for e in errors:
