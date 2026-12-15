@@ -207,6 +207,43 @@ class KernelCover(unittest.TestCase):
         ev = [e for e in self.events() if e["hook"] == "setuid"]
         self.assertTrue(ev and ev[0]["class"] == "service" and ev[0]["denied"], ev)
 
+    def test_groups_in_containers_and_only_sensitive_ones(self):
+        """Punto 3 (O-N1): dentro de un contenedor sin privilegios (unshare -U, su root es el kuid 100000) setgroups y
+        setgid ya no son candidatos; en el espacio de nombres inicial, con CAP_SETGID, un grupo cualquiera (mpm-itk) o
+        setgroups([]) (krb5_child) pasan, y disk se niega a quien no administra."""
+        import grp
+        import pwd
+        self.as_admin(False)
+        inner = ("import os\n"
+                 "for name, fn in (('setgroups', lambda: os.setgroups([])), ('setgid', lambda: os.setgid(33))):\n"
+                 "    try:\n        fn(); print(name, 'ok')\n    except OSError as e:\n        print(name, 'EPERM')\n")
+        r = subprocess.run(["unshare", "--user", "--map-users=0:100000:65536", "--map-groups=0:100000:65536",
+                            "--setgroups=allow", "--setuid", "0", "--setgid", "0", "--", "python3", "-c", inner],
+                           capture_output=True, text=True, timeout=60)
+        self.assertIn("setgroups ok", r.stdout, r.stdout + r.stderr)
+        self.assertIn("setgid ok", r.stdout, r.stdout + r.stderr)
+        self.assertEqual([e for e in self.events() if e["hook"] in ("setgid", "setgroups")], [])
+        uid = pwd.getpwnam(USER).pw_uid
+        disk = grp.getgrnam("disk").gr_gid
+        child = ("import ctypes, os\n"
+                 "libc = ctypes.CDLL(None, use_errno=True)\n"
+                 "class H(ctypes.Structure): _fields_ = [('v', ctypes.c_uint32), ('p', ctypes.c_int)]\n"
+                 "class D(ctypes.Structure): _fields_ = [('e', ctypes.c_uint32), ('p', ctypes.c_uint32), "
+                 "('i', ctypes.c_uint32)]\n"
+                 f"libc.prctl(8, 1, 0, 0, 0); os.setresgid({uid}, {uid}, {uid}); os.setresuid({uid}, {uid}, {uid})\n"
+                 "h = H(0x20080522, 0); d = (D * 2)(); d[0].e = d[0].p = 1 << 6\n"
+                 "assert libc.capset(ctypes.byref(h), d) == 0\n"
+                 f"for name, fn in (('gid33', lambda: os.setgid(33)), ('none', lambda: os.setgroups([])), "
+                 f"('disk', lambda: os.setgroups([{disk}]))):\n"
+                 "    try:\n        fn(); print(name, 'ok')\n    except OSError as e:\n        print(name, 'EPERM')\n")
+        r = subprocess.run(["python3", "-c", child], capture_output=True, text=True, timeout=60)
+        out = r.stdout + r.stderr
+        self.assertIn("gid33 ok", out)
+        self.assertIn("none ok", out)
+        self.assertIn("disk EPERM", out)
+        ev = [e for e in self.events() if e["hook"] in ("setgid", "setgroups")]
+        self.assertEqual([(e["hook"], e["denied"]) for e in ev], [("setgroups", True)], ev)
+
     def test_memory_of_sshd(self):
         rc, pid = sh("pgrep -o -x sshd || pgrep -o sshd")
         if rc != 0:

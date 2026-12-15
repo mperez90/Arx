@@ -429,6 +429,7 @@ class Keeper:
                     if now - at["mounted"] >= 30.0:
                         at["mounted"] = now
                         kc.set_mounted(kguard.mounted_devs())
+                        kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
                     seq = kc.seq()
                     if seq != kc.last_seq:
                         kc.last_seq = seq

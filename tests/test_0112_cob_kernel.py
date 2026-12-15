@@ -651,11 +651,12 @@ class KernelPrograms(unittest.TestCase):
            "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8, "group_leader": 1440,
            "start_boottime": 1728, "d_name": 32, "d_parent": 24, "qstr_name": 8, "i_uid": 4,
            "mm": 2152, "exe_file": 952, "i_sb": 40, "s_dev": 16,
+           "cred_user_ns": 136, "ns_level": 200, "cred_group_info": 152, "gi_ngroups": 4, "gi_gid": 8,
            "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
                    "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0}, "blkpg": {"file": 0, "cmd": 1},
                    "agent": {"other": 1}, "userns": {}}}
     FDS = {k: n for n, k in enumerate(("state", "seq", "admins", "victims", "mounted", "agents", "log", "marked",
-                                       "nonadmins", "sessions", "fcaps", "userns"), 3)}
+                                       "nonadmins", "sessions", "fcaps", "userns", "slices", "sgids"), 3)}
 
     def test_they_assemble_with_and_without_loginuid(self):
         for hook in kguard.HOOKS:
@@ -681,6 +682,26 @@ class KernelPrograms(unittest.TestCase):
         loads = [code[i:i + 8] for i in range(0, len(code), 8) if code[i] == 0x18]
         fds = {struct.unpack("<i", op[4:])[0] for op in loads}
         self.assertTrue({self.FDS[k] for k in ("marked", "nonadmins", "admins", "sessions")} <= fds)
+
+    def test_groups_only_from_the_initial_namespace_and_only_sensitive_ones(self):
+        """Punto 3 (O-N1, O-N2): setgid/setgroups miran el espacio de nombres de la credencial nueva y el mapa de gid
+        sensibles; un contenedor sin privilegios, mpm-itk o el krb5_child de SSSD no son candidatos."""
+        def fds_loaded(code):
+            return {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x18}
+        for hook in ("setgid", "setgroups"):
+            code = kguard.program(hook, self.OFF, self.FDS)
+            self.assertIn(self.FDS["sgids"], fds_loaded(code), hook)
+            self.assertLess(len(code) // 8, 4096)
+        self.assertNotIn(self.FDS["sgids"], fds_loaded(kguard.program("setuid", self.OFF, self.FDS)))
+        self.assertFalse(kguard.DENY_SERVICES["setgid"] or kguard.DENY_SERVICES["setgroups"])   # punto 13
+        gids = kguard.sensitive_gids()
+        self.assertEqual(gids[0], 0)
+        self.assertEqual(gids, sorted(set(gids)))
+        # el aviso de setgroups lleva los grupos ganados (la máscara por posición)
+        ev = {"action": "kcover", "hook": "setgroups", "pid": 10, "uid": 33, "loginuid": 1001, "class": "nonadmin",
+              "denied": True, "b": 1, "exe": "/usr/sbin/x", "comm": "x"}
+        f = kguard.findings([ev])[0]
+        self.assertEqual((f["kind"], f["target"]["groups"]), ("gid_elevation", [0]))
 
     def test_user_namespaces_have_their_own_map_by_account(self):
         """S17: 2100 unshare en 484 ms barrían el registro LRU; userns va a su propio mapa, por cuenta."""

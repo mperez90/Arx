@@ -49,8 +49,10 @@ KIND = {"setuid": 1, "ptrace": 2, "blk": 3, "agent": 4, "userns": 5, "setgid": 6
 KIND_NAME = {v: k for k, v in KIND.items()}
 # Qué se niega en cada gancho (con la política en «enforce» y sabiendo quién administra): sesiones de quien no
 # administra siempre; servicios (sin loginuid) solo en setuid (un servicio no tiene por qué pasar a root con setuid)
-DENY_SERVICES = {"setuid": True, "ptrace": False, "blk": False, "agent": False, "userns": False, "setgid": True,
-                 "setgroups": True, "blkpg": False}
+# Tercera ronda (punto 13): setgid/setgroups solo a sesiones COMPROBADAS que no administran (y solo hacia un grupo
+# sensible, desde el espacio de nombres de usuario inicial: punto 3)
+DENY_SERVICES = {"setuid": True, "ptrace": False, "blk": False, "agent": False, "userns": False, "setgid": False,
+                 "setgroups": False, "blkpg": False}
 DENY_SESSIONS = {"setuid": True, "ptrace": True, "blk": True, "agent": True, "userns": False, "setgid": True,
                  "setgroups": True, "blkpg": True}
 F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0, "setgid": 2, "setgroups": 2, "blkpg": 8}
@@ -136,11 +138,17 @@ def offsets(btf: b.BTF) -> dict:
                  "i_uid": m("inode", "i_uid"),
                  # bloque 7 (O7): el ejecutable de quien pide el cambio, por su inodo y su dispositivo
                  "mm": m("task_struct", "mm"), "exe_file": m("mm_struct", "exe_file"), "i_sb": m("inode", "i_sb"),
-                 "s_dev": m("super_block", "s_dev")}
+                 "s_dev": m("super_block", "s_dev"),
+                 # tercera ronda (punto 3): el espacio de nombres de usuario de la credencial nueva y sus grupos
+                 "cred_user_ns": m("cred", "user_ns"), "ns_level": m("user_namespace", "level"),
+                 "cred_group_info": m("cred", "group_info"), "gi_ngroups": m("group_info", "ngroups"),
+                 "gi_gid": m("group_info", "gid")}
     uids = ("cred_uid", "cred_euid", "cred_suid", "cred_fsuid")
     need = {"setuid": (("new", "old"), uids),
-            "setgid": (("new", "old"), uids + ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid")),
-            "setgroups": (("new", "old"), uids),
+            "setgid": (("new", "old"), uids + ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid", "cred_user_ns",
+                                               "ns_level")),
+            "setgroups": (("new", "old"), uids + ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid", "cred_user_ns",
+                                                  "ns_level", "cred_group_info", "gi_ngroups", "gi_gid")),
             "ptrace": (("child", "mode"), ("tgid", "comm")),
             "blk": (("file",), ("f_mode", "f_inode", "i_mode", "i_rdev")),
             "blkpg": (("file", "cmd"), ("f_inode", "i_mode", "i_rdev")),
@@ -166,12 +174,15 @@ SCRATCH = -128
 SC3 = -136
 AG_TMP, AG_NAME, AG_PARENT = -144, -168, -176      # punteros y nombres del agente (bloque 4)
 FK = -192                                          # la clave (inodo, dispositivo) del ejecutable (bloque 7)
+GB, MN, MO = -320, -328, -336                      # grupos leídos (32 × 4 bytes) y las máscaras nueva y vieja
+GROUPS_MAX = 32
 FCAP_FIELDS = ("mm", "exe_file", "f_inode", "i_ino", "i_sb", "s_dev")
 DEC_ALLOW, DEC_DENY, DEC_FCAP = 0, 1, 2
 # lo que escribe el filtro de cada gancho (el resto se pone a cero DESPUÉS del filtro: en cada file_open del sistema que
 # no interesa no se paga; revisión de operación O13)
-WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A,), "ptrace": (O_A, O_COMM2, O_COMM2 + 8),
-          "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A, O_B), "blkpg": (O_A, O_B)}
+WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A, O_B),
+          "ptrace": (O_A, O_COMM2, O_COMM2 + 8), "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A, O_B),
+          "blkpg": (O_A, O_B)}
 # Los sockets de un agente de SSH, por su nombre y el de su directorio (lo reconoce el núcleo al conectar):
 #   ssh-*/agent.<pid>   (ssh-agent y el reenvío de sshd)   ·  S.gpg-agent.ssh  ·  ssh-agent.socket (systemd)
 #   agent/s.*           (OpenSSH ≥ 10.1, ~/.ssh/agent)     ·  keyring/ssh y gcr/ssh (GNOME)
@@ -189,6 +200,35 @@ def _or_reg(dst: int, src: int) -> bytes:
 
 def _ldx_h(dst: int, src: int, off: int) -> bytes:
     return b.insn(0x69, dst, src, off)
+
+
+def _xor_reg(dst: int, src: int) -> bytes:
+    return b.insn(0xAF, dst, src)
+
+
+def _or_sensitive(slot: int, fds: dict, label: str) -> list:
+    """r2 = un gid: si es sensible (mapa `sgids` → su bit), lo suma a la máscara de la pila [slot]. Usa r0-r3."""
+    return [b.stx_w(10, 2, SCRATCH), b.ld_map_fd(1, fds["sgids"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, label),
+            b.ldx_dw(1, 0, 0), b.ldx_dw(2, 10, slot), _or_reg(2, 1), b.stx_dw(10, 2, slot), label]
+
+
+def _gid_mask(cred_reg: int, slot: int, off: dict, fds: dict) -> list:
+    """[slot] = la máscara de grupos sensibles de cred->group_info (hasta GROUPS_MAX, leídos con probe_read en GB).
+    Usa r0-r5 y r9 (la clase aún no se calculó)."""
+    tag = f"m{slot}"
+    out = [b.st_dw(10, slot, 0)] + [b.st_dw(10, GB + i, 0) for i in range(0, GROUPS_MAX * 4, 8)]
+    out += [b.ldx_dw(4, cred_reg, off["cred_group_info"]), ("jeq_imm", 4, 0, f"{tag}_end"),
+            b.ldx_w(9, 4, off["gi_ngroups"]),
+            ("jgt_imm", 9, GROUPS_MAX, f"{tag}_cap"), ("ja", f"{tag}_read"),
+            f"{tag}_cap", b.mov_imm(9, GROUPS_MAX),
+            f"{tag}_read",
+            b.mov_reg(2, 9), _lsh(2, 2), b.mov_reg(3, 4), b.add_imm(3, off["gi_gid"]),
+            b.mov_reg(1, 10), b.add_imm(1, GB), b.call(HELPER_PROBE_READ_KERNEL)]
+    for i in range(GROUPS_MAX):
+        out += [b.mov_imm(1, i), ("jgt_reg", 9, 1, f"{tag}_g{i}"), ("ja", f"{tag}_end"), f"{tag}_g{i}",
+                b.ldx_w(2, 10, GB + 4 * i), *_or_sensitive(slot, fds, f"{tag}_n{i}")]
+    return out + [f"{tag}_end"]
 
 
 def _probe(dst_off: int, size: int, src_reg: int) -> list:
@@ -258,8 +298,11 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
     if hook in ("setuid", "setgid", "setgroups"):
         # Revisión de seguridad 0.1.2 (S1): candidato si NINGUNO de los cuatro uid de antes (real, efectivo, guardado,
         # de ficheros) era 0 (si no, vuelve a un 0 que ya tenía); en setuid, además, si alguno de los cuatro nuevos lo
-        # es (setresuid(-1,-1,0) y setfsuid(0) también). setgid: si gana un gid que no tenía en ninguno de los cuatro;
-        # setgroups: siempre (sin ser root solo se puede con CAP_SETGID).
+        # es (setresuid(-1,-1,0) y setfsuid(0) también). Tercera ronda (punto 3, O-N1/O-N2): setgid y setgroups solo
+        # desde el espacio de nombres de usuario inicial (en un contenedor sin privilegios su root es el kuid 100000 y
+        # cada initgroups de su sshd, cron o apt era candidato) y solo hacia un grupo SENSIBLE (0, disk, docker,
+        # shadow, sudo, wheel, adm, admin) que no tenía: mpm-itk con sus vhosts o el krb5_child de SSSD
+        # (setgroups(0, NULL)) dejan de caer.
         uids = ("cred_uid", "cred_euid", "cred_suid", "cred_fsuid")
         out = [b.ldx_dw(7, 6, 8 * arg["new"]), b.ldx_dw(8, 6, 8 * arg["old"])]
         for f in uids:
@@ -269,14 +312,25 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             for f in uids:
                 out += [b.ldx_w(2, 7, off[f]), ("jeq_imm", 2, 0, "cand")]
             out += [("ja", "allow"), "cand", b.mov_imm(2, 0), b.stx_dw(10, 2, V + O_B)]
-        elif hook == "setgid":
-            gids = ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid")
+            return out
+        out += [b.ldx_dw(2, 7, off["cred_user_ns"]), ("jeq_imm", 2, 0, "allow"),
+                b.ldx_w(2, 2, off["ns_level"]), ("jne_imm", 2, 0, "allow")]   # solo el espacio de nombres inicial
+        gids = ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid")
+        if hook == "setgid":
             for i, f in enumerate(gids):
                 out += [b.ldx_w(2, 7, off[f])]
                 for g in gids:
                     out += [b.ldx_w(3, 8, off[g]), ("jeq_reg", 2, 3, f"had{i}")]
-                out += [b.stx_dw(10, 2, V + O_B), ("ja", "cand"), f"had{i}"]
-            out += [("ja", "allow"), "cand"]                                 # b = el gid nuevo
+                out += [b.stx_dw(10, 2, V + O_B), b.stx_w(10, 2, SCRATCH),          # b = el gid nuevo
+                        b.ld_map_fd(1, fds["sgids"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH),
+                        b.call(b.HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "cand"), f"had{i}"]
+            return out + [("ja", "allow"), "cand"]
+        # setgroups: la máscara de grupos sensibles de los nuevos, menos la de los viejos (sus grupos y sus 4 gid)
+        out += _gid_mask(7, MN, off, fds) + _gid_mask(8, MO, off, fds)
+        for f in gids:
+            out += [b.ldx_w(2, 8, off[f]), *_or_sensitive(MO, fds, "og" + f)]
+        out += [b.ldx_dw(1, 10, MN), b.ldx_dw(2, 10, MO), b.mov_imm(3, -1), _xor_reg(2, 3), _and_reg(1, 2),
+                ("jeq_imm", 1, 0, "allow"), b.stx_dw(10, 1, V + O_B)]               # b = la máscara de lo ganado
         return out
     if hook == "ptrace":
         return [
@@ -522,6 +576,22 @@ def decode(key: bytes, value: bytes) -> dict:
 # ── el gestor (en arx-gate) ──────────────────────────────────────────────────
 FCAPS_MAX = 256
 CAP_SETGID, CAP_SETUID = 6, 7
+# tercera ronda (punto 3): los grupos que valen lo que root, resueltos por nombre en este host al cargar (y cada 30 s)
+SENSITIVE_GROUP_NAMES = ("disk", "docker", "shadow", "sudo", "wheel", "adm", "admin")
+SGIDS_MAX = 64
+
+
+def sensitive_gids() -> list[int]:
+    """El 0 y los gid de disk, docker, shadow, sudo, wheel, adm y admin aquí, en orden: su posición es el bit de la
+    máscara que apunta setgroups."""
+    import grp
+    out = {0}
+    for name in SENSITIVE_GROUP_NAMES:
+        try:
+            out.add(grp.getgrnam(name).gr_gid)
+        except (KeyError, OverflowError):
+            continue
+    return sorted(out)[:SGIDS_MAX]
 
 
 def fcap_setid(raw: bytes | None) -> bool:
@@ -779,9 +849,12 @@ class KernelCover:
             self.mounted_fd = self._map(8, 4, MAX_MOUNTED, b"arx_kc_mounted")
             self.log_fd = self._map(8, VALUE, MAX_LOG, b"arx_kc_log", 9)   # LRU: nunca se llena (se vacía al leer)
             self.userns_fd = self._map(8, VALUE, MAX_USERNS, b"arx_kc_userns", 9)
+            self.sgids_fd = self._map(4, 8, SGIDS_MAX, b"arx_kc_sgids")
+            self.sgids: list[int] = []
+            self.set_sensitive_gids(sensitive_gids())
             fds = {"state": self.state_fd, "seq": self.seq_fd, "victims": self.victims_fd,
                    "mounted": self.mounted_fd, "log": self.log_fd, "userns": self.userns_fd,
-                   **self.maps.fds_dict()}
+                   "sgids": self.sgids_fd, **self.maps.fds_dict()}
             for hook in HOOKS:
                 if hooks is not None and hook not in hooks:
                     continue
@@ -824,6 +897,17 @@ class KernelCover:
         fd = b.map_create(k, v, n, name, kind)
         self.fds.append(fd)
         return fd
+
+    def set_sensitive_gids(self, gids) -> None:
+        """gid sensible → su bit (1 << posición). Se rehace entero si cambia (un grupo docker que aparece)."""
+        want = list(gids)[:SGIDS_MAX]
+        if want == self.sgids:
+            return
+        for g in self.sgids:
+            b.map_delete(self.sgids_fd, struct.pack("<I", g))
+        for i, g in enumerate(want):
+            b.map_update(self.sgids_fd, struct.pack("<I", g), struct.pack("<Q", 1 << i))
+        self.sgids = want
 
     def own_fds(self) -> list[int]:
         return list(self.fds) + ([] if self.own_maps else list(self.maps.fds))
@@ -1253,6 +1337,9 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"uid_elevation|setuid|{e.get('exe')}|{user}"})
         elif hook in ("setgid", "setgroups"):
             gid = e.get("b")
+            if hook == "setgroups":   # b = la máscara de los grupos sensibles ganados (bit = posición en sensitive_gids)
+                sg = sensitive_gids()
+                target["groups"] = [g for i, g in enumerate(sg) if int(gid or 0) >> i & 1]
             out.append({"kind": "gid_elevation", "sev": sev,
                         "detail": (tr("{who} asked for group {gid} with setgid() without being root: {verdict}",
                                       who=who, gid=gid, verdict=verdict) if hook == "setgid" else
