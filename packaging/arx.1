@@ -315,12 +315,19 @@ whose keys force the Arx gateway and a closed list of commands. Reading works fr
 outside, break\-glass (FIDO2 key with a PIN) schedules the change 15 minutes later and announces it, with a button to
 cancel it. Everything goes to the sealed log.
 .TP
-.BR "log " [ "verify " [ "\-\-anchor \fIid:epoch:key\fP" ] " | " anchor ]
+.BR "log " [ "verify " [ "\-\-anchor \fIid:epoch:key\fP" " | " "\-\-public \fIid:key\fP" ] " | " "anchor " [ \-\-public ] ]
 The incident log is chained and sealed with a key that moves on every hour.
 .B verify
 checks the chain and the seals;
 .B anchor
-prints the current key, to keep off the server.
+prints the current key, to keep off the server. With
+.BR \-\-public ,
+.B anchor
+prints the log's first public key
+.RI ( id:key ),
+which the Arx network relay also keeps, and
+.B verify \-\-public
+checks with it everything certified since the first line.
 .TP
 .BR "vaccines " [ list " | " update " | " "remove \fIid\fP" ]
 Signed vaccines learned by other Arx hosts, validated locally before they apply.
