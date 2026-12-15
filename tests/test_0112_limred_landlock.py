@@ -117,8 +117,8 @@ class Trial(unittest.TestCase):
     def test_a_file_of_the_service_package_is_legitimate(self):
         d = {"op": "exec", "path": "/usr/lib/nginx/helper", "create": False}
         legit, rest = landlock.heal_plan([d], {"paths": []}, {"paths": []}, "/usr/sbin/nginx", dac=lambda d: True,
-                                         package_of=lambda p: "nginx" if p.startswith(("/usr/lib/nginx", "/usr/sbin"))
-                                         else None)
+                                         package_of=lambda p: "nginx" if p.startswith(("/usr/lib/nginx", "/usr/sbin",
+                                                                                         "/usr/bin")) else None)
         self.assertEqual(legit, [d])
         widened = landlock._widened({"paths": []}, legit)
         self.assertIn(["/usr/lib/nginx/helper", int(landlock.FS_EXECUTE)], widened["paths"])
