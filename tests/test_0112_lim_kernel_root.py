@@ -116,6 +116,19 @@ except OSError as e:
     sys.exit(e.errno)
 os.close(f)
 """
+# revisión de L1 (#6): la memoria propia por la ruta de OTRO hilo del mismo proceso
+SELFMEM_THREAD = """
+import os, sys, threading, time
+t = threading.Thread(target=time.sleep, args=(5,), daemon=True)
+t.start()
+time.sleep(0.2)
+tid = [x for x in os.listdir("/proc/self/task") if x != str(os.getpid())][0]
+try:
+    f = os.open("/proc/%d/task/%s/mem" % (os.getpid(), tid), os.O_RDWR)
+except OSError as e:
+    sys.exit(e.errno)
+os.close(f)
+"""
 
 
 @unittest.skipUnless(_ready(), "root en Linux con bpf en lsm=, BTF, una sesión con loginuid y la cuenta "
@@ -156,6 +169,15 @@ class Shield(unittest.TestCase):
         want = {"memexec", "mmapx", "memopen", "credexec", "memdev", "trk_exec", "agent_listen"}
         self.assertTrue(want <= set(self.kc.loaded), self.kc.why)
         self.assertTrue(self.lin.loaded.get("fork") and self.lin.loaded.get("exec"), self.lin.why)
+
+    def test_links_verified_and_the_canary_refused(self):
+        """Revisión de L1 (punto 5a): cada enlace con su programa y su huella; el canario de credforge se niega."""
+        v = self.kc.verify()
+        self.assertEqual((v["ok"], v["bad"]), (v["total"], []))
+        self.assertGreater(v["total"], 10)
+        self.assertTrue(getattr(self.kc, "armed", False))
+        self.assertIs(self.ks.canary(self.lin), True)
+        self.assertEqual(self.kc.missing(), {})
 
     def test_memfd_exec_refused_to_a_nonadmin_session(self):
         py = MEMFD_EXEC.format(flags=0, src="/usr/bin/true", seal="")
@@ -283,6 +305,9 @@ sys.exit(os.waitstatus_to_exitcode(st))
         self.assertEqual(rc, 1, out)                             # EPERM
         ev = self.events("selfmem")
         self.assertTrue(ev and ev[0]["denied"], ev)
+        rc, out = sh(as_user(SELFMEM_THREAD))                    # por la ruta de otro hilo (#6)
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(self.events("selfmem"))
         reading = "import os; os.close(os.open('/proc/self/mem', os.O_RDONLY))"
         self.assertEqual(sh(as_user(reading))[0], 0)
         self.as_admin(True)

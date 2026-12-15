@@ -136,6 +136,7 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     _state["exempt"] = kshield.learned_exemptions(sets.get("kernel_exempt") or ())
     _state["suid_pairs"] = sorted(str(x) for x in (sets.get("suid_pairs") or ()))[:256]
     _quiet(lambda: _send_state(now), None)   # después de lo aprendido: el gate pone las fcaps en el núcleo (bloque 7)
+    out += _quiet(lambda: shield_health(now), [])   # revisión de L1 (#7, punto 5a)
     out += _quiet(login_records, [])
     out += _quiet(lambda: audit_events(admins), [])
     out += _quiet(privwatch.take, [])
@@ -204,6 +205,51 @@ def _admins(now: float, proc: str = "/proc") -> set[int] | None:
     privwatch.set_admins(uids, nonadmins=nonadmins)
     _state.update(admins=uids, admins_at=now)
     return uids
+
+
+SHIELD_EVERY_S = 300
+
+
+def shield_health(now: float) -> list[dict]:
+    """Revisión de L1 (#7, punto 5a): cada 5 min, el estado del escudo del núcleo según el gate: lo que este núcleo
+    tiene y no cargó, credforge sin armar, el linaje caído, enlaces que ya no son los suyos o un canario que no negó →
+    un hallazgo medio «escudo degradado» (una vez por cambio). El resumen va en el latido del testigo."""
+    if not _due("shield_at", SHIELD_EVERY_S, now):
+        return []
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}, timeout=2.0) or {}
+    if not st or st.get("kcover") is None:
+        _state["shield"] = None
+        return []
+    missing = dict(st.get("kcover_missing") or {})
+    if st.get("lineage") is None and st.get("lineage_why"):
+        missing["lineage"] = str(st.get("lineage_why"))
+    ver = st.get("shield_verified") or {}
+    bad = list(ver.get("bad") or [])
+    canary = ver.get("canary")
+    _state["shield"] = {"loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total"),
+                        "missing": sorted(missing), "canary": canary}
+    sig = (tuple(sorted(missing)), tuple(bad), canary is False)
+    if not missing and not bad and canary is not False:
+        _state["shield_sig"] = sig
+        return []
+    if sig == _state.get("shield_sig"):
+        return []
+    _state["shield_sig"] = sig
+    parts = [tr("missing: {h} → {why}", h=h, why=str(w)[:120]) for h, w in sorted(missing.items())]
+    parts += [tr("link no longer its own: {h}", h=h) for h in bad]
+    if canary is False:
+        parts.append(tr("the credential canary was not refused"))
+    return [{"kind": "kernel_shield_degraded", "sev": "med",
+             "detail": tr("the kernel shield is incomplete: {parts}", parts="; ".join(parts)),
+             "why": tr("what did not load or no longer answers leaves that limit open again on this server"),
+             "target": {"missing": missing, "bad": bad, "canary": canary},
+             "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad)}|{canary is False}"}]
+
+
+def shield_summary() -> dict | None:
+    """Para el latido del testigo: cuántos programas, cuántos enlaces verificados y qué falta."""
+    return _state.get("shield")
 
 
 def set_shield_mode(strict_services: bool) -> None:

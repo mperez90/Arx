@@ -177,7 +177,8 @@ def offsets(btf: b.BTF) -> dict:
            "s_magic": m("super_block", "s_magic"),
            "seals": m("shmem_inode_info", "seals"), "shmem_vfs": m("shmem_inode_info", "vfs_inode"),
            "proc_pid": m("proc_inode", "pid"), "proc_vfs": m("proc_inode", "vfs_inode"),
-           "pid_numbers": m("pid", "numbers"), "upid_nr": m("upid", "nr"),
+           "pid_numbers": m("pid", "numbers"), "upid_nr": m("upid", "nr"), "pid_tasks": m("pid", "tasks"),
+           "task_pid_links": m("task_struct", "pid_links"),
            "task_cred": m("task_struct", "cred"), "real_cred": m("task_struct", "real_cred"),
            "task_pid": m("task_struct", "pid"), "task_fs": m("task_struct", "fs"),
            "real_parent": m("task_struct", "real_parent"),
@@ -222,6 +223,7 @@ def needs(hook: str) -> tuple:
             "mmapx": common + ("i_nlink", "s_magic", "seals", "shmem_vfs", "task_cred", "cred_uid", "cred_euid",
                                "i_uid", "i_mode", "path_mnt", "mnt_flags"),
             "memopen": common + ("f_mode", "i_mode", "i_rdev", "i_flags", "s_magic", "proc_pid", "proc_vfs", "i_uid",
+                                 "pid_tasks", "task_pid_links",
                                  "pid_numbers", "upid_nr", "real_cred", "cred_uid", "cred_euid", "cred_suid",
                                  "cred_fsuid", "task_pid", "start_boottime"),
             "credexec": ("real_cred", "cred_uid", "cred_euid", "cred_suid", "cred_fsuid", "task_pid",
@@ -556,10 +558,18 @@ def filter_memopen(off: dict, fds: dict, sleepable: bool = False) -> list:
         b.ldx_w(2, 10, SC), ("jne32_imm", 2, 0x006D656D, "mo_swap"),       # "mem\0"
         b.mov_reg(3, 8), b.add_imm(3, off["proc_pid"] - off["proc_vfs"]), *_probe(SC, 8, 3),
         ("jne_imm", 0, 0, "mo_swap"), b.ldx_dw(3, 10, SC), ("jeq_imm", 3, 0, "mo_swap"),
+        b.stx_dw(10, 3, HB),                                               # [HB] = el struct pid de esa memoria
         b.add_imm(3, off["pid_numbers"] + off["upid_nr"]), b.st_dw(10, SC, 0), *_probe(SC, 4, 3),
         b.ldx_w(5, 10, SC), b.stx_dw(10, 5, _v("O_A")),                    # a = el pid de esa memoria
-        b.call(b.HELPER_PID_TGID), b.ldx_dw(5, 10, _v("O_A")), b.mov_reg(2, 0), b.rsh_imm(2, 32),
-        ("jeq_reg", 2, 5, "mo_self"), _lsh(0, 32), b.rsh_imm(0, 32), ("jeq_reg", 0, 5, "mo_self"),
+        # revisión de L1 (#6): «uno mismo» es la misma memoria, no el mismo número: la tarea de ese pid
+        # (pid->tasks[PIDTYPE_PID].first, menos pid_links en task_struct) y su mm frente al de quien abre. Cubre
+        # /proc/<pid>/task/<otro hilo>/mem y un hijo con CLONE_VM
+        b.ldx_dw(3, 10, HB), b.add_imm(3, off["pid_tasks"]), b.st_dw(10, SC, 0), *_probe(SC, 8, 3),
+        ("jne_imm", 0, 0, "mo_swap"), b.ldx_dw(3, 10, SC), ("jeq_imm", 3, 0, "mo_swap"),
+        b.add_imm(3, off["mm"] - off["task_pid_links"]), b.st_dw(10, SC, 0), *_probe(SC, 8, 3),
+        ("jne_imm", 0, 0, "mo_swap"),
+        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "mo_swap"), b.ldx_dw(2, 0, off["mm"]),
+        ("jeq_imm", 2, 0, "mo_swap"), b.ldx_dw(3, 10, SC), ("jeq_reg", 2, 3, "mo_self"),
         ("ja", "mo_swap"),
         "mo_self",
         *exempt(off, fds, X_SELFMEM, "allow", "mos"),
@@ -1091,6 +1101,39 @@ class Lineage:
             except OSError:
                 pass
         self.fds = []
+
+
+def canary(lin: "Lineage", timeout: float = 5.0) -> bool | None:
+    """Revisión de L1 (punto 5a): credforge funciona de verdad. Un hijo (root, como el gate) espera; se le escribe en el
+    núcleo una identidad legítima que no es root (lo que vería tras un DirtyCred) y abre /etc/hostname: tiene que darle
+    EPERM. True si se negó, False si no, None si no se pudo probar. Su registro es del propio Arx: no da hallazgo."""
+    import subprocess
+    import sys
+    code = ("import os, sys\nprint('r', flush=True)\nsys.stdin.readline()\ntry:\n"
+            "    os.close(os.open('/etc/hostname', os.O_RDONLY))\n"
+            "    print('o', flush=True)\nexcept PermissionError:\n    print('d', flush=True)\nexcept OSError:\n"
+            "    print('e', flush=True)\n")
+    try:
+        p = subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True)
+    except OSError:
+        return None
+    out = ""
+    try:
+        import select
+        ready, _, _ = select.select([p.stdout], [], [], timeout)   # que arranque antes (abre muchos ficheros)
+        if not ready or p.stdout.readline().strip() != "r":
+            raise OSError("canary did not start")
+        b.map_update(lin.credexp_fd, struct.pack("<I", p.pid), struct.pack("<II", 0, 65534))
+        out, _ = p.communicate("go\n", timeout=timeout)
+    except (b.BpfError, OSError, subprocess.TimeoutExpired):
+        p.kill()
+        p.wait()
+    finally:
+        b.map_delete(lin.credexp_fd, struct.pack("<I", p.pid))
+    out = (out or "").strip()
+    return True if out == "d" else False if out == "o" else None
+
 
 
 def _alive_with_birth(pid: int, birth_ns: int) -> bool:

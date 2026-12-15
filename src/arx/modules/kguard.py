@@ -1027,6 +1027,7 @@ class KernelCover:
                 if hook not in self.off["hooks"]:
                     if hook == "setgroups" and self._load_setgroups_fentry(fds):
                         continue
+                    self.absent = {*getattr(self, "absent", set()), hook}   # el núcleo no lo trae (#7)
                     self.why[hook] = tr("this kernel has no {h} hook", h=HOOKS[hook].removeprefix("bpf_lsm_"))
                     continue
                 if hook in SHIELD_HOOKS:
@@ -1068,8 +1069,7 @@ class KernelCover:
                         self.modes[hook] = "nolu"
                         self.why[hook] = tr("loaded without the login session (only records): {e}",
                                             e=str(first_err)[:160])
-                    self.fds.append(fd)
-                    self.fds.append(b.attach(fd))
+                    self._link(hook, fd)
                     self.loaded[hook] = True
                 except b.BpfError as e:
                     self.why[hook] = str(e)[:300]
@@ -1108,8 +1108,7 @@ class KernelCover:
         try:
             fd, _log = b.prog_load(program("setgroups", self.off, {**fds, "_fentry": True}, True), tid,
                                    b"arx_kc_sgroups_f", 0, b.BPF_PROG_TYPE_TRACING, b.BPF_TRACE_FENTRY)
-            self.fds.append(fd)
-            self.fds.append(b.attach(fd))
+            self._link("setgroups", fd)
         except b.BpfError as e:
             self.why["setgroups"] = tr("this kernel has no {h} hook", h="task_fix_setgroups") + \
                 f"; fentry commit_creds: {str(e)[:200]}"
@@ -1120,6 +1119,35 @@ class KernelCover:
         self.why["setgroups"] = tr("without the task_fix_setgroups hook on this kernel: watched at commit_creds, it "
                                    "stops the process before it uses the group instead of refusing it")
         return True
+
+    def _link(self, name: str, prog_fd: int) -> int:
+        """Engancha el programa y apunta el par (programa, enlace) y la huella del programa (prog_tag del núcleo) para
+        verify() (revisión de L1, punto 5a)."""
+        self.fds.append(prog_fd)
+        link = b.attach(prog_fd)
+        self.fds.append(link)
+        info = _fdinfo(prog_fd)
+        self.links = [*getattr(self, "links", []), (name, prog_fd, link, info.get("prog_tag"), info.get("prog_id"))]
+        return link
+
+    def verify(self) -> dict:
+        """Revisión de L1 (punto 5a): cada enlace esperado sigue vivo, con SU programa (el prog_id del enlace es el del
+        programa que se cargó) y la huella del programa (prog_tag, un resumen de sus instrucciones) es la de la carga.
+        {ok, total, bad: [nombre…]}."""
+        bad = []
+        links = list(getattr(self, "links", []))
+        for name, prog_fd, link_fd, tag, pid_ in links:
+            pi, li = _fdinfo(prog_fd), _fdinfo(link_fd)
+            if not pi or not li or pi.get("prog_tag") != tag or pi.get("prog_id") != pid_ or \
+                    (li.get("prog_id") is not None and li.get("prog_id") != pid_):
+                bad.append(name)
+        return {"ok": len(links) - len(bad), "total": len(links), "bad": bad}
+
+    def missing(self) -> dict[str, str]:
+        """Lo que este núcleo tiene pero no cargó, con su porqué (revisión de L1, #7). Lo que el núcleo no trae
+        (userns_create antes de 6.1) no cuenta como degradado."""
+        absent = getattr(self, "absent", set())
+        return {h: why for h, why in (self.why or {}).items() if h not in self.loaded and h not in absent}
 
     def _load_shield(self, hook: str, fds: dict) -> None:
         """Un programa de kshield: dormible primero donde sirve (bpf_ima_file_hash, 5.18+), y si el núcleo no lo admite
@@ -1134,8 +1162,7 @@ class KernelCover:
             except b.BpfError as e:
                 last = e
                 continue
-            self.fds.append(fd)
-            self.fds.append(b.attach(fd))
+            self._link(hook, fd)
             self.loaded[hook] = True
             self.modes[hook] = "full"
             if hook in _ks.SLEEPABLE:
@@ -1164,11 +1191,11 @@ class KernelCover:
             tid = (self.off.get("func_ids") or {}).get(func)
             if tid is None:
                 self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
+                self.absent = {*getattr(self, "absent", set()), name}
                 continue
             try:
                 fd, _log = b.prog_load(build(), tid, f"arx_ks_{name}"[:15].encode())
-                self.fds.append(fd)
-                self.fds.append(b.attach(fd))
+                self._link(name, fd)
                 self.loaded[name] = True
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
@@ -1756,11 +1783,30 @@ def status() -> dict:
             "enforcing": st.get("kcover_enforcing") or []}
 
 
-def describe(loaded, modes: dict | None, enforcing) -> str:
+def _fdinfo(fd: int) -> dict:
+    """Lo que el núcleo dice de un descriptor BPF propio (/proc/self/fdinfo): prog_id, prog_tag, link_type…"""
+    out: dict = {}
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+            for line in f.read(4096).splitlines():
+                k, _, v = line.partition(":")
+                v = v.strip()
+                out[k.strip()] = int(v) if v.isdigit() else v
+    except OSError:
+        return {}
+    return out
+
+
+def describe(loaded, modes: dict | None, enforcing, missing: dict | None = None, verified: dict | None = None) -> str:
     """La línea de estado de verdad (revisión 0.1.2, S20): qué niega, qué solo apunta y qué carga sin la sesión de
-    inicio (en ese núcleo, solo apunta aunque la configuración diga «enforce»)."""
+    inicio (en ese núcleo, solo apunta aunque la configuración diga «enforce»). Revisión de L1 (#7, punto 5a): y lo que
+    falta con su porqué, y cuántos enlaces se verificaron."""
     modes, enforcing = modes or {}, set(enforcing or ())
     out = []
+    if verified and verified.get("total"):
+        out.append(tr("shield {ok}/{total} verified", ok=verified.get("ok"), total=verified.get("total")))
+    for h, why in sorted((missing or {}).items()):
+        out.append(tr("missing: {h} → {why}", h=h, why=str(why)[:120]))
     for h in loaded or ():
         if modes.get(h) == "nolu":
             out.append(tr("{h} (records only: no login session on this kernel)", h=h))

@@ -106,7 +106,8 @@ LEARNING_KINDS = frozenset({
     "uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe", "data_destruction",
     "hidden_mount", "system_binary_modified", "bpf_load",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
-    "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded"})
+    "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
+    "kernel_shield_degraded"})   # revisión de L1 (#7): el escudo del núcleo incompleto se avisa también al aprender
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 

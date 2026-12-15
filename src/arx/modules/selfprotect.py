@@ -378,6 +378,25 @@ class Keeper:
                 self.events += [{"at": time.time(), "action": "kshield_escape", **e, "exe": _exe(e["pid"]),
                                  "comm": _comm(e["pid"])} for e in esc]
 
+    CANARY_EVERY_S = 600
+
+    def _shield_verify(self, kc, now: float) -> None:
+        """Revisión de L1 (punto 5a): cada 30 s, los enlaces esperados vivos y con su programa; cada 10 min, un canario
+        de verdad de credforge (si está armado y niega): un hijo del gate con una identidad legítima falsa abre un
+        fichero y el núcleo tiene que negárselo. Va en el estado («escudo N/N verificado») y en el latido del testigo."""
+        try:
+            v = kc.verify()
+        except Exception:  # noqa: BLE001
+            return
+        prev = getattr(self, "shield_verified", None) or {}
+        canary = prev.get("canary")
+        if now - prev.get("canary_at", -1e9) >= self.CANARY_EVERY_S and getattr(kc, "armed", False) and \
+                "credexec" in getattr(kc, "enforcing", set()) and self.lin is not None:
+            from arx.modules import kshield
+            canary = kshield.canary(self.lin)
+            prev["canary_at"] = now
+        self.shield_verified = {**v, "canary": canary, "canary_at": prev.get("canary_at", -1e9), "at": time.time()}
+
     def _learn_self_clones(self, kc, events) -> None:
         """Revisión de L1 (#3): un memfd negado que era la copia sellada de sí mismo de un runtime que Arx no conocía (un
         runc con otra ruta u otro nombre): su resumen entra en `hashes` y la próxima vez pasa. Se dice."""
@@ -583,6 +602,7 @@ class Keeper:
                         kc.set_mounted(kguard.mounted_devs())
                         kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
                         self._shield_refresh()
+                        self._shield_verify(kc, now)
                     seq = kc.seq()
                     if seq != kc.last_seq:
                         kc.last_seq = seq
@@ -813,6 +833,8 @@ class Keeper:
                      "kcover_enforcing": sorted(getattr(self.kc, "enforcing", ()) or ()) if self.kc is not None
                      else [],
                      "lineage": sorted(self.lin.loaded) if self.lin is not None else None, "lineage_why": self.lin_why,
+                     "kcover_missing": self.kc.missing() if self.kc is not None else {},
+                     "shield_verified": getattr(self, "shield_verified", None),
                      "shield_sleepable": dict(getattr(self.kc, "sleepable", {}) or {}) if self.kc is not None else {},
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         c.sendall((json.dumps(reply) + "\n").encode())
@@ -1387,7 +1409,9 @@ def modules_cmd(cfg: dict, args) -> int:
         want = kguard.settings(cfg)["mode"]
         mode = want if want != "enforce" or enf else tr("enforce configured, observe in effect")
         print(tr("  kernel cover   {v}", v=tr("{m}: {hooks}", m=mode,
-                                              hooks=kguard.describe(kc, st.get("kcover_modes"), enf))
+                                              hooks=kguard.describe(kc, st.get("kcover_modes"), enf,
+                                                                    st.get("kcover_missing"),
+                                                                    st.get("shield_verified")))
                  if kc else tr("not active: {why}", why=st.get("kcover_why") or tr("the gate is not running"))))
         return 0
     if act == "lock":

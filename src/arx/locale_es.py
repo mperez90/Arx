@@ -8316,4 +8316,16 @@ ES = {
         "{who} ejecutó desde memoria una copia sellada de sí mismo, un runtime de contenedores que Arx no conocía: el primer intento se negó, desde ahora pasa",
     "container runtimes run a sealed copy of themselves (CVE-2019-5736); this one lives outside the usual places, and its content is the program it already is, on disk":
         "los runtimes de contenedores ejecutan una copia sellada de sí mismos (CVE-2019-5736); este vive fuera de los sitios de siempre, y su contenido es el programa que ya es, en disco",
+    "shield {ok}/{total} verified":
+        "escudo {ok}/{total} verificado",
+    "missing: {h} → {why}":
+        "falta: {h} → {why}",
+    "link no longer its own: {h}":
+        "enlace que ya no es el suyo: {h}",
+    "the credential canary was not refused":
+        "el canario de credenciales no se negó",
+    "the kernel shield is incomplete: {parts}":
+        "el escudo del núcleo está incompleto: {parts}",
+    "what did not load or no longer answers leaves that limit open again on this server":
+        "lo que no cargó o ya no responde deja ese límite abierto otra vez en este servidor",
 }

@@ -33,7 +33,8 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
        "cred_user_ns": 136, "ns_level": 200, "cred_group_info": 152, "gi_ngroups": 4, "gi_gid": 8, "sk_peer_cred": 600,
        "ctime_sec": 120, "ctime_nsec": 128, "ctime_nsec_w": 4, "bprm_file": 64, "bprm_cred": 72, "f_path": 64,
        "path_mnt": 0, "mnt_flags": 16, "i_nlink": 72, "i_flags": 12, "i_size": 80, "s_magic": 96, "seals": 4,
-       "shmem_vfs": 128, "proc_pid": 0, "proc_vfs": 72, "pid_numbers": 112, "upid_nr": 0, "task_cred": 1904,
+       "shmem_vfs": 128, "proc_pid": 0, "proc_vfs": 72, "pid_numbers": 112, "upid_nr": 0, "pid_tasks": 16,
+       "task_pid_links": 1500, "task_cred": 1904,
        "real_cred": 1896, "task_pid": 1376, "real_parent": 1392, "task_fs": 1900, "nsproxy": 2008, "thread_pid": 1480, "pid_level": 4,
        "fs_root": 8, "mnt_ns": 32, "mntns_inum": 16, "vfs_sb": 8, "sock_sk": 24,
        "lockdown": {"LOCKDOWN_KCORE": 22, "LOCKDOWN_DEV_MEM": 2, "LOCKDOWN_BPF_READ_KERNEL": 24,
@@ -704,3 +705,29 @@ class FileCapabilities(unittest.TestCase):
             self.assertIs(k._session_maps(), maps)
         keys.assert_called_with(["/usr/libexec/sssd/selinux_child"])
         maps.set_fcaps.assert_called_with({b"k" * 24})
+
+
+class ShieldHealth(unittest.TestCase):
+    """Revisión de L1 (#7, punto 5a): lo que falta se ve (estado, hallazgo, latido)."""
+
+    def test_status_line_says_what_is_missing_and_verified(self):
+        line = kguard.describe(["setuid", "memexec"], {}, {"setuid"}, {"credforge": "sin armar"},
+                               {"ok": 15, "total": 16})
+        self.assertIn("15/16", line)
+        self.assertIn("credforge", line)
+
+    def test_degraded_shield_is_a_finding_once_per_change(self):
+        from arx.modules import kcover
+        st = {"kcover": ["setuid"], "kcover_missing": {"memopen": "error"}, "lineage": ["fork"],
+              "shield_verified": {"ok": 1, "total": 1, "bad": [], "canary": True}}
+        kcover._state.pop("shield_at", None)
+        kcover._state.pop("shield_sig", None)
+        with mock.patch.object(selfprotect, "ask_gate", return_value=st):
+            f = kcover.shield_health(1e9)
+            self.assertEqual([x["kind"] for x in f], ["kernel_shield_degraded"])
+            kcover._state.pop("shield_at", None)
+            self.assertEqual(kcover.shield_health(2e9), [])               # lo mismo: no se repite
+        self.assertEqual(kcover.shield_summary()["missing"], ["memopen"])
+        from arx.modules import witness
+        with mock.patch.object(kcover, "shield_summary", return_value={"verified": 1, "total": 1}):
+            self.assertEqual(witness.build()["shield"], {"verified": 1, "total": 1})
