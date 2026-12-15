@@ -197,9 +197,9 @@ sudo apt update && sudo apt install arx
 `arx.sources` ties the repository to that keyring only (`Signed-By`). `arx.pref` takes `arx` from Arx's repository
 (priority 990, above any other source that offered an `arx`, and never a downgrade) and gives everything else from it
 priority 100, so it can never replace a package of your distribution. For apt, its `Release` file carries an expiry
-(`Valid-Until`, 30 days) and is signed again before then, so nobody can keep serving you an old one. If `apt update`
-ever says it has expired, that is an alarm: tell us, do not switch the check off. On Debian 13, where there is no
-`gpg`, `sq inspect arx-archive-keyring.gpg` shows the fingerprint.
+(`Valid-Until`, 60 days) and is signed again when fewer than 30 are left, so nobody can keep serving you an old one.
+If `apt update` ever says it has expired, that is an alarm: tell us, do not switch the check off. On Debian 13, where
+there is no `gpg`, `sq inspect arx-archive-keyring.gpg` shows the fingerprint.
 
 **RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux:**
 

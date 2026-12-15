@@ -559,8 +559,9 @@ every Arx.
   local file); `ARX_FROM=release` installs the release package after its signed `SHA256SUMS.asc` verifies (`gpgv`, or
   `sqv` on Debian 13), and the `.rpm` signature is checked with `rpmkeys`. It never installs a release older than
   itself. Get it from the release (`releases/latest/download/install.sh`); it carries signed build provenance.
-- **The APT repository cannot be frozen**: its `Release` expires (`Valid-Until`) and is signed again before then. dnf
-  clients look for news every 6 hours and skip the repository with a warning if it does not answer.
+- **The APT repository cannot be frozen**: its `Release` expires after 60 days (`Valid-Until`) and is signed again
+  when fewer than 30 are left. dnf clients look for news every 6 hours and skip the repository with a warning if it
+  does not answer.
 - **Only `arx` comes from Arx's repository** (apt pinning, dnf `includepkgs=arx`).
 - **The signing key leaves GitHub.** The repository key is now an offline primary key with one signing subkey per year,
   all published from the start; the build service holds only the current subkey, behind a mandatory human approval.

@@ -114,6 +114,18 @@ class ReleaseGates(unittest.TestCase):
         self.assertRegex(wf, r'(?m)^  REFRESH_BELOW_DAYS: "\d+"')
         self.assertIn('ARX_REPO_VALID_DAYS="$VALID_DAYS"', wf)
 
+    def test_the_repository_is_valid_60_days_and_signed_again_with_fewer_than_30(self):
+        """Decisión 0.1.2: Valid-Until a 60 días, renovado con menos de 30. El valor por defecto de build-repos.sh (el
+        que usa el job repos de cada versión) y el del refresco son el mismo, y el manual dice lo mismo."""
+        wf = read(".github/workflows/repo-refresh.yml")
+        valid = int(re.search(r'(?m)^  VALID_DAYS: "(\d+)"', wf).group(1))
+        below = int(re.search(r'(?m)^  REFRESH_BELOW_DAYS: "(\d+)"', wf).group(1))
+        self.assertEqual((valid, below), (60, 30))
+        self.assertIn("VALID_DAYS=${ARX_REPO_VALID_DAYS:-60}", read("packaging/build-repos.sh"))
+        self.assertNotIn("ARX_REPO_VALID_DAYS", self.jobs["repos"], "cada versión usa el valor por defecto")
+        self.assertIn("(`Valid-Until`, 60 days) and is signed again when fewer than 30 are left", read("docs/manual.md"))
+        self.assertIn("(`Valid-Until`, 60 días) y se vuelve a firmar cuando le quedan menos de 30", read("docs/manual.es.md"))
+
     def test_both_builds_happen_in_the_same_pinned_builder(self):
         """O-H10/S-H11: lo publicado y la comprobación se construyen en el mismo contenedor fijado por digest."""
         self.assertIn("packaging/in-builder.sh", self.jobs["build-package"])

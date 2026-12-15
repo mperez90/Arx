@@ -201,9 +201,9 @@ sudo apt update && sudo apt install arx
 `arx.sources` ata el repositorio solo a ese llavero (`Signed-By`). `arx.pref` toma `arx` del repositorio de Arx
 (prioridad 990: por encima de cualquier otra fuente que ofreciera un `arx`, y nunca hacia atrás) y da a todo lo demás
 que venga de él prioridad 100, así que nunca puede sustituir un paquete de tu distribución. Para apt, su fichero
-`Release` caduca (`Valid-Until`, 30 días) y se vuelve a firmar antes, así que nadie puede seguir sirviéndote uno viejo.
-Si `apt update` dice alguna vez que ha caducado, es una alarma: avísanos, no apagues la comprobación. En Debian 13, sin
-`gpg`, `sq inspect arx-archive-keyring.gpg` enseña la huella.
+`Release` caduca (`Valid-Until`, 60 días) y se vuelve a firmar cuando le quedan menos de 30, así que nadie puede
+seguir sirviéndote uno viejo. Si `apt update` dice alguna vez que ha caducado, es una alarma: avísanos, no apagues la
+comprobación. En Debian 13, sin `gpg`, `sq inspect arx-archive-keyring.gpg` enseña la huella.
 
 **RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux:**
 
