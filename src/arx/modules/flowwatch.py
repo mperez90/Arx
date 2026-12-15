@@ -797,9 +797,10 @@ def _socket_inodes(pid: int, proc: str) -> list[int]:
     return out
 
 
-# 0.1.2: `sh -c «un comando»` (dash, bash) se convierte en ese comando en el mismo proceso: cuando el aviso de netlink de
-# la shell se atiende, /proc ya puede decir el comando (o nada, si ya terminó). El exec de cada shell lo apunta el aviso
-# de fanotify (execfanwatch), que el núcleo encola antes; aquí se consulta en el exec siguiente del mismo proceso.
+# 0.1.2: `sh -c «un comando»` (bash, y dash en algunas distribuciones) se convierte en ese comando en el mismo proceso, y
+# una orden corta termina enseguida: cuando el aviso de netlink de la shell se atiende, /proc ya puede decir el comando
+# (o nada). El exec de cada shell lo apunta el aviso de fanotify (execfanwatch), que el núcleo encola antes; aquí se
+# consulta cuando /proc ya no dice una shell (el proceso terminó, o hizo otro exec hace un momento).
 REEXEC_S = 10.0
 EXECS_SEEN_MAX = 4096
 _execs_seen: "collections.OrderedDict[int, float]" = collections.OrderedDict()   # pid → su último exec (netlink)
@@ -822,11 +823,11 @@ def _start_ticks(pid: int, proc: str) -> int | None:
         return None
 
 
-def _shell_before(pid: int, proc: str) -> tuple[str, int | None, int | None] | None:
+def _shell_before(pid: int, proc: str, since: float) -> tuple[str, int | None, int | None] | None:
     """(shell, padre, uid) del exec de una shell que este proceso hizo justo antes (lo apuntó fanotify), o None."""
     try:
         from arx.modules import execfanwatch
-        return execfanwatch.shell_exec(pid, start=_start_ticks(pid, proc))
+        return execfanwatch.shell_exec(pid, start=_start_ticks(pid, proc), since=since)
     except Exception:  # noqa: BLE001
         return None
 
@@ -893,12 +894,14 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
     if base is not None and _CMD_RE.match(base):
         _seen(_shell_noted, pid, mono)
     else:
-        # otro exec del mismo proceso hace un momento: si aquel fue el de una shell (lo dice su aviso del núcleo), la
-        # shell se convirtió en este programa; se mira una vez por proceso
+        # /proc ya no dice una shell: el proceso ya terminó (nada en /proc) o hizo otro exec hace un momento. Si aquel
+        # exec fue el de una shell, lo dice su aviso del núcleo (fanotify); se mira una vez por proceso
         noted = _shell_noted.get(pid)
-        if prev is None or mono - prev > REEXEC_S or (noted is not None and mono - noted <= REEXEC_S):
+        if noted is not None and mono - noted <= REEXEC_S:
             return None
-        shell = _shell_before(pid, proc)
+        if base is not None and (prev is None or mono - prev > REEXEC_S):
+            return None
+        shell = _shell_before(pid, proc, mono)
         if shell is None:
             return None
         _seen(_shell_noted, pid, mono)
@@ -908,8 +911,10 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
     try:
         uid = os.stat(f"{proc}/{pid}").st_uid
     except OSError:
-        if uid is None:
-            return None
+        if uid is None:   # terminó justo después de leer su ejecutable: su padre y su usuario, los de su aviso
+            shell = _shell_before(pid, proc, mono)
+            if shell is not None:
+                parent, uid = shell[1], shell[2]
     if _cmd_budget["n"] >= CMD_CHECKS_TOTAL_S or _cmd_budget["by"].get(uid, 0) >= CMD_CHECKS_PER_S:
         return None
     _cmd_budget["n"] += 1

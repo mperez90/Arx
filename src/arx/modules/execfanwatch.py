@@ -60,6 +60,7 @@ _state = {
     "captured": 0, "dropped": 0, "expired": 0, "superseded": 0,
     "overflow": 0, "late": 0, "errors": 0, "responses": 0, "last_progress": 0.0,
     "inherited": 0, "vanished": 0,  # avisos de un proceso que ya no estaba en /proc: con identidad heredada / sin ella
+    "drained_at": -1.0, "behind_until": 0.0, "behind": 0,
 }
 _lock = threading.Lock()
 _snapshots: collections.OrderedDict = collections.OrderedDict()  # secuencia → snapshot; cota estricta
@@ -75,9 +76,14 @@ IDENTITY_TTL_S = 2.0  # como REJECTED_TTL_S: pasado esto, el pid podría ser ya 
 IDENTITY_MAX = 4096
 _identities: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, identidad del exec de un servicio)
 # 0.1.2: el exec de una shell o un intérprete en CUALQUIER proceso, con lo que dice el aviso (no /proc): `sh -c «un
-# comando»` (dash, bash) se convierte enseguida en ese comando en el mismo pid, y /proc ya no dice que fue una shell
+# comando»` se convierte enseguida en ese comando en el mismo pid (bash, y dash en algunas distribuciones) o termina
+# antes de que se mire, y /proc ya no dice que fue una shell
 SHELLS_MAX = 2048
 SHELL_TTL_S = 10.0
+READ_MAX = 65536
+# una lectura que deja hueco para otro aviso vació la cola: lo encolado antes de empezarla ya está apuntado al acabarla
+READ_SLACK = 4096
+BEHIND_S = 1.0     # el lector no se puso al día en lo que se le esperó: durante esto, no se le espera
 _shells: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, shell, inicio, padre, uid)
 _command_re: list = [None]
 
@@ -471,10 +477,11 @@ def _note_shell(efd: int, pid: int) -> None:
             _shells.popitem(last=False)
 
 
-def caught_up(timeout: float = 0.2) -> bool:
-    """¿Ha leído y apuntado el lector todo lo que el núcleo encoló hasta ahora? Espera (sondeando la cola del grupo)
-    hasta `timeout`. El aviso de un exec se encola al abrir el ejecutable, antes de que netlink diga que el exec
-    terminó: quien atiende el de netlink, tras esto, ya tiene el de fanotify."""
+def caught_up(timeout: float = 0.2, since: float | None = None) -> bool:
+    """¿Ha leído y apuntado el lector todo lo que el núcleo encoló hasta ahora (o hasta `since`, en monotonic)? Espera
+    (sondeando la cola del grupo) hasta `timeout`. El aviso de un exec se encola al abrir el ejecutable, antes de que
+    netlink diga que el exec terminó: quien atiende el de netlink, tras esto, ya tiene el de fanotify. Con `since`, basta
+    una lectura que empezó después y vació la cola, aunque sigan llegando avisos."""
     import fcntl
     import termios
     fd = _state["fd"]
@@ -487,6 +494,8 @@ def caught_up(timeout: float = 0.2) -> bool:
             fcntl.ioctl(fd, termios.FIONREAD, buf)
         except OSError:
             return True
+        if since is not None and _state.get("drained_at", -1.0) >= since:
+            return True
         # primero la cola y después el lector: vacía y el lector sin una tanda a medias = todo lo de antes, apuntado
         if struct.unpack("=i", bytes(buf))[0] == 0 and not _state.get("busy"):
             return True
@@ -495,18 +504,31 @@ def caught_up(timeout: float = 0.2) -> bool:
         time.sleep(0.001)
 
 
-def shell_exec(pid: int, start: int | None = None, wait: float = 0.2) -> tuple[str, int | None, int | None] | None:
-    """(shell, padre, uid) del exec de una shell o un intérprete que hizo `pid` en los últimos SHELL_TTL_S, o None."""
-    if not _state["running"]:
-        return None
-    caught_up(wait)
+def _shell_rec(pid: int, start: int | None) -> tuple | None:
     with _lock:
         rec = _shells.get(pid)
     if not rec or time.monotonic() - rec[0] > SHELL_TTL_S:
         return None
     if start is not None and rec[2] is not None and rec[2] != start:
         return None   # otro proceso con el mismo pid
-    return rec[1], rec[3], rec[4]
+    return rec
+
+
+def shell_exec(pid: int, start: int | None = None, wait: float = 0.2,
+               since: float | None = None) -> tuple[str, int | None, int | None] | None:
+    """(shell, padre, uid) del exec de una shell o un intérprete que hizo `pid` en los últimos SHELL_TTL_S, o None.
+    Si aún no está apuntado, espera a que el lector haya leído lo encolado hasta `since`; si el lector no se pone al día
+    en `wait`, durante BEHIND_S no se le vuelve a esperar (quien pregunta, el hilo de netlink, no se queda atrás)."""
+    if not _state["running"]:
+        return None
+    rec = _shell_rec(pid, start)
+    if rec is None:
+        now = time.monotonic()
+        if now >= _state.get("behind_until", 0.0) and not caught_up(wait, since):
+            _state["behind_until"] = time.monotonic() + BEHIND_S
+            _state["behind"] = _state.get("behind", 0) + 1
+        rec = _shell_rec(pid, start)
+    return (rec[1], rec[3], rec[4]) if rec else None
 
 
 def _notified(efd: int, pid: int, root: str) -> None:
@@ -630,9 +652,10 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
             if not _state["running"] or _state["fd"] != fd:
                 break  # parado mientras esperaba: lo que haya en ese número ya no es nuestro
             _state["busy"] = True   # desde antes de leer hasta haber apuntado la tanda (caught_up)
+            read_at = time.monotonic()
             try:
                 try:
-                    data = os.read(fd, 65536)
+                    data = os.read(fd, READ_MAX)
                 except BlockingIOError:
                     continue  # poll puede quedar desactualizado al drenar o cerrar desde otro hilo
                 except OSError:
@@ -655,6 +678,8 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                             os.close(efd)
                         except OSError:
                             pass
+                if len(data) <= READ_MAX - READ_SLACK:
+                    _state["drained_at"] = read_at
             finally:
                 _state["busy"] = False
     finally:
@@ -671,6 +696,7 @@ def start(root: str) -> str:
         _state[key] = []
     for key in ("captured", "dropped", "expired", "superseded", "overflow", "late", "errors", "responses"):
         _state[key] = 0
+    _state.update(drained_at=-1.0, behind_until=0.0, behind=0)
     if PERMISSION:
         _disable_gil_holding_spawn()  # solo hace falta si un exec puede esperar a este proceso
     try:

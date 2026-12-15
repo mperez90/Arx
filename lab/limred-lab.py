@@ -59,7 +59,7 @@ def safety() -> None:
         sys.exit("hace falta root")
     if sh("systemctl is-active --quiet arx.service").returncode == 0:
         sys.exit("ABORTO: arx.service está activo y este lab borra su tabla de nftables")
-    if sh("pgrep -f 'arx guard'").returncode == 0:
+    if sh("pgrep -f '[a]rx guard'").returncode == 0:   # sin casar con la propia «sh -c» que lo pregunta
         sys.exit("ABORTO: hay un «arx guard» corriendo")
     for path in glob.glob("/proc/[0-9]*/cgroup"):
         try:
@@ -1183,9 +1183,10 @@ def part_trialkill() -> None:
 
 # ── 0.1.2: `sh -c «un comando»`: dash se convierte en el comando; la orden se atribuye a la shell siempre ─────────
 def part_cmddash(orders: int = 8) -> None:
-    """Un cliente recibe órdenes y ejecuta cada una con `sh -c id` (dash la convierte en `id` en el mismo proceso, que
-    termina y se recoge al momento). Con los avisos de verdad (netlink y fanotify, cada uno en su hilo, como en el
-    guardián), cada orden cuenta: ninguna se pierde porque /proc ya diga `id` o nada."""
+    """Un cliente recibe órdenes y ejecuta cada una con `sh -c id` y `bash -c id`, por turnos (bash, y dash en algunas
+    distribuciones, se convierten en `id` en el mismo proceso, que termina y se recoge al momento). Con los avisos de
+    verdad (netlink y fanotify, cada uno en su hilo, como en el guardián), cada orden cuenta: ninguna se pierde porque
+    /proc ya diga `id` o nada."""
     from arx.modules import beacon, born, execfanwatch, execwatch, flowwatch
     print("── cmddash (0.1.2)")
     mode = execfanwatch.start("")
@@ -1221,14 +1222,14 @@ def part_cmddash(orders: int = 8) -> None:
     implant = subprocess.Popen([sys.executable, "-c",
                                 "import os,socket,subprocess\nos.setgid(65534);os.setuid(65534)\n"
                                 "s=socket.create_connection(('10.77.0.2',4444))\n"
-                                f"for i in range({orders}):\n s.recv(16);subprocess.run(['/bin/sh','-c','id'],"
-                                "stdout=subprocess.DEVNULL)\n"])
+                                f"for i in range({orders}):\n s.recv(16);subprocess.run([('/bin/sh','/bin/bash')[i % 2],'-c',"
+                                "'id'],stdout=subprocess.DEVNULL)\n"])
     try:
         implant.wait(timeout=orders * 1.5 + 15)
         time.sleep(1.0)
         got = [(e["n"], e["shells"]) for (uid, _exe, dst, port), e in flowwatch._cmd.items()
                if dst == "10.77.0.2" and port == 4444]
-        check(f"las {orders} órdenes, atribuidas a la shell aunque dash ya fuera «id» (o ya no estuviera)",
+        check(f"las {orders} órdenes, atribuidas a la shell aunque ya fuera «id» (o ya no estuviera)",
               got and got[0][0] == orders and set(got[0][1]) <= {"sh", "dash", "bash"}, str(got))
     finally:
         stop.set()

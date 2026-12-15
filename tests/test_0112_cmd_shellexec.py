@@ -1,6 +1,7 @@
-"""0.1.2: una orden que llega y `sh -c «un comando»`. dash y bash se convierten en ese comando en el mismo proceso, y
-cuando se atiende el aviso de netlink /proc ya puede decir el comando (o nada). El exec de la shell lo apunta el aviso
-de fanotify, que el núcleo encola antes que el de netlink; c2_command lo atribuye a la shell siempre."""
+"""0.1.2: una orden que llega y `sh -c «un comando»`. bash (y dash en algunas distribuciones) se convierte en ese comando
+en el mismo proceso, y una orden corta termina enseguida: cuando se atiende el aviso de netlink, /proc ya puede decir el
+comando (o nada). El exec de la shell lo apunta el aviso de fanotify, que el núcleo encola antes que el de netlink;
+c2_command lo atribuye a la shell siempre."""
 import os
 import shutil
 import sys
@@ -38,7 +39,7 @@ class ShellBecomesItsCommand(unittest.TestCase):
         self.calls = []
         self.shell = [None]
         p = mock.patch.object(execfanwatch, "shell_exec",
-                              lambda pid, start=None, wait=0.2: self.calls.append(pid) or self.shell[0])
+                              lambda pid, start=None, wait=0.2, since=None: self.calls.append(pid) or self.shell[0])
         p.start()
         self.addCleanup(p.stop)
 
@@ -76,13 +77,43 @@ class ShellBecomesItsCommand(unittest.TestCase):
 
     def test_a_shell_that_already_finished_is_found_by_its_parent(self):
         self._proc(2999, 1, "/opt/x/client", sockets=(777,))
-        self.assertIsNone(self._note(3000))               # ya no está en /proc
         self.shell[0] = ("dash", 2999, 1001)
-        self.assertEqual(self._note(3000)["owner"], 2999)
+        hit = self._note(3000)                            # ya no está en /proc cuando se atiende su propio aviso
+        self.assertEqual((hit["shell"], hit["owner"]), ("dash", 2999))
+        self.shell[0] = None                              # su hijo (el comando), también terminado: no era una shell
+        self.assertIsNone(self._note(3001))
+        self.assertEqual(self.calls, [3000, 3001])
+        self.assertIsNone(self._note(3000))               # otro aviso del mismo proceso: ya contado
+        self.assertEqual(self._count(), [(1, ["dash"])])
+
+    def test_a_shell_that_finishes_while_it_is_being_looked_at_still_counts(self):
+        self._proc(2999, 1, "/opt/x/client", sockets=(777,))
+        self._proc(3000, 2999, "/usr/bin/dash")
+        real_stat = os.stat
+
+        def gone(path, *a, **k):                          # /proc dijo dash y, al momento, ya no está
+            if path == os.path.join(self.root, "3000"):
+                shutil.rmtree(path)
+                raise FileNotFoundError(path)
+            return real_stat(path, *a, **k)
+        self.shell[0] = ("dash", 2999, 1001)
+        with mock.patch.object(flowwatch.os, "stat", gone):
+            hit = self._note(3000)
+        self.assertEqual((hit["shell"], hit["owner"]), ("dash", 2999))
+        self.assertEqual(self._count(), [(1, ["dash"])])
+
+    def test_the_question_is_about_what_was_queued_before_this_notice(self):
+        seen = []
+        with mock.patch.object(execfanwatch, "shell_exec",
+                               lambda pid, start=None, wait=0.2, since=None: seen.append(since)):
+            t0 = time.monotonic()
+            self._note(3000)
+        self.assertEqual(len(seen), 1)
+        self.assertGreaterEqual(seen[0], t0)
+        self.assertLessEqual(seen[0], time.monotonic())
 
     def test_without_its_parent_on_record_the_fork_notice_says_it(self):
         self._proc(2999, 1, "/opt/x/client", sockets=(777,))
-        self.assertIsNone(self._note(3000))
         self.shell[0] = ("sh", None, 1001)
         with mock.patch.object(born, "parent_of", lambda pid: 2999 if pid == 3000 else None):
             self.assertEqual(self._note(3000)["shell"], "sh")
@@ -172,6 +203,40 @@ class ExecNotices(unittest.TestCase):
         self.assertTrue(execfanwatch.caught_up(0))
         execfanwatch._state["busy"] = True                # un lector colgado: no se espera para siempre
         self.assertFalse(execfanwatch.caught_up(0.05))
+
+    def test_a_read_that_emptied_the_queue_after_the_notice_is_enough(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        self.addCleanup(os.close, r)
+        os.write(w, b"x")                                 # siguen llegando avisos y el lector está con una tanda
+        t = time.monotonic()
+        execfanwatch._state.update(running=True, fd=r, busy=True, drained_at=t)
+        self.assertTrue(execfanwatch.caught_up(0, since=t))          # la lectura que empezó después vació la cola
+        self.assertTrue(execfanwatch.caught_up(0, since=t - 1.0))
+        self.assertFalse(execfanwatch.caught_up(0.02, since=t + 1.0))
+
+    def test_a_reader_that_does_not_catch_up_is_not_waited_for_again_at_once(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        self.addCleanup(os.close, r)
+        os.write(w, b"x")
+        execfanwatch._state.update(running=True, fd=r, busy=True, drained_at=-1.0, behind_until=0.0, behind=0)
+        t0 = time.monotonic()
+        self.assertIsNone(execfanwatch.shell_exec(4242, wait=0.05, since=t0))
+        self.assertGreaterEqual(time.monotonic() - t0, 0.05)
+        self.assertEqual(execfanwatch._state["behind"], 1)
+        t1 = time.monotonic()
+        self.assertIsNone(execfanwatch.shell_exec(4243, wait=0.5, since=t1))   # durante BEHIND_S: sin esperar
+        self.assertLess(time.monotonic() - t1, 0.25)
+        self.assertEqual(execfanwatch._state["behind"], 1)
+        execfanwatch._shells[4244] = (time.monotonic(), "bash", None, 1, 0)
+        self.assertEqual(execfanwatch.shell_exec(4244, wait=0.5, since=t1)[0], "bash")   # lo ya apuntado, al momento
+
+    def test_what_is_already_on_record_does_not_wait(self):
+        execfanwatch._state.update(running=True, fd=-1, busy=True)
+        execfanwatch._shells[4242] = (time.monotonic(), "dash", None, 1, 0)
+        with mock.patch.object(execfanwatch, "caught_up", side_effect=AssertionError("no debía esperar")):
+            self.assertEqual(execfanwatch.shell_exec(4242)[0], "dash")
 
 
 if __name__ == "__main__":
