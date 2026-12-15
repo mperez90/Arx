@@ -1787,7 +1787,12 @@ Un programa empezó a escuchar en el puerto 4444, que nada usaba en este servido
   legítimo.
 - **Análisis**, solo con modelo, explica el hallazgo en lenguaje claro. El modelo nunca actúa.
 
-Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes.
+Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes y en lo que va al modelo: por su forma (un
+prefijo de llave conocido, un nombre que dice contraseña o token, la opción de clave de una herramienta) y, desde
+0.1.2, por su contexto: un valor que parece aleatorio tras un nombre o una opción como `MAILGUN_KEY=`, `--auth`,
+`?sig=` o `aws_secret_access_key`, lo que se pasa por una tubería a quien lee una clave (`echo … | sudo -S`,
+`--password-stdin`) y un UUID usado como token. Las direcciones, rutas, hashes, huellas de llaves e ids nunca se
+tapan: son evidencia.
 
 **Botones.** Con el control desde el chat activado (paso 4), una alerta lleva botones para lo que puedes decidir:
 

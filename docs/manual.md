@@ -1764,7 +1764,11 @@ A program started listening on port 4444, which nothing on this server used whil
   legitimate.
 - **Analysis**, only with a model, explains the finding in plain language. The model never acts.
 
-Secrets (tokens, keys, passwords) are redacted from every message.
+Secrets (tokens, keys, passwords) are redacted from every message, and from what goes to the model: by their shape
+(a known key prefix, a name that says password or token, a tool's password option) and, since 0.1.2, by their
+context: a random-looking value after a name or option such as `MAILGUN_KEY=`, `--auth`, `?sig=` or
+`aws_secret_access_key`, what is piped to a tool that reads a password (`echo … | sudo -S`, `--password-stdin`),
+and a UUID used as a token. Addresses, paths, hashes, key fingerprints and ids are never hidden: they are evidence.
 
 **Buttons.** With chat control on (step 4), an alert carries buttons for what you can decide about it:
 
