@@ -591,7 +591,8 @@ class GateRescue(unittest.TestCase):
         self.gone[0] = True
         return True
 
-    def b_path(self, waiters, verdicts=None, inits=(), others=True, rounds_until_gone=None, ambiguous_s=30.0):
+    def b_path(self, waiters, verdicts=None, inits=(), others=True, rounds_until_gone=None, ambiguous_s=30.0,
+               starts=None):
         """La vía B con un gate retenido en fsnotify_destroy_group y estas tareas esperando; `verdicts`: pid → lo que
         abre según las marcas («gate», «other», None si no se sabe)."""
         verdicts = verdicts or {}
@@ -605,7 +606,9 @@ class GateRescue(unittest.TestCase):
         def exited(pid, start=None):
             loops[0] += 1
             return self.gone[0] or (rounds_until_gone is not None and loops[0] > rounds_until_gone)
-        self.patch(perm_fd=lambda pid: 3 if pid == 777 else None, start_of=lambda pid: 1, tasks=lambda pid: [pid],
+        starts = starts or {}
+        self.patch(perm_fd=lambda pid: 3 if pid == 777 else None, start_of=lambda pid: starts.get(pid, 1),
+                   tasks=lambda pid: [pid],
                    exited=exited, stack=lambda pid, tid: ["fsnotify_destroy_group", "fanotify_release"],
                    group_marks=lambda pid, fd: gate_m,
                    perm_groups=lambda skip: [(555, 4)] if others else [],
@@ -651,6 +654,13 @@ class GateRescue(unittest.TestCase):
         self.b_path([4242], verdicts={4242: None}, others=False)
         self.assertEqual([k[0] for k in self.killed], [4242])
         self.assertLess(self.t[0], 10)
+
+    def test_who_started_after_the_gate_got_stuck_is_not_what_holds_it(self):
+        """Quien arranca cuando el gate ya se está soltando no pudo fijar sus marcas: no se le mata (pasará en cuanto
+        muera quien lo retiene de verdad)."""
+        self.patch(boot_ticks=lambda: 1000)
+        self.b_path([4243, 4242], verdicts={4242: "gate", 4243: "gate"}, starts={4242: 500, 4243: 2000})
+        self.assertEqual([k[0] for k in self.killed], [4242])
 
     def test_a_container_init_only_with_certainty(self):
         self.b_path([4242], verdicts={4242: None}, inits=(4242,), rounds_until_gone=1000)

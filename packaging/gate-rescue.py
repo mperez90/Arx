@@ -117,6 +117,14 @@ def start_of(pid):
         return None
 
 
+def boot_ticks():
+    """Ahora, en las mismas unidades que el arranque de /proc/<pid>/stat (tics de reloj desde el arranque)."""
+    try:
+        return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def exited(pid, start=None):
     """Del todo: sin /proc/<pid>, solo hilos zombis (el bloqueo se queda en el último hilo, dentro de do_exit) u otro
     proceso con ese número (`start`: el arranque del de antes)."""
@@ -494,9 +502,11 @@ def rescue(pid, stop, use_getfd=True, exit_s=EXIT_S, stuck_s=STUCK_S, ambiguous_
         res["getfd_errno"] = err
         stop()
     # B (o A sin salir a tiempo): vigilar y, si se queda en fsnotify_destroy_group, matar a quien lo retiene a ÉL
-    until, stuck_since, seen = now() + exit_s, None, {}
+    until, stuck_since, seen, stuck_ticks = now() + exit_s, None, {}, None
     while now() < until and not exited(pid, start):
         destroying = any(stack(pid, t)[:1] == [DESTROY_FRAME] for t in tasks(pid))
+        if destroying and stuck_since is None:
+            stuck_ticks = boot_ticks()   # quien arranque después no pudo fijar sus marcas: no lo retiene él
         stuck_since = (stuck_since or now()) if destroying else None
         waiting = fanotify_waiters(skip) if destroying else {}
         for k in list(seen):
@@ -505,7 +515,10 @@ def rescue(pid, stop, use_getfd=True, exit_s=EXIT_S, stuck_s=STUCK_S, ambiguous_
         for k in waiting:
             if k not in seen:
                 v = verdict(target_of(*k), gate_marks, other_marks, bool(others))
-                seen[k] = {"since": now(), "start": start_of(k[0]), "verdict": v, "init": container_init(k[0])}
+                wstart = start_of(k[0])
+                if v == "gate" and stuck_ticks is not None and wstart is not None and wstart > stuck_ticks:
+                    v = "late"   # espera al gate, pero empezó cuando ya se estaba soltando: el gate saldrá y pasará
+                seen[k] = {"since": now(), "start": wstart, "verdict": v, "init": container_init(k[0])}
                 if v != "gate":
                     res["spared"] += 1
         if stuck_since is not None and now() - stuck_since >= stuck_s:
