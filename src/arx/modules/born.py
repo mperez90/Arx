@@ -46,7 +46,10 @@ def feed(data: bytes, now: float | None = None) -> None:
             if what == PROC_EVENT_FORK and len(body) >= 52:
                 _parent_pid, parent, child_pid, child = struct.unpack_from("=IIII", body, 36)
                 if child_pid == child:                       # un proceso nuevo; un hilo comparte el tgid
-                    _add(child, now, parent)
+                    e = _add(child, now, parent)
+                    box = (_alive.get(parent) or {}).get("box")
+                    if box:   # 0.1.2 · lim-red (L2-12): el contenedor de nacimiento pasa al hijo, en el mismo aviso
+                        e["box"] = box
             elif what == PROC_EVENT_EXEC:
                 tgid = struct.unpack_from("=I", body, 40)[0]
                 e = _alive.get(tgid) or _add(tgid, now, None)
@@ -67,6 +70,34 @@ def _add(tgid: int, now: float, parent: int | None) -> dict:
     while len(_alive) > MAX:
         _alive.popitem(last=False)
     return e
+
+
+# 0.1.2 · lim-red (L2-12, coordinado con L1-9): el LINAJE DE NACIMIENTO. Un escape que entra en todos los espacios del
+# host (nsenter -t 1 -a), sale del cgroup de su contenedor y hace doble fork ya no comparte nada con él: el huérfano lo
+# adopta el init del HOST (find_new_reaper no cruza niveles de espacio de pids: el subreaper del shim no lo recoge,
+# comprobado en el núcleo y en el lab). Lo que no puede borrar es de quién nació: el núcleo avisa de cada fork con su
+# padre, y aquí el contenedor de nacimiento se hereda en el mismo aviso, sin leer /proc (sin carrera aunque el padre
+# muera al microsegundo). Un proceso marcado que vive en el espacio de pids y de montaje del host salió.
+def mark_box(pid: int, box_id: str) -> None:
+    """Un proceso que se vio dentro de un contenedor (lo dice execwatch al verlo hacer exec ahí)."""
+    if not box_id:
+        return
+    with _lock:
+        e = _alive.get(pid)
+        if e is None:
+            e = _add(pid, time.monotonic(), None)
+        e["box"] = str(box_id)
+
+
+def box_of(pid: int) -> str | None:
+    with _lock:
+        return (_alive.get(pid) or {}).get("box")
+
+
+def boxed() -> dict[int, str]:
+    """{pid: contenedor de nacimiento} de lo vivo que nació en un contenedor (acotado como el libro)."""
+    with _lock:
+        return {pid: e["box"] for pid, e in _alive.items() if e.get("box")}
 
 
 def lost(now: float | None = None) -> None:

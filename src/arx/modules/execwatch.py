@@ -130,6 +130,10 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
     box = containers.verify(pid, box, proc_root)  # un nombre en un subárbol delegado no basta
     if not box:
         return None
+    try:   # 0.1.2 · lim-red (L2-12): de aquí nacen sus hijos (el linaje lo hereda cada fork en born)
+        born.mark_box(pid, str(box.get("id") or ""))
+    except Exception:  # noqa: BLE001
+        pass
     try:
         exe = os.readlink(f"{proc_root}/{pid}/exe").removesuffix(" (deleted)")
     except OSError:

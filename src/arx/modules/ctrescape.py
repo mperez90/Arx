@@ -332,6 +332,45 @@ def escaped(pid: int, proc: str = PROC, host: dict | None = None) -> str | None:
     return None
 
 
+def _born_box(pid: int) -> str | None:
+    try:
+        from arx.modules import born
+        return born.box_of(pid)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def lineage_escapes(proc: str = PROC, host: dict | None = None, boxed=None) -> list[dict]:
+    """0.1.2 · lim-red (L2-12): procesos que NACIERON en un contenedor (born: el contenedor de nacimiento se hereda en
+    cada fork) y viven en el espacio de pids Y en el de montaje del host. Ningún proceso del contenedor llega ahí sin
+    setns (nsenter, o la llamada a mano): con un doble fork y fuera de su cgroup, ya no comparte nada más con él."""
+    host = host or host_ns(proc)
+    if not host.get("pid") or not host.get("mnt"):
+        return []
+    if boxed is None:
+        from arx.modules import born
+        boxed = born.boxed()
+    out = []
+    for pid, box_id in list(boxed.items())[:4096]:
+        if _ns(pid, "pid", proc) != host["pid"] or _ns(pid, "mnt", proc) != host["mnt"]:
+            continue
+        try:
+            exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+        if RUNTIME_HELPERS.match(os.path.basename(exe)):
+            continue
+        stat = _read(f"{proc}/{pid}/stat", 1024)
+        try:
+            start = int(stat.rsplit(")", 1)[1].split()[19])
+        except (IndexError, ValueError):
+            start = None
+        left = containers.identify(_read(f"{proc}/{pid}/cgroup")) is None   # además, fuera de su cgroup
+        out.append({"pid": pid, "exe": exe, "box": {"id": box_id}, "escaped": "lineage", "tool": False,
+                    "start": start, "drift": left})
+    return out
+
+
 def on_exec(pid: int, proc: str = PROC, now: float | None = None) -> dict | None:
     """Para el hilo de exec: un exec dentro de un contenedor que es una herramienta de escape, o de un proceso que ya
     está fuera. Acotado por segundo; nada aquí actúa (lo juzga el barrido)."""
@@ -342,7 +381,15 @@ def on_exec(pid: int, proc: str = PROC, now: float | None = None) -> dict | None
         return None
     _budget["n"] += 1
     box = containers.identify(_read(f"{proc}/{pid}/cgroup"))
-    if not box or box.get("runtime") in containers.SYSTEM_CONTAINERS:
+    if not box:
+        # 0.1.2 · lim-red (L2-12): ya fuera de su cgroup, pero nacido en un contenedor y en el pid y el montaje del host:
+        # se anota al instante (su exec) para el barrido
+        for ev in lineage_escapes(proc, boxed={pid: b} if (b := _born_box(pid)) else {}):
+            ev["at"] = time.time()
+            _events.append(ev)
+            return ev
+        return None
+    if box.get("runtime") in containers.SYSTEM_CONTAINERS:
         return None
     box = containers.verify(pid, box, proc)
     if not box:
@@ -600,6 +647,12 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
         if age is None or age >= ESCAPE_MIN_AGE_S:
             candidates.append({**m, "escaped": "cgroup", "tool": False})
             drift_boxes.add(str((m.get("box") or {}).get("id")))   # salir a mano del cgroup ya es un acto hostil
+    for o in lineage_escapes(proc, host):   # 0.1.2 · lim-red (L2-12): fuera de todo, pero nacido en su contenedor
+        age = _age(o.get("start"), proc) if o.get("start") is not None else None
+        if age is None or age >= ESCAPE_MIN_AGE_S:
+            ref = next((d for d in procs if str(d["box"].get("id", "")).startswith(o["box"]["id"][:12])), None)
+            candidates.append({**o, "box": (ref or {}).get("box") or o["box"], "image": (ref or {}).get("image")})
+            drift_boxes.add(str(((ref or {}).get("box") or o["box"]).get("id")))
     candidates.sort(key=lambda ev: ev.get("escaped") != "cgroup")   # lo más grave primero: no lo tapa otro igual
     for ev in candidates:
         box = ev["box"]
@@ -622,7 +675,10 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
             # con arx accept si es un driver de almacenamiento o de red)
             what = {"mnt": tr("mount namespace"), "root": tr("root directory"),
                     "cgroup": tr("host's cgroups (it moved itself out of the container)"),
-                    "helper": tr("kernel helper (release_agent)")}.get(ev["escaped"], ev["escaped"])
+                    "helper": tr("kernel helper (release_agent)"),
+                    "lineage": tr("process and mount namespaces; it was born in the container (its parent's "
+                                  "fork, as the kernel reported it), whatever it did afterwards")}.get(ev["escaped"],
+                                                                                                       ev["escaped"])
             out.append({
                 "sev": "crit" if drift else "high", "kind": "container_escape", "set": "container_escape",
                 "item": item,

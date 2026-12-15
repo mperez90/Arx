@@ -8055,4 +8055,6 @@ ES = {
         "{unit} no arranca confinado. Un arranque de prueba bajo la auditoría del núcleo muestra que Landlock negó: {what}; ni su paquete ni la configuración de root lo declaran, así que el confinamiento se queda",
     "an intruder with the service's account can make it fail and ask for anything, but not make a package or root's configuration declare it. If it is legitimate:  arx proposals revert landlock:{unit}":
         "un intruso con la cuenta del servicio puede hacer que falle y pedir cualquier cosa, pero no que un paquete o la configuración de root lo declaren. Si es legítimo:  arx proposals revert landlock:{unit}",
+    "process and mount namespaces; it was born in the container (its parent's fork, as the kernel reported it), whatever it did afterwards":
+        "espacios de procesos y de montaje; nació en el contenedor (el fork de su padre, como lo avisó el núcleo), haga lo que haya hecho después",
 }

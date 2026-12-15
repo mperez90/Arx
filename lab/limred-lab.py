@@ -531,6 +531,63 @@ def part_landlock() -> None:
         sh("systemctl stop nginx")
 
 
+# ── L2-12: el linaje de nacimiento con el conector de procesos de verdad (unshare + nsenter + doble fork) ──────
+def part_lineage() -> None:
+    import threading as _th
+
+    from arx.modules import born, ctrescape, execwatch
+    print("── lineage (L2-12)")
+    born._alive.clear()
+    stop = _th.Event()
+    sock = execwatch._subscribe()
+    sock.settimeout(0.5)
+
+    def pump():
+        while not stop.is_set():
+            try:
+                born.feed(sock.recv(1 << 16))
+            except OSError:
+                continue
+    t = _th.Thread(target=pump, daemon=True)
+    t.start()
+    ctr = None
+    try:
+        # el «contenedor privilegiado»: espacios de pids y de montaje propios, con los del host a mano (como un
+        # contenedor con /proc del host o --privileged); su init espera la señal para hacer el escape
+        # Entrar en un espacio de pids ANTECESOR no se puede (setns da EINVAL, comprobado): el escape «a todos los
+        # espacios del host» es el de un contenedor con --pid=host (o privilegiado con él), que entra en el montaje del
+        # host. El «contenedor»: su propio espacio de montaje, el pid del host.
+        ctr = subprocess.Popen(["unshare", "--mount", "--fork", "sh", "-c",
+                                "read go; nsenter -t 1 -m -- sh -c 'setsid sleep 301 >/dev/null 2>&1 & exit'; "
+                                "sleep 30"], stdin=subprocess.PIPE, text=True)
+        time.sleep(0.8)
+        inner = [int(p) for p in sh(f"pgrep -P {ctr.pid}").stdout.split()]
+        check("el «contenedor» tiene su propio espacio de montaje",
+              bool(inner) and ctrescape._ns(inner[0], "mnt") != ctrescape._ns(1, "mnt"), str(inner))
+        born.mark_box(inner[0], "lab-box")   # lo que hace execwatch al verlo hacer exec en un contenedor
+        ctr.stdin.write("go\n")
+        ctr.stdin.flush()
+        time.sleep(1.5)
+        orphan = [int(p) for p in sh("pgrep -f '^sleep 301$'").stdout.split()]
+        ppid = sh(f"awk '{{print $4}}' /proc/{orphan[0]}/stat").stdout.strip() if orphan else "?"
+        check("el doble fork deja al nieto en el espacio de pids y de montaje del host, adoptado por el init del host "
+              "(no por un subreaper del «contenedor»)", bool(orphan) and ppid == "1" and
+              ctrescape._ns(orphan[0], "pid") == ctrescape._ns(1, "pid") and
+              ctrescape._ns(orphan[0], "mnt") == ctrescape._ns(1, "mnt"), f"{orphan} ppid {ppid}")
+        check("el conector de procesos dejó su contenedor de nacimiento (heredado en cada fork)",
+              bool(orphan) and born.box_of(orphan[0]) == "lab-box", str(orphan and born._alive.get(orphan[0])))
+        got = ctrescape.lineage_escapes()
+        check("y el barrido lo encuentra: nacido en el contenedor, vive fuera", any(o["pid"] in orphan for o in got),
+              str(got))
+    finally:
+        stop.set()
+        sh("pkill -f '^sleep 301$'")
+        if ctr:
+            ctr.kill()
+        sock.close()
+        born._alive.clear()
+
+
 class mock_exposed:   # noqa: N801 - el servicio del lab no escucha: apply no lo necesita
     def __enter__(self):
         return self
@@ -540,7 +597,7 @@ class mock_exposed:   # noqa: N801 - el servicio del lab no escucha: apply no lo
 
 
 PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows,
-             "sshwire": part_sshwire, "weblog": part_weblog, "landlock": part_landlock}
+             "sshwire": part_sshwire, "weblog": part_weblog, "landlock": part_landlock, "lineage": part_lineage}
 
 
 def main() -> int:
