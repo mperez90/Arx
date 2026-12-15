@@ -148,6 +148,7 @@ gpgcheck=1
 repo_gpgcheck=1
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 includepkgs=arx
+priority=10
 metadata_expire=6h
 skip_if_unavailable=1
 EOF

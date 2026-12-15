@@ -80,29 +80,42 @@ def imported(run=subprocess.run) -> list[tuple[str, object]]:
     return out
 
 
+def _is_arx(k) -> bool:
+    """Una llave de los repositorios de Arx: sus UID empiezan por «Arx » (la heredada y las de repo-key.sh)."""
+    return any(u.startswith("Arx ") for u in k.uids)
+
+
 def plan(want: dict, have: list, gone: set) -> tuple[list, bool]:
-    """(qué quitar de la base de rpm, si hay que importar el fichero del paquete). Puro: lo prueba la suite."""
+    """(qué quitar de la base de rpm, si hay que importar el fichero del paquete). Puro: lo prueba la suite.
+    Una huella de retired-fingerprints solo se quita si esa gpg-pubkey es de Arx (S-N3: una línea equivocada no puede
+    llevarse la llave de otro proveedor), y nunca una gpg-pubkey cuyo nombre no sea único (S-N4: `rpm -e` se llevaría
+    las dos)."""
+    count: dict[str, int] = {}
+    for nvr, _ in have:
+        count[nvr] = count.get(nvr, 0) + 1
     erase, reimport = [], False
     for nvr, k in have:
+        if count[nvr] != 1:
+            continue
         if k.fpr in want:
             need = {s.fpr for s in want[k.fpr].subkeys}
             if {s.fpr for s in k.subkeys} != need:
                 erase.append((nvr, k.fpr))
                 reimport = True
-        elif k.fpr in gone:
+        elif k.fpr in gone and _is_arx(k):
             erase.append((nvr, k.fpr))
     return erase, reimport
 
 
 def _erase(nvr: str, fpr: str, run) -> bool:
-    """Quita una llave de la base de rpm. `rpmkeys --delete` toma la «versión» del paquete gpg-pubkey: el id corto en rpm
-    4.19 (EL10) y la huella entera en rpm 6, que además avisa de que borrar gpg-pubkey está obsoleto (comprobado). rpm
-    4.16 (EL9, AL2023) no tiene --delete: `rpm -e`. Si --delete falla, también `rpm -e`."""
-    version = nvr[len("gpg-pubkey-"):].rsplit("-", 1)[0] if nvr.startswith("gpg-pubkey-") else fpr.lower()
+    """Quita una llave de la base de rpm, siempre por su huella entera o por el nombre exacto de su paquete, nunca por el
+    id corto (S-N4: en rpm 4.19, `rpmkeys --delete` toma el id corto y se llevaría otra llave con el mismo). rpm 6 borra
+    por huella (y avisa de que borrar gpg-pubkey está obsoleto); rpm 4.19 no la acepta y rpm 4.16 no tiene --delete:
+    `rpm -e` del paquete gpg-pubkey exacto, que plan() ya comprobó que es único y de esa huella."""
     try:
         helptext = run(["rpmkeys", "--help"], capture_output=True, text=True, timeout=15).stdout or ""
         if "--delete" in helptext and \
-                run(["rpmkeys", "--delete", version], capture_output=True, text=True, timeout=60).returncode == 0:
+                run(["rpmkeys", "--delete", fpr.lower()], capture_output=True, text=True, timeout=60).returncode == 0:
             return True
         return run(["rpm", "-e", nvr], capture_output=True, text=True, timeout=60).returncode == 0
     except (OSError, subprocess.SubprocessError):

@@ -6,11 +6,13 @@ sirve cada una, cuándo caduca, si está revocada) y calcula huellas. La comprob
 apt, dnf y rpm; esto sirve para lo que ellos no dicen de forma portable:
 
   dearmor IN.asc OUT.gpg      el llavero binario que apt quiere en Signed-By (también sin gpg en la máquina)
-  rpm-key IN OUT.asc          el llavero para rpm/dnf: sin las subclaves revocadas (rpm 4.16 no importa una revocada)
+  rpm-key IN OUT.asc          el llavero para rpm/dnf: sin subclaves ni primarias revocadas (rpm 4.16 no las importa)
   show KEYRING                resumen legible: huellas, capacidades y caducidades
   fingerprints KEYRING        las huellas de las primarias, una por línea
   check [--require-modern] KEYRING  la política de la llave (05-A2): primaria solo para certificar y subclave de firma
                               viva; --require-modern (versión estable): sin llave moderna, error (S-N2)
+  check-retired [FILE]        retired-keys.txt: huellas de 40 hex que estuvieron en el llavero publicado (S-N3; necesita
+                              la historia de git entera)
   ci-signers KEYRING          con el gpg de la CI (GNUPGHOME): quién firma, y que la CI no tenga una primaria moderna
   sync [--check]              la llave de packaging/arx-archive-keyring.asc, embebida en install.sh y su huella en el
                               README y los manuales (un solo origen; --check: falla si algo no coincide)
@@ -36,7 +38,7 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 from arx.pgpkeys import (  # noqa: E402,F401 - el núcleo vive en el paquete (también lo usa el servicio)
     ALGOS, FLAG_CERTIFY, FLAG_SIGN, REASON_COMPROMISED, REASON_NONE, REASON_RETIRED, REASON_SUPERSEDED, Key, PGPError,
     Sig, Subkey, _crc24, _key_material, armor, dearmor, packets, parse, raw_packets, read_keyring,
-    strip_revoked_subkeys)
+    strip_revoked, strip_revoked_subkeys)
 
 
 # ── política (05-A2) ─────────────────────────────────────────────────────────
@@ -196,7 +198,7 @@ def embed(script: str, armored: str, keys: list[Key]) -> str:
     subclaves revocadas para rpm (ARX_RPM_KEY, S-H5); las huellas de las primarias que valen (ARX_KEY_FPRS: gpgv da
     por buena cualquier llave del llavero, S-H1) y la huella para quien lee el script."""
     out = _replace_block(script, BEGIN_KEY, END_KEY, armored)
-    out = _replace_block(out, BEGIN_RPM_KEY, END_RPM_KEY, armor(strip_revoked_subkeys(dearmor(armored))))
+    out = _replace_block(out, BEGIN_RPM_KEY, END_RPM_KEY, armor(strip_revoked(dearmor(armored))))
     if not FPR_LINE.search(out) or not FPRS_LINE.search(out):
         raise PGPError("install.sh has no '# Arx signing key: ' or 'ARX_KEY_FPRS=' line")
     out = FPRS_LINE.sub(lambda m: 'ARX_KEY_FPRS="' + " ".join(k.fpr for k in keys if not k.revoked) + '"', out)
@@ -213,6 +215,49 @@ def doc_fingerprints(keys: list[Key]) -> str:
         out.append(f"`{group(k.fpr)}`")
         out += [f"signing subkey `{group(s.fpr)}`" for s in k.subkeys if s.can_sign() and not s.revoked]
     return "<br>".join(out)
+
+
+# ── las llaves retiradas (S-N3) ──────────────────────────────────────────────
+RETIRED_KEYS = os.path.join(ROOT, "packaging", "retired-keys.txt")
+
+
+def keyring_history(root: str = ROOT) -> set[str]:
+    """Las huellas de primaria que ha tenido packaging/arx-archive-keyring.asc en toda la historia de git (y ahora)."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, check=True).stdout
+    if git("rev-parse", "--is-shallow-repository").strip() == "true":
+        raise PGPError("a shallow clone has no history of the keyring: check out with fetch-depth: 0")
+    rel = "packaging/arx-archive-keyring.asc"
+    texts = [git("show", f"{c}:{rel}") for c in git("log", "--format=%H", "--", rel).split()]
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8") as f:
+            texts.append(f.read())
+    except OSError:
+        pass
+    found = set()
+    for text in texts:
+        try:
+            found |= {k.fpr for k in parse(dearmor(text))}
+        except PGPError:
+            continue
+    return found
+
+
+def check_retired(path: str, history: set[str]) -> list[str]:
+    """Errores de retired-keys.txt: cada línea (sin comentario), una huella de 40 hex que estuvo en el llavero publicado.
+    El servicio quita esas llaves de la base de rpm como root: una línea equivocada no puede llegar a un paquete."""
+    errors = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            value = line.split("#", 1)[0].strip()
+            if not value:
+                continue
+            fpr = value.upper()
+            if not re.fullmatch(r"[0-9A-F]{40}", fpr):
+                errors.append(f"{os.path.basename(path)}:{n}: not a 40-hex fingerprint: {value}")
+            elif fpr not in history:
+                errors.append(f"{os.path.basename(path)}:{n}: {fpr} was never in packaging/arx-archive-keyring.asc")
+    return errors
 
 
 def sync(check_only: bool = False, root: str = ROOT) -> list[str]:
@@ -259,8 +304,8 @@ def main(argv: list[str]) -> int:
             os.chmod(args[1] + ".tmp", 0o644)
             os.replace(args[1] + ".tmp", args[1])
             return 0
-        if cmd == "rpm-key" and len(args) == 2:      # el llavero para rpm: sin subclaves revocadas, armado
-            text = armor(strip_revoked_subkeys(read_keyring(args[0]))) + "\n"
+        if cmd == "rpm-key" and len(args) == 2:      # el llavero para rpm: sin nada revocado, armado
+            text = armor(strip_revoked(read_keyring(args[0]))) + "\n"
             with open(args[1] + ".tmp", "w", encoding="ascii") as f:
                 f.write(text)
             os.chmod(args[1] + ".tmp", 0o644)
@@ -297,6 +342,11 @@ def main(argv: list[str]) -> int:
             print("ARX_REPO_KEY=" + " ".join(signers))
             print("ARX_REPO_SIGNED_BY=" + ", ".join(owners))
             return 0
+        if cmd == "check-retired" and len(args) <= 1:
+            errors = check_retired(args[0] if args else RETIRED_KEYS, keyring_history())
+            for e in errors:
+                print(f"error: {e}")
+            return 1 if errors else 0
         if cmd == "sync" and len(args) <= 1 and args in ([], ["--check"]):
             changed = sync(check_only=bool(args))
             for c in changed:

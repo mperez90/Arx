@@ -213,7 +213,7 @@ sudo dnf install arx
 
 `arx.repo` checks the signature of the packages and of the repository metadata (`gpgcheck=1`, `repo_gpgcheck=1`)
 with that local key file (dnf never takes the key from where the packages come from), and only for the `arx` package
-(`includepkgs=arx`). dnf shows a fingerprint the first time it imports the key: on EL9 and Amazon Linux 2023 it is the
+(`includepkgs=arx`), ahead of any other repository that offered one (`priority=10`, like apt's 990). dnf shows a fingerprint the first time it imports the key: on EL9 and Amazon Linux 2023 it is the
 fingerprint of the signing subkey, which is listed above too. dnf has no expiry like apt's: it looks for news every 6
 hours (`metadata_expire`) and, if the repository does not answer, goes on with the others and warns.
 

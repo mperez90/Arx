@@ -748,7 +748,8 @@ class RpmRepoModeTests(unittest.TestCase):
         with open(self.p("/etc/yum.repos.d/arx.repo")) as f:
             repo = f.read()
         for line in ("baseurl=https://mperez90.github.io/Arx/rpm", "gpgcheck=1", "repo_gpgcheck=1",
-                     "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx", "metadata_expire=6h", "includepkgs=arx"):
+                     "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx", "metadata_expire=6h", "includepkgs=arx",
+                     "priority=10"):                       # S-H9: como el 990 de apt, sobre otro repo que ofrezca arx
             self.assertIn(line + "\n", repo)
         self.assertNotIn("gpgkey=http", repo)
         self.assertEqual(self.dnf(), ["dnf -y -q --refresh --setopt=arx.skip_if_unavailable=0 install arx"])

@@ -302,6 +302,18 @@ class PermitOnlyToGoBack(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
 
 
+class DnfPriority(unittest.TestCase):
+    def test_arx_comes_from_arx_s_repository_before_any_other(self):
+        """S-H9: includepkgs=arx (solo arx de ahí) y priority=10 (dnf: menor gana; por defecto 99), lo mismo que el pin
+        990 de apt: otro repositorio que ofrezca un arx de versión mayor no gana. En el arx.repo de install.sh y en el
+        del sitio."""
+        repos = read("packaging/build-repos.sh").split('cat > "$OUT/arx.repo" <<EOF\n', 1)[1].split("\nEOF\n", 1)[0]
+        mine = read("packaging/install.sh").split('cat > "$TMP/arx.repo" <<EOF\n', 1)[1].split("\nEOF\n", 1)[0]
+        for text in (repos, mine):
+            self.assertIn("\nincludepkgs=arx\n", text)
+            self.assertIn("\npriority=10\n", text)
+
+
 def deb_script(name):
     text = read("packaging/build-deb.sh")
     return text.split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]

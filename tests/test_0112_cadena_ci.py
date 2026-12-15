@@ -80,6 +80,12 @@ class ReleaseGates(unittest.TestCase):
         stable = self.jobs["repos"].split("stable release only)", 1)[1].split("      - name:", 1)[0]
         self.assertIn("python3 packaging/pgp.py check --require-modern packaging/arx-archive-keyring.asc", stable)
 
+    def test_retired_keys_are_checked_against_the_keyring_history(self):
+        """S-N3: con la historia entera (fetch-depth: 0), retired-keys.txt solo lleva huellas que se publicaron."""
+        job = self.jobs["build-package"]
+        self.assertIn("fetch-depth: 0", job)
+        self.assertIn("python3 packaging/pgp.py check-retired", job)
+
     def test_the_tag_is_checked_before_anything_is_built(self):
         self.assertIn("Tag must match __version__", self.jobs["build-package"])
 

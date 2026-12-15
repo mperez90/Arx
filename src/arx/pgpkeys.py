@@ -269,20 +269,28 @@ def parse(data: bytes) -> list[Key]:
     return keys
 
 
-def strip_revoked_subkeys(data: bytes) -> bytes:
-    """El llavero sin las subclaves revocadas (ni sus firmas). Para rpm: rpm 4.16 no importa una llave con una subclave
-    revocada («key 1 import failed», revisión 0.1.2 S-H5) y tampoco aprendería la revocación; apt, gpgv y sqv sí, así
-    que el llavero de APT la conserva."""
-    revoked = {s.fpr for k in parse(data) for s in k.subkeys if s.revoked}
-    out, skip = [], False
+def strip_revoked(data: bytes) -> bytes:
+    """El llavero sin lo revocado: las subclaves revocadas (y sus firmas) y las primarias revocadas (con todo lo suyo).
+    Para rpm: rpm 4.16 no importa una llave con una subclave revocada («key 1 import failed», revisión 0.1.2 S-H5) ni el
+    fichero con una primaria revocada (la de P1 al acabar la transición), y tampoco aprendería la revocación; apt, gpgv y
+    sqv sí, así que el llavero de APT la conserva. Sin ninguna llave viva, error: un llavero vacío no verifica nada."""
+    keys = parse(data)
+    revoked_subs = {s.fpr for k in keys for s in k.subkeys if s.revoked}
+    revoked_keys = {k.fpr for k in keys if k.revoked}
+    if all(k.fpr in revoked_keys for k in keys):
+        raise PGPError("every key in the keyring is revoked: nothing left for rpm")
+    out, skip_key, skip = [], False, False
     for tag, body, raw in raw_packets(data):
         if tag == 6:
-            skip = False
+            skip_key = skip = _key_material(body)[0] in revoked_keys
         elif tag == 14:
-            skip = _key_material(body)[0] in revoked
+            skip = skip_key or _key_material(body)[0] in revoked_subs
         if not skip:
             out.append(raw)
     return b"".join(out)
+
+
+strip_revoked_subkeys = strip_revoked     # el nombre de antes (también quita las primarias revocadas)
 
 
 def armor(data: bytes) -> str:

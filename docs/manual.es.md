@@ -217,7 +217,7 @@ sudo dnf install arx
 
 `arx.repo` comprueba la firma de los paquetes y de los metadatos del repositorio (`gpgcheck=1`, `repo_gpgcheck=1`)
 con ese fichero local (dnf nunca toma la llave de donde vienen los paquetes), y solo para el paquete `arx`
-(`includepkgs=arx`). dnf enseña una huella la primera vez que importa la llave: en EL9 y Amazon Linux 2023 es la de la
+(`includepkgs=arx`), por delante de cualquier otro repositorio que ofreciera uno (`priority=10`, como el 990 de apt). dnf enseña una huella la primera vez que importa la llave: en EL9 y Amazon Linux 2023 es la de la
 subclave de firma, que también está arriba. dnf no tiene una caducidad como la de apt: busca novedades cada 6 horas
 (`metadata_expire`) y, si el repositorio no contesta, sigue con los demás y avisa.
 

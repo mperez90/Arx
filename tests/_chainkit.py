@@ -90,6 +90,12 @@ class GPG:
                        input=f"key {fpr}\nrevkey\ny\n{reason}\n\ny\nsave\n".encode(), capture_output=True,
                        check=True, timeout=120)
 
+    def revoke(self) -> None:
+        """Revoca la llave entera (la primaria) como comprometida, con la secuencia de escrow-legacy.sh."""
+        subprocess.run(["gpg", "--homedir", self.home, "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+                        "--command-fd", "0", "--edit-key", self.primary],
+                       input=b"revkey\ny\n1\ntest\n\ny\nsave\n", capture_output=True, check=True, timeout=120)
+
     def close(self) -> None:
         subprocess.run(["gpgconf", "--homedir", self.home, "--kill", "gpg-agent"], capture_output=True)
         shutil.rmtree(self.home, ignore_errors=True)

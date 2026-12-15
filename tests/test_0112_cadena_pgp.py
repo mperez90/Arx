@@ -203,6 +203,47 @@ class AgainstGnuPG(unittest.TestCase):
             self.assertNotIn(first, r.stdout.decode())
         self.assertIn("signing subkey", pgp.doc_fingerprints(pgp.parse(stripped)))
 
+    def test_the_rpm_keyring_drops_a_revoked_primary_too(self):
+        """Verificación 0.1.2 (S-H5): al acabar la transición, la revocación de P1 viaja en el llavero publicado. rpm
+        4.16 no importaría ese fichero: el llavero de rpm va sin la primaria revocada (y sin nada suyo); el de apt la
+        conserva. Si no quedara ninguna llave, es un error (un llavero de rpm vacío no verifica nada)."""
+        old = ck.GPG("Arx legacy REV", modern=False)
+        self.addCleanup(old.close)
+        old.revoke()
+        both = pgp.dearmor(self.modern.armored() + "\n" + old.armored())
+        self.assertEqual([k.revoked for k in pgp.parse(both)], [False, True])
+        stripped = pgp.strip_revoked(both)
+        self.assertEqual([k.fpr for k in pgp.parse(stripped)], [self.modern.primary])
+        with self.assertRaises(pgp.PGPError):
+            pgp.strip_revoked(pgp.dearmor(old.armored()))
+
+    def test_retired_keys_must_be_fingerprints_that_were_once_published(self):
+        """S-N3: retired-keys.txt lo lee el servicio como root para quitar llaves de la base de rpm. La CI exige que cada
+        línea sea una huella de 40 hex que estuvo alguna vez en packaging/arx-archive-keyring.asc (historia de git)."""
+        repo = ck.short_tmp("r")
+        self.addCleanup(shutil.rmtree, repo, True)
+        git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        os.makedirs(os.path.join(repo, "packaging"))
+        ring = os.path.join(repo, "packaging", "arx-archive-keyring.asc")
+        for g in (self.legacy, self.modern):                 # la heredada primero; después, solo la nueva
+            with open(ring, "w") as f:
+                f.write(g.armored())
+            subprocess.run(git + ["add", "-A"], check=True)
+            subprocess.run(git + ["commit", "-q", "-m", "k"], check=True)
+        history = pgp.keyring_history(repo)
+        self.assertEqual(history, {self.legacy.primary, self.modern.primary})
+        retired = os.path.join(repo, "retired.txt")
+        with open(retired, "w") as f:
+            f.write(f"# comentario\n{self.legacy.primary.lower()}  # la heredada\n")
+        self.assertEqual(pgp.check_retired(retired, history), [])
+        with open(retired, "w") as f:
+            f.write("0123456789ABCDEF0123456789ABCDEF01234567\nBE32 13E2\n")
+        errors = pgp.check_retired(retired, history)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("never", errors[0])
+        self.assertIn("40", errors[1])
+
     def test_cli_dearmor_writes_a_keyring_gpgv_accepts(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)

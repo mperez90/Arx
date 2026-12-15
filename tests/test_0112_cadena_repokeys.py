@@ -27,9 +27,11 @@ pgp = ck.pgp
 class FakeRpm:
     """Lo que contestan rpm y rpmkeys (el estado de la base de rpm), y lo que se les pidió."""
 
-    def __init__(self, keys, rpm6=False):
+    def __init__(self, keys, rpm6=False, delete=True, help_delete=None):
         self.keys = list(keys)         # [(nvr, armada)]
         self.rpm6 = rpm6
+        self.delete = delete           # si `rpmkeys --delete <huella>` funciona (rpm 6 sí; rpm 4.19 no)
+        self.help_delete = rpm6 if help_delete is None else help_delete
         self.calls = []
 
     def __call__(self, argv, **kw):
@@ -39,7 +41,9 @@ class FakeRpm:
             out = "".join(f"{n}\n{a}\n{repokeys._END}\n" for n, a in self.keys)
             rc = 0 if self.keys else 1
         elif argv[:2] == ["rpmkeys", "--help"]:
-            out = "  -d, --delete   Erase keys from RPM keyring\n" if self.rpm6 else "  --import\n"
+            out = "  -d, --delete   Erase keys from RPM keyring\n" if self.help_delete else "  --import\n"
+        elif argv[:2] == ["rpmkeys", "--delete"]:
+            rc = 0 if self.delete else 1
         return subprocess.CompletedProcess(argv, rc, stdout=out, stderr="")
 
 
@@ -132,6 +136,35 @@ class Upkeep(unittest.TestCase):
         self.run_upkeep(fake)
         self.assertIn(["rpmkeys", "--delete", self.arx.primary.lower()], fake.calls)
         self.assertFalse([c for c in fake.calls if c[:2] == ["rpm", "-e"]])
+
+    def test_rpm_4_19_never_deletes_by_short_id(self):
+        """S-N4: en rpm 4.19 `rpmkeys --delete` toma el id corto, y otra llave con el mismo id corto se iría también.
+        Solo por huella entera; si no vale (4.19), `rpm -e` del paquete gpg-pubkey exacto."""
+        self.package(self.after)
+        nvr = f"gpg-pubkey-{self.arx.primary.lower()[-8:]}-6b1f616d"
+        fake = FakeRpm([(nvr, self.before)], delete=False, help_delete=True)
+        self.run_upkeep(fake)
+        deletes = [c for c in fake.calls if c[:2] == ["rpmkeys", "--delete"]]
+        self.assertEqual(deletes, [["rpmkeys", "--delete", self.arx.primary.lower()]])
+        self.assertIn(["rpm", "-e", nvr], fake.calls)
+
+    def test_an_ambiguous_gpg_pubkey_is_never_erased(self):
+        """S-N4: dos gpg-pubkey con el mismo nombre (mismo id corto y fecha): `rpm -e` se llevaría las dos."""
+        self.package(self.after)
+        fake = FakeRpm([("gpg-pubkey-0cd05c14-6b1f616d", self.before),
+                        ("gpg-pubkey-0cd05c14-6b1f616d", self.other.armored())])
+        self.run_upkeep(fake)
+        self.assertFalse([c for c in fake.calls if c[:2] == ["rpm", "-e"]])
+
+    def test_a_retired_fingerprint_of_another_vendor_is_never_removed(self):
+        """S-N3: retired-keys.txt lo escribe quien hace commit; una huella de otro proveedor (la de Red Hat, por
+        ejemplo) no sale de la base de rpm: solo se quita una gpg-pubkey cuyo UID es de Arx."""
+        self.package(self.after, retired=[self.other.primary, self.legacy.primary])
+        fake = FakeRpm([("gpg-pubkey-a-1", self.after), ("gpg-pubkey-vendor-1", self.other.armored()),
+                        ("gpg-pubkey-old-1", self.legacy.armored())])
+        self.run_upkeep(fake)
+        self.assertNotIn(["rpm", "-e", "gpg-pubkey-vendor-1"], fake.calls)
+        self.assertIn(["rpm", "-e", "gpg-pubkey-old-1"], fake.calls)
 
     def test_without_rpm_or_the_package_key_it_does_nothing(self):
         fake = FakeRpm([("gpg-pubkey-x-1", self.before)])

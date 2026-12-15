@@ -111,8 +111,9 @@ build good "$W/g-ci" "$SIGNERS1" "$W/pub.asc" new && pass "build-repos.sh firma 
   || { fail "build-repos.sh"; cat "$W/build-good.log"; }
 grep -q "^Valid-Until: " "$W/www/good/apt/dists/stable/Release" && pass "Release con Valid-Until" || fail "sin Valid-Until"
 grep -q "^Signed-By: " "$W/www/good/apt/dists/stable/Release" && pass "Release con Signed-By" || fail "sin Signed-By"
-grep -q "^includepkgs=arx$" "$W/www/good/arx.repo" && grep -q "Pin-Priority: 990" "$W/www/good/arx.pref" \
-  && pass "arx.repo solo con arx; arx.pref con arx a 990" || fail "includepkgs / pin 990"
+grep -q "^includepkgs=arx$" "$W/www/good/arx.repo" && grep -q "^priority=10$" "$W/www/good/arx.repo" \
+  && grep -q "Pin-Priority: 990" "$W/www/good/arx.pref" \
+  && pass "arx.repo solo con arx y priority=10; arx.pref con arx a 990" || fail "includepkgs / priority / pin 990"
 OTHER=$(gpg --homedir "$W/g-other" --batch --with-colons --list-keys | awk -F: '/^fpr/ {print $10; exit}')
 gpg --homedir "$W/g-other" --batch --armor --export > "$W/other.asc"
 build other "$W/g-other" "$OTHER!" "$W/other.asc" new && pass "repositorio de «otra llave» (quien controle el sitio)" \
