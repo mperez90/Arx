@@ -568,12 +568,17 @@ def part_lineage() -> None:
         ctr.stdin.write("go\n")
         ctr.stdin.flush()
         time.sleep(1.5)
-        orphan = [int(p) for p in sh("pgrep -f '^sleep 301$'").stdout.split()]
+        orphan = [int(p) for p in sh("pgrep -f '^sleep 301$'").stdout.split()
+                  if sh(f"awk '{{print $4}}' /proc/{p}/stat").stdout.strip() == "1"]
         ppid = sh(f"awk '{{print $4}}' /proc/{orphan[0]}/stat").stdout.strip() if orphan else "?"
         check("el doble fork deja al nieto en el espacio de pids y de montaje del host, adoptado por el init del host "
               "(no por un subreaper del «contenedor»)", bool(orphan) and ppid == "1" and
               ctrescape._ns(orphan[0], "pid") == ctrescape._ns(1, "pid") and
               ctrescape._ns(orphan[0], "mnt") == ctrescape._ns(1, "mnt"), f"{orphan} ppid {ppid}")
+        for _ in range(30):   # los avisos se leen en otro hilo: se les da tiempo
+            if not orphan or born.box_of(orphan[0]):
+                break
+            time.sleep(0.1)
         check("el conector de procesos dejó su contenedor de nacimiento (heredado en cada fork)",
               bool(orphan) and born.box_of(orphan[0]) == "lab-box", str(orphan and born._alive.get(orphan[0])))
         got = ctrescape.lineage_escapes()
@@ -581,7 +586,7 @@ def part_lineage() -> None:
               str(got))
     finally:
         stop.set()
-        sh("pkill -f '^sleep 301$'")
+        sh("for p in $(pgrep -x sleep); do grep -q 301 /proc/$p/cmdline && kill -9 $p; done")
         if ctr:
             ctr.kill()
         sock.close()
