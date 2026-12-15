@@ -74,6 +74,12 @@ _exec_units: dict[str, int] = {}  # cuántos exec lanzó cada usuario, contenedo
 IDENTITY_TTL_S = 2.0  # como REJECTED_TTL_S: pasado esto, el pid podría ser ya otro proceso
 IDENTITY_MAX = 4096
 _identities: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, identidad del exec de un servicio)
+# 0.1.2: el exec de una shell o un intérprete en CUALQUIER proceso, con lo que dice el aviso (no /proc): `sh -c «un
+# comando»` (dash, bash) se convierte enseguida en ese comando en el mismo pid, y /proc ya no dice que fue una shell
+SHELLS_MAX = 2048
+SHELL_TTL_S = 10.0
+_shells: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, shell, inicio, padre, uid)
+_command_re: list = [None]
 
 
 def parse(data: bytes) -> list[tuple[int, int, int]]:
@@ -421,6 +427,7 @@ def _respond(fd: int, efd: int) -> bool:
 def _permission(fd: int, efd: int, pid: int, root: str) -> None:
     """Ni una excepción de captura puede dejar un exec esperando permiso."""
     try:
+        _note_shell(efd, pid)
         snapshot = _snapshot(efd, pid, root)
         if snapshot:
             _store(snapshot)
@@ -436,9 +443,76 @@ def _permission(fd: int, efd: int, pid: int, root: str) -> None:
                 pass
 
 
+def _fd_path(efd: int) -> str | None:
+    try:
+        return os.readlink(f"/proc/self/fd/{efd}").removesuffix(" (deleted)")
+    except OSError:
+        return None
+
+
+def _note_shell(efd: int, pid: int) -> None:
+    """Si lo que ejecuta este aviso es una shell o un intérprete, se apunta para su pid, con su padre y su inicio (el
+    proceso está a mitad de su exec: /proc aún lo tiene)."""
+    exe = _fd_path(efd)
+    if not exe:
+        return
+    if _command_re[0] is None:
+        from arx.modules import flowwatch
+        _command_re[0] = flowwatch._CMD_RE
+    base = os.path.basename(exe)
+    if not _command_re[0].match(base):
+        return
+    st = _stat(pid)
+    rec = (time.monotonic(), base, st[1] if st else None, st[0] if st else None, _uid(pid))
+    with _lock:
+        _shells.pop(pid, None)
+        _shells[pid] = rec
+        while len(_shells) > SHELLS_MAX:
+            _shells.popitem(last=False)
+
+
+def caught_up(timeout: float = 0.2) -> bool:
+    """¿Ha leído y apuntado el lector todo lo que el núcleo encoló hasta ahora? Espera (sondeando la cola del grupo)
+    hasta `timeout`. El aviso de un exec se encola al abrir el ejecutable, antes de que netlink diga que el exec
+    terminó: quien atiende el de netlink, tras esto, ya tiene el de fanotify."""
+    import fcntl
+    import termios
+    fd = _state["fd"]
+    if fd < 0 or not _state["running"]:
+        return True
+    end = time.monotonic() + timeout
+    buf = bytearray(4)
+    while True:
+        try:
+            fcntl.ioctl(fd, termios.FIONREAD, buf)
+        except OSError:
+            return True
+        # primero la cola y después el lector: vacía y el lector sin una tanda a medias = todo lo de antes, apuntado
+        if struct.unpack("=i", bytes(buf))[0] == 0 and not _state.get("busy"):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.001)
+
+
+def shell_exec(pid: int, start: int | None = None, wait: float = 0.2) -> tuple[str, int | None, int | None] | None:
+    """(shell, padre, uid) del exec de una shell o un intérprete que hizo `pid` en los últimos SHELL_TTL_S, o None."""
+    if not _state["running"]:
+        return None
+    caught_up(wait)
+    with _lock:
+        rec = _shells.get(pid)
+    if not rec or time.monotonic() - rec[0] > SHELL_TTL_S:
+        return None
+    if start is not None and rec[2] is not None and rec[2] != start:
+        return None   # otro proceso con el mismo pid
+    return rec[1], rec[3], rec[4]
+
+
 def _notified(efd: int, pid: int, root: str) -> None:
     """Un aviso (no un permiso): el exec ya siguió su curso; se apunta lo que `/proc` todavía diga."""
     try:
+        _note_shell(efd, pid)
         snapshot = _snapshot(efd, pid, root)
         if snapshot:
             snapshot["_async"] = True
@@ -555,30 +629,34 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                 continue
             if not _state["running"] or _state["fd"] != fd:
                 break  # parado mientras esperaba: lo que haya en ese número ya no es nuestro
+            _state["busy"] = True   # desde antes de leer hasta haber apuntado la tanda (caught_up)
             try:
-                data = os.read(fd, 65536)
-            except BlockingIOError:
-                continue  # poll puede quedar desactualizado al drenar o cerrar desde otro hilo
-            except OSError:
-                if not _state["running"]:
-                    break
-                _state["errors"] += 1
-                time.sleep(0.1)
-                continue
-            for mask, efd, pid in parse(data):
-                if mask & FAN_Q_OVERFLOW:
-                    _state["overflow"] += 1
-                if efd < 0:
+                try:
+                    data = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue  # poll puede quedar desactualizado al drenar o cerrar desde otro hilo
+                except OSError:
+                    if not _state["running"]:
+                        break
+                    _state["errors"] += 1
+                    time.sleep(0.1)
                     continue
-                if mask & FAN_OPEN_EXEC_PERM:
-                    _permission(fd, efd, pid, root)
-                elif mask & FAN_OPEN_EXEC:
-                    _notified(efd, pid, root)
-                else:
-                    try:
-                        os.close(efd)
-                    except OSError:
-                        pass
+                for mask, efd, pid in parse(data):
+                    if mask & FAN_Q_OVERFLOW:
+                        _state["overflow"] += 1
+                    if efd < 0:
+                        continue
+                    if mask & FAN_OPEN_EXEC_PERM:
+                        _permission(fd, efd, pid, root)
+                    elif mask & FAN_OPEN_EXEC:
+                        _notified(efd, pid, root)
+                    else:
+                        try:
+                            os.close(efd)
+                        except OSError:
+                            pass
+            finally:
+                _state["busy"] = False
     finally:
         ready.set()
         _close(fd)  # también si una excepción inesperada mata al hilo
