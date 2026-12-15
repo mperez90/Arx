@@ -1672,8 +1672,10 @@ def _long_peer(e: dict) -> bool:
 
 
 def note_inbound_peers(now: float | None = None) -> int:
-    """Anota las IP con conexiones entrantes ya completadas a un puerto en escucha (la primera vez que se ven)."""
-    now = time.time() if now is None else now
+    """Anota las IP con conexiones entrantes ya completadas a un puerto en escucha (la primera vez que se ven). Con el
+    reloj monotónico (04-M7): es memoria de este proceso, y con la pared un salto entre dos vistas de segundos hacía
+    pasar por «trato largo» a quien acababa de llegar (y un escaneo suyo dejaba de frenarse)."""
+    now = time.monotonic() if now is None else now
     try:
         listening = {int(str(p.get("local") or "").rsplit(":", 1)[-1]) for p in recon.collect_ports()
                      if str(p.get("proto") or "").startswith("tcp")
@@ -1710,7 +1712,7 @@ def _handshaked_before(ip: str, now: float | None = None) -> bool:
     """¿Tráfico SOSTENIDO desde esa IP antes de estos SYN? Vista en al menos dos barridos, a lo largo de al menos
     HANDSHAKE_BEFORE_S, y la primera hace más de eso."""
     e = _inbound.get(_inbound_key(ip) or ip)
-    now = time.time() if now is None else now
+    now = time.monotonic() if now is None else now
     if not e:
         return False
     return _long_peer(e) and float(e.get("first") or now) <= now - HANDSHAKE_BEFORE_S
@@ -2108,6 +2110,106 @@ def _until(block: dict) -> str:
     if _holds_until_human(block) or (block.get("held_at") and not block.get("expires_at")):
         return tr("until you decide")
     return tr("until {v} UTC", v=str(block.get('expires_at'))[11:16])
+
+
+# ── saltos del reloj de pared (revisión 0.1.2, 04-M7) ──────────────────────────────────────────────────────────
+# Los plazos de Arx que deben sobrevivir a un reinicio (cuándo vence un bloqueo, cuándo renovar el plazo largo en el
+# kernel, la hora del freno y de la reincidencia) son de PARED: van en el estado, los lee la CLI y valen tras reiniciar
+# el servicio. Un salto del reloj (NTP que corrige de golpe, una VM restaurada de una instantánea, alguien con
+# `date -s`) los movía todos a la vez: hacia delante, TODOS los bloqueos vencían y se revertían en el mismo barrido
+# y el freno se vaciaba; hacia atrás, duraban de más y el freno quedaba disparado horas. El kernel no salta: los plazos
+# de nftables van por su reloj monotónico.
+# Criterio:
+#   · lo que vive en memoria de un proceso (esperas, reintentos, cachés, ventanas propias): reloj monotónico;
+#   · lo persistido: reloj de pared, y en cada vuelta del guardián se compara cuánto avanzó la pared con cuánto avanzó
+#     CLOCK_BOOTTIME (monotónico que cuenta también la suspensión) desde la vuelta anterior; si difieren más de
+#     CLOCK_JUMP_S (y de la deriva posible de un reloj, 1000 ppm), se mueven esos plazos lo mismo que saltó la pared y
+#     se dice (`clock_jump`). La referencia vive en /run/arx (muere con el arranque, como el monotónico) y lleva el
+#     boot_id: tras un reinicio no hay con qué comparar y manda la pared (el kernel ya perdió esos bloqueos y se
+#     reponen con lo que les quede según ella).
+CLOCK_JUMP_S = 300.0
+CLOCK_DRIFT_PPM = 1000.0
+
+
+def _clock_path():
+    d = config.run_dir()
+    return (d if d is not None else config.state_dir()) / "clock.json"
+
+
+def _clock_readings() -> tuple[float, float, str]:
+    """(pared, CLOCK_BOOTTIME o el monotónico, boot_id)."""
+    boot_clock = getattr(time, "CLOCK_BOOTTIME", None)
+    try:
+        boot = time.clock_gettime(boot_clock) if boot_clock is not None else time.monotonic()
+    except OSError:
+        boot = time.monotonic()
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            boot_id = f.read().strip()
+    except OSError:
+        boot_id = ""
+    return time.time(), boot, boot_id
+
+
+def note_clock(wall: float | None = None, boot: float | None = None, boot_id: str | None = None) -> float | None:
+    """04-M7: compara la pared con el monotónico desde la vuelta anterior; con un salto, mueve los plazos persistidos lo
+    mismo. Devuelve el salto en segundos, o None."""
+    w, b, bid = _clock_readings()
+    wall, boot, boot_id = (w if wall is None else wall), (b if boot is None else boot), (bid if boot_id is None
+                                                                                      else boot_id)
+    path = _clock_path()
+    a = config.read_json(path, {}) or {}
+    jump = None
+    if isinstance(a, dict) and a.get("boot_id") == boot_id and isinstance(a.get("wall"), (int, float)) \
+            and isinstance(a.get("boot"), (int, float)) and boot >= a["boot"]:
+        elapsed = boot - a["boot"]
+        d = (wall - a["wall"]) - elapsed
+        if abs(d) >= max(CLOCK_JUMP_S, elapsed * CLOCK_DRIFT_PPM / 1e6):
+            jump = d
+            _shift_deadlines(d)
+            record({"kind": "clock_jump", "sev": "med", "seconds": round(d),
+                    "detail": tr("the system clock jumped by {s} s (NTP or a restored virtual machine): Arx moved its "
+                                 "time limits by the same amount, so no block ends early or lasts longer than "
+                                 "decided", s=round(d))})
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config.write_json(path, {"boot_id": boot_id, "wall": wall, "boot": boot}, soft=True)
+    except OSError:
+        pass   # sin referencia la próxima vez: no se mueve nada (como tras un reinicio)
+    return jump
+
+
+def _shift_deadlines(delta_s: float) -> None:
+    """Mueve `delta_s` los plazos persistidos de pared: el vencimiento de los bloqueos y su plazo largo en el kernel,
+    la hora de las acciones del freno y la de la reincidencia. Bajo el cerrojo y releyendo."""
+    td = timedelta(seconds=delta_s)
+    with config.locked():
+        blocks = _load_blocks()
+        changed = False
+        for b in blocks if isinstance(blocks, list) else []:
+            for k in ("expires_at", "native_until"):
+                if isinstance(b, dict) and (dt := _parse_dt(b.get(k))) is not None:
+                    b[k] = _iso(dt + td)
+                    changed = True
+        if changed:
+            _save_blocks(blocks)
+        for budget in ("", *sorted(set(OWN_BUDGET.values()))):
+            entries = config.read_json(_actions_path(budget), []) or []
+            moved = []
+            for e in entries if isinstance(entries, list) else []:
+                e = e if isinstance(e, dict) else {"at": e, "cls": "other", "origin": ""}
+                if (dt := _parse_dt(e.get("at"))) is not None:
+                    e = {**e, "at": _iso(dt + td)}
+                moved.append(e)
+            if moved:
+                config.write_json(_actions_path(budget), moved, soft=True)
+        st = config.read_json(_strikes_path(), {}) or {}
+        if isinstance(st, dict) and st:
+            for part in ("ip", "net"):
+                for v in (st.get(part) or {}).values():
+                    if isinstance(v, dict) and isinstance(v.get("last"), (int, float)):
+                        v["last"] = float(v["last"]) + delta_s
+            config.write_json(_strikes_path(), st, soft=True)
 
 
 def expire_blocks(now=None) -> list[dict]:

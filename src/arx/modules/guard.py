@@ -2969,6 +2969,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: remote.run_due(cfg_now), [])
                 from arx import accounts   # rc14: una sucesión de emergencia que cumplió sus 72 h sin veto
                 _quietly(accounts.process_claims, None)
+            _quietly(response.note_clock, None)   # 04-M7: un salto del reloj mueve los plazos, no los vence de golpe
             _quietly(response.reconcile_intents, [])   # 03-H8: intenciones de un proceso que murió (la CLI, otro hilo)
             expired = _quietly(response.expire_blocks, [])  # auto-expira bloqueos Tier 1 vencidos
             if expired:

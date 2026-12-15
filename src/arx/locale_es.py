@@ -8015,4 +8015,8 @@ ES = {
         "blocks / arx undo)",
     "Arx stopped before doing this: it is not in the system, so its note is removed":
         "Arx se detuvo antes de hacerlo: no está en el sistema, así que se retira su nota",
+    "the system clock jumped by {s} s (NTP or a restored virtual machine): Arx moved its time limits by the same "
+    "amount, so no block ends early or lasts longer than decided":
+        "el reloj del sistema saltó {s} s (NTP o una máquina virtual restaurada): Arx movió sus plazos lo mismo, así "
+        "que ningún bloqueo acaba antes ni dura más de lo decidido",
 }
