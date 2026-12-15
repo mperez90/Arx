@@ -24,7 +24,7 @@ _SENSITIVE = re.compile(r"(?:^/etc/(?:shadow|gshadow|sudoers)|/\.ssh/|/ssh_host_
 TOOLS = {
     "process": "one process: program and its hash, package, user, unit or container, parent, start; args: pid",
     "process_tree": "ancestors and children of a process; args: pid",
-    "connections": "network connections of a process (kernel), and which outbound ones go to a vaccine or bad-reputation IP or leave the service's learned egress profile; args: pid",
+    "connections": "network connections of a process (kernel), and, for a process that serves no requests, which established outbound ones go to a vaccine or bad-reputation IP or leave the service's learned egress profile; args: pid",
     "file": "metadata of a file: size, owner, mode, sha256, package and whether it is intact, Arx's static "
             "analysis verdict (never its content); args: path",
     "package": "trust checks of an installed package; args: package",
@@ -173,11 +173,20 @@ def _flagged(pid: int, rows: list[dict]) -> list[str]:
     from arx.modules import intel, profile, recon, vaccines
     active = vaccines._active()
     listen: set[int] = set()
+    serves = False
     for p in recon.collect_ports():
         try:
             listen.add(int(str(p.get("local", "")).rsplit(":", 1)[-1]))
         except (ValueError, IndexError):
             continue
+        serves = serves or bool(re.search(rf"\bpid={pid}\b", str(p.get("process") or "")))
+    # verificación final (v3_h3): un proceso que atiende peticiones (escucha, o tiene una conexión entrante) puede abrir
+    # una salida porque se lo pidió alguien de fuera (un webhook, un SSRF, la vista previa de una URL): el atacante la
+    # apuntaría a una IP de mala reputación o de vacuna y sumaría una prueba. Solo cuentan las salidas de un proceso que
+    # no atiende peticiones (una reverse shell, un minero, un implante); el perfil de salida corta y avisa por su cuenta
+    serves = serves or any(c.get("inbound") if c.get("netns") else c.get("local_port") in listen for c in rows)
+    if serves:
+        return []
     own = recon.local_ips()
     cg = _cgroup_of(pid)
     svc = (profile.load().get(cg) if cg else None) or {}
@@ -186,7 +195,8 @@ def _flagged(pid: int, rows: list[dict]) -> list[str]:
     for c in rows:
         ip, port = str(c.get("remote_ip") or ""), c.get("remote_port")
         boxed = bool(c.get("netns"))
-        if not ip or not isinstance(port, int) or (c.get("inbound") if boxed else c.get("local_port") in listen):
+        if not ip or not isinstance(port, int) or c.get("state") != "ESTABLISHED" or \
+                (c.get("inbound") if boxed else c.get("local_port") in listen):
             continue
         try:
             if ip in own or ipaddress.ip_address(ip.removeprefix("::ffff:")).is_loopback:

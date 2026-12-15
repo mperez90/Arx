@@ -261,8 +261,7 @@ class H3Residual(_State):
         config.write_json(config.state_dir() / "intel.json", intel_state)
         active = {"ips": {"198.51.100.7": "vac-1"}, "nets": [], "sha": {}, "rules": []}
         out = self.connections(self.rows((51000, "198.51.100.7", 4444), (51001, "198.51.100.20", 443),
-                                         (51002, "198.51.100.21", 443), (3000, "198.51.100.66", 51234)),
-                               active=active)
+                                         (51002, "198.51.100.21", 443)), active=active)
         flagged = out["process[4242].connections_flagged"]
         self.assertEqual(len(flagged), 2, flagged)
         self.assertTrue(any("198.51.100.7:4444" in x and "vac-1" in x for x in flagged), flagged)
@@ -906,6 +905,40 @@ class FinalBlindAuthorship(_State):
         j, eng = self.judged()
         self.assertNotIn("author.unknown_while_blind", eng.calls[0][-1]["content"])
         self.assertEqual(j["decided"], "escalate")
+
+
+
+class FinalProvokedConnections(H3Residual):
+    """Verificación final (v3_h3.py): un servicio legítimo con una función que conecta hacia fuera (webhook, SSRF, vista
+    previa de URL) se podía apuntar a una IP de mala reputación o de vacuna y sumar la familia network (67 → 74). Solo
+    cuentan las salidas ESTABLISHED de un proceso que no atiende peticiones."""
+
+    BAD = {"cache": {"198.51.100.66": {"at": __import__("time").time(), "score": 100, "reports": 99}}}
+
+    def test_a_process_that_serves_requests_gets_no_flag(self):
+        config.write_json(config.state_dir() / "intel.json", self.BAD)
+        out_rows = self.rows((51000, "198.51.100.66", 443))
+        # escucha él (ss lo nombra como dueño del puerto)…
+        from arx.modules import recon, vaccines
+        with mock.patch.object(recon, "connection_owners", lambda all_netns=False: out_rows), \
+                mock.patch.object(recon, "collect_ports", lambda: [{"local": "0.0.0.0:3000",
+                                                                    "process": 'users:(("node",pid=4242,fd=19))'}]), \
+                mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1"}), \
+                mock.patch.object(vaccines, "_active", lambda: {"ips": {}, "nets": [], "sha": {}, "rules": []}), \
+                mock.patch.object(tools, "_cgroup_of", lambda pid: None):
+            got = {n: v for n, v, _t in tools.connections({"pid": 4242}, {})}
+        self.assertEqual(got["process[4242].connections_flagged"], "none")
+        # …o tiene una conexión entrante a uno de sus puertos
+        got = self.connections(out_rows + self.rows((3000, "203.0.113.50", 50123)))
+        self.assertEqual(got["process[4242].connections_flagged"], "none")
+
+    def test_only_established_outbound_counts(self):
+        config.write_json(config.state_dir() / "intel.json", self.BAD)
+        rows = self.rows((51000, "198.51.100.66", 443))
+        rows[0]["state"] = "SYN_SENT"
+        self.assertEqual(self.connections(rows)["process[4242].connections_flagged"], "none")
+        rows[0]["state"] = "ESTABLISHED"
+        self.assertEqual(len(self.connections(rows)["process[4242].connections_flagged"]), 1)
 
 
 if __name__ == "__main__":
