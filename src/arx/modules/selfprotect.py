@@ -47,6 +47,7 @@ UNLOCK_MAX_MIN = 30
 # lo más que se lee de una petición al socket del gate. Antes 4 KiB: el estado del guardián (hasta 4096 pids
 # escalados, 1024 sesiones y, desde gatefix, quién administra) no cabía y llegaba cortado, sin poder leerse
 REQUEST_MAX = 1 << 20
+REQUEST_DEADLINE_S = 5.0     # lo que puede tardar en llegar una petición entera
 STALE_GUARD_S = 14 * 60
 SHUTDOWN_TARGETS = re.compile(r"\b(?:shutdown|reboot|poweroff|halt|kexec|final|soft-reboot)\.target\b")
 PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
@@ -859,14 +860,24 @@ class Keeper:
 
     def _handle(self, c: socket.socket) -> None:
         pid = _peer_pid(c)
-        data = b""
+        # gatefix (revisión): sin copiar lo leído en cada trozo (bytearray) y con un plazo para TODA la petición, no
+        # por trozo: un cliente que manda un byte cada 4 s no retiene el hilo del socket del gate
+        data = bytearray()
+        until = time.monotonic() + REQUEST_DEADLINE_S
         while not data.endswith(b"\n") and len(data) < REQUEST_MAX:
-            chunk = c.recv(65536)
+            left = until - time.monotonic()
+            if left <= 0:
+                break
+            c.settimeout(left)
+            try:
+                chunk = c.recv(65536)
+            except socket.timeout:
+                break
             if not chunk:
                 break
             data += chunk
         try:
-            req = json.loads(data.decode("utf-8", "replace") or "{}")
+            req = json.loads(bytes(data).decode("utf-8", "replace") or "{}")
         except ValueError:
             req = {}
         op = req.get("op")

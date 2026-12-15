@@ -23,8 +23,9 @@ La clase de quien llama la decide el propio programa (classify): lo marcado por 
 administra»; sin loginuid, servicio; una sesión que se hizo root con un su/sudo autenticado, de administración (antes
 que la lista de «no administra»); una cuenta comprobada que no administra; una que administra, dentro de su
 user-<uid>.slice; un loginuid que no se sabe clasificar solo es «desconocido» dentro de su propia slice (fuera, un
-servicio que escribió un loginuid). Quién administra lo comprueba el propio gate por cuenta (admins.account_is_admin)
-y lo pone en mapas del núcleo: no hay fichero que root pueda editar. Lo desconocido nunca se niega. Sin el LSM `bpf`
+servicio que escribió un loginuid). Quién administra lo pone el gate en mapas del núcleo, sin fichero que root pueda
+editar: lo que sabe él mismo sin lanzar nada (uid 0, grupos por NSS, doas, pam_wheel) y lo que le dice el guardián
+por su socket, que sí puede preguntar a sudo (Accounts; revisión 0.1.2, gatefix). Lo desconocido nunca se niega. Sin el LSM `bpf`
 (Ubuntu sin `lsm=…,bpf`) o sin BTF no carga: quedan el conector (privwatch) y auditd. Sin bpf_get_current_task_btf
 (< 5.11) se carga sin loginuid y solo apunta; si el verificador rechaza la exención de fcaps, carga sin ella.
 """
@@ -742,8 +743,9 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
 
 class SessionMaps:
     """Los mapas que dicen quién administra, compartidos por kguard y por la carga de BPF de modguard (revisión 0.1.2,
-    bloque 3). Los mantiene el gate: él mismo comprueba cada cuenta en cuanto aparece su user-<uid>.slice (y cada
-    loginuid que ve en un registro), sin fichero que otro pueda editar (S8)."""
+    bloque 3). Los mantiene el gate en cuanto aparece una user-<uid>.slice (y cada loginuid que ve en un registro),
+    sin fichero que otro pueda editar (S8): con lo que sabe él sin lanzar nada y lo que le dice el guardián
+    (Accounts)."""
 
     def __init__(self):
         self.fds: list[int] = []
@@ -842,10 +844,13 @@ class Accounts:
     En el guardián, completo (con `sudo -n -l -U`, en segundo plano). En el gate (`local_only`, revisión 0.1.2,
     gatefix) sin lanzar ningún proceso: el gate no puede preguntar a sudo (sin CAP_SETUID, ver admins) y lanzaba uno cada
     2 s que fallaba siempre, nunca se guardaba (None) y abría /etc/sudoers, que el propio gate retiene con
-    FAN_OPEN_PERM. Allí manda lo que calcula el guardián y le pasa por su socket (`tell`); por su cuenta solo lo
+    FAN_OPEN_PERM. Allí cuenta lo que calcula el guardián y le pasa por su socket (`tell`), y por su cuenta lo
     inmediato (uid 0, grupos, doas, pam_wheel), para que la primera orden de una sesión nueva de administración no
-    espere al guardián. Lo que siga sin saberse no se vuelve a preguntar por tiempo: solo cuando cambia algo de lo que
-    lo decide o llega lo del guardián."""
+    espere al guardián. Lo inmediato que dice «administra» manda sobre un «no administra» del guardián (puede venir de
+    antes de un cambio de grupos: nunca se niega a quien quizá administra), y lo del guardián caduca a los TOLD_TTL_S
+    sin noticias suyas (lo manda al menos cada minuto): un guardián parado no deja veredictos viejos en el núcleo. Lo
+    que siga sin saberse no se vuelve a preguntar por tiempo: solo cuando cambia algo de lo que lo decide, llega lo
+    del guardián o caduca."""
     SOURCES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d", "/etc/doas.conf", "/etc/pam.d/su")
 
     def __init__(self, cgroup_root: str = b.CGROUP_ROOT, judge=None, local_only: bool = False):
@@ -857,6 +862,7 @@ class Accounts:
         self.seen: set[int] = set()
         self.told: dict[int, bool] = {}           # lo que dijo el guardián: uid → administra
         self._told_next: dict[int, bool] | None = None
+        self._told_seen = 0.0                     # monotonic de la última vez que habló (aunque dijera lo mismo)
         self._told_lock = threading.Lock()
 
     def tell(self, admins, nonadmins) -> bool:
@@ -871,6 +877,7 @@ class Accounts:
                 told[int(u)] = True   # si viniera en las dos, administra (nunca negar a quien quizá administra)
         told.pop(0, None)             # root administra siempre
         with self._told_lock:
+            self._told_seen = time.monotonic()
             if told == (self._told_next if self._told_next is not None else self.told):
                 return False
             self._told_next = told
@@ -910,16 +917,19 @@ class Accounts:
                 admins.invalidate()
             except Exception:  # noqa: BLE001
                 pass
+        now = time.monotonic()
         with self._told_lock:
             told, self._told_next = self._told_next, None
+            seen = self._told_seen
+        if told is None and self.told and now - seen > TOLD_TTL_S:
+            told = {}            # el guardián lleva minutos sin hablar: lo suyo caduca (vuelve lo que se sabe aquí)
         if told is not None and told != self.told:
             self.told = told
-            self.known.clear()   # lo que dice el guardián manda: se vuelve a decidir todo (barato: lo guardado)
+            self.known.clear()   # lo del guardián cambió: se vuelve a decidir todo (barato: lo guardado)
         slices = self.slices()
         changed = slices != getattr(self, "last_slices", None)
         self.last_slices = slices
         asked = self.__dict__.setdefault("asked", {})
-        now = time.monotonic()
         asig = None
         retry = None if self.local_only else UNKNOWN_RETRY_S
         for uid in set(slices) | {int(u) for u in extra if u is not None} | self.seen | set(self.told):
@@ -927,19 +937,22 @@ class Accounts:
                                       or now - asked.get(uid, -1e9) < retry):
                 continue
             asked[uid] = now
-            if uid in self.told:
-                value = self.told[uid]
-            elif self.judge is _account_is_admin:
-                # admins.py de contención-identidad: sin esperar a sudo (block=False: lo guardado, o lo pregunta en
-                # segundo plano y contesta None mientras tanto); la firma de sudoers & co., una vez por vuelta. En el
-                # gate (local_only), sin sudo y sin hilo: nada que esperar
-                if asig is None:
-                    from arx.modules import admins
-                    asig = admins.signature()
-                value = (_account_is_admin(uid, sig=asig, block=True, use_sudo=False) if self.local_only
-                         else _account_is_admin(uid, sig=asig, block=False))
+            if self.told.get(uid) is True:
+                value = True
             else:
-                value = self.judge(uid)
+                if self.judge is _account_is_admin:
+                    # admins.py de contención-identidad: sin esperar a sudo (block=False: lo guardado, o lo pregunta en
+                    # segundo plano y contesta None mientras tanto); la firma de sudoers & co., una vez por vuelta. En
+                    # el gate (local_only), sin sudo y sin hilo: nada que esperar
+                    if asig is None:
+                        from arx.modules import admins
+                        asig = admins.signature()
+                    value = (_account_is_admin(uid, sig=asig, block=True, use_sudo=False) if self.local_only
+                             else _account_is_admin(uid, sig=asig, block=False))
+                else:
+                    value = self.judge(uid)
+                if value is not True and uid in self.told:
+                    value = self.told[uid]   # lo de aquí que dice «administra» manda; si no, lo del guardián
             if uid not in self.known or self.known[uid] != value:
                 changed = True
             self.known[uid] = value
@@ -1006,6 +1019,7 @@ class SliceWatch:
 
 
 UNKNOWN_RETRY_S = 2.0   # lo que aún no se sabe se vuelve a mirar (en la caché de admins: sin coste)
+TOLD_TTL_S = 240.0      # lo que dijo el guardián, sin noticias suyas en 4 min, caduca (lo manda al menos cada minuto)
 
 
 def _account_is_admin(uid: int, sig: tuple | None = None, block: bool = True, use_sudo: bool = True) -> bool | None:
