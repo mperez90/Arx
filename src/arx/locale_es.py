@@ -7428,4 +7428,6 @@ ES = {
         'se cerró la ventana de aprendizaje de 7 días de la cobertura nueva de 0.1.2; aprendió: {items}',
     'what this host already did when it was upgraded is taken as normal; review it once with  arx status (each one can be removed from the baseline). From now on, what is new alerts':
         'lo que este host ya hacía al actualizarlo se toma como normal; revísalo una vez con  arx status (cada cosa se puede quitar de la base). Desde ahora, lo nuevo avisa',
+    'its content matches what its package or pip recorded, but it was not written inside a package transaction (or it is not a file pip itself writes): whoever wrote it could have changed the record too':
+        'su contenido coincide con lo que registró su paquete o pip, pero no se escribió dentro de una transacción del paquete (o no es un fichero que escriba el propio pip): quien lo escribió pudo cambiar también el registro',
 }

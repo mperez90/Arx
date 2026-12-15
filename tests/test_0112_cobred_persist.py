@@ -172,6 +172,37 @@ class Review(unittest.TestCase):
         found, adopt = integrity.drift({}, old, package_content=lambda p: True)
         self.assertEqual((len(found), adopt), (1, {}))
 
+    def test_a_forged_manifest_is_not_enough_to_be_adopted_in_silence(self):
+        """Ronda 3 (S-N4, O-N8): root reescribe el md5 del estado de dpkg o añade su línea al RECORD de pip. Para adoptar
+        en silencio, el fichero tiene que haber nacido en una transacción de su paquete; de pip, solo sus plantillas."""
+        from unittest import mock
+
+        from arx.modules import guard, pkgtx, provenance
+        f = os.path.join(self.tmp, "nginx")
+        with open(f, "w") as fh:
+            fh.write("/var/log/nginx/*.log {\n daily\n}\n")
+        with mock.patch.object(pkgtx, "verified_owner", lambda p: "nginx"), \
+                mock.patch.object(provenance, "intact", lambda p, pkg: True):
+            with mock.patch.object(pkgtx, "transaction", lambda pkg, ts, pids=None: {"t0": ts - 5, "t1": ts + 5}):
+                self.assertIs(guard._package_content(f), True)
+            with mock.patch.object(pkgtx, "transaction", lambda pkg, ts, pids=None: None):
+                self.assertEqual(guard._package_content(f), "user")      # el manifiesto coincide, pero nació fuera
+        pth = os.path.join(self.tmp, "distutils-precedence.pth")
+        good = (b"import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') == 'local'; "
+                b"enabled and __import__('_distutils_hack').add_shim(); \n")
+        with open(pth, "wb") as fh:
+            fh.write(good)
+        evil = os.path.join(self.tmp, "zz-evil.pth")
+        with open(evil, "wb") as fh:
+            fh.write(b"import os\n")
+        with mock.patch.object(pkgtx, "verified_owner", lambda p: None), \
+                mock.patch.object(integrity, "pip_recorded", lambda p, data=None: "root"):
+            self.assertIs(guard._package_content(pth), True)
+            self.assertEqual(guard._package_content(evil), "user")      # con su RECORD de root, pero no es plantilla
+        with open(pth, "ab") as fh:
+            fh.write(b"import socket\n")
+        self.assertFalse(integrity.pip_template(pth))
+
     def test_a_conffile_is_checked_against_what_dpkg_recorded(self):
         import hashlib
         from unittest import mock

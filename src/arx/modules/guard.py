@@ -200,17 +200,25 @@ def _package_wrote(path: str) -> bool:
 def _package_content(path: str):
     """Revisión O5: ¿el contenido es el que registró su paquete (de un repositorio firmado) o pip? Sin autoría de auditd
     (los grupos de 0.1.2), lo que `apt install nginx`, actualizar grub2-common o `pip install -U setuptools` escriben no
-    es una persistencia. True: adoptar; «user»: el RECORD de un virtualenv de otra cuenta; None: no se sabe."""
+    es una persistencia. True: adoptar; «user»: decirlo en bajo; None: no se sabe.
+    Ronda 3 (S-N4, O-N8): los manifiestos (md5sums, Conffiles del estado de dpkg, RECORD de pip) no están firmados y root
+    los reescribe. Para adoptar en silencio, además, el fichero tiene que haber nacido dentro de una transacción de ese
+    paquete (su ctime, que `touch` no lleva atrás, como en `_package_enabled`). Del RECORD de pip solo se adoptan las
+    plantillas conocidas (distutils-precedence, *-nspkg, __editable__) con su forma; lo demás se dice en bajo."""
     try:
         pkg = pkgtx.verified_owner(path)
         if pkg:
             ok = provenance.intact(path, pkg)
             if ok is None and pkgdb.backend() != "rpm":
                 ok = provenance.conffile_intact(path, pkg)
-            return True if ok is True else None
+            if ok is not True:
+                return None
+            return True if pkgtx.transaction(pkg, os.lstat(path).st_ctime) is not None else "user"
         if path.endswith((".pth", "sitecustomize.py", "usercustomize.py")):
             got = integrity.pip_recorded(path)
-            return True if got == "root" else got
+            if got == "root" and integrity.pip_template(path):
+                return True
+            return "user" if got else None
     except Exception:  # noqa: BLE001 - ante cualquier duda, no
         return None
     return None

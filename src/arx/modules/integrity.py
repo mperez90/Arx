@@ -785,6 +785,38 @@ def pip_recorded(path: str, data: bytes | None = None) -> str | None:
     return None
 
 
+# las plantillas de .pth que escribe pip, con su forma (ronda 3): un .pth cualquiera con su línea en el RECORD no basta
+_PIP_TEMPLATES = (
+    (re.compile(r"^distutils-precedence\.pth$"),
+     re.compile(rb"^import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os\.environ\.get\(var, '(?:local|stdlib)'\) "
+                rb"== '(?:local|stdlib)'; enabled and __import__\('_distutils_hack'\)\.add_shim\(\); ?\s*$")),
+    (re.compile(r"^[\w.]+-nspkg\.pth$"),
+     # la línea de setuptools para cada espacio de nombres, entera (nada pegado detrás)
+     re.compile(rb"^(?:import sys, types, os;has_mfs = sys\.version_info > \(3, 5\);p = os\.path\.join\(sys\._getframe\(1\)"
+                rb"\.f_locals\['sitedir'\], \*\('[\w.]+'(?:,\s*'[\w.]+')*,?\)\);importlib = has_mfs and __import__\('importlib\.util'\);"
+                rb"has_mfs and __import__\('importlib\.machinery'\);m = has_mfs and sys\.modules\.setdefault\('[\w.]+', "
+                rb"importlib\.util\.module_from_spec\(importlib\.machinery\.PathFinder\.find_spec\('[\w.]+', "
+                rb"\[os\.path\.dirname\(p\)\]\)\)\);m = m or sys\.modules\.setdefault\('[\w.]+', types\.ModuleType\('[\w.]+'\)\);"
+                rb"mp = \(m or \[\]\) and m\.__dict__\.setdefault\('__path__',\[\]\);\(p not in mp\) and mp\.append\(p\)"
+                rb"(?:;m and setattr\(sys\.modules\['[\w.]+'\], '\w+', m\))?\n?)+$")),
+    (re.compile(r"^__editable__\.[\w.+-]+\.pth$"),
+     re.compile(rb"^(?:/[^\n;]*|import __editable___[\w]+_finder; __editable___[\w]+_finder\.install\(\))\s*$")),
+)
+
+
+def pip_template(path: str, data: bytes | None = None) -> bool:
+    """¿Es una de las plantillas de .pth que escribe pip (setuptools, paquetes de espacio de nombres, instalaciones
+    editables), por su nombre Y su contenido?"""
+    name = os.path.basename(path)
+    if data is None:
+        _meta, data = _read_safely(path)
+    for rx_name, rx_body in _PIP_TEMPLATES:
+        if rx_name.match(name):
+            return bool(data) and bool(rx_body.match(data.strip() + b"\n" if b"nspkg" in name.encode() else
+                                                     data.strip()))
+    return False
+
+
 def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | None = None,
           vault_read=None, skip=(), writers=None, package_wrote=None,
           package_enabled=None, package_content=None) -> tuple[list[dict], dict[str, dict]]:
@@ -865,8 +897,9 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                 continue
         f = _finding("low" if pc == "user" else change.sev, group, path, a, f"{path}: {change.summary}",
                      tr("critical file altered → possible tampering or persistence") if pc != "user" else
-                     tr("it is exactly what pip installed in that environment (its RECORD lists it), but the account "
-                        "that owns the environment could have written both"))
+                     tr("its content matches what its package or pip recorded, but it was not written inside a "
+                        "package transaction (or it is not a file pip itself writes): whoever wrote it could have "
+                        "changed the record too"))
         if ws:
             f["by"] = ws[-3:]
             f["detail"] += f" — {who(ws[-1])}"
