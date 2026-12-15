@@ -8330,4 +8330,11 @@ ES = {
     "the attack again":
         "se quitó algo que Arx había dejado en el sistema sin registro ({what}: {who}); si hacía falta, Arx volverá a "
         "ver el ataque",
+    # 0.1.2 · lim-varios · ronda 3
+    "what Arx had covered on a read-only filesystem is no longer covered and could not be covered again ({why}): review it":
+        "lo que Arx había tapado en un sistema de ficheros de solo lectura ya no está tapado y no se pudo volver a tapar ({why}): revísalo",
+    "it is no longer the same file":
+        "ya no es el mismo fichero",
+    "the mount failed":
+        "el montaje falló",
 }

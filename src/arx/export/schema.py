@@ -65,7 +65,8 @@ _host = [None]
 def hostname() -> str:
     if _host[0] is None:
         try:
-            _host[0] = socket.getfqdn() or socket.gethostname()
+            from arx.modules import netguard   # revisión L4 ronda 3: getfqdn, con plazo
+            _host[0] = netguard.fqdn() or socket.gethostname()
         except OSError:
             _host[0] = socket.gethostname()
     return _host[0]

@@ -51,6 +51,7 @@ _MAN = {
     "exec": re.compile(r"(?i)(?:^|[\s,(\"])\\?-\\?-?exec(?:dir)?\b|--command\b|execute (?:a|any|arbitrary) "
                        r"(?:command|program|shell)|run (?:a|any|arbitrary) (?:shell )?command|\bsystem\(\)|"
                        # una opción cuyo valor es una orden o un programa (--modprobe=command, --rsh=COMMAND…)
+                       r"ADDING INSPECT Entries|"   # top: entradas «pipe» que ejecutan una orden (su documentación)
                        r"(?:^|[\s\"]|\\f[BIR])\\?-\\?-[a-z][a-z\\-]*(?:=|[ \t]+)(?:\\f[IBPR])*(?:command|program|prog)\b"),
     "write": re.compile(r"(?i)\boutput file|--output[= ](?:\\f[IB])?file\b|\bof=|(?:^|\s)\\?-o \\f[IB]file|"
                         r"write[sn]? (?:\w+ ){0,3}to (?:a |the |each )?(?:\\f[IB])?file|to each (?:\\f[IB])?file"),

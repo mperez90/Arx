@@ -940,9 +940,9 @@ def run(args) -> int:
         if sched:
             print(tr("  ⏳ {n} break-glass change(s) scheduled: arx remote queue", n=len(sched)))
         if have:
-            import socket
+            from arx.modules import netguard
             print(tr("  connect:  ssh -t {a}@{h}   (a console)   ·   ssh {a}@{h} status   (one command)",
-                     a=ACCOUNT, h=socket.getfqdn()))
+                     a=ACCOUNT, h=netguard.fqdn()))
         return 0
     if not _root():
         return 1

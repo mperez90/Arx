@@ -112,6 +112,25 @@ class ResolverThatDoesNotAnswer(_Net):
         self.assertIn("e", out)
         self.assertLess(dt, 3.0)
 
+    def test_round3_same_names_wait_together_and_a_silent_resolver_is_remembered(self):
+        """Revisión ronda 3: seis consultas iguales a la vez son UN trabajador; la siguiente, durante NEGATIVE_S, falla
+        al momento; y los ficheros no se quedan sin trabajadores mientras tanto (semáforo propio)."""
+        outs = []
+        ts = [threading.Thread(target=lambda: outs.append(self.in_thread(
+            lambda: socket.getaddrinfo("api.arx-lab.example", 443))[0])) for _ in range(6)]
+        for t in ts:
+            t.start()
+        time.sleep(0.2)
+        self.assertEqual(fsworker._dns_slots._value, fsworker.MAX_WORKERS - 1, "una sola consulta en vuelo")
+        self.assertEqual(fsworker._slots._value, fsworker.MAX_WORKERS, "los ficheros, intactos")
+        for t in ts:
+            t.join()
+        self.assertTrue(all(isinstance(o.get("e"), socket.gaierror) for o in outs))
+        self.assertEqual(len(self.spawned), 1)
+        out, dt = self.in_thread(lambda: socket.getaddrinfo("api.arx-lab.example", 443))
+        self.assertIsInstance(out.get("e"), socket.gaierror)
+        self.assertLess(dt, 0.2, "recordado: no otros 10 s")
+
     def test_addresses_never_go_to_the_worker(self):
         with mock.patch.object(fsworker, "call", side_effect=AssertionError("no hace falta resolutor")):
             self.assertTrue(socket.getaddrinfo("127.0.0.1", 80))

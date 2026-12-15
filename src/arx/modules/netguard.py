@@ -24,7 +24,11 @@ import time
 
 DNS_DEADLINE_S = 10.0   # glibc: 5 s por intento y servidor por defecto; lo que pase de esto es un resolutor que no está
 CACHE_S = 30.0
+NEGATIVE_S = 5.0        # revisión L4 ronda 3: un resolutor que no contesta se recuerda así: no 10 s por cada consulta
+FQDN_S = 600.0
 _cache: dict = {}
+_neg: dict = {}         # clave → (caduca, gaierror) de lo que no contestó a tiempo
+_inflight: dict = {}    # clave → [Event, resultado o excepción]: una consulta igual en vuelo se espera, no se repite
 _lock = threading.Lock()
 _ORIG = getattr(socket, "_arx_orig_getaddrinfo", socket.getaddrinfo)
 
@@ -51,6 +55,42 @@ def resolve(host, port=None, family=0, type=0, proto=0, flags=0):  # noqa: A002 
         hit = _cache.get(key)
         if hit and hit[0] > now:
             return list(hit[1])
+        neg = _neg.get(key)
+        if neg and neg[0] > now:
+            raise neg[1]
+        slot = _inflight.get(key)
+        mine = slot is None
+        if mine:
+            slot = _inflight[key] = [threading.Event(), None]
+    if not mine:   # la misma consulta ya va en camino: se espera su respuesta (con el mismo plazo)
+        if not slot[0].wait(DNS_DEADLINE_S + 1):
+            raise socket.gaierror(socket.EAI_AGAIN, f"name resolution for {name} did not answer in time")
+        if isinstance(slot[1], BaseException):
+            raise slot[1]
+        return list(slot[1])
+    try:
+        out = _ask(name, port, family, type, proto, flags)
+        slot[1] = tuple(out)
+        with _lock:
+            if len(_cache) > 256:
+                _cache.clear()
+            _cache[key] = (time.monotonic() + CACHE_S, tuple(out))
+        return out
+    except socket.gaierror as e:
+        slot[1] = e
+        if e.errno == socket.EAI_AGAIN:
+            with _lock:
+                if len(_neg) > 256:
+                    _neg.clear()
+                _neg[key] = (time.monotonic() + NEGATIVE_S, e)
+        raise
+    finally:
+        with _lock:
+            _inflight.pop(key, None)
+        slot[0].set()
+
+
+def _ask(name, port, family, type, proto, flags):  # noqa: A002
     from arx.modules import fsworker
     got = fsworker.call({"op": "resolve", "path": name, "port": port, "family": int(family), "type": int(type),
                          "proto": int(proto), "flags": int(flags)}, deadline_s=DNS_DEADLINE_S, anyos=True)
@@ -60,13 +100,24 @@ def resolve(host, port=None, family=0, type=0, proto=0, flags=0):  # noqa: A002 
     if meta.get("gaierror"):
         code, msg = meta["gaierror"]
         raise socket.gaierror(int(code), str(msg))
-    out = []
-    for fam, typ, pro, canon, sa in meta.get("addrs") or []:
-        out.append((socket.AddressFamily(fam), socket.SocketKind(typ), int(pro), str(canon or ""), tuple(sa)))
-    with _lock:
-        if len(_cache) > 256:
-            _cache.clear()
-        _cache[key] = (now + CACHE_S, tuple(out))
+    return [(socket.AddressFamily(fam), socket.SocketKind(typ), int(pro), str(canon or ""), tuple(sa))
+            for fam, typ, pro, canon, sa in meta.get("addrs") or []]
+
+
+_fqdn: dict = {}
+
+
+def fqdn(name: str = "") -> str:
+    """`socket.getfqdn()` sin esperar a un resolutor que no contesta (gethostbyaddr no pasa por getaddrinfo): en el
+    trabajador con plazo y recordado FQDN_S; si no contesta, el nombre corto del equipo (revisión L4 ronda 3)."""
+    now = time.monotonic()
+    hit = _fqdn.get(name)
+    if hit and hit[0] > now:
+        return hit[1]
+    from arx.modules import fsworker
+    got = fsworker.call({"op": "fqdn", "path": name}, deadline_s=DNS_DEADLINE_S, anyos=True)
+    out = ((got[0] or {}).get("fqdn") if got else None) or name or socket.gethostname()
+    _fqdn[name] = (now + (FQDN_S if got else NEGATIVE_S), out)
     return out
 
 
@@ -83,6 +134,8 @@ def uninstall() -> None:
         socket.getaddrinfo = orig
     with _lock:
         _cache.clear()
+        _neg.clear()
+    _fqdn.clear()
 
 
 def installed() -> bool:

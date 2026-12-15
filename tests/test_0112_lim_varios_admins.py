@@ -260,6 +260,13 @@ class GrantIsRoot(unittest.TestCase):
         self.assertFalse(self.root(f"(root) {self.b('apt-get')} update"), "apt-get solo pagina en changelog")
         self.assertTrue(self.root(f"(root) {self.b('apt-get')} changelog nginx"))
 
+    def test_round3_dpkg_conffile_prompt_is_a_shell(self):
+        elf(os.path.join(self.bin, "apt-get"))
+        execcaps._cache.clear()
+        self.assertTrue(self.root(f"(root) {self.b('apt-get')} upgrade -y"), "dpkg: «Z: start a shell»")
+        self.assertFalse(self.root(f"(root) {self.b('apt-get')} -o Dpkg::Options::=--force-confold upgrade -y"))
+        self.assertFalse(self.root(f"(root) {self.b('apt-get')} update"))
+
     def test_no_third_party_list_ships_with_arx(self):
         """Revisión L4 (licencia): ninguna lista derivada de GTFOBins; solo, si existe, la curada en sala limpia."""
         import importlib.util

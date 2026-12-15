@@ -136,6 +136,9 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
         return {"chain": out}, b""
     if op == "glob":
         return {"hits": _glob(path, int(req.get("limit") or 256))}, b""
+    if op == "fqdn":
+        import socket
+        return {"fqdn": socket.getfqdn(path or "")}, b""
     if op == "resolve":   # revisión L4: la resolución de nombres de netguard (la getaddrinfo de verdad, aquí)
         import socket
         gai = getattr(socket, "_arx_orig_getaddrinfo", socket.getaddrinfo)
@@ -230,6 +233,8 @@ def _serve() -> None:
 MAX_WORKERS = 4
 _idle: list = []
 _slots = threading.BoundedSemaphore(MAX_WORKERS)
+# revisión L4 ronda 3: los nombres, con sus propios trabajadores: una caída de DNS no deja sin E/S de ficheros al análisis
+_dns_slots = threading.BoundedSemaphore(MAX_WORKERS)
 
 
 def _close_idle() -> None:
@@ -356,12 +361,13 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
         return meta, data
     deadline = time.monotonic() + deadline_s
     path = req.get("path")
-    if req.get("op") != "resolve":
+    if req.get("op") not in ("resolve", "fqdn"):
         from arx.modules import fusefence
         if isinstance(path, str) and path.startswith("/") and fusefence.risky(path) is not None:
             return None   # revisión L4 ronda 2 (N7): a un montaje que no se lee no se manda a nadie
         req = {**req, "hung": fusefence.hung_list()}   # y el trabajador sabe cuáles son (es otro proceso)
-    if not _slots.acquire(timeout=deadline_s):
+    slots = _dns_slots if req.get("op") in ("resolve", "fqdn") else _slots   # ronda 3: la DNS, con sus propios
+    if not slots.acquire(timeout=deadline_s):
         return None
     try:
         p = None
@@ -385,7 +391,7 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
         _idle.append(p)
         return got
     finally:
-        _slots.release()
+        slots.release()
 
 
 def realpath(path: str, follow: bool = True) -> str | None:

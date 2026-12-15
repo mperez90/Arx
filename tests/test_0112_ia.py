@@ -205,7 +205,7 @@ class BudgetSecondRound(_State):
                 t.start()
             gate.set()
             for t in ts:
-                t.join(10)
+                t.join()   # revisión L4 ronda 3: sin plazo corto (con la máquina cargada, intermitente)
         self.assertEqual(len(posted), 10)
 
     def test_triage_gets_at_most_thirty_percent(self):

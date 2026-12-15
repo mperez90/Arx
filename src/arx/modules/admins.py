@@ -218,6 +218,8 @@ def _unsure() -> bool:
 TRUSTED_OWNERS = frozenset({0})   # quién, además de root, no cuenta como «otro» (las pruebas añaden la suya)
 
 
+_DPKG_PROMPT_VERBS = frozenset({"upgrade", "dist-upgrade", "full-upgrade", "install", "reinstall", "safe-upgrade",
+                                "-i", "--install", "--configure", "-a"})
 VERB_PAGERS = {"apt": frozenset({"changelog"}), "apt-get": frozenset({"changelog"})}
 _CWD_FIXED = frozenset({"-C", "--directory", "-f", "--file", "--makefile", "--git-dir", "--prefix"})
 
@@ -307,6 +309,9 @@ def grant_is_root(cmd: str, *, noexec: bool = False, setenv: bool = False, env_k
         return False
     if "interactive" in caps:
         return True
+    if name in ("apt", "apt-get", "aptitude", "dpkg") and set(args) & _DPKG_PROMPT_VERBS \
+            and not any(("confdef" in a or "confold" in a or "confnew" in a) for a in args):
+        return True   # ronda 3: la pregunta de dpkg por un conffile ofrece «Z: start a shell» (como root)
     if "cwd" in caps and not set(args) & _CWD_FIXED:
         return True   # make, git, npm…: lo que hacen lo dice un fichero del directorio actual, que elige quien ejecuta
     if "pager" in caps:
