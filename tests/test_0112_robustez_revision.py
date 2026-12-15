@@ -724,6 +724,9 @@ SOFT_CALLS = {
     # ficheros que ya eran soft en _note_action y _strike) y el propio tiempo observado (obstime: lo perdido se rehace
     # desde lo último guardado, a favor de plazos más largos)
     "modules/response.py:note_clock", "obstime.py:_state", "obstime.py:observe", "obstime.py:save_now",
+    # 0.1.2 · flakes5 (revisión de L2): lo visto del DNS, sus tramos vigilados y cuándo se abrió cada conexión,
+    # para el reinicio de Arx. Sin disco se pierden y lo de antes del reinicio queda sin juicio (como antes)
+    "modules/dnstunnel.py:persist", "modules/flowwatch.py:_persist_openings",
 }
 
 

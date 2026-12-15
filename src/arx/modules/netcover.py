@@ -30,7 +30,7 @@ COPY_RANGE = 512
 NFULA_UID = 11
 READ_EVERY_S = 60.0
 _stop = threading.Event()
-_state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": 0.0,
+_state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": float("-inf"),
           "wake": None, "imds": False, "dns": False, "beacon": False}
 _cg_cache: dict = {"at": 0.0, "map": {}}
 
@@ -294,19 +294,28 @@ def _subscribe() -> socket.socket:
 
 
 def _listen(sock: socket.socket) -> None:
-    from arx.modules import beacon
+    from arx.modules import beacon, dnstunnel
     while not _stop.is_set():
-        if _state["beacon"] and time.monotonic() - _state["last_read"] >= READ_EVERY_S:
+        # la primera vuelta, en cuanto arranca (last_read empieza en -inf: con el host recién arrancado, el reloj
+        # monotónico va por debajo de READ_EVERY_S y el primer muestreo esperaba hasta un minuto)
+        if time.monotonic() - _state["last_read"] >= READ_EVERY_S:
             _state["last_read"] = time.monotonic()
+            if _state["beacon"]:
+                try:
+                    beacon.read_kernel()
+                except Exception:  # noqa: BLE001 - una lectura fallida no para la escucha
+                    pass
+            # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC). Aunque las reglas de
+            # latidos no carguen: su muestreo (por sock_diag) dice también cuándo apareció cada conexión
             try:
-                beacon.read_kernel()
-            except Exception:  # noqa: BLE001 - una lectura fallida no para la escucha
-                pass
-            try:   # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC)
                 from arx.modules import flowwatch
                 flowwatch.sample()
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            dnstunnel.heartbeat()   # el tramo en que se mira el DNS sigue abierto (y se guarda cada 10 s)
+        except Exception:  # noqa: BLE001
+            pass
         try:   # 0.1.2 · lim-red (L2-3): los avisos del registro web, cada segundo (quien escribió aún vive)
             from arx.modules import weblog
             if weblog._state["fd"] >= 0:
