@@ -91,6 +91,10 @@ check "root no puede abrirlo (el núcleo lo niega)" on "! cat /var/lib/arx/gate-
 check "arx protect lo dice" on "arx protect | grep -q 'only the gate reads them'"
 check "el intento es un aviso crítico" waitfor 60 on "grep -q \"read the secrets of the Arx accounts' codes\" /var/lib/arx/incidents.jsonl"
 
+check "el gate no lanza ningún proceso (10 s mirando su cgroup)" on "g=\$(systemctl show -p MainPID --value arx-gate); \
+    for i in \$(seq 50); do for p in \$(cat /sys/fs/cgroup/system.slice/arx-gate.service/cgroup.procs); do \
+      [ \"\$p\" = \"\$g\" ] || { echo \"  hijo: \$p \$(cat /proc/\$p/comm)\"; exit 1; }; done; sleep 0.2; done"
+
 step "4. el código del superadmin sigue valiendo (lo comprueba el gate)"
 R=$(acct config set lang en)
 check "una orden con su clave y su código" bash -c "echo \"$R\" | grep -q 'lang'"

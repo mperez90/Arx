@@ -47,6 +47,10 @@ SOCK = "/run/arx/gate.sock"
 CGROUP = "/sys/fs/cgroup/system.slice"
 CGROUP_ROOT = "/sys/fs/cgroup"
 UNLOCK_MAX_MIN = 30
+# lo más que se lee de una petición al socket del gate. Antes 4 KiB: el estado del guardián (hasta 4096 pids
+# escalados, 1024 sesiones y, desde gatefix, quién administra) no cabía y llegaba cortado, sin poder leerse
+REQUEST_MAX = 1 << 20
+REQUEST_SMALL = 16384      # lo que vale para cualquiera (revisión de gatefix, condición 1)
 STALE_GUARD_S = 14 * 60
 SHUTDOWN_TARGETS = re.compile(r"\b(?:shutdown|reboot|poweroff|halt|kexec|final|soft-reboot)\.target\b")
 PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
@@ -317,7 +321,63 @@ def _quiet_env() -> dict:
     return {k: v for k, v in os.environ.items() if k not in ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")}
 
 
+# ── lo que se le pregunta a systemd, sin lanzar procesos (revisión de gatefix, punto 9) ──────────────────────────
+# El gate contesta a fanotify desde su hilo principal, y ese hilo preguntaba a systemd con `systemctl show` (quién es el
+# guardián, en qué estado está cada unidad): un hijo que espera a un permiso que solo puede dar quien espera al hijo.
+# Ahora: (1) a systemd se le pregunta por su socket privado de D-Bus (arx.sdbus), sin procesos hijos; y (2) en el gate,
+# un hilo propio (arx-gate-units) trae cada UNIT_CACHE_S lo de las dos unidades y el resto del gate lo lee de esa
+# caché, sin esperar a nadie. Fuera del gate (la CLI, el guardián) se pregunta al momento, por D-Bus si es root y si no
+# con `systemctl show`. El gate nunca lanza `systemctl`: sin respuesta de systemd, no sabe (y no barre).
+UNIT_CACHE_S = 1.0
+_UNITS = ("arx.service", "arx-gate.service")
+_unit_cache: dict = {"on": False, "data": {}, "at": {}}
+
+
+def _gate_props() -> tuple[str, ...]:
+    return ("MainPID", "ControlPID", "ActiveState", "Type", "InactiveExitTimestampMonotonic",
+            "ActiveEnterTimestampMonotonic", "StateChangeTimestampMonotonic", "DropInPaths", "InvocationID",
+            "NRestarts") + UNIT_EXEC_PROPS
+
+
+def _refresh_units() -> None:
+    from arx import sdbus
+    for unit in _UNITS:
+        d = sdbus.show(unit, _gate_props())
+        if d is not None:
+            _unit_cache["data"][unit] = d
+            _unit_cache["at"][unit] = time.monotonic()
+
+
+def _units_loop() -> None:
+    while _unit_cache["on"]:
+        time.sleep(UNIT_CACHE_S)
+        try:
+            _refresh_units()
+        except Exception:  # noqa: BLE001 - la caché se queda con lo último; nunca tumba al gate
+            pass
+
+
+def start_unit_cache() -> None:
+    """En el gate, al arrancar: la primera lectura aquí mismo y las siguientes en su hilo."""
+    if _unit_cache["on"]:
+        return
+    _unit_cache["on"] = True
+    try:
+        _refresh_units()
+    except Exception:  # noqa: BLE001
+        pass
+    threading.Thread(target=_units_loop, name="arx-gate-units", daemon=True).start()
+
+
 def _systemd_show(unit: str, props: tuple[str, ...]) -> dict:
+    if _unit_cache["on"]:                         # en el gate: de la caché, sin esperar a nadie ni lanzar nada
+        d = _unit_cache["data"].get(unit)
+        return {p: d[p] for p in props if p in d} if isinstance(d, dict) else {}
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        from arx import sdbus
+        d = sdbus.show(unit, props)
+        if d is not None:
+            return d
     try:
         r = subprocess.run(["systemctl", "show", "-p", ",".join(props), unit], capture_output=True, text=True,
                            timeout=5, env=_quiet_env())
@@ -1335,7 +1395,8 @@ class Keeper:
             return None
         try:
             self.maps = kguard.SessionMaps()
-            self.accounts = kguard.Accounts()
+            # gatefix: sin lanzar procesos (el gate no puede preguntar a sudo); lo de sudoers lo dice el guardián
+            self.accounts = kguard.Accounts(local_only=True)
         except (OSError, ValueError):
             self.maps = None
             return None
@@ -1411,13 +1472,17 @@ class Keeper:
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
-    def set_kernel_state(self, sessions, marked, fcaps=None) -> None:
+    def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
-        autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón y los programas con
-        cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno)."""
+        autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón, los programas con
+        cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno) y
+        (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar."""
         maps = self._session_maps()
         if maps is None:
             return
+        if (admins is not None or nonadmins is not None) and getattr(self, "accounts", None) is not None:
+            self.accounts.tell(admins if isinstance(admins, list) else [],
+                               nonadmins if isinstance(nonadmins, list) else [])
         ids = set()
         for path in list(sessions or [])[:1024]:
             if isinstance(path, str) and re.fullmatch(r"user\.slice/user-\d+\.slice/[A-Za-z0-9@_.:-]+\.scope", path):
@@ -1701,11 +1766,17 @@ class Keeper:
     def _handle(self, c: socket.socket) -> None:
         pid = _peer_pid(c)
         data = b""
-        while not data.endswith(b"\n") and len(data) < 16384:   # 0.1.2: una firma SSHSIG armada cabe de sobra
-            chunk = c.recv(4096)
+        # revisión de gatefix (1): 16 KiB para todos (una firma SSHSIG armada cabe de sobra) y REQUEST_MAX solo para el
+        # guardián verificado (su estado del núcleo: escaladas, sesiones y quién administra). Lo que no es el servicio no
+        # hace que el gate guarde un mega por conexión
+        limit = REQUEST_SMALL
+        while not data.endswith(b"\n") and len(data) < limit:
+            chunk = c.recv(65536 if limit > REQUEST_SMALL else 4096)
             if not chunk:
                 break
             data += chunk
+            if len(data) >= limit == REQUEST_SMALL and not data.endswith(b"\n") and is_service(pid):
+                limit = REQUEST_MAX
         try:
             req = json.loads(data.decode("utf-8", "replace") or "{}")
         except ValueError:
@@ -1759,8 +1830,9 @@ class Keeper:
             reply = self._refresh_accounts(req, pid)
         elif op == "adopt_accounts":   # rc14: migrar de la palabra a cuentas con el gate en marcha
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
-        elif op == "kcover_state" and is_service(pid):   # 0.1.2: sesiones de su/sudo; solo el guardián (N4), no sus hijos
-            self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"))
+        elif op == "kcover_state" and is_service(pid):   # 0.1.2: solo el guardián verificado (N4 y gatefix 2), no sus hijos
+            self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
+                                  req.get("nonadmins"))
             reply = {"ok": True}
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
@@ -1791,6 +1863,7 @@ class Keeper:
                      "kcover_modes": dict(self.kc.modes) if self.kc is not None else {},
                      "kcover_enforcing": sorted(getattr(self.kc, "enforcing", ()) or ()) if self.kc is not None
                      else [],
+                     "kcover_accounts": self._accounts_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         return reply
 
@@ -2244,6 +2317,16 @@ class Keeper:
             if w["told"] != digest:
                 w["told"] = digest
                 self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]])
+
+    def _accounts_status(self) -> dict | None:
+        """Quién administra en los mapas del núcleo (gatefix): cuántas cuentas, y cuántas dijo el guardián."""
+        acc = getattr(self, "accounts", None)
+        if acc is None:
+            return None
+        known = dict(getattr(acc, "known", None) or {})
+        return {"admins": sum(1 for v in known.values() if v), "nonadmins": sum(1 for v in known.values() if v is False),
+                "unknown": sum(1 for v in known.values() if v is None),
+                "from_guard": len(getattr(acc, "told", None) or {})}
 
     def _adopt_accounts(self, word: str, pid) -> dict:
         """rc14: el gate arrancó sin cuentas (protegía la palabra) y ya existe el superadmin. Solo la palabra de SU

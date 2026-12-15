@@ -198,16 +198,22 @@ def _admins(now: float, proc: str = "/proc") -> set[int] | None:
     admins_, nonadmins, _changed = acc.refresh(extra=loginuids)
     uids = set(admins_) | {0}
     privwatch.set_admins(uids, nonadmins=nonadmins)
-    _state.update(admins=uids, admins_at=now)
+    _state.update(admins=uids, nonadmins=set(nonadmins), admins_at=now)
     return uids
 
 
 def _send_state(now: float) -> None:
-    """Al gate (por su socket, que solo atiende a arx.service): las sesiones de administración por su/sudo y lo que
-    escaló sin razón, cuando cambian o cada minuto."""
-    from arx.modules import privwatch, selfprotect
+    """Al gate (por su socket, que solo atiende a arx.service): las sesiones de administración por su/sudo, lo que
+    escaló sin razón y (gatefix) quién administra y quién no, cuando cambian o cada minuto. Quién administra lo calcula
+    aquí admins.account_is_admin con `sudo -n -l -U`: el gate no puede lanzar sudo (ver admins) y no debe lanzar nada."""
+    from arx.modules import kguard, privwatch, selfprotect
     st = privwatch.kernel_state()
-    sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()))
+    admins_ = _state.get("admins")
+    if admins_ is not None:   # sin calcular todavía, nada: el gate no confunde «aún no se sabe» con «nadie»
+        st["admins"] = sorted(u for u in admins_ if u != 0)[:kguard.MAX_ADMINS]
+        st["nonadmins"] = sorted(_state.get("nonadmins") or ())[:kguard.MAX_ADMINS]
+    sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
+           tuple(st.get("nonadmins") or ()))
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
@@ -403,7 +409,8 @@ def audit_events(admins, events=None, proc: str = "/proc") -> list[dict]:
         auid = _auid(f)
         exe = f.get("exe") or "?"
         admin = auid is not None and privwatch._is_admin(auid) is True
-        out.append({"kind": "memory_access", "sev": privwatch.memory_sev(auid, f.get("exe"), _int(f.get("pid"))),
+        actor = _audit_actor(_int(f.get("pid")), f.get("exe"), _audit_time(ev), proc)
+        out.append({"kind": "memory_access", "sev": privwatch.memory_sev(auid, f.get("exe"), actor),
                     "detail": tr("{exe} (pid {pid}) read the memory of {victim} (pid {vpid}) with {call}",
                                  exe=exe, pid=f.get("pid"), victim=comm, vpid=victim,
                                  call=f.get("SYSCALL") or f.get("syscall") or "process_vm_readv")
@@ -423,6 +430,30 @@ def _syscall_fields(ev: list[str]) -> dict | None:
         if line.startswith("type=SYSCALL"):
             return {k: sensors._audit_value(k, v) for k, v in sensors._AUDIT_FIELD.findall(line)}
     return None
+
+
+def _audit_actor(pid: int | None, exe: str | None, at: float | None, proc: str = "/proc") -> int | None:
+    """El pid de un registro de auditd, si quien lo tiene AHORA es aún quien lo hizo: corre ese programa y arrancó antes
+    del registro. auditd se lee en el barrido, después: para entonces el número pudo pasar a otro proceso, y la sesión o
+    el cgroup de ese otro no dicen nada del autor (en el runner de la CI, un 4100 vivo de verdad, de otra cuenta, volvía
+    «crítico» lo que era «medio»). None si no se puede afirmar: se juzga por la cuenta (auid) del registro."""
+    if pid is None or pid <= 1 or not exe:
+        return None
+    try:
+        if os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)") != exe:
+            return None
+    except OSError:
+        return None
+    if at is None:
+        return pid
+    try:
+        btime = next(int(line.split()[1]) for line in _read(f"{proc}/stat", 1 << 16).splitlines()
+                     if line.startswith("btime "))
+        ticks = int(_read(f"{proc}/{pid}/stat", 4096).rsplit(")", 1)[1].split()[19])
+    except (StopIteration, ValueError, IndexError):
+        return pid   # el programa coincide y su arranque no se lee: la comprobación de siempre (por ejecutable)
+    hz = (os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100) or 100
+    return pid if btime + ticks / hz <= at + 1 else None   # btime va en segundos enteros: 1 s de margen
 
 
 def _audit_time(ev: list[str]) -> float | None:
