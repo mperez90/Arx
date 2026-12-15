@@ -2301,13 +2301,17 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | A root credential that no legitimate path gave (DirtyCred, an exploit's `commit_creds`) | **Refused** and stopped | **Refused** (sshd, systemd and journald are never stopped) | **Refused** |
 | `/proc/kcore`; BPF writing into another process | **Refused** | **Refused** | Recorded |
 | `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | Recorded |
-| Loading BPF that reads kernel memory; reading the swap | **Refused** | Recorded (refused with `--enforce` and a mature baseline unless learned) | Recorded |
+| Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | Recorded |
 | MSR, I/O ports, PCI, hibernation, kexec (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
 Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only if it
 is byte for byte a verified runtime (the kernel hashes it) or, on kernels that cannot hash from BPF (before 5.18), if a
-verified runtime runs it. JIT compilers (.NET, libffi) and UPX map memory files shared, and that is not touched. Falco,
-Tetragon, bpftrace and systemd may load BPF that reads kernel memory; Arx itself too. A script an interpreter reads from
+verified runtime runs it; a runtime in another place (k3s, rke2, a snap, /opt) is found next to the running container
+engine or in its configuration, and one nobody knew is learned the first time it runs its own sealed copy. JIT compilers
+(.NET, libffi) and UPX map memory files shared, and that is not touched. Falco, Tetragon, bpftrace and systemd installed
+as packages may load BPF that reads kernel memory, and so may Arx. Any other service that does it is learned while the
+baseline matures (a program of the system's folders) or with `arx accept`; the same for a set-uid program and a library
+it must load. Inside a container a BPF loader is only recorded (its program changes with each start of the container). A script an interpreter reads from
 memory (`python3 /proc/self/fd/3`) is only refused when the interpreter asks the kernel (`AT_EXECVE_CHECK`, Linux 6.14+).
 
 **Lineage.** Two marks the kernel passes to every child before it runs, without the bpf LSM (BTF is enough): a process

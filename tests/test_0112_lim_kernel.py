@@ -44,7 +44,7 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
                "memopen": {"file": 0}, "credexec": {"old": 1}, "memdev": {"what": 0}}}
 NAMES = ("state", "seq", "admins", "victims", "mounted", "log", "marked", "nonadmins", "sessions", "fcaps", "userns",
          "slices", "sgids", "exempt", "hashes", "anon_ok", "swapdevs", "arxcg", "agents", "credexp", "shield_state",
-         "holds", "ctrs", "escapes", "esc_seq", "lineage_state")
+         "holds", "ctrs", "escapes", "esc_seq", "lineage_state", "suid_ok", "suid_aux")
 FDS = {k: n for n, k in enumerate(NAMES, 3)}
 
 
@@ -364,6 +364,53 @@ class Helpers(unittest.TestCase):
             self.assertEqual(response._memory_payload(os.getpid()), f"/proc/{os.getpid()}/fd/{fd}")
         finally:
             os.close(fd)
+
+
+class LearnedExemptions(unittest.TestCase):
+    """Revisión de L1 (#4, #9): lo aprendible lleva su conjunto; la maduración aprende lo de un programa del sistema;
+    kcover lo manda al gate."""
+
+    def test_items_and_parsing(self):
+        e = {"exe": "/usr/bin/falco", "class": "service"}
+        self.assertEqual(kshield._exempt_item(e, "service", kshield.X_BPFREAD),
+                         {"set": "kernel_exempt", "item": f"/usr/bin/falco|{kshield.X_BPFREAD}"})
+        self.assertEqual(kshield._exempt_item(e, "nonadmin", kshield.X_BPFREAD), {})
+        self.assertEqual(kshield._exempt_item({**e, "exe": None}, "service", kshield.X_BPFREAD), {})
+        got = kshield.learned_exemptions(["/usr/bin/falco|2", "/usr/bin/falco|8", "relative|2", "/x|no"])
+        self.assertEqual(got, {"/usr/bin/falco": 10})
+
+    def test_maturation_adopts_only_system_programs(self):
+        from arx.modules import baseline, guard
+        f = {"kind": "memory_access", "set": "kernel_exempt", "item": "/usr/sbin/kexec|4"}
+        with mock.patch.object(procid, "trusted_file", return_value=object()), \
+                mock.patch.object(baseline, "accept", return_value=True) as acc, \
+                mock.patch.object(guard.response, "record"):
+            self.assertTrue(guard._adopt_kernel_exempt(f))
+            acc.assert_called_once_with("kernel_exempt", "/usr/sbin/kexec|4")
+            self.assertFalse(guard._adopt_kernel_exempt({**f, "item": "/tmp/x|4"}))
+        with mock.patch.object(procid, "trusted_file", return_value=None):
+            self.assertFalse(guard._adopt_kernel_exempt(f))
+
+    def test_kcover_sends_what_was_learned_and_accepted(self):
+        from arx.modules import kcover, privwatch
+        sent = []
+        kcover._state.pop("sent", None)
+        with mock.patch.object(privwatch, "kernel_state", return_value={"sessions": [], "marked": [], "fcaps": []}), \
+                mock.patch.object(selfprotect, "ask_gate", side_effect=lambda req, timeout=3.0: sent.append(req) or {}):
+            kcover._state["exempt"] = kshield.learned_exemptions(["/usr/bin/falco|2"])
+            kcover._state["suid_pairs"] = ["/usr/bin/sudo|" + "ab" * 24]
+            kcover._send_state(1e9)
+        self.assertEqual(sent[0]["exempt"], {"/usr/bin/falco": 2})
+        self.assertEqual(sent[0]["suid_pairs"], ["/usr/bin/sudo|" + "ab" * 24])
+
+    def test_suidmap_finding_carries_the_pair(self):
+        value = bytearray(104)
+        struct.pack_into("<QQQ", value, kguard.O_A, 7, 1000 << 32 | 1000, 1 | kguard.CLS_ADMIN << 8)
+        ev = {**kguard.decode(struct.pack("<Q", kshield.KIND["suidmap"] << 32 | 9), bytes(value)),
+              "action": "kcover", "exe": "/usr/bin/sudo", "lib_key": "cd" * 24}
+        with mock.patch.object(kshield, "_own", return_value=False):
+            f = kguard.findings([ev])[0]
+        self.assertEqual((f["set"], f["item"]), ("suid_pairs", "/usr/bin/sudo|" + "cd" * 24))
 
 
 class FakeProc:

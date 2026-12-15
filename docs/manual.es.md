@@ -2336,14 +2336,18 @@ Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la
 | Una credencial de root que no dio ningún camino legítimo (DirtyCred, el `commit_creds` de un exploit) | **Negado** y parado | **Negado** (a sshd, systemd y journald no se les para nunca) | **Negado** |
 | `/proc/kcore`; BPF que escribe en otro proceso | **Negado** | **Negado** | Apuntado |
 | `/dev/mem`, `/dev/port` | **Negado** | Apuntado (negado si el núcleo no tiene `STRICT_DEVMEM`) | Apuntado |
-| Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | Apuntado (negado con `--enforce` y la base madura, salvo lo aprendido) | Apuntado |
+| Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | **Negado** si su programa lo puede escribir alguien que no es root o vive en memoria o en un tmpfs; si no, apuntado, y negado en el host con `--enforce` y la base madura salvo lo aprendido o aceptado | Apuntado |
 | MSR, puertos de E/S, PCI, hibernar, kexec (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
 
 Los runtimes de contenedores siguen funcionando: runc ejecuta desde memoria una copia sellada de sí mismo, y esa copia
 pasa solo si es, byte a byte, un runtime verificado (el núcleo la resume) o, en núcleos que no pueden resumir desde BPF
-(antes de 5.18), si la lanza un runtime verificado. Los compiladores JIT (.NET, libffi) y UPX proyectan ficheros de
-memoria compartidos, y eso no se toca. Falco, Tetragon, bpftrace y systemd pueden cargar BPF que lee la memoria del
-núcleo; Arx también. Un script que un intérprete lee de memoria (`python3 /proc/self/fd/3`) solo se niega si el
+(antes de 5.18), si la lanza un runtime verificado; un runtime en otro sitio (k3s, rke2, un snap, /opt) se encuentra
+junto al motor de contenedores en marcha o en su configuración, y uno que nadie conocía se aprende la primera vez que
+ejecuta su propia copia sellada. Los compiladores JIT (.NET, libffi) y UPX proyectan ficheros de memoria compartidos, y
+eso no se toca. Falco, Tetragon, bpftrace y systemd instalados como paquetes pueden cargar BPF que lee la memoria del
+núcleo, y Arx también. Cualquier otro servicio que lo haga se aprende mientras madura la base (un programa de los
+directorios del sistema) o con `arx accept`; lo mismo un programa set-uid y una biblioteca que deba cargar. Dentro de un
+contenedor, quien carga BPF solo se apunta (su programa cambia con cada arranque del contenedor). Un script que un intérprete lee de memoria (`python3 /proc/self/fd/3`) solo se niega si el
 intérprete se lo pregunta al núcleo (`AT_EXECVE_CHECK`, Linux 6.14+).
 
 **Linaje.** Dos marcas que el núcleo pasa a cada hijo antes de que corra, sin el LSM bpf (basta con BTF): la de un

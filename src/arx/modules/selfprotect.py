@@ -485,12 +485,13 @@ class Keeper:
             return
         from arx.modules import kshield
         try:
-            kc.shield.refresh(getattr(self, "shield_learned", None))
+            kc.shield.refresh(getattr(self, "shield_learned", None), suid_pairs=getattr(self, "shield_pairs", None))
             kc.set_shield_flags(bool(getattr(self, "shield_strict", False)), kshield.strict_devmem() is False)
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
-    def set_kernel_state(self, sessions, marked, fcaps=None, exempt=None, strict_services=None) -> None:
+    def set_kernel_state(self, sessions, marked, fcaps=None, exempt=None, strict_services=None,
+                         suid_pairs=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
         autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón y los programas con
         cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno)."""
@@ -529,6 +530,10 @@ class Keeper:
         if isinstance(strict_services, bool):
             changed = changed or strict_services != getattr(self, "shield_strict", False)
             self.shield_strict = strict_services
+        if isinstance(suid_pairs, list):   # revisión de L1 (#9): pares (set-uid, biblioteca) aceptados
+            pairs = [str(x) for x in suid_pairs[:256]]
+            changed = changed or pairs != getattr(self, "shield_pairs", None)
+            self.shield_pairs = pairs
         if changed:
             self._shield_refresh()
 
@@ -778,7 +783,7 @@ class Keeper:
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
         elif op == "kcover_state" and pid in _procs_of("arx.service"):   # 0.1.2: sesiones de su/sudo, escaladas
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("exempt"),
-                                  req.get("strict_services"))
+                                  req.get("strict_services"), req.get("suid_pairs"))
             reply = {"ok": True}
         elif op in ("hold_mark", "hold_family", "hold_clear") and pid in _procs_of("arx.service"):
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)

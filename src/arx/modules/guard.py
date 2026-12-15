@@ -882,11 +882,35 @@ def _maturation_decide(finding: dict, kind: str, strict, unit_ok, starting_unit)
     return strict(exe)  # el binario también: paquete firmado, intacto, de confianza
 
 
+def _adopt_kernel_exempt(f: dict) -> bool:
+    """Revisión de L1 (#4): mientras se aprende o madura la base, un servicio que lee la memoria del núcleo (kcore, BPF
+    que la lee, /dev/mem) o el swap con un programa de root de un directorio del sistema que nadie más puede reescribir
+    (un agente de eBPF, kdump) se aprende: conjunto kernel_exempt. Lo de un contenedor o un programa escribible no."""
+    if f.get("set") != "kernel_exempt" or not f.get("item"):
+        return False
+    path = str(f["item"]).rpartition("|")[0]
+    from arx.modules import procid
+    if not path.startswith(procid.SYSTEM_DIRS + ("/usr/local/", "/opt/")) or procid.trusted_file(path) is None:
+        return False
+    try:
+        if baseline.accept("kernel_exempt", str(f["item"])):
+            response.record({"kind": "adopted_while_maturing", "sev": "info",
+                             "detail": tr("new {kind} adopted while the baseline matures: {item}", kind=f.get("kind"),
+                                          item=f.get("item"))})
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
     """Adopta lo «ok» (info, al resumen diario), RETIENE lo «pending» (postponed, vuelve otro barrido), deja
     pasar («no») el resto para que alerte. Un fallo nunca convierte un hallazgo en no-hallazgo."""
     kept = []
+    learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
     for f in findings:
+        if learning and _adopt_kernel_exempt(f):
+            continue
         try:
             d = maturation_decision(f, base)
         except Exception:  # noqa: BLE001

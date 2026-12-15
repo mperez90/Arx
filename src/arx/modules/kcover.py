@@ -131,6 +131,10 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     learned = [str(it).partition("|")[0] for it in sets.get("file_caps") or () if re.search(r"cap_set[ug]id", str(it))]
     privwatch.set_known(suid=list(sets.get("suid_binaries") or ()) + list(sets.get("sgid_binaries") or ()),
                         fcaps=sorted(set(learned) | set(_quiet(packaged_fcaps, []))))
+    # revisión de L1 (#4, #9): las excepciones de kshield aprendidas o aceptadas (arx accept), al gate
+    from arx.modules import kshield
+    _state["exempt"] = kshield.learned_exemptions(sets.get("kernel_exempt") or ())
+    _state["suid_pairs"] = sorted(str(x) for x in (sets.get("suid_pairs") or ()))[:256]
     _quiet(lambda: _send_state(now), None)   # después de lo aprendido: el gate pone las fcaps en el núcleo (bloque 7)
     out += _quiet(login_records, [])
     out += _quiet(lambda: audit_events(admins), [])
@@ -212,8 +216,10 @@ def _send_state(now: float) -> None:
     escaló sin razón, cuando cambian o cada minuto. 0.1.2 · lim-kernel: y si kshield niega también a los servicios no
     aprendidos (BPF que lee el núcleo, el swap)."""
     from arx.modules import privwatch, selfprotect
-    st = {**privwatch.kernel_state(), "strict_services": bool(_state.get("shield_strict"))}
-    sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), st["strict_services"])
+    st = {**privwatch.kernel_state(), "strict_services": bool(_state.get("shield_strict")),
+          "exempt": dict(_state.get("exempt") or {}), "suid_pairs": list(_state.get("suid_pairs") or [])}
+    sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), st["strict_services"],
+           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]))
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:

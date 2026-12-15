@@ -1254,6 +1254,10 @@ class KernelCover:
                 if fd == self.userns_fd:
                     ev["pid"] = ev["b"]   # la clave es la cuenta; el último proceso va en b; n, cuántos
                 ev["mode"] = self.modes.get(SUB_HOOK.get(ev["hook"], ev["hook"]), "full")
+                if ev["hook"] == "suidmap" and self.shield is not None:   # revisión de L1 (#9): para aceptar el par
+                    lk = self.shield.lib_key(ev["pid"])
+                    if lk:
+                        ev["lib_key"] = lk
                 if ev["hook"] == "memdev":   # la razón de lockdown por su nombre (el número cambia con el núcleo)
                     names = {v: k for k, v in (self.off.get("lockdown") or {}).items()}
                     ev["reason"] = names.get(ev["a"], str(ev["a"]))

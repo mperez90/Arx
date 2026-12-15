@@ -124,6 +124,7 @@ SC = -384                 # para leer con probe_read (8 bytes)
 HB = -448                 # el resumen del fichero (64 bytes: SHA-512 como mucho)
 CK = -456                 # una clave de 8 bytes
 CV = -464                 # un valor de 8 bytes
+PK = -512                 # la clave de un par (ejecutable, biblioteca) de suidmap: [-512, -464) (48 bytes)
 
 
 def _lsh(dst: int, imm: int) -> bytes:
@@ -220,7 +221,7 @@ def needs(hook: str) -> tuple:
     return {"memexec": common + ("bprm_file", "i_nlink", "s_magic", "seals", "shmem_vfs", "real_parent", "tgid"),
             "mmapx": common + ("i_nlink", "s_magic", "seals", "shmem_vfs", "task_cred", "cred_uid", "cred_euid",
                                "i_uid", "i_mode", "path_mnt", "mnt_flags"),
-            "memopen": common + ("f_mode", "i_mode", "i_rdev", "i_flags", "s_magic", "proc_pid", "proc_vfs",
+            "memopen": common + ("f_mode", "i_mode", "i_rdev", "i_flags", "s_magic", "proc_pid", "proc_vfs", "i_uid",
                                  "pid_numbers", "upid_nr", "real_cred", "cred_uid", "cred_euid", "cred_suid",
                                  "cred_fsuid", "task_pid", "start_boottime"),
             "credexec": ("real_cred", "cred_uid", "cred_euid", "cred_suid", "cred_fsuid", "task_pid",
@@ -246,6 +247,16 @@ def exe_key(off: dict, slot: int, fail: str, task_reg: int | None = None) -> lis
             b.ldx_dw(1, 1, off["i_sb"]), ("jeq_imm", 1, 0, fail),
             b.ldx_w(2, 1, off["s_dev"]), b.stx_w(10, 2, slot + 8)]
     return out
+
+
+def inode_key(off: dict, inode_reg: int, slot: int, fail: str) -> list:
+    """[slot, slot+24) = la clave (ino, s_dev, ctime nsec, ctime sec) de ESE inodo, como exe_key. Usa r1-r2."""
+    return [b.ldx_dw(2, inode_reg, off["i_ino"]), b.stx_dw(10, 2, slot),
+            b.ldx_dw(2, inode_reg, off["ctime_sec"]), b.stx_dw(10, 2, slot + 16),
+            b.ldx_w(2, inode_reg, off["ctime_nsec"]) if off["ctime_nsec_w"] == 4 else
+            b.ldx_dw(2, inode_reg, off["ctime_nsec"]), b.stx_w(10, 2, slot + 12),
+            b.ldx_dw(1, inode_reg, off["i_sb"]), ("jeq_imm", 1, 0, fail),
+            b.ldx_w(2, 1, off["s_dev"]), b.stx_w(10, 2, slot + 8)]
 
 
 def exempt(off: dict, fds: dict, bit: int, yes: str, tag: str) -> list:
@@ -289,6 +300,39 @@ def _policy(fds: dict, flag: int, mask: int, tag: str, extra: tuple = ()) -> lis
         out += [b.mov_reg(2, 1), b.and_imm(2, bit), ("jeq_imm", 2, 0, f"{tag}_x{i}"), _or_imm(3, classes),
                 f"{tag}_x{i}"]
     return out + [b.stx_dw(10, 3, P), f"{tag}_pol"]
+
+
+def _svc_policy(off: dict, fds: dict, flag: int, tag: str) -> list:
+    """Revisión de L1 (#4): lo que se niega a un SERVICIO en BPF que lee el núcleo y en el swap. Siempre (con `flag`),
+    si su programa lo puede haber puesto alguien que no es root o vive en memoria (dueño no root, escribible por grupo u
+    otros, borrado, en un tmpfs): eso es inequívoco. Con F_STRICT_SVC (--enforce y la base madura), además lo no aprendido
+    del host; en un contenedor (espacio de pids propio) solo se apunta: la clave de su programa cambia en cada arranque
+    del contenedor y lo juzga el barrido por su imagen. Se suma a [P]. Usa r0-r3."""
+    if any(off.get(f) is None for f in ("mm", "exe_file", "f_inode", "i_uid", "i_mode", "i_nlink", "i_sb", "s_magic",
+                                        "thread_pid", "pid_level")):
+        return []
+    return [
+        b.st_w(10, CK, 0), b.ld_map_fd(1, fds["state"]), b.mov_reg(2, 10), b.add_imm(2, CK),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, f"{tag}_sv_end"), b.ldx_dw(1, 0, 0),
+        b.mov_reg(2, 1), b.and_imm(2, flag), ("jeq_imm", 2, 0, f"{tag}_sv_end"),
+        b.stx_dw(10, 1, CV),                                                 # [CV] = las banderas
+        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, f"{tag}_sv_end"), b.mov_reg(3, 0),
+        b.ldx_dw(1, 3, off["mm"]), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
+        b.ldx_dw(1, 1, off["exe_file"]), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
+        b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
+        b.ldx_w(2, 1, off["i_uid"]), ("jne_imm", 2, 0, f"{tag}_sv_deny"),
+        _ldx_h(2, 1, off["i_mode"]), b.and_imm(2, 0o022), ("jne_imm", 2, 0, f"{tag}_sv_deny"),
+        b.ldx_w(2, 1, off["i_nlink"]), ("jeq_imm", 2, 0, f"{tag}_sv_deny"),
+        b.ldx_dw(1, 1, off["i_sb"]), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
+        b.ldx_dw(2, 1, off["s_magic"]), ("jeq32_imm", 2, TMPFS_MAGIC, f"{tag}_sv_deny"),
+        ("jeq32_imm", 2, RAMFS_MAGIC, f"{tag}_sv_deny"),
+        b.ldx_dw(1, 10, CV), b.and_imm(1, F_STRICT_SVC), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
+        b.ldx_dw(1, 3, off["thread_pid"]), ("jeq_imm", 1, 0, f"{tag}_sv_end"),
+        b.ldx_w(2, 1, off["pid_level"]), ("jne_imm", 2, 0, f"{tag}_sv_end"),   # en un contenedor: solo se apunta
+        f"{tag}_sv_deny",
+        b.ldx_dw(2, 10, P), _or_imm(2, C_SERVICE), b.stx_dw(10, 2, P),
+        f"{tag}_sv_end",
+    ]
 
 
 def _kind(kind: int) -> list:
@@ -425,6 +469,23 @@ def filter_memexec(off: dict, fds: dict, sleepable: bool = False) -> list:
     ]
 
 
+def _suid_pair(off: dict, fds: dict) -> list:
+    """Revisión de L1 (#9): la excepción de suidmap es un PAR aprendido o aceptado (arx accept): este programa set-uid
+    con esta biblioteca, por la clave de los dos (inodo, dispositivo y ctime: cualquier retoque la invalida). La clave de
+    la biblioteca se deja también en `suid_aux` (por tgid) para que el aviso la lleve y aceptarlo cree el par. r7 =
+    fichero, r8 = su inodo. Usa r0-r3."""
+    if "suid_ok" not in fds or "suid_aux" not in fds:
+        return []
+    return [*inode_key(off, 8, PK + 24, "mp_no"),
+            b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, CK),
+            b.ld_map_fd(1, fds["suid_aux"]), b.mov_reg(2, 10), b.add_imm(2, CK), b.mov_reg(3, 10),
+            b.add_imm(3, PK + 24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            *exe_key(off, PK, "mp_no"),
+            b.ld_map_fd(1, fds["suid_ok"]), b.mov_reg(2, 10), b.add_imm(2, PK), b.call(b.HELPER_MAP_LOOKUP),
+            ("jne_imm", 0, 0, "allow"),
+            "mp_no"]
+
+
 def filter_mmapx(off: dict, fds: dict, sleepable: bool = False) -> list:
     arg = off["arg"]["mmapx"]
     return [
@@ -449,6 +510,7 @@ def filter_mmapx(off: dict, fds: dict, sleepable: bool = False) -> list:
         ("ja", "allow"),
         "mm_suid",
         *_kind(KIND["suidmap"]),
+        *_suid_pair(off, fds),
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")),
         b.ldx_w(2, 8, off["i_uid"]), _lsh(2, 32), b.ldx_dw(3, 10, _v("O_B")), b.insn(0x4F, 2, 3),
         b.stx_dw(10, 2, _v("O_B")),                                          # b = dueño del fichero << 32 | cuenta
@@ -517,7 +579,7 @@ def filter_memopen(off: dict, fds: dict, sleepable: bool = False) -> list:
         *_kind(KIND["swapread"]),
         b.ldx_w(2, 8, off["i_rdev"]), b.stx_dw(10, 2, _v("O_A")),          # a = el dispositivo (0 si es un fichero)
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_B")),
-        *_policy(fds, F_SWAP, C_NONADMIN, "mow", ((F_STRICT_SVC, C_SERVICE),)),
+        *_policy(fds, F_SWAP, C_NONADMIN, "mow"), *_svc_policy(off, fds, F_SWAP, "mow"),
         "mo_end",
     ]
 
@@ -550,7 +612,8 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
     if "LOCKDOWN_BPF_READ_KERNEL" in deny:
         out += ["md_LOCKDOWN_BPF_READ_KERNEL", *_arx_itself(fds, "allow", "mdb"),
                 *exempt(off, fds, X_BPFREAD, "allow", "mdb"),
-                *_policy(fds, F_MEMDEV, C_NONADMIN, "mdb", ((F_STRICT_SVC, C_SERVICE),)), ("ja", "md_end")]
+                *_policy(fds, F_MEMDEV, C_NONADMIN, "mdb"), *_svc_policy(off, fds, F_MEMDEV, "mdb"),
+                ("ja", "md_end")]
     if "LOCKDOWN_BPF_WRITE_USER" in deny:
         out += ["md_LOCKDOWN_BPF_WRITE_USER", *_arx_itself(fds, "allow", "mdw"),
                 *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN | C_UNKNOWN, "mdw"), ("ja", "md_end")]
@@ -1331,6 +1394,8 @@ class ShieldMaps:
             self.anon_ok_fd = self._map(8, 8, 256, b"arx_ks_anonok", 9)
             self.swapdevs_fd = self._map(4, 4, 64, b"arx_ks_swap")
             self.arxcg_fd = self._map(8, 4, 8, b"arx_ks_arxcg")
+            self.suid_ok_fd = self._map(48, 4, 256, b"arx_ks_suidok")
+            self.suid_aux_fd = self._map(4, 24, 256, b"arx_ks_suidaux", 9)
             self.agents_fd = self._map(8, 8, 4096, b"arx_ks_agents", 9)
         except BaseException:
             self.close()
@@ -1351,7 +1416,8 @@ class ShieldMaps:
 
     def fds_dict(self) -> dict:
         return {"exempt": self.exempt_fd, "hashes": self.hashes_fd, "anon_ok": self.anon_ok_fd,
-                "swapdevs": self.swapdevs_fd, "arxcg": self.arxcg_fd, "agents": self.agents_fd}
+                "swapdevs": self.swapdevs_fd, "arxcg": self.arxcg_fd, "agents": self.agents_fd,
+                "suid_ok": self.suid_ok_fd, "suid_aux": self.suid_aux_fd}
 
     def set_exempt(self, keys: dict[bytes, int]) -> None:
         want = {k: v for k, v in list(keys.items())[:EXEMPT_MAX] if isinstance(k, bytes) and len(k) == 24}
@@ -1361,6 +1427,37 @@ class ShieldMaps:
             if self.exempt.get(k) != v:
                 b.map_update(self.exempt_fd, k, struct.pack("<Q", v))
         self.exempt = want
+
+    def set_suid_pairs(self, items) -> None:
+        """Los pares «ruta del set-uid|clave hex de la biblioteca» aprendidos o aceptados: el set-uid se comprueba aquí
+        (de root, que nadie más puede reescribir) y su clave se calcula ahora; la de la biblioteca viene del aviso."""
+        from arx.modules import procid
+        want = set()
+        for it in list(items or ())[:256]:
+            exe, _, libhex = str(it).rpartition("|")
+            try:
+                lib = bytes.fromhex(libhex)
+            except ValueError:
+                continue
+            if len(lib) != 24 or not exe.startswith("/") or procid.trusted_file(exe) is None:
+                continue
+            k = exe_key_of(exe)
+            if k is not None:
+                want.add(k + lib)
+        cur = getattr(self, "suid_pairs", set())
+        for k in cur - want:
+            b.map_delete(self.suid_ok_fd, k)
+        for k in want - cur:
+            b.map_update(self.suid_ok_fd, k, struct.pack("<I", 1))
+        self.suid_pairs = want
+
+    def lib_key(self, pid: int) -> str | None:
+        """La clave (hex) de la biblioteca que suidmap vio en ese proceso (para el aviso y su arx accept)."""
+        try:
+            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.suid_aux_fd, struct.pack("<I", pid), b"\0" * 24)
+        except (b.BpfError, OSError):
+            return None
+        return raw[:24].hex() if raw and any(raw[:24]) else None
 
     def set_hashes(self, keys) -> None:
         want = {k for k in list(keys)[:HASHES_MAX] if isinstance(k, bytes) and len(k) == 32}
@@ -1386,7 +1483,7 @@ class ShieldMaps:
             b.map_update(self.arxcg_fd, struct.pack("<Q", i), struct.pack("<I", 1))
         self.arxcg = want
 
-    def refresh(self, learned: dict | None = None, mountinfo: str | None = None) -> dict[str, int]:
+    def refresh(self, learned: dict | None = None, mountinfo: str | None = None, suid_pairs=None) -> dict[str, int]:
         """Pone al día las excepciones (claves recalculadas: un fichero retocado deja de valer), los resúmenes de los
         runtimes, los dispositivos de swap y los cgroups de Arx. Devuelve las rutas exceptuadas con sus bits."""
         paths = exempt_paths(learned)
@@ -1403,6 +1500,8 @@ class ShieldMaps:
             self.set_hashes(runtime_hashes(runtimes))
         self.set_swapdevs(swap_devices())
         self.set_arxcg(arx_cgroups())
+        if suid_pairs is not None:
+            self.set_suid_pairs(suid_pairs)
         self._runtime_paths = runtimes
         return paths
 
@@ -1472,6 +1571,29 @@ def _sev(e: dict, cls: str, *, unequivocal: bool) -> str:
     return "crit" if _packaged(e.get("exe")) is False else "high"
 
 
+EXEMPT_SET = "kernel_exempt"
+
+
+def _exempt_item(e: dict, cls: str, bit: int | None) -> dict:
+    """Revisión de L1 (#4): lo que hace un servicio con un programa de ruta absoluta es aprendible: `arx accept` (o la
+    maduración, ver guard) lo mete en el conjunto `kernel_exempt` («ruta|bits») y kcover se lo manda al gate, que
+    vuelve a comprobar el fichero y lo exceptúa en el núcleo por su clave."""
+    exe = e.get("exe")
+    if cls != "service" or not bit or not isinstance(exe, str) or not exe.startswith("/"):
+        return {}
+    return {"set": EXEMPT_SET, "item": f"{exe}|{bit}"}
+
+
+def learned_exemptions(items) -> dict[str, int]:
+    """{ruta: bits} de los elementos «ruta|bits» del conjunto `kernel_exempt`."""
+    out: dict[str, int] = {}
+    for it in list(items or ())[:256]:
+        path, _, bits = str(it).rpartition("|")
+        if path.startswith("/") and bits.isdigit():
+            out[path] = out.get(path, 0) | int(bits)
+    return out
+
+
 def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) -> list[dict]:
     """De un registro de kshield (vía kguard.findings) a su hallazgo."""
     hook, pid = e.get("hook"), e.get("pid")
@@ -1506,7 +1628,9 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
                  "fp_key": f"fileless_exec|kernel|{hook}|{e.get('exe')}|{user}"}]
     if hook == "suidmap":
         owner = (int(bb or 0) >> 32) & 0xFFFFFFFF
-        return [{"kind": "uid_elevation", "sev": "high" if cls == "admin" else "crit",
+        pair = {"set": "suid_pairs", "item": f"{e.get('exe')}|{e['lib_key']}"} \
+            if e.get("lib_key") and isinstance(e.get("exe"), str) else {}
+        return [{"kind": "uid_elevation", "sev": "high" if cls == "admin" else "crit", **pair,
                  "detail": tr("{who}, a set-uid root program running for uid {uid}, tried to load code from a file "
                               "that someone other than root can write ({name}, owner uid {owner}): {verdict}",
                               who=who, uid=int(bb or 0) & 0xFFFFFFFF, name=name, owner=owner, verdict=verdict),
@@ -1537,7 +1661,9 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
                 "LOCKDOWN_BPF_WRITE_USER": tr("the memory of other processes from a BPF program "
                                               "(bpf_probe_write_user)")}.get(reason) or \
             tr("an operation that kernel lockdown would refuse ({reason})", reason=reason)
+        bit = {"LOCKDOWN_KCORE": X_KCORE, "LOCKDOWN_DEV_MEM": X_DEVMEM, "LOCKDOWN_BPF_READ_KERNEL": X_BPFREAD}.get(reason)
         return [{"kind": "memory_access", "sev": sev,
+                 **_exempt_item(e, cls, bit),
                  "detail": tr("{who} asked for {what}: {verdict}", who=who, what=what, verdict=verdict),
                  "why": tr("with root, these are the ways around every file permission: they read the keys, passwords "
                            "and sessions of every process, or let code into the kernel"),
@@ -1548,7 +1674,7 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
         dev = int(a or 0)
         where = tr("the swap file (inode {ino})", ino=bb) if not dev else \
             tr("the swap device {major}:{minor}", major=dev >> 20, minor=dev & 0xFFFFF)
-        return [{"kind": "memory_access", "sev": sev,
+        return [{"kind": "memory_access", "sev": sev, **_exempt_item(e, cls, X_SWAP),
                  "detail": tr("{who} opened {where} for reading: {verdict}", who=who, where=where, verdict=verdict),
                  "why": tr("the swap holds pages of every process's memory (keys, passwords, sessions)"),
                  "target": {**target, "reason": "swap"},

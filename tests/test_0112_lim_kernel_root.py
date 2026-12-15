@@ -323,6 +323,60 @@ except b.BpfError as e:
         self.as_admin(True)
         self.assertEqual(sh(f"{sys.executable} -c {shlex_quote(py)}")[0], 0)
 
+    def test_bpf_loaders_among_services(self):
+        """Revisión de L1 (#4): un servicio que carga BPF que lee el núcleo desde un programa que no es de root (o vive
+        en /tmp) se niega siempre; uno del sistema solo se apunta, y con --enforce y la base madura se niega lo no
+        aprendido del host salvo su excepción (lo que manda `arx accept` o la maduración)."""
+        loader = ("import sys, ctypes\nsys.path.insert(0, %r)\nfrom arx.modules import bpflsm as b\n"
+                  "prog = b.assemble([b.mov_reg(1, 10), b.add_imm(1, -8), b.mov_imm(2, 8), b.mov_imm(3, 0), "
+                  "b.call(113), b.mov_imm(0, 0), b.exit_()])\n"
+                  "ibuf = ctypes.create_string_buffer(prog, len(prog)); lic = ctypes.create_string_buffer(b'GPL')\n"
+                  "a = b._attr([(0, 'I', 17), (4, 'I', len(prog) // 8), (8, 'Q', ctypes.addressof(ibuf)), "
+                  "(16, 'Q', ctypes.addressof(lic))])\ntry:\n    b._sys(5, a); print('LOADED')\n"
+                  "except b.BpfError:\n    print('REFUSED')\n") % os.path.join(os.path.dirname(__file__), "..", "src")
+
+        def as_service(exe):
+            r = subprocess.run(["systemd-run", "--wait", "--pipe", "-q", exe, "-c", loader], capture_output=True,
+                               text=True, timeout=60)
+            return r.stdout + r.stderr
+        tmp_py = "/tmp/arx-limk-loader"
+        shutil.copy(sys.executable, tmp_py)
+        try:
+            self.assertIn("REFUSED", as_service(tmp_py))                 # copia en /tmp (tmpfs): inequívoco
+            self.assertIn("LOADED", as_service(sys.executable))          # programa del sistema: se apunta
+            self.kc.set_shield_flags(True, False)                        # --enforce y la base madura
+            self.assertIn("REFUSED", as_service(sys.executable))
+            self.kc.shield.refresh({os.path.realpath(sys.executable): self.ks.X_BPFREAD})
+            self.assertIn("LOADED", as_service(sys.executable))          # aprendido o aceptado
+        finally:
+            self.kc.set_shield_flags(False, False)
+            self.kc.shield.refresh()
+            os.unlink(tmp_py)
+
+    def test_an_accepted_setuid_library_pair(self):
+        """Revisión de L1 (#9): un par (set-uid, biblioteca) aceptado deja pasar justo esa biblioteca a ese set-uid."""
+        import glob
+        import pwd
+        suid = "/usr/local/bin/arx-limk-pairsuid"
+        shutil.copy(sys.executable, suid)
+        os.chmod(suid, 0o4755)
+        lib = sorted(glob.glob("/usr/lib/*-linux-gnu/libm.so.6") + glob.glob("/lib64/libm.so.6"))[0]
+        mine = os.path.join(self.tmp, "libpair.so")
+        shutil.copy(lib, mine)
+        os.chown(mine, pwd.getpwnam(USER).pw_uid, -1)
+        load = f"su {USER} -s /bin/sh -c \"{suid} -c 'import ctypes; ctypes.CDLL(\\\"{{}}\\\")'\""
+        try:
+            self.as_admin(True)
+            self.assertNotEqual(sh(load.format(mine))[0], 0)
+            ev = self.kc.drain()
+            ev = [e for e in ev if e["hook"] == "suidmap"]
+            self.assertTrue(ev and ev[0].get("lib_key"), ev)
+            self.kc.shield.set_suid_pairs([f"{suid}|{ev[0]['lib_key']}"])
+            self.assertEqual(sh(load.format(mine))[0], 0)
+        finally:
+            self.kc.shield.set_suid_pairs([])
+            os.unlink(suid)
+
     def test_reading_a_swap_file(self):
         swap = "/var/tmp/arx-limk-swapfile"           # en disco: un tmpfs no admite swap
         if sh(f"dd if=/dev/zero of={swap} bs=1M count=16 status=none && chmod 600 {swap} && mkswap {swap} && "
