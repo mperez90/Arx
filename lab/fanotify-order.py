@@ -11,7 +11,11 @@ D y quien abrió el fichero también (así se colgaba arx-gate con `arx protect 
      permiso con el más alto → sale al momento y la apertura pasa;
   2. Arx: los grupos los abre `gate.Gate.open()` de este árbol y se marcan como los marca el gate (datos con marca de
      sistema de ficheros en el de notificación, el fichero en el de permiso). Muere con SIGKILL, y con SIGTERM pasando
-     por su manejador (Gate.release): siempre sale limpio y la apertura pendiente pasa.
+     por su manejador (Gate.release): siempre sale limpio y la apertura pendiente pasa;
+  3. la actualización desde un gate anterior a 0.1.2 (packaging/gate-rescue.py, el que ejecutan el preinst y el %pre):
+     A) con una copia de su grupo de permiso (pidfd_getfd) contesta por él lo que espera en la cola y también lo que
+     leyó sin contestar: sale limpio y la apertura pasa; B) sin esa copia (EPERM con la autoprotección de 0.1.1.1),
+     mata solo a quien lo retiene en fsnotify_destroy_group y lo anota: sale.
 
 Todo en un tmpfs propio (/mnt/arx-fanotify-order) que se desmonta al acabar.
   sudo python3 lab/fanotify-order.py
@@ -50,7 +54,7 @@ def libc():
     return lc
 
 
-def raw_listener(order: str, ready: int) -> None:
+def raw_listener(order: str, ready: int, read_one: bool = False) -> None:
     lc = libc()
     groups = []
     for kind in (("perm", "notif") if order == "low" else ("notif", "perm")):
@@ -62,6 +66,8 @@ def raw_listener(order: str, ready: int) -> None:
                             MNT.encode()) == 0
     assert lc.fanotify_mark(g["perm"], FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, (MNT + "/secret").encode()) == 0
     os.write(ready, f"{g['perm']} {g['notif']}\n".encode())
+    if read_one:         # lo lee y no lo contesta (un gate que muere a mitad de decidir)
+        os.read(g["perm"], 4096)
     while True:          # no contesta nunca: así muere un gate con un permiso pendiente
         time.sleep(3600)
 
@@ -160,6 +166,55 @@ def run(name: str, listener, sig: int) -> tuple[bool, bool]:
     return clean, passed
 
 
+def _rescue_module():
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "packaging", "gate-rescue.py")
+    spec = importlib.util.spec_from_file_location("gate_rescue", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.LOG = "/nonexistent/arx-lab/gate-upgrade.jsonl"   # el lab no escribe en /var/lib/arx
+    return mod
+
+
+def rescue_run(name: str, read_one: bool, use_getfd: bool) -> dict:
+    """Un gate «viejo» (permiso en el número más bajo) con una apertura esperando; se para con gate-rescue.rescue."""
+    gr = _rescue_module()
+    r, w = os.pipe()
+    lp = os.fork()
+    if lp == 0:
+        os.close(r)
+        try:
+            raw_listener("low", w, read_one=read_one)
+        finally:
+            os._exit(1)
+    os.close(w)
+    os.read(r, 64)
+    os.close(r)
+    op = os.fork()
+    if op == 0:
+        try:
+            os.close(os.open(MNT + "/secret", os.O_RDONLY))
+            os._exit(0)
+        except OSError:
+            os._exit(2)
+    time.sleep(0.5)
+    waiting = state(op) == "D"
+    t0 = time.monotonic()
+    res = gr.rescue(lp, lambda: os.kill(lp, signal.SIGTERM), use_getfd=use_getfd, exit_s=20, stuck_s=1.0)
+    took = time.monotonic() - t0
+    if not res["exited"]:            # que el lab no deje nada colgado
+        os.kill(op, signal.SIGKILL)
+    _, st = os.waitpid(op, 0)
+    os.waitpid(lp, 0)
+    res.update(waiting=waiting, passed=os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0,
+               opener_killed=os.WIFSIGNALED(st) and os.WTERMSIG(st) == signal.SIGKILL, opener=op)
+    print(f"    {name}: esperaba: {waiting}; vía {res['how']}"
+          f"{' (pidfd_getfd: errno ' + str(res.get('getfd_errno')) + ')' if res.get('getfd_errno') else ''}; "
+          f"sale: {res['exited']} en {took:.2f} s; permitidos: {res['allowed']}; matados: "
+          f"{[k['pid'] for k in res['killed']]}; apertura {'pasa' if res['passed'] else 'no pasa'}", flush=True)
+    return res
+
+
 def main() -> int:
     if os.geteuid() != 0:
         print("como root")
@@ -183,6 +238,17 @@ def main() -> int:
         clean, passed = run("Gate con su manejador de SIGTERM (Gate.release)", lambda w: arx_listener(True, w),
                             signal.SIGTERM)
         check("SIGTERM: contesta lo pendiente y suelta los grupos en orden", clean and passed)
+        print("\n▸ actualizar desde un gate anterior a 0.1.2 (packaging/gate-rescue.py, preinst y %pre)")
+        res = rescue_run("A, apertura en cola", read_one=False, use_getfd=True)
+        check("A: contesta por el gate viejo; sale limpio, la apertura pasa y no se mata a nadie",
+              res["waiting"] and res["how"] == "A" and res["exited"] and res["passed"] and not res["killed"])
+        res = rescue_run("A, apertura leída y sin contestar", read_one=True, use_getfd=True)
+        check("A: también lo que el gate leyó y no contestó (por número de descriptor)",
+              res["waiting"] and res["how"] == "A" and res["exited"] and res["passed"] and not res["killed"])
+        res = rescue_run("B, sin copia del grupo", read_one=False, use_getfd=False)
+        check("B: mata solo a quien lo retiene (y lo anota) y el gate viejo sale",
+              res["waiting"] and res["how"] == "B" and res["exited"] and res["opener_killed"]
+              and [k["pid"] for k in res["killed"]] == [res["opener"]])
     finally:
         subprocess.run(["umount", "-l", MNT])
         try:

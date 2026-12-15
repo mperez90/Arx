@@ -539,3 +539,132 @@ class GuardToGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _rescue_module():
+    import importlib.util
+    path = os.path.join(os.path.dirname(__file__), "..", "packaging", "gate-rescue.py")
+    spec = importlib.util.spec_from_file_location("gate_rescue_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.LOG = os.path.join(_TMP, "gate-upgrade.jsonl")
+    return mod
+
+
+class GateRescue(unittest.TestCase):
+    """Segunda pasada: actualizar desde un gate anterior a 0.1.2 (packaging/gate-rescue.py, en el preinst y el %pre).
+    La parte del núcleo (A con pidfd_getfd, B de verdad) la prueba lab/fanotify-order.py como root."""
+
+    def setUp(self):
+        self.gr = _rescue_module()
+        self.t = [0.0]
+        self.killed = []
+        self.gone = [False]
+
+    def clock(self):
+        self.t[0] += 0.25
+        return self.t[0]
+
+    def patch(self, **kw):
+        for name, value in kw.items():
+            p = mock.patch.object(self.gr, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def kill(self, pid, sig):
+        self.killed.append((pid, sig))
+        self.gone[0] = True
+
+    def test_b_kills_only_who_holds_the_stuck_gate_and_logs_it(self):
+        me = os.getpid()
+        self.patch(perm_fd=lambda pid: None, start_of=lambda pid: 1, tasks=lambda pid: [pid],
+                   exited=lambda pid, start=None: self.gone[0],
+                   stack=lambda pid, tid: ["fsnotify_destroy_group", "fanotify_release"],
+                   fanotify_waiters=lambda skip: {k: {"pid": k[0], "tid": k[1], "stack": ["fanotify_handle_event"]}
+                                                  for k in ((4242, 4242), (me, me)) if k[0] not in skip},
+                   _kthread=lambda pid: False, _who=lambda pid: {"comm": "sudo", "cmd": "sudo -l", "cgroup": "/x"})
+        with mock.patch.object(self.gr.time, "sleep", lambda s: None):
+            res = self.gr.rescue(777, lambda: None, kill=self.kill, now=self.clock, stuck_s=1.0)
+        self.assertEqual(res["how"], "B")
+        self.assertTrue(res["exited"])
+        self.assertEqual(self.killed, [(4242, signal.SIGKILL)])     # nunca este proceso ni sus padres
+        with open(self.gr.LOG) as f:
+            self.assertIn('"killed_waiter"', f.read())
+
+    def test_b_never_kills_while_the_gate_just_passes_through_destroy(self):
+        seen = []
+
+        def stack(pid, tid):
+            seen.append(1)
+            return ["fsnotify_destroy_group"] if len(seen) == 1 else ["do_exit"]
+        self.patch(perm_fd=lambda pid: None, start_of=lambda pid: 1, tasks=lambda pid: [pid],
+                   exited=lambda pid, start=None: len(seen) >= 3, stack=stack,
+                   fanotify_waiters=lambda skip: {(4242, 4242): {"pid": 4242, "tid": 4242, "stack": []}},
+                   _kthread=lambda pid: False, _who=lambda pid: {"comm": "x", "cmd": "", "cgroup": ""})
+        with mock.patch.object(self.gr.time, "sleep", lambda s: None):
+            res = self.gr.rescue(777, lambda: None, kill=self.kill, now=self.clock, stuck_s=1.0)
+        self.assertTrue(res["exited"])
+        self.assertEqual(self.killed, [])
+
+    def test_a_pid_taken_by_another_process_counts_as_exited(self):
+        self.patch(start_of=lambda pid: 99, tasks=lambda pid: [pid], task_state=lambda pid, tid: "S")
+        self.assertTrue(self.gr.exited(777, start=1))
+        self.assertFalse(self.gr.exited(777, start=99))
+
+    def test_no_gate_running_just_stops_the_unit(self):
+        stops = []
+        self.patch(main_pid=lambda: 0, _stop=lambda no_block=True: stops.append(no_block))
+        with mock.patch.object(self.gr.sys, "platform", "linux"):
+            self.assertEqual(self.gr.main(), 0)
+        self.assertEqual(stops, [False])
+
+    def test_the_packages_carry_it_and_fall_back_to_a_plain_stop(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "packaging", "build-deb.sh")) as f:
+            deb = f.read()
+        pre = deb.split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]
+        self.assertEqual(pre.count("@ARX_GATE_RESCUE@\n"), 1)
+        self.assertIn('dpkg --compare-versions "$2" lt 0.1.2', pre)
+        self.assertIn("systemctl stop arx-gate.service", pre.split("@ARX_GATE_RESCUE@", 1)[1])
+        self.assertIn('packaging/gate-rescue.py"', deb)
+        with open(os.path.join(root, "packaging", "build-rpm.sh")) as f:
+            rpm = f.read()
+        self.assertIn("$GATE_RESCUE_B64\nARXRESCUE\n", rpm)
+        self.assertIn("rpm.vercmp('\\$OLD', '0.1.2')", rpm)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and __import__("shutil").which("python3"),
+                         "el preinst de verdad, en Linux")
+    def test_the_real_preinst_runs_the_helper_only_from_before_0_1_2(self):
+        import base64
+        import shutil
+        import subprocess
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "packaging", "build-deb.sh")) as f:
+            pre = f.read().split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0] + "\n"
+        with open(os.path.join(root, "packaging", "gate-rescue.py"), "rb") as f:
+            pre = pre.replace("@ARX_GATE_RESCUE@\n", base64.encodebytes(f.read()).decode())
+        d = tempfile.mkdtemp(dir=_TMP)
+        self.addCleanup(shutil.rmtree, d, True)
+        pre = pre.replace("@ARX_DEB_VERSION@", "0.1.2").replace("/run/", d + "/run/").replace("/etc/", d + "/etc/")
+        os.makedirs(os.path.join(d, "run", "systemd", "system"))
+        os.makedirs(os.path.join(d, "bin"))
+        with open(os.path.join(d, "bin", "systemctl"), "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "%s/calls"\ncase "$*" in *ActiveState*) echo inactive ;; esac\n'
+                    'exit 0\n' % d)
+        with open(os.path.join(d, "bin", "dpkg"), "w") as f:   # 0.1.1.1 < 0.1.2; 0.1.2 no
+            f.write('#!/bin/sh\n[ "$2" = 0.1.1.1 ] && [ "$3" = lt ] && exit 0\nexit 1\n')
+        for n in ("systemctl", "dpkg"):
+            os.chmod(os.path.join(d, "bin", n), 0o755)
+        with open(os.path.join(d, "preinst"), "w") as f:
+            f.write(pre)
+        env = {"PATH": d + "/bin:/usr/bin:/bin"}
+        for old, helper in (("0.1.1.1", True), ("0.1.2", False)):
+            if os.path.exists(os.path.join(d, "calls")):
+                os.unlink(os.path.join(d, "calls"))
+            r = subprocess.run(["/bin/sh", os.path.join(d, "preinst"), "upgrade", old], env=env,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(os.path.join(d, "calls")) as f:
+                calls = f.read().splitlines()
+            self.assertEqual("show -p MainPID --value arx-gate.service" in calls, helper, (old, calls))
+            self.assertIn("stop arx-gate.service", calls)
