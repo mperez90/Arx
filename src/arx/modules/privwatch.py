@@ -521,6 +521,39 @@ def _host_root(pid: int, proc: str) -> bool:
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
+LOCAL_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "bcachefs"})
+
+
+def _removable(source: str, sys_root: str = "/sys") -> bool:
+    """¿El dispositivo de un montaje es extraíble (un USB, una tarjeta)?"""
+    name = os.path.basename(os.path.realpath(source))
+    base = os.path.realpath(f"{sys_root}/class/block/{name}")
+    if os.path.exists(os.path.join(base, "partition")):
+        base = os.path.dirname(base)
+    if "/usb" in base:
+        return True
+    return _read(os.path.join(base, "removable"), 8).strip() == "1"
+
+
+def _local_system_fs(pid: int, path: str, proc: str) -> bool:
+    """¿Vive ese programa en un sistema de ficheros local del sistema (ext4, xfs, btrfs, zfs…) y no extraíble? Tercera
+    ronda (S-N4): un set-uid de root servido por NFS (no_root_squash), CIFS, FUSE, iso9660, udf, vfat o exfat, o desde
+    un USB montado sin nosuid, no es «sin verificar»: se trata como antes."""
+    text = _read(f"{proc}/{pid}/mountinfo", 1 << 20) or _read(f"{proc}/self/mountinfo", 1 << 20)
+    best = None
+    for line in text.splitlines():
+        pre, sep, post = line.partition(" - ")
+        f, t = pre.split(), post.split()
+        if len(f) < 5 or not sep or not t:
+            continue
+        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4])
+        if (path == mp or path.startswith(mp.rstrip("/") + "/")) and (best is None or len(mp) > len(best[0])):
+            best = (mp, t[0], t[1] if len(t) > 1 else "")
+    if best is None or best[1] not in LOCAL_FS:
+        return False
+    return not (best[2].startswith("/dev/") and _removable(best[2]))
+
+
 def _suid_applies(pid: int, proc: str) -> bool:
     """¿El set-uid del programa que corre vale en su montaje? (no si es nosuid)"""
     try:
@@ -548,6 +581,8 @@ def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | 
     tail = "" if exe.startswith(SYSTEM_DIRS) else "-unverified"
     if tail and st is not None and not _suid_applies(pid, proc):
         st = None   # en un montaje nosuid (un FUSE de usuario que dice «de root, 4755») el bit no da nada
+    if tail and st is not None and not _local_system_fs(pid, exe, proc):
+        st = None   # tercera ronda (S-N4): NFS, CIFS, FUSE, una ISO o un USB: como antes, una escalada
     if st is not None and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         if want_gid is None and st.st_uid == 0 and st.st_mode & stat.S_ISUID:
             if _host_root(pid, proc):

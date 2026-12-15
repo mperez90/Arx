@@ -1275,12 +1275,35 @@ def _disk_tool(exe: str | None) -> bool:
 
 MANAGERS = ("dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "unattended-upgrade", "packagekitd", "rpm",
             "dnf", "dnf5", "dnf-3", "yum", "microdnf", "zypper", "dnf-automatic")
+# Tercera ronda (S-N3): la transacción se reconoce por el FICHERO del gestor de paquetes (su inodo), no por el nombre de
+# un antepasado: `cp /bin/sh /tmp/x/dpkg; /tmp/x/dpkg -c 'dd of=/dev/sda'` ya no exime
+MANAGER_PATHS = ("/usr/bin/dpkg", "/usr/bin/apt", "/usr/bin/apt-get", "/usr/bin/aptitude", "/usr/bin/unattended-upgrade",
+                 "/usr/libexec/packagekitd", "/usr/lib/packagekit/packagekitd", "/usr/bin/rpm", "/usr/bin/dnf",
+                 "/usr/bin/dnf5", "/usr/bin/dnf-3", "/usr/bin/yum", "/usr/bin/microdnf", "/usr/bin/zypper",
+                 "/usr/bin/dnf-automatic")
+_PY_FLAGS = frozenset({"-s", "-E", "-Es", "-sE", "-I", "-u", "-O", "-OO", "-B", "-W", "-Wignore"})
 
 
-def package_transaction(pid: int, proc: str = "/proc", depth: int = 16) -> bool:
-    """¿Desciende de una transacción de paquetes (dpkg/rpm, unattended-upgrades, PackageKit)? Por el ejecutable de cada
-    antepasado y, en los que son Python (dnf, unattended-upgrades), por su script. Lo de un paquete no se para nunca
-    (grub-install a mitad de escribir el arranque dejaría el servidor sin arrancar: O6/S10)."""
+def _file_ids(paths) -> set[tuple[int, int]]:
+    out = set()
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        out.add((st.st_dev, st.st_ino))
+    return out
+
+
+def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MANAGER_PATHS) -> bool:
+    """¿Desciende de una transacción de paquetes (dpkg/rpm, unattended-upgrades, PackageKit)? Por el fichero que corre
+    cada antepasado (mismo dispositivo e inodo que el gestor de paquetes del sistema) y, en los que son Python o Perl
+    (dnf, unattended-upgrades), por su script, que tiene que ser el del sistema y estar donde va el script (no detrás
+    de un -c). Lo de un paquete no se para nunca (grub-install a mitad de escribir el arranque dejaría el servidor sin
+    arrancar: O6/S10)."""
+    ids = _file_ids(paths)
+    if not ids:
+        return False
     p = pid
     for _ in range(depth):
         raw = _read(f"{proc}/{p}/stat")
@@ -1289,14 +1312,17 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16) -> bool:
         except (IndexError, ValueError):
             return False
         try:
+            st = os.stat(f"{proc}/{p}/exe")
+            if (st.st_dev, st.st_ino) in ids:
+                return True
             exe = os.path.basename(os.readlink(f"{proc}/{p}/exe").removesuffix(" (deleted)"))
         except OSError:
             exe = ""
-        if exe in MANAGERS:
-            return True
-        if exe.startswith("python") or exe.startswith("perl"):
-            argv = _read(f"{proc}/{p}/cmdline", 1024).split("\0")[1:3]
-            if any(os.path.basename(a) in MANAGERS for a in argv):
+        if exe.startswith(("python", "perl")):
+            argv = _read(f"{proc}/{p}/cmdline", 1024).split("\0")
+            script = argv[1] if len(argv) > 1 and not argv[1].startswith("-") else \
+                (argv[2] if len(argv) > 2 and argv[1] in _PY_FLAGS else None)
+            if script and script.startswith("/") and _file_ids([script]) & ids:
                 return True
         if ppid <= 1:
             return False

@@ -318,6 +318,9 @@ class Elevation(unittest.TestCase):
         self.p.add(901, 900, 700, uids=(1500,) * 4, exe="/usr/bin/bash", loginuid=1500)
         self.snap()
         self.p.add(901, 900, 700, uids=(1500, 0, 0, 0), exe=ora, loginuid=1500)
+        local = mock.patch.object(privwatch, "_local_system_fs", lambda pid, path, proc: True)
+        local.start()
+        self.addCleanup(local.stop)
         with mock.patch.object(privwatch, "_same_file", lambda path, pid, proc: as_root), \
                 mock.patch.object(privwatch, "_suid_applies", lambda pid, proc: True):
             self.assertEqual(privwatch.program_reason(901, ora), "suid-unverified")
@@ -335,6 +338,23 @@ class Elevation(unittest.TestCase):
         with mock.patch.object(privwatch, "_same_file", lambda path, pid, proc: loose), \
                 mock.patch.object(privwatch, "_suid_applies", lambda pid, proc: True):
             self.assertIsNone(privwatch.program_reason(901, ora))
+
+    def test_unverified_setuid_only_on_local_system_filesystems(self):
+        """S-N4: un set-uid de root en NFS (no_root_squash), CIFS, FUSE, una ISO o un USB sin nosuid: como antes."""
+        d = self.p.add(905, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        mi = ("22 1 254:1 / / rw,relatime - ext4 /dev/vda1 rw\n"
+              "40 22 0:50 / /mnt/nfs rw,relatime - nfs4 srv:/export rw\n"
+              "41 22 0:51 / /opt/iso ro - iso9660 /dev/sr0 ro\n")
+        with open(os.path.join(d, "mountinfo"), "w") as f:
+            f.write(mi)
+        self.assertTrue(privwatch._local_system_fs(905, "/opt/oracle/bin/oradism", self.p.root))
+        self.assertFalse(privwatch._local_system_fs(905, "/mnt/nfs/tools/rsh", self.p.root))
+        self.assertFalse(privwatch._local_system_fs(905, "/opt/iso/x", self.p.root))
+        sysr = tempfile.mkdtemp(dir=self.p.root)
+        os.makedirs(os.path.join(sysr, "class", "block", "sdb"))
+        with open(os.path.join(sysr, "class", "block", "sdb", "removable"), "w") as f:
+            f.write("1\n")
+        self.assertTrue(privwatch._removable("/dev/sdb", sys_root=sysr))
 
     def test_nosuid_mounts(self):
         nosuid = mock.Mock(f_flag=getattr(os, "ST_NOSUID", 2))
@@ -854,13 +874,30 @@ class KernelPrograms(unittest.TestCase):
             self.assertEqual(kguard._sev({**ev, "package_tx": False, "exe": "/usr/bin/dd"}, "blk"), "high")
         p = FakeProc()
         self.addCleanup(p.close)
-        p.add(10, 1, 5, exe="/usr/bin/python3", argv=["/usr/bin/python3", "/usr/bin/unattended-upgrade"])
-        p.add(11, 10, 6, exe="/usr/bin/dpkg")
-        p.add(12, 11, 7, exe="/usr/sbin/grub-install")
-        p.add(20, 1, 5, exe="/usr/bin/bash")
-        p.add(21, 20, 6, exe="/usr/bin/dd")
-        self.assertTrue(kguard.package_transaction(12, proc=p.root))
-        self.assertFalse(kguard.package_transaction(21, proc=p.root))
+        sysd = tempfile.mkdtemp(dir=p.root)
+        mgr = {n: os.path.join(sysd, n) for n in ("dpkg", "unattended-upgrade", "python3", "bash", "dd", "grub")}
+        for path in mgr.values():
+            open(path, "w").close()
+        paths = (mgr["dpkg"], mgr["unattended-upgrade"])
+        p.add(10, 1, 5, exe=mgr["python3"], argv=[mgr["python3"], mgr["unattended-upgrade"]])
+        p.add(11, 10, 6, exe=mgr["dpkg"])
+        p.add(12, 11, 7, exe=mgr["grub"])
+        p.add(13, 1, 5, exe=mgr["python3"], argv=[mgr["python3"], mgr["unattended-upgrade"]])
+        p.add(14, 13, 6, exe=mgr["grub"])                                    # sin dpkg: el script basta
+        p.add(20, 1, 5, exe=mgr["bash"])
+        p.add(21, 20, 6, exe=mgr["dd"])
+        self.assertTrue(kguard.package_transaction(12, proc=p.root, paths=paths))
+        self.assertTrue(kguard.package_transaction(14, proc=p.root, paths=paths))
+        self.assertFalse(kguard.package_transaction(21, proc=p.root, paths=paths))
+        # S-N3: un padre llamado dpkg que no es el dpkg del sistema (cp /bin/sh /tmp/x/dpkg), o el script detrás de -c
+        fake = os.path.join(tempfile.mkdtemp(dir=p.root), "dpkg")
+        open(fake, "w").close()
+        p.add(30, 1, 5, exe=fake)
+        p.add(31, 30, 6, exe=mgr["dd"])
+        p.add(32, 1, 5, exe=mgr["python3"], argv=[mgr["python3"], "-c", "x", mgr["unattended-upgrade"]])
+        p.add(33, 32, 6, exe=mgr["dd"])
+        self.assertFalse(kguard.package_transaction(31, proc=p.root, paths=paths))
+        self.assertFalse(kguard.package_transaction(33, proc=p.root, paths=paths))
 
     def test_decode_and_who_is_stopped(self):
         value = struct.pack("<QQQQQQQQQ", 2, 99, (1000 << 32) | 0, 501, 7, 722, 0, 1 | (kguard.CLS_NONADMIN << 8),
