@@ -249,15 +249,32 @@ def tag_of(path: str) -> str:
     return "arx-exfil-" + counter_name(path)[3:]
 
 
-def handle_of(tag: str) -> int | None:
-    """El handle de la regla con ese comentario en la cadena de exfiltración, o None."""
+def limit_rules() -> dict[str, int] | None:
+    """{comentario: handle} de las reglas de límite de Arx en la cadena de exfiltración; {} si la cadena (o la tabla)
+    no existe; None si no se pudo leer (revisión N6: «no está» y «no se sabe» son cosas distintas)."""
     try:
-        listing = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", CHAIN], capture_output=True, text=True,
-                                 timeout=15).stdout
+        r = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", CHAIN], capture_output=True, text=True,
+                           timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    m = re.search(rf'comment "{re.escape(tag)}" # handle (\d+)', listing or "")
-    return int(m.group(1)) if m else None
+    if r.returncode != 0:
+        return {} if re.search(r"No such file|does not exist", r.stderr or "") else None
+    return {m.group(1): int(m.group(2))
+            for m in re.finditer(r'comment "(arx-exfil-[A-Za-z0-9_]+)" # handle (\d+)', r.stdout or "")}
+
+
+def find_handle(tag: str) -> int | bool | None:
+    """El handle de la regla con ese comentario; False si no está; None si no se sabe."""
+    rules = limit_rules()
+    if rules is None:
+        return None
+    return rules.get(tag, False)
+
+
+def handle_of(tag: str) -> int | None:
+    """El handle de la regla con ese comentario, o None (no está o no se sabe: ver find_handle)."""
+    h = find_handle(tag)
+    return h if isinstance(h, int) and not isinstance(h, bool) else None
 
 
 def limit(path: str) -> tuple[str, dict | None]:

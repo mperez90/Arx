@@ -2309,8 +2309,10 @@ def _revert_exfil(revert: dict) -> str | None:
     path = str(revert.get("path") or "")
     h = None
     if exfil._PATH_RE.match(path) and revert.get("tag") == exfil.tag_of(path):
-        h = exfil.handle_of(revert["tag"])
+        h = exfil.find_handle(revert["tag"])
         if h is None:
+            return None   # revisión N6: no se pudo leer la cadena: sigue en vigor y se reintenta
+        if h is False:
             return tr("the limit was no longer in the kernel")
     elif isinstance(revert.get("handle"), int) and revert["handle"] > 0:
         h = revert["handle"]   # una versión anterior sin comentario: el handle que guardó
@@ -2334,14 +2336,19 @@ def _ufw_has_rule(rv: dict) -> bool | None:
         out = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return None
+    mine = rv.get("comment") is not None   # revisión N1: un registro nuevo solo cuenta su regla, la del comentario «arx»
+
+    def ours(ln: str) -> bool:
+        return not mine or re.search(rf"#\s*{re.escape(UFW_COMMENT)}\s*$", ln) is not None
     if rv.get("tool") == "ufw_ip":
         try:
             ip = str(_strict_ip(rv.get("ip")))
         except ValueError:
             return False
-        return any("DENY" in ln and re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) for ln in out.splitlines())
+        return any("DENY" in ln and re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) and ours(ln)
+                   for ln in out.splitlines())
     port, proto = rv.get("port"), rv.get("proto")
-    return any("DENY" in ln and ln.split()[0] == f"{port}/{proto}" for ln in out.splitlines() if ln.split())
+    return any("DENY" in ln and ln.split()[0] == f"{port}/{proto}" and ours(ln) for ln in out.splitlines() if ln.split())
 
 
 def _apply_revert(revert) -> str | None:
@@ -2352,18 +2359,22 @@ def _apply_revert(revert) -> str | None:
         return _revert_exfil(revert)
     argv = _revert_argv(revert)
     if argv and isinstance(revert, dict) and revert.get("tool") in ("ufw", "ufw_ip"):
-        # revisión 7d: las reglas de Arx llevan el comentario «arx» (el barrido de huérfanos las reconoce así); se quita
-        # la que lo lleva y, si no está, la de una versión anterior sin él
-        tried = []
-        for alt in (argv + ["comment", UFW_COMMENT], argv):
-            try:
-                r = subprocess.run(alt, capture_output=True, text=True, timeout=15)
-            except (OSError, subprocess.TimeoutExpired):
+        # revisión 7d y N1: las reglas de Arx llevan el comentario «arx». Un registro nuevo (que lo dice) se quita SOLO
+        # con el comentario: sin él, `ufw delete` quitaría también la regla igual del administrador. Uno de una versión
+        # anterior (sin comentario) se quita como se puso. ufw sale con 0 y «Could not delete non-existent rule» si no
+        # estaba: eso es «ya no está», no «quitada».
+        if revert.get("comment") is not None:
+            if revert.get("comment") != UFW_COMMENT:
                 return None
-            if getattr(r, "returncode", 1) == 0:
-                return " ".join(alt)
-            tried.append(bool(_GONE_RE.search(getattr(r, "stderr", "") or "")))
-        return " ".join(argv) if all(tried) else None
+            argv = argv + ["comment", UFW_COMMENT]
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        said = (getattr(r, "stdout", "") or "") + (getattr(r, "stderr", "") or "")
+        if _UFW_GONE.search(said) or _GONE_RE.search(said):
+            return tr("the ufw rule was no longer there")
+        return " ".join(argv) if getattr(r, "returncode", 1) == 0 else None
     if argv:
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
@@ -2545,9 +2556,13 @@ def _reanchor_iso(e: dict, key: str, mkey: str, n, wall: float, trust: bool) -> 
     return True
 
 
+_clock_noted = [None]   # monotónico de la última vez que este proceso reancló
+
+
 def note_clock(wall: float | None = None) -> float | None:
     """En cada vuelta del guardián: reancla los plazos persistidos a su tiempo observado. Devuelve el desvío de la pared
     que se dijo (`clock_jump`), o None."""
+    _clock_noted[0] = time.monotonic()
     w = obstime.wall_now() if wall is None else wall
     info = obstime.observe(w)
     n = obstime.now()
@@ -4413,14 +4428,13 @@ def _shadow_entry(user: str) -> list[str] | None:
 # `NFTSet=` de un set de Arx (systemd ≥ 254) y las reglas de ufw que llevan el comentario «arx». Al arrancar se
 # quitan los que ningún bloqueo ni intención pendiente nombra, y se dice (alto): dejar un servicio sin red o un origen
 # bloqueado para siempre sin que nadie lo decidiera es peor que soltarlo; si el ataque sigue, se vuelve a ver.
-SYSTEMD_CONTROL_DIR = "/etc/systemd/system.control"
 
 
-def sweep_orphans() -> list[dict]:
-    if not _is_linux_root():
-        return []
+def _orphan_refs() -> tuple[set, set, set]:
+    """(unidades confinadas, reglas de ufw, comentarios de exfil) que nombra algún bloqueo o intención: lo que NO es
+    huérfano. Se relee justo antes de cada borrado (revisión N8: un bloqueo nuevo pudo llegar entre medias)."""
     blocks = [b for b in _load_blocks() if isinstance(b, dict)] + _load_intents()
-    units, ufw_refs = set(), set()
+    units, ufw_refs, tags = set(), set(), set()
     for b in blocks:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         if rv.get("tool") == "confine":
@@ -4430,36 +4444,47 @@ def sweep_orphans() -> list[dict]:
             ufw_refs.add(("ip", str(rv.get("ip"))))
         elif rv.get("tool") == "ufw":
             ufw_refs.add(("port", f"{rv.get('port')}/{rv.get('proto')}"))
+        elif rv.get("tool") == "nft_exfil":
+            tags.add(str(rv.get("tag")))
+    return units, ufw_refs, tags
+
+
+def _still_orphan(kind: str, key) -> bool:
+    with config.locked():
+        units, ufw_refs, tags = _orphan_refs()
+    return {"unit": key not in units, "ufw": key not in ufw_refs, "exfil": key not in tags}[kind]
+
+
+def sweep_orphans() -> list[dict]:
+    if not _is_linux_root():
+        return []
     out = []
-    for path in sorted(glob.glob(os.path.join(_SYSTEMD_DIR, "*.d", _CONFINE_DROPIN))):
+    reload = False
+    # drop-ins de confinamiento: el de ExecStartPre y el de NFTSet= (revisión N2)
+    for name in (_CONFINE_DROPIN, _NFTSET_DROPIN):
+        for path in sorted(glob.glob(os.path.join(_SYSTEMD_DIR, "*.d", name))):
+            unit = os.path.basename(os.path.dirname(path))[:-2]
+            if not _UNIT_NAME_RE.match(unit) or not _still_orphan("unit", unit):
+                continue
+            with contextlib.suppress(OSError):
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read(65536)
+                m = re.search(r"add element inet arx (confined\d) '\{ \"([^\"]+)\" \}'", text)
+                if m:
+                    _nft_cgroup("delete", m.group(1), m.group(2).replace("\\\\", "\\").replace("%%", "%"))
+            if _remove_own_dropin(path):
+                reload = True
+                out.append({"what": "dropin", "unit": unit})
+    # NFTSet= de una versión anterior (set-property): sin las líneas de Arx, el resto del administrador intacto
+    for path in sorted(glob.glob(os.path.join(_SYSTEMD_CONTROL_DIR, "*.d", "50-NFTSet.conf"))):
         unit = os.path.basename(os.path.dirname(path))[:-2]
-        if unit in units or not _UNIT_NAME_RE.match(unit):
-            continue
-        with contextlib.suppress(OSError):
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                text = fh.read(65536)
-            m = re.search(r"add element inet arx (confined\d) '\{ \"([^\"]+)\" \}'", text)
-            if m:
-                _nft_cgroup("delete", m.group(1), m.group(2).replace("\\\\", "\\").replace("%%", "%"))
-            from arx.modules import integrity
-            integrity.retire_own(path)
-            os.unlink(path)
-            out.append({"what": "dropin", "unit": unit})
-    for path in sorted(glob.glob(os.path.join(SYSTEMD_CONTROL_DIR, "*.d", "*.conf"))):
-        unit = os.path.basename(os.path.dirname(path))[:-2]
-        if unit in units or not _UNIT_NAME_RE.match(unit):
-            continue
-        try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                text = fh.read(65536)
-        except OSError:
-            continue
-        if re.search(r"^NFTSet=.*inet:arx:confined\d", text, re.M):
-            subprocess.run(["systemctl", "set-property", unit, "NFTSet="], capture_output=True, timeout=15)
+        if _UNIT_NAME_RE.match(unit) and _still_orphan("unit", unit) and _strip_arx_nftset(unit):
+            reload = True
             out.append({"what": "nftset", "unit": unit})
-    if any(o["what"] == "dropin" for o in out):
+    if reload:
         subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
-    out += _sweep_ufw(ufw_refs)
+    out += _sweep_ufw()
+    out += _sweep_exfil()
     for o in out:
         record({"kind": "orphan_released", "sev": "high", "detail": tr(
             "something Arx had left in the system without a record was removed ({what}: {who}); if it was needed, "
@@ -4468,31 +4493,65 @@ def sweep_orphans() -> list[dict]:
 
 
 _UFW_ARX = re.compile(r"^\[\s*(\d+)\]\s+(\S+)(?:\s+\(v6\))?\s+DENY(?:\s+IN)?\s+(\S+)(?:\s+\(v6\))?\s+#\s*arx\s*$")
+_UFW_GONE = re.compile(r"non-existent|Could not delete", re.I)
 
 
-def _sweep_ufw(refs: set) -> list[dict]:
-    """Las reglas de ufw con el comentario «arx» que ningún bloqueo nombra, de la última a la primera (borrar por número
-    corre los números de las siguientes)."""
+def _sweep_ufw() -> list[dict]:
+    """Las reglas de ufw con el comentario «arx» que ningún bloqueo nombra. Revisión N8: se borran por su
+    especificación CON el comentario (nunca por número, que se corre, ni sin comentario, que podría ser la del
+    administrador), releyendo los registros justo antes."""
     if not shutil.which("ufw"):
         return []
     try:
         listing = subprocess.run(["ufw", "status", "numbered"], capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return []
-    gone = []
+    specs = []
     for line in listing.splitlines():
         m = _UFW_ARX.match(line.strip())
         if not m:
             continue
-        num, to, frm = int(m.group(1)), m.group(2), m.group(3)
-        ref = ("ip", frm) if to == "Anywhere" else ("port", to)
-        if ref not in refs:
-            gone.append((num, f"{to} ← {frm}"))
+        to, frm = m.group(2), m.group(3)
+        if to == "Anywhere":
+            try:
+                ref, argv = ("ip", str(_strict_ip(frm))), ["deny", "from", str(_strict_ip(frm))]
+            except ValueError:
+                continue
+        elif re.fullmatch(r"\d{1,5}/(?:tcp|udp)", to) and frm == "Anywhere":
+            ref, argv = ("port", to), ["deny", to]
+        else:
+            continue
+        if (ref, argv) not in specs:
+            specs.append((ref, argv))
     out = []
-    for num, rule in sorted(gone, reverse=True):
-        r = subprocess.run(["ufw", "--force", "delete", str(num)], capture_output=True, text=True, timeout=15)
+    for ref, argv in specs:
+        if not _still_orphan("ufw", ref):
+            continue
+        try:
+            r = subprocess.run(["ufw", "delete", *argv, "comment", UFW_COMMENT], capture_output=True, text=True,
+                               timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0 and not _UFW_GONE.search((r.stdout or "") + (r.stderr or "")):
+            out.append({"what": "ufw", "rule": " ".join(argv)})
+    return out
+
+
+def _sweep_exfil() -> list[dict]:
+    """Revisión N6: las reglas de límite de exfiltración de Arx (comentario arx-exfil-…) que ningún bloqueo nombra."""
+    from arx.modules import exfil
+    rules = exfil.limit_rules() or {}
+    out = []
+    for tag, handle in sorted(rules.items()):
+        if not _still_orphan("exfil", tag):
+            continue
+        h = exfil.find_handle(tag)   # el handle de ahora (la cadena pudo cambiar)
+        if not isinstance(h, int) or isinstance(h, bool):
+            continue
+        r = subprocess.run(["nft", "delete", "rule", "inet", "arx", exfil.CHAIN, "handle", str(h)],
+                           capture_output=True, text=True, timeout=15)
         if r.returncode == 0:
-            out.append({"what": "ufw", "rule": rule})
+            out.append({"what": "exfil", "rule": tag})
     return out
 
 
@@ -6319,7 +6378,7 @@ def _nft_put(name: str, element: str, timeout_min: int | None):
     dos órdenes dejaba un instante sin él). Los sets de redes (intervalos) siguen con las dos órdenes: los kernels
     antiguos no aceptan quitar y poner el mismo intervalo en una transacción."""
     timeout = _native_timeout(timeout_min)
-    if _NftView().has(name, element):   # revisión I: por netlink, solo ese set
+    if _NftView().state(name, element):   # revisión I: por netlink, solo ese set (sin saberlo: se añade)
         if not name.startswith("block_net"):
             r = _nft_replace(name, element, timeout)
             if r.returncode == 0:
@@ -6548,7 +6607,8 @@ def _unit_pinned(unit: str) -> bool:
     """¿Lleva la unidad el confinamiento persistente de Arx (su drop-in o NFTSet= con un set de Arx)?"""
     if not re.fullmatch(r"[A-Za-z0-9@_.:\\-]{1,200}\.(?:service|scope|slice)", unit):
         return False
-    if os.path.exists(os.path.join(_SYSTEMD_DIR, f"{unit}.d", _CONFINE_DROPIN)):
+    if os.path.exists(os.path.join(_SYSTEMD_DIR, f"{unit}.d", _CONFINE_DROPIN)) or \
+            os.path.exists(os.path.join(_SYSTEMD_DIR, f"{unit}.d", _NFTSET_DROPIN)):
         return True
     try:
         out = subprocess.run(["systemctl", "show", "-p", "NFTSet", "--value", unit], capture_output=True, text=True,
@@ -6573,7 +6633,7 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
             return False, rv   # un elemento que no valida nunca llegó al kernel
         if not (_is_linux_root() and _nft_available()):
             return None, rv
-        return (view or _NftView()).has(name, element), rv
+        return (view or _NftView()).state(name, element), rv   # revisión N7: sin saberlo, sin confirmar
     if tool == "nft_exfil":   # revisión G: la regla, por su comentario (el handle no se sabía al anotar)
         from arx.modules import exfil
         path = str(rv.get("path") or "")
@@ -6581,8 +6641,10 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
             return False, rv
         if not _is_linux_root():
             return None, rv
-        h = exfil.handle_of(rv["tag"])
-        return (True, {**rv, "handle": h}) if h else (False, rv)
+        h = exfil.find_handle(rv["tag"])   # revisión N6: no está (False) y no se sabe (None) son distintos
+        if h is None:
+            return None, rv
+        return (True, {**rv, "handle": h}) if h is not False else (False, rv)
     if tool == "usermod":
         st = _shadow_state(str(rv.get("user") or ""))
         if st is None:
@@ -6598,14 +6660,26 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
     if tool == "confine":
         if not _is_linux_root():
             return None, rv
-        units = [u for u in rv.get("units") or [] if isinstance(u, dict)
-                 and (_cgroup_in_set(str(u.get("set")), str(u.get("path") or "")) or _unit_pinned(str(u.get("unit"))))]
-        scopes = [sc for sc in rv.get("scopes") or [] if isinstance(sc, dict)
-                  and _cgroup_in_set(str(sc.get("set")), str(sc.get("path") or ""))]
+        unknown = False
+        units, scopes = [], []
+        for u in rv.get("units") or []:
+            if not isinstance(u, dict):
+                continue
+            st = _cgroup_in_set(str(u.get("set")), str(u.get("path") or ""))
+            if st or _unit_pinned(str(u.get("unit"))):
+                units.append(u)
+            unknown |= st is None
+        for sc in rv.get("scopes") or []:
+            if not isinstance(sc, dict):
+                continue
+            st = _cgroup_in_set(str(sc.get("set")), str(sc.get("path") or ""))
+            if st:
+                scopes.append(sc)
+            unknown |= st is None
         held = [p for p, h in _held_alive({"revert": {"pids": rv.get("stopped") or [], "births": {}}}) if h]
         frozen = [c for c in rv.get("frozen_cgroups") or [] if isinstance(c, str) and _cgroup_frozen(c)]
         if not (units or scopes or held or frozen):
-            return False, rv
+            return (None if unknown else False), rv   # revisión N7: netlink falló: sin confirmar, no «no está»
         return True, {**rv, "units": units, "scopes": scopes, "stopped": held, "frozen_cgroups": frozen}
     if tool == "ctr_freeze":
         got = _cgroup_frozen(str(rv.get("cgroup") or ""))
@@ -6665,11 +6739,22 @@ def reconcile_intents(now=None) -> list[dict]:
         nb["revert"] = rv
         if applied is None:
             nb["unconfirmed"] = True
+        hot = b.get("kind") == "hot_stop" and rv.get("tool") == "sigstop" and applied
+        if hot:
+            # revisión N3: lo que un vigía paró en caliente (ransomware, el gate, exec) nunca lo juzgó el barrido: no
+            # se suelta solo a los 60 min. Queda retenido hasta que alguien decida, con su pendiente y su aviso
+            nb.update(expires_at=None, hold=True, held_at=_iso(now))
+            nb.pop("exp_o", None)
         with config.locked():
             blocks = _load_blocks()
             blocks.append(nb)
             _save_blocks(blocks)
         _drop_intent(b["intent"])
+        if hot:
+            try:
+                _hold_pending(nb)
+            except Exception:  # noqa: BLE001 - el registro ya está; el pendiente se puede pedir a mano
+                pass
         out.append({"what": "adopted" if applied else "unconfirmed", "block": nb})
     for e in out:
         b = e["block"]
@@ -6791,13 +6876,32 @@ class _NftView:
             return _json_set(name)
         return None
 
-    def has(self, name: str, element: str) -> bool:
+    def state(self, name: str, element: str) -> bool | None:
+        """True / False, o None si no se puede saber (revisión N7: netlink falló y `nft get` tampoco contestó)."""
         if name not in self._sets:
             self._sets[name] = self._read(name)
         got = self._sets[name]
         if got is None:
-            return _nft_has(name, element)
+            return _nft_state(name, element)
         return _nft_canon(element) in got
+
+    def has(self, name: str, element: str) -> bool:
+        """Para reponer: sin saberlo, se da por presente (no se anuncia un firewall vaciado sin pruebas)."""
+        got = self.state(name, element)
+        return True if got is None else got
+
+
+def _nft_state(name: str, element: str) -> bool | None:
+    try:
+        r = subprocess.run(["nft", "get", "element", "inet", "arx", name, f"{{ {element} }}"],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode == 0:
+        return True
+    err = (r.stderr or "").strip()
+    # «No such file or directory» es que no está; otro error (ocupado, sin permiso, sin la tabla a medias) no dice nada
+    return False if not err or re.search(r"No such file|does not exist|not found", err, re.I) else None
 
 
 def _json_set(name: str) -> set[str] | None:
@@ -6871,6 +6975,13 @@ def restore_kernel_blocks(now=None) -> dict | None:
     """
     if not (_is_linux_root() and _nft_available()):
         return None
+    # revisión N5: el arranque temprano (arx service restore, antes de la red) repone sin haber pasado por la vuelta del
+    # guardián: primero, los plazos reanclados al tiempo observado (tras días apagada, la pared diría «vencido»)
+    if _clock_noted[0] is None or time.monotonic() - _clock_noted[0] > 10:
+        try:
+            note_clock()
+        except Exception:  # noqa: BLE001 - reponer no depende de esto
+            pass
     now = now or _now()
     ensure_permanent(now)
     upgrade_blocks(now)
@@ -7293,16 +7404,20 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
     systemd ≥ 254: `NFTSet=`. Antes (Ubuntu 22.04, Debian 12): un drop-in con `ExecStartPre`. systemd
     crea el cgroup antes de `ExecStartPre`, así que el set lo tiene antes de que arranque el programa
     (probado en Ubuntu 22.04 real). El `-` hace que un fallo de nft no impida arrancar el servicio."""
-    if _systemd_nftset():
-        subprocess.run(["systemctl", "set-property", name, f"NFTSet=cgroup:inet:arx:{set_name}"],
-                       capture_output=True, timeout=15)
-        return
     from arx.modules import integrity
     d = os.path.join(_SYSTEMD_DIR, f"{name}.d")
-    text = ("# Arx: confined without outbound network until you decide (arx accept).\n"
-            f"[Service]\nExecStartPre=-{shutil.which('nft') or '/usr/sbin/nft'} add element inet "
-            f"arx {set_name} '{{ \"{_exec_escape(path)}\" }}'\n")
-    target = os.path.join(d, _CONFINE_DROPIN)
+    if _systemd_nftset():
+        # revisión N2: en un drop-in PROPIO, no con `systemctl set-property … NFTSet=`: deshacer eso era
+        # `set-property … NFTSet=` (vacío), que vacía la lista ENTERA, también el NFTSet= que el administrador tuviera
+        # para esa unidad. El drop-in solo añade la entrada de Arx a la lista; quitarlo la quita, y nada más
+        text = ("# Arx: confined without outbound network until you decide (arx accept).\n"
+                f"[Service]\nNFTSet=cgroup:inet:arx:{set_name}\n")
+        target = os.path.join(d, _NFTSET_DROPIN)
+    else:
+        text = ("# Arx: confined without outbound network until you decide (arx accept).\n"
+                f"[Service]\nExecStartPre=-{shutil.which('nft') or '/usr/sbin/nft'} add element inet "
+                f"arx {set_name} '{{ \"{_exec_escape(path)}\" }}'\n")
+        target = os.path.join(d, _CONFINE_DROPIN)
     try:
         os.makedirs(d, exist_ok=True)
         # B98 (rc10, Rocky 9 con systemd 252): sin esto, el guardián avisaba en alto de su propio drop-in como «unidad
@@ -7326,18 +7441,62 @@ def _exec_escape(arg: str) -> str:
 
 
 def _unpin_confinement(name: str) -> None:
-    if _systemd_nftset():
-        subprocess.run(["systemctl", "set-property", name, "NFTSet="], capture_output=True, timeout=15)
+    """Quita lo que Arx puso para que el confinamiento sobreviva a los reinicios: sus drop-ins y, de una versión
+    anterior, su entrada de NFTSet= en el control de systemd (sin tocar las del administrador: revisión N2)."""
+    if not _UNIT_NAME_RE.match(name):
         return
+    changed = False
+    for target in (os.path.join(_SYSTEMD_DIR, f"{name}.d", _CONFINE_DROPIN),
+                   os.path.join(_SYSTEMD_DIR, f"{name}.d", _NFTSET_DROPIN)):
+        changed |= _remove_own_dropin(target)
+    changed |= _strip_arx_nftset(name)
+    if changed:
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+
+
+_NFTSET_DROPIN = "90-arx-nftset.conf"
+_ARX_NFTSET = re.compile(r"^NFTSet=.*\binet:arx:confined\d.*$")
+
+
+def _remove_own_dropin(target: str) -> bool:
     from arx.modules import integrity
-    target = os.path.join(_SYSTEMD_DIR, f"{name}.d", _CONFINE_DROPIN)
-    if os.path.exists(target):
-        integrity.retire_own(target)   # fuera de la base y de las propias ANTES de quitarlo (si no, «removed»)
+    if not os.path.exists(target):
+        return False
+    integrity.retire_own(target)   # fuera de la base y de las propias ANTES de quitarlo (si no, «removed»)
     try:
         os.unlink(target)
     except OSError:
-        return
-    subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+        return False
+    return True
+
+
+def _strip_arx_nftset(name: str) -> bool:
+    """Una versión anterior usaba `systemctl set-property U NFTSet=cgroup:inet:arx:…`, que systemd guarda en
+    /etc/systemd/system.control/U.d/50-NFTSet.conf. Se reescribe ese fichero sin las líneas de Arx (si no queda nada,
+    se quita): la lista del administrador (en su unidad o en sus drop-ins) vuelve a valer tal cual."""
+    path = os.path.join(_SYSTEMD_CONTROL_DIR, f"{name}.d", "50-NFTSet.conf")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read(65536).splitlines()
+    except OSError:
+        return False
+    if not any(_ARX_NFTSET.match(ln.strip()) for ln in lines):
+        return False
+    keep = [ln for ln in lines if not _ARX_NFTSET.match(ln.strip())]
+    meaningful = [ln for ln in keep if ln.strip().startswith("NFTSet=") and ln.strip() != "NFTSet="]
+    try:
+        if not meaningful:
+            os.unlink(path)
+        else:
+            # sin el «NFTSet=» vacío que deja set-property al principio: ese vaciaría también lo del administrador
+            body = [ln for ln in keep if ln.strip() != "NFTSet="]
+            tmp = path + ".arx-tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(body) + "\n")
+            os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
 
 
 # ── sesiones SSH ya abiertas: confinar sshd no las corta (B43) ──────────────
@@ -7603,13 +7762,13 @@ _SYSTEMD_CONTROL_DIR = "/etc/systemd/system.control"  # donde `systemctl set-pro
 def _pinned_units() -> list[str]:
     """Servicios atados a un set de confinamiento de Arx, se sepa o no por qué (un estado perdido)."""
     found = set()
-    for base, fname in ((_SYSTEMD_CONTROL_DIR, None), (_SYSTEMD_DIR, _CONFINE_DROPIN)):
+    for base, fnames in ((_SYSTEMD_CONTROL_DIR, None), (_SYSTEMD_DIR, (_CONFINE_DROPIN, _NFTSET_DROPIN))):
         try:
             dirs = [d for d in os.listdir(base) if d.endswith(".service.d")]
         except OSError:
             continue
         for d in dirs:
-            names = [fname] if fname else [n for n in os.listdir(os.path.join(base, d)) if n.endswith(".conf")]
+            names = list(fnames) if fnames else [n for n in os.listdir(os.path.join(base, d)) if n.endswith(".conf")]
             for n in names:
                 try:
                     with open(os.path.join(base, d, n), encoding="utf-8", errors="replace") as f:
@@ -8915,7 +9074,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                 return (tr("ufw already has a rule for port {port}: not touched (blocking would "
                            "destroy it). Install nftables to cut it without touching your rules",
                            port=port)), None
-            revert = {"tool": "ufw", "port": port, "proto": proto}
+            revert = {"tool": "ufw", "port": port, "proto": proto, "comment": UFW_COMMENT}   # revisión N1
             with _write_ahead(finding, revert) as w:   # 03-H8: una regla de ufw sobrevive a un reinicio
                 if not w.ok:
                     return w.refusal, None
@@ -9106,7 +9265,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         if shutil.which("ufw") and _ufw_active():
             # prepend: ufw aplica la primera regla que casa, y un `deny` añadido al final queda
             # detrás de tu `allow 22/tcp`: la IP "bloqueada" seguiría llegando al SSH.
-            revert = {"tool": "ufw_ip", "ip": ip}
+            revert = {"tool": "ufw_ip", "ip": ip, "comment": UFW_COMMENT}   # revisión N1
             with _write_ahead(finding, revert, ttl_min or None, decision=None if ttl_min else "pending",
                               group=None if ttl_min else finding.get("group")) as w:   # 03-H8: ufw sobrevive a reinicios
                 if not w.ok:
@@ -9257,6 +9416,7 @@ def _decision_now():
 # atascado más de ACT_WAIT_S), sigue sin reserva: nunca se queda sin contener por esperar.
 ACT_STRIPES = 256
 ACT_WAIT_S = 120.0
+_stripe_stopped: dict[int, dict] = {}
 
 
 @contextlib.contextmanager
@@ -9272,14 +9432,28 @@ def _reserve_fp(fp: str):
     try:
         (base / "act").mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(base / "act" / f"{n:02x}.lock", os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
-        deadline = time.monotonic() + ACT_WAIT_S
+        # revisión N9: un titular PARADO (un `arx` con Ctrl+Z que tiene la franja) haría esperar ACT_WAIT_S cada vez;
+        # como en config.locked (R10), mientras siga siendo ese proceso y siga parado, la espera es casi cero
+        wait = ACT_WAIT_S
+        held = _stripe_stopped.get(n)
+        if held:
+            now_st = config._proc_state(held["pid"])
+            if now_st and now_st.get("state") in ("T", "t") and now_st.get("start") == held.get("start"):
+                wait = config.STOPPED_HOLDER_WAIT_S
+            else:
+                _stripe_stopped.pop(n, None)
+        deadline = time.monotonic() + wait
         delay = 0.005
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _stripe_stopped.pop(n, None)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
+                    h = config._holder(fd)
+                    if h and h.get("state") in ("T", "t"):
+                        _stripe_stopped[n] = h
                     os.close(fd)
                     fd = None
                     break

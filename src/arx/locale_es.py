@@ -8262,6 +8262,8 @@ ES = {
         "que ningún bloqueo acaba antes ni dura más de lo decidido",
     "the limit was no longer in the kernel":
         "el límite ya no estaba en el kernel",
+    "the ufw rule was no longer there":
+        "la regla de ufw ya no estaba",
     "something Arx had left in the system without a record was removed ({what}: {who}); if it was needed, Arx will see "
     "the attack again":
         "se quitó algo que Arx había dejado en el sistema sin registro ({what}: {who}); si hacía falta, Arx volverá a "

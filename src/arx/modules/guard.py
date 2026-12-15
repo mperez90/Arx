@@ -2950,6 +2950,14 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         sensors.defer_window_writes(True)    # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho
         import atexit
         atexit.register(lambda: _quietly(sensors.flush_windows, None))
+        # 0.1.2 · estado (revisión N11): lo observado, guardado también al parar (si no, hasta 5 min por parada); con el
+        # SIGTERM por defecto el proceso moría sin pasar por atexit: sin la autoprotección, sale como un exit normal
+        from arx import obstime
+        atexit.register(lambda: _quietly(obstime.save_now, None))
+        import signal as _signal
+        if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
+                _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
+            _signal.signal(_signal.SIGTERM, lambda *_a: sys.exit(0))
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
     while True:

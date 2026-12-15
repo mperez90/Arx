@@ -447,7 +447,7 @@ class ExfilByItsComment(Base):
 
 
 class Orphans(Base):
-    """Revisión 7d: lo que Arx dejó en el sistema sin registro (drop-ins, NFTSet=, reglas de ufw «arx»), al arrancar."""
+    """Revisión 7d (y N2, N6, N8 de la segunda ronda): lo que Arx dejó en el sistema sin registro, al arrancar."""
 
     def test_orphans_are_released_and_what_a_block_names_is_kept(self):
         sysd = Path(self.d) / "systemd"
@@ -456,37 +456,69 @@ class Orphans(Base):
             (sysd / f"{unit}.d").mkdir(parents=True)
             (sysd / f"{unit}.d" / response._CONFINE_DROPIN).write_text(
                 f"[Service]\nExecStartPre=-/usr/sbin/nft add element inet arx confined2 '{{ \"system.slice/{unit}\" }}'\n")
+        (sysd / "otro.service.d").mkdir(parents=True)
+        (sysd / "otro.service.d" / response._NFTSET_DROPIN).write_text("[Service]\nNFTSet=cgroup:inet:arx:confined2\n")
         (ctl / "viejo.service.d").mkdir(parents=True)
-        (ctl / "viejo.service.d" / "50-NFTSet.conf").write_text("[Service]\nNFTSet=cgroup:inet:arx:confined2\n")
+        (ctl / "viejo.service.d" / "50-NFTSet.conf").write_text(
+            "[Service]\nNFTSet=\nNFTSet=cgroup:inet:admin:web\nNFTSet=cgroup:inet:arx:confined2\n")
         self.patch(response, "_SYSTEMD_DIR", str(sysd))
-        self.patch(response, "SYSTEMD_CONTROL_DIR", str(ctl))
+        self.patch(response, "_SYSTEMD_CONTROL_DIR", str(ctl))
         self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
         response._save_blocks([{"fp": "m", "expires_at": None, "revert": {
             "tool": "confine", "exe": None, "scopes": [],
             "units": [{"unit": "mio.service", "path": "system.slice/mio.service", "set": "confined2"}]}},
-            {"fp": "u", "expires_at": None, "revert": {"tool": "ufw_ip", "ip": "203.0.113.20"}}])
+            {"fp": "u", "expires_at": None, "revert": {"tool": "ufw_ip", "ip": "203.0.113.20", "comment": "arx"}}])
         status = ("Status: active\n\n     To                         Action      From\n     --                         ------      ----\n"
                   "[ 1] Anywhere                   DENY IN     203.0.113.20               # arx\n"
                   "[ 2] Anywhere                   DENY IN     203.0.113.21               # arx\n"
                   "[ 3] 22/tcp                     ALLOW IN    Anywhere\n"
-                  "[ 4] 9001/tcp                   DENY IN     Anywhere                   # arx\n")
+                  "[ 4] Anywhere                   DENY IN     203.0.113.22               # arx backup\n"
+                  "[ 5] 9001/tcp                   DENY IN     Anywhere                   # arx\n"
+                  "[ 6] 9001/tcp (v6)              DENY IN     Anywhere (v6)              # arx\n")
 
         def run(argv, **kw):
             argv = list(argv)
             self.calls.append(argv)
             if argv[:3] == ["ufw", "status", "numbered"]:
                 return subprocess.CompletedProcess(argv, 0, status, "")
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[:3] == ["nft", "-a", "list"]:
+                return subprocess.CompletedProcess(argv, 1, "", "Error: No such file or directory")
+            return subprocess.CompletedProcess(argv, 0, "Rule deleted", "")
         self.patch(response.subprocess, "run", run)
-        from arx.modules import integrity
+        from arx.modules import exfil, integrity
+        self.patch(exfil.subprocess, "run", run)
         self.patch(integrity, "retire_own", lambda p: None)
         out = response.sweep_orphans()
         self.assertFalse((sysd / "huerfano.service.d" / response._CONFINE_DROPIN).exists())
+        self.assertFalse((sysd / "otro.service.d" / response._NFTSET_DROPIN).exists())
         self.assertTrue((sysd / "mio.service.d" / response._CONFINE_DROPIN).exists())
-        self.assertIn(["systemctl", "set-property", "viejo.service", "NFTSet="], self.calls)
-        self.assertEqual([c for c in self.calls if c[:3] == ["ufw", "--force", "delete"]],
-                         [["ufw", "--force", "delete", "4"], ["ufw", "--force", "delete", "2"]])   # de la última a la primera
-        self.assertEqual(sorted(o["what"] for o in out), ["dropin", "nftset", "ufw", "ufw"])
+        # N2: la lista del administrador queda; solo sale la entrada de Arx (y nunca un «NFTSet=» que la vacíe)
+        self.assertEqual((ctl / "viejo.service.d" / "50-NFTSet.conf").read_text(),
+                         "[Service]\nNFTSet=cgroup:inet:admin:web\n")
+        self.assertFalse([c for c in self.calls if c[:2] == ["systemctl", "set-property"]])
+        # N8: por especificación CON el comentario, nunca por número ni sin comentario; el «arx backup» no es de Arx
+        self.assertEqual([c for c in self.calls if c[:2] == ["ufw", "delete"]],
+                         [["ufw", "delete", "deny", "from", "203.0.113.21", "comment", "arx"],
+                          ["ufw", "delete", "deny", "9001/tcp", "comment", "arx"]])
+        self.assertEqual(sorted(o["what"] for o in out), ["dropin", "dropin", "nftset", "ufw", "ufw"])
+
+    def test_a_block_registered_meanwhile_is_not_swept(self):
+        """N8: se relee bajo el cerrojo justo antes de cada borrado."""
+        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        status = "[ 1] Anywhere                   DENY IN     203.0.113.30               # arx\n"
+
+        def run(argv, **kw):
+            argv = list(argv)
+            self.calls.append(argv)
+            if argv[:3] == ["ufw", "status", "numbered"]:
+                # mientras se lista, otro proceso registra el bloqueo de esa IP
+                response.register_block({"kind": "auth_bruteforce", "detail": "x", "fp_key": "x"},
+                                        {"tool": "ufw_ip", "ip": "203.0.113.30", "comment": "arx"})
+                return subprocess.CompletedProcess(argv, 0, status, "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        self.patch(response.subprocess, "run", run)
+        self.assertEqual(response._sweep_ufw(), [])
+        self.assertFalse([c for c in self.calls if c[:2] == ["ufw", "delete"]])
 
 
 class HotStops(Base):

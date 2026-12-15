@@ -582,9 +582,15 @@ def process_claims(now: float | None = None) -> str | None:
     with config.locked("accounts"):
         d = load()
         c = d.get("claims") or {}
-        # 0.1.2 · estado (revisión R): un salto del reloj de 72 h completaba la sucesión sin veto. Pasa cuando han
-        # transcurrido las 72 h en la pared Y en tiempo observado (el que no mueve ningún salto: obstime)
-        if not c.get("since") or obstime.elapsed_for(c.get("since_o"), now - float(c["since"])) < EMERGENCY_WAIT_S:
+        # 0.1.2 · estado (revisión R y N10): un salto del reloj de 72 h completaba la sucesión sin veto. Con una marca
+        # de tiempo observado de esta época, decide SOLO ella (el que no mueve ningún salto, en ningún sentido: con el
+        # mínimo de las dos, un reloj atrasado un año la bloqueaba para siempre); sin marca, la pared, como antes
+        if not c.get("since"):
+            return None
+        waited = obstime.elapsed(c.get("since_o"))
+        if waited is None:
+            waited = now - float(c["since"])
+        if waited < EMERGENCY_WAIT_S:
             return None
         new = c.get("first")
         if (d["accounts"].get(new) or {}).get("role") != "admin":

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
 import secrets
 import threading
 import time
@@ -83,7 +84,9 @@ def _state(boot: float, boot_id: str) -> dict:
                 d = _load()
                 if d.get("boot") != boot_id or not isinstance(d.get("base"), (int, float)) or not d.get("epoch"):
                     last = float(d.get("last_o") or 0.0) if d.get("epoch") else 0.0
-                    d = {"epoch": d.get("epoch") or secrets.token_hex(6), "boot": boot_id, "base": last - boot,
+                    # revisión N11: desde el arranque del kernel la máquina ya estaba encendida (CLOCK_BOOTTIME empieza
+                    # en 0 al arrancar): lo observado sigue desde lo guardado MÁS ese rato, no desde que mira Arx
+                    d = {"epoch": d.get("epoch") or secrets.token_hex(6), "boot": boot_id, "base": last,
                          "last_o": last, "last_wall": float(d.get("last_wall") or 0.0), "ref": None}
                     config.write_json(_path(), d, soft=True)
         except OSError:
@@ -165,20 +168,57 @@ def elapsed_for(m, wall_elapsed: float, ends_loosening: bool = False) -> float:
 TIME_ERROR = 5
 
 
-def synced() -> bool:
-    """adjtimex(2) con modes=0 solo lee: TIME_ERROR (5) = reloj sin sincronizar (STA_UNSYNC). Fuera de Linux, o si no se
-    puede preguntar, se da por bueno (lo que importa ya va por tiempo observado)."""
+TIMESYNC_FLAG = "/run/systemd/timesync/synchronized"
+SYNCED_CACHE_S = 60.0
+_synced_cache: dict = {}
+
+
+def _adjtimex() -> bool | None:
+    """adjtimex(2) con modes=0 solo lee: TIME_ERROR (5) = sin sincronizar (STA_UNSYNC). None si no se puede preguntar:
+    fuera de Linux, o dentro del servicio de Arx, donde ProtectClock=yes (y el seccomp de @clock) lo niegan con EPERM
+    (revisión N4: synced() quedaba siempre en False en producción)."""
     try:
         libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
         fn = libc.adjtimex
     except (OSError, AttributeError):
-        return True
+        return None
     buf = ctypes.create_string_buffer(512)   # struct timex (208 bytes en 64 bits) con modes = 0
     try:
         rc = fn(buf)
     except OSError:
-        return True
-    return rc != TIME_ERROR and rc >= 0
+        return None
+    if rc < 0:
+        return None
+    return rc != TIME_ERROR
+
+
+def _timedatectl() -> bool | None:
+    import subprocess
+    try:
+        r = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True,
+                           text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    v = (r.stdout or "").strip().lower()
+    return True if v == "yes" else False if v == "no" else None
+
+
+def synced() -> bool:
+    """¿Está sincronizado el reloj del sistema? adjtimex primero; si lo niega el sandbox, la marca de
+    systemd-timesyncd y, si no, timedated (NTPSynchronized, que lee adjtimex fuera del sandbox y vale también con
+    chrony). Sin forma de saberlo, se da por bueno (lo que importa ya va por tiempo observado). Un minuto de caché."""
+    now = time.monotonic()
+    hit = _synced_cache.get("v")
+    if hit is not None and now - hit[0] < SYNCED_CACHE_S:
+        return hit[1]
+    got = _adjtimex()
+    if got is None and os.path.exists(TIMESYNC_FLAG):
+        got = True
+    if got is None:
+        got = _timedatectl()
+    v = True if got is None else got
+    _synced_cache["v"] = (now, v)
+    return v
 
 
 def floor() -> float:
@@ -238,6 +278,26 @@ def observe(wall: float | None = None, boot: float | None = None, boot_id: str |
     return out
 
 
+def save_now() -> None:
+    """Guarda ya lo observado (al parar el servicio: revisión N11, que no se pierdan hasta PERSIST_EVERY_S)."""
+    w, b, bid = _readings()
+    st = _state(b, bid)
+    if not st:
+        return
+    o = st["base"] + b
+    with _lock:
+        try:
+            with config.locked("obstime", timeout=5):
+                d = _load()
+                if d.get("boot") == bid and d.get("epoch") == st["epoch"]:
+                    d["last_o"] = max(float(d.get("last_o") or 0.0), o)
+                    if trustworthy_wall_against(w, d):
+                        d["last_wall"] = max(float(d.get("last_wall") or 0.0), w)
+                    config.write_json(_path(), d, soft=True)
+        except OSError:
+            pass
+
+
 def trustworthy_wall_against(wall: float, d: dict) -> bool:
     return synced() and wall >= float(d.get("last_wall") or 0.0) - 1.0
 
@@ -245,3 +305,4 @@ def trustworthy_wall_against(wall: float, d: dict) -> bool:
 def reset_cache() -> None:
     """Para las pruebas (otro directorio de estado, otro «arranque»)."""
     _cache.clear()
+    _synced_cache.clear()
