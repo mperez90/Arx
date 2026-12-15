@@ -568,9 +568,14 @@ class AuthorityQuorum(unittest.TestCase):
         w.cycle()
         return out
 
-    def _beacon_case(self, commit_before=True, verified=True, same_asn=False, tweak=None):
+    def _beacon_case(self, commit_before=True, verified=True, same_asn=False, tweak=None, big=False):
         import test_0123_authority as ta
         w = ta.mature(self)
+        if big:   # una red ya grande: por encima de los mínimos del arranque
+            from unittest import mock
+            p = mock.patch.multiple(jury, BOOTSTRAP_MIN_POOL=1, BOOTSTRAP_MIN_ASNS=1)
+            p.start()
+            self.addCleanup(p.stop)
         if verified:   # revisión (Sybil): solo cuenta el beacon_here de nodos atestados, con antigüedad, uno por ASN
             w.authority._attest = lambda beat, node, at, asn, country: {"state": "verified", "provider": "test"}
             w.authority.store.db.execute("UPDATE nodes SET att_state = 'verified', first_seen = first_seen - ?",
@@ -602,11 +607,22 @@ class AuthorityQuorum(unittest.TestCase):
         return w, ta, lead
 
     def test_sybil_unattested_or_same_network_jurors_do_not_count(self):
-        """Revisión (Sybil): dos jurados con beacon_here propio pero sin atestar, o en la misma red, no confirman."""
+        """Revisión (Sybil): dos jurados con beacon_here propio pero sin atestar, o en la misma red, no confirman. Decisión
+        9: en una red pequeña ese caso va a revisión humana («beacon_unverified»), nunca se publica solo; con la red ya
+        grande, se rechaza."""
+        for kw in ({"verified": False}, {"same_asn": True}):
+            w, _ta, lead = self._beacon_case(**kw)
+            self.assertEqual((w.case(lead)["status"], w.case(lead)["reason"]), ("escalated", "beacon_unverified"), kw)
+            self.assertFalse((w.published("network.json", "feed") or {}).get("items"))
+        w, _ta, lead = self._beacon_case(verified=False, big=True)
+        self.assertEqual((w.case(lead)["status"], w.case(lead)["reason"]), ("rejected", "confirmations"))
+
+    def test_an_unverified_beacon_approved_by_a_person_is_published(self):
         w, _ta, lead = self._beacon_case(verified=False)
-        self.assertEqual(w.case(lead)["status"], "rejected")
-        w, _ta, lead = self._beacon_case(same_asn=True)
-        self.assertEqual(w.case(lead)["status"], "rejected")
+        w.authority.approve(lead)
+        w.cycle()
+        (item,) = w.published("network.json", "feed")["items"]
+        self.assertEqual(len(item["draw"]["obs_ok"]), 2)   # lo firmó la autoridad tras la revisión
 
     def test_a_beacon_here_committed_only_after_the_case_does_not_count(self):
         """L3-3: un jurado Sybil que «ve» el latido solo después de conocer el caso (su compromiso llega tarde)."""

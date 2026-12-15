@@ -1084,9 +1084,11 @@ class Authority:
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": int(self.clock()), **entry}, sort_keys=True) + "\n")
 
-    def _obs_ok(self, case, votes: dict) -> set | None:
+    def _obs_ok(self, case, votes: dict, strict: bool = True) -> set | None:
         """L3-3: los jurados de un caso «beacon» cuyo beacon_here abre una hoja del compromiso que publicaron en un
-        latido llegado al relevo ANTES de que la autoridad viera el caso. None si el caso no es «beacon»."""
+        latido llegado al relevo ANTES de que la autoridad viera el caso. None si el caso no es «beacon». `strict`
+        (por omisión): además, solo de nodos atestados, con antigüedad y uno por ASN; sin él, sin esas condiciones
+        (para mandar a revisión humana lo que solo pasaría sin ellas, decisión 9)."""
         if case["kind"] != "beacon":
             return None
         try:
@@ -1107,6 +1109,9 @@ class Authority:
                 continue
             # revisión (Sybil): una observación propia solo cuenta de un nodo con identidad que cuesta: atestado (su
             # proveedor de nube lo firma), con antigüedad, y una por red (ASN): mil llaves en una red son una
+            if not strict:
+                out.add(juror)
+                continue
             node = self.store.one("SELECT asn, first_seen, att_state FROM nodes WHERE node = ?", juror)
             if not node or node["att_state"] != "verified" or node["asn"] is None \
                     or now - int(node["first_seen"] or now) < self.policy.beacon_obs_age:
@@ -1146,8 +1151,10 @@ class Authority:
                 if result["vetoes"]:
                     why = "veto"
                 elif not result["approved"]:
-                    self._close(case["case_id"], "rejected", "confirmations")
-                    continue
+                    if not self._unverified_beacon_for_review(case, keys, votes):
+                        self._close(case["case_id"], "rejected", "confirmations")
+                        continue
+                    why = "beacon_unverified"
                 elif case["pool_size"] < jury.BOOTSTRAP_MIN_POOL or case["pool_asns"] < jury.BOOTSTRAP_MIN_ASNS:
                     why = "bootstrap"
                 else:
@@ -1155,6 +1162,25 @@ class Authority:
                     continue
                 self._close(case["case_id"], "escalated", why)
                 self._escalation_log({"why": why, **self.evidence(case["case_id"])})
+
+    def _unverified_beacon_for_review(self, case, keys: list, votes: dict) -> bool:
+        """Decisión 9 (aprobada por Mauricio): las condiciones duras de un beacon_here (nodo atestado, ≥ 30 días, uno
+        por ASN) se mantienen; mientras la red sea pequeña (por debajo de los mínimos del arranque, como «bootstrap»),
+        un caso «beacon» que SOLO pasaría contando los beacon_here que no las cumplen va a revisión humana (escalated,
+        «beacon_unverified») en vez de rechazarse. Nunca se publica solo; la persona decide."""
+        if case["kind"] != "beacon":
+            return False
+        if not (case["pool_size"] < jury.BOOTSTRAP_MIN_POOL or case["pool_asns"] < jury.BOOTSTRAP_MIN_ASNS):
+            return False
+        relaxed = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case),
+                             obs_ok=self._obs_ok(case, votes, strict=False))
+        return bool(relaxed["approved"]) and not relaxed["vetoes"]
+
+    @staticmethod
+    def _review_relaxed(case) -> bool:
+        """¿Ese caso fue a revisión por «beacon_unverified»? (su aprobación y su ítem cuentan los beacon_here sin las
+        condiciones duras: lo firmó la autoridad tras la revisión humana)."""
+        return str(case["reason"] or "").endswith("beacon_unverified")
 
     # ── revisión humana y reputación ─────────────────────────────────────────
     def evidence(self, case_id: str) -> dict:
@@ -1192,7 +1218,7 @@ class Authority:
             keys = [p["node"] for p in json.loads(case["panel"])]
             votes = {k: v for k, v in self._votes(case_id).items() if k in keys}
             result = jury.tally(keys, votes, case["n"], self.net, case["kind"], self._period(case),
-                                obs_ok=self._obs_ok(case, votes))
+                                obs_ok=self._obs_ok(case, votes, strict=not self._review_relaxed(case)))
             if result["confirms"] < result["need"]:
                 raise ValueError(f"only {result['confirms']} of {result['need']} confirmations: every Arx would reject it")
             self._close(case_id, "approved", f"review: {case['reason']}")
@@ -1328,7 +1354,8 @@ class Authority:
             keys = [p["node"] for p in drawn]
             verified = sorted(p["node"] for p in drawn if p.get("v") in jury.VERIFIED)
             votes = {r["juror"]: r for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", c["case_id"])}
-            obs_ok = self._obs_ok(c, {k: json.loads(r["body"]) for k, r in votes.items()})
+            obs_ok = self._obs_ok(c, {k: json.loads(r["body"]) for k, r in votes.items()},
+                                  strict=not self._review_relaxed(c))
             item = {"ctx": "arx-network-item-v1", "net": self.net, "case_id": c["case_id"],
                     "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"],
                     "expires": c["approved_at"] + (jury.BEACON_ITEM_TTL_S if c["kind"] == "beacon"
