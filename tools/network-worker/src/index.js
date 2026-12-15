@@ -4,6 +4,7 @@
 
 import { HEX64, HttpError, b64decode, b64encode, hex, isObj, openEnvelope, readBody, sha256, utf8 } from "./envelope.js";
 import { prefixHash } from "./prefix.js";
+import { canaryHit, dnsEcho, exportEchoes, purgeCanaries, register as canaryRegister } from "./canary.js";
 
 const MAX_BODY = 16 * 1024;
 // Una muestra de 1 MiB + 16 va en base64 dentro de un payload que va otra vez en base64: ≈ 1,79 MiB con 25 envolturas
@@ -352,8 +353,9 @@ async function exportRows({ env, e }) {
 // dentro. `at` creciente por nombre: un sobre viejo repetido (dentro de los 300 s) no vuelve a una versión anterior.
 // Los tres nombres son índices firmados; los paneles y la piscina van además en páginas network-<familia>-<1..256>.json
 // (sin firmar: el índice firma el sha256 de cada una). Nombre estricto: sin ceros a la izquierda ni nada más.
-const INDEXES = new Set(["network.json", "network-panels.json", "network-pool.json"]);
-const PAGE = /^network-(?:panels|pool)-(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json$/;
+// 0.1.2 · canarios: el canal de los ecos (`canary.json`, índice firmado, y `canary-<k>.json`, sus páginas)
+const INDEXES = new Set(["network.json", "network-panels.json", "network-pool.json", "canary.json"]);
+const PAGE = /^(?:network-(?:panels|pool)|canary)-(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json$/;
 const PAGE_TTL_S = 7 * DAY; // la autoridad resube cada pocas horas lo que sigue citando: lo que pasa de 7 días, sobra
 const isPublished = (name) => typeof name === "string" && (INDEXES.has(name) || PAGE.test(name));
 const MAX_PUBLISHED = 1_900_000; // bytes; una fila de D1 admite 2 000 000
@@ -441,6 +443,7 @@ export async function purge(env, now) {
     env.DB.prepare("DELETE FROM published WHERE at < ?1 AND (name GLOB 'network-panels-[1-9]*.json' " +
       "OR name GLOB 'network-pool-[1-9]*.json')").bind(now - PAGE_TTL_S),
   ]);
+  await purgeCanaries(env, now, PAGE_TTL_S); // 0.1.2 · canarios: en su lote (sin la migración 0003, no rompe esta)
 }
 
 // ── rutas ────────────────────────────────────────────────────────────────────
@@ -455,9 +458,24 @@ const ROUTES = {
 };
 const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 
+// 0.1.2 · canarios: las rutas del eco (el registro y lo del NAS; el disparo va por el nombre, no por la ruta)
+const CANARY_ROUTES = { "/canary/v1/register": canaryRegister, "/canary/v1/export": exportEchoes,
+  "/canary/v1/dns": dnsEcho };
+
+function isCanaryHost(hostname, zone) {
+  return typeof zone === "string" && zone.length > 0 && hostname.toLowerCase().replace(/\.$/, "").endsWith(`.${zone}`);
+}
+
 export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1000)) {
-  const path = new URL(request.url).pathname;
+  const url = new URL(request.url);
+  const path = url.pathname;
   try {
+    // un disparo de canario: cualquier método y ruta bajo la zona del eco; responde antes de mirar nada
+    if (isCanaryHost(url.hostname, env.CANARY_ZONE)) return await canaryHit(request, env, _ctx, now);
+    if (CANARY_ROUTES[path]) {
+      if (request.method !== "POST") return json(404, { error: "not found" });
+      return await CANARY_ROUTES[path](request, env, now);
+    }
     if (path === "/reports" || path.startsWith("/reports/")) return json(410, { error: "gone: update Arx" });
     if (path === "/network/v1/stats" && request.method === "GET") return await stats(env, now);
     const pub = VACCINES.exec(path);

@@ -42,6 +42,28 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 `case` and `export` requests also sign the path they are meant for: a request signed for one does not work on the
 other.
 
+### Canary echoes (0.1.2)
+
+An Arx canary with an echo carries an address that exists only for it (`https://<token>.<zone>`, `db-<token>.<zone>`,
+…). When someone tries the credential from their own machine, the request reaches this Worker through a proxied
+wildcard record of the echo zone (`CANARY_ZONE`). The design is in the Arx repository's development notes
+(`0.1.2-canarios-diseno.md`); in short:
+
+| Endpoint | What it does |
+|---|---|
+| any request to `[prefix-]<32 hex>.<CANARY_ZONE>` | Answers at once with a believable error (an S3 `403 InvalidAccessKeyId`, a Kubernetes `401 Status`, an npm, GitLab or Elasticsearch `401`), **the same whether or not the token exists**. Afterwards (`waitUntil`), if `sha256("arx-canary-id-v1\|" + token)` is registered, the echo (time, ASN, AS name, country, IP, client family, user agent, method) is sealed for that canary's X25519 box (`src/sealbox.js`, the same format as Arx's `sealbox.seal_to`) and stored. D1 never holds an echo in clear. |
+| `POST /canary/v1/register` | `{"ctx": "arx-canary-reg-v1", "net", "items": [{"tid", "box"}]}` (1-16, unsigned: registering gives nothing but echoes of your own canaries). A `tid` keeps its first box forever (`conflict` otherwise); the same box renews it for 400 days. Answers each item's status (`ok`, `conflict`, `quota`) and the caller's IP (`you`), so a host can recognise echoes it triggered itself. |
+| `POST /canary/v1/export` | Only for `NAS_PUBKEY` (`arx-req-v1`, `path` signed): sealed echoes above a `cursor`, up to 500. |
+| `POST /canary/v1/dns` | Only for `NAS_PUBKEY` (`arx-canary-dns-v1`): one echo the authority saw in the zone's DNS analytics (`tid`, `seen`, `qtype`, `colo`), sealed the same way. |
+| `GET /vaccines/canary.json`, `/vaccines/canary-<k>.json` | The echo channel the authority publishes (signed index and pages by `tid` bucket), like the other files. |
+
+Limits: the `RL` binding per source prefix before anything is stored; one echo per (canary, source prefix) and minute;
+20 per canary and day; 200 per source prefix and day; `MAX_CANARY_HITS_DAY` (5000) for the whole network and day; 64
+new canaries per prefix and day and `MAX_CANARY_TOKENS_DAY` (20 000) in all (renewing never counts). What goes over a
+limit is not stored, and the answer does not change. The daily cron deletes echoes after 7 days, expired canaries, and
+the source and registration prefixes after 24 h (they only serve the daily limits). Sealing costs ~1-3 ms of CPU per
+echo (X25519 in plain JavaScript).
+
 ## Limits
 
 Keys cost nothing to make, so per-key limits alone do not stop a flood. On top of them, by caller prefix (see below):
@@ -94,6 +116,10 @@ wrangler deploy --env staging                    # then check staging (a heartbe
 wrangler d1 migrations apply arx-network --remote
 wrangler deploy
 ```
+
+For the canary echoes (0.1.2) the migration is `0003_canaries.sql`, plus the new routes and `CANARY_ZONE` (see
+`wrangler.toml`). Without the migration the network keeps working (the daily purge of the canary tables runs in its
+own batch) and a canary request is answered the same; nothing is stored until it is applied.
 
 From 0.1.1.1 to 0.1.2 the migration is `0002_votes_prefix.sql` (the per-prefix vote limit). If the new Worker goes
 out before it, votes still go in with the per-juror limit only, as in 0.1.1.1, until the migration is applied; nothing
