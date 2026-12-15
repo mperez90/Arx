@@ -190,6 +190,60 @@ _ROWS: tuple[tuple[str, str, str], ...] = (
     ("strace", "exec write", "strace(1): «[-u username] command [args]» → exec; strace(1): «-o filename» → write"),
     ("ltrace", "exec write", "ltrace(1): «[[--] command [arg ...]]» → exec; ltrace(1): «-o, --output filename» "
                              "→ write"),
+    # ── red y transferencia ──
+    ("ssh", "exec load", "ssh(1): «-o option» → exec; "
+                         "ssh_config(5): «ProxyCommand», «LocalCommand», «KnownHostsCommand» → exec; "
+                         "ssh(1): «-I pkcs11» → load; ssh_config(5): «PKCS11Provider» → load"),
+    ("scp", "exec read write", "scp(1): «-S program», «-D sftp_server_path», «-o ssh_option» → exec; "
+                               "scp(1): «local pathname» → read, write"),
+    ("sftp", "exec read write", "sftp(1): «-S program», «-D sftp_server_command», «!command» → exec; "
+                                "sftp(1): «put [-afpR] local-path [remote-path]» → read; "
+                                "sftp(1): «get [-afpR] remote-path [local-path]» → write"),
+    ("ssh-keygen", "load write", "ssh-keygen(1): «-D pkcs11» → load; ssh-keygen(1): «-f filename» → write"),
+    ("rsync", "exec read write", "rsync(1): «--rsh=COMMAND, -e», «--rsync-path=PROGRAM» → exec; "
+                                 "rsync(1): «Local:» → read, write"),
+    ("ftp", "exec read write", _FTP),
+    ("tnftp", "exec read write", _FTP),
+    ("telnet", "exec", "telnet(1): «! [command]» → exec"),
+    ("smbclient", "exec read write", "smbclient(1): «! [shell command]» → exec; "
+                                     "smbclient(1): «put <local file name> [remote file name]» → read; "
+                                     "smbclient(1): «get <remote file name> [local file name]» → write"),
+    ("socat", "exec read write", "socat(1): «EXEC:<command-line>», «SYSTEM:<shell-command>» → exec; "
+                                 "socat(1): «OPEN:<filename>» → read; socat(1): «CREATE:<filename>» → write"),
+    ("nc", "exec", _NC),
+    ("netcat", "exec", _NC),
+    ("nc.traditional", "exec", "nc.traditional(1): «-e filename», «-c string» → exec"),
+    ("ncat", "exec load", "ncat(1): «-e command, --exec command», «-c command, --sh-exec command» → exec; "
+                          "ncat(1): «--lua-exec file» → load"),
+    ("curl", "read write", "curl(1): «file://», «-T, --upload-file <file>» → read; curl(1): «-o, --output <file>» "
+                           "→ write"),
+    ("wget", "exec read write", "wget(1): «--use-askpass=command» → exec; wget(1): «--post-file=file» → read; "
+                                "wget(1): «-O file», «--output-document=file» → write"),
+    ("openssl", "read write load", "openssl-enc(1ssl): «-in filename» → read; "
+                                   "openssl-enc(1ssl): «-out filename» → write; openssl(1ssl): «-provider name» "
+                                   "→ load"),
+    ("gpg", "exec read write", "gpg(1): «--photo-viewer string», «show-photos» → exec; gpg(1): «--store» → read; "
+                               "gpg(1): «--output file» → write"),
+    ("nmap", "load write", "nmap(1): «--script filename|category|directory/|expression[,...]» → load; "
+                           "nmap(1): «-oN filespec (normal output)» → write"),
+    ("tcpdump", "exec write", "tcpdump(8): «-z postrotate-command», «-Z user» → exec; tcpdump(8): «-w file» → write"),
+    ("openvpn", "exec load", "openvpn(8): «--up cmd», «--script-security level» → exec; "
+                             "openvpn(8): «--plugin args» → load"),
+    ("dhclient", "exec", "dhclient(8): «-sf script-file» → exec"),
+    ("iptables-legacy", "exec", _IPT),
+    ("ip6tables-legacy", "exec", _IPT),
+    ("ip", "exec", "ip-netns(8): «ip netns exec» → exec"),
+    # ── bases de datos ──
+    ("mysql", "exec write env", _MARIADB),
+    ("mariadb", "exec write env", _MARIADB),
+    ("psql", "exec read write env", "psql(1): «\\! [ command ]», «\\o or \\out [ |command ]» → exec; "
+                                    "psql(1): «\\copy» → read; "
+                                    "psql(1): «\\o or \\out [ filename ]», «\\w or \\write filename» → write; "
+                                    "psql(1): «PSQL_PAGER», «PAGER», «PSQL_EDITOR» → env"),
+    ("sqlite3", "exec read write load", "sqlite3 :memory: .help: «.shell CMD ARGS...», «.system CMD ARGS...» "
+                                        "→ exec; sqlite3 :memory: .help: «.import FILE TABLE» → read; "
+                                        "sqlite3 :memory: .help: «.output ?FILE?», «.once ?OPTIONS? ?FILE?» → write; "
+                                        "sqlite3 :memory: .help: «.load FILE ?ENTRY?» → load"),
 
 )
 
