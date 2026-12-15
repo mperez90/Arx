@@ -867,6 +867,63 @@ class RootBeforeArming(unittest.TestCase):
         self.assertNotIn("Requires=", text)                               # solo orden: si no arranca, ellos sí
 
 
+class ValuableTrees(unittest.TestCase):
+    """Revisión de L1 (punto 5c): árboles valiosos (lo de root, en test_0112_lim_kernel_root)."""
+
+    def test_settings(self):
+        v = kshield.valuable_settings({"kernel": {"valuable": {"trees": ["/srv/data", "rel", "/"], "budget": 3,
+                                                               "window_s": 99999, "snapshots": True}}})
+        self.assertEqual((v["trees"], v["budget"], v["window_s"], v["snapshots"]),
+                         ([os.path.realpath("/srv/data")], 10, 3600, True))
+        self.assertEqual(kshield.valuable_settings({})["trees"], [])
+
+    def test_the_programs_assemble(self):
+        off = {**OFF, "func_ids": {}}
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7}
+        for _name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items():
+            self.assertGreater(len(kshield.valuable_program(off, fds, kind, arg)), 8 * kshield.VT_DEPTH * 10)
+
+    def test_snapshots_where_the_filesystem_allows(self):
+        root = tempfile.mkdtemp(dir=_TMP)
+        mi = os.path.join(root, "mountinfo")
+        tree = os.path.join(root, "data")
+        os.makedirs(tree)
+        calls = []
+
+        def run(cmd):
+            calls.append(cmd)
+            return mock.Mock(returncode=0, stdout="pool/data@arx-1\npool/data@arx-2\n")
+        with open(mi, "w") as f:
+            f.write(f"30 1 0:40 / {tree} rw - btrfs /dev/sdb rw\n")
+        r = kshield.snapshot_tree(tree, run=run, stamp="S1", mountinfo=mi)
+        self.assertEqual((r["ok"], r["how"]), (True, "btrfs"))
+        self.assertIn(["btrfs", "subvolume", "snapshot", "-r", tree, os.path.join(root, ".arx-snapshots", "data-S1")],
+                      calls)
+        calls.clear()
+        with open(mi, "w") as f:
+            f.write(f"30 1 0:40 / {tree} rw - zfs pool/data rw\n")
+        r = kshield.snapshot_tree(tree, run=run, stamp="S2", mountinfo=mi)
+        self.assertEqual((r["ok"], r["name"]), (True, "pool/data@arx-S2"))
+        with open(mi, "w") as f:
+            f.write(f"30 1 8:1 / {tree} rw - ext4 /dev/sda1 rw\n")
+        r = kshield.snapshot_tree(tree, run=run, stamp="S3", mountinfo=mi)
+        self.assertFalse(r["ok"])
+        self.assertIn("ext4", r["why"])
+
+    def test_the_brake_becomes_a_high_alert(self):
+        f = kshield.valuable_finding({"uid": 1000, "user": "ana", "tree": "/srv/data", "n": 7, "budget": 200,
+                                      "window_s": 60})
+        self.assertEqual((f["kind"], f["sev"], f["item"]), ("valuable_brake", "high", "ana|/srv/data"))
+        self.assertIn("/srv/data", f["detail"])
+        from arx.modules import kcover
+        kcover._state.pop("snap_at", None)
+        cfg = {"kernel": {"valuable": {"trees": ["/nonexistent-arx-tree"], "snapshots": True}}}
+        with mock.patch.object(kshield, "snapshot_tree", return_value={"ok": False, "why": "ext4: no"}):
+            (g,) = kcover.valuable_snapshots(cfg, 1e9)
+            self.assertEqual(g["kind"], "valuable_no_snapshot")
+            self.assertEqual(kcover.valuable_snapshots(cfg, 1e9 + 4000), [])   # se dice una vez
+
+
 class GateOps(unittest.TestCase):
     class Lin:
         def __init__(self):

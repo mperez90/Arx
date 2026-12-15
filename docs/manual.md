@@ -2332,6 +2332,24 @@ credforge still armed), and processes already running in a container when the ma
 itself runs inside a container with its own pid namespace, the kernel's pids are not the ones it sees: escapes and
 holds are left to the sweep, and `arx status` says so. Uninstalling Arx removes the pins.
 
+When credforge arms without that continuity (the first start after boot, or a new form of its maps), what is already
+running as root is taken as legitimate. Arx then looks where each of those came from: a root parent, a set-uid root
+program (sudo, su) or an elevation the journal logged (pkexec, doas) explains it; a root whose parent is not root,
+from a program that is not set-uid and with no trace, is what a kernel exploit leaves, and it is a medium alert
+(`root_unexplained`), never a denial. The gate starts before ssh, cron and user sessions, so at boot there is nothing
+to classify. Docker inside a container: its own runc is exempt by its inode only if it is as its image shipped it (not
+in the writable layer of its overlay); a changed one is not exempt and `arx status` says so.
+
+**Valuable trees (optional).** For folders whose loss would hurt (shares, databases' dumps, documents), the kernel can
+brake whoever empties them: each account may delete, rename or truncate at most `budget` files per `window_s` seconds
+inside each tree; beyond that it gets EPERM until the window passes, and a high alert says who and where. With
+`snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS
+dataset (it keeps its last 24; ext4 and XFS have none, and it says so once).
+
+```json
+"kernel": {"valuable": {"trees": ["/srv/share", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+```
+
 An SSH agent is recognised by who listens on its socket (a verified ssh-agent, gpg-agent or sshd), whatever its path.
 An administrator's root `strace` on a user's SSH session no longer removes its protection while it lasts.
 `systemctl stop '<pattern>'` is expanded the instant it runs, before the units stop.

@@ -421,6 +421,25 @@ class Keeper:
             if len(digest) == 32:
                 shield.add_hash(digest)   # el hallazgo (bajo) sale del propio registro (kshield.findings_for)
 
+    def _valuable_sync(self, kc) -> None:
+        """Revisión de L1 (punto 5c): los árboles valiosos de la configuración (kernel.valuable), al núcleo."""
+        from arx.modules import kshield
+        try:
+            v = kshield.valuable_settings(config.load_config())
+            kc.set_valuable(v["trees"], v["budget"], v["window_s"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _valuable_tick(self, kc) -> None:
+        try:
+            got = kc.valuable_attempts()
+        except Exception:  # noqa: BLE001
+            return
+        if got:
+            with self.lock:
+                self.events += [{"at": time.time(), "action": "valuable_brake", **a, "user": _user(a["uid"])}
+                                for a in got]
+
     def _classify_root(self, kc) -> None:
         """Revisión de L1 (punto 5b): una vez por armado sin continuidad, el root que ya corría y no se explica."""
         if getattr(self, "_root_checked", None) is kc or not getattr(kc, "armed", False):
@@ -639,6 +658,7 @@ class Keeper:
                         at["mounted"] = now
                         kc.set_mounted(kguard.mounted_devs())
                         kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
+                        self._valuable_sync(kc)
                         self._shield_refresh()
                         self._shield_verify(kc, now)
                     seq = kc.seq()
@@ -647,6 +667,7 @@ class Keeper:
                         got = [kguard.act(ev) for ev in kc.drain()]
                         self._learn_self_clones(kc, got)
                     self._classify_root(kc)
+                    self._valuable_tick(kc)
                 mg = self.mg
                 if mg is not None and mg.bpf_loads:   # H11: una carga de BPF no espera a los 2 s del repaso
                     mseq = mg.seq()

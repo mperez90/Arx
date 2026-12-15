@@ -2220,6 +2220,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             for f in ctrescape.lineage_findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
+        if action == "valuable_brake":   # 0.1.2 · lim-kernel (revisión de L1, punto 5c): árboles valiosos
+            from arx.modules import kcover, kshield
+            f = kshield.valuable_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
+            groups[(f["fp_key"],)] = f
+            continue
         if action == "root_unexplained":   # 0.1.2 · lim-kernel (revisión de L1, punto 5b): root de antes de armar
             from arx.modules import baseline, kshield
             accepted = set((((baseline.load() or {}).get("sets") or {}).get("root_unexplained") or {}))

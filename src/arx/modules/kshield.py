@@ -663,7 +663,7 @@ def _arx_itself(fds: dict, yes: str, tag: str) -> list:
 
 TRACK_FUNCS = ("bpf_lsm_bprm_committing_creds", "bpf_lsm_task_fix_setuid", "bpf_lsm_socket_listen",
                "bpf_lsm_socket_accept", "bpf_lsm_sk_free_security", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
-               "bpf_lsm_bpf_map")
+               "bpf_lsm_bpf_map", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate")
 FILTERS = {"memexec": filter_memexec, "mmapx": filter_mmapx, "memopen": filter_memopen,
            "credexec": filter_credexec, "memdev": filter_memdev}
 # Estos dos pueden cargarse dormibles (bpf_ima_file_hash solo existe ahí): primero así y, si el núcleo no puede, sin él
@@ -774,6 +774,248 @@ def agent_mark_program(off: dict, fds: dict) -> bytes:
         b.ld_map_fd(1, fds["agents"]), b.mov_reg(2, 10), b.add_imm(2, CK), b.mov_reg(3, 10), b.add_imm(3, CV),
         b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
         "out", b.mov_imm(0, 0), b.exit_()])
+
+
+# ── revisión de L1 (punto 5c): árboles valiosos (opcional) ───────────────────
+VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename": ("bpf_lsm_inode_rename", "dentry", 1),
+                  "vt_truncate": ("bpf_lsm_path_truncate", "path", 0),
+                  "vt_ftruncate": ("bpf_lsm_file_truncate", "file", 0)}
+VT_DEPTH = 24                     # niveles de directorio que se suben buscando la raíz de un árbol
+VT_TREES_MAX = 32
+VALUABLE_DEFAULTS = {"budget": 200, "window_s": 60, "snapshots": False}
+
+
+def valuable_settings(cfg: dict | None) -> dict:
+    """`kernel.valuable` en config.json: {"trees": [rutas], "budget": borrados/renombres/truncados por cuenta y árbol en
+    la ventana, "window_s": la ventana, "snapshots": instantáneas btrfs/ZFS cada hora y al frenar}. Sin árboles, nada."""
+    v = ((cfg or {}).get("kernel") or {}).get("valuable") or {}
+    trees = [os.path.realpath(str(t)) for t in (v.get("trees") or []) if str(t).startswith("/")][:VT_TREES_MAX]
+    try:
+        budget = max(10, int(v.get("budget", VALUABLE_DEFAULTS["budget"])))
+        window = max(5, min(3600, int(v.get("window_s", VALUABLE_DEFAULTS["window_s"]))))
+    except (TypeError, ValueError):
+        budget, window = VALUABLE_DEFAULTS["budget"], VALUABLE_DEFAULTS["window_s"]
+    return {"trees": [t for t in trees if t != "/"], "budget": budget, "window_s": window,
+            "snapshots": bool(v.get("snapshots", False))}
+
+
+def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
+    """Revisión de L1 (punto 5c): un borrado, renombre o truncado dentro de un árbol valioso (se sube por d_parent hasta
+    VT_DEPTH niveles buscando su raíz por (inodo, dispositivo)) cuenta para (cuenta, árbol) en una ventana; pasado el
+    presupuesto se niega (EPERM) hasta que pase la ventana: un borrador va como mucho a `budget` ficheros por ventana y
+    el gate avisa (vbraked). Arx (su cgroup) no cuenta."""
+    out = [b.mov_reg(6, 1), b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, "allow")]
+    if kind == "path":
+        out += [b.ldx_dw(7, 7, off["path_dentry"]), ("jeq_imm", 7, 0, "allow")]
+    elif kind == "file":
+        out += [b.ldx_dw(7, 7, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, "allow")]
+    out += [b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "allow")]
+    for i in range(VT_DEPTH):
+        out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, f"up{i}"),
+                b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -24),
+                b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, f"up{i}"), b.ldx_w(2, 2, off["s_dev"]),
+                b.stx_dw(10, 2, -16),
+                b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
+                ("jne_imm", 0, 0, "hit"),
+                f"up{i}", b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, "allow"), ("jeq_reg", 2, 7, "allow"),
+                b.mov_reg(7, 2)]
+    out += [("ja", "allow"),
+            "hit",
+            b.ldx_w(8, 0, 0),                                                    # r8 = el árbol
+            b.call(HELPER_CURRENT_CGROUP), b.stx_dw(10, 0, -32),
+            b.ld_map_fd(1, fds["arxcg"]), b.mov_reg(2, 10), b.add_imm(2, -32), b.call(b.HELPER_MAP_LOOKUP),
+            ("jne_imm", 0, 0, "allow"),
+            b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),   # uid << 32 | árbol
+            b.call(b.HELPER_KTIME), b.mov_reg(9, 0),                             # r9 = ahora
+            b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "fresh"),
+            b.mov_reg(7, 0),                                                     # r7 = {inicio, cuenta}
+            b.st_w(10, -4, 2), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0),   # r1 = ventana (ns)
+            b.mov_reg(2, 9), b.ldx_dw(3, 7, 0), b.insn(0x1F, 2, 3),              # r2 = ahora - inicio
+            ("jgt_reg", 2, 1, "fresh"),                                          # ventana pasada: de nuevo
+            b.mov_imm(1, 1), b.atomic_add_dw(7, 1, 8), b.ldx_dw(6, 7, 8),       # r6 = cuenta
+            b.st_w(10, -4, 1), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0),   # r1 = presupuesto
+            ("jgt_reg", 6, 1, "brake"), ("ja", "allow"),
+            "fresh",
+            b.stx_dw(10, 9, -56), b.st_dw(10, -48, 1),
+            b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, -56),
+            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE), ("ja", "allow"),
+            "brake",
+            b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "bfirst"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0), ("ja", "deny"),
+            "bfirst", b.st_dw(10, -64, 1),
+            b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, -64),
+            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            "deny", b.mov_imm(0, -b.EPERM), b.exit_(),
+            "allow", b.mov_imm(0, 0), b.exit_()]
+    return b.assemble(out)
+
+
+def valuable_finding(e: dict) -> dict:
+    """El hallazgo (alto) de un freno de árbol valioso."""
+    tree, user = str(e.get("tree") or "?"), str(e.get("user") or e.get("uid"))
+    return {"sev": "high", "kind": "valuable_brake", "set": "valuable_brake", "item": f"{user}|{tree}",
+            "detail": tr("the kernel braked account {user} in {tree}: more than {budget} files deleted, renamed or "
+                         "truncated in {window} s ({n} more refused)", user=user, tree=tree, budget=e.get("budget"),
+                         window=e.get("window_s"), n=e.get("n")),
+            "why": tr("a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most "
+                      "that many per window while you look. If it is a cleanup of yours, raise the budget in "
+                      "kernel.valuable or wait for the window"),
+            "target": {"uid": e.get("uid"), "tree": tree, "snapshot": e.get("snapshot")},
+            "fp_key": f"valuable_brake|{e.get('uid')}|{tree}"}
+
+
+class ValuableBrake:
+    """Los mapas y los programas del freno de árboles valiosos (los carga KernelCover si hay árboles)."""
+
+    def __init__(self, off: dict, arxcg_fd: int):
+        from arx.modules import kguard
+        self.fds: list[int] = []
+        self.loaded: dict[str, bool] = {}
+        self.why: dict[str, str] = {}
+        self.trees: dict[str, int] = {}
+        self.seen: dict[bytes, int] = {}
+        try:
+            self.vtrees = self._map(16, 4, VT_TREES_MAX, b"arx_vt_trees")
+            self.vstate = self._map(4, 8, 4, b"arx_vt_state", b.BPF_MAP_TYPE_ARRAY)
+            self.vcount = self._map(8, 16, 4096, b"arx_vt_count", 9)
+            self.vbraked = self._map(8, 8, 1024, b"arx_vt_braked", 9)
+            fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
+                   "arxcg": arxcg_fd}
+            for name, (func, kind, arg) in VALUABLE_HOOKS.items():
+                tid = (off.get("func_ids") or {}).get(func)
+                if tid is None:
+                    self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
+                    continue
+                try:
+                    fd, _log = b.prog_load(valuable_program(off, fds, kind, arg), tid, f"arx_{name}"[:15].encode())
+                    self.fds.append(fd)
+                    self.fds.append(b.attach(fd))
+                    self.loaded[name] = True
+                except b.BpfError as e:
+                    self.why[name] = str(e)[:200]
+            if not self.loaded.get("vt_unlink"):
+                raise b.BpfError(0, self.why.get("vt_unlink", "?"))
+        except BaseException:
+            self.close()
+            raise
+        self._sb_dev = kguard.sb_dev
+
+    def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH) -> int:
+        fd = b.map_create(k, v, n, name, kind)
+        self.fds.append(fd)
+        return fd
+
+    def set(self, trees, budget: int, window_s: int) -> dict[str, int]:
+        """Pone los árboles (los que existen) y el presupuesto. Devuelve {ruta: id}."""
+        want: dict[bytes, tuple[str, int]] = {}
+        for i, t in enumerate(list(trees)[:VT_TREES_MAX], 1):
+            try:
+                st = os.stat(t)
+            except OSError:
+                continue
+            dev = self._sb_dev(t)
+            if dev is None or not stat.S_ISDIR(st.st_mode):
+                continue
+            want[struct.pack("<QQ", st.st_ino, dev)] = (t, i)
+        for k in list(b.map_items(self.vtrees, 16, 4, limit=VT_TREES_MAX)):
+            if k not in want:
+                b.map_delete(self.vtrees, k)
+        for k, (_t, i) in want.items():
+            b.map_update(self.vtrees, k, struct.pack("<I", i))
+        b.map_update(self.vstate, struct.pack("<I", 1), struct.pack("<Q", int(budget)))
+        b.map_update(self.vstate, struct.pack("<I", 2), struct.pack("<Q", int(window_s) * 1_000_000_000))
+        b.map_update(self.vstate, struct.pack("<I", 0), struct.pack("<Q", len(want)))
+        self.trees = {t: i for t, i in want.values()}
+        self.budget, self.window_s = int(budget), int(window_s)
+        return self.trees
+
+    def attempts(self) -> list[dict]:
+        """[{uid, tree, n (negados nuevos), budget, window_s}]"""
+        names = {i: t for t, i in self.trees.items()}
+        out = []
+        for k, v in b.map_items(self.vbraked, 8, 8, limit=1024).items():
+            n = struct.unpack("<Q", v)[0]
+            new = n - self.seen.get(k, 0)
+            if new <= 0:
+                continue
+            self.seen[k] = n
+            key = struct.unpack("<Q", k)[0]
+            out.append({"uid": key >> 32, "tree": names.get(key & 0xFFFFFFFF, "?"), "n": new,
+                        "budget": getattr(self, "budget", None), "window_s": getattr(self, "window_s", None)})
+        return out
+
+    def close(self) -> None:
+        for fd in reversed(self.fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds = []
+
+
+SNAP_KEEP = 24
+SNAP_DIR = ".arx-snapshots"
+
+
+def _mount_of(path: str, mountinfo: str = "/proc/self/mountinfo") -> tuple[str, str, str] | None:
+    """(punto de montaje, tipo, origen) del montaje que contiene `path` (el más largo)."""
+    best = None
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                left, sep, right = line.partition(" - ")
+                parts, rest = left.split(), right.split()
+                if not sep or len(parts) < 5 or len(rest) < 2:
+                    continue
+                mnt = parts[4].replace("\\040", " ")
+                if (path == mnt or path.startswith(mnt.rstrip("/") + "/")) and (best is None or len(mnt) > len(best[0])):
+                    best = (mnt, rest[0], rest[1])
+    except OSError:
+        return None
+    return best
+
+
+def snapshot_tree(tree: str, run=None, stamp: str | None = None, mountinfo: str = "/proc/self/mountinfo") -> dict:
+    """Revisión de L1 (punto 5c): una instantánea de solo lectura del árbol si su sistema de ficheros lo permite sin
+    copiar (un subvolumen de btrfs, un dataset de ZFS), y las de Arx más viejas que las SNAP_KEEP últimas, fuera.
+    {ok, how, name | why}. Un ext4 o un XFS no tienen instantáneas: se dice."""
+    import subprocess
+    run = run or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=120))
+    stamp = stamp or time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+    m = _mount_of(tree, mountinfo)
+    if m is None:
+        return {"ok": False, "why": "mount"}
+    mnt, fstype, source = m
+    try:
+        if fstype == "btrfs":
+            if run(["btrfs", "subvolume", "show", tree]).returncode != 0:
+                return {"ok": False, "why": "btrfs: not a subvolume"}
+            base = os.path.join(os.path.dirname(tree.rstrip("/")) or "/", SNAP_DIR)
+            os.makedirs(base, mode=0o700, exist_ok=True)
+            prefix = os.path.basename(tree.rstrip("/")) + "-"
+            name = os.path.join(base, prefix + stamp)
+            if run(["btrfs", "subvolume", "snapshot", "-r", tree, name]).returncode != 0:
+                return {"ok": False, "why": "btrfs snapshot failed"}
+            old = sorted(n for n in os.listdir(base) if n.startswith(prefix))[:-SNAP_KEEP]
+            for n in old:
+                run(["btrfs", "subvolume", "delete", os.path.join(base, n)])
+            return {"ok": True, "how": "btrfs", "name": name}
+        if fstype == "zfs" and mnt == tree.rstrip("/"):
+            name = f"{source}@arx-{stamp}"
+            if run(["zfs", "snapshot", name]).returncode != 0:
+                return {"ok": False, "why": "zfs snapshot failed"}
+            r = run(["zfs", "list", "-H", "-t", "snapshot", "-o", "name", "-s", "creation", "-d", "1", source])
+            mine = [n for n in (r.stdout or "").split() if n.startswith(f"{source}@arx-")]
+            for n in mine[:-SNAP_KEEP]:
+                run(["zfs", "destroy", n])
+            return {"ok": True, "how": "zfs", "name": name}
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"ok": False, "why": type(e).__name__}
+    return {"ok": False, "why": f"{fstype}: no snapshots without copying"}
 
 
 PIN_GUARD = {"pin_unlink": ("bpf_lsm_inode_unlink", (0,)), "pin_rename": ("bpf_lsm_inode_rename", (0, 2)),

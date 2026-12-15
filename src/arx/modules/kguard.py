@@ -1126,7 +1126,7 @@ class KernelCover:
         """Engancha el programa y apunta el par (programa, enlace) y la huella del programa (prog_tag del núcleo) para
         verify() (revisión de L1, punto 5a)."""
         self.fds.append(prog_fd)
-        link = b.attach(prog_fd)
+        link = b.attach(prog_fd)   # si falla, el programa queda en fds y se cierra con el resto
         self.fds.append(link)
         info = _fdinfo(prog_fd)
         self.links = [*getattr(self, "links", []), (name, prog_fd, link, info.get("prog_tag"), info.get("prog_id"))]
@@ -1164,7 +1164,13 @@ class KernelCover:
             except b.BpfError as e:
                 last = e
                 continue
-            self._link(hook, fd)
+            try:
+                self._link(hook, fd)
+            except b.BpfError as e:
+                # enganchar también puede fallar (un núcleo sin trampolines BPF para este gancho: ENOTSUPP en arm64
+                # antes de 6.4): se dice y no tumba al resto (Debian 12 arm64, medido)
+                last = e
+                continue
             self.loaded[hook] = True
             self.modes[hook] = "full"
             if hook in _ks.SLEEPABLE:
@@ -1278,6 +1284,32 @@ class KernelCover:
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
 
+    def set_valuable(self, trees, budget: int, window_s: int) -> dict:
+        """Revisión de L1 (punto 5c): el freno de árboles valiosos, cargado la primera vez que hay árboles; sin árboles se
+        suelta. {árbol: id}."""
+        vb = getattr(self, "valuable", None)
+        if not trees:
+            if vb is not None:
+                vb.close()
+                self.valuable = None
+            return {}
+        if vb is None:
+            if self.shield is None:
+                self.why["valuable"] = tr("its maps could not be created")
+                return {}
+            try:
+                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxcg"])
+            except b.BpfError as e:
+                self.why["valuable"] = str(e)[:200]
+                self.valuable = None
+                return {}
+            self.why.update(vb.why)
+        return vb.set(trees, budget, window_s)
+
+    def valuable_attempts(self) -> list[dict]:
+        vb = getattr(self, "valuable", None)
+        return vb.attempts() if vb is not None else []
+
     def pin_attempts(self) -> list[dict]:
         """Quién intentó tocar lo clavado del linaje (y el núcleo se lo negó): como los intentos de pedir por su id un
         objeto BPF de Arx (modguard), para el hallazgo self_tamper."""
@@ -1346,7 +1378,8 @@ class KernelCover:
         self.sgids = want
 
     def own_fds(self) -> list[int]:
-        return list(self.fds) + ([] if self.own_maps else list(self.maps.fds))
+        vb = getattr(self, "valuable", None)   # revisión de L1 (punto 5c): el freno de árboles valiosos, protegido igual
+        return list(self.fds) + ([] if self.own_maps else list(self.maps.fds)) + (list(vb.fds) if vb is not None else [])
 
     def set_policy(self, enforce_hooks) -> None:
         """Qué ganchos niegan («enforce»); el resto solo apunta. Quién administra va en los mapas de sesión."""
@@ -1398,6 +1431,9 @@ class KernelCover:
         return out
 
     def close(self) -> None:
+        if getattr(self, "valuable", None) is not None:
+            self.valuable.close()
+            self.valuable = None
         if getattr(self, "armed", False) and self.lineage is not None:
             if not (getattr(self.lineage, "pinned", False) and
                     self._trackers_needed() <= getattr(self, "pinned_trk", set())):

@@ -140,7 +140,11 @@ class Shield(unittest.TestCase):
         from arx.modules import kguard, kshield
         cls.kguard, cls.ks = kguard, kshield
         cls.lin = kshield.Lineage()
-        cls.kc = kguard.KernelCover(lineage=cls.lin)
+        try:
+            cls.kc = kguard.KernelCover(lineage=cls.lin)
+        except kshield.b.BpfError as e:
+            cls.lin.close()
+            raise unittest.SkipTest(f"este núcleo no engancha programas LSM ({e}): arm64 antes de 6.4") from None
         cls.kc.set_mounted(kguard.mounted_devs())
         cls.kc.shield.refresh()
         cls.kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS)
@@ -709,6 +713,84 @@ except b.BpfError as e:
         self.assertEqual(got, ["set", "open"])                       # /etc/hostname es legible para nobody
         self.assertEqual(legit, (0, 65534))
 
+    def test_a_real_runc_starts_a_container_from_a_session_that_does_not_administer(self):
+        """Revisión de L1 (pruebas que faltaban): un runc de verdad (el que haya: se protege con una copia sellada en
+        memoria o con overlayfs según su versión) arranca un contenedor aunque la sesión no administre, sin negaciones."""
+        import json
+        runc = next((p for p in ("/usr/local/bin/runc", "/usr/bin/runc", "/usr/sbin/runc") if os.path.exists(p)), None)
+        if runc is None:
+            self.skipTest("sin runc")
+        bundle = tempfile.mkdtemp(dir="/var/tmp")
+        root, up, work = (os.path.join(bundle, n) for n in ("rootfs", "up", "work"))
+        for d in (root, up, work):
+            os.mkdir(d)
+        name = f"arx-limk-{os.getpid()}"
+        try:
+            self.assertEqual(sh(f"mount -t overlay ov -o lowerdir=/,upperdir={up},workdir={work} {root}")[0], 0)
+            self.assertEqual(sh(f"cd {bundle} && {runc} spec")[0], 0)
+            with open(os.path.join(bundle, "config.json")) as f:
+                spec = json.load(f)
+            spec["process"].update(terminal=False, args=["/bin/sh", "-c", "/bin/true && echo inside"])
+            spec["root"] = {"path": "rootfs", "readonly": False}
+            with open(os.path.join(bundle, "config.json"), "w") as f:
+                json.dump(spec, f)
+            self.as_admin(False)
+            self.kc.drain()
+            rc, out = sh(f"cd {bundle} && {runc} run {name}", timeout=60)
+            self.assertEqual((rc, "inside" in out), (0, True), out)
+            denied = [e for e in self.events("memexec", "memmap") if e["denied"]]
+            self.assertEqual(denied, [])
+        finally:
+            self.as_admin(True)
+            sh(f"{runc} delete -f {name} 2>/dev/null; umount -l {root}")
+            shutil.rmtree(bundle, True)
+
+    def test_a_service_running_from_memory_or_writing_its_own_memory_is_refused(self):
+        """Revisión de L1 (pruebas que faltaban, clase servicio): un servicio (systemd-run, sin sesión) que ejecuta un
+        memfd o escribe su /proc/self/mem se niega."""
+        py = MEMFD_EXEC.format(flags=0, src="/usr/bin/true", seal="")
+
+        def as_service(code):
+            r = subprocess.run(["systemd-run", "--wait", "--pipe", "-q", sys.executable, "-c", code],
+                               capture_output=True, text=True, timeout=60)
+            return r.returncode
+        self.assertNotEqual(as_service(py), 0)
+        ev = [e for e in self.events("memexec") if e["denied"]]
+        self.assertTrue(ev and ev[0]["class"] == "service", ev)
+        self.assertNotEqual(as_service(SELFMEM), 0)
+        ev = [e for e in self.events("selfmem") if e["denied"]]
+        self.assertTrue(ev and ev[0]["class"] == "service", ev)
+
+    def test_a_valuable_tree_brakes_a_wiper(self):
+        """Revisión de L1 (punto 5c): en un árbol valioso, una cuenta borra, renombra o trunca como mucho `budget`
+        ficheros por ventana; fuera del árbol, nada; pasada la ventana, otra tanda."""
+        import pwd
+        uid = pwd.getpwnam(USER).pw_uid
+        tree, other = "/var/lib/arx-limk-valuable", "/var/lib/arx-limk-other"
+        for d in (tree, other):
+            shutil.rmtree(d, True)
+            os.makedirs(os.path.join(d, "sub"))
+            for i in range(40):
+                open(os.path.join(d, "sub", f"f{i:02d}"), "w").close()
+            sh(f"chown -R {uid} {d}")
+        try:
+            got = self.kc.set_valuable([tree], budget=10, window_s=4)
+            self.assertEqual(list(got), [tree], self.kc.why.get("valuable"))
+            sh(f"su {USER} -s /bin/sh -c 'rm -f {tree}/sub/f* {other}/sub/f*'")
+            self.assertEqual(len(os.listdir(os.path.join(tree, "sub"))), 30)
+            self.assertEqual(os.listdir(os.path.join(other, "sub")), [])
+            att = self.kc.valuable_attempts()
+            self.assertTrue(att and att[0]["uid"] == uid and att[0]["tree"] == tree and att[0]["n"] >= 1, att)
+            rc, _out = sh(f"su {USER} -s /bin/sh -c 'mv {tree}/sub/f39 {tree}/sub/g39'")
+            self.assertNotEqual(rc, 0)                                    # renombrar también cuenta
+            time.sleep(4.5)
+            sh(f"su {USER} -s /bin/sh -c 'rm -f {tree}/sub/f*'")
+            self.assertEqual(len(os.listdir(os.path.join(tree, "sub"))), 20)   # otra tanda tras la ventana
+        finally:
+            self.kc.set_valuable([], 0, 0)
+            shutil.rmtree(tree, True)
+            shutil.rmtree(other, True)
+
     def test_own_pid_namespace_on_the_hosts_root_is_not_a_container(self):
         """Revisión de L1 (#11): un espacio de pids propio sobre la raíz del host (PrivatePIDs= de systemd, unshare -p,
         bwrap) no recibe la marca de contenedor ni su segundo exec es un escape."""
@@ -765,11 +847,14 @@ except b.BpfError as e:
 
 PIN_BASE = "/sys/fs/bpf/arx-limk-test"
 SEEDED = """
-import os, sys
+import ctypes, os, sys
 print("r", flush=True)
 sys.stdin.readline()
 fd = os.open("/proc/1/ns/mnt", os.O_RDONLY)
-os.setns(fd, os.CLONE_NEWNS)
+if hasattr(os, "setns"):
+    os.setns(fd, os.CLONE_NEWNS)
+else:   # Python < 3.12
+    ctypes.CDLL(None, use_errno=True).setns(fd, 0x00020000)
 os.execv("/bin/true", ["true"])
 """
 
@@ -797,7 +882,11 @@ class Pins(unittest.TestCase):
         st = self.ks.PinStore(base=PIN_BASE)
         self.assertTrue(st.ok)
         lin = self.ks.Lineage(store=st)
-        kc = self.kguard.KernelCover(lineage=lin)
+        try:
+            kc = self.kguard.KernelCover(lineage=lin)
+        except self.ks.b.BpfError as e:
+            lin.close()
+            self.skipTest(f"este núcleo no engancha programas LSM ({e})")
         kc.shield.refresh()
         return st, lin, kc
 
@@ -835,6 +924,28 @@ class Pins(unittest.TestCase):
                 self.assertIn(os.getpid(), [a["pid"] for a in kc2.pin_attempts()])
             finally:
                 kc2.close()
+                lin2.close()
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_the_lineage_alone_survives_a_restart(self):
+        """Sin el LSM bpf (o sin poder enganchar sus programas: arm64 antes de 6.4), el linaje solo son tracepoints: sus
+        mapas y enlaces clavados también siguen apuntando mientras el gate no está."""
+        st = self.ks.PinStore(base=PIN_BASE)
+        lin1 = self.ks.Lineage(store=st)
+        self.assertTrue(lin1.pinned, lin1.why)
+        armed_at = lin1.arm()
+        lin1.close()
+        p = subprocess.Popen(["sleep", "30"])
+        try:
+            time.sleep(0.2)
+            lin2 = self.ks.Lineage(store=st)
+            try:
+                self.assertTrue(lin2.reused and lin2.continuous)
+                self.assertEqual(lin2.armed_ns(), armed_at)
+                self.assertTrue(self.credexp_has(lin2, p.pid))
+            finally:
                 lin2.close()
         finally:
             p.kill()

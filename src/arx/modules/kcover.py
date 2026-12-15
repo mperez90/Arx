@@ -137,6 +137,7 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     _state["suid_pairs"] = sorted(str(x) for x in (sets.get("suid_pairs") or ()))[:256]
     _quiet(lambda: _send_state(now), None)   # después de lo aprendido: el gate pone las fcaps en el núcleo (bloque 7)
     out += _quiet(lambda: shield_health(now), [])   # revisión de L1 (#7, punto 5a)
+    out += _quiet(lambda: valuable_snapshots(cfg, now), [])   # revisión de L1 (punto 5c)
     out += _quiet(login_records, [])
     out += _quiet(lambda: audit_events(admins), [])
     out += _quiet(privwatch.take, [])
@@ -260,6 +261,47 @@ def shield_health(now: float) -> list[dict]:
              "why": tr("what did not load or no longer answers leaves that limit open again on this server"),
              "target": {"missing": missing, "bad": bad, "canary": canary, "full": full},
              "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad)}|{canary is False}"}]
+
+
+SNAP_EVERY_S = 3600
+SNAP_ON_BRAKE_GAP_S = 600
+
+
+def valuable_snapshot(tree, now: float | None = None, cfg: dict | None = None):
+    """Revisión de L1 (punto 5c): al frenar, una instantánea del árbol (si kernel.valuable.snapshots y su sistema de
+    ficheros lo permite), una cada 10 min como mucho. El nombre, o None."""
+    from arx import config as _config
+    from arx.modules import kshield
+    now = time.monotonic() if now is None else now
+    v = kshield.valuable_settings(cfg if cfg is not None else _config.load_config())
+    if not v["snapshots"] or tree not in v["trees"]:
+        return None
+    last = _state.setdefault("snap_brake", {})
+    if now - last.get(tree, -1e9) < SNAP_ON_BRAKE_GAP_S:
+        return None
+    last[tree] = now
+    r = kshield.snapshot_tree(tree)
+    return r.get("name") if r.get("ok") else None
+
+
+def valuable_snapshots(cfg: dict | None, now: float) -> list[dict]:
+    """Cada hora, una instantánea de cada árbol valioso que lo permite (así queda el estado de antes de un ataque); los
+    que no pueden (ext4, XFS) se dicen una vez."""
+    from arx.modules import kshield
+    v = kshield.valuable_settings(cfg)
+    if not v["snapshots"] or not v["trees"] or not _due("snap_at", SNAP_EVERY_S, now):
+        return []
+    out, told = [], _state.setdefault("snap_told", set())
+    for tree in v["trees"]:
+        r = kshield.snapshot_tree(tree)
+        if not r.get("ok") and tree not in told:
+            told.add(tree)
+            out.append({"sev": "low", "kind": "valuable_no_snapshot", "set": "valuable_no_snapshot", "item": tree,
+                        "detail": tr("no snapshots of {tree}: {why}", tree=tree, why=r.get("why")),
+                        "why": tr("the brake still limits a wiper; to keep the state from before an attack, put this "
+                                  "folder on a btrfs subvolume or a ZFS dataset"),
+                        "fp_key": f"valuable_no_snapshot|{tree}"})
+    return out
 
 
 def shield_summary() -> dict | None:

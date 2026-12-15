@@ -8358,4 +8358,12 @@ ES = {
         "un root conseguido antes de que Arx vigilara (un exploit del núcleo, una puerta trasera) lo conserva: desde ahora cuenta como legítimo. Revísalo; si es una herramienta tuya que eleva sin apuntarlo: arx accept",
     "Docker inside a container runs a runc that is not the one its image shipped ({why}): it may not start containers from memory":
         "Docker dentro de un contenedor ejecuta un runc que no es el que trae su imagen ({why}): puede que no arranque contenedores desde memoria",
+    "the kernel braked account {user} in {tree}: more than {budget} files deleted, renamed or truncated in {window} s ({n} more refused)":
+        "el núcleo frenó a la cuenta {user} en {tree}: más de {budget} ficheros borrados, renombrados o truncados en {window} s ({n} más negados)",
+    "a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most that many per window while you look. If it is a cleanup of yours, raise the budget in kernel.valuable or wait for the window":
+        "un borrador o un ransomware vacía una carpeta valiosa fichero a fichero; el freno le deja como mucho esos por ventana mientras miras. Si es una limpieza tuya, sube el presupuesto en kernel.valuable o espera a que pase la ventana",
+    "no snapshots of {tree}: {why}":
+        "sin instantáneas de {tree}: {why}",
+    "the brake still limits a wiper; to keep the state from before an attack, put this folder on a btrfs subvolume or a ZFS dataset":
+        "el freno sigue limitando a un borrador; para guardar el estado de antes de un ataque, pon esta carpeta en un subvolumen de btrfs o un dataset de ZFS",
 }

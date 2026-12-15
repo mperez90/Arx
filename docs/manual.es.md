@@ -2368,6 +2368,24 @@ retoma con credforge aún armado), y lo que ya corría en un contenedor cuando l
 Arx corre dentro de un contenedor con su propio espacio de pids, los pids del núcleo no son los que ve: los escapes y la
 retención quedan para el barrido, y `arx status` lo dice. Desinstalar Arx quita lo clavado.
 
+Cuando credforge se arma sin esa continuidad (el primer arranque tras encender, o otra forma de sus mapas), lo que ya
+corre como root se toma como legítimo. Arx mira entonces de dónde salió cada uno: un padre root, un programa set-uid de
+root (sudo, su) o una elevación que apuntó el journal (pkexec, doas) lo explican; un root cuyo padre no es root, desde
+un programa que no es set-uid y sin rastro, es lo que deja un exploit del núcleo, y es un aviso medio
+(`root_unexplained`), nunca una negación. El gate arranca antes que ssh, cron y las sesiones, así que al encender no
+hay nada que clasificar. Docker dentro de un contenedor: su propio runc se exime por su inodo solo si es el que trae su
+imagen (no está en la capa escribible de su overlay); uno cambiado no se exime y `arx status` lo dice.
+
+**Árboles valiosos (opcional).** Para carpetas cuya pérdida dolería (compartidas, volcados de bases de datos,
+documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar o truncar como mucho `budget`
+ficheros cada `window_s` segundos dentro de cada árbol; pasado eso recibe EPERM hasta que pase la ventana, y una alerta
+alta dice quién y dónde. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
+un subvolumen de btrfs o un dataset de ZFS (guarda las 24 últimas; ext4 y XFS no tienen, y lo dice una vez).
+
+```json
+"kernel": {"valuable": {"trees": ["/srv/compartida", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+```
+
 Un agente SSH se reconoce por quién escucha en su socket (un ssh-agent, gpg-agent o sshd verificado), sea cual sea su
 ruta. El `strace` de root de un administrador sobre la sesión SSH de un usuario ya no le quita la protección mientras
 dura. `systemctl stop '<patrón>'` se expande en el instante en que se ejecuta, antes de que se paren las unidades.
