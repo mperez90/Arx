@@ -20,7 +20,7 @@ os.environ["ARX_LANG"] = "es"
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
-from arx.modules import beacon, dnstunnel, flowwatch, selfnet  # noqa: E402
+from arx.modules import beacon, dnsearly, dnstunnel, flowwatch, selfnet  # noqa: E402
 
 NOW = 1_765_400_000.0
 C2 = "45.9.148.99"
@@ -571,6 +571,86 @@ class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
         self._arx_starts(dns_since=NOW - 30, boot=NOW - 60, boot_id="arranque-2")   # el host reinició
         flowwatch.note([self._conn(C2)], NOW - 20, listening=set())    # la misma cookie es otra conexión
         self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))
+
+
+class CommandArrivalFromBoot(CommandArrivalAndTheDnsThatWasSeen):
+    """0.1.2 (dnstemprano): una conexión abierta al arrancar el host, antes de que arrancara el guardián, se juzga con lo
+    que vio el vigía del DNS desde antes de la red (arx-dnsearly, otro proceso)."""
+
+    BOOT = NOW - 600
+
+    def setUp(self):
+        super().setUp()
+        self.early = None
+        p = mock.patch.object(dnsearly, "store", lambda force=False: self.early)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _watch_from_boot(self, spans=None, before=(), net_up=False, resolved=None):
+        self.early = {"same_boot": True, "at": NOW + 290, "listening": True, "bound": True, "rule": True,
+                      "spans": list(spans or [(self.BOOT + 4.0, NOW + 290)]), "resolved": dict(resolved or {}),
+                      "before_at": None if net_up else self.BOOT + 4.5, "before": frozenset(before),
+                      "net_up": net_up, "refused": 0, "error": None}
+
+    def _host_boots(self):
+        """El host acaba de arrancar: ningún guardián miraba antes (lo guardado por otra prueba es de otro arranque)."""
+        from arx import config
+        dnstunnel.set_listening(False, now=self.BOOT - 60)
+        dnstunnel._coverage.clear()
+        for name in ("dns_seen.json", "flow_openings.json"):
+            try:
+                os.unlink(config.state_dir() / name)
+            except OSError:
+                pass
+        self._arx_starts(dns_since=NOW - 30, boot=self.BOOT, boot_id="arranque-3")
+
+    def _boot_and_guard(self, cookie=9, netns=None):
+        self._host_boots()
+        conn = self._conn(C2, cookie=cookie)
+        if netns:
+            conn.update(netns=netns, ns_pid=4321)
+        flowwatch.note([conn], NOW - 20, listening=set())   # ya abierta en el primer muestreo del guardián
+        self._commands()
+        found, _ = flowwatch.command_findings(True, (), NOW + 300)
+        # (lo que sale, ¿se miraba el DNS mientras se abría?): sin «nadie la resolvió», de un paquete, nada alto
+        return [(f["sev"], f["target"]["literal"]) for f in found], flowwatch._dns_saw_opening([cookie], NOW + 300)
+
+    def test_opened_at_boot_without_dns_is_high_with_the_watch_from_boot(self):
+        self._watch_from_boot()
+        self.assertEqual(self._boot_and_guard(), ([("high", True)], True))
+
+    def test_without_the_watch_from_boot_nothing_is_claimed_about_it(self):
+        self.assertEqual(self._boot_and_guard(), ([], False))
+
+    def test_an_answer_the_watch_saw_at_boot_counts_as_dns(self):
+        self._watch_from_boot(resolved={C2: ("c2.example.net", time.time())})
+        self.assertIs(dnstunnel.resolved(C2), True)
+        self.assertEqual(self._boot_and_guard(), ([], True))   # se miraba, y alguien la resolvió
+
+    def test_a_connection_that_already_existed_when_it_started_is_not_claimed(self):
+        self._watch_from_boot(before=(9,))
+        self.assertEqual(self._boot_and_guard(), ([], False))
+
+    def test_a_pause_in_the_watch_is_not_covered(self):
+        self._watch_from_boot(spans=[(self.BOOT + 4.0, self.BOOT + 100), (self.BOOT + 160, NOW + 290)])
+        self.assertEqual(self._boot_and_guard(), ([], False))
+
+    def test_started_with_the_network_already_up_claims_nothing_from_before(self):
+        self._watch_from_boot(net_up=True)
+        self.assertEqual(self._boot_and_guard(), ([], False))
+
+    def test_a_connection_of_another_network_namespace_keeps_its_own_floor(self):
+        self._watch_from_boot()
+        self._host_boots()
+        self.assertEqual(flowwatch._opened_after_floor(9, "netns:[4026532000]"), self.BOOT)
+        self.assertEqual(flowwatch._opened_after_floor(9), self.BOOT + 4.5)
+
+    def test_the_guard_alone_still_answers_when_the_watch_is_not_listening(self):
+        dnstunnel.set_listening(False, now=NOW)
+        self._watch_from_boot()
+        self.assertIs(dnstunnel.resolved(C2, NOW + 300), False)          # el vigía escucha: nadie lo resolvió
+        self.early["at"] = NOW - 3600                                     # lo suyo es viejo: ya no se sabe
+        self.assertIsNone(dnstunnel.resolved(C2, NOW + 300))
 
 
 class CommandArrivalRound2(CommandArrival):

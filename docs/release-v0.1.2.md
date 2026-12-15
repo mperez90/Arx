@@ -419,6 +419,12 @@ every Arx.
   a bare IP or a bad reputation, never contained on its own.
 - **Implants with an ordinary rhythm.** A command that arrives and a shell started right after by the program that
   received it is reported (`c2_command`), towards a bare IP, over a lasting connection or to a new destination.
+- **The DNS answers seen from boot.** A small process of its own (`arx-dnsearly.service`) starts before the network
+  and listens to the DNS answers this host receives for as long as the host runs, hardened like the gate (no network
+  of its own, no processes, a read-only system). The guard reads what it saw: a connection opened at boot, before the
+  guard started, is judged with the DNS of that moment. It is protected like the guard (`systemctl stop` is refused;
+  a shutdown, an Arx package operation or an account's window stop it), `arx doctor` reports it (`dns_boot`), and the
+  packages install, refresh and remove it.
 - **DNS tunnels and DNS over HTTPS**: many long, random-looking names under one domain, TXT/NULL queries or mostly
   NXDOMAIN, with a per-account limit in the kernel; mail blocklists, local zones and ACME/DMARC/DKIM names are exempt,
   data hidden behind those prefixes is not. A day of memory per account and domain counts the information hidden in

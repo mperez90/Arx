@@ -94,9 +94,9 @@ def bytecode_not(ports) -> bytes:
     return out
 
 
-def _request(family: int, ports: tuple[int, int] | None = None, not_ports=None) -> bytes:
-    req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 1 << (INET_DIAG_INFO - 1), 0, 1 << TCP_ESTABLISHED) + \
-        b"\0" * 48
+def _request(family: int, ports: tuple[int, int] | None = None, not_ports=None, states: int | None = None) -> bytes:
+    states = 1 << TCP_ESTABLISHED if states is None else states
+    req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 1 << (INET_DIAG_INFO - 1), 0, states) + b"\0" * 48
     bc = bytecode_not(not_ports) if not_ports else (bytecode(*ports) if ports else b"")
     if bc:
         req += struct.pack("=HH", 4 + len(bc), INET_DIAG_REQ_BYTECODE) + bc
@@ -144,9 +144,11 @@ def parse_dump(data: bytes) -> tuple[list[dict], bool]:
         fam, state, _t, _r, sport, dport, src, dst, _if, cookie, _e, _rq, _wq, uid, inode = _MSG.unpack_from(body)
         if fam not in (socket.AF_INET, socket.AF_INET6):
             continue
+        # la cookie como número (única en el host mientras el socket vive): así se guarda entre reinicios de Arx y se
+        # compara con la que vio el vigía del DNS desde el arranque
         sock = {"family": fam, "state": state, "sport": struct.unpack("!H", sport)[0],
                 "dport": struct.unpack("!H", dport)[0], "src": _addr(fam, src), "dst": _addr(fam, dst),
-                "cookie": cookie, "uid": uid, "inode": inode, "mark": None}
+                "cookie": int.from_bytes(cookie, "little"), "uid": uid, "inode": inode, "mark": None}
         a = _MSG.size
         while a + 4 <= len(body):
             alen, atype = struct.unpack_from("=HH", body, a)
@@ -180,10 +182,12 @@ def listen_ports_here() -> set[int]:
     return out
 
 
-def dump_tcp(timeout: float = 3.0, outbound_only: bool = False, sport: int | None = None) -> list[dict] | None:
+def dump_tcp(timeout: float = 3.0, outbound_only: bool = False, sport: int | None = None,
+             states: int | None = None) -> list[dict] | None:
     """Los sockets TCP establecidos del espacio de red de este hilo, con su tcp_info. None si no se puede.
     `outbound_only`: los que no tienen como puerto local uno en escucha (filtro en el núcleo); `sport`: solo ese puerto
-    local (la búsqueda de un socket concreto: revisión #13, sin volcarlo todo)."""
+    local (la búsqueda de un socket concreto: revisión #13, sin volcarlo todo); `states`: la máscara de estados TCP
+    (por defecto, los establecidos)."""
     try:
         s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
     except (OSError, AttributeError):
@@ -193,7 +197,7 @@ def dump_tcp(timeout: float = 3.0, outbound_only: bool = False, sport: int | Non
         s.settimeout(timeout)
         listen = listen_ports_here() if outbound_only and sport is None else None
         for fam in (socket.AF_INET, socket.AF_INET6):
-            s.send(_request(fam, (sport, sport) if sport else None, not_ports=listen))
+            s.send(_request(fam, (sport, sport) if sport else None, not_ports=listen, states=states))
             while True:
                 data = s.recv(1 << 17)
                 if not data:
@@ -285,7 +289,7 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                 # su último muestreo (o tras el arranque del host: antes no había conexión). None: no se sabe
                 opened = _opened_before_restart(cookie)
                 conns[cookie] = [segs, nbytes, opened[1] if opened else now,
-                                 opened[0] if opened else _opened_after_floor()]
+                                 opened[0] if opened else _opened_after_floor(cookie, netns)]
                 continue
             if segs is None or prev[0] is None or segs < prev[0]:
                 prev[0], prev[1] = segs, nbytes
@@ -366,14 +370,25 @@ def _opened_before_restart(cookie):
     return _restart["cookies"].get(cookie) if isinstance(cookie, int) else None
 
 
-def _opened_after_floor():
+def _opened_after_floor(cookie=None, netns=None):
     """Lo más temprano en que pudo abrirse una conexión que este muestreo trae por primera vez: el muestreo anterior;
-    en el primero tras arrancar Arx, el último muestreo del Arx de antes (o el arranque del host)."""
+    en el primero tras arrancar Arx, el último muestreo del Arx de antes (o el arranque del host). 0.1.2: una conexión
+    del host que no existía cuando el vigía del DNS empezó a escuchar en este arranque (antes de la red) se abrió
+    después de ese momento."""
     last = _state.get("last_round")
     if last is not None:
         return last
     _load_restart()
-    return _restart["floor"]
+    floor = _restart["floor"]
+    if isinstance(cookie, int) and not netns:
+        try:
+            from arx.modules import dnsearly
+            early = dnsearly.before()
+        except Exception:  # noqa: BLE001
+            early = None
+        if early and cookie not in early[1]:
+            floor = early[0] if floor is None else max(floor, early[0])
+    return floor
 
 
 def _persist_openings(now: float) -> None:
@@ -404,9 +419,8 @@ def _dns_saw_opening(cookies, now: float | None = None) -> bool:
         return False
     with _lock:
         win = {c: ((v[3] if len(v) > 3 else None), v[2]) for f in _flows.values() for c, v in (f.get("c") or {}).items()}
-    floor = _opened_after_floor()
     for c in cookies:
-        after, first = win.get(c, (floor, now))
+        after, first = win[c] if c in win else (_opened_after_floor(c), now)
         if after is not None and dnstunnel.watched(after, first, now):
             return True
     return False

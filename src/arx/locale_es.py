@@ -8732,4 +8732,65 @@ ES = {
         "ya no es el mismo fichero",
     "the mount failed":
         "el montaje falló",
+    # 0.1.2 · el DNS desde el arranque (arx-dnsearly)
+    "⚠ DNS watch: someone tried to stop it without an Arx account; it keeps listening":
+        "⚠ vigía de DNS: alguien intentó pararlo sin una cuenta de Arx; sigue escuchando",
+    "The DNS watch needs Linux (NFLOG).":
+        "El vigía de DNS necesita Linux (NFLOG).",
+    "⚠ DNS watch: the kernel barrier against new processes is not in place ({why})":
+        "⚠ vigía de DNS: la barrera del núcleo contra procesos nuevos no está puesta ({why})",
+    "DNS watch: {state}":
+        "vigía de DNS: {state}",
+    "someone tried to stop Arx's DNS watch without an Arx account ({n} time(s)): it keeps listening":
+        "alguien intentó parar el vigía de DNS de Arx sin una cuenta de Arx ({n} vez/veces): sigue escuchando",
+    "stopping what Arx watches is what an intruder does first; to stop it on purpose: arx protect unlock (with an account)":
+        "parar lo que vigila Arx es lo primero que hace un intruso; para pararlo a propósito: arx protect unlock (con una cuenta)",
+    "DNS watch: new Arx code installed; restarting while the guard watches DNS":
+        "vigía de DNS: hay código nuevo de Arx instalado; se reinicia mientras el guardián mira el DNS",
+    "Arx's DNS watch ({unit}) has not written anything for {age}":
+        "el vigía de DNS de Arx ({unit}) no ha escrito nada en {age}",
+    "it is what lets Arx judge a connection opened at boot with the DNS answers of that moment":
+        "es lo que deja a Arx juzgar una conexión abierta al arrancar con las respuestas DNS de ese momento",
+    "listening":
+        "escuchando",
+    "waiting for its rule in the inet arx table":
+        "esperando su regla en la tabla inet arx",
+    "this boot":
+        "este arranque",
+    "{n} DNS answer(s) since it started":
+        "{n} respuesta(s) DNS desde que arrancó",
+    "systemd is not available here: the DNS watch from boot cannot run":
+        "aquí no hay systemd: el vigía de DNS desde el arranque no puede correr",
+    "run Arx as a systemd service:  arx service install":
+        "corre Arx como servicio de systemd:  arx service install",
+    "the 24/7 service is not installed":
+        "el servicio 24/7 no está instalado",
+    "the DNS watch from boot is not installed":
+        "el vigía de DNS desde el arranque no está instalado",
+    "could not ask systemd about {unit}":
+        "no se pudo preguntar a systemd por {unit}",
+    "{unit} is {state}":
+        "{unit} está {state}",
+    "sudo systemctl start arx-dnsearly  ·  if it does not stay up:  journalctl -u arx-dnsearly -n 50":
+        "sudo systemctl start arx-dnsearly  ·  si no se mantiene:  journalctl -u arx-dnsearly -n 50",
+    "the DNS watch has not written what it sees for {age}":
+        "el vigía de DNS no ha escrito lo que ve en {age}",
+    "the DNS watch cannot listen (NFLOG group {g}: {error})":
+        "el vigía de DNS no puede escuchar (grupo NFLOG {g}: {error})",
+    "another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink":
+        "puede que otro programa tenga ese grupo NFLOG (¿ulogd?):  sudo ss -A netlink",
+    "the rule of the DNS watch is not in the inet arx table":
+        "la regla del vigía de DNS no está en la tabla inet arx",
+    "the guard puts it back within a minute; if it does not:  journalctl -u arx -n 50":
+        "el guardián la vuelve a poner en menos de un minuto; si no:  journalctl -u arx -n 50",
+    "since {age} after boot":
+        "desde {age} después del arranque",
+    "from the next boot on it starts before the network":
+        "desde el próximo arranque empieza antes que la red",
+    "it started when this boot already had network":
+        "empezó cuando este arranque ya tenía red",
+    "⚠ {label}: {where} tried to run {what}; it never runs processes":
+        "⚠ {label}: {where} intentó ejecutar {what}; nunca lanza procesos",
+    "watch the DNS answers this host receives, from boot (systemd runs it)":
+        "vigilar las respuestas DNS que recibe este host, desde el arranque (lo lanza systemd)",
 }

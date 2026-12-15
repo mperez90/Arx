@@ -1,0 +1,735 @@
+"""0.1.2 (dnstemprano): el vigía del DNS desde el arranque (arx-dnsearly.service). Su regla, lo que escucha y guarda
+(tramos vigilados, respuestas, las conexiones que ya existían al empezar), lo que el guardián lee de ello, su unidad,
+su autoprotección y que no carga código nuevo después de arrancar."""
+import errno
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import config  # noqa: E402
+from arx.modules import dnsearly, dnstunnel, flowwatch, selfprotect, service  # noqa: E402
+
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+C2 = "45.9.148.99"
+
+
+def qname(name: str) -> bytes:
+    return b"".join(bytes([len(x)]) + x.encode() for x in name.split(".")) + b"\0"
+
+
+def response(name: str, ips=(), qid=1) -> bytes:
+    dns = struct.pack("!HHHHHH", qid, 0x8180, 1, len(ips), 0, 0) + qname(name) + struct.pack("!HH", 1, 1)
+    for ip in ips:
+        dns += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
+    udp = struct.pack("!HHHH", 53, 50000, 8 + len(dns), 0) + dns
+    return struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0, socket.inet_aton("9.9.9.9"),
+                       socket.inet_aton("10.0.0.4")) + udp
+
+
+def nflog(prefix: str, pkt: bytes) -> bytes:
+    def attr(t, v):
+        raw = struct.pack("=HH", 4 + len(v), t) + v
+        return raw + b"\0" * ((-len(raw)) % 4)
+    body = struct.pack("=BBH", 2, 0, 0) + attr(10, prefix.encode() + b"\0") + attr(9, pkt)
+    return struct.pack("=IHHII", 16 + len(body), (4 << 8) | 0, 0, 0, 0) + body
+
+
+class FakeSock:
+    """Un socket de netlink sin bloqueo: lo que hay en la cola y, al vaciarse, EAGAIN."""
+
+    def __init__(self):
+        self.q: list = []
+        self.closed = False
+
+    def recv(self, n):
+        if not self.q:
+            raise BlockingIOError(errno.EAGAIN, "empty")
+        x = self.q.pop(0)
+        if isinstance(x, BaseException):
+            raise x
+        return x
+
+    def close(self):
+        self.closed = True
+
+
+class Clock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def _isolate(test):
+    d = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, d, True)
+    env = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
+    os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
+    os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
+
+    def restore():
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    test.addCleanup(restore)
+    dnsearly._cache.update(at=float("-inf"), sig=None, data=None)
+    test.addCleanup(dnsearly._cache.update, {"at": float("-inf"), "sig": None, "data": None})
+    return d
+
+
+# ── la regla ─────────────────────────────────────────────────────────────────
+class Rules(unittest.TestCase):
+    def test_both_answers_to_their_group_with_a_limit_per_cgroup(self):
+        text = dnsearly.rules_text("table inet arx {\n}\n")
+        self.assertIn("add set inet arx dnse_rl { typeof socket cgroupv2 level 2;", text)
+        rules = [ln for ln in text.splitlines() if ln.startswith("add rule")]
+        self.assertEqual(len(rules), 2)
+        self.assertTrue(all(r.startswith("add rule inet arx input ") and 'log prefix "arxdnse:" group 10' in r
+                            and "@dnse_rl" in r for r in rules), rules)
+        self.assertIn("udp sport 53", rules[0])
+        self.assertIn("tcp sport 53 tcp flags & psh == psh", rules[1])
+
+    def test_without_cgroups_one_common_limit(self):
+        text = dnsearly.rules_text("", cgroup_key=False)
+        self.assertNotIn("dnse_rl", text)
+        self.assertEqual(text.count("limit rate 100/second burst 200 packets"), 2)
+
+    def test_idempotent_and_replaces_what_is_not_its_own(self):
+        present = ("table inet arx {\n\tset dnse_rl {\n\t}\n\tchain input {\n"
+                   '\t\tudp sport 53 update @dnse_rl { socket cgroupv2 level 2 limit rate 100/second burst 200 packets }'
+                   ' log prefix "arxdnse:" group 10 # handle 41\n'
+                   '\t\ttcp sport 53 tcp flags & psh == psh update @dnse_rl { socket cgroupv2 level 2 limit rate '
+                   '100/second burst 200 packets } log prefix "arxdnse:" group 10 # handle 42\n\t}\n}\n')
+        self.assertEqual(dnsearly.rules_text(present), "")
+        moved = present.replace("group 10 # handle 42", "group 11 # handle 42")
+        text = dnsearly.rules_text(moved)
+        self.assertIn("delete rule inet arx input handle 41", text)
+        self.assertIn("delete rule inet arx input handle 42", text)
+        self.assertEqual(text.count("add rule"), 2)
+
+
+# ── el proceso ───────────────────────────────────────────────────────────────
+class Listening(unittest.TestCase):
+    def setUp(self):
+        _isolate(self)
+        self.clock = Clock()
+        self.sock, self.changes = FakeSock(), FakeSock()
+        self.ident = [(7, (41, 42))]
+        self.cookies = {101, 102}
+        self.net = [False]
+        for obj, name, value in (
+                (dnsearly, "boot_id", lambda: "arranque-1"),
+                (dnsearly, "_subscribe", lambda: self.sock), (dnsearly, "_changes_socket", lambda: self.changes),
+                (dnsearly, "rule_identity", lambda: self.ident[0]), (dnsearly, "tcp_cookies", lambda: self.cookies),
+                (dnsearly, "network_up", lambda proc="/proc": self.net[0]),
+                (dnsearly.select, "select", lambda r, w, x, t=None: (r, [], []))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _watch(self):
+        w = dnsearly.Watch(now=self.clock)
+        w.bind()
+        w.check_rule()
+        return w
+
+    def _saved(self):
+        return dnsearly.parse(config.read_json(config.state_dir() / dnsearly.STORE, {}), boot="arranque-1")
+
+    def test_from_before_the_network_it_records_what_already_existed(self):
+        w = self._watch()
+        self.assertEqual(w.spans, [[1000.0, 1000.0]])
+        self.assertEqual((w.before_at, w.before, w.net_up), (1000.0, [101, 102], False))
+        self.sock.q.append(nflog("arxdnse:", response("c2.example.net", ips=(C2,))))
+        self.sock.q.append(nflog("arxdnsr:", response("otro.example.org", ips=("1.2.3.4",))))   # de otro grupo
+        self.clock.t = 1010.0
+        w.step()
+        self.assertEqual(w.resolved[C2], ("example.net", 1010.0))
+        self.assertNotIn("1.2.3.4", w.resolved)
+        self.assertEqual(w.spans, [[1000.0, 1010.0]])
+        data = self._saved()
+        self.assertTrue(data["same_boot"] and data["listening"] and data["bound"] and data["rule"])
+        self.assertEqual(data["spans"], [(1000.0, 1010.0)])
+        self.assertEqual((data["before_at"], data["before"]), (1000.0, frozenset({101, 102})))
+        self.assertEqual(data["resolved"][C2], ("example.net", 1010.0))
+
+    def test_with_the_network_already_up_nothing_is_claimed_from_before(self):
+        self.net[0] = True
+        w = self._watch()
+        self.assertIsNone(w.before_at)
+        self.assertTrue(w.net_up)
+
+    def test_a_change_elsewhere_keeps_the_span_a_new_rule_starts_another(self):
+        w = self._watch()
+        self.clock.t = 1005.0
+        self.changes.q.append(b"x" * 20)            # otra tabla cambió: la regla es la misma
+        w.step()
+        self.assertEqual(w.spans, [[1000.0, 1005.0]])
+        self.clock.t = 1009.0
+        self.ident[0] = (7, (41, 57))               # su regla se quitó y se puso otra: entre medias, sin mirar
+        self.changes.q.append(b"x" * 20)
+        w.step()
+        self.assertEqual(w.spans, [[1000.0, 1005.0], [1009.0, 1009.0]])
+        self.clock.t = 1012.0
+        self.ident[0] = None                        # y ahora no está
+        self.changes.q.append(b"x" * 20)
+        w.step()
+        self.assertIsNone(w.span)
+        self.assertFalse(self._saved()["listening"])
+
+    def test_dropped_messages_end_the_span_where_everything_was_read(self):
+        w = self._watch()
+        self.clock.t = 1003.0
+        w.step()
+        self.clock.t = 1006.0
+        self.sock.q.append(OSError(errno.ENOBUFS, "dropped"))
+        w.step()
+        self.assertEqual(w.spans, [[1000.0, 1003.0], [1006.0, 1006.0]])
+
+    def test_lost_change_notices_are_checked_against_the_rule(self):
+        w = self._watch()
+        self.clock.t = 1004.0
+        self.changes.q.append(OSError(errno.ENOBUFS, "dropped"))
+        w.step()
+        self.assertEqual(w.spans, [[1000.0, 1004.0]])   # misma identidad: no se perdió nada de lo suyo
+
+    def test_a_restart_in_the_same_boot_keeps_what_was_seen_and_when_it_started(self):
+        w = self._watch()
+        self.sock.q.append(nflog("arxdnse:", response("c2.example.net", ips=(C2,))))
+        self.clock.t = 1010.0
+        w.step()
+        w.close()
+        w.persist(force=True)
+        self.cookies = {999}
+        self.clock.t = 1012.0
+        w2 = self._watch()
+        self.assertEqual((w2.before_at, w2.before), (1000.0, [101, 102]))   # lo del arranque, no lo de ahora
+        self.assertIn(C2, w2.resolved)
+        self.assertEqual(w2.spans, [[1000.0, 1010.0], [1012.0, 1012.0]])
+
+    def test_another_boot_keeps_the_answers_but_not_the_spans(self):
+        w = self._watch()
+        self.sock.q.append(nflog("arxdnse:", response("c2.example.net", ips=(C2,))))
+        w.step()
+        w.persist(force=True)
+        raw = config.read_json(config.state_dir() / dnsearly.STORE, {})
+        other = dnsearly.parse(raw, boot="arranque-2")
+        self.assertEqual((other["spans"], other["before_at"], other["listening"]), ([], None, False))
+        self.assertIn(C2, other["resolved"])
+
+    def test_without_its_group_it_says_why_and_keeps_trying(self):
+        def busy():
+            raise OSError(errno.EPERM, "Operation not permitted")
+        with mock.patch.object(dnsearly, "_subscribe", busy), mock.patch.object(dnsearly.time, "sleep", lambda s: None):
+            w = dnsearly.Watch(now=self.clock)
+            w.step()
+        data = self._saved()
+        self.assertFalse(data["bound"])
+        self.assertIn("EPERM" if "EPERM" in data["error"] else "not permitted", data["error"])
+        self.assertEqual(w.retry_at, 1000.0 + dnsearly.RETRY_S)
+
+    def test_a_refused_stop_is_counted_for_the_guard(self):
+        w = self._watch()
+        with mock.patch("sys.stdout"):
+            w.refused_stop({"kind": "self_tamper"})
+        self.assertEqual(self._saved()["refused"], 1)
+
+    def test_new_code_restarts_only_while_the_guard_watches_dns(self):
+        w = self._watch()
+        w.code = "antes"
+        self.clock.t += dnsearly.CODE_EVERY_S
+        with mock.patch.object(dnsearly, "guard_watching", lambda now=None: False):
+            self.assertFalse(w.new_code())
+        self.clock.t += dnsearly.CODE_EVERY_S
+        with mock.patch.object(dnsearly, "guard_watching", lambda now=None: True):
+            self.assertTrue(w.new_code())
+
+    def test_the_guard_watches_dns_if_its_span_is_recent(self):
+        path = config.state_dir() / "dns_seen.json"
+        config.write_json(path, {"resolved": {}, "coverage": [[900.0, 995.0]]})
+        self.assertTrue(dnsearly.guard_watching(1000.0))
+        self.assertFalse(dnsearly.guard_watching(1100.0))
+
+
+# ── lo que lee el guardián ───────────────────────────────────────────────────
+class GuardSide(unittest.TestCase):
+    def setUp(self):
+        _isolate(self)
+        self.early = None
+        p = mock.patch.object(dnsearly, "store", lambda force=False: self.early)
+        p.start()
+        self.addCleanup(p.stop)
+        dnstunnel._coverage.clear()
+        dnstunnel._resolved.clear()
+        dnstunnel._state["listening"] = False
+        self.addCleanup(dnstunnel._coverage.clear)
+        self.addCleanup(dnstunnel._state.update, {"listening": False})
+
+    def _early(self, spans, at=1000.0, listening=True, resolved=None):
+        self.early = {"same_boot": True, "at": at, "listening": listening, "spans": spans, "resolved": resolved or {},
+                      "before_at": None, "before": frozenset(), "refused": 0}
+
+    def test_spans_are_joined_where_they_overlap(self):
+        self.assertTrue(dnstunnel.covers([(0, 10), (5, 20)], 2, 18))
+        self.assertFalse(dnstunnel.covers([(0, 10), (11, 20)], 2, 18))
+        self.assertTrue(dnstunnel.covers([(0, 10), (10, 20)], 2, 18))
+
+    def test_the_guard_and_the_watch_from_boot_together(self):
+        self._early([(100.0, 520.0)])
+        dnstunnel._coverage.append([500.0, 900.0])
+        self.assertTrue(dnstunnel.watched(150.0, 880.0, now=1000.0))
+        self.assertFalse(dnstunnel.watched(50.0, 880.0, now=1000.0))   # antes de que nadie escuchara
+        self._early([(100.0, 480.0)])                                     # un hueco entre los dos
+        self.assertFalse(dnstunnel.watched(150.0, 880.0, now=1000.0))
+
+    def test_a_watch_from_another_boot_or_stale_says_nothing(self):
+        self._early([(100.0, 520.0)], at=1000.0)
+        self.assertIs(dnstunnel.resolved(C2, now=1010.0), False)
+        self.assertIsNone(dnstunnel.resolved(C2, now=1000.0 + dnsearly.LIVE_S + 1))
+        self.early = None
+        self.assertIsNone(dnstunnel.resolved(C2, now=1010.0))
+
+    def test_the_watch_from_boot_also_names_a_domain(self):
+        self._early([(100.0, 520.0)], resolved={C2: ("example.net", 990.0)})
+        self.assertEqual(dnstunnel.domain_of(C2, now=1000.0), "example.net")
+
+    def test_dropped_guard_messages_cut_its_own_span(self):
+        dnstunnel._state["listening"] = True
+        dnstunnel._coverage.append([100.0, 200.0])
+        dnstunnel.coverage_break(150.0, now=210.0)
+        self.assertEqual(dnstunnel._coverage, [[100.0, 150.0], [210.0, 210.0]])
+        dnstunnel.coverage_break(None, now=220.0)                          # sin saber hasta dónde, ese tramo no cuenta
+        self.assertEqual(dnstunnel._coverage, [[100.0, 150.0], [220.0, 220.0]])
+
+
+class StoreFile(unittest.TestCase):
+    def setUp(self):
+        _isolate(self)
+
+    def test_types_are_checked_and_spans_belong_to_this_boot(self):
+        raw = {"v": 1, "boot": "b1", "at": 5.0, "listening": True, "coverage": [[1, 2], ["x", 3], [4, 3]],
+               "resolved": {C2: ["example.net", 4.0], "no-es-ip": ["x", 1.0], "::ffff:1.2.3.4": ["y", 1.0]},
+               "before_at": 1.5, "before": [1, "2", 3]}
+        got = dnsearly.parse(raw, boot="b1")
+        self.assertEqual(got["spans"], [(1.0, 2.0)])
+        self.assertEqual(set(got["resolved"]), {C2})
+        self.assertEqual(got["before"], frozenset({1, 3}))
+        self.assertIsNone(dnsearly.parse({**raw, "v": 2}, boot="b1"))
+
+    def test_store_reads_from_the_state_and_follows_changes(self):
+        with mock.patch.object(dnsearly, "boot_id", lambda: "b1"):
+            config.write_json(config.state_dir() / dnsearly.STORE, {"v": 1, "boot": "b1", "at": 5.0, "coverage": [],
+                                                                     "resolved": {}, "answers": 1})
+            self.assertEqual(dnsearly.store(force=True)["answers"], 1)
+            time.sleep(0.01)
+            config.write_json(config.state_dir() / dnsearly.STORE, {"v": 1, "boot": "b1", "at": 6.0, "coverage": [],
+                                                                     "resolved": {}, "answers": 22})
+            self.assertEqual(dnsearly.store(force=True)["answers"], 22)
+
+
+# ── el apagado, sin procesos ─────────────────────────────────────────────────
+class SystemdBus(unittest.TestCase):
+    """El gestor de systemd por su socket privado (D-Bus sin bus): AUTH EXTERNAL, BEGIN, ListJobs."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="sb", dir="/tmp" if os.path.isdir("/tmp") else None)
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.path = os.path.join(self.d, "private")
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(self.path)
+        self.srv.listen(1)
+        self.addCleanup(self.srv.close)
+        self.got = {}
+
+    def _serve(self, body: bytes, ok=b"OK 0123456789abcdef\r\n"):
+        def run():
+            c, _ = self.srv.accept()
+            with c:
+                buf = b""
+                while b"\r\n" not in buf:
+                    buf += c.recv(1)
+                self.got["auth"] = buf
+                c.sendall(ok)
+                data = b""
+                while True:
+                    chunk = c.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
+                    if data.startswith(b"BEGIN\r\n") and len(data) >= 7 + 16:
+                        msg = data[7:]
+                        flen = struct.unpack_from("<I", msg, 12)[0]
+                        total = 16 + flen + ((-(16 + flen)) % 8)
+                        if len(msg) >= total:
+                            break
+                self.got["msg"] = msg[:total]
+                fields = bytes([5, 1]) + b"u\0" + struct.pack("<I", 1)
+                reply = struct.pack("<cBBBIII", b"l", 2, 1, 1, len(body), 7, len(fields)) + fields
+                reply += b"\0" * ((-len(reply)) % 8) + body
+                c.sendall(reply)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t
+
+    @staticmethod
+    def _fields(msg: bytes) -> dict:
+        flen = struct.unpack_from("<I", msg, 12)[0]
+        out, off = {}, 16
+        while off < 16 + flen:
+            off += (-off) % 8
+            code, slen = msg[off], msg[off + 1]
+            sig = msg[off + 2:off + 2 + slen].decode()
+            off += 2 + slen + 1
+            off += (-off) % 4
+            n = struct.unpack_from("<I", msg, off)[0]
+            out[code] = (sig, msg[off + 4:off + 4 + n].decode())
+            off += 4 + n + 1
+        return out
+
+    def test_a_method_call_the_manager_understands(self):
+        t = self._serve(b"\x00" * 8 + b"reboot.target\x00start\x00")
+        body = dnsearly._dbus_call("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ListJobs",
+                                   sock_path=self.path)
+        t.join(5)
+        self.assertEqual(self.got["auth"], b"\0AUTH EXTERNAL " + str(os.geteuid()).encode().hex().encode() + b"\r\n")
+        msg = self.got["msg"]
+        self.assertEqual(msg[:4], b"l\x01\x00\x01")
+        self.assertEqual(struct.unpack_from("<I", msg, 4)[0], 0)          # sin argumentos
+        self.assertEqual(self._fields(msg), {1: ("o", "/org/freedesktop/systemd1"),
+                                             2: ("s", "org.freedesktop.systemd1.Manager"), 3: ("s", "ListJobs"),
+                                             6: ("s", "org.freedesktop.systemd1")})
+        self.assertIn(b"reboot.target", body)
+
+    def test_a_reboot_job_is_a_shutdown_and_an_ordinary_one_is_not(self):
+        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: b"\x01reboot.target\x00start"):
+            self.assertTrue(dnsearly.shutting_down())
+        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: b"\x01apt-daily.service\x00start"):
+            self.assertFalse(dnsearly.shutting_down())
+
+    def test_without_an_answer_it_asks_the_gate(self):
+        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: None), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"shutdown": True}):
+            self.assertTrue(dnsearly.shutting_down())
+        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: None), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):
+            self.assertFalse(dnsearly.shutting_down())
+
+    def test_a_refused_authentication_gives_nothing(self):
+        t = self._serve(b"", ok=b"REJECTED EXTERNAL\r\n")
+        self.assertIsNone(dnsearly._dbus_call("/", "x.y", "Z", sock_path=self.path, timeout=2.0))
+        t.join(1)
+
+
+# ── la autoprotección ────────────────────────────────────────────────────────
+class Protection(unittest.TestCase):
+    def setUp(self):
+        self.d = _isolate(self)
+
+    def test_its_stop_follows_the_same_policy_and_turning_protection_on_needs_no_restart(self):
+        pol = selfprotect.StopPolicy({}, shutdown=lambda: False, live_settings=True)
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {}):
+            self.assertEqual(pol.decide(), "off")
+            config.save_config({"protect": {"enabled": True}})
+            self.assertIsNone(pol.decide())                                   # puesta después de arrancar: cuenta
+        pol = selfprotect.StopPolicy({}, shutdown=lambda: True, live_settings=True)
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {}):
+            self.assertEqual(pol.decide(), "shutdown")
+
+    def test_the_guard_policy_keeps_the_settings_it_started_with(self):
+        config.save_config({"protect": {"enabled": True}})
+        pol = selfprotect.StopPolicy({}, shutdown=lambda: False)
+        self.assertEqual(pol.decide(), "off")
+
+    def test_the_kernel_protects_it_like_the_guard(self):
+        root = os.path.join(self.d, "cg")
+        for unit, pids in (("arx.service", "100\n"), ("arx-gate.service", "200\n"), ("arx-dnsearly.service", "300\n")):
+            os.makedirs(os.path.join(root, unit))
+            with open(os.path.join(root, unit, "cgroup.procs"), "w") as f:
+                f.write(pids)
+            open(os.path.join(root, unit, "cgroup.kill"), "w").close()
+            with open(os.path.join(root, unit, "cgroup.stat"), "w") as f:
+                f.write("nr_descendants 0\n")
+        self.assertEqual(selfprotect.arx_procs(root), {100: 1, 200: 2, 300: 1})
+        roles = selfprotect._arx_cgfiles(root)
+        ino = os.stat(os.path.join(root, "arx-dnsearly.service", "cgroup.kill")).st_ino
+        self.assertEqual(roles[ino], 1)
+        self.assertIn(("arx-dnsearly.service", os.stat(os.path.join(root, "arx-dnsearly.service")).st_ino),
+                      selfprotect._cgfiles_key(root))
+
+    def test_its_drop_in_comes_and_goes_with_the_guards(self):
+        unit = os.path.join(self.d, "arx-dnsearly.service")
+        mine = os.path.join(self.d, "arx.service.d", "50-arx-protect.conf")
+        dns = os.path.join(self.d, "arx-dnsearly.service.d", "50-arx-protect.conf")
+        with mock.patch.object(selfprotect, "DROPIN", mine), mock.patch.object(selfprotect, "DROPIN_DNS", dns), \
+                mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \
+                mock.patch.object(dnsearly, "UNIT_PATH", unit):
+            self.assertTrue(selfprotect.write_dropin())
+            self.assertFalse(os.path.exists(dns))                             # sin su unidad, no
+            open(unit, "w").close()
+            self.assertTrue(selfprotect.write_dropin())
+            self.assertIn("RefuseManualStop=yes", open(dns).read())
+            self.assertIn("arx-dnsearly", open(dns).read())
+            os.unlink(dns)
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {}):
+                out = selfprotect.keep_dropin({"protect": {"enabled": True}})
+            self.assertTrue(os.path.exists(dns))                              # vuelve, y se avisa
+            self.assertEqual([f["kind"] for f in out], ["self_tamper"])
+            self.assertTrue(service._own_dropin(dns))
+            self.assertTrue(selfprotect.remove_dropin())
+            self.assertFalse(os.path.exists(dns) or os.path.exists(mine))
+
+    def test_the_guard_reports_refused_stops_and_a_silent_watch(self):
+        unit = os.path.join(self.d, "unit")
+        open(unit, "w").close()
+        dnsearly._told["refused"] = None
+        self.addCleanup(dnsearly._told.update, {"refused": None})
+        now = time.time()
+        data = {"same_boot": True, "at": now - 5, "refused": 0}
+        with mock.patch.object(dnsearly, "UNIT_PATH", unit), mock.patch.object(dnsearly, "store", lambda: data), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {}):
+            self.assertEqual(dnsearly.findings(now), [])
+            data["refused"] = 2
+            out = dnsearly.findings(now)
+            self.assertEqual([(f["kind"], f["sev"]) for f in out], [("self_tamper", "high")])
+            self.assertEqual(dnsearly.findings(now), [])                      # una vez
+            data["at"] = now - dnsearly.DOWN_S - 1
+            out = dnsearly.findings(now)
+            self.assertEqual([(f["kind"], f["sev"]) for f in out], [("self_tamper", "high")])
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"unlocked_until": now + 60}):
+                self.assertEqual(dnsearly.findings(now), [])                  # la ventana de una cuenta
+        with mock.patch.object(dnsearly, "UNIT_PATH", os.path.join(self.d, "no")):
+            self.assertEqual(dnsearly.findings(now), [])                      # sin su unidad, nada
+
+
+# ── la unidad y su instalación ───────────────────────────────────────────────
+class Unit(unittest.TestCase):
+    def test_before_the_network_hardened_and_without_a_network_of_its_own(self):
+        text = dnsearly.unit_text("/usr/bin/env python3 /usr/lib/arx/arx.pyz")
+        for line in ("DefaultDependencies=no", "Before=network-pre.target cloud-init-local.service arx.service "
+                     "shutdown.target", "Wants=network-pre.target", "Conflicts=shutdown.target", "Type=notify",
+                     "ExecStart=/usr/bin/env python3 /usr/lib/arx/arx.pyz service dns-watch", "Restart=always",
+                     "ProtectSystem=strict", "ReadWritePaths=/var/lib/arx", "ProtectHome=yes", "NoNewPrivileges=yes",
+                     "RestrictAddressFamilies=AF_NETLINK AF_UNIX", "IPAddressDeny=any",
+                     "CapabilityBoundingSet=CAP_NET_ADMIN", "WantedBy=sysinit.target"):
+            self.assertIn(line + "\n", text)
+        self.assertNotIn("AF_INET", text)
+
+    def test_an_upgrade_refreshes_it_like_the_other_units(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        exe = "/usr/bin/env python3 /usr/lib/arx/arx.pyz"
+        paths = {"UNIT_PATH": os.path.join(d, "arx.service")}
+        with open(paths["UNIT_PATH"], "w") as f:
+            f.write(service.unit_text(exe))
+        old = os.path.join(d, "arx-dnsearly.service")
+        with open(old, "w") as f:
+            f.write("[Unit]\nDescription=old\n")
+        with mock.patch.object(service, "UNIT_PATH", paths["UNIT_PATH"]), \
+                mock.patch.object(dnsearly, "UNIT_PATH", old), mock.patch("sys.stdout"):
+            sealed = {old: service._sha(old)}
+            done = service._refresh_own_units(sealed)
+        self.assertIn(old, done)
+        self.assertEqual(open(old).read(), dnsearly.unit_text(exe))
+
+    def test_install_writes_seals_puts_its_rule_and_starts_it(self):
+        d = _isolate(self)
+        unit = os.path.join(d, "arx-dnsearly.service")
+        calls, sealed = [], []
+        with mock.patch.object(dnsearly, "UNIT_PATH", unit), \
+                mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(service, "_seal_extra", lambda paths, add: sealed.append((tuple(paths), add))), \
+                mock.patch.object(service, "systemctl", lambda *a, **k: calls.append(a)), \
+                mock.patch.object(dnsearly, "ensure_rules", lambda: calls.append(("rule",)) or True):
+            self.assertTrue(dnsearly.install_unit("/usr/bin/arx"))
+        self.assertIn("ExecStart=/usr/bin/arx service dns-watch", open(unit).read())
+        self.assertEqual(sealed, [((unit,), True)])
+        self.assertEqual(calls, [("rule",), ("daemon-reload",), ("enable", "--now", "arx-dnsearly.service")])
+
+    def test_uninstall_stops_it_with_the_guard_while_the_gate_still_answers(self):
+        d = _isolate(self)
+        calls = []
+        with mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), \
+                mock.patch.object(selfprotect, "remove_dropin", lambda: True), \
+                mock.patch.object(service, "systemctl", lambda *a, **k: calls.append(a)), \
+                mock.patch.object(service, "_units", lambda: ()), \
+                mock.patch.object(service, "DNSEARLY_UNIT_PATH", os.path.join(d, "u")), \
+                mock.patch.object(service.maintenance, "stop_all", lambda: None), \
+                mock.patch.object(service.shutil, "which", lambda c: None), \
+                mock.patch("sys.stdout"):
+            from arx.modules import gate as g, profile, response, sensors
+            with mock.patch.object(g, "UNIT_PATH", os.path.join(d, "g")), \
+                    mock.patch.object(profile, "release_all", lambda: None), \
+                    mock.patch.object(response, "release_all_confinements", lambda: 0), \
+                    mock.patch.object(sensors, "remove_audit_rules_file", lambda: None):
+                service.uninstall()
+        stops = [c for c in calls if c[:2] == ("disable", "--now")]
+        self.assertIn("arx-dnsearly", stops[0])
+        self.assertIn("arx", stops[0])
+        self.assertEqual(stops[1][2:], ("arx-gate",))
+
+    def test_the_drop_in_directory_is_watched_like_the_guards(self):
+        self.assertIn("/etc/systemd/system/arx-dnsearly.service.d", service.DROPIN_DIRS)
+        self.assertEqual(service.DNSEARLY_UNIT_PATH, dnsearly.UNIT_PATH)
+
+    def test_the_cli_runs_it(self):
+        from arx import cli
+        args = cli.build_parser().parse_args(["service", "dns-watch"])
+        self.assertEqual(args.saction, "dns-watch")
+        with mock.patch.object(dnsearly, "run_service", lambda cfg=None: 7):
+            self.assertEqual(service.run("dns-watch"), 7)
+
+    def test_packages_clean_it_up(self):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        for name in ("packaging/build-deb.sh", "packaging/build-rpm.sh"):
+            text = open(os.path.join(root, name)).read()
+            self.assertIn("systemctl disable --now arx arx-dnsearly arx-gate arx-firewall", text, name)
+            self.assertIn("/etc/systemd/system/arx-dnsearly.service", text, name)
+        for hook in ("post-refresh", "remove"):
+            path = os.path.join(root, "snap", "hooks", hook)
+            self.assertTrue(os.access(path, os.X_OK), hook)
+        self.assertIn("service refresh-maintenance", open(os.path.join(root, "snap", "hooks", "post-refresh")).read())
+        self.assertIn("service uninstall", open(os.path.join(root, "snap", "hooks", "remove")).read())
+
+
+# ── sin procesos y sin código cargado después ────────────────────────────────
+class NoProcesses(unittest.TestCase):
+    def test_the_python_barrier_says_who_tried(self):
+        code = textwrap.dedent("""
+            import os, subprocess, sys
+            sys.path.insert(0, sys.argv[1])
+            os.environ["ARX_LANG"] = "en"
+            from arx.modules import gate
+            gate._forbid_processes(label="DNS watch")
+            try:
+                subprocess.run(["true"])
+            except PermissionError as e:
+                print("refused:", e)
+        """)
+        r = subprocess.run([sys.executable, "-c", code, SRC], capture_output=True, text=True, timeout=60)
+        self.assertIn("DNS watch: ", r.stdout)
+        self.assertIn("it never runs processes", r.stdout)
+        self.assertIn("refused: [Errno 1] this Arx process never runs processes", r.stdout)
+
+    def test_after_starting_it_loads_no_more_arx_code(self):
+        """Una actualización cambia el código instalado bajo el proceso vivo: todo lo que usa el bucle (escuchar,
+        guardar, decidir una parada, ver si hay código nuevo) ya está cargado antes de empezar."""
+        code = textwrap.dedent("""
+            import errno, os, sys
+            sys.path.insert(0, sys.argv[1])
+            d = sys.argv[3]
+            os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
+            os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
+            os.environ["ARX_LANG"] = "es"
+            from arx.modules import dnsearly
+            dnsearly._preload()
+            class Block:
+                def find_spec(self, name, path=None, target=None):
+                    if name == "arx" or name.startswith("arx."):
+                        raise ImportError("late import: " + name)
+                    return None
+            sys.meta_path.insert(0, Block())
+            from arx.modules import selfprotect
+            class S:
+                def __init__(self, q): self.q = q
+                def recv(self, n):
+                    if not self.q: raise BlockingIOError(errno.EAGAIN, "x")
+                    x = self.q.pop(0)
+                    if isinstance(x, BaseException): raise x
+                    return x
+                def close(self): pass
+            sock = S([bytes.fromhex(sys.argv[2]), OSError(errno.ENOBUFS, "x")])
+            dnsearly._subscribe = lambda: sock
+            dnsearly._changes_socket = lambda: S([b"x" * 20])
+            dnsearly.rule_identity = lambda: (1, (2, 3))
+            dnsearly.tcp_cookies = lambda: {5}
+            dnsearly.network_up = lambda proc="/proc": False
+            dnsearly.select.select = lambda r, w, x, t=None: (r, [], [])
+            dnsearly._dbus_call = lambda *a, **k: None
+            selfprotect.ask_gate = lambda req, **k: {}
+            w = dnsearly.Watch()
+            w.bind(); w.check_rule()
+            for _ in range(3):
+                w.step()
+            w.persist(force=True)
+            w.refused_stop({})
+            w.code_at = float("-inf"); w.code = "x"
+            w.new_code()
+            pol = selfprotect.StopPolicy({"protect": {"enabled": True}}, record=w.refused_stop,
+                                         shutdown=dnsearly.shutting_down, live_settings=True)
+            print("decide:", pol.decide())
+            pol.on_term(15, None)
+            print("answers:", w.answers)
+        """)
+        pkt = nflog("arxdnse:", response("c2.example.net", ips=(C2,))).hex()
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        r = subprocess.run([sys.executable, "-c", code, SRC, pkt, d], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("decide: None", r.stdout)
+        self.assertIn("answers: 1", r.stdout)
+
+
+class Cookies(unittest.TestCase):
+    def test_sock_diag_cookies_are_numbers(self):
+        body = flowwatch._MSG.pack(2, 1, 0, 0, struct.pack("!H", 40000), struct.pack("!H", 443),
+                                   socket.inet_aton("10.0.0.4") + b"\0" * 12, socket.inet_aton(C2) + b"\0" * 12, 0,
+                                   struct.pack("<Q", 0x1122334455), 0, 0, 0, 1001, 777)
+        msg = struct.pack("=IHHII", 16 + len(body), flowwatch.SOCK_DIAG_BY_FAMILY, 0, 1, 0) + body
+        socks, _done = flowwatch.parse_dump(msg)
+        self.assertEqual(socks[0]["cookie"], 0x1122334455)
+
+    def test_the_dump_asks_for_the_states_it_is_given(self):
+        req = flowwatch._request(socket.AF_INET, states=dnsearly.TCP_STATES_BUT_LISTEN)
+        states = struct.unpack_from("=I", req, 16 + 4)[0]
+        self.assertFalse(states & (1 << 10))                                  # nada en escucha
+        self.assertTrue(states & (1 << 1) and states & (1 << 2))              # establecidas y abriéndose
+        self.assertEqual(struct.unpack_from("=I", flowwatch._request(socket.AF_INET), 16 + 4)[0], 1 << 1)
+
+
+class NetworkUp(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        os.makedirs(os.path.join(self.d, "net"))
+
+    def _write(self, route, route6):
+        with open(os.path.join(self.d, "net", "route"), "w") as f:
+            f.write("Iface\tDestination\tGateway\n" + route)
+        with open(os.path.join(self.d, "net", "ipv6_route"), "w") as f:
+            f.write(route6)
+
+    def test_only_loopback_and_link_local_is_no_network(self):
+        ll = ("fe800000000000000000000000000000 40 00000000000000000000000000000000 00 "
+              "00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0\n"
+              "00000000000000000000000000000001 80 00000000000000000000000000000000 00 "
+              "00000000000000000000000000000000 00000000 00000001 00000000 80200001 lo\n")
+        self._write("lo\t0000007F\t00000000\n", ll)
+        self.assertFalse(dnsearly.network_up(self.d))
+        self._write("eth0\t00000000\t0101A8C0\n", ll)
+        self.assertTrue(dnsearly.network_up(self.d))
+        glob6 = ("20010db8000000000000000000000000 40 00000000000000000000000000000000 00 "
+                 "00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0\n")
+        self._write("", ll + glob6)
+        self.assertTrue(dnsearly.network_up(self.d))
+
+
+if __name__ == "__main__":
+    unittest.main()

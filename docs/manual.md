@@ -798,6 +798,7 @@ sudo arx service uninstall
 |---|---|
 | `arx.service` | the guardian (`arx guard`), hardened, restarted on failure |
 | `arx-firewall.service` | puts Arx's containment back in the kernel early at boot |
+| `arx-dnsearly.service` | listens to the DNS answers this host receives from boot, before the network comes up, for the guardian |
 | `arx-down.service` | reports Arx's real restart state when it fails |
 | `arx-revive.timer` | every 15 minutes, starts Arx again if it is down after a failure |
 | `arx-maintenance.slice` | apt and dpkg checks run here, outside the guardian's memory |
@@ -831,8 +832,8 @@ If someone stops Arx, or edits its unit or its files, you are told through your 
 (critical). A `systemctl restart`, for example after a Python update with needrestart, is reported
 as medium and not sent.
 
-The other `service` actions (`restore`, `stopped`, `down`, `refresh-maintenance`) are run by systemd
-and the package. You do not need to run them by hand.
+The other `service` actions (`restore`, `dns-watch`, `stopped`, `down`, `refresh-maintenance`) are run by
+systemd and the package. You do not need to run them by hand.
 
 ---
 

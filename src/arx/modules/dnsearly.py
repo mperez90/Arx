@@ -1,0 +1,882 @@
+"""Arx · dnsearly — las respuestas DNS vistas desde el arranque del host (0.1.2).
+
+Un proceso propio y de larga vida (arx-dnsearly.service) que arranca antes que la red (Before=network-pre.target) y
+dura lo que dura el host. Solo escucha las respuestas DNS que llegan a este host, por el mismo mecanismo que
+`dnstunnel` (NFLOG, con su grupo y su regla en la tabla inet arx), y guarda en el estado (dns_early.json, 0600, de
+root) lo que vio: qué IP salió de qué dominio, los tramos en que escuchaba, el arranque del host al que pertenecen y qué
+conexiones TCP existían ya cuando empezó a escuchar. El guardián lo lee (dnstunnel.watched/resolved y flowwatch): una
+conexión abierta antes de que él arrancara se juzga con lo que vio este proceso.
+
+Endurecido como el gate: sin red propia (netlink y sockets Unix), sin procesos (seccomp), sin volcados de memoria, con el
+sistema de solo lectura salvo su estado. Se va con un apagado, una operación del paquete de Arx o la ventana abierta con
+una cuenta, igual que arx.service. Con código nuevo instalado, se reinicia a sí mismo cuando el guardián está mirando el
+DNS: el relevo queda vigilado por uno de los dos.
+
+Un tramo vigilado [desde, hasta] dice: la regla estaba en la tabla y el grupo era de este proceso durante todo el tramo,
+y toda respuesta que llegó antes de `hasta` ya está en lo guardado. Un cambio de la regla (otra tabla, otra regla) o
+mensajes que el núcleo tiró cierran el tramo y abren otro.
+"""
+from __future__ import annotations
+
+import collections
+import errno
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+from arx import config
+from arx.i18n import tr
+
+GROUP = 10
+PREFIX = "arxdnse:"
+COPY_RANGE = 512
+RL_SET = "dnse_rl"
+UNIT = "arx-dnsearly.service"
+UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"
+STORE = "dns_early.json"
+FORMAT = 1
+NFULA_CFG_QTHRESH = 5            # cada respuesta, al momento (sin esperar a juntar 100 o a que pase un segundo)
+NFNLGRP_NFTABLES = 7
+SOL_NETLINK, NETLINK_ADD_MEMBERSHIP = 270, 1
+NFNL_SUBSYS_NFTABLES = 10
+NFT_MSG_NEWTABLE, NFT_MSG_GETTABLE, NFT_MSG_NEWRULE, NFT_MSG_GETRULE = 0, 1, 6, 7
+NFTA_TABLE_NAME, NFTA_TABLE_HANDLE = 1, 4
+NFTA_RULE_TABLE, NFTA_RULE_CHAIN, NFTA_RULE_HANDLE = 1, 2, 3
+NFPROTO_INET = 1
+NLM_F_REQUEST, NLM_F_ACK, NLM_F_DUMP = 0x1, 0x4, 0x300
+NLMSG_ERROR, NLMSG_DONE = 2, 3
+PERSIST_MIN_S = 2.0       # con respuestas nuevas, como mucho cada 2 s
+PERSIST_EVERY_S = 5.0     # sin ellas, el tramo vigilado avanza cada 5 s
+LIVE_S = 30.0             # lo guardado hace más que esto ya no dice que se esté escuchando
+READ_EVERY_S = 2.0        # el guardián vuelve a mirar el fichero como mucho cada 2 s
+RECHECK_S = 60.0          # la regla se comprueba también sin avisos de cambios
+POLL_RULE_S = 2.0         # sin avisos de cambios (no se pudo suscribir), cada 2 s
+RETRY_S = 15.0            # sin el grupo de NFLOG, se reintenta
+CODE_EVERY_S = 30.0       # ¿hay código nuevo instalado?
+GUARD_LIVE_S = 20.0       # el guardián mira el DNS si su tramo llegó hasta hace menos de esto
+WATCHDOG_EVERY_S = 5.0
+BEFORE_MAX = 20000
+SPANS_KEEP = 64
+DOWN_S = 120.0            # el guardián avisa si lo guardado lleva más que esto sin moverse
+TCP_STATES_BUT_LISTEN = ((1 << 13) - 2) & ~(1 << 10)   # todos menos LISTEN (bit 0 no es un estado)
+RATE = "100/second burst 200 packets"          # como las respuestas de dnstunnel: sin cgroup, uno común
+RATE_EACH = "100/second burst 200 packets"     # y con cgroup, uno por cgroup del socket que la recibe
+
+
+# ── la regla ─────────────────────────────────────────────────────────────────
+def rules_text(present: str, cgroup_key: bool = True) -> str:
+    """Lo que falta en la tabla (idempotente; `present` con handles): las respuestas DNS (UDP y TCP/53) que entran, a
+    su grupo, con un límite por cgroup del socket que las recibe (5.13+) o común. Si las de antes no son estas, se
+    quitan por su handle y se ponen enteras."""
+    from arx.modules.netcover import rule_handles
+    rules = rule_handles(present, lambda t: f'"{PREFIX}"' in t)
+    ok = len(rules) == 2 and all(f"group {GROUP}" in t and (f"@{RL_SET} " in t) == bool(cgroup_key)
+                                 for _c, _h, t in rules)
+    lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
+    if cgroup_key and f"set {RL_SET} " not in present:
+        lines.append(f"add set inet arx {RL_SET} {{ typeof socket cgroupv2 level 2; flags dynamic, timeout; "
+                     f"timeout 1m; size 4096; }}")
+    if not ok:
+        lim = (f"update @{RL_SET} {{ socket cgroupv2 level 2 limit rate {RATE_EACH} }}" if cgroup_key
+               else f"limit rate {RATE}")
+        for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):
+            lines.append(f"add rule inet arx input {match} {lim} log prefix \"{PREFIX}\" group {GROUP}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def ensure_rules() -> bool:
+    """La regla en la tabla de Arx (la crea si falta). La ponen el arranque (`arx service restore`), el guardián y la
+    instalación del servicio; el vigía no lanza procesos y solo comprueba que está."""
+    from arx.modules import netcover, response
+    if not (response._is_linux_root() and response._nft_available()) or not response._nft_setup():
+        return False
+    cg = netcover._state["cgroup"] if netcover._state.get("cgroup") is not None else netcover.unified_cgroups()
+    ok = netcover._nft_text(rules_text(netcover._present() or "", cgroup_key=cg))
+    if not ok and cg:   # un núcleo sin `socket cgroupv2` (antes de 5.13): sin el cgroup
+        ok = netcover._nft_text(rules_text(netcover._present() or "", cgroup_key=False))
+    return ok
+
+
+# ── netlink: el grupo de NFLOG y la regla vista desde el núcleo ──────────────
+def _subscribe() -> socket.socket:
+    """El grupo de NFLOG de este proceso, con ACK (si es de otro programa, lanza) y entregando cada mensaje al momento."""
+    from arx.modules import dnswatch
+    sock = dnswatch._new_socket()
+    try:
+        sock.bind((0, 0))
+        attr = dnswatch._attr
+        for fam in (socket.AF_INET, socket.AF_INET6):
+            dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
+        dnswatch.bind_and_mode(sock, GROUP, struct.pack("!IBB", COPY_RANGE, dnswatch.COPY_PACKET, 0))
+        dnswatch._config_checked(sock, socket.AF_UNSPEC, GROUP, attr(NFULA_CFG_QTHRESH, struct.pack("!I", 1)))
+        sock.setblocking(False)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def _changes_socket() -> socket.socket | None:
+    """Los avisos de cambios de nf_tables (cualquier regla, de cualquier tabla): la regla se comprueba al momento."""
+    try:
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_NONBLOCK, 12)
+        s.bind((0, 0))
+        s.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, NFNLGRP_NFTABLES)
+        return s
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _attrs(data: bytes, off: int, end: int) -> dict[int, bytes]:
+    out = {}
+    while off + 4 <= end:
+        alen, atype = struct.unpack_from("=HH", data, off)
+        if alen < 4 or off + alen > end:
+            break
+        out.setdefault(atype & 0x3FFF, data[off + 4:off + alen])
+        off += (alen + 3) & ~3
+    return out
+
+
+def _nft_request(msg: int, attrs: bytes, dump: bool, timeout: float = 2.0) -> list[tuple[int, bytes]] | int:
+    """Una petición a nf_tables. [(tipo, cuerpo tras nfgenmsg)] de la respuesta, o el errno del núcleo (positivo)."""
+    body = struct.pack("=BBH", NFPROTO_INET, 0, 0) + attrs
+    flags = NLM_F_REQUEST | (NLM_F_DUMP if dump else 0)
+    req = struct.pack("=IHHII", 16 + len(body), (NFNL_SUBSYS_NFTABLES << 8) | msg, flags, 1, 0) + body
+    out: list[tuple[int, bytes]] = []
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12) as s:
+        s.settimeout(timeout)
+        s.bind((0, 0))
+        s.send(req)
+        while True:
+            data = s.recv(1 << 17)
+            if not data:
+                return out
+            off = 0
+            while off + 16 <= len(data):
+                ln, typ = struct.unpack_from("=IH", data, off)
+                if ln < 16 or off + ln > len(data):
+                    return out
+                if typ == NLMSG_ERROR:
+                    code = struct.unpack_from("=i", data, off + 16)[0] if ln >= 20 else -errno.EIO
+                    return -code if code else out
+                if typ == NLMSG_DONE:
+                    return out
+                if typ >> 8 == NFNL_SUBSYS_NFTABLES and ln >= 20:
+                    out.append((typ & 0xFF, bytes(data[off + 20:off + ln])))
+                off += (ln + 3) & ~3
+            if not dump:
+                return out
+
+
+def _nla(atype: int, value: bytes) -> bytes:
+    raw = struct.pack("=HH", 4 + len(value), atype) + value
+    return raw + b"\0" * ((-len(raw)) % 4)
+
+
+def rule_identity() -> tuple | None:
+    """(handle de la tabla inet arx, handles de las reglas de este vigía) tal como los tiene el núcleo, o None si la
+    tabla o las reglas no están. Un handle no se reutiliza: misma identidad = las mismas reglas, sin pausa entre medias."""
+    try:
+        got = _nft_request(NFT_MSG_GETTABLE, _nla(NFTA_TABLE_NAME, b"arx\0"), dump=False)
+        if isinstance(got, int) or not got:
+            return None
+        table = _attrs(got[0][1], 0, len(got[0][1])).get(NFTA_TABLE_HANDLE)
+        rules = _nft_request(NFT_MSG_GETRULE, _nla(NFTA_RULE_TABLE, b"arx\0") + _nla(NFTA_RULE_CHAIN, b"input\0"),
+                             dump=True)
+    except OSError:
+        return None
+    if isinstance(rules, int) or table is None:
+        return None
+    mine = []
+    needle = PREFIX.encode()
+    for typ, body in rules:
+        if typ != NFT_MSG_NEWRULE or needle not in body:
+            continue
+        h = _attrs(body, 0, len(body)).get(NFTA_RULE_HANDLE)
+        if h and len(h) >= 8:
+            mine.append(struct.unpack("!Q", h[:8])[0])
+    if len(mine) != 2:
+        return None
+    return (struct.unpack("!Q", table[:8])[0] if len(table) >= 8 else table, tuple(sorted(mine)))
+
+
+# ── lo que dice el host al empezar ───────────────────────────────────────────
+def boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read(64).strip()
+    except OSError:
+        return ""
+
+
+def network_up(proc: str = "/proc") -> bool:
+    """¿Tiene ya el host red fuera de sí mismo (una ruta por una interfaz que no es lo, sin contar las de enlace local
+    de IPv6)? Antes de eso nadie pudo resolver un nombre en Internet."""
+    try:
+        with open(f"{proc}/net/route", encoding="ascii") as f:
+            next(f, None)
+            if any(len(p) > 1 and p[0] != "lo" for p in (ln.split() for ln in f)):
+                return True
+    except OSError:
+        return True   # sin poder mirarlo, se supone que sí (nada se afirma de antes)
+    try:
+        with open(f"{proc}/net/ipv6_route", encoding="ascii") as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) < 10 or p[9] == "lo":
+                    continue
+                if p[0].startswith(("fe80", "ff")):
+                    continue
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def tcp_cookies() -> set[int] | None:
+    """Las conexiones TCP que existen ahora en el espacio de red del host (todas menos las de escucha), por su cookie."""
+    from arx.modules import flowwatch
+    socks = flowwatch.dump_tcp(states=TCP_STATES_BUT_LISTEN)
+    if socks is None:
+        return None
+    return {s["cookie"] for s in socks if isinstance(s.get("cookie"), int)}
+
+
+def code_id(argv0: str | None = None) -> str:
+    """Qué código corre (el fichero que lanzó Arx y la unidad): si cambia, hay otra versión instalada."""
+    argv0 = argv0 if argv0 is not None else (sys.argv[0] if sys.argv else "")
+    parts = []
+    for path in (os.path.realpath(argv0) if argv0 else "", UNIT_PATH):
+        try:
+            st = os.stat(path)
+            parts.append(f"{path}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append(f"{path}:-")
+    snap = os.environ.get("SNAP_NAME")
+    if snap:
+        parts.append(os.path.realpath(f"/snap/{snap}/current"))
+    return "|".join(parts)
+
+
+def guard_watching(now: float | None = None) -> bool:
+    """¿El guardián está mirando el DNS ahora (su último tramo guardado llega hasta hace poco)?"""
+    now = time.time() if now is None else now
+    data = config.read_json(config.state_dir() / "dns_seen.json", {}) or {}
+    cov = data.get("coverage") if isinstance(data.get("coverage"), list) else []
+    if not cov or not (isinstance(cov[-1], list) and len(cov[-1]) == 2):
+        return False
+    try:
+        end = float(cov[-1][1])
+    except (TypeError, ValueError):
+        return False
+    return 0 <= now - end <= GUARD_LIVE_S
+
+
+# ── el apagado, sin lanzar procesos ──────────────────────────────────────────
+SYSTEMD_PRIVATE = "/run/systemd/private"
+
+
+def _dbus_call(path: str, iface: str, member: str, sock_path: str = SYSTEMD_PRIVATE,
+               timeout: float = 2.0) -> bytes | None:
+    """Una llamada sin argumentos al gestor de systemd por su socket privado (el que usa `systemctl` como root). El
+    cuerpo de la respuesta, o None."""
+    def pad(buf: bytes, n: int) -> bytes:
+        return buf + b"\0" * ((-len(buf)) % n)
+    fields = b""
+    for code, sig, val in ((1, b"o", path), (2, b"s", iface), (3, b"s", member), (6, b"s", "org.freedesktop.systemd1")):
+        raw = val.encode()
+        fields = pad(fields, 8) + bytes([code, 1]) + sig + b"\0" + struct.pack("<I", len(raw)) + raw + b"\0"
+    msg = pad(struct.pack("<cBBBIII", b"l", 1, 0, 1, 0, 1, len(fields)) + fields, 8)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(sock_path)
+            s.sendall(b"\0AUTH EXTERNAL " + str(os.geteuid()).encode().hex().encode() + b"\r\n")
+            line = b""
+            while not line.endswith(b"\r\n") and len(line) < 512:
+                chunk = s.recv(1)
+                if not chunk:
+                    return None
+                line += chunk
+            if not line.startswith(b"OK "):
+                return None
+            s.sendall(b"BEGIN\r\n" + msg)
+            data = b""
+            need = 16
+            while len(data) < need:
+                chunk = s.recv(65536)
+                if not chunk:
+                    return None
+                data += chunk
+                if len(data) >= 16:
+                    end = "<" if data[:1] == b"l" else ">"
+                    body_len, _serial, flen = struct.unpack_from(end + "III", data, 4)
+                    need = 16 + flen + ((-(16 + flen)) % 8) + body_len
+                    if need > 1 << 22:
+                        return None
+            if data[1] != 2:   # METHOD_RETURN
+                return None
+            return data[need - body_len:need]
+    except (OSError, struct.error):
+        return None
+
+
+def shutting_down() -> bool:
+    """¿Hay un apagado o un reinicio en curso? Los trabajos de systemd, preguntados por su socket (sin `systemctl`); si
+    no contesta, lo que sepa el gate (el guardián se lo dice al irse en un apagado)."""
+    from arx.modules import selfprotect
+    body = _dbus_call("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ListJobs")
+    if body is not None:
+        return bool(selfprotect.SHUTDOWN_TARGETS.search(body.decode("latin-1")))
+    st = selfprotect.ask_gate({"op": "status"}, timeout=1.5) or {}
+    return bool(st.get("shutdown"))
+
+
+# ── el vigía (arx-dnsearly.service) ──────────────────────────────────────────
+class Watch:
+    """El estado del proceso: lo que se escucha, los tramos y lo que se guarda."""
+
+    def __init__(self, path=None, now=time.time):
+        self.path = path if path is not None else config.state_dir() / STORE
+        self.now = now
+        self.boot = boot_id()
+        self.resolved: collections.OrderedDict = collections.OrderedDict()
+        self.spans: list[list[float]] = []
+        self.span: list[float] | None = None
+        self.sock = None
+        self.changes = None
+        self.ident = None
+        self.rule_ok: float | None = None
+        self.checked = float("-inf")
+        self.bound_error: str | None = None
+        self.retry_at = 0.0
+        self.before_at: float | None = None
+        self.before: list[int] = []
+        self.net_up: bool | None = None
+        self.started = now()
+        self.saved = float("-inf")
+        self.dirty = True
+        self.answers = 0
+        self.refused = 0
+        self.refused_at: float | None = None
+        self.restart: str | None = None
+        self.code = code_id()
+        self.code_at = float("-inf")
+        self.ready = False
+        self._load()
+
+    # lo de antes: respuestas en plazo (de cualquier arranque) y, del mismo arranque, tramos y conexiones de entonces
+    def _load(self) -> None:
+        from arx.modules import dnstunnel, selfnet
+        data = config.read_json(self.path, {}) or {}
+        now = self.now()
+        res = data.get("resolved") if isinstance(data.get("resolved"), dict) else {}
+        rows = []
+        for ip, v in res.items():
+            if isinstance(v, list) and len(v) == 2 and isinstance(v[1], (int, float)) and selfnet.canon(ip) == ip \
+                    and 0 <= now - float(v[1]) <= dnstunnel.RESOLVED_TTL_S:
+                rows.append((float(v[1]), ip, str(v[0])[:253]))
+        for when, ip, dom in sorted(rows)[-dnstunnel.RESOLVED_MAX:]:
+            self.resolved[ip] = (dom, when)
+        old = data.get("coverage") if isinstance(data.get("coverage"), list) else []
+        self.spans = sorted([float(a), float(b)] for a, b in (x for x in old if isinstance(x, list) and len(x) == 2)
+                            if isinstance(a, (int, float)) and isinstance(b, (int, float)) and a <= b <= now
+                            and now - b <= dnstunnel.COVERAGE_KEEP_S)[-SPANS_KEEP:]
+        if self.boot and data.get("boot") == self.boot:
+            if isinstance(data.get("before_at"), (int, float)) and isinstance(data.get("before"), list):
+                self.before_at = float(data["before_at"])
+                self.before = [int(c) for c in data["before"] if isinstance(c, int)][:BEFORE_MAX]
+            self.net_up = data.get("net_up") if isinstance(data.get("net_up"), bool) else None
+            self.refused = int(data.get("refused") or 0) if isinstance(data.get("refused"), int) else 0
+            self.refused_at = data.get("refused_at") if isinstance(data.get("refused_at"), (int, float)) else None
+            self.first_of_boot = False
+        else:
+            self.first_of_boot = True
+
+    # ── escuchar ─────────────────────────────────────────────────────────────
+    def bind(self) -> bool:
+        if self.sock is not None:
+            return True
+        if self.now() < self.retry_at:
+            return False
+        try:
+            self.sock = _subscribe()
+            self.bound_error = None
+        except OSError as e:
+            self.sock = None
+            self.bound_error = f"{type(e).__name__}: {e.strerror or e}"[:160]
+            self.retry_at = self.now() + RETRY_S
+            self.dirty = True
+            return False
+        if self.changes is None:
+            self.changes = _changes_socket()
+        return True
+
+    def _open(self, at: float) -> None:
+        if self.span is None:
+            self.span = [at, at]
+            self.spans.append(self.span)
+            del self.spans[:-SPANS_KEEP]
+            self.dirty = True
+
+    def _close(self) -> None:
+        if self.span is not None:
+            self.span = None
+            self.dirty = True
+
+    def check_rule(self) -> None:
+        """La regla, vista desde el núcleo: la misma identidad sigue el tramo; otra (o ninguna) lo cierra."""
+        ident = rule_identity()
+        self.checked = self.now()
+        if ident is None or ident != self.ident:
+            self._close()
+        self.ident = ident
+        if ident is not None and self.sock is not None:
+            self.rule_ok = self.now()
+            if self.span is None:
+                self._open(self.rule_ok)
+                self._note_start(self.rule_ok)
+        else:
+            self.rule_ok = None
+
+    def _note_start(self, at: float) -> None:
+        """El primer tramo de este arranque: si aún no había red, qué conexiones existían ya (las demás se abrieron
+        después de este momento, mientras se escuchaba)."""
+        if not self.first_of_boot or self.before_at is not None or self.net_up is not None:
+            return
+        self.net_up = network_up()
+        if self.net_up:
+            return
+        when = self.now()
+        cookies = tcp_cookies()
+        if cookies is not None and len(cookies) <= BEFORE_MAX:
+            self.before_at, self.before = when, sorted(cookies)
+        self.dirty = True
+
+    def _drain_changes(self) -> bool:
+        """¿Hubo cambios en nf_tables desde la última vez (o se perdieron avisos)?"""
+        if self.changes is None:
+            return self.now() - self.checked >= POLL_RULE_S
+        changed = False
+        while True:
+            try:
+                data = self.changes.recv(1 << 16)
+            except BlockingIOError:
+                return changed
+            except OSError as e:
+                if e.errno == errno.ENOBUFS:
+                    changed = True
+                    continue
+                self.changes = _close_quiet(self.changes)
+                return True
+            if not data:
+                return changed
+            changed = True
+
+    def _drain_answers(self) -> bool:
+        """Lee todo lo que hay en el grupo. False si el núcleo tiró mensajes (o el socket falló)."""
+        from arx.modules import dnstunnel, dnswatch, netcover
+        lost = False
+        while self.sock is not None:
+            try:
+                data = self.sock.recv(1 << 16)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno == errno.ENOBUFS:
+                    lost = True
+                    continue
+                self.sock = _close_quiet(self.sock)
+                self.bound_error = f"{type(e).__name__}: {e.strerror or e}"[:160]
+                self.retry_at = self.now()
+                return False
+            now = self.now()
+            for prefix, _uid, payload in netcover.packets(data):
+                if prefix != PREFIX:
+                    continue
+                try:
+                    r = dnstunnel.response_of(payload)
+                except Exception:  # noqa: BLE001 - un paquete que no se entiende no para la escucha
+                    r = None
+                if not r:
+                    continue
+                dom = dnswatch.registrable(r[1])
+                for ip in r[3][:8]:
+                    self.resolved.pop(ip, None)
+                    self.resolved[ip] = (dom, now)
+                self.answers += 1
+                self.dirty = True
+            while len(self.resolved) > dnstunnel.RESOLVED_MAX:
+                self.resolved.popitem(last=False)
+        return not lost
+
+    def step(self, wait: float = 1.0) -> None:
+        """Una vuelta: espera algo (o `wait`), mira la regla, lee las respuestas y alarga (o corta) el tramo."""
+        fresh = self.sock is None
+        if not self.bind():
+            self._close()
+            self.persist()
+            time.sleep(wait)
+            return
+        if fresh:
+            self.checked = float("-inf")   # un grupo recién suscrito: la regla se mira ya
+        socks = [s for s in (self.sock, self.changes) if s is not None]
+        try:
+            select.select(socks, [], [], wait)
+        except (OSError, ValueError):
+            pass
+        t0 = self.now()
+        if self._drain_changes() or t0 - self.checked >= RECHECK_S:
+            self.check_rule()
+        elif self.ident is not None and self.changes is not None:
+            self.rule_ok = t0   # ningún cambio en nf_tables hasta este momento: la regla sigue
+        ok = self._drain_answers()
+        if not ok:   # se perdieron respuestas: el tramo acaba donde se sabía todo, y sigue otro desde ahora
+            self._close()
+            if self.sock is not None and self.ident is not None:
+                self._open(self.now())
+            return
+        if self.span is not None and self.rule_ok is not None:
+            self.span[1] = max(self.span[1], min(self.rule_ok, t0))
+        self.persist()
+
+    # ── guardar ──────────────────────────────────────────────────────────────
+    def snapshot(self) -> dict:
+        from arx.modules import dnstunnel
+        now = self.now()
+        return {"v": FORMAT, "boot": self.boot, "pid": os.getpid(), "code": self.code, "started": round(self.started, 3),
+                "at": round(now, 3), "listening": self.span is not None, "bound": self.sock is not None,
+                "rule": self.ident is not None, "error": self.bound_error, "answers": self.answers,
+                "coverage": [[round(a, 3), round(b, 3)] for a, b in self.spans
+                             if now - b <= dnstunnel.COVERAGE_KEEP_S],
+                "before_at": round(self.before_at, 3) if self.before_at is not None else None,
+                "before": list(self.before) if self.before_at is not None else [], "net_up": self.net_up,
+                "resolved": {ip: [dom, round(t, 3)] for ip, (dom, t) in self.resolved.items()
+                             if now - t <= dnstunnel.RESOLVED_TTL_S},
+                "refused": self.refused, "refused_at": self.refused_at, "restart": self.restart}
+
+    def persist(self, force: bool = False) -> bool:
+        now = self.now()
+        due = now - self.saved >= (PERSIST_MIN_S if self.dirty else PERSIST_EVERY_S)
+        if not (force or due):
+            return False
+        self.saved = now
+        try:
+            config.write_json(self.path, self.snapshot())
+        except (OSError, TypeError, ValueError):
+            return False
+        self.dirty = False
+        return True
+
+    def refused_stop(self, event: dict | None = None) -> None:
+        self.refused += 1
+        self.refused_at = self.now()
+        self.dirty = True
+        print(tr("⚠ DNS watch: someone tried to stop it without an Arx account; it keeps listening"), flush=True)
+        self.persist(force=True)
+
+    def new_code(self) -> bool:
+        """¿Hay otro código instalado y el guardián mira el DNS? Entonces este proceso se va (systemd lo vuelve a
+        arrancar con el nuevo) sin dejar el DNS sin mirar."""
+        now = self.now()
+        if now - self.code_at < CODE_EVERY_S:
+            return False
+        self.code_at = now
+        if code_id() == self.code:
+            return False
+        try:
+            return guard_watching(now)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def close(self) -> None:
+        self._close()
+        for s in (self.sock, self.changes):
+            _close_quiet(s)
+        self.sock = self.changes = None
+
+
+def _close_quiet(s) -> None:
+    try:
+        if s is not None:
+            s.close()
+    except OSError:
+        pass
+    return None
+
+
+# todo lo que usa el bucle, cargado antes de empezar: el código instalado puede cambiar bajo este proceso (una
+# actualización) y lo que se cargara después vendría de otra versión
+PRELOAD = ("arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch", "arx.modules.netcover",
+           "arx.modules.dnstunnel", "arx.modules.selfnet", "arx.modules.flowwatch", "arx.modules.selfprotect",
+           "arx.modules.upgrade_permit", "arx.modules.gate", "arx.modules.pkgdb", "arx.modules.safepath",
+           "arx.modules.response")
+
+
+def _preload() -> None:
+    import importlib
+    for name in PRELOAD:
+        try:
+            importlib.import_module(name)
+        except Exception:  # noqa: BLE001 - lo que no esté (otro sistema) no impide escuchar
+            continue
+    tr("on")
+
+
+def run_service(cfg: dict | None = None) -> int:
+    """`arx service dns-watch` (lo lanza arx-dnsearly.service)."""
+    if not sys.platform.startswith("linux"):
+        print(tr("The DNS watch needs Linux (NFLOG)."))
+        return 1
+    cfg = config.load_config() if cfg is None else cfg
+    _preload()
+    from arx.modules import gate, selfprotect
+    gate._no_core_dumps()
+    gate._forbid_processes(label=tr("DNS watch"))
+    if not gate._seccomp_no_processes():
+        print(tr("⚠ DNS watch: the kernel barrier against new processes is not in place ({why})",
+                 why=gate._seccomp_state["why"]), flush=True)
+    w = Watch()
+    policy = selfprotect.StopPolicy(cfg, record=w.refused_stop, shutdown=shutting_down, live_settings=True)
+    policy.install()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    last_dog = float("-inf")
+    try:
+        w.bind()
+        if w.sock is not None:
+            w.check_rule()
+        w.persist(force=True)
+        gate._sd_notify("READY=1")
+        print(tr("DNS watch: {state}", state=tr("listening") if w.span is not None else
+                 (w.bound_error or tr("waiting for its rule in the inet arx table"))), flush=True)
+        while True:
+            w.step()
+            if time.monotonic() - last_dog >= WATCHDOG_EVERY_S:
+                last_dog = time.monotonic()
+                gate._sd_notify("WATCHDOG=1")
+            if w.new_code():
+                w.restart = "code"
+                print(tr("DNS watch: new Arx code installed; restarting while the guard watches DNS"), flush=True)
+                return 0
+    finally:
+        w._drain_answers()
+        w.close()
+        w.persist(force=True)
+
+
+# ── lo que lee el guardián ───────────────────────────────────────────────────
+_cache: dict = {"at": float("-inf"), "sig": None, "data": None}
+
+
+def _path():
+    return config.state_dir() / STORE
+
+
+def store(force: bool = False) -> dict | None:
+    """Lo último que guardó el vigía (validado), releído si cambió y como mucho cada READ_EVERY_S. None si no hay."""
+    mono = time.monotonic()
+    c = _cache
+    if not force and 0 <= mono - c["at"] < READ_EVERY_S:
+        return c["data"]
+    c["at"] = mono
+    path = _path()
+    try:
+        st = os.stat(path)
+    except OSError:
+        c.update(sig=None, data=None)
+        return None
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    if sig == c["sig"]:
+        return c["data"]
+    c["sig"] = sig
+    c["data"] = parse(config.read_json(path, {}) or {})
+    return c["data"]
+
+
+def parse(raw: dict, boot: str | None = None) -> dict | None:
+    """Lo guardado, con tipos comprobados. Los tramos y las conexiones de antes solo si son de este arranque."""
+    from arx.modules import selfnet
+    if not isinstance(raw, dict) or raw.get("v") != FORMAT:
+        return None
+    boot = boot_id() if boot is None else boot
+    same = bool(boot) and raw.get("boot") == boot
+    at = raw.get("at") if isinstance(raw.get("at"), (int, float)) else None
+    res = {}
+    for ip, v in (raw.get("resolved") or {}).items() if isinstance(raw.get("resolved"), dict) else ():
+        if isinstance(v, list) and len(v) == 2 and isinstance(v[1], (int, float)) and selfnet.canon(ip) == ip:
+            res[ip] = (str(v[0])[:253], float(v[1]))
+    spans = []
+    if same:
+        for x in raw.get("coverage") or () if isinstance(raw.get("coverage"), list) else ():
+            if isinstance(x, list) and len(x) == 2 and all(isinstance(v, (int, float)) for v in x) and x[0] <= x[1]:
+                spans.append((float(x[0]), float(x[1])))
+    before_at = raw.get("before_at") if same and isinstance(raw.get("before_at"), (int, float)) else None
+    before = frozenset(c for c in raw.get("before") or () if isinstance(c, int)) \
+        if before_at is not None and isinstance(raw.get("before"), list) else frozenset()
+    return {"same_boot": same, "at": at, "listening": bool(raw.get("listening")) and same,
+            "bound": bool(raw.get("bound")), "rule": bool(raw.get("rule")), "error": raw.get("error"),
+            "spans": spans, "resolved": res, "before_at": before_at, "before": before,
+            "net_up": raw.get("net_up") if isinstance(raw.get("net_up"), bool) else None,
+            "refused": raw.get("refused") if isinstance(raw.get("refused"), int) else 0,
+            "refused_at": raw.get("refused_at") if isinstance(raw.get("refused_at"), (int, float)) else None,
+            "started": raw.get("started") if isinstance(raw.get("started"), (int, float)) else None,
+            "answers": raw.get("answers") if isinstance(raw.get("answers"), int) else 0,
+            "restart": raw.get("restart"), "pid": raw.get("pid"), "code": raw.get("code")}
+
+
+def live(data: dict | None, now: float | None = None) -> bool:
+    """¿Escucha ahora (de este arranque, con la regla y el grupo, y lo guardado es reciente)?"""
+    now = time.time() if now is None else now
+    return bool(data and data["listening"] and data["at"] is not None and 0 <= now - data["at"] <= LIVE_S)
+
+
+def spans(now: float | None = None) -> list[tuple[float, float]]:
+    data = store()
+    return list(data["spans"]) if data else []
+
+
+def resolved_at(ip: str, now: float | None = None) -> float | None:
+    """Cuándo vio el vigía esa IP en una respuesta (en plazo), o None."""
+    from arx.modules import dnstunnel
+    data = store()
+    hit = data["resolved"].get(ip) if data else None
+    now = time.time() if now is None else now
+    return hit[1] if hit and now - hit[1] <= dnstunnel.RESOLVED_TTL_S else None
+
+
+def domain_of(ip: str, now: float | None = None) -> str | None:
+    from arx.modules import dnstunnel
+    data = store()
+    hit = data["resolved"].get(ip) if data else None
+    now = time.time() if now is None else now
+    return hit[0] if hit and now - hit[1] <= dnstunnel.RESOLVED_TTL_S else None
+
+
+def before() -> tuple[float, frozenset] | None:
+    """(cuándo, cookies) de las conexiones TCP que ya existían cuando el vigía empezó a escuchar en este arranque, antes
+    de que hubiera red. Una conexión que no está ahí se abrió después de ese momento."""
+    data = store()
+    if not data or data["before_at"] is None:
+        return None
+    return data["before_at"], data["before"]
+
+
+_told: dict = {"refused": None}
+
+
+def findings(now: float | None = None) -> list[dict]:
+    """Para el guardián: alguien intentó parar el vigía sin una cuenta, o el vigía instalado no se mueve."""
+    now = time.time() if now is None else now
+    if not os.path.exists(UNIT_PATH):
+        return []
+    data = store()
+    out = []
+    refused = data["refused"] if data and data["same_boot"] else 0
+    seen = _told["refused"] or 0
+    _told["refused"] = refused
+    if refused > seen:
+        out.append({"sev": "high", "kind": "self_tamper",
+                    "detail": tr("someone tried to stop Arx's DNS watch without an Arx account ({n} time(s)): it keeps "
+                                 "listening", n=refused - seen),
+                    "why": tr("stopping what Arx watches is what an intruder does first; to stop it on purpose: arx "
+                              "protect unlock (with an account)"),
+                    "fp_key": f"self_tamper|dnsearly|{refused}"})
+    at = data["at"] if data and data["same_boot"] else None
+    if at is None or now - at > DOWN_S:
+        from arx.modules import selfprotect
+        st = selfprotect.ask_gate({"op": "status"}, timeout=1.5) or {}
+        if not (st.get("unlocked_until") and float(st["unlocked_until"]) > now):
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's DNS watch ({unit}) has not written anything for {age}", unit=UNIT,
+                                     age=tr("this boot") if at is None else f"{int(now - at)} s"),
+                        "why": tr("it is what lets Arx judge a connection opened at boot with the DNS answers of that "
+                                  "moment"),
+                        "fp_key": f"self_tamper|dnsearly|down|{int(now) // 3600}"})
+    return out
+
+
+# ── la unidad ────────────────────────────────────────────────────────────────
+def unit_text(exec_start: str) -> str:
+    return f"""[Unit]
+Description=Arx DNS watch - the DNS answers this host receives, from boot
+DefaultDependencies=no
+After=local-fs.target arx-firewall.service
+# Before the network comes up (and before the guard): every DNS answer of this boot is seen.
+Before=network-pre.target cloud-init-local.service arx.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+StartLimitIntervalSec=300
+StartLimitBurst=30
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart={exec_start} service dns-watch
+Restart=always
+RestartSec=2
+# It starts before the network: a slow start never holds the boot for long.
+TimeoutStartSec=20
+WatchdogSec=60s
+TimeoutStopSec=10s
+OOMScoreAdjust=-900
+MemoryMax=128M
+TasksMax=8
+# It listens to netlink and writes its own state file; nothing else.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/arx
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+IPAddressDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_NET_ADMIN
+UMask=0077
+
+[Install]
+WantedBy=sysinit.target
+"""
+
+
+def install_unit(exec_start: str, start: bool = True) -> bool:
+    """Escribe (y sella) la unidad si falta o cambió; con `start`, la habilita y la arranca (con su regla ya puesta).
+    Solo root con systemd. Un fallo aquí nunca impide lo demás."""
+    from pathlib import Path
+
+    from arx.modules import service
+    if not (service._systemd_available() and service._is_root()):
+        return False
+    text = unit_text(exec_start)
+    try:
+        current = Path(UNIT_PATH).read_text()
+    except OSError:
+        current = None
+    try:
+        if current != text:
+            Path(UNIT_PATH).write_text(text)
+            os.chmod(UNIT_PATH, 0o644)
+            service._seal_extra([UNIT_PATH], add=True)
+        if start:
+            try:
+                ensure_rules()
+            except Exception:  # noqa: BLE001 - sin la regla, el vigía espera a que la ponga el guardián
+                pass
+            service.systemctl("daemon-reload", check=False)
+            service.systemctl("enable", "--now", UNIT, check=False)
+        return True
+    except OSError:
+        return False

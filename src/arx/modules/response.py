@@ -9219,6 +9219,11 @@ def boot_restore() -> str:
     if not _nft_setup():
         return tr("nftables present but the arx table could not be prepared")
     can_confine = _nft_setup_confine()  # el set debe existir cuando systemd arranque a los confinados
+    try:   # 0.1.2: la regla del vigía del DNS (arx-dnsearly), antes de que arranque él y antes que la red
+        from arx.modules import dnsearly
+        dnsearly.ensure_rules()
+    except Exception:  # noqa: BLE001 - el arranque nunca se para por esto
+        pass
     try:   # rc10: «solo módulos firmados» antes de que arranquen los servicios (se pierde en cada reinicio)
         from arx.modules import modguard
         modguard.apply_signed(config.load_config())

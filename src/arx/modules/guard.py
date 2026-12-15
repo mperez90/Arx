@@ -1437,8 +1437,10 @@ _protect_cfg: list = [None]   # la configuración con la que arrancó el guardi�
 
 
 def _selfprotect_keep() -> list[dict]:
-    from arx.modules import selfprotect
-    return selfprotect.keep_dropin(_protect_cfg[0]) if _protect_cfg[0] is not None else []
+    from arx.modules import dnsearly, selfprotect
+    out = selfprotect.keep_dropin(_protect_cfg[0]) if _protect_cfg[0] is not None else []
+    # 0.1.2: el vigía del DNS desde el arranque (otro proceso): quien intentó pararlo, o si dejó de escribir
+    return out + _quietly(dnsearly.findings, [])
 
 
 _vulns_running = threading.Event()

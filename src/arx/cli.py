@@ -1168,6 +1168,7 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("stopped", help=tr("report that Arx was stopped (systemd runs it)"))
     ssub.add_parser("down", help=tr("report Arx's real systemd restart state (systemd runs it)"))
     ssub.add_parser("refresh-maintenance", help=tr("refresh the maintenance slice after a package upgrade"))
+    ssub.add_parser("dns-watch", help=tr("watch the DNS answers this host receives, from boot (systemd runs it)"))
     p_acc = sub.add_parser("accept", help=tr("accept a legitimate change as normal (adds it to the "
                                              "baseline)"))
     p_acc.add_argument("fp", nargs="?", help=tr("finding id (no id: list acceptable findings)"))

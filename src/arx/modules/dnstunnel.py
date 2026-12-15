@@ -796,7 +796,18 @@ def domain_of(ip: str, now: float | None = None) -> str | None:
     now = time.time() if now is None else now
     with _lock:
         hit = _resolved.get(ip)
-    return hit[0] if hit and now - hit[1] <= RESOLVED_TTL_S else None
+    if hit and now - hit[1] <= RESOLVED_TTL_S:
+        return hit[0]
+    return _early(lambda e: e.domain_of(ip, now), None)   # lo que vio el vigía del DNS desde el arranque
+
+
+def _early(fn, default):
+    """Lo que dice el vigía del DNS desde el arranque (dnsearly, otro proceso): nunca tumba a quien pregunta."""
+    try:
+        from arx.modules import dnsearly
+        return fn(dnsearly)
+    except Exception:  # noqa: BLE001
+        return default
 
 
 # Lo que se vio del DNS sobrevive a un reinicio de Arx (revisión de flakes5, punto 1): las respuestas de las últimas 24 h
@@ -887,30 +898,62 @@ def listening_since() -> float | None:
     return _state.get("since") if _state["listening"] else None
 
 
+def coverage_break(ok_until: float | None, now: float | None = None) -> None:
+    """El núcleo tiró mensajes del grupo: el tramo de ahora acaba donde se había leído todo (`ok_until`) y sigue otro
+    desde `now`. Sin saber hasta dónde, el tramo de ahora no cuenta."""
+    if not _state["listening"]:
+        return
+    now = time.time() if now is None else now
+    with _lock:
+        if _coverage:
+            a, _b = _coverage[-1]
+            if ok_until is None or ok_until < a:
+                _coverage.pop()
+            else:
+                _coverage[-1][1] = min(_coverage[-1][1], ok_until)
+        _coverage.append([now, now])
+
+
+def covers(spans, start: float, end: float) -> bool:
+    """¿Cubren los tramos (unidos donde se solapan) todo [start, end]?"""
+    merged: list[list[float]] = []
+    for a, b in sorted((float(a), float(b)) for a, b in spans if a <= b):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return any(a <= start and end <= b for a, b in merged)
+
+
 def watched(start: float | None, end: float, now: float | None = None) -> bool:
-    """¿Se miraban las respuestas DNS durante todo [start, end]? (Un tramo que lo cubra entero; el de ahora llega hasta
-    `now` si se sigue mirando.) Con `start` None (no se sabe desde cuándo), no."""
-    if start is None or start > end or not _state["listening"] and not _coverage:
+    """¿Se miraban las respuestas DNS durante todo [start, end]? Los tramos de este proceso (el de ahora llega hasta
+    `now` si se sigue mirando) y los del vigía del DNS desde el arranque (dnsearly), unidos. Con `start` None (no se
+    sabe desde cuándo), no."""
+    if start is None or start > end:
         return False
     now = time.time() if now is None else now
     with _lock:
         spans = [(a, (now if i == len(_coverage) - 1 and _state["listening"] else b))
                  for i, (a, b) in enumerate(_coverage)]
-    return any(a <= start and end <= b for a, b in spans)
+    spans += _early(lambda e: e.spans(now), [])
+    return bool(spans) and covers(spans, start, end)
 
 
 def resolved(ip: str, now: float | None = None) -> bool | None:
     """¿Salió esa IP de una respuesta DNS en 24 h? None si no se miran las respuestas (no se sabe). La IP en su forma
     única: un socket de doble pila (.NET, Java) habla con `::ffff:a.b.c.d`, y la respuesta DNS dio `a.b.c.d` (antes no
-    casaban y un agente de CI resuelto de verdad salía como «una dirección que nadie resolvió»)."""
-    if not _state["listening"]:
+    casaban y un agente de CI resuelto de verdad salía como «una dirección que nadie resolvió»). 0.1.2: también lo
+    que vio el vigía del DNS desde el arranque (dnsearly), que escucha aunque este proceso no lo haga."""
+    now = time.time() if now is None else now
+    if not _state["listening"] and not _early(lambda e: e.live(e.store(), now), False):
         return None
     from arx.modules import selfnet
     ip = selfnet.canon(ip) or str(ip)
-    now = time.time() if now is None else now
     with _lock:
         hit = _resolved.get(ip)
-    return bool(hit) and now - hit[1] <= RESOLVED_TTL_S
+    if hit and now - hit[1] <= RESOLVED_TTL_S:
+        return True
+    return _early(lambda e: e.resolved_at(ip, now), None) is not None   # lo que vio el vigía del DNS (dnsearly)
 
 
 def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict], list[str]]:
