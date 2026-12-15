@@ -134,6 +134,62 @@ _ROWS: tuple[tuple[str, str, str], ...] = (
     ("man", "exec read env", "man(1): «-P pager, --pager=pager», «-H[browser], --html[=browser]» → exec; "
                              "man(1): «-l, --local-file» → read; man(1): «MANPAGER, PAGER» → env"),
     ("journalctl", "env", "journalctl(1): " + _SYSCTL_ENV),
+    # ── archivo y compresión ──
+    ("tar", "exec read write", "tar(1): «--to-command=COMMAND», «-I, --use-compress-program=COMMAND», "
+                               "«-F, --info-script=COMMAND, --new-volume-script=COMMAND», «--rsh-command=COMMAND» "
+                               "→ exec; tar(1): «-f, --file=ARCHIVE», «-C, --directory=DIR» → read, write"),
+    ("cpio", "exec read write", "cpio(1): «--rsh-command=COMMAND» → exec; cpio(1): «-p, --pass-through» → read, write"),
+    ("bsdtar", "exec read write", "bsdtar(1): «--use-compress-program program» → exec; "
+                                  "bsdtar(1): «-O, --to-stdout» → read; bsdtar(1): «Extract to disk from the archive» "
+                                  "→ write"),
+    ("zip", "exec read write", "zip(1): «-TT cmd», «--unzip-command cmd» → exec; "
+                               "zip(1): «write the zip file to standard output» → read; "
+                               "zip(1): «-O output-file», «--output-file output-file» → write"),
+    ("unzip", "read write", "unzip(1): «extract files to pipe (stdout)» → read; unzip(1): «[-d exdir]» → write"),
+    ("gzip", "read", "gzip(1): «-c --stdout --to-stdout» → read"),
+    ("gunzip", "read", "gzip(1): «-c --stdout --to-stdout» → read"),
+    ("zcat", "read", "gzip(1): «zcat [ -fhLV ] [ name ... ]», «-f --force» → read"),
+    ("bzip2", "read", "bzip2(1): «-c --stdout» → read"),
+    ("xz", "read", "xz(1): «-c, --stdout, --to-stdout» → read"),
+    ("zstd", "read write", "zstd(1): «-c, --stdout» → read; zstd(1): «-o FILE: save result into FILE» → write"),
+    ("lz4", "read write", "lz4(1): «-c --stdout --to-stdout» → read; "
+                          "lz4(1): «lz4 [OPTIONS] [-|INPUT-FILE] OUTPUT-FILE» → write"),
+    # ── gestores de paquetes y construcción ──
+    ("apt", "exec", "apt(8): «-o=config_string» → exec; "
+                    "apt.conf(5): «Pre-Invoke, Post-Invoke», «APT::Update::{Pre,Post}-Invoke» → exec"),
+    ("apt-get", "exec", _APT),
+    ("aptitude", "exec write", "aptitude(8): «-o <key>=<value>» → exec; "
+                               "apt.conf(5): «Pre-Invoke, Post-Invoke» → exec; aptitude(8): «Aptitude::Log» → write"),
+    ("dpkg", "exec write", "dpkg(1): «--pre-invoke=command», «--post-invoke=command» → exec; "
+                           "dpkg(1): «-i, --install package-file...», «--log=filename» → write"),
+    ("rpm", "exec", "rpm(8): «--pipe CMD», «--noscripts» → exec"),
+    ("dnf", "exec load", _DNF),
+    ("yum", "exec load", _DNF),
+    ("zypper", "exec", "zypper(8): «install (in) [options] name|capability|rpm_file_uri...» → exec; "
+                       "rpm(8): «--noscripts» → exec"),
+    ("pip", "exec", _PIP),
+    ("pip3", "exec", _PIP),
+    ("gem", "exec", "gem help install: «If an extension fails to compile during gem installation» → exec"),
+    ("npm", "exec", "npm-exec(1): «run an arbitrary command from an npm package» → exec"),
+    ("npx", "exec", "npx(1): «run an arbitrary command from an npm package», «--call» → exec"),
+    ("git", "exec read write env", "git(1): «-c <name>=<value>» → exec; "
+                                   "git-config(1): «core.pager», «core.sshCommand», «exclamation point» → exec; "
+                                   "git-diff(1): «--no-index» → read; git-diff(1): «--output=<file>» → write; "
+                                   "git(1): «GIT_PAGER», «GIT_EDITOR» → env"),
+    ("make", "exec", "make(1): «-E string, --eval string», «-f file, --file=file, --makefile=FILE» → exec"),
+    ("cmake", "exec read write", "cmake(1): «env [<options>] [--] <command> [<arg>...]», «-P <cmake-script-file>» "
+                                 "→ exec; cmake(1): «cat [--] <files>...» → read; "
+                                 "cmake(1): «copy <file>... <destination>» → write"),
+    ("gcc", "exec read write load", _GCC),
+    ("cc", "exec read write load", _GCC),
+    # ── depuradores y trazadores ──
+    ("gdb", "exec load write", "gdb -batch -ex 'help shell': «Execute the rest of the line as a shell command» "
+                               "→ exec; gdb --help: «--args» → exec; gdb --help: «--command=FILE, -x» → load; "
+                               "gdb -batch -ex 'help dump binary memory': «Write contents of memory to a raw binary "
+                               "file» → write"),
+    ("strace", "exec write", "strace(1): «[-u username] command [args]» → exec; strace(1): «-o filename» → write"),
+    ("ltrace", "exec write", "ltrace(1): «[[--] command [arg ...]]» → exec; ltrace(1): «-o, --output filename» "
+                             "→ write"),
 
 )
 
