@@ -1107,9 +1107,11 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             # núcleo para el mismo acto: una sesión de administración, informativo (el `sudo strace -p sshd` de un
             # admin ya no es crítico por aquí); un servicio de paquete (EDR, KernelCare/libcare, CRIU), alto sin
             # suspender; de fuera de un paquete o desde un sitio temporal, crítico
-            from arx.modules import privwatch
+            from arx.modules import kcover, privwatch
             auid = int(f["auid"]) if login and str(f.get("auid", "")).isdigit() else None
-            sev = privwatch.memory_sev(auid, exe, int(tracer) if str(tracer).isdigit() else None)
+            # la sesión de quien tiene ahora ese número solo si aún es quien se enganchó (kcover._audit_actor)
+            actor = kcover._audit_actor(int(tracer), exe, kcover._audit_time([line])) if str(tracer).isdigit() else None
+            sev = privwatch.memory_sev(auid, exe, actor)
             quiet = sev != "crit" and auid is None
         elif (str(tracer).isdigit() and _in_a_container(cg, int(tracer))) or \
                 (cg.startswith("system.slice/") and cg.endswith(".service")):

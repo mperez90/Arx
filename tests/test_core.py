@@ -59,6 +59,21 @@ def _isolate():
     return d
 
 
+def _undo_service_switches(test):
+    """`guard.run(once=False)` arranca el servicio y cambia el proceso entero: escrituras que degradan en vez de lanzar,
+    ventanas de autenticación a disco cada minuto, el turno del intérprete a 1 ms. En la suite, eso pasaba a las
+    pruebas siguientes; se deshace al acabar la que lo llamó."""
+    from arx import config
+    from arx.modules import guard
+    saved = (config._degrade[0], _sensors._win_defer[0], sys.getswitchinterval(), guard._gate_admins_bg[0],
+             guard._protect_cfg[0])
+
+    def undo():
+        config._degrade[0], _sensors._win_defer[0], _, guard._gate_admins_bg[0], guard._protect_cfg[0] = saved
+        sys.setswitchinterval(saved[2])
+    test.addCleanup(undo)
+
+
 class LicenseTests(unittest.TestCase):
     def setUp(self):
         _isolate()
@@ -1569,10 +1584,14 @@ class ReverseShellSensorTests(unittest.TestCase):
 
     def setUp(self):
         _isolate()
-        from arx.modules import recon, sensors
+        from arx.modules import execwatch, recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips",
                               lambda: {"127.0.0.1", "::1", "10.0.0.9"})
+        p.start()
+        self.addCleanup(p.stop)
+        # el dueño (4242) es inventado: su nacimiento no se lee del /proc del host, donde ese número puede estar vivo
+        p = mock.patch.object(execwatch, "_stat", lambda pid: None)
         p.start()
         self.addCleanup(p.stop)
 
@@ -1853,6 +1872,12 @@ class RevShellActuatorTests(unittest.TestCase):
         self._patch(response.recon, "collect_connections", lambda: [])
         self._patch(response.os, "kill", lambda pid, sig: self.kills.append((pid, sig)))
         self._patch(response.os, "readlink", lambda p: "/bin/bash")  # exe estable (anti-reuso)
+        # el 4242 de estas pruebas es inventado, pero en el host que las corre puede estar vivo: su nacimiento y su cuenta
+        # reales se colaban en el revert (en la CI, «births: {4242: 14952}»). Sin /proc legible para él, salvo donde una
+        # prueba diga otra cosa
+        from arx.modules import procsig
+        self._patch(procsig, "birth_of", lambda pid: None)
+        self._patch(response, "_proc_uid", lambda pid: None)
         # 0.1.2: pasarelas y resolutores son intocables; los del runner de la CI (su DNS puede ser 10.0.0.2) no cuentan
         host_network(self, own=("127.0.0.1", "::1", "10.0.0.9"))
 
@@ -2553,7 +2578,10 @@ class Tier2ExecutorGapTests(unittest.TestCase):
     def test_a_process_that_came_back_is_killed_and_its_file_kept_as_evidence(self):
         exe = self._file()
         killed = []
+        # el 4242 corre ESE fichero (lo que mira la evidencia), no lo que tenga ese número en el host de la prueba: un
+        # proceso real con otro programa dejaba el fichero en su sitio (la copia sale de /proc/<pid>/exe)
         with mock.patch.object(self.r, "_pids_for_exe", lambda e, births=None: [4242]), \
+             mock.patch.object(self.r, "_running_exe", lambda pid, birth: os.stat(exe) if pid == 4242 else None), \
              mock.patch.object(self.r.os, "kill", lambda pid, sig: killed.append((pid, sig))):
             out = self.r._execute_tier2(self._exe(exe))
         self.assertEqual(killed, [(4242, self.r.signal.SIGKILL)])
@@ -3703,17 +3731,28 @@ class AcceptFlowTests(unittest.TestCase):
             seen.append(dict(b["sets"]["login_users"]))
             if len(seen) == 1:
                 self.b.accept("login_users", "ana@1.2.3.4")
+            if len(seen) == 2:
+                raise KeyboardInterrupt   # el segundo barrido ya vio lo aceptado: fin del guardián
             return [], []
         self.r.config.save_config({"x": 1})
-        ticks = iter([None, KeyboardInterrupt()])
+        # `time.sleep` parcheado es el de todo el proceso: antes se contaban sus llamadas (la 2.ª paraba al guardián) y
+        # cualquier otro hilo vivo que durmiera se comía una (en la CI, StopIteration). Ahora el guardián no duerme y
+        # los demás hilos duermen de verdad
+        import threading
+        guard_thread, real_sleep = threading.get_ident(), time.sleep
 
-        def fake_sleep(_):
-            t = next(ticks)
-            if t:
-                raise t
+        def fake_sleep(s):
+            if threading.get_ident() != guard_thread:
+                real_sleep(s)
+        _undo_service_switches(self)
+        # el guardián, sin ser root: como root arrancaba de verdad los vigilantes del kernel (el conector de procesos
+        # admite a un usuario normal en los núcleos de ahora: 6.12, el del runner de la CI) y seguían vivos el resto de
+        # la suite. El de exec llamaba a los parse_all/_observe/handle_pid que parchea test_fp_ancestry (intermitencia
+        # de TheListenerFeedsTheRing). Lo que se prueba aquí, que `arx accept` vale sin reiniciar, no necesita root.
         with mock.patch.object(self.g, "sweep", fake_sweep), mock.patch.object(self.g.time, "sleep", fake_sleep), \
              mock.patch.object(self.g.lic, "validate", lambda: None), mock.patch("sys.stdout"), \
              mock.patch("arx.modules.vaccines.update_safely", lambda: None), \
+             mock.patch.object(self.r, "_is_linux_root", lambda: False), \
              self.assertRaises(KeyboardInterrupt):   # las vacunas: sin salir a internet desde una prueba
             self.g.run(interval=0)
         self.assertEqual(seen[1], {"ana@1.2.3.4": 1})
@@ -7738,6 +7777,7 @@ class UpgradeMarkTests(unittest.TestCase):
             with self.assertRaises(Stop):
                 guard.run(once=True)
             self.assertEqual(seen, [])  # un barrido suelto no es el servicio
+            _undo_service_switches(self)
             with self.assertRaises(Stop):
                 guard.run(once=False)
         self.assertEqual(seen, ["cleared"])
@@ -8362,6 +8402,23 @@ class ProvenanceTests(unittest.TestCase):
         self._patch(self.p, "_user_of", lambda pid: "alice")
         self._patch(response, "load_findings", lambda: {"f": {"kind": "login_users", "item": "alice@203.0.113.9"}})
         self.assertTrue(self.p.harm_signals("/opt/app/server", [10], {}))  # de un acceso desconocido
+
+    def test_the_harm_of_an_exec_event_is_only_that_of_its_process(self):
+        """El pid de un exec ya visto pudo pasar a otro proceso: lo que /proc diga de ese otro (su programa, su cuenta)
+        no es daño del que se juzga. Con el nacimiento del evento, solo cuenta si sigue siendo ese (en la CI, un 4242
+        vivo de verdad daba «su fichero se borró mientras corre» y se suspendía lo que solo debía quedarse sin red)."""
+        from arx.modules import procsig, response
+        self._patch(self.p, "_exe", lambda pid: "/usr/bin/sleep")   # lo que tiene ese número ahora
+        self._patch(self.p, "_user_of", lambda pid: "www-data")
+        self._patch(self.p, "_ppid", lambda pid: None)
+        self._patch(self.p, "_login_user", lambda pid: None)
+        self._patch(response, "load_findings", lambda: {})
+        births = {10: 900}
+        self._patch(procsig, "birth_of", lambda pid: births.get(pid))
+        self.assertEqual(self.p.harm_signals("/opt/app/new", [10], {}, births={10: 777}), [])   # otro proceso
+        self.assertEqual(self.p.harm_signals("/opt/app/new", [10], {}, births={10: None}), [])  # no se sabe quién era
+        self.assertTrue(self.p.harm_signals("/opt/app/new", [10], {}, births={10: 900}))        # el mismo: cuenta
+        self.assertTrue(self.p.harm_signals("/opt/app/new", [10], {}))   # sin nacimientos (pids de ahora): como antes
 
     def test_enrich_needs_every_listener_to_prove_it(self):
         self._patch(self.p, "_listener_pids", lambda proto, port: [1, 2])
