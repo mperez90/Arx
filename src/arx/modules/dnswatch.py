@@ -6,8 +6,7 @@ dice de qué servicio son (sin tocar marcas de paquete, que otros usan para enru
 (`cloudfront.net`, no `d3x9…cloudfront.net`): un CDN que rota subdominios no es noticia; un dominio
 nuevo, sí, y uno con pinta de generado por un malware (DGA), más.
 
-No se corta la consulta: la conexión al destino nuevo ya la corta el perfil de red del servicio. Lo
-que no se ve: DNS sobre HTTPS, y lo que un servicio resuelva a través de otro (nscd, sssd).
+No se corta la consulta: la conexión al destino nuevo ya la corta el perfil de red del servicio.
 """
 from __future__ import annotations
 

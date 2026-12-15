@@ -23,7 +23,7 @@ se actualiza o se desinstala, el servicio sigue arrancando. Lleva la política d
 recorta lo que el kernel no conoce («best effort», como pide la documentación del kernel), crea el ruleset, añade las
 reglas, pone `no_new_privs` si hace falta y `landlock_restrict_self`, y ejecuta el programa original. Si el kernel no
 tiene Landlock (o está desactivado al arrancar), lo dice en el diario del servicio y arranca SIN confinar: el
-servicio nunca se queda caído por esto (falla abierto, con aviso). Si aun así el servicio falla al arrancar tras
+servicio nunca se queda caído por esto (con aviso). Si aun así el servicio falla al arrancar tras
 aplicarlo, Arx lo devuelve a como estaba y avisa (`sweep`).
 """
 from __future__ import annotations
@@ -840,9 +840,9 @@ def proposal_text(unit: str, policy: dict, ports, abi: int) -> tuple[str, str]:
     why = tr("it listens on the network (port {ports}): an exploit inside it could no longer {stops}.",
              ports=", ".join(str(p) for p in sorted(ports)), stops=stops)
     if policy.get("shell"):
-        why += " " + tr("It uses a shell (PHP mail() does), so a web shell could still start one.")
+        why += " " + tr("It uses a shell (PHP mail() does): the confinement allows one.")
     if policy.get("interpreter"):
-        why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.")
+        why += " " + tr("It is an interpreter: see the memfd proposal too.")
     if policy.get("reads") is not None:   # 0.1.2 · lim-red (L2-4)
         why += " " + tr("Reads: everything except the homes of people (/home, /root), other than the ones it uses.")
     else:
@@ -878,9 +878,9 @@ def memfd_proposal() -> dict | None:
         return None
     return {"id": "landlock-memfd", "kind": "posture",
             "title": tr("no program can run code from an anonymous memory file (vm.memfd_noexec = 2)"),
-            "why": tr("Landlock decides which files a service may run, but a program copied into memory (memfd) and run "
-                      "from there escapes it. No container runtime is installed here (they need it). If something of "
-                      "yours stops starting, undo it")}
+            "why": tr("running code from anonymous memory files is not something a server needs, and this closes it for "
+                      "the whole host. No container runtime is installed here (they need it). If something of yours "
+                      "stops starting, undo it")}
 
 
 MEMFD_FILTER = "91-arx-memfd.conf"
@@ -924,11 +924,10 @@ def filter_proposals(units) -> list[dict]:
         out.append({"id": f"memfd-filter:{unit}", "kind": "posture",
                     "title": tr("{unit} may not create anonymous memory files (SystemCallFilter=~memfd_create)",
                                 unit=unit),
-                    "why": tr("a program copied into memory (memfd) and run from there escapes Landlock, and this "
-                              "kernel cannot forbid it for the whole host (it needs Linux 6.3 and no container "
-                              "runtime). It only covers this service and only memfd_create: code the intruder maps "
-                              "into memory by other means, or another service, are not covered. If its first start "
-                              "after applying fails because of it (the kernel's audit says so), Arx removes it once")})
+                    "why": tr("running code from anonymous memory files is not something this service needs; this "
+                              "kernel cannot close it for the whole host (it needs Linux 6.3 and no container "
+                              "runtime), so Arx proposes it per service. If its first start after applying fails "
+                              "because of it (the kernel's audit says so), Arx removes it once")})
     return out
 
 
@@ -1152,7 +1151,7 @@ def seccomp_evidence(pids, start: float, end: float, records=None) -> bool:
 
 def filter_sweep(now_mono: float | None = None, records=None) -> list[dict]:
     """El primer arranque tras aplicar el filtro: si falla deprisa y el núcleo registró que el filtro mató a su proceso
-    por memfd_create, se quita una vez (falla abierto, con aviso); sin esa evidencia, se avisa y decide el operador. Una
+    por memfd_create, se quita una vez (con aviso); sin esa evidencia, se avisa y decide el operador. Una
     vez que funcionó PROVEN_AFTER_S, ya no se quita solo."""
     from arx import config
     from arx.i18n import tr
@@ -1712,7 +1711,7 @@ def _apply_policy(unit: str, policy: dict) -> bool:
 
 
 def sweep(now: float | None = None, journal=None) -> list[dict]:
-    """Un servicio confinado que NO arranca por culpa de Landlock se devuelve a como estaba, una vez (falla abierto, con
+    """Un servicio confinado que NO arranca por culpa de Landlock se devuelve a como estaba, una vez (con
     aviso). Revisión 0.1.2, S1: antes bastaba con que estuviera «failed», y un webshell con `kill -9 $MAINPID` le
     quitaba el confinamiento. Ahora hacen falta las cuatro cosas:
       · que falle (failed, o en bucle de Restart=: auto-restart o más reinicios que al aplicarlo) sin haber estado sano

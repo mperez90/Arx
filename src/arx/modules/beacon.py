@@ -581,7 +581,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         if key in consumed:
             continue
         who = names[key][0]
-        # ronda 3 (O8, S11): ni IP de CDN ni contenedores (su DNS sale por FORWARD y no se ve: todo parecería «sin DNS»)
+        # ronda 3 (O8, S11): ni IP de CDN ni contenedores (su DNS sale por FORWARD: todo parecería «sin DNS»)
         if who.startswith("unit:") or key[-2] in own or _resolved(key[-2]) is not False or cdn.is_cdn(key[-2]) or \
                 _boxed(key, who) or len(by_dest.get((key[-2], key[-1]), ())) >= SHARED_PRINCIPALS:
             continue
@@ -889,7 +889,7 @@ def report_entry(finding: dict) -> dict | None:
         return None
     if not (t.get("literal_ip") or t.get("reputation")):
         return None
-    # revisión 0.1.2 (O8): las DNS de un contenedor con su red no se ven (salen por FORWARD), así que todo destino suyo
+    # revisión 0.1.2 (O8): las DNS de un contenedor con su red salen por FORWARD, así que todo destino suyo
     # parecería «sin DNS»: tres hosts con la misma imagen popular llevarían a la red una IP legítima. No se informa.
     if t.get("container") or str(t.get("principal") or "").startswith(("image:", "container:")) or t.get("src"):
         return None

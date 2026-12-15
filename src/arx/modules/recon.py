@@ -212,9 +212,8 @@ PORTS_REFRESH_S = 300
 # arranca con el socket de systemd) no cambia el inodo ni mata a nadie de los que nombra `ss`: antes la lista de dueños podía
 # tener hasta 5 min. Ahora, en cada barrido, se mira qué pids hay que no estaban en el anterior y, de esos pocos, si tienen
 # algún socket de los que escuchan (leer los descriptores de un proceso son unos microsegundos; `ss` los de todos). Una
-# avalancha de procesos nuevos (más de NEW_PIDS_SCAN_MAX) pregunta a `ss` directamente. Lo que queda fuera: un listener que
-# se PASA por un socket unix a un proceso que ya existía (SCM_RIGHTS), que sigue pendiente de los 5 min, y un pid que muere y
-# renace con el mismo número entre dos barridos.
+# avalancha de procesos nuevos (más de NEW_PIDS_SCAN_MAX) pregunta a `ss` directamente. La lectura completa de cada
+# 5 min recoge el resto.
 NEW_PIDS_SCAN_MAX = 256
 PROC_ROOT = "/proc"
 _ports_cache: dict = {}

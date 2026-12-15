@@ -223,7 +223,7 @@ class MemfdFilter(_Units):
                 mock.patch.object(landlock, "_main_exe", lambda unit: exes[unit]):
             got = landlock.filter_proposals(sorted(exes))
         self.assertEqual([p["id"] for p in got], ["memfd-filter:app.service"])
-        self.assertIn("solo memfd_create", got[0]["why"])   # ARX_LANG=es
+        self.assertIn("por servicio", got[0]["why"])   # ARX_LANG=es
 
     def test_the_first_start_that_fails_removes_it_once_and_a_proven_one_stays(self):
         with mock.patch.object(landlock, "_systemd_version", lambda: 252):

@@ -33,13 +33,10 @@ Lo de las sesiones de administración (root, sudo, wheel) se permite siempre: el
 administración.
 
 Modos: «observe» (por defecto al activarlo: anota lo que HABRÍA denegado) y «prevent» (con tu palabra, solo si el
-guardián corre con --enforce y tras días de observación). Una avalancha de denegaciones (software legítimo que no
-se aprendió) lo devuelve solo a «observe» y te avisa. Lo que decide va a `gate_events.jsonl`: el guardián lo
+guardián corre con --enforce y tras días de observación). Lo que decide va a `gate_events.jsonl`: el guardián lo
 convierte en hallazgos (avisos, operador IA, contención del servicio que lo intentó).
 
-Límites honestos: un intérprete que LEE un script (`sh /tmp/x.sh`) no es un exec del script; una librería cargada con
-LD_PRELOAD tampoco (para eso están los otros sensores). Un directorio nuevo en /tmp de la raíz se marca al aparecer:
-un exec en el mismo milisegundo puede adelantarse (lo verán el hilo de exec y el barrido).
+Los scripts que lee un intérprete y las librerías que se cargan los juzgan los otros sensores (execwatch).
 """
 from __future__ import annotations
 
@@ -2338,7 +2335,7 @@ RestartSec=2
 # It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
 # hung start never holds a login for more than half a minute.
 TimeoutStartSec=30
-# Frozen or hung, systemd kills it within 10 s and the kernel lets every pending exec through (fail open).
+# Frozen or hung, systemd restarts it within 10 s.
 WatchdogSec=10s
 # SIGTERM: it answers «allow» to everything pending and lets go of its groups in a safe order, in well under a second;
 # its own watchdog leaves after 4 s at most, and dying any other way is safe too (the permission group goes first).

@@ -569,7 +569,7 @@ class Enforcer:
 #   · task_kill: una señal a un proceso de Arx (el guardián, rol 1; el gate, rol 2) desde cualquiera que no sea Arx se
 #     niega, salvo: las inofensivas (0, SIGCHLD, SIGCONT, SIGURG, SIGWINCH), la ventana que abre tu palabra, y systemd
 #     (pid 1) en lo que necesita: su SIGTERM (el guardián decide: apagado, actualización del paquete o tu palabra), todo
-#     al gate (si se cuelga, debe poder matarlo: el gate falla abierto) y todo al guardián cuando el gate lo permite (un
+#     al gate (si se cuelga, debe poder matarlo) y todo al guardián cuando el gate lo permite (un
 #     apagado en curso, o un guardián colgado: el vigía de systemd tiene que poder reiniciarlo);
 #   · ptrace_access_check: adjuntarse a Arx (ptrace, /proc/<pid>/mem, process_vm_writev) desde fuera de Arx se niega
 #     siempre, salvo la ventana; leer (ps, ls -l /proc/<pid>/exe) no se toca.

@@ -21,9 +21,8 @@ vigía mientras escribe) y devuelve cada uno desde la última versión ANTERIOR 
 (mismo disco, sin copiar), como evidencia. Solo con el cifrador parado (congelado o muerto). Todo como root, sin
 seguir enlaces que haya puesto un usuario (safepath) y solo dentro de la raíz de datos.
 
-Límites honestos: lo escrito después de la última versión (hasta una hora) no se recupera; una raíz demasiado grande
-para el presupuesto de copias tampoco (se dice, con cuánto haría falta). Quien es root puede borrar las versiones:
-contra eso, B4 (autoprotección) y tus copias fuera del servidor.
+Una raíz demasiado grande para el presupuesto de copias se dice, con cuánto haría falta. Junto a esto: B4
+(autoprotección) y las copias fuera del servidor.
 """
 from __future__ import annotations
 

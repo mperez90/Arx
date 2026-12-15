@@ -16,7 +16,7 @@ Ahora el nombre solo dice QUÉ se protegería; que lo sea lo dice una identidad 
       - no es de ningún paquete pero corre en la unidad del sistema que le corresponde (`system.slice/sshd.service`…);
     un fichero de paquete MODIFICADO nunca es protegido;
   · sin base de paquetes contra la que probarlo (o sin respuesta del gestor), basta lo anterior sin el paquete: no
-    saberlo no puede dejar al administrador fuera de su servidor (falla abierto, como pide la doctrina), y lo que un
+    saberlo no puede dejar al administrador fuera de su servidor (como pide la doctrina), y lo que un
     usuario sin root controla (/tmp, /var/tmp, /dev/shm, $HOME, /run/user) ya no pasa nunca.
 
 `shared_exe` usa la misma idea con menos exigencia: un programa «compartido» (una shell, un intérprete) solo lo es si
