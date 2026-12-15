@@ -57,6 +57,37 @@ def _ready() -> bool:
         and bool(shutil.which("setcap"))
 
 
+# Un contenedor sin privilegios a mano (lo que hace `unshare --user --map-users=0:100000:65536 --setuid 0`, que solo
+# existe desde util-linux 2.38; RHEL 9 trae 2.37): el hijo crea su espacio de nombres de usuario, el padre (root en el
+# inicial) escribe sus mapas 0 → 100000, y el hijo pasa a ser su root (kuid 100000) y ejecuta el código de argv[1]
+USERNS_HELPER = """
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+r, w = os.pipe()
+r2, w2 = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    os.close(w2)
+    if libc.unshare(0x10000000) != 0:
+        os._exit(90)
+    os.write(w, b"x")
+    os.read(r2, 1)
+    os.setgid(0)
+    os.setuid(0)
+    os.execvp("python3", ["python3", "-c", sys.argv[1]])
+os.close(w)
+os.close(r2)
+os.read(r, 1)
+for name, value in (("uid_map", "0 100000 65536"), ("setgroups", "allow"), ("gid_map", "0 100000 65536")):
+    with open("/proc/%d/%s" % (pid, name), "w") as f:
+        f.write(value)
+os.write(w2, b"x")
+_, st = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(st))
+"""
+
+
 def sh(cmd: str) -> tuple[int, str]:
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
     return r.returncode, (r.stdout + r.stderr)
@@ -217,9 +248,7 @@ class KernelCover(unittest.TestCase):
         inner = ("import os\n"
                  "for name, fn in (('setgroups', lambda: os.setgroups([])), ('setgid', lambda: os.setgid(33))):\n"
                  "    try:\n        fn(); print(name, 'ok')\n    except OSError as e:\n        print(name, 'EPERM')\n")
-        r = subprocess.run(["unshare", "--user", "--map-users=0:100000:65536", "--map-groups=0:100000:65536",
-                            "--setgroups=allow", "--setuid", "0", "--setgid", "0", "--", "python3", "-c", inner],
-                           capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-c", USERNS_HELPER, inner], capture_output=True, text=True, timeout=60)
         self.assertIn("setgroups ok", r.stdout, r.stdout + r.stderr)
         self.assertIn("setgid ok", r.stdout, r.stdout + r.stderr)
         self.assertEqual([e for e in self.events() if e["hook"] in ("setgid", "setgroups")], [])
@@ -290,11 +319,12 @@ class KernelCover(unittest.TestCase):
     def test_more_than_32_groups_hide_nothing(self):
         """Verificación final (N1): el núcleo ordena la lista de grupos; con 32 gid bajos delante, shadow (42) quedaba
         sin leer. Con más de 32 grupos, setgroups es candidato: se niega a quien no administra."""
-        import grp
         import pwd
         uid = pwd.getpwnam(USER).pw_uid
-        shadow = grp.getgrnam("shadow").gr_gid
+        # el grupo sensible más alto de ESTE host (shadow, 42, en Debian; en la familia RHEL no existe shadow:
+        # /etc/shadow es root:root 0000, y queda wheel o disk). Con 32 gid no sensibles delante son 33: más de 32
         sens = set(self.kguard.sensitive_gids())
+        shadow = max(g for g in sens if g != 0)
         low = [g for g in range(1, 4000) if g not in sens][:32]
         child = ("import ctypes, os, sys\n"
                  "libc = ctypes.CDLL(None, use_errno=True)\n"
