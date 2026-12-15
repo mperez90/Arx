@@ -21,7 +21,10 @@ import time
 
 REPO = sys.argv[1] if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else \
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PARTS = [a for a in sys.argv[1:] if not os.path.isdir(a)]
+PARTS = [a for a in sys.argv[1:] if not os.path.isdir(a) and not a.startswith("--")]
+# revisión (ronda 2): `--in-unit` corre las partes DENTRO de arx.service, con las propiedades de la unidad real
+IN_UNIT_FLAG = "--in-unit" in sys.argv[1:]
+IN_UNIT = os.environ.get("ARX_LAB_IN_UNIT") == "1"
 sys.path.insert(0, os.path.join(REPO, "src"))
 os.environ["ARX_LANG"] = "es"
 os.environ["ARX_STATE_DIR"] = tempfile.mkdtemp(prefix="limred-state-")
@@ -95,9 +98,9 @@ ARX_CG = "system.slice/lr-arx.service"   # el servicio de «Arx» del lab (revis
 
 
 def try_connect(ip: str, port: int, uid: int | None = None, mark: bool = False, timeout: float = 2.0,
-                cgroup: str | None = None) -> bool:
+                cgroup: str | None = None, outside: bool = False) -> bool:
     """Conecta y lee el saludo, en un proceso aparte (como `uid` y, con `mark`, con los sockets de Arx marcados; con
-    `cgroup`, desde dentro de ese cgroup)."""
+    `cgroup`, desde dentro de ese cgroup; con `outside`, desde una unidad transitoria aparte)."""
     code = ("import os,socket,sys\n"
             + (f"open('/sys/fs/cgroup/{cgroup}/cgroup.procs','w').write(str(os.getpid()))\n" if cgroup else "")
             + f"sys.path.insert(0,{os.path.join(REPO, 'src')!r})\n"
@@ -105,7 +108,8 @@ def try_connect(ip: str, port: int, uid: int | None = None, mark: bool = False, 
             + (f"os.setgid({uid});os.setuid({uid})\n" if uid is not None else "")
             + f"s=socket.create_connection(({ip!r},{port}),timeout={timeout})\n"
             "print('OK' if s.recv(16).startswith(b'hola') else 'NO')\n")
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout + 10)
+    pre = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit=lr-outside"] if outside else []
+    r = subprocess.run([*pre, sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout + 20)
     return r.stdout.strip() == "OK"
 
 
@@ -117,30 +121,36 @@ def part_ownmark() -> None:
     netns_pair("lrpeer", "lrv0", "lrv1", "10.77.0.1", "10.77.0.2")
     srv = serve_in("lrpeer", "10.77.0.2", 8443)
     sh("systemctl stop lr-arx 2>/dev/null")
-    holder = sh("systemd-run --quiet --unit=lr-arx sleep 600")   # el cgroup del «servicio de Arx»
+    arx_cg = selfnet.own_cgroup() if IN_UNIT else ARX_CG
+    holder = sh("true" if IN_UNIT else "systemd-run --quiet --unit=lr-arx sleep 600")   # el cgroup del «servicio»
     try:
         check("antes de bloquear, todos conectan", try_connect("10.77.0.2", 8443))
         check("la tabla de Arx se monta", response._nft_setup())
         listing = sh("nft -a list table inet arx").stdout
         mark = f"0x{selfnet.OWN_MARK:08x}"
-        check("fuera de una unidad propia (a mano, en una sesión) no hay exención: falla cerrado",
-              mark not in listing, _first_rule(listing, "output"))
-        check("el «servicio de Arx» del lab corre", holder.returncode == 0, holder.stderr)
-        handled = sh("nft -a list chain inet arx input").stdout + sh("nft -a list chain inet arx output").stdout
-        check("la exención con el cgroup del servicio se pone",
-              response._run_nft_cmds(selfnet.mark_rules(listing, ARX_CG, handled, fresh=True)))
+        if IN_UNIT:
+            check("dentro de arx.service: su cgroup es el del servicio", arx_cg == "system.slice/arx.service", arx_cg)
+            check("y la exención de verdad (ensure_own_exemption, como al arrancar) se pone",
+                  response.ensure_own_exemption(fresh=True))
+        else:
+            check("fuera de una unidad propia (a mano, en una sesión) no hay exención: falla cerrado",
+                  mark not in listing, _first_rule(listing, "output"))
+            check("el «servicio de Arx» del lab corre", holder.returncode == 0, holder.stderr)
+            handled = sh("nft -a list chain inet arx input").stdout + sh("nft -a list chain inet arx output").stdout
+            check("la exención con el cgroup del servicio se pone",
+                  response._run_nft_cmds(selfnet.mark_rules(listing, ARX_CG, handled, fresh=True)))
         listing = sh("nft -a list table inet arx").stdout
         check("salida: «socket cgroupv2 … meta mark … accept» es la primera regla", _first_rule(listing, "output") ==
-              f'socket cgroupv2 level 2 "{ARX_CG}" meta mark {mark} accept', _first_rule(listing, "output"))
+              f'socket cgroupv2 level 2 "{arx_cg}" meta mark {mark} accept', _first_rule(listing, "output"))
         check("entrada: «socket cgroupv2 … socket mark … accept» es la primera regla", _first_rule(listing, "input") ==
-              f'socket cgroupv2 level 2 "{ARX_CG}" socket mark {mark} accept', _first_rule(listing, "input"))
+              f'socket cgroupv2 level 2 "{arx_cg}" socket mark {mark} accept', _first_rule(listing, "input"))
         sh("nft add element inet arx block_ipv4 '{ 10.77.0.2 }'", True)
         sh("nft add element inet arx c2_out4 '{ 10.77.0.2 . 8443 }'", True)
         check("IP bloqueada y C2 cortado: un proceso cualquiera (root) no conecta", not try_connect("10.77.0.2", 8443))
         check("…y un socket de Arx (marcado, en su cgroup) SÍ conecta, sin saber que esa IP es suya",
-              try_connect("10.77.0.2", 8443, mark=True, cgroup=ARX_CG))
+              try_connect("10.77.0.2", 8443, mark=True, cgroup=None if IN_UNIT else ARX_CG))
         check("revisión #1: la marca de Arx desde fuera de su cgroup (root, CAP_NET_RAW) no pasa",
-              not try_connect("10.77.0.2", 8443, mark=True))
+              not try_connect("10.77.0.2", 8443, mark=True, outside=IN_UNIT))
         check("un proceso sin privilegios no puede marcar su socket (sigue cortado)",
               not try_connect("10.77.0.2", 8443, uid=65534, mark=True))
         sh("nft flush set inet arx block_ipv4")
@@ -149,7 +159,7 @@ def part_ownmark() -> None:
         sh("nft add element inet arx c2u_out4 '{ 65534 . 10.77.0.2 . 8443 }'", True)
         check("corte por cuenta: la cuenta del actor no conecta", not try_connect("10.77.0.2", 8443, uid=65534))
         check("corte por cuenta: otra cuenta sí", try_connect("10.77.0.2", 8443, uid=65533))
-        check("corte por cuenta: Arx sí", try_connect("10.77.0.2", 8443, mark=True, cgroup=ARX_CG))
+        check("corte por cuenta: Arx sí", try_connect("10.77.0.2", 8443, mark=True, cgroup=None if IN_UNIT else ARX_CG))
         # un canal YA abierto de esa cuenta (una reverse shell): tras el corte no recibe más órdenes (la entrada se
         # tira por la marca de conntrack que pone el primer paquete de salida cortado)
         sh("nft flush set inet arx c2u_out4")
@@ -915,15 +925,234 @@ def part_cmdarrival() -> None:
         sh("ip link del lrv0")
 
 
+# ── revisión (ronda 2): lighttpd (root que baja a su cuenta) y Caddy (User=caddy) escriben su propio registro ────
+def part_webservers() -> None:
+    from arx.modules import weblog
+    print("── webservers (revisión, ronda 2)")
+    servers = []
+    if shutil.which("lighttpd") and os.path.isdir("/etc/lighttpd"):
+        conf = "/etc/lighttpd/lr-lab.conf"
+        os.makedirs("/var/log/lighttpd", exist_ok=True)
+        user = "lighttpd" if sh("id -u lighttpd").returncode == 0 else "www-data"
+        sh(f"chown {user} /var/log/lighttpd")
+        with open(conf, "w") as f:
+            f.write(f'server.document-root = "/var/www"\nserver.port = 8009\nserver.username = "{user}"\n'
+                    f'server.groupname = "{user}"\nserver.modules += ( "mod_accesslog" )\nserver.use-ipv6 = "disable"\n'
+                    'accesslog.filename = "/var/log/lighttpd/lr-access.log"\n')
+        sh("mkdir -p /var/www")
+        servers.append(("lighttpd", "lr-lighttpd", f"{shutil.which('lighttpd')} -D -f {conf}", 8009,
+                        "/var/log/lighttpd/lr-access.log", ""))
+    if shutil.which("caddy") and sh("id -u caddy").returncode == 0:
+        os.makedirs("/var/log/caddy", exist_ok=True)
+        sh("chown caddy:caddy /var/log/caddy")
+        with open("/etc/caddy/lr-Caddyfile" if os.path.isdir("/etc/caddy") else "/tmp/lr-Caddyfile", "w") as f:
+            f.write(":8008 {\n\troot * /var/www\n\tfile_server\n\tlog {\n\t\toutput file /var/log/caddy/lr-access.log\n"
+                    "\t}\n}\n")
+            cf = f.name
+        servers.append(("caddy", "lr-caddy", f"{shutil.which('caddy')} run --config {cf} --adapter caddyfile", 8008,
+                        "/var/log/caddy/lr-access.log", "-p User=caddy -p Group=caddy"))
+    if not servers:
+        print("(ni lighttpd ni caddy instalados: se salta)")
+        return
+    try:
+        check("el grupo fanotify arranca", weblog.start())
+        for name, unit, cmd, port, log, extra in servers:
+            sh(f"touch {log}; chown {'caddy' if name == 'caddy' else 'root'} {log}")
+            sh(f"systemctl stop {unit}; systemctl reset-failed {unit}")
+            r = sh(f"systemd-run --quiet --unit={unit} {extra} {cmd}")
+            time.sleep(2.0)
+            main = int(sh(f"systemctl show -p MainPID --value {unit}").stdout.strip() or 0)
+            weblog.watch([log])
+            weblog.note_read(log)
+            time.sleep(0.4)
+            weblog.drain()
+            weblog._foreign.clear()
+            weblog._pending.clear()
+            sh(f"curl -s -o /dev/null http://127.0.0.1:{port}/lr; curl -s -o /dev/null http://127.0.0.1:{port}/lr2")
+            time.sleep(1.0)
+            weblog.note_read(log)
+            time.sleep(0.4)
+            v = weblog.writer(main)[0] if main else None
+            check(f"{name}: su proceso principal (uid {sh(f'ps -o uid= -p {main}').stdout.strip()}) es de fiar",
+                  v == "trusted", f"{v} {r.stderr}")
+            check(f"{name}: su propio registro es de fiar, sin web_log_forged", weblog.trusted(log) is True and
+                  not weblog._pending, str(weblog._pending))
+    finally:
+        for name, unit, cmd, port, log, extra in servers:
+            sh(f"systemctl stop {unit}")
+            sh(f"rm -f {log} /etc/lighttpd/lr-lab.conf /etc/caddy/lr-Caddyfile /tmp/lr-Caddyfile")
+
+
+# ── revisión (ronda 2): la unidad REAL arranca (SELinux: 226/NAMESPACE con un fichero de /proc/sys) ───────────────
+UNIT_PROBE = r"""
+import os, sys
+if sys.argv[1:2] == ["service"]:
+    sys.exit(0)   # ExecStopPost: nada que hacer en la sonda
+out = []
+def tryw(path):
+    try:
+        v = open(path).read()
+        with open(path, "w") as f:
+            f.write(v)
+        return "rw"
+    except OSError as e:
+        return "ro" if e.errno == 30 else "err%d" % e.errno
+out.append("syncookies=" + tryw("/proc/sys/net/ipv4/tcp_syncookies"))
+out.append("kernel=" + tryw("/proc/sys/kernel/sysrq"))
+out.append("cgroup=" + open("/proc/self/cgroup").read().strip().split("::")[-1])
+open("/run/arx-labunit.out", "w").write(" ".join(out) + "
+")
+import time
+time.sleep(600)
+"""
+
+
+def part_unit() -> None:
+    from arx.modules import service
+    print("── unit (revisión, ronda 2: la unidad real)")
+    probe, unit = "/usr/local/libexec/arx-labunit.py", "arx-labunit.service"
+    os.makedirs(os.path.dirname(probe), exist_ok=True)
+    with open(probe, "w") as f:
+        f.write(UNIT_PROBE)
+    sh("rm -f /run/arx-labunit.out")
+    text = service.unit_text(f"{sys.executable} {probe}").replace("OnFailure=arx-down.service\n", "")
+    with open(f"/etc/systemd/system/{unit}", "w") as f:
+        f.write(text)
+    sh("restorecon -F /etc/systemd/system/arx-labunit.service /usr/local/libexec/arx-labunit.py 2>/dev/null")
+    sh("systemctl daemon-reload")
+    try:
+        r = sh(f"systemctl start {unit}")
+        for _ in range(40):
+            if os.path.exists("/run/arx-labunit.out"):
+                break
+            time.sleep(0.25)
+        st = sh(f"systemctl show -p ActiveState,Result,ExecMainStatus {unit}").stdout.split()
+        got = open("/run/arx-labunit.out").read().split() if os.path.exists("/run/arx-labunit.out") else []
+        selinux = sh("getenforce").stdout.strip() or "sin SELinux"
+        check(f"la unidad real arranca ({selinux}; sin 226/NAMESPACE)", "ActiveState=active" in st, f"{st} {r.stderr}")
+        check("escribe tcp_syncookies (activar SYN cookies ante una inundación)", "syncookies=rw" in got, str(got))
+        check("el resto de /proc/sys sigue de solo lectura (kernel.sysrq)", "kernel=ro" in got, str(got))
+    finally:
+        sh(f"systemctl stop {unit}")
+        sh(f"rm -f /etc/systemd/system/{unit} {probe} /run/arx-labunit.out")
+        sh("systemctl daemon-reload")
+
+
+# ── revisión (ronda 2): Arx muere a mitad de una prueba de Landlock; la parada (ExecStopPost) lo deja como estaba ──
+def part_trialkill() -> None:
+    from arx.modules import auditnl, landlock
+    print("── trialkill (revisión, ronda 2)")
+    st0 = auditnl.status() or {}
+    rules0 = sorted(r.hex() for r in auditnl.task_never_rules() or [])
+    if st0.get("failure") == 2:
+        ko("trialkill: la auditoría está en «-f 2» (pánico)")
+        return
+    turned_off = False
+    if st0.get("enabled") == 1 and not rules0:
+        auditnl.set_enabled(0)   # sin «never» que quitar: que la prueba tenga que ENCENDER la auditoría
+        turned_off = True
+    with open("/etc/systemd/system/lr-trialsvc.service", "w") as f:
+        f.write("[Service]\nUser=nobody\nExecStart=/bin/sleep 30\n")
+    sh("systemctl daemon-reload")
+    env = ["-E", f"ARX_STATE_DIR={os.environ['ARX_STATE_DIR']}", "-E", f"ARX_CONFIG_DIR={os.environ['ARX_CONFIG_DIR']}",
+           "-E", "ARX_LANG=es"]
+    src = os.path.join(REPO, "src")
+    scripts = tempfile.mkdtemp(prefix="limred-trialkill-")
+    with open(os.path.join(scripts, "trial.py"), "w") as f:
+        f.write(f"import sys\nsys.path.insert(0, {src!r})\nfrom arx.modules import landlock\n"
+                "landlock._trial('lr-trialsvc.service', {'User': 'nobody'})\n")
+    with open(os.path.join(scripts, "stop.py"), "w") as f:   # lo que hace la unidad real al parar
+        f.write(f"import sys\nsys.path.insert(0, {src!r})\nfrom arx.modules import service\nservice.stopped(env={{}})\n")
+    held = os.path.join(os.environ["ARX_STATE_DIR"], "audit-held.json")
+    try:
+        sh("systemctl reset-failed lr-arxk.service")
+        r = sh(f"systemd-run --quiet --unit=lr-arxk {' '.join(env)} "
+               f"-p ExecStopPost='{sys.executable} {scripts}/stop.py' {sys.executable} {scripts}/trial.py")
+        for _ in range(40):
+            if os.path.exists(held):
+                break
+            time.sleep(0.25)
+        time.sleep(0.5)
+        mid = auditnl.status() or {}
+        changed = (rules0 and not auditnl.task_never_rules()) or (turned_off and mid.get("enabled") == 1)
+        check("a mitad de la prueba: «never» quitado o auditoría encendida, y apuntado en disco",
+              bool(changed) and os.path.exists(held), f"{mid} {r.stderr}")
+        sh("systemctl kill -s KILL lr-arxk.service")
+        for _ in range(40):
+            if sh("systemctl is-active --quiet lr-arxk.service").returncode != 0:
+                break
+            time.sleep(0.25)
+        time.sleep(1.0)
+        after = auditnl.status() or {}
+        back = sorted(r.hex() for r in auditnl.task_never_rules() or []) == rules0 and \
+            (not turned_off or after.get("enabled") == 0)
+        check("tras SIGKILL, la parada (ExecStopPost: service stopped) lo deja como estaba", back and
+              not os.path.exists(held) and landlock.TRIAL_KEY not in str([x.get("key") for x in auditnl.list_rules()
+                                                                           or []]), f"{after}")
+        # -F ppid=1: un proceso de esa cuenta que no es el principal no llena la auditoría en esa ventana
+        datas = [auditnl.rule_data(65534, landlock.TRIAL_KEY, e) for e in (-13, -1)]
+        h = auditnl.hold(True)
+        added = [d for d in datas if auditnl.rule(True, d)]
+        with auditnl.Reader(landlock.TRIAL_KEY) as rd:
+            sh("setpriv --reuid=65534 --regid=65534 --clear-groups python3 -c "
+               "\"import os,time\nt=time.time()\nwhile time.time()-t<1.5:\n try: os.kill(1,0)\n except OSError: pass\"")
+        for d in added:
+            auditnl.rule(False, d)
+        auditnl.release(h)
+        keyed = [x for x in rd.records if landlock.TRIAL_KEY in x[2]]
+        check("-F ppid=1: miles de EPERM de otro proceso de la cuenta, ningún registro de la prueba",
+              len(added) == len(datas) and not keyed, f"{len(keyed)} registros")
+    finally:
+        sh("systemctl stop lr-arxk.service lr-trialsvc.service")
+        sh("rm -f /etc/systemd/system/lr-trialsvc.service")
+        shutil.rmtree(scripts, True)
+        sh("systemctl daemon-reload")
+        auditnl.restore_held()
+        if turned_off:
+            auditnl.set_enabled(1)
+
+
 PARTS_ALL = {"ownmark": part_ownmark, "scanpass": part_scanpass, "ctdump": part_ctdump, "flows": part_flows,
              "sshwire": part_sshwire, "weblog": part_weblog, "landlock": part_landlock, "lineage": part_lineage,
              "landlock-udp": part_landlock_udp, "landlock-noauditd": part_landlock_noauditd,
-             "cmdarrival": part_cmdarrival}
+             "cmdarrival": part_cmdarrival, "unit": part_unit, "trialkill": part_trialkill,
+             "webservers": part_webservers}
+
+
+UNIT_PROPS = {"ProtectClock", "ReadOnlyPaths", "ReadWritePaths", "RestrictSUIDSGID", "LockPersonality", "MemoryMin",
+              "MemoryLow", "MemoryHigh", "MemoryMax", "CPUQuota", "CPUWeight", "IOWeight", "TasksMax", "OOMScoreAdjust"}
+
+
+def unit_props() -> list[str]:
+    """Las propiedades de aislamiento y de recursos de la unidad REAL (service.unit_text), para systemd-run."""
+    from arx.modules import service
+    out, inside = [], False
+    for line in service.unit_text("/usr/bin/arx").splitlines():
+        if line.startswith("["):
+            inside = line == "[Service]"
+            continue
+        key = line.split("=", 1)[0]
+        if inside and key in UNIT_PROPS:
+            out += ["-p", line]
+    return out
+
+
+def run_in_unit() -> int:
+    """Este mismo lab, dentro de arx.service (systemd-run con las propiedades de la unidad real)."""
+    sh("systemctl reset-failed arx.service")
+    argv = ["systemd-run", "--unit=arx", "--quiet", "--wait", "--pipe", "--collect", "-E", "ARX_LAB_IN_UNIT=1",
+            *unit_props(), sys.executable, "-u", os.path.abspath(__file__), REPO,
+            *[a for a in sys.argv[1:] if not a.startswith("--") and a != REPO]]
+    return subprocess.run(argv).returncode
 
 
 def main() -> int:
-    safety()
-    print(f"kernel {os.uname().release} · {sh('nft --version').stdout.strip()} · python {sys.version.split()[0]}")
+    if not IN_UNIT:
+        safety()   # dentro de la unidad, ya lo comprobó quien la lanzó
+    if IN_UNIT_FLAG and not IN_UNIT:
+        return run_in_unit()
+    print(f"kernel {os.uname().release} · {sh('nft --version').stdout.strip()} · python {sys.version.split()[0]}"
+          f"{' · DENTRO de arx.service' if IN_UNIT else ''}")
     for name in PARTS or list(PARTS_ALL):
         fn = PARTS_ALL.get(name)
         if fn is None:
