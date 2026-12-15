@@ -156,6 +156,45 @@ class BlockReason(Base):
         self.assertFalse(f["target"].get("unverified"))
 
 
+class WebLogBlocks(Base):
+    """Verificación final (nuevo 3): un webshell que lee /proc/net/tcp ve quién está conectado y escribe líneas 401 con
+    esa IP en un registro que puede escribir: el bloqueo es de 60 min, sin reincidencia ni red, y nunca a quien entra."""
+
+    def test_fixed_sixty_minutes_without_recidivism_or_network_aggregation(self):
+        calls = []
+        f = {"kind": "auth_bruteforce", "sev": "high", "target": {"ip": "198.51.100.20", "service": "http",
+                                                                  "web_log": True}}
+        with mock.patch.object(response, "_execute_tier1",
+                               lambda finding, cfg, ttl_min=None: calls.append(ttl_min) or ("blocked", {"tool": "x"})), \
+                mock.patch.object(response, "_strike", lambda ip, now: (_ for _ in ()).throw(AssertionError("strike"))):
+            response._net_block(f, {}, response._now(), 10080)
+        self.assertEqual(calls, [response.DEFAULT_TTL_MIN])
+
+    def test_never_against_a_known_login_origin(self):
+        f = {"kind": "auth_bruteforce", "target": {"ip": "198.51.100.21", "web_log": True}}
+        with mock.patch.object(response, "_known_origins", lambda: {"198.51.100.21"}), \
+                mock.patch.object(response, "_never_block_ips", lambda: set()):
+            self.assertIn("log the web", response.protected_reason(f, {}) or "")
+            self.assertIsNone(response.protected_reason({**f, "target": {"ip": "198.51.100.21"}}, {}))
+
+    def test_the_findings_say_when_the_log_is_writable_by_the_web_account(self):
+        logdir = os.path.join(self.tmp, "nginx3")
+        os.makedirs(logdir)
+        log = os.path.join(logdir, "access.log")
+        open(log, "w").close()
+        src = {"http": (log,)}
+        authsvc.scan(now=NOW, sources=src, learning=False, known=set())
+        with open(log, "a") as fh:
+            for _ in range(25):
+                fh.write('203.0.113.79 - admin [13/Dec/2026:10:00:00 +0000] "POST /login HTTP/1.1" 401 0 "-" "x"\n')
+        with mock.patch.object(webroots, "_web_uids", lambda now=None: {ME}), \
+                mock.patch.object(webrce, "trusted_proxies", lambda now=None, files=None: []), \
+                mock.patch.object(webrce, "established", lambda ip, conntrack=None, conns=None: 6):
+            found = authsvc.scan(now=NOW + 5, sources=src, learning=False, known=set())
+        (f,) = [f for f in found if f["kind"] == "auth_bruteforce"]
+        self.assertTrue(f["target"]["web_log"])
+
+
 class Evasions(Base):
     def test_encoded_and_path_info_urls_point_to_the_script(self):
         self.assertEqual(webrce.script_path("/uploads/x%2ephp"), "/uploads/x.php")

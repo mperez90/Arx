@@ -366,10 +366,12 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 # PostgreSQL: lo que se bloquea lo confirma el núcleo (una conexión de esa IP y ese puerto), no el log
                 unverified = service == "pg" and not any(tcp_peer_seen(ip, p) for p in reversed(e.get("ports") or []))
                 not_blocked = None
+                web_log = False
                 if service == "http":   # 0.1.2 · cobertura-red (S3): el registro web, con las mismas condiciones
                     from arx.modules import webrce
                     not_blocked = webrce.block_reason(ip, e.get("log"), status=None)
                     unverified = unverified or not_blocked is not None
+                    web_log = webrce.log_writable_by_web(e.get("log"))
                 fired.append({
                     "sev": "high", "kind": "auth_bruteforce",
                     "detail": tr("{fails} failed logins to {service} from {ip} (most tried user: {user})",
@@ -378,7 +380,8 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                               service=service.upper()),
                     "target": {"ip": ip, "user": top, "service": service,
                                **({"unverified": True} if unverified else {}),
-                               **({"not_blocked": not_blocked} if not_blocked else {})},
+                               **({"not_blocked": not_blocked} if not_blocked else {}),
+                               **({"web_log": True} if service == "http" and web_log else {})},
                     "fp_key": f"auth_bruteforce|{service}|{ip}"})
     for inj in injected:
         fired.append({

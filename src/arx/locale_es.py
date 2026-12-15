@@ -7440,4 +7440,8 @@ ES = {
         'ventana de aprendizaje de la cobertura de 0.1.2 cerrada',
     'No baseline yet: nothing to close.':
         'Aún no hay base: nada que cerrar.',
+    'someone this server knows logged in from that IP, and the line comes from a log the web account can write: alert only':
+        'alguien que este servidor conoce entró desde esa IP, y la línea viene de un registro que la cuenta web puede escribir: solo aviso',
+    'the caller is not blocked: someone this server knows logs in from that address, and the line comes from a log the web account can write':
+        'quien lo llama no se bloquea: alguien que este servidor conoce entra desde esa dirección, y la línea viene de un registro que la cuenta web puede escribir',
 }

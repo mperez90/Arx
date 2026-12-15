@@ -626,7 +626,8 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
                         "web.trusted_proxies") if busy and not internal else ""),
             "target": {"path": h["path"], "root": h["root"], "url": h["url"], "user": h.get("user"),
                        "status": h.get("status"),
-                       **({"ip": h["ip"]} if not internal else {"via": h["ip"], "not_blocked": why_not})},
+                       **({"ip": h["ip"]} if not internal else {"via": h["ip"], "not_blocked": why_not}),
+                       **({"web_log": True} if not internal and log_writable_by_web(h.get("log")) else {})},
             **({} if risky else {"set": "webshell_invoked", "item": h["path"]}),   # un plugin tuyo: arx accept
             "fp_key": f"webshell_invoked|{h['path']}"})
     # ráfagas de 404 y patrones de ataque, por IP

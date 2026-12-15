@@ -873,6 +873,9 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("IP marked out-of-bounds")
         if kind == "port_scan" and ip in _known_origins():   # un SYN se falsifica: nunca a quien entra de verdad
             return tr("someone this server knows logged in from that IP, and a scan can be forged: alert only")
+        if target.get("web_log") and ip in _known_origins():   # verificación final (nuevo 3)
+            return tr("someone this server knows logged in from that IP, and the line comes from a log the web "
+                      "account can write: alert only")
         if kind == "auth_bruteforce" and target.get("slow") and (target.get("known") or ip in _baseline_origins()):
             # B105: la fuerza bruta lenta desde una dirección por la que alguien entra de verdad es, casi siempre, un
             # programa suyo con una contraseña vieja (o su equipo tomado): se avisa, no se le cierra la puerta sola.
@@ -1215,6 +1218,10 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
     """Bloquea un origen de red con el plazo que le toca por reincidencia, y su red si ataca desde varias direcciones."""
     ip = str((finding.get("target") or {}).get("ip") or "")
     if finding.get("kind") not in ESCALATE_KINDS:
+        return _execute_tier1(finding, cfg, ttl_min=DEFAULT_TTL_MIN)
+    if (finding.get("target") or {}).get("web_log"):
+        # verificación final (nuevo 3): lo que sale de un registro que la cuenta web puede escribir lo puede inventar un
+        # webshell con la IP de un visitante conectado: plazo fijo, sin reincidencia y sin bloquear su red
         return _execute_tier1(finding, cfg, ttl_min=DEFAULT_TTL_MIN)
     if (finding.get("target") or {}).get("slow") and ttl_min:
         ttl_min = max(int(ttl_min), slow_ttl(ip, now))   # B105: a quien prueba cada hora, 60 min no le hacen nada
@@ -5082,8 +5089,15 @@ def _contain_webshell_invoked(target: dict, finding: dict, cfg: dict | None,
     status, revert = _quarantine_webshell({**target, "bfp": _bfp(finding)})
     ip = str(target.get("ip") or "")
     cfg = cfg if cfg is not None else config.load_config()   # sin cfg, también cuentan los out_of_bounds (S14)
-    if ip and not protected_reason({"kind": "intel_ip", "target": {"ip": ip}}, cfg):
-        blocked, _r = _execute_tier1({**finding, "kind": "intel_ip", "target": {"ip": ip}}, cfg, ttl_min)
+    web_log = bool(target.get("web_log"))
+    if ip and not protected_reason({"kind": "intel_ip", "target": {"ip": ip, **({"web_log": True} if web_log else {})}},
+                                   cfg):
+        if web_log and ip in _known_origins():
+            status += " · " + tr("the caller is not blocked: someone this server knows logs in from that address, "
+                                 "and the line comes from a log the web account can write")
+            return status, revert
+        blocked, _r = _execute_tier1({**finding, "kind": "intel_ip", "target": {"ip": ip}}, cfg,
+                                     DEFAULT_TTL_MIN if web_log else ttl_min)
         status += " · " + blocked
     return status, revert
 
