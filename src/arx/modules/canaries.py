@@ -135,7 +135,36 @@ def plant(locations: list[str]) -> list[dict]:
     from arx.modules import sensors
 
     sensors.ensure_audit_rules([c["path"] for c in planted])
+    _plan_echo(locations)
     return planted
+
+
+def _plan_echo(locations: list[str]) -> None:
+    """0.1.2 · canarios (idea A): un cebo con eco externo por sitio, pendiente hasta que el Worker confirme su registro;
+    lo escribe `arx canaries plant` en el acto si hay canal, o el guardián en su vuelta (canaryecho.sync). Sin canal o
+    sin zona, los señuelos locales quedan plantados igual."""
+    from arx.modules import canaryecho
+    if not canaryecho.settings(config.load_config())["enabled"]:
+        return
+    try:
+        canaryecho.plan(locations)
+    except Exception:  # noqa: BLE001 - el eco suma; sin él, los señuelos locales quedan plantados igual
+        pass
+
+
+def _note_local(c: dict, what: str, at_ns: int | None = None) -> bool:
+    """Lo que se vio en local de un cebo con eco (las 5 últimas): la historia del eco lo cita, y así la detección local
+    y la externa se refuerzan en vez de avisar dos veces por lo mismo."""
+    if not isinstance(c.get("echo"), dict):
+        return False
+    local = [e for e in c.get("local") or [] if isinstance(e, dict)]
+    if what == "gone" and local and local[-1].get("what") == "gone":
+        return False
+    at = int((at_ns / 1e9) if at_ns else datetime.now(timezone.utc).timestamp())
+    if any(e.get("what") == what and e.get("at") == at for e in local):
+        return False   # lo mismo visto otra vez en otro barrido
+    c["local"] = (local + [{"what": what, "at": at}])[-5:]
+    return True
 
 
 def _finding(sev: str, detail: str, why: str, path: str, seed: str) -> dict:
@@ -166,6 +195,7 @@ def check() -> list[dict]:
                                      tr("a deleted honeytoken points to tampering or an intruder's "
                                         "cleanup"),
                                      c["path"], f"señuelo DESAPARECIDO: {c['path']}"))
+            dirty = _note_local(c, "gone") or dirty
             continue
         except OSError:
             continue
@@ -184,12 +214,14 @@ def check() -> list[dict]:
             findings.append(_finding("med", tr("canary RECREATED: {path}", path=c['path']),
                                      tr("the bait file was replaced (different inode)"), c["path"],
                                      f"señuelo RECREADO: {c['path']}"))
+            dirty = _note_local(c, "modified", cur["ctime_ns"]) or dirty
         elif cur["size"] != c["size"] or cur["mtime_ns"] != c["mtime_ns"] or (
                 "ctime_ns" in c and cur["ctime_ns"] != c["ctime_ns"] and not _same_content(p, c)):
             # el ctime no se devuelve: quien reescribe con el mismo tamaño y `touch -d` el mtime también se ve
             findings.append(_finding("high", tr("canary MODIFIED: {path}", path=c['path']),
                                      tr("nobody legitimate edits a honeytoken → attacker access"), c["path"],
                                      f"señuelo MODIFICADO: {c['path']}"))
+            dirty = _note_local(c, "modified", cur["mtime_ns"]) or dirty
         elif "ctime_ns" in c and cur["ctime_ns"] != c["ctime_ns"]:
             # mismo contenido, otros metadatos: permisos o fechas tocados (un `touch -a` que borra la huella de una
             # lectura también cambia el ctime). Un respaldo que conserva las fechas hace lo mismo
@@ -199,10 +231,13 @@ def check() -> list[dict]:
                                      f"señuelo TOCADO: {c['path']}"))
             if cur["atime_ns"] > read_before:  # leído Y tocado (un `cat` y luego un `chmod`): la lectura cuenta
                 findings.append(_read_finding(c, cur))
+                _note_local(c, "read", cur["atime_ns"])
+            _note_local(c, "touched", cur["ctime_ns"])
             c["ctime_ns"], c["atime_ns"] = cur["ctime_ns"], max(c["atime_ns"], cur["atime_ns"])
             dirty = True
         elif cur["atime_ns"] > c["atime_ns"]:
             findings.append(_read_finding(c, cur))
+            _note_local(c, "read", cur["atime_ns"])
             c["atime_ns"] = cur["atime_ns"]  # la próxima lectura será un hallazgo distinto
             dirty = True
         if "ctime_ns" not in c and cur["inode"] == c["inode"] and _same_content(p, c):
@@ -210,25 +245,52 @@ def check() -> list[dict]:
             dirty = True
     if dirty:
         _save(st)
+    try:   # 0.1.2 · canarios: los ecos externos que llegaron por el canal (canaryecho.sync), con su historia
+        from arx.modules import canaryecho
+        findings += canaryecho.findings()
+    except Exception:  # noqa: BLE001 - un estado del eco ilegible no deja sin los hallazgos locales
+        pass
     return findings
 
 
-def run(action: str, locations: list[str] | None = None) -> int:
+def run(action: str, locations: list[str] | None = None, new_key: bool = False) -> int:
     if action == "plant":
         locs = locations or default_locations()
         if not locs:
             print(tr("No valid places to plant. Use: arx canaries plant --in <DIR>"))
             return 1
-        planted = plant(locs)
+        plant(locs)
+        from arx.modules import canaryecho
+        echo = canaryecho.sync() if canaryecho.settings(config.load_config())["enabled"] else None
+        planted = _load().get("canaries", [])
         print(tr("✓ {n} active canary(ies):", n=len(planted)))
         for c in planted:
             print("   ", c["path"])
+        waiting = len(canaryecho.load().get("pending") or [])
+        if echo is not None and waiting:
+            print(tr("  {n} bait(s) with external echo wait for the echo channel; the guard plants them when it "
+                     "confirms their registration", n=waiting))
         return 0
     if action == "list":
         cs = _load().get("canaries", [])
         print(tr("▸ {n} canary(ies):", n=len(cs)))
         for c in cs:
-            print(tr("   {path}  (planted {v})", path=c['path'], v=c.get('planted_at', '?')[:10]))
+            print(tr("   {path}  (planted {v})", path=c['path'], v=c.get('planted_at', '?')[:10])
+                  + (tr("  · external echo") if isinstance(c.get("echo"), dict) else ""))
+        return 0
+    if action == "echo":   # 0.1.2 · canarios: una vuelta ahora (registrar, plantar lo confirmado, recoger ecos)
+        from arx.modules import canaryecho
+        r = canaryecho.sync()
+        for line in canaryecho.status_lines():
+            print(line)
+        for why in r.get("why") or []:
+            print("  · " + str(why))
+        return 0
+    if action == "rotate":
+        from arx.modules import canaryecho
+        r = canaryecho.rotate(new_key=bool(new_key))
+        canaryecho.sync()
+        print(tr("✓ {n} echo bait(s) rotated ({k} left as they were: changed or missing)", n=r["rotated"], k=r["kept"]))
         return 0
     if action == "check":
         f = check()

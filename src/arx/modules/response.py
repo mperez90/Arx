@@ -189,6 +189,13 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "canary": (1, tr("raise the alert level and capture the context of the canary access"), True,
                tr("a touched canary is a strong sign of an intruder; raising and capturing is "
                   "reversible")),
+    # 0.1.2 · canarios (idea A): el eco externo de un cebo. Nada se bloquea solo: la IP de quien lo usó pudo ser la del
+    # administrador probando el cebo desde su portátil (doctrina: nunca dejarlo fuera); la historia propone el bloqueo
+    "canary_echo": (0, tr("log and alert outside the host, with the bait's story"), True,
+                    tr("credentials taken from this server were used elsewhere: change the real ones of that account; "
+                       "blocking the address is your call (it may be yours testing the bait)")),
+    "canary_echo_hijack": (0, tr("log and alert"), True,
+                           tr("only a copy of the bait knows its token: the file left this server")),
     "intel_ip": (1, tr("block the IP in the firewall (temporary, auto-expires)"), True,
                  tr("it comes from a vaccine validated on this host: blocking it is reversible")),
     # B1: con --enforce el núcleo ya la frena en el instante; aquí se registra (arx unblock) y se asegura

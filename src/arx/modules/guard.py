@@ -103,7 +103,9 @@ LEARNING_KINDS = frozenset({
     "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer",
     "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
-    "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded"})
+    "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
+    # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
+    "canary_echo", "canary_echo_hijack"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -1006,6 +1008,13 @@ def _outbound_sweeps(sets: dict | None = None) -> list[dict]:
     from arx.modules import netnew
     known = set((sets or {}).get("outbound_sweepers") or ())
     return [f for f in netnew.sweeps() if f.get("item") not in known]
+
+
+def _canary_echo_due(cfg: dict | None) -> bool:
+    """0.1.2 · canarios (idea A): ¿toca mirar el canal de los ecos? Solo con cebos de eco (vivos, pendientes o rotados
+    que aún avisan): sin ellos, ni una petición."""
+    from arx.modules import canaryecho
+    return canaryecho.due(cfg)
 
 
 def _coverage_012(base: dict, sets: dict) -> list[dict]:
@@ -2954,6 +2963,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _spawn(vaccines.update_safely, "arx-vaccines")          # la capa rápida no espera a la red
             if not once and _quietly(lambda: peers.due(cfg_now), False):   # rc11: red por pares
                 _spawn(peers.participate_safely, "arx-peers", cfg)
+            if not once and _quietly(lambda: _canary_echo_due(cfg_now), False):   # 0.1.2 · canarios: el eco externo
+                from arx.modules import canaryecho
+                _spawn(canaryecho.sync_safely, "arx-canary-echo", cfg_now)
             if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
                 _spawn(telemetry.send_safely, "arx-telemetry")
             if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo

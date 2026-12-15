@@ -7996,4 +7996,89 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · canarios
+    'a DNS resolver (via Cloudflare {colo})':
+        'un resolver DNS (por Cloudflare {colo})',
+    'an unknown network':
+        'una red desconocida',
+    'read on {when} UTC':
+        'leído el {when} UTC',
+    'times or permissions changed on {when} UTC':
+        'fechas o permisos cambiados el {when} UTC',
+    'modified on {when} UTC':
+        'modificado el {when} UTC',
+    'deleted on {when} UTC':
+        'borrado el {when} UTC',
+    'bait planted on {when} at {path}':
+        'cebo plantado el {when} en {path}',
+    'used {n} time(s) from {where} between {first} and {last} UTC, with {client}{ua}':
+        'usado {n} vez/veces desde {where} entre el {first} y el {last} UTC, con {client}{ua}',
+    'canary used from this server: {path}':
+        'canario usado desde este mismo servidor: {path}',
+    '▸ canary echo  {v}':
+        '▸ eco de los canarios  {v}',
+    '  zone           {z}':
+        '  zona           {z}',
+    '  echo baits     {n} live · {p} waiting for registration · {r} rotated still listening':
+        '  cebos con eco  {n} vivos · {p} esperando registro · {r} rotados que siguen escuchando',
+    '  echoes (30 d)  {n}':
+        '  ecos (30 d)    {n}',
+    'seen here before: {events}':
+        'visto aquí antes: {events}',
+    'no access to it was seen here: Arx may have been blinded, or the file left in a copy of the disk or a backup':
+        'aquí no se vio ningún acceso: Arx pudo estar cegado, o el fichero salió en una copia del disco o un respaldo',
+    'it came from this server itself: a secret scanner or a backup tool of yours, or an intruder already inside (the local canary alert says who read it)':
+        'vino de este mismo servidor: un escáner de secretos o un respaldo tuyo, o un intruso que ya está dentro (el aviso local del canario dice quién lo leyó)',
+    'canary checked by a secret scanner: {path} · {where}':
+        'canario comprobado por un escáner de secretos: {path} · {where}',
+    'that address has a connection open to this server right now ({links}): if it is not yours, cut it:  sudo arx block {ip}':
+        'esa dirección tiene ahora mismo una conexión abierta con este servidor ({links}): si no es tuya, córtala:  sudo arx block {ip}',
+    'it is a bait already rotated: it was copied before the rotation':
+        'es un cebo ya rotado: se copió antes de rotarlo',
+    'change the real credentials of that account and find how the file left; then:  sudo arx canaries rotate':
+        'cambia las credenciales reales de esa cuenta y averigua cómo salió el fichero; después:  sudo arx canaries rotate',
+    '  last check     {when} UTC · channel serial {serial}':
+        '  última vuelta  {when} UTC · serial del canal {serial}',
+    'canary echo taken over: {path}':
+        'eco de canario tomado por otro: {path}',
+    "someone registered this bait's token with another key after its registration lapsed: only who has a copy of the file knows the token, so the file left this server. Rotate it:  sudo arx canaries rotate":
+        'alguien registró el token de este cebo con otra llave cuando caducó su registro: solo quien tiene una copia del fichero conoce el token, así que el fichero salió de este servidor. Rótalo:  sudo arx canaries rotate',
+    'a secret scanner checked a copy of the file: if nobody of yours scans backups or repositories, an intruder is validating stolen credentials':
+        'un escáner de secretos comprobó una copia del fichero: si nadie tuyo escanea respaldos o repositorios, un intruso está validando credenciales robadas',
+    'canary name resolved: {path}':
+        'nombre del canario resuelto: {path}',
+    'canary used from outside: {path} · {where}':
+        'canario usado desde fuera: {path} · {where}',
+    'canary echo channel rejected: {why}':
+        'canal de los ecos de canarios rechazado: {why}',
+    'only its name was resolved (a scanner checking it, or someone about to connect)':
+        'solo se resolvió su nombre (un escáner que lo comprueba, o alguien a punto de conectar)',
+    'someone used credentials taken from this server, from their own machine':
+        'alguien usó credenciales sacadas de este servidor, desde su propia máquina',
+    'off (canaries.echo)':
+        'apagado (canaries.echo)',
+    'not published yet: echo baits wait for it':
+        'aún sin publicar: los cebos con eco la esperan',
+    'canary echo: {n} new use(s) of bait credentials':
+        'eco de canarios: {n} uso(s) nuevo(s) de credenciales cebo',
+    '✓ {n} echo bait(s) rotated ({k} left as they were: changed or missing)':
+        '✓ {n} cebo(s) con eco rotado(s) ({k} se quedan como estaban: cambiados o desaparecidos)',
+    '  {n} bait(s) with external echo wait for the echo channel; the guard plants them when it confirms their registration':
+        '  {n} cebo(s) con eco externo esperan al canal de los ecos; el guardián los planta cuando confirme su registro',
+    '  · external echo':
+        '  · eco externo',
+    'This needs root:  sudo arx canaries {a}':
+        'Esto necesita root:  sudo arx canaries {a}',
+    'external echo: check now and show what arrived':
+        'eco externo: mirar ahora y mostrar lo que llegó',
+    'replace the echo baits with new tokens (the old ones keep listening)':
+        'cambiar los cebos con eco por otros con token nuevo (los viejos siguen escuchando)',
+    'also a new key (if the state may have been read); the old baits stop listening':
+        'también llave nueva (si pudieron leer el estado); los cebos viejos dejan de escuchar',
+    "log and alert outside the host, with the bait's story":
+        'registrar y avisar fuera del host, con la historia del cebo',
+    'credentials taken from this server were used elsewhere: change the real ones of that account; blocking the address is your call (it may be yours testing the bait)':
+        'se usaron en otro sitio credenciales sacadas de este servidor: cambia las reales de esa cuenta; bloquear la dirección lo decides tú (puede ser la tuya probando el cebo)',
+    'only a copy of the bait knows its token: the file left this server':
+        'solo una copia del cebo conoce su token: el fichero salió de este servidor',
 }

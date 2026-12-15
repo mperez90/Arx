@@ -103,7 +103,11 @@ def cmd_canaries(args: argparse.Namespace) -> int:
             if not _authorized("configure", "canaries baits remove"):
                 return 1
         return ransomcanary.run_cli(args.bait_action)
-    return canaries.run(args.caction, locations=getattr(args, "in_dirs", None))
+    if args.caction in ("echo", "rotate") and not _is_root():   # 0.1.2 · canarios: estado y cebos de root
+        print(tr("This needs root:  sudo arx canaries {a}", a=args.caction))
+        return 1
+    return canaries.run(args.caction, locations=getattr(args, "in_dirs", None),
+                        new_key=bool(getattr(args, "new_key", False)))
 
 
 def _is_root() -> bool:
@@ -1121,6 +1125,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help=tr("where to plant (repeatable)"))
     csub.add_parser("list", help=tr("list active canaries"))
     csub.add_parser("check", help=tr("check canary integrity"))
+    csub.add_parser("echo", help=tr("external echo: check now and show what arrived"))   # 0.1.2 · canarios
+    p_cr = csub.add_parser("rotate", help=tr("replace the echo baits with new tokens (the old ones keep listening)"))
+    p_cr.add_argument("--new-key", action="store_true", dest="new_key",
+                      help=tr("also a new key (if the state may have been read); the old baits stop listening"))
     p_cb = csub.add_parser("baits", help=tr("ransomware baits: list, place now, or remove them (word)"))
     p_cb.add_argument("bait_action", nargs="?", choices=["list", "place", "remove"], default="list")
     p_svc = sub.add_parser("service", help=tr("install/remove Arx as a systemd service (24/7)"))
