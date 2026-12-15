@@ -3070,11 +3070,10 @@ _FWD_KEYS = re.compile(r"^\s*(RemoteForward|DynamicForward|LocalForward|Tunnel|S
 def _ssh_config_opts(pid: int, args: list, proc_root: str = "/proc", home: str | None = None) -> list[str]:
     """Las opciones de reenvío del ~/.ssh/config (y /etc/ssh/ssh_config) de la cuenta de ese proceso para su destino,
     como si fueran «-o». Ronda 3 (S13): `ssh host` con RemoteForward y SessionType none en el config no era un túnel."""
-    import fnmatch
     import pwd
 
     from arx.modules import ttp
-    _f, _v, host = ttp._ssh_options([str(a) for a in args], want_host=True)
+    _f, valued, host = ttp._ssh_options([str(a) for a in args], want_host=True)
     if not host:
         return []
     host = host.rsplit("@", 1)[-1]
@@ -3083,33 +3082,72 @@ def _ssh_config_opts(pid: int, args: list, proc_root: str = "/proc", home: str |
             home = pwd.getpwuid(int(_proc_uid_str(pid, proc_root))).pw_dir
         except (KeyError, ValueError):
             home = None
+    # verificación final (S13): con `-F fichero`, ssh lee SOLO ese fichero (ni ~/.ssh/config ni /etc/ssh/ssh_config)
+    forced = next((v[2:].strip() for v in valued if v[0] == "F"), None)
+    if forced and forced != "none":
+        base = forced if forced.startswith("/") else os.path.join(_cwd_of(pid, proc_root) or "/", forced)
+        files = [(base, os.path.dirname(base))]
+    else:
+        files = ([(f"{home}/.ssh/config", f"{home}/.ssh")] if home else []) + [("/etc/ssh/ssh_config", "/etc/ssh")]
     out: list[str] = []
-    for path in ([f"{home}/.ssh/config"] if home else []) + ["/etc/ssh/ssh_config"]:
-        try:
-            st = os.lstat(path)
-            if not os.path.isfile(path) or os.path.islink(path) or st.st_size > (1 << 20):
-                continue
-            with open(path, encoding="utf-8", errors="replace") as f:
-                lines = f.read().splitlines()
-        except OSError:
-            continue
-        active = True
-        for line in lines:
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            word = s.split(None, 1)[0].lower()
-            if word == "host":
-                pats = s.split()[1:]
-                active = any(fnmatch.fnmatch(host, p) for p in pats if not p.startswith("!")) and \
-                    not any(fnmatch.fnmatch(host, p[1:]) for p in pats if p.startswith("!"))
-            elif word == "match":
-                active = False   # Match: condiciones que aquí no se evalúan
-            elif active:
-                m = _FWD_KEYS.match(s)
-                if m:
-                    out.append(f"{m.group(1)}={m.group(2)}")
+    for path, inc_dir in files:
+        _ssh_conf_walk(path, inc_dir, host, out, depth=0)
     return out[:16]
+
+
+def _cwd_of(pid: int, proc_root: str = "/proc") -> str | None:
+    try:
+        return os.readlink(f"{proc_root}/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def _ssh_conf_walk(path: str, inc_dir: str, host: str, out: list, depth: int, active: bool = True) -> bool:
+    """Lee un fichero de configuración de ssh: Host, `Match all` / `Match host`, e `Include` (relativo al directorio de
+    ese nivel, como ssh), hasta 4 niveles. Devuelve si el bloque activo sigue activo al terminar."""
+    import fnmatch
+    import glob
+    if depth > 4 or len(out) >= 16:
+        return active
+    try:
+        st = os.lstat(path)
+        if not os.path.isfile(path) or os.path.islink(path) or st.st_size > (1 << 20):
+            return active
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+            lines = f.read(1 << 20).splitlines()
+    except OSError:
+        return active
+
+    def matches(pats) -> bool:
+        return any(fnmatch.fnmatch(host, p) for p in pats if not p.startswith("!")) and \
+            not any(fnmatch.fnmatch(host, p[1:]) for p in pats if p.startswith("!"))
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.replace("=", " ", 1).split()
+        word = parts[0].lower()
+        if word == "host":
+            active = matches(parts[1:])
+        elif word == "match":
+            toks = [t.lower() for t in parts[1:]]
+            if "all" in toks:
+                active = True
+            elif toks[:1] in (["host"], ["originalhost"]) and len(parts) > 2:
+                active = matches(parts[2].split(","))
+            else:
+                active = False   # exec, user, localuser…: condiciones que aquí no se evalúan
+        elif word == "include" and active:
+            for pat in parts[1:]:
+                pat = os.path.expanduser(pat) if pat.startswith("~") else pat
+                for inc in sorted(glob.glob(pat if pat.startswith("/") else os.path.join(inc_dir, pat)))[:16]:
+                    _ssh_conf_walk(inc, inc_dir, host, out, depth + 1, active)
+        elif active:
+            m = _FWD_KEYS.match(s)
+            if m:
+                out.append(f"{m.group(1)}={m.group(2)}")
+    return active
 
 
 def _ssh_like(exe: str, argv: list) -> bool:

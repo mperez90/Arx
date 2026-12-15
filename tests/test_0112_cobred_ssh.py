@@ -201,6 +201,32 @@ class Round3(unittest.TestCase):
         self.assertEqual([o for o in sensors._ssh_config_opts(1, ["ssh", "other"], home=home)
                           if not o.startswith(("RequestTTY", "SessionType"))], [])
 
+    def test_match_all_include_and_a_config_file_given_with_f(self):
+        """Verificación final (S13, poc6.py)."""
+        import shutil
+        import tempfile
+
+        from arx.modules import sensors
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        os.makedirs(os.path.join(home, ".ssh"))
+        cfg = os.path.join(home, ".ssh", "config")
+        extra = os.path.join(home, "x.conf")
+        with open(extra, "w") as f:
+            f.write("Host c2\n RemoteForward 9000 localhost:22\n SessionType none\n")
+
+        def sev(text, argv):
+            with open(cfg, "w") as f:
+                f.write(text)
+            opts = [o for o in sensors._ssh_config_opts(1, argv, home=home) if "9000" in o or "none" in o.lower()]
+            r = ttp.classify("/usr/bin/ssh", [argv[0], *[x for o in opts for x in ("-o", o)], *argv[1:]], ssh_as="ssh")
+            return (r or {}).get("sev")
+        self.assertEqual(sev("Match all\n RemoteForward 9000 localhost:22\n SessionType none\n", ["ssh", "c2"]), "high")
+        self.assertEqual(sev(f"Include {extra}\n", ["ssh", "c2"]), "high")
+        self.assertEqual(sev("Include ../x.conf\n", ["ssh", "c2"]), "high")   # relativo a ~/.ssh
+        self.assertEqual(sev("", ["ssh", "-F", extra, "c2"]), "high")
+        self.assertIsNone(sev("Match exec true\n RemoteForward 9000 localhost:22\n", ["ssh", "c2"]))
+
     def test_a_retouched_copy_still_called_ssh_with_n_and_a_forward(self):
         import shutil
         import tempfile
