@@ -5428,7 +5428,7 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid:
             w.commit()
         note = note or w.note
     if scoped and not srcs:   # y el par, para tirar lo que entra por esa conexión (sync_c2u_peers lo mantiene)
-        _nft_put(f"c2u_peer{addr.version}", f"{addr} . {port}", w.ttl_min)
+        _nft_put_rv({"tool": "nft_c2u_peer", "ip": str(addr), "port": port}, w.ttl_min)
     if scoped:
         return tr("channel to {ip}:{port} cut only for the account {user} ({why}; the rest of the host and Arx keep "
                   "it)", ip=addr, port=port, user=user, why=why) + note
@@ -6637,6 +6637,8 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
                 "nft_c2": lambda r: (f"c2_out{_ip_of(r).version}", f"{_ip_of(r)} . {_port_of(r)}"),
                 "nft_c2u": lambda r: (f"c2u_out{_ip_of(r).version}", f"{_uid_of(r)} . {_ip_of(r)} . {_port_of(r)}"),
                 "nft_c2s": lambda r: (f"c2s_out{_ip_of(r).version}", f"{_src_of(r)} . {_ip_of(r)} . {_port_of(r)}"),
+                # el par de un corte por cuenta (no es un bloqueo propio: lo mantiene sync_c2u_peers)
+                "nft_c2u_peer": lambda r: (f"c2u_peer{_ip_of(r).version}", f"{_ip_of(r)} . {_port_of(r)}"),
                 "nft_tarpit": lambda r: (f"tarpit{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_flood": lambda r: (f"{_flood_set(r)}{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_ctr_iso": lambda r: (f"ctr_iso{_ip_of(r).version}", str(_ip_of(r))),
