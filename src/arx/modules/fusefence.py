@@ -29,6 +29,7 @@ cuando aparece un montaje así (`findings`).
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 
@@ -99,11 +100,58 @@ def untrusted(m: dict) -> bool:
     return "allow_other" in (m.get("opts") or ()) and owner != 0
 
 
+# El núcleo avisa de cada cambio en la tabla de montajes: /proc/<pid>/mountinfo se puede vigilar con poll(2) y da
+# POLLPRI|POLLERR cuando algo se monta o se desmonta (proc(5)). Con ese aviso, un FUSE recién montado se ve en el acto
+# y no TTL_S después (la ventana en la que alguien de Arx podría entrar en él sin saberlo).
+_watch: dict = {"fd": None, "poll": None, "proc": None}
+
+
+_wlock = threading.Lock()
+
+
+def _changed() -> bool:
+    """¿Cambió la tabla de montajes desde la última vez? True también si no se puede vigilar (se relee por TTL)."""
+    with _wlock:
+        return _changed_locked()
+
+
+def _changed_locked() -> bool:
+    import select
+    w = _watch
+    if w["proc"] != PROC or w["poll"] is None:
+        if w["fd"] is not None:
+            try:
+                os.close(w["fd"])
+            except OSError:
+                pass
+        w.update(fd=None, poll=None, proc=PROC)
+        try:
+            fd = os.open(f"{PROC}/self/mountinfo", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            os.read(fd, 1 << 20)   # leer lo arma
+            pol = select.poll()
+            pol.register(fd, select.POLLPRI | select.POLLERR)
+            w.update(fd=fd, poll=pol)
+        except (OSError, AttributeError, ValueError):
+            return True
+        return True
+    try:
+        if w["poll"].poll(0):
+            os.lseek(w["fd"], 0, os.SEEK_SET)
+            while os.read(w["fd"], 1 << 20):   # leerlo entero vuelve a armar el aviso
+                pass
+            return True
+    except OSError:
+        w.update(poll=None)
+        return True
+    return False
+
+
 def _table() -> dict:
     now = time.monotonic()
     with _lock:
         c = dict(_cache)
-    if c["at"] is not None and 0 <= now - c["at"] < TTL_S:
+    changed = sys.platform.startswith("linux") and _changed()
+    if c["at"] is not None and 0 <= now - c["at"] < TTL_S and not changed:
         return c
     try:
         with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
@@ -168,6 +216,9 @@ def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
     if mnt is None:
         return None
     hit = _table().get("by_id", {}).get(mnt)
+    if hit is None:   # un montaje recién hecho (la tabla tiene hasta TTL_S): se relee una vez antes de concluir nada
+        invalidate()
+        hit = _table().get("by_id", {}).get(mnt)
     if hit is None and pid:
         try:
             with open(f"{PROC}/{int(pid)}/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
