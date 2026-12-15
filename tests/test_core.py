@@ -7600,6 +7600,14 @@ exit 0
         self.assertEqual(self.state(), "active")
         self.assertFalse(os.path.exists(self.mark))
 
+    def test_a_refused_removal_restarts_nothing(self):
+        """Relevo de cuentas 0.1.2: el prerm se niega a quitar Arx sin permiso y dpkg llama a «postinst abort-remove».
+        Reiniciaba arx-gate (refresh-maintenance): un reinicio sin explicación y el gate sin contestar unos segundos."""
+        for arg in ("abort-remove", "abort-deconfigure"):
+            r = self.run_script("postinst", arg)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("arx service refresh-maintenance", self.calls(), arg)
+
     def test_a_pending_auto_restart_counts_as_running(self):
         self.state("activating")
         r = self.run_script("preinst", "upgrade", "0.0.8~rc5")
