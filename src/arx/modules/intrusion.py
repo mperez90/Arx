@@ -910,8 +910,11 @@ def _cut_c2(user: str, actor: dict, extra: list | None = None) -> list[str]:
                 usual.append((ip, port))
                 continue
         attempts += 1
+        # verificación final B: el comienzo del ataque para ESE destino (la primera señal o la primera vez que la cuenta
+        # habló con él), como en la reverse shell: con _since(actor), un C2 con el que la cuenta ya había hablado antes
+        # de la primera señal pasaba por «de la aplicación» en un worker hermano y no se cortaba
         done = response.cut_c2(ip, port, user, ttl_min=None if proven else C2_OBSERVED_TTL_MIN, uid=uid,
-                               since=since, pids=actor_pids, proven=proven)
+                               since=response.attack_since(uid, ip, port) or since, pids=actor_pids, proven=proven)
         if done:
             out.append(done)
     if usual:

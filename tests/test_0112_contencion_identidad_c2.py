@@ -142,9 +142,10 @@ class OnlyWhatTheKernelSaw(Kernel):
         # primera señal es de la aplicación, no del atacante (verificación S-S1/O-O6)
         self.units[900], self.born[900] = "php8.2-fpm.service", 1000.0
         self.conn(900, ME.pw_uid, C2, 443)
-        netnew.remember(ME.pw_uid, C2, 443, 1500.0)
-        self.assertIsNotNone(response.c2_keep_reason(C2, 443, ME.pw_uid, since=2000.0))
-        self.assertIsNone(response.c2_keep_reason(C2, 443, ME.pw_uid, pids=[900], since=2000.0))   # sus procesos, no
+        t0 = time.time() - 10000                                       # el historial caduca: horas reales
+        netnew.remember(ME.pw_uid, C2, 443, t0 + 1500)
+        self.assertIsNotNone(response.c2_keep_reason(C2, 443, ME.pw_uid, since=t0 + 2000))
+        self.assertIsNone(response.c2_keep_reason(C2, 443, ME.pw_uid, pids=[900], since=t0 + 2000))   # sus procesos, no
 
     def test_a_webshell_inside_php_fpm_is_cut_even_from_an_older_worker(self):
         """Verificación S-S1/O-O6: el nacimiento del proceso lo controla el atacante; lo que cuenta es si ese destino es
@@ -157,17 +158,19 @@ class OnlyWhatTheKernelSaw(Kernel):
         self.born.update({5000: 100.0, 5001: 2100.0, 5002: 2110.0, 5003: 150.0})
         self.conn(5002, 33, C2, 4444, inode="777")                     # el hijo, con el socket heredado
         self.sockets[5001] = {"777"}
-        netnew.remember(33, C2, 4444, 2105.0)                          # visto por primera vez con el ataque
-        self.assertIsNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0))
+        t0 = time.time() - 10000
+        netnew.remember(33, C2, 4444, t0 + 2105)                       # visto por primera vez con el ataque
+        self.assertIsNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=t0 + 2000))
         self.conn(5003, 33, C2, 4444)                                  # el worker viejo, al mismo destino nuevo
-        self.assertIsNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0))
-        self.assertIsNotNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0, proven=False))
+        self.assertIsNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=t0 + 2000))
+        self.assertIsNotNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=t0 + 2000, proven=False))
 
     def test_the_reverse_shell_anchors_since_to_the_attack_not_to_its_own_birth(self):
         """Verificación S-S1: `since` era el nacimiento de la propia shell. Ahora es la primera señal del actor o la
         primera vez que la cuenta habló con ese destino."""
-        netnew.remember(ME.pw_uid, C2, 4444, 5000.0)
-        self.assertEqual(response.attack_since(ME.pw_uid, C2, 4444), 5000.0)
+        t0 = time.time() - 3 * 3600
+        netnew.remember(ME.pw_uid, C2, 4444, t0)
+        self.assertEqual(response.attack_since(ME.pw_uid, C2, 4444), t0)
         with mock.patch.object(intrusion, "load", lambda d=None: {"actors": {ME.pw_name: {"signals": [
                 {"at": "1970-01-01T01:00:00+00:00"}]}}}):
             self.assertEqual(response.attack_since(ME.pw_uid, C2, 4444), 3600.0)
@@ -182,6 +185,40 @@ class OnlyWhatTheKernelSaw(Kernel):
         with mock.patch.object(intrusion, "_live_destinations", intrusion._live_destinations):
             intrusion._cut_c2(ME.pw_name, actor)
         self.assertIn(("c2_out4", f"{C2} . 4444"), self.kernel)
+
+    def test_the_intrusion_does_not_let_the_attacker_age_its_c2(self):
+        """Verificación final B: la contención de la intrusión pasaba since=_since(actor). Si la cuenta ya había hablado
+        con el C2 antes de la primera señal, un flujo hermano en la misma unidad pasaba por «de la aplicación» y el C2
+        probado no se cortaba. Ahora usa attack_since, como la reverse shell."""
+        unit = "php8.2-fpm.service"
+        for pid, parent in ((5000, 1), (5001, 5000), (5003, 5000)):
+            self.parents[pid], self.units[pid] = parent, unit
+        self.conn(5003, ME.pw_uid, C2, 4444)                            # un worker hermano, con el canal
+        netnew.remember(ME.pw_uid, C2, 4444, time.time() - 5 * 3600)    # ya habló con él antes de la primera señal
+        actor = {"signals": [{"at": response._now().isoformat(), "cls": "exec",
+                              "finding": {"kind": "reverse_shell", "target": {"pids": [5001], "ip": C2, "port": 4444}}}]}
+        with mock.patch.object(intrusion, "privilege", lambda u: "service"), \
+                mock.patch.object(intrusion, "_live_destinations", intrusion._live_destinations):
+            intrusion._cut_c2(ME.pw_name, actor)
+        self.assertIn(("c2_out4", f"{C2} . 4444"), self.kernel)
+
+    def test_one_account_cannot_push_out_the_history_of_another(self):
+        """Verificación final B: _first era un FIFO global sin caducidad; una cuenta que abriera miles de destinos
+        borraba el historial de las demás. Ahora va por cuenta, con tope y caducidad."""
+        now = time.time()
+        netnew.remember(1001, "45.9.148.25", 587, now - 3600)          # el SMTP de siempre de la aplicación
+        for i in range(netnew.MAX_UIDS * 64 + 10):                     # otra cuenta inunda
+            netnew.remember(1002, f"198.18.{i // 250}.{i % 250}", 443, now)
+        self.assertEqual(netnew.first_seen(1001, "45.9.148.25", 587), now - 3600)
+        # dentro de su propia cuenta: lo que sigue usando se queda; lo que no, se olvida antes
+        netnew.remember(1002, "45.9.148.26", 443, now - 60)
+        for i in range(netnew.MAX_FIRST_PER_UID - 1):
+            netnew.remember(1002, f"198.19.{i // 250}.{i % 250}", 443, now)
+            if i % 100 == 0:
+                netnew.remember(1002, "45.9.148.26", 443, now)         # la sigue usando
+        self.assertEqual(netnew.first_seen(1002, "45.9.148.26", 443), now - 60)
+        # y caduca: sin usarla en FIRST_KEEP_S, ya no es «de siempre»
+        self.assertIsNone(netnew.first_seen(1001, "45.9.148.25", 587, now=now + netnew.FIRST_KEEP_S))
 
     def test_arx_destinations_are_never_cut(self):
         with mock.patch.object(selfnet, "hosts", lambda cfg=None: {"api.telegram.org": "Telegram"}):

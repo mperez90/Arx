@@ -125,13 +125,19 @@ def pushing() -> bool:
 
 # 0.1.2 (contención-identidad, verificación S-S1/O-O6): la PRIMERA vez que cada cuenta habló con cada destino (lo de
 # arriba guarda la última). Distingue lo que la aplicación ya usaba antes de un ataque de lo que apareció con él.
-_first: "OrderedDict[tuple[int, str, int], float]" = OrderedDict()
-MAX_FIRST = MAX_UIDS * 64
+# Verificación final B: por cuenta (uid → (destino, puerto) → [primera, última]), con tope por cuenta y caducidad. Antes
+# era un FIFO global: una cuenta que abriera miles de destinos borraba el historial de las demás. Dentro de una cuenta
+# se olvida antes lo que lleva más tiempo sin usarse, nunca lo que sigue usando.
+_first: "OrderedDict[int, OrderedDict[tuple[str, int], list[float]]]" = OrderedDict()
+MAX_FIRST_PER_UID = MAX_PER_UID
+FIRST_KEEP_S = 7 * 24 * 3600     # sin usarlo en una semana, ya no es «lo de siempre» de la cuenta
 
 
-def first_seen(uid: int, daddr: str, port: int) -> float | None:
+def first_seen(uid: int, daddr: str, port: int, now: float | None = None) -> float | None:
+    now = time.time() if now is None else now
     with _recent_lock:
-        return _first.get((uid, daddr, port))
+        hit = (_first.get(uid) or {}).get((daddr, port))
+        return hit[0] if hit and now - hit[1] < FIRST_KEEP_S else None
 
 
 def remember(uid: int | None, daddr: str | None, port: int | None, now: float | None = None) -> None:
@@ -139,11 +145,18 @@ def remember(uid: int | None, daddr: str | None, port: int | None, now: float | 
         return
     now = time.time() if now is None else now
     with _recent_lock:
-        key = (uid, daddr, port)
-        if key not in _first or _first[key] > now:
-            _first[key] = now
-            while len(_first) > MAX_FIRST:
-                _first.popitem(last=False)
+        firsts = _first.pop(uid, None) or OrderedDict()
+        hit = firsts.pop((daddr, port), None)
+        if hit is None or now - hit[1] >= FIRST_KEEP_S:
+            hit = [now, now]
+        else:
+            hit = [min(hit[0], now), max(hit[1], now)]
+        firsts[(daddr, port)] = hit
+        while len(firsts) > MAX_FIRST_PER_UID:
+            firsts.popitem(last=False)
+        _first[uid] = firsts
+        while len(_first) > MAX_UIDS:
+            _first.popitem(last=False)
         per = _recent.pop(uid, None) or OrderedDict()
         per.pop((daddr, port), None)
         per[(daddr, port)] = now
