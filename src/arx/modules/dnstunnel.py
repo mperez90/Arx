@@ -27,8 +27,8 @@ Revisión 0.1.2 (S8, O11): las exenciones van por etiqueta exacta y sin datos de
 (respuestas), no uno común que cualquiera agota con ruido.
 
 DNS sobre HTTPS / TLS: una conexión al 443 o al 853 de un resolutor público conocido desde un programa que no es un
-navegador ni un resolutor de un paquete (un implante, pero también curl o python3 con un script) es medio; se aprende
-mientras la base madura y se avisa una vez al día.
+navegador ni un resolutor de un paquete (curl o python3 con un script, por ejemplo) es medio; se aprende mientras la
+base madura y se avisa una vez al día.
 """
 from __future__ import annotations
 
@@ -85,10 +85,10 @@ EXEMPT_ZONES = ("spamhaus.org", "spamhaus.net", "spamcop.net", "sorbs.net", "bar
                 "nether.net", "kempt.net", "megarbl.net", "konstant.no", "justspam.org", "inps.de", "v4bl.org",
                 "abuse.ro", "unsubscore.com", "drmx.org", "woody.ch", "zapbl.net", "suomispam.net",
                 "realtimeblacklist.com", "dnsrbl.org", "trendmicro.com", "bitdefender.net")
-# zonas que no salen del sitio: el servidor que contesta es el propio clúster o la red interna, no el de un atacante
+# zonas que no salen del sitio: el servidor que contesta es el propio clúster o la red interna
 LOCAL_ZONES = (".local", ".localdomain", ".internal", ".lan", ".home.arpa", ".svc", ".consul", ".cluster.local")
 # 0.1.2 · lim-red (revisión #9): zonas de proveedores que contesta SIEMPRE el proveedor (sin delegar subzonas a
-# clientes): una consulta bajo ellas nunca llega a un servidor de un atacante, así que no puede ser un túnel. Los sufijos
+# clientes): una consulta bajo ellas solo llega a los servidores del proveedor, así que no es un túnel. Los sufijos
 # internos de nube que añade la búsqueda de resolv.conf (Azure: <26 aleatorios>.<región>.internal.cloudapp.net) y los
 # cubos y distribuciones con nombre aleatorio. Nunca DNS dinámico (algunos delegan subzonas con NS propios)
 PROVIDER_ZONES = ("internal.cloudapp.net", "reddog.microsoft.com", "oraclevcn.com", "cloudfront.net", "r2.dev",
@@ -279,7 +279,7 @@ def _reverse_ok(name: str) -> bool:
 
 
 def exempt(name: str) -> bool:
-    """Lo que tiene la forma de un túnel sin serlo y no puede llegar a un servidor de un atacante: listas negras y
+    """Lo que tiene la forma de un túnel sin serlo y solo llega a los servidores de su dueño: listas negras y
     reputación conocidas (contesta su dueño), zonas locales y búsquedas inversas bien formadas. Revisión 0.1.2 (S8): el
     prefijo de una IP al revés ya no exime por sí solo, solo bajo una zona de listas negras conocida."""
     if "." not in name or name == "localhost" or name == "cluster.local" or name.endswith(LOCAL_ZONES):
@@ -437,8 +437,8 @@ def _bloom_idx(text: str, nbits: int = LONG_BLOOM_BITS) -> list[int]:
 
 
 # 0.1.2 · lim-red (revisión #9): cada filtro de Bloom tiene dos generaciones (la actual y la anterior) y se renueva cada
-# LONG_GEN_S o en cuanto la mitad de sus bits está puesta: un filtro saturado diría «ya visto» a todo (y un atacante
-# podría saturarlo con nombres baratos antes del túnel). Renovar antes de tiempo solo puede hacer contar DE MÁS.
+# LONG_GEN_S o en cuanto la mitad de sus bits está puesta, para que siga distinguiendo lo nuevo de lo ya visto.
+# Renovar antes de tiempo solo puede hacer contar DE MÁS.
 LONG_GEN_S = 12 * 3600
 UID_LONG_MAX, UID_BLOOM_BITS, UID_SAVE_MAX, UID_TOP_MAX = 64, 32768, 16, 16
 

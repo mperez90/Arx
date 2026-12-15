@@ -79,9 +79,8 @@ def bytecode(lo: int, hi: int) -> bytes:
 
 
 def bytecode_not(ports) -> bytes:
-    """Revisión #8: el filtro por NEGACIÓN de los puertos en escucha (con el rango efímero, un implante que hace bind a
-    un puerto bajo, el 20000, no se volcaba): un socket cuyo puerto local es uno en escucha es de entrada y se rechaza;
-    todo lo demás, de salida, pasa. El núcleo (inet_diag_bc_audit) solo admite «yes» hacia la prueba siguiente y «no»
+    """Revisión #8: el filtro por NEGACIÓN de los puertos en escucha: un socket cuyo puerto local es uno en escucha es
+    de entrada y se rechaza; todo lo demás, de salida, pasa, sea cual sea su puerto local. El núcleo (inet_diag_bc_audit) solo admite «yes» hacia la prueba siguiente y «no»
     hacia una prueba de esa cadena, al final (acepta) o 4 bytes más allá (rechaza). Por puerto p, dos pruebas: ≥p (si
     no, al bloque siguiente) y ≥p+1 (si no, es p: rechazo); para 65535, ≤65534 (tras ≥65535, nunca: rechazo)."""
     ports = sorted({int(p) for p in ports if 0 < int(p) < 65536})[:256]
@@ -736,9 +735,8 @@ def status() -> dict:
 
 
 # ── Punto 8 de la revisión: la orden y su llegada ─────────────────────────────
-# Un implante con intervalos normales (ni ritmo ni persistencia que lo delaten: se conecta cuando quiere, por HTTPS) se
-# delata por lo que hace con lo que recibe: le llega una orden y, al momento, un descendiente del dueño del socket
-# ejecuta una shell o un intérprete. Del exec (el conector de procesos) a su llegada: los antecesores del proceso nuevo,
+# Arx mira también qué pasa con lo que llega por una conexión de salida, tenga el ritmo que tenga: le llega una orden
+# y, al momento, un descendiente del dueño del socket ejecuta una shell o un intérprete. Del exec (el conector de procesos) a su llegada: los antecesores del proceso nuevo,
 # sus sockets de salida y, de cada uno, cuánto hace que recibió datos (tcpi_last_data_recv). Lo recibido hace menos de
 # CMD_RECV_MS es una orden que llegó. Una vez no es nada (pip descarga y
 # ejecuta setup.py); CMD_MIN veces hacia el mismo destino, y además una IP que nadie resolvió, una conexión que dura o un

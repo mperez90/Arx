@@ -1,6 +1,6 @@
 """Arx · beacon — latidos de un C2: conexiones que se repiten con un periodo (0.1.2, revisión 0.1.2, 06-H4 e idea C).
 
-Un implante llama a casa cada N segundos, con un poco de azar (jitter) y siempre con un tamaño parecido. Hasta 0.1.1
+Un C2 se reconoce por su latido: conexiones cada N segundos, con un poco de azar (jitter) y un tamaño parecido. Hasta 0.1.1
 `netnew` solo veía la PRIMERA conexión de cada cuenta a cada destino cada 10 min; un cron que llama a su C2 cada 30 min
 (el bot del señuelo, 9-dic) no dejaba más rastro que ese. Aquí se mira la serie entera, al estilo del marco de
 beaconing de Elastic (cubos de 1 min en 6 h; pruebas de regularidad de cuentas, periodicidad y tamaño; mínimo de
@@ -535,7 +535,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         elif f:
             out.append(f)
     from arx.modules import cdn
-    # 0.1.2 · lim-red (L2-1): agrupar por DESTINO LÓGICO cuando ninguna clave suelta pasa y la unión sí: un implante que
+    # 0.1.2 · lim-red (L2-1): agrupar por DESTINO LÓGICO cuando ninguna clave suelta pasa y la unión sí: el latido que
     # rota de puerto en la misma IP, entre las IP de un mismo dominio (lo que contestó el DNS: una CDN incluida, porque
     # lo que se agrupa es el nombre) o entre las IP de una misma red. Una serie por separado no es regular; juntas, sí.
     consumed: set = set()
@@ -575,7 +575,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             learn.append(_item(who, dst, port))
         elif f:
             out.append(f)
-    # S11: un implante que rota entre varias IP sin DNS: por separado ninguna serie es regular; juntas, sí
+    # S11: el latido repartido entre varias IP sin DNS: por separado ninguna serie es regular; juntas, sí
     groups: dict[tuple, list] = {}
     for key in snapshot:
         if key in consumed:

@@ -391,8 +391,8 @@ def _bc_run(bc: bytes, sport: int) -> bool:
 
 
 class CommandArrival(unittest.TestCase):
-    """Revisión, punto 8: un implante con ritmo normal se delata porque, al llegarle una orden, un descendiente del
-    dueño del socket ejecuta una shell en menos de 2 s."""
+    """Revisión, punto 8: una orden que llega por una conexión de salida y, en menos de 2 s, un descendiente del dueño
+    del socket que ejecuta una shell."""
 
     def setUp(self):
         reset(self)
@@ -529,8 +529,8 @@ class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
         self.assertEqual([(f["sev"], f["target"]["literal"]) for f in found], [("high", True)])
 
     def test_after_a_restart_of_arx_what_the_previous_one_watched_is_still_judged(self):
-        """Revisión de flakes5 (1): un implante que abrió su conexión mientras el Arx de antes miraba el DNS no queda
-        de juzgar por reiniciar (o actualizar) Arx: lo visto y los tramos vigilados se guardan."""
+        """Revisión de flakes5 (1): una conexión abierta mientras el Arx de antes miraba el DNS se juzga también tras
+        reiniciar (o actualizar) Arx: lo visto y los tramos vigilados se guardan."""
         self._arx_starts(dns_since=NOW - 7200)
         flowwatch.note([], NOW - 3060, listening=set())
         flowwatch.note([self._conn(C2)], NOW - 3000, listening=set())   # abierta con el DNS a la vista

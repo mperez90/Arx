@@ -104,7 +104,7 @@ def _ssh_old_rules(present: str) -> list[str]:
 
 def sshwire_rules_text(present: str, ih: bool = True) -> str:
     """Los sets, las dos cadenas de trozos y las reglas, si faltan (con `@ih`, o por cada desplazamiento TCP posible en
-    núcleos sin él: un atacante mueve el comienzo de los datos con opciones TCP)."""
+    núcleos sin él: las opciones TCP cambian dónde empiezan los datos)."""
     if f'"{SSH_PREFIX_R}"' in present and f'"{SSH_PREFIX_O}"' in present:
         return ""
     lines = _ssh_old_rules(present)
