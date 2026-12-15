@@ -40,6 +40,7 @@ cleanup() {
     rm -f "$CHAIN_LAB_KEEP"/ci*.asc
   fi
   for h in "$W"/g-*; do [ -d "$h" ] && gpgconf --homedir "$h" --kill all >/dev/null 2>&1; done
+  [ -n "${CASE_IMG_MADE:-}" ] && docker rmi -f "$CASE_IMG_MADE" >/dev/null 2>&1
   rm -rf "$W"
 }
 trap cleanup EXIT
@@ -230,10 +231,37 @@ os.utime(sys.argv[1], (t, t))' "$W/www/cur" "$((SERVE_T0 + SERVED * 10))"
 # a install.sh resolverlas en la imagen limpia, como en un servidor nuevo.)
 PRELUDE='if [ -d /etc/apt/apt.conf.d ]; then echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/80-arx-lab-retries; fi
 if [ -f /etc/dnf/dnf.conf ] && ! grep -q "^retries=" /etc/dnf/dnf.conf; then echo "retries=10" >> /etc/dnf/dnf.conf; fi'
+# La imagen de los casos: la de la distribución más curl, con lo que el usuario se bajó install.sh y con lo que este baja
+# la release. Se prepara una vez por job, con reintentos y diciendo por qué si no se puede. Antes cada caso instalaba
+# curl desde el archivo de la distribución, en silencio y a mitad de la prueba: un tropiezo del espejo era un rojo que no
+# era de Arx (chain ubuntu2204, run 49556684358: «curl: not found»). Las dependencias de Arx las sigue resolviendo
+# install.sh en el caso, como en un servidor nuevo.
+CASE_IMG=$IMG CASE_IMG_MADE=""
+prep_image() {
+  docker run --rm --entrypoint sh "$IMG" -c 'command -v curl' >/dev/null 2>&1 && return 0
+  local c="chain-$$-prep" try
+  for try in 1 2 3 4 5; do
+    docker rm -f "$c" >/dev/null 2>&1
+    if docker run --name "$c" --entrypoint sh "$IMG" -c "$PRELUDE
+export DEBIAN_FRONTEND=noninteractive
+if command -v apt-get >/dev/null 2>&1; then apt-get update -q && apt-get install -y -q curl; else dnf -y -q install curl; fi
+command -v curl" >"$W/prep.log" 2>&1; then
+      CASE_IMG="chain-lab-$$:curl"
+      docker commit "$c" "$CASE_IMG" >/dev/null && CASE_IMG_MADE=$CASE_IMG
+      docker rm -f "$c" >/dev/null 2>&1
+      [ -n "$CASE_IMG_MADE" ] && return 0
+    fi
+    sleep $((try * 15))
+  done
+  echo "  ✗ no se pudo preparar la imagen de los casos (curl desde el archivo de la distribución):"
+  tail -n 30 "$W/prep.log" | sed 's/^/      | /'
+  return 1
+}
+if [ "$FAM" != build ]; then prep_image || exit 1; fi
 # run NOMBRE ESPERADO SCRIPT: un contenedor limpio por caso; ESPERADO = el RESULT que tiene que dar
 run() {
   local name=$1 want=$2 script=$3 out got
-  out=$(docker run --rm --add-host=host.docker.internal:host-gateway -e BASE="$BASE" --entrypoint sh "$IMG" -c "set -u
+  out=$(docker run --rm --add-host=host.docker.internal:host-gateway -e BASE="$BASE" --entrypoint sh "$CASE_IMG" -c "set -u
 $PRELUDE
 $script" 2>&1)
   got=$(printf '%s\n' "$out" | sed -n 's/^RESULT=//p' | tail -n 1)
@@ -243,8 +271,8 @@ $script" 2>&1)
 # Un contenedor vivo para los casos de varios pasos: el host cambia lo servido entre paso y paso.
 start() {
   local c="chain-$$-$1"
-  docker run -d --rm --name "$c" --add-host=host.docker.internal:host-gateway -e BASE="$BASE" --entrypoint sh "$IMG" \
-    -c 'sleep 3600' >/dev/null && CTRS="$CTRS $c"
+  docker run -d --rm --name "$c" --add-host=host.docker.internal:host-gateway -e BASE="$BASE" --entrypoint sh \
+    "$CASE_IMG" -c 'sleep 3600' >/dev/null && CTRS="$CTRS $c"
   docker exec "$c" sh -c "$PRELUDE" >/dev/null 2>&1
   echo "$c"
 }
@@ -256,8 +284,8 @@ $4" 2>&1)
   if [ "$got" = "$3" ]; then pass "$2"
   else fail "$2 (RESULT=${got:-none}, want $3)"; printf '%s\n' "$out" | tail -n 25 | sed 's/^/      | /'; fi
 }
-GET='if command -v curl >/dev/null 2>&1; then curl -fsS "$BASE/install.sh" -o /i.sh
-else (apt-get update -qq && apt-get install -y -qq curl) >/dev/null 2>&1; curl -fsS "$BASE/install.sh" -o /i.sh; fi'
+GET='command -v curl >/dev/null 2>&1 || echo "la imagen de los casos no trae curl (prep_image)"
+curl -fsS "$BASE/install.sh" -o /i.sh'
 APTARX='apt-get update -o Dir::Etc::SourceList=/etc/apt/sources.list.d/arx.sources -o Dir::Etc::SourceParts=/nonexistent -o APT::Get::List-Cleanup=0'
 # lo que hace el servicio de Arx cada 6 h (arx.modules.repokeys), con el arx instalado
 UPKEEP='PY=$(command -v python3.11 || command -v python3.12 || command -v python3); PYTHONPATH=/usr/lib/arx/arx.pyz $PY -c "from arx.modules import repokeys; print(repokeys.upkeep())"'
@@ -288,7 +316,6 @@ if [ "$FAM" = deb ]; then
   serve old
   C=$(start deb-legacy)
   cx "$C" "transición: un cliente con solo la llave heredada instala 9.0.0" 0 "export DEBIAN_FRONTEND=noninteractive
-    (apt-get update -qq && apt-get install -y -qq curl) >/dev/null 2>&1
     curl -fsS \$BASE/legacy.gpg -o /usr/share/keyrings/arx-archive-keyring.gpg
     printf 'Types: deb\nURIs: %s/cur/apt\nSuites: stable\nComponents: main\nSigned-By: /usr/share/keyrings/arx-archive-keyring.gpg\n' \$BASE > /etc/apt/sources.list.d/arx.sources
     apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq arx >/dev/null 2>&1; dpkg -s arx | grep -q 'Version: 9.0.0' && echo RESULT=0"
