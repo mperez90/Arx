@@ -1639,6 +1639,16 @@ def _own_birth() -> int | None:
 # Una intención nunca cuenta como bloqueo: lo que evita que dos procesos actúen a la vez es la reserva por huella
 # (revisión H, `_reserve_fp`).
 _PERSISTENT_TOOLS = frozenset({"usermod", "confine", "ufw", "ufw_ip", "pkg_rollback"})
+
+
+def _tool_of(revert) -> str | None:
+    """La herramienta de una reversión, solo si es un nombre (texto). Revisión 0.1.2, 05-B P2: las tablas por herramienta
+    (_NFT_ELEMENT, _PERSISTENT_TOOLS) son diccionarios y conjuntos; con un valor que no es texto en el registro (una
+    lista, un objeto) la consulta lanzaba TypeError y cortaba el bucle que la hacía: en expire_blocks, los bloqueos ya
+    retirados del registro que venían detrás se quedaban sin deshacer. Ahora es una herramienta desconocida, como
+    cualquier otro nombre que Arx no conoce."""
+    tool = revert.get("tool") if isinstance(revert, dict) else None
+    return tool if isinstance(tool, str) else None
 RESERVE_BYTES = {"run": 256 << 10, "disk": 1 << 20}
 
 
@@ -1648,7 +1658,7 @@ def _intent_dirs(revert=None) -> list:
     rd = config.run_dir()
     if rd is not None:
         out.append(rd / "intents")
-    if revert is None or (isinstance(revert, dict) and revert.get("tool") in _PERSISTENT_TOOLS) or rd is None:
+    if revert is None or _tool_of(revert) in _PERSISTENT_TOOLS or rd is None:
         out.append(config.state_dir() / "intents")
     return out
 
@@ -1764,7 +1774,7 @@ def _load_intents() -> list[dict]:
 
 def _self_expiring(revert) -> bool:
     """¿Lo deshace el kernel solo? Un elemento de un set de nft de Arx (siempre lleva plazo: B104 y 03-H5)."""
-    return isinstance(revert, dict) and revert.get("tool") in _NFT_ELEMENT
+    return _tool_of(revert) in _NFT_ELEMENT
 
 
 _KEEP = object()
@@ -1956,7 +1966,7 @@ def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, de
             "expires_at": None if ttl_min is None else _iso(now + timedelta(minutes=ttl_min)),
             # 03-H5: hasta cuándo lo guarda el kernel por su cuenta (Arx lo renueva mientras siga vigente)
             **({"native_until": _iso(now + timedelta(minutes=LONG_NATIVE_MIN))}
-               if ttl_min is None and isinstance(revert, dict) and revert.get("tool") in _NFT_ELEMENT
+               if ttl_min is None and _tool_of(revert) in _NFT_ELEMENT
                and revert.get("tool") != "nft_flood" else {}),
         }
     )
@@ -2481,7 +2491,7 @@ def _revert_argv(revert) -> list[str] | None:
         if isinstance(port, int) and 0 < port < 65536 and proto in ("tcp", "udp"):
             return ["ufw", "delete", "deny", f"{port}/{proto}"]
         return None
-    if isinstance(revert, dict) and revert.get("tool") in _NFT_ELEMENT:
+    if _tool_of(revert) in _NFT_ELEMENT:
         # 03-H13: el mismo elemento que se puso, de la misma función estricta (sin texto libre ni zona IPv6)
         try:
             name, element = _element_of(revert)
@@ -7307,7 +7317,7 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
 def _element_of(r) -> tuple[str, str]:
     """03-H13: (set, elemento) de una reversión de nft, de la ÚNICA función que lo valida: la usan la reversión
     (`_revert_argv`), la reposición, la renovación y el levantamiento. ValueError si algo no encaja."""
-    fn = _NFT_ELEMENT.get(r.get("tool")) if isinstance(r, dict) else None
+    fn = _NFT_ELEMENT.get(_tool_of(r))
     if fn is None:
         raise ValueError("tool")
     return fn(r)
@@ -7478,7 +7488,7 @@ def renew_native(now=None) -> int:
 
     def due(b: dict) -> bool:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-        if b.get("expires_at") is not None or rv.get("tool") not in _NFT_ELEMENT or rv.get("tool") == "nft_flood" \
+        if b.get("expires_at") is not None or _tool_of(rv) not in _NFT_ELEMENT or rv.get("tool") == "nft_flood" \
                 or b.get("intent"):
             return False
         until = _parse_dt(b.get("native_until"))
@@ -7623,7 +7633,7 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
     confinamiento por netlink y su drop-in o NFTSet=, cgroup.freeze, CPUQuota, ufw, la versión del paquete) en vez de
     adoptar a ciegas."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-    tool = rv.get("tool")
+    tool = _tool_of(rv)
     if tool in _NFT_ELEMENT:
         try:
             name, element = _element_of(rv)
@@ -7701,16 +7711,6 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
         from arx.modules import vulns
         return vulns.upgrade_applied(rv), rv
     return None, rv
-
-
-def _cgroup_frozen(path: str) -> bool | None:
-    if not _CGROUP_PATH_RE.match(path) or ".." in path:
-        return None
-    try:
-        with open(f"/sys/fs/cgroup/{path}/cgroup.freeze", encoding="ascii") as f:
-            return f.read().strip() == "1"
-    except OSError:
-        return False
 
 
 def reconcile_intents(now=None) -> list[dict]:
@@ -7993,7 +7993,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
     # reinicio no puede devolverle su canal al atacante
     active = []
     for b in blocks:
-        if not (isinstance(b.get("revert"), dict) and b["revert"].get("tool") in _NFT_ELEMENT):
+        if _tool_of(b.get("revert")) not in _NFT_ELEMENT:
             continue
         if b["revert"].get("tool") == "nft_flood":
             # la marca de una inundación la gobierna el kernel: cae FLAG_MIN después de que PARE (su set es dinámico y
@@ -9554,7 +9554,17 @@ def _ours_frozen_path(path: str) -> bool:
         return False
 
 
+_CGROUP_REL_RE = re.compile(r"[A-Za-z0-9@_.:/\\-]{1,512}")
+
+
 def _cgroup_frozen(path: str) -> bool:
+    """¿Está congelado este cgroup (su cgroup.freeze dice 1)? Revisión 0.1.2, 05-B P1: había dos definiciones con este
+    nombre; valía la segunda (la última que se carga), sin comprobar la ruta, y la primera, con la comprobación, no la
+    usaba nadie. Queda una sola: solo rutas relativas al árbol de cgroups (las mismas que aceptan `_freeze_container` y
+    `_freeze_cgroup`), nunca un segmento «..»; lo que no es una ruta así no está congelado por Arx (False), igual que
+    una ruta que no existe o no se puede leer."""
+    if not isinstance(path, str) or not _CGROUP_REL_RE.fullmatch(path) or ".." in path.split("/"):
+        return False
     try:
         with open(f"{CGROUP_FS}/{path}/cgroup.freeze", encoding="ascii") as f:
             return f.read().strip() == "1"

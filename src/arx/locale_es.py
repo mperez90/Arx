@@ -9203,4 +9203,13 @@ ES = {
         "  secretos TOTP   el TPM no abre su llave: no se sobrescribe nada y no se puede comprobar ningún código de cuenta (reinicia el gate cuando vuelva el TPM, o  arx account recover <nombre>)",
     " Your account's key is stored so that version can check it.":
         " La clave de tu cuenta queda guardada para que esa versión pueda comprobarla.",
+    # 0.1.2 · refactors
+    "HIGH":
+        "ALTO",
+    "MEDIUM":
+        "MEDIO",
+    "LOW":
+        "BAJO",
+    "INFO":
+        "INFO",
 }
