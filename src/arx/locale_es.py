@@ -3952,6 +3952,8 @@ ES = {
         '⚠ gate: parar tardaba demasiado; suelta el grupo de permiso y sale',
     '⚠ gate: the permission group could not take its high descriptor ({why})':
         '⚠ gate: el grupo de permiso no pudo quedarse en su descriptor alto ({why})',
+    '⚠ gate: {where} tried to run {what}; the gate never runs processes':
+        '⚠ gate: {where} intentó ejecutar {what}; el gate nunca lanza procesos',
     '⚠ gate: a decision got stuck; releasing every pending exec and restarting':
         '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
     ' (decided too late: allowed)':

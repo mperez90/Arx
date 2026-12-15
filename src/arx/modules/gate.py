@@ -1990,6 +1990,7 @@ def run_service(cfg: dict | None = None) -> int:
         return 0
     sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
     _no_core_dumps()
+    _forbid_processes()
     g = Gate(cfg, mode)
     try:
         g.open()
@@ -2166,6 +2167,39 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
         fanfd.retire(fd)
     exit_(0 if getattr(g, "stop_signal", None) else 4)
     return False
+
+
+_refused_where: set = set()
+
+
+def _forbid_processes() -> None:
+    """Revisión 0.1.2 (gatefix3): el gate NUNCA lanza un proceso. Un hijo suyo que abre un fichero que el gate
+    retiene, o que se queda a medias mientras el gate muere, es como se colgaba; y cada proceso es superficie. Lo que
+    necesita de fuera (quién administra según sudo, los discos de ZFS) se lo pasa el guardián; el dueño de un
+    programa lo lee de las listas de dpkg (pkgdb.NO_PROCESSES). Aquí, la red de seguridad: crear un proceso por
+    cualquier camino (subprocess, os.fork, posix_spawn, os.system) falla con EPERM y se dice una vez por sitio, en el
+    diario, para arreglarlo."""
+    import traceback
+
+    from arx.modules import pkgdb
+    pkgdb.NO_PROCESSES = True
+
+    def refuse(what: str):
+        frames = [f for f in traceback.extract_stack()[:-2]
+                  if os.path.basename(f.filename) not in ("subprocess.py", "os.py", "gate.py")]
+        where = f"{os.path.basename(frames[-1].filename)}:{frames[-1].lineno}" if frames else "?"
+        if where not in _refused_where and len(_refused_where) < 64:
+            _refused_where.add(where)
+            print(tr("⚠ gate: {where} tried to run {what}; the gate never runs processes", where=where,
+                     what=what[:120]), flush=True)
+        raise PermissionError(errno.EPERM, "arx-gate never runs processes")
+
+    def execute_child(self, args, *a, **k):
+        refuse(" ".join(map(str, args)) if isinstance(args, (list, tuple)) else str(args))
+    subprocess.Popen._execute_child = execute_child
+    for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp", "system"):
+        if hasattr(os, name):
+            setattr(os, name, lambda *a, _n=name, **k: refuse(f"os.{_n}"))
 
 
 def _no_core_dumps() -> None:

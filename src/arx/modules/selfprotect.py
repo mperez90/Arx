@@ -218,6 +218,7 @@ class Keeper:
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
+        self.zfs_devices: list[str] | None = None   # gatefix3: los discos de ZFS, del guardián (el gate no lanza zpool)
         self.kc_why: str | None = None
         self.kc_thread = None
         self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff()}   # S25
@@ -393,11 +394,20 @@ class Keeper:
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
-    def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None) -> None:
+    def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None, zfs=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
         autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón, los programas con
         cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno) y
-        (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar."""
+        (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar,
+        y (gatefix3) los discos de los pools de ZFS, que allí dice `zpool`: el gate no lanza procesos."""
+        if isinstance(zfs, list):
+            devs = sorted({d for d in zfs[:256] if isinstance(d, str) and d.startswith("/dev/") and len(d) < 256
+                           and "\0" not in d})
+            if devs != self.zfs_devices:
+                self.zfs_devices = devs
+                at = getattr(self, "_kc_at", None)
+                if isinstance(at, dict):
+                    at["mounted"] = -1e9   # los discos montados, otra vez en la vuelta siguiente
         maps = self._session_maps()
         if maps is None:
             return
@@ -462,7 +472,7 @@ class Keeper:
                 if kc is not None:
                     if now - at["mounted"] >= 30.0:
                         at["mounted"] = now
-                        kc.set_mounted(kguard.mounted_devs())
+                        kc.set_mounted(kguard.mounted_devs(zfs_devices=self.zfs_devices or []))
                         kc.set_sensitive_gids(kguard.sensitive_gids())   # un grupo docker que aparece (punto 3)
                     seq = kc.seq()
                     if seq != kc.last_seq:
@@ -672,7 +682,7 @@ class Keeper:
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
         elif op == "kcover_state" and pid in _procs_of("arx.service"):   # 0.1.2: sesiones de su/sudo, escaladas
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
-                                  req.get("nonadmins"))
+                                  req.get("nonadmins"), req.get("zfs"))
             reply = {"ok": True}
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
