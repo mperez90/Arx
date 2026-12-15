@@ -302,8 +302,9 @@ gh attestation verify install.sh -R mperez90/Arx
 
 `SHA256SUMS` va firmado con la llave de Arx (`SHA256SUMS.asc`), y el `.rpm` lleva también esa firma. Los paquetes son
 reproducibles: el mismo commit construye el mismo `arx.pyz`, `.deb` y `.rpm` sin firmar byte a byte en el mismo
-contenedor de construcción (fijado por digest; las fechas salen del commit). Antes de cada versión se reconstruyen
-desde una copia limpia, en otra ruta, con otra umask y otra zona horaria, y se comparan. Eso prueba que la construcción
+contenedor de construcción (fijado por digest, aunque los pocos paquetes que apt instala dentro no lo están; las fechas
+salen del commit). Antes de cada versión se reconstruyen desde una copia limpia, en otra ruta, con otra umask y otra
+zona horaria, y se comparan. Eso prueba que la construcción
 es determinista; no prueba que la máquina que construye sea honesta: para eso, reconstrúyelo tú y compara los hashes.
 
 ### 3.6 Qué se instala

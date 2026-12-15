@@ -161,6 +161,18 @@ class Permissions(unittest.TestCase):
         self.assertIn("GITHUB_STEP_SUMMARY", escrow)
 
 
+class ChainLab(unittest.TestCase):
+    def test_every_container_retries_the_mirrors(self):
+        """Revisión de operación (pregunta 3): un mirror que falla una vez no da un rojo; en la configuración del
+        contenedor, para que valga también para install.sh. Los contenedores vivos se borran por nombre al salir."""
+        lab = read("lab/chain-lab.sh")
+        self.assertIn('Acquire::Retries \\"5\\"', lab)
+        self.assertIn("retries=10", lab)
+        self.assertIn('-c "set -u\n$PRELUDE\n$script"', lab)                 # run()
+        self.assertIn('docker exec "$c" sh -c "$PRELUDE"', lab)                # start()
+        self.assertIn('docker ps -aq --filter "name=chain-$$-"', lab)
+
+
 class Pinning(unittest.TestCase):
     """05-A8: imágenes por digest (con su etiqueta, para Dependabot) y herramientas con versión."""
 

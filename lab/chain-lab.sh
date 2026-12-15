@@ -33,7 +33,8 @@ fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 step() { printf '\n▸ %s\n' "$1"; }
 cleanup() {
   [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
-  for c in $CTRS; do docker rm -f "$c" >/dev/null 2>&1; done
+  # los contenedores vivos de start() (CTRS no sobrevive a la subshell de C=$(start …): por nombre)
+  for c in $CTRS $(docker ps -aq --filter "name=chain-$$-" 2>/dev/null); do docker rm -f "$c" >/dev/null 2>&1; done
   if [ -n "${CHAIN_LAB_KEEP:-}" ] && [ "$FAIL" != 0 ]; then
     mkdir -p "$CHAIN_LAB_KEEP" && cp -r "$W/www" "$W"/*.asc "$W"/*.log "$CHAIN_LAB_KEEP/" 2>/dev/null
     rm -f "$CHAIN_LAB_KEEP"/ci*.asc
@@ -208,10 +209,17 @@ SRV=$!
 sleep 1
 serve() { rm -rf "$W/www/cur" && cp -r "$W/www/$1" "$W/www/cur"; }   # la misma URL, otro contenido (como Pages)
 
+# Reintentos contra los mirrors (revisión de operación, pregunta 3): cada job hace varias transacciones de apt o dnf y un
+# mirror que falla una vez no puede dar un rojo. En la configuración del sistema del contenedor, así valen también para
+# lo que llama install.sh. (Una imagen por distribución con las dependencias ya puestas se descartó: el lab tiene que ver
+# a install.sh resolverlas en la imagen limpia, como en un servidor nuevo.)
+PRELUDE='if [ -d /etc/apt/apt.conf.d ]; then echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/80-arx-lab-retries; fi
+if [ -f /etc/dnf/dnf.conf ] && ! grep -q "^retries=" /etc/dnf/dnf.conf; then echo "retries=10" >> /etc/dnf/dnf.conf; fi'
 # run NOMBRE ESPERADO SCRIPT: un contenedor limpio por caso; ESPERADO = el RESULT que tiene que dar
 run() {
   local name=$1 want=$2 script=$3 out got
   out=$(docker run --rm --add-host=host.docker.internal:host-gateway -e BASE="$BASE" --entrypoint sh "$IMG" -c "set -u
+$PRELUDE
 $script" 2>&1)
   got=$(printf '%s\n' "$out" | sed -n 's/^RESULT=//p' | tail -n 1)
   if [ "$got" = "$want" ]; then pass "$name"
@@ -220,8 +228,9 @@ $script" 2>&1)
 # Un contenedor vivo para los casos de varios pasos: el host cambia lo servido entre paso y paso.
 start() {
   local c="chain-$$-$1"
-  docker run -d --name "$c" --add-host=host.docker.internal:host-gateway -e BASE="$BASE" --entrypoint sh "$IMG" \
+  docker run -d --rm --name "$c" --add-host=host.docker.internal:host-gateway -e BASE="$BASE" --entrypoint sh "$IMG" \
     -c 'sleep 3600' >/dev/null && CTRS="$CTRS $c"
+  docker exec "$c" sh -c "$PRELUDE" >/dev/null 2>&1
   echo "$c"
 }
 cx() {  # cx CONTENEDOR NOMBRE ESPERADO SCRIPT

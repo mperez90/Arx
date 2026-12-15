@@ -297,8 +297,9 @@ gh attestation verify install.sh -R mperez90/Arx
 
 `SHA256SUMS` is signed with Arx's key (`SHA256SUMS.asc`), and the `.rpm` carries that signature too. The packages
 are reproducible: the same commit builds the same `arx.pyz`, `.deb` and unsigned `.rpm` byte for byte in the same
-build container (pinned by digest; the dates come from the commit). Before each release they are rebuilt from a clean
-copy in another path, with another umask and time zone, and compared. That proves the build is deterministic; it does
+build container (pinned by digest, though the few packages apt installs inside it are not; the dates come from the
+commit). Before each release they are rebuilt from a clean copy in another path, with another umask and time zone, and
+compared. That proves the build is deterministic; it does
 not prove the build machine is honest: for that, rebuild it yourself and compare the hashes.
 
 ### 3.6 What gets installed
