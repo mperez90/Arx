@@ -2905,7 +2905,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  if ev["healthy"] else tr("each sweep (no event watch here)")))
     if not once:
         _register_sensors(_wakeup)
-        _quietly(hangguard.start, None)   # L4-8: quien vigila a los hilos (y saca al que se queda en el núcleo)
+        if hangguard.in_service():   # L4-8: quien vigila a los hilos (y saca al que se queda en el núcleo); solo
+            _quietly(hangguard.start, None)   # en el servicio de systemd, como root en Linux
         _quietly(persist_watch_status, None)
     if not once and telegram.enabled(cfg):  # en un hilo: el chat nunca retrasa la defensa
         threading.Thread(target=telegram.loop, args=(cfg,), daemon=True).start()

@@ -336,6 +336,13 @@ def take_findings() -> list[dict]:
     return out
 
 
+def in_service() -> bool:
+    """¿Corre como el servicio (systemd, root, Linux)? Solo ahí tiene sentido (y permiso) vigilar /proc/self/task y
+    abortar una conexión de fusectl."""
+    return sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0 \
+        and bool(os.environ.get("INVOCATION_ID")) and os.path.isdir(PROC_TASK)
+
+
 def start() -> None:
     """El hilo que vigila a los demás (lo arranca el guardián una vez)."""
     if _started[0]:
