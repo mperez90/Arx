@@ -1,0 +1,141 @@
+"""Arx · execcaps_data: qué puede hacer un programa con las opciones que él mismo documenta (0.1.2)
+
+Para decidir si un permiso de sudo o doas equivale en la práctica a dar root, Arx necesita saber qué hace cada
+programa cuando quien lo invoca elige los argumentos (o el entorno). Cinco categorías:
+
+  exec   ejecuta otro programa o una shell que elige quien lo invoca
+  write  escribe un fichero que elige quien lo invoca (o contenido suyo en un fichero de autenticación)
+  read   lee un fichero que elige quien lo invoca y le muestra o entrega su contenido
+  load   carga código, un módulo o una biblioteca que elige quien lo invoca
+  env    obedece variables de entorno que eligen un programa (PAGER, EDITOR, VISUAL, SHELL…)
+
+Conjunto de SALA LIMPIA: cada entrada sale de la documentación primaria del propio programa (su página man, su
+--help, su manual info o la ayuda de vim) tal como la instala Debian 13, y de nada más. No se ha consultado ninguna
+lista de terceros de «binarios peligrosos». El método, las fuentes y la fecha están en docs/execcaps-evidence.md;
+lab/execcaps/verify.sh comprueba en una VM que cada cita sigue en la documentación instalada.
+
+Formato de EVIDENCE (lo exige tests/test_0112_execcaps_data.py):
+  cláusula ("; " cláusula)*      cláusula = FUENTE ": " «literal» (", " «literal»)* " → " cat (", " cat)*
+FUENTE es una página man («tar(1)»), una orden de ayuda («perl -h», «gcc --help»), «info NOMBRE» o «vim :help».
+Cada «literal» es texto que aparece tal cual en esa fuente (la opción citada); las categorías de las cláusulas de un
+programa son exactamente las de CAPS. Solo se apunta una categoría cuando una opción documentada la da directamente;
+«exec» implica las demás en la práctica, pero no se rellenan por deducción.
+"""
+from __future__ import annotations
+
+# ── fuentes compartidas por varios nombres del mismo programa ──────────────────────────────────────────────────────
+_SH = "dash(1): «-c» → exec; bash(1): «-c» → exec"
+_PY = "python3(1): «-c command» → exec; python3(1): «-m module-name», «PYTHONPATH» → load"
+_VIM = ("vim(1): «-c {command}» → exec; vim :help: «:!{cmd}», «:[range]w[rite] [++opt] !{cmd}» → exec; "
+        "vim :help: «:r[ead] [++opt] [name]» → read; vim :help: «:[range]w[rite]! [++opt] {file}» → write; "
+        "vim(1): «-S {file}» → load; vim :help: «:so[urce] {file}» → load; vim :help: «'shell' 'sh'» → env")
+_AWK = ("mawk(1): «system(expr)» → exec; gawk(1): «system(cmd-line)» → exec; mawk(1): «getline < file» → read; "
+        "gawk(1): «getline <file» → read; mawk(1): «> file» → write; gawk(1): «print expr-list >file» → write")
+_GAWK = ("gawk(1): «system(cmd-line)», «command | getline» → exec; gawk(1): «getline <file» → read; "
+         "gawk(1): «print expr-list >file» → write; gawk(1): «-l lib, --load lib» → load")
+_LUA54 = "lua5.4(1): «-e stat» → exec; lua5.4(1): «-l mod» → load"
+_NODE = "node(1): «-e, --eval string» → exec; node(1): «-r, --require module» → load"
+_NC = ("nc.traditional(1): «-e filename», «-c string» → exec; "
+       "ncat(1): «-e command, --exec command», «-c command, --sh-exec command» → exec")
+_MARIADB = ("mariadb(1): «system», «--pager[=command]» → exec; mariadb(1): «tee» → write; "
+            "mariadb(1): «EDITOR», «PAGER» → env")
+_APT = ("apt-get(8): «-o, --option» → exec; "
+        "apt.conf(5): «Pre-Invoke, Post-Invoke», «APT::Update::{Pre,Post}-Invoke» → exec")
+_DNF = ("dnf4(8): «Install a local rpm file» → exec; rpm(8): «--noscripts» → exec; "
+        "dnf4(8): «--setopt=<option>=<value>» → load; dnf4.conf(5): «pluginpath» → load")
+_GCC = ("gcc --help: «-B <directory>» → exec; gcc --help: «-x <language>», «-E» → read; "
+        "gcc --help: «-o <file>» → write; gcc -v --help: «-fplugin=» → load")
+_PIP = "pip3 install --help: «<local project path>», «setuptools \"develop mode\"» → exec"
+_LDSO = "ld.so(8): «[OPTIONS] [PROGRAM [ARGUMENTS]]» → exec; ld.so(8): «--preload list», «LD_PRELOAD» → load"
+_VIPW = "vipw(8): «edit the files /etc/passwd and /etc/group» → write; vipw(8): «VISUAL», «EDITOR» → env"
+_AT = "at(1): «executed at a later time, using /bin/sh» → exec"
+_IPT = "iptables(8): «--modprobe=command» → exec"
+_FTP = ("tnftp(1): «! [command [args]]» → exec; tnftp(1): «put local-file [remote-file]» → read; "
+        "tnftp(1): «get remote-file [local-file]» → write")
+_GREP = "grep(1): «print lines that match patterns», «egrep, fgrep and rgrep» → read"
+_TCL = "exec(3tcl): «exec ?switches? arg ?arg ...? ?&?» → exec; tclsh(1): «?fileName arg arg ...?» → load"
+_SYSCTL_ENV = "«$SYSTEMD_PAGER, $PAGER», «$SYSTEMD_PAGERSECURE» → env"
+
+# (nombre, categorías, cita)
+_ROWS: tuple[tuple[str, str, str], ...] = (
+    # ── shells ──
+    ("sh", "exec", _SH),
+    ("bash", "exec", "bash(1): «-c» → exec"),
+    ("dash", "exec", "dash(1): «-c» → exec"),
+    ("zsh", "exec", "zsh(1): «-c» → exec"),
+    ("ksh", "exec", "ksh(1): «-c» → exec"),
+    ("mksh", "exec", "mksh(1): «-c» → exec"),
+    ("tcsh", "exec", "tcsh(1): «-c» → exec"),
+    ("csh", "exec", "tcsh(1): «-c» → exec"),
+    ("fish", "exec", "fish(1): «-c or --command=COMMAND» → exec"),
+    ("busybox", "exec", "busybox(1): «sh» → exec"),
+    # ── intérpretes ──
+    ("perl", "exec load", "perlrun(1): «-e commandline» → exec; "
+                          "perlrun(1): «-M[-]module», «-Idirectory», «PERL5LIB», «PERL5OPT» → load"),
+    ("python", "exec load", _PY),
+    ("python3", "exec load", _PY),
+    ("python3.6", "exec load", _PY),
+    ("python3.8", "exec load", _PY),
+    ("python3.9", "exec load", _PY),
+    ("python3.10", "exec load", _PY),
+    ("python3.11", "exec load", _PY),
+    ("python3.12", "exec load", _PY),
+    ("python3.13", "exec load", _PY),
+    ("python3.14", "exec load", _PY),
+    ("ruby", "exec load", "ruby(1): «-e command» → exec; ruby(1): «-r library», «-I directory» → load"),
+    ("irb", "exec load", "irb3.3(1): «REPL(read-eval-print loop)» → exec; irb3.3(1): «-r library» → load"),
+    ("rake", "exec", "rake(1): «-e, --execute code» → exec"),
+    ("php", "exec", "php(1): «-r code», «--run code» → exec"),
+    ("lua", "exec load", _LUA54),
+    ("lua5.1", "exec load", "lua5.1(1): «-e stat» → exec; lua5.1(1): «-l name» → load"),
+    ("lua5.3", "exec load", "lua5.3(1): «-e stat» → exec; lua5.3(1): «-l name» → load"),
+    ("lua5.4", "exec load", _LUA54),
+    ("node", "exec load", _NODE),
+    ("nodejs", "exec load", _NODE),
+    ("tclsh", "exec load", _TCL),
+    ("tclsh8.6", "exec load", _TCL),
+    ("expect", "exec", "expect(1): «spawn [args] program [args]» → exec"),
+    ("awk", "exec read write", _AWK),
+    ("nawk", "exec read write", _AWK),
+    ("mawk", "exec read write", "mawk(1): «system(expr)» → exec; mawk(1): «getline < file» → read; "
+                                "mawk(1): «> file» → write"),
+    ("gawk", "exec read write load", _GAWK),
+    ("original-awk", "exec read write", "original-awk(1): «system(cmd)» → exec; "
+                                        "original-awk(1): «getline < file» → read; "
+                                        "original-awk(1): «> file or >> file» → write"),
+    # ── editores ──
+    ("vi", "exec read write load env", _VIM),
+    ("vim", "exec read write load env", _VIM),
+    ("vim.basic", "exec read write load env", _VIM),
+    ("vim.tiny", "exec read write load env", _VIM),
+    ("vimdiff", "exec read write load env", _VIM),
+    ("view", "exec read write load env", _VIM),
+    ("ex", "exec read write load env", _VIM),
+    ("nano", "exec read write env", "nano(1): «--speller=\"program [argument ...]\"» → exec; "
+                                    "nanorc(5): «Prompts for a program to execute» → exec; "
+                                    "nano(1): «[[+line[,column]] file]» → read, write; "
+                                    "nano(1): «SPELL environment variable» → env"),
+    ("emacs", "exec read write load", "emacs(1): «--eval=expr», «-f function, --funcall=function» → exec; "
+                                      "emacs(1): «--file=file, --find-file=file, --visit=file» → read, write; "
+                                      "emacs(1): «-l file, --load=file» → load"),
+    ("ed", "exec read write", "ed(1): «If 'file' begins with a '!', read output of shell command» → exec; "
+                              "info ed: «!COMMAND» → exec; info ed: «($)r FILE» → read; info ed: «(1,$)w FILE» → write"),
+    ("sed", "exec read write", "info sed: «e COMMAND» → exec; sed(1): «r filename» → read; "
+                               "sed(1): «w filename», «-i[SUFFIX], --in-place[=SUFFIX]» → write"),
+    ("mc", "exec read write env", "mc(1): «Shell Command Line», «-U, --subshell» → exec; "
+                                  "mc(1): «-e [file], --edit[=file]» → read, write; mc(1): «EDITOR» → env"),
+    # ── paginadores y visores ──
+    ("less", "exec read write env", "less(1): «! shell-command», «| <m> shell-command» → exec; "
+                                    "less(1): «:e [filename]» → read; "
+                                    "less(1): «s filename», «-ofilename or --log-file=filename» → write; "
+                                    "less(1): «LESSOPEN», «VISUAL», «EDITOR», «SHELL» → env"),
+    ("more", "exec read env", "more(1): «!command or :!command» → exec; more(1): «more [options] file ...» → read; "
+                              "more(1): «VISUAL», «EDITOR» → env"),
+    ("man", "exec read env", "man(1): «-P pager, --pager=pager», «-H[browser], --html[=browser]» → exec; "
+                             "man(1): «-l, --local-file» → read; man(1): «MANPAGER, PAGER» → env"),
+    ("journalctl", "env", "journalctl(1): " + _SYSCTL_ENV),
+
+)
+
+CAPS: dict[str, frozenset[str]] = {name: frozenset(cats.split()) for name, cats, _ in _ROWS}
+EVIDENCE: dict[str, str] = {name: cite for name, _, cite in _ROWS}
