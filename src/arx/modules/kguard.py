@@ -353,9 +353,16 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
 
 def classify(fds: dict, lu_slot: int, cls_reg: int = 9) -> list:
     """Instrucciones que dejan en `cls_reg` la clase de quien llama (ver CLS_*), con su loginuid ya en [lu_slot].
-    Usa r0-r5, r8 y los huecos SCRATCH/SC3 de la pila. Los mapas: `marked` (tgid que escaló sin razón), `nonadmins`
-    (loginuid comprobado que no administra), `admins` (loginuid que administra → id de su user-<uid>.slice) y
-    `sessions` (id de la sesión, cgroup de nivel 3, que se hizo root con su/sudo autenticado)."""
+    Usa r0-r5, r8 y los huecos SCRATCH/SC3 de la pila. Los mapas: `marked` (tgid que escaló sin razón), `sessions` (id
+    de la sesión, cgroup de nivel 3, que se hizo root con su/sudo autenticado), `nonadmins` (loginuid comprobado que no
+    administra), `admins` (loginuid que administra → id de su user-<uid>.slice) y `slices` (cada uid con sesión → id
+    de su slice).
+
+    El orden importa (tercera ronda de la revisión 0.1.2): lo marcado manda; sin loginuid, servicio; una sesión que se
+    hizo root con un su/sudo autenticado es de administración ANTES de mirar la lista de «no administra» (S6/O1: en un
+    Debian sin sudo se administra con `su -` desde una cuenta que no está en ningún grupo); quien administra, dentro de
+    su slice; y un loginuid que no se sabe clasificar solo es «desconocido» dentro de su propia user-<lu>.slice: fuera,
+    es un servicio que escribió un loginuid cualquiera (S5: 1, o un uid que no existe)."""
     return [
         b.mov_imm(cls_reg, CLS_UNKNOWN),
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, SCRATCH),
@@ -363,22 +370,27 @@ def classify(fds: dict, lu_slot: int, cls_reg: int = 9) -> list:
         ("jne_imm", 0, 0, "c_nonadmin"),
         b.ldx_dw(2, 10, lu_slot), b.mov_imm(3, -1), b.rsh_imm(3, 32),
         ("jeq_reg", 2, 3, "c_service"),                                    # sin loginuid: un servicio
-        b.stx_w(10, 2, SCRATCH),
-        b.ld_map_fd(1, fds["nonadmins"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
-        ("jne_imm", 0, 0, "c_nonadmin"),
-        b.mov_imm(8, 0),                                                   # r8 = id de su user-<uid>.slice (0: no)
-        b.ld_map_fd(1, fds["admins"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "c_sess"),
-        b.ldx_dw(8, 0, 0),
-        b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP),
-        ("jeq_reg", 0, 8, "c_admin"),                                      # dentro de su propia slice
-        "c_sess",
         b.mov_imm(1, 3), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, SC3),
         b.ld_map_fd(1, fds["sessions"]), b.mov_reg(2, 10), b.add_imm(2, SC3), b.call(b.HELPER_MAP_LOOKUP),
         ("jne_imm", 0, 0, "c_admin"),                                      # una sesión que se hizo root autenticada
-        ("jeq_imm", 8, 0, "c_done"),
-        "c_service",                                                       # cuenta administradora FUERA de su slice:
-        b.mov_imm(cls_reg, CLS_SERVICE), ("ja", "c_done"),                # loginuid escrito por un servicio (S5)
+        b.ldx_dw(2, 10, lu_slot), b.stx_w(10, 2, SCRATCH),
+        b.ld_map_fd(1, fds["nonadmins"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "c_nonadmin"),
+        b.ld_map_fd(1, fds["admins"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "c_slice"),
+        b.ldx_dw(8, 0, 0),
+        b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP),
+        ("jeq_reg", 0, 8, "c_admin"),                                      # dentro de su propia slice
+        ("ja", "c_service"),                                               # administra, pero FUERA de su slice (S5)
+        "c_slice",
+        *([b.ld_map_fd(1, fds["slices"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
+           ("jeq_imm", 0, 0, "c_service"),                                 # sin sesión suya: un loginuid escrito
+           b.ldx_dw(8, 0, 0),
+           b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP),
+           ("jeq_reg", 0, 8, "c_done")] if "slices" in fds else []),       # en su slice: desconocido de verdad
+        *([("ja", "c_service")] if "slices" in fds else [("ja", "c_done")]),
+        "c_service",
+        b.mov_imm(cls_reg, CLS_SERVICE), ("ja", "c_done"),
         "c_nonadmin",
         b.mov_imm(cls_reg, CLS_NONADMIN), ("ja", "c_done"),
         "c_admin",
@@ -588,6 +600,7 @@ class SessionMaps:
             self.nonadmins_fd = self._map(4, 4, MAX_ADMINS, b"arx_kc_nonadm")
             self.admins_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_admins")
             self.sessions_fd = self._map(8, 4, 1024, b"arx_kc_sess")
+            self.slices_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_slices")
             self.fcaps_fd = self._map(16, 4, FCAPS_MAX, b"arx_kc_fcaps")
         except BaseException:
             self.close()
@@ -597,6 +610,7 @@ class SessionMaps:
         self.sessions: set[int] = set()
         self.marked: set[int] = set()
         self.fcaps: set[tuple[int, int]] = set()
+        self.slices: dict[int, int] = {}
 
     def _map(self, k: int, v: int, n: int, name: bytes) -> int:
         fd = b.map_create(k, v, n, name)
@@ -605,7 +619,7 @@ class SessionMaps:
 
     def fds_dict(self) -> dict:
         return {"marked": self.marked_fd, "nonadmins": self.nonadmins_fd, "admins": self.admins_fd,
-                "sessions": self.sessions_fd, "fcaps": self.fcaps_fd}
+                "sessions": self.sessions_fd, "fcaps": self.fcaps_fd, "slices": self.slices_fd}
 
     def set_fcaps(self, keys) -> None:
         """(inodo, dispositivo del núcleo) de los programas con capacidades de fichero aprendidas (bloque 7)."""
@@ -616,8 +630,21 @@ class SessionMaps:
             b.map_update(self.fcaps_fd, struct.pack("<QQ", *k), struct.pack("<I", 1))
         self.fcaps = want
 
-    def set_accounts(self, admins: dict[int, int], nonadmins) -> None:
-        """admins: uid → id del cgroup de su user-<uid>.slice (1 si no tiene sesión); nonadmins: los comprobados."""
+    def set_slices(self, slices: dict[int, int]) -> None:
+        """Cada uid con una user-<uid>.slice → el id de su cgroup (S5: «desconocido» solo dentro de la suya)."""
+        want = {int(u): int(cg) for u, cg in list(slices.items())[:MAX_ADMINS]}
+        for u in [u for u in self.slices if u not in want]:
+            b.map_delete(self.slices_fd, struct.pack("<I", u))
+        for u, cg in want.items():
+            if self.slices.get(u) != cg:
+                b.map_update(self.slices_fd, struct.pack("<I", u), struct.pack("<Q", cg))
+        self.slices = want
+
+    def set_accounts(self, admins: dict[int, int], nonadmins, slices: dict[int, int] | None = None) -> None:
+        """admins: uid → id del cgroup de su user-<uid>.slice (1 si no tiene sesión); nonadmins: los comprobados;
+        slices: las de todas las cuentas con sesión (si se dan)."""
+        if slices is not None:
+            self.set_slices(slices)
         want = {int(u): int(cg) for u, cg in list(admins.items())[:MAX_ADMINS]}
         for u in [u for u in self.admins if u not in want]:
             b.map_delete(self.admins_fd, struct.pack("<I", u))
@@ -702,7 +729,8 @@ class Accounts:
             except Exception:  # noqa: BLE001
                 pass
         slices = self.slices()
-        changed = False
+        changed = slices != getattr(self, "last_slices", None)
+        self.last_slices = slices
         for uid in set(slices) | {int(u) for u in extra if u is not None} | self.seen:
             if uid not in self.known:
                 self.known[uid] = self.judge(uid)
@@ -1117,20 +1145,35 @@ def _packaged(exe: str | None) -> bool | None:
 
 
 def _sev(e: dict, hook: str) -> str:
-    """La gravedad por quién (revisión 0.1.2, bloque 3, O5): lo de una sesión de administración es informativo (y no
-    entra en ninguna historia de intrusión); lo de una desconocida, medio (nunca crítico: no se sabe quién es); lo de
-    quien no administra, crítico; lo de un servicio, crítico en los ganchos de credenciales y, en memoria, agente y
-    disco, solo si su programa no es de un paquete o corre desde un sitio temporal (EDR, KernelCare, CRIU: alto)."""
+    """La gravedad por quién (revisión 0.1.2, bloque 3, O5; tercera ronda): lo de una transacción de paquetes es bajo
+    sea quien sea; lo de una sesión de administración (también la que se hizo root con un su/sudo autenticado, aunque
+    el registro del núcleo llegara antes que el mapa) es informativo y no entra en ninguna historia de intrusión; lo de
+    una desconocida, medio; lo de quien no administra, crítico en los ganchos que niegan (credenciales, o lo que el
+    núcleo negó con kernel.strict) y alto en los que solo apuntan; lo de un servicio, crítico en credenciales y, en
+    memoria, agente y disco, solo si su programa no es de un paquete o corre desde un sitio temporal."""
     cls = e.get("class") or ("admin" if e.get("admin") else "unknown")
+    if cls in ("nonadmin", "unknown") or e.get("mode") == "nolu":
+        try:
+            from arx.modules import privwatch
+            pid = e.get("pid")
+            seen = privwatch.session_class(pid) if e.get("mode") == "nolu" else None
+            if seen == "admin" or (isinstance(pid, int) and privwatch.admin_session(pid)):
+                cls = "admin"
+            elif seen:
+                cls = seen
+        except Exception:  # noqa: BLE001
+            pass
+    if e.get("package_tx"):
+        return "low"
     if cls == "admin":
         return "info"
     if cls == "unknown":
         return "med"
     if cls == "nonadmin":
+        return "crit" if hook in CREDENTIAL_HOOKS or e.get("denied") else "high"
+    if hook in CREDENTIAL_HOOKS:
         return "crit"
-    if hook in ("setuid", "setgid", "setgroups"):
-        return "crit"
-    if hook in ("blk", "blkpg") and (e.get("package_tx") or (_disk_tool(e.get("exe")) and cls != "nonadmin")):
+    if hook in ("blk", "blkpg") and _disk_tool(e.get("exe")):
         return "low"
     return "crit" if _packaged(e.get("exe")) is False else "high"
 

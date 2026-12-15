@@ -731,16 +731,14 @@ def _group_writable(path: str) -> bool:
         return False
 
 
-def _session_class(lu: int | None) -> str:
-    """admin / nonadmin (comprobado) / unknown / service, con lo que privwatch sabe de las cuentas."""
-    if lu is None:
-        return "service"
+def _session_class(lu: int | None, pid: int | None = None) -> str:
+    """admin / nonadmin (comprobado) / unknown / service, como lo decide el núcleo (privwatch.session_class): también
+    una sesión que se hizo root con un su/sudo autenticado es de administración (tercera ronda, S6)."""
     try:
         from arx.modules import privwatch
-        yes = privwatch._is_admin(lu)
+        return privwatch.session_class(pid, lu)
     except Exception:  # noqa: BLE001
-        yes = None
-    return {True: "admin", False: "nonadmin"}.get(yes, "unknown")
+        return "service" if lu is None else "unknown"
 
 
 def tree_of(path: str, roots) -> str:
@@ -1107,7 +1105,7 @@ class Watch:
         if item in _known:
             return None
         lu = _loginuid(pid)
-        cls = _session_class(lu)
+        cls = _session_class(lu, pid)
         corroborated = bool(system) or self._corroborated(pid, exe)   # el sistema borrado ya es la corroboración
         freeze = cls == "nonadmin" or (cls in ("service", "unknown") and corroborated)
         if freeze and self.enforce() and isinstance(info.get("start"), int) and exe:
@@ -1179,7 +1177,7 @@ class Watch:
             return None
         self.tracker.flagged[f"sys:{pid}"] = t
         lu = _loginuid(pid)
-        cls = _session_class(lu)
+        cls = _session_class(lu, pid)
         if cls == "admin":   # etckeeper, r10k, una llave LUKS nueva: lo de quien administra no se congela (S16)
             return None
         if self.enforce() and isinstance(info.get("start"), int) and exe:

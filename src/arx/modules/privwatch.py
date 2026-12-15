@@ -88,6 +88,7 @@ _marked: dict = {}             # tgid → la escalada sin razón de la que viene
 _inherited: dict = {}          # (pid, nacimiento) de la escalada → cuántos hijos heredaron su marca
 _admin_scopes: dict = {}       # cgroup de sesión → {uid, at}: se hizo root con su/sudo/doas/pkexec autenticado
 _sudo_root: dict = {}          # pid de un sudo que ya es root → nacimiento (su hijo que ejecuta como root dirá el resto)
+_sudo_cmd: dict = {}           # pid de un sudo → (nacimiento, la orden que pidió; "" si es una shell, None si ninguna)
 _state: dict = {"since": None, "events": 0, "uid": 0, "gid": 0, "ptrace": 0, "elevations": 0, "stopped": 0,
                 "lost": 0, "lost_at": 0.0, "known_suid": frozenset(), "known_fcaps": frozenset(), "admins": None,
                 "wake": None, "proc": "/proc", "latency_ms": None}
@@ -133,6 +134,7 @@ def feed(data: bytes, enforce=None) -> None:
                 _gcreds.pop(b, None)
                 _marked.pop(b, None)
                 _sudo_root.pop(b, None)
+                _sudo_cmd.pop(b, None)
     except Exception:  # noqa: BLE001 - el hilo del conector no se cae por un aviso raro
         return
 
@@ -564,9 +566,7 @@ def _is_admin(uid) -> bool | None:
         return True
     if nonadmins is not None and uid in nonadmins:
         return False
-    if nonadmins is None and admins is not None:
-        return False   # sin lista de «no administra» (pruebas, llamadas antiguas): lo que no está en la de sí
-    return None
+    return None   # tercera ronda (punto 2): «no administra» solo lo que account_is_admin comprobó (False)
 
 
 def on_fork(parent: int, child: int, enforce=None) -> None:
@@ -613,27 +613,118 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
     return _judge(tgid, prev, ts, enforce, "uid")
 
 
+def _genuine(tgid: int, exe: str) -> bool:
+    """¿Corre el set-uid del sistema que es (el mismo inodo que el de su ruta, de root, nadie más puede escribirlo)?"""
+    try:
+        return program_reason(tgid, exe) in ("suid", "learned")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _auth_root(tgid: int) -> None:
-    base = os.path.basename(_exe(tgid))
+    """Tercera ronda de la revisión 0.1.2 (S-N1): un exploit no promociona la sesión. Nada si el proceso está marcado
+    (escaló sin razón) o si su programa no es el set-uid del sistema (por inodo: una copia o un sudo propio no vale)."""
+    exe = _exe(tgid)
+    base = os.path.basename(exe)
+    if tgid in _marked or not exe or (base not in AUTH_IN_PLACE and base not in _SUDO) or not _genuine(tgid, exe):
+        return
     if base in AUTH_IN_PLACE:
+        if base == "pkexec" and len([x for x in _argv(tgid) if x]) < 2:
+            return   # PwnKit (CVE-2021-4034) corre con argc 0: un pkexec sin programa que lanzar no autentica nada
         note_admin_session(tgid)
-    elif base in _SUDO:
+    else:
         st = _stat(tgid)
         if st and len(_sudo_root) < 256:
             _sudo_root[tgid] = st[1]
 
 
+_SHELLS = ("sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "tcsh", "csh", "ash", "busybox")
+_SUDO_NOCMD = frozenset("eklvKVh")   # sudoedit, listar, validar, olvidar…: ninguna orden corre como root
+
+
+def _sudo_command(argv: list[str]) -> str | None:
+    """La orden que pide `sudo` (lo primero que no es opción, con su tabla de opciones); "" con -i/-s sin orden (una
+    shell); None si no ejecuta nada como root (-e, -l, -v, -k…)."""
+    i, shell = 1, False
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            break
+        if not a.startswith("-") or a == "-":
+            break
+        if a.startswith("--"):
+            name, eq, _v = a[2:].partition("=")
+            full = _long_opt(name)
+            if full in ("login", "shell"):
+                shell = True
+            elif full in ("edit", "list", "validate", "reset-timestamp", "remove-timestamp", "version", "help"):
+                return None
+            if full is not None and SUDO_LONG[full] == 1 and not eq:
+                i += 1
+            i += 1
+            continue
+        j = 1
+        while j < len(a):
+            c = a[j]
+            if c in "is":
+                shell = True
+            elif c in _SUDO_NOCMD:
+                return None
+            if c in SUDO_ARG_SHORT:
+                if j == len(a) - 1:
+                    i += 1
+                break
+            if c in SUDO_OPT_SHORT:
+                break
+            j += 1
+        i += 1
+    if i < len(argv):
+        return argv[i]
+    return "" if shell else None
+
+
+def _sudo_parent(ppid: int | None) -> int | None:
+    """El sudo ya root del que viene: su padre, o el padre del monitor de sudo (use_pty, por defecto desde 1.9.14)."""
+    for p in (ppid, _born_parent(ppid) if ppid else None):
+        if p in _sudo_root:
+            return p
+    if ppid and os.path.basename(_exe(ppid)) in _SUDO:
+        st = _stat(ppid)
+        if st and st[0] in _sudo_root:
+            return st[0]
+    return None
+
+
 def sudo_child_exec(pid: int, ppid: int | None) -> None:
-    """Del exec (kexec), solo mientras haya un sudo que ya es root: el hijo de ese sudo que ejecuta otra cosa como root
-    es la orden autorizada; su sesión la administra quien la abrió."""
-    if not _sudo_root or ppid not in _sudo_root:
+    """Del exec (kexec), solo mientras haya un sudo que ya es root: el hijo de ese sudo que ejecuta COMO ROOT LA ORDEN
+    QUE PIDIÓ es la orden autorizada (sudo solo la lanza tras mirar sudoers y autenticar); su sesión la administra quien
+    la abrió. S-N1: un ayudante de PAM (pam_exec, pam_mount) que sudo lanza ANTES de autorizar no es la orden; un proceso
+    marcado nunca promociona."""
+    if not _sudo_root:
         return
-    st = _stat(ppid)
-    if not st or st[1] != _sudo_root.get(ppid):
-        _sudo_root.pop(ppid, None)
+    sp = _sudo_parent(ppid)
+    if sp is None:
         return
+    st = _stat(sp)
+    if not st or st[1] != _sudo_root.get(sp):
+        _sudo_root.pop(sp, None)
+        return
+    if pid in _marked or sp in _marked or (ppid in _marked):
+        return
+    rec = _sudo_cmd.get(sp)
+    if not rec or rec[0] != st[1] or rec[1] is None:
+        return   # sin la orden que pidió no se sabe si este hijo es ella
+    cmd, exe = rec[1], _exe(pid)
     status = _status(pid)
-    if status and status["uid"][0] == 0 and os.path.basename(_exe(pid)) not in _SUDO:
+    if not status or status["uid"][0] != 0 or not exe or os.path.basename(exe) in _SUDO:
+        return
+    if cmd == "":
+        ok = os.path.basename(exe) in _SHELLS
+    else:
+        ok = os.path.basename(exe) == os.path.basename(cmd) and \
+            ("/" not in cmd or os.path.realpath(cmd) == os.path.realpath(exe))
+    if ok:
         note_admin_session(pid)
 
 
@@ -651,6 +742,31 @@ def note_admin_session(pid: int) -> None:
             _state["wake"]("admin-session")
         except Exception:  # noqa: BLE001
             pass
+
+
+_UNSET = object()
+
+
+def session_class(pid: int | None, loginuid=_UNSET, proc: str | None = None) -> str:
+    """La clase de quien hace algo, como la decide el núcleo (kguard.classify): «nonadmin» si escaló sin razón o su
+    cuenta se comprobó que no administra; «service» sin loginuid; «admin» en una sesión que se hizo root con un su/sudo
+    autenticado (tercera ronda, S6: antes que la lista de «no administra») o de una cuenta que administra dentro de su
+    slice; «unknown» solo dentro de su propia user-<lu>.slice (S5: fuera es un servicio que escribió un loginuid)."""
+    lu = _loginuid(pid, proc) if loginuid is _UNSET and pid is not None else (None if loginuid is _UNSET else loginuid)
+    if pid is not None and pid in _marked:
+        return "nonadmin"
+    if lu is None:
+        return "service"
+    if pid is not None and admin_session(pid, proc):
+        return "admin"
+    yes = _is_admin(lu)
+    if yes is False:
+        return "nonadmin"
+    cg = _cgroup(pid, proc) if pid is not None else ""
+    inside = not cg or f"user.slice/user-{lu}.slice/" in cg + "/"   # ya no está: no se puede decir que esté fuera
+    if yes:
+        return "admin" if inside else "service"
+    return "unknown" if inside else "service"
 
 
 def admin_session(pid: int, proc: str | None = None) -> bool:
@@ -797,7 +913,11 @@ def _parent_excuses(tgid: int, ppid: int, what: str) -> bool:
 def sudo_exec(pid: int, argv: list[str], enforce=None) -> dict | None:
     """El exec de sudo (lo apunta kexec, ya con su línea de órdenes): en el aviso de cambio de uid, que llega ANTES, la
     línea de órdenes puede no estar aún (el núcleo la pone al terminar de cargar el programa). Con -R desde quien no
-    administra, la misma escalada que si se hubiera visto entonces (CVE-2025-32463)."""
+    administra, la misma escalada que si se hubiera visto entonces (CVE-2025-32463). Apunta además la orden que pide
+    (S-N1: solo el hijo que la ejecuta promociona la sesión)."""
+    st0 = _stat(pid)
+    if st0 and len(_sudo_cmd) < 1024:
+        _sudo_cmd[pid] = (st0[1], _sudo_command(argv))
     if not _sudo_chroot(argv):
         return None
     st = _stat(pid)
@@ -983,13 +1103,20 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
 
 
 # ── H5: alguien se engancha a quien guarda contraseñas o llaves ──────────────
-def memory_sev(loginuid: int | None, exe: str | None) -> str:
-    """La gravedad de abrir la memoria de sshd, sudo o un agente, por quién (revisión 0.1.2, bloque 7, O10; la misma
-    regla que kguard._sev): una sesión de administración, informativo (gdb, strace); una desconocida, medio; quien se
-    comprobó que no administra, crítico; un servicio, crítico solo si su programa no es de ningún paquete o corre desde
-    un sitio temporal: un EDR o un escáner de memoria, KernelCare/libcare o CRIU son de paquete (alto, sin suspender)."""
-    if loginuid is not None:
-        return {True: "info", False: "crit"}.get(_is_admin(loginuid), "med")
+def memory_sev(loginuid: int | None, exe: str | None, pid: int | None = None) -> str:
+    """La gravedad de abrir la memoria de sshd, sudo o un agente, por quién: la misma regla en el núcleo, el conector y
+    auditd (revisión 0.1.2, bloque 7, O10; tercera ronda, O-N3 y punto 13). Una sesión de administración (también la de
+    un su/sudo autenticado), informativo (gdb, strace); una desconocida, medio; quien se comprobó que no administra,
+    alto (en 0.1.2 la memoria solo se apunta); un servicio, crítico solo si su programa no es de ningún paquete o corre
+    desde un sitio temporal: un EDR o un escáner de memoria, KernelCare/libcare o CRIU son de paquete (alto)."""
+    cls = session_class(pid, loginuid) if pid is not None else (
+        "service" if loginuid is None else {True: "admin", False: "nonadmin"}.get(_is_admin(loginuid), "unknown"))
+    if cls == "admin":
+        return "info"
+    if cls == "unknown":
+        return "med"
+    if cls == "nonadmin":
+        return "high"
     from arx.modules import kguard
     return "crit" if kguard.temp_exe(exe) or kguard._packaged(exe) is False else "high"
 
@@ -1007,7 +1134,7 @@ def on_ptrace(victim: int, tracer: int) -> dict | None:
     lu = _loginuid(tracer)
     admin = lu is not None and _is_admin(lu) is True
     st = _status(tracer)
-    f_sev = memory_sev(lu, exe)
+    f_sev = memory_sev(lu, exe, tracer)
     f = {"kind": "ptrace_attach", "sev": f_sev,
          "detail": tr("{exe} (pid {pid}) attached to {victim} (pid {vpid}) and can read its memory",
                       exe=exe or "?", pid=tracer, victim=vexe or comm, vpid=victim)
@@ -1243,7 +1370,7 @@ def status() -> dict:
 def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _lock:
-        for c in (_creds, _gcreds, _why, _reported, _marked, _inherited, _admin_scopes, _sudo_root):
+        for c in (_creds, _gcreds, _why, _reported, _marked, _inherited, _admin_scopes, _sudo_root, _sudo_cmd):
             c.clear()
         _pending.clear()
         _verify.clear()

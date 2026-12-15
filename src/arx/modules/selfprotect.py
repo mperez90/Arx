@@ -423,7 +423,7 @@ class Keeper:
                     at["accounts"] = now
                     admins_, nonadmins, changed = self.accounts.refresh()
                     if changed or not getattr(self, "_accounts_set", False):
-                        maps.set_accounts(admins_, nonadmins)
+                        maps.set_accounts(admins_, nonadmins, getattr(self.accounts, "last_slices", None))
                         self._accounts_set = True
                 if kc is not None:
                     if now - at["mounted"] >= 30.0:

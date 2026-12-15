@@ -324,7 +324,7 @@ def audit_events(admins, events=None, proc: str = "/proc") -> list[dict]:
         auid = _auid(f)
         exe = f.get("exe") or "?"
         admin = auid is not None and privwatch._is_admin(auid) is True
-        out.append({"kind": "memory_access", "sev": privwatch.memory_sev(auid, f.get("exe")),
+        out.append({"kind": "memory_access", "sev": privwatch.memory_sev(auid, f.get("exe"), _int(f.get("pid"))),
                     "detail": tr("{exe} (pid {pid}) read the memory of {victim} (pid {vpid}) with {call}",
                                  exe=exe, pid=f.get("pid"), victim=comm, vpid=victim,
                                  call=f.get("SYSCALL") or f.get("syscall") or "process_vm_readv")
@@ -418,9 +418,10 @@ def _context(r: dict, admins) -> str | None:
     lu = r.get("loginuid")
     if lu is None:
         return "service"   # sin sesión: lo lanzó un servicio (o init)
-    if admins is None:
-        return None   # sin saber quién administra, una sesión no se juzga
-    return None if lu in admins else "session"
+    # tercera ronda (punto 2): solo una cuenta COMPROBADA que no administra es «session»; lo de quien administra, o de
+    # una cuenta que no se sabe (None), no se juzga
+    from arx.modules import privwatch
+    return "session" if privwatch._is_admin(lu) is False else None
 
 
 def _ctx_text(ctx: str, r: dict) -> str:

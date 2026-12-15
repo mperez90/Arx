@@ -388,7 +388,7 @@ class Elevation(unittest.TestCase):
         self.p.add(1300, 1, 150, uids=(0,) * 4, exe="/usr/sbin/sshd", comm="sshd")
         self.p.add(1301, 1, 700, uids=(0,) * 4, exe="/usr/bin/gdb", loginuid=1000)
         f = privwatch.on_ptrace(1300, 1301)
-        self.assertEqual((f["kind"], f["sev"], f["fp_key"]), ("ptrace_attach", "crit",
+        self.assertEqual((f["kind"], f["sev"], f["fp_key"]), ("ptrace_attach", "high",   # punto 13: solo se apunta
                                                               "ptrace_attach|/usr/bin/gdb|/usr/sbin/sshd"))
         privwatch.set_admins({0, 1000})
         self.assertEqual(privwatch.on_ptrace(1300, 1301)["sev"], "info")   # O5: gdb de quien administra
@@ -498,9 +498,98 @@ class AdminSessions(unittest.TestCase):
         with mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid"):
             privwatch.on_uid(400, 0, 0, 0)
         self.assertFalse(privwatch.admin_session(400))                  # aún no: puede ser que no esté en sudoers
+        privwatch.sudo_exec(400, ["sudo", "-n", "fdisk", "-l"])        # la orden que pidió (kexec, en su exec)
+        # S-N1: un ayudante de PAM que sudo lanza como root ANTES de autorizar no es la orden
+        self.p.add(402, 400, 155, uids=(0,) * 4, exe="/usr/local/bin/pam-notify", loginuid=1000, cgroup=scope)
+        privwatch.sudo_child_exec(402, 400)
+        self.assertFalse(privwatch.admin_session(402))
         self.p.add(401, 400, 160, uids=(0,) * 4, exe="/usr/bin/fdisk", loginuid=1000, cgroup=scope)
         privwatch.sudo_child_exec(401, 400)
         self.assertTrue(privwatch.admin_session(401))
+
+    def test_sudo_through_its_monitor_and_a_login_shell(self):
+        """use_pty (por defecto desde sudo 1.9.14): la orden es hija del monitor, otro sudo; `sudo -i`, una shell."""
+        scope = "user.slice/user-1000.slice/session-11.scope"
+        sudo = os.path.join(self.p.root, "sudo")
+        open(sudo, "w").close()
+        self.p.add(500, 1, 150, uids=(1000,) * 4, exe=sudo, loginuid=1000, cgroup=scope)
+        self.snap()
+        self.p.add(500, 1, 150, uids=(0,) * 4, exe=sudo, loginuid=1000, cgroup=scope)
+        with mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid"):
+            privwatch.on_uid(500, 0, 0, 0)
+        privwatch.sudo_exec(500, ["sudo", "-i"])
+        self.p.add(501, 500, 160, uids=(0,) * 4, exe=sudo, loginuid=1000, cgroup=scope)      # el monitor
+        self.p.add(502, 501, 170, uids=(0,) * 4, exe="/usr/bin/bash", argv=["-bash"], loginuid=1000, cgroup=scope)
+        privwatch.sudo_child_exec(502, 501)
+        self.assertTrue(privwatch.admin_session(502))
+        self.assertEqual(privwatch._sudo_command(["sudo", "-u", "bob", "-e", "/etc/x"]), None)
+        self.assertEqual(privwatch._sudo_command(["sudo", "-g", "adm", "--", "less", "/var/log/syslog"]), "less")
+
+    def test_an_exploit_does_not_promote_the_session(self):
+        """S-N1: ni un proceso marcado, ni una copia que no es el set-uid del sistema, ni un pkexec sin programa
+        (PwnKit corre con argc 0)."""
+        scope = "user.slice/user-1000.slice/session-12.scope"
+        pk = os.path.join(self.p.root, "pkexec")
+        open(pk, "w").close()
+        self.p.add(900, 200, 500, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000, cgroup=scope)
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000, cgroup=scope)
+        self.snap()
+        self.p.add(900, 200, 500, uids=(1000, 0, 0, 0), exe=pk, argv=[""], loginuid=1000, cgroup=scope)
+        genuine = mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid")
+        with genuine:
+            self.assertIsNone(privwatch.on_uid(900, 1000, 0, 0))
+            self.p.add(900, 200, 500, uids=(0,) * 4, exe=pk, argv=[""], loginuid=1000, cgroup=scope)
+            privwatch.on_uid(900, 0, 0, 0)                              # el payload: setuid(0) sin autenticar
+        self.assertNotIn(scope, privwatch._admin_scopes)
+        # una copia de su que no es la del sistema (program_reason no la justifica): nada
+        su = os.path.join(self.p.root, "su")
+        open(su, "w").close()
+        self.p.add(910, 200, 600, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000, cgroup=scope)
+        self.snap()
+        self.p.add(910, 200, 600, uids=(1000, 0, 0, 0), exe=su, loginuid=1000, cgroup=scope)
+        privwatch._creds[910] = (1000, 1000, 1000, 1000)
+        with mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: None), \
+                mock.patch.object(privwatch, "_elevation", lambda *a, **k: None):
+            privwatch._creds[910] = (1000, 0, 0, 0)
+            self.p.add(910, 200, 600, uids=(0,) * 4, exe=su, loginuid=1000, cgroup=scope)
+            privwatch.on_uid(910, 0, 0, 0)
+        self.assertNotIn(scope, privwatch._admin_scopes)
+        # el su genuino, pero el proceso viene de una escalada sin razón (marcado): tampoco
+        privwatch._marked[920] = {"pid": 920, "birth": 700, "root": (920, 700)}
+        self.p.add(920, 200, 700, uids=(1000, 0, 0, 0), exe=su, loginuid=1000, cgroup=scope)
+        privwatch._creds[920] = (1000, 0, 0, 0)
+        self.p.add(920, 200, 700, uids=(0,) * 4, exe=su, loginuid=1000, cgroup=scope)
+        with genuine:
+            privwatch.on_uid(920, 0, 0, 0)
+        self.assertNotIn(scope, privwatch._admin_scopes)
+
+    def test_the_session_class_like_the_kernel_decides_it(self):
+        """S6: una sesión de su/sudo autenticado es de administración antes que «no administra»; S5: un loginuid que no
+        se sabe clasificar fuera de su user-<lu>.slice es un servicio."""
+        privwatch.set_admins({0}, nonadmins={1000})
+        scope = "user.slice/user-1000.slice/session-13.scope"
+        self.p.add(950, 1, 150, uids=(0,) * 4, exe="/usr/bin/apt", loginuid=1000, cgroup=scope)
+        self.assertEqual(privwatch.session_class(950), "nonadmin")
+        privwatch._admin_scopes[scope] = {"uid": 1000}
+        self.assertEqual(privwatch.session_class(950), "admin")
+        self.assertEqual(ransomware._session_class(1000, 950), "admin")
+        with mock.patch.object(kguard, "_packaged", return_value=True):
+            self.assertEqual(kguard._sev({"class": "nonadmin", "pid": 950, "exe": "/usr/sbin/grub-install"}, "blk"),
+                             "info")
+        self.p.add(960, 1, 150, uids=(33,) * 4, exe="/usr/sbin/php-fpm", loginuid=4000000,
+                   cgroup="system.slice/php-fpm.service")
+        self.assertEqual(privwatch.session_class(960), "service")
+        self.p.add(961, 1, 150, uids=(1500,) * 4, exe="/usr/bin/bash", loginuid=1500,
+                   cgroup="user.slice/user-1500.slice/session-2.scope")
+        privwatch.set_admins({0}, nonadmins=set())
+        self.assertEqual(privwatch.session_class(961), "unknown")
+        # punto 13: lo de quien no administra en un gancho que solo apunta, alto; en credenciales o negado, crítico
+        ev = {"class": "nonadmin", "pid": 999999, "exe": "/usr/bin/gdb"}
+        self.assertEqual(kguard._sev(ev, "ptrace"), "high")
+        self.assertEqual(kguard._sev({**ev, "denied": True}, "ptrace"), "crit")
+        self.assertEqual(kguard._sev(ev, "setuid"), "crit")
+        # punto 8: una transacción de paquetes es baja sea quien sea
+        self.assertEqual(kguard._sev({**ev, "package_tx": True}, "blk"), "low")
 
 
 class LoginRecords(unittest.TestCase):
@@ -833,6 +922,9 @@ class ExecTap(unittest.TestCase):
         kexec.drain()
         kcover._state["stops"].clear()
         kcover._state["reported"].clear()
+        privwatch.reset()
+        self.addCleanup(privwatch.reset)
+        privwatch.set_admins({0, 1000}, nonadmins={1001})     # punto 2: «no administra», solo lo comprobado
 
     def test_only_touch_and_systemctl_are_kept(self):
         self.p.add(10, 1, 5, exe="/usr/bin/ls")
@@ -848,7 +940,8 @@ class ExecTap(unittest.TestCase):
         self.assertEqual(kcover._touch_forges(["touch", "-cr", "/bin/ls", "f"]), "-r")
         self.assertIsNone(kcover._touch_forges(["touch", "-c", "f"]))
         r = {"exe": "/usr/bin/touch", "argv": ["touch", "-r", "/bin/ls", "/usr/local/bin/x"], "package": False}
-        got = kcover.judge_execs({0, 1000}, [
+        got = kcover.judge_execs(None, [
+            {**r, "loginuid": 1500, "cgroup": "user.slice/user-1500.slice/session-5.scope"},   # sin comprobar: nada
             {**r, "loginuid": None, "cgroup": "system.slice/nginx.service"},
             {**r, "loginuid": 0, "cgroup": "system.slice/cron.service"},
             {**r, "loginuid": 1001, "cgroup": "user.slice/user-1001.slice/session-4.scope"},
@@ -914,6 +1007,7 @@ class ExecTap(unittest.TestCase):
         self.assertEqual([(f["kind"], f["sev"]) for f in got], [("service_stop", "high")])
         self.assertEqual(got[0]["target"]["requester"], "/tmp/wipe.sh")
         # quien administra, o reiniciar (restart), no
+        privwatch.set_admins({0, 1001}, nonadmins=set())
         self.assertEqual(kcover.judge_execs({0, 1001}, [{**base, "argv": ["systemctl", "stop", "a", "b", "c", "d",
                                                                           "e"]}], now=now + 20), [])
 
@@ -1026,7 +1120,7 @@ class Audit(unittest.TestCase):
         privwatch.set_admins({0}, nonadmins={1001})
         got = kcover.audit_events({0}, {"arx_procmem": [[line]], "arx_userns": [[uns]]}, proc=p.root)
         self.assertEqual([(f["kind"], f["sev"], f["target"]["victim_comm"]) for f in got],
-                         [("memory_access", "crit", "sshd")])
+                         [("memory_access", "high", "sshd")])   # quien no administra: alto (punto 13)
         self.assertEqual(list(privwatch._userns)[0]["pid"], 4200)
         # una cuenta que no se sabe si administra: medio (nunca crítico por no saber)
         privwatch.set_admins({0}, nonadmins=set())

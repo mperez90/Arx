@@ -165,6 +165,48 @@ class KernelCover(unittest.TestCase):
         self.assertTrue(ev and not ev[0]["denied"] and ev[0]["mode"] == "nolu", ev)
         self.assertFalse(self.kguard.should_stop(ev[0]))
 
+    def _scope_id(self) -> int:
+        cg = open("/proc/self/cgroup").read().strip().split("::", 1)[1].strip("/")
+        parts = cg.split("/")
+        return os.stat("/sys/fs/cgroup/" + "/".join(parts[:3])).st_ino
+
+    def test_an_authenticated_su_session_is_an_administrators(self):
+        """Tercera ronda (S6/O1): la sesión que se hizo root con un su/sudo autenticado es de administración ANTES de
+        mirar la lista de «no administra»: un Debian sin sudo se administra con `su -`."""
+        cmd = f"su {USER} -s /bin/sh -c \"{self.pycap} -c 'import os; os.setuid(0)'\""
+        self.as_admin(False)
+        self.kc.maps.set_sessions({self._scope_id()})
+        try:
+            rc, out = sh(cmd)
+            self.assertEqual(rc, 0, out)
+            ev = [e for e in self.events() if e["hook"] == "setuid"]
+            self.assertTrue(ev and ev[0]["class"] == "admin" and not ev[0]["denied"], ev)
+        finally:
+            self.kc.maps.set_sessions(set())
+        self.assertNotEqual(sh(cmd)[0], 0)                       # sin la sesión de su: no administra, negado
+
+    def test_a_loginuid_nobody_knows_outside_its_slice_is_a_service(self):
+        """S5: un servicio que escribe un loginuid cualquiera (1, o un uid que no existe) no pasa a «desconocido»."""
+        import pwd
+        uid = pwd.getpwnam(USER).pw_uid
+        child = ("import ctypes, os\n"
+                 "libc = ctypes.CDLL(None, use_errno=True)\n"
+                 "class H(ctypes.Structure): _fields_ = [('v', ctypes.c_uint32), ('p', ctypes.c_int)]\n"
+                 "class D(ctypes.Structure): _fields_ = [('e', ctypes.c_uint32), ('p', ctypes.c_uint32), "
+                 "('i', ctypes.c_uint32)]\n"
+                 "open('/proc/self/loginuid', 'w').write('4000000')\n"
+                 f"libc.prctl(8, 1, 0, 0, 0); os.setresgid({uid}, {uid}, {uid}); os.setresuid({uid}, {uid}, {uid})\n"
+                 "h = H(0x20080522, 0); d = (D * 2)(); d[0].e = d[0].p = 1 << 7\n"
+                 "assert libc.capset(ctypes.byref(h), d) == 0\n"
+                 "try:\n    os.setuid(0); print('OK')\nexcept OSError as e:\n    print('EPERM')\n")
+        self.as_admin(False)
+        self.kc.maps.set_slices(self.kguard.Accounts(judge=lambda u: None).slices())
+        r = subprocess.run(["systemd-run", "--wait", "--pipe", "-q", "python3", "-c", child], capture_output=True,
+                           text=True, timeout=60)
+        self.assertIn("EPERM", r.stdout + r.stderr)
+        ev = [e for e in self.events() if e["hook"] == "setuid"]
+        self.assertTrue(ev and ev[0]["class"] == "service" and ev[0]["denied"], ev)
+
     def test_memory_of_sshd(self):
         rc, pid = sh("pgrep -o -x sshd || pgrep -o sshd")
         if rc != 0:
@@ -282,9 +324,12 @@ class BpfLoads(unittest.TestCase):
         mg.maps.set_accounts({0: 1, lu: slices.get(lu, 1)}, set())
         self.assertTrue(load())
         self.assertEqual(mg.loads()[0]["decision"], "admin")
-        mg.maps.set_accounts({0: 1}, set())       # desconocida: solo se apunta
+        mg.maps.set_accounts({0: 1}, set(), slices)   # desconocida, dentro de su slice: solo se apunta
         self.assertTrue(load())
         self.assertEqual(mg.loads()[0]["decision"], "unknown")
+        mg.maps.set_slices({})                          # sin su slice (S5): un servicio
+        self.assertTrue(load())
+        self.assertEqual(mg.loads()[0]["class"], "service")
 
 
 @unittest.skipUnless(_ready(), "root en Linux, setcap y la cuenta de pruebas")
