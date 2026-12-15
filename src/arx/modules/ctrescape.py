@@ -340,18 +340,48 @@ def _born_box(pid: int) -> str | None:
         return None
 
 
+# Revisión #12 (coordinado con L1-9): el linaje en el núcleo (kshield, BPF en el fork y el exec, en el gate) es la vía
+# principal; este linaje por el conector de procesos es el respaldo donde aquel no carga (sin BTF, sin raw tracepoints,
+# o sin el gate). Se pregunta al gate una vez por minuto.
+KERNEL_LINEAGE_EVERY_S = 60
+_kernel_lineage = {"at": -1e9, "on": False}
+
+
+def kernel_lineage_active(now: float | None = None) -> bool:
+    now = time.monotonic() if now is None else now
+    if now - _kernel_lineage["at"] < KERNEL_LINEAGE_EVERY_S:
+        return _kernel_lineage["on"]
+    _kernel_lineage["at"] = now
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "lineage"}, timeout=2.0) or {}
+    except Exception:  # noqa: BLE001
+        r = {}
+    _kernel_lineage["on"] = bool(r.get("ok"))
+    return _kernel_lineage["on"]
+
+
+def _start_of(pid: int, proc: str = PROC) -> int | None:
+    stat = _read(f"{proc}/{pid}/stat", 1024)
+    try:
+        return int(stat.rsplit(")", 1)[1].split()[19])
+    except (IndexError, ValueError):
+        return None
+
+
 def lineage_escapes(proc: str = PROC, host: dict | None = None, boxed=None) -> list[dict]:
     """0.1.2 · lim-red (L2-12): procesos que NACIERON en un contenedor (born: el contenedor de nacimiento se hereda en
     cada fork) y viven en el espacio de pids Y en el de montaje del host. Ningún proceso del contenedor llega ahí sin
-    setns (nsenter, o la llamada a mano): con un doble fork y fuera de su cgroup, ya no comparte nada más con él."""
+    setns (nsenter, o la llamada a mano): con un doble fork y fuera de su cgroup, ya no comparte nada más con él. La
+    marca solo vale para ESE proceso (pid e inicio): un número reutilizado no hereda nada."""
+    from arx.modules import born
     host = host or host_ns(proc)
     if not host.get("pid") or not host.get("mnt"):
         return []
     if boxed is None:
-        from arx.modules import born
         boxed = born.boxed()
     out = []
-    for pid, box_id in list(boxed.items())[:4096]:
+    for pid in list(boxed)[:4096]:
         if _ns(pid, "pid", proc) != host["pid"] or _ns(pid, "mnt", proc) != host["mnt"]:
             continue
         try:
@@ -360,11 +390,10 @@ def lineage_escapes(proc: str = PROC, host: dict | None = None, boxed=None) -> l
             continue
         if RUNTIME_HELPERS.match(os.path.basename(exe)):
             continue
-        stat = _read(f"{proc}/{pid}/stat", 1024)
-        try:
-            start = int(stat.rsplit(")", 1)[1].split()[19])
-        except (IndexError, ValueError):
-            start = None
+        start = _start_of(pid, proc)
+        box_id = born.birth_box(pid, start)
+        if not box_id:
+            continue
         left = containers.identify(_read(f"{proc}/{pid}/cgroup")) is None   # además, fuera de su cgroup
         out.append({"pid": pid, "exe": exe, "box": {"id": box_id}, "escaped": "lineage", "tool": False,
                     "start": start, "drift": left})
@@ -383,8 +412,9 @@ def on_exec(pid: int, proc: str = PROC, now: float | None = None) -> dict | None
     box = containers.identify(_read(f"{proc}/{pid}/cgroup"))
     if not box:
         # 0.1.2 · lim-red (L2-12): ya fuera de su cgroup, pero nacido en un contenedor y en el pid y el montaje del host:
-        # se anota al instante (su exec) para el barrido
-        for ev in lineage_escapes(proc, boxed={pid: b} if (b := _born_box(pid)) else {}):
+        # se anota al instante (su exec) para el barrido. Solo de respaldo (revisión #12): con el linaje del núcleo, no
+        b = None if kernel_lineage_active() else _born_box(pid)
+        for ev in lineage_escapes(proc, boxed={pid: b} if b else {}):
             ev["at"] = time.time()
             _events.append(ev)
             return ev
@@ -647,13 +677,39 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
         if age is None or age >= ESCAPE_MIN_AGE_S:
             candidates.append({**m, "escaped": "cgroup", "tool": False})
             drift_boxes.add(str((m.get("box") or {}).get("id")))   # salir a mano del cgroup ya es un acto hostil
-    for o in lineage_escapes(proc, host):   # 0.1.2 · lim-red (L2-12): fuera de todo, pero nacido en su contenedor
+    try:   # revisión #12: lo que hoy está en un contenedor, sembrado (un exec que el tope no miró sigue con linaje)
+        from arx.modules import born
+        born.seed((d["pid"], str(d["box"].get("id") or ""), d.get("start")) for d in procs)
+    except Exception:  # noqa: BLE001
+        pass
+    for o in [] if kernel_lineage_active() else lineage_escapes(proc, host):
+        # 0.1.2 · lim-red (L2-12): fuera de todo, pero nacido en su contenedor (respaldo del linaje del núcleo, L1-9)
         age = _age(o.get("start"), proc) if o.get("start") is not None else None
         if age is None or age >= ESCAPE_MIN_AGE_S:
             ref = next((d for d in procs if str(d["box"].get("id", "")).startswith(o["box"]["id"][:12])), None)
             candidates.append({**o, "box": (ref or {}).get("box") or o["box"], "image": (ref or {}).get("image")})
             drift_boxes.add(str(((ref or {}).get("box") or o["box"]).get("id")))
     candidates.sort(key=lambda ev: ev.get("escaped") != "cgroup")   # lo más grave primero: no lo tapa otro igual
+    # revisión #12: un mismo proceso (pid e inicio) visto por varias vías (el hilo de exec, el barrido, el linaje del
+    # núcleo o el de respaldo) es UN candidato: el primero (lo más grave va antes), con lo que sumen los demás (el drift,
+    # y el contenedor con nombre si el primero solo traía su cgroup)
+    once: dict = {}
+    unique = []
+    for ev in candidates:
+        pid = ev.get("pid")
+        ident = (pid, ev.get("start") if ev.get("start") is not None else _start_of(pid, proc)) \
+            if isinstance(pid, int) else (id(ev), None)
+        kept = once.get(ident)
+        if kept is None:
+            once[ident] = ev
+            unique.append(ev)
+            continue
+        if ev.get("drift") and not kept.get("drift"):
+            kept["drift"] = True
+        if str((kept.get("box") or {}).get("id", "")).startswith("cgroup-") and \
+                not str((ev.get("box") or {}).get("id", "")).startswith("cgroup-"):
+            kept["box"], kept["image"] = ev["box"], ev.get("image") or kept.get("image")
+    candidates = unique
     for ev in candidates:
         box = ev["box"]
         ref = by_box.get(str(box.get("id"))) or {}
