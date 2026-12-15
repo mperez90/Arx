@@ -105,6 +105,8 @@ class GrantIsRoot(unittest.TestCase):
         with open(mine, "w") as f:
             f.write("#!/bin/sh\n")
         os.chmod(mine, 0o755)
+        if os.geteuid() == 0:   # como root: el script es de la cuenta
+            os.chown(mine, 65534, 65534)
         self.assertTrue(self.root(f"(root) NOPASSWD: {mine}"), "lo reescribe y es root")
         self.assertTrue(self.root(f"(root) /usr/bin/python3 {mine}"), "su script")
         self.assertTrue(self.root("(root) /usr/bin/python3 tool.py"), "un script del directorio actual")
