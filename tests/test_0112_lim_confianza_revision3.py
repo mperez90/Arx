@@ -165,5 +165,83 @@ class T8_DigestSizeAndWeakKeys(unittest.TestCase):
                       openpgp.keyring_fprs(_pgptest._pkt(6, bytes(body))))
 
 
+class T4_SnapshotCacheChecksTheSignedSums(unittest.TestCase):
+    """La caché persistente de snapshot (R9) se creía a sí misma: un Packages cambiado en disco (con un .deb con puerta
+    trasera «en el índice de su momento») pasaba por firmado sin volver a tocar la red."""
+
+    def setUp(self):
+        import gzip
+        import hashlib
+        import tempfile
+        from unittest import mock
+        self.tmp = tempfile.mkdtemp(prefix="arx-t4-")
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.tmp})
+        p.start()
+        self.addCleanup(p.stop)
+        from arx.modules import snapshot
+        self.snapshot = snapshot
+        snapshot.clear()
+        self.addCleanup(snapshot.clear)
+        self.key = _pgptest.Key(b"\x44" * 32)
+        self.certs = openpgp.read_keyring(self.key.keyring())
+
+        def index(sha: str, size: int) -> bytes:
+            return gzip.compress((f"Package: openssh-server\nVersion: 1:9.2p1-1\nArchitecture: amd64\n"
+                                  f"Filename: pool/main/o/openssh/x.deb\nSize: {size}\nSHA256: {sha}\n\n").encode())
+        self.index = index
+        self.good = index(hashlib.sha256(b"good deb").hexdigest(), 8)
+        rel = (f"Origin: Debian\nCodename: bookworm\nSHA256:\n"
+               f" {hashlib.sha256(self.good).hexdigest()} {len(self.good)} main/binary-amd64/Packages.gz\n")
+        self.base = "https://snapshot.debian.org/archive/debian/20240101T000000Z"
+        self.files = {f"{self.base}/dists/bookworm/InRelease": self.key.clearsign(rel),
+                      f"{self.base}/dists/bookworm/main/binary-amd64/Packages.gz": self.good}
+        self.cand = {"base": self.base, "suite": "bookworm", "comp": "main", "arch": "amd64"}
+
+    def _record(self, online: bool):
+        from unittest import mock
+        get = (lambda url, limit, budget=None: self.files.get(url)) if online else (lambda *a, **k: None)
+        with mock.patch.object(self.snapshot, "_get", get):
+            self.snapshot.clear()
+            return self.snapshot._signed_record(self.cand, self.certs, "openssh-server", "1:9.2p1-1", "amd64",
+                                                [10 ** 9])
+
+    def test_a_tampered_cached_index_is_not_believed(self):
+        import glob
+        import hashlib
+        rec = self._record(online=True)
+        self.assertEqual(rec["sha256"], hashlib.sha256(b"good deb").hexdigest())
+        self.assertEqual(self._record(online=False)["sha256"], rec["sha256"])     # de la caché, sin red
+        cached = glob.glob(os.path.join(self.tmp, "snapshot-cache", "*_Packages.gz"))[0]
+        evil = self.index(hashlib.sha256(b"backdoored deb").hexdigest(), 14)
+        with open(cached, "wb") as f:
+            f.write(evil)
+        self.assertIsNone(self._record(online=False))                             # no se cree
+        self.assertFalse(os.path.exists(cached))                                  # y se borra
+        self.assertEqual(self._record(online=True)["sha256"], rec["sha256"])      # se vuelve a bajar
+
+    def test_a_tampered_cached_inrelease_is_not_believed(self):
+        import glob
+        self.assertIsNotNone(self._record(online=True))
+        ir = glob.glob(os.path.join(self.tmp, "snapshot-cache", "*_InRelease"))[0]
+        with open(ir, "rb") as f:
+            raw = f.read()
+        with open(ir, "wb") as f:
+            f.write(raw.replace(b"bookworm", b"bookwurm"))
+        self.assertIsNone(self._record(online=False))
+
+    def test_the_index_swapped_after_reading_it_in_the_same_pass(self):
+        import glob
+        import hashlib
+        from unittest import mock
+        with mock.patch.object(self.snapshot, "_get", lambda url, limit, budget=None: self.files.get(url)):
+            self.snapshot.clear()
+            args = (self.cand, self.certs, "openssh-server", "1:9.2p1-1", "amd64", [10 ** 9])
+            self.assertIsNotNone(self.snapshot._signed_record(*args))
+            cached = glob.glob(os.path.join(self.tmp, "snapshot-cache", "*_Packages.gz"))[0]
+            with open(cached, "wb") as f:
+                f.write(self.index(hashlib.sha256(b"backdoored deb").hexdigest(), 14))
+            self.assertIsNone(self.snapshot._signed_record(*args))
+
+
 if __name__ == "__main__":
     unittest.main()

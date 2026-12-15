@@ -155,12 +155,10 @@ def _signed_record(cand: dict, certs: list, pkg: str, version: str, arch: str, b
     from arx import openpgp
     from arx.modules import aptchain
     ckey = (cand["base"], cand["suite"], cand["comp"], arch)
-    if ckey in _index_cache:
-        path = _index_cache[ckey]
-    elif _cache_get(ckey):
-        path = _index_cache[ckey] = _cache_get(ckey)
-    else:
-        path = None
+    got_c = _index_cache[ckey] if ckey in _index_cache else _cache_get(ckey, certs, cand["comp"], arch)
+    if got_c:
+        _index_cache[ckey] = got_c
+    elif ckey not in _index_cache:
         raw = _get(f"{cand['base']}/dists/{cand['suite']}/InRelease", MAX_INRELEASE, budget)
         got = openpgp.verify_cleartext(raw, certs) if raw else None   # histórico: la llave viva al firmar
         if got:
@@ -173,10 +171,15 @@ def _signed_record(cand: dict, certs: list, pkg: str, version: str, arch: str, b
                 import hashlib
                 if data is None or (hashlib.sha256(data).hexdigest(), len(data)) != tuple(sums[rel]):
                     continue
-                path = _cache_put(ckey, ext, data)
+                path = _cache_put(ckey, ext, data, raw)
+                got_c = (path, tuple(sums[rel])) if path else None
                 break
-        _index_cache[ckey] = path
-    if not path:
+        _index_cache[ckey] = got_c
+    if not got_c:
+        return None
+    path, want = got_c
+    if _file_sum(path) != want:    # T4: también entre una lectura y la siguiente de la misma pasada
+        _index_cache[ckey] = None
         return None
     recs = aptchain.deb_records(path, {(pkg, arch, version)})
     rec = recs.get((pkg, arch, version))
@@ -333,30 +336,72 @@ def _cache_name(ckey: tuple) -> str:
     return hashlib.sha256(json.dumps(list(ckey)).encode()).hexdigest()[:32]
 
 
-def _cache_get(ckey: tuple) -> str | None:
+def _file_sum(path) -> tuple[str, int] | None:
+    import hashlib
+    h, n = hashlib.sha256(), 0
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+                n += len(chunk)
+    except OSError:
+        return None
+    return h.hexdigest(), n
+
+
+def _cache_get(ckey: tuple, certs: list, comp: str, arch: str) -> tuple[str, tuple] | None:
+    """Tercera revisión de L3 (T4): un índice de la caché vale solo si su sha256 y su tamaño son los FIRMADOS. Con él
+    se guarda el InRelease de su momento, y al leer se vuelve a verificar con las llaves y se comprueba el índice contra
+    sus sumas: un índice cambiado en disco (para que un .deb con puerta trasera «salga» en él), uno a medio escribir o
+    uno de otra fecha no se usa; se borra y se vuelve a bajar."""
+    from arx import openpgp
+    from arx.modules import aptchain
     d = _cache_dir()
+    name = _cache_name(ckey)
+    try:
+        raw = (d / f"{name}_InRelease").read_bytes()
+    except OSError:
+        raw = None
+    sums = None
+    if raw:
+        got = openpgp.verify_cleartext(raw, certs) if certs else None
+        sums = aptchain.parse_release(got[0])[1] if got else None
     for ext in (".xz", ".gz", ""):
-        p = d / f"{_cache_name(ckey)}_Packages{ext}"
-        if p.exists():
-            return str(p)
+        p = d / f"{name}_Packages{ext}"
+        if not p.exists():
+            continue
+        want = (sums or {}).get(f"{comp}/binary-{arch}/Packages{ext}")
+        if want and _file_sum(p) == tuple(want):
+            return str(p), tuple(want)
+        for gone in (p, d / f"{name}_InRelease"):
+            try:
+                os.unlink(gone)
+            except OSError:
+                pass
     return None
 
 
-def _cache_put(ckey: tuple, ext: str, data: bytes) -> str | None:
-    """Revisión de L3 (R9): en el estado de Arx (nunca en /tmp) y para siempre (lo de una fecha no cambia), con tope."""
+def _write_private(p, data: bytes) -> None:
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, p)
+
+
+def _cache_put(ckey: tuple, ext: str, data: bytes, inrelease: bytes) -> str | None:
+    """Revisión de L3 (R9): en el estado de Arx (nunca en /tmp) y para siempre (lo de una fecha no cambia), con tope.
+    T4: con el InRelease firmado que da su sha256 y su tamaño (se comprueban al leer)."""
     d = _cache_dir()
     try:
         os.makedirs(d, mode=0o700, exist_ok=True)
         p = d / f"{_cache_name(ckey)}_Packages{ext}"
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp, p)
+        _write_private(d / f"{_cache_name(ckey)}_InRelease", inrelease)
+        _write_private(p, data)
         files = sorted(((e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(d) if e.is_file()))
         total = sum(x[1] for x in files)
         for _m, size, path in files:
-            if total <= CACHE_MAX_BYTES or path == str(p):
+            if total <= CACHE_MAX_BYTES or path in (str(p), str(d / f"{_cache_name(ckey)}_InRelease")):
                 continue
             os.unlink(path)
             total -= size
