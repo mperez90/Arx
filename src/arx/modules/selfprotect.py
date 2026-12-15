@@ -378,6 +378,20 @@ class Keeper:
                 self.events += [{"at": time.time(), "action": "kshield_escape", **e, "exe": _exe(e["pid"]),
                                  "comm": _comm(e["pid"])} for e in esc]
 
+    def _learn_self_clones(self, kc, events) -> None:
+        """Revisión de L1 (#3): un memfd negado que era la copia sellada de sí mismo de un runtime que Arx no conocía (un
+        runc con otra ruta u otro nombre): su resumen entra en `hashes` y la próxima vez pasa. Se dice."""
+        shield = getattr(kc, "shield", None)
+        if shield is None:
+            return
+        for ev in events:
+            try:
+                digest = bytes.fromhex(ev.get("self_clone") or "")
+            except ValueError:
+                continue
+            if len(digest) == 32:
+                shield.add_hash(digest)   # el hallazgo (bajo) sale del propio registro (kshield.findings_for)
+
     def _hold_op(self, req: dict) -> dict:
         """Del guardián (L1-8): marcar lo que va a retener ANTES del SIGSTOP, pedir su familia (lo que lanzó, aunque
         haya quedado huérfano) y soltar la marca."""
@@ -546,6 +560,12 @@ class Keeper:
                         # 60-90 s del barrido del guardián. L1-7: cada segundo (la clave lleva el ctime: un chmod o un
                         # enlace de root la cambia y, comprobada otra vez la capacidad, vuelve a valer al momento)
                         maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
+                    # revisión de L1 (#3): las excepciones de kshield, al momento si cambió la base de paquetes o se
+                    # actualizó un runtime conocido (antes, hasta 30 s sin poder arrancar contenedores)
+                    shield = getattr(kc, "shield", None) if kc is not None else None
+                    if shield is not None and (sig != at.get("pkgdb_shield") or shield.stale()):
+                        at["pkgdb_shield"] = sig
+                        self._shield_refresh()
                     at["pkgdb"] = sig
                     admins_, nonadmins, changed = self.accounts.refresh()
                     if changed or not getattr(self, "_accounts_set", False):
@@ -562,6 +582,7 @@ class Keeper:
                     if seq != kc.last_seq:
                         kc.last_seq = seq
                         got = [kguard.act(ev) for ev in kc.drain()]
+                        self._learn_self_clones(kc, got)
                 mg = self.mg
                 if mg is not None and mg.bpf_loads:   # H11: una carga de BPF no espera a los 2 s del repaso
                     mseq = mg.seq()

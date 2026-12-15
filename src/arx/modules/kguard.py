@@ -1469,6 +1469,8 @@ def should_stop(ev: dict) -> bool:
         # aprendida (bloque 7, O7)
     if ev.get("mode") == "nolu" and hook in ("ptrace", "blk", "blkpg", "agent"):
         return False
+    if ev.get("self_clone"):
+        return False   # revisión de L1 (#3): un runtime que se reejecuta desde su copia sellada (se aprende)
     if ev.get("denied") and hook == "credforge" and _ks.protected_daemon(ev.get("pid")):
         # 0.1.2 · lim-kernel: el núcleo ya negó; a sshd, journald o systemd no se les para nunca (un falso positivo
         # en la cuenta de credenciales no puede dejar a nadie sin entrar al servidor)
@@ -1505,6 +1507,12 @@ def act(ev: dict, *_ignored) -> dict:
     ev = {**ev, "exe": _exe(pid), "start": start, "admin": ev.get("class") == "admin"}
     if ev.get("hook") in ("blk", "blkpg"):
         ev["package_tx"] = package_transaction(pid)
+    if ev.get("hook") == "memexec" and ev.get("denied"):
+        # revisión de L1 (#3): ¿era la copia sellada de sí mismo de un runtime que Arx no conocía? No se para y se aprende
+        parent = ev.get("b") if isinstance(ev.get("b"), int) and ev.get("b", 0) > 1 else None
+        digest = _ks.self_clone(pid) or (_ks.self_clone(parent) if parent else None)
+        if digest:
+            ev["self_clone"] = digest.hex()
     if ev.get("birth_ns"):
         if not same_birth(pid, ev["birth_ns"], start):
             ev["exe"], ev["start"] = None, None   # ya es otro proceso: no se le toca

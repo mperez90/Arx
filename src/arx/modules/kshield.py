@@ -111,8 +111,8 @@ BPF_F_SLEEPABLE = 1 << 4
 BPF_F_NO_PREALLOC = 1
 BPF_PROG_TYPE_RAW_TRACEPOINT = 17
 LOCKDOWN_DENY = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER")
-LOCKDOWN_RECORD = ("LOCKDOWN_IOPORT", "LOCKDOWN_MSR", "LOCKDOWN_PCI_ACCESS", "LOCKDOWN_HIBERNATION",
-                   "LOCKDOWN_KEXEC", "LOCKDOWN_MMIOTRACE", "LOCKDOWN_ACPI_TABLES", "LOCKDOWN_TIOCSSERIAL",
+# revisión de L1 (#17): sin HIBERNATION (systemd-logind lo pregunta en cada CanHibernate) ni KEXEC (lo mira modguard)
+LOCKDOWN_RECORD = ("LOCKDOWN_IOPORT", "LOCKDOWN_MSR", "LOCKDOWN_PCI_ACCESS", "LOCKDOWN_MMIOTRACE", "LOCKDOWN_ACPI_TABLES", "LOCKDOWN_TIOCSSERIAL",
                    "LOCKDOWN_MODULE_PARAMETERS", "LOCKDOWN_EFI_TEST", "LOCKDOWN_XMON_WR", "LOCKDOWN_DBG_WRITE_KERNEL",
                    "LOCKDOWN_DBG_READ_KERNEL")
 
@@ -179,6 +179,7 @@ def offsets(btf: b.BTF) -> dict:
            "pid_numbers": m("pid", "numbers"), "upid_nr": m("upid", "nr"),
            "task_cred": m("task_struct", "cred"), "real_cred": m("task_struct", "real_cred"),
            "task_pid": m("task_struct", "pid"), "task_fs": m("task_struct", "fs"),
+           "real_parent": m("task_struct", "real_parent"),
            "nsproxy": m("task_struct", "nsproxy"), "thread_pid": m("task_struct", "thread_pid"),
            "pid_level": m("pid", "level"), "fs_root": m("fs_struct", "root"),
            "mnt_ns": m("nsproxy", "mnt_ns"), "mntns_inum": _mntns_inum(btf),
@@ -216,7 +217,7 @@ EXE_FIELDS = ("mm", "exe_file", "f_inode", "i_ino", "i_sb", "s_dev", "ctime_sec"
 def needs(hook: str) -> tuple:
     """Los desplazamientos (de kguard.offsets más los de aquí) sin los que cada programa no se ensambla."""
     common = EXE_FIELDS + ("f_path", "path_dentry", "d_name", "qstr_name")
-    return {"memexec": common + ("bprm_file", "i_nlink", "s_magic", "seals", "shmem_vfs"),
+    return {"memexec": common + ("bprm_file", "i_nlink", "s_magic", "seals", "shmem_vfs", "real_parent", "tgid"),
             "mmapx": common + ("i_nlink", "s_magic", "seals", "shmem_vfs", "task_cred", "cred_uid", "cred_euid",
                                "i_uid", "i_mode", "path_mnt", "mnt_flags"),
             "memopen": common + ("f_mode", "i_mode", "i_rdev", "i_flags", "s_magic", "proc_pid", "proc_vfs",
@@ -327,9 +328,12 @@ def _runtime_ok(off: dict, fds: dict, file_reg: int, inode_reg: int, yes: str, t
     if sleepable and "hashes" in fds:
         out += [*[b.st_dw(10, HB + i, 0) for i in range(0, 64, 8)],
                 b.mov_reg(1, file_reg), b.mov_reg(2, 10), b.add_imm(2, HB), b.mov_imm(3, 64),
-                b.call(HELPER_IMA_FILE_HASH), ("jgt_imm", 0, 0x7FFFFFFF, f"{tag}_rt_exe"),   # < 0 (sin IMA): por el inodo
+                # revisión de L1 (#13): un fallo del resumen ya no da la excepción por inodo; solo -EOPNOTSUPP (un
+                # núcleo sin IMA, donde el ayudante existe pero nunca resume) vuelve a la del inodo
+                b.call(HELPER_IMA_FILE_HASH), ("jgt_imm", 0, 0x7FFFFFFF, f"{tag}_rt_err"),
                 b.ld_map_fd(1, fds["hashes"]), b.mov_reg(2, 10), b.add_imm(2, HB), b.call(b.HELPER_MAP_LOOKUP),
-                ("jne_imm", 0, 0, f"{tag}_rt_yes")]
+                ("jne_imm", 0, 0, f"{tag}_rt_yes"), ("ja", f"{tag}_rt_no"),
+                f"{tag}_rt_err", ("jne_imm", 0, -95, f"{tag}_rt_no")]
     out += [f"{tag}_rt_exe", *exempt(off, fds, X_RUNTIME, f"{tag}_rt_yes", f"{tag}_rx"), ("ja", f"{tag}_rt_no"),
             f"{tag}_rt_yes"]
     if "anon_ok" in fds:
@@ -410,8 +414,12 @@ def filter_memexec(off: dict, fds: dict, sleepable: bool = False) -> list:
         b.ldx_dw(8, 7, off["f_inode"]), ("jeq_imm", 8, 0, "allow"),            # r8 = su inodo
         *_anon_check(off, 8, "allow", "mx"),
         b.ldx_dw(2, 8, off["i_ino"]), b.stx_dw(10, 2, _v("O_A")),
-        b.ldx_w(2, 4, off["s_dev"]), b.stx_dw(10, 2, _v("O_B")),
         *_runtime_ok(off, fds, 7, 8, "allow", "mx", sleepable),
+        # b = el proceso padre (revisión de L1, #3): runc crea su copia sellada en el padre (`runc create`) y la
+        # ejecuta en el hijo (`runc init`), que muere al fallar; el gate la reconoce por el padre, que sigue vivo
+        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "mx_np"), b.ldx_dw(2, 0, off["real_parent"]),
+        ("jeq_imm", 2, 0, "mx_np"), b.ldx_w(2, 2, off["tgid"]), b.stx_dw(10, 2, _v("O_B")),
+        "mx_np",
         *_name_to_comm2(off, 7, "mx"),
         *_policy(fds, F_FILELESS, C_SERVICE | C_NONADMIN, "mx"),
     ]
@@ -1053,17 +1061,24 @@ def exe_key_of(path: str, mountinfo: str | None = None) -> bytes | None:
 
 RUNTIMES = ("runc", "crun", "youki", "runsc", "containerd-shim-runc-v2", "containerd-shim-runsc-v1",
             "containerd-shim-kata-v2")
-AGENTS = ("ssh-agent", "gpg-agent", "gnome-keyring-daemon", "sshd", "sshd-session", "ssh-agent-switcher")
+# revisión de L1 (#18): sin sshd ni sshd-session: también escuchan los sockets de `ssh -R` (streamlocal), que no son
+# agentes; el del reenvío del agente (/tmp/ssh-XXXX/agent.<pid>) ya lo reconoce kguard por su nombre
+AGENTS = ("ssh-agent", "gpg-agent", "gnome-keyring-daemon", "ssh-agent-switcher")
 SWAP_TOOLS = ("systemd-udevd", "udevadm", "blkid", "lvm", "swapon", "swapoff", "mkswap", "swaplabel", "lsblk",
               "udisksd", "mdadm", "multipathd", "cryptsetup", "wipefs", "blockdev", "partprobe", "grub-probe",
               "grub2-probe", "os-prober", "fsck", "systemd-fsck", "e2fsck", "sfdisk", "fdisk", "parted", "dmsetup",
               "kpartx", "zramctl", "systemd-zram-generator", "smartctl", "smartd", "hdparm", "fwupd")
+# revisión de L1 (#8): kexec-tools lee /proc/kcore (cabeceras ELF) para preparar kdump en x86_64; kdump-tools corre como
+# servicio. makedumpfile y crash, también lectores legítimos de kcore
+KCORE_TOOLS = ("kexec", "makedumpfile", "crash", "kdump-config")
 BPF_TOOLS = ("falco", "tetragon", "cilium-agent", "bpftrace", "bpftool", "ebpf.plugin", "system-probe", "sysdig",
              "osqueryd", "tracee", "kubearmor", "pixie", "parca-agent", "pyroscope", "beyla", "systemd")
 TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd", "/lib/systemd", "/usr/libexec",
              "/usr/lib/openssh", "/usr/libexec/openssh", "/usr/local/bin", "/usr/local/sbin",
              "/usr/libexec/netdata/plugins.d", "/usr/lib/netdata/plugins.d", "/opt/falco/bin",
-             "/usr/lib/gnupg", "/usr/libexec/gpg", "/usr/lib/gnupg2")
+             "/usr/lib/gnupg", "/usr/libexec/gpg", "/usr/lib/gnupg2",
+             # revisión de L1 (#19): udisks2 y fwupd viven fuera de /usr/bin
+             "/usr/libexec/udisks2", "/usr/lib/udisks2", "/usr/libexec/fwupd", "/usr/lib/fwupd")
 
 
 def find_tools(names) -> list[str]:
@@ -1090,13 +1105,56 @@ def exempt_paths(learned: dict | None = None) -> dict[str, int]:
     de disco para leer el swap y los agentes de eBPF de serie, más lo aprendido (ruta → bits) que pase el mismo filtro."""
     from arx.modules import procid
     out: dict[str, int] = {}
-    for bit, names in ((X_RUNTIME, RUNTIMES), (X_AGENT, AGENTS), (X_SWAP, SWAP_TOOLS), (X_BPFREAD, BPF_TOOLS)):
+    for bit, names in ((X_RUNTIME, RUNTIMES), (X_AGENT, AGENTS), (X_SWAP, SWAP_TOOLS), (X_BPFREAD, BPF_TOOLS),
+                       (X_KCORE, KCORE_TOOLS)):
         for p in find_tools(names):
             out[p] = out.get(p, 0) | bit
+    for p in engine_runtimes():   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
+        out[p] = out.get(p, 0) | X_RUNTIME
     for p, bits in (learned or {}).items():
         if isinstance(p, str) and isinstance(bits, int) and p.startswith("/") and procid.trusted_file(p):
             out[p] = out.get(p, 0) | (bits & (X_BPFREAD | X_KCORE | X_SWAP | X_DEVMEM | X_SELFMEM | X_RUNTIME))
     return dict(list(out.items())[:EXEMPT_MAX])
+
+
+def self_clone(pid: int, proc: str = "/proc") -> bytes | None:
+    """Revisión de L1 (#3): un memfd negado que es, byte a byte, el propio ejecutable de quien lo intentó (un runtime
+    que se reejecuta desde una copia sellada, con un nombre o una ruta que Arx no conocía) → su SHA-256 para `hashes`,
+    para la próxima vez. Solo si el ejecutable es de root, nadie más puede reescribirlo y está en disco (no es una vía
+    sin fichero: lo que se ejecuta ya existe como fichero)."""
+    from arx.modules import procid
+    try:
+        exe = os.path.realpath(f"{proc}/{pid}/exe")
+        fds = [f"{proc}/{pid}/fd/{n}" for n in os.listdir(f"{proc}/{pid}/fd") if n.isdigit()][:256]
+    except OSError:
+        return None
+    if exe.endswith(" (deleted)") or procid.trusted_file(exe) is None:
+        return None
+    try:
+        st = os.stat(exe)
+    except OSError:
+        return None
+    target = None
+    for fd in fds:
+        try:
+            if os.readlink(fd).startswith("/memfd:") and os.stat(fd).st_size == st.st_size:
+                target = fd
+                break
+        except OSError:
+            continue
+    if target is None:
+        return None
+    def digest(path):
+        h = hashlib.sha256()
+        try:
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError:
+            return None
+        return h.digest()
+    a, b_ = digest(exe), digest(target)
+    return a if a is not None and a == b_ else None
 
 
 def runtime_hashes(paths) -> set[bytes]:
@@ -1118,6 +1176,65 @@ def runtime_hashes(paths) -> set[bytes]:
 
 
 ENGINES = ("dockerd", "containerd", "crio", "podman", "conmon")
+# revisión de L1 (#3): runc fuera de los directorios de siempre (k3s y rke2 en /var/lib/rancher, el snap de docker,
+# microk8s, /opt): junto al binario de cada motor en marcha, en la configuración de containerd/dockerd/cri-o, y en los
+# sitios conocidos de esas distribuciones
+ENGINE_COMMS = ("dockerd", "containerd", "crio", "podman", "k3s", "k3s-server", "k3s-agent", "rke2", "kubelet",
+                "containerd-shim", "containerd-shim-runc-v2", "conmon", "microk8s.daemon-containerd")
+RUNTIME_NAMES = ("runc", "crun", "youki", "runsc")
+RUNTIME_GLOBS = ("/var/lib/rancher/k3s/data/*/bin/{n}", "/var/lib/rancher/rke2/bin/{n}",
+                 "/var/lib/rancher/rke2/data/*/bin/{n}", "/snap/docker/current/bin/{n}",
+                 "/snap/microk8s/current/bin/{n}", "/opt/containerd/bin/{n}", "/opt/bin/{n}")
+RUNTIME_CONFIGS = ("/etc/containerd/config.toml", "/var/lib/rancher/k3s/agent/etc/containerd/config.toml",
+                   "/var/lib/rancher/rke2/agent/etc/containerd/config.toml", "/etc/docker/daemon.json",
+                   "/etc/crio/crio.conf", "/etc/crio/crio.conf.d/*")
+_CONF_PATH_RE = __import__("re").compile(r'(?:BinaryName|runtime_path|"path")\s*[=:]\s*"(/[^"]{1,200})"')
+
+
+def engine_runtimes(proc: str = "/proc") -> list[str]:
+    """Los runc/crun/youki/runsc de este host que no están en TOOL_DIRS: los que hay junto al ejecutable de un motor de
+    contenedores en marcha, los que nombra la configuración de containerd/dockerd/cri-o y los de los sitios de k3s,
+    rke2, el snap de docker y microk8s. Solo ficheros de root que nadie más puede reescribir (procid.trusted_file)."""
+    import glob
+    from arx.modules import procid
+    cand: list[str] = []
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        pids = []
+    for pid in pids:
+        try:
+            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+            if comm not in ENGINE_COMMS and not comm.startswith("containerd-shim"):
+                continue
+            exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+        cand += [os.path.join(os.path.dirname(exe), n) for n in RUNTIME_NAMES]
+    for pattern in RUNTIME_GLOBS:
+        for n in RUNTIME_NAMES:
+            cand += glob.glob(pattern.format(n=n))[:16]
+    for pattern in RUNTIME_CONFIGS:
+        for conf in glob.glob(pattern)[:16]:
+            try:
+                with open(conf, encoding="utf-8", errors="replace") as f:
+                    cand += [m for m in _CONF_PATH_RE.findall(f.read(1 << 20))]
+            except OSError:
+                continue
+    out: list[str] = []
+    for c in cand:
+        try:
+            real = os.path.realpath(c)
+        except OSError:
+            continue
+        if real in out or not os.path.isfile(real) or os.path.basename(real) not in RUNTIME_NAMES:
+            continue
+        if procid.trusted_file(real) is not None:
+            out.append(real)
+        if len(out) >= 32:
+            break
+    return out
 INNER_RUNTIMES = ("/usr/bin/runc", "/usr/local/bin/runc", "/usr/sbin/runc", "/usr/bin/crun", "/usr/local/bin/crun")
 INNER_MAX = 8
 INNER_MAX_BYTES = 64 << 20
@@ -1286,7 +1403,24 @@ class ShieldMaps:
             self.set_hashes(runtime_hashes(runtimes))
         self.set_swapdevs(swap_devices())
         self.set_arxcg(arx_cgroups())
+        self._runtime_paths = runtimes
         return paths
+
+    def stale(self, mountinfo: str | None = None) -> bool:
+        """¿Ha cambiado algún runtime conocido (actualizado: inodo o ctime nuevos)? Barato: un stat por runtime. Lo usa
+        el gate cada segundo para no dejar contenedores sin arrancar 30 s tras actualizar runc (revisión de L1, #3)."""
+        paths = getattr(self, "_runtime_paths", None)
+        if not paths:
+            return False
+        return tuple((p, exe_key_of(p, mountinfo)) for p in paths) != getattr(self, "_rt_sig", None)
+
+    def add_hash(self, digest32: bytes) -> bool:
+        """Un resumen más en `hashes` (la copia sellada de sí mismo que un runtime ejecutó desde memoria y el núcleo
+        negó: ver self_clone)."""
+        if not isinstance(digest32, bytes) or len(digest32) != 32 or digest32 in self.hashes:
+            return False
+        self.set_hashes(self.hashes | {digest32})
+        return True
 
     def close(self) -> None:
         for fd in reversed(self.fds):
@@ -1345,6 +1479,14 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
         return []
     a, bb, name = e.get("a"), e.get("b"), e.get("comm2") or "?"
     target = {**target, "how": hook}
+    if hook == "memexec" and e.get("self_clone"):
+        return [{"kind": "fileless_exec", "sev": "low",
+                 "detail": tr("{who} ran a sealed copy of itself from memory, a container runtime Arx did not know: "
+                              "the first try was refused, from now on it is let through", who=who),
+                 "why": tr("container runtimes run a sealed copy of themselves (CVE-2019-5736); this one lives outside "
+                           "the usual places, and its content is the program it already is, on disk"),
+                 "target": {**target, "self_clone": e.get("self_clone")},
+                 "fp_key": f"fileless_exec|self_clone|{e.get('exe')}"}]
     if hook in ("memexec", "memmap", "selfmem"):
         sev = "crit" if cls in ("nonadmin", "service") else "med" if cls == "unknown" else "info"
         detail = {"memexec": tr("{who} tried to run a program that only exists in memory ({name}, no file on disk): "

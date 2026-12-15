@@ -234,6 +234,49 @@ sys.exit(os.waitstatus_to_exitcode(st))
                 os.unlink(rt)
             self.kc.shield.refresh()
 
+    def test_a_runtime_outside_the_usual_dirs(self):
+        """Revisión de L1 (#3): un runc donde lo pone rke2 (/var/lib/rancher/rke2/bin) entra por su resumen al
+        refrescar; otro runtime en una ruta que nadie conoce se aprende al reejecutarse desde su copia sellada: la
+        primera vez se niega pero no se para, la siguiente pasa."""
+        d = "/var/lib/rancher/rke2/bin"
+        made = not os.path.exists(d)
+        os.makedirs(d, exist_ok=True)
+        rt = os.path.join(d, "runc")
+        shutil.copy("/usr/bin/true", rt)
+        os.chmod(rt, 0o755)
+        try:
+            self.kc.shield.refresh()
+            self.as_admin(False)
+            seal = "import fcntl; fcntl.fcntl(fd, 1033, 0x2 | 0x4 | 0x8)"
+            self.assertEqual(sh(as_user(MEMFD_EXEC.format(flags=0x2, src=rt, seal=seal)))[0], 0, self.events())
+        finally:
+            os.unlink(rt)
+            if made:
+                shutil.rmtree("/var/lib/rancher", True)
+        odd = tempfile.mkdtemp(dir="/opt")
+        os.chmod(odd, 0o755)
+        rtpy = os.path.join(odd, "oddruntime")
+        shutil.copy(sys.executable, rtpy)
+        code = ("import fcntl, os, sys\nfd = os.memfd_create('self', 2)\nos.write(fd, open(sys.executable, 'rb').read())\n"
+                "fcntl.fcntl(fd, 1033, 14)\npid = os.fork()\nif pid == 0:\n    try:\n"
+                "        os.execv('/proc/self/fd/%d' % fd, ['x', '-c', 'pass'])\n    except OSError as e:\n"
+                "        os._exit(100 + e.errno)\n_, st = os.waitpid(pid, 0)\nimport time; time.sleep(2)\n"
+                "sys.exit(os.waitstatus_to_exitcode(st))\n")
+        try:
+            self.kc.shield.refresh()
+            self.as_admin(False)
+            # el hijo muere al fallar el exec; el padre (que tiene la copia) sigue vivo un momento, como `runc create`
+            p = subprocess.Popen(["su", USER, "-s", "/bin/sh", "-c", rtpy + " -c " + shlex_quote(code)])
+            time.sleep(0.6)
+            ev = [self.kguard.act(e) for e in self.events("memexec")]
+            self.assertEqual(p.wait(30), 101)
+            self.assertTrue(ev and ev[0].get("self_clone"), ev)
+            self.assertFalse(self.kguard.should_stop(ev[0]))
+            self.kc.shield.add_hash(bytes.fromhex(ev[0]["self_clone"]))   # lo que hace el gate al verlo
+            self.assertEqual(sh(f"su {USER} -s /bin/sh -c {shlex_quote(rtpy + ' -c ' + shlex_quote(code))}")[0], 0)
+        finally:
+            shutil.rmtree(odd, True)
+
     def test_selfmem_write_refused(self):
         self.as_admin(False)
         rc, out = sh(as_user(SELFMEM))

@@ -8312,4 +8312,8 @@ ES = {
         "sin el gancho task_fix_setgroups en este núcleo: se mira en commit_creds y, en vez de negarlo, para el proceso antes de que use el grupo",
     "not armed: its trackers did not load ({missing})":
         "sin armar: no cargaron sus rastreadores ({missing})",
+    "{who} ran a sealed copy of itself from memory, a container runtime Arx did not know: the first try was refused, from now on it is let through":
+        "{who} ejecutó desde memoria una copia sellada de sí mismo, un runtime de contenedores que Arx no conocía: el primer intento se negó, desde ahora pasa",
+    "container runtimes run a sealed copy of themselves (CVE-2019-5736); this one lives outside the usual places, and its content is the program it already is, on disk":
+        "los runtimes de contenedores ejecutan una copia sellada de sí mismos (CVE-2019-5736); este vive fuera de los sitios de siempre, y su contenido es el programa que ya es, en disco",
 }

@@ -34,7 +34,7 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
        "ctime_sec": 120, "ctime_nsec": 128, "ctime_nsec_w": 4, "bprm_file": 64, "bprm_cred": 72, "f_path": 64,
        "path_mnt": 0, "mnt_flags": 16, "i_nlink": 72, "i_flags": 12, "i_size": 80, "s_magic": 96, "seals": 4,
        "shmem_vfs": 128, "proc_pid": 0, "proc_vfs": 72, "pid_numbers": 112, "upid_nr": 0, "task_cred": 1904,
-       "real_cred": 1896, "task_pid": 1376, "task_fs": 1900, "nsproxy": 2008, "thread_pid": 1480, "pid_level": 4,
+       "real_cred": 1896, "task_pid": 1376, "real_parent": 1392, "task_fs": 1900, "nsproxy": 2008, "thread_pid": 1480, "pid_level": 4,
        "fs_root": 8, "mnt_ns": 32, "mntns_inum": 16, "vfs_sb": 8, "sock_sk": 24,
        "lockdown": {"LOCKDOWN_KCORE": 22, "LOCKDOWN_DEV_MEM": 2, "LOCKDOWN_BPF_READ_KERNEL": 24,
                     "LOCKDOWN_BPF_WRITE_USER": 17, "LOCKDOWN_MSR": 8, "LOCKDOWN_IOPORT": 7},
@@ -187,6 +187,13 @@ class Decode(unittest.TestCase):
         with mock.patch.object(kshield, "_own", return_value=True):
             self.assertEqual(kguard.findings([self.ev(kshield.KIND["memdev"])]), [])
 
+    def test_a_runtime_that_reexecutes_itself_is_low_and_never_stopped(self):
+        ev = {**self.ev(kshield.KIND["memexec"]), "pid": 4242, "self_clone": "ab" * 32}
+        self.assertFalse(kguard.should_stop(ev))
+        with mock.patch.object(kshield, "_own", return_value=False):
+            f = kguard.findings([ev])[0]
+        self.assertEqual((f["kind"], f["sev"]), ("fileless_exec", "low"))
+
     def test_a_forged_credential_on_sshd_is_refused_but_not_stopped(self):
         ev = {**self.ev(kshield.KIND["credforge"], cls=kguard.CLS_SERVICE), "pid": 4242}
         with mock.patch.object(kshield, "protected_daemon", return_value=True):
@@ -283,6 +290,49 @@ class Helpers(unittest.TestCase):
         with mock.patch.object(os, "stat", side_effect=as_root):
             got = kshield.inner_runtimes(root)
         self.assertEqual(got, [os.path.join(root, "40", "root", "usr", "bin", "runc")])
+
+    def test_runtimes_found_next_to_engines_and_in_their_config(self):
+        """Revisión de L1 (#3): runc junto al binario de un motor en marcha y el que nombra la config de containerd."""
+        root = tempfile.mkdtemp(dir=_TMP)
+        bindir = os.path.join(root, "k3s", "bin")
+        os.makedirs(bindir)
+        for n in ("containerd", "runc", "crun"):
+            with open(os.path.join(bindir, n), "w") as f:
+                f.write("x")
+        proc = os.path.join(root, "proc", "77")
+        os.makedirs(proc)
+        with open(os.path.join(proc, "comm"), "w") as f:
+            f.write("containerd\n")
+        os.symlink(os.path.join(bindir, "containerd"), os.path.join(proc, "exe"))
+        conf = os.path.join(root, "config.toml")
+        other = os.path.join(root, "custom", "runc")
+        os.makedirs(os.path.dirname(other))
+        with open(other, "w") as f:
+            f.write("x")
+        with open(conf, "w") as f:
+            f.write(f'[plugins.x.options]\n  BinaryName = "{other}"\n')
+        with mock.patch.object(kshield, "RUNTIME_CONFIGS", (conf,)), mock.patch.object(kshield, "RUNTIME_GLOBS", ()), \
+                mock.patch.object(procid, "trusted_file", return_value=object()):
+            got = kshield.engine_runtimes(os.path.join(root, "proc"))
+        self.assertEqual(set(got), {os.path.realpath(os.path.join(bindir, "runc")),
+                                    os.path.realpath(os.path.join(bindir, "crun")), os.path.realpath(other)})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "memfd y /proc")
+    def test_a_sealed_copy_of_itself_is_recognised(self):
+        """Revisión de L1 (#3): el memfd que un proceso tiene abierto y es, byte a byte, su propio ejecutable."""
+        import hashlib
+        exe = os.path.realpath(f"/proc/{os.getpid()}/exe")
+        if procid.trusted_file(exe) is None:
+            self.skipTest("el intérprete de la prueba no es un fichero de root")
+        fd = os.memfd_create("self")
+        try:
+            with open(exe, "rb") as f:
+                os.write(fd, f.read())
+            got = kshield.self_clone(os.getpid())
+            with open(exe, "rb") as f:
+                self.assertEqual(got, hashlib.sha256(f.read()).digest())
+        finally:
+            os.close(fd)
 
     def test_exemptions_only_for_root_files_in_system_dirs(self):
         fake = os.path.join(_TMP, "falco")
