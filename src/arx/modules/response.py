@@ -620,16 +620,51 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
     if kind == "container_drift" and finding.get("sev") in ("info", "low"):
         return {"tier": 0, "action": tr("log and alert (started from outside the container)"), "reversible": True,
                 "why": tr("docker exec / kubectl exec from the host: an administrator, not the application")}
+    unproven = ""
     if kind == "login_users":
         # root, cuentas de sistema y la última de administración no se bloquean: no se ofrece lo que no se ejecutaría
-        user = str((finding.get("target") or {}).get("user") or "").partition("@")[0]
+        user, _, origin = str((finding.get("target") or {}).get("user") or "").partition("@")
+        # 0.1.2 · lim-red (L2-11): quien autoriza ve si el origen está probado; si no, al ejecutar no se bloqueará
+        if origin and not _vouched_origin(origin, finding):
+            unproven = " · " + tr("its origin {ip} comes from utmp, which any local user can write: it is blocked only "
+                                  "if sshd or the kernel confirm it when this runs", ip=origin)
         reason = _session_only_reason(user) if user else None
         if reason:
-            return _session_plan(reason)
+            p = _session_plan(reason)
+            return {**p, "why": p["why"] + unproven}
     tier, action, reversible, why = _PLAN.get(
         finding.get("kind", ""), (0, tr("log and watch"), True, tr("weak signal; observe first"))
     )
-    return {"tier": tier, "action": action, "reversible": reversible, "why": why}
+    return {"tier": tier, "action": action, "reversible": reversible, "why": why + unproven}
+
+
+def _vouched_origin(origin: str, finding: dict) -> bool:
+    """¿Lo escribió el sshd de root en su unidad (el acceso `vouched` del hallazgo)? Lo que se sabe sin preguntar al
+    núcleo; `_origin_proven` añade la sesión viva al ejecutar."""
+    c = selfnet.canon(origin)
+    for access in (finding.get("access"), (finding.get("target") or {}).get("access")):
+        if c and isinstance(access, dict) and access.get("vouched") and selfnet.canon(access.get("origin")) == c:
+            return True
+    return False
+
+
+def _origin_proven(user: str, origin: str, finding: dict) -> bool:
+    """0.1.2 · lim-red (L2-11): el origen de un `login_users` solo se bloquea si está probado AL EJECUTAR (la misma regla
+    que la intrusión, 03-H3: el sshd de root en su unidad o una sesión viva de esa cuenta desde esa IP según el núcleo o
+    logind). El origen del aviso puede venir de utmp, que cualquiera con un pty escribe (utempter): una persona que
+    autorizaba el Tier 2 bloqueaba así, sin saberlo, la IP del administrador."""
+    if _vouched_origin(origin, finding):
+        return True
+    try:
+        c = selfnet.canon(origin)
+        return bool(c) and has_live_session(user, c)
+    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se bloquea (la cuenta se contiene igual)
+        return False
+
+
+def _unproven_text(origin: str) -> str:
+    return tr("its IP {origin} is not blocked: that origin is not proven (utmp can be written by any local user; "
+              "neither sshd nor the kernel confirm a session from it)", origin=origin)
 
 
 def fingerprint(finding: dict) -> str:
@@ -4515,7 +4550,9 @@ def contain_session(finding: dict, decided_by: str, reason: str, cfg: dict | Non
     cierra esa sesión. La cuenta no se toca. Solo lo ejecuta una persona con su palabra (Tier 2): el modelo nunca
     llega aquí, ni con --enforce (ver `apply_verdicts`)."""
     user, _, origin = str((finding.get("target") or {}).get("user") or "").partition("@")
-    block = _block_origin(origin, user, cfg, locked=False)  # primero el origen: que no vuelva a entrar mientras se cierra
+    # primero el origen: que no vuelva a entrar mientras se cierra (solo si está probado: L2-11)
+    block = _block_origin(origin, user, cfg, locked=False) if not origin or _origin_proven(user, origin, finding) \
+        else _unproven_text(origin)
     closed, survivors = _close_ssh_session(user, origin)
     rep = {"user": user, "origin": origin, "reason": reason, "decided_by": decided_by,
            "detail": finding.get("detail"), "origin_block": block, "closed": closed, "survivors": survivors}
@@ -4527,7 +4564,7 @@ def contain_session(finding: dict, decided_by: str, reason: str, cfg: dict | Non
 
 
 def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None,
-                     cfg: dict | None = None, indefinite_origin: bool = False) -> dict:
+                     cfg: dict | None = None, indefinite_origin: bool = False, origin_proven: bool = False) -> dict:
     """Cierra todo acceso de una cuenta: contraseña, llave SSH, sesiones abiertas e IP de origen.
 
     Si no se puede bloquear (root, última cuenta admin…) no se cierra nada: cortarle la sesión a
@@ -4543,7 +4580,9 @@ def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None
            "closed": [], "survivors": [], "origin_block": None}
     if locked:
         rep["closed"], rep["survivors"] = _close_sessions(pwd.getpwnam(user).pw_uid)
-        rep["origin_block"] = _block_origin(origin, user, cfg, indefinite=indefinite_origin)
+        # 0.1.2 · lim-red (L2-11): `origin_proven` solo lo pasa la intrusión, cuyas IP ya salen de _verified_origins
+        rep["origin_block"] = _block_origin(origin, user, cfg, indefinite=indefinite_origin) \
+            if not origin or origin_proven or _origin_proven(user, origin, finding) else _unproven_text(origin)
     rep["summary"] = _identity_summary(rep)
     record({"kind": "identity_contained" if locked else "identity_refused", "sev": finding.get("sev"),
             "detail": finding.get("detail"), "result": rep["summary"], "decided_by": decided_by,

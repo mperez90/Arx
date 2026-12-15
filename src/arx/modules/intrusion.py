@@ -1159,7 +1159,7 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
         f = {"kind": "login_users", "sev": "crit", "detail": tr("intrusion confirmed on account {user}", user=user),
              "target": {"user": f"{user}@{ip}" if ip else user}, "fp_key": f"intrusion|{user}"}
         ident = response.contain_identity(f, tr("Arx, on its own: intrusion confirmed by deterministic signals"),
-                                          cfg=cfg, indefinite_origin=True)
+                                          cfg=cfg, indefinite_origin=True, origin_proven=True)
         rep["done"].append(ident.get("summary") or "")
         rep["locked"] = bool(ident.get("locked"))
         for other in (actor.get("ips") or [])[1:]:

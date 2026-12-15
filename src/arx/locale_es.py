@@ -7996,4 +7996,9 @@ ES = {
         "{path} toma la llave de Arx de la red: quien controle ese sitio podría colar otra",
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
+    # 0.1.2 · lim-red
+    "its origin {ip} comes from utmp, which any local user can write: it is blocked only if sshd or the kernel confirm it when this runs":
+        "su origen {ip} sale de utmp, que puede escribir cualquier usuario local: solo se bloquea si sshd o el núcleo lo confirman al ejecutarlo",
+    "its IP {origin} is not blocked: that origin is not proven (utmp can be written by any local user; neither sshd nor the kernel confirm a session from it)":
+        "su IP {origin} no se bloquea: ese origen no está probado (utmp lo puede escribir cualquier usuario local; ni sshd ni el núcleo confirman una sesión desde ahí)",
 }
