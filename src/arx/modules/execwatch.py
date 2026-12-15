@@ -130,6 +130,10 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
     box = containers.verify(pid, box, proc_root)  # un nombre en un subárbol delegado no basta
     if not box:
         return None
+    try:   # 0.1.2 · lim-red (L2-12): de aquí nacen sus hijos (el linaje lo hereda cada fork en born)
+        born.mark_box(pid, str(box.get("id") or ""))
+    except Exception:  # noqa: BLE001
+        pass
     try:
         exe = os.readlink(f"{proc_root}/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
@@ -158,6 +162,15 @@ def _escape_check(pid: int) -> None:
     from arx.modules import ctrescape
     try:
         ctrescape.on_exec(pid)
+    except Exception:  # noqa: BLE001 - el hilo de netlink no se para por esto
+        pass
+
+
+def _command_check(pid: int) -> None:
+    """Una shell o un intérprete cuyo antecesor acaba de recibir algo por un socket de salida (flowwatch, acotado)."""
+    try:
+        from arx.modules import flowwatch
+        flowwatch.note_exec(pid)
     except Exception:  # noqa: BLE001 - el hilo de netlink no se para por esto
         pass
 
@@ -1284,6 +1297,7 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
                     _escape_check(pid)  # 0.1.2 · cobertura-red (06-H3): herramientas de escape o ya fuera
             except Exception:
                 continue
+            _command_check(pid)   # 0.1.2 · lim-red (revisión, punto 8): ¿una orden que acaba de llegar?
         if pending and time.monotonic() - retried >= ASYNC_WAIT_S:
             retry_pending(pending, root, enforce)
             retried = time.monotonic()

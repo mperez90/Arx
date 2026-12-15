@@ -581,9 +581,12 @@ quien nunca ha usado Telegram.
   este servidor, desde una que ya tenía tráfico real con él antes de esos SYN (conexiones completas vistas en al menos
   dos barridos distintos, con diez minutos o más entre ellas: un balanceador, un proxy, un healthcheck; un handshake
   suelto no basta), o desde una red que pongas con
-  `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, solo se avisa. Lo que solo tiene SYN como
-  prueba nunca sale del servidor: ni a AbuseIPDB, ni a
-  CrowdSec, ni en `arx forensics --indicators`.
+  `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, solo se avisa. Las conexiones nuevas a los
+  puertos públicos del host, TCP y UDP (los que alcanzan con conexiones completas muchas redes, que se descubren
+  solos, también los que publica Docker y los servicios UDP que contestan a Internet; o los que pongas con
+  `sudo arx config set public_ports 80,443`, que valen para los dos) nunca las corta un escaneo: un visitante real
+  cuya dirección alguien falsificó sigue entrando en la web. Lo que solo tiene SYN como prueba nunca sale del servidor: ni a
+  AbuseIPDB, ni a CrowdSec, ni en `arx forensics --indicators`.
 - **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-las-cuentas).
 
 **Paso 8: programa de mejora** (opcional, por defecto no). Sección 12.
@@ -2666,12 +2669,17 @@ nunca se ofrece un cambio de SSH que pudiera dejarte fuera.
 solo en sus directorios, escuchar y conectar solo en sus puertos aprendidos desde Linux 6.7). Un webshell o un exploit
 dentro de él ya no puede ejecutar un binario soltado, escribir fuera de sus datos ni abrir una reverse shell, ni abrir
 una shell salvo que el propio servicio use una (`mail()` de PHP siempre ejecuta `/bin/sh`: entonces la propuesta lo
-dice). Nunca se conceden sitios demasiado amplios (`access_log /dev/stdout` no da todo `/dev`). Las lecturas no se
-limitan. Se aplica con un lanzador mínimo en un drop-in de `ExecStart=` que no depende de Arx, tiene efecto en el
-próximo reinicio del servicio y, en un kernel sin Landlock, el servicio arranca sin confinar (lo dice su diario). Arx
-quita el confinamiento por su cuenta solo con la auditoría de Landlock del núcleo para ese mismo proceso (Linux 6.15+,
-donde el lanzador pide al núcleo que registre lo que niega tras arrancar el servicio), una vez, y no lo vuelve a
-proponer. Por debajo de 6.15 nunca lo quita por su cuenta: avisa y decides tú.
+dice). Nunca se conceden sitios demasiado amplios (`access_log /dev/stdout` no da todo `/dev`; un fichero de pid en
+`/run` recibe solo ese fichero). También se limitan las lecturas: todo menos las casas de las personas (`/home`,
+`/root`), salvo las que usa el servicio. Con Landlock ABI 10, también los puertos UDP; antes, UDP, y en cualquier
+versión las direcciones IP, los limita el perfil de salida de Arx del servicio. Se aplica con un lanzador mínimo en un
+drop-in de `ExecStart=` que no depende de Arx, tiene efecto en el próximo reinicio del servicio y, en un kernel sin
+Landlock, el servicio arranca sin confinar (lo dice su diario). Si un servicio confinado no arranca, Arx nunca quita el
+confinamiento por intuición: con la auditoría de Landlock del núcleo para ese mismo proceso (Linux 6.15+) lo quita una
+vez; por debajo de 6.15 hace un arranque de prueba bajo la auditoría del núcleo (auditd) y, si lo que Landlock negó lo
+declaran el paquete del servicio o la configuración de root (una actualización que añadió un directorio de registros),
+amplía el confinamiento con eso exactamente y vuelve a arrancar el servicio; lo demás sigue negado y se te dice qué
+era.
 
 Un intérprete (PHP, Python, Node, Java) aún puede ejecutar código cargado en memoria (memfd). En Linux 6.3+ sin runtime
 de contenedores Arx propone `landlock-memfd` (`vm.memfd_noexec=2`, para todo el host). En los demás (núcleos
@@ -2682,14 +2690,27 @@ cubiertos.
 
 **Límites conocidos de la cobertura de 0.1.2.** Lo que no ve o no para, a propósito o de momento:
 - memfd en intérpretes (PHP, Python, Node, Java) con Linux anterior a 6.3 o con Docker o containerd instalados;
-- un proceso que entra en todos los espacios de nombres del host, sale del cgroup de su contenedor y hace doble fork;
-- un latido con un jitter del 70-90 %, uno que además rota de puerto o de nombres DNS, y una sola conexión
-  persistente;
 - dpkg.log o el estado de dpkg reescritos por root (la comprobación de la transacción del paquete los lee; engañarla
   exige root);
 - un jurado Sybil de la red de Arx que se inventa las estadísticas de su beacon_here, como en los demás tipos de caso;
-- con Linux anterior a 6.15, un servicio que Landlock rompe tras una actualización desatendida queda caído hasta que
-  actúe una persona (Arx avisa; ahí nunca quita el confinamiento por su cuenta).
+- un latido cuyos intervalos siguen la misma distribución que el tráfico corriente (aleatoria, sin cota): por tiempos
+  no se distinguen; se sigue viendo si llama a casa a todas horas (persistencia) o a una IP sin DNS;
+- código que corre dentro del propio proceso del servidor web (mod_php, mod_perl, mod_wsgi, Lua o njs) puede escribir
+  cualquier línea en su registro de acceso con la identidad del servidor: ese registro se trata entonces como
+  escribible por la cuenta web (bloqueos de 60 min, sin reincidencia, nunca un origen de inicio de sesión conocido).
+
+Lo que cambió en 0.1.2 de los límites que se listaban (lim-red): se ven los latidos con un jitter de hasta el 90 %,
+los que rotan de puerto, de direcciones o de nombres DNS y los que hablan por una sola conexión larga (TCP o QUIC); un
+túnel DNS lento y uno que rota de dominio se suman a lo largo de un día (la información de los nombres nuevos, una
+etiqueta que se repite cuenta una vez y sin el sufijo de búsqueda de resolv.conf; por cuenta, por pocos nombres que
+reciba cada dominio); un proceso de un contenedor que entra en el host, sale de su cgroup y hace doble fork sigue
+siendo del contenedor por nacimiento (los avisos de fork del núcleo); un cliente SSH renombrado o recompilado se
+reconoce por su protocolo en el cable (su cadena o la de su servidor, aunque vengan en trozos); un registro de acceso
+que escribe alguien que no es el servidor web no bloquea a nadie (y con código dentro del proceso del servidor web,
+nunca más peticiones de las que el núcleo vio de esa dirección, y Arx propone PHP-FPM); un implante con un ritmo
+corriente se delata cuando le llega una orden y arranca una shell al momento; y con Linux anterior a 6.15, un servicio
+que su confinamiento Landlock rompe tras una actualización vuelve con un arranque de prueba bajo la auditoría del
+núcleo, ampliado solo con lo que declaran su paquete o la configuración de root (nunca se quita por intuición).
 
 ### 11.6 `arx metrics`: cuánto ruido hace
 

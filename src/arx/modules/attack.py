@@ -113,6 +113,9 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "credential_guessed": ("T1110", "T1078"),
     "outbound_sweep": ("T1046", "T1021"),
     "log_injection": ("T1685",),
+    "web_log_forged": ("T1685",),   # 0.1.2 · lim-red (L2-3): líneas inventadas en el registro de acceso web
+    "own_mark_foreign": ("T1685",),   # 0.1.2 · lim-red (revisión #1): pasar por los sockets de Arx
+    "flow_overflow": ("T1685",),   # 0.1.2 · lim-red (revisión #8): relleno para que el C2 no se siga
     "service_login_new": ("T1078",),
     "local_auth_failure": ("T1110",),
     "login_known": ("T1078",),
@@ -170,6 +173,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "imds_access": ("T1552.005",),
     "imds_v1": ("T1552.005",),
     "beacon": ("T1071",),
+    "c2_command": ("T1071", "T1059"),   # 0.1.2 · lim-red (revisión, punto 8)
     "dns_tunnel": ("T1071.004", "T1572", "T1048"),
     "dns_over_https": ("T1071.004", "T1572"),
     "ssh_lateral": ("T1021.004",),

@@ -572,8 +572,12 @@ by step for someone who has never used Telegram.
   still cut whole). A scan from an address this server trusts, from one that kept real traffic with it before those
   SYN packets (completed connections seen in at least two different sweeps, ten minutes or more apart: a load
   balancer, a proxy, a health check; one handshake is not enough), or from a network you list with
-  `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, is only reported. What only has SYN
-  evidence is never sent out: not to AbuseIPDB, not to CrowdSec, not in `arx forensics --indicators`.
+  `sudo arx config set load_balancers 198.51.100.0/26,2001:db8::/48`, is only reported. New connections to the
+  host's public ports, TCP and UDP (those many networks complete connections to, found by themselves, also the ones
+  Docker publishes and the UDP services that answer the Internet; or the ones you list with
+  `sudo arx config set public_ports 80,443`, valid for both) are never cut by a scan: a real visitor whose address
+  someone forged keeps reaching the site. What only has SYN evidence is never sent out: not to AbuseIPDB, not to CrowdSec, not in
+  `arx forensics --indicators`.
 - **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-accounts).
 
 **Step 8: improvement program** (optional, default no). Section 12.
@@ -2628,12 +2632,16 @@ proposes `landlock:<unit>`: the kernel confines that service to what it was seen
 write only in its own directories, listen and connect only on its learned ports from Linux 6.7). A webshell or an
 exploit inside it can no longer run a dropped binary, write outside its data or open a reverse shell, nor start a
 shell unless the service itself uses one (PHP's `mail()` always runs `/bin/sh`: the proposal then says so). Too broad
-places are never granted (`access_log /dev/stdout` does not give all of `/dev`). Reads are not limited. It applies
-through a small launcher in an `ExecStart=` drop-in that does not depend on Arx, takes effect at the next restart of the
-service, and on a kernel without Landlock the service starts unconfined (the journal says so). Arx removes the
-confinement by itself only with the kernel's Landlock audit for that very process (Linux 6.15+, where the launcher asks
-the kernel to log denials after the service starts), once, and does not propose it again. Below 6.15 it never removes
-it by itself: it alerts and you decide.
+places are never granted (`access_log /dev/stdout` does not give all of `/dev`; a pid file in `/run` gets only that
+file). Reads are limited too: everything except the homes of people (`/home`, `/root`), other than the ones the
+service uses. With Landlock ABI 10, UDP ports as well; UDP before that, and IP addresses in any version, are limited
+by Arx's outbound profile of the service. It applies through a small launcher in an `ExecStart=` drop-in that does not
+depend on Arx, takes effect at the next restart of the service, and on a kernel without Landlock the service starts
+unconfined (the journal says so). If a confined service then fails to start, Arx never removes the confinement on a
+hunch: with the kernel's Landlock audit for that very process (Linux 6.15+) it removes it once; below 6.15 it runs one
+trial start under the kernel's audit (auditd) and, if what Landlock denied is declared by the service's package or by
+root's configuration (an update that added a log directory), it widens the confinement with exactly that and starts the
+service again; anything else stays denied and you are told what it was.
 
 An interpreter (PHP, Python, Node, Java) can still run code loaded into memory (memfd). On Linux 6.3+ without a container
 runtime Arx proposes `landlock-memfd` (`vm.memfd_noexec=2`, for the whole host). Elsewhere (older kernels, or Docker or
@@ -2643,13 +2651,25 @@ only memfd_create; code mapped into memory by other means, and interpreters, are
 
 **Known limits of the 0.1.2 coverage.** What it does not see or stop, on purpose or for now:
 - memfd in interpreters (PHP, Python, Node, Java) on Linux before 6.3 or with Docker or containerd installed;
-- a process that enters all of the host's namespaces, moves out of its container's cgroup and double-forks;
-- a beacon with a jitter of 70-90 %, one that also rotates its port or its DNS names, and a single persistent
-  connection;
 - dpkg.log or dpkg's status rewritten by root (the package-transaction check reads them; it needs root to fool);
 - a Sybil juror of the Arx network that invents the statistics of its beacon_here, as in the other kinds of case;
-- with Linux before 6.15, a service that Landlock breaks after an unattended update stays down until a person acts
-  (Arx alerts; it never removes the confinement by itself there).
+- a beacon whose intervals follow the same distribution as ordinary traffic (random, with no bound): timing cannot
+  tell them apart; it is still seen if it calls home around the clock (persistence) or to a bare IP;
+- code running inside the web server's own process (mod_php, mod_perl, mod_wsgi, Lua or njs) can write any line in
+  its access log with the server's own identity: that log is then treated as writable by the web account (blocks of
+  60 min, no escalation, never a known login origin).
+
+What changed in 0.1.2 for the limits it used to list (lim-red): a beacon with a jitter of up to 90 %, one that rotates
+its port, its addresses or its DNS names, and one that talks over a single long connection (TCP or QUIC) are seen; a
+slow DNS tunnel and one that rotates its domains add up over a day (the information in new names, a label that repeats
+counted once and the resolv.conf search suffix taken off; per account, however few names each domain gets); a
+container process that enters the host, leaves its cgroup and double-forks is still the container's by birth (the
+kernel's fork notices); a renamed or rebuilt SSH client is recognised by its protocol on the wire (its own banner or
+its server's, even split into pieces); an access log written by anyone but the web server blocks nobody (and with code
+inside the web server's process, never more requests than the kernel saw from the address, and Arx proposes PHP-FPM);
+an implant with an ordinary rhythm shows itself when a command arrives and a shell starts right after; and with Linux
+before 6.15 a service broken by its Landlock confinement after an update is brought back by a trial start under the
+kernel's audit, widened only with what its package or root's configuration declares (never removed on a hunch).
 
 ### 11.6 `arx metrics`: how much noise
 

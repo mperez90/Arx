@@ -1559,6 +1559,11 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings.append(remind)
     findings += _quietly(response.protected_notices, []) or []   # 0.1.2 (O3): un demonio protegido modificado
     _quietly(response.note_inbound_peers, 0)   # 0.1.2 (S6): quién ya completó conexiones con el servidor
+    _quietly(lambda: response.sync_public_ports(cfg), False)   # 0.1.2 · lim-red (L2-9): lo público pasa un escaneo
+    _quietly(response.sync_c2u_peers, False)   # 0.1.2 · lim-red (revisión #13): lo levantado deja de tirarse
+    if response.save_net_memory(force=False):   # 0.1.2 · lim-red (L2-8): a disco cada pocos minutos
+        from arx.modules import netnew as _netnew
+        _quietly(_netnew.save_memory, False)
     from arx.modules import kcover   # 0.1.2 (H8): fechas falsificadas en lo nuevo (sube un nivel, nunca decide sola)
     findings = _quietly(lambda: kcover.mark_timestomp(findings), findings)
     # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
@@ -2829,6 +2834,21 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         return 1
     if chat:
         return _chat(cfg)
+    if not once and response._is_linux_root():
+        # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
+        # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
+        from arx.modules import netnew as _netnew, selfnet
+        _quietly(selfnet.mark_own_sockets, False)
+        # la exención va atada al cgroup de ESTE arranque del servicio (su id cambia en cada uno): se repone
+        _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
+        from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
+        _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
+        _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
+        # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
+        _quietly(response.load_net_memory, 0)
+        _quietly(_netnew.load_memory, 0)
+        from arx.modules import dnstunnel as _dnstunnel   # L2-2: la memoria larga de DNS
+        _quietly(_dnstunnel.load_long, 0)
     if not once:  # el servicio ya corre: ninguna operación de paquete tiene que volver a arrancarlo
         # 04-A1: con el disco lleno, una escritura de estado devuelve False y se avisa una vez, en vez de matar al
         # servicio (desde el arranque: también lo que se escribe antes del bucle)
@@ -2975,6 +2995,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         sensors.defer_window_writes(True)    # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho
         import atexit
         atexit.register(lambda: _quietly(sensors.flush_windows, None))
+        from arx.modules import netnew as _netnew   # 0.1.2 · lim-red (L2-8): y al parar
+        from arx.modules import dnstunnel as _dnstunnel
+        atexit.register(lambda: (_quietly(response.save_net_memory, False), _quietly(_netnew.save_memory, False),
+                                 _quietly(_dnstunnel.save_long, False)))
         # 0.1.2 · estado (revisión N11): lo observado, guardado también al parar (si no, hasta 5 min por parada); con el
         # SIGTERM por defecto el proceso moría sin pasar por atexit: sin la autoprotección, sale como un exit normal
         from arx import obstime

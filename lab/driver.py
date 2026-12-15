@@ -274,21 +274,22 @@ def net_revsh_verify(ip):
 
 
 def net_tarpit(ip):
-    """Tarpit (Core): con política ip_response='tarpit', Arx ESTRANGULA la IP del escaneo
-    (rate-limit per-IP en nftables) en vez de bloquearla. Pizarra limpia: el tarpit es un
-    PRIMER contacto, no una reaparición tras bloqueo. Reutiliza el escaneo real del L1.
+    """Tarpit (Core): con política ip_response='tarpit', un escaneo no se bloquea entero. Desde 0.1.2 (lim-red, L2-9)
+    va al set de escaneo, que corta lo nuevo hacia los puertos NO públicos y deja pasar lo de los públicos (un SYN se
+    falsifica: un visitante real con esa IP sigue entrando en la web). Pizarra limpia: es un PRIMER contacto, no una
+    reaparición tras bloqueo. Reutiliza el escaneo real del L1.
     """
     _slate(keep_scan=True)  # la pista la acaba de llenar el escaneo: es lo que se va a medir
     cfg = config.load_config()
     cfg["ip_response"] = "tarpit"       # política Core: estrangular, no bloquear
     config.save_config(cfg)
     sweep()
-    tarpitted = ip in _nft_set("tarpit4")
+    tarpitted = ip in _nft_set("scan_block4")
     not_blocked = ip not in _nft_set("block_ipv4")
-    throttled = "@tarpit4" in sh(["nft", "list", "chain", "inet", "arx", "input"]).stdout
+    throttled = "@pub_ports" in sh(["nft", "list", "chain", "inet", "arx", "input"]).stdout
     ok = tarpitted and not_blocked and throttled
-    print(f"[{'PASS' if ok else 'FAIL'}] tarpit (Core): estrangulada en tarpit4={tarpitted} · "
-          f"NO bloqueada={not_blocked} · reglas rate-limit per-IP activas={throttled}")
+    print(f"[{'PASS' if ok else 'FAIL'}] tarpit (Core): en el set de escaneo={tarpitted} · "
+          f"NO bloqueada={not_blocked} · reglas con paso a lo público activas={throttled}")
     cfg["ip_response"] = "block"        # restaurar el modo por defecto
     config.save_config(cfg)
     return 0 if ok else 1  # docker-lab.sh mide el efecto desde el atacante y luego libera

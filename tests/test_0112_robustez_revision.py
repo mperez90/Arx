@@ -695,6 +695,8 @@ class GuardLoop(Base):
 
 
 SOFT_CALLS = {
+    # 0.1.2 · lim-red (L2-8, L2-2): memorias de red guardadas para el reinicio; sin disco se pierden como antes
+    "modules/response.py:save_net_memory", "modules/netnew.py:save_memory", "modules/dnstunnel.py:save_long",
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
     "modules/response.py:_strike", "modules/response.py:_net_offender", "modules/response.py:_note_action",
     "modules/response.py:remind_decisions", "modules/response.py:_never_block_ips",

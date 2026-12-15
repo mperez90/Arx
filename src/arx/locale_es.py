@@ -8299,6 +8299,92 @@ ES = {
         "no se pudo leer a tiempo (su sistema de ficheros no contestó)",
     "{n} pending action(s) from before 0.1.2 found their finding again and were linked to it":
         "{n} acción(es) pendiente(s) de antes de 0.1.2 volvieron a encontrar su hallazgo y quedaron enlazadas a él",
+    # 0.1.2 · lim-red
+    "its origin {ip} comes from utmp, which any local user can write: it is blocked only if sshd or the kernel confirm it when this runs":
+        "su origen {ip} sale de utmp, que puede escribir cualquier usuario local: solo se bloquea si sshd o el núcleo lo confirman al ejecutarlo",
+    "its IP {origin} is not blocked: that origin is not proven (utmp can be written by any local user; neither sshd nor the kernel confirm a session from it)":
+        "su IP {origin} no se bloquea: ese origen no está probado (utmp lo puede escribir cualquier usuario local; ni sshd ni el núcleo confirman una sesión desde ahí)",
+    "channel to {ip}:{port} cut only for the account {user} ({why}; the rest of the host and Arx keep it)":
+        "canal hacia {ip}:{port} cortado solo para la cuenta {user} ({why}; el resto del host y Arx lo conservan)",
+    "IP {ip}: new connections from it to ports that are not public dropped in nftables for {n} min (a scan is made of SYNs anyone can forge: its public services, replies to this server's own traffic and connections already open are never cut)":
+        "IP {ip}: sus conexiones nuevas a puertos que no son públicos, cortadas en nftables durante {n} min (un escaneo son SYN que cualquiera puede falsificar: sus servicios públicos, las respuestas al tráfico de este servidor y las conexiones ya abiertas nunca se cortan)",
+    "public ports: a scan (forgeable SYNs) never cuts new connections to them (comma-separated; the ones many networks reach are found by themselves)":
+        "puertos públicos: un escaneo (SYN falsificables) nunca corta las conexiones nuevas hacia ellos (separados por comas; los que alcanzan muchas redes se descubren solos)",
+    "{p} is not a port (1-65535)":
+        "{p} no es un puerto (1-65535)",
+    "a container or a host routed through this one also has a connection to it now: cutting it would cut it for them too":
+        "un contenedor o un equipo enrutado a través de este también tiene ahora una conexión con él: cortarlo lo cortaría también para ellos",
+    "account {user} sent about {kb} KiB of information hidden in {n} new names under {domain} in the last {h} h":
+        "la cuenta {user} sacó unos {kb} KiB de información escondida en {n} nombres nuevos bajo {domain} en las últimas {h} h",
+    "a slow DNS tunnel asks few names at a time, but what it carries adds up: Arx keeps a day of memory per account and domain and counts the information in the names. Examples: {sample}. If it is yours: arx accept":
+        "un túnel DNS lento pregunta pocos nombres cada vez, pero lo que lleva se acumula: Arx guarda un día de memoria por cuenta y dominio y cuenta la información de los nombres. Ejemplos: {sample}. Si es tuyo: arx accept",
+    "account {user} spread about {kb} KiB of random-looking names over {n} domains in the last {h} h ({domains})":
+        "la cuenta {user} repartió unos {kb} KiB de nombres de aspecto aleatorio entre {n} dominios en las últimas {h} h ({domains})",
+    "a DNS tunnel that rotates its domains stays below every per-domain limit; added up per account, the random-looking names are what it carries. If it is yours: arx accept":
+        "un túnel DNS que rota de dominio se queda por debajo de cada límite por dominio; sumados por cuenta, los nombres de aspecto aleatorio son lo que lleva. Si es tuyo: arx accept",
+    "a call home with a fixed rhythm that keeps changing its port on the same address: legitimate clients keep theirs":
+        "llamar a casa con un ritmo fijo cambiando de puerto en la misma dirección: los clientes legítimos mantienen el suyo",
+    "a call home with a fixed rhythm towards one logical destination (a domain or a network) whose addresses rotate: each address alone looks irregular, together they beat":
+        "llamar a casa con un ritmo fijo hacia un mismo destino lógico (un dominio o una red) cuyas direcciones rotan: cada dirección sola parece irregular, juntas laten",
+    "it listens on {n} local port(s) of its own (a -L/-D forward)":
+        "escucha en {n} puerto(s) local(es) suyo(s) (un reenvío -L/-D)",
+    "it talks to {n} destinations besides its SSH server (it forwards)":
+        "habla con {n} destinos además de su servidor SSH (reenvía)",
+    "an SSH client (by its protocol on the wire) that tunnels: {what}":
+        "un cliente SSH (por su protocolo en el cable) que hace de túnel: {what}",
+    "a short-lived process (pid {pid}) wrote into the web server's access log {path} and exited before it could be identified":
+        "un proceso efímero (pid {pid}) escribió en el registro de acceso del servidor web {path} y salió antes de poder identificarlo",
+    "only the web server writes its access log; nothing from that part of the log is acted upon":
+        "solo el servidor web escribe su registro de acceso; nada de ese tramo del registro se usa para actuar",
+    "{exe} (pid {pid}, account {user}) wrote into the web server's access log {path}":
+        "{exe} (pid {pid}, cuenta {user}) escribió en el registro de acceso del servidor web {path}",
+    "only the web server writes its access log; someone else writing in it is making up lines (to get a visitor blocked or to hide its own requests). Nothing from that part of the log is acted upon":
+        "solo el servidor web escribe su registro de acceso; que otro escriba en él es inventar líneas (para que se bloquee a un visitante o para esconder sus propias peticiones). Nada de ese tramo del registro se usa para actuar",
+    "Reads: everything except the homes of people (/home, /root), other than the ones it uses.":
+        "Lecturas: todo menos las casas de las personas (/home, /root), salvo las que usa.",
+    "Reads are not limited.":
+        "Las lecturas no se limitan.",
+    "UDP and IP addresses are limited by Arx's outbound profile of this service, already cutting.":
+        "UDP y las direcciones IP las limita el perfil de salida de Arx de este servicio, que ya corta.",
+    "UDP (before Linux with Landlock ABI 10) and IP addresses are limited by Arx's outbound profile of this service once it finishes learning; Landlock only knows ports.":
+        "UDP (antes de un Linux con Landlock ABI 10) y las direcciones IP las limita el perfil de salida de Arx de este servicio cuando acabe de aprender; Landlock solo sabe de puertos.",
+    "It takes effect the next time it restarts. If it then fails to start, Arx never removes it on a hunch: with the kernel's Landlock audit (Linux 6.15+) it removes it once; otherwise it runs a trial start under the kernel's audit and only widens it with what the package or root's configuration declares":
+        "Se aplica en su próximo reinicio. Si entonces no arranca, Arx nunca lo quita por intuición: con la auditoría de Landlock del núcleo (Linux 6.15+) lo quita una vez; si no, hace un arranque de prueba bajo la auditoría del núcleo y solo lo amplía con lo que declaran el paquete o la configuración de root",
+    "{unit} did not start confined: a trial start under the kernel's audit showed Landlock denied {what}, which its package or root's configuration declares. Arx widened the confinement with exactly that (it stays confined) and started it again ({state})":
+        "{unit} no arrancaba confinado: un arranque de prueba bajo la auditoría del núcleo mostró que Landlock negaba {what}, que declaran su paquete o la configuración de root. Arx amplió el confinamiento con eso exactamente (sigue confinado) y lo arrancó otra vez ({state})",
+    "an update needed something new; nothing was removed from the confinement":
+        "una actualización necesitaba algo nuevo; no se quitó nada del confinamiento",
+    "{unit} does not start confined. A trial start under the kernel's audit shows Landlock denied: {what}; neither its package nor root's configuration declares it, so the confinement stays":
+        "{unit} no arranca confinado. Un arranque de prueba bajo la auditoría del núcleo muestra que Landlock negó: {what}; ni su paquete ni la configuración de root lo declaran, así que el confinamiento se queda",
+    "an intruder with the service's account can make it fail and ask for anything, but not make a package or root's configuration declare it. If it is legitimate:  arx proposals revert landlock:{unit}":
+        "un intruso con la cuenta del servicio puede hacer que falle y pedir cualquier cosa, pero no que un paquete o la configuración de root lo declaren. Si es legítimo:  arx proposals revert landlock:{unit}",
+    "process and mount namespaces; it was born in the container (its parent's fork, as the kernel reported it), whatever it did afterwards":
+        "espacios de procesos y de montaje; nació en el contenedor (el fork de su padre, como lo avisó el núcleo), haga lo que haya hecho después",
+    "{exe} (pid {pid}, uid {uid}) marks its connection to {ip}:{port} with Arx's own mark":
+        "{exe} (pid {pid}, uid {uid}) marca su conexión con {ip}:{port} con la marca propia de Arx",
+    "only Arx's service marks its sockets so its channels survive its own blocks; anyone else doing it is trying to slip past them (it does not work: the exemption also requires Arx's cgroup)":
+        "solo el servicio de Arx marca sus sockets para que sus canales sobrevivan a sus propios bloqueos; que otro lo haga es intentar colarse (no sirve: la exención exige además el cgroup de Arx)",
+    "a process outside Arx sets Arx's own socket mark: it gains nothing, but it tried":
+        "un proceso fuera de Arx pone la marca de sockets de Arx: no gana nada, pero lo intentó",
+    "account {user} keeps more long outbound connections than Arx follows per account ({max}): new ones only take the place of silent ones":
+        "la cuenta {user} mantiene más conexiones largas de salida de las que Arx sigue por cuenta ({max}): las nuevas solo ocupan el sitio de las que callan",
+    "thousands of live connections can be cover for one that calls home: look at what keeps them open":
+        "miles de conexiones vivas pueden tapar una que llama a casa: mira qué las mantiene abiertas",
+    "an address nobody looked up by DNS": "una dirección que nadie resolvió por DNS",
+    "a connection that stays open": "una conexión que sigue abierta",
+    "a destination new for this account": "un destino nuevo para esta cuenta",
+    "an address with a bad reputation": "una dirección de mala reputación",
+    "a program (or script) that no package installed": "un programa (o script) que no instaló ningún paquete",
+    "{exe} (account {user}) received data from {ip}:{port} and, within {s} s, started {shells} ({n} times): {why}":
+        "{exe} (cuenta {user}) recibió datos de {ip}:{port} y, en menos de {s} s, arrancó {shells} ({n} veces): {why}",
+    "a command that arrives and a shell right after is how an implant works, whatever its rhythm. A remote management agent does the same: if it is yours, arx accept":
+        "una orden que llega y una shell al momento es como trabaja un implante, tenga el ritmo que tenga. Un agente de gestión remota hace lo mismo: si es tuyo, arx accept",
+    "a command that arrives and a shell right after: a remote management agent does it too, so the account's story decides":
+        "una orden que llega y una shell al momento: un agente de gestión remota también lo hace, así que decide la historia de la cuenta",
+    "the web server runs code inside its own process ({what}): that code can write lines in its access log as the server does":
+        "el servidor web ejecuta código dentro de su propio proceso ({what}): ese código puede escribir líneas en su registro de acceso como el servidor",
+    "blocks that come from that log are limited (60 min, never a known login origin, never more requests than the kernel saw from the address). With PHP-FPM (Apache: proxy_fcgi) the code runs in its own process and Arx knows who writes each line. If it stays like this: arx accept":
+        "los bloqueos que salen de ese registro van limitados (60 min, nunca un origen de inicio de sesión conocido, nunca más peticiones de las que el núcleo vio de esa dirección). Con PHP-FPM (Apache: proxy_fcgi) el código corre en su propio proceso y Arx sabe quién escribe cada línea. Si se queda así: arx accept",
     # 0.1.2 · estado
     "Arx could not write down what it was about to do (disk full, and /run too): it does not act without a record, "
     "because nothing would undo it":

@@ -322,8 +322,18 @@ def comment_of(finding: dict) -> str:
     return "Blocked by Arx (arx security agent): " + COMMENT.get(finding.get("kind"), "attack").format(svc=svc)
 
 
+def _syn_only(finding: dict) -> bool:
+    """0.1.2 · lim-red (L2-10): lo que solo tiene SYN (un escaneo, o una vacuna vista solo en la pista de SYN) lo puede
+    mandar cualquiera con la IP de otro. El freno estaba en quien llama (response); aquí también, en el propio sumidero,
+    para que ninguna otra vía lo reabra. La misma regla que `response.syn_only`, sin importarlo (ciclo)."""
+    t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    return finding.get("kind") == "port_scan" or (finding.get("kind") == "intel_ip" and bool(t.get("syn_only")))
+
+
 def queue_report(finding: dict) -> bool:
     """Desde la respuesta, tras bloquear: a la cola, si reportar está activado. Nunca bloquea a quien llama."""
+    if _syn_only(finding):
+        return False
     try:
         s = settings()
     except Exception:  # noqa: BLE001
@@ -343,6 +353,8 @@ def _unmark(ip: str, at: float) -> None:
 
 
 def report(finding: dict, now: float | None = None, http=None) -> bool:
+    if _syn_only(finding):   # 0.1.2 · lim-red (L2-10)
+        return False
     now = time.time() if now is None else now
     ip, cats = _ip_of(finding), categories_of(finding)
     if not (ip and cats):

@@ -153,7 +153,7 @@ def ensure_sets() -> bool:
     if not response._nft_setup():
         return False
     try:
-        rules = subprocess.run(["nft", "list", "table", "inet", "arx"], capture_output=True, text=True,
+        rules = subprocess.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
                                timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -162,9 +162,14 @@ def ensure_sets() -> bool:
         if f"set {name} " not in rules:
             script.append(f"add set inet arx {name} {{ type ipv{fam}_addr; flags interval, timeout; }}")
     for chain in ("input", "forward"):
-        if "@cs_block4" not in response._nft_chain(rules, chain):
-            script.append(f"insert rule inet arx {chain} ip saddr @cs_block4 drop")
-            script.append(f"insert rule inet arx {chain} ip6 saddr @cs_block6 drop")
+        body = response._nft_chain(rules, chain)
+        if "@cs_block4" not in body:
+            # 0.1.2 · lim-red (revisión #13): en cabeza, pero DETRÁS de la exención de los sockets de Arx (marca y
+            # cgroup de su servicio): una decisión de CrowdSec sobre la IP de un servicio que usa Arx no le corta
+            own = re.search(r'cgroupv2 level 2 "[^"]+" socket mark 0x0*30a5 accept # handle (\d+)', body)
+            at = f"add rule inet arx {chain} position {own.group(1)}" if own else f"insert rule inet arx {chain}"
+            script.append(f"{at} ip6 saddr @cs_block6 drop")
+            script.append(f"{at} ip saddr @cs_block4 drop")
     return _nft("\n".join(script) + "\n") if script else True
 
 

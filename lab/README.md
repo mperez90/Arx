@@ -126,9 +126,9 @@ reverse shell, and Arx cuts the channel and suspends only the owner. Since 0.1.0
 interpreter: a shell's standard input and output on an outbound socket is the signal, not the program's name.
 
 **Tarpit (Core)** is validated in its own phase: with the `ip_response=tarpit` policy, Arx puts the
-scanner's IP in the nft set `tarpit4` (not `block_ipv4`), and the effect is measured from the
-attacker: `nmap` must stop seeing the open ports (measured: from 13 to 1 visible, and from 4061 to
-2.1 connections/s). It only applies to scans: against SSH brute force it barely slows anything (from
+scanner's IP in the scan set `scan_block4` (not `block_ipv4`): since 0.1.2 a scan, made of forgeable SYN packets,
+cuts new connections only to ports that are not public, so a real visitor whose address was forged keeps reaching
+the site. The effect is measured from the attacker: `nmap` must stop seeing the open (not public) ports. It only applies to scans: against SSH brute force it barely slows anything (from
 56 to 34 passwords in 20 s), so that keeps being blocked. It isn't a classic connection-holding tarpit.
 
 **Trap files (`hostile`):** the guard loop reads data the attacker controls. A dropper with a hostile

@@ -472,3 +472,140 @@ def resolutions(ip: str) -> int:
 def raw() -> set[str]:
     """Solo las direcciones (sin motivo), canónicas."""
     return set(static()) | set(destinations())
+
+
+def arx_destination(ip) -> bool:
+    """¿Es (solo) un destino que el propio Arx necesita (Telegram, IA, testigos, red, espejos…), y no algo del host que
+    usa todo el sistema (sus IP, pasarelas, resolvers)? Lo segundo nunca se corta; lo primero, con la marca de los
+    sockets de Arx (L2-6), se puede cortar para la cuenta de un actor sin que Arx pierda su canal."""
+    c = canon(ip)
+    return bool(c) and c not in static() and c in destinations(kick=False)
+
+
+# ── la marca de los sockets del propio Arx (0.1.2 · lim-red, L2-6 y L2-7) ──────
+# Antes, lo intocable de un destino de Arx dependía de haberlo resuelto: una CDN rota sus IP entre dos resoluciones
+# horarias, y con el DNS colgado la primera decisión solo protegía las IP propias. Si un C2 o el origen de una intrusión
+# compartían una IP anycast con Telegram, la IA o la red de Arx, o el corte no se hacía o Arx se quedaba sin ese canal
+# hasta que decidiera una persona. De raíz: los sockets del guardián llevan una marca (SO_MARK) y las cadenas de Arx
+# aceptan lo marcado antes de cualquier bloqueo (salida `meta mark`, entrada `socket mark`: la búsqueda del socket del
+# paquete de respuesta, que no depende de la marca del paquete). Así ningún corte de Arx toca sus propios canales, sepa
+# o no que esa IP es suya.
+#   · La marca SOLA no basta (revisión de lim-red, #1): desde Linux 5.17 SO_MARK lo pone también quien tiene
+#     CAP_NET_RAW (un contenedor de Docker la tiene por defecto; con la red del host, sus sockets salían «como Arx»).
+#     La exención exige además que el socket sea del cgroup del servicio de Arx (`socket cgroupv2 level 2`, que solo
+#     root puede cambiar): marca Y cgroup. El id del cgroup se fija al cargar la regla, así que se repone en cada arranque
+#     del servicio (por su handle). Sin cgroup v2 unificado o sin `socket cgroupv2` (antes de 5.13), no hay exención:
+#     falla cerrado. Un socket con la marca fuera de Arx se avisa en alto (flowwatch, con la marca que da el núcleo).
+#   · Se compara el valor ENTERO: sin bits de kube-proxy y flannel (0xC000: masquerade y drop), Cilium (0x0F00), Calico
+#     (0xFFFF0000) ni Tailscale (0xFF0000), y distinto de wg-quick (0xCA6C) e Istio (0x539): ni lo interpretan como suyo
+#     ni sus marcas casan con la de Arx. Sin reglas `ip rule fwmark` para este valor, no cambia el enrutado.
+#   · Se pone en `connect`/`connect_ex` de los sockets AF_INET/AF_INET6 del proceso del servicio (urllib, http.client y
+#     ssl acaban ahí). Los hijos de Arx (nft, systemctl) no abren red; la resolución de nombres de libc no se marca (va a
+#     los resolvers, que son intocables por fichero local, sin DNS).
+SO_MARK = getattr(socket, "SO_MARK", 36)
+OWN_MARK = 0x000030A5
+_mark_lock = threading.Lock()
+
+
+def _set_mark(sock) -> None:
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, SO_MARK, OWN_MARK)
+    except (OSError, ValueError):
+        pass   # sin CAP_NET_ADMIN o fuera de Linux: el socket sale sin marca (lo de antes)
+
+
+def mark_own_sockets(force: bool = False) -> bool:
+    """Marca desde ya cada socket de red que abra este proceso. Solo el servicio (root en Linux), salvo `force`
+    (pruebas). Idempotente y segura entre hilos."""
+    if not force and not _may_resolve():
+        return False
+    with _mark_lock:
+        cls = socket.socket
+        if getattr(cls.connect, "_arx_marked", False):
+            return True
+        inet = (socket.AF_INET, getattr(socket, "AF_INET6", socket.AF_INET))
+        orig_connect, orig_connect_ex = cls.connect, cls.connect_ex
+
+        def connect(self, address):
+            if self.family in inet:
+                _set_mark(self)
+            return orig_connect(self, address)
+
+        def connect_ex(self, address):
+            if self.family in inet:
+                _set_mark(self)
+            return orig_connect_ex(self, address)
+
+        for fn, orig in ((connect, orig_connect), (connect_ex, orig_connect_ex)):
+            fn._arx_marked = True
+            fn.__wrapped__ = orig
+        cls.connect, cls.connect_ex = connect, connect_ex
+    return True
+
+
+def unmark_own_sockets() -> None:
+    """Deshace `mark_own_sockets` (pruebas)."""
+    with _mark_lock:
+        cls = socket.socket
+        for name in ("connect", "connect_ex"):
+            fn = getattr(cls, name)
+            if getattr(fn, "_arx_marked", False):
+                setattr(cls, name, fn.__wrapped__)
+
+
+def own_cgroup(path: str = "/proc/self/cgroup") -> str | None:
+    """El cgroup de nivel 2 del servicio de Arx («system.slice/arx.service»), o None si no corre en una unidad propia con
+    cgroup v2 unificado (a mano, en una sesión, o un sistema híbrido): entonces no hay exención."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read(4096).splitlines()
+    except OSError:
+        return None
+    if len(lines) != 1 or not lines[0].startswith("0::/"):
+        return None
+    parts = [p for p in lines[0][4:].split("/") if p]
+    if len(parts) < 2 or not parts[1].endswith(".service") or not parts[0].endswith(".slice"):
+        return None
+    if not re.match(r"^[A-Za-z0-9_.@:\-]{1,200}$", parts[0] + parts[1]):
+        return None
+    return f"{parts[0]}/{parts[1]}"
+
+
+def _mark_handles(listing: str) -> list[tuple[str, str, int]]:
+    """(cadena, handle, posición en su cadena) de las reglas de la marca de Arx en un listado con handles."""
+    out, chain, pos = [], None, 0
+    mark = f"0x{OWN_MARK:08x}"
+    for raw in listing.splitlines():
+        m = re.match(r"\s*chain (\w+) \{", raw)
+        if m:
+            chain, pos = m.group(1), 0
+            continue
+        h = re.search(r"# handle (\d+)\s*$", raw)
+        if h and chain:
+            if f"mark {mark} accept" in raw:
+                out.append((chain, h.group(1), pos))
+            pos += 1
+    return out
+
+
+def mark_rules(ruleset: str, cgroup: str | None = None, handled: str | None = None,
+               fresh: bool = False) -> list[list[str]]:
+    """Las órdenes que dejan en CABEZA de input y output la exención de lo de Arx (marca Y cgroup de su servicio).
+    `handled`: el listado con handles (`nft -a`); con él, lo de antes que no esté en cabeza, o todo si `fresh` (un
+    arranque del servicio: el id del cgroup cambió), se quita y se pone de nuevo. Sin cgroup propio, se quita."""
+    mark = f"0x{OWN_MARK:08x}"
+    cmds: list[list[str]] = []
+    present = _mark_handles(handled) if handled else []
+    want = {"output": ["meta", "mark", mark], "input": ["socket", "mark", mark]}
+    for chain, prefix in want.items():
+        mine = [(h, pos) for c, h, pos in present if c == chain]
+        ok = (cgroup and not fresh and len(mine) == 1 and mine[0][1] == 0 and
+              f'cgroupv2 level 2 "{cgroup}"' in ruleset) if handled else \
+            (cgroup and f"{' '.join(prefix)} accept" in ruleset and f'cgroupv2 level 2 "{cgroup}"' in ruleset)
+        if ok:
+            continue
+        cmds += [["nft", "delete", "rule", "inet", "arx", chain, "handle", h] for h, _p in mine]
+        if cgroup:
+            cmds.append(["nft", "insert", "rule", "inet", "arx", chain, "socket", "cgroupv2", "level", "2",
+                         f'"{cgroup}"', *prefix, "accept"])
+    return cmds
