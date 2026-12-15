@@ -321,12 +321,19 @@ test("registro: renovar con la misma caja, forma y tope de altas por prefijo (re
   assert.equal((await registerItems(e, [await item(T1.r, T1.box)], { net: "prod" })).status, 400);
   const e2 = env();
   let quota = 0;
-  for (let k = 0; k < 5; k++) {
+  for (let k = 0; k < 10; k++) {
     const items = [];
-    for (let i = 0; i < 16; i++) items.push(await item(rnd(32), T0.box));
+    for (let i = 0; i < LIMITS.REG_MAX_ITEMS; i++) items.push(await item(rnd(32), T0.box));
     quota += (await registerItems(e2, items)).body.items.filter((i) => i.status === "quota").length;
   }
-  assert.equal(quota, 80 - LIMITS.NEW_PER_PREFIX_DAY);
+  assert.equal(quota, 10 * LIMITS.REG_MAX_ITEMS - LIMITS.NEW_PER_PREFIX_DAY);
+  // y una petición llena se queda dentro de las 50 consultas por invocación
+  const e3 = env();
+  const items = [];
+  for (let i = 0; i < LIMITS.REG_MAX_ITEMS; i++) items.push(await item(rnd(32), T0.box));
+  const before = e3.DB.queries;
+  await registerItems(e3, items);
+  assert.ok(e3.DB.queries - before <= 50, `consultas: ${e3.DB.queries - before}`);
 });
 
 async function nasEnv() {

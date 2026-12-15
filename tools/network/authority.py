@@ -1423,6 +1423,10 @@ class Authority:
         """R1: firma a ciegas (RFC 9474) lo que un nodo con latido pide en él, hasta CANARY_TICKETS_WEEK por semana. La
         autoridad no ve el mensaje: luego, al dar de alta un canario, nadie sabe qué nodo lo pidió."""
         from arx import blindsig
+        # como quien informa: un nodo recién nacido no pide tickets (un enjambre de llaves nuevas no los multiplica)
+        row = self.store.one("SELECT first_seen FROM nodes WHERE node = ?", node)
+        if not row or now - row["first_seen"] < self.policy.reporter_age:
+            return
         week = now - 7 * DAY
         done = self.store.one("SELECT COUNT(*) AS n FROM canary_tickets WHERE node = ? AND at > ?", node, week)["n"]
         key = self._ticket_key()

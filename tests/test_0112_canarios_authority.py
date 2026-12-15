@@ -250,6 +250,13 @@ class World(unittest.TestCase):
         key = {k: int(x, 16) for k, x in v["key"].items()}
         a = self.make(ticket_key=key)
         node = "ab" * 32
+        with a.store.tx():   # un nodo recién nacido no pide tickets
+            a.store.db.execute("INSERT INTO nodes(node, first_seen, last_seen, beat_at, x25519, ai, participate) "
+                               "VALUES(?,?,?,?,?,1,1)", (node, int(self.t), int(self.t), int(self.t), "cd" * 32))
+            a._sign_tickets(node, [base64.b64encode(bs.blind(bs.public(key), bs.prepare(b"x"))[0]).decode()],
+                            int(self.t))
+        self.assertEqual(a.store.one("SELECT COUNT(*) AS n FROM canary_tickets")["n"], 0)
+        self.t += a.policy.reporter_age + 1
         msgs = [bs.prepare(os.urandom(32)) for _ in range(40)]
         blinded = [bs.blind(bs.public(key), m) for m in msgs]
         with a.store.tx():

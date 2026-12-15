@@ -18,7 +18,7 @@ import { DAY, bump, dayOf, take } from "./counters.js";
 
 export const LIMITS = {
   REG_BODY: 8 * 1024,
-  REG_MAX_ITEMS: 16,           // pocas consultas por canario: dentro de las 50 por invocación del plan gratuito
+  REG_MAX_ITEMS: 8,            // hasta 5 consultas por alta (8 × 5 + 1 = 41): dentro de las 50 por invocación del plan gratuito
   TOKEN_TTL_DAYS: 400,
   NEW_PER_PREFIX_DAY: 64,
   MAX_TOKENS_DAY: 20000,       // global, `MAX_CANARY_TOKENS_DAY`
