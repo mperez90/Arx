@@ -5,9 +5,9 @@
   bpffs), el socket de la autoprotección (/run/arx/gate.sock) ya no se podía crear: ni `arx protect unlock|off`, ni lo
   que el guardián le cuenta al gate (quién administra, ZFS), ni el estado del núcleo en `arx protect`; y con la
   protección puesta, el guardián no se dejaba parar ni con tu cuenta. RuntimeDirectory=arx (conservado) lo devuelve.
-- El gate no puede crear procesos (seccomp): fsworker, la E/S con plazo sobre rutas que puede influir otro, es allí un
-  hilo con el mismo plazo, los mismos latidos y el montaje que no contesta fuera para Arx; ese hilo no entra en ningún
-  FUSE (su espera no la corta ni SIGKILL) y, con MAX_STUCK abandonados, lo siguiente es «no se sabe».
+- El gate no crea procesos (seccomp): fsworker, la E/S con plazo sobre rutas que puede influir otro, es allí un hilo
+  con el mismo plazo, los mismos latidos y el montaje que no contesta fuera para Arx; ese hilo no entra en ningún FUSE
+  y como mucho MAX_STUCK esperan a la vez.
 """
 import os
 import shutil

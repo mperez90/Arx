@@ -16,8 +16,8 @@ comunicación. Por eso:
   · tres maneras de quedar ABIERTO ante un fallo: cada decisión tiene un plazo y cualquier error permite; un vigía
     interno suelta el grupo si una respuesta tarda más de 2 s (el kernel contesta «permitir» por nosotros); y systemd
     (WatchdogSec=10s) mata un gate congelado: al morir, el kernel libera todo lo pendiente;
-  · al parar nunca deja un permiso sin respuesta ni se cuelga (revisión 0.1.2, gatefix): con SIGTERM contesta
-    «permitir» a lo pendiente y suelta primero el grupo de permiso; si muere de golpe, ese grupo tiene el número de
+  · al parar nunca deja un permiso sin respuesta ni se cuelga (revisión 0.1.2, gatefix): con SIGTERM contesta lo
+    pendiente y suelta primero el grupo de permiso; si muere de golpe, ese grupo tiene el número de
     descriptor más alto y el núcleo lo suelta el primero (ver Gate.open). Y no lanza procesos: quién administra según
     sudoers se lo dice el guardián.
 
@@ -1349,8 +1349,8 @@ class Gate:
         /etc/shadow mientras el gate responde fija la marca de sistema de ficheros de los datos (mark_data, en el grupo
         de notificación). Con el de permiso en el número más bajo, se soltaba el ÚLTIMO: nadie contestaba ya a esa
         apertura, la de notificación no terminaba de soltarse y el gate quedaba en D para siempre, y con él sudo,
-        systemctl y todo lo que abriera un fichero marcado. Soltado el primero, el núcleo contesta «permitir» a todo
-        lo pendiente y los demás grupos ya no esperan a nadie. Vale también si systemd lo mata (SIGKILL, vigía): el
+        systemctl y todo lo que abriera un fichero marcado. Soltado el primero, nada queda pendiente y los demás
+        grupos ya no esperan a nadie. Vale también si systemd lo mata (SIGKILL, vigía): el
         orden lo pone el número, no el código de salida (`release` lo hace igual a mano)."""
         _no_gil_holding_spawn()
         dfd = self.libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_DFID_NAME,
@@ -1372,9 +1372,9 @@ class Gate:
 
     def release(self) -> None:
         """Soltar los grupos sin dejar a nadie esperando y sin poder colgarse (al parar, al reiniciarse, ante un error).
-        Primero el de permiso: sin marcas (no entra ningún permiso nuevo), «permitir» a lo que ya estaba en su cola y
-        soltarlo (el núcleo contesta «permitir» a lo que quedara). Después los de notificación, que ya no tienen a
-        nadie esperando un permiso nuestro con una marca suya fijada."""
+        Primero el de permiso: sin marcas (no entra ningún permiso nuevo), contestar lo que ya estaba en su cola y
+        soltarlo. Después los de notificación, que ya no tienen a nadie esperando un permiso nuestro con una marca suya
+        fijada."""
         self.release_begun.set()
         fd, self.fd = self.fd, -1
         self.releasing = fd     # para el vigía (run_service): si esto no acaba, lo suelta él
@@ -2164,7 +2164,7 @@ def run_service(cfg: dict | None = None) -> int:
 
 def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     """El vigía, ya pedido parar: True si el bucle empezó a soltar los grupos en STOP_BUDGET_S y acabó en
-    RELEASE_BUDGET_S. Si no, suelta él el grupo de permiso (el núcleo contesta «permitir» a lo pendiente) y sale: con 0
+    RELEASE_BUDGET_S. Si no, suelta él el grupo de permiso (nada queda pendiente) y sale: con 0
     si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
     if g.release_begun.wait(STOP_BUDGET_S) and g.released.wait(RELEASE_BUDGET_S):
         return True
@@ -2219,8 +2219,8 @@ def _forbid_processes() -> None:
 
 
 # ── la barrera del núcleo: seccomp ───────────────────────────────────────────
-# Revisión de gatefix3: lo de Python dice desde dónde, pero no para a ctypes (libc.system) ni a nada que no pase por
-# esos nombres. El filtro, sí: con TSYNC en todos los hilos del gate, fork, vfork, execve y execveat devuelven EPERM;
+# Revisión de gatefix3: lo de Python dice desde dónde; el filtro del núcleo lo para todo, también lo que no pasa por
+# esos nombres (ctypes): con TSYNC en todos los hilos del gate, fork, vfork, execve y execveat devuelven EPERM;
 # clone, solo con CLONE_THREAD (un hilo; sin él, un proceso: EPERM); clone3 devuelve ENOSYS (sus flags van en una
 # estructura que seccomp no puede leer): glibc ≥ 2.34 lo intenta primero y, con ENOSYS, crea el hilo con clone.
 # gatefix5: también ptrace, process_vm_readv y process_vm_writev (el gate no los usa: nadie se engancha a otro proceso
@@ -2257,9 +2257,7 @@ _seccomp_state: dict = {"on": False, "why": None, "abi": None, "log": False}
 def interpreter_abi(exe: str = "/proc/self/exe", maxsize: int | None = None,
                     machine: str | None = None) -> tuple[str | None, str | None]:
     """(ABI del intérprete que corre, None) o (None, por qué no). De la cabecera ELF del propio ejecutable (clase y
-    máquina), contrastada con sys.maxsize (¿Python de 64 bits?) y con platform.machine() (el núcleo). Si no casan, o
-    es una ABI que no se conoce (x32, otra arquitectura), ninguna: mejor sin filtro (y avisar) que un filtro de otra
-    ABI, que lo negaría todo."""
+    máquina), contrastada con sys.maxsize (¿Python de 64 bits?) y con platform.machine() (el núcleo)."""
     import platform
     maxsize = sys.maxsize if maxsize is None else maxsize
     machine = platform.machine() if machine is None else machine
@@ -2397,8 +2395,8 @@ RestartSec=2
 TimeoutStartSec=30
 # Frozen or hung, systemd kills it within 10 s and the kernel lets every pending exec through (fail open).
 WatchdogSec=10s
-# SIGTERM: it answers «allow» to everything pending and lets go of its groups in a safe order, in well under a second;
-# its own watchdog leaves after 4 s at most, and dying any other way is safe too (the permission group goes first).
+# SIGTERM: it answers everything pending and lets go of its groups in a safe order, in well under a second; its own
+# watchdog makes sure it is gone within 4 s, and any other way of ending is just as clean (the permission group first).
 TimeoutStopSec=5s
 WatchdogSignal=SIGKILL
 # A pending exec waits for this process: no CPU cap, the highest weight, never the OOM killer's pick.

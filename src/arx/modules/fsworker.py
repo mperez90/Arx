@@ -34,13 +34,11 @@ HASH_CAP = 256 << 20   # el sha256 entero, como mucho de esto (revisión L4 rond
 HB_S = 1.0
 MAX_REPLY = 16 << 20
 INPROC = False         # solo las pruebas: la misma lógica en el propio proceso (para poder sustituir piezas)
-# Revisión 0.1.2 (gatefix5): arx-gate no puede crear procesos (gate._forbid_processes y su filtro seccomp). Allí el
-# trabajador es un HILO del gate con el mismo plazo y los mismos latidos (forbid_processes): quien pregunta nunca espera
-# más que el plazo; el montaje que no contestó queda fuera para Arx como con un proceso; el hilo que se quedó dentro se
-# abandona y, con MAX_STUCK abandonados vivos, lo siguiente es «no se sabe» sin intentarlo (TasksMax=16 en la unidad).
-# Un hilo no se mata como un proceso: por eso ese hilo no entra en NINGÚN FUSE (fusefence.worker_thread; la
-# espera de un FUSE ya leído por su demonio no la corta ni SIGKILL) y lo que le queda (NFS, CIFS, 9p) espera de forma
-# que SIGKILL corta: un hilo abandonado no impide que el gate salga.
+# Revisión 0.1.2 (gatefix5): arx-gate no crea procesos (gate._forbid_processes y su filtro seccomp). Allí el trabajador
+# es un HILO del gate con el mismo plazo y los mismos latidos (forbid_processes): quien pregunta nunca espera más que el
+# plazo y el montaje que no contestó queda fuera para Arx, como con un proceso; como mucho MAX_STUCK hilos esperando a
+# la vez (TasksMax=16 en la unidad). El hilo no entra en ningún FUSE (fusefence.worker_thread) y las esperas de NFS,
+# CIFS o 9p ceden a SIGKILL: el gate siempre puede salir.
 NO_PROCESSES = False
 MAX_STUCK = 2
 _tl = threading.local()   # en modo hilo: lo que el hilo trabajador va diciendo (montaje, latido) a quien espera
@@ -390,7 +388,7 @@ def _call_thread(req: dict, deadline_s: float) -> tuple[dict | None, bytes] | No
     """`call` en un hilo del propio proceso (el gate): mismo plazo, mismos latidos, el montaje que no contestó fuera."""
     _stuck[:] = [t for t in _stuck if t.is_alive()]
     if len(_stuck) >= MAX_STUCK:
-        return None   # ya hay hilos dentro de montajes que no contestan: no se arriesga otro
+        return None   # ya hay MAX_STUCK hilos esperando a montajes que no contestan
     dns = req.get("op") in ("resolve", "fqdn")
     box = {"beat": time.monotonic(), "mount": None, "out": None, "done": threading.Event()}
 

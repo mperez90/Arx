@@ -108,13 +108,6 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
 The upgrade itself is the usual one: `sudo apt upgrade` / `sudo dnf upgrade` from the signed repository, or
 `sudo sh install.sh`. It needs no permit.
 
-Stopping the 0.1.1.1 gate during the upgrade is done with care: an older gate could stay stuck letting go of its
-kernel hooks if someone was waiting for its answer at that moment (and `sudo` and `systemctl` with it). For the few
-seconds of that stop, whatever the old gate was still deciding is **allowed**, as when the gate fails open: the
-package answers "allow" for it. If 0.1.1.1's self-protection forbids that and the old gate stays stuck, only the
-processes waiting for that gate's answer are stopped, never one waiting for another security product; their process
-name, pid and cgroup are logged in `/var/lib/arx/gate-upgrade.jsonl`.
-
 <!-- TODO-0.1.2 pending merge: dev/0.1.2-cuentas. Check every item against the merged code. -->
 ## Accounts and access: what root can no longer do quietly
 

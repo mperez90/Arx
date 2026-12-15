@@ -286,9 +286,8 @@ def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
     return hit
 
 
-# Revisión 0.1.2 (gatefix5): en un hilo trabajador del gate (fsworker sin procesos), NINGÚN FUSE es de fiar, tampoco el
-# de root: después de que su demonio lea la petición, la espera no la corta ni SIGKILL, y un hilo así no dejaría salir
-# al gate. Las esperas de un sistema de ficheros de red sí ceden a SIGKILL (NFS, CIFS, 9p: esperas «killable»).
+# Revisión 0.1.2 (gatefix5): un hilo trabajador del gate (fsworker sin procesos) no entra en ningún FUSE, tampoco en el
+# de root; en un sistema de ficheros de red sí (sus esperas ceden a SIGKILL): así el gate siempre puede salir.
 _thread = threading.local()
 
 
