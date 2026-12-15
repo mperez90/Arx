@@ -806,7 +806,7 @@ def secret_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) -
 
 # ── los secretos TOTP del gate, en el núcleo y fijados en bpffs (verificación de 0c8abc4, punto 2) ──────────────────
 # Antes el programa vivía con el descriptor del gate: `systemctl stop arx-gate` y root leía el fichero. Ahora es un
-# CONJUNTO propio fijado en bpffs (/sys/fs/bpf/arx-sec.<n>): sobrevive a la parada del gate, y el propio LSM lo protege.
+# CONJUNTO propio fijado en bpffs (/sys/fs/bpf/arx-sec-<n>): sobrevive a la parada del gate, y el propio LSM lo protege.
 # Cinco programas sobre seis mapas:
 #   · file_open: abrir (para lo que sea) un fichero de `files` (inodo y dispositivo) solo lo puede el GATE registrado;
 #   · inode_unlink e inode_rename: quitar o mover lo fijado (`pins`: cada fichero del conjunto y su directorio) solo el
@@ -953,6 +953,7 @@ def sec_pin_program(off: dict, m: dict) -> bytes:
         ("jne_imm", 0, 0, "guarded"),
         ldx_dw(1, 6, 8),                       # dentry
         ldx_dw(2, 1, off["d_inode"]),
+        ("jeq_imm", 2, 0, "allow"),            # un dentry negativo (el verificador exige mirarlo)
         ldx_dw(8, 2, off["i_ino"]),
         stx_dw(10, 8, -40),
         ldx_dw(3, 2, off["i_sb"]),
@@ -1147,7 +1148,7 @@ class SelfGuard:
 
 # ── el conjunto fijado de los secretos del gate (verificación de 0c8abc4, punto 2) ─────────────────────────────────
 PIN_ROOT = "/sys/fs/bpf"
-PIN_PREFIX = "arx-sec."
+PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 # nombre, tamaño de clave, de valor, máximo, nombre en el núcleo
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
