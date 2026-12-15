@@ -103,9 +103,9 @@ class SealedState(Base):
         st2 = tpmseal.state_seal("arx-gate-auth", {"counters": {"ana": 9}})
         tpmseal.state_commit(st2)
         self.assertEqual(tpmseal.state_open("arx-gate-auth", old)[0], "rolled_back")
-        forged = json.loads(json.dumps(st2))
-        forged["counters"]["ana"] = 0
-        self.assertEqual(tpmseal.state_open("arx-gate-auth", forged)[0], "forged")
+        altered = json.loads(json.dumps(st2))
+        altered["counters"]["ana"] = 0
+        self.assertEqual(tpmseal.state_open("arx-gate-auth", altered)[0], "forged")
         cut = tpmseal.state_seal("arx-gate-auth", {"counters": {"ana": 10}})   # escrito; el contador, sin subir
         self.assertEqual(tpmseal.state_open("arx-gate-auth", cut)[0], "ok")
         self.assertEqual(self.counter.read(), cut["tpm"]["nv"])

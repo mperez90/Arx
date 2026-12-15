@@ -67,7 +67,7 @@ class RemoteDevicesUnderTheGate(unittest.TestCase):
     def test_what_loosens_needs_an_account(self):
         self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(b2={"trusted": True})))
         self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(c3={"fp": "SHA256:z", "key": "k3"})))
-        self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(a1={"key": "evil"})))
+        self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(a1={"key": "other"})))
         self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(a1={"breakglass": True})))
         self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(b2={"account": "root"})))
 

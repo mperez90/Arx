@@ -1,8 +1,7 @@
 """Arx · relsig: la declaración de publicación firmada por el mantenedor, fuera de GitHub (0.1.2 · lim-confianza, L3-4).
 
-Límite que cierra: GitHub era el punto único. Quien se hiciera con la cuenta (o con un token) aprobaba él mismo el
-environment de publicación (el revisor obligatorio es la misma persona), la CI firmaba con la subclave del repositorio y
-apt/dnf instalaban lo que fuera en todos los servidores.
+Qué asegura: que publicar una versión no dependa solo de GitHub (cuenta, token, environment y CI): hace falta además la
+firma del mantenedor, fuera de GitHub.
 
 La regla de las dos personas con una sola persona (y sin confiar en GitHub para la segunda): además de la firma de la CI,
 cada versión estable lleva una DECLARACIÓN (`release.json`) con los resúmenes de lo que se publica, firmada por el

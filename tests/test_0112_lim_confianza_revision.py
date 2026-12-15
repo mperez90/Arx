@@ -1,7 +1,5 @@
-"""0.1.2 · lim-confianza · revisión independiente de L3: las pruebas de concepto del revisor, convertidas en regresión.
-
-Cada prueba PASA si el ataque FALLA (la PoC original pasaba si funcionaba). Letras como en poc_l31.py (A–J), y las de
-L3-2 (C1, A6) y L3-7 (C4)."""
+"""0.1.2 · lim-confianza · revisión independiente de L3: regresión de los casos de la revisión (letras A–J, y las de
+L3-2 (C1, A6) y L3-7 (C4)): cada prueba comprueba el comportamiento esperado de Arx."""
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -24,13 +22,13 @@ from arx import config  # noqa: E402
 from arx.modules import aptchain, pkgseal, provenance  # noqa: E402
 
 V = "1:9.2p1-2"
-EVIL = b"backdoored sshd\n"
+ALTERED = b"altered sshd\n"
 
 
 def _tamper_md5sums(r):
     sums = os.path.join(r.d, "info", "openssh-server.md5sums")
     with open(sums) as f:
-        text = f.read().replace(hashlib.md5(SSHD["usr/sbin/sshd"]).hexdigest(), hashlib.md5(EVIL).hexdigest())
+        text = f.read().replace(hashlib.md5(SSHD["usr/sbin/sshd"]).hexdigest(), hashlib.md5(ALTERED).hexdigest())
     with open(sums, "w") as f:
         f.write(text)
     return sums
@@ -49,7 +47,7 @@ class Base(unittest.TestCase):
 
 
 class A_SealFileRewrite(Base):
-    """C2: pkgseal.json reescrito (md5 y raíz recalculada) no deja el sshd troyano como «signed»."""
+    """C2: un pkgseal.json que no casa con el registro no se usa para juzgar (nada sale «signed» por él)."""
 
     def test_rewritten_seal_is_critical_and_judges_nothing(self):
         sums = _tamper_md5sums(self.r)
@@ -128,7 +126,7 @@ class B_DeleteSealOfflineRetofu(Base):
 
 
 class C_VersionBumpOffline(Base):
-    """A1: versión cambiada en status a otra firmada + .md5sums troyano + sin .deb ni red."""
+    """A1: versión cambiada en status, sin .deb ni red: queda sin verificar, nunca «signed»."""
 
     def test_unverifiable_version_change_is_critical(self):
         new = make_deb("openssh-server", "1:9.2p1-2+deb12u3", "amd64", {**SSHD, "usr/sbin/sshd": b"real u3\n"})
@@ -153,15 +151,15 @@ class C_VersionBumpOffline(Base):
 
 
 class D_Toctou(Base):
-    """C3: el .deb se lee UNA vez; reescribirlo en el sitio entre el hash y la lectura de control.tar no cuela."""
+    """C3: el .deb se lee UNA vez: el hash y control.tar salen de la misma lectura."""
 
     def test_rewritten_in_place_while_reading(self):
         cache = os.path.join(self.r.d, "cache", aptchain.deb_filename("openssh-server", V, "amd64"))
         with open(cache, "rb") as f:
             good = f.read()
-        forged = make_deb("openssh-server", V, "amd64", {**SSHD, "usr/sbin/sshd": EVIL})
+        altered = make_deb("openssh-server", V, "amd64", {**SSHD, "usr/sbin/sshd": ALTERED})
         with open(cache, "wb") as f:
-            f.write(forged)        # en el disco ya está el fabricado (una relectura por ruta lo vería)
+            f.write(altered)        # en el disco ya está el fabricado (una relectura por ruta lo vería)
         real_fdopen = os.fdopen
 
         class Swapped(io.RawIOBase):
@@ -176,7 +174,7 @@ class D_Toctou(Base):
                 return self.fd
 
             def readinto(self, b):
-                src = forged if self.back else good
+                src = altered if self.back else good
                 chunk = src[self.pos:self.pos + len(b)]
                 b[:len(chunk)] = chunk
                 self.pos += len(chunk)
@@ -259,12 +257,12 @@ class I_DuplicateLine(Base):
         with open(sums) as f:
             orig = f.read()
         with open(sums, "w") as f:
-            f.write(hashlib.md5(EVIL).hexdigest() + "  usr/sbin/sshd\n" + orig)
+            f.write(hashlib.md5(ALTERED).hexdigest() + "  usr/sbin/sshd\n" + orig)
         self.r.update()
         self.assertTrue({"manifest_tamper", "manifest_mismatch"} & self.r.kinds())
         self.assertIsNot(pkgseal.manifest_ok("openssh-server", sums), True)
         real = provenance._md5_file
-        provenance._md5_file = lambda p: hashlib.md5(EVIL).hexdigest() if p.endswith("usr/sbin/sshd") else real(p)
+        provenance._md5_file = lambda p: hashlib.md5(ALTERED).hexdigest() if p.endswith("usr/sbin/sshd") else real(p)
         self.addCleanup(setattr, provenance, "_md5_file", real)
         provenance._intact_cache.clear()
         self.assertIsNot(provenance._intact_uncached("/usr/sbin/sshd", "openssh-server"), True)
@@ -278,17 +276,17 @@ class I_DuplicateLine(Base):
         self.assertEqual(aptchain.parse_md5sums(f"{h}  a b\n"), {"a b": h})
 
 
-class J_DeleteSealPinRogueKey(Base):
-    """C2: borrar el sello y la copia de llaves + llave propia en trusted.gpg.d: la llave del atacante NO queda fijada."""
+class J_NoSealNewKeyNotPinned(Base):
+    """C2: sin sello ni copia de llaves, una llave nueva en trusted.gpg.d no queda fijada."""
 
-    def test_rogue_key_is_not_pinned(self):
+    def test_a_new_key_is_not_pinned(self):
         os.unlink(config.state_dir() / "pkgseal.json")
         os.unlink(config.state_dir() / "pkgseal-keys.gpg")
         rogue = _pgptest.Key(b"\x09" * 32)
         self.r.add_key(rogue, "rogue.gpg")
-        forged = make_deb("openssh-server", "1:9.2p1-9", "amd64", {**SSHD, "usr/sbin/sshd": EVIL})
-        self.r.publish(forged, "openssh-server", "1:9.2p1-9", "amd64", key=rogue)
-        self.r.install(forged, "openssh-server", "1:9.2p1-9", "amd64")
+        altered = make_deb("openssh-server", "1:9.2p1-9", "amd64", {**SSHD, "usr/sbin/sshd": ALTERED})
+        self.r.publish(altered, "openssh-server", "1:9.2p1-9", "amd64", key=rogue)
+        self.r.install(altered, "openssh-server", "1:9.2p1-9", "amd64")
         pkgseal._mem.update(sig=None, store=None)
         self.r.update()
         self.assertNotEqual(pkgseal.origin("openssh-server"), "signed")
@@ -317,10 +315,10 @@ class GateWatchesTheSeal(unittest.TestCase):
         from arx.modules import selfprotect
         for key in selfprotect.SERVICE_ONLY:
             self.assertIn(key, selfprotect.WATCHED)
-        (config.state_dir() / "pkgseal.json").write_text('{"v": 1, "root": "evil"}')
+        (config.state_dir() / "pkgseal.json").write_text('{"v": 1, "root": "other"}')
         os.unlink(config.state_dir() / "trusttime.json")
         (config.state_dir() / "pkgseal-keys.gpg").write_bytes(b"rogue")
-        (config.state_dir() / "maintainers.pinned").write_text("sk-ssh-ed25519@openssh.com BBBB evil\n")
+        (config.state_dir() / "maintainers.pinned").write_text("sk-ssh-ed25519@openssh.com BBBB other\n")
         self.g.watch()
         self.g.watch(after=selfprotect.WATCH_GRACE_S + 1)
         files = {e.get("file") for e in self.g.tampered()}
@@ -340,7 +338,7 @@ class GateWatchesTheSeal(unittest.TestCase):
             self.assertFalse(accounts.announce("pkgseal")["ok"])
 
 
-# ── L3-2 / L3-7: el registro (poc_l32.py, poc_l37.py) ────────────────────────
+# ── L3-2 / L3-7: el registro ─────────────────────────────────────────────────
 class _Log(unittest.TestCase):
     def setUp(self):
         import shutil
@@ -398,20 +396,20 @@ class L32_EditInsideClosedEpoch(_Log):
         self.assertFalse(self.lc.verify_public(self.p, pk0=self.pk0["pk0"], chain_id=self.pk0["id"])["ok"])
 
 
-class L32_ForgedRestart(_Log):
+class L32_RestartRecord(_Log):
     """C1: un «start» a media cadena (o uno inicial que no es pk0) no deja pasar una historia reescrita."""
 
-    def test_forged_restart_is_not_ok(self):
+    def test_a_restart_record_must_verify(self):
         from arx import ed25519
         self.history()
         ls = self.lines()
         g = ls[0]
         seed = b"\x42" * 32
         pk = ed25519.public_key(seed).hex()
-        forged = [g, {"kind": "log_epoch", "sev": "info", "cert": {"start": True, "ep": 1, "seq": 0, "head": "x",
+        altered = [g, {"kind": "log_epoch", "sev": "info", "cert": {"start": True, "ep": 1, "seq": 0, "head": "x",
                                                                     "next": pk, "keep": "00" * 32},
                       self.lc.FIELD: {"seq": 1, "ep": 0, "prev": self.lc.head_of(g)}}]
-        self.write(forged)
+        self.write(altered)
         rep = self.lc.verify_public(self.p, pk0=self.pk0["pk0"], chain_id=self.pk0["id"])
         self.assertFalse(rep["ok"])
         # el testigo tardío: un start después del primero, o uno inicial que no es pk0, es un fallo
@@ -464,10 +462,10 @@ class L32_ForgedRestart(_Log):
         self.assertTrue(rep.get("bridged", {}).get("ok"))
 
 
-class L37_FakeCompaction(unittest.TestCase):
+class L37_CompactionRecord(unittest.TestCase):
     """C4: una «compactación» fabricada después con la llave de ahora que quita un grave no pasa."""
 
-    def test_fake_compaction_dropping_a_serious_incident_is_seen(self):
+    def test_a_compaction_that_drops_a_serious_incident_is_seen(self):
         import hashlib as _h
         from arx.modules import logchain
         from test_0112_lim_confianza_retencion import Compaction, T0
@@ -631,7 +629,7 @@ class LateWitnessPagesAndNode(unittest.TestCase):
         self.assertEqual(self.h.w.agents[out["agent"]]["public"]["replaced"], ["cd" * 16])
         self.assertTrue(any("registro(s) de incidentes más" in x for x in self.h.alerts), self.h.alerts)
 
-    def test_a_forged_node_signature_is_refused(self):
+    def test_another_nodes_signature_is_refused(self):
         b = self.body()
         b["node_sig"] = "00" * 64
         status, _out = self.h.w.pair(json.loads(json.dumps(b)), "192.0.2.1")
@@ -719,7 +717,7 @@ class F_RpmFilestates(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         os.makedirs(os.path.join(d, "usr/sbin"))
         with open(os.path.join(d, "usr/sbin/sshd"), "wb") as f:
-            f.write(EVIL)
+            f.write(ALTERED)
         h, _certs = self._header(d, 2)
         self.assertEqual(rpmdb.verify(h, root=d)[0], ["/usr/sbin/sshd"])
         os.unlink(os.path.join(d, "usr/sbin/sshd"))
@@ -757,7 +755,7 @@ class A4_RpmWithoutPinnedKeys(unittest.TestCase):
 class G_MaintainersFileDeleted(unittest.TestCase):
     """A5: borrar o cambiar /usr/lib/arx/keys/maintainers no apaga la comprobación: mandan las fijadas."""
     K1 = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJ4" + "A" * 20 + " m\n"
-    K2 = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJ5" + "B" * 20 + " evil\n"
+    K2 = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJ5" + "B" * 20 + " other\n"
 
     def setUp(self):
         import shutil
@@ -786,7 +784,7 @@ class G_MaintainersFileDeleted(unittest.TestCase):
         relsig._pin_mem.clear()
         self.fake = os.path.join(d, "arx_9.9_all.deb")
         with open(self.fake, "wb") as f:
-            f.write(make_deb("arx", "9.9", "all", {"usr/bin/arx": b"evil"}))
+            f.write(make_deb("arx", "9.9", "all", {"usr/bin/arx": b"other"}))
 
     def test_deleting_the_file_keeps_the_check_and_is_critical(self):
         from arx.modules import upgrade_permit
@@ -854,9 +852,9 @@ class E_ExpiredKeyAndMergedRevocation(unittest.TestCase):
         self.assertIsNotNone(openpgp.verify_cleartext(signed, certs))
         bad = signed.replace(b"Hash: SHA256\n", b"Hash: SHA512\n", 1)
         self.assertIsNone(openpgp.verify_cleartext(bad, certs))     # la cabecera dice otro algoritmo
-        junk = signed.replace(b"-----BEGIN PGP SIGNED MESSAGE-----\n",
+        extra = signed.replace(b"-----BEGIN PGP SIGNED MESSAGE-----\n",
                               b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: MD5\n", 1)
-        self.assertIsNone(openpgp.verify_cleartext(junk, certs))
+        self.assertIsNone(openpgp.verify_cleartext(extra, certs))
 
     def test_an_inflated_keyring_costs_bounded_work(self):
         import time
@@ -864,11 +862,11 @@ class E_ExpiredKeyAndMergedRevocation(unittest.TestCase):
         k = _pgptest.Key(b"\x14" * 32)
         ring = k.keyring()
         sig = [b for t, b in openpgp.packets(ring) if t == 2][0]
-        junk = ring + _pgptest._pkt(2, sig[:-8] + b"\x00" * 8) * 2000
+        extra = ring + _pgptest._pkt(2, sig[:-8] + b"\x00" * 8) * 2000
         t0 = time.process_time()
-        openpgp.read_keyring(junk)
+        openpgp.read_keyring(extra)
         self.assertLess(time.process_time() - t0, 5.0)
-        self.assertEqual(openpgp.keyring_fprs(junk), [openpgp.read_keyring(ring)[0].fpr])
+        self.assertEqual(openpgp.keyring_fprs(extra), [openpgp.read_keyring(ring)[0].fpr])
 
 
 class B_OpenPGPv6AndRpmTag(unittest.TestCase):
@@ -978,9 +976,9 @@ class A_Snapshot(Base):
         pkgseal._mem.update(sig=None, store=None)
         self.assertEqual(pkgseal.origin("openssh-server"), "signed")
         # y un .deb fabricado con esa versión, que la API «dice» que existe, no pasa: no está en el índice firmado
-        forged = make_deb("openssh-server", "1:9.2p1-0", "amd64", {**SSHD, "usr/sbin/sshd": EVIL})
-        files2, url2 = self._archive(_pgptest.Key(b"\x31" * 32), forged, "1:9.2p1-0")   # índice de otra llave
-        files2[url2] = forged
+        altered = make_deb("openssh-server", "1:9.2p1-0", "amd64", {**SSHD, "usr/sbin/sshd": ALTERED})
+        files2, url2 = self._archive(_pgptest.Key(b"\x31" * 32), altered, "1:9.2p1-0")   # índice de otra llave
+        files2[url2] = altered
         got = None
         with mock.patch.object(snapshot, "_get", lambda url, limit, budget=None: files2.get(url)), \
                 mock.patch.object(aptchain, "download", fake_download):
@@ -1022,7 +1020,7 @@ class A_Snapshot(Base):
         pkgseal._mem.update(sig=None, store=None)
         self.assertEqual(pkgseal.origin("openssh-server"), "signed")
         # un .deb distinto en ese sitio no vale: no es el sha256 visto
-        served["https://lp.test/+files/x.deb"] = make_deb("openssh-server", V, "amd64", {**SSHD, "usr/sbin/sshd": EVIL})
+        served["https://lp.test/+files/x.deb"] = make_deb("openssh-server", V, "amd64", {**SSHD, "usr/sbin/sshd": ALTERED})
         with mock.patch.object(snapshot, "file_urls", lambda *a, **k: ["https://lp.test/+files/x.deb"]), \
                 mock.patch.object(aptchain, "download", fake_download):
             self.assertIsNone(snapshot.fetch_seen("openssh-server", V, "amd64", rec["seen"], [10 ** 9], self.r.d))
@@ -1072,7 +1070,7 @@ class A_Launchpad(Base):
         self.assertIn("Launchpad", why)
         self.assertIn("Launchpad", doctor.check_packages({})["detail"])
         # y si lo instalado no es lo que publica Launchpad, es un desajuste, nunca «launchpad»
-        other = make_deb("openssh-server", old, "amd64", {**SSHD, "usr/sbin/sshd": EVIL})
+        other = make_deb("openssh-server", old, "amd64", {**SSHD, "usr/sbin/sshd": ALTERED})
         lp.update(sha256=hashlib.sha256(other).hexdigest(), size=len(other))
         deb = other
         st = pkgseal.read_status()["openssh-server:amd64"]

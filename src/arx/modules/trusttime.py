@@ -1,8 +1,7 @@
 """Arx · trusttime: una hora que el reloj del sistema no puede llevar atrás (0.1.2 · lim-confianza, L3-4).
 
-Límite que cierra: la caducidad de una llave o de una firma solo frena si la hora con que se juzga es de fiar. Un root
-(o quien manipule NTP, que va sin autenticar) que retrasa el reloj vuelve a dar por vigente una subclave caducada o una
-lista de revocaciones vencida. Y rpm 4.x ni siquiera mira la caducidad.
+Qué asegura: que la caducidad de una llave o de una firma se juzga con una hora de fiar, aunque el reloj del sistema
+vaya atrás (también por NTP, que va sin autenticar); rpm 4.x ni siquiera mira la caducidad.
 
 La hora de confianza es el MÁXIMO de la del sistema y de las horas FIRMADAS que Arx ha visto (como el «roughtime» de
 Google/Cloudflare, pero sin red ni terceros: la fecha firmada de los InRelease de la distribución, la creación de sus

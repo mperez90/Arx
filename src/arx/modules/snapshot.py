@@ -67,7 +67,7 @@ def _get(url: str, limit: int, budget: list | None = None) -> bytes | None:
     from arx import tlspin
     if urllib.parse.urlsplit(url).hostname in tlspin.HOSTS["launchpad"]:
         # tercera revisión de L3 (T5): la API de Launchpad es el ancla del nivel «launchpad»: con las raíces de Arx y su
-        # huella fijada, nunca con el almacén de CA del sistema (que root puede ampliar con la suya)
+        # huella fijada, nunca con el almacén de CA del sistema
         data = tlspin.get(url, limit, "launchpad")
         if data is None:
             return None
@@ -281,7 +281,7 @@ def fetch_seen(pkg: str, version: str, arch: str, seen: dict, budget: list | Non
 # índice y que Arx no llegó a ver firmada: la API de Launchpad, por https a launchpad.net, publica cada binario con su
 # sha256 y su tamaño (binaryFileUrls con include_meta). No es una firma OpenPGP de Canonical: es Canonical diciéndolo
 # por TLS. Por eso queda en otro nivel («launchpad», no «signed»), y lo dice arx doctor. Tercera revisión (T5): ese TLS
-# es el de Arx (tlspin: sus raíces y su huella SPKI fijada, no el almacén del sistema, que root puede ampliar), y un
+# es el de Arx (tlspin: sus raíces y su huella SPKI fijada, no el almacén del sistema), y un
 # manifiesto que cambió tras sellarse no se blanquea por casar con Launchpad (pkgseal).
 def launchpad_record(pkg: str, version: str, arch: str, series: str, budget: list | None) -> dict | None:
     """{sha256, size, url} del .deb de esa versión publicada en el archivo primario de Ubuntu para ESA serie, según

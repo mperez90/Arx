@@ -8841,32 +8841,26 @@ ES = {
     "TPM user":
         "{comm} (pid {pid}, uid {uid}) abrió el TPM que sella el estado de Arx ({n} vez/veces); no es Arx ni un usuario "
         "conocido del TPM",
-    "whoever talks to the TPM can ask it what Arx asks (open the sealed gate state). If it is yours, nothing to do; "
-    "protect.tpm_strict makes the kernel deny it":
-        "quien habla con el TPM puede pedirle lo mismo que Arx (abrir el estado sellado del gate). Si es tuyo, no hay "
-        "nada que hacer; con protect.tpm_strict el núcleo lo niega",
+    "only Arx and the known TPM users of this server use it. If it is yours, nothing to do; protect.tpm_strict makes the "
+    "kernel deny it":
+        "solo lo usan Arx y los usuarios conocidos del TPM de este servidor. Si es tuyo, no hay nada que hacer; con "
+        "protect.tpm_strict el núcleo lo niega",
     "when the gate started, these processes already had the TPM open: {who}":
         "al arrancar el gate, estos procesos ya tenían el TPM abierto: {who}",
-    "an open TPM descriptor from before Arx protected it lets that process ask the TPM what Arx asks; if it is a TPM "
-    "service of yours, nothing to do":
-        "un descriptor del TPM abierto antes de que Arx lo protegiera deja a ese proceso pedirle al TPM lo mismo que "
-        "Arx; si es un servicio tuyo del TPM, no hay nada que hacer",
+    "it already had the TPM open when the gate started; if it is a TPM service of yours, nothing to do":
+        "ya tenía el TPM abierto al arrancar el gate; si es un servicio tuyo del TPM, no hay nada que hacer",
     "ℹ TPM: Arx leaves it to these users of this server too: {names}":
         "ℹ TPM: Arx también se lo deja a estos usuarios de este servidor: {names}",
     "ℹ TPM: these also use it; Arx will warn when they open it (protect.tpm_strict would deny them): {names}":
         "ℹ TPM: estos también lo usan; Arx avisará cuando lo abran (protect.tpm_strict los negaría): {names}",
-    "tpm2-abrmd shares the TPM with whoever talks to it over D-Bus: the kernel sees only tpm2-abrmd":
-        "tpm2-abrmd comparte el TPM con quien le hable por D-Bus: el núcleo solo ve a tpm2-abrmd",
     "read the key that unlocks what Arx seals in the TPM":
         "leer la llave que abre lo que Arx sella en el TPM",
     "the TPM did not answer when the gate started: its saved state is checked as soon as it does; meanwhile the "
     "remote channels wait":
         "el TPM no contestó al arrancar el gate: su estado guardado se comprueba en cuanto conteste; mientras, los "
         "canales remotos esperan",
-    "a TPM busy or in self-test answers a little later; one that never comes back (the device removed) is what "
-    "someone would do so that a restored state is not checked":
-        "un TPM ocupado o en autoprueba contesta un poco después; uno que no vuelve nunca (el dispositivo quitado) es "
-        "lo que haría alguien para que no se compruebe un estado restaurado",
+    "a TPM busy or in self-test answers a little later; if it does not come back, check the TPM device":
+        "un TPM ocupado o en autoprueba contesta un poco después; si no vuelve, revisa el dispositivo del TPM",
     "TPM storage key {fpr} (trusted on first use)":
         "llave de almacenamiento del TPM {fpr} (confiada al primer uso)",
     "other TPM users here: {names}":

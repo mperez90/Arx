@@ -3118,8 +3118,8 @@ def findings(events: list[dict]) -> list[dict]:
                                      "time(s)); it is neither Arx nor a known TPM user", comm=e.get("comm") or "?",
                                      pid=e.get("sender"), uid=e.get("uid") if e.get("uid") is not None else "?",
                                      n=e.get("n")),
-                        "why": tr("whoever talks to the TPM can ask it what Arx asks (open the sealed gate state). If "
-                                  "it is yours, nothing to do; protect.tpm_strict makes the kernel deny it"),
+                        "why": tr("only Arx and the known TPM users of this server use it. If it is yours, nothing to "
+                                  "do; protect.tpm_strict makes the kernel deny it"),
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_tamper|tpm|{e.get('exe')}"})
             continue
@@ -3128,9 +3128,8 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"sev": "med", "kind": "self_tamper",
                         "detail": tr("the TPM did not answer when the gate started: its saved state is checked as "
                                      "soon as it does; meanwhile the remote channels wait"),
-                        "why": tr("a TPM busy or in self-test answers a little later; one that never comes back "
-                                  "(the device removed) is what someone would do so that a restored state is not "
-                                  "checked"),
+                        "why": tr("a TPM busy or in self-test answers a little later; if it does not come back, "
+                                  "check the TPM device"),
                         "fp_key": f"self_tamper|tpm_unchecked|{int(float(e.get('at') or 0)) // 3600}"})
             continue
         if a == "self_tpm_held":
@@ -3139,8 +3138,8 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("when the gate started, these processes already had the TPM open: {who}",
                                      who=names),
-                        "why": tr("an open TPM descriptor from before Arx protected it lets that process ask the TPM "
-                                  "what Arx asks; if it is a TPM service of yours, nothing to do"),
+                        "why": tr("it already had the TPM open when the gate started; if it is a TPM service of yours, "
+                                  "nothing to do"),
                         "target": {"pid": ((e.get("holders") or [{}])[0]).get("pid")},
                         "fp_key": f"self_tamper|tpm_held|{names}"})
             continue

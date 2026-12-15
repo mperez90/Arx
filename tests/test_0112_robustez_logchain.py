@@ -182,14 +182,14 @@ class QueueOrder(Base):
         with config.locked():   # el fichero del cerrojo ya existe en un servidor (lo crea la primera vuelta)
             pass
 
-    def test_r2_a_block_that_expires_every_sweep_never_pushes_out_the_real_attack(self):
+    def test_r2_a_block_that_expires_every_sweep_never_pushes_out_the_serious_incident(self):
         """Revisión R2 (poc6): con el disco lleno, un bloqueo vencido que no se puede quitar de active_blocks.json
         vencía otra vez en cada barrido; 300 barridos dejaban 256 `block_expired` y echaban el `reverse_shell` crítico."""
         config.write_json(response._blocks_path(), [{"fp": "abc", "detail": "1.2.3.4 blocked",
                                                      "expires_at": "2026-01-01T00:00:00+00:00",
                                                      "revert": {"type": "ip", "ip": "1.2.3.4"}}])
         with FullDisk(self.state, free=0):
-            response.record({"kind": "reverse_shell", "sev": "crit", "detail": "ataque real"})
+            response.record({"kind": "reverse_shell", "sev": "crit", "detail": "incidente grave"})
             for _ in range(300):
                 response.expire_blocks()
         kinds = [i["entry"]["kind"] for i in logchain._queue]

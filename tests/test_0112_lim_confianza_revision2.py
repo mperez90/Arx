@@ -1,5 +1,4 @@
-"""0.1.2 · lim-confianza · segunda revisión de L3: las PoC de la segunda ronda (poc2/poc_r2_*), convertidas en
-regresión: cada prueba PASA si el ataque FALLA."""
+"""0.1.2 · lim-confianza · segunda revisión de L3: regresión de los casos de la segunda ronda (R1–R8)."""
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -23,7 +22,7 @@ from arx import config, openpgp  # noqa: E402
 from arx.modules import aptchain, logchain, pkgseal, response  # noqa: E402
 
 V = "1:9.2p1-2"
-EVIL = b"backdoored sshd\n"
+ALTERED = b"altered sshd\n"
 
 
 def restart():
@@ -43,14 +42,14 @@ class Base(unittest.TestCase):
         self.assertEqual(pkgseal.origin("openssh-server"), "signed")
 
 
-class R1_InjectedSealAndReboot(Base):
-    """R1 (a): root reescribe pkgseal.json y añade con la llave de ahora un pkg_manifest_sealed; tras un reinicio, la
-    pasada vuelve a probar lo sensible contra su .deb y el troyano sale."""
+class R1_SignedIsCheckedAgainAfterRestart(Base):
+    """R1 (a): tras un reinicio, la pasada vuelve a probar lo sensible contra su .deb (aunque el sello y el registro
+    digan «signed»)."""
 
-    def test_inject_and_reboot(self):
+    def test_signed_is_checked_again_after_restart(self):
         sums = os.path.join(self.r.d, "info", "openssh-server.md5sums")
         with open(sums) as f:
-            text = f.read().replace(hashlib.md5(SSHD["usr/sbin/sshd"]).hexdigest(), hashlib.md5(EVIL).hexdigest())
+            text = f.read().replace(hashlib.md5(SSHD["usr/sbin/sshd"]).hexdigest(), hashlib.md5(ALTERED).hexdigest())
         with open(sums, "w") as f:
             f.write(text)
         p = config.state_dir() / "pkgseal.json"
@@ -88,7 +87,7 @@ class R1_MaintainersAndTrusttime(unittest.TestCase):
         registro incoherente: crítico, y siguen valiendo las primeras."""
         from arx import relsig
         k1 = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJ4" + "A" * 20 + " m\n"
-        k2 = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJ5" + "B" * 20 + " evil\n"
+        k2 = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJ5" + "B" * 20 + " other\n"
         m = os.path.join(self.d, "maintainers")
         with open(m, "w") as f:
             f.write(k1)
@@ -159,7 +158,7 @@ class R3_OldAnchorAfterManyEpochs(unittest.TestCase):
         self.assertEqual(rep["mac_unverifiable"], 0)
 
 
-class R4_ZstdBomb(unittest.TestCase):
+class R4_ZstdWindowCap(unittest.TestCase):
     def test_a_huge_window_is_refused_before_allocating(self):
         from arx import zstd
         frame = (0xFD2FB528).to_bytes(4, "little") + bytes([0x00, 0x88])   # ventana 2^27 (128 MiB)
@@ -168,18 +167,18 @@ class R4_ZstdBomb(unittest.TestCase):
         self.assertEqual(aptchain.ZSTD_WINDOW_LOG, 25)
 
 
-class R5_RevocationNotHiddenByJunk(unittest.TestCase):
-    def test_junk_signatures_do_not_hide_the_revocation(self):
+class R5_RevocationsFirst(unittest.TestCase):
+    def test_revocations_are_checked_first(self):
         k = _pgptest.Key(b"\x21" * 32)
         blob = b"\x99" + struct.pack(">H", len(k.body)) + k.body
         rev = k._sig(0x20, blob, 1_760_000_000, _pgptest._sub(29, b"\x02"))
         good = k.keyring()
-        junk = b""
+        extra = b""
         for i in range(33):
-            s = bytearray(k._sig(0x13, b"junk%d" % i, 1_700_000_000 + i))
+            s = bytearray(k._sig(0x13, b"extra%d" % i, 1_700_000_000 + i))
             s[-5] ^= 0xFF
-            junk += bytes(s)
-        merged = openpgp.merge_certs([good + junk, good + rev])
+            extra += bytes(s)
+        merged = openpgp.merge_certs([good + extra, good + rev])
         self.assertTrue(not merged or merged[0].revoked_at is not None)
         flood = b"".join(bytes(bytearray(k._sig(0x13, b"j%d" % i, 1_700_000_000 + i))) for i in range(70))
         self.assertEqual(openpgp.read_keyring(good + flood), [])   # pasado el tope, la llave no vale

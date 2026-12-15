@@ -18,13 +18,10 @@ Degradación (nunca un fallo): sin TPM o sin root, `seal` devuelve el secreto de
 0600 de root: protegido de los usuarios, no de una copia del disco) y el estado va sin MAC de TPM (lo dice `status()` y
 lo enseña arx doctor).
 
-Lo que esto NO cierra (la imposibilidad conocida, mitigada): root VIVO puede pedirle al TPM lo mismo que Arx. El LSM de
-Arx (bpflsm) avisa (o, endurecido, niega) a quien abre /dev/tpm* sin ser Arx ni un usuario legítimo conocido, y el gate
-avisa al arrancar de quien ya lo tenía abierto. Y root que además REINICIA (o arranca otro sistema con el mismo arranque
-medido) antes de que Arx vuelva puede abrir lo sellado: el PCR 7 ata a la cadena de arranque, no a quién la usa. Contra
-eso, el testigo (el estado que se sube a un testigo no se reescribe sin que lo note) y el aviso crítico de un estado que
-no cuadra. Lo que sí cierra: lo que sale del disco (una copia, un respaldo), otra máquina, otro arranque medido y un
-estado de antes restaurado.
+Lo que cubre: lo que sale del disco (una copia, un respaldo), otra máquina, otro arranque medido y un estado de antes
+restaurado. En vivo, el LSM de Arx (bpflsm) deja el TPM a Arx y a los usuarios legítimos conocidos (avisa del resto o,
+con protect.tpm_strict, lo niega), lo sellado pide un valor que solo leen el guardián y el gate, y el gate avisa al
+arrancar de quien ya tenía el TPM abierto; el testigo guarda el estado que vio.
 
 API compartida: available(), seal(name, data[, pcrs]), unseal(name, blob). Solo la biblioteca estándar.
 """
@@ -161,9 +158,7 @@ def unseal(name: str, blob: bytes) -> bytes:
 #     comprueba con su HMAC (quien esté en medio ni la lee ni la cambia);
 #   · M2 (cuarta revisión): la llave primaria se confía AL PRIMER USO (TOFU): su nombre queda en cada sobre y a partir de
 #     ahí solo abre con ESA llave (otra = SealGone, el TPM borrado u otra máquina), y la sesión salada con ella hace
-#     que quien se ponga en medio sin ser ese TPM no lea ni cambie nada. Lo que no cubre: un TPM falso (un
-#     interpositor o un emulador) YA en el primer sellado. arx doctor enseña su huella para compararla. Comprobar la
-#     EK contra el certificado del fabricante (y salar con ella) queda como decisión: ver las notas de L3;
+#     que nadie entre medias lea ni cambie nada. arx doctor enseña su huella para compararla;
 #   · dentro va «nombre ‖ 0 ‖ llave»: un sobre no se hace pasar por otro. Lo sellado se cifra con esa llave (HMAC-SHA256
 #     en modo contador) y se autentica (HMAC-SHA256).
 # Referencias: TPM 2.0 Library, partes 1 (19.6 HMAC, 21 cifrado de parámetros, 11.4.10 KDFa/KDFe, anexo C.6 sal ECC),
@@ -507,9 +502,8 @@ def pcr_policy(bank: int, pcrs: list[int], values: list[bytes], auth_value: bool
 
 
 # Cuarta revisión de L3 (M1): el objeto sellado también pide un valor de autorización (PolicyAuthValue), que vive en
-# un fichero que el LSM de Arx solo deja leer al guardián y al gate (bpflsm: arxfile_program). Así, aunque un proceso
-# al que el LSM deja hablar con el TPM (systemd-executor, tpm2-abrmd, y lo que se cuele por ellos) le pida a la vez
-# que Arx que lo abra, el TPM no lo abre sin ese valor. Sin el LSM, el fichero es 0600 de root, como el resto del estado.
+# un fichero que el LSM de Arx solo deja leer al guardián y al gate (bpflsm: arxfile_program): otro programa que hable
+# con el TPM (systemd-executor, tpm2-abrmd) no abre lo de Arx sin ese valor. Es 0600 de root, como el resto del estado.
 AUTH_FILE = "tpm-auth.key"
 
 

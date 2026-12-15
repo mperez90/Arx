@@ -242,9 +242,8 @@ KD2 = True     # las cadenas nuevas (y las de antes desde su próxima época) de
 def evolve2(key: bytes, ep: int) -> bytes:
     """Revisión de L3 (R3), derivación v2: K[e+1] = HMAC(K[e], «evolve-v2» ‖ e), sin la cabeza. Con la llave avanzando
     cada 10 s, atarla a la cabeza obligaba a guardar un «paso» (época, cabeza) por cada época de lo que la compactación o
-    la retención quitaban, con topes: pasados, un ancla vieja daba lo de después por falsificado. Lo que la cabeza
-    impedía (que root reetiquetara la historia vieja con su época) lo impiden ahora el sello público y la cadena `keep`:
-    sus certificados los firmaron llaves que ya no existen. Las líneas con derivación v2 llevan `kd2` (la primera época
+    la retención quitaban, con topes: pasados, un ancla vieja daba lo de después por falsificado. Lo que aportaba la
+    cabeza lo aportan ahora el sello público y la cadena `keep`. Las líneas con derivación v2 llevan `kd2` (la primera época
     derivada así) en su sello."""
     return hmac.new(key, EVOLVE2 + str(int(ep)).encode("ascii"), hashlib.sha256).digest()
 

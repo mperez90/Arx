@@ -1,9 +1,8 @@
 """Arx · tlspin: TLS con las raíces de Arx (y su huella SPKI fijada), no con el almacén del sistema.
 
 Tercera revisión de L3 (T5). El nivel «launchpad» de pkgseal es Canonical diciendo por TLS el sha256 de un .deb (la API de
-Launchpad): con el almacén de CA del sistema, un root que añade su propia CA a /etc/ssl/certs (o a ca-certificates) y
-se pone en medio daba por «verificado por Launchpad» un .deb con puerta trasera. Aquí la conexión solo confía en las
-raíces que usa Canonical para esos servidores, que van DENTRO de Arx:
+Launchpad). Esa conexión solo confía en las raíces que usa Canonical para esos servidores, que van DENTRO de Arx (no en
+el almacén de CA del sistema):
   · api.launchpad.net y launchpad.net: Let's Encrypt (YR1 → Root YR, con firma cruzada de ISRG Root X1; visto el
     15-dic-2026). Van las cuatro raíces de ISRG (X1, X2, YR, YE): la cadena de Let's Encrypt cambia de intermedia cada
     pocos meses y de raíz cada muchos años;

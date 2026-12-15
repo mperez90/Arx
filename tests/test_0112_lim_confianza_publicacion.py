@@ -113,14 +113,14 @@ class ReleaseStatement(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("maintainer", why)
 
-    def test_a_forged_package_another_version_or_another_signer_do_not_pass(self):
+    def test_only_the_declared_package_version_and_signer_pass(self):
         st = self.statement()
         sig = self.sign(st)
         keys = relsig.read_maintainers(open(self.maint).read())
         raw = open(st, "rb").read()
-        forged = os.path.join(self.d, "forged.deb")
-        make_deb(forged, b"backdoor")
-        self.assertFalse(relsig.verify_package(forged, raw, sig, keys, "0.1.3", hardware=False)[0])
+        altered = os.path.join(self.d, "altered.deb")
+        make_deb(altered, b"altered")
+        self.assertFalse(relsig.verify_package(altered, raw, sig, keys, "0.1.3", hardware=False)[0])
         self.assertFalse(relsig.verify_package(self.deb, raw, sig, keys, "0.1.4", hardware=False)[0])
         other = os.path.join(self.d, "other")
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", other], check=True, capture_output=True)
@@ -146,7 +146,7 @@ class ReleaseStatement(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         # las llaves del tag cambiadas sin una rotación firmada por una vigente: la CI no publica
         new = os.path.join(self.d, "new.allowed")
-        other = os.path.join(self.d, "attacker")
+        other = os.path.join(self.d, "other-signer")
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", other], check=True, capture_output=True)
         with open(new, "w") as f:
             f.write(open(other + ".pub").read())

@@ -1,5 +1,5 @@
-"""0.1.2 · lim-confianza · cuarta revisión de L3 (A1, M1, M2, B1, B2): las PoC de la cuarta ronda (poc3/poc_r4_*)
-convertidas en regresión: cada prueba PASA si el fallo ya no ocurre. Lo del TPM, contra el TPM de mentira con su
+"""0.1.2 · lim-confianza · cuarta revisión de L3 (A1, M1, M2, B1, B2): regresión de los casos de la cuarta ronda. Lo del
+TPM, contra el TPM de mentira con su
 criptografía (_tpm2fake); lo real se probó contra swtpm en la VM Debian 13 propia."""
 import os
 
@@ -55,13 +55,13 @@ class Base(unittest.TestCase):
 
 
 class A1_TransientIsNotLost(Base):
-    """poc_r4_tpm: TPM_RC_RETRY/TESTING al abrir la llave del estado del gate la daba por perdida (llave nueva, estado
-    legítimo «forged», canales en espera máxima) y, al sellar, caía en silencio a «plain»."""
+    """Un aviso pasajero del TPM (RETRY, TESTING) al abrir o sellar se reintenta; nunca se rota la llave ni se sella en
+    claro por él."""
 
     def test_a_tampered_answer_is_still_refused(self):
         blob = T.seal("arx-gate-auth", b"k" * 32, pcrs="7")
         self.net.flip = True
-        with self.assertRaises(T.SealUnavailable):    # no es «no abre»: alguien en medio, o un fallo: se reintenta
+        with self.assertRaises(T.SealUnavailable):    # no es «no abre»: se reintenta
             T.unseal("arx-gate-auth", blob)
 
     def test_a_retry_while_opening_the_gate_key_is_retried(self):
@@ -266,22 +266,21 @@ class B1_NoEnvironmentPicksTheTpm(unittest.TestCase):
             self.assertIsNone(T._device())
 
 
-class B2_TheSealedCopyWinsOverAJunkKeyring(unittest.TestCase):
-    """poc_r4_revcap: 1025 revocaciones basura en el llavero del disco invalidaban la llave (T2); con la copia de Arx
-    como fuente de confianza, ese llavero se deja fuera y vale la copia (con su revocación auténtica)."""
+class B2_TheSealedCopyWhenTheDiskKeyringIsOverTheCap(unittest.TestCase):
+    """Un llavero del disco que pasa del tope de revocaciones se deja fuera y vale la copia de Arx (con su revocación)."""
 
-    def test_junk_on_disk_and_the_sealed_copy(self):
+    def test_disk_keyring_over_the_cap_and_the_sealed_copy(self):
         k = _pgptest.Key(b"\x21" * 32)
         blob = b"\x99" + struct.pack(">H", len(k.body)) + k.body
         rev = k._sig(0x20, blob, 1_760_000_000, _pgptest._sub(29, b"\x02"))
         good = k.keyring()
         base = bytearray(k._sig(0x20, blob, 1_700_000_000, _pgptest._sub(29, b"\x02")))
-        junk = b"".join(bytes(base[:-3]) + (i + 1).to_bytes(3, "big") for i in range(openpgp.MAX_REVOCATIONS + 1))
-        self.assertEqual(openpgp.merge_certs([good + junk, good + rev]), [])          # sin fuente de confianza: T2
-        got = openpgp.merge_certs([good + junk, good + rev], trusted=1)
+        extra = b"".join(bytes(base[:-3]) + (i + 1).to_bytes(3, "big") for i in range(openpgp.MAX_REVOCATIONS + 1))
+        self.assertEqual(openpgp.merge_certs([good + extra, good + rev]), [])          # sin fuente de confianza: T2
+        got = openpgp.merge_certs([good + extra, good + rev], trusted=1)
         self.assertEqual(len(got), 1)
         self.assertIsNotNone(got[0].revoked_at)                                        # la revocación de la copia
-        ok = openpgp.merge_certs([good + junk, good], trusted=1)
+        ok = openpgp.merge_certs([good + extra, good], trusted=1)
         self.assertEqual(len(ok), 1)
         self.assertIsNone(ok[0].revoked_at)                                            # y la llave buena, vale
         few = b"".join(bytes(base[:-3]) + (i + 1).to_bytes(3, "big") for i in range(3))

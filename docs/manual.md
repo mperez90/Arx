@@ -3383,12 +3383,7 @@ TPM to Arx and to its known legitimate users (systemd opening encrypted credenti
 `tpm2-device`, tpm2-abrmd, systemd-pcrphase, keylime); anyone else who opens it is a high alert. With
 `arx config set protect.tpm_strict true` (hardening: no account needed) the kernel also denies it. `arx doctor` and
 `arx service install` tell which other TPM users the server has, and the gate warns at start about whoever already had
-it open. Limit: someone who is root and also reboots the server (or boots another system with the same measured boot)
-before Arx is back can open what is sealed; the witness and the alert on a state that does not add up tell it.
-Removing the package also needs an account: without a removal permit (`sudo arx authorize-upgrade --remove`, section
-7.12), `apt remove arx` or `dnf remove arx` stops with a message and Arx stays. The permit lives in the gate's memory,
-and deleting the accounts file does not make Arx forget it is governed by accounts. Updates go through: the package lifts the drop-in, the guard sees the update of `arx` and
-stops, and the new version puts the drop-in back.
+it open.
 
 Measured on Hetzner (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` against the guard and the gate,
 `systemctl stop`, `systemctl kill -s KILL` and `-s TERM`, writing to `cgroup.kill` and `cgroup.freeze`, and opening

@@ -1,9 +1,8 @@
 """Arx · pkgseal: los manifiestos de paquete, sellados fuera del alcance de root (0.1.2 · lim-confianza, L3-1, L3-4).
 
-Límite que cierra (L3-1, también L1-12): `.md5sums`, los Conffiles de `/var/lib/dpkg/status` y `dpkg.log` los escribe
-root. Arx juzgaba con ellos si un fichero «es el que instaló su paquete»: un root que cambia `/usr/sbin/sshd` y reescribe
-su línea del `.md5sums` (MITRE T1554) lo dejaba intacto, y un .deb fabricado con el nombre y la versión del de Debian
-pasaba por firmado.
+Qué asegura (L3-1, también L1-12): que lo instalado es lo que firmó la distribución, sin fiarse de `.md5sums`, los
+Conffiles de `/var/lib/dpkg/status` ni `dpkg.log` (ficheros que escribe root): un fichero de paquete se juzga contra el
+.deb firmado (MITRE T1554).
 
 Dos piezas, como debsums --generate=keep y los registros de transparencia, pero sin creer a nada que escriba root:
   · la PRUEBA (aptchain): el manifiesto instalado de cada paquete se compara con el del .deb cuyo sha256 está en un

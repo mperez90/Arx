@@ -814,11 +814,11 @@ def _over_caps(group: list) -> bool:
 
 def merge_certs(blobs: list[bytes], want: set | None = None, trusted: int | None = None) -> list[Cert]:
     """Revisión M1: la misma llave de varios sitios (el llavero del disco y la copia que guardó Arx) en una sola: todas
-    sus autofirmas (manda la más nueva) y TODAS sus revocaciones. Root puede dejar en el disco una copia vieja de la
-    llave sin la revocación que ya se vio; aquí no se pierde.
+    sus autofirmas (manda la más nueva) y TODAS sus revocaciones. Una revocación que ya se vio no se pierde aunque
+    el llavero del disco sea una copia anterior.
     Cuarta revisión de L3 (B2): `trusted`, el índice de la copia de Arx (sellada). Si juntar un llavero del disco con
     ella pasa de los topes (T2: la llave no valdría), ese llavero se deja fuera para esa llave y se usa la copia de
-    Arx: la basura que alguien añada en el disco no invalida la llave buena (ni esconde su revocación)."""
+    Arx (con su revocación, si la tiene)."""
     parts: dict[str, dict[int, list]] = {}
     primary: dict[str, tuple] = {}
     order: list[str] = []

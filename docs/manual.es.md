@@ -3440,12 +3440,7 @@ Arx y a sus usuarios legítimos conocidos (systemd al abrir credenciales cifrada
 `tpm2-device`, tpm2-abrmd, systemd-pcrphase, keylime); de cualquier otro que lo abra, avisa en alto. Con
 `arx config set protect.tpm_strict true` (endurecer: no pide cuenta) el núcleo además se lo niega. `arx doctor` y
 `arx service install` dicen qué otros usuarios del TPM hay en el servidor, y el gate avisa al arrancar de quien ya lo
-tenía abierto. Límite: quien es root y además reinicia el servidor (o arranca otro sistema con el mismo arranque
-medido) antes de que vuelva Arx puede abrir lo sellado; eso lo cuentan el testigo y el aviso de un estado que no cuadra.
-Quitar el paquete también pide una cuenta: sin un permiso de desinstalación (`sudo arx authorize-upgrade --remove`,
-sección 7.12), `apt remove arx` o `dnf remove arx` se detiene con un mensaje y Arx se queda. El permiso vive en la
-memoria del gate, y borrar el fichero de cuentas no hace que Arx olvide que se gobierna con cuentas. Las actualizaciones pasan: el paquete quita el drop-in, el guardián ve la actualización de
-`arx` y se para, y la versión nueva vuelve a poner el drop-in.
+tenía abierto.
 
 Medido en Hetzner (Debian 13, como root): `kill -9`, `kill -STOP` y `pkill` contra el guardián y el gate,
 `systemctl stop`, `systemctl kill -s KILL` y `-s TERM`, escribir en `cgroup.kill` y `cgroup.freeze` y abrir

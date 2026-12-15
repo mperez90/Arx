@@ -4,18 +4,14 @@ Las usan igual el sensor de latidos de cada host (modules/beacon), cada jurado, 
 que recibe el canal «red» (jury): una sola definición, para que nadie pueda «cuadrar» un número que otro calcula
 distinto.
 
-Límite que cierra: un jurado Sybil podía inventarse las estadísticas de su `beacon_here` (periodo, latidos, coherencia,
-dispersión: cuatro números sin respaldo). Ahora:
+Qué asegura: que las estadísticas de un `beacon_here` (periodo, latidos, coherencia, dispersión) salen de una serie
+comprometida de antemano:
   · el voto lleva la SERIE (los minutos de sus latidos, como desplazamientos) y las estadísticas se recalculan de ella:
     lo declarado tiene que salir de lo mostrado;
   · y la serie va comprometida DE ANTEMANO: cada latido de red (cada 3 h) lleva la raíz de un árbol de Merkle con las
     series periódicas que ve el host en ese momento (cada hoja con una sal secreta: la raíz no dice a qué IP late), y el
     relevo la guarda con SU hora de llegada. El voto abre su hoja con la prueba de inclusión; la autoridad solo cuenta un
     `beacon_here` cuya serie estaba comprometida antes de que existiera el caso. Inventarla después ya no vale.
-
-Lo que NO puede probar nadie (demostrado en el documento de diseño, L3-3): que unas conexiones las hizo un malware y no
-su propio operador a propósito. Contra un Sybil que prepara de antemano su tráfico real hacia la víctima, lo que manda
-es el coste de identidad (antigüedad, sistemas autónomos distintos, nodo verificado), el sorteo de drand y los topes.
 """
 from __future__ import annotations
 

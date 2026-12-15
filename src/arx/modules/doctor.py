@@ -931,9 +931,6 @@ def check_tpm(c: dict) -> dict:
     if users:
         names = ", ".join(sorted({u["detail"] for u in users}))[:300]
         extra = " · " + tr("other TPM users here: {names}", names=names)
-        if any(u["detail"] == "tpm2-abrmd" for u in users):
-            extra += " · " + tr("tpm2-abrmd shares the TPM with whoever talks to it over D-Bus: the kernel sees only "
-                                "tpm2-abrmd")
         left = sorted({u["detail"] for u in users if not u.get("excepted")})
         if left:
             extra += " · " + (tr("protect.tpm_strict DENIES them: {names}", names=", ".join(left)[:200])

@@ -70,7 +70,7 @@ class Permit(_Base):
         self.assertEqual(up.check("upgrade", "9.9", path=self.fake), (True, ""))
         self.assertEqual(self.records, [])
 
-    def test_a_forged_higher_version_on_a_governed_server_needs_a_permit(self):
+    def test_an_unsigned_higher_version_on_a_governed_server_needs_a_permit(self):
         self.enforce()
         self.governed(True)
         with mock.patch.object(up, "permitted", lambda what, to=None, now=None: None):
@@ -132,7 +132,7 @@ class Guardian(_Base):
             self.addCleanup(p.stop)
         return pol
 
-    def test_a_fake_upgrade_no_longer_makes_the_guard_step_aside(self):
+    def test_an_unannounced_upgrade_does_not_make_the_guard_step_aside(self):
         self.enforce()
         self.governed(True)
         with mock.patch.object(up, "permitted", lambda what, to=None, now=None: None):

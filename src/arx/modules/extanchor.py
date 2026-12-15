@@ -1,8 +1,8 @@
 """Arx · extanchor: el registro de incidentes, anclado fuera desde el primer minuto (0.1.2 · lim-confianza, L3-2).
 
-Límite que cierra: lo escrito antes de emparejar un testigo se podía reescribir sin aviso (el sello era un HMAC que
-solo podía comprobar quien guardara una llave anterior). Ahora la cadena nace con un sello PÚBLICO (logchain: una llave
-Ed25519 que avanza y certifica cada época cerrada) y su pública inicial (pk0) sale del servidor en cuanto existe:
+Qué asegura: que lo escrito antes de emparejar un testigo también se puede comprobar. La cadena nace con un sello PÚBLICO
+(logchain: una llave Ed25519 que avanza y certifica cada época cerrada) y su pública inicial (pk0) sale del servidor en
+cuanto existe:
 
   · «genesis»: id de la cadena, pk0, su primera línea; el relevo de la red de Arx (Worker) la guarda la primera vez y
     nunca la cambia, con SU hora de llegada (no la del servidor);

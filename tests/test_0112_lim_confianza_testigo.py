@@ -1,10 +1,8 @@
-"""0.1.2 · lim-confianza, L3-2: lo anterior a emparejar un testigo ya no se puede reescribir sin que se note.
+"""0.1.2 · lim-confianza, L3-2: lo anterior a emparejar un testigo también se comprueba.
 
-Antes: el sello del registro era un HMAC con una llave que avanza; solo quien guardaba una llave anterior (el testigo,
-al emparejar, o `arx log anchor`) podía comprobarlo. Lo escrito antes de emparejar lo reescribía un root sin aviso.
-Ahora la cadena nace con un sello PÚBLICO: una llave Ed25519 que avanza con cada época activa y firma su cierre. Con la
+La cadena nace con un sello PÚBLICO: una llave Ed25519 que avanza con cada época activa y firma su cierre. Con la
 pública de la primera línea (que sale fuera desde el primer minuto: ancla externa, testigo, canal) se verifica todo lo
-cerrado sin ningún secreto; un root posterior no tiene las llaves viejas.
+cerrado sin ningún secreto.
 """
 import os
 
@@ -83,9 +81,9 @@ class PublicSeal(unittest.TestCase):
             logchain.tick(T0 + i * H + 1, self.log)
         self.assertEqual(len(self.rows()), n)
 
-    def test_root_later_cannot_rewrite_certified_lines(self):
-        """El atacante tiene la llave de AHORA (sello HMAC y sello público) y reescribe «a», rehace la cadena de
-        cabezas y vuelve a firmar los certificados con lo que tiene: no verifica con la pública de la genesis."""
+    def test_certified_lines_keep_verifying(self):
+        """Lo certificado se comprueba con la pública de la genesis: una versión de «a» firmada con la llave de ahora no
+        verifica."""
         anchor = self.history()
         sign = logchain._read_sign()
         rows = self.rows()
@@ -269,7 +267,7 @@ class ExternalAnchorAndLatePairing(unittest.TestCase):
         self.assertIsNotNone(pub["certified_to"])
         self.assertFalse(any("rewritten" in a for a in self.alerts))
 
-    def test_late_witness_sees_a_history_rewritten_before_pairing(self):
+    def test_late_witness_checks_the_history_before_pairing(self):
         """Root, antes de emparejar, reescribe una línea certificada y vuelve a firmar el certificado con la llave de
         ahora: el testigo, con la pública inicial, no lo acepta y avisa en crítico."""
         self.history()

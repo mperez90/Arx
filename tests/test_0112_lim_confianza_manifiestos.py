@@ -1,8 +1,4 @@
-"""0.1.2 · lim-confianza, L3-1: los manifiestos que root puede reescribir se juzgan contra lo que firmó la distribución.
-
-Antes: `.md5sums`, los Conffiles del estado de dpkg y la base de rpm decidían si un fichero «es el que instaló su
-paquete». Root reescribía la línea del `.md5sums` de un sshd cambiado (T1554) o instalaba un .deb fabricado con el
-nombre y la versión del de Debian, y Arx lo daba por intacto y firmado. Ahora:
+"""0.1.2 · lim-confianza, L3-1: los manifiestos de paquete se juzgan contra lo que firmó la distribución (T1554):
   · arx.openpgp comprueba firmas de verdad (vectores de gpg: RSA con subclave, Ed25519, revocaciones, SHA-1);
   · aptchain recorre InRelease → Packages → .deb → md5sums con llaves FIJADAS;
   · pkgseal sella el manifiesto y avisa (crit) de lo fabricado o reescrito; provenance deja de juzgar con ello;
@@ -70,8 +66,8 @@ class OpenPGPVectors(unittest.TestCase):
 
     def test_strict_framing_like_apt(self):
         raw = _read("inrelease.rsa")
-        self.assertIsNone(openpgp.verify_cleartext(b"Injected: yes\n" + raw, self.rsa))
-        self.assertIsNone(openpgp.verify_cleartext(raw + b"\nInjected: yes\n", self.rsa))
+        self.assertIsNone(openpgp.verify_cleartext(b"Added: yes\n" + raw, self.rsa))
+        self.assertIsNone(openpgp.verify_cleartext(raw + b"\nAdded: yes\n", self.rsa))
 
     def test_detached_and_tampered(self):
         self.assertIsNotNone(openpgp.verify_detached(_read("data.rsa.sig"), self.data, self.rsa))
@@ -263,11 +259,11 @@ class AptChain(unittest.TestCase):
         """T1554: sshd cambiado y su línea del .md5sums reescrita; la versión no cambia."""
         self.r.update()
         sums = os.path.join(self.r.d, "info", "openssh-server.md5sums")
-        evil = hashlib.md5(b"backdoored sshd\n").hexdigest()
+        altered = hashlib.md5(b"altered sshd\n").hexdigest()
         with open(sums) as f:
             text = f.read()
         with open(sums, "w") as f:
-            f.write(text.replace(hashlib.md5(SSHD["usr/sbin/sshd"]).hexdigest(), evil))
+            f.write(text.replace(hashlib.md5(SSHD["usr/sbin/sshd"]).hexdigest(), altered))
         # antes de la pasada, ya no se juzga con él (misma versión, otro manifiesto)
         self.assertIs(pkgseal.manifest_ok("openssh-server", sums), False)
         self.r.update()
@@ -280,7 +276,7 @@ class AptChain(unittest.TestCase):
         os.unlink(os.path.join(self.r.d, "cache", aptchain.deb_filename("openssh-server", "1:9.2p1-2", "amd64")))
         sums = os.path.join(self.r.d, "info", "openssh-server.md5sums")
         with open(sums, "a") as f:
-            f.write(hashlib.md5(b"x").hexdigest() + "  usr/lib/evil.so\n")
+            f.write(hashlib.md5(b"x").hexdigest() + "  usr/lib/extra.so\n")
         self.r.update()
         self.assertIn("manifest_tamper", self.r.kinds())
         self.assertIs(pkgseal.manifest_ok("openssh-server", sums), False)
@@ -290,21 +286,21 @@ class AptChain(unittest.TestCase):
         root = os.path.join(self.r.d, "root")
         os.makedirs(os.path.join(root, "usr/sbin"))
         with open(os.path.join(root, "usr/sbin/sshd"), "wb") as f:
-            f.write(b"backdoored sshd\n")
+            f.write(b"altered sshd\n")
         sums = os.path.join(self.r.d, "info", "openssh-server.md5sums")
         with open(sums) as f:
             text = f.read()
         with open(sums, "w") as f:
             f.write(text.replace(hashlib.md5(SSHD["usr/sbin/sshd"]).hexdigest(),
-                                 hashlib.md5(b"backdoored sshd\n").hexdigest()))
+                                 hashlib.md5(b"altered sshd\n").hexdigest()))
         provenance._intact_cache.clear()
         self.assertIsNone(provenance.verify_package("openssh-server"))
         self.assertIsNone(provenance._intact_uncached("/usr/sbin/sshd", "openssh-server"))
 
-    def test_forged_deb_with_distribution_version_is_mismatch(self):
+    def test_unsigned_deb_with_distribution_version_is_mismatch(self):
         """Un .deb fabricado con el nombre y la versión del de la distribución, instalado con dpkg -i."""
-        forged = make_deb("openssh-server", "1:9.2p1-2", "amd64", {**SSHD, "usr/sbin/sshd": b"backdoor\n"})
-        self.r.install(forged, "openssh-server", "1:9.2p1-2", "amd64")
+        altered = make_deb("openssh-server", "1:9.2p1-2", "amd64", {**SSHD, "usr/sbin/sshd": b"altered\n"})
+        self.r.install(altered, "openssh-server", "1:9.2p1-2", "amd64")
         self.r.update()
         self.assertIn("manifest_mismatch", self.r.kinds())
         self.assertEqual(pkgseal.origin("openssh-server"), "mismatch")
@@ -337,16 +333,16 @@ class AptChain(unittest.TestCase):
         self.r.update()
         rogue = _pgptest.Key(b"\x09" * 32)
         self.r.add_key(rogue, "rogue.gpg")
-        forged = make_deb("openssh-server", "1:9.2p1-4", "amd64", {**SSHD, "usr/sbin/sshd": b"backdoor\n"})
-        self.r.publish(forged, "openssh-server", "1:9.2p1-4", "amd64", key=rogue)
-        self.r.install(forged, "openssh-server", "1:9.2p1-4", "amd64")
+        altered = make_deb("openssh-server", "1:9.2p1-4", "amd64", {**SSHD, "usr/sbin/sshd": b"altered\n"})
+        self.r.publish(altered, "openssh-server", "1:9.2p1-4", "amd64", key=rogue)
+        self.r.install(altered, "openssh-server", "1:9.2p1-4", "amd64")
         self.r.update()
         self.assertIn("repo_key_untrusted", self.r.kinds())
         self.assertNotEqual(pkgseal.origin("openssh-server"), "signed")
 
     def test_trusted_yes_is_flagged(self):
         with open(os.path.join(self.r.d, "sources.list.d", "x.list"), "w") as f:
-            f.write("deb [trusted=yes] http://evil.test.invalid/ ./\n")
+            f.write("deb [trusted=yes] http://other.test.invalid/ ./\n")
         self.r.update()
         self.assertIn("repo_unauthenticated", self.r.kinds())
 
@@ -413,7 +409,7 @@ class RpmHeaderSignature(unittest.TestCase):
         h, signed = self._header()
         self.assertEqual(h.signed_region(), signed)
 
-    def test_signed_header_verifies_and_forged_does_not(self):
+    def test_signed_header_verifies_and_altered_does_not(self):
         k = _pgptest.Key(b"\x05" * 32)
         certs = openpgp.read_keyring(k.keyring())
         h, _ = self._header(sign_with=k)

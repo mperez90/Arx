@@ -1,5 +1,4 @@
-"""0.1.2 · lim-confianza · tercera revisión de L3 (T1-T9): las PoC de la tercera ronda (poc3/poc_r3_*) y los
-hallazgos sin PoC, convertidos en regresión: cada prueba PASA si el ataque FALLA."""
+"""0.1.2 · lim-confianza · tercera revisión de L3 (T1-T9): regresión de los casos de la tercera ronda."""
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -19,8 +18,7 @@ from arx import openpgp, zstd  # noqa: E402
 
 
 class T2_TooManyRevocationsFailClosed(unittest.TestCase):
-    """poc_r3_revcap: 1025 revocaciones basura delante (del llavero del disco) dejaban sin mirar la auténtica de la
-    copia sellada, y la llave seguía valiendo."""
+    """Con más revocaciones que el tope, la llave no vale (como con las autofirmas)."""
 
     def test_more_revocations_than_the_cap_and_the_key_does_not_count(self):
         k = _pgptest.Key(b"\x21" * 32)
@@ -28,13 +26,13 @@ class T2_TooManyRevocationsFailClosed(unittest.TestCase):
         rev = k._sig(0x20, blob, 1_760_000_000, _pgptest._sub(29, b"\x02"))
         good = k.keyring()
         base = bytearray(k._sig(0x20, blob, 1_700_000_000, _pgptest._sub(29, b"\x02")))
-        junk = b""
+        extra = b""
         for i in range(openpgp.MAX_REVOCATIONS + 1):
             s = bytearray(base)
             s[-3:] = (i + 1).to_bytes(3, "big")
-            junk += bytes(s)
+            extra += bytes(s)
         t = time.process_time()
-        merged = openpgp.merge_certs([good + junk, good + rev])
+        merged = openpgp.merge_certs([good + extra, good + rev])
         self.assertTrue(not merged or merged[0].revoked_at is not None)
         self.assertEqual(merged, [])                       # cerrado: la llave no vale
         self.assertLess(time.process_time() - t, 5.0)       # y se decide sin hacer 1025 cuentas
@@ -144,8 +142,8 @@ class T8_DigestSizeAndWeakKeys(unittest.TestCase):
         zbits = (gamma1 - 1).bit_length() + 1
         z = b"".join(sum(gamma1 << (zbits * n) for n in range(256)).to_bytes(32 * zbits, "little")
                      for _ in range(l_))
-        forged = c_tilde + z + b"\x00" * (omega + k)
-        self.assertTrue(mldsa.verify(params, pk, msg, forged))   # por eso no se fija
+        altered = c_tilde + z + b"\x00" * (omega + k)
+        self.assertTrue(mldsa.verify(params, pk, msg, altered))   # por eso no se fija
         self.assertFalse(mldsa.valid_public(params, pk))
         with open(os.path.join(HERE, "vectors", "pqc", "draft-openpgp-pqc-17-a4-pub.asc")) as f:
             cert = openpgp.read_keyring(f.read())[0]
@@ -213,9 +211,9 @@ class T4_SnapshotCacheChecksTheSignedSums(unittest.TestCase):
         self.assertEqual(rec["sha256"], hashlib.sha256(b"good deb").hexdigest())
         self.assertEqual(self._record(online=False)["sha256"], rec["sha256"])     # de la caché, sin red
         cached = glob.glob(os.path.join(self.tmp, "snapshot-cache", "*_Packages.gz"))[0]
-        evil = self.index(hashlib.sha256(b"backdoored deb").hexdigest(), 14)
+        altered = self.index(hashlib.sha256(b"altered deb").hexdigest(), 14)
         with open(cached, "wb") as f:
-            f.write(evil)
+            f.write(altered)
         self.assertIsNone(self._record(online=False))                             # no se cree
         self.assertFalse(os.path.exists(cached))                                  # y se borra
         self.assertEqual(self._record(online=True)["sha256"], rec["sha256"])      # se vuelve a bajar
@@ -240,7 +238,7 @@ class T4_SnapshotCacheChecksTheSignedSums(unittest.TestCase):
             self.assertIsNotNone(self.snapshot._signed_record(*args))
             cached = glob.glob(os.path.join(self.tmp, "snapshot-cache", "*_Packages.gz"))[0]
             with open(cached, "wb") as f:
-                f.write(self.index(hashlib.sha256(b"backdoored deb").hexdigest(), 14))
+                f.write(self.index(hashlib.sha256(b"altered deb").hexdigest(), 14))
             self.assertIsNone(self.snapshot._signed_record(*args))
 
 
@@ -307,9 +305,9 @@ class T5_LaunchpadOverArxsOwnTLS(unittest.TestCase):
         self.assertFalse(tlspin.chain_pinned(Sock([b"\x30\x03\x02\x01\x00"])))
         self.assertFalse(tlspin.chain_pinned(Sock([])))
 
-    def test_a_ca_added_to_the_system_store_does_not_bless_a_mitm(self):
-        """root añade su CA al almacén del sistema (aquí, SSL_CERT_FILE) y se pone en medio de api.launchpad.net: con
-        urllib (lo de antes) la API «de Canonical» contesta lo que él quiera; con tlspin, no hay conexión."""
+    def test_launchpad_only_trusts_arxs_roots(self):
+        """Un servidor local con un certificado de una CA que no es de Arx (aunque esté en el almacén del sistema): con
+        las raíces del sistema conecta; con tlspin, no."""
         import http.server
         import socket
         import ssl
@@ -345,13 +343,13 @@ class T5_LaunchpadOverArxsOwnTLS(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         real = socket.create_connection
 
-        def to_mitm(addr, *a, **k):
+        def to_local(addr, *a, **k):
             return real(("127.0.0.1", port), *a, **k) if addr[0] == "api.launchpad.net" else real(addr, *a, **k)
         url = "https://api.launchpad.net/devel/ubuntu/+archive/primary?ws.op=getPublishedBinaries"
-        with mock.patch("socket.create_connection", to_mitm), mock.patch.dict(os.environ, {"no_proxy": "*"}):
+        with mock.patch("socket.create_connection", to_local), mock.patch.dict(os.environ, {"no_proxy": "*"}):
             ctx = ssl.create_default_context(cafile=ca)      # lo que vería urllib con la CA de root en el almacén
             with urllib.request.urlopen(url, context=ctx, timeout=10) as r:
-                self.assertEqual(r.read(), body)             # el ataque, sin tlspin
+                self.assertEqual(r.read(), body)             # con las raíces del sistema
             self.assertIsNone(tlspin.get(url, 1 << 20))       # con tlspin: no
             from arx.modules import snapshot
             with mock.patch.object(snapshot, "MIN_GAP_S", 0):
@@ -370,9 +368,8 @@ class T5_LaunchpadOverArxsOwnTLS(unittest.TestCase):
 
 
 class T5_LaunchpadDoesNotWhitewashAChangedManifest(unittest.TestCase):
-    """Sellado con un .md5sums (el de un binario con puerta trasera, de antes de Arx) y reescrito después, sin cambiar
-    de versión, con el del .deb de Launchpad: que case con Launchpad no hace bueno el cambio (apt no puede reinstalar
-    una versión que ningún índice sirve; quien reescribe el .md5sums, sí)."""
+    """Un manifiesto que cambió tras sellarse, sin cambiar de versión, queda «manifest_tamper» aunque case con Launchpad
+    (solo la reinstalación del .deb firmado por un índice lo da por bueno)."""
 
     def test_a_changed_manifest_stays_tampered(self):
         import hashlib
@@ -390,7 +387,7 @@ class T5_LaunchpadDoesNotWhitewashAChangedManifest(unittest.TestCase):
         self.addCleanup(b.doCleanups)
         old = "1:9.2p1-1ubuntu0.1"
         deb = rv.make_deb("openssh-server", old, "amd64", rv.SSHD)
-        evil = rv.make_deb("openssh-server", old, "amd64", {**rv.SSHD, "usr/sbin/sshd": rv.EVIL})
+        altered = rv.make_deb("openssh-server", old, "amd64", {**rv.SSHD, "usr/sbin/sshd": rv.ALTERED})
         lp = {"sha256": hashlib.sha256(deb).hexdigest(), "size": len(deb),
               "url": "https://launchpad.net/ubuntu/+archive/primary/+files/openssh-server_9.2p1-1ubuntu0.1_amd64.deb"}
 
@@ -414,14 +411,14 @@ class T5_LaunchpadDoesNotWhitewashAChangedManifest(unittest.TestCase):
         pkgseal.update(record=lambda e: None, download=True)
         pkgseal._mem.update(sig=None, store=None)
         self.assertEqual(pkgseal.origin("openssh-server"), "launchpad")
-        # el sello tenía el manifiesto de otro contenido (el del binario troyano): se simula sellado así
+        # el sello tenía el manifiesto de otro contenido: se simula sellado así
         store = json.loads((config.state_dir() / "pkgseal.json").read_text())
         rec = store["pkgs"]["openssh-server:amd64"]
         with open(os.path.join(b.r.d, "info", "openssh-server.md5sums"), "rb") as f:
             legit = f.read()
-        b.r.install(evil, "openssh-server", old, "amd64")
-        evil_md5, _p = aptchain.installed_md5sums("openssh-server", "amd64")
-        rec.update(md5=pkgseal._digest(evil_md5), lvl="tofu")
+        b.r.install(altered, "openssh-server", old, "amd64")
+        altered_md5, _p = aptchain.installed_md5sums("openssh-server", "amd64")
+        rec.update(md5=pkgseal._digest(altered_md5), lvl="tofu")
         store["root"] = pkgseal.root_of(store)
         pkgseal._save(store)
         pkgseal._remember_seal({"root": store["root"], "prev": None, "anchors": sorted(store["anchors"])}, saved=True)
