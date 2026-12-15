@@ -41,6 +41,8 @@ def _steps(c, sql, args) -> int:
 
 
 class Cost(unittest.TestCase):
+    # D1 (y node:sqlite) admiten RETURNING; el SQLite del sistema de Rocky 9 (3.34) no: ahí no se puede medir esta
+    @unittest.skipUnless(sqlite3.sqlite_version_info >= (3, 35, 0), "SQLite < 3.35 sin RETURNING (el de D1 sí lo tiene)")
     def test_a_capped_counter_costs_the_same_with_100_or_50000_rows(self):
         take = TAKE
         self.assertIn(TAKE, _js("counters.js"))   # la sentencia de verdad, no una copia que pueda divergir
