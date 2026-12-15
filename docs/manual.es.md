@@ -1460,10 +1460,12 @@ cuentas gobiernan este servidor, aunque sus otras tareas estén apagadas. Si dej
 toda orden que afloja se niega («El gate de Arx no contesta…») en vez de volver a los ficheros, una pausa o un modo
 «observar» nuevos no se aplican hasta que vuelve, y Arx avisa. Si se reinicia y vuelve con otras cuentas que las que
 tenía, es un aviso **crítico**, y los testigos también lo ven (sección 11.9); desde entonces Arx no se para por las
-ventanas de ese gate (`arx protect unlock` lo dice) hasta que el guardián se reinicie o una cuenta con el permiso
-`accounts` responda del gate: `sudo arx protect trust` (su clave, y su firma si tiene llave; se avisa por todos los
-canales). Es el paso que sigue a recrear unas cuentas perdidas y reiniciar el gate. Un reinicio del gate con el
-guardián en marcha, aunque sea con las mismas cuentas, es un aviso alto. En el primer arranque tras actualizar a esta
+ventanas de ese gate (`arx protect unlock` lo dice) hasta que una cuenta con el permiso `accounts` **que existiera
+antes del reinicio** responda del gate: `sudo arx protect trust` (su clave, y su firma si tiene llave; se avisa por
+todos los canales). Tiene que demostrar una credencial que el guardián vio antes del reinicio (la misma clave guardada o
+la misma llave de seguridad): una cuenta escrita después no puede responder, y reiniciar el guardián no lo borra (el
+gate lo recuerda en memoria). Si no queda ninguna (se recrearon todas las cuentas), reinicia el servidor. Un reinicio
+del gate con el guardián en marcha, aunque sea con las mismas cuentas, es un aviso alto. En el primer arranque tras actualizar a esta
 versión, Arx enumera las cuentas que el gate tomó de `/etc/arx`: si alguna no es tuya, quítala.
 
 **Memoria.** Cada clave se comprueba con scrypt a 128 MiB por intento (el mínimo de OWASP), en el gate, al que systemd
@@ -3232,7 +3234,7 @@ sudo arx protect on              # encenderla (endurecer: no pide nada)
 sudo arx protect unlock [--minutes N]   # abrirla un rato para parar o reiniciar Arx (cuenta con maintain; 5 min, como mucho 30)
 sudo arx protect lock            # cerrar la ventana ya
 sudo arx protect adopt           # hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)
-sudo arx protect trust           # responder del gate cuando volvió con otras cuentas (una cuenta con accounts)
+sudo arx protect trust           # responder del gate cuando volvió con otras cuentas (una cuenta con accounts de antes)
 sudo arx protect off             # apagarla (cuenta)
 ```
 
@@ -3260,6 +3262,16 @@ memoria del gate, y borrar el fichero de cuentas no hace que Arx olvide que se g
 Medido en Hetzner (Debian 13, como root): `kill -9`, `kill -STOP` y `pkill` contra el guardián y el gate,
 `systemctl stop`, `systemctl kill -s KILL` y `-s TERM`, escribir en `cgroup.kill` y `cgroup.freeze` y abrir
 `/proc/<pid>/mem` fallaron, el guardián conservó su pid y cada intento llegó al registro de incidentes.
+
+**Quién es Arx.** Estar en el cgroup de Arx o que systemd lo nombre como su proceso principal no basta: root puede
+escribir un pid en el cgroup y decirle a systemd otro proceso principal (`MAINPID=`). Para el gate, Arx es el proceso
+que systemd lanzó con la unidad (hijo del PID 1, nacido al arrancar la unidad, con el programa de Arx); si systemd nombra
+otro, ese es un aviso crítico y el guardián de verdad sigue protegido. Si dos procesos pueden serlo, Arx protege a los
+dos, no le da a ninguno los derechos del guardián y avisa en crítico hasta que quede uno. Lo que no es Arx dentro de
+sus cgroups (una bomba de fork que gastaría sus tareas) lo mata el gate en dos segundos, salvo lo que systemd está
+arrancando en ese momento; una orden o un drop-in añadidos a las unidades de Arx (`ExecReload=`, un
+`TimeoutSec=infinity`, otros límites) es un aviso, y una unidad atascada «recargando» no protege nada más de dos
+minutos.
 
 Sin el LSM `bpf`, `arx protect` lo dice: quedan las dos primeras paredes y los avisos, y un `kill -9` de root para al
 guardián hasta que systemd lo vuelve a arrancar 10 segundos después. Límites honestos: root puede cargar un módulo del

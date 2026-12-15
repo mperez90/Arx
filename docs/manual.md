@@ -1444,10 +1444,12 @@ accounts govern this server, even if its other duties are switched off. If it st
 charge, every command that loosens refuses ("Arx's gate is not answering…") instead of falling back to the files, a
 new pause or "observe" mode is ignored until it is back, and Arx raises an alert. If it is restarted and comes back
 with different accounts than it held, that is a **critical** alert, and the witnesses see it too (section 11.9);
-from then on Arx does not stop for that gate's windows (`arx protect unlock` says so) until the guardian restarts or
-an account with the `accounts` permission vouches for the gate: `sudo arx protect trust` (its key, and its signature
-if it has one; every channel is told). That is the step after recreating lost accounts and restarting the gate. A
-restart of the gate while the guardian keeps running, even with the same accounts, is a high alert. On the first
+from then on Arx does not stop for that gate's windows (`arx protect unlock` says so) until an account with the
+`accounts` permission **that existed before the restart** vouches for the gate: `sudo arx protect trust` (its key, and
+its signature if it has one; every channel is told). It must prove a credential the guardian saw before the restart (the
+same stored key or the same security key): an account written in afterwards cannot vouch, and restarting the guardian
+does not clear it (the gate remembers it in memory). If none is left (all the accounts were recreated), restart the
+server. A restart of the gate while the guardian keeps running, even with the same accounts, is a high alert. On the first
 start after upgrading to this version, Arx lists the accounts the gate took from `/etc/arx`: if one is not yours,
 remove it.
 
@@ -3181,7 +3183,7 @@ sudo arx protect on              # turn it on (hardening: asks nothing)
 sudo arx protect unlock [--minutes N]   # open it for a while to stop or restart Arx (account with maintain; 5 min, at most 30)
 sudo arx protect lock            # close the window now
 sudo arx protect adopt           # make yours what was changed by hand in Arx's files (an account with configure)
-sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts)
+sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts from before)
 sudo arx protect off             # turn it off (account)
 ```
 
@@ -3208,6 +3210,15 @@ stops, and the new version puts the drop-in back.
 Measured on Hetzner (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` against the guard and the gate,
 `systemctl stop`, `systemctl kill -s KILL` and `-s TERM`, writing to `cgroup.kill` and `cgroup.freeze`, and opening
 `/proc/<pid>/mem` all failed, the guard kept its pid and every attempt reached the incident log.
+
+**Who is Arx.** Being in Arx's cgroup or being named by systemd as its main process is not enough: root can write a pid
+into the cgroup and tell systemd another main process (`MAINPID=`). For the gate, Arx is the process systemd started
+with the unit (a child of PID 1, born when the unit started, running Arx's program); if systemd names another, that one
+is a critical alert and the real guard keeps its protection. If two processes could be it, Arx protects both, gives
+neither the guard's rights and raises a critical alert until one is left. Processes that are not Arx inside its cgroups
+(a fork bomb that would use up its tasks) are killed by the gate within two seconds, except what systemd is starting at
+that moment; a command or drop-in added to Arx's units (`ExecReload=`, a `TimeoutSec=infinity`, other limits) is an
+alert, and a unit stuck "reloading" shields nothing for more than two minutes.
 
 Without the `bpf` LSM, `arx protect` says so: the first two walls and the alerts remain, and a `kill -9` from root
 stops the guard until systemd starts it again 10 seconds later. Honest limits: root can load a kernel module, install

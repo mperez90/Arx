@@ -282,26 +282,37 @@ def _cgroup_members(unit: str, root: str = CGROUP) -> list[int]:
     return out
 
 
-# ── quién es Arx: el MainPID de systemd y su descendencia (revisión 0.1.2, S2; verificación S-N1, S-N2, S-N4) ──
-# La pertenencia al cgroup la escribe cualquiera con root (cgroup.procs, un subgrupo, un ExecReload). La identidad es:
-#   · el MainPID que systemd da para la unidad, con el ejecutable (un intérprete de Python) y los argumentos de Arx
-#     (`… arx … guard` o `… gate run`): un drop-in que cambie ExecStart no hace «Arx» a su programa;
-#   · que ese proceso arrancara con la unidad (InactiveExitTimestampMonotonic, el arranque de la UNIDAD). Verificación N1:
-#     root manda `MAINPID=<suyo>` a systemd con las credenciales del guardián y systemd lo acepta (a root le acepta un pid
-#     de fuera de la unidad) y mueve con ello ExecMainStartTimestamp (v249: a la hora del aviso; v257: al arranque del
-#     pid nuevo); el arranque de la unidad no lo mueve nadie sin reiniciarla;
-#   · que no siga vivo otro proceso de esa unidad de Arx, hijo de pid 1, más antiguo (el guardián de verdad, aunque lo
-#     hayan sacado de su cgroup);
-#   · y, en un gate que ya lo aceptó, que es el mismo de antes: si systemd pasa a decir otro mientras el aceptado vive,
-#     el aceptado sigue siendo Arx y el otro se apunta como falsificado (`_forged`), con su aviso.
-# Lo que desciende de él por ppid (nft, journalctl…) se sigue por /proc, no por el cgroup (N2: sacar al guardián de su
-# cgroup lo dejaba fuera del mapa del núcleo). Esos hijos se protegen, pero NO son el servicio (N4): un nft cambiado o un
-# ld.so.preload no da permisos de servicio en el socket ni deja trazar al gate (rol propio en el núcleo, ROLE_CHILD).
+# ── quién es Arx: el proceso que systemd lanzó para la unidad, y su descendencia (revisión 0.1.2, S2; verificación
+# S-N1, S-N2, S-N4; verificación final N1) ──
+# La pertenencia al cgroup la escribe cualquiera con root (cgroup.procs, un subgrupo, un ExecReload), y el MainPID que
+# dice systemd también: root le manda `MAINPID=<suyo>` con las credenciales del guardián y systemd lo acepta (a root le
+# acepta un pid de fuera de la unidad) y mueve con ello ExecMainStartTimestamp. La verificación final (N1) lo llevó al
+# extremo: con el gate recién reiniciado, «systemd dice otro» dejaba la unidad sin nadie que fuera Arx, y el barrido de lo
+# ajeno mataba al guardián de verdad (systemd seguía «active» con el falso y no lo rearrancaba). La identidad es, por eso:
+#   · los CANDIDATOS de la unidad: hijos de pid 1 (systemd lanza el proceso principal él mismo), nacidos en el arranque
+#     de la unidad o después (InactiveExitTimestampMonotonic, sin margen hacia atrás: un falso nacido un segundo antes de
+#     un rearranque ya no cuela), con el ejecutable (un intérprete de Python) y los argumentos de Arx (`… arx … guard` o
+#     `… gate run`). No se mira el cgroup (N2: sacar al guardián del suyo no le quita la identidad);
+#   · con UN candidato, ese es Arx, diga systemd lo que diga: si systemd nombra otro, ese otro se apunta como
+#     falsificado (`_forged`), con su aviso crítico, y el barrido de lo ajeno se suspende (nunca se mata por una identidad
+#     en disputa);
+#   · con DOS o más, nadie es el servicio (`_ambiguous`): se protegen todos en el núcleo como hijos (ROLE_CHILD), no se
+#     da a ninguno permiso de servicio en el socket, no se barre y se avisa en crítico;
+#   · un gate que ya aceptó a uno lo conserva mientras viva (cada 10 s mira si systemd dice otro).
+# Sin arranque de la unidad que comparar (systemd no lo dice), no se descarta a nadie por la hora. En systemd < 254 un
+# rearranque automático no pasa por «inactive» y el arranque de la unidad es el primero: el guardián rearrancado sigue
+# naciendo después, y un falso de antes del primer arranque sigue fuera; uno de después solo consigue la duda (ningún
+# servicio, aviso crítico), no la identidad.
+# Lo que desciende del proceso principal por ppid (nft, journalctl…) se sigue por /proc, no por el cgroup (N2). Esos hijos
+# se protegen, pero NO son el servicio (N4): un nft cambiado o un ld.so.preload no da permisos de servicio en el socket
+# ni deja trazar al gate (rol propio en el núcleo, ROLE_CHILD).
 _main_cache: dict = {}         # unidad → (pid, comienzo en ticks, cuándo se preguntó a systemd)
 _forged: dict = {}             # unidad → el pid que systemd da y no es Arx (N1)
+_ambiguous: dict = {}          # unidad → los candidatos, cuando hay más de uno (verificación final N1)
+_unresolved: dict = {}         # unidad → cuándo se miró sin encontrar a nadie (para no recorrer /proc en cada pregunta)
 _ROLE_ARGS = {"arx.service": ("guard",), "arx-gate.service": ("gate", "run")}
 MAIN_RECHECK_S = 10.0          # cada cuánto, con el MainPID ya aceptado, se mira si systemd dice otro
-START_SLACK_S = 30.0           # margen entre el arranque de la unidad y el de su proceso principal
+UNRESOLVED_RECHECK_S = 1.5     # sin nadie (unidad parada, o rearrancando), cada cuánto se vuelve a buscar
 LINEAGE_DEPTH = 16
 
 
@@ -379,18 +390,32 @@ def _unit_started(unit: str) -> float | None:
     return us / 1e6 if us > 0 else None
 
 
-def _looks_like_arx(pid: int, unit: str) -> bool:
+def _arx_argv(pid: int) -> list[str] | None:
+    """Los argumentos, si es el programa de Arx (un intérprete de Python que corre arx); None si no."""
     got = _exe_argv(pid)
     if not got:
-        return False
+        return None
     exe, argv = got
     if not os.path.basename(exe).startswith("python"):
-        return False
+        return None
     marks = [os.path.basename(a) for a in argv[:4]]
     if not any(m == "arx" or m.startswith("arx.") or m == "arx.cli" for m in marks):
-        return False
-    want = _ROLE_ARGS.get(unit, ())
-    return all(w in argv for w in want)
+        return None
+    return argv
+
+
+def _unit_active_since(unit: str) -> float | None:
+    """Cuándo pasó la unidad a «active» (ActiveEnterTimestampMonotonic, en segundos); None si no se sabe."""
+    try:
+        us = int(_systemd_show(unit, ("ActiveEnterTimestampMonotonic",)).get("ActiveEnterTimestampMonotonic") or 0)
+    except ValueError:
+        return None
+    return us / 1e6 if us > 0 else None
+
+
+def _looks_like_arx(pid: int, unit: str) -> bool:
+    argv = _arx_argv(pid)
+    return argv is not None and all(w in argv for w in _ROLE_ARGS.get(unit, ()))
 
 
 def _all_pids() -> list[int]:
@@ -400,29 +425,59 @@ def _all_pids() -> list[int]:
         return []
 
 
-def _start_fits(start_ticks: int, unit: str) -> bool:
-    """¿Ese proceso arrancó con la unidad? Sin el dato de systemd no se niega nada."""
+def forget_identity() -> None:
+    """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
+    for d in (_main_cache, _forged, _ambiguous, _unresolved):
+        d.clear()
+
+
+ACTIVE_SLACK_S = 0.5           # entre que systemd lanza el proceso principal y apunta la unidad «active» (medido: 0,2 ms)
+
+
+def _candidates(unit: str) -> list[int]:
+    """Los procesos que pueden ser el principal de la unidad: hijos de pid 1, nacidos con este arranque de la unidad,
+    con el ejecutable y los argumentos de Arx. Del más antiguo al más nuevo.
+
+    Verificación final N1, variante (a): un falso nacido 1,2 s antes de un rearranque pasaba. No era el margen de 2 s:
+    en un rearranque automático la unidad sale de «inactive» cuando muere el proceso (InactiveExitTimestamp), y el
+    nuevo se lanza RestartSec después (medido en systemd 257: 10 s). El momento del lanzamiento lo marca la entrada en
+    «active» (ActiveEnterTimestamp: con Type=simple, 0,2 ms después de lanzarlo; MAINPID= no lo mueve). Así que se mira
+    primero si nació en ese momento (entre ACTIVE_SLACK_S antes y un tick después: un falso lanzado más tarde tampoco
+    entra) y, si no queda nadie (Type=notify, que pasa a «active» al decir READY; o una unidad aún arrancando), desde la
+    salida de «inactive». Lo peor que deja la segunda es la duda (dos candidatos: ninguno es el servicio), nunca dar por
+    Arx a uno de antes.
+
+    Los comienzos de /proc van en el reloj que cuenta la suspensión (CLOCK_BOOTTIME, en ticks truncados: un tick de
+    tolerancia) y los de systemd en el que no (CLOCK_MONOTONIC): la primera comparación suma toda la suspensión hasta
+    ahora (exacta si no hubo suspensión después del lanzamiento, el caso de un servidor). Sin datos de systemd no se
+    descarta a nadie por la hora."""
     began = _unit_started(unit)
+    active = _unit_active_since(unit)
+    tick = 1.0 / _clk_tck()
     if began is None:
-        return True
-    at = start_ticks / _clk_tck()
-    return began - 2.0 <= at <= began + START_SLACK_S + _suspended()
-
-
-def _older_twin(pid: int, start_ticks: int, unit: str) -> bool:
-    """¿Vive otro proceso de esa unidad de Arx, hijo de pid 1, que arrancó antes? (el de verdad, aunque esté fuera de su
-    cgroup). Un `arx guard` lanzado a mano desde una shell no cuenta: su padre no es pid 1."""
-    for other in _all_pids():
-        if other == pid:
+        lo, hi = None, None
+    elif active is not None and active >= began:   # lanzado justo antes de entrar en «active»: ni antes ni después
+        lo, hi = active - ACTIVE_SLACK_S + _suspended(), active + _suspended() + tick
+    else:
+        lo, hi = began + _suspended() - tick, None
+    strict, lenient = [], []
+    for pid in _all_pids():
+        st = _stat(pid)
+        if not st or st[0] != 1:
             continue
-        st = _stat(other)
-        if st and st[0] == 1 and st[1] < start_ticks and _looks_like_arx(other, unit):
-            return True
-    return False
+        at = st[1] * tick
+        if began is not None and at < began - tick:
+            continue
+        if not _looks_like_arx(pid, unit):
+            continue
+        lenient.append((st[1], pid))
+        if lo is None or (at >= lo and (hi is None or at <= hi)):
+            strict.append((st[1], pid))
+    return [pid for _start, pid in sorted(strict or lenient)]
 
 
 def _main_pid(unit: str, now: float | None = None) -> int | None:
-    """El MainPID de la unidad, comprobado (Arx de verdad, arrancado con la unidad, y el mismo que la última vez)."""
+    """El proceso principal de la unidad, comprobado (ver arriba); None si no hay ninguno o si hay más de uno."""
     now = time.monotonic() if now is None else now
     hit = _main_cache.get(unit)
     if hit:
@@ -438,16 +493,41 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
                     _forged.pop(unit, None)
             return pid
         _main_cache.pop(unit, None)
-    pid = _systemd_main(unit)
-    st = _stat(pid) if pid else None
-    if not st or not _looks_like_arx(pid, unit):
+    seen = _unresolved.get(unit)
+    if seen is not None and 0 <= now - seen < UNRESOLVED_RECHECK_S:
         return None
-    if not _start_fits(st[1], unit) or _older_twin(pid, st[1], unit):
-        _forged[unit] = pid
+    claimed = _systemd_main(unit)
+    if not claimed:                                # para systemd la unidad no tiene proceso principal: no corre
+        _unresolved[unit] = now
+        _ambiguous.pop(unit, None)
+        _forged.pop(unit, None)
         return None
-    _forged.pop(unit, None)
-    _main_cache[unit] = (pid, st[1], now)
-    return pid
+    cands = _candidates(unit)
+    if len(cands) == 1:
+        pid = cands[0]
+        _ambiguous.pop(unit, None)
+        _unresolved.pop(unit, None)
+        if claimed != pid:
+            _forged[unit] = claimed                # systemd nombra otro: el de verdad sigue siendo este
+        else:
+            _forged.pop(unit, None)
+        st = _stat(pid)
+        if st is None:
+            return None
+        _main_cache[unit] = (pid, st[1], now)
+        return pid
+    _unresolved[unit] = now
+    if cands:
+        _ambiguous[unit] = cands                   # dos que pueden ser Arx: ninguno es el servicio
+        forged = claimed not in cands
+    else:
+        _ambiguous.pop(unit, None)                 # nadie: rearrancando (aún sin exec), otro ExecStart o un falso de antes
+        forged = _stat(claimed) is not None and _looks_like_arx(claimed, unit)   # parece Arx, pero es de antes
+    if forged:
+        _forged[unit] = claimed
+    else:
+        _forged.pop(unit, None)
+    return None
 
 
 def _children(pid: int) -> list[int]:
@@ -627,32 +707,85 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
     for unit, role in (("arx.service", bpflsm.ROLE_GUARD), ("arx-gate.service", bpflsm.ROLE_GATE)):
         for i, p in enumerate(_procs_of(unit, root)):
             out.setdefault(p, role if i == 0 else bpflsm.ROLE_CHILD)
+        for cand in _ambiguous.get(unit) or []:    # verificación final N1: con dudas, todos protegidos y ninguno servicio
+            for p in _lineage(cand):
+                out.setdefault(p, bpflsm.ROLE_CHILD)
     return out
 
 
-# ── lo ajeno en los cgroups de Arx (verificación 0.1.2, S-N3) ─────────────────
+# ── lo ajeno en los cgroups de Arx (verificación 0.1.2, S-N3; verificación final N3) ─────────────────────────────
 # Estar en el cgroup no hace a nadie Arx, pero sí gasta su techo: root crea `arx.service/x` (o escribe en cgroup.procs,
 # que el núcleo ya no niega: N6) y desde dentro una bomba de fork llena TasksMax=256; el guardián no puede lanzar nft y
-# la contención falla. El gate mata lo que no es de Arx, salvo lo que systemd está colocando: el MainPID que dice
-# systemd y su linaje (aunque el gate no lo dé por Arx), el ControlPID (ExecStartPre, ExecStopPost, ExecReload) y su
-# linaje, un hijo de pid 1 recién nacido (aún no hizo exec) y todo mientras la unidad arranca, recarga o para. Un cgroup
-# dentro de una unidad sin Delegate= no lo crea systemd: se mata entero (cgroup.kill) y se quita.
+# la contención falla. El gate mata lo que no es de Arx, y solo deja lo que systemd está colocando. La verificación final
+# (N3) encontró cómo esquivar las exenciones de antes, y quedan así:
+#   · el hijo de pid 1 recién nacido solo si de verdad aún no hizo exec: sigue siendo el programa de systemd (systemd
+#     antes de la 255, con el nombre «(…)» que le pone; systemd-executor después), con UN hilo y menos de 10 s. Antes
+#     bastaba «hijo de pid 1 y joven»: un python que se renovaba cada 8 s llenó 202 de las 256 tareas sin un aviso;
+#   · los hilos cuentan: también se miran los de cgroup.threads (un subgrupo «threaded» con hilos sueltos);
+#   · la unidad en «activating», «reloading» o «deactivating» lo exime todo solo TRANSIENT_MAX_S: un drop-in con
+#     `ExecReload=/bin/sleep infinity` y `TimeoutSec=infinity` la dejaba recargando para siempre y el barrido no actuaba.
+#     Pasado ese tiempo, el ControlPID (y lo suyo) solo se deja si es Arx (el ExecStopPost de la unidad);
+#   · lo ajeno que se deja por esas exenciones se avisa igual (una vez por proceso), y el gate avisa de los drop-ins y
+#     las órdenes Exec* de las unidades de Arx que Arx no puso;
+#   · nunca se barre con la identidad en disputa (N1): MainPID falsificado, varios candidatos o ninguno.
+# Un cgroup dentro de una unidad sin Delegate= no lo crea systemd: se mata entero (cgroup.kill) y se quita.
 NEWBORN_S = 10.0
 TRANSIENT_STATES = ("activating", "reloading", "deactivating")
+TRANSIENT_MAX_S = 120.0
 FOREIGN_PASSES = 5
+SYSTEMD_EXES = ("systemd", "systemd-executor")
+UNIT_CHECK_S = 60.0
+UNIT_EXEC_PROPS = ("ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost")
+
+
+def _tgid(tid: int) -> int | None:
+    try:
+        with open(f"/proc/{int(tid)}/status") as f:
+            for line in f:
+                if line.startswith("Tgid:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _task_ids(pid: int) -> set[int]:
+    try:
+        return {int(t) for t in os.listdir(f"/proc/{int(pid)}/task") if t.isdigit()}
+    except OSError:
+        return set()
 
 
 def _cgroup_tree(unit: str, root: str = CGROUP) -> dict[str, list[int]]:
-    """{directorio: pids} del cgroup de la unidad y de los de dentro."""
+    """{directorio: pids} del cgroup de la unidad y de los de dentro: los procesos de cgroup.procs y los de los hilos de
+    cgroup.threads que no son de ninguno de ellos (verificación final N3: en un subgrupo «threaded» van hilos sueltos)."""
     out: dict[str, list[int]] = {}
     stack = [os.path.join(root, unit)]
     while stack:
         d = stack.pop()
         try:
             with open(os.path.join(d, "cgroup.procs")) as f:
-                out[d] = [int(x) for x in f.read().split() if x.isdigit()]
+                pids = [int(x) for x in f.read().split() if x.isdigit()]
         except OSError:
+            pids = []
+        try:
+            with open(os.path.join(d, "cgroup.threads")) as f:
+                tids = [int(x) for x in f.read().split() if x.isdigit()]
+        except OSError:
+            tids = None
+        if tids is None and not pids and not os.path.isdir(d):
             continue
+        if tids:
+            known = set(pids)
+            for p in pids:
+                known |= _task_ids(p)
+            for t in tids:
+                if t not in known:
+                    g = _tgid(t)
+                    if g is not None and g not in pids:
+                        pids.append(g)
+                        known |= _task_ids(g)
+        out[d] = pids
         if _descendants(d) == 0:
             continue
         try:
@@ -661,6 +794,61 @@ def _cgroup_tree(unit: str, root: str = CGROUP) -> dict[str, list[int]]:
         except OSError:
             continue
     return out
+
+
+def _threads(pid: int) -> int:
+    """Cuántos hilos tiene (num_threads de /proc/<pid>/stat); 0 si no se sabe."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as f:
+            raw = f.read().decode("utf-8", "replace")
+        return int(raw.rsplit(")", 1)[1].split()[17])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def _systemd_newborn(pid: int) -> bool:
+    """¿Es un hijo de pid 1 que systemd está colocando y aún no hizo exec? (ver arriba)"""
+    st = _stat(pid)
+    if not st or st[0] != 1 or _age(pid) >= NEWBORN_S or _threads(pid) != 1:
+        return False
+    got = _exe_argv(pid)
+    exe = os.path.basename(got[0]) if got else ""
+    if exe == "systemd-executor":
+        return True
+    return exe == "systemd" and (_comm(pid) or "").startswith("(")
+
+
+def _own_stop_post(value: str) -> bool:
+    """¿El ExecStopPost de arx.service es el que pone Arx (`… arx service stopped`)?"""
+    cmds = re.findall(r"argv\[\]=([^;]*)", value or "")
+    return len(cmds) == 1 and cmds[0].split()[-2:] == ["service", "stopped"] \
+        and any(os.path.basename(a) == "arx" or a.endswith("arx.pyz") for a in cmds[0].split()[:3])
+
+
+def unit_foreign(unit: str) -> tuple[list[str], list[str]]:
+    """(drop-ins, órdenes Exec*) de una unidad de Arx que Arx no puso (verificación final N3)."""
+    sh = _systemd_show(unit, ("DropInPaths",) + UNIT_EXEC_PROPS)
+    own = (DROPIN,) if unit == "arx.service" else ()
+    # solo los de la unidad o de un prefijo de ella (arx.service.d, arx-.service.d): los de todo servicio (service.d,
+    # p. ej. el 10-timeout-abort.conf de Fedora) no son contra Arx; si meten una orden Exec*, se ve abajo igual
+    dropins = [d for d in (sh.get("DropInPaths") or "").split()
+               if d and d not in own and os.path.basename(os.path.dirname(d)).startswith("arx")]
+    execs = []
+    for k in UNIT_EXEC_PROPS:
+        v = (sh.get(k) or "").strip()
+        if not v:
+            continue
+        if unit == "arx.service" and k == "ExecStopPost" and _own_stop_post(v):
+            continue
+        cmds = [c.strip() for c in re.findall(r"argv\[\]=([^;]*)", v)] or [v]
+        execs.append(f"{k}={' | '.join(cmds)}"[:200])
+    return dropins, execs
+
+
+def _state_age(state: dict) -> float:
+    """Segundos que la unidad lleva en su estado (StateChangeTimestampMonotonic); 0 si no se sabe."""
+    us = _int(state.get("StateChangeTimestampMonotonic"))
+    return max(0.0, time.monotonic() - us / 1e6) if us > 0 else 0.0
 
 
 def _age(pid: int) -> float:
@@ -816,6 +1004,14 @@ class Keeper:
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_mainpid_forged", "unit": unit, "pid": pid,
                                         "what": " ".join((got or ("", ["?"]))[1][:3])[:120]})
+        for unit, cands in list(_ambiguous.items()):
+            key = ("ambiguous", unit, tuple(cands))
+            if key not in told:
+                told.add(key)
+                what = "; ".join(f"{c}: " + " ".join(((_exe_argv(c) or ("", ["?"]))[1])[:4])[:80] for c in cands[:4])
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_identity_ambiguous", "unit": unit,
+                                        "pids": list(cands)[:8], "what": what})
         for pid, role in procs.items():
             if role == bpflsm.ROLE_CHILD:
                 continue
@@ -829,11 +1025,16 @@ class Keeper:
                                         "cgroup": cg})
 
     def _sweep_foreign(self, procs: dict[int, int]) -> None:
-        """Verificación S-N3: mata lo que no es de Arx en sus cgroups (ver arriba). Solo con la autoprotección puesta."""
+        """Verificación S-N3 y final N3: mata lo que no es de Arx en sus cgroups (ver arriba). Solo con la
+        autoprotección puesta, y nunca con la identidad de la unidad en disputa (verificación final N1)."""
         if not settings(self.cfg)["enabled"]:
             return
         for unit in ("arx.service", "arx-gate.service"):
+            main = _main_pid(unit)
+            if main is None or unit in _forged or unit in _ambiguous:
+                continue
             done: list[int] = []
+            spared: list[int] = []
             gone_dirs: set[str] = set()
             for _ in range(FOREIGN_PASSES):
                 tree = _cgroup_tree(unit)
@@ -844,13 +1045,21 @@ class Keeper:
                            if d not in gone_dirs}
                 if not any(foreign.values()):
                     break
-                state = _systemd_show(unit, ("ActiveState", "ControlPID", "MainPID"))
-                if state.get("ActiveState") in TRANSIENT_STATES:
+                state = _systemd_show(unit, ("ActiveState", "ControlPID", "StateChangeTimestampMonotonic"))
+                transient = state.get("ActiveState") in TRANSIENT_STATES
+                stuck = transient and _state_age(state) > TRANSIENT_MAX_S
+                keep: set[int] = set(_lineage(main))
+                ctl = _int(state.get("ControlPID"))
+                if ctl > 0 and (not stuck or _arx_argv(ctl) is not None):
+                    line = _lineage(ctl)
+                    keep.update(line)
+                    if _arx_argv(ctl) is None:
+                        spared += [p for p in line if p not in spared]
+                if transient and not stuck:         # systemd está moviendo la unidad: se deja, y lo ajeno se dice
+                    spared += [p for pids in foreign.values() for p in pids
+                               if p not in keep and p not in spared and not _systemd_newborn(p)
+                               and _arx_argv(p) is None]
                     break
-                keep: set[int] = set()
-                for anchor in (_int(state.get("MainPID")), _int(state.get("ControlPID"))):
-                    if anchor > 0:
-                        keep.update(_lineage(anchor))
                 acted = False
                 for d, pids in foreign.items():
                     mixed = any(x in procs or x in keep for x in tree.get(d, []))
@@ -865,11 +1074,8 @@ class Keeper:
                             pass
                         continue
                     for pid in pids:
-                        if pid in keep:
+                        if pid in keep or _systemd_newborn(pid):
                             continue
-                        st = _stat(pid)
-                        if st and st[0] == 1 and _age(pid) < NEWBORN_S:
-                            continue                # systemd lo está colocando (aún no hizo exec)
                         _kill(pid)
                         if pid not in done:
                             done.append(pid)
@@ -880,6 +1086,47 @@ class Keeper:
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_foreign_killed", "unit": unit,
                                         "pids": done[:20], "n": len(done)})
+            self._note_spared(unit, [p for p in spared if p not in done])
+
+    def _note_spared(self, unit: str, pids: list[int]) -> None:
+        """Lo ajeno que el barrido dejó por una exención: se avisa una vez por proceso (verificación final N3)."""
+        told = self.__dict__.setdefault("_spared_told", {})
+        new = []
+        for pid in pids:
+            st = _stat(pid)
+            key = (unit, pid, st[1] if st else None)
+            if st and key not in told:
+                told[key] = time.time()
+                new.append(pid)
+        if len(told) > 512:
+            for k in sorted(told, key=told.get)[:len(told) - 512]:
+                told.pop(k, None)
+        if new:
+            what = "; ".join(" ".join(((_exe_argv(p) or ("", ["?"]))[1])[:4])[:80] for p in new[:4])
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_foreign_spared", "unit": unit,
+                                    "pids": new[:20], "n": len(new), "what": what})
+
+    def _audit_units(self, now: float | None = None) -> None:
+        """Cada UNIT_CHECK_S: drop-ins y órdenes Exec* de arx.service y arx-gate.service que Arx no puso (verificación
+        final N3). Un aviso por cada cosa distinta que aparece."""
+        now = time.monotonic() if now is None else now
+        if now - self.__dict__.get("_units_at", -1e9) < UNIT_CHECK_S:
+            return
+        self._units_at = now
+        told = self.__dict__.setdefault("_units_told", {})
+        for unit in ("arx.service", "arx-gate.service"):
+            dropins, execs = unit_foreign(unit)
+            sig = (tuple(dropins), tuple(execs))
+            if not dropins and not execs:
+                told.pop(unit, None)
+                continue
+            if told.get(unit) == sig:
+                continue
+            told[unit] = sig
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_unit_foreign", "unit": unit,
+                                    "dropins": dropins[:8], "execs": execs[:6]})
 
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
@@ -893,6 +1140,8 @@ class Keeper:
             try:
                 self._identity_events(procs)
                 self._sweep_foreign(procs)
+                if settings(self.cfg)["enabled"]:
+                    self._audit_units()
             except Exception:  # noqa: BLE001 - mirar la identidad nunca tumba al gate
                 pass
         with section("keeper.binds"):
@@ -1388,6 +1637,8 @@ class Keeper:
             reply = self._permit_check(str(req.get("what") or ""), req.get("to"))
         elif op == "trust" and has_accounts:
             reply = self._trust(req, pid)
+        elif op == "distrust" and is_service(pid):
+            reply = self._distrust(req)
         elif op == "reopen" and has_accounts:
             reply = self._reopen(req, pid)
         elif op == "names":
@@ -1408,7 +1659,7 @@ class Keeper:
             reply = self._refresh_accounts(req, pid)
         elif op == "adopt_accounts":   # rc14: migrar de la palabra a cuentas con el gate en marcha
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
-        elif op == "kcover_state" and pid in _procs_of("arx.service"):   # 0.1.2: sesiones de su/sudo, escaladas
+        elif op == "kcover_state" and is_service(pid):   # 0.1.2: sesiones de su/sudo; solo el guardián (N4), no sus hijos
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"))
             reply = {"ok": True}
         elif op == "bind_owner":
@@ -1428,6 +1679,7 @@ class Keeper:
                      "last_window": self.last_window, "word": word_print(self.word),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "trusted": getattr(self, "trusted", None),
+                     "distrusted": getattr(self, "distrust", None) is not None, "vouchers": self._vouchers(),
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
@@ -1458,7 +1710,7 @@ class Keeper:
         self.grants[token] = {"account": account, "perm": perm, "op": str(info.get("action") or action)[:120],
                               "channel": channel, "factor": info.get("factor"),
                               "full": bool(info.get("pw")) and info.get("factor") in ("totp", "key"),
-                              "first_key": bool(info.get("first_key")),
+                              "first_key": bool(info.get("first_key")), "prints": list(info.get("prints") or [])[:8],
                               "pid": pid, "exp": now + GRANT_TTL_S, "spent": False}
         return token, now + GRANT_TTL_S
 
@@ -1814,14 +2066,51 @@ class Keeper:
 
     def _trust(self, req: dict, pid) -> dict:
         """Verificación O-N3: una cuenta con el permiso «accounts» (su clave, y su firma si tiene llave) responde de este
-        gate tras un reinicio con otras cuentas; el guardián vuelve a aceptar sus ventanas y lo avisa por los canales."""
+        gate tras un reinicio con otras cuentas; el guardián vuelve a aceptar sus ventanas y lo avisa por los canales.
+
+        Verificación final N2: lo firmaba cualquier cuenta de ESTE gate, también una que root escribió antes de
+        reiniciarlo. Ahora, si el guardián le dijo de quién se fiaba antes (`distrust`), solo vale una de esas cuentas
+        demostrando una credencial de entonces (la misma clave guardada o una llave de entonces). Sin ninguna, la salida
+        es reiniciar el servidor."""
         g = self._grant(req.get("grant"), pid, use="trust")
         if not g or not g["full"] or g["perm"] != "accounts":
             return {"ok": False, "why": "grant"}
+        if g["account"] not in self._vouchers():     # un subadmin no gobierna las cuentas
+            return {"ok": False, "why": "account"}
+        d = getattr(self, "distrust", None)
+        checked = False
+        if d is not None:
+            known = (d.get("vouchers") or {}).get(g["account"]) if isinstance(d.get("vouchers"), dict) else None
+            if not (isinstance(known, list) and set(g.get("prints") or []) & set(known)):
+                self._event("self_trust_refused", account=g["account"])
+                return {"ok": False, "why": "unknown"}
+            checked = True
         self.trusted = {"account": g["account"], "at": time.time(), "started": self.started,
-                        "accounts": _accounts_print(self.accts)}
+                        "accounts": _accounts_print(self.accts), "prints": list(g.get("prints") or []),
+                        "checked": checked}
+        self.distrust = None
         self._event("self_gate_trusted", account=g["account"])
         return {"ok": True}
+
+    def _vouchers(self) -> dict:
+        """{cuenta: huellas de sus credenciales} de las cuentas en uso que gobiernan las cuentas (superadmin y admins:
+        las que pueden responder del gate). El guardián las recuerda mientras se fía del gate (verificación final N2)."""
+        from arx import accounts
+        return {n: accounts.credential_prints(a) for n, a in sorted((self.accts.get("accounts") or {}).items())
+                if isinstance(a, dict) and a.get("status") in ("active", "pending")
+                and a.get("role") in ("superadmin", "admin")}
+
+    def _distrust(self, req: dict) -> dict:
+        """El guardián deja de fiarse de este gate (verificación final N2) y le dice qué cuentas, con qué credenciales,
+        conocía del gate anterior. Vive solo en la memoria del gate (root no puede editarla ni con el guardián
+        reiniciado) y el primero que lo dice manda: no se reescribe."""
+        if getattr(self, "distrust", None) is None:
+            v = req.get("vouchers")
+            self.distrust = {"at": time.time(),
+                             "vouchers": {str(k)[:32]: [str(x)[:40] for x in (p or [])][:16]
+                                          for k, p in list(v.items())[:64] if isinstance(p, list)}
+                             if isinstance(v, dict) else None}
+        return {"ok": True, "distrust": True}
 
     def _reopen(self, req: dict, pid) -> dict:
         from arx import accounts
@@ -2455,6 +2744,34 @@ def findings(events: list[dict]) -> list[dict]:
                                   "for Arx before its gate. Find and stop that process"),
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_identity_ambiguous":   # verificación final N1
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("more than one process passes for the main process of {unit} ({what}): none of "
+                                     "them is taken as Arx", unit=e.get("unit") or "?", what=e.get("what") or "?"),
+                        "why": tr("a second copy of Arx's program started like systemd starts it is how someone with root "
+                                  "would pass for Arx. Arx protects all of them and gives none the guardian's rights "
+                                  "until only one is left; find the one that is not Arx's and stop it"),
+                        "target": {"pids": e.get("pids")},
+                        "fp_key": f"self_tamper|ambiguous|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
+        elif a == "self_foreign_spared":   # verificación final N3
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("{n} process(es) that are not Arx run inside the cgroup of {unit} and were left "
+                                     "alone because systemd runs them for the unit ({what})", n=e.get("n") or 0,
+                                     unit=e.get("unit") or "?", what=e.get("what") or "?"),
+                        "why": tr("a command added to Arx's unit (ExecReload=, ExecStartPre=…) is how someone with root "
+                                  "would keep a process there. Look at:  systemctl cat {unit}", unit=e.get("unit") or "?"),
+                        "fp_key": f"self_tamper|spared|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
+        elif a == "self_unit_foreign":   # verificación final N3
+            parts = list(e.get("dropins") or []) + list(e.get("execs") or [])
+            out.append({"sev": "crit" if e.get("execs") else "high", "kind": "self_tamper",
+                        "detail": tr("{unit} carries what Arx did not put there: {what}", unit=e.get("unit") or "?",
+                                     what="; ".join(parts)[:400] or "?"),
+                        "why": tr("a drop-in or an Exec*= line in Arx's own unit (ExecReload=/bin/sleep infinity, "
+                                  "TimeoutSec=infinity, other limits) is how someone with root would keep a process "
+                                  "in its cgroup or starve it. If it was not you, remove it and run  sudo systemctl "
+                                  "daemon-reload"),
+                        "fp_key": f"self_tamper|unit|{e.get('unit')}|"
+                                  f"{hashlib.sha256(chr(10).join(parts).encode()).hexdigest()[:12]}"})
         elif a == "self_foreign_killed":
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} "
@@ -2616,6 +2933,11 @@ def trust_cmd() -> int:
     if creds is None:
         return 1
     r = ask_gate({"op": "trust", **creds.gate}) or {}
+    if r.get("why") == "unknown":   # verificación final N2
+        print(tr("The gate did not take it: Arx's guardian did not know that account from before the restart (or not "
+                 "with that key). Only an account with «accounts» from before the restart, with its same key or "
+                 "security key, can vouch for the gate. If none is left, restart the server:  sudo reboot"))
+        return 1
     if not r.get("ok"):
         print(tr("The gate did not take it ({why}): nothing changed.", why=r.get("why") or "?"))
         return 1
@@ -2780,11 +3102,19 @@ def _load_seen() -> dict | None:
     return d if isinstance(d, dict) and d.get("started") else None
 
 
+def _boot_id() -> str | None:
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()[:40] or None
+    except OSError:
+        return None
+
+
 def _save_seen() -> None:
     try:
         config.write_json(config.state_dir() / GATE_SEEN,
                           {"started": _gate_seen.get("started"), "accounts": _gate_seen.get("accounts"),
-                           "tainted": bool(_gate_seen.get("tainted"))})
+                           "tainted": bool(_gate_seen.get("tainted")), "boot": _boot_id()})
     except OSError:
         pass
 
@@ -2797,8 +3127,9 @@ def gate_tainted() -> bool:
 
 def tainted_text() -> str:
     return tr("⚠ The gate opened the window, but Arx's guardian does not trust this gate since it was restarted with "
-              "other Arx accounts: Arx will not stop. If that restart was yours (for example, after recreating lost "
-              "accounts), vouch for the gate with an account with the «accounts» permission:  sudo arx protect trust")
+              "other Arx accounts: Arx will not stop. If that restart was yours, vouch for the gate with an account "
+              "with the «accounts» permission that existed before the restart (its same key or security key):  sudo "
+              "arx protect trust. If none is left (for example, all the accounts were recreated), restart the server")
 
 
 def _files_print(files: dict | None) -> str | None:
@@ -2841,22 +3172,52 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
         accounts._see_gate()
     _gate_seen["down"] = False
     _gate_seen.update(files=st.get("files"), auth=st.get("auth"))
+    vouchers_now = st.get("vouchers") if isinstance(st.get("vouchers"), dict) else None
     t = st.get("trusted") if isinstance(st.get("trusted"), dict) else None
     if _gate_seen.get("tainted") and t and t.get("started") == st.get("started") \
             and t.get("accounts") == st.get("accounts"):
-        # verificación O-N3: alguien con el permiso «accounts» respondió de este gate
-        _gate_seen.update(tainted=False, started=st.get("started"), accounts=st.get("accounts"))
-        _save_seen()
-        return [{"sev": "high", "kind": "self_accounts",
-                 "detail": tr("Arx's guardian trusts the gate again: {a} vouched for it after its restart with other "
-                              "accounts", a=t.get("account") or "?"),
-                 "why": tr("its windows can stop Arx again. If {a} did not do it, the accounts in the gate are not "
-                           "yours", a=t.get("account") or "?"),
-                 "fp_key": f"self_accounts|trusted|{st.get('started')}"}]
+        # verificación O-N3: alguien con el permiso «accounts» respondió de este gate. Verificación final N2: solo vale
+        # una cuenta que este guardián conocía del gate de antes, con una credencial de entonces (si el guardián se
+        # reinició y ya no lo sabe, lo comprobó el gate con lo que el guardián le dijo al dejar de fiarse)
+        known = _gate_seen.get("vouchers")
+        if isinstance(known, dict):
+            vouched = bool(set(t.get("prints") or []) & set(known.get(t.get("account")) or []))
+        else:
+            vouched = t.get("checked") is True
+        if vouched:
+            _gate_seen.update(tainted=False, started=st.get("started"), accounts=st.get("accounts"),
+                              vouchers=vouchers_now)
+            _save_seen()
+            return [{"sev": "high", "kind": "self_accounts",
+                     "detail": tr("Arx's guardian trusts the gate again: {a} vouched for it after its restart with "
+                                  "other accounts", a=t.get("account") or "?"),
+                     "why": tr("its windows can stop Arx again. If {a} did not do it, the accounts in the gate are not "
+                               "yours", a=t.get("account") or "?"),
+                     "fp_key": f"self_accounts|trusted|{st.get('started')}"}]
+        if _gate_seen.get("refused") != (st.get("started"), t.get("at")):
+            _gate_seen["refused"] = (st.get("started"), t.get("at"))
+            return [{"sev": "crit", "kind": "self_tamper",
+                     "detail": tr("{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian "
+                                  "did not know that account from before the restart: refused", a=t.get("account") or "?"),
+                     "why": tr("only an account the guardian saw in the gate before the restart, with the same key or "
+                               "security key, can vouch for it; one written in after the restart is how someone with "
+                               "root would get Arx to stop. If none is left, restart the server"),
+                     "fp_key": f"self_tamper|trust_refused|{st.get('started')}|{t.get('account')}"}]
+    if _gate_seen.get("tainted") and not st.get("distrusted"):
+        _tell_distrust(st)                         # el gate tiene que saberlo (también si root lo reinició otra vez)
     prev_started, prev_accounts = _gate_seen.get("started"), _gate_seen.get("accounts")
     out: list[dict] = []
     if prev_started is None:      # el guardián acaba de arrancar
         saved = _load_seen()
+        if st.get("distrusted") or (saved is not None and saved.get("tainted") and saved.get("boot") == _boot_id()
+                                    and saved.get("started") == st.get("started")):
+            # verificación final N2: el guardián anterior dejó de fiarse de este gate (lo guarda el gate en su memoria;
+            # el fichero, solo en el mismo arranque del servidor y del gate). Reiniciar el guardián no lo borra
+            _gate_seen.update(tainted=True, started=st.get("started"), accounts=st.get("accounts"), vouchers=None)
+            if not st.get("distrusted"):
+                _tell_distrust(st)
+            _save_seen()
+            return out
         if saved is None:
             if st.get("accounts"):
                 names = ", ".join((ask_gate({"op": "names"}) or {}).get("names") or []) or "?"
@@ -2884,7 +3245,21 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if (prev_started, prev_accounts) != (st.get("started"), st.get("accounts")):
         _gate_seen.update(started=st.get("started"), accounts=st.get("accounts"))
         _save_seen()
+    if not _gate_seen.get("tainted"):
+        _gate_seen["vouchers"] = vouchers_now      # de quién se fía mientras se fía del gate (N2)
+    else:
+        _tell_distrust(st)                         # acaba de dejar de fiarse: se lo dice al gate, con los de antes
     return out
+
+
+def _tell_distrust(st: dict) -> None:
+    """Le dice a ESTE gate (una vez por arranque suyo, hasta que lo tome) que el guardián ya no se fía de él y de qué
+    cuentas se fiaba antes (verificación final N2)."""
+    if _gate_seen.get("told") == st.get("started"):
+        return
+    r = ask_gate({"op": "distrust", "vouchers": _gate_seen.get("vouchers")}) or {}
+    if r.get("distrust"):
+        _gate_seen["told"] = st.get("started")
 
 
 def _restart_finding(st: dict) -> dict:

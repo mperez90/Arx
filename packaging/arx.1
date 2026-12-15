@@ -233,8 +233,10 @@ a pause or observe mode nobody with an account set is ignored;
 .B adopt
 shows what was changed by hand in Arx's files and, with an account with configure (and, for the accounts, one with
 the accounts permission), makes it yours. If the gate is restarted with other accounts, Arx no longer stops for its
-windows until it restarts or an account with the accounts permission vouches for the gate with
-.BR trust .
+windows until an account with the accounts permission that existed before the restart (same key or security key)
+vouches for the gate with
+.BR trust ;
+if none is left, restart the server.
 .B "protect modules"
 [ status | unlock | lock | signed " auto|on|off" | guard " enforce|observe|off" ]
 is the module guard: only signed kernel modules (switched on at runtime when nothing needs unsigned ones; Docker and

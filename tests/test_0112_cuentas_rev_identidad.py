@@ -39,6 +39,7 @@ class FakeProcs:
         self.procs = {1: (0, 1, "/usr/lib/systemd/systemd", ["/sbin/init"])}
         self.main = {}
         self.started = {}         # unidad → InactiveExitTimestampMonotonic en segundos
+        self.active = {}          # unidad → ActiveEnterTimestampMonotonic en segundos
         self.members = {}
         self.cgroup = {}
 
@@ -59,6 +60,7 @@ class FakeProcs:
         return (mock.patch.object(selfprotect, "_stat", stat), mock.patch.object(selfprotect, "_exe_argv", ident),
                 mock.patch.object(selfprotect, "_systemd_main", lambda unit: self.main.get(unit)),
                 mock.patch.object(selfprotect, "_unit_started", lambda unit: self.started.get(unit)),
+                mock.patch.object(selfprotect, "_unit_active_since", lambda unit: self.active.get(unit)),
                 mock.patch.object(selfprotect, "_children", children),
                 mock.patch.object(selfprotect, "_all_pids", lambda: list(self.procs)),
                 mock.patch.object(selfprotect, "_clk_tck", lambda: TCK),
@@ -69,10 +71,8 @@ class FakeProcs:
 
 class _Base(unittest.TestCase):
     def setUp(self):
-        selfprotect._main_cache.clear()
-        selfprotect._forged.clear()
-        self.addCleanup(selfprotect._main_cache.clear)
-        self.addCleanup(selfprotect._forged.clear)
+        selfprotect.forget_identity()
+        self.addCleanup(selfprotect.forget_identity)
         self.f = FakeProcs()
         self.f.add(500, 1, start=5000)                        # el guardián: lo arrancó systemd a los 50 s
         self.f.add(501, 500, exe="/usr/sbin/nft", argv=["nft", "-j", "list", "ruleset"], start=900000)
@@ -134,18 +134,102 @@ class N1_AForgedMainPid(_Base):
         self.f.main["arx.service"] = 900
 
     def test_a_fresh_gate_does_not_take_a_main_pid_born_long_after_the_unit(self):
+        """Verificación final N1: un falso con los argumentos de Arx, hijo de pid 1 y nacido después del arranque de la
+        unidad, es un segundo candidato. Con dos, ninguno es el servicio y se protegen los dos."""
         self.impostor()
-        selfprotect._main_cache.clear()                       # el gate acaba de reiniciarse: no recuerda a nadie
+        selfprotect.forget_identity()                         # el gate acaba de reiniciarse: no recuerda a nadie
         self.assertFalse(selfprotect.is_service(900))
-        self.assertEqual(selfprotect._forged.get("arx.service"), 900)
+        self.assertFalse(selfprotect.is_service(500))
+        self.assertEqual(selfprotect._ambiguous.get("arx.service"), [500, 900])
+        procs = selfprotect.arx_procs()
+        self.assertEqual((procs[500], procs[900], procs[501]), (bpflsm.ROLE_CHILD,) * 3)
 
     def test_nor_one_with_an_older_guardian_still_alive(self):
         """El atacante cuadra el arranque (una unidad recién arrancada), pero el guardián de verdad sigue vivo."""
         self.impostor(start=5050)
         self.f.members["arx.service"].remove(500)             # y además lo sacó de su cgroup
-        selfprotect._main_cache.clear()
+        selfprotect.forget_identity()
         self.assertFalse(selfprotect.is_service(900))
+        self.assertEqual(selfprotect._ambiguous.get("arx.service"), [500, 900])
+        self.assertIn(500, selfprotect.arx_procs())
+
+    def test_a_sleep_named_main_pid_does_not_leave_the_unit_without_arx(self):
+        """Verificación final N1 (vm_kill.py): root manda MAINPID=<un sleep> con las credenciales del guardián y
+        reinicia el gate. Antes el gate nuevo no reconocía a nadie y mataba al guardián de verdad. Ahora el guardián es
+        el único candidato, el sleep queda como falsificado y no se barre."""
+        self.f.add(910, 1, exe="/usr/bin/sleep", argv=["sleep", "100000"], start=900000)
+        self.f.main["arx.service"] = 910
+        selfprotect.forget_identity()
+        self.assertTrue(selfprotect.is_service(500))
+        self.assertEqual(selfprotect._forged.get("arx.service"), 910)
+        self.assertEqual(selfprotect.arx_procs()[500], bpflsm.ROLE_GUARD)
+
+    def test_a_fake_born_just_before_a_restart_is_not_a_candidate(self):
+        """Variante (a), como la mide systemd 257 (vm_sn1.py): el guardián muere a los 690 s y la unidad sale de
+        «inactive» ahí; systemd lanza el nuevo 10 s después y entra en «active» 0,2 ms más tarde. El falso nace ~1,2 s
+        antes del lanzamiento y root lo nombra MainPID."""
+        del self.f.procs[500], self.f.procs[501]
+        self.f.started["arx.service"] = 690.0
+        self.f.active["arx.service"] = 700.0002
+        self.f.add(920, 1, argv=GUARD_ARGV, start=69880)      # 698,8 s: antes del lanzamiento
+        self.f.add(950, 1, start=70000)                       # el de verdad (700,00 s, en ticks truncados)
+        self.f.main["arx.service"] = 920
+        selfprotect.forget_identity()
+        self.assertTrue(selfprotect.is_service(950))
+        self.assertEqual(selfprotect._forged.get("arx.service"), 920)
+
+    def test_a_fake_born_before_a_restart_after_a_suspend(self):
+        """Medido en la VM de la verificación (la máquina había estado suspendida): el comienzo en /proc cuenta la
+        suspensión y el arranque de la unidad no, y el falso de antes del rearranque salía candidato."""
+        del self.f.procs[500], self.f.procs[501]
+        self.f.started["arx.service"] = 690.0
+        self.f.active["arx.service"] = 700.0002
+        self.f.add(920, 1, argv=GUARD_ARGV, start=429880)     # 698,8 s + 3600 s suspendida
+        self.f.add(950, 1, start=430000)                      # 700,00 s + 3600 s
+        self.f.main["arx.service"] = 920
+        selfprotect.forget_identity()
+        with mock.patch.object(selfprotect, "_suspended", lambda: 3600.0):
+            self.assertTrue(selfprotect.is_service(950))
+        self.assertEqual(selfprotect._forged.get("arx.service"), 920)
+
+    def test_with_the_launch_time_a_later_copy_is_not_a_candidate(self):
+        """Con el momento del lanzamiento (Type=simple), una copia lanzada después tampoco es candidata: el de verdad
+        sigue siendo Arx y el falso queda como tal."""
+        self.f.active["arx.service"] = 50.0002
+        self.impostor()
+        selfprotect.forget_identity()
+        self.assertTrue(selfprotect.is_service(500))
         self.assertEqual(selfprotect._forged.get("arx.service"), 900)
+        self.assertNotIn("arx.service", selfprotect._ambiguous)
+
+    def test_a_gate_says_active_only_after_ready(self):
+        """Type=notify: «active» llega al decir READY (segundos después de lanzarlo). Se mira entonces contra la salida
+        de «inactive»."""
+        self.f.active["arx-gate.service"] = 45.0
+        selfprotect.forget_identity()
+        self.assertEqual(selfprotect._main_pid("arx-gate.service"), 600)
+
+    def test_a_suspend_after_the_guardian_started_does_not_lose_it(self):
+        self.f.active["arx.service"] = 50.0
+        selfprotect.forget_identity()
+        with mock.patch.object(selfprotect, "_suspended", lambda: 3600.0):
+            self.assertTrue(selfprotect.is_service(500))
+
+    def test_an_older_systemd_run_guard_does_not_get_the_real_one_refused(self):
+        """La baja de la verificación final: un `systemd-run arx guard` de antes del arranque de la unidad (hijo de pid 1,
+        con los argumentos de Arx) hacía que el gate rechazara al guardián de verdad."""
+        self.f.add(400, 1, argv=GUARD_ARGV, start=1000)
+        self.f.cgroup[400] = "/system.slice/run-u7.service"
+        selfprotect.forget_identity()
+        self.assertTrue(selfprotect.is_service(500))
+        self.assertNotIn("arx.service", selfprotect._forged)
+        self.assertNotIn("arx.service", selfprotect._ambiguous)
+
+    def test_no_main_process_for_systemd_is_nobody(self):
+        self.f.main["arx.service"] = None
+        selfprotect.forget_identity()
+        self.assertEqual(selfprotect._procs_of("arx.service"), [])
+        self.assertNotIn("arx.service", selfprotect._forged)
 
     def test_a_running_gate_keeps_the_guardian_it_accepted(self):
         self.assertEqual(selfprotect._main_pid("arx.service", now=0.0), 500)
@@ -171,15 +255,25 @@ class N1_AForgedMainPid(_Base):
         self.assertTrue(selfprotect.is_service(500))
 
     def test_the_gate_reports_it(self):
-        self.impostor()
-        selfprotect._main_cache.clear()
+        self.f.add(910, 1, exe="/usr/bin/sleep", argv=["sleep", "100000"], start=900000)
+        self.f.main["arx.service"] = 910
+        selfprotect.forget_identity()
         k = selfprotect.Keeper({})
         k._identity_events(selfprotect.arx_procs())
-        self.assertTrue(any(e["action"] == "self_mainpid_forged" and e["pid"] == 900 for e in k.events))
+        self.assertTrue(any(e["action"] == "self_mainpid_forged" and e["pid"] == 910 for e in k.events))
         k._identity_events(selfprotect.arx_procs())
         self.assertEqual(sum(e["action"] == "self_mainpid_forged" for e in k.events), 1)   # una vez
         f = selfprotect.findings(k.events)
         self.assertTrue(any(x["sev"] == "crit" for x in f))
+
+    def test_two_candidates_are_reported(self):
+        self.impostor()
+        selfprotect.forget_identity()
+        k = selfprotect.Keeper({})
+        k._identity_events(selfprotect.arx_procs())
+        ev = [e for e in k.events if e["action"] == "self_identity_ambiguous"]
+        self.assertEqual(ev[0]["pids"], [500, 900])
+        self.assertTrue(any(x["sev"] == "crit" for x in selfprotect.findings(ev)))
 
 
 class N2_TheGuardianMovedOutOfItsCgroup(_Base):
@@ -237,11 +331,8 @@ class N4_ChildrenAreProtectedButNotTheService(_Base):
         _jumps_in_range(self, code)
 
 
-class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_Base):
-    """Verificación S-N3: root crea `arx.service/x` (o mete un pid en cgroup.procs) y desde dentro una bomba de fork
-    llena TasksMax=256: el guardián ya no puede lanzar nft. El gate mata a los miembros que no son de Arx, salvo lo que
-    systemd está colocando: el hijo de pid 1 que aún no hizo exec, ExecStartPre/ExecStopPost/ExecReload (ControlPID) y
-    todo mientras la unidad arranca, recarga o para."""
+class _SweepBase(_Base):
+    """El barrido de lo ajeno, con los cgroups y systemd de mentira."""
 
     def setUp(self):
         super().setUp()
@@ -249,10 +340,12 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_Base):
         self.tree = {"arx.service": {"/cg/arx.service": [500, 501]}, "arx-gate.service": {"/cg/arx-gate.service": [600]}}
         self.unit = {"arx.service": {"ActiveState": "active", "ControlPID": "0", "MainPID": "500"},
                      "arx-gate.service": {"ActiveState": "active", "ControlPID": "0", "MainPID": "600"}}
-        self.age = {}
+        self.age, self.threads, self.comm = {}, {}, {}
         for p in (mock.patch.object(selfprotect, "_cgroup_tree", lambda unit, root=None: dict(self.tree[unit])),
                   mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: dict(self.unit[unit])),
                   mock.patch.object(selfprotect, "_age", lambda pid: self.age.get(pid, 3600.0)),
+                  mock.patch.object(selfprotect, "_threads", lambda pid: self.threads.get(pid, 1)),
+                  mock.patch.object(selfprotect, "_comm", lambda pid: self.comm.get(pid)),
                   mock.patch.object(selfprotect, "_kill", self.killed.append),
                   mock.patch.object(selfprotect, "_cgroup_kill", lambda d: self.cgkill.append(d) or True),
                   mock.patch.object(selfprotect.os, "rmdir", self.removed.append)):
@@ -262,6 +355,13 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_Base):
 
     def sweep(self):
         self.k._sweep_foreign(selfprotect.arx_procs())
+
+
+class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_SweepBase):
+    """Verificación S-N3: root crea `arx.service/x` (o mete un pid en cgroup.procs) y desde dentro una bomba de fork
+    llena TasksMax=256: el guardián ya no puede lanzar nft. El gate mata a los miembros que no son de Arx, salvo lo que
+    systemd está colocando: el hijo de pid 1 que aún no hizo exec, ExecStartPre/ExecStopPost/ExecReload (ControlPID) y
+    todo mientras la unidad arranca, recarga o para."""
 
     def test_a_pid_written_into_cgroup_procs(self):
         self.f.add(777, 4242, exe="/usr/bin/bash", argv=["bash"])
@@ -302,14 +402,42 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_Base):
         self.assertEqual(self.killed, [779])
 
     def test_a_newborn_child_of_pid_1_is_left_alone(self):
-        self.f.add(951, 1, exe="/usr/bin/bash", argv=["/bin/sh", "-c", "x"], start=80000)
-        self.tree["arx.service"]["/cg/arx.service"].append(951)
-        self.age[951] = 2.0
+        """Lo que systemd está colocando: todavía es systemd-executor (o systemd con el nombre «(…)»), con un hilo."""
+        self.f.add(951, 1, exe="/usr/lib/systemd/systemd-executor", argv=["(python3)"], start=80000)
+        self.f.add(952, 1, exe="/usr/lib/systemd/systemd", argv=["(python3)"], start=80001)
+        self.tree["arx.service"]["/cg/arx.service"] += [951, 952]
+        self.age.update({951: 2.0, 952: 2.0})
+        self.comm.update({951: "(python3)", 952: "(python3)"})
         self.sweep()
         self.assertEqual(self.killed, [])
         self.age[951] = 60.0                                     # pasada la ventana, ya no
         self.sweep()
         self.assertEqual(self.killed, [951])
+
+    def test_a_young_orphan_that_already_ran_its_program_is_killed(self):
+        """Verificación final N3 (vm_sn3.py): un python hijo de pid 1 que se renueva antes de 10 s pasaba por «recién
+        nacido» y llenó 202 de las 256 tareas. Ya hizo exec: no es systemd colocando nada."""
+        self.f.add(953, 1, exe="/usr/bin/python3.12", argv=["python3", "-c", "x"], start=80000)
+        self.tree["arx.service"]["/cg/arx.service"].append(953)
+        self.age[953] = 2.0
+        self.sweep()
+        self.assertEqual(self.killed, [953])
+
+    def test_nor_a_systemd_looking_one_with_many_threads(self):
+        self.f.add(954, 1, exe="/usr/lib/systemd/systemd-executor", argv=["(python3)"], start=80000)
+        self.tree["arx.service"]["/cg/arx.service"].append(954)
+        self.age[954] = 1.0
+        self.threads[954] = 200
+        self.sweep()
+        self.assertEqual(self.killed, [954])
+
+    def test_nor_the_systemd_binary_without_the_name_systemd_gives_it(self):
+        self.f.add(955, 1, exe="/usr/lib/systemd/systemd", argv=["/usr/lib/systemd/systemd", "--user"], start=80000)
+        self.tree["arx.service"]["/cg/arx.service"].append(955)
+        self.age[955] = 1.0
+        self.comm[955] = "systemd"
+        self.sweep()
+        self.assertEqual(self.killed, [955])
 
     def test_exec_stop_post_and_friends_are_left_alone(self):
         self.f.add(960, 1, exe="/usr/bin/python3.12", argv=["python3", "/usr/bin/arx", "service", "stopped"])
@@ -324,7 +452,7 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_Base):
 
     def test_systemds_main_pid_is_never_killed_even_if_the_gate_does_not_take_it(self):
         self.f.started["arx.service"] = 9999.0                    # el arranque no cuadra: el gate no lo da por Arx
-        selfprotect._main_cache.clear()
+        selfprotect.forget_identity()
         self.sweep()
         self.assertEqual(self.killed, [])
 
@@ -335,6 +463,158 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_Base):
         self.sweep()
         self.assertEqual(self.killed, [])
 
+
+
+class VF_N1_TheSweepNeverKillsTheGuardian(_SweepBase):
+    """Verificación final N1, de punta a punta en el barrido (vm_kill.py): MAINPID=<sleep> con las credenciales del
+    guardián y el gate reiniciado. Antes: arx_procs={}, el guardián no estaba en ningún «keep» y se le mataba."""
+
+    def forge(self, fake=910):
+        self.f.add(fake, 1, exe="/usr/bin/sleep", argv=["sleep", "100000"], start=900000)
+        self.f.main["arx.service"] = fake
+        self.unit["arx.service"]["MainPID"] = str(fake)
+
+    def test_a_fresh_gate_with_a_forged_main_pid_kills_nobody(self):
+        self.forge()
+        self.f.add(777, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"]["/cg/arx.service"].append(777)
+        selfprotect.forget_identity()
+        self.sweep()
+        self.assertEqual(self.killed, [])                       # ni el guardián ni nada: la identidad está en disputa
+        self.assertEqual(selfprotect.arx_procs()[500], bpflsm.ROLE_GUARD)
+
+    def test_a_running_gate_stops_sweeping_when_systemd_names_another(self):
+        self.assertEqual(selfprotect._main_pid("arx.service", now=0.0), 500)
+        self.forge()
+        self.assertEqual(selfprotect._main_pid("arx.service", now=selfprotect.MAIN_RECHECK_S + 1), 500)
+        self.f.add(777, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"]["/cg/arx.service"].append(777)
+        self.sweep()
+        self.assertEqual(self.killed, [])
+
+    def test_two_candidates_kill_nobody(self):
+        self.f.add(900, 1, argv=GUARD_ARGV, start=900000)
+        self.tree["arx.service"]["/cg/arx.service"].append(900)
+        selfprotect.forget_identity()
+        self.sweep()
+        self.assertEqual(self.killed, [])
+
+
+class VF_N3_TheExemptionsHaveLimits(_SweepBase):
+    """Verificación final N3 (vm_sn3b.py): un drop-in con `ExecReload=/bin/sleep infinity` y `TimeoutSec=infinity` dejaba
+    la unidad recargando para siempre, y el barrido no actuaba."""
+
+    def reload_forever(self, age_s):
+        import time as _t
+        self.f.add(970, 1, exe="/usr/bin/sleep", argv=["/bin/sleep", "infinity"], start=90000)
+        self.f.add(777, 4242, exe="/usr/bin/sleep", argv=["sleep", "300"], start=90001)
+        self.tree["arx.service"]["/cg/arx.service"] += [970, 777]
+        self.unit["arx.service"].update(ActiveState="reloading", ControlPID="970",
+                                        StateChangeTimestampMonotonic=str(int((_t.monotonic() - age_s) * 1e6)))
+
+    def test_while_reloading_nothing_is_killed_but_it_is_said(self):
+        self.reload_forever(5)
+        self.sweep()
+        self.assertEqual(self.killed, [])
+        ev = [e for e in self.k.events if e["action"] == "self_foreign_spared"]
+        self.assertEqual(sorted(ev[0]["pids"]), [777, 970])
+        self.assertTrue(any(x["sev"] == "high" for x in selfprotect.findings(ev)))
+        self.sweep()
+        self.assertEqual(sum(e["action"] == "self_foreign_spared" for e in self.k.events), 1)   # una vez
+
+    def test_reloading_for_too_long_no_longer_shields_anything(self):
+        self.reload_forever(selfprotect.TRANSIENT_MAX_S + 5)
+        self.sweep()
+        self.assertEqual(sorted(self.killed), [777, 970])
+
+    def test_arx_own_exec_stop_post_is_kept_even_when_slow(self):
+        import time as _t
+        self.f.add(960, 1, exe="/usr/bin/python3.12", argv=["python3", "/usr/bin/arx", "service", "stopped"])
+        self.tree["arx.service"]["/cg/arx.service"].append(960)
+        self.unit["arx.service"].update(ActiveState="deactivating", ControlPID="960",
+                                        StateChangeTimestampMonotonic=str(int((_t.monotonic() - 600) * 1e6)))
+        self.sweep()
+        self.assertEqual(self.killed, [])
+
+
+class VF_N3_ThreadsCount(unittest.TestCase):
+    """Los hilos sueltos en un subgrupo «threaded» también son de alguien: cgroup.threads cuenta."""
+
+    def test_a_thread_whose_process_is_elsewhere_is_seen(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        unit = os.path.join(d, "arx.service")
+        os.makedirs(os.path.join(unit, "t"))
+        with open(os.path.join(unit, "cgroup.procs"), "w") as f:
+            f.write("500\n")
+        with open(os.path.join(unit, "cgroup.threads"), "w") as f:
+            f.write("500\n501\n")
+        with open(os.path.join(unit, "cgroup.stat"), "w") as f:
+            f.write("nr_descendants 1\n")
+        with open(os.path.join(unit, "t", "cgroup.procs"), "w") as f:
+            f.write("")
+        with open(os.path.join(unit, "t", "cgroup.threads"), "w") as f:
+            f.write("8801\n")
+        with mock.patch.object(selfprotect, "_task_ids", lambda pid: {500: {500, 501}, 8800: {8800, 8801}}.get(pid, set())), \
+                mock.patch.object(selfprotect, "_tgid", lambda tid: {8801: 8800}.get(tid)):
+            tree = selfprotect._cgroup_tree("arx.service", root=d)
+        self.assertEqual(tree[unit], [500])
+        self.assertEqual(tree[os.path.join(unit, "t")], [8800])
+
+
+class VF_N3_ForeignLinesInArxUnits(unittest.TestCase):
+    def setUp(self):
+        self.show = {"arx.service": {}, "arx-gate.service": {}}
+        p = mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: dict(self.show[unit]))
+        p.start()
+        self.addCleanup(p.stop)
+        self.k = selfprotect.Keeper({"protect": {"enabled": True}})
+
+    def test_arx_own_lines_say_nothing(self):
+        self.show["arx.service"] = {"DropInPaths": selfprotect.DROPIN,
+                                    "ExecStopPost": "{ path=/usr/bin/arx ; argv[]=/usr/bin/arx service stopped ; "
+                                                    "ignore_errors=yes ; start_time=[n/a] }"}
+        self.k._audit_units(now=1000.0)
+        self.assertEqual(self.k.events, [])
+
+    def test_a_foreign_reload_and_drop_in_are_reported(self):
+        self.show["arx.service"] = {"DropInPaths": selfprotect.DROPIN + " /etc/systemd/system/arx.service.d/rev.conf",
+                                    "ExecReload": "{ path=/bin/sleep ; argv[]=/bin/sleep infinity ; ignore_errors=no }"}
+        self.k._audit_units(now=1000.0)
+        ev = [e for e in self.k.events if e["action"] == "self_unit_foreign"]
+        self.assertEqual(ev[0]["dropins"], ["/etc/systemd/system/arx.service.d/rev.conf"])
+        self.assertIn("ExecReload=/bin/sleep infinity", ev[0]["execs"][0])
+        self.assertEqual(selfprotect.findings(ev)[0]["sev"], "crit")
+        self.k._audit_units(now=1000.0 + selfprotect.UNIT_CHECK_S + 1)
+        self.assertEqual(len([e for e in self.k.events if e["action"] == "self_unit_foreign"]), 1)   # una vez
+
+    def test_a_drop_in_for_every_service_is_not_against_arx(self):
+        """Fedora pone /usr/lib/systemd/system/service.d/10-timeout-abort.conf para todos los servicios."""
+        self.show["arx.service"] = {"DropInPaths": "/usr/lib/systemd/system/service.d/10-timeout-abort.conf "
+                                                   + selfprotect.DROPIN}
+        self.show["arx-gate.service"] = {"DropInPaths": "/etc/systemd/system/arx-.service.d/x.conf"}
+        self.k._audit_units(now=1000.0)
+        ev = [e for e in self.k.events if e["action"] == "self_unit_foreign"]
+        self.assertEqual([(e["unit"], e["dropins"]) for e in ev],
+                         [("arx-gate.service", ["/etc/systemd/system/arx-.service.d/x.conf"])])
+
+    def test_a_limit_changed_with_set_property_is_high(self):
+        self.show["arx.service"] = {"DropInPaths": "/run/systemd/system.control/arx.service.d/50-MemoryMax.conf"}
+        self.k._audit_units(now=1000.0)
+        self.assertEqual(selfprotect.findings(self.k.events)[0]["sev"], "high")
+
+
+class VF_N4_OnlyTheGuardianSendsTheKernelState(_Base):
+    """En la fusión con cobertura-kernel: «kcover_state» aceptaba a cualquiera del linaje del guardián (sus hijos)."""
+
+    def test_a_child_is_refused(self):
+        k = selfprotect.Keeper({})
+        got = []
+        with mock.patch.object(k, "set_kernel_state", lambda *a: got.append(a)):
+            k._dispatch("kcover_state", {"sessions": [], "marked": []}, 501)
+            self.assertEqual(got, [])
+            k._dispatch("kcover_state", {"sessions": [], "marked": []}, 500)
+        self.assertEqual(len(got), 1)
 
 def _jumps_in_range(tc, code):
     n = len(code) // 8
