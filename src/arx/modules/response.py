@@ -321,6 +321,11 @@ _PLAN.update({
                           tr("the confinement was removed so the service runs: propose it again later")),
 })
 BRAKE_CLASS.update({"container_escape": "proc", "webshell_invoked": "svc"})
+# 0.1.2 · límites (L4-7): lo que Arx deja de leer, y por qué
+_PLAN.update({
+    "fuse_user_mount": (0, tr("log and alert: Arx does not read or trust what that filesystem serves"), True,
+                        tr("an account's FUSE filesystem that root can enter may answer anything, or never answer")),
+})
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego). Revisión 0.1.2, 03-H1:
 # estos NOMBRES solo dicen qué se protegería; que un proceso lo sea lo dice su identidad (procid.protected: el PID 1, o
@@ -3531,12 +3536,12 @@ def _kill_and_quarantine(finding: dict) -> str:
 def _running_exe(pid: int, birth: int | None) -> os.stat_result | None:
     """El inodo que ejecuta ESE proceso (stat de /proc/<pid>/exe), leído entre dos lecturas de su nacimiento: si el
     número cambió de dueño entre medias, nada."""
+    from arx.modules import fusefence
     b0 = procsig.birth_of(pid)
     if b0 is None or (birth is not None and b0 != birth):
         return None
-    try:
-        st = os.stat(f"/proc/{pid}/exe")
-    except OSError:
+    st = fusefence.stat_proc_exe(pid)   # L4-7: sin preguntar a un FUSE de usuario (ni quedarse esperándolo)
+    if st is None:
         return None
     return st if procsig.birth_of(pid) == b0 and stat.S_ISREG(st.st_mode) else None
 

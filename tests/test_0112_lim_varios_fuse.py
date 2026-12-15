@@ -1,0 +1,128 @@
+"""0.1.2 · límites · L4-7 (FUSE con user_allow_other) y L4-8 (un hilo colgado en el núcleo).
+
+Lo que se prueba aquí es la decisión, con la tabla de montajes y /proc de un host con un FUSE de usuario (ficheros con el
+formato real del núcleo en un directorio temporal: `fusefence.PROC`, `hangguard.PROC_TASK`, `fusefence.FUSECTL`). Con un
+FUSE de verdad que no contesta, en un núcleo real, lo prueba `lab/lim-varios/fuse_lab.py` (16/16 en Debian 13, 6.12).
+
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import doctor, fusefence, procid, safepath, sandbox  # noqa: E402
+
+ROOT_LINE = "22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw"
+USER_FUSE = ("101 22 0:63 / {p} rw,nosuid,nodev,relatime shared:60 - fuse.hangfs hangfs "
+             "rw,user_id=1000,group_id=1000,allow_other")
+ROOT_FUSE = "102 22 0:64 / /var/lib/lxcfs rw,nosuid,nodev,relatime - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other"
+PRIVATE_FUSE = "103 22 0:65 / /home/bob/gvfs rw,nosuid,nodev - fuse.gvfsd-fuse gvfsd rw,user_id=1001,group_id=1001"
+
+
+class _Host(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "state")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.d, "conf")
+        self.proc = os.path.join(self.d, "proc")
+        os.makedirs(os.path.join(self.proc, "self"))
+        self.point = os.path.join(self.d, "home", "eve", "mnt")   # un directorio de la cuenta
+        os.makedirs(self.point)
+        self.mountinfo(ROOT_LINE, USER_FUSE.format(p=self.point.replace(" ", "\\040")), ROOT_FUSE, PRIVATE_FUSE)
+        for obj, name, value in ((fusefence, "PROC", self.proc), (fusefence, "FUSECTL", os.path.join(self.d, "fusectl"))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        fusefence._hung.clear()
+        self.addCleanup(fusefence._hung.clear)
+        fusefence.invalidate()
+        self.addCleanup(fusefence.invalidate)
+
+    def mountinfo(self, *lines):
+        with open(os.path.join(self.proc, "self", "mountinfo"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+        fusefence.invalidate()
+
+
+class Fence(_Host):
+    def test_only_a_users_fuse_that_root_can_enter_is_untrusted(self):
+        points = {m["point"] for m in fusefence.untrusted_mounts()}
+        self.assertEqual(points, {self.point}, "lxcfs (de root) y uno sin allow_other (root ni entra) no")
+        m = next(iter(fusefence.untrusted_mounts()))
+        self.assertEqual(fusefence.owner_of(m), 1000)
+        self.assertEqual(m["dev"], os.makedev(0, 63))
+
+    def test_mountinfo_escapes_are_decoded(self):
+        spaced = os.path.join(self.d, "con espacio")
+        os.makedirs(spaced)
+        self.mountinfo(ROOT_LINE, USER_FUSE.format(p=spaced.replace(" ", "\\040")))
+        self.assertIsNotNone(fusefence.risky(os.path.join(spaced, "x")))
+
+    def test_risky_is_by_the_path_text_only(self):
+        self.assertIsNotNone(fusefence.risky(self.point))
+        self.assertIsNotNone(fusefence.risky(self.point + "/a/b/../c"))
+        self.assertIsNone(fusefence.risky(self.point + "x/y"), "otro directorio que empieza igual")
+        self.assertIsNone(fusefence.risky("/var/lib/lxcfs/proc/meminfo"))
+
+    def test_safepath_procid_and_the_analysis_do_not_enter(self):
+        target = os.path.join(self.point, "x")
+        with open(target, "w") as f:   # aquí es un directorio normal: lo que importa es que ni se mira
+            f.write("#!/bin/sh\n")
+        real_stat, touched = os.stat, []
+
+        def spy(path, *a, **k):
+            if str(path).startswith(self.point):
+                touched.append(path)
+            return real_stat(path, *a, **k)
+        with mock.patch.object(os, "stat", spy), mock.patch.object(os, "lstat",
+                                                                  lambda p, *a, **k: spy(p, *a, follow_symlinks=False)):
+            self.assertIsNone(safepath.open_regular(target))
+            self.assertIsNone(safepath.open_regular(target, strict=False))
+            self.assertIsNone(safepath.open_parent(target))
+            self.assertIsNone(procid.trusted_file(target))
+            self.assertEqual(sandbox.analyze(target)["verdict"], "unknown")
+            self.assertEqual(sandbox._analyze_cached(target)["verdict"], "unknown")
+        self.assertEqual(touched, [], "nada de Arx toca la ruta: ni un stat")
+
+    def test_a_users_link_into_his_fuse_is_not_followed(self):
+        home = os.path.join(self.d, "home", "eve")
+        os.symlink(self.point, os.path.join(home, ".config"))
+        self.assertIsNone(safepath.open_regular(os.path.join(home, ".config", "x"), strict=False))
+        with open(os.path.join(home, "ok"), "w") as f:
+            f.write("x")
+        got = safepath.open_regular(os.path.join(home, "ok"), strict=False)
+        self.assertIsNotNone(got, "lo demás se sigue leyendo")
+        os.close(got[0])
+
+    def test_a_mount_that_hung_arx_is_untrusted_even_if_roots(self):
+        self.assertIsNone(fusefence.risky("/var/lib/lxcfs/x"))
+        fusefence.note_hung("/var/lib/lxcfs")
+        self.assertIsNotNone(fusefence.risky("/var/lib/lxcfs/x"))
+
+    def test_the_guard_and_doctor_say_it(self):
+        conf = os.path.join(self.d, "fuse.conf")
+        with open(conf, "w") as f:
+            f.write("# mount_max = 1000\nuser_allow_other\n")
+        with mock.patch.object(fusefence, "FUSE_CONF", (conf,)):
+            found = fusefence.findings()
+            self.assertEqual([f["kind"] for f in found], ["fuse_user_mount"])
+            self.assertIn("uid 1000", found[0]["detail"])
+            c = doctor.check_fuse({})
+            self.assertEqual(c["status"], doctor.WARN)
+            self.assertIn("user_allow_other", c["fix"])
+        with mock.patch.object(fusefence, "FUSE_CONF", (os.path.join(self.d, "none"),)):
+            self.mountinfo(ROOT_LINE)
+            self.assertEqual(doctor.check_fuse({})["status"], doctor.OK)
+
+
+if __name__ == "__main__":
+    unittest.main()

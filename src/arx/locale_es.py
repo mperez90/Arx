@@ -8009,4 +8009,22 @@ ES = {
         "la regla {id} de la vacuna {vid} también es lenta con los ficheros normales de este servidor: deja de aplicarse aquí ({why})",
     "it did not finish on ordinary files either":
         "tampoco terminó con ficheros normales",
+    "the account with uid {uid} mounted a FUSE filesystem ({fstype}) at {point} that root can enter (allow_other): Arx does not read or trust what it serves":
+        "la cuenta con uid {uid} montó un sistema de ficheros FUSE ({fstype}) en {point} en el que root puede entrar (allow_other): Arx no lee ni se fía de lo que sirve",
+    "whoever serves a FUSE filesystem chooses what root sees there (owners, contents) and can leave a reader waiting forever":
+        "quien sirve un sistema de ficheros FUSE elige lo que root ve ahí (dueños, contenidos) y puede dejar esperando para siempre a quien lee",
+    "{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now); Arx does not read or trust what they serve":
+        "{conf} deja a cualquier usuario montar un sistema de ficheros FUSE en el que root puede entrar ({n} montaje(s) así ahora); Arx no lee ni se fía de lo que sirven",
+    "unless a user needs it, remove the line user_allow_other from {conf}":
+        "salvo que un usuario lo necesite, quita la línea user_allow_other de {conf}",
+    "no user may mount a FUSE filesystem that root can read":
+        "ningún usuario puede montar un sistema de ficheros FUSE que root pueda leer",
+    "a FUSE mount option":
+        "una opción de montaje de FUSE",
+    "log and alert: Arx does not read or trust what that filesystem serves":
+        "registrar y avisar: Arx no lee ni se fía de lo que sirve ese sistema de ficheros",
+    "an account's FUSE filesystem that root can enter may answer anything, or never answer":
+        "el sistema de ficheros FUSE de una cuenta en el que root puede entrar puede contestar cualquier cosa, o no contestar nunca",
+    "served by a user's FUSE filesystem: not read":
+        "lo sirve el sistema de ficheros FUSE de un usuario: no se lee",
 }

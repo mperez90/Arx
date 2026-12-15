@@ -231,6 +231,11 @@ def _unknown(path: str, reason: str) -> dict:
 
 
 def _analyze(path: str, with_yara: bool = False) -> dict:
+    from arx.modules import fusefence
+    if fusefence.risky(path) is not None:
+        # 0.1.2 · límites (L4-7): lo sirve el FUSE de un usuario: abrirlo es preguntarle (puede no contestar nunca) y lo
+        # que conteste lo elige él. Ni se lee ni se declara limpio
+        return _unknown(path, tr("served by a user's FUSE filesystem: not read"))
     # O_NONBLOCK + fstat sobre el MISMO descriptor: un FIFO no bloquea y no hay carrera
     # entre comprobar el tipo y leerlo.
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
@@ -407,6 +412,9 @@ _CACHE: dict[tuple, dict] = {}  # el hallazgo se repite cada barrido: no re-anal
 
 
 def _analyze_cached(exe: str) -> dict:
+    from arx.modules import fusefence
+    if fusefence.risky(exe) is not None:   # L4-7: ni el stat de la clave de la caché
+        return _unknown(exe, tr("served by a user's FUSE filesystem: not read"))
     key = (exe, statsig.sig(os.stat(exe)), RULES_VERSION)  # con ctime: el mtime devuelto no hereda el análisis
     if statsig.racy(key):
         return analyze(exe, budget=ENRICH_BUDGET_S)

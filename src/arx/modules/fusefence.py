@@ -1,0 +1,297 @@
+"""Arx · fusefence: lo que sirve un sistema de ficheros FUSE de un usuario no se toca ni se cree (0.1.2 · límites, L4-7).
+
+El problema. Con `user_allow_other` en /etc/fuse.conf, cualquier usuario monta un FUSE con `-o allow_other` en un
+directorio suyo, y entonces root también entra (sin esa opción, el núcleo le niega el paso a root con EACCES, sin
+preguntar al demonio). Detrás de cada `stat`, `open`, `read` o búsqueda de nombre en ese montaje hay un proceso del
+usuario que contesta lo que quiere y CUANDO quiere. La documentación del núcleo lo dice tal cual
+(Documentation/filesystems/fuse.rst, «How do non-privileged mounts work?»): con allow_other, el demonio puede inventarse
+dueños y modos (un fichero «de root») y puede dejar colgado a cualquier proceso que entre, root incluido; por eso el
+acceso de otros está cerrado por defecto. La espera de una petición FUSE solo la corta una señal fatal (o abortar la
+conexión por fusectl): un hilo de Arx que entra se queda dentro, y ningún hilo de Python se puede matar (L4-8).
+
+Lo que se hace aquí, sin preguntar nunca al demonio:
+  · la tabla de montajes sale de /proc/self/mountinfo, que el núcleo escribe sin hablar con ningún FUSE: tipo
+    (`fuse`, `fuseblk`, `fuse.*`), punto de montaje, dispositivo y las opciones del superbloque (`user_id=`,
+    `allow_other`);
+  · «de fiar» es un FUSE montado por root (user_id=0) en nuestro espacio de montajes; uno de un usuario con allow_other,
+    no (sin allow_other root ni entra). Uno que ya dejó colgado a Arx (`hangguard` lo apunta), tampoco, sea de quien sea;
+  · `risky(path)`: ¿pasa la ruta por un montaje que no es de fiar? Por su texto, sin tocarla (antes de cualquier `stat`:
+    hasta revalidar un nombre de un directorio FUSE es una petición al demonio);
+  · `fd_risky(fd)`: lo mismo para un descriptor ya abierto (O_PATH por un enlace mágico de /proc, que no llama al
+    demonio): por el `mnt_id` de /proc/self/fdinfo, que tampoco;
+  · `devs()`: los st_dev de los FUSE que no son de fiar (para lo que ya tiene un stat).
+Quien lee como root una ruta que pudo poner un usuario (safepath, procid, el análisis estático, la evidencia) pregunta
+aquí primero; lo servido por un FUSE de usuario queda «desconocido», nunca «de root» ni «limpio».
+
+Aviso: `user_allow_other` activo es lo que abre esta vía (`conf_allows_other`); `doctor` lo dice y el guardián avisa
+cuando aparece un montaje así (`findings`).
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+PROC = "/proc"
+FUSECTL = "/sys/fs/fuse/connections"
+FUSE_CONF = ("/etc/fuse.conf", "/etc/fuse3.conf")
+TTL_S = 5.0   # la tabla se relee como mucho cada esto (o al cambiar su contenido: es barata de leer)
+_lock = threading.Lock()
+_cache: dict = {"at": None, "raw": None, "mounts": (), "untrusted": (), "devs": frozenset()}
+_hung: dict[str, float] = {}   # punto de montaje → hasta cuándo no se toca (lo dejó colgado a Arx: hangguard)
+HUNG_TTL_S = 24 * 3600.0
+
+
+def _unescape(s: str) -> str:
+    """Los puntos de montaje de mountinfo llevan los blancos y la barra invertida en octal (\\040, \\011, \\012, \\134)."""
+    if "\\" not in s:
+        return s
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == "\\" and i + 4 <= len(s) and s[i + 1:i + 4].isdigit():
+            out.append(chr(int(s[i + 1:i + 4], 8)))
+            i += 4
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
+def parse(text: str) -> list[dict]:
+    """Las líneas de mountinfo: [{id, parent, dev, root, point, fstype, source, opts (del superbloque)}]."""
+    out = []
+    for line in text.splitlines():
+        f = line.split()
+        try:
+            sep = f.index("-")
+            major, minor = (int(x) for x in f[2].split(":"))
+            out.append({"id": int(f[0]), "parent": int(f[1]), "dev": os.makedev(major, minor), "minor": minor,
+                        "root": _unescape(f[3]), "point": _unescape(f[4]), "fstype": f[sep + 1],
+                        "source": _unescape(f[sep + 2]) if sep + 2 < len(f) else "",
+                        "opts": set((f[sep + 3] if sep + 3 < len(f) else "").split(","))})
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+def is_fuse(m: dict) -> bool:
+    return m.get("fstype", "").startswith(("fuse.", "fuseblk")) or m.get("fstype") == "fuse"
+
+
+def owner_of(m: dict) -> int | None:
+    """El uid de quien lo montó (la opción `user_id=` que pone fusermount con el uid real de quien lo pidió)."""
+    for o in m.get("opts") or ():
+        if o.startswith("user_id="):
+            try:
+                return int(o.split("=", 1)[1])
+            except ValueError:
+                return None
+    return None
+
+
+def untrusted(m: dict) -> bool:
+    """¿Este montaje lo sirve alguien que no es root y root puede entrar (allow_other)? O ¿ya colgó a Arx?"""
+    if m.get("point") in _hung and _hung[m["point"]] > time.monotonic():
+        return True
+    if not is_fuse(m):
+        return False
+    owner = owner_of(m)
+    return "allow_other" in (m.get("opts") or ()) and owner != 0
+
+
+def _table() -> dict:
+    now = time.monotonic()
+    with _lock:
+        c = dict(_cache)
+    if c["at"] is not None and 0 <= now - c["at"] < TTL_S:
+        return c
+    try:
+        with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+            raw = f.read(4 << 20)
+    except OSError:
+        raw = ""
+    if raw == c["raw"] and c["at"] is not None:
+        with _lock:
+            _cache["at"] = now
+        return c
+    mounts = tuple(parse(raw))
+    bad = tuple(m for m in mounts if untrusted(m))
+    c = {"at": now, "raw": raw, "mounts": mounts, "untrusted": bad, "devs": frozenset(m["dev"] for m in bad),
+         "by_id": {m["id"]: m for m in mounts}}
+    with _lock:
+        _cache.update(c)
+    return c
+
+
+def invalidate() -> None:
+    with _lock:
+        _cache["at"] = None
+
+
+def untrusted_mounts() -> tuple:
+    return _table()["untrusted"]
+
+
+def devs() -> frozenset:
+    return _table()["devs"]
+
+
+def _under(path: str, point: str) -> bool:
+    return path == point or point == "/" or path.startswith(point.rstrip("/") + "/")
+
+
+def risky(path: str) -> dict | None:
+    """El montaje que no es de fiar por el que pasa `path` (un antecesor o el propio), o None. Solo por el texto de la
+    ruta normalizada: no toca nada. Quien sigue enlaces por el camino tiene que comprobar también lo que resuelve."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    bad = _table()["untrusted"]
+    if not bad and not _hung:
+        return None
+    norm = os.path.normpath(path)
+    hit = next((m for m in bad if _under(norm, m["point"])), None)
+    if hit is None and _hung:   # lo que colgó a Arx, aunque ya no figure como montaje (o lo trajo el registro)
+        now = time.monotonic()
+        point = next((p for p, until in list(_hung.items()) if until > now and _under(norm, p)), None)
+        hit = {"point": point, "fstype": "?", "hung": True} if point else None
+    return hit
+
+
+def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
+    """El montaje de un descriptor por su `mnt_id` (/proc/self/fdinfo): sin llamar al sistema de ficheros. Si el montaje
+    es de otro espacio de montajes (un enlace mágico de un proceso en un contenedor), se busca en el de ese proceso."""
+    try:
+        with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+            mnt = next((int(line.split()[1]) for line in f if line.startswith("mnt_id:")), None)
+    except (OSError, ValueError, IndexError):
+        return None
+    if mnt is None:
+        return None
+    hit = _table().get("by_id", {}).get(mnt)
+    if hit is None and pid:
+        try:
+            with open(f"{PROC}/{int(pid)}/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+                hit = next((m for m in parse(f.read(4 << 20)) if m["id"] == mnt), None)
+        except (OSError, ValueError):
+            hit = None
+        if hit is not None:
+            hit = {**hit, "foreign_ns": True}
+    return hit
+
+
+def fd_risky(fd: int, pid: int | None = None) -> bool:
+    """¿Está este descriptor en un FUSE que no es de fiar? Un FUSE de otro espacio de montajes (montado dentro de un
+    espacio de usuario, donde su `user_id=0` es el root de ESE espacio) no lo es nunca. Un mnt_id que no se encuentra en
+    ninguna tabla: por si acaso, sí (no se puede probar que no lo sea)."""
+    m = mount_of_fd(fd, pid)
+    if m is None:
+        try:
+            with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+                has = any(line.startswith("mnt_id:") for line in f)
+        except OSError:
+            return False   # sin /proc (fuera de Linux): no hay FUSE que mirar
+        return has
+    if m.get("foreign_ns"):
+        return is_fuse(m)
+    return untrusted(m)
+
+
+def stat_proc_exe(pid: int) -> os.stat_result | None:
+    """El `stat` de lo que ejecuta un proceso (sigue el enlace mágico de /proc/<pid>/exe) sin preguntar a un FUSE que
+    no es de fiar: primero O_PATH (no llama al demonio) y su montaje; solo si es de fiar, `fstat`. None si no."""
+    o_path = getattr(os, "O_PATH", 0)
+    if not o_path:
+        try:
+            return os.stat(f"{PROC}/{int(pid)}/exe")
+        except (OSError, ValueError):
+            return None
+    try:
+        fd = os.open(f"{PROC}/{int(pid)}/exe", o_path | getattr(os, "O_CLOEXEC", 0))
+    except (OSError, ValueError):
+        return None
+    try:
+        if fd_risky(fd, pid):
+            return None
+        return os.fstat(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def conf_allows_other(paths=FUSE_CONF) -> str | None:
+    """La ruta de la configuración de FUSE que activa `user_allow_other`, o None."""
+    for p in paths:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f.read(65536).splitlines():
+                    if line.split("#", 1)[0].strip() == "user_allow_other":
+                        return p
+        except OSError:
+            continue
+    return None
+
+
+def note_hung(point: str, ttl: float = HUNG_TTL_S) -> None:
+    """`hangguard`: este montaje dejó colgado a un hilo de Arx; nadie de Arx vuelve a entrar en él durante `ttl`."""
+    with _lock:
+        _hung[point] = time.monotonic() + ttl
+        while len(_hung) > 256:
+            _hung.pop(next(iter(_hung)))
+        _cache["at"] = None
+
+
+def connection_dir(m: dict) -> str | None:
+    """La carpeta de fusectl de la conexión de un montaje FUSE (/sys/fs/fuse/connections/<menor del dispositivo>)."""
+    if not is_fuse(m):
+        return None
+    d = f"{FUSECTL}/{m.get('minor')}"
+    return d if os.path.isdir(d) else None
+
+
+def waiting(m: dict) -> int | None:
+    """Peticiones esperando respuesta del demonio en esa conexión (fusectl `waiting`), o None si no se sabe."""
+    d = connection_dir(m)
+    if d is None:
+        return None
+    try:
+        with open(f"{d}/waiting", encoding="ascii") as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return None
+
+
+def abort(m: dict) -> bool:
+    """Aborta la conexión FUSE de un montaje (fusectl `abort`): toda petición en curso y futura acaba en ENOTCONN y los
+    hilos que esperaban vuelven. El montaje queda en su sitio, inservible, hasta que su dueño lo desmonte y lo vuelva a
+    montar (`fusermount -u <punto>`): nada se borra. Solo lo usa `hangguard`, con la prueba de que dejó a Arx colgado."""
+    d = connection_dir(m)
+    if d is None:
+        return False
+    try:
+        with open(f"{d}/abort", "w", encoding="ascii") as f:
+            f.write("1")
+        return True
+    except OSError:
+        return False
+
+
+def findings(now: float | None = None) -> list[dict]:
+    """Para el guardián: un aviso por cada FUSE de usuario con allow_other que haya ahora (root lo podría leer), y uno
+    si la configuración permite montarlos. La huella va por punto de montaje y dueño: el mismo no se repite."""
+    from arx.i18n import tr
+    out = []
+    conf = conf_allows_other()
+    for m in untrusted_mounts():
+        if not is_fuse(m) or m.get("point") in _hung and owner_of(m) == 0:
+            continue
+        out.append({"sev": "med", "kind": "fuse_user_mount", "item": m["point"],
+                    "detail": tr("the account with uid {uid} mounted a FUSE filesystem ({fstype}) at {point} that root "
+                                 "can enter (allow_other): Arx does not read or trust what it serves", uid=owner_of(m),
+                                 fstype=m["fstype"], point=m["point"]),
+                    "why": tr("whoever serves a FUSE filesystem chooses what root sees there (owners, contents) and can "
+                              "leave a reader waiting forever"),
+                    "target": {"path": m["point"], "fstype": m["fstype"], "uid": owner_of(m), "source": m["source"],
+                               "conf": conf},
+                    "fp_key": f"fuse_user_mount|{m['point']}|{owner_of(m)}"})
+    return out
