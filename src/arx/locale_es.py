@@ -7180,8 +7180,8 @@ ES = {
         'Ninguna cuenta tiene llave todavía. Su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor (root puede leerlo). Añade una:  sudo arx account key add',
     'PIN required':
         'pide PIN',
-    '⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is on this server: root could compute it. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)':
-        '⚠ Sin llave: {names}. Para lo crítico su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor: root podría calcularlo. Cada una:  sudo arx account key add  (una llave SSH o, mejor, una llave de hardware FIDO2)',
+    "⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is on this server (only Arx's gate reads it where the kernel has the bpf LSM; elsewhere root could compute it). Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)":
+        '⚠ Sin llave: {names}. Para lo crítico su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor (donde el núcleo tiene el LSM bpf solo lo lee el gate de Arx; en otro caso root podría calcularlo). Cada una:  sudo arx account key add  (una llave SSH o, mejor, una llave de hardware FIDO2)',
     "Arx's gate did not answer: nothing was authorized (is arx-gate running?  systemctl status arx-gate)":
         'El gate de Arx no contestó: no se autorizó nada (¿corre arx-gate?  systemctl status arx-gate)',
     'unknown or disabled account, or it has no permission for this':
@@ -7489,8 +7489,14 @@ ES = {
         'lo que el guardián de Arx sabe de su gate (gate-seen.json), sellado',
     "gate-seen.json, what Arx's guardian knows of its gate, is not what it sealed in its log: someone edited or removed it":
         'gate-seen.json, lo que el guardián de Arx sabe de su gate, no es lo que selló en su registro: alguien lo editó o lo borró',
-    'editing it is how someone with root would make a restarted guardian trust a gate it no longer trusted. Arx keeps not trusting that gate until the server restarts':
-        'editarlo es como alguien con root conseguiría que un guardián reiniciado se fiara de un gate del que ya no se fiaba. Arx sigue sin fiarse de ese gate hasta que se reinicie el servidor',
+    'editing it is how someone with root would make a restarted guardian trust a gate it no longer trusted. It does not: the guardian follows what it sealed in its log':
+        'editarlo es como alguien con root conseguiría que un guardián reiniciado se fiara de un gate del que ya no se fiaba. No lo consigue: el guardián se rige por lo que selló en su registro',
+    "read the secrets of the Arx accounts' codes":
+        'leer los secretos de los códigos de las cuentas de Arx',
+    "  code secrets   only the gate reads them (the kernel refuses everyone else, root included)":
+        '  secretos TOTP   solo los lee el gate (el núcleo se lo niega a todos los demás, root incluido)',
+    "  code secrets   in the gate's file; without the bpf LSM, root can still read them":
+        '  secretos TOTP   en el fichero del gate; sin el LSM bpf, root aún puede leerlos',
     # 0.1.2 · cobertura-kernel
     "the kernel refuses becoming root or taking a group with an abused capability, from sessions that do not administer and from services (bpf-lsm); reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent are recorded":
         "el núcleo niega hacerse root o tomar un grupo con una capacidad abusada, a las sesiones de quien no administra y a los servicios (bpf-lsm); leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona se apuntan",

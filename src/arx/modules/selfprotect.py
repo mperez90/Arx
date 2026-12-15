@@ -22,6 +22,8 @@ lo para nadie desde el espacio de usuario, lo demás se ve (integridad de Arx, e
 """
 from __future__ import annotations
 
+import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -32,6 +34,7 @@ import struct
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from arx import config
 from arx.i18n import tr
@@ -371,6 +374,11 @@ def _all_pids() -> list[int]:
         return [int(d) for d in os.listdir("/proc") if d.isdigit()]
     except OSError:
         return []
+
+
+def _kernel_dev(st_dev: int) -> int:
+    """El dev_t que guarda el núcleo (sb->s_dev: MAJOR << 20 | MINOR) a partir del de stat."""
+    return (os.major(st_dev) << 20) | os.minor(st_dev)
 
 
 def forget_identity() -> None:
@@ -901,6 +909,80 @@ class Backoff:
         self.delay, self.next_at, self.failures = 0.0, 0.0, 0
 
 
+# ── los secretos TOTP de las cuentas, solo del gate (revisión de L3, 0.1.2) ─────────────────────────────────────
+# Hasta aquí vivían en /etc/arx/secrets.json, que root lee: con ellos calculaba el código de cualquier cuenta sin llave.
+# Ahora los tiene el gate en su fichero (/var/lib/arx/gate-totp.json, 0600), y con la autoprotección puesta el núcleo
+# (bpf-lsm) niega abrirlo a todo proceso que no sea el gate, root incluido; la CLI, el guardián y los canales comprueban
+# los códigos preguntándole al gate. Un alta o una recuperación escriben el secreto nuevo en secrets.json, el gate lo
+# adopta como cualquier cambio de cuentas y, cuando dice tenerlo, el guardián lo quita de secrets.json. Con un TPM, el
+# fichero va sellado (arx.tpmseal: available/seal/unseal): una copia del disco no sirve en otra máquina. Sin bpf-lsm el
+# fichero lo lee root, como antes secrets.json: `arx protect` lo dice.
+TOTP_FILE = "gate-totp.json"
+
+
+def _totp_path() -> Path:
+    return config.state_dir() / TOTP_FILE
+
+
+def _tpm():
+    """El sellado con TPM, si está (arx.tpmseal llega con la pista L3); None si no."""
+    try:
+        from arx import tpmseal   # type: ignore[attr-defined]
+    except ImportError:
+        return None
+    try:
+        return tpmseal if tpmseal.available() else None
+    except Exception:  # noqa: BLE001 - sin TPM usable, sin sellar
+        return None
+
+
+def load_totp(path: Path | None = None) -> dict:
+    """{cuenta: secreto} del fichero del gate (vacío si no hay o no se puede leer/abrir el sello)."""
+    path = path or _totp_path()
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    box = raw.get("secrets")
+    if raw.get("tpm"):
+        tpm = _tpm()
+        if tpm is None:
+            return {}
+        try:
+            box = json.loads(tpm.unseal(base64.b64decode(str(raw.get("blob") or ""))))
+        except Exception:  # noqa: BLE001
+            return {}
+    return {str(k): v for k, v in (box or {}).items() if isinstance(v, str) and v} if isinstance(box, dict) else {}
+
+
+def totp_prints(secrets: dict | None) -> dict:
+    """{cuenta: huella corta del secreto}: lo que el gate dice tener, sin decirlo (para que el guardián limpie)."""
+    return {str(n): hashlib.sha256(str(v).encode()).hexdigest()[:16] for n, v in (secrets or {}).items()}
+
+
+def scrub_totp(held: dict | None) -> list[str]:
+    """En el guardián: quita de secrets.json los secretos TOTP que el gate dice tener (la misma huella). Devuelve las
+    cuentas que quitó. Lo que no coincide se deja (un alta que el gate aún no adoptó)."""
+    if not isinstance(held, dict) or not held:
+        return []
+    sec = config.load_secrets()
+    box = sec.get("accounts_totp") if isinstance(sec.get("accounts_totp"), dict) else {}
+    mine = totp_prints({n: v for n, v in box.items() if isinstance(v, str)})
+    gone = [n for n, h in mine.items() if held.get(n) == h]
+    if not gone:
+        return []
+    sec["accounts_totp"] = {n: v for n, v in box.items() if n not in gone}
+    if not sec["accounts_totp"]:
+        sec.pop("accounts_totp", None)
+    try:
+        config.save_secrets(sec)
+    except OSError:
+        return []
+    return gone
+
+
 class Keeper:
     """Lo que hace el gate: los programas del núcleo, la lista de procesos de Arx, la ventana y el socket."""
 
@@ -908,8 +990,11 @@ class Keeper:
         self.cfg = cfg or {}
         self.word = (self.cfg.get("auth_word") or None)   # la de ESTE arranque: cambiarla después no abre nada
         from arx import accounts                          # rc14: y las cuentas de ESTE arranque, igual
+        self.totp_inode: tuple[int, int] | None = None    # revisión de L3: el fichero de los secretos TOTP
+        self._totp_sig: str | None = None
+        self.totp_saved: dict = {}                        # lo que ya está escrito en él (solo eso se quita del disco)
         try:
-            self.accts = accounts.snapshot()
+            self.accts = accounts.snapshot(held=load_totp(), prefer_held=True)
         except Exception:  # noqa: BLE001
             self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
         # 0.1.2 (01-H2): el gate es el único que comprueba credenciales. Su estado (contadores de códigos, fallos por
@@ -949,6 +1034,55 @@ class Keeper:
         self.kc_thread = None
         self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff()}   # S25
         self.kc_sync_lock = threading.Lock()
+
+    def _held(self) -> dict:
+        return dict(self.accts.get("secrets") or {})
+
+    def _sync_totp(self) -> None:
+        """Escribe el fichero de secretos si cambió lo que tiene, y le dice al núcleo cuál es (su inodo cambia en cada
+        escritura). Revisión de L3."""
+        held = self._held()
+        sig = hashlib.sha256(json.dumps(held, sort_keys=True).encode()).hexdigest()
+        if sig != self._totp_sig or self.totp_inode is None:
+            if self._write_totp(held):
+                self._totp_sig = sig
+                self.totp_saved = held
+        if self.sg is not None and self.totp_inode is not None:
+            try:
+                self.sg.protect_secrets([self.totp_inode])
+            except Exception:  # noqa: BLE001 - el núcleo suma; el fichero ya es 0600
+                pass
+
+    def _write_totp(self, held: dict) -> bool:
+        """El fichero, sin que exista un instante legible por otros: el temporal se crea vacío, su inodo entra en el
+        núcleo ANTES de escribir nada, y se renombra encima."""
+        path = _totp_path()
+        tmp = path.with_name(f".{TOTP_FILE}.{os.getpid()}.tmp")
+        tpm = _tpm()
+        body = json.dumps(held, sort_keys=True).encode()
+        doc = {"v": 1, "tpm": True, "blob": base64.b64encode(tpm.seal(body)).decode()} if tpm else {"v": 1, "secrets": held}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                st = os.fstat(fd)
+                ino = (_kernel_dev(st.st_dev), st.st_ino)
+                if self.sg is not None:
+                    with contextlib.suppress(Exception):
+                        self.sg.protect_secrets([ino] + ([self.totp_inode] if self.totp_inode else []))
+                os.write(fd, json.dumps(doc, sort_keys=True).encode())
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - sin escribir, se intenta en el siguiente repaso
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            return False
+        self.totp_inode = ino
+        return True
 
     def _identity_events(self, procs: dict[int, int]) -> None:
         """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
@@ -1117,6 +1251,7 @@ class Keeper:
             try:
                 self.watch_files()
                 self.watch_auth_file()
+                self._sync_totp()
             except Exception:  # noqa: BLE001 - vigilar ficheros nunca tumba al gate
                 pass
         with section("keeper.kcover"):
@@ -1645,6 +1780,9 @@ class Keeper:
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "trusted": getattr(self, "trusted", None),
                      "distrusted": getattr(self, "distrust", None) is not None, "vouchers": self._vouchers(),
+                     "totp_held": totp_prints(self.totp_saved),   # lo escrito: lo que el guardián puede quitar
+                     "totp_kernel": bool(self.sg is not None and self.totp_inode is not None
+                                         and self.totp_inode in getattr(self.sg, "secrets", {})),
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
@@ -1811,7 +1949,7 @@ class Keeper:
         w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
         if key == "accounts":
             try:
-                disk = accounts.snapshot()
+                disk = accounts.snapshot(held=self._held())
             except Exception:  # noqa: BLE001
                 return {"ok": False, "why": "snapshot"}
             if not self.accts.get("accounts"):
@@ -1881,7 +2019,7 @@ class Keeper:
         g = self._grant(req.get("grant"), pid)
         if not g or not g["full"] or g["perm"] != "configure" or not g["op"].startswith(USES["diff"]):
             return {"ok": False, "why": "grant"}
-        disk, mine = accounts.snapshot(), self.accts
+        disk, mine = accounts.snapshot(held=self._held()), self.accts
         names = sorted(n for n in set(disk["accounts"]) | set(mine.get("accounts") or {})
                        if disk["accounts"].get(n) != (mine.get("accounts") or {}).get(n)
                        or disk["secrets"].get(n) != (mine.get("secrets") or {}).get(n))
@@ -2078,7 +2216,7 @@ class Keeper:
                 continue
             w["sig"] = sig
             if key == "accounts":
-                cur = accounts.snapshot()
+                cur = accounts.snapshot(held=self._held())
                 same = cur == self.accts
                 what = sorted(n for n in set(cur["accounts"]) | set(self.accts.get("accounts") or {})
                               if cur["accounts"].get(n) != (self.accts.get("accounts") or {}).get(n)
@@ -2115,13 +2253,13 @@ class Keeper:
         if self.accts.get("accounts"):
             return {"ok": False, "why": "has_accounts"}
         if not self.word:
-            return self._first_accounts(accounts.snapshot(), pid)
+            return self._first_accounts(accounts.snapshot(held=self._held()), pid)
         if not word or not config.verify_word(word, self.word or {}):
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
                                     "comm": _comm(pid) if pid else None})
             return {"ok": False, "why": "word"}
-        snap = accounts.snapshot()
+        snap = accounts.snapshot(held=self._held())
         if not snap.get("accounts"):
             return {"ok": False, "why": "no_accounts"}
         self.accts = snap
@@ -2152,7 +2290,7 @@ class Keeper:
         if why:
             return {"ok": False, "why": why}
         try:
-            disk = accounts.snapshot()
+            disk = accounts.snapshot(held=self._held())
         except Exception:  # noqa: BLE001
             return {"ok": False, "why": "snapshot"}
         new, _refused = accounts.adopt(self.accts, disk, name, "accounts", self.auth, targets=[name])
@@ -2577,7 +2715,8 @@ def findings(events: list[dict]) -> list[dict]:
         a = e.get("action")
         if a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze or kill Arx through its cgroup") \
-                if e.get("sig") == 254 else tr("send signal {s} to Arx", s=e.get("sig"))
+                if e.get("sig") == 254 else tr("read the secrets of the Arx accounts' codes") \
+                if e.get("sig") == 253 else tr("send signal {s} to Arx", s=e.get("sig"))
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
@@ -2933,6 +3072,11 @@ def run(args) -> int:
                      "/etc/arx authorizes nothing", n=len(names)))
         elif accounts.exist():
             print(tr("  accounts       checked on this side, against the files (the gate is not running or holds none)"))
+        gst = ask_gate({"op": "status"}) or {}
+        if gst.get("totp_held"):
+            print(tr("  code secrets   only the gate reads them (the kernel refuses everyone else, root included)")
+                  if gst.get("totp_kernel") else
+                  tr("  code secrets   in the gate's file; without the bpf LSM, root can still read them"))
         if (kw := accounts.key_warning()):
             print("  " + kw)
         return 0
@@ -3120,6 +3264,8 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
         accounts._see_gate()
     _gate_seen["down"] = False
     _gate_seen.update(files=st.get("files"), auth=st.get("auth"))
+    if isinstance(st.get("totp_held"), dict) and st.get("accounts"):
+        scrub_totp(st["totp_held"])                # revisión de L3: lo que ya tiene el gate sale de secrets.json
     vouchers_now = st.get("vouchers") if isinstance(st.get("vouchers"), dict) else None
     t = st.get("trusted") if isinstance(st.get("trusted"), dict) else None
     if _gate_seen.get("tainted") and t and t.get("started") == st.get("started") \
@@ -3166,11 +3312,13 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
                         "detail": tr("gate-seen.json, what Arx's guardian knows of its gate, is not what it sealed in its "
                                      "log: someone edited or removed it"),
                         "why": tr("editing it is how someone with root would make a restarted guardian trust a gate it "
-                                  "no longer trusted. Arx keeps not trusting that gate until the server restarts"),
+                                  "no longer trusted. It does not: the guardian follows what it sealed in its log"),
                         "fp_key": f"self_tamper|gate_seen|{rec.get('seal')}"})
         sealed_tainted = rec is not None and rec.get("tainted") is True and rec.get("boot") == boot
         file_tainted = saved is not None and saved.get("tainted") and saved.get("boot") == boot
-        if st.get("distrusted") or sealed_tainted or file_tainted or (edited and (rec or {}).get("boot") == boot):
+        # editar el fichero no le sirve a nadie para volver a fiarse (manda el sello); por sí solo es un aviso, no una
+        # desconfianza: un sello que no llegó al registro (el disco lleno) no deja al servidor sin poder pararse
+        if st.get("distrusted") or sealed_tainted or file_tainted:
             # verificación final N2 y de 7db36d6: el guardián anterior dejó de fiarse del gate. Lo guarda el gate en su
             # memoria y el guardián en su registro sellado; los dos pueden reiniciarse a la vez (el núcleo mata al
             # guardián por memoria y root reinicia el gate mientras systemd espera RestartSec, o una actualización del

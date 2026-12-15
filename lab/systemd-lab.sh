@@ -205,8 +205,9 @@ code() {   # un código NUEVO del subadmin del chat (cada código vale una vez)
   if [ "$w" = "$(cat "$TGWIN" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
   echo "$w" > "$TGWIN"
   vpy "import base64, time
-from arx import config, totp
-print(totp._code(base64.b32decode(config.load_secrets()['accounts_totp']['$TG']), int(time.time() // 30)))"
+from arx import totp
+$(lab_secret_py "$TG")
+print(totp._code(base64.b32decode(secret), int(time.time() // 30)))"
 }
 inject 666 "/status"
 sleep 5
@@ -228,6 +229,8 @@ vpy "import base64, time
 from arx import accounts, totp
 ok, why, secret, seed = accounts.enroll('$TG', '$ENR', '$TGKEY')
 assert ok, why
+import os
+fd = os.open('/root/lab-totp-$TG', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, secret.encode()); os.close(fd)
 print(accounts.check_code('$TG', totp._code(base64.b32decode(secret), int(time.time() // 30)), perm='activate'))" >/dev/null
 date +%s | awk '{print int($1/30)}' > "$TGWIN"     # ese código ya se usó para activarla
 acct account channel telegram "$TG" >/dev/null

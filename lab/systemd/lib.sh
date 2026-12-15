@@ -36,8 +36,27 @@ acode() {
   if [ "$w" = "$(cat "$LASTWIN" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
   echo "$w" > "$LASTWIN"
   vpy "import base64, time
-from arx import config, totp
-print(totp._code(base64.b32decode(config.load_secrets()['accounts_totp']['$ACCT']), int(time.time() // 30)))"
+from arx import totp
+$(lab_secret_py "$ACCT")
+print(totp._code(base64.b32decode(secret), int(time.time() // 30)))"
+}
+# 0.1.2 (revisión de L3): el secreto TOTP de una cuenta ya no está en secrets.json en cuanto el gate lo tiene (y con la
+# autoprotección, solo el gate puede leer su fichero). El lab lo toma como lo haría la persona: del fichero de alta que
+# deja `arx setup` (el superadmin) o del que el propio lab guardó al dar de alta a un subadmin (/root/lab-totp-<cuenta>)
+lab_secret_py() {
+  cat <<PY
+import pathlib, re
+from arx import config
+_n = '$1'
+secret = (config.load_secrets().get('accounts_totp') or {}).get(_n) or ''
+_p = pathlib.Path('/root/lab-totp-' + _n)
+if not secret and _p.exists():
+    secret = _p.read_text().strip()
+_e = config.config_dir() / ('enroll-' + _n + '.txt')
+if not secret and _e.exists():
+    _m = re.search(r'secret=([A-Z2-7]+)', _e.read_text())
+    secret = _m.group(1) if _m else ''
+PY
 }
 # Lo que pide una cuenta: su nombre (ARX_ACCOUNT), su clave y su código por stdin, como cualquier script sin terminal.
 acct() {
