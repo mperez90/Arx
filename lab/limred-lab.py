@@ -108,8 +108,17 @@ def try_connect(ip: str, port: int, uid: int | None = None, mark: bool = False, 
             + (f"os.setgid({uid});os.setuid({uid})\n" if uid is not None else "")
             + f"s=socket.create_connection(({ip!r},{port}),timeout={timeout})\n"
             "print('OK' if s.recv(16).startswith(b'hola') else 'NO')\n")
-    pre = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit=lr-outside"] if outside else []
-    r = subprocess.run([*pre, sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout + 20)
+    if outside:   # desde otra unidad (otro cgroup); la salida por fichero (`--pipe` falla sin terminal)
+        out = "/run/lr-outside.out"
+        sh(f"rm -f {out}; systemctl reset-failed lr-outside.service")
+        subprocess.run(["systemd-run", "--quiet", "--wait", "--collect", "--unit=lr-outside", "-p",
+                        f"StandardOutput=file:{out}", sys.executable, "-c", code], capture_output=True, text=True,
+                       timeout=timeout + 20)
+        try:
+            return open(out).read().strip() == "OK"
+        except OSError:
+            return False
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout + 20)
     return r.stdout.strip() == "OK"
 
 
@@ -1140,12 +1149,20 @@ def unit_props() -> list[str]:
 
 
 def run_in_unit() -> int:
-    """Este mismo lab, dentro de arx.service (systemd-run con las propiedades de la unidad real)."""
-    sh("systemctl reset-failed arx.service")
-    argv = ["systemd-run", "--unit=arx", "--quiet", "--wait", "--pipe", "--collect", "-E", "ARX_LAB_IN_UNIT=1",
+    """Este mismo lab, dentro de arx.service (systemd-run con las propiedades de la unidad real). Su salida, por un
+    fichero (`--pipe` falla sin terminal con systemd 259)."""
+    out = "/run/limred-in-unit.log"
+    sh(f"systemctl reset-failed arx.service; rm -f {out}")
+    argv = ["systemd-run", "--unit=arx", "--quiet", "--wait", "--collect", "-E", "ARX_LAB_IN_UNIT=1",
+            "-p", f"StandardOutput=file:{out}", "-p", f"StandardError=file:{out}",
             *unit_props(), sys.executable, "-u", os.path.abspath(__file__), REPO,
             *[a for a in sys.argv[1:] if not a.startswith("--") and a != REPO]]
-    return subprocess.run(argv).returncode
+    rc = subprocess.run(argv).returncode
+    try:
+        print(open(out, encoding="utf-8", errors="replace").read(), end="")
+    except OSError:
+        print(f"(sin salida en {out})")
+    return rc
 
 
 def main() -> int:
