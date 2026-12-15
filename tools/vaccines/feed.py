@@ -88,12 +88,15 @@ def keychain_secret(service: str = KEYCHAIN_SERVICE, account: str = KEYCHAIN_ACC
 
 
 def delegate(master: bytes, pub: str, days: int, serial: int, now: datetime | None = None, kind: str = "decoy",
-             net: str = "prod") -> dict:
+             net: str = "prod", revoked: set | None = None) -> dict:
     """La maestra autoriza una llave del NAS, por ≤ 30 días: la de los señuelos o la de la autoridad de la red (que
-    además dice de qué red: una delegación de laboratorio no vale en la real)."""
+    además dice de qué red: una delegación de laboratorio no vale en la real). Nunca una llave retirada (`revoked`:
+    la lista vigente y el historial, `revoked_keys`)."""
     if not re.fullmatch(r"[0-9a-f]{64}", pub) or not 1 <= days <= MAX_DELEGATION_DAYS or serial < 1 \
             or kind not in ("decoy", "network") or net not in jury.NETS:
         raise ValueError("delegation")
+    if pub in (revoked or ()):
+        raise ValueError(f"the key {pub[:16]}… was revoked: it is never delegated again (generate a new NAS key)")
     now = now or _now()
     body = {"serial": serial, "not_before": _iso(now), "not_after": _iso(now + timedelta(days=days))}
     if kind == "decoy":
@@ -305,6 +308,58 @@ def verify(sealed: dict, pubkey: str) -> dict | None:
     return consensus.unseal(sealed, pubkey)
 
 
+# Verificación final: la lista firmada se compacta (35 días), así que un host que no vio una revocación volvería a
+# aceptar esa llave si la maestra la delegara otra vez (la renovación de launchd sin parar, una delegación prefirmada
+# con `not_before` futuro). El productor guarda el HISTORIAL de toda llave retirada (`revocations` lo apunta) y
+# `delegate`/`renew` se niegan a delegar una que esté en él o en la lista vigente (`--revocations`).
+LEDGER_ENV = "ARX_REVOKED_LEDGER"
+
+
+def ledger_path(path: str | None = None) -> str:
+    return path or os.environ.get(LEDGER_ENV) or os.path.expanduser(
+        "~/Library/Application Support/arx-vaccines/revoked-keys.json")
+
+
+def revoked_keys(ledger: str | None = None, revocations_file: str | None = None, pubkey: str | None = None) -> set:
+    """Las llaves que no se vuelven a delegar: el historial del productor y la lista vigente. Falla cerrado: un
+    historial que no se puede leer, o una lista que no firmó esta maestra, no deja delegar nada."""
+    out: set = set()
+    path = ledger_path(ledger)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        out |= {k for k in data.get("keys") or [] if isinstance(k, str)}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError) as e:
+        raise ValueError(f"the revoked-keys history ({path}) cannot be read: nothing is delegated ({e})") from None
+    if revocations_file:
+        with open(revocations_file, encoding="utf-8") as f:
+            body = consensus.unseal(json.load(f), pubkey) if pubkey else None
+        if not body or body.get("kind") != "revocations":
+            raise ValueError("revocations: not signed by this master key: nothing is delegated")
+        out |= {k for k in (body.get("decoy_revoked") or []) + (body.get("network_revoked") or [])
+                if isinstance(k, str)}
+    return out
+
+
+def _ledger_add(keys, ledger: str | None = None) -> None:
+    """Apunta en el historial (0600, solo crece) las llaves retiradas."""
+    path = ledger_path(ledger)
+    current = set()
+    if os.path.exists(path):
+        current = revoked_keys(path)
+    union = sorted(current | {k for k in keys if isinstance(k, str)})
+    if union == sorted(current):
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".part"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"keys": union}, f)
+    os.replace(tmp, path)
+
+
 def _write_json(path: str, obj) -> None:
     tmp = path + ".part"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -336,6 +391,9 @@ def main(argv: list[str] | None = None) -> int:
     dg.add_argument("--serial", type=int, required=True)
     dg.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
     dg.add_argument("--out", required=True)
+    dg.add_argument("--revocations", help="the current signed revocations: a key in it is never delegated")
+    dg.add_argument("--ledger", help="the history of revoked keys (default: $ARX_REVOKED_LEDGER or the arx-vaccines "
+                                     "folder)")
     dk = sub.add_parser("decoy-keygen", help="the NAS key (a file 0600); its public goes to `delegate`")
     dk.add_argument("--out", required=True)
     nk = sub.add_parser("network-keygen", help="the network authority key (a file 0600); its public goes to `delegate`")
@@ -349,6 +407,9 @@ def main(argv: list[str] | None = None) -> int:
     rn.add_argument("--network-pub")
     rn.add_argument("--network-serial", type=int)
     rn.add_argument("--network-out")
+    rn.add_argument("--revocations", help="the current signed revocations: a key in it is never delegated")
+    rn.add_argument("--ledger", help="the history of revoked keys (default: $ARX_REVOKED_LEDGER or the arx-vaccines "
+                                     "folder)")
     df = sub.add_parser("decoy-feed", help="on the NAS: indicators of a decoy → the signed decoy package")
     df.add_argument("--from", dest="sources", action="append", required=True)
     df.add_argument("--source", required=True, help="a neutral decoy name, e.g. d1: it is public, so never the decoy's hostname")
@@ -366,6 +427,8 @@ def main(argv: list[str] | None = None) -> int:
     rv.add_argument("--revoke", action="append", default=[], help="a vaccine id")
     rv.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
     rv.add_argument("--out", required=True)
+    rv.add_argument("--ledger", help="the history of revoked keys it adds to (default: $ARX_REVOKED_LEDGER or the "
+                                     "arx-vaccines folder)")
     c = sub.add_parser("candidates")
     c.add_argument("--from", dest="sources", action="append", required=True, help="arx forensics --indicators JSON")
     c.add_argument("--source", required=True, help="a neutral decoy name, e.g. d1: it is public, so never the decoy's hostname")
@@ -401,7 +464,8 @@ def main(argv: list[str] | None = None) -> int:
         if not pub:
             raise SystemExit(f"--{a.kind}-pub is required")
         master = keychain_secret() if a.keychain else _read_secret()
-        _write_json(a.out, delegate(master, pub, a.days, a.serial, kind=a.kind, net=a.net))
+        revoked = revoked_keys(a.ledger, a.revocations, ed25519.public_key(master).hex())
+        _write_json(a.out, delegate(master, pub, a.days, a.serial, kind=a.kind, net=a.net, revoked=revoked))
         print(f"delegation written: {a.out} ({a.kind}, {a.days} days, serial {a.serial})")
         return 0
     if a.cmd == "renew":
@@ -409,9 +473,11 @@ def main(argv: list[str] | None = None) -> int:
         if network and (a.network_serial is None or not a.network_out):
             raise SystemExit("--network-pub needs --network-serial and --network-out")
         master = keychain_secret() if a.keychain else _read_secret()           # una sola vez: un «Permitir»
-        signed = [(a.decoy_out, delegate(master, a.decoy_pub, a.days, a.decoy_serial))]
+        revoked = revoked_keys(a.ledger, a.revocations, ed25519.public_key(master).hex())
+        signed = [(a.decoy_out, delegate(master, a.decoy_pub, a.days, a.decoy_serial, revoked=revoked))]
         if network:
-            signed.append((a.network_out, delegate(master, a.network_pub, a.days, a.network_serial, kind="network")))
+            signed.append((a.network_out, delegate(master, a.network_pub, a.days, a.network_serial, kind="network",
+                                                   revoked=revoked)))
         for path, sealed in signed:                                            # todo firmado antes de escribir nada
             _write_json(path, sealed)
         print(f"{len(signed)} delegation(s) written ({a.days} days)")
@@ -468,8 +534,12 @@ def main(argv: list[str] | None = None) -> int:
                 prev = json.load(f)
         secret = keychain_secret() if a.keychain else _read_secret()
         sealed = revocations(secret, prev, a.pubkey, a.revoke_decoy_key, a.revoke_network_key, a.revoke)
-        _write_json(a.out, sealed)
         body = verify(sealed, ed25519.public_key(secret).hex())
+        old = verify(prev, a.pubkey or ed25519.public_key(secret).hex()) if prev else {}
+        # el historial ANTES que la lista: lo que la compactación saca de la lista no se pierde para `delegate`
+        _ledger_add([k for b in (old or {}, body) for k in (b.get("decoy_revoked") or []) +
+                     (b.get("network_revoked") or [])], a.ledger)
+        _write_json(a.out, sealed)
         print(f"revocations {body['serial']}: {len(body['decoy_revoked'])} decoy key(s), "
               f"{len(body['network_revoked'])} network key(s), {len(body['revoked'])} vaccine(s) → {a.out}")
         return 0

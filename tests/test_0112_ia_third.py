@@ -941,5 +941,69 @@ class FinalProvokedConnections(H3Residual):
         self.assertEqual(len(self.connections(rows)["process[4242].connections_flagged"]), 1)
 
 
+
+class FinalNoRedelegation(_State):
+    """Verificación final: tras la compactación, un host que no vio la revocación volvería a aceptar la llave si la
+    maestra la delegara otra vez (la renovación de launchd sin parar, o una delegación prefirmada con not_before
+    futuro). `feed.py delegate` y `renew` se niegan a delegar una llave retirada, vigente o en el historial."""
+
+    def setUp(self):
+        super().setUp()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "feed_tool_final", os.path.join(os.path.dirname(__file__), "..", "tools", "vaccines", "feed.py"))
+        self.feed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.feed)
+        self.master = bytes(range(32))
+        self.pub = self.feed.ed25519.public_key(self.master).hex()
+        self.ledger = os.path.join(self.tmp, "revoked-keys.json")
+        os.environ["ARX_REVOKED_LEDGER"] = self.ledger
+        self.addCleanup(os.environ.pop, "ARX_REVOKED_LEDGER", None)
+
+    def run_feed(self, *args):
+        import io
+        with mock.patch.object(sys, "stdin", io.StringIO(self.master.hex() + "\n")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            return self.feed.main(list(args))
+
+    def test_delegate_refuses_a_revoked_key(self):
+        bad = "aa" * 32
+        with self.assertRaises(ValueError):
+            self.feed.delegate(self.master, bad, 30, 3, revoked={bad})
+        self.feed.delegate(self.master, "bb" * 32, 30, 3, revoked={bad})
+
+    def test_the_cli_refuses_a_key_in_the_current_list_or_only_in_the_history(self):
+        from datetime import datetime, timedelta, timezone
+        rev = os.path.join(self.tmp, "rev.json")
+        t0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        first = self.feed.revocations(self.master, decoy_revoked=["aa" * 32], now=t0)
+        later = self.feed.revocations(self.master, first, network_revoked=["cc" * 32], now=t0 + timedelta(days=40))
+        # la lista vigente ya no lleva «aa» (compactada); el historial del productor, sí
+        self.assertNotIn("aa" * 32, self.feed.verify(later, self.pub)["decoy_revoked"])
+        with open(rev, "w") as fh:
+            json.dump(first, fh)
+        self.assertEqual(self.run_feed("revocations", "--previous", rev, "--revoke-network-key", "cc" * 32,
+                                       "--out", rev), 0)
+        out = os.path.join(self.tmp, "d.json")
+        for kind, key in (("decoy", "aa" * 32), ("network", "cc" * 32)):
+            with self.assertRaises((SystemExit, ValueError)):
+                self.run_feed("delegate", "--kind", kind, f"--{kind}-pub", key, "--serial", "9", "--out", out)
+            self.assertFalse(os.path.exists(out), kind)
+        os.remove(self.ledger)   # sin historial, la lista vigente basta para la que sigue en ella
+        with self.assertRaises((SystemExit, ValueError)):
+            self.run_feed("delegate", "--kind", "network", "--network-pub", "cc" * 32, "--serial", "9", "--out", out,
+                          "--revocations", rev)
+        self.assertEqual(self.run_feed("delegate", "--decoy-pub", "dd" * 32, "--serial", "9", "--out", out), 0)
+
+    def test_renew_writes_nothing_if_either_key_was_revoked(self):
+        with open(self.ledger, "w") as fh:
+            json.dump({"keys": ["cc" * 32]}, fh)
+        a, b = (os.path.join(self.tmp, x) for x in ("a.json", "b.json"))
+        with self.assertRaises((SystemExit, ValueError)):
+            self.run_feed("renew", "--decoy-pub", "dd" * 32, "--decoy-serial", "4", "--decoy-out", a,
+                          "--network-pub", "cc" * 32, "--network-serial", "4", "--network-out", b)
+        self.assertFalse(os.path.exists(a) or os.path.exists(b))
+
+
 if __name__ == "__main__":
     unittest.main()
