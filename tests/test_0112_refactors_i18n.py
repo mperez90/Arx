@@ -10,6 +10,7 @@ import ast  # noqa: E402
 import glob  # noqa: E402
 import sys  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -102,6 +103,48 @@ class TheLanguageIsTheOneInUse(unittest.TestCase):
         i18n.set_lang("es")
         self.assertNotEqual(i18n.tr(title), title)
         self.assertNotEqual(i18n.tr(telegram.HELP), telegram.HELP)
+
+
+class SshProposalsSpeakTheLanguage(unittest.TestCase):
+    """Lo que dicen aplicar y deshacer una propuesta de SSH, con su título traducido."""
+
+    def setUp(self):
+        from arx.modules import proposals, response
+        self.p = proposals
+        self.records = []
+        self.applied = []
+        fix = next(iter(proposals._SSH_FIXES.items()))
+        self.pid, self.fix = fix
+        for name, value in (("_admin_with_key", lambda: True), ("_includes_dropins", lambda: True),
+                            ("_applied", lambda: list(self.applied)), ("_write_dropin", lambda lines: None),
+                            ("_sshd_effective", lambda: {self.fix["key"]: self.fix["value"]}),
+                            ("_reload_sshd", lambda: True)):
+            patcher = mock.patch.object(proposals, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(response, "record", lambda e, *a, **k: self.records.append(e))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(i18n.set_lang, "es")
+
+    def test_apply_and_revert_in_spanish(self):
+        i18n.set_lang("es")
+        title_es = i18n.tr(self.fix["title"])
+        self.assertNotEqual(title_es, self.fix["title"])
+        done = self.p.apply_ssh(self.pid)
+        self.assertIn(title_es, done)
+        self.assertNotIn(self.fix["title"], done)
+        self.applied.append(self.pid)
+        undone = self.p.revert_ssh(self.pid)
+        self.assertIn(title_es, undone)
+        self.assertNotIn(self.fix["title"], undone)
+        self.assertEqual([r["detail"] for r in self.records], [title_es, title_es])
+
+    def test_apply_and_revert_in_english(self):
+        i18n.set_lang("en")
+        self.assertIn(self.fix["title"], self.p.apply_ssh(self.pid))
+        self.applied.append(self.pid)
+        self.assertIn(self.fix["title"], self.p.revert_ssh(self.pid))
 
 
 if __name__ == "__main__":

@@ -224,8 +224,8 @@ def detectors_status() -> dict:
 def swallowed(where: str, error: BaseException) -> None:
     """Un `except Exception` que sigue sin decir nada lo anota aquí. Solo cuenta lo que no es del sistema: un OSError
     (un proceso que terminó, un fichero que se movió) es lo esperable al leer /proc o el disco; un TypeError, un
-    KeyError o un AttributeError es un error del código que, apartado, no se veía. Sin cerrojo y sin reservar nada:
-    se llama también en el camino de cada evento del gate (la cuenta puede perder alguna con hilos a la vez)."""
+    KeyError o un AttributeError es un error del código que, apartado, no se veía. Sin cerrojo: se llama también desde
+    manejadores de señal y en el camino de cada evento del gate."""
     if isinstance(error, OSError):
         return
     try:
@@ -248,17 +248,22 @@ def silenced_status(limit: int = 10) -> dict:
             "where": {k: {"n": v[0], "error": v[1], "at": _iso(v[2]) if v[2] else None} for k, v in items[:limit]}}
 
 
-def silenced_note(v: dict | None, gate: dict | None = None) -> str | None:
-    """Una línea para `arx status` y `arx doctor`, o None si no hubo ninguno (del guardián y, si se da, del gate)."""
+def silenced_note(v: dict | None, gate: dict | None = None, dns: dict | None = None) -> str | None:
+    """Una línea para `arx status` y `arx doctor`, o None si no hubo ninguno: lo del guardián (`v`, sus vitals) y, si se
+    dan, lo que publican el gate y el vigía del DNS en su estado."""
     parts = []
-    for who, st in ((None, (v or {}).get("silenced") if isinstance(v, dict) else None), ("gate", gate)):
+    for who, st in ((None, (v or {}).get("silenced") if isinstance(v, dict) else None), ("gate", gate),
+                    ("dns", dns)):
         if not isinstance(st, dict) or not int(st.get("total") or 0):
             continue
         where = st.get("where") or {}
         top = max(where.items(), key=lambda kv: int((kv[1] or {}).get("n") or 0))[0] if where else "?"
-        parts.append(tr("{n} unexpected error(s) set aside since start, most in {where}", n=int(st["total"]),
-                        where=top) if who is None else
-                     tr("the gate: {n} unexpected error(s) set aside, most in {where}", n=int(st["total"]), where=top))
+        n = int(st["total"])
+        parts.append(tr("{n} unexpected error(s) set aside since start, most in {where}", n=n, where=top)
+                     if who is None else
+                     tr("the gate: {n} unexpected error(s) set aside, most in {where}", n=n, where=top)
+                     if who == "gate" else
+                     tr("the DNS watch: {n} unexpected error(s) set aside, most in {where}", n=n, where=top))
     return " · ".join(parts) or None
 
 
@@ -658,11 +663,11 @@ def problems(v: dict | None) -> tuple[list[str], list[str]]:
     return bad, warn
 
 
-def summary(v: dict | None) -> str:
-    """Una línea para `arx status`."""
+def summary(v: dict | None, gate: dict | None = None) -> str:
+    """Una línea para `arx status` (`gate`: lo apartado que el gate publica en su estado)."""
     v = v if isinstance(v, dict) else {}
     bad, warn = problems(v)
-    note = silenced_note(v)
+    note = silenced_note(v, gate)
     if bad or warn:
         return ("⚠ " if bad else "") + " · ".join(bad + warn + ([note] if note else []))
     n = len(v.get("sensors") or {})

@@ -249,7 +249,7 @@ def apply_ssh(pid: str) -> str:
         return tr("could not reload sshd: it was left as it was")
     response.record({"kind": "proposal_applied", "detail": tr(fix["title"]), "result": fix["line"]})
     return (tr("done: {title}. Open sessions stay up. Test it from ANOTHER terminal before closing "
-               "this one. Undo with:  arx proposals revert {pid}", title=fix['title'], pid=pid))
+               "this one. Undo with:  arx proposals revert {pid}", title=tr(fix['title']), pid=pid))
 
 
 def revert_ssh(pid: str) -> str:
@@ -259,7 +259,7 @@ def revert_ssh(pid: str) -> str:
     _write_dropin([_SSH_FIXES[p]["line"] for p in _applied() if p != pid])
     reloaded = _reload_sshd()
     response.record({"kind": "proposal_reverted", "detail": tr(fix["title"])})
-    return tr("undone: {title}", title=fix['title']) + ("" if reloaded else tr(". Note: could not reload sshd, do it "
+    return tr("undone: {title}", title=tr(fix['title'])) + ("" if reloaded else tr(". Note: could not reload sshd, do it "
                                                                  "by hand"))
 
 

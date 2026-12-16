@@ -433,7 +433,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(tr("  sensitive files {mode}", mode=tr((watch.get("sensitive_files") or {}).get("mode", "unavailable"))))
         if watch.get("vitals"):   # 0.1.2 (04-A1/A2/A3): sensores, detectores, barridos y disco del guardián
             from arx.modules import vitals
-            print(tr("  guard health   {v}", v=vitals.summary(watch.get("vitals"))))
+            try:   # 05-B R7: lo que el gate apartó sin decir nada (lo publica en su estado)
+                from arx.modules import gate
+                gate_silenced = gate.status().get("silenced")
+            except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
+                gate_silenced = None
+            print(tr("  guard health   {v}", v=vitals.summary(watch.get("vitals"), gate_silenced)))
     else:
         print(tr("  watch status   not reported by the guard"))
     print(tr("  alerts         {v}", v=', '.join(notify.channels(cfg)) or tr("none  (arx setup)")))

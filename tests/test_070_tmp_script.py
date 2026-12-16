@@ -246,7 +246,7 @@ class Hot(unittest.TestCase):
 
     def test_cron_mantenimiento_y_sshd_nunca_se_congelan(self):
         """sshd tiene su propia regla (lo que declara su configuración, antes de autenticar): un AuthorizedKeysCommand
-        que es un script en /tmp lo decide ella (test_core, sshd-config-lab)."""
+        que es un script en /tmp lo decide ella (test_core_exec, sshd-config-lab)."""
         for unit in ("system.slice/unattended-upgrades.service",
                      "system.slice/system-sshd.slice/sshd@1-2:22-3:4.service", "system.slice/ssh.service"):
             with mock.patch.object(profile, "_hot_subject_now", lambda u: None):

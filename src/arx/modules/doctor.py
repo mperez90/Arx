@@ -275,10 +275,10 @@ def check_vitals(c: dict) -> dict:
         gate_silenced = gate.status().get("silenced")
     except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
         gate_silenced = None
-    note = vitals.silenced_note(v, gate_silenced)
-    if note:
-        warn = warn + [note] if (bad or warn) else warn
     net = _net_watch_problems(w)
+    note = vitals.silenced_note(v, gate_silenced)
+    if note and (bad or warn or net):
+        warn = warn + [note]
     if net and not bad:
         return _check("vitals", FAIL, " · ".join(net + warn),
                       tr("another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on "
@@ -293,9 +293,7 @@ def check_vitals(c: dict) -> dict:
     if warn:
         return _check("vitals", WARN, " · ".join(warn),
                       tr("usually passing; if it repeats:  journalctl -u arx -n 100"))
-    ok = vitals.summary(v)
-    gate_note = vitals.silenced_note(None, gate_silenced)
-    return _check("vitals", OK, ok + (f" · {gate_note}" if gate_note else ""))
+    return _check("vitals", OK, vitals.summary(v, gate_silenced))
 
 
 # ── 4c. DNS y conexiones nuevas en vivo (NFLOG) — verificación G-N1 ──────────
@@ -1020,7 +1018,7 @@ def _dns_watch_units() -> tuple[bool, bool]:
 def check_dns_boot(c: dict) -> dict:
     """El vigía del DNS (arx-dnsearly.service): escucha las respuestas DNS desde antes de que haya red y el guardián
     juzga con ello las conexiones abiertas antes de que él arrancara."""
-    from arx.modules import dnsearly
+    from arx.modules import dnsearly, vitals
     if not _systemd():
         return _check("dns_boot", WARN, tr("the DNS watch from boot runs as a systemd service, and this host has no systemd"),
                       tr("run Arx as a systemd service:  arx service install"))
@@ -1055,6 +1053,9 @@ def check_dns_boot(c: dict) -> dict:
     parts = [tr("listening"), tr("{n} DNS answer(s) since it started", n=data["answers"])]
     if data.get("boot_s") is not None:   # medido con el reloj del núcleo (el de pared se corrige al arrancar)
         parts.append(tr("since {age} after boot", age=_human_age(data["boot_s"])))
+    note = vitals.silenced_note(None, dns=data.get("silenced"))   # 05-B R7: lo que el vigía apartó sin decir nada
+    if note:
+        parts.append(note)
     if data.get("new_code_since"):
         return _check("dns_boot", WARN, " · ".join(parts + [tr("it still runs the code from before the update ({age})",
                                                               age=_human_age(now - data["new_code_since"]))]),

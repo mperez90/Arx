@@ -83,6 +83,49 @@ class Counting(Isolated):
         self.assertIn("la mayoría en execwatch.f", c["detail"])
         self.assertIn("el gate: 4 error(es) inesperado(s) apartado(s), la mayoría en gate._protected", c["detail"])
 
+    def test_the_status_line_says_it_for_the_gate_too(self):
+        gate_st = {"total": 2, "where": {"gate._protected": {"n": 2, "error": "TypeError: t", "at": None}}}
+        line = vitals.summary(vitals.status(), gate_st)
+        self.assertIn("el gate: 2 error(es) inesperado(s) apartado(s), la mayoría en gate._protected", line)
+
+    def test_doctor_says_it_also_when_only_the_network_watch_fails(self):
+        vitals.swallowed("sensors.f", KeyError("k"))
+        v = vitals.status()
+        with mock.patch.object(guard, "watch_status", lambda: {"vitals": v}), \
+                mock.patch.object(gate, "status", lambda: {}), \
+                mock.patch.object(doctor, "_net_watch_problems", lambda w: ["NFLOG caído"]):
+            c = doctor.check_vitals({})
+        self.assertEqual(c["status"], doctor.FAIL)
+        self.assertIn("la mayoría en sensors.f", c["detail"])
+
+    def test_the_dns_watch_publishes_it_and_doctor_shows_it(self):
+        import time
+        from datetime import datetime, timezone
+
+        from arx.modules import dnsearly
+        vitals.swallowed("selfprotect.StopPolicy.on_term", TypeError("t"))
+        raw = {"v": dnsearly.FORMAT, "boot": "b1", "at": time.time(), "listening": True, "bound": True, "rule": True,
+               "answers": 3, "silenced": vitals.silenced_status(5)}
+        data = dnsearly.parse(raw, boot="b1")
+        self.assertEqual(data["silenced"]["total"], 1)
+        self.assertIsNone(dnsearly.parse({**raw, "silenced": "x"}, boot="b1")["silenced"])
+        with mock.patch.object(doctor, "_systemd", lambda: True), \
+                mock.patch.object(doctor, "_dns_watch_units", lambda: (True, True)), \
+                mock.patch.object(doctor, "_show", lambda unit, *p: {"ActiveState": "active"}), \
+                mock.patch.object(dnsearly, "store", lambda force=False: data):
+            c = doctor.check_dns_boot({"now": datetime.now(timezone.utc)})
+        self.assertEqual(c["status"], doctor.OK, c)
+        self.assertIn("el vigía del DNS: 1 error(es) inesperado(s) apartado(s), la mayoría en "
+                      "selfprotect.StopPolicy.on_term", c["detail"])
+
+    def test_the_dns_watch_state_carries_the_count(self):
+        from arx.modules import dnsearly
+        vitals.swallowed("selfprotect.StopPolicy._words", ValueError("v"))
+        w = dnsearly.Watch(path=os.path.join(self.tmp, "dns_early.json"))
+        self.assertTrue(w.persist(force=True))
+        data = dnsearly.parse(__import__("json").load(open(w.path, encoding="utf-8")), boot=w.boot)
+        self.assertEqual(data["silenced"]["where"]["selfprotect.StopPolicy._words"]["n"], 1)
+
     def test_a_real_site_counts_what_it_sets_aside(self):
         with mock.patch.object(gate.procid, "protected", side_effect=TypeError("x")):
             self.assertFalse(gate._protected("/usr/sbin/sshd", 4242))

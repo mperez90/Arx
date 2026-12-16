@@ -101,17 +101,23 @@ class EveryKindIsCatalogued(unittest.TestCase):
 
     def test_tables_by_kind_elsewhere_name_kinds_that_exist(self):
         from arx.ai import decisions, verdict
-        from arx.modules import actions, attack, guard
+        from arx.modules import actions, attack, guard, intrusion
         tables = {"attack.BY_KIND": attack.BY_KIND, "guard.LEARNING_KINDS": guard.LEARNING_KINDS,
                   "decisions.NEVER_LEARN": decisions.NEVER_LEARN, "actions.AUTHORIZE_HARDENS": actions.AUTHORIZE_HARDENS,
                   "actions.BLOCKABLE": actions.BLOCKABLE, "verdict.KIND_PRIOR": verdict.KIND_PRIOR,
-                  "verdict.KIND_ACTIONS": verdict.KIND_ACTIONS}
+                  "verdict.KIND_ACTIONS": verdict.KIND_ACTIONS,
+                  "intrusion._COB_RED": intrusion._COB_RED, "intrusion._CANARY_KINDS": intrusion._CANARY_KINDS,
+                  "intrusion._EVASION_KINDS": intrusion._EVASION_KINDS,
+                  "intrusion.KERNEL_COVER_KINDS": intrusion.KERNEL_COVER_KINDS,
+                  "intrusion._KERNEL_COVER_CLASS": intrusion._KERNEL_COVER_CLASS,
+                  "intrusion._KERNEL_SEEN_KINDS": intrusion._KERNEL_SEEN_KINDS,
+                  "intrusion.C2_EVIDENCE_KINDS": intrusion.C2_EVIDENCE_KINDS}
         for name, table in tables.items():
             self.assertTrue(table, name)
             self.assertEqual(sorted(k for k in table if not kinds.known(k)), [], name)
 
     def test_every_automatic_kind_has_its_executor(self):
-        """Un tipo de tier 1 sin rama en _execute_tier1 se quedaría en «propuesta» sin que nada lo dijera."""
+        """Todo tipo de tier 1 tiene su rama en _execute_tier1."""
         with open(os.path.join(SRC, "modules", "response.py"), encoding="utf-8") as f:
             tree = ast.parse(f.read())
         fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_execute_tier1")
