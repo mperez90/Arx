@@ -269,14 +269,14 @@ def _confine_ssh_instances(allow: list) -> list[dict]:
     queda sin salida salvo las excepciones. Lo recarga cada instancia al arrancar (ExecStartPre), así que
     vale aunque el slice desaparezca y vuelva, en cualquier versión de systemd."""
     done = []
-    nft = shutil.which("nft") or "/usr/sbin/nft"
+    nft_bin = shutil.which("nft") or "/usr/sbin/nft"
     for t in _ssh_templates():
         path, set_name = f"system.slice/system-{t}.slice", _CONFINE_SETS[2]
         if allow and not _ensure_allow_sets(2):
             continue
-        lines = [f"ExecStartPre=-{nft} add element inet arx {name} '{{ {elements} }}'"
+        lines = [f"ExecStartPre=-{nft_bin} add element inet arx {name} '{{ {elements} }}'"
                  for name, elements in _allow_elements(path, allow).items()]
-        lines.append(f"ExecStartPre=-{nft} add element inet arx {set_name} '{{ \"{path}\" }}'")
+        lines.append(f"ExecStartPre=-{nft_bin} add element inet arx {set_name} '{{ \"{path}\" }}'")
         d = os.path.join(_SYSTEMD_DIR, f"{t}@.service.d")
         try:
             os.makedirs(d, exist_ok=True)
@@ -374,12 +374,12 @@ def _pin_allow(unit: str, path: str, allow: list) -> bool:
     """Carga las excepciones ahora y en cada arranque del servicio (su cgroup cambia al reiniciar)."""
     if not allow or not _ensure_allow_sets(path.count("/") + 1):
         return False
-    nft = shutil.which("nft") or "/usr/sbin/nft"
+    nft_bin = shutil.which("nft") or "/usr/sbin/nft"
     lines = []
     for name, elements in _allow_elements(path, allow).items():
         runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
                        text=True, timeout=15)
-        lines.append(f"ExecStartPre=-{nft} add element inet arx {name} '{{ {elements} }}'")
+        lines.append(f"ExecStartPre=-{nft_bin} add element inet arx {name} '{{ {elements} }}'")
     d = os.path.join(_SYSTEMD_DIR, f"{unit}.d")
     try:
         os.makedirs(d, exist_ok=True)
@@ -612,10 +612,20 @@ def boot_restore() -> str:
     except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
         vitals.swallowed("response.boot_restore", _err)
         pass
-    reset = nft.restore_kernel_blocks()
-    confined = _restore_confinements() if can_confine else 0
-    msg = tr("containment back in the kernel: {blocks} · confinements: {confined}",
-             blocks=(reset or {}).get("detail") or tr("nothing was missing"), confined=confined)
+    # revisión de T4 (M1): cada paso por su cuenta; si uno falla, el otro se hace igual, se cuenta y se dice
+    broken = tr("could not be checked (an error inside Arx, counted in arx doctor)")
+    try:
+        reset = nft.restore_kernel_blocks()
+        blocks = (reset or {}).get("detail") or tr("nothing was missing")
+    except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
+        vitals.swallowed("response.boot_restore", _err)
+        blocks = broken
+    try:
+        confined = _restore_confinements() if can_confine else 0
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.boot_restore", _err)
+        confined = broken
+    msg = tr("containment back in the kernel: {blocks} · confinements: {confined}", blocks=blocks, confined=confined)
     _base.record({"kind": "boot_restore", "detail": msg})
     return msg
 

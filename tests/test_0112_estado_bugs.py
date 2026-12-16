@@ -230,7 +230,9 @@ class PutAndPlanFromTheSamePlace(Isolated):
                     and [e.value for e in node.elts[:3]] == ["nft", "add", "element"]:
                 fn = next((f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
                            and f.lineno <= node.lineno <= f.end_lineno), None)
-                if fn is not None and fn.name not in ("_nft_add", "_nft_put", "restore_kernel_blocks") \
+                # reapply: la reposición de un elemento por el registro de herramientas (05-B R1), que lo saca de
+                # _element_of como restore_kernel_blocks antes
+                if fn is not None and fn.name not in ("_nft_add", "_nft_put", "restore_kernel_blocks", "reapply") \
                         and not fn.name.startswith(("_confine", "_pin", "_restore_conf", "_nft_cgroup")):
                     bad.append((fn.name, node.lineno))
         return [(name, b) for b in bad]

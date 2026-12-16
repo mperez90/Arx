@@ -47,8 +47,9 @@ fachada; entre submódulos se nombran por su módulo.
   tier2           lo que decide una persona          tier1      la ejecución de lo automático
   decide          handle(): una huella a la vez
 
-Todos los submódulos se cargan al importar el paquete (el vigía del DNS y el gate cargan lo que van a usar antes de
-empezar), en el orden de `_PARTS`.
+Todos los submódulos se cargan al importar el paquete: el vigía del DNS lo precarga al arrancar y el gate lo importa la
+primera vez que para un proceso. El orden en que se cargan lo dan la importación de abajo y las importaciones entre
+submódulos; `_PARTS` solo da el orden en que se copian sus nombres a la fachada y en que se recargan.
 """
 import importlib
 import sys

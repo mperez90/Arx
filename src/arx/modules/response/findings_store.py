@@ -8,14 +8,17 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, kinds
+from arx import config, kinds, statefile
 from arx.modules import vitals
 from arx.modules.response import _base, blocking, tier2
 
 
 # ── memoria de hallazgos (dedup + escalada) ──────────────────────────────────
+FINDINGS_FILE = statefile.lookup("findings.json")   # 05-B R2b: por su entrada del registro
+
+
 def _findings_path():
-    return config.state_dir() / "findings.json"
+    return FINDINGS_FILE.path()
 
 
 # Contar una vista más de un hallazgo que ya se conoce no cambia nada que alguien necesite al instante: el recuento y la hora se
@@ -42,7 +45,7 @@ def _merge_pending(st: dict) -> dict:
 
 
 def load_findings() -> dict:
-    return _merge_pending(config.read_json(_findings_path())) if _pending_seen else config.read_json(_findings_path())
+    return _merge_pending(FINDINGS_FILE.read()) if _pending_seen else FINDINGS_FILE.read()
 
 
 # rc12: findings.json se releía y analizaba entero por cada hallazgo de cada barrido (en el señuelo, 283 entradas y
@@ -64,7 +67,7 @@ def _read_findings() -> dict:
     # con el disco lleno (0.1.2, G2) lo nuevo está en la capa en memoria de config, no en el fichero: la firma no cambia
     if sig is not None and c.get("data") is not None and sig == c.get("sig") and not config.has_overlay(path):
         return dict(c["data"])
-    data = config.read_json(path)
+    data = FINDINGS_FILE.read(path=path)
     c["sig"], c["data"] = sig, data
     return dict(data)
 
@@ -148,7 +151,7 @@ def _save_findings(st: dict) -> None:
     """Quien guarda lo que cargó con `load_findings` ya lleva lo pendiente dentro: no se cuenta dos veces."""
     with config.locked():   # 03-H7
         _cap_findings(st)   # revisión K: el tope, en cada escritura
-        config.write_json(_findings_path(), st, soft=True)
+        FINDINGS_FILE.write(st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
     if tier2._unknown_pending["v"]:   # solo si se cargó alguno sin huella probada (sin candado de más en lo normal)
@@ -219,9 +222,9 @@ def flush_seen() -> None:
     if not _pending_seen:
         return
     with config.locked():
-        st = config.read_json(_findings_path())
+        st = FINDINGS_FILE.read()
         _merge_pending(st)
-        config.write_json(_findings_path(), st, soft=True)
+        FINDINGS_FILE.write(st, soft=True)
         _pending_seen.clear()
         _seen_flushed[0] = _mono()
 

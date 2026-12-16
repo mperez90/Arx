@@ -41,15 +41,15 @@ class Facade(unittest.TestCase):
         extra = {n for n in vars(response) if not (n.startswith("__") and n.endswith("__"))} - names - own
         self.assertEqual(extra, set())
 
-    def test_a_name_defined_twice_would_be_ambiguous(self):
-        defined = {}
-        for m in _parts():
-            tree = ast.parse(open(m.__file__, encoding="utf-8").read())
-            for node in tree.body:
-                for n in ([node.name] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-                          else [t.id for t in getattr(node, "targets", []) if isinstance(t, ast.Name)]):
-                    self.assertNotIn(n, defined, f"{n} en {defined.get(n)} y en {m.__name__}")
-                    defined[n] = m.__name__
+    def test_a_name_held_by_several_parts_is_the_same_object_in_all(self):
+        """En ejecución, no por su forma: definiciones, anotaciones, importaciones y tuplas. Un nombre con dos objetos
+        distintos sería ambiguo en la fachada (y al sustituirlo, uno de los dos acabaría con el del otro)."""
+        shared = 0
+        for n, holders in response._HOLDERS.items():
+            ids = {id(vars(m)[n]) for m in holders}
+            self.assertEqual(len(ids), 1, f"{n}: objetos distintos en {[m.__name__ for m in holders]}")
+            shared += len(holders) > 1
+        self.assertGreater(shared, 10)   # config, tr, los submódulos que se importan entre sí…
 
     def test_patching_the_facade_reaches_the_code_that_calls_it(self):
         owner = next(m for m in _parts() if "_is_linux_root" in vars(m))
@@ -104,6 +104,89 @@ class ThePackageNeverAssignsFacadeNames(unittest.TestCase):
                         and isinstance(node.args[0], ast.Name) and node.args[0].id == "response":
                     bad.append(f"{os.path.relpath(path, SRC)}:{node.lineno}")
         self.assertEqual(bad, [])
+
+
+class ThePackageNeverReassignsItsOwnNames(unittest.TestCase):
+    """La fachada copia los nombres al importar: sigue siendo correcta mientras ningún submódulo vuelva a asignar un
+    nombre propio o de otro. Ni `global`, ni `globals()`, ni `parte.x = …`, `del parte.x`, `setattr`/`delattr`."""
+
+    PARTS = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(PKG, "*.py"))} - {"__init__"}
+
+    def _bad(self, source: str) -> list[str]:
+        tree = ast.parse(source)
+        bad = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Global):
+                bad.append(f"{node.lineno} global")
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "globals":
+                bad.append(f"{node.lineno} globals()")
+            targets = getattr(node, "targets", None) or ([node.target] if isinstance(node, (ast.AugAssign,
+                                                                                           ast.AnnAssign)) else [])
+            for tg in targets:
+                for el in (tg.elts if isinstance(tg, (ast.Tuple, ast.List)) else [tg]):
+                    if isinstance(el, ast.Attribute) and isinstance(el.value, ast.Name) and el.value.id in self.PARTS:
+                        bad.append(f"{node.lineno} {el.value.id}.{el.attr} = …")
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("setattr", "delattr") and node.args \
+                    and isinstance(node.args[0], ast.Name) and node.args[0].id in self.PARTS:
+                bad.append(f"{node.lineno} {node.func.id}({node.args[0].id}, …)")
+        return bad
+
+    def test_nowhere_in_the_package(self):
+        bad = []
+        for path in sorted(glob.glob(os.path.join(PKG, "*.py"))):
+            if os.path.basename(path) == "__init__.py":
+                continue   # la fachada misma: es la que copia los nombres
+            bad += [f"{os.path.basename(path)}:{b}" for b in self._bad(open(path, encoding="utf-8").read())]
+        self.assertEqual(bad, [])
+
+    def test_it_sees_each_form(self):
+        src = ("def f():\n    global _c\n    _c = {}\n"
+               "def g():\n    nft._cache = {}\n    del policy.x\n    a, vault.y = 1, 2\n"
+               "def h():\n    setattr(nft, 'x', 1)\n    delattr(tier1, 'x')\n    globals()['x'] = 1\n")
+        self.assertEqual(len(self._bad(src)), 7, self._bad(src))
+
+
+class NoLocalHidesAPart(unittest.TestCase):
+    """`parte.x` dentro de una función en la que `parte` es un nombre local (un parámetro, una asignación, un bucle, un
+    `with … as`, una importación) no es el submódulo: sería un AttributeError en una ruta de contención."""
+
+    PARTS = ThePackageNeverReassignsItsOwnNames.PARTS
+
+    @staticmethod
+    def _locals(fn) -> set:
+        names = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
+        names |= {a.arg for a in (fn.args.vararg, fn.args.kwarg) if a is not None}
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                names.add(node.id)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                names |= {(a.asname or a.name).split(".")[0] for a in node.names}
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not fn:
+                names.add(node.name)
+        return names
+
+    def _bad(self, source: str) -> list[str]:
+        bad = []
+        for fn in ast.walk(ast.parse(source)):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            hidden = self._locals(fn) & self.PARTS
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in hidden:
+                    bad.append(f"{node.lineno} {fn.name}: {node.value.id}.{node.attr}")
+        return bad
+
+    def test_nowhere_in_the_package(self):
+        bad = []
+        for path in sorted(glob.glob(os.path.join(PKG, "*.py"))):
+            bad += [f"{os.path.basename(path)}:{b}" for b in self._bad(open(path, encoding="utf-8").read())]
+        self.assertEqual(bad, [])
+
+    def test_it_sees_a_local_that_hides_a_part(self):
+        src = ("def f(identity):\n    return identity.attack_since(1)\n"
+               "def g():\n    nft = 'x'\n    return nft._strict_ip(1)\n"
+               "def h():\n    return nft._strict_ip(1)\n")
+        self.assertEqual([b.split(":")[0] for b in self._bad(src)], ["2 f", "5 g"])
 
 
 class DetectorNames(unittest.TestCase):

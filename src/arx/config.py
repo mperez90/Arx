@@ -871,7 +871,7 @@ def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
 #     espera creciente acotada (5 ms → 50 ms), hasta el plazo. Al vencer, `LockTimeout` dice quién lo tiene
 #     (/proc/locks) y en qué estado está.
 #
-# API (para quien mueva escrituras bajo el cerrojo, p. ej. la pista «estado» con response.py):
+# API (para quien mueva escrituras bajo el cerrojo, p. ej. la pista «estado» con response):
 #   with config.locked():                      # «state», el de siempre; espera como mucho LOCK_WAIT_S
 #   with config.locked("logchain", timeout=5)  # otro nombre, otro plazo (None = LOCK_WAIT_S)
 #   config.holds("state") → bool               # ¿lo tiene ya este hilo? (para afirmar precondiciones)

@@ -163,10 +163,10 @@ def _note_fallback(p) -> None:
         pass
 
 
-def _signal(pid, sig: int, **identity) -> bool:
+def _signal(pid, sig: int, **ident) -> bool:
     """Una señal a UN proceso: el que tiene esa identidad (nacimiento, ejecutable, cuenta), no «quien tenga ese número
     ahora». False si ya no existe, es otro o no hay permiso (ver procsig)."""
-    p = procsig.acquire(pid, **identity)
+    p = procsig.acquire(pid, **ident)
     if p is None:
         return False
     try:

@@ -10,15 +10,22 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, obstime
+from arx import config, obstime, statefile
 from arx.i18n import tr
 from arx.modules import vitals
 from arx.modules.response import _base, accounts_lock, actuators, confinement, decide, findings_store, freezer, intents, netmem, nft, policy, quarantine, tier2
 
 
 # ── bloqueos activos con auto-expiración (Tier 1 reversible) ──────────────────
+# 05-B R2b: los ficheros de respuesta se leen y se escriben por su entrada del registro (arx.statefile)
+BLOCKS_FILE = statefile.lookup("active_blocks.json")
+PERMANENT_FILE = statefile.lookup("blocks-permanent.json")
+ACTIONS_FILE = statefile.lookup("tier1_actions.json")
+ACTIONS_OF_FILE = statefile.lookup("tier1_actions-{}.json")   # las de un presupuesto propio (OWN_BUDGET)
+
+
 def _blocks_path():
-    return config.state_dir() / "active_blocks.json"
+    return BLOCKS_FILE.path()
 
 
 # Revisión 0.1.2, 03-H7 / 04-M2: active_blocks.json, pending_tier2.json y findings.json (y los contadores del freno y
@@ -34,12 +41,12 @@ def _blocks_path():
 # `flock`, así que no le quedaría nada que detectar; y para un escritor ajeno (alguien editando el JSON a mano) no
 # hay una fusión correcta que hacer.
 def _load_blocks() -> list[dict]:
-    return config.read_json(_blocks_path(), [])
+    return BLOCKS_FILE.read([])
 
 
 def _save_blocks(blocks: list[dict]) -> None:
     with config.locked():
-        config.write_json(_blocks_path(), blocks, soft=True)
+        BLOCKS_FILE.write(blocks, soft=True)
 
 
 def _reverted_by_you(finding: dict) -> dict | None:
@@ -155,8 +162,7 @@ def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, de
             "expires_at": None if ttl_min is None else _base._iso(now + timedelta(minutes=ttl_min)),
             # 03-H5: hasta cuándo lo guarda el kernel por su cuenta (Arx lo renueva mientras siga vigente)
             **({"native_until": _base._iso(now + timedelta(minutes=_base.LONG_NATIVE_MIN))}
-               if ttl_min is None and intents._tool_of(revert) in nft._NFT_ELEMENT
-               and revert.get("tool") != "nft_flood" else {}),
+               if ttl_min is None and (act := actuators.of(revert)) is not None and act.renewable else {}),
         }
     )
 
@@ -248,7 +254,7 @@ def note_clock(wall: float | None = None) -> float | None:
         if changed:
             _save_blocks(blocks)
         for budget in ("", *sorted(set(OWN_BUDGET.values()))):
-            entries = config.read_json(_actions_path(budget), []) or []
+            entries = _actions_file(budget).read([], part=budget or None) or []
             moved = False
             out = []
             for e in entries if isinstance(entries, list) else []:
@@ -256,8 +262,8 @@ def note_clock(wall: float | None = None) -> float | None:
                 moved |= _reanchor_iso(e, "at", "o", n, w, trust)
                 out.append(e)
             if moved:
-                config.write_json(_actions_path(budget), out, soft=True)
-        st = config.read_json(netmem._strikes_path(), {}) or {}
+                _actions_file(budget).write(out, soft=True, part=budget or None)
+        st = netmem.STRIKES_FILE.read({}) or {}
         moved = False
         for part in ("ip", "net"):
             for v in (st.get(part) or {}).values() if isinstance(st, dict) else ():
@@ -272,7 +278,7 @@ def note_clock(wall: float | None = None) -> float | None:
                     v["last"] = implied
                     moved = True
         if moved:
-            config.write_json(netmem._strikes_path(), st, soft=True)
+            netmem.STRIKES_FILE.write(st, soft=True)
         fst = findings_store._read_findings()
         moved = False
         for fp, e in list(fst.items()):
@@ -456,11 +462,11 @@ DECISION_REMIND_S = 7 * 24 * 3600
 
 
 def _permanent_path():
-    return config.state_dir() / "blocks-permanent.json"
+    return PERMANENT_FILE.path()
 
 
 def _permanent() -> list[dict]:
-    data = config.read_json(_permanent_path(), [])
+    data = PERMANENT_FILE.read([])
     return [e for e in data if isinstance(e, dict) and isinstance(e.get("revert"), dict)] if isinstance(data, list) \
         else []
 
@@ -473,7 +479,7 @@ def _add_permanent(blocks: list[dict]) -> None:
             keep.append({k: b.get(k) for k in ("fp", "kind", "sev", "detail", "revert", "group", "decided_by",
                                                "decided_at") if b.get(k) is not None})
             have.add(repr(b["revert"]))
-    config.write_json(_permanent_path(), keep)
+    PERMANENT_FILE.write(keep)
 
 
 def _drop_permanent(blocks: list[dict]) -> None:
@@ -481,7 +487,7 @@ def _drop_permanent(blocks: list[dict]) -> None:
     keep = _permanent()
     left = [e for e in keep if repr(e["revert"]) not in gone]
     if len(left) != len(keep):
-        config.write_json(_permanent_path(), left)
+        PERMANENT_FILE.write(left)
 
 
 def ensure_permanent(now=None) -> int:
@@ -841,8 +847,13 @@ OWN_BUDGET = {"sensor_loss": "throttle"}
 MAX_THROTTLES_PER_HOUR = 5
 
 
+def _actions_file(budget: str = ""):
+    """La entrada del registro de las acciones de un presupuesto (la general, o la de un presupuesto propio)."""
+    return ACTIONS_OF_FILE if budget else ACTIONS_FILE
+
+
 def _actions_path(budget: str = ""):
-    return config.state_dir() / (f"tier1_actions-{budget}.json" if budget else "tier1_actions.json")
+    return _actions_file(budget).path(budget or None)
 
 
 def brake_class(finding: dict | None) -> str:
@@ -865,7 +876,7 @@ def _action_entries(now=None, budget: str = "") -> list[dict]:
     now = now or _base._now()
     cutoff = now - timedelta(hours=1)
     out = []
-    for e in config.read_json(_actions_path(budget), []) or []:
+    for e in _actions_file(budget).read([], part=budget or None) or []:
         e = e if isinstance(e, dict) else {"at": e, "cls": "other", "origin": ""}
         if (_base._parse_dt(e.get("at")) or cutoff) > cutoff:
             out.append(e)
@@ -907,7 +918,7 @@ def _note_action(now=None, budget: str = "", finding: dict | None = None) -> Non
         if entry.get("fp") and any(e.get("fp") == entry["fp"] and str(e.get("at"))[:16] == entry["at"][:16]
                                    and e.get("by") and e.get("by") != entry["by"] for e in entries):
             return
-        config.write_json(_actions_path(budget), entries + [entry], soft=True)
+        _actions_file(budget).write(entries + [entry], soft=True, part=budget or None)
 
 
 def undecide_blocks(ref: str) -> tuple[bool, str]:

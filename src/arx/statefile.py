@@ -62,9 +62,10 @@ class StateFile:
             return base / self.name.replace("{}", part)
         return base / self.name
 
-    def read(self, default=None, part: str | None = None):
-        """config.read_json (con lo que eso hace con un fichero dañado), y si su versión es anterior, migrado."""
-        path = self.path(part)
+    def read(self, default=None, part: str | None = None, path: Path | None = None):
+        """config.read_json (con lo que eso hace con un fichero dañado), y si su versión es anterior, migrado. `path`:
+        la ruta ya calculada (la de esta entrada), para no volver a pedirla."""
+        path = self.path(part) if path is None else path
         data = config.read_json(path, default)
         if self.version <= 1:
             return data
@@ -72,9 +73,9 @@ class StateFile:
             data = step(data)
         return data
 
-    def write(self, data, soft: bool = False, part: str | None = None) -> bool:
+    def write(self, data, soft: bool = False, part: str | None = None, path: Path | None = None) -> bool:
         """config.write_json (atómica, 0600); con versión > 1, anota con qué versión y qué firma quedó."""
-        path = self.path(part)
+        path = self.path(part) if path is None else path
         ok = config.write_json(path, data, soft=soft)
         if ok and self.version > 1:
             _record(self, path)

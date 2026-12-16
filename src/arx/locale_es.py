@@ -9566,6 +9566,12 @@ ES = {
         "systemctl no respondió en {s} s: vuelve a intentarlo",
     "  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx":
         "  nftables no respondió: quita a mano la tabla de Arx con  sudo nft delete table inet arx",
+    "{n} block(s) could not be checked or put back in the kernel: an error inside Arx (counted in arx doctor)":
+        "{n} bloqueo(s) no se pudieron comprobar ni reponer en el kernel: un error dentro de Arx (contado en arx doctor)",
+    "the others were put back; the next sweep tries these again":
+        "los demás se repusieron; el siguiente barrido vuelve a intentar estos",
+    "could not be checked (an error inside Arx, counted in arx doctor)":
+        "no se pudo comprobar (un error dentro de Arx, contado en arx doctor)",
     "  could not run nft ({e}): remove Arx's table by hand with  sudo nft delete table inet arx":
         "  no se pudo ejecutar nft ({e}): quita a mano la tabla de Arx con  sudo nft delete table inet arx",
     "could not run systemctl: {e}":
