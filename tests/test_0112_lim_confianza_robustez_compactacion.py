@@ -20,9 +20,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
 sys.path.insert(0, HERE)
 
 from arx.modules import logchain  # noqa: E402
-import test_0112_robustez_logchain as _rl  # noqa: E402
-import test_0112_robustez_revision as _rr  # noqa: E402
-import test_0112_robustez_ronda3 as _r3  # noqa: E402
+import importlib  # noqa: E402
+
+# las de cada módulo y, si está (scripts/run_tests.py con las pruebas privadas), su parte <módulo>_priv
+_MODULES = []
+for _base in ("test_0112_robustez_logchain", "test_0112_robustez_revision", "test_0112_robustez_ronda3"):
+    for _part in (_base, _base + "_priv"):
+        try:
+            _MODULES.append(importlib.import_module(_part))
+        except ModuleNotFoundError as e:
+            if _part == _base or e.name != _part:
+                raise
 
 _compacting = mock.patch.object(logchain, "COMPACT_KEEP_BYTES", 3000)
 
@@ -55,13 +63,13 @@ def _compacting_variant(cls):
                                                         "__qualname__": cls.__name__ + "Compactando"})
 
 
-for _mod in (_rl, _rr, _r3):
+for _mod in _MODULES:
     for _name in dir(_mod):
         _cls = getattr(_mod, _name)
         if isinstance(_cls, type) and issubclass(_cls, unittest.TestCase) and _cls.__module__ == _mod.__name__ \
                 and any(n.startswith("test") for n in dir(_cls)):
             globals()[_cls.__name__ + "Compactando"] = _compacting_variant(_cls)
-del _mod, _name, _cls
+del _mod, _name, _cls, _base, _part
 
 
 if __name__ == "__main__":
