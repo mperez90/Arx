@@ -1,0 +1,59 @@
+#!/bin/sh
+# El índice de apt de las imágenes de Debian y Ubuntu de la CI, fijado en el servicio de snapshots de cada archivo a la
+# fecha que va con los digests (ARG APT_SNAPSHOT en .github/ci-images/Dockerfile): lo que se instala en un contenedor es
+# lo mismo hoy que el día que se fijó, aunque el archivo del día esté a medio publicar, y build-package y reproducible
+# construyen con los mismos paquetes.
+#   scripts/ci-apt snapshot       la fecha (AAAAMMDDTHHMMSSZ)
+#   scripts/ci-apt prelude        el trozo de shell que fija el índice DENTRO del contenedor, antes del primer apt-get
+#                                 (una vez: en una imagen que ya lo lleva, como la que el lab de la cadena guarda con
+#                                 curl, no hace nada)
+#   scripts/ci-apt docker-args    lo que lleva `docker run` para ese trozo: el almacén de CA del host, de solo lectura
+#                                 (Ubuntu sirve sus snapshots por https y sus imágenes no traen certificados)
+#   scripts/ci-apt build-args     lo mismo para `docker build`, como secreto de BuildKit (id arx-ci-ca)
+# Debian: snapshot.debian.org; Ubuntu: snapshot.ubuntu.com (el archivo principal; ports.ubuntu.com no tiene snapshots y
+# se queda como está). Lo que apt baja de los dos va firmado con el llavero del archivo que trae la imagen, como siempre.
+set -eu
+f="$(dirname "$0")/../.github/ci-images/Dockerfile"
+id=$(awk -F= '$1 == "ARG APT_SNAPSHOT" {print $2}' "$f")
+case "$id" in
+  [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
+  *) echo "ci-apt: no apt snapshot (ARG APT_SNAPSHOT=AAAAMMDDTHHMMSSZ) in $f" >&2; exit 1 ;;
+esac
+ca() {
+  for c in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+    [ -r "$c" ] && { echo "$c"; return 0; }
+  done
+  return 1
+}
+case "${1:-}" in
+  snapshot) echo "$id" ;;
+  docker-args) c=$(ca) && echo "-v $c:/etc/arx-ci/ca.crt:ro" || true ;;
+  build-args) c=$(ca) && echo "--secret id=arx-ci-ca,src=$c" || true ;;
+  prelude) cat <<EOF
+if [ -d /etc/apt ] && ! grep -qs "snapshot $id" /etc/apt/apt.conf.d/80-arx-ci-snapshot; then
+  _snap=$id
+  _img=\$(date -u -d "@\$(stat -c %Y /var/lib/dpkg/status)" +%Y%m%dT%H%M%SZ)
+  if [ "\$(printf '%s\n%s\n' "\$_img" "\$_snap" | sort | tail -n 1)" != "\$_snap" ]; then
+    echo "ci-apt: this image (\$_img) is newer than the apt snapshot (\$_snap): raise APT_SNAPSHOT in .github/ci-images/Dockerfile with the digests" >&2
+    exit 1
+  fi
+  for _f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [ -f "\$_f" ] || continue
+    sed -i -E -e "s#https?://(deb|security)\\.debian\\.org/debian-security/?#http://snapshot.debian.org/archive/debian-security/\$_snap/#g" \\
+      -e "s#https?://deb\\.debian\\.org/debian/?#http://snapshot.debian.org/archive/debian/\$_snap/#g" "\$_f"
+    if [ -f /etc/arx-ci/ca.crt ]; then
+      sed -i -E "s#https?://(archive|security)\\.ubuntu\\.com/ubuntu/?#https://snapshot.ubuntu.com/ubuntu/\$_snap/#g" "\$_f"
+    elif grep -qE '://(archive|security)\\.ubuntu\\.com/' "\$_f"; then
+      echo "ci-apt: no CA store at /etc/arx-ci/ca.crt (scripts/ci-apt docker-args): Ubuntu keeps the live archive" >&2
+    fi
+  done
+  printf '%s\n' "// scripts/ci-apt: snapshot \$_snap" 'Acquire::Check-Valid-Until "false";' 'Acquire::Retries "5";' \\
+    > /etc/apt/apt.conf.d/80-arx-ci-snapshot
+  if [ -f /etc/arx-ci/ca.crt ]; then
+    echo 'Acquire::https::snapshot.ubuntu.com::CaInfo "/etc/arx-ci/ca.crt";' >> /etc/apt/apt.conf.d/80-arx-ci-snapshot
+  fi
+fi
+EOF
+  ;;
+  *) echo "usage: ci-apt snapshot|prelude|docker-args|build-args" >&2; exit 2 ;;
+esac
