@@ -25,7 +25,6 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 # lo que lanza sin pasar por runcmd.run, y por qué (fichero relativo a src/arx → llamadas permitidas)
 DIRECT = {
     "runcmd.py": {"subprocess.run", "maintenance.run"},       # el propio lanzador
-    "modules/response.py": {"subprocess.run"},                # (R5b lo pasa a runcmd)
     "modules/maintenance.py": {"subprocess.Popen"},           # el scope de mantenimiento, con su propio Popen
     "modules/fsworker.py": {"subprocess.Popen"},              # el trabajador de E/S con plazo, con tuberías
     "modules/sensors.py": {"subprocess.Popen"},               # el seguidor del journal (vive lo que el guardián)
@@ -188,7 +187,7 @@ class EveryLaunchGoesThroughRuncmd(unittest.TestCase):
                     missing.append(f"{name}:{node.lineno}")
                 elif ast.unparse(kws["timeout"]) == "runcmd.FOREVER":
                     forever.append(f"{name}:{_qual(parents, node)}")
-        self.assertGreater(calls, 90)
+        self.assertGreater(calls, 150)
         self.assertEqual(missing, [])
         self.assertEqual(set(forever), FOREVER_SITES)
 

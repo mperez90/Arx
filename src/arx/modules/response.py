@@ -52,7 +52,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, kinds, obstime
+from arx import config, kinds, obstime, runcmd
 from arx.i18n import N_, tr
 from arx.modules import admins, procid, procsig, recon, selfnet, vitals
 from arx.redact import printable
@@ -1978,7 +1978,7 @@ def sync_public_ports(cfg: dict | None = None) -> bool:
         script += f"flush set inet arx {name}\n" + \
             (f"add element inet arx {name} {{ {', '.join(str(p) for p in got)} }}\n" if got else "")
     try:
-        r = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
+        r = runcmd.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return False
     if r.returncode == 0:
@@ -2383,7 +2383,7 @@ def _revert_exfil(revert: dict) -> str | None:
         return None
     argv = ["nft", "delete", "rule", "inet", "arx", exfil.CHAIN, "handle", str(int(h))]
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0 and not _GONE_RE.search(r.stderr or ""):
@@ -2396,7 +2396,7 @@ def _ufw_has_rule(rv: dict) -> bool | None:
     if not shutil.which("ufw"):
         return None
     try:
-        out = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=15).stdout or ""
+        out = runcmd.run(["ufw", "status"], capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return None
     mine = rv.get("comment") is not None   # revisión N1: un registro nuevo solo cuenta su regla, la del comentario «arx»
@@ -2431,7 +2431,7 @@ def _apply_revert(revert) -> str | None:
                 return None
             argv = argv + ["comment", UFW_COMMENT]
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+            r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return None
         said = (getattr(r, "stdout", "") or "") + (getattr(r, "stderr", "") or "")
@@ -2440,7 +2440,7 @@ def _apply_revert(revert) -> str | None:
         return " ".join(argv) if getattr(r, "returncode", 1) == 0 else None
     if argv:
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+            r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return None   # la herramienta no responde: sigue en vigor
         if getattr(r, "returncode", 0) != 0 and not _GONE_RE.search(getattr(r, "stderr", "") or ""):
@@ -2497,7 +2497,7 @@ def _apply_revert(revert) -> str | None:
             argv.insert(1, "-U")
         try:
             note_own_write(shutil.which("usermod") or "usermod")
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+            r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return tr("could not restore account '{user}': usermod did not respond", user=user)
         if r.returncode != 0:
@@ -4117,7 +4117,7 @@ def _host_mount(op: str, target: str, src: str = "", expect: tuple[int, int] = (
     except OSError:
         other = False
     try:
-        r = subprocess.run([sys.executable, "-I", "-S", "-c", _HOST_NS, op, src, target, "1" if other else "0",
+        r = runcmd.run([sys.executable, "-I", "-S", "-c", _HOST_NS, op, src, target, "1" if other else "0",
                             str(int(expect[0])), str(int(expect[1]))],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=15, check=False)
@@ -4355,8 +4355,8 @@ def _check_removed(path: str) -> str:
                             r"slice|scope|swap|device)", unit):
             return "gone"
         try:
-            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
-            r = subprocess.run(["systemctl", "show", "-p", "LoadState", "--value", unit], capture_output=True,
+            runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+            r = runcmd.run(["systemctl", "show", "-p", "LoadState", "--value", unit], capture_output=True,
                                text=True, timeout=15)
             return (r.stdout or "").strip() or "?"
         except (OSError, subprocess.TimeoutExpired):
@@ -4989,7 +4989,7 @@ def sweep_orphans() -> list[dict]:
             reload = True
             out.append({"what": "nftset", "unit": unit})
     if reload:
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+        runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
     out += _sweep_ufw()
     out += _sweep_exfil()
     for o in out:
@@ -5010,7 +5010,7 @@ def _sweep_ufw() -> list[dict]:
     if not shutil.which("ufw"):
         return []
     try:
-        listing = subprocess.run(["ufw", "status", "numbered"], capture_output=True, text=True, timeout=15).stdout or ""
+        listing = runcmd.run(["ufw", "status", "numbered"], capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return []
     specs = []
@@ -5035,7 +5035,7 @@ def _sweep_ufw() -> list[dict]:
         if not _still_orphan("ufw", ref):
             continue
         try:
-            r = subprocess.run(["ufw", "delete", *argv, "comment", UFW_COMMENT], capture_output=True, text=True,
+            r = runcmd.run(["ufw", "delete", *argv, "comment", UFW_COMMENT], capture_output=True, text=True,
                                timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             continue
@@ -5055,7 +5055,7 @@ def _sweep_exfil() -> list[dict]:
         h = exfil.find_handle(tag)   # el handle de ahora (la cadena pudo cambiar)
         if not isinstance(h, int) or isinstance(h, bool):
             continue
-        r = subprocess.run(["nft", "delete", "rule", "inet", "arx", exfil.CHAIN, "handle", str(h)],
+        r = runcmd.run(["nft", "delete", "rule", "inet", "arx", exfil.CHAIN, "handle", str(h)],
                            capture_output=True, text=True, timeout=15)
         if r.returncode == 0:
             out.append({"what": "exfil", "rule": tag})
@@ -5253,7 +5253,7 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     argv = ["usermod", "-L", *(["-e", "1"] if not system or keys else []), user]
     note_own_write(shutil.which("usermod") or "usermod")
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
     except subprocess.TimeoutExpired:
         raise   # 03-H8: pudo cerrarla: la intención se queda y reconcile_intents mira /etc/shadow
     except (OSError, subprocess.SubprocessError):
@@ -5294,7 +5294,7 @@ def _samba_flags(user: str) -> str | None:
     if not shutil.which("pdbedit"):
         return None
     try:
-        r = subprocess.run(["pdbedit", "-L", "-v", "-u", user], capture_output=True, text=True, timeout=15)
+        r = runcmd.run(["pdbedit", "-L", "-v", "-u", user], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     m = _SMB_FLAGS.search(r.stdout or "") if r.returncode == 0 else None
@@ -5307,7 +5307,7 @@ def _samba_disable(user: str) -> bool:
     if flags is None or "D" in flags or not shutil.which("smbpasswd"):
         return False
     try:
-        r = subprocess.run(["smbpasswd", "-d", user], capture_output=True, text=True, timeout=15)
+        r = runcmd.run(["smbpasswd", "-d", user], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0
@@ -5317,7 +5317,7 @@ def _samba_enable(user: str) -> bool:
     if not shutil.which("smbpasswd"):
         return False
     try:
-        return subprocess.run(["smbpasswd", "-e", user], capture_output=True, text=True, timeout=15).returncode == 0
+        return runcmd.run(["smbpasswd", "-e", user], capture_output=True, text=True, timeout=15).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -6917,7 +6917,7 @@ def forget(fp: str) -> dict | None:
 # ── ejecución Tier 1 ─────────────────────────────────────────────────────────
 def _ufw_active() -> bool:
     try:
-        r = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=10)
+        r = runcmd.run(["ufw", "status"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return False
     first = (r.stdout.splitlines() or [""])[0].lower()
@@ -6927,7 +6927,7 @@ def _ufw_active() -> bool:
 def _ufw_has_port_rule(port: int) -> bool:
     """¿El admin ya tiene una regla en ufw para este puerto? (`ufw show added`)"""
     try:
-        r = subprocess.run(["ufw", "show", "added"], capture_output=True, text=True, timeout=10)
+        r = runcmd.run(["ufw", "show", "added"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return True  # sin poder comprobarlo, no se arriesga a pisar nada
     return re.search(rf"(?:^|\s){port}(?:/\w+)?(?:\s|$)", r.stdout or "", re.M) is not None
@@ -6983,7 +6983,7 @@ def _arx_table_present() -> bool | None:
 
     def tables() -> str | None:
         try:
-            r = subprocess.run(["nft", "list", "tables"], capture_output=True, text=True, timeout=15)
+            r = runcmd.run(["nft", "list", "tables"], capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return None
         return r.stdout if r.returncode == 0 else None
@@ -7119,7 +7119,7 @@ def _nft_add(revert: dict, timeout: str):
         name, element = _element_of(revert)
     except ValueError as e:
         return subprocess.CompletedProcess(["nft"], 1, "", f"invalid element ({e})")
-    return subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
+    return runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
                           capture_output=True, text=True, timeout=15)
 
 
@@ -7140,7 +7140,7 @@ def _nft_replace(name: str, element: str, timeout: str):
               f"delete element inet arx {name} {{ {element} }}\n"
               f"add element inet arx {name} {{ {element}{timeout} }}\n")
     try:
-        return subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
+        return runcmd.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(["nft", "-f", "-"], 1, "", str(e))
 
@@ -7156,9 +7156,9 @@ def _nft_put(name: str, element: str, timeout_min: int | None):
             r = _nft_replace(name, element, timeout)
             if r.returncode == 0:
                 return r
-        subprocess.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"],
+        runcmd.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"],
                        capture_output=True, text=True, timeout=15)
-    return subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
+    return runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
                           capture_output=True, text=True, timeout=15)
 
 
@@ -7384,7 +7384,7 @@ def _unit_pinned(unit: str) -> bool:
             os.path.exists(os.path.join(_SYSTEMD_DIR, f"{unit}.d", _NFTSET_DROPIN)):
         return True
     try:
-        out = subprocess.run(["systemctl", "show", "-p", "NFTSet", "--value", unit], capture_output=True, text=True,
+        out = runcmd.run(["systemctl", "show", "-p", "NFTSet", "--value", unit], capture_output=True, text=True,
                              timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -7462,7 +7462,7 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
         if not _UNIT_NAME_RE.match(unit) or not _is_linux_root():
             return None, rv
         try:
-            out = (subprocess.run(["systemctl", "show", "-p", "CPUQuotaPerSecUSec", "--value", unit],
+            out = (runcmd.run(["systemctl", "show", "-p", "CPUQuotaPerSecUSec", "--value", unit],
                                   capture_output=True, text=True, timeout=15).stdout or "").strip()
         except (OSError, subprocess.TimeoutExpired):
             return None, rv
@@ -7661,7 +7661,7 @@ class _NftView:
 def _nft_has(name: str, element: str) -> bool | None:
     """Si el elemento está, por `nft get`: True / False, o None si no se puede saber (revisión N7)."""
     try:
-        r = subprocess.run(["nft", "get", "element", "inet", "arx", name, f"{{ {element} }}"],
+        r = runcmd.run(["nft", "get", "element", "inet", "arx", name, f"{{ {element} }}"],
                            capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -7675,7 +7675,7 @@ def _nft_has(name: str, element: str) -> bool | None:
 def _json_set(name: str) -> set[str] | None:
     """Los elementos de UN set de Arx por `nft -j list set` (solo para los de intervalos); set() si no existe."""
     try:
-        r = subprocess.run(["nft", "-j", "list", "set", "inet", "arx", name], capture_output=True, text=True,
+        r = runcmd.run(["nft", "-j", "list", "set", "inet", "arx", name], capture_output=True, text=True,
                            timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -7834,7 +7834,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
             timeout = _native_timeout(max(1, int((exp - now).total_seconds() // 60) + 1)) if exp else \
                 _native_timeout(None)
             try:
-                r = subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
+                r = runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
                                    capture_output=True, text=True, timeout=15)
             except (OSError, subprocess.TimeoutExpired):
                 continue
@@ -7879,7 +7879,7 @@ def _table_listing() -> str | None:
 
     def read() -> str | None:
         try:
-            r = subprocess.run(["nft", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
+            r = runcmd.run(["nft", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
                                timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -8139,7 +8139,7 @@ def sync_c2u_peers() -> bool:
     script = "".join(f"flush set inet arx c2u_peer{v}\n" + (f"add element inet arx c2u_peer{v} {{ {', '.join(sorted(p))} }}\n"
                                                             if p else "") for v, p in peers.items())
     try:
-        return subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True,
+        return runcmd.run(["nft", "-f", "-"], input=script, capture_output=True, text=True,
                               timeout=15).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -8161,9 +8161,9 @@ def ensure_own_exemption(ruleset: str | None = None, fresh: bool = False) -> boo
         # aceptaciones o cortes de otros cgroups; CrowdSec va detrás de la exención (revisión #13)
         return True
     try:   # con handles: lo de antes se quita por su handle y se pone en cabeza
-        handled = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True,
+        handled = runcmd.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True,
                                  text=True, timeout=15).stdout + \
-            subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "output"], capture_output=True,
+            runcmd.run(["nft", "-a", "list", "chain", "inet", "arx", "output"], capture_output=True,
                            text=True, timeout=15).stdout
     except (OSError, subprocess.TimeoutExpired):
         handled = None
@@ -8174,7 +8174,7 @@ def ensure_own_exemption(ruleset: str | None = None, fresh: bool = False) -> boo
 def _old_tarpit_rules() -> list[list[str]]:
     """Las órdenes que quitan el caudal de tarpit de antes (sin `ct state new`), por su handle."""
     try:
-        out = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True, text=True,
+        out = runcmd.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True, text=True,
                              timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -8200,7 +8200,7 @@ def _run_nft_cmds(cmds: list[list[str]], own: bool = False) -> bool:
 
         def run():
             try:
-                return subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
+                return runcmd.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
             except (OSError, subprocess.TimeoutExpired):
                 return None
         try:
@@ -8211,7 +8211,7 @@ def _run_nft_cmds(cmds: list[list[str]], own: bool = False) -> bool:
     try:
         for argv in cmds:
             try:
-                r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+                r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
             except (OSError, subprocess.TimeoutExpired):
                 return False
             if r.returncode != 0:  # sin su regla, meter algo en un set no contiene nada
@@ -8282,7 +8282,7 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
     except OSError:
         integrity.forget_own(target)
         return
-    subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+    runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
 
 
 def _exec_escape(arg: str) -> str:
@@ -8305,7 +8305,7 @@ def _unpin_confinement(name: str) -> None:
         changed |= _remove_own_dropin(target)
     changed |= _strip_arx_nftset(name)
     if changed:
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+        runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
 
 
 _NFTSET_DROPIN = "90-arx-nftset.conf"
@@ -8366,7 +8366,7 @@ def _pin_ssh_live(levels: set[int]) -> None:
     no. Nadie inicia conexiones DESDE ese puerto (lo tiene sshd en escucha), así que la excepción no abre
     salida al servicio confinado: su tráfico nuevo usa puertos efímeros y sigue cayendo."""
     try:
-        listing = subprocess.run(["nft", "list", "chain", "inet", "arx", "output"],
+        listing = runcmd.run(["nft", "list", "chain", "inet", "arx", "output"],
                                  capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return
@@ -8375,11 +8375,11 @@ def _pin_ssh_live(levels: set[int]) -> None:
         set_name = _CONFINE_SETS.get(level)
         if not set_name or f"{_SSH_LIVE_MARK}-{level}" in listing:
             continue
-        r = subprocess.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
+        r = runcmd.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
                             "socket", "cgroupv2", "level", str(level), f"@{set_name}", "accept",
                             "comment", f"{_SSH_LIVE_MARK}-{level}"], capture_output=True, text=True, timeout=15)
         if r.returncode != 0:  # un nft viejo sin `comment`: la regla importa más que su etiqueta
-            subprocess.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
+            runcmd.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
                             "socket", "cgroupv2", "level", str(level), f"@{set_name}", "accept"],
                            capture_output=True, text=True, timeout=15)
 
@@ -8387,7 +8387,7 @@ def _pin_ssh_live(levels: set[int]) -> None:
 def _unpin_ssh_live() -> None:
     """Fuera la excepción de sesiones vivas (ya no queda ssh confinado)."""
     try:
-        out = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "output"],
+        out = runcmd.run(["nft", "-a", "list", "chain", "inet", "arx", "output"],
                              capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return
@@ -8396,7 +8396,7 @@ def _unpin_ssh_live() -> None:
             continue
         m = re.search(r"handle (\d+)", line)
         if m:
-            subprocess.run(["nft", "delete", "rule", "inet", "arx", "output", "handle", m.group(1)],
+            runcmd.run(["nft", "delete", "rule", "inet", "arx", "output", "handle", m.group(1)],
                            capture_output=True, text=True, timeout=15)
 
 
@@ -8493,12 +8493,12 @@ def _confine_ssh_instances(allow: list) -> list[dict]:
         except OSError:
             continue
         for name, elements in _allow_elements(path, allow).items():  # ya, si el slice existe
-            subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
+            runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
                            text=True, timeout=15)
         _nft_cgroup("add", set_name, path)
         done.append({"template": t, "path": path, "set": set_name, "allow": allow})
     if done:
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+        runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
     return done
 
 
@@ -8511,7 +8511,7 @@ def _release_ssh_instances(entries) -> list[str]:
         path = f"system.slice/system-{t}.slice"
         _nft_cgroup("delete", _CONFINE_SETS[2], path)
         for name, elements in _allow_elements(path, _valid_allow(e.get("allow"))).items():
-            subprocess.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
+            runcmd.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
                            text=True, timeout=15)
         try:
             os.unlink(os.path.join(_SYSTEMD_DIR, f"{t}@.service.d", _ALLOW_DROPIN))
@@ -8519,7 +8519,7 @@ def _release_ssh_instances(entries) -> list[str]:
             pass
         done.append(f"{t}@")
     if done:
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+        runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
     return done
 
 
@@ -8544,7 +8544,7 @@ def _allow_set(level: int, fam: int) -> str:
 def _ensure_allow_sets(level: int) -> bool:
     """Sets de excepciones y su regla, ANTES del corte (se inserta al principio de la cadena)."""
     try:
-        listing = subprocess.run(["nft", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
+        listing = runcmd.run(["nft", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
                                  timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -8560,7 +8560,7 @@ def _ensure_allow_sets(level: int) -> bool:
                          "dport", f"@{name}", "accept"])
         for argv in cmds:
             try:
-                if subprocess.run(argv, capture_output=True, text=True, timeout=15).returncode != 0:
+                if runcmd.run(argv, capture_output=True, text=True, timeout=15).returncode != 0:
                     return False
             except (OSError, subprocess.TimeoutExpired):
                 return False
@@ -8584,7 +8584,7 @@ def _pin_allow(unit: str, path: str, allow: list) -> bool:
     nft = shutil.which("nft") or "/usr/sbin/nft"
     lines = []
     for name, elements in _allow_elements(path, allow).items():
-        subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
+        runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
                        text=True, timeout=15)
         lines.append(f"ExecStartPre=-{nft} add element inet arx {name} '{{ {elements} }}'")
     d = os.path.join(_SYSTEMD_DIR, f"{unit}.d")
@@ -8595,19 +8595,19 @@ def _pin_allow(unit: str, path: str, allow: list) -> bool:
                     + "\n".join(lines) + "\n")
     except OSError:
         return False
-    subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+    runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
     return True
 
 
 def _unpin_allow(unit: str, path: str, allow: list) -> None:
     for name, elements in _allow_elements(path, allow).items():
-        subprocess.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
+        runcmd.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
                        text=True, timeout=15)
     try:
         os.unlink(os.path.join(_SYSTEMD_DIR, f"{unit}.d", _ALLOW_DROPIN))
     except OSError:
         return
-    subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+    runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
 
 
 _SYSTEMD_CONTROL_DIR = "/etc/systemd/system.control"  # donde `systemctl set-property` deja NFTSet=
@@ -8669,7 +8669,7 @@ def release_all_confinements() -> int:
         os.unlink(os.path.join(_SYSTEMD_DIR, d, _ALLOW_DROPIN))
     if leftovers:
         try:
-            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+            runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             pass
     return n
@@ -8720,21 +8720,21 @@ def _stop_hold_area() -> None:
                 "result": tr("{n} held process(es) with no block left (the state was lost or emptied): ended when "
                              "uninstalling, as stopping the holding area would have done", n=len(ended))})
     try:
-        ok = subprocess.run(["systemctl", "stop", _HOLD_UNIT], capture_output=True,
+        ok = runcmd.run(["systemctl", "stop", _HOLD_UNIT], capture_output=True,
                             timeout=HOLD_STOP_S).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         ok = False
     if not ok:
         for argv in (["systemctl", "kill", "--signal=SIGKILL", _HOLD_UNIT], ["systemctl", "stop", _HOLD_UNIT]):
             try:
-                subprocess.run(argv, capture_output=True, timeout=10)
+                runcmd.run(argv, capture_output=True, timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 pass
         record({"kind": "hold_area_stop_slow", "sev": "high", "detail": _HOLD_UNIT,
                 "result": tr("the holding area did not stop within {s} s: everything in it was ended with SIGKILL",
                              s=HOLD_STOP_S)})
     try:
-        subprocess.run(["systemctl", "reset-failed", _HOLD_UNIT], capture_output=True, timeout=10)
+        runcmd.run(["systemctl", "reset-failed", _HOLD_UNIT], capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         pass
 
@@ -8805,7 +8805,7 @@ def _nft_setup_scan() -> bool:
             # las reglas de antes (sin el paso a lo público, o con `tcp dport`, que tras el DNAT de Docker ya es el
             # puerto del contenedor), fuera por su handle
             try:
-                handled = subprocess.run(["nft", "-a", "-t", "list", "chain", "inet", "arx", chain],
+                handled = runcmd.run(["nft", "-a", "-t", "list", "chain", "inet", "arx", chain],
                                          capture_output=True, text=True, timeout=15).stdout or ""
             except (OSError, subprocess.TimeoutExpired):
                 handled = ""
@@ -8899,7 +8899,7 @@ def _nft_cgroup(action: str, set_name: str, path: str) -> bool:
     if set_name not in _CONFINE_SETS.values() or not _CGROUP_PATH_RE.match(path) or ".." in path:
         return False
     try:
-        return subprocess.run(["nft", action, "element", "inet", "arx", set_name, f'{{ "{path}" }}'],
+        return runcmd.run(["nft", action, "element", "inet", "arx", set_name, f'{{ "{path}" }}'],
                               capture_output=True, text=True, timeout=15).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -8939,7 +8939,7 @@ def _move_to_scope(pid: int, also: list[int] | None = None) -> dict | None:
         # rompería el runtime. Quien llama suspende en su lugar; el contenedor entero se contiene aparte.
         return None
     try:
-        r = subprocess.run(["busctl", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+        r = runcmd.run(["busctl", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                             "org.freedesktop.systemd1.Manager", "StartTransientUnit",
                             "ssa(sv)a(sa(sv))", scope, "fail", "2", "PIDs", "au", str(len(pids)), *map(str, pids),
                             "Slice", "s", _CONFINE_SLICE, "0"],
@@ -9197,7 +9197,7 @@ def _restore_confinements(report: dict | None = None) -> int:
             if not os.path.isdir(f"/sys/fs/cgroup/{path}"):
                 continue  # el servicio está parado o el proceso ya no existe
             try:
-                there = subprocess.run(["nft", "get", "element", "inet", "arx", set_name,
+                there = runcmd.run(["nft", "get", "element", "inet", "arx", set_name,
                                         f'{{ "{path}" }}'], capture_output=True, timeout=15).returncode == 0
             except (OSError, subprocess.TimeoutExpired):
                 report["failed"] += 1
@@ -9215,7 +9215,7 @@ def _restore_confinements(report: dict | None = None) -> int:
                     f"/sys/fs/cgroup/system.slice/system-{e['template']}.slice"):
                 path = f"system.slice/system-{e['template']}.slice"
                 for name, elements in _allow_elements(path, _valid_allow(e.get("allow"))).items():
-                    subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"],
+                    runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"],
                                    capture_output=True, text=True, timeout=15)
                 if _nft_cgroup("add", _CONFINE_SETS[2], path):
                     restored += 1
@@ -9237,7 +9237,7 @@ def _confined_already(set_name: str, cgroup: str) -> bool:
     """¿Este cgroup ya está en el set? La re-aplicación (drop-in, set-property, daemon-reload de nuevo)
     no aporta nada y cada una fue una sacudida para las sesiones vivas (B43)."""
     try:
-        return subprocess.run(["nft", "get", "element", "inet", "arx", set_name, f'{{ "{cgroup}" }}'],
+        return runcmd.run(["nft", "get", "element", "inet", "arx", set_name, f'{{ "{cgroup}" }}'],
                               capture_output=True, timeout=15).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -9383,12 +9383,12 @@ def _hold_area() -> str | None:
              "SuccessExitStatus", "(aiai)", "0", str(len(sigs)), *sigs,   # muera como muera el guardián (N1)
              "ExecStart", "a(sasb)", "1", sleep, "2", sleep, "infinity", "false", "0"]
     try:
-        r = subprocess.run(start, capture_output=True, text=True, timeout=15)
+        r = runcmd.run(start, capture_output=True, text=True, timeout=15)
         if r.returncode != 0:
             # una zona anterior que se quedó «activa (exited)» sin cgroup (ya sin nada retenido): fuera y otra vez
-            subprocess.run(["systemctl", "stop", _HOLD_UNIT], capture_output=True, timeout=30)
-            subprocess.run(["systemctl", "reset-failed", _HOLD_UNIT], capture_output=True, timeout=15)
-            r = subprocess.run(start, capture_output=True, text=True, timeout=15)
+            runcmd.run(["systemctl", "stop", _HOLD_UNIT], capture_output=True, timeout=30)
+            runcmd.run(["systemctl", "reset-failed", _HOLD_UNIT], capture_output=True, timeout=15)
+            r = runcmd.run(start, capture_output=True, text=True, timeout=15)
         if r.returncode != 0:
             return None
         procs: list[str] = []
@@ -9719,7 +9719,7 @@ def _unit_pids(cg: str) -> set[int]:
     if not unit.endswith(".service"):
         return set()
     try:
-        out = subprocess.run(["systemctl", "show", "-p", "MainPID", "-p", "ControlPID", "--value", "--", unit],
+        out = runcmd.run(["systemctl", "show", "-p", "MainPID", "-p", "ControlPID", "--value", "--", unit],
                              capture_output=True, text=True, timeout=3).stdout
     except (OSError, subprocess.SubprocessError):
         return set()
@@ -10046,7 +10046,7 @@ def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
     with _write_ahead(finding, revert, THROTTLE_TTL_MIN) as w:   # 03-H8: anotado antes de limitarlo
         if not w.ok:
             return w.refusal, None
-        r = subprocess.run(["systemctl", "set-property", "--runtime", unit, f"CPUQuota={THROTTLE_QUOTA}"],
+        r = runcmd.run(["systemctl", "set-property", "--runtime", unit, f"CPUQuota={THROTTLE_QUOTA}"],
                            capture_output=True, text=True, timeout=15)
         if r.returncode != 0:
             return tr("could not limit {unit} ({v})", unit=unit, v=r.stderr.strip()[:60]), None
@@ -10146,7 +10146,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             with _write_ahead(finding, revert) as w:   # 03-H8: una regla de ufw sobrevive a un reinicio
                 if not w.ok:
                     return w.refusal, None
-                r = subprocess.run(["ufw", "prepend", "deny", f"{port}/{proto}", "comment", UFW_COMMENT],
+                r = runcmd.run(["ufw", "prepend", "deny", f"{port}/{proto}", "comment", UFW_COMMENT],
                                    capture_output=True, text=True, timeout=15)
                 if r.returncode == 0:
                     w.commit()
@@ -10341,7 +10341,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                               group=None if ttl_min else finding.get("group")) as w:   # 03-H8: ufw sobrevive a reinicios
                 if not w.ok:
                     return w.refusal, None
-                r = subprocess.run(["ufw", "prepend", "deny", "from", ip, "comment", UFW_COMMENT],
+                r = runcmd.run(["ufw", "prepend", "deny", "from", ip, "comment", UFW_COMMENT],
                                    capture_output=True, text=True, timeout=15)
                 if r.returncode == 0:
                     w.commit()
