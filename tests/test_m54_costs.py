@@ -215,8 +215,8 @@ class RepeatedFindingsAreCountedNotRewritten(unittest.TestCase):
         self.assertEqual(self.on_disk()[self.fp]["seen"], 4)
 
     def test_the_flush_is_registered_for_the_exit_of_the_process(self):
-        with open(self.r.__file__, encoding="utf-8") as f:
-            self.assertIn("atexit.register(flush_seen)", f.read())
+        with open(self.r.__file__, encoding="utf-8") as f:   # al salir, con su plazo para el cerrojo
+            self.assertIn("atexit.register(flush_seen, timeout=EXIT_LOCK_S)", f.read())
 
 
 # ── (1b) guard._prepare: un hallazgo verificado e idéntico no se vuelve a enriquecer ─────────────────────────
