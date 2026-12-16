@@ -1408,6 +1408,9 @@ class Keeper:
         self.sg = None
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
+        # B101: las últimas ventanas abiertas por una cuenta, con la sesión (loginuid, sessionid) que las abrió y cuándo
+        # estuvieron abiertas: lo escrito desde esa sesión en ese tiempo es de esa cuenta (opwrites)
+        self.windows: list[dict] = []
         self.last_window = 0.0                 # cuándo se cerró (o se cierra) la última ventana
         self.shutdown = False
         self.watch_path = watch_path
@@ -2793,6 +2796,7 @@ class Keeper:
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
+                     "windows": [dict(w) for w in self.windows if w["until"] > time.time() - WINDOWS_TELL_S],
                      "last_window": self.last_window, "word": word_print(self.word),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "trusted": getattr(self, "trusted", None),
@@ -3559,6 +3563,15 @@ class Keeper:
     def _unlock_until(self, until: float, pid, what: str, account: str | None = None) -> dict:
         self.unlocked_until = until
         self.last_window = until or time.time()
+        # B101: quién la abrió, de lo que el kernel dice del proceso que lo pidió (su loginuid y su sesión de
+        # auditoría); cerrarla (o abrir otra) acaba la anterior ahora
+        now = time.time()
+        for w in self.windows:
+            w["until"] = min(w["until"], now)
+        ident = _session_of(pid) if account and until > now else None
+        if ident:
+            self.windows = (self.windows + [{"account": account, "loginuid": ident[0], "ses": ident[1], "since": now,
+                                             "until": until}])[-WINDOWS_KEPT:]
         if self.sg is not None:
             self.sg.unlock(time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0)
         if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
@@ -3665,6 +3678,28 @@ def _peer_pid(c: socket.socket) -> int | None:
         return struct.unpack("3i", raw)[0]
     except OSError:
         return None
+
+
+WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con su sesión
+WINDOWS_TELL_S = 20 * 60   # y las que se cuentan al preguntar: las abiertas hace menos que esto (lo «recién escrito»)
+
+
+def _session_of(pid) -> tuple[int, int] | None:
+    """(loginuid, sessionid) de un proceso, del kernel; None si no viene de un inicio de sesión (lo mismo que
+    opwrites.identity, aquí sin importar nada: el gate no carga módulos nuevos mientras corre)."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    out = []
+    for name in ("loginuid", "sessionid"):
+        try:
+            with open(f"/proc/{pid}/{name}", "rb") as f:
+                v = int(f.read(32).strip() or b"-1")
+        except (OSError, ValueError):
+            return None
+        if v < 0 or v == 4294967295:
+            return None
+        out.append(v)
+    return out[0], out[1]
 
 
 def _comm(pid) -> str | None:
@@ -4590,6 +4625,8 @@ def run(args) -> int:
             return 1
         print(tr("✓ Open for {m} min: you can stop or restart Arx now (systemctl stop|restart arx). It closes by "
                  "itself; to close it now:  arx protect lock", m=minutes))
+        print(tr("  What you write from this session while it is open counts as yours: a service that runs a script "
+                 "you deploy now is not stopped."))
         return 0
     cfg.setdefault("protect", {})["enabled"] = False
     config.save_config(cfg)

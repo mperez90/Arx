@@ -9566,6 +9566,18 @@ ES = {
         "systemctl no respondió en {s} s: vuelve a intentarlo",
     "  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx":
         "  nftables no respondió: quita a mano la tabla de Arx con  sudo nft delete table inet arx",
+    "  What you write from this session while it is open counts as yours: a service that runs a script you deploy "
+    "now is not stopped.":
+        "  Lo que escribas desde esta sesión mientras está abierta cuenta como tuyo: un servicio que ejecute un script "
+        "que despliegues ahora no se para.",
+    "if it is your deployment: arx accept, with your account; to deploy without stopping the service, open Arx's "
+    "window first (arx protect unlock) and write it from that session":
+        "si es tu despliegue: arx accept, con tu cuenta; para desplegar sin parar el servicio, abre antes la ventana de "
+        "Arx (arx protect unlock) y escríbelo desde esa sesión",
+    "{unit} ran {script}, written {s} s before by the account {account} with Arx's window open, from the session that "
+    "opened it: allowed":
+        "{unit} ejecutó {script}, escrito {s} s antes por la cuenta {account} con la ventana de Arx abierta, desde la "
+        "sesión que la abrió: permitido",
     "{n} block(s) could not be checked or put back in the kernel: an error inside Arx (counted in arx doctor)":
         "{n} bloqueo(s) no se pudieron comprobar ni reponer en el kernel: un error dentro de Arx (contado en arx doctor)",
     "the others were put back; the next sweep tries these again":

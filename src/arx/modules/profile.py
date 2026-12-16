@@ -1779,6 +1779,8 @@ def _exec_finding(ev: dict, why: str) -> dict:
         sev, harm = "high", [tr("a service ran a script it had just written or downloaded, from no package")]
         detail = tr("{unit} ran {script} with {exe}: written {s} s before and installed by no package (downloaded "
                     "and run?)", unit=unit, script=ev.get("script") or "?", exe=exe, s=ev["script_fresh"])
+        detail += " · " + tr("if it is your deployment: arx accept, with your account; to deploy without stopping the "
+                             "service, open Arx's window first (arx protect unlock) and write it from that session")
         if ev.get("script_alert_only"):
             sev, harm = "med", []
     elif why == "tmp_script":
@@ -1925,6 +1927,19 @@ def _caps_findings(now_mono: float | None = None) -> list[dict]:
     return out
 
 
+def _note_authorized_script(ev: dict) -> None:
+    """B101: un servicio ejecuta un script recién escrito que escribió una persona de Arx con la ventana de su cuenta
+    abierta, desde la sesión que la abrió (opwrites): no se para; queda en el registro quién y cuándo."""
+    from arx.modules import response
+    a = ev["script_authorized"]
+    response.record({"kind": "script_authorized", "sev": "info",
+                     "detail": tr("{unit} ran {script}, written {s} s before by the account {account} with Arx's window "
+                                  "open, from the session that opened it: allowed", unit=ev["unit"].rsplit("/", 1)[-1],
+                                  script=a.get("script") or "?", s=a.get("age"), account=a.get("account")),
+                     "target": {"pid": ev.get("pid"), "unit": ev.get("unit"), "script": a.get("script"),
+                                "account": a.get("account"), "loginuid": a.get("loginuid"), "session": a.get("ses")}})
+
+
 def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = None) -> list[dict]:
     """Aprende lo que lanza cada servicio mientras se le observa; después, lo nuevo se aísla y se avisa."""
     from arx.modules import execwatch
@@ -1959,6 +1974,8 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
             why = "tmp_script"
         else:
             why = None
+        if ev.get("script_authorized"):
+            _note_authorized_script(ev)
         if not why and s and not (_EXEC_FREE.match(s["unit"]) or _OBSERVE_ONLY.match(s["unit"])):
             phase = _exec_phase(s, now, cfg)
             known = set(s.setdefault("execs", []))

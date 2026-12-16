@@ -168,6 +168,11 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
         cg = cg[len(root) + 1:]
     if cg:
         _count_unit(cg)
+    if not root and (sm := _SESSION_SCOPE_RE.match(cg)):   # B101: de qué sesión es (opwrites), sin leer nada más
+        _sessions.pop(pid, None)
+        _sessions[pid] = (time.monotonic(), int(sm.group(1)), int(sm.group(2)))
+        while len(_sessions) > SESSIONS_MAX:
+            _sessions.popitem(last=False)
     match = _service_match(cg)
     if not match:
         if cg:  # leído y no es de un servicio: netlink no tiene que esperar un aviso que nunca se guardará
@@ -250,6 +255,23 @@ def take_exec_counts() -> dict[str, int]:
     global _exec_units
     counts, _exec_units = _exec_units, {}
     return counts
+
+
+# B101 (opwrites): la sesión de cada exec de una sesión de usuario, de su cgroup (user-<loginuid>.slice/session-<n>.scope:
+# logind nombra la sesión con la de auditoría), para saber quién escribió un fichero aunque el proceso ya terminara
+# cuando llega el aviso de la escritura (un `cp` vive milisegundos)
+_SESSION_SCOPE_RE = re.compile(r"^user\.slice/user-(\d+)\.slice/session-(\d+)\.scope$")
+SESSIONS_MAX = 4096
+SESSION_TTL_S = 120.0
+_sessions: "collections.OrderedDict[int, tuple[float, int, int]]" = collections.OrderedDict()
+
+
+def session_of(pid: int) -> tuple[int, int] | None:
+    """(loginuid, sesión) del último exec de ese pid en una sesión de usuario, si fue hace poco; si no, None."""
+    hit = _sessions.get(pid)
+    if hit and 0 <= time.monotonic() - hit[0] <= SESSION_TTL_S:
+        return hit[1], hit[2]
+    return None
 
 
 def rejected(pid: int) -> bool:

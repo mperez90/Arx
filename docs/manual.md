@@ -1654,6 +1654,28 @@ show the pause while it lasts.
 A pause is not the same as stopping Arx. To stop it for real (for example, to reboot into maintenance),
 there is `arx protect unlock` and stopping the service (section 11.16).
 
+### 7.14 Deploying your own scripts with `--enforce`
+
+When a service runs a script that was written a few minutes ago and that no package installed (your application in
+`/opt`, a script in `/usr/local` or `/srv`), Arx suspends that process, leaves it without network and tells you. Your
+own deployments go through your account:
+
+```bash
+sudo arx protect unlock --minutes 15     # the window, with your account (maintain: key and code)
+sudo cp myapp.py /opt/myapp/myapp.py     # the new version, from this same session
+sudo systemctl restart myapp             # it runs, and Arx does not stop it
+sudo arx protect lock                    # close the window when you are done (or let it expire)
+```
+
+- What you write **from the session that opened the window, while it is open**, counts as yours. The service that
+  runs it keeps running, and the incident log records who wrote it and when (`script_authorized`).
+- Who wrote each file comes from the kernel: the login and the session of the process that wrote it. Who opened the
+  window, and from which session, is held by Arx's gate. Both have to match at the moment of writing.
+- A file written from another session, after the window closed, or changed afterwards by anyone else is stopped as
+  usual.
+- If Arx stopped your deployment, the alert says so in one line: `sudo arx accept <id>` with your account gives the
+  service back, and from then on that service may run scripts that way.
+
 ## 8. When an alert arrives
 
 Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md). In short:

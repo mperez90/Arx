@@ -1668,6 +1668,27 @@ dura.
 Una pausa no es lo mismo que parar Arx. Para pararlo de verdad (por ejemplo, para reiniciar en mantenimiento) están
 `arx protect unlock` y la parada del servicio (sección 11.16).
 
+### 7.14 Desplegar tus propios scripts con `--enforce`
+
+Cuando un servicio ejecuta un script escrito hace unos minutos que ningún paquete instaló (tu aplicación en `/opt`, un
+script en `/usr/local` o en `/srv`), Arx suspende ese proceso, lo deja sin red y te avisa. Tus despliegues van con tu
+cuenta:
+
+```bash
+sudo arx protect unlock --minutes 15     # la ventana, con tu cuenta (maintain: clave y código)
+sudo cp miapp.py /opt/miapp/miapp.py     # la versión nueva, desde esta misma sesión
+sudo systemctl restart miapp             # se ejecuta, y Arx no lo para
+sudo arx protect lock                    # cierra la ventana al terminar (o deja que caduque)
+```
+
+- Lo que escribes **desde la sesión que abrió la ventana, mientras está abierta**, cuenta como tuyo. El servicio que
+  lo ejecuta sigue en marcha, y el registro de incidentes apunta quién lo escribió y cuándo (`script_authorized`).
+- Quién escribió cada fichero lo dice el núcleo: el inicio de sesión y la sesión del proceso que lo escribió. Quién
+  abrió la ventana, y desde qué sesión, lo guarda el gate de Arx. Las dos cosas tienen que coincidir al escribirlo.
+- Un fichero escrito desde otra sesión, con la ventana ya cerrada, o cambiado después por otro se para como siempre.
+- Si Arx paró tu despliegue, el aviso lo dice en una línea: `sudo arx accept <id>` con tu cuenta le devuelve el
+  servicio, y desde entonces ese servicio puede ejecutar scripts así.
+
 ## 8. Cuando llega una alerta
 
 Cada alerta lleva el id de un hallazgo. La guía completa está en [docs/runbook.md](runbook.md). En
