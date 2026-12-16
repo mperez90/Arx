@@ -13,9 +13,9 @@ import importlib
 import sys
 import types
 
-from arx.modules.response import _core
+from arx.modules.response import _core, accounts_lock, confinement, freezer, quarantine, vault
 
-_PARTS = (_core,)
+_PARTS = (vault, quarantine, accounts_lock, freezer, confinement, _core)
 
 if "_HOLDERS" in globals():   # importlib.reload(response): los submódulos también vuelven a cargarse
     _PARTS = tuple(importlib.reload(m) for m in _PARTS)
