@@ -659,7 +659,9 @@ def _detector_name(fn) -> str:
     name = getattr(f, "__name__", "") or type(f).__name__
     code = getattr(f, "__code__", None)
     if name != "<lambda>" or code is None:
-        mod = str(getattr(f, "__module__", "") or "").rsplit(".", 1)[-1]
+        mod = str(getattr(f, "__module__", "") or "")
+        # 05-B R4: response es un paquete; sus detectores se siguen llamando «response.…» (el nombre va en la huella)
+        mod = "response" if mod.startswith("arx.modules.response.") else mod.rsplit(".", 1)[-1]
         return f"{mod}.{name}" if mod and mod not in ("guard", "builtins") else name
     names = list(code.co_names)
     if not names:

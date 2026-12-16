@@ -1,0 +1,358 @@
+"""Arx · response · decide: la decisión: una huella a la vez y lo que se hace con cada hallazgo (handle) (revisión 0.1.2, 05-B R4)."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+import threading
+import time
+
+from arx import config
+from arx.i18n import tr
+from arx.modules import vitals
+from arx.modules.response import _base, accounts_lock, actuators, blocking, confinement, findings_store, netmem, policy, tier1, tier2
+
+
+# Revisión independiente (baja): la hora de la decisión viaja a las acciones (lo que ya estaba bloqueado se mide con
+# ella, y el registro nace con ella), sin cambiar la firma de cada ejecutor. Por hilo.
+_decision = threading.local()
+
+
+def _decision_now():
+    return getattr(_decision, "now", None)
+
+
+# Revisión independiente (H, diseño 7a): con el cerrojo de estado suelto durante la acción (04-M2), dos `handle` del
+# MISMO hallazgo a la vez (el hilo de exec y el barrido; el guardián y un `arx guard --once --enforce`) actuaban los
+# dos: dos registros, dos acciones del freno (minero 1/10, fuerza bruta 2/10 en la VM). Ahora cada hallazgo reserva su
+# huella mientras se decide y se actúa: un `flock` por franja (ACT_STRIPES ficheros en /run/arx/act, por el hash de la
+# huella), tomado ANTES que el cerrojo de estado (orden: franja → estado, siempre igual; nadie toma una franja con el
+# estado tomado). El segundo espera a que el primero termine y entonces ve «ya contenido». Si la espera vence (otro
+# atascado más de ACT_WAIT_S), sigue sin reserva: nunca se queda sin contener por esperar.
+ACT_STRIPES = 256
+ACT_WAIT_S = 120.0
+_stripe_stopped: dict[int, dict] = {}
+
+
+@contextlib.contextmanager
+def _reserve_fp(fp: str):
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    base = config.run_dir() or config.state_dir()
+    n = int(hashlib.sha1(str(fp).encode("utf-8", "surrogateescape")).hexdigest()[:4], 16) % ACT_STRIPES
+    fd = None
+    try:
+        (base / "act").mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(base / "act" / f"{n:02x}.lock", os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+        # revisión N9: un titular PARADO (un `arx` con Ctrl+Z que tiene la franja) haría esperar ACT_WAIT_S cada vez;
+        # como en config.locked (R10), mientras siga siendo ese proceso y siga parado, la espera es casi cero
+        wait = ACT_WAIT_S
+        held = _stripe_stopped.get(n)
+        if held:
+            now_st = config._proc_state(held["pid"])
+            if now_st and now_st.get("state") in ("T", "t") and now_st.get("start") == held.get("start"):
+                wait = config.STOPPED_HOLDER_WAIT_S
+            else:
+                _stripe_stopped.pop(n, None)
+        deadline = time.monotonic() + wait
+        delay = 0.005
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _stripe_stopped.pop(n, None)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    h = config._holder(fd)
+                    if h and h.get("state") in ("T", "t"):
+                        _stripe_stopped[n] = h
+                    os.close(fd)
+                    fd = None
+                    break
+                time.sleep(delay)
+                delay = min(delay * 2, 0.05)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def handle(finding: dict, enforce: bool = False, authorized: bool = False,
+           cfg: dict | None = None, now=None) -> dict:
+    """Decide y registra la respuesta a un hallazgo (ver `_handle`)."""
+    now = now or _base._now()
+    prev = _decision_now()
+    _decision.now = now
+    try:
+        if config.holds("state"):   # quien llama ya tiene el estado: tomar la franja después rompería el orden
+            return _handle(finding, enforce, authorized, cfg, now)
+        with _reserve_fp(policy.fingerprint(finding)):
+            return _handle(finding, enforce, authorized, cfg, now)
+    finally:
+        _decision.now = prev
+
+
+def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
+            cfg: dict | None = None, now=None) -> dict:
+    """Decide y registra la respuesta a un hallazgo. Devuelve el desenlace.
+
+    `outcome["new"]` es True solo la primera vez que se ve esta amenaza: es la señal que
+    usan las alertas y el motor LLM para no repetirse cada barrido.
+    """
+    now = now or _base._now()
+    plan = policy.classify(finding)
+    if plan.get("recheck_tx"):   # esperar a que cierre la transacción, como mucho media hora (un cerrojo retenido)
+        try:
+            since = float((config.read_json(findings_store._findings_path(), {}).get(policy.fingerprint(finding)) or {}).get("recheck_tx") or 0)
+        except (TypeError, ValueError):
+            since = 0.0
+        if since and now.timestamp() - since > policy.TX_WAIT_MAX_S:
+            plan = policy.classify(finding, tx_wait_over=True)
+    tier = plan["tier"]
+    fp = policy.fingerprint(finding)
+    burst = finding.get("burst") if isinstance(finding.get("burst"), dict) else None  # un estado más de la ráfaga de un fichero
+    outcome = {
+        "fp": fp,
+        "sev": finding.get("sev"),
+        "detail": finding.get("detail"),
+        "tier": tier,
+        "remediation": plan["action"],
+        "reversible": plan["reversible"],
+        "finding_kind": finding.get("kind"),
+        # PID + nacimiento + ejecutable conservan la identidad del exec; también viajan las
+        # razones de alerta sin contención. `record` aplica redacción recursiva a todo el outcome.
+        "target": finding.get("target") or {},
+        # el porqué viaja con el incidente: quien lee una alerta tiene que poder decidir con él
+        "why": finding.get("why"),
+    }
+    from arx.modules.selfprofile import section
+    batch = findings_store._batch_state()
+    with config.locked():
+        with section("handle.read_findings"):
+            st = findings_store._read_findings()  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
+        if batch["depth"] and batch["entries"]:   # 04-M3: lo de este barrido que aún no está en disco
+            st.update({k: dict(v[0]) for k, v in batch["entries"].items()})
+        on_disk = fp in st and fp not in batch["entries"]
+        entry = st.get(fp)
+        if isinstance(entry, dict):
+            entry = dict(entry)   # se cambia abajo: una copia (la de `_read_findings` es la de su caché)
+        back = isinstance(entry, dict) and bool(entry.get("gone_at"))  # se fue y vuelve: otra vez (reinfección)
+        # W12: un SUID/SGID puesto OTRA vez (otro acto de auditd sobre la misma ruta) es otra vez, aunque el barrido de
+        # cada hora no haya llegado a ver que se fue entre medias
+        act = (finding.get("target") or {}).get("act") if finding.get("kind") in ("suid_new", "sgid_new") else None
+        again = bool(act) and isinstance(entry, dict) and not back and entry.get("act") != act
+        # B97: lo que se dejó para cuando terminara una transacción de paquetes se juzga otra vez, como nuevo
+        recheck = isinstance(entry, dict) and bool(entry.get("recheck_tx")) and not plan.get("recheck_tx")
+        if recheck:
+            entry.pop("recheck_tx", None)
+        outcome["new"] = entry is None or back or again or recheck
+        if back:
+            outcome["reappeared"] = entry.pop("gone_at")
+            entry.pop("gone_o", None)
+        elif again:
+            outcome["reappeared"] = entry.get("last_seen")
+        entry = entry or {"first_seen": _base._iso(now), "seen": 0, "kind": finding.get("kind"),
+                          "detail": finding.get("detail"), "set": finding.get("set"),
+                          "item": finding.get("item"), "vaccine": finding.get("vaccine"),
+                          "ip": (finding.get("target") or {}).get("ip"),
+                          **({"human_cleared": True} if finding.get("kind") == "login_users" and accounts_lock._was_cleared(fp) else {})}
+        entry["seen"] += 1
+        entry["last_seen"] = _base._iso(now)
+        if (m := blocking._obs_for(now)) is not None:
+            entry["seen_o"] = m
+        if plan.get("recheck_tx") and not entry.get("recheck_tx"):
+            entry["recheck_tx"] = now.timestamp()
+        if act:
+            entry["act"] = act
+        revised = bool(burst) and not outcome["new"]
+        if revised:  # el mismo incidente con el estado más reciente (lo nuevo ya lo trae `entry`)
+            entry["detail"] = finding.get("detail")
+            outcome["revision"] = burst.get("n")
+            if burst.get("phase") in ("escalated", "closing"):
+                outcome["renotify"] = burst["phase"]  # lo que el barrido siguiente avisa aunque no sea nuevo
+
+        reason = policy.protected_reason(finding, cfg) if tier == 1 else None
+        if tier == 0:
+            status = tr("observed and logged")
+        elif tier == 1 and reason:
+            outcome["tier"] = 0
+            status = tr("protected ({reason}): observed only", reason=reason)
+        elif tier == 1 and (blk := blocking._active_block(fp, now)):
+            status = tr("already contained (active block {blk})", blk=blocking._until(blk))
+            with config.released():   # 04-M2: la acción, sin retener el cerrojo (cada paso toma el suyo)
+                n = confinement._extend_containment(blk) if enforce else 0
+            if n:
+                status += tr(" · and {n} new process(es) of the same program", n=n)
+            pid = (finding.get("target") or {}).get("pid")
+            if enforce and finding.get("kind") == "unexpected_exec" and \
+                    pid not in actuators._contained_pids(fp):  # otro proceso del mismo hijo: también, bajo el mismo aviso
+                with config.released():
+                    more, revert = actuators._contain_process(finding.get("target") or {}, finding)
+                if revert:
+                    status += f" · {more}"
+        elif tier in (1, 2) and (exc := blocking._learned_exception(finding)):
+            # E6: lo confirmaste tú como normal. Queda en el registro, sin acción ni aviso, hasta que caduque
+            outcome["tier"] = 0
+            outcome["learned"] = exc.get("expires")
+            status = tr("matches what you confirmed as normal on {at} (until {until}): logged, no action. To undo it:  "
+                        "arx ai learned --forget {bfp}", at=str(exc.get("at"))[:10], until=str(exc.get("expires"))[:10],
+                        bfp=finding.get("bfp"))
+        elif tier == 1 and (rev := blocking._reverted_by_you(finding)):
+            # E5: lo deshiciste tú. El mismo comportamiento no se vuelve a contener solo: se vigila y se avisa
+            outcome["tier"] = 0
+            outcome["reverted_before"] = rev.get("at")
+            status = tr("you reverted this same behavior on {at}: watching it, not acting again on my own. To have "
+                        "Arx act again:  arx ai decisions --forget {bfp}", at=str(rev.get("at"))[:16],
+                        bfp=finding.get("bfp"))
+        elif tier == 1 and enforce and finding.get("kind") in _base.NET_ORIGIN_KINDS \
+                and (finding.get("target") or {}).get("ip") \
+                and (entry.get("blocked_before") or netmem.repeat_ttl((finding.get("target") or {})["ip"], now) > _base.DEFAULT_TTL_MIN) \
+                and not blocking.breaker_tripped(now, finding.get("sev"), finding):
+            # Quien vuelve (con la misma huella tras caducar su bloqueo, o con otra: la de la fuerza bruta cambia con
+            # el número de fallos) se bloquea otra vez y más tiempo, sin preguntar: es el mismo ataque (servidor
+            # de pruebas, 2026-12-10). Antes quedaba como Tier 2 pendiente y sin bloqueo.
+            ttl = netmem.repeat_ttl((finding.get("target") or {})["ip"], now) if finding.get("kind") in _base.ESCALATE_KINDS \
+                else _base.DEFAULT_TTL_MIN
+            with config.released():   # 04-M2
+                status, revert = netmem._net_block(finding, cfg, now, ttl)
+            if revert and revert.get("existing"):
+                # 07-#7: sigue bloqueada (el mismo ataque, con otra cuenta de fallos): ni ha vuelto ni es otra acción
+                outcome["revert"] = revert
+            elif revert:
+                entry.pop("blocked_before", None)
+                outcome["revert"], outcome["repeat_ttl_min"] = revert, ttl
+                blocking._note_action(now, finding=finding)
+                status = tr("came back: blocked again, for longer ({d}) · {done}", d=netmem._span_text(ttl), done=status)
+            elif entry.get("blocked_before"):   # no se pudo bloquear (sin nft, ufw inactivo): decide una persona
+                outcome["tier"] = 2
+                pid = tier2._add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
+                                                          action=plan['action'])})
+                outcome["pending_id"] = pid
+                status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
+                            "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {status}"
+        elif tier == 1 and entry.get("blocked_before") and enforce and policy._hold_worthy(finding, {"tool": "sigstop"}) \
+                and not blocking.breaker_tripped(now, finding.get("sev"), finding):
+            # Volvió tras caducar su bloqueo y sigue con señales claras de daño (en pruebas, el bot siguió
+            # así). Con la retención no hay bucle de bloquear y soltar: se suspende otra vez y queda retenido hasta que
+            # decidas; la decisión de terminarlo queda pendiente. También lo que se escapó con una versión anterior.
+            pid = tier2._add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
+                                                      action=plan['action'])})
+            outcome["pending_id"] = pid
+            with config.released():   # 04-M2
+                done, revert = tier1._execute_tier1(finding, cfg)
+            if revert:
+                blocking._note_action(now, finding=finding)
+                for b in (blocks := blocking._load_blocks()):
+                    if b.get("fp") == fp and b.get("revert") == revert:   # retenido ya: no espera a otra hora
+                        b["expires_at"], b["held_at"] = None, _base._iso(now)
+                        b.pop("exp_o", None)
+                blocking._save_blocks(blocks)
+                outcome["revert"] = revert
+                status = tr("came back after its block expired, with clear signs of harm: {done} · arx authorize "
+                            "{pid} ends it", done=done, pid=pid)
+            else:
+                outcome["tier"] = 2
+                status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
+                            "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {done}"
+        elif tier == 1 and entry.get("blocked_before"):
+            outcome["tier"] = 2
+            pid = tier2._add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
+                                                      action=plan['action'])})
+            outcome["pending_id"] = pid
+            status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
+                        "or accept: arx accept {fp}", pid=pid, fp=fp)
+        elif tier == 1 and not enforce:
+            outcome["would_act"] = True   # W6: el informe «esto habría bloqueado hoy» lo cuenta por este campo
+            status = tr("automatic proposal: enable --enforce to apply")
+        elif tier == 1 and (budget := blocking.OWN_BUDGET.get(finding.get("kind"))) and \
+                len(blocking.recent_actions(now, budget)) >= blocking.MAX_THROTTLES_PER_HOUR:
+            status = tr("automatic slow-downs: already {n} in the last hour → observing only",
+                        n=blocking.MAX_THROTTLES_PER_HOUR)
+        elif tier == 1 and not blocking.OWN_BUDGET.get(finding.get("kind")) \
+                and blocking.breaker_tripped(now, finding.get("sev"), finding) \
+                and not (finding.get("target") or {}).get("stopped"):
+            # lo que el vigilante ya congeló se registra igual: si no, quedaría congelado sin forma de soltarlo
+            status = tr("SAFETY BRAKE: too many automatic actions in the last hour for {what} → observing only",
+                        what=blocking.brake_origin(finding) or blocking.brake_class(finding))
+        elif tier == 1:
+            with config.released():   # 04-M2: nft, systemctl o usermod, sin que la CLI y Telegram esperen detrás
+                if finding.get("kind") in _base.NET_ORIGIN_KINDS and (finding.get("target") or {}).get("ip"):
+                    status, revert = netmem._net_block(finding, cfg, now, _base.DEFAULT_TTL_MIN)
+                else:
+                    status, revert = tier1._execute_tier1(finding, cfg)
+            if revert:
+                outcome["revert"] = revert
+                try:   # W11: a AbuseIPDB, solo si lo activaste (en otro hilo; nunca espera)
+                    from arx.modules import intel
+                    if not netmem.syn_only(finding):   # revisión D2: lo que solo tiene SYN es falsificable: no sale
+                        intel.queue_report(finding)
+                except Exception as _err:  # noqa: BLE001
+                    vitals.swallowed("response._handle", _err)
+                    pass
+                # lo que el vigilante ya congeló no gasta el freno: en una cadena de ataque, el cupo
+                # queda para lo que aún necesita decisión (B48, prueba real F2). Tampoco lo que ya estaba bloqueado
+                # (07-#7): no es una acción nueva
+                if not (finding.get("target") or {}).get("stopped") and not revert.get("existing"):
+                    if own := blocking.OWN_BUDGET.get(finding.get("kind")):
+                        blocking._note_action(now, own, finding)
+                    else:
+                        blocking._note_action(now, finding=finding)
+                if finding.get("set"):  # lo primero que quiere saber quien acaba de instalar algo
+                    status += tr(" · if legitimate:  arx accept {fp}", fp=fp)
+        elif tier == 2 and (blk := blocking._active_block(fp, now) or blocking._lock_of(finding)):
+            status = tr("already authorized and active {blk}", blk=blocking._until(blk))
+        elif tier == 2 and entry.get("human_cleared"):
+            status = tr("you unlocked it: observed only (make it normal with: arx accept {fp})",
+                        fp=fp)
+        elif authorized:
+            status = tr("authorized by word ✓")
+        else:  # tier 2
+            pid = tier2._add_pending(finding, plan)
+            outcome["pending_id"] = pid
+            status = tr("PENDING (id {pid}): authorize with: arx authorize {pid}", pid=pid)
+        outcome["status"] = status
+
+        changed = entry.get("status") != status
+        entry["status"] = status
+        st[fp] = entry
+        if outcome["new"] or changed or revised or findings_store._mono() - findings_store._seen_flushed[0] >= findings_store.SEEN_FLUSH_S:
+            prior = findings_store._pending_seen.pop(fp, None)  # lo que este hallazgo llevaba sin volcar, a su cuenta (con la hora de ahora)
+            if prior:
+                entry["seen"] += prior["n"]
+            if batch["depth"]:   # 04-M3: una escritura por barrido, al cerrar el lote
+                was = batch["entries"].get(fp)
+                batch["entries"][fp] = (entry, was[1] if was else on_disk)
+            else:
+                # releyendo (04-M2): mientras se actuaba, con el cerrojo suelto, otro proceso pudo cambiar el fichero
+                findings_store._flush_batch({fp: (entry, on_disk)})
+        else:  # un hallazgo conocido, con el mismo estado: una vista más, sin tocar el disco
+            p = findings_store._pending_seen.setdefault(fp, {"n": 0, "last": entry["last_seen"]})
+            p["n"] += 1
+            p["last"] = entry["last_seen"]
+    if outcome["new"] or changed or revised:  # registrar solo lo nuevo o lo que cambia, no cada barrido
+        from arx.modules import explain  # M1: evidencia y acciones del incidente (campos opcionales)
+        inc = {"kind": "incident", **outcome}
+        try:  # E6: la huella del comportamiento tal como se vio, para `arx ai learned add` (no la rehace después)
+            from arx.ai import fingerprint as bfp
+            beh = bfp.behavior_of(finding)
+            inc["bfp"], inc["bfp_parts"] = beh["fp"], beh["parts"]
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("response._handle", _err)
+            pass
+        if (ev := explain.evidence_of(finding)):
+            inc["evidence"] = ev
+        if (acts := explain.actions_for(inc)):
+            inc["actions"] = acts
+        _base.record(explain.cap_incident(inc))
+    return outcome

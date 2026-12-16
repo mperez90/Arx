@@ -1,0 +1,517 @@
+"""Arx · response · netmem: la memoria de red: reincidencia, pares conocidos, puertos públicos y bloqueo de redes (revisión 0.1.2, 05-B R4)."""
+from __future__ import annotations
+
+import ipaddress
+import subprocess
+import time
+
+from arx import config, runcmd
+from arx.i18n import tr
+from arx.modules import recon, selfnet, vitals
+from arx.modules.response import _base, blocking, intents, nft, policy, tier1
+
+
+# ── reincidencia de orígenes de red y redes que atacan desde varias direcciones ──────────────────────────────────
+def _strikes_path():
+    return config.state_dir() / "net_strikes.json"
+
+
+def _net_key(ip: str) -> str | None:
+    """La red de una IP pública (/24 en IPv4, /64 en IPv6); None si no es pública."""
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return None
+    if not a.is_global:
+        return None
+    return str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 64}", strict=False))
+
+
+def _fresh(entries: dict, t: float, span: float) -> dict:
+    return {k: v for k, v in (entries or {}).items() if isinstance(v, dict) and t - float(v.get("last") or 0) < span}
+
+
+def repeat_ttl(ip: str, now=None) -> int:
+    """El plazo del próximo bloqueo de esta IP: cuantas más veces la bloqueó Arx en los últimos 30 días, más largo
+    (1 h, 6 h, 24 h, 7 días)."""
+    t = (now or _base._now()).timestamp()
+    e = _fresh((config.read_json(_strikes_path(), {}) or {}).get("ip"), t, _base.REPEAT_MEMORY_S).get(str(ip)) or {}
+    return _base.REPEAT_TTL_MIN[min(int(e.get("n") or 0), len(_base.REPEAT_TTL_MIN) - 1)]
+
+
+def slow_ttl(ip: str, now=None) -> int:
+    """El plazo de un origen LENTO: empieza un peldaño más arriba que la escalera normal (6 h, 24 h, 7 días), porque a
+    quien vuelve cada hora un bloqueo de 60 min no le hace nada, y cada vuelta tiene que costarle más que la anterior."""
+    t = (now or _base._now()).timestamp()
+    e = _fresh((config.read_json(_strikes_path(), {}) or {}).get("ip"), t, _base.REPEAT_MEMORY_S).get(str(ip)) or {}
+    return _base.REPEAT_TTL_MIN[min(int(e.get("n") or 0) + 1, len(_base.REPEAT_TTL_MIN) - 1)]
+
+
+def _strike(ip: str, now) -> dict:
+    """Anota un bloqueo más de esta IP; devuelve el estado podado ({"ip": …, "net": …})."""
+    t = now.timestamp()
+    with config.locked():   # 03-H7
+        st = config.read_json(_strikes_path(), {}) or {}
+        ips = _fresh(st.get("ip"), t, _base.REPEAT_MEMORY_S)
+        e = ips.pop(str(ip), None) or {"n": 0}
+        ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t,   # al final: lo más antiguo es lo que se poda
+                        **({"lo": m} if (m := blocking._obs_for(t)) else {})}
+        st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, _base.REPEAT_MEMORY_S)}
+        config.write_json(_strikes_path(), st, soft=True)
+    return st
+
+
+def _known_origins() -> set:
+    """IP desde las que alguien entró con éxito y la base lo conoce (`cuenta@IP`), y las de las sesiones de
+    administración vistas en los últimos 15 min (ssh-peers.json: desde 03-H9, solo las de cuentas que administran):
+    su red nunca se bloquea entera. Canónicas (03-H6)."""
+    out = set()
+    try:
+        from arx.modules import baseline
+        b = baseline.load() or {}
+        for item in (b.get("sets") or {}).get("login_users") or []:
+            origin = str(item).rpartition("@")[2]
+            out.add(selfnet.canon(origin) or origin)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._known_origins", _err)
+        pass
+    for ip in (config.read_json(config.state_dir() / "ssh-peers.json", {}) or {}).keys():
+        out.add(selfnet.canon(ip) or ip)
+    return out
+
+
+def _untouchable_reason(ip: str) -> str | None:
+    """Por qué esta IP nunca recibe un bloqueo automático (selfnet o una sesión de administración), o None."""
+    why = selfnet.untouchable(ip)
+    if why:
+        return tr("untouchable IP: {why}", why=why)
+    if (selfnet.canon(ip) or ip) in policy._never_block_ips():
+        return tr("untouchable IP (the host's own or with an active operator session)")
+    return None
+
+
+def _untouchable_peer(ip: str) -> str | None:
+    """Lo mismo, dicho del otro extremo de un canal (una reverse shell, un C2)."""
+    why = selfnet.untouchable(ip)
+    if why:
+        return tr("the peer is untouchable: {why}", why=why)
+    if (selfnet.canon(ip) or ip) in policy._never_block_ips():
+        return tr("the peer is untouchable (the host's own or an operator session)")
+    return None
+
+
+def _legit_source(ip: str) -> bool:
+    """¿Lo tiene este host por legítimo (sus IP, sesiones de administración, pasarelas, accesos aprendidos y las redes
+    de los servicios que lo usan)? Lo mismo que las vacunas consultan para no bloquear nunca a los de casa."""
+    try:
+        from arx.modules import vaccines
+        ips, nets = vaccines._legit_sources()
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._legit_source", _err)
+        return False
+    c = selfnet.canon(ip)
+    if c is None:
+        return False
+    if c in {selfnet.canon(x) or x for x in ips}:
+        return True
+    a = ipaddress.ip_address(c)
+    return any(a.version == n.version and a in n for n in nets)
+
+
+def syn_only(finding: dict) -> bool:
+    """¿Su única evidencia son paquetes SYN (que cualquiera manda con la IP de otro)? Un escaneo, o una vacuna vista
+    solo en la pista de SYN. Eso se frena (conexiones nuevas) y nunca sale de este host (revisión D2/S7)."""
+    t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    return finding.get("kind") == "port_scan" or (finding.get("kind") == "intel_ip" and bool(t.get("syn_only")))
+
+
+# Quién completó conexiones ENTRANTES con este servidor (un SYN falsificado no completa ninguna), en memoria: lo anota
+# cada barrido (note_inbound_peers). Revisión S6: lo que ya hablaba con el servidor antes de unos SYN sueltos (un proxy,
+# un balanceador, un healthcheck) no se frena por ellos. Verificación S-N5/O-N3: no basta un GET, esperar diez minutos
+# y escanear: hace falta tráfico SOSTENIDO (visto en barridos distintos a lo largo de al menos HANDSHAKE_BEFORE_S), y la
+# última vista se renueva (un balanceador que sigue hablando no caduca a las 24 h de la primera).
+INBOUND_MAX, INBOUND_KEEP_S, HANDSHAKE_BEFORE_S = 4096, 24 * 3600, 600
+_COMPLETED = ("ESTABLISHED", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE_WAIT", "LAST_ACK", "CLOSING")
+_inbound: dict[str, dict] = {}   # ip → {"first", "last", "sweeps"}
+
+
+def _inbound_key(ip: str | None) -> str | None:
+    """La clave de _inbound: la IPv4 tal cual; una IPv6, su /64 (verificación final D: un atacante tiene millones de
+    direcciones en su /64 y con ellas vaciaba la memoria; un /64 es de un mismo sitio)."""
+    c = selfnet.canon(ip)
+    if c is None or ":" not in c:
+        return c
+    return str(ipaddress.ip_network(f"{c}/64", strict=False))
+
+
+def _long_peer(e: dict) -> bool:
+    """Trato largo: visto en al menos dos barridos a lo largo de al menos HANDSHAKE_BEFORE_S."""
+    return int(e.get("sweeps") or 0) >= 2 and float(e.get("last") or 0) - float(e.get("first") or 0) >= HANDSHAKE_BEFORE_S
+
+
+# 0.1.2 · lim-red (L2-9): los puertos PÚBLICOS del host, los que reciben conexiones completadas (un SYN falsificado no
+# completa ninguna) desde redes distintas de Internet. Un escaneo, que solo tiene SYN, no corta lo nuevo hacia ellos: si
+# alguien falsifica la IP de un visitante de la web, el visitante sigue entrando; el escáner no puede seguir mapeando lo
+# que no es público. Por redes (/24, /48) y no por direcciones: mil IP de una misma red no lo hacen público.
+PUBLIC_MIN_NETS, PUBLIC_KEEP_S, PUBLIC_PORTS_MAX, PUBLIC_NETS_MAX = 3, 7 * 24 * 3600, 128, 64
+_public: dict[int, dict[str, float]] = {}   # puerto → {red: última vez}
+# revisión #11: los puertos UDP públicos (un DNS, WireGuard, QUIC), aparte: un SYN falsificado con la IP de un par de
+# WireGuard cortaba su UDP. Y los puertos que publica Docker llegan con DNAT: en FORWARD `tcp dport` es ya el del
+# contenedor; las reglas miran `ct original proto-dst` y lo público se aprende también de conntrack (flujos asegurados
+# con DNAT o hacia un puerto UDP en escucha), cada PUBLIC_CT_EVERY_S y acotado
+_public_udp: dict[int, dict[str, float]] = {}
+PUBLIC_CT_EVERY_S, PUBLIC_CT_MAX = 600, 50000
+_public_ct = {"at": 0.0}
+
+
+def _public_net(ip) -> str | None:
+    c = selfnet.canon(ip)
+    if c is None:
+        return None
+    a = ipaddress.ip_address(c)
+    if not a.is_global:
+        return None   # lo interno no hace público un puerto (una base de datos de la red privada)
+    return str(ipaddress.ip_network(f"{c}/{24 if a.version == 4 else 48}", strict=False))
+
+
+def _note_public(port: int, ip, now: float, udp: bool = False) -> None:
+    net = _public_net(ip)
+    if net is None or not isinstance(port, int) or not 0 < port < 65536:
+        return
+    memory = _public_udp if udp else _public
+    nets = memory.get(port)
+    if nets is None:
+        if len(memory) >= PUBLIC_PORTS_MAX:
+            return
+        nets = memory[port] = {}
+    if net in nets or len(nets) < PUBLIC_NETS_MAX:
+        nets[net] = now
+
+
+def note_public_conntrack(now: float | None = None, flows=None, udp_listening=None) -> int:
+    """Lo público que solo conntrack ve: un puerto publicado por Docker (DNAT: la respuesta sale de otra dirección
+    que el destino original) con flujos ASEGURADOS (un SYN o un UDP falsificados no aseguran nada: hace falta la
+    respuesta y otro paquete de vuelta), y los puertos UDP en escucha que contestan a Internet."""
+    from arx.modules import ctdump
+    now = time.time() if now is None else now
+    if flows is None:
+        if now - _public_ct["at"] < PUBLIC_CT_EVERY_S:
+            return 0
+        _public_ct["at"] = now
+        flows = ctdump.flows(limit=PUBLIC_CT_MAX)
+    if udp_listening is None:
+        try:
+            udp_listening = {int(str(p.get("local") or "").rsplit(":", 1)[-1]) for p in recon.collect_ports()
+                             if str(p.get("proto") or "").startswith("udp")
+                             and str(p.get("local") or "").rsplit(":", 1)[-1].isdigit()}
+        except Exception:  # noqa: BLE001
+            udp_listening = set()
+    n = 0
+    for f in flows or ():
+        if not f.get("assured") or f.get("proto") not in ("tcp", "udp"):
+            continue
+        dnat = f.get("rsrc") and f.get("rsrc") != f.get("dst")
+        udp = f["proto"] == "udp"
+        if dnat or (udp and f.get("dport") in udp_listening):
+            _note_public(f.get("dport"), f.get("src"), now, udp=udp)
+            n += 1
+    return n
+
+
+def _configured_ports(cfg: dict | None) -> set:
+    out = set()
+    for p in ((cfg or {}).get("public_ports") or [])[:256] if isinstance((cfg or {}).get("public_ports"), list) else []:
+        try:
+            p = int(p)
+        except (TypeError, ValueError):
+            continue
+        if 0 < p < 65536:
+            out.add(p)
+    return out
+
+
+def public_ports(cfg: dict | None = None, now: float | None = None, udp: bool = False) -> list[int]:
+    """Los puertos públicos (TCP o, `udp`, UDP): los configurados (`public_ports`, valen para los dos) y los que
+    recibieron conexiones completadas (o flujos asegurados) desde al menos PUBLIC_MIN_NETS redes de Internet en la
+    última semana."""
+    now = time.time() if now is None else now
+    out = _configured_ports(cfg)
+    for port, nets in list((_public_udp if udp else _public).items()):
+        if sum(1 for t in nets.values() if now - float(t) <= PUBLIC_KEEP_S) >= PUBLIC_MIN_NETS:
+            out.add(port)
+    return sorted(out)
+
+
+_public_synced = {"ports": None, "epoch": None}
+
+
+def sync_public_ports(cfg: dict | None = None) -> bool:
+    """Lleva `public_ports` a los sets del núcleo (pub_ports, pub_udp; solo si cambió o la tabla se recreó). Solo
+    donde ya existe el set de escaneo: no crea nada en un host que nunca frenó un escaneo."""
+    ports = (public_ports(cfg), public_ports(cfg, udp=True))
+    if _public_synced["ports"] == ports and _public_synced["epoch"] == nft._tracking["epoch"]:
+        return _public_synced.get("ok", True)
+    listing = nft._table_listing()
+    if not listing or "set pub_ports " not in listing:
+        # sin el set no hay nada que llevar: no se vuelve a listar la tabla hasta que cambie algo (los puertos, la tabla
+        # o el set de escaneo, que pone `ports` a None al crearse); en reposo, ningún proceso de más por barrido
+        _public_synced.update(ports=ports, epoch=nft._tracking["epoch"], ok=False)
+        return False
+    script = ""
+    for name, got in zip(("pub_ports", "pub_udp"), ports):
+        if f"set {name} " not in listing:
+            continue
+        script += f"flush set inet arx {name}\n" + \
+            (f"add element inet arx {name} {{ {', '.join(str(p) for p in got)} }}\n" if got else "")
+    try:
+        r = runcmd.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if r.returncode == 0:
+        _public_synced.update(ports=ports, epoch=nft._tracking["epoch"], ok=True)
+    return r.returncode == 0
+
+
+def note_inbound_peers(now: float | None = None) -> int:
+    """Anota las IP con conexiones entrantes ya completadas a un puerto en escucha (la primera vez que se ven). Con el
+    reloj monotónico (04-M7): es memoria de este proceso, y con la pared un salto entre dos vistas de segundos hacía
+    pasar por «trato largo» a quien acababa de llegar (y un escaneo suyo dejaba de frenarse)."""
+    now = time.monotonic() if now is None else now
+    try:
+        listening = {int(str(p.get("local") or "").rsplit(":", 1)[-1]) for p in recon.collect_ports()
+                     if str(p.get("proto") or "").startswith("tcp")
+                     and str(p.get("local") or "").rsplit(":", 1)[-1].isdigit()}
+        conns = recon.collect_connections()
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.note_inbound_peers", _err)
+        return 0
+    n = 0
+    seen = set()
+    for c in conns:
+        if c.get("state") in _COMPLETED and c.get("local_port") in listening:
+            _note_public(c.get("local_port"), c.get("remote_ip"), now)   # L2-9
+            key = _inbound_key(c.get("remote_ip"))
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            e = _inbound.pop(key, None) or {"first": now, "last": now, "sweeps": 0}
+            e["last"], e["sweeps"] = now, int(e.get("sweeps") or 0) + 1   # una vista por barrido
+            _inbound[key] = e
+            n += 1
+    try:
+        note_public_conntrack(now)   # revisión #11: lo publicado por Docker y lo UDP
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.note_inbound_peers", _err)
+        pass
+    for key in [k for k, e in _inbound.items() if now - float(e.get("last") or 0) > INBOUND_KEEP_S]:
+        _inbound.pop(key, None)
+    if len(_inbound) > INBOUND_MAX:
+        # verificación final D: se desaloja antes lo que tiene menos barridos (lo que acaba de aparecer), y lo de trato
+        # largo solo si no queda otra cosa; antes, por orden de llegada, una avalancha de un barrido echaba al
+        # balanceador legítimo
+        order = sorted(_inbound.items(), key=lambda kv: (_long_peer(kv[1]), int(kv[1].get("sweeps") or 0),
+                                                         float(kv[1].get("last") or 0)))
+        for key, _e in order[:len(_inbound) - INBOUND_MAX]:
+            _inbound.pop(key, None)
+    return n
+
+
+# 0.1.2 · lim-red (L2-8): la memoria de pares entrantes y la de puertos públicos vivían solo en RAM; tras reiniciar
+# Arx (una actualización, un reinicio del servidor) un balanceador que hablaba con él desde hacía semanas volvía a ser
+# un desconocido diez minutos, y los puertos públicos se perdían. Se guardan en disco (escritura atómica, 0600, con las
+# mismas cotas que en RAM) cada pocos minutos y al parar, y al arrancar se recargan validando cada campo: lo que viene
+# con forma rara o caducado no se carga. Solo exime lo mismo que en RAM (trato largo: barridos y tiempo).
+NET_MEMORY_EVERY_S = 300
+_net_memory = {"saved": 0.0}
+
+
+def _net_memory_path():
+    return config.state_dir() / "netmemory.json"
+
+
+def save_net_memory(now: float | None = None, force: bool = True) -> bool:
+    now = time.time() if now is None else now
+    if not force and now - _net_memory["saved"] < NET_MEMORY_EVERY_S:
+        return False
+    inbound = sorted(_inbound.items(), key=lambda kv: (_long_peer(kv[1]), float(kv[1].get("last") or 0)),
+                     reverse=True)[:INBOUND_MAX]
+    public = {str(p): dict(sorted(nets.items(), key=lambda kv: -float(kv[1]))[:PUBLIC_NETS_MAX])
+              for p, nets in list(_public.items())[:PUBLIC_PORTS_MAX]}
+    ok = config.write_json(_net_memory_path(), {"v": 1, "at": now, "inbound": dict(inbound), "public": public},
+                           soft=True)
+    _net_memory["saved"] = now
+    return bool(ok) if ok is not None else True
+
+
+def load_net_memory(now: float | None = None) -> int:
+    """Recarga lo guardado (validado). Devuelve cuántas entradas se cargaron."""
+    now = time.time() if now is None else now
+    data = config.read_json(_net_memory_path(), {}) or {}
+    if not isinstance(data, dict):
+        return 0
+    n = 0
+    for key, e in list((data.get("inbound") or {}).items())[:INBOUND_MAX] if isinstance(data.get("inbound"), dict) \
+            else []:
+        if not isinstance(e, dict) or _inbound_key(str(key).split("/")[0]) != key:
+            continue
+        try:
+            first, last, sweeps = float(e["first"]), float(e["last"]), int(e["sweeps"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (0 < first <= last <= now + 60) or now - last > INBOUND_KEEP_S or not 0 < sweeps < 10 ** 7:
+            continue
+        cur = _inbound.get(key)
+        _inbound[key] = {"first": min(first, float(cur["first"])) if cur else first,
+                         "last": max(last, float(cur["last"])) if cur else last,
+                         "sweeps": max(sweeps, int(cur["sweeps"])) if cur else sweeps}
+        n += 1
+    for port, nets in list((data.get("public") or {}).items())[:PUBLIC_PORTS_MAX] \
+            if isinstance(data.get("public"), dict) else []:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            continue
+        if not 0 < port < 65536 or not isinstance(nets, dict):
+            continue
+        for net, t in list(nets.items())[:PUBLIC_NETS_MAX]:
+            try:
+                ok_net = str(ipaddress.ip_network(str(net), strict=True)) == net and "/" in net
+                t = float(t)
+            except (TypeError, ValueError):
+                continue
+            if ok_net and 0 < t <= now + 60 and now - t <= PUBLIC_KEEP_S:
+                _public.setdefault(port, {})[net] = max(t, float(_public.get(port, {}).get(net, 0)))
+                n += 1
+    return n
+
+
+def _handshaked_before(ip: str, now: float | None = None) -> bool:
+    """¿Tráfico SOSTENIDO desde esa IP antes de estos SYN? Vista en al menos dos barridos, a lo largo de al menos
+    HANDSHAKE_BEFORE_S, y la primera hace más de eso."""
+    e = _inbound.get(_inbound_key(ip) or ip)
+    now = time.monotonic() if now is None else now
+    if not e:
+        return False
+    return _long_peer(e) and float(e.get("first") or now) <= now - HANDSHAKE_BEFORE_S
+
+
+def _load_balancer(ip: str, cfg: dict | None) -> bool:
+    """¿Está en una de las redes de balanceadores o proxies que configuraste (`load_balancers`: lista de redes)?"""
+    nets = (cfg or {}).get("load_balancers") or []
+    c = selfnet.canon(ip)
+    if c is None or not isinstance(nets, list):
+        return False
+    a = ipaddress.ip_address(c)
+    for n in nets[:256]:
+        try:
+            net = ipaddress.ip_network(str(n), strict=False)
+        except ValueError:
+            continue
+        if a.version == net.version and a in net:
+            return True
+    return False
+
+
+def _baseline_origins() -> set[str]:
+    """Solo las IP de los `cuenta@IP` de la base SELLADA: sin las sesiones vivas de ssh-peers (una sesión abierta por un
+    atacante con una credencial débil no lo convierte en alguien que este servidor conoce). Para la regla del lento."""
+    out = set()
+    try:
+        from arx.modules import baseline
+        b = baseline.load() or {}
+        if (b.get("meta") or {}).get("sealed"):
+            for item in (b.get("sets") or {}).get("login_users") or []:
+                out.add(str(item).rpartition("@")[2])
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._baseline_origins", _err)
+        pass
+    return out
+
+
+def _net_protected(net: str, cfg: dict | None) -> str | None:
+    n = ipaddress.ip_network(net)
+
+    def inside(x) -> bool:
+        try:
+            return ipaddress.ip_address(str(x)) in n
+        except ValueError:
+            try:
+                return ipaddress.ip_network(str(x), strict=False).overlaps(n)
+            except ValueError:
+                return False
+
+    if any(inside(ip) for ip in policy._never_block_ips()):
+        return tr("an address of this host, of the operator or one Arx itself needs is in it")
+    if any(inside(x) for x in policy._out_of_bounds(cfg if cfg is not None else config.load_config())):
+        return tr("it is marked out-of-bounds")
+    if any(inside(ip) for ip in _known_origins()):
+        return tr("someone this server knows logged in from it")
+    return None
+
+
+def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
+    """Con NET_AGG_MIN direcciones de la misma red bloqueadas en 24 h, se bloquea la red entera (nftables)."""
+    net = _net_key(ip)
+    if not net or not nft._nft_available():
+        return None
+    t = now.timestamp()
+    members = sorted(k for k, v in (st.get("ip") or {}).items()
+                     if t - float(v.get("last") or 0) < _base.NET_AGG_WINDOW_S and _net_key(k) == net)
+    if len(members) < _base.NET_AGG_MIN:
+        return None
+    if any(isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "nft_net" and b["revert"].get("net") == net
+           and not ((exp := _base._parse_dt(b.get("expires_at"))) and exp <= now) for b in blocking._load_blocks()):
+        return None
+    reason = _net_protected(net, cfg)
+    if reason:
+        return tr("its network {net} is not blocked as a whole: {reason}", net=net, reason=reason)
+    e = (st.get("net") or {}).get(net) or {}
+    ttl = _base.NET_TTL_MIN[min(int(e.get("n") or 0), len(_base.NET_TTL_MIN) - 1)]
+    if not nft._nft_setup_net():
+        return None
+    f = {"kind": "auth_bruteforce", "sev": "high", "target": {"net": net, "ips": members[:16]},
+         "fp_key": f"net_offender|{net}",
+         "detail": tr("network {net}: {n} addresses attacking in 24 h ({ips})", net=net, n=len(members),
+                      ips=", ".join(members[:6]))}
+    with intents._write_ahead(f, {"tool": "nft_net", "net": net}, ttl) as w:   # 03-H8: anotado antes de tocar el kernel
+        ttl = w.ttl_min
+        r = nft._nft_put_rv({"tool": "nft_net", "net": net}, ttl)
+        if r.returncode != 0:
+            return tr("its network {net} could not be blocked ({v})", net=net, v=r.stderr.strip()[:48])
+        w.commit(now=now)
+    with config.locked():   # 03-H7: lo de ahora, no lo que se leyó antes del bloqueo
+        cur = config.read_json(_strikes_path(), {}) or {}
+        nets = cur.setdefault("net", {})
+        nets[net] = {"n": int((nets.get(net) or e).get("n") or 0) + 1, "last": t,
+                     **({"lo": m} if (m := blocking._obs_for(t)) else {})}
+        config.write_json(_strikes_path(), cur, soft=True)
+    _base.record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": net, "ttl_min": ttl})
+    return tr("its whole network {net} blocked too: {n} addresses in 24 h ({d})", net=net, n=len(members),
+              d=_span_text(ttl))
+
+
+def _span_text(minutes: int) -> str:
+    if minutes >= 1440:
+        return tr("{n} day(s)", n=minutes // 1440)
+    if minutes >= 60:
+        return tr("{n} h", n=minutes // 60)
+    return tr("{n} min", n=minutes)
+
+
+def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tuple[str, dict | None]:
+    """Bloquea un origen de red con el plazo que le toca por reincidencia, y su red si ataca desde varias direcciones."""
+    ip = str((finding.get("target") or {}).get("ip") or "")
+    if finding.get("kind") not in _base.ESCALATE_KINDS or syn_only(finding):
+        return tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
+    if (finding.get("target") or {}).get("web_log"):
+        # verificación final (nuevo 3): lo que sale de un registro que la cuenta web puede escribir lo puede inventar un
+        # webshell con la IP de un visitante conectado: plazo fijo, sin reincidencia y sin bloquear su red
+        return tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
+    if (finding.get("target") or {}).get("slow") and ttl_min:
+        ttl_min = max(int(ttl_min), slow_ttl(ip, now))   # B105: a quien prueba cada hora, 60 min no le hacen nada
+    status, revert = tier1._execute_tier1(finding, cfg, ttl_min=ttl_min)
+    if revert and ip and not revert.get("existing"):   # 07-#7: lo que ya estaba bloqueado no es reincidencia
+        st = _strike(ip, now)
+        if (net := _net_offender(ip, now, cfg, st)):
+            status += f" · {net}"
+    return status, revert

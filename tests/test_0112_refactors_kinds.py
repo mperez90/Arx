@@ -27,6 +27,16 @@ def _trees():
             yield os.path.relpath(path, SRC), ast.parse(f.read())
 
 
+def _response_tree() -> ast.Module:
+    """Todos los ficheros del paquete response en un solo árbol (05-B R4)."""
+    body = []
+    for path in sorted(glob.glob(os.path.join(SRC, "modules", "response", "*.py"))):
+        with open(path, encoding="utf-8") as f:
+            body += ast.parse(f.read()).body
+    assert body
+    return ast.Module(body=body, type_ignores=[])
+
+
 class Catalog(unittest.TestCase):
     def test_it_cannot_be_changed_at_run_time(self):
         self.assertIsInstance(kinds.FINDING_KINDS, MappingProxyType)
@@ -80,8 +90,7 @@ class EveryKindIsCatalogued(unittest.TestCase):
 
     def test_kinds_compared_in_the_response_engine(self):
         """En response, `kind` es el de un hallazgo (salvo el de lo que se puede deshacer: UNDO_KINDS)."""
-        with open(os.path.join(SRC, "modules", "response.py"), encoding="utf-8") as f:
-            tree = ast.parse(f.read())
+        tree = _response_tree()
         bad = []
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Compare) and len(node.ops) == 1):
@@ -118,8 +127,7 @@ class EveryKindIsCatalogued(unittest.TestCase):
 
     def test_every_automatic_kind_has_its_executor(self):
         """Todo tipo de tier 1 tiene su rama en _execute_tier1."""
-        with open(os.path.join(SRC, "modules", "response.py"), encoding="utf-8") as f:
-            tree = ast.parse(f.read())
+        tree = _response_tree()
         fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_execute_tier1")
         branched = set()
         for node in ast.walk(fn):
@@ -129,8 +137,8 @@ class EveryKindIsCatalogued(unittest.TestCase):
                         branched.add(c.value)
                     elif isinstance(c, (ast.Tuple, ast.Set, ast.List)):
                         branched |= {e.value for e in c.elts if isinstance(e, ast.Constant)}
-                    elif isinstance(c, ast.Name):
-                        branched |= set(getattr(response, c.id))
+                    elif isinstance(c, (ast.Name, ast.Attribute)):   # KERNEL_COVER_CONTAIN o policy.KERNEL_COVER_CONTAIN
+                        branched |= set(getattr(response, c.id if isinstance(c, ast.Name) else c.attr))
         tier1 = {k for k, s in kinds.FINDING_KINDS.items() if s.plan and s.plan.tier == 1}
         self.assertEqual(tier1 - branched, set())
 

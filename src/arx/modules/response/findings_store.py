@@ -1,0 +1,265 @@
+"""Arx · response · findings_store: la memoria de hallazgos: huellas, lotes, poda y lo que el barrido de estado ve (revisión 0.1.2, 05-B R4)."""
+from __future__ import annotations
+
+import atexit
+import contextlib
+import os
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+from arx import config, kinds
+from arx.modules import vitals
+from arx.modules.response import _base, blocking, tier2
+
+
+# ── memoria de hallazgos (dedup + escalada) ──────────────────────────────────
+def _findings_path():
+    return config.state_dir() / "findings.json"
+
+
+# Contar una vista más de un hallazgo que ya se conoce no cambia nada que alguien necesite al instante: el recuento y la hora se
+# acumulan aquí y se vuelcan a disco cada SEEN_FLUSH_S, o en cuanto algo cambia de verdad (un hallazgo nuevo, un estado
+# distinto, otro que guarda el estado), o al salir. Antes cada barrido reescribía el estado entero, con su fsync, por cada
+# hallazgo persistente que nadie acepta (M5.4). Quien lee desde este proceso (`load_findings`) ve la cuenta exacta; otro
+# proceso (la CLI) la ve con hasta SEEN_FLUSH_S de retraso. Si Arx muere de golpe se pierde, como mucho, ese minuto de cuenta.
+SEEN_FLUSH_S = 60.0
+_pending_seen: dict[str, dict] = {}   # fp → {"n": vistas sin volcar, "last": la hora de la última}
+_seen_flushed = [0.0]
+
+
+def _mono() -> float:
+    return time.monotonic()
+
+
+def _merge_pending(st: dict) -> dict:
+    """Lo pendiente sumado al estado que se acaba de leer; lo de hallazgos que ya no existen se descarta."""
+    for fp, p in list(_pending_seen.items()):
+        e = st.get(fp)
+        if isinstance(e, dict):   # una copia: la entrada puede ser la de la caché de `_read_findings`
+            st[fp] = {**e, "seen": int(e.get("seen", 0)) + p["n"], "last_seen": p["last"]}
+    return st
+
+
+def load_findings() -> dict:
+    return _merge_pending(config.read_json(_findings_path())) if _pending_seen else config.read_json(_findings_path())
+
+
+# rc12: findings.json se releía y analizaba entero por cada hallazgo de cada barrido (en el señuelo, 283 entradas y
+# 111 KB tras 5 días, ~57 más al día). Lo leído se guarda con la firma del fichero (statsig, con ctime y la regla
+# «racy»): mientras nadie lo cambie se devuelve una copia del diccionario de fuera; las entradas se comparten y quien
+# cambia una la sustituye por una copia (`handle`, `_merge_pending`, `settle_state`): lo guardado no cambia nunca. Otro
+# proceso que lo escriba (la CLI) cambia la firma y se vuelve a leer.
+_findings_cache: dict = {"sig": None, "data": None}
+
+
+def _read_findings() -> dict:
+    from arx.modules import statsig
+    path = _findings_path()
+    try:
+        sig = statsig.sig(os.stat(path))
+    except OSError:
+        sig = None
+    c = _findings_cache
+    # con el disco lleno (0.1.2, G2) lo nuevo está en la capa en memoria de config, no en el fichero: la firma no cambia
+    if sig is not None and c.get("data") is not None and sig == c.get("sig") and not config.has_overlay(path):
+        return dict(c["data"])
+    data = config.read_json(path)
+    c["sig"], c["data"] = sig, data
+    return dict(data)
+
+
+# rc12: lo de una IP de internet (escaneos, fuerza bruta) dejaba una entrada para siempre: en un servidor expuesto,
+# decenas al día, y el fichero entero se lee en cada barrido. Lo que lleva FINDINGS_KEEP_DAYS sin verse, sin bloqueo
+# activo, sin decisión pendiente y sin que una persona lo revisara, se olvida (net_strikes guarda lo mismo: 30 días).
+# Revisión 0.1.2, 04-M3: lo del host no tenía cota (integridad, ejecutables, accesos: ~57 al día en el señuelo, ~20.000
+# al año, y el fichero entero se reescribe con cada hallazgo nuevo). Ahora se olvida también lo de estado que se fue
+# (`gone_at`) hace más de FINDINGS_KEEP_DAYS (si vuelve, es nuevo otra vez: lo mismo que ya pasaba con `gone_at`), y
+# un tope duro, FINDINGS_MAX: pasado, se olvida lo que lleva más tiempo sin verse. Nunca lo que tiene un bloqueo, una
+# decisión pendiente, la revisión de una persona o espera a que acabe una transacción de paquetes. Lo de comportamiento
+# del host que sigue sin irse (un ejecutable no aceptado) se queda mientras quepa: olvidarlo lo haría «nuevo» otra vez.
+FINDINGS_KEEP_DAYS = 30
+FINDINGS_MAX = 5000
+PRUNE_EVERY_S = 3600.0
+_pruned_at = [-PRUNE_EVERY_S]
+
+
+def _when(s) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(s))
+    except ValueError:
+        return None
+    return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t
+
+
+def _protected_findings() -> tuple[set, set]:
+    blocked = {b.get("fp") for b in blocking._load_blocks() if isinstance(b, dict)}
+    pend = [p for p in tier2._load_pending() if isinstance(p, dict)]
+    pending = {p.get("id") for p in pend} | {p.get("fp") for p in pend if p.get("fp")}
+    return blocked, pending
+
+
+def _kept_finding(fp: str, e: dict, blocked: set, pending: set) -> bool:
+    """Lo que nunca se olvida: con bloqueo, pendiente, revisado por una persona, esperando una transacción o que volvió
+    tras caducar su bloqueo (`blocked_before`: si vuelve, es reincidencia y decide una persona; revisión K)."""
+    return bool(e.get("human_cleared") or e.get("recheck_tx") or e.get("blocked_before") or fp in blocked
+                or fp in pending or fp[:6] in pending or fp in _pending_seen)
+
+
+def _cap_findings(st: dict, protected: tuple[set, set] | None = None) -> int:
+    """Revisión K: el tope duro en CADA escritura (antes solo en la poda horaria: un barrido con 6.000 escaneos de
+    IPv6 distintas lo pasaba). Se olvida primero el ruido de internet (lo que lleva IP), lo más antiguo antes; después
+    lo del host, lo más antiguo antes; nunca lo protegido. Devuelve cuántos se olvidaron."""
+    over = len(st) - FINDINGS_MAX
+    if over <= 0:
+        return 0
+    blocked, pending = protected if protected is not None else _protected_findings()
+    cand = []
+    for fp, e in st.items():
+        if not isinstance(e, dict):
+            cand.append((0, "", fp))
+            continue
+        if _kept_finding(fp, e, blocked, pending):
+            continue
+        cand.append((0 if e.get("ip") else 1, str(e.get("last_seen") or e.get("first_seen") or ""), fp))
+    cand.sort()
+    for _k, _t, fp in cand[:over]:
+        st.pop(fp, None)
+    return min(over, len(cand))
+
+
+def _prune_findings(st: dict, now: datetime) -> bool:
+    cutoff = now - timedelta(days=FINDINGS_KEEP_DAYS)
+    blocked, pending = _protected_findings()
+    drop = []
+    for fp, e in st.items():
+        if not isinstance(e, dict) or _kept_finding(fp, e, blocked, pending):
+            continue
+        last = _when(e.get("last_seen") or e.get("first_seen"))
+        gone = _when(e.get("gone_at")) if e.get("gone_at") else None
+        if (e.get("ip") and last is not None and last < cutoff) or (gone is not None and gone < cutoff):
+            drop.append(fp)
+    for fp in drop:
+        st.pop(fp, None)
+    return bool(drop) | bool(_cap_findings(st, (blocked, pending)))
+
+
+def _save_findings(st: dict) -> None:
+    """Quien guarda lo que cargó con `load_findings` ya lleva lo pendiente dentro: no se cuenta dos veces."""
+    with config.locked():   # 03-H7
+        _cap_findings(st)   # revisión K: el tope, en cada escritura
+        config.write_json(_findings_path(), st, soft=True)
+    _pending_seen.clear()
+    _seen_flushed[0] = _mono()
+    if tier2._unknown_pending["v"]:   # solo si se cargó alguno sin huella probada (sin candado de más en lo normal)
+        try:
+            tier2.link_unknown_pendings(st)   # revisión L4 (punto 9 de L4-4): al reaparecer el hallazgo, se enlaza
+        except Exception as _err:  # noqa: BLE001 - enlazar nunca impide guardar
+            vitals.swallowed("response._save_findings", _err)
+            pass
+
+
+# Revisión 0.1.2, 04-M3: cada hallazgo nuevo reescribía findings.json entero con fsync (con 10.000 entradas, 25 ms por
+# escritura: 20 hallazgos en un barrido, ~1 s de CPU). Dentro de `findings_batch()` (el guardián lo pone alrededor de
+# los hallazgos de un barrido) lo cambiado se guarda en memoria y se escribe UNA vez al cerrar, bajo el cerrojo y
+# releyendo: lo que otro proceso borró mientras (arx accept, olvidar) no vuelve, y lo que marcó (levantado por una
+# persona, `blocked_before`) se conserva. Si el servicio muere antes de cerrar el lote, lo de ese barrido se vuelve a
+# ver como nuevo (un aviso repetido, nunca uno perdido).
+_batch_tl = threading.local()
+
+
+def _batch_state() -> dict:
+    st = getattr(_batch_tl, "st", None)
+    if st is None:
+        st = _batch_tl.st = {"depth": 0, "entries": {}}
+    return st
+
+
+@contextlib.contextmanager
+def findings_batch():
+    st = _batch_state()
+    st["depth"] += 1
+    try:
+        yield
+    finally:
+        st["depth"] -= 1
+        if not st["depth"] and st["entries"]:
+            entries, st["entries"] = st["entries"], {}
+            try:
+                _flush_batch(entries)
+            except OSError:
+                # el cerrojo ocupado demasiado tiempo (LockTimeout) o un fallo de escritura estricta: lo de este
+                # barrido espera al siguiente lote en vez de tumbar el barrido (sus avisos ya salieron)
+                for fp, v in entries.items():
+                    st["entries"].setdefault(fp, v)
+
+
+_KEEP_FLAGS = ("blocked_before", "human_cleared")
+
+
+def _flush_batch(entries: dict) -> None:
+    with config.locked():
+        cur = _read_findings()
+        for fp, (e, existed) in entries.items():
+            now = cur.get(fp)
+            if now is None and existed:
+                continue   # otro proceso la quitó mientras (aceptada u olvidada): manda lo suyo
+            e = dict(e)
+            if isinstance(now, dict):
+                for k in _KEEP_FLAGS:
+                    if now.get(k) and not e.get(k):
+                        e[k] = now[k]
+            cur[fp] = e
+        _merge_pending(cur)
+        _save_findings(cur)
+
+
+def flush_seen() -> None:
+    """Vuelca a disco las vistas que esperaban (no hace nada si no hay)."""
+    if not _pending_seen:
+        return
+    with config.locked():
+        st = config.read_json(_findings_path())
+        _merge_pending(st)
+        config.write_json(_findings_path(), st, soft=True)
+        _pending_seen.clear()
+        _seen_flushed[0] = _mono()
+
+
+atexit.register(flush_seen)
+
+
+# Un hallazgo de ESTADO (un fichero desviado, un SUID nuevo, una cuenta con uid 0) sale en cada barrido que lo mira
+# mientras siga ahí. Cuando uno de esos barridos ya no lo ve, se anota que se fue (`gone_at`); si vuelve, es OTRA VEZ,
+# aunque su huella ya se conociera. Piloto B, f5-lenta-2: la misma concesión de sudoers que se había limpiado 16 h antes
+# volvió letra a letra con las mismas huellas (`integrity|ruta|sha`) y no dio ningún crit. Lo de comportamiento
+# (puertos, procesos, ejecutables) va y viene por naturaleza: queda fuera, como antes.
+def state_scope(f: dict) -> str | None:
+    """Qué barrido ve este hallazgo de estado: "files" (integridad, en el completo), "suid" (cuando se miran los SUID),
+    "uid0" (cuentas) o "ports" (puertos en escucha, en cada barrido); None si no es de estado. Vale para un hallazgo y para su entrada guardada (mismos kind e item)."""
+    kind = f.get("kind")
+    if kind == "integrity" and f.get("item") == "suid_set":
+        return "suid"
+    spec = kinds.FINDING_KINDS.get(kind) if isinstance(kind, str) else None   # el barrido de cada tipo: arx.kinds
+    return spec.scope if spec else None
+
+
+def settle_state(present: set, scopes: set, now=None) -> int:
+    """Tras un barrido que miró `scopes`: lo de esos ámbitos que no salió en él (`present`, sus huellas) se anota como
+    ido. Devuelve cuántos. Solo escribe si alguno cambia."""
+    now = now or _base._now()
+    with config.locked():
+        st = _read_findings()
+        if _pending_seen:
+            _merge_pending(st)
+        gone = [fp for fp, e in st.items() if isinstance(e, dict) and not e.get("gone_at") and fp not in present
+                and state_scope(e) in scopes]
+        for fp in gone:
+            st[fp] = {**st[fp], "gone_at": _base._iso(now), **({"gone_o": m} if (m := blocking._obs_for(now)) else {})}
+        pruned = False
+        if _mono() - _pruned_at[0] >= PRUNE_EVERY_S:
+            _pruned_at[0] = _mono()
+            pruned = _prune_findings(st, now)
+        if gone or pruned:
+            _save_findings(st)
+    return len(gone)
