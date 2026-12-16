@@ -182,7 +182,7 @@ class Pressure(unittest.TestCase):
         self.assertIn("nf_conntrack_max=2000", out[0]["why"])
 
 
-class Http(unittest.TestCase):
+class _HttpBase(unittest.TestCase):
     def setUp(self):
         self.addCleanup(flood._http.clear)
         self.addCleanup(flood._state.update, dict(flood._state))
@@ -194,22 +194,14 @@ class Http(unittest.TestCase):
             flood.http_line(f'{ip} - - [09/Dec/2026:10:00:00 +0000] "GET {path}?q={i} HTTP/1.1" {status} 512 "-" "x"',
                             now=t0 + span * i / max(1, n))
 
+
+class Http(_HttpBase):
     def test_a_flood_shaped_and_confirmed_is_throttled(self):
         self.feed("45.33.32.9", 3000)                                  # 100 req/s a la misma ruta
         out = flood.http_findings(ST, now=1030.0, peers={"45.33.32.9"})
         self.assertEqual([(f["sev"], f["target"]["shaped"], "unverified" in f["target"]) for f in out],
                          [("high", True, False)])
         self.assertIn("/login: 100 %", out[0]["detail"])
-
-    def test_a_crawler_a_forged_header_and_private_addresses_are_not(self):
-        for i in range(3000):
-            flood.http_line(f'45.33.32.7 - - [x] "GET /page/{i} HTTP/1.1" 200 1 "-" "bot"', now=1000.0 + i / 100)
-        self.feed("45.33.32.9", 3000)
-        self.feed("10.0.0.5", 3000)
-        out = {f["target"]["ip"]: f for f in flood.http_findings(ST, now=1030.0, peers={"45.33.32.7"})}
-        self.assertEqual(set(out), {"45.33.32.7", "45.33.32.9"})
-        self.assertEqual((out["45.33.32.7"]["sev"], out["45.33.32.7"]["target"]["shaped"]), ("low", False))
-        self.assertEqual((out["45.33.32.9"]["sev"], out["45.33.32.9"]["target"].get("unverified")), ("low", True))
 
     def test_a_backlog_counts_by_the_time_of_each_line(self):
         """Revisión de código: con la hora del barrido, 10 min de un monitor a 1 req/s leídos de golpe tras un reinicio
@@ -228,6 +220,18 @@ class Http(unittest.TestCase):
         self.feed("45.33.32.9", 100)                                   # 3 req/s
         self.feed("45.33.33.200", 3000, status="404")
         self.assertEqual(flood.http_findings(ST, now=1030.0, allowed=["45.33.33.0/24"], peers={"45.33.33.200"}), [])
+
+
+class HttpForged(_HttpBase):
+    def test_a_crawler_a_forged_header_and_private_addresses_are_not(self):
+        for i in range(3000):
+            flood.http_line(f'45.33.32.7 - - [x] "GET /page/{i} HTTP/1.1" 200 1 "-" "bot"', now=1000.0 + i / 100)
+        self.feed("45.33.32.9", 3000)
+        self.feed("10.0.0.5", 3000)
+        out = {f["target"]["ip"]: f for f in flood.http_findings(ST, now=1030.0, peers={"45.33.32.7"})}
+        self.assertEqual(set(out), {"45.33.32.7", "45.33.32.9"})
+        self.assertEqual((out["45.33.32.7"]["sev"], out["45.33.32.7"]["target"]["shaped"]), ("low", False))
+        self.assertEqual((out["45.33.32.9"]["sev"], out["45.33.32.9"]["target"].get("unverified")), ("low", True))
 
 
 class Response(unittest.TestCase):

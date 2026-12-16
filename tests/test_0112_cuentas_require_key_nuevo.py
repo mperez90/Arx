@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, accounts_cli, config  # noqa: E402
 from arx.modules import config_cli, setup, telegram  # noqa: E402
-from test_0112_cuentas_gate import KEY, _Gate  # noqa: E402
+from _cuentas_fake import KEY, _Gate  # noqa: E402
 
 
 class _Fresh(unittest.TestCase):

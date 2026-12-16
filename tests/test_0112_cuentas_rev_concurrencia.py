@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
-from test_0112_cuentas_gate import KEY, LKEY, _Gate  # noqa: E402
+from _cuentas_fake import KEY, LKEY, _Gate  # noqa: E402
 
 
 # ── bloque 4 ─────────────────────────────────────────────────────────────────
@@ -68,7 +68,7 @@ class S6_RevokingIsConfirmedByTheGate(_Gate):
         self.assertIsNone(self.login("luis", LKEY))
 
     def test_key_remove_and_recover_too(self):
-        from test_0112_cuentas_llaves import TestKey
+        from _cuentas_fake import TestKey
         self.assertEqual(self.login("mperez", KEY, "accounts", "account key"), "mperez")
         k = TestKey("portatil")
         self.assertTrue(accounts.key_add("mperez", k.line)[0])

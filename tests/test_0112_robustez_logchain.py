@@ -174,7 +174,7 @@ class DiskFull(Base):
         self.assertTrue(logchain.verify(self.log)["ok"])
 
 
-class QueueOrder(Base):
+class _QueueOrderBase(Base):
     def setUp(self):
         super().setUp()
         config.degrade_when_unwritable(True)
@@ -182,6 +182,44 @@ class QueueOrder(Base):
         with config.locked():   # el fichero del cerrojo ya existe en un servidor (lo crea la primera vuelta)
             pass
 
+
+class QueueOrder(_QueueOrderBase):
+    def test_r7_outside_the_service_record_fails_loudly(self):
+        """Revisión R7 (poc5): en la CLI o un gancho de dpkg el incidente se quedaba en una cola que moría con el
+        proceso; ahora lanza, como antes."""
+        config.degrade_when_unwritable(False)
+        with FullDisk(self.state, free=0):
+            with self.assertRaises(OSError):
+                response.record({"kind": "upgrade_permit_used", "sev": "high", "detail": "x"})
+        self.assertEqual(logchain.queued()["waiting"], 0)
+
+    def test_r8_a_chain_failure_does_not_block_the_queue(self):
+        """Revisión R8 (poc8): con cola pendiente, un fallo de la cadena que no es de disco hacía perder todo lo nuevo."""
+        with FullDisk(self.state, free=0):
+            response.record({"kind": "a", "sev": "high", "detail": "en cola"})
+        real = logchain.append
+        calls = {"n": 0}
+
+        def broken(path, entry, now=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ValueError("la cadena falla")
+            return real(path, entry, now)
+        with mock.patch.object(logchain, "append", broken):
+            response.record({"kind": "b", "sev": "high", "detail": "nuevo"})
+        kinds = [r["kind"] for r in self.rows()]
+        self.assertEqual(kinds[-2:], ["a", "b"])
+        self.assertEqual(logchain.queued()["waiting"], 0)
+
+    def test_r10_a_lock_that_does_not_come_queues_instead_of_writing_unsealed(self):
+        with mock.patch.object(logchain, "append", side_effect=config.LockTimeout(110, "cerrojo")):
+            self.assertEqual(logchain.record(self.log, {"kind": "a", "sev": "high", "detail": "x"}), {"queued": True})
+        self.assertNotIn('"error"', open(self.log).read())
+        logchain.flush_queued(self.log)
+        self.assertEqual(self.rows()[-1]["kind"], "a")
+
+
+class QueueFlood(_QueueOrderBase):
     def test_r2_a_block_that_expires_every_sweep_never_pushes_out_the_serious_incident(self):
         """Revisión R2 (poc6): con el disco lleno, un bloqueo vencido que no se puede quitar de active_blocks.json
         vencía otra vez en cada barrido; 300 barridos dejaban 256 `block_expired` y echaban el `reverse_shell` crítico."""
@@ -237,42 +275,8 @@ class QueueOrder(Base):
         self.assertIn(response.fingerprint(f), on_disk)
         self.assertIn(response.fingerprint(g), on_disk)
 
-    def test_r7_outside_the_service_record_fails_loudly(self):
-        """Revisión R7 (poc5): en la CLI o un gancho de dpkg el incidente se quedaba en una cola que moría con el
-        proceso; ahora lanza, como antes."""
-        config.degrade_when_unwritable(False)
-        with FullDisk(self.state, free=0):
-            with self.assertRaises(OSError):
-                response.record({"kind": "upgrade_permit_used", "sev": "high", "detail": "x"})
-        self.assertEqual(logchain.queued()["waiting"], 0)
 
-    def test_r8_a_chain_failure_does_not_block_the_queue(self):
-        """Revisión R8 (poc8): con cola pendiente, un fallo de la cadena que no es de disco hacía perder todo lo nuevo."""
-        with FullDisk(self.state, free=0):
-            response.record({"kind": "a", "sev": "high", "detail": "en cola"})
-        real = logchain.append
-        calls = {"n": 0}
-
-        def broken(path, entry, now=None):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise ValueError("la cadena falla")
-            return real(path, entry, now)
-        with mock.patch.object(logchain, "append", broken):
-            response.record({"kind": "b", "sev": "high", "detail": "nuevo"})
-        kinds = [r["kind"] for r in self.rows()]
-        self.assertEqual(kinds[-2:], ["a", "b"])
-        self.assertEqual(logchain.queued()["waiting"], 0)
-
-    def test_r10_a_lock_that_does_not_come_queues_instead_of_writing_unsealed(self):
-        with mock.patch.object(logchain, "append", side_effect=config.LockTimeout(110, "cerrojo")):
-            self.assertEqual(logchain.record(self.log, {"kind": "a", "sev": "high", "detail": "x"}), {"queued": True})
-        self.assertNotIn('"error"', open(self.log).read())
-        logchain.flush_queued(self.log)
-        self.assertEqual(self.rows()[-1]["kind"], "a")
-
-
-class Rotation(Base):
+class _RotationBase(Base):
     def setUp(self):
         super().setUp()
         p = mock.patch.multiple(logchain, ROTATE_BYTES=1500, ROTATE_MIN_BYTES=600, ROTATE_KEEP=12)
@@ -283,6 +287,8 @@ class Rotation(Base):
         for i in range(start, start + n):
             self.add(f"cosa {i:03d}", now=now + i)
 
+
+class Rotation(_RotationBase):
     def test_the_log_is_set_aside_and_the_chain_goes_on_in_a_new_file(self):
         self.fill(12)
         rotated = logchain.rotated_files(self.log)
@@ -304,21 +310,6 @@ class Rotation(Base):
         self.assertTrue(rep["ok"], rep["problems"])
         self.assertEqual(rep["sealed"], 12)
         self.assertEqual(rep["files"], [rotated[0].name, "incidents.jsonl"])
-
-    def test_editing_or_removing_a_set_aside_file_is_seen(self):
-        self.fill(30)
-        rotated = logchain.rotated_files(self.log)
-        self.assertGreaterEqual(len(rotated), 3)
-        self.assertTrue(logchain.verify(self.log, history=True)["ok"])
-        data = open(rotated[1], "rb").read().replace(b"cosa", b"COSA", 1)
-        with open(rotated[1], "wb") as f:
-            f.write(data)
-        rep = logchain.verify(self.log, history=True)
-        self.assertFalse(rep["ok"])
-        self.assertTrue(any(p.get("file") == rotated[2].name for p in rep["problems"]), rep["problems"])
-        os.unlink(rotated[1])
-        rep = logchain.verify(self.log, history=True)
-        self.assertFalse(rep["ok"])                         # el siguiente no ancla al que queda delante
 
     def test_a_witness_reading_line_by_line_sees_one_continuous_chain(self):
         """El testigo recibe las líneas una a una: el cambio de fichero no es más que la siguiente línea (y uno de una
@@ -442,6 +433,23 @@ class Rotation(Base):
             cur = {"offset": new_off, "seq": last_seq, "id": c.get("id"), "ino": c["ino"],
                    "tail": logcursor.tail_hash(lines[-1].encode())}
         self.assertEqual(seen, [f"cosa {i:03d}" for i in range(23)])
+
+
+class RotationTamper(_RotationBase):
+    def test_editing_or_removing_a_set_aside_file_is_seen(self):
+        self.fill(30)
+        rotated = logchain.rotated_files(self.log)
+        self.assertGreaterEqual(len(rotated), 3)
+        self.assertTrue(logchain.verify(self.log, history=True)["ok"])
+        data = open(rotated[1], "rb").read().replace(b"cosa", b"COSA", 1)
+        with open(rotated[1], "wb") as f:
+            f.write(data)
+        rep = logchain.verify(self.log, history=True)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(any(p.get("file") == rotated[2].name for p in rep["problems"]), rep["problems"])
+        os.unlink(rotated[1])
+        rep = logchain.verify(self.log, history=True)
+        self.assertFalse(rep["ok"])                         # el siguiente no ancla al que queda delante
 
 
 class Tail(Base):

@@ -12,10 +12,8 @@ os.environ["ARX_LANG"] = "es"
 import argparse  # noqa: E402
 import base64  # noqa: E402
 import contextlib  # noqa: E402
-import hashlib  # noqa: E402
 import io  # noqa: E402
 import shutil  # noqa: E402
-import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
@@ -24,7 +22,8 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import accounts, accounts_cli, config, ed25519, sshsig, throttle, totp  # noqa: E402
+from arx import accounts, accounts_cli, config, sshsig, throttle, totp  # noqa: E402
+from _cuentas_fake import TestKey, _s  # noqa: E402,F401
 
 KEY = "una frase larga de verdad"
 MKEY = "otra frase distinta y larga"
@@ -35,37 +34,6 @@ SK = "sk-ssh-ed25519@openssh.com"
 def code_for(secret, t=None):
     t = time.time() if t is None else t
     return totp._code(base64.b32decode(secret), int(t // totp.STEP_S))
-
-
-def _s(b: bytes) -> bytes:
-    return struct.pack(">I", len(b)) + b
-
-
-class TestKey:
-    """Una llave ed25519 de prueba (de fichero o «FIDO2») que firma como `ssh-keygen -Y sign`. El formato de las firmas
-    lo valida tests/test_0112_cuentas_firmas.py contra OpenSSH."""
-
-    def __init__(self, tag: str, hardware: bool = False):
-        self.secret = hashlib.sha256(f"arx test key {tag}, not a secret".encode()).digest()
-        self.type = SK if hardware else "ssh-ed25519"
-        self.blob = _s(self.type.encode()) + _s(ed25519.public_key(self.secret)) + (_s(b"ssh:") if hardware else b"")
-        self.line = f"{self.type} {base64.b64encode(self.blob).decode()} {tag}"
-        self.hardware, self.counter = hardware, 0
-
-    def sign(self, text, namespace: str = "arx", flags: int = sshsig.FLAG_UP) -> str:
-        message = text if isinstance(text, bytes) else text.encode()
-        data = sshsig.signed_data(namespace, "sha512", message)
-        if self.hardware:
-            self.counter += 1
-            tail = bytes([flags]) + struct.pack(">I", self.counter)
-            raw = ed25519.sign(self.secret, hashlib.sha256(b"ssh:").digest() + tail + hashlib.sha256(data).digest())
-            sig_blob = _s(self.type.encode()) + _s(raw) + tail
-        else:
-            sig_blob = _s(self.type.encode()) + _s(ed25519.sign(self.secret, data))
-        full = (sshsig.MAGIC + struct.pack(">I", 1) + _s(self.blob) + _s(namespace.encode()) + _s(b"")
-                + _s(b"sha512") + _s(sig_blob))
-        b64 = base64.b64encode(full).decode()
-        return "\n".join([sshsig.BEGIN, *(b64[i:i + 70] for i in range(0, len(b64), 70)), sshsig.END])
 
 
 class _Base(unittest.TestCase):
