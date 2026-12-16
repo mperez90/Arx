@@ -1854,10 +1854,27 @@ class Keeper:
                                     "dropins": dropins[:8], "execs": execs[:6]})
 
     def _follow_shutdown(self) -> None:
-        """Tras un apagado aceptado: si se canceló (ya no hay trabajos de apagado y el gestor vuelve a estar en marcha),
-        systemd deja de tener poder sobre Arx, el gate vuelve a arrancar al guardián y al vigía del DNS (por el socket de
-        systemd, sin lanzar procesos) y lo avisa."""
+        """Un apagado, seguido desde el gate (que no entra en la transacción del apagado: vive hasta que PID 1 pasa a
+        systemd-shutdown). Si el guardián ya no está en marcha y es un apagado de verdad, el gate lo apunta aunque el
+        guardián no se lo haya dicho. Si se cancela (ya no hay trabajos de apagado y el gestor vuelve a estar en
+        marcha), systemd deja de tener poder sobre Arx, el gate vuelve a arrancar lo que el apagado paró (el guardián,
+        el vigía del DNS y su temporizador de rearranque; por el socket de systemd, sin lanzar procesos) y lo avisa."""
         if not self.shutdown:
+            state = _systemd_show("arx.service", ("ActiveState",)).get("ActiveState")
+            if state not in ("deactivating", "inactive", "failed"):
+                return
+            try:
+                if shutting_down() is not True:
+                    return
+            except Exception as _err:  # noqa: BLE001 - sin poder leerlo, nada que seguir
+                vitals.swallowed("selfprotect.Keeper._follow_shutdown", _err)
+                return
+            self.shutdown = True
+            if self.sg is not None:
+                try:
+                    self.sg.allow_systemd(True)
+                except OSError:
+                    pass
             return
         try:
             if not shutdown_cancelled():
@@ -1872,8 +1889,7 @@ class Keeper:
             except OSError:
                 pass
         from arx import sdbus
-        from arx.modules import dnsearly
-        units = ["arx.service"] + (["arx-dnsearly.service"] if dnsearly.installed() else [])
+        units = return_units()
         started = [u for u in units if sdbus.start_unit(u)]
         self._event("self_shutdown_cancelled", started=started, units=units)
 
@@ -3905,6 +3921,21 @@ def shutting_down(run=None) -> bool | None:
         return True
     jobs = systemd_jobs(run)
     return None if jobs is None else shutdown_in(jobs)
+
+
+REVIVE_TIMER = "/etc/systemd/system/arx-revive.timer"
+
+
+def return_units() -> list[str]:
+    """Lo que un apagado para de Arx y el gate vuelve a arrancar si se cancela: el guardián, el vigía del DNS (si está
+    instalado) y el temporizador de rearranque (si está). El gate y arx-firewall no entran en la transacción."""
+    from arx.modules import dnsearly
+    out = ["arx.service"]
+    if dnsearly.installed(ask=False):
+        out.append("arx-dnsearly.service")
+    if os.path.exists(REVIVE_TIMER):
+        out.append("arx-revive.timer")
+    return out
 
 
 def shutdown_cancelled() -> bool:

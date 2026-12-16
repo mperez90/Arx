@@ -238,7 +238,8 @@ class ACancelledShutdownBringsArxBack(unittest.TestCase):
                 mock.patch.object(sdbus, "system_state", lambda path=None: state), \
                 mock.patch.object(sdbus, "start_unit", lambda unit, mode="replace", path=None:
                                   self.started.append(unit) or True), \
-                mock.patch.object(dnsearly, "installed", lambda ask=True: True):
+                mock.patch.object(dnsearly, "installed", lambda ask=True: True), \
+                mock.patch.object(selfprotect, "REVIVE_TIMER", os.path.join(self.d, "sin-temporizador")):
             self.k._follow_shutdown()
 
     def test_cancelled_it_starts_the_guard_and_the_dns_watch_and_says_so(self):
@@ -269,8 +270,60 @@ class ACancelledShutdownBringsArxBack(unittest.TestCase):
         self.assertEqual(self.started, [])
 
     def test_nothing_to_follow_without_an_accepted_shutdown(self):
-        self.follow([], "running")
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "active"}):
+            self.follow([], "running")
         self.assertEqual(self.started, [])
+
+    def test_the_gate_notices_the_shutdown_even_if_the_guard_did_not_say_it(self):
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "active"}), \
+                mock.patch.object(selfprotect, "shutting_down", side_effect=AssertionError("ni se pregunta")):
+            self.k._follow_shutdown()                   # el guardián en marcha: nada que mirar
+        self.assertFalse(self.k.shutdown)
+        for verdict in (False, None):
+            with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "inactive"}), \
+                    mock.patch.object(selfprotect, "shutting_down", lambda v=verdict: v):
+                self.k._follow_shutdown()
+            self.assertFalse(self.k.shutdown)
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "deactivating"}), \
+                mock.patch.object(selfprotect, "shutting_down", lambda: True):
+            self.k._follow_shutdown()
+        self.assertTrue(self.k.shutdown)                 # y si luego se cancela, Arx vuelve
+        self.follow([], "running")
+        self.assertIn("arx.service", self.started)
+
+    def test_what_comes_back_is_what_the_shutdown_stopped(self):
+        timer = os.path.join(self.d, "arx-revive.timer")
+        with mock.patch.object(selfprotect, "REVIVE_TIMER", timer), \
+                mock.patch.object(dnsearly, "installed", lambda ask=True: False):
+            self.assertEqual(selfprotect.return_units(), ["arx.service"])
+            open(timer, "w").close()
+            self.assertEqual(selfprotect.return_units(), ["arx.service", "arx-revive.timer"])
+        with mock.patch.object(selfprotect, "REVIVE_TIMER", timer), \
+                mock.patch.object(dnsearly, "installed", lambda ask=True: True):
+            self.assertEqual(selfprotect.return_units(), ["arx.service", "arx-dnsearly.service", "arx-revive.timer"])
+
+
+class TheGateStaysToTheEnd(unittest.TestCase):
+    def test_its_unit_is_outside_the_shutdown_transaction(self):
+        from arx.modules import gate
+        text = gate.unit_text("/usr/bin/arx")
+        unit = text.split("[Service]")[0]
+        self.assertIn("DefaultDependencies=no\n", unit)
+        self.assertNotIn("Conflicts=", unit)            # ningún choque con shutdown.target: el apagado no lo para
+        self.assertIn("After=local-fs.target sysinit.target\n", unit)
+        self.assertIn("Before=arx.service\n", unit)
+
+    def test_when_pid_1_is_systemd_shutdown_it_leaves_like_with_sigterm(self):
+        import signal as _signal
+        from arx.modules import gate
+        g = mock.Mock(stop=threading.Event(), stop_signal=None)
+        with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False):
+            self.assertFalse(gate._leave_if_final(g))
+        self.assertFalse(g.stop.is_set())
+        with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: True):
+            self.assertTrue(gate._leave_if_final(g))
+        self.assertTrue(g.stop.is_set())
+        self.assertEqual(g.stop_signal, _signal.SIGTERM)
 
 
 class TheGateRemembersTheDnsWatch(unittest.TestCase):

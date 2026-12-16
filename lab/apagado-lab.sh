@@ -9,7 +9,10 @@
 #   · con protección: lo mismo en cada apagado, sin un aviso de «alguien intentó parar Arx» por ninguno de ellos, y un
 #     SIGTERM que no es un apagado (systemctl kill) sigue negado y anotado;
 #   · con protección: una unidad con un nombre casi de apagado que choca con arx.service no lo para (lo anota), y un
-#     reinicio de verdad cancelado al momento deja al guardián y al vigía otra vez en marcha, con su aviso.
+#     reinicio de verdad cancelado al momento, o lo más tarde posible, deja al guardián, al vigía y al gate otra vez en
+#     marcha, con su aviso;
+#   · de la consola de cada apagado: cuánto dura entero y que nada se cuelga ni se fuerza (desmontar, volver a solo
+#     lectura, procesos que hay que matar, el diario).
 # Necesita una VM SIN Arx instalado (la crea si no existe): instala el .deb de esta rama.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -18,6 +21,8 @@ REV=${ARX_LAB_REV:-HEAD}
 REBOOTS=${ARX_LAB_REBOOTS:-20}
 STOPS=${ARX_LAB_STOPS:-20}
 STOP_MAX_S=${ARX_LAB_STOP_MAX_S:-10}     # lo más que puede tardar systemd en parar arx.service
+SPAN_MAX_S=${ARX_LAB_SPAN_MAX_S:-20}     # lo más que puede tardar un apagado entero (de «powering down» al final)
+SERIAL_DIR=${ARX_LAB_SERIAL_DIR:-$(mktemp -d)}   # la consola de cada apagado
 FAILED=0
 
 step() { echo; echo "══ $1 ══"; }
@@ -44,22 +49,44 @@ stop_time() {
 # los avisos de «alguien intentó parar Arx» (SIGTERM negado) en el registro
 refused_count() { vsh "grep -c 'someone tried to stop Arx without an Arx account\|alguien intentó parar Arx sin una cuenta' /var/lib/arx/incidents.jsonl 2>/dev/null || true" | tail -1; }
 
+# de la consola de un apagado (su último «System is powering down» en adelante): cuánto duró hasta la última línea, y
+# si hubo algo colgado o forzado (desmontar o volver a solo lectura que falla, procesos que hubo que matar, el diario)
+console_part() { awk '/System is powering down/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$1"; }
+console_span() { console_part "$1" | awk 'match($0, /^\[ *[0-9]+\.[0-9]+\]/) { ts = substr($0, RSTART + 1, RLENGTH - 2) + 0
+    if (!t0) t0 = ts; t1 = ts } END { if (t0) printf "%.1f\n", t1 - t0; else print "no" }'; }
+console_trouble() { console_part "$1" | grep -aiE "failed (to )?(unmount|remount)|could not (unmount|remount)|\
+still around after SIGKILL|Sending SIGKILL to PID|Waiting for process|journal.*(failed|error)|timed out" | head -3; }
 TIMES=()
+SPANS=()
+TROUBLE=()
 reboots() {   # $1: etiqueta
-  local i s t early
-  TIMES=()
+  local i s t early f sp tr
+  TIMES=(); SPANS=(); TROUBLE=()
   for i in $(seq "$REBOOTS"); do
     within 180 running || true
     early=$((i % 2))
     [ "$early" -eq 0 ] && sleep $((20 + RANDOM % 25))
     s=$SECONDS; limactl stop "$VM" >/dev/null 2>&1; s=$((SECONDS - s))
+    f="$SERIAL_DIR/$2-$i.log"; cp "$HOME/.lima/$VM/serialv.log" "$f" 2>/dev/null
+    sp=$(console_span "$f"); tr=$(console_trouble "$f")
+    SPANS+=("$sp"); [ -n "$tr" ] && TROUBLE+=("$i: $tr")
     limactl start "$VM" >/dev/null 2>&1 || { echo "la VM no volvió a arrancar"; exit 2; }
     within 180 running || true
     t=$(stop_time)
     TIMES+=("$t")
-    echo "  $1 · apagado $i ($([ "$early" -eq 1 ] && echo 'nada más arrancar' || echo 'más tarde')): arx.service parado en ${t} s (la VM, ${s} s)"
+    echo "  $1 · apagado $i ($([ "$early" -eq 1 ] && echo 'nada más arrancar' || echo 'más tarde')): arx.service parado en ${t} s; el apagado entero, ${sp} s (la VM, ${s} s)"
   done
 }
+spans_ok() {
+  local t
+  for t in "${SPANS[@]}"; do
+    [ "$t" = "no" ] && return 1
+    awk -v t="$t" -v m="$SPAN_MAX_S" 'BEGIN { exit !(t <= m) }' || return 1
+  done
+}
+span_summary() { printf '%s\n' "${SPANS[@]}" | awk '$1 != "no" { n++; s += $1; if ($1 > m) m = $1 }
+  END { printf "  el apagado entero: media %.1f s · máximo %.1f s\n", n ? s / n : 0, m }'; }
+no_trouble() { [ "${#TROUBLE[@]}" -eq 0 ] || { printf '    %s\n' "${TROUBLE[@]}"; return 1; }; }
 all_fast() {
   local t
   for t in "${TIMES[@]}"; do
@@ -97,11 +124,17 @@ v rm -f /root/answers.json
 v arx recon >/dev/null 2>&1; v arx learn >/dev/null 2>&1; v arx learn --seal 2>&1 | tail -1
 v arx service install </dev/null 2>&1 | tail -1
 check "arx.service activo" within 60 v systemctl is-active -q arx
+echo "consola de los apagados: $SERIAL_DIR"
+vsh "mkdir -p /etc/systemd/journald.conf.d; printf '[Journal]\nForwardToConsole=yes\nTTYPath=/dev/hvc0\nMaxLevelConsole=info\n' \
+  > /etc/systemd/journald.conf.d/50-lab-console.conf; systemctl restart systemd-journald"
 
 step "A · sin protección: $REBOOTS apagados"
-reboots "sin protección"
+reboots "sin protección" sin
 summary
+span_summary
 check "arx.service, parado en ≤ $STOP_MAX_S s en cada apagado" all_fast
+check "el apagado entero, en ≤ $SPAN_MAX_S s cada vez" spans_ok
+check "sin nada colgado ni forzado en la consola (desmontar, solo lectura, procesos matados, el diario)" no_trouble
 
 step "A2 · sin protección: $STOPS veces systemctl stop (a veces con el guardián arrancando)"
 TIMES=()
@@ -122,9 +155,12 @@ step "B · con protección: $REBOOTS apagados"
 v arx protect on </dev/null 2>&1 | tail -1
 check "la protección, puesta (systemctl stop se niega)" bash -c "! limactl shell $VM sudo systemctl stop arx 2>/dev/null"
 R0=$(refused_count)
-reboots "con protección"
+reboots "con protección" con
 summary
+span_summary
 check "arx.service, parado en ≤ $STOP_MAX_S s en cada apagado con la protección puesta" all_fast
+check "el apagado entero, en ≤ $SPAN_MAX_S s cada vez con la protección puesta" spans_ok
+check "sin nada colgado ni forzado en la consola, con la protección puesta" no_trouble
 R1=$(refused_count)
 check "ningún apagado se tomó por un intento de pararlo (avisos: ${R0:-0} → ${R1:-0})" test "${R1:-0}" = "${R0:-0}"
 
@@ -190,6 +226,52 @@ cancelled() { vsh "grep -q 'a shutdown started and was cancelled\|un apagado emp
 check "y queda el aviso alto del apagado cancelado" within 60 cancelled
 gate_off() { set -- $CANCEL; [ "${4:-}" = False ]; }
 check "el gate ya no da a systemd poder sobre Arx" gate_off
+# D3: la cancelación, lo más tarde posible. Una unidad del lab tarda 25 s en pararse y sujeta el apagado mientras todo
+# lo demás se para (también lo que antes paraba al gate); a los 10 s se pregunta al gate, a los 20 s se cancela
+within 60 v systemctl is-active -q arx || true
+sleep 20   # el guardián, ya en su bucle
+vsh "printf '[Unit]\nDescription=lab: tarda en pararse\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\nExecStop=/bin/sleep 25\n' \
+  > /etc/systemd/system/arxlab-slowstop.service; systemctl daemon-reload; systemctl start arxlab-slowstop.service"
+limactl shell "$VM" sudo tee /var/lib/arxlab-late.sh >/dev/null <<'SH'
+#!/bin/sh
+ask() {
+  python3 -c 'import sys; sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+from arx.modules import selfprotect
+st = selfprotect.ask_gate({"op": "status"})
+print("answers" if st else "silent", bool((st or {}).get("shutdown")))'
+}
+G=$(systemctl show -p MainPID --value arx-gate)
+systemctl start --no-block reboot.target
+sleep 10
+{ ask; systemctl is-active arx ssh.service; } > /var/lib/arxlab-late-mid.txt
+sleep 10
+systemctl cancel
+sleep 60
+{ systemctl is-active arx; systemctl show -p MainPID --value arx; systemctl is-active arx-dnsearly
+  systemctl is-active arx-gate; echo "$G"; systemctl show -p MainPID --value arx-gate; ask; } > /var/lib/arxlab-late.txt
+sync
+SH
+vsh "chmod 755 /var/lib/arxlab-late.sh; rm -f /var/lib/arxlab-late.txt /var/lib/arxlab-late-mid.txt; \
+  systemd-run --unit=arxlab-late -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-late.sh" >/dev/null 2>&1
+sleep 95
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
+within 180 running || true
+MID=$(vsh "cat /var/lib/arxlab-late-mid.txt 2>/dev/null" | tr '\n' ' ')
+LATE=$(vsh "cat /var/lib/arxlab-late.txt 2>/dev/null" | tr '\n' ' ')
+vsh "systemctl disable --now arxlab-slowstop.service >/dev/null 2>&1; rm -f /etc/systemd/system/arxlab-slowstop.service; \
+  systemctl daemon-reload"
+echo "  a los 10 s del apagado (el gate, si contesta y si ve el apagado; arx y ssh): $MID"
+echo "  tras cancelar a los 20 s (arx, su pid, el vigía, el gate, su pid antes y después, el gate): $LATE"
+mid_ok() { set -- $MID; [ "${1:-}" = answers ] && [ "${2:-}" = True ] && [ "${3:-}" != active ] && [ "${4:-}" != active ]; }
+check "a mitad del apagado, con el guardián y ssh ya parados, el gate contesta y lo da por apagado" mid_ok
+late_back() { set -- $LATE; [ "${1:-}" = active ] && [ "${2:-0}" != 0 ] && [ "${3:-}" = active ] && [ "${4:-}" = active ]; }
+check "tras la cancelación tardía, el guardián, el vigía y el gate, en marcha" late_back
+gate_same() { set -- $LATE; [ -n "${5:-}" ] && [ "${5:-}" = "${6:-}" ]; }
+check "el gate no llegó a pararse (el mismo proceso)" gate_same
+late_free() { set -- $LATE; [ "${7:-}" = answers ] && [ "${8:-}" = False ]; }
+check "y ya no da a systemd poder sobre Arx" late_free
+two() { [ "$(vsh "grep -c 'a shutdown started and was cancelled\|un apagado empezó y se canceló' /var/lib/arx/incidents.jsonl")" -ge 2 ]; }
+check "y deja también este aviso alto" within 60 two
 
 limactl stop "$VM" >/dev/null 2>&1
 echo

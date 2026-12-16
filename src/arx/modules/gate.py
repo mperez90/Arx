@@ -2138,6 +2138,8 @@ def run_service(cfg: dict | None = None) -> int:
                     g.brake_poll(force=True)
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
+                if _leave_if_final(g):
+                    break
                 try:                                  # rc12: `arx profile --gate`, medido dentro del gate
                     selfprofile.maybe_start(gate=True)
                 except Exception as _err:  # noqa: BLE001 - perfilar nunca tumba el gate
@@ -2208,6 +2210,17 @@ def run_service(cfg: dict | None = None) -> int:
         _append_events(_kernel_paths(list(g.queue)))
         _save_status(g)
     return 0
+
+
+def _leave_if_final(g) -> bool:
+    """0.1.2 · apagado: el gate no entra en la transacción del apagado y sigue contestando mientras se para lo demás.
+    Cuando PID 1 ya es systemd-shutdown (el final, sin vuelta atrás) sale como con SIGTERM: suelta sus grupos en orden."""
+    from arx.modules import selfprotect
+    if not selfprotect.pid1_shutting_down():
+        return False
+    g.stop_signal = signal.SIGTERM
+    g.stop.set()
+    return True
 
 
 def _watch_stop(g: Gate, exit_=os._exit) -> bool:
@@ -2450,7 +2463,10 @@ def _unset_env() -> str:
 def unit_text(exec_start: str) -> str:
     return f"""[Unit]
 Description=Arx gate - stops what services and containers try to run from writable places, before it runs
-After=local-fs.target
+# Outside the shutdown transaction: it answers until PID 1 hands over to systemd-shutdown (then it leaves at once), and
+# if a shutdown is cancelled it starts what the shutdown stopped.
+DefaultDependencies=no
+After=local-fs.target sysinit.target
 # Before logins and scheduled jobs: the kernel shield arms before anyone can get root its way (only ordering: if the
 # gate does not start, they start anyway).
 Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service
