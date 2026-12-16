@@ -1,9 +1,6 @@
-"""0.1.2 · apagado: el SIGTERM del guardián se decide en su propio hilo y la salida no depende del hilo principal.
-
-Antes el manejador decidía en el hilo principal y salía con SystemExit desde donde estuviera ese hilo: un
-`except (OSError, SystemExit)` de lo que hacía en ese momento (leer el directorio de estado) lo paraba, el proceso seguía
-y systemd esperaba su plazo entero (90 s) en el apagado, con la protección y sin ella. Y si los trabajos de systemd no
-se podían leer al llegar la señal, la parada se negaba sin volver a mirar."""
+"""0.1.2 · apagado: el SIGTERM del guardián se decide en su propio hilo y la salida no depende del hilo principal, esté
+donde esté (también dentro de un `except (OSError, SystemExit)`), con la protección y sin ella. Si los trabajos de
+systemd no se pueden leer al llegar la señal, se vuelve a decidir mientras systemd espera la parada."""
 import os
 import sys
 import threading
@@ -54,13 +51,12 @@ class TheSignalOnlyWakesTheDecider(Base):
         self.assertEqual((self.left, self.left_from, pol.left), ([0], ["arx-stop"], "shutdown"))
 
     def test_what_the_main_thread_was_doing_cannot_keep_it_from_leaving(self):
-        """El caso del apagado colgado: la señal llega mientras el hilo principal está dentro de un
-        `except (OSError, SystemExit)`."""
+        """La señal llega mientras el hilo principal está dentro de un `except (OSError, SystemExit)`."""
         pol = self.policy()
 
         def state_dir_lookup():
             try:
-                pol.on_term(15, None)                 # aquí antes saltaba el SystemExit, y aquí se quedaba
+                pol.on_term(15, None)
                 time.sleep(0.05)
             except (OSError, SystemExit):
                 return "swallowed"

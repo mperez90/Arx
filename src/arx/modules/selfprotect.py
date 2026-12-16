@@ -3808,9 +3808,7 @@ def own_unit(path: str = "/proc/self/cgroup") -> str | None:
 
 def exit_now(code: int = 0) -> None:
     """Sale ya, desde cualquier hilo, como una salida normal: lo registrado con atexit (lo que se guarda al parar) y la
-    salida volcada. Un SystemExit lanzado por el manejador de la señal caía donde estuviera el hilo principal en ese
-    momento, y un `except SystemExit` de lo que hacía (leer el directorio de estado, por ejemplo) lo paraba: el proceso
-    seguía y systemd esperaba su plazo entero antes de matarlo."""
+    salida volcada, con el código que se pide, sea cual sea el punto por el que vaya el hilo principal."""
     try:
         atexit._run_exitfuncs()
     except BaseException:  # noqa: BLE001 - lo que falle al guardar no deja el proceso sin salir
@@ -3873,10 +3871,9 @@ class StopPolicy:
     palabra (el gate la comprueba con la de SU arranque y solo adopta una nueva tras abrir con la anterior). Si no, se
     anota, se avisa y se sigue. Sin la autoprotección, se va siempre.
 
-    La señal solo despierta a un hilo propio (arx-stop), que decide y, si se va, sale con `exit_now`: el hilo principal
-    no se interrumpe con un SystemExit que lo que estuviera haciendo pudiera atrapar. Si la niega y systemd se queda
-    esperando a que pare, ese hilo sigue mirando (cada STOP_RECHECK_S) mientras la parada esté pendiente: un apagado que
-    no se pudo leer al llegar la señal sale en cuanto se lee."""
+    La señal solo despierta a un hilo propio (arx-stop), que decide y, si se va, sale con `exit_now`, sin interrumpir al
+    hilo principal. Si la niega y systemd se queda esperando a que pare, ese hilo vuelve a decidir (cada STOP_RECHECK_S)
+    mientras la parada esté pendiente: un apagado sale en cuanto sus trabajos se leen."""
 
     def __init__(self, cfg: dict | None, record=None, shutdown=None, live_settings: bool = False,
                  unit: str | None = None, on_leave=None):

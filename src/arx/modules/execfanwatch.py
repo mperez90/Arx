@@ -81,9 +81,9 @@ _identities: collections.OrderedDict = collections.OrderedDict()  # pid → (cu�
 SHELLS_MAX = 2048
 SHELL_TTL_S = 10.0
 READ_MAX = 65536
-# una lectura que deja hueco para otro aviso vació la cola: lo encolado antes de empezarla ya está apuntado al acabarla
+# una lectura que deja sitio para otro aviso vació la cola: lo encolado antes de empezarla ya está apuntado al acabarla
 READ_SLACK = 4096
-BEHIND_S = 1.0     # el lector no se puso al día en lo que se le esperó: durante esto, no se le espera
+BEHIND_S = 1.0     # tras una espera entera al lector, lo que dura mirar lo apuntado sin esperar
 _shells: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, shell, inicio, padre, uid)
 _command_re: list = [None]
 
@@ -517,8 +517,8 @@ def _shell_rec(pid: int, start: int | None) -> tuple | None:
 def shell_exec(pid: int, start: int | None = None, wait: float = 0.2,
                since: float | None = None) -> tuple[str, int | None, int | None] | None:
     """(shell, padre, uid) del exec de una shell o un intérprete que hizo `pid` en los últimos SHELL_TTL_S, o None.
-    Si aún no está apuntado, espera a que el lector haya leído lo encolado hasta `since`; si el lector no se pone al día
-    en `wait`, durante BEHIND_S no se le vuelve a esperar (quien pregunta, el hilo de netlink, no se queda atrás)."""
+    Si aún no está apuntado, espera (como mucho `wait`) a que el lector haya leído lo encolado hasta `since`; tras una
+    espera entera, durante BEHIND_S mira lo apuntado sin esperar: el hilo de netlink, que pregunta, sigue a su ritmo."""
     if not _state["running"]:
         return None
     rec = _shell_rec(pid, start)
