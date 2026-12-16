@@ -22,6 +22,7 @@ import textwrap  # noqa: E402
 import unittest  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def _load(name):
@@ -359,11 +360,99 @@ class TheCiOverlay(Base):
         with self.assertRaises(SystemExit):
             cp.overlay(self.priv, self.pub)
 
-    def test_outside_the_ci_it_refuses(self):
+    def test_outside_the_ci_it_refuses_to_move_or_copy(self):
         env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ci_private_tests.py"), "--overlay"],
-                           capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 2)
+        for cmd in (["prepare"], ["tree", os.path.join(self.tmp, "t")]):
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ci_private_tests.py"), *cmd],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 2, cmd)
+
+
+MARK = "MARCADOR-QUE-NO-SALE"
+
+
+class TheSealedCiRun(unittest.TestCase):
+    """Los registros de la CI son públicos: con ARX_PRIVATE_LOG, nada de lo privado sale por la terminal."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.priv = os.path.join(self.tmp, "privado")
+        put(self.priv, "tests/test_zz_toy_sellada.py", f"""\
+            import subprocess
+            import sys
+            import unittest
+
+
+            class ToySellada(unittest.TestCase):
+                def test_falla_y_lo_cuenta_todo(self):
+                    print("{MARK} salida")
+                    print("{MARK} error", file=sys.stderr)
+                    subprocess.run([sys.executable, "-c", "print('{MARK} hijo')"], check=True)
+                    self.assertEqual("{MARK} traza", "otra cosa")
+
+                def test_pasa(self):
+                    pass
+            """)
+        self.logs = os.path.join(self.tmp, "logs")
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("ARX_PRIVATE_TESTS_REQUIRED", "ARX_TESTS_KEEP_TMP", "GITHUB_OUTPUT", "GITHUB_ENV")}
+        self.env.update(ARX_PRIVATE_TESTS=self.priv, ARX_PRIVATE_LOG=os.path.join(self.logs, "tests.log"),
+                        ARX_PRIVATE_LOGS=self.logs)
+
+    def test_the_private_part_runs_apart_and_only_numbers_reach_the_terminal(self):
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "run_tests.py"), "-v", "-k", "zz_toy_sellada"],
+                           capture_output=True, text=True, env=self.env, cwd=ROOT)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn(MARK, r.stdout + r.stderr)
+        self.assertNotIn("ToySellada", r.stdout + r.stderr)
+        self.assertNotIn("test_falla_y_lo_cuenta_todo", r.stdout + r.stderr)
+        self.assertIn("pruebas privadas: 2, 1 fallos", r.stderr)
+        self.assertIn("pública 0 + privada 2 = suite entera 2", r.stderr)
+        log = read(os.path.join(self.logs, "tests.log"))
+        for where in ("salida", "error", "hijo", "traza"):
+            self.assertIn(f"{MARK} {where}", log)
+
+    def test_a_sealed_command_leaves_one_line(self):
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ci_private_tests.py"), "sealed", "--label",
+                            "juguete", "--", sys.executable, "-c", f"import sys; print('{MARK}'); sys.exit(3)"],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(r.stdout.strip(), "✗ juguete: fallo (código 3)")
+        self.assertNotIn(MARK, r.stdout + r.stderr)
+        self.assertIn(MARK, read(os.path.join(self.logs, "juguete.log")))
+
+    @unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "hace falta gpg")
+    def test_the_log_is_encrypted_for_the_ci_key_and_opens_with_its_private_half(self):
+        import _chainkit as ck
+        g = ck.GPG(name="CI log de juguete", algo="ed25519")
+        self.addCleanup(ck.rm_gnupg, g.home)
+        g.run("--quick-add-key", g.primary, "cv25519", "encr", "1y")
+        pub = os.path.join(self.tmp, "ci-log-key.asc")
+        with open(pub, "wb") as f:
+            f.write(g.run("--armor", "--export", g.primary).stdout)
+        put(self.logs, "tests.log", f"{MARK} sellado\n")
+        out, gh = os.path.join(self.tmp, "private-log.gpg"), os.path.join(self.tmp, "gh-output")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ci_private_tests.py"), "seal", "--key", pub,
+                            "--logs", self.logs, "--out", out], capture_output=True, text=True,
+                           env={**self.env, "GITHUB_OUTPUT": gh})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("sealed=true", read(gh))
+        with open(out, "rb") as f:
+            self.assertNotIn(MARK.encode(), f.read())
+        plain = g.run("--decrypt", out).stdout
+        import io as _io
+        import tarfile as _tar
+        with _tar.open(fileobj=_io.BytesIO(plain), mode="r:gz") as t:
+            self.assertIn(MARK, t.extractfile("private-logs/tests.log").read().decode())
+
+    def test_nothing_to_seal_says_so(self):
+        gh = os.path.join(self.tmp, "gh-output")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ci_private_tests.py"), "seal", "--logs",
+                            os.path.join(self.tmp, "vacio")], capture_output=True, text=True,
+                           env={**self.env, "GITHUB_OUTPUT": gh})
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("sealed=false", read(gh))
 
 
 if __name__ == "__main__":

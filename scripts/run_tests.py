@@ -21,14 +21,22 @@ siempre (`dirname(__file__)/../src`, las fijaciones de tests/, los datos), el mi
 nada se escribe en este repositorio y el árbol se borra con el temporal. Si no está, corre la suite pública sola y lo
 dice.
 
+Salida sellada (la CI, cuyos registros son públicos): con ARX_PRIVATE_LOG=<fichero>, la suite pública corre como
+siempre y lo privado va en una ejecución aparte con TODA su salida (la de unittest, la de las pruebas y la de sus
+procesos hijos) a ese fichero. Por la terminal solo sale «pruebas privadas: N, OK» o «N, k fallos», y la cuenta
+pública + privada contra la suite entera. Lo privado es lo que la suite entera tiene y la pública no (también las
+variantes que una prueba pública genera de clases privadas). En este modo se admiten -v, -f y -k.
+
 Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v]
       ARX_TESTS_KEEP_TMP=1 deja el directorio para mirar qué quedó.
       ARX_PRIVATE_TESTS=<dir>        las privadas de ese directorio (si no tiene tests/, falla)
       ARX_PRIVATE_TESTS=off          solo la suite pública, aunque exista ../arx-pruebas
       ARX_PRIVATE_TESTS_REQUIRED=1   falla si no hay pruebas privadas (lo usa la CI donde son obligatorias)
+      ARX_PRIVATE_LOG=<fichero>      lo privado, aparte y con su salida sellada en ese fichero (la CI)
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -41,6 +49,7 @@ ENV_DIRS = ("ARX_STATE_DIR", "ARX_CONFIG_DIR", "ARX_WITNESS_DIR", "ARX_RUN_DIR")
 DEFAULT = "arx-default"   # lo que usan las pruebas que no se aíslan (no cuenta como resto)
 TREE = "arx-tree"         # el árbol público + privado de esta ejecución (tampoco cuenta como resto)
 PRIVATE_ENV = "ARX_PRIVATE_TESTS"
+SEALED_ENV = "ARX_PRIVATE_LOG"
 PRIVATE_SIBLING = "arx-pruebas"
 OFF = ("off", "none", "0", "no")
 # lo que nunca se lleva al árbol: cachés de compilación (se rehacen en el temporal) y lo del sistema
@@ -71,6 +80,68 @@ def _inner(argv: list[str]) -> int:
     prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *[a for a in argv if a != "-v"]],
                          testRunner=runner, exit=False)
     return 0 if prog.result.wasSuccessful() else 1
+
+
+def _tests(suite):
+    for t in suite:
+        if isinstance(t, unittest.TestSuite):
+            yield from _tests(t)
+        else:
+            yield t
+
+
+def _sealed_args(argv: list[str]) -> tuple[list[str], bool, bool]:
+    """(-k, -v, -f) de la línea de órdenes; con la salida sellada no se admite otra cosa."""
+    patterns, verbose, failfast, it = [], False, False, iter(argv)
+    for a in it:
+        if a == "-v":
+            verbose = True
+        elif a in ("-f", "--failfast"):
+            failfast = True
+        elif a == "-k":
+            patterns.append(next(it, ""))
+        elif a.startswith("-k"):
+            patterns.append(a[2:])
+        else:
+            raise ValueError(a)
+    return patterns, verbose, failfast
+
+
+def _load(start: str, patterns: list[str]) -> list:
+    loader = unittest.TestLoader()
+    if patterns:
+        loader.testNamePatterns = [p if "*" in p else f"*{p}*" for p in patterns]
+    return list(_tests(loader.discover(start, top_level_dir=start)))
+
+
+def _inner_public(argv: list[str]) -> int:
+    """La suite pública, a la vista como siempre; antes de correr, deja la lista de lo que cargó (argv[0])."""
+    ids_out, argv = argv[0], argv[1:]
+    patterns, verbose, failfast = _sealed_args(argv)
+    tests = _load(os.path.abspath("tests"), patterns)
+    with open(ids_out, "w", encoding="utf-8") as f:
+        json.dump(sorted(t.id() for t in tests), f)
+    runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if verbose else 1, failfast=failfast)
+    return 0 if runner.run(unittest.TestSuite(tests)).wasSuccessful() else 1
+
+
+def _inner_private(argv: list[str]) -> int:
+    """Lo que la suite entera (el árbol, argv[0]) tiene y la pública (argv[1]) no; el resumen, en argv[2]."""
+    start, ids_in, summary, argv = argv[0], argv[1], argv[2], argv[3:]
+    patterns, _verbose, failfast = _sealed_args(argv)
+    every = _load(start, patterns)
+    with open(ids_in, encoding="utf-8") as f:
+        public = set(json.load(f))
+    ids = {t.id() for t in every}
+    private = [t for t in every if t.id() not in public]
+    runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2, failfast=failfast)
+    result = runner.run(unittest.TestSuite(private))
+    with open(summary, "w", encoding="utf-8") as f:
+        json.dump({"total": len(every), "private": len(private), "ran": result.testsRun,
+                   "missing_public": len(public - ids), "failures": len(result.failures) + len(result.errors)
+                   + len(result.unexpectedSuccesses), "skipped": len(result.skipped),
+                   "ok": result.wasSuccessful()}, f)
+    return 0 if result.wasSuccessful() else 1
 
 
 def private_dir(environ=os.environ, root: str = ROOT) -> tuple[str | None, bool]:
@@ -121,9 +192,96 @@ def build_tree(dst: str, priv: str, root: str = ROOT) -> int:
     return _merge(dst, root, priv, top=True)
 
 
+def _base_env(base: str) -> dict:
+    default = os.path.join(base, DEFAULT)
+    return {**os.environ, "TMPDIR": base, "TEMP": base, "TMP": base,
+            "ARX_STATE_DIR": os.path.join(default, "state"), "ARX_CONFIG_DIR": os.path.join(default, "config")}
+
+
+def _sealed(argv: list[str], priv: str, log: str) -> int:
+    """La pública a la vista y lo privado aparte, con su salida en `log`. Por la terminal, solo cifras."""
+    try:
+        _sealed_args(argv)
+    except ValueError as e:
+        print(f"✗ con {SEALED_ENV} solo se admiten -v, -f y -k (no {e})", file=sys.stderr)
+        return 2
+    keep = bool(os.environ.get("ARX_TESTS_KEEP_TMP"))
+    ctl = tempfile.mkdtemp(prefix="arx-tests-ctl-")
+    ids, summary = os.path.join(ctl, "public.json"), os.path.join(ctl, "private.json")
+    bases = []
+    os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
+    try:
+        # 1. la pública, como siempre
+        base = tempfile.mkdtemp(prefix="arx-tests-")
+        bases.append(base)
+        print("▸ suite pública (lo privado va aparte, con la salida sellada)", file=sys.stderr, flush=True)
+        r1 = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner-public", ids, *argv], cwd=ROOT,
+                            env=_base_env(base))
+        rc = r1.returncode
+        left = sorted(n for n in os.listdir(base) if n != DEFAULT)
+        if left:
+            print(f"\n✗ la suite dejó {len(left)} entrada(s) en el temporal ({base}); cada prueba debe borrar lo "
+                  f"suyo. Las primeras: {left[:15]}", file=sys.stderr)
+            rc = rc or 3
+        try:
+            with open(ids, encoding="utf-8") as f:
+                npub = len(json.load(f))
+        except (OSError, ValueError):
+            print("✗ la suite pública no llegó a decir qué cargó: lo privado no corre", file=sys.stderr)
+            return rc or 2
+        # 2. lo privado: toda su salida al fichero sellado
+        base = tempfile.mkdtemp(prefix="arx-tests-")
+        bases.append(base)
+        tree = os.path.join(base, TREE)
+        with open(log, "a", encoding="utf-8") as out:
+            try:
+                build_tree(tree, priv)
+            except Conflict as e:
+                out.write(f"la misma ruta es pública y privada: {e}\n")
+                print("✗ pruebas privadas: la misma ruta está en las dos partes (el detalle, en el registro sellado)",
+                      file=sys.stderr)
+                return 2
+            out.flush()
+            r2 = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner-private",
+                                 os.path.join(tree, "tests"), ids, summary, *argv],
+                                cwd=ROOT, env=_base_env(base), stdin=subprocess.DEVNULL, stdout=out,
+                                stderr=subprocess.STDOUT)
+            left = sorted(n for n in os.listdir(base) if n not in (DEFAULT, TREE))
+            if left:
+                out.write(f"\nla parte privada dejó en el temporal: {left[:50]}\n")
+        try:
+            with open(summary, encoding="utf-8") as f:
+                s = json.load(f)
+        except (OSError, ValueError):
+            print(f"✗ pruebas privadas: no terminaron (código {r2.returncode})", file=sys.stderr)
+            return rc or r2.returncode or 2
+        bad = s["failures"]
+        line = f"pruebas privadas: {s['ran']}, " + ("OK" if s["ok"] else f"{bad} fallos")
+        if s["skipped"]:
+            line += f" ({s['skipped']} saltadas)"
+        print(("✓ " if s["ok"] else "✗ ") + line, file=sys.stderr, flush=True)
+        if left:
+            print(f"✗ pruebas privadas: dejaron {len(left)} entrada(s) en el temporal", file=sys.stderr)
+            rc = rc or 3
+        if s["missing_public"] or npub + s["private"] != s["total"] or s["ran"] != s["private"]:
+            print(f"✗ pública {npub} + privada {s['private']} ≠ suite entera {s['total']}", file=sys.stderr)
+            return rc or 4
+        print(f"▸ pública {npub} + privada {s['private']} = suite entera {s['total']}", file=sys.stderr)
+        return rc or r2.returncode
+    finally:
+        shutil.rmtree(ctl, ignore_errors=True)
+        if not keep:
+            for b in bases:
+                shutil.rmtree(b, ignore_errors=True)
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["--inner"]:
         return _inner(argv[1:])
+    if argv[:1] == ["--inner-public"]:
+        return _inner_public(argv[1:])
+    if argv[:1] == ["--inner-private"]:
+        return _inner_private(argv[1:])
     priv, explicit = private_dir()
     has_priv = bool(priv) and os.path.isdir(os.path.join(priv, "tests"))
     if priv and explicit and not has_priv:
@@ -133,10 +291,11 @@ def main(argv: list[str]) -> int:
         print(f"✗ faltan las pruebas privadas ({PRIVATE_ENV} o ../{PRIVATE_SIBLING}) y aquí son obligatorias",
               file=sys.stderr)
         return 2
+    log = os.environ.get(SEALED_ENV, "").strip()
+    if has_priv and log:
+        return _sealed(argv, priv, log)
     base = tempfile.mkdtemp(prefix="arx-tests-")
-    default = os.path.join(base, DEFAULT)
-    env = {**os.environ, "TMPDIR": base, "TEMP": base, "TMP": base,
-           "ARX_STATE_DIR": os.path.join(default, "state"), "ARX_CONFIG_DIR": os.path.join(default, "config")}
+    env = _base_env(base)
     keep = bool(os.environ.get("ARX_TESTS_KEEP_TMP"))
     try:
         start = []
