@@ -346,7 +346,7 @@ check "D4b: y queda el aviso alto del apagado a medias" within 90 stuck
 vsh "rm -f /etc/systemd/system/arxlab-hold.service /etc/systemd/system/arxlab-halfway.service; systemctl daemon-reload"
 
 # D5: lo que contesta en el socket privado de systemd no es systemd (una unidad .socket del lab con un servicio que habla
-# D-Bus y dice «apagado»). systemd sigue en el suyo, movido; el lab le habla por ahí con busctl
+# D-Bus y dice «apagado»). systemd sigue en el suyo, movido; el lab le habla por el bus del sistema (busctl --system)
 within 60 v systemctl is-active -q arx || true
 sleep 20
 limactl shell "$VM" sudo tee /usr/local/sbin/arxlab-bus >/dev/null <<'PY'
@@ -398,8 +398,7 @@ while True:
     c, _ = L.accept()
     threading.Thread(target=serve, args=(c,), daemon=True).start()
 PY
-REALBUS="unix:path=/run/systemd/private.real"
-rb() { v busctl --address="$REALBUS" "$@"; }
+rb() { v busctl --system "$@"; }
 mainpid() { rb get-property org.freedesktop.systemd1 "/org/freedesktop/systemd1/unit/$1" org.freedesktop.systemd1.Service MainPID | awk '{print $2}'; }
 vsh "chmod 755 /usr/local/sbin/arxlab-bus; \
   printf '[Socket]\nListenStream=/run/systemd/private\nAccept=no\n' > /etc/systemd/system/arxlab-bus.socket; \
