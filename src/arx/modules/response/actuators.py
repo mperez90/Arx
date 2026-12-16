@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import time
+from types import MappingProxyType
 
 from arx import config, runcmd
 from arx.i18n import tr
@@ -165,36 +166,11 @@ THROTTLE_TTL_MIN = 30
 
 def _revert_argv(revert) -> list[str] | None:
     """Comando de reversión validado. Solo formas conocidas: nunca se ejecuta texto libre."""
-    if isinstance(revert, dict) and revert.get("tool") == "cpuquota":
-        unit = str(revert.get("unit") or "")
-        return ["systemctl", "set-property", "--runtime", unit, "CPUQuota="] if _UNIT_NAME_RE.match(unit) else None
-    if isinstance(revert, dict) and revert.get("tool") == "ufw":
-        port, proto = revert.get("port"), revert.get("proto")
-        if isinstance(port, int) and 0 < port < 65536 and proto in ("tcp", "udp"):
-            return ["ufw", "delete", "deny", f"{port}/{proto}"]
-        return None
-    if intents._tool_of(revert) in nft._NFT_ELEMENT:
-        # 03-H13: el mismo elemento que se puso, de la misma función estricta (sin texto libre ni zona IPv6)
-        try:
-            name, element = nft._element_of(revert)
-        except ValueError:
-            return None
-        return ["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"]
-    if isinstance(revert, dict) and revert.get("tool") == "ufw_ip":
-        try:
-            ip = nft._ip_of(revert)
-        except ValueError:
-            return None
-        return ["ufw", "delete", "deny", "from", str(ip)]
-    if isinstance(revert, dict) and revert.get("tool") == "nft_exfil":
-        h = revert.get("handle")
-        return ["nft", "delete", "rule", "inet", "arx", "exfil", "handle", str(h)] \
-            if isinstance(h, int) and h > 0 else None
     if isinstance(revert, str):  # formato antiguo (texto): solo si encaja exactamente
         m = _LEGACY_REVERT.match(revert)
-        if m:
-            return ["ufw", "delete", "deny", f"{m.group(1)}/{m.group(2)}"]
-    return None
+        return ["ufw", "delete", "deny", f"{m.group(1)}/{m.group(2)}"] if m else None
+    act = of(revert)
+    return act.argv(revert) if act is not None else None
 
 
 def _pids_for_exe(exe: str, births: dict | None = None) -> list[int]:
@@ -342,16 +318,87 @@ def _apply_revert(revert) -> str | None:
     """Ejecuta una reversión y la describe. Solo formas conocidas: nunca texto libre. None si NO se pudo deshacer:
     sigue en vigor y se dice (antes se daba por levantado aunque la orden fallara, y el registro y el núcleo
     dejaban de coincidir). Lo que ya no estaba (caducó, un flush) cuenta como deshecho."""
-    if isinstance(revert, dict) and revert.get("tool") == "nft_exfil":
-        return _revert_exfil(revert)
-    argv = _revert_argv(revert)
-    if argv and isinstance(revert, dict) and revert.get("tool") in ("ufw", "ufw_ip"):
+    if isinstance(revert, str):  # formato antiguo (texto)
+        return _run_revert(_revert_argv(revert))
+    act = of(revert)
+    return act.revert(revert) if act is not None else None
+
+
+def _run_revert(argv) -> str | None:
+    """La orden de una reversión: lo que ya no estaba cuenta como deshecho; si la herramienta no responde o falla, sigue
+    en vigor (None)."""
+    if not argv:
+        return None
+    try:
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None   # la herramienta no responde: sigue en vigor
+    if getattr(r, "returncode", 0) != 0 and not _GONE_RE.search(getattr(r, "stderr", "") or ""):
+        return None
+    return " ".join(argv)
+
+
+# ── Revisión 0.1.2, 05-B R1: el registro de herramientas ─────────────────────────────────────────────────────────────
+# Cada herramienta de contención es una clase: cómo se escribe la orden que la deshace (argv) y cómo se deshace
+# (revert). La clave `tool` es la que queda guardada en el estado (active_blocks.json, las intenciones): no se renombra
+# nunca. El registro es cerrado: se construye al importar, sin forma de añadirle nada después.
+
+class Actuator:
+    """Una herramienta de contención. Lo que no implementa devuelve lo mismo que la caída al final de la cadena: None."""
+    tool = ""
+
+    def argv(self, rv: dict) -> list[str] | None:
+        """La orden que la deshace, validada (None si algo no encaja)."""
+        return None
+
+    def revert(self, rv: dict) -> str | None:
+        """La deshace y la describe; None si no se pudo (sigue en vigor)."""
+        return None
+
+
+class _NftElement(Actuator):
+    """Un elemento de un set de la tabla inet arx (nft._NFT_ELEMENT: el set y el elemento salen de nft._element_of, la
+    única función que los valida)."""
+
+    def __init__(self, tool: str):
+        self.tool = tool
+
+    def argv(self, rv):
+        # 03-H13: el mismo elemento que se puso, de la misma función estricta (sin texto libre ni zona IPv6)
+        try:
+            name, element = nft._element_of(rv)
+        except ValueError:
+            return None
+        return ["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"]
+
+    def revert(self, rv):
+        return _run_revert(_revert_argv(rv))
+
+
+class _CpuQuota(Actuator):
+    tool = "cpuquota"
+
+    def argv(self, rv):
+        unit = str(rv.get("unit") or "")
+        return ["systemctl", "set-property", "--runtime", unit, "CPUQuota="] if _UNIT_NAME_RE.match(unit) else None
+
+    def revert(self, rv):
+        return _run_revert(_revert_argv(rv))
+
+
+class _UfwRule(Actuator):
+    """Las reglas de ufw de Arx: las de un puerto (ufw) y las de una IP de origen (ufw_ip)."""
+
+    def revert(self, rv):
+        argv = _revert_argv(rv)
+        if not argv:
+            return None
         # revisión 7d y N1: las reglas de Arx llevan el comentario «arx». Un registro nuevo (que lo dice) se quita SOLO
         # con el comentario: sin él, `ufw delete` quitaría también la regla igual del administrador. Uno de una versión
         # anterior (sin comentario) se quita como se puso. ufw sale con 0 y «Could not delete non-existent rule» si no
         # estaba: eso es «ya no está», no «quitada».
-        if revert.get("comment") is not None:
-            if revert.get("comment") != UFW_COMMENT:
+        if rv.get("comment") is not None:
+            if rv.get("comment") != UFW_COMMENT:
                 return None
             argv = argv + ["comment", UFW_COMMENT]
         try:
@@ -362,23 +409,53 @@ def _apply_revert(revert) -> str | None:
         if accounts_lock._UFW_GONE.search(said) or _GONE_RE.search(said):
             return tr("the ufw rule was no longer there")
         return " ".join(argv) if getattr(r, "returncode", 1) == 0 else None
-    if argv:
+
+
+class _Ufw(_UfwRule):
+    tool = "ufw"
+
+    def argv(self, rv):
+        port, proto = rv.get("port"), rv.get("proto")
+        if isinstance(port, int) and 0 < port < 65536 and proto in ("tcp", "udp"):
+            return ["ufw", "delete", "deny", f"{port}/{proto}"]
+        return None
+
+
+class _UfwIp(_UfwRule):
+    tool = "ufw_ip"
+
+    def argv(self, rv):
         try:
-            r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
-        except (OSError, subprocess.TimeoutExpired):
-            return None   # la herramienta no responde: sigue en vigor
-        if getattr(r, "returncode", 0) != 0 and not _GONE_RE.search(getattr(r, "stderr", "") or ""):
+            ip = nft._ip_of(rv)
+        except ValueError:
             return None
-        return " ".join(argv)
-    if isinstance(revert, dict) and revert.get("tool") == "sigstop":
-        pids, exe = revert.get("pids"), revert.get("exe")
+        return ["ufw", "delete", "deny", "from", str(ip)]
+
+
+class _NftExfil(Actuator):
+    tool = "nft_exfil"
+
+    def argv(self, rv):
+        h = rv.get("handle")
+        return ["nft", "delete", "rule", "inet", "arx", "exfil", "handle", str(h)] \
+            if isinstance(h, int) and h > 0 else None
+
+    def revert(self, rv):
+        return _revert_exfil(rv)   # por su comentario, no por el handle (revisión G)
+
+
+class _Sigstop(Actuator):
+    tool = "sigstop"
+
+    def revert(self, rv):
+        pids, exe = rv.get("pids"), rv.get("exe")
         if not (isinstance(exe, str) and exe.startswith("/") and isinstance(pids, list)
                 and all(isinstance(p, int) and p > 1 for p in pids)):
             return None
-        births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
+        births = rv.get("births") if isinstance(rv.get("births"), dict) else {}
         confinement._brake_thaw(pids)   # primero fuera del freno del núcleo (lo confirma el gate), después SIGCONT
         # 03-H10: fuera del congelador y de vuelta a su cgroup de origen (o terminado, si ese ya no existe)
-        ended = freezer._release_cells(revert) if revert.get("frozen") else set()
+        ended = freezer._release_cells(rv) if rv.get("frozen") else set()
         done = 0
         for pid in pids:
             if pid in ended:
@@ -391,20 +468,40 @@ def _apply_revert(revert) -> str | None:
         if ended and all(p in ended for p in pids):   # verificación final (N4): la causa, no «SIGCONT a 0»
             return f"{exe}: {gone}"
         return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe) + (f" · {gone}" if ended else "")
-    if isinstance(revert, dict) and revert.get("tool") == "confine":
-        return confinement._release_confinement(revert)
-    if isinstance(revert, dict) and revert.get("tool") == "ctr_freeze":
-        cg = str(revert.get("cgroup") or "")
-        return (tr("container {cid} thawed", cid=str(revert.get("cid") or "?")[:12])
+
+
+class _Confine(Actuator):
+    tool = "confine"
+
+    def revert(self, rv):
+        return confinement._release_confinement(rv)
+
+
+class _CtrFreeze(Actuator):
+    tool = "ctr_freeze"
+
+    def revert(self, rv):
+        cg = str(rv.get("cgroup") or "")
+        return (tr("container {cid} thawed", cid=str(rv.get("cid") or "?")[:12])
                 if freezer._freeze_container(cg, False) else None)
-    if isinstance(revert, dict) and revert.get("tool") == "pkg_rollback":   # C1: deshacer una actualización
+
+
+class _PkgRollback(Actuator):
+    tool = "pkg_rollback"
+
+    def revert(self, rv):   # C1: deshacer una actualización
         from arx.modules import vulns
-        return vulns.rollback(revert)
-    if isinstance(revert, dict) and revert.get("tool") == "usermod":
+        return vulns.rollback(rv)
+
+
+class _Usermod(Actuator):
+    tool = "usermod"
+
+    def revert(self, rv):
         import pwd
 
-        user, uid = revert.get("user"), revert.get("uid")
-        expire = str(revert.get("expire") or "")
+        user, uid = rv.get("user"), rv.get("uid")
+        expire = str(rv.get("expire") or "")
         if not (isinstance(user, str) and _base._USERNAME_RE.fullmatch(user) and isinstance(uid, int)
                 and (expire == "" or expire.isdigit())):
             return None
@@ -417,7 +514,7 @@ def _apply_revert(revert) -> str | None:
             return tr("account '{user}' no longer exists: nothing to unlock", user=user)
         # se restaura el estado PREVIO: una cuenta que el admin ya tenía bloqueada sigue así
         argv = ["usermod", "-e", expire, user]
-        if not revert.get("was_locked"):
+        if not rv.get("was_locked"):
             argv.insert(1, "-U")
         try:
             note_own_write(shutil.which("usermod") or "usermod")
@@ -427,12 +524,25 @@ def _apply_revert(revert) -> str | None:
         if r.returncode != 0:
             return tr("could not restore account '{user}' ({v})",
                       user=user, v=r.stderr.strip()[:60])
-        if revert.get("samba") and not accounts_lock._samba_enable(user):
+        if rv.get("samba") and not accounts_lock._samba_enable(user):
             return tr("account '{user}' restored, but its Samba access could not be enabled again: smbpasswd -e "
                       "{user}", user=user)
         return tr("{argv} (previous account state restored)", argv=' '.join(argv)) + \
-            (tr(" · Samba access enabled again") if revert.get("samba") else "")
-    return None
+            (tr(" · Samba access enabled again") if rv.get("samba") else "")
+
+
+# los elementos de nft en el orden de nft._NFT_ELEMENT (la prueba de R1 lo comprueba)
+NFT_TOOLS = ("nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
+             "nft_net", "nft_scan")
+REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t) for t in NFT_TOOLS), _Ufw(), _UfwIp(), _NftExfil(),
+                                                  _CpuQuota(), _Sigstop(), _Confine(), _CtrFreeze(), _PkgRollback(),
+                                                  _Usermod())})
+
+
+def of(revert) -> Actuator | None:
+    """La herramienta de una reversión: solo si es un registro con `tool` de texto y Arx la conoce (05-B P2)."""
+    tool = intents._tool_of(revert)
+    return REGISTRY.get(tool) if tool is not None else None
 
 
 # Lo que Arx escribe en los ficheros de identidad al contener o al deshacer (usermod, restaurar /etc/shadow del vault)
