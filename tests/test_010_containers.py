@@ -3,7 +3,7 @@
 Revisión del código (2026-12-07): la atribución solo conocía Docker y solo para puertos; la contención podía SACAR un
 proceso de su contenedor (scope arxconfine-…): lo liberaba de los límites del contenedor y rompía el runtime; buscar
 «los procesos de /usr/bin/x» mezclaba host y contenedores con la misma ruta (otro fichero); y el canal de una reverse
-shell en un contenedor bridge no se cortaba (sin regla en FORWARD, en test_core).
+shell en un contenedor bridge no se cortaba (sin regla en FORWARD, en test_core_actuators).
 Corre con:  python -m unittest discover -s tests
 """
 import os

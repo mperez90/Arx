@@ -31,7 +31,7 @@ from pathlib import Path
 
 from arx import config, redact
 from arx.i18n import tr
-from arx.modules import nftnl, recon, statsig
+from arx.modules import nftnl, recon, statsig, vitals
 
 FALCO_LOG = "/var/log/falco/events.json"
 MAX_EVENTS = 20  # por sensor y barrido: una avalancha se resume, no se vuelca entera
@@ -311,7 +311,8 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
     try:   # 0.1.2 · canarios (R5): la llave de los cebos con eco; su lectura por otro que Arx avisa (y la rota)
         from arx.modules import canaryecho
         watches += [(p, "rwa", CANARYKEY_KEY) for p in canaryecho.key_paths() if os.path.exists(p)]
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("sensors._wanted_rules", _err)
         pass
     rules += [["-w", path, "-p", perm, "-k", key] for path, perm, key in watches]
     for arch in sorted({_audit_arch(), "b32"}):  # una llamada de 32 bits en un host de 64 no pasa por la regla b64
@@ -393,7 +394,8 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     tried = loaded_now
     try:  # sin nada nuevo, lo cargado es lo de antes: no hace falta otro `auditctl -l`
         persist_audit_rules(canary_paths, current=None if tried else current, wanted=wanted)
-    except Exception:  # noqa: BLE001 - el fichero persistente es un extra: nunca tumba la carga en caliente
+    except Exception as _err:  # noqa: BLE001 - el fichero persistente es un extra: nunca tumba la carga en caliente
+        vitals.swallowed("sensors._install_audit_rules", _err)
         pass
     return added
 
@@ -431,7 +433,8 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
         from arx.modules import canaries
         private = canaries.private_paths()
         rules = [r for r in rules if not (len(r) > 1 and r[0] == "-w" and r[1] in private)]
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("sensors.persist_audit_rules", _err)
         pass
     if current is None:
         current = recon._run(["auditctl", "-l"]) or ""
@@ -735,7 +738,8 @@ def _audit_poll(now: float | None = None) -> None:
         from arx.modules import pkgtx  # perezoso: pkgtx importa este módulo
         try:
             pkgtx.note_rpm_ops(lines)  # W9: las transacciones de rpm (dnf4, dnf5, rpm), por su plugin de auditoría
-        except Exception:  # noqa: BLE001 - una línea rara no para la lectura del resto
+        except Exception as _err:  # noqa: BLE001 - una línea rara no para la lectura del resto
+            vitals.swallowed("sensors._audit_poll", _err)
             pass
     for text in lines:
         if text.startswith("type=SYSCALL") and ' key="arx_' in text:
@@ -872,7 +876,8 @@ def poll_writers() -> None:
     """Lee lo nuevo del log de auditd para que la autoría esté al día antes de comparar ficheros."""
     try:
         _audit_poll()
-    except Exception:  # noqa: BLE001 - sin autoría la integridad sigue funcionando
+    except Exception as _err:  # noqa: BLE001 - sin autoría la integridad sigue funcionando
+        vitals.swallowed("sensors.poll_writers", _err)
         pass
 
 
@@ -1247,20 +1252,23 @@ def read_auditd_events() -> list[dict]:
             # H13: lo que hace el propio Arx (el guardián comprueba sus cebos) no es un acceso de nadie
             canary_events = [ev for ev in canary_events
                              if not ((a := canaries.audit_fields(ev)) is not None and canaries.own_event(a))]
-        except Exception:  # noqa: BLE001 - la historia suma; el aviso de abajo sale igual
+        except Exception as _err:  # noqa: BLE001 - la historia suma; el aviso de abajo sale igual
+            vitals.swallowed("sensors.read_auditd_events", _err)
             pass
     key_events = _audit_new(CANARYKEY_KEY)[-MAX_EVENTS:]
     if key_events:   # 0.1.2 · canarios (R5): una lectura ajena de la llave de los cebos con eco
         try:
             from arx.modules import canaryecho
             events += canaryecho.note_key_read(key_events)
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("sensors.read_auditd_events", _err)
             pass
     for line in _audit_text(canary_events):
         try:   # 0.1.2 · canarios (X4): la ruta de un cebo de eco, por su id
             from arx.modules import canaries
             line = canaries.redact(line)
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("sensors.read_auditd_events", _err)
             pass
         events.append({"sev": "high", "kind": "canary", "detail": tr("canary accessed · {line}",
                                                                      line=line)[:400],
@@ -2330,7 +2338,8 @@ def _follow_reader(proc) -> None:
             if wake is not None and _wakes_entry(e):
                 try:
                     wake("login")
-                except Exception:  # noqa: BLE001 - despertar es un adelanto; el barrido llega igual
+                except Exception as _err:  # noqa: BLE001 - despertar es un adelanto; el barrido llega igual
+                    vitals.swallowed("sensors._follow_reader", _err)
                     pass
     except Exception as e:  # noqa: BLE001 - el guardián lo ve (follow_health) y lo relanza
         _follow["error"] = f"{type(e).__name__}: {e}"[:200]
@@ -3738,7 +3747,8 @@ def _remote_agent(exe: str) -> bool:
     from arx.modules import provenance
     try:
         return bool(provenance.package_of(exe))
-    except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes no se exceptúa nada
+    except Exception as _err:  # noqa: BLE001 - sin respuesta del gestor de paquetes no se exceptúa nada
+        vitals.swallowed("sensors._remote_agent", _err)
         return False
 
 

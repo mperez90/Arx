@@ -573,7 +573,7 @@ class JournalOnlyTrustsSshdItself(unittest.TestCase):
     def test_the_journal_query_pins_the_executable(self):
         # ensayo 0.0.9.1: el lector endurecido (dev/0.0.9) consulta por `_COMM` y `-o json`, y fija el ejecutable
         # POR ENTRADA en `_sshd_entries` (no metiendo `_EXE=` en la consulta). El filtrado por `_EXE` lo cubren
-        # las JournalSourceTests de test_core. RQ: estas 2 pruebas de la pista I reflejan el lector anterior.
+        # las JournalSourceTests de test_core_logs. RQ: estas 2 pruebas de la pista I reflejan el lector anterior.
         self.s._journal_sshd_lines()                  # la primera: fija el cursor
         self.s._journal_sshd_lines()                  # la segunda: lee
         for argv in self.calls:

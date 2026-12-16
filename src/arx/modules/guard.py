@@ -205,7 +205,8 @@ def _package_wrote(path: str) -> bool:
         # INSTALADA de ambos tiene que venir de un repositorio firmado; un .deb local con el nombre de un paquete de
         # repositorio no basta (HZ#7)
         return pkgtx.verified_owner(path) is not None
-    except Exception:  # noqa: BLE001 - sin respuesta de dpkg no se rebaja nada
+    except Exception as _err:  # noqa: BLE001 - sin respuesta de dpkg no se rebaja nada
+        vitals.swallowed("guard._package_wrote", _err)
         return False
 
 
@@ -231,7 +232,8 @@ def _package_content(path: str):
             if got == "root" and integrity.pip_template(path):
                 return True
             return "user" if got else None
-    except Exception:  # noqa: BLE001 - ante cualquier duda, no
+    except Exception as _err:  # noqa: BLE001 - ante cualquier duda, no
+        vitals.swallowed("guard._package_content", _err)
         return None
     return None
 
@@ -285,7 +287,8 @@ def _package_enabled(path: str, meta: dict) -> bool:
         if parent[: -len(suffix)] not in _install_targets(target)[_INSTALL_DIRS[suffix]]:
             return False
         return pkgtx.transaction(pkg, os.lstat(path).st_ctime) is not None
-    except Exception:  # noqa: BLE001 - sin respuesta de dpkg, o sin poder leer: se avisa como siempre
+    except Exception as _err:  # noqa: BLE001 - sin respuesta de dpkg, o sin poder leer: se avisa como siempre
+        vitals.swallowed("guard._package_enabled", _err)
         return False
 
 
@@ -595,7 +598,8 @@ def _hunt_safely(cfg: dict | None) -> None:
     _hunting.set()
     try:
         hunter.hunt(config.load_config() or cfg)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("guard._hunt_safely", _err)
         pass
     finally:
         _hunting.clear()
@@ -710,7 +714,8 @@ def _pkg_file_strict(path: str) -> str:
         return "ok" if (t.get("state") == "done" and t.get("trusted")) else "no"
     except provenance.NoAnswer:
         return "pending"  # dpkg/apt no contestaron: ni adoptar ni soltar; otro barrido
-    except Exception:  # noqa: BLE001 - ante cualquier duda, no se adopta
+    except Exception as _err:  # noqa: BLE001 - ante cualquier duda, no se adopta
+        vitals.swallowed("guard._pkg_file_strict", _err)
         return "no"
 
 
@@ -913,7 +918,8 @@ def _adopt_kernel_exempt(f: dict) -> bool:
                              "detail": tr("new {kind} adopted while the baseline matures: {item}", kind=f.get("kind"),
                                           item=f.get("item"))})
             return True
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("guard._adopt_kernel_exempt", _err)
         return False
     return False
 
@@ -937,7 +943,8 @@ def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
                                      "detail": tr("new {kind} adopted while the baseline matures: {item}",
                                                   kind=f.get("kind"), item=f.get("item"))})
                     continue
-            except Exception:  # noqa: BLE001 - si no se puede adoptar, se alerta (nunca se pierde)
+            except Exception as _err:  # noqa: BLE001 - si no se puede adoptar, se alerta (nunca se pierde)
+                vitals.swallowed("guard._maturation_step", _err)
                 pass
             kept.append(f)
         elif d == "pending":
@@ -1395,7 +1402,8 @@ def _gate_admins_kick() -> None:
             while True:
                 try:
                     _gate_admins_compute(None)
-                except Exception:  # noqa: BLE001 - se reintenta en el barrido siguiente
+                except Exception as _err:  # noqa: BLE001 - se reintenta en el barrido siguiente
+                    vitals.swallowed("guard._gate_admins_kick.work", _err)
                     pass
                 with w["lock"]:
                     if not w["again"]:
@@ -1471,7 +1479,8 @@ def _vulns_tick() -> list[dict]:
                     launch, _scope = maintenance._scope_launch(argv, "/", None) if maintenance._in_arx_service() \
                         else (argv, None)
                     subprocess.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600)
-                except Exception:  # noqa: BLE001 - mañana otra vez
+                except Exception as _err:  # noqa: BLE001 - mañana otra vez
+                    vitals.swallowed("guard._vulns_tick.go", _err)
                     pass
                 finally:
                     _vulns_running.clear()
@@ -1509,7 +1518,8 @@ def _canaries_start(cfg: dict | None) -> None:
                 c = config.load_config()
                 done = ransomcanary.place(ransomcanary.roots(c), c)
                 _canary_last.update(done)
-            except Exception:  # noqa: BLE001 - un fallo aquí nunca tumba la guardia; se reintenta en la siguiente vuelta
+            except Exception as _err:  # noqa: BLE001 - un fallo aquí nunca tumba la guardia; se reintenta en la siguiente vuelta
+                vitals.swallowed("guard._canaries_start.loop", _err)
                 pass
             time.sleep(CANARY_EVERY_S)
     t = threading.Thread(target=loop, name="arx-canaries", daemon=True)
@@ -1583,7 +1593,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         from arx.modules import kcover
         kcover.set_shield_mode(bool(enforce) and bool((base.get("meta") or {}).get("sealed"))
                                and not baseline.in_maturation(base))
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("guard.sweep", _err)
         pass
     findings += _detectors_010(base, snap, sets)
     # ¿pierde eventos algún sensor (una inundación que lo ciega), o está el host saturado? (laboratorio de saturación)
@@ -1904,7 +1915,8 @@ def _prepare(finding: dict, enrich: bool = True) -> dict:
         _prepared.pop(key, None)
     try:
         f = sandbox.enrich_finding(f)
-    except Exception:  # el análisis es un extra: su fallo jamás frena la respuesta
+    except Exception as _err:  # el análisis es un extra: su fallo jamás frena la respuesta
+        vitals.swallowed("guard._prepare", _err)
         pass
     try:  # después del estático: sus señales cuentan para decidir entre suspender y confinar
         out = provenance.enrich(f)
@@ -3194,7 +3206,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 if fresh:
                     fleet.report(fresh)
                     reported.update((f.get("kind"), f.get("detail")) for f in fresh)
-            except Exception:
+            except Exception as _err:
+                vitals.swallowed("guard.run", _err)
                 pass  # la consola nunca bloquea la defensa local
         if once:
             break

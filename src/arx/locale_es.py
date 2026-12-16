@@ -9556,6 +9556,12 @@ ES = {
         "BAJO",
     "INFO":
         "INFO",
+    "{n} unexpected error(s) set aside since start, most in {where}":
+        "{n} error(es) inesperado(s) apartado(s) desde el arranque, la mayoría en {where}",
+    "the gate: {n} unexpected error(s) set aside, most in {where}":
+        "el gate: {n} error(es) inesperado(s) apartado(s), la mayoría en {where}",
+    "the DNS watch: {n} unexpected error(s) set aside, most in {where}":
+        "el vigía del DNS: {n} error(es) inesperado(s) apartado(s), la mayoría en {where}",
     # decisión 0.1.2: el lockdown del núcleo como propuesta al operador (bootlock)
     "active since this boot":
         "en marcha desde este arranque",

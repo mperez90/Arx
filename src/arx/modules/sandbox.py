@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 
-from arx.i18n import tr
+from arx.i18n import N_, tr
 from arx.modules import statsig
 from arx.redact import printable
 
@@ -50,40 +50,40 @@ RULES_VERSION = "2"
 RULES: list[dict] = [
     {"name": "eicar-test", "sev": "malicious", "type": "substr",
      "needle": b"EICAR-STANDARD-" + b"ANTIVIRUS-TEST-FILE",  # partida: este fichero no se autodelata
-     "why": tr("EICAR test file (antivirus standard)")},
+     "why": N_("EICAR test file (antivirus standard)")},
     {"name": "revshell-devtcp", "sev": "malicious", "type": "regex",
      "pattern": r"/dev/(?:tcp|udp)/[\w.${}\-]{1,64}/[\w${}\-]{1,16}",
-     "why": tr("reverse shell via bash /dev/tcp")},
+     "why": N_("reverse shell via bash /dev/tcp")},
     {"name": "revshell-nc-exec", "sev": "malicious", "type": "regex",
      "pattern": r"\bn(?:et)?c(?:at)?\b[^\n]{0,80}?\s(?:-\w{0,8}[ec]\w{0,8}|--(?:sh-)?exec)\b"
                 r"[^\n]{0,40}?(?:/bin/|\b(?:ba)?sh\b)",
-     "why": tr("netcat that runs a shell on connect")},
+     "why": N_("netcat that runs a shell on connect")},
     {"name": "revshell-fifo", "sev": "malicious", "type": "regex",
      "pattern": r"mkfifo\b[^\n]{0,200}?\|\s{0,4}(?:nc|ncat|netcat|telnet)\b",
-     "why": tr("reverse shell with FIFO and netcat")},
+     "why": N_("reverse shell with FIFO and netcat")},
     {"name": "revshell-python", "sev": "malicious", "type": "regex",
      "pattern": r"socket\.socket[\s\S]{0,300}?(?:os\.dup2|subprocess\.\w{1,12}\([^\n]{0,40}(?:/bin/|\bsh\b))"
                 r"|pty\.spawn\(\s{0,4}[\"'](?:/bin/)?(?:ba|z|da)?sh",
-     "why": tr("Python reverse shell (socket with dup2 or a shell, or pty.spawn)")},
+     "why": N_("Python reverse shell (socket with dup2 or a shell, or pty.spawn)")},
     {"name": "revshell-perl", "sev": "malicious", "type": "regex",
      "pattern": r"use\s{1,4}Socket\b[\s\S]{0,300}?exec\s{0,4}\(?\s{0,4}[\"'](?:/bin/)?(?:ba|z|da)?sh",
-     "why": tr("Perl reverse shell (socket with exec of a shell)")},
+     "why": N_("Perl reverse shell (socket with exec of a shell)")},
     {"name": "revshell-php", "sev": "malicious", "type": "regex",
      "pattern": r"fsockopen\s{0,4}\([\s\S]{0,200}?(?:exec|shell_exec|system|passthru|proc_open)"
                 r"\s{0,4}\(\s{0,4}[\"'](?:/bin/)?(?:ba|z|da)?sh",
-     "why": tr("PHP reverse shell (fsockopen running a shell)")},
+     "why": N_("PHP reverse shell (fsockopen running a shell)")},
     {"name": "download-pipe-shell", "sev": "suspicious", "type": "regex",
      "pattern": r"(?:curl|wget)\b[^\n|]{0,120}\|\s{0,4}(?:sudo\s{1,4})?" + _SHELL,
-     "why": tr("download piped straight into a shell (curl|sh)")},
+     "why": N_("download piped straight into a shell (curl|sh)")},
     {"name": "base64-pipe-shell", "sev": "suspicious", "type": "regex",
      "pattern": r"base64\s{1,4}(?:--decode|-d\w{0,2})\b[^\n|]{0,80}\|\s{0,4}" + _SHELL,
-     "why": tr("base64 payload run by a shell")},
+     "why": N_("base64 payload run by a shell")},
     {"name": "crypto-miner", "sev": "suspicious", "type": "regex",
      "pattern": r"stratum\+tcp://|\bxmrig\b|\bminerd\b|\bcryptonight\b",
-     "why": tr("cryptocurrency miner indicators")},
+     "why": N_("cryptocurrency miner indicators")},
     {"name": "high-entropy-exec", "sev": "suspicious", "type": "entropy",
      "min_entropy": 7.2, "only_types": {"elf", "pe"},
-     "why": tr("executable with very high entropy (packed/encrypted)")},
+     "why": N_("executable with very high entropy (packed/encrypted)")},
 ]
 
 _SEV_RANK = {"malicious": 2, "suspicious": 1}
@@ -176,7 +176,7 @@ def _rule_hits(data: bytes, text: str, ftype: str, entropy: float) -> list[dict]
         elif t == "filetype":
             ok = ftype in r["types"]
         if ok:
-            hits.append({"rule": r["name"], "sev": r["sev"], "why": r["why"]})
+            hits.append({"rule": r["name"], "sev": r["sev"], "why": tr(r["why"])})
     return hits
 
 

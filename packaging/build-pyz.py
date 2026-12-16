@@ -31,7 +31,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZIP_EPOCH = 315532800          # 1980-01-01 00:00:00 UTC: lo más antiguo que un zip sabe guardar
 INTERPRETER = "/usr/bin/env python3"
-MAIN = "arx.cli:entry"         # el punto de entrada que conserva el código de salida (test_core)
+MAIN = "arx.cli:entry"         # el punto de entrada que conserva el código de salida (tests/test_core_packaging.py)
 MAIN_TEMPLATE = "# -*- coding: utf-8 -*-\nimport {module}\n{module}.{fn}()\n"   # el de zipapp, literal
 
 

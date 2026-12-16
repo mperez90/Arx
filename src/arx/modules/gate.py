@@ -58,7 +58,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import procid, statsig
+from arx.modules import procid, statsig, vitals
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
 FAN_CLASS_NOTIF, FAN_NONBLOCK = 0x0, 0x2
@@ -86,7 +86,8 @@ _PROTECTED = procid.DAEMON_NAMES
 def _protected(exe_link: str, pid: int) -> bool:
     try:
         return procid.protected(exe_link, pid, verify_package=False) is not None
-    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se protege por un nombre
+    except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no se protege por un nombre
+        vitals.swallowed("gate._protected", _err)
         return False
 FAN_Q_OVERFLOW = 0x00004000
 FANOTIFY_METADATA_VERSION = 3
@@ -254,14 +255,16 @@ def _sigstop(pid: int, birth: int | None = None) -> bool:
     try:   # 0.1.2 · estado (revisión): la intención antes de la señal (si el gate muere, el guardián la encuentra)
         from arx.modules import response
         tok = response.hot_stop_intent(pid, birth, None, "gate")
-    except Exception:  # noqa: BLE001 - anotar nunca impide parar
+    except Exception as _err:  # noqa: BLE001 - anotar nunca impide parar
+        vitals.swallowed("gate._sigstop", _err)
         pass
     if procsig.send(pid, signal.SIGSTOP, birth=birth):
         return True
     if tok:
         try:
             response._drop_intent(tok)
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("gate._sigstop", _err)
             pass
     return False
 
@@ -274,7 +277,8 @@ def _sigcont(pid: int, birth: int | None = None) -> None:
         try:   # 0.1.2 · estado: soltado, fuera su intención
             from arx.modules import response
             response.drop_stop_intents({pid: birth})
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("gate._sigcont", _err)
             pass
 
 
@@ -456,7 +460,8 @@ def _in_upper(upper: str, rel: str) -> bool:
     from arx.modules import containers
     try:
         return bool(containers.drifted(rel, upper))
-    except Exception:
+    except Exception as _err:
+        vitals.swallowed("gate._in_upper", _err)
         return False
 
 
@@ -524,7 +529,8 @@ def container_zones(immutable: set[str]) -> list[dict]:
         seen.add(box["id"])
         try:
             upper, image = containers.layers(pid, box)
-        except Exception:
+        except Exception as _err:
+            vitals.swallowed("gate.container_zones", _err)
             continue
         if image not in immutable and box["id"][:12] not in immutable:
             continue
@@ -1135,7 +1141,8 @@ class Gate:
         from arx.modules import ransomware
         try:
             wanted = ransomware.watch_mounts(ransomware.data_roots(cfg if cfg is not None else self.cfg))
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("gate.Gate.mark_data", _err)
             return 0
         for m in wanted:
             if m in self.data_marks:
@@ -1380,7 +1387,8 @@ class Gate:
                 for how in (0, FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM):
                     try:
                         self.libc.fanotify_mark(fd, FAN_MARK_FLUSH | how, 0, AT_FDCWD, None)
-                    except Exception:  # noqa: BLE001 - soltarlo contesta igual
+                    except Exception as _err:  # noqa: BLE001 - soltarlo contesta igual
+                        vitals.swallowed("gate.Gate.release", _err)
                         pass
             self.counts["released_pending"] += allow_pending(fd, budget_s=1.0)
             try:
@@ -1838,7 +1846,8 @@ def _save_status(g: Gate) -> None:
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
            bool(_seccomp_state.get("on")), len(_refused_where),
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
-           getattr(g, "brake_why", None), getattr(g, "brake_denied", 0))
+           getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
+           vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
     if getattr(g, "_saved_sig", None) == sig:
         return
     g._saved_sig = sig
@@ -1859,7 +1868,8 @@ def _save_status(g: Gate) -> None:
         # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
         "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
                          "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
-                         "refused": sorted(_refused_where)[:20]}})
+                         "refused": sorted(_refused_where)[:20]},
+        "silenced": vitals.silenced_status(5)})
     config.write_json(_state_path(), st)
 
 
@@ -1928,7 +1938,8 @@ def wake_watch_start(wake) -> bool:
                 _wake_state["wakes"] += 1
                 try:
                     wake("gate")
-                except Exception:  # noqa: BLE001
+                except Exception as _err:  # noqa: BLE001
+                    vitals.swallowed("gate.wake_watch_start.loop", _err)
                     pass
         os.close(fd)
 
@@ -2129,7 +2140,8 @@ def run_service(cfg: dict | None = None) -> int:
                 last_self = time.monotonic()
                 try:                                  # rc12: `arx profile --gate`, medido dentro del gate
                     selfprofile.maybe_start(gate=True)
-                except Exception:  # noqa: BLE001 - perfilar nunca tumba el gate
+                except Exception as _err:  # noqa: BLE001 - perfilar nunca tumba el gate
+                    vitals.swallowed("gate.run_service", _err)
                     pass
                 with sec("gate.2s.brake_poll"):
                     g.brake_poll()                    # rc9: soltar lo reanudado, renovar lo frenado
