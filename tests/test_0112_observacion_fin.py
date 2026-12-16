@@ -44,6 +44,35 @@ class TheEndOfTheObservation(_Sweeps):
         got = profile._elements("seen4")
         self.assertEqual(got[0].age, 3600.0)   # timeout 1d, expires 23h
 
+    def test_the_age_of_every_element_is_read_when_there_are_several(self):
+        self.fake.sets["seen4"].append(self.elem("app", "203.0.113.10", 9002))
+        self.fake.sets["seen4"].append(
+            '"system.slice/app.service" . tcp . 203.0.113.11 . 9003 timeout 1h expires 59m48s')
+        got = profile._elements("seen4")
+        self.assertEqual([g.age for g in got], [3600.0, 12.0])   # nft los separa con comas
+
+    def test_when_the_final_read_fails_it_waits_for_the_next_sweep(self):
+        self.sweep(0)
+        self.fake.sets["seen4"].append(self.elem("app", "203.0.113.10", 9002))
+        self.fake.fail_lists = True     # ni netlink ni nft contestan
+        t = STEP
+        while t < 600:
+            self.sweep(t)
+            t += STEP
+        self.assertEqual(self.subject("app")["status"], "observing")   # sin lo último aprendido no se decide
+        self.fake.fail_lists = False
+        self.sweep(t)
+        s = self.subject("app")
+        self.assertEqual(s["status"], "watching")
+        self.assertTrue(any(k.endswith("|9002") for k in s["dest"]), s["dest"])
+
+    def test_a_failed_read_is_told_apart_from_an_empty_set(self):
+        self.assertEqual(profile._elements("seen4", strict=True), [])
+        self.fake.fail_lists = True
+        self.assertIsNone(profile._elements("seen4", strict=True))
+        self.assertIsNone(profile._elements_ports("seenp4", strict=True))
+        self.assertEqual(profile._elements("seen4"), [])
+
     def test_it_is_read_once_at_the_end_not_every_sweep(self):
         self.sweep(0)
         reads = self.fake.reads("seen4")

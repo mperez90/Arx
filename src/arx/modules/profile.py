@@ -222,12 +222,22 @@ def _nft_raw(*args: str) -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
+_nft_failed: set[tuple] = set()   # las lecturas cuya última vez `nft` no contestó
+
+
 def _nft_out(*args: str) -> str:
-    """La salida de `nft`, «» si falla. `list set` y `list table` se leen una vez por barrido: cada lectura de un set
-    con elementos de cgroup cuesta CPU en proporción a sus elementos, y la tabla los lleva todos."""
+    """La salida de `nft`, «» si falla (y queda en _nft_failed). `list set` y `list table` se leen una vez por barrido:
+    cada lectura de un set con elementos de cgroup cuesta CPU en proporción a sus elementos, y la tabla los lleva
+    todos."""
     if args[:2] in (("list", "set"), ("list", "table")) or args[:3] == ("-t", "list", "table"):
-        return sweepcache.memo(("nft", *args), lambda: _nft_raw(*args)) or ""
-    return _nft_raw(*args) or ""
+        out = sweepcache.memo(("nft", *args), lambda: _nft_raw(*args))
+    else:
+        out = _nft_raw(*args)
+    if out is None:
+        _nft_failed.add(args)
+    else:
+        _nft_failed.discard(args)
+    return out or ""
 
 
 # ── kernel: la pista, la lista permitida y el corte ──────────────────────────
@@ -558,7 +568,7 @@ class _Read(tuple):
 
 
 _NFT_DURATION_RE = re.compile(r"(\d+)(ms|d|h|m|s)")
-_ELEMENT_TAIL_RE = re.compile(r"\s*timeout (\S+) expires (\S+)")
+_ELEMENT_TAIL_RE = re.compile(r"\s*timeout ([0-9dhms]+) expires ([0-9dhms]+)")
 
 
 def _nft_seconds(text: str) -> float | None:
@@ -582,8 +592,9 @@ def _read(values: tuple, raw: bytes) -> _Read:
     return item
 
 
-def _elements(set_name: str) -> list[tuple[str, str, str, int]]:
-    """(cgroup, protocolo, destino, puerto). El cgroup sale como número si ya no existe."""
+def _elements(set_name: str, strict: bool = False) -> list[tuple[str, str, str, int]] | None:
+    """(cgroup, protocolo, destino, puerto). El cgroup sale como número si ya no existe. Con `strict`, None si no se
+    pudo leer (ni netlink ni `nft`), distinto de un set vacío."""
     if _NL_EGRESS.match(set_name):
         raw = _nl_elements(set_name)
         if raw is not None:
@@ -599,7 +610,10 @@ def _elements(set_name: str) -> list[tuple[str, str, str, int]]:
                     out.append(item)
             return out
     out = []
-    text = _nft_out("list", "set", "inet", "arx", set_name)
+    args = ("list", "set", "inet", "arx", set_name)
+    text = _nft_out(*args)
+    if strict and not text and args in _nft_failed:
+        return None
     for m in _ELEMENT_RE.finditer(text):
         item = _Read((m.group(1) or m.group(2), m.group(3), m.group(4), int(m.group(5))))
         if (tail := _ELEMENT_TAIL_RE.match(text, m.end())):
@@ -608,8 +622,9 @@ def _elements(set_name: str) -> list[tuple[str, str, str, int]]:
     return out
 
 
-def _elements_ports(set_name: str) -> list[tuple[str, str, int]]:
-    """(cgroup, protocolo, puerto) de un `seenp`. El cgroup sale como número si ya no existe."""
+def _elements_ports(set_name: str, strict: bool = False) -> list[tuple[str, str, int]] | None:
+    """(cgroup, protocolo, puerto) de un `seenp`. El cgroup sale como número si ya no existe. Con `strict`, None si no
+    se pudo leer."""
     raw = _nl_elements(set_name)
     if raw is not None:
         names = _live_cgroups()
@@ -619,8 +634,11 @@ def _elements_ports(set_name: str) -> list[tuple[str, str, int]]:
             if k:
                 out.append(_read((_cg_name(k[0], names), k[1], k[2]), e["key"]))
         return out
-    return [(m.group(1) or m.group(2), m.group(3), int(m.group(4)))
-            for m in _PORT_ELEMENT_RE.finditer(_nft_out("list", "set", "inet", "arx", set_name))]
+    args = ("list", "set", "inet", "arx", set_name)
+    text = _nft_out(*args)
+    if strict and not text and args in _nft_failed:
+        return None
+    return [(m.group(1) or m.group(2), m.group(3), int(m.group(4))) for m in _PORT_ELEMENT_RE.finditer(text)]
 
 
 def _dead_members(raw, live: dict) -> list[bytes] | None:
@@ -1483,9 +1501,12 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         ending = {p for p, x in subjects.items()
                   if x.get("status") == "observing" and (u := _parse(x.get("observe_until"))) and now >= u}
         learn_now = bool(fresh) or bool(ending) or _cadence.pop("seen_now", None) is not None
+        unread = False   # la lectura de lo aprendido falló: quien termina ahora espera al barrido siguiente
         for fam in (("4", "6") if learn_now or _due("seen", SEEN_EVERY_S, now) else ()):
             _cadence["seen"] = now.timestamp()
-            seen = _elements(f"seen{fam}")
+            seen = _elements(f"seen{fam}", strict=True)
+            if seen is None:
+                unread, seen = True, []
             by_id = {i: p for p, x in subjects.items() for i in x.get("ids") or []}
             for item in seen:
                 cg, proto, ip, port = item
@@ -1512,7 +1533,9 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
             _forget_read(f"seen{fam}", seen)
             # los servicios por puertos (B78-b): cualquier dirección en ese puerto, que es lo que `_allowed` produce en
             # modo puertos. En vigilancia no hay hallazgo: el corte y el aviso son de `denied` y `novel`.
-            seenp = _elements_ports(f"seenp{fam}")
+            seenp = _elements_ports(f"seenp{fam}", strict=True)
+            if seenp is None:
+                unread, seenp = True, []
             for cg, proto, port in seenp:
                 path = cg if cg in subjects else by_id.get(cg)
                 s = subjects.get(path) if path else None
@@ -1524,6 +1547,8 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         for path, s in subjects.items():
             until = _parse(s.get("observe_until"))
             if s["status"] != "observing" or not until or now < until:
+                continue
+            if unread:   # sin lo último aprendido no se decide su perfil: se vuelve a leer en el barrido siguiente
                 continue
             reasons = _extension_reasons(s, path, now, s.pop("intel", []))
             if reasons:
