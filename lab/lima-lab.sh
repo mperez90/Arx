@@ -146,7 +146,7 @@ check "arx setup deja la configuración" v test -s /etc/arx/config.json
 # observación acortada solo para el lab (opción sin documentar): unos minutos en vez de semanas. Antes de aprender:
 # arx setup ya deja el guardián en marcha, y en cuanto se sella la base crea los perfiles con la configuración de ese
 # momento (después, a veces llegaba tarde y los servicios quedaban en una observación de semanas)
-v python3 -c "import json; p = '/etc/arx/config.json'; c = json.load(open(p)); c.update(profile_observe_days=0.003, profile_jitter_days=0); json.dump(c, open(p, 'w'))"
+v python3 -c "import json, os; p = '/etc/arx/config.json'; c = json.load(open(p)); c.update(profile_observe_days=0.003, profile_jitter_days=0); t = p + '.lab'; json.dump(c, open(t, 'w')); os.chmod(t, os.stat(p).st_mode & 0o7777); os.replace(t, p)"
 check "y el superadmin del lab, con su alta en un fichero 0600" v sh -c "test \"\$(stat -c %a /etc/arx/enroll-$ACCT.txt)\" = 600"
 v bash -c 'install -d -m 755 /opt/agent && cp "$(readlink -f /usr/bin/python3)" /opt/agent/agentpy && chmod 755 /opt/agent/agentpy'
 OBS='import socket, sys, time
