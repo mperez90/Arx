@@ -889,13 +889,17 @@ def part_cmdarrival() -> None:
                                "for i in range(2):\n time.sleep(2);c.sendall(b'run\\n')\n"
                                "time.sleep(30)\n"])
     time.sleep(0.5)
+    # como en el servicio: el vigía del DNS ya miraba (un tramo vigilado desde antes) y hubo un muestreo de conexiones
+    # antes de que esta se abriera. «Nadie la resolvió» se afirma con lo visto mientras se abría (_dns_saw_opening):
+    # con solo «escuchando» y sin tramo ni muestreo anterior, no se sabe y la orden sale media
+    dnstunnel.set_listening(True, now=time.time() - 1)
+    flowwatch._state["last_round"] = time.time()
     implant = subprocess.Popen([sys.executable, "-c",
                                 "import os,socket,subprocess,time\nos.setgid(65534);os.setuid(65534)\n"
                                 "s=socket.create_connection(('10.77.0.2',4444))\n"
                                 "for i in range(2):\n s.recv(16);subprocess.Popen(['/bin/sh','-c','sleep 4; true'])\n"
                                 "time.sleep(30)\n"])
     beacon._skipped["10.77.0.2"] = False   # el lab usa una red privada: aquí cuenta como Internet
-    dnstunnel._state["listening"] = True   # y nadie la resolvió por DNS
     flowwatch._cmd.clear()
     flowwatch._state["told_cmd"] = {}
     seen, hits, t0 = set(), [], time.time()

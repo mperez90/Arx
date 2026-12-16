@@ -38,7 +38,8 @@ class Base(unittest.TestCase):
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "state")
         self.addCleanup(lambda: os.environ.__setitem__("ARX_STATE_DIR", old) if old is not None
                         else os.environ.pop("ARX_STATE_DIR", None))
-        for name, value in (("_host_samples", lambda: []), ("_host_bucket", lambda vid: 0)):
+        # el reloj de las vacunas, el de las pruebas: con el de verdad, lo aplicado con NOW caducaba a su semana
+        for name, value in (("_host_samples", lambda: []), ("_host_bucket", lambda vid: 0), ("_now", lambda: NOW)):
             p = mock.patch.object(vaccines, name, value)
             p.start()
             self.addCleanup(p.stop)

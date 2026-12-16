@@ -17,10 +17,14 @@ cleanup() {
 
 lab_up() {
   docker network create "$NET" >/dev/null
+  # el índice de apt, el del snapshot fijado con los digests (scripts/ci-apt)
+  export APT_PIN; APT_PIN=$(scripts/ci-apt prelude)
+  local apt_args; read -r -a apt_args <<< "$(scripts/ci-apt docker-args)"
 
-  docker run -d --name "$VIC" --privileged --network "$NET" --network-alias victim \
+  docker run -d --name "$VIC" --privileged --network "$NET" --network-alias victim "${apt_args[@]}" -e APT_PIN \
     -v "$PWD":/src:ro "$(scripts/ci-image ubuntu2204)" bash -c '
       export DEBIAN_FRONTEND=noninteractive
+      sh -c "$APT_PIN" >>/tmp/setup.log 2>&1
       apt-get -o Acquire::Retries=5 update -qq >>/tmp/setup.log 2>&1
       apt-get -o Acquire::Retries=5 install -y -qq python3 nftables netcat-openbsd procps iproute2 \
         openssh-server rsyslog >>/tmp/setup.log 2>&1
@@ -38,9 +42,10 @@ lab_up() {
 
   # El C2 usa `nc` y no `ncat`: con stdin cerrado, ncat cierra cada conexión al instante.
   # La FIFO permite enviar órdenes al reverse shell y comprobar si llegan o no.
-  docker run -d --name "$ATT" --cap-add NET_ADMIN --network "$NET" --network-alias attacker \
+  docker run -d --name "$ATT" --cap-add NET_ADMIN --network "$NET" --network-alias attacker "${apt_args[@]}" -e APT_PIN \
     "$(scripts/ci-image ubuntu2204)" bash -c '
       export DEBIAN_FRONTEND=noninteractive
+      sh -c "$APT_PIN" >>/tmp/setup.log 2>&1
       apt-get -o Acquire::Retries=5 update -qq >>/tmp/setup.log 2>&1
       apt-get -o Acquire::Retries=5 install -y -qq nmap netcat-openbsd sshpass curl python3 iproute2 >>/tmp/setup.log 2>&1
       mkfifo /tmp/c2in

@@ -231,6 +231,11 @@ os.utime(sys.argv[1], (t, t))' "$W/www/cur" "$((SERVE_T0 + SERVED * 10))"
 # a install.sh resolverlas en la imagen limpia, como en un servidor nuevo.)
 PRELUDE='if [ -d /etc/apt/apt.conf.d ]; then echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/80-arx-lab-retries; fi
 if [ -f /etc/dnf/dnf.conf ] && ! grep -q "^retries=" /etc/dnf/dnf.conf; then echo "retries=10" >> /etc/dnf/dnf.conf; fi'
+# Y en Debian y Ubuntu, el índice de apt del snapshot fijado con los digests (scripts/ci-apt): lo que resuelve install.sh
+# es lo mismo cada día, aunque el archivo del día esté a medio publicar.
+PRELUDE="$PRELUDE
+$(scripts/ci-apt prelude)"
+read -r -a APT_ARGS <<< "$(scripts/ci-apt docker-args)"
 # La imagen de los casos: la de la distribución más curl, con lo que el usuario se bajó install.sh y con lo que este baja
 # la release. Se prepara una vez por job, con reintentos y diciendo por qué si no se puede. Antes cada caso instalaba
 # curl desde el archivo de la distribución, en silencio y a mitad de la prueba: un tropiezo del espejo era un rojo que no
@@ -242,7 +247,7 @@ prep_image() {
   local c="chain-$$-prep" try
   for try in 1 2 3 4 5; do
     docker rm -f "$c" >/dev/null 2>&1
-    if docker run --name "$c" --entrypoint sh "$IMG" -c "$PRELUDE
+    if docker run --name "$c" "${APT_ARGS[@]}" --entrypoint sh "$IMG" -c "$PRELUDE
 export DEBIAN_FRONTEND=noninteractive
 if command -v apt-get >/dev/null 2>&1; then apt-get update -q && apt-get install -y -q curl; else dnf -y -q install curl; fi
 command -v curl" >"$W/prep.log" 2>&1; then
@@ -261,7 +266,8 @@ if [ "$FAM" != build ]; then prep_image || exit 1; fi
 # run NOMBRE ESPERADO SCRIPT: un contenedor limpio por caso; ESPERADO = el RESULT que tiene que dar
 run() {
   local name=$1 want=$2 script=$3 out got
-  out=$(docker run --rm --add-host=host.docker.internal:host-gateway -e BASE="$BASE" --entrypoint sh "$CASE_IMG" -c "set -u
+  out=$(docker run --rm --add-host=host.docker.internal:host-gateway "${APT_ARGS[@]}" -e BASE="$BASE" --entrypoint sh \
+    "$CASE_IMG" -c "set -u
 $PRELUDE
 $script" 2>&1)
   got=$(printf '%s\n' "$out" | sed -n 's/^RESULT=//p' | tail -n 1)
@@ -271,8 +277,8 @@ $script" 2>&1)
 # Un contenedor vivo para los casos de varios pasos: el host cambia lo servido entre paso y paso.
 start() {
   local c="chain-$$-$1"
-  docker run -d --rm --name "$c" --add-host=host.docker.internal:host-gateway -e BASE="$BASE" --entrypoint sh \
-    "$CASE_IMG" -c 'sleep 3600' >/dev/null && CTRS="$CTRS $c"
+  docker run -d --rm --name "$c" --add-host=host.docker.internal:host-gateway "${APT_ARGS[@]}" -e BASE="$BASE" \
+    --entrypoint sh "$CASE_IMG" -c 'sleep 3600' >/dev/null && CTRS="$CTRS $c"
   docker exec "$c" sh -c "$PRELUDE" >/dev/null 2>&1
   echo "$c"
 }
