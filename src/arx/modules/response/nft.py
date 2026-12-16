@@ -10,6 +10,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import time
 from datetime import timedelta
 
@@ -715,7 +716,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
     tools = {b["revert"].get("tool") for b, _exp in active}
     for act in actuators.REGISTRY.values():   # en el orden del registro: la red, después el escaneo
         if act.setup and act.tool in tools:
-            globals()[act.setup]()
+            getattr(sys.modules[__name__], act.setup)()   # por el módulo: lo que una prueba sustituya, también
     missing, restored = 0, 0
     view = _NftView()   # 04-M1: una lectura de la tabla para todos, no un `nft get` por bloqueo
     for b, exp in active:
