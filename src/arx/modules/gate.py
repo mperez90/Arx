@@ -1272,19 +1272,18 @@ class Gate:
         self.pending_since = time.monotonic()
         rec = None
         try:
-            sensitive, path = True, None
+            sensitive = True
             tracker = self.authorship
-            if tracker is not None:
+            if tracker is not None and tracker.recent():
+                st = os.fstat(efd)
                 if tracker.active():
                     try:
-                        tracker.on_open(efd, pid)
+                        tracker.on_open(efd, pid, st=st)
                     except Exception as _err:  # noqa: BLE001 - anotar nunca retiene ni deniega la apertura
                         vitals.swallowed("gate.Gate.handle_file", _err)
                 # con las carpetas de los scripts marcadas (o recién desmarcadas), solo lo sensible se anota
-                st = os.fstat(efd)
-                sensitive = (st.st_dev, st.st_ino) in self.sensitive or (path := _fd_path(efd)) in self.file_marks
-            if path is None and sensitive:
-                path = _fd_path(efd)
+                sensitive = (st.st_dev, st.st_ino) in self.sensitive
+            path = _fd_path(efd) if sensitive else ""
             if sensitive and pid != os.getpid():
                 rec = file_identity(pid, self.root)
             if rec is not None:

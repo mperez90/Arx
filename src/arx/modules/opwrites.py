@@ -39,6 +39,8 @@ PENDING_MAX = 256
 HASH_MAX_BYTES = 8 * 1024 * 1024   # un script; lo que pase de aquí no es un script que lea un intérprete
 OPEN_BUDGET_S = 0.05    # lo que puede retener el gate una apertura para anotarla; pasado, se permite sin anotarla
 CANDIDATE_WAIT_S = 0.5  # una pregunta por un inodo recién cerrado espera a que el gate haya leído su cola hasta ahí
+NOT_SESSION_TTL_S = 2.0   # un proceso que no es la sesión de ninguna ventana no se vuelve a leer en este tiempo
+QUIET_S = 5.0           # tras quitar las marcas, lo que aún quede en la cola es de ellas
 VERDICT_TTL_S = 2.0     # el guardián recuerda la respuesta por inodo y estado (dev, ino, tamaño, mtime, ctime)
 DIRS_EVERY_S = 120      # las carpetas de los scripts de los servicios se releen como mucho cada tanto
 DIRS_MAX = 256
@@ -309,6 +311,8 @@ class Tracker:
         self.inode_fds: dict[tuple[int, int], int] = {}   # (dev, ino) marcado en su cierre → descriptor para quitarlo
         self.candidates: dict[tuple[int, int], dict] = {}   # cerrado y leído; falta leer la cola hasta ese momento
         self.authored: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → lo confirmado
+        self.not_session: dict[int, float] = {}   # pid → cuándo se vio que no es la sesión de ninguna ventana abierta
+        self.unmarked_at = 0.0
         self.counts = collections.Counter()
 
     # las ventanas, de la autoprotección (mismo proceso)
@@ -322,6 +326,10 @@ class Tracker:
     def active(self) -> bool:
         return bool(self.marked or self.inode_fds)
 
+    def recent(self) -> bool:
+        """Con marcas, o quitadas hace nada: un evento puede venir de ellas."""
+        return self.active() or time.monotonic() - self.unmarked_at < QUIET_S
+
     # marcas
     def sync(self, now: float | None = None) -> None:
         """Con una ventana de cuenta abierta, las carpetas marcadas; sin ninguna, sin marcas y sin nada pendiente. Y lo
@@ -329,6 +337,7 @@ class Tracker:
         now = time.time() if now is None else now
         open_now = bool(self.windows(now))
         dirs = script_dirs() if open_now else []   # fuera del cerrojo: lee las unidades
+        self.not_session = {}   # una ventana nueva (o cerrada): nadie queda descartado de antes
         with self.lock:
             if open_now:
                 for d in dirs:
@@ -338,6 +347,8 @@ class Tracker:
             else:
                 for d in self.marked:
                     self.libc.fanotify_mark(self.fd, FAN_MARK_REMOVE | FAN_MARK_ONLYDIR, DIR_MASK, -100, d.encode())
+                if self.marked:
+                    self.unmarked_at = time.monotonic()
                 self.marked = []
                 for pk in list(self.pending):
                     self._drop_pending(pk)
@@ -389,17 +400,23 @@ class Tracker:
             self.counts["cleared"] += 1
 
     # eventos (el bucle del gate)
-    def on_open(self, efd: int, pid: int, now: float | None = None, proc: str = "/proc") -> None:
+    def on_open(self, efd: int, pid: int, now: float | None = None, proc: str = "/proc", st=None) -> None:
         """Una apertura en una carpeta marcada, con el proceso retenido. Quien llama contesta «permitir» siempre."""
         t0 = time.monotonic()
         now = time.time() if now is None else now
         if pid == self.own_pid:
             return
-        st = os.fstat(efd)
+        seen = self.not_session.get(pid)
+        if seen is not None and 0 <= t0 - seen < NOT_SESSION_TTL_S:
+            return   # solo se recuerda lo que NO autoriza: nunca se da por buena una sesión sin leerla
+        st = os.fstat(efd) if st is None else st
         if not statmod.S_ISREG(st.st_mode):
             return
         ident = audit_ids(pid, proc)
         if ident is None or self._window_of(ident, now) is None:
+            if len(self.not_session) >= 4096:
+                self.not_session = {}
+            self.not_session[pid] = t0
             return
         key = (st.st_dev, st.st_ino)
         pidfd = _pidfd(pid)

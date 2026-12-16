@@ -235,6 +235,28 @@ class TheGateSeesWhoWrites(_Tracked):
         mask = [c[1] for c in self.libc.calls if c[3] == self.app.encode()]
         self.assertEqual(mask, [opwrites.DIR_MASK, opwrites.DIR_MASK])   # puesta y quitada
 
+    def test_a_process_that_is_not_the_session_is_not_read_again_for_a_moment(self):
+        calls = []
+        real = opwrites.audit_ids
+        with mock.patch.object(opwrites, "audit_ids", lambda pid, proc="/proc": calls.append(pid) or real(pid, proc)):
+            for _ in range(20):          # un servicio que abre sus ficheros sin parar con la ventana abierta
+                self.opens(SERVICE)
+            self.assertEqual(calls, [SERVICE])
+            self.deploy(OPERATOR)        # lo que sí es la sesión se lee siempre
+            self.deploy(OPERATOR)
+        self.assertEqual(self.authored()["account"], "ana")
+        self.assertEqual(calls.count(OPERATOR), 4)   # dos aperturas: antes y con el pidfd, cada una
+
+    def test_what_is_remembered_never_authorizes_and_a_window_forgets_it(self):
+        self.t.not_session[OPERATOR] = time.monotonic()
+        self.deploy(OPERATOR)
+        self.assertIsNone(self.authored())
+        with mock.patch.object(opwrites, "script_dirs", lambda *a, **k: []):
+            self.t.sync(self.now)        # una ventana que se abre (o se cierra)
+        self.assertEqual(self.t.not_session, {})
+        self.deploy(OPERATOR)
+        self.assertEqual(self.authored()["account"], "ana")
+
     def test_holding_an_open_never_goes_past_its_budget(self):
         def slow(pid, key, proc="/proc"):
             time.sleep(opwrites.OPEN_BUDGET_S * 2)
@@ -255,7 +277,8 @@ class TheGateAlwaysAnswers(_Tracked):
 
     def test_an_opening_is_allowed_even_when_noting_it_fails(self):
         g = self.gate()
-        g.authorship = types.SimpleNamespace(active=lambda: True, on_open=mock.Mock(side_effect=RuntimeError("x")))
+        g.authorship = types.SimpleNamespace(active=lambda: True, recent=lambda: True,
+                                             on_open=mock.Mock(side_effect=RuntimeError("x")))
         efd = os.open(self.script, os.O_RDONLY)
         try:
             g.handle_file(efd, OPERATOR)
@@ -266,7 +289,8 @@ class TheGateAlwaysAnswers(_Tracked):
 
     def test_a_sensitive_file_is_still_noted_with_the_marks_in_place(self):
         g = self.gate()
-        g.authorship = types.SimpleNamespace(active=lambda: True, on_open=lambda efd, pid: None)
+        g.authorship = types.SimpleNamespace(active=lambda: True, recent=lambda: True,
+                                             on_open=lambda efd, pid, st=None: None)
         st = os.stat(self.script)
         g.sensitive = {(st.st_dev, st.st_ino)}
         efd = os.open(self.script, os.O_RDONLY)
