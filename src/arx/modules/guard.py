@@ -3054,12 +3054,13 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                                  _quietly(_dnstunnel.save_long, False)))
         # 0.1.2 · estado (revisión N11): lo observado, guardado también al parar (si no, hasta 5 min por parada); con el
         # SIGTERM por defecto el proceso moría sin pasar por atexit: sin la autoprotección, sale como un exit normal
+        # (0.1.2 · apagado: por el mismo camino que con ella, desde su hilo y sin interrumpir al principal)
         from arx import obstime
         atexit.register(lambda: _quietly(obstime.save_now, None))
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
-            _signal.signal(_signal.SIGTERM, lambda *_a: sys.exit(0))
+            _quietly(lambda: selfprotect.StopPolicy({}).install(), None)
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
     while True:

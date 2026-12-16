@@ -19,6 +19,7 @@ Sin el LSM `bpf`, lo dice (`arx protect`, `arx doctor`): quedan las dos primeras
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
 import hashlib
@@ -29,6 +30,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -3751,13 +3753,74 @@ def window_open() -> bool:
 PLANNED_STOP = "/run/arx/planned-stop"
 
 
-def shutting_down(run=subprocess.run) -> bool:
-    """¿Hay un apagado o un reinicio en curso? (los trabajos de systemd)"""
+# Tras negar un SIGTERM que deja a systemd esperando a que el proceso pare, se sigue mirando si es un apagado (o si se
+# abrió la ventana de una cuenta): cada STOP_RECHECK_S, mientras systemd tenga esa parada pendiente y como mucho
+# STOP_RECHECK_MAX_S (más de lo que espera systemd: TimeoutStopSec=90 en las unidades de Arx).
+STOP_RECHECK_S = 1.0
+STOP_RECHECK_MAX_S = 120.0
+
+
+def systemd_jobs(run=None) -> str | None:
+    """Los trabajos pendientes de systemd, una línea por trabajo como `systemctl list-jobs` («id unidad tipo»), o None
+    si no se pudieron leer. Como root, por su socket privado (sin lanzar ningún proceso: también desde un proceso de
+    Arx que no los lanza); si no, o si no contesta, con `systemctl`."""
+    if run is None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            from arx import sdbus
+            jobs = sdbus.list_jobs()
+            if jobs is not None:
+                return "".join(f"- {unit} {kind}\n" for unit, kind in jobs)
+        run = subprocess.run
     try:
         r = run(["systemctl", "list-jobs", "--no-legend", "--no-pager"], capture_output=True, text=True, timeout=5)
-        return bool(SHUTDOWN_TARGETS.search(r.stdout or ""))
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return (r.stdout or "") if r.returncode == 0 else None
+
+
+def shutting_down(run=None) -> bool | None:
+    """¿Hay un apagado o un reinicio en curso? (los trabajos de systemd); None si no se pudieron leer."""
+    jobs = systemd_jobs(run)
+    return None if jobs is None else bool(SHUTDOWN_TARGETS.search(jobs))
+
+
+def stop_pending(jobs: str, unit: str) -> bool:
+    """¿Tiene systemd un trabajo de parada para `unit`? (lo que queda mientras espera a que pare tras el SIGTERM)"""
+    for line in jobs.splitlines():
+        f = line.split()
+        if len(f) >= 3 and f[1] == unit and f[2] == "stop":
+            return True
+    return False
+
+
+def own_unit(path: str = "/proc/self/cgroup") -> str | None:
+    """La unidad de systemd de este proceso (el final de su cgroup), o None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    last = line.strip()[3:].rstrip("/").rsplit("/", 1)[-1]
+                    return last if last.endswith(".service") else None
+    except OSError:
+        pass
+    return None
+
+
+def exit_now(code: int = 0) -> None:
+    """Sale ya, desde cualquier hilo, como una salida normal: lo registrado con atexit (lo que se guarda al parar) y la
+    salida volcada. Un SystemExit lanzado por el manejador de la señal caía donde estuviera el hilo principal en ese
+    momento, y un `except SystemExit` de lo que hacía (leer el directorio de estado, por ejemplo) lo paraba: el proceso
+    seguía y systemd esperaba su plazo entero antes de matarlo."""
+    try:
+        atexit._run_exitfuncs()
+    except BaseException:  # noqa: BLE001 - lo que falle al guardar no deja el proceso sin salir
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    os._exit(code)
 
 
 _PKG_FILE = re.compile(r"^arx[-_][0-9A-Za-z.+~:_-]*\.(?:rpm|deb)$")
@@ -3808,23 +3871,40 @@ def package_transaction(proc: str = "/proc") -> bool:
 class StopPolicy:
     """El SIGTERM del guardián: se va solo con un apagado, una actualización de Arx o la ventana que abre el gate con tu
     palabra (el gate la comprueba con la de SU arranque y solo adopta una nueva tras abrir con la anterior). Si no, se
-    anota, se avisa y se sigue."""
+    anota, se avisa y se sigue. Sin la autoprotección, se va siempre.
 
-    def __init__(self, cfg: dict | None, record=None, shutdown=None, live_settings: bool = False):
-        """`shutdown`: cómo saber si hay un apagado en curso (por defecto, los trabajos de systemd con `systemctl`; el
-        vigía del DNS, que no lanza procesos, pregunta por el socket de systemd). `live_settings`: la protección puesta
-        DESPUÉS de arrancar también cuenta (quitarla en el disco no la quita: solo la ventana de una cuenta)."""
+    La señal solo despierta a un hilo propio (arx-stop), que decide y, si se va, sale con `exit_now`: el hilo principal
+    no se interrumpe con un SystemExit que lo que estuviera haciendo pudiera atrapar. Si la niega y systemd se queda
+    esperando a que pare, ese hilo sigue mirando (cada STOP_RECHECK_S) mientras la parada esté pendiente: un apagado que
+    no se pudo leer al llegar la señal sale en cuanto se lee."""
+
+    def __init__(self, cfg: dict | None, record=None, shutdown=None, live_settings: bool = False,
+                 unit: str | None = None, on_leave=None):
+        """`shutdown`: cómo saber si hay un apagado en curso (True, False o None si no se pudo saber; por defecto, los
+        trabajos de systemd). `live_settings`: la protección puesta DESPUÉS de arrancar también cuenta (quitarla en el
+        disco no la quita: solo la ventana de una cuenta). `unit`: la unidad de systemd del proceso (por defecto, la de
+        su cgroup). `on_leave(why)`: lo que el proceso quiere hacer justo antes de salir."""
         self.cfg = cfg or {}
         self.shutdown = shutdown
         self.live_settings = live_settings
         self.word = word_print((self.cfg or {}).get("auth_word"))
         self.record = record
+        self.unit = unit
+        self.on_leave = on_leave
         self.refused = 0
         self.why_refused: str | None = None
+        self.undecided = False   # el último decide() no pudo leer los trabajos de systemd
+        self.left: str | None = None
+        self._term = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._leaving = threading.Lock()
+        self._pid = os.getpid()
+        self._closed = False
 
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
         self.why_refused = None
+        self.undecided = False
         enabled = settings(self.cfg)["enabled"]
         if not enabled and self.live_settings:
             try:
@@ -3833,7 +3913,9 @@ class StopPolicy:
                 enabled = False
         if not enabled:
             return "off"
-        if (self.shutdown or shutting_down)():
+        down = (self.shutdown or shutting_down)()
+        self.undecided = down is None
+        if down:
             ask_gate({"op": "shutdown"})
             return "shutdown"
         if os.path.exists(PLANNED_STOP) and package_transaction():
@@ -3893,15 +3975,30 @@ class StopPolicy:
         return out
 
     def on_term(self, signum, frame) -> None:
+        """El manejador de SIGTERM (en el hilo principal): solo avisa al hilo que decide. Sin ese hilo, decide aquí."""
+        if os.getpid() != self._pid:   # un hijo de un fork (una comprobación de un instante): no es quien decide
+            os._exit(128 + signal.SIGTERM)
+            return
+        if self._thread is not None and self._thread.is_alive():
+            self._term.set()
+            return
+        self.handle(watch=False)
+
+    def handle(self, watch: bool = True) -> bool:
+        """Un SIGTERM: True si se va (y entonces no vuelve). Con `watch`, si lo niega y systemd se queda esperando,
+        sigue mirando mientras la parada esté pendiente."""
         why = self.decide()
         if why:
-            try:     # verificación de 0c8abc4: una salida aceptada deja su registro en el conjunto de los secretos
-                guardian_leave_secrets()
-            except Exception:  # noqa: BLE001
-                pass
-            self.left = why   # por qué se fue (el vigía del DNS lo dice en su diario)
-            raise SystemExit(0)
+            self.leave(why)
+            return True
         self.refused += 1
+        if watch and self.undecided:
+            # los trabajos de systemd no se pudieron leer: ni se acusa ni se va; se vuelve a mirar
+            return self._watch(recorded=False)
+        self._refused_note()
+        return self._watch(recorded=True) if watch else False
+
+    def _refused_note(self) -> None:
         if self.record and self.why_refused:   # una bajada de versión sin permiso: ya se apuntó y se avisó
             return
         if self.record:
@@ -3914,7 +4011,70 @@ class StopPolicy:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _watch(self, recorded: bool) -> bool:
+        """Tras negar un SIGTERM: mientras systemd tenga pendiente la parada de esta unidad, cada STOP_RECHECK_S se
+        vuelve a decidir (un apagado, o la ventana de una cuenta, lo dejan ir). Una señal sin parada pendiente (kill)
+        no deja nada que esperar. Un SIGTERM nuevo corta la espera (se atiende aparte)."""
+        unit = self.unit or own_unit()
+        end = time.monotonic() + STOP_RECHECK_MAX_S
+        while time.monotonic() < end and not self._term.wait(STOP_RECHECK_S):
+            why = self.decide()
+            if why:
+                self.leave(why)
+                return True
+            jobs = None if self.undecided else systemd_jobs()
+            if jobs is None:
+                continue          # sin poder leerlos, ni se acusa ni se deja de mirar
+            if not recorded:
+                self._refused_note()
+                recorded = True
+            if unit is None or not stop_pending(jobs, unit):
+                return False
+        if not recorded and not self._term.is_set():
+            self._refused_note()
+        return False
+
+    def leave(self, why: str) -> None:
+        """Una salida aceptada: no vuelve."""
+        with self._leaving:
+            self.left = why
+            try:     # verificación de 0c8abc4: una salida aceptada deja su registro en el conjunto de los secretos
+                guardian_leave_secrets()
+            except Exception:  # noqa: BLE001
+                pass
+            if self.on_leave is not None:
+                try:
+                    self.on_leave(why)
+                except Exception:  # noqa: BLE001
+                    pass
+            exit_now(0)
+
+    def _loop(self) -> None:
+        while not self._closed:
+            self._term.wait()
+            self._term.clear()
+            if self._closed:
+                return
+            try:
+                self.handle()
+            except Exception:  # noqa: BLE001 - un fallo al decidir no se lleva el hilo: se sigue mirando
+                with contextlib.suppress(Exception):
+                    self._watch(recorded=False)
+
+    def close(self) -> None:
+        """Sin hilo que decida (las pruebas): la señal se decide en el manejador."""
+        self._closed = True
+        self._term.set()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(2)
+        self._thread = None
+
     def install(self) -> None:
+        try:
+            self._thread = threading.Thread(target=self._loop, name="arx-stop", daemon=True)
+            self._thread.start()
+        except (OSError, RuntimeError):
+            self._thread = None
         signal.signal(signal.SIGTERM, self.on_term)
 
 

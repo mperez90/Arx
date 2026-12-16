@@ -26,6 +26,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 
 from arx import config
@@ -386,15 +387,16 @@ def _peer_read(s: socket.socket, timeout: float) -> bool:
         time.sleep(0.002)
 
 
-def shutting_down() -> bool:
+def shutting_down() -> bool | None:
     """¿Hay un apagado o un reinicio en curso? Los trabajos de systemd, preguntados por su socket (sin `systemctl`); si
-    no contesta, lo que sepa el gate (el guardián se lo dice al irse en un apagado)."""
+    no contesta, lo que sepa el gate (el guardián se lo dice al irse en un apagado). None si nadie lo pudo decir: quien
+    decide vuelve a mirar."""
     from arx.modules import selfprotect
     body = _dbus_call("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ListJobs")
     if body is not None:
         return bool(selfprotect.SHUTDOWN_TARGETS.search(body.decode("latin-1")))
     st = selfprotect.ask_gate({"op": "status"}, timeout=1.5) or {}
-    return bool(st.get("shutdown"))
+    return True if st.get("shutdown") else None
 
 
 # ── el vigía (arx-dnsearly.service) ──────────────────────────────────────────
@@ -739,7 +741,21 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("⚠ DNS watch: the kernel barrier against new processes is not in place ({why})",
                  why=gate._seccomp_state["why"]), flush=True)
     w = Watch()
-    policy = selfprotect.StopPolicy(cfg, record=w.refused_stop, shutdown=shutting_down, live_settings=True)
+    stepping = threading.Lock()
+
+    def leaving(why: str) -> None:
+        """Lo último antes de salir (desde el hilo que decide la parada): la vuelta que esté a medias termina antes, y el
+        hilo principal ya no empieza otra."""
+        stepping.acquire()
+        print(tr("DNS watch: stopping ({why})", why=why), flush=True)
+        try:
+            w._drain_answers()
+            w.close()
+            w.persist(force=True)
+        except Exception:  # noqa: BLE001 - salir no depende de poder guardar
+            pass
+    policy = selfprotect.StopPolicy(cfg, record=w.refused_stop, shutdown=shutting_down, live_settings=True,
+                                    unit=UNIT, on_leave=leaving)
     policy.install()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     last_dog = float("-inf")
@@ -752,7 +768,8 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("DNS watch: {state}", state=tr("listening") if w.span is not None else
                  (w.bound_error or tr("waiting for its rule in the inet arx table"))), flush=True)
         while True:
-            w.step()
+            with stepping:
+                w.step()
             if time.monotonic() - last_dog >= WATCHDOG_EVERY_S:
                 last_dog = time.monotonic()
                 gate._sd_notify("WATCHDOG=1")
@@ -760,10 +777,7 @@ def run_service(cfg: dict | None = None) -> int:
                 w.restart = w.restart or "code"
                 print(tr("DNS watch: new Arx code installed; restarting while the guard watches DNS"), flush=True)
                 return 0
-    except SystemExit:
-        print(tr("DNS watch: stopping ({why})", why=getattr(policy, "left", None) or "?"), flush=True)
-        raise
-    finally:
+    finally:   # salir por la parada lo hace `leaving`, desde el hilo que la decide
         w._drain_answers()
         w.close()
         w.persist(force=True)
