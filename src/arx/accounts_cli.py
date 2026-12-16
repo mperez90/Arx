@@ -19,6 +19,7 @@ import argparse
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 
 from arx import accounts, config, runcmd, totp
@@ -159,13 +160,19 @@ def _refresh_gate() -> None:
     return
 
 
+QR_TIMEOUT_S = 10
+
+
 def show_totp(name: str, secret: str) -> None:
     """El alta en el autenticador: un QR en la terminal si hay qrencode; si no, la clave en grupos y el enlace."""
     import socket
     uri = totp.uri(secret, f"{name}@{socket.gethostname()}")
     print(tr("\nAdd this account to your authenticator app (Google Authenticator, Microsoft Authenticator…):"))
     if shutil.which("qrencode") and sys.stdout.isatty():
-        runcmd.run(["qrencode", "-t", "ANSIUTF8", uri], check=False, timeout=runcmd.FOREVER)
+        try:   # el QR es una ayuda: la clave y el enlace salen igual
+            runcmd.run(["qrencode", "-t", "ANSIUTF8", uri], check=False, timeout=QR_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     print(tr("  Key to type by hand: {k}", k=" ".join(secret[i:i + 4] for i in range(0, len(secret), 4))))
     print(tr("  Or this link: {u}", u=uri))
 

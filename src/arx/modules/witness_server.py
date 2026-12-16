@@ -31,6 +31,7 @@ import os
 import re
 import secrets
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -1510,12 +1511,16 @@ def install(listen: str | None = None, exec_start: str | None = None, console_ui
         return 1
     host, port = parse_listen(listen)
     listen = f"{host}:{port}"
-    if runcmd.run(["id", "-u", USER], capture_output=True, timeout=runcmd.FOREVER).returncode != 0:
-        r = runcmd.run(["useradd", "--system", "--no-create-home", "--home-dir", STATE, "--shell",
-                            "/usr/sbin/nologin", USER], capture_output=True, text=True, timeout=runcmd.FOREVER)
-        if r.returncode != 0:
-            print(tr("could not create the {u} user: {e}", u=USER, e=r.stderr.strip()[:200]))
-            return 1
+    try:
+        if runcmd.run(["id", "-u", USER], capture_output=True, timeout=30).returncode != 0:
+            r = runcmd.run(["useradd", "--system", "--no-create-home", "--home-dir", STATE, "--shell",
+                            "/usr/sbin/nologin", USER], capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                print(tr("could not create the {u} user: {e}", u=USER, e=r.stderr.strip()[:200]))
+                return 1
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(tr("could not create the {u} user: {e}", u=USER, e=type(e).__name__))
+        return 1
     with_creds = _write_creds()
     Path(UNIT).write_text(unit_text(exec_start or service._default_exec(), listen, with_creds, console_ui))
     os.chmod(UNIT, 0o644)

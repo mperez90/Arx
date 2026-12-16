@@ -34,9 +34,8 @@ DIRECT = {
     "modules/landlock.py": {"os.fork", "os.execv"},           # el lanzador que se confina antes de ejecutar
     "modules/upgrade_permit.py": {"os.fork"},                 # el aviso en segundo plano
 }
-# sitios que pasan timeout=runcmd.FOREVER (R5c les pone plazo)
-FOREVER_SITES: set[str] = {"accounts_cli.py:show_totp", "modules/selfprofile.py:run_cli", "modules/service.py:uninstall",
-                           "modules/witness_server.py:install"}
+# sitios que pasan timeout=runcmd.FOREVER (ninguno: todo lanzamiento tiene plazo)
+FOREVER_SITES: set[str] = set()
 LAUNCHERS = {("subprocess", a) for a in ("run", "Popen", "call", "check_call", "check_output", "getoutput",
                                          "getstatusoutput")} | {("maintenance", "run"), ("maintenance", "Popen")} | \
     {("os", a) for a in ("system", "popen", "posix_spawn", "posix_spawnp", "fork", "forkpty", "execv", "execve",
@@ -154,6 +153,56 @@ class ProfileNamesTheCaller(unittest.TestCase):
             busy.set()
             t.join(5)
         self.assertIn("from test_0112_refactors_runcmd.py:worker_runcmd", report)
+
+
+class EveryLaunchHasADeadline(unittest.TestCase):
+    """R5c: los cinco sitios que no tenían plazo lo tienen, y lo que pasa si se vence."""
+
+    def setUp(self):
+        self.calls = []
+
+        def hung(argv, **kw):
+            self.calls.append((list(argv), kw.get("timeout")))
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout") or 0)
+        p = mock.patch.object(runcmd, "run", hung)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_authenticator_qr_is_optional(self):
+        import io
+
+        from arx import accounts_cli
+
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+        out = Tty()
+        with mock.patch.object(accounts_cli.shutil, "which", lambda name: f"/usr/bin/{name}"), \
+                mock.patch("sys.stdout", new=out):
+            accounts_cli.show_totp("ana", "JBSWY3DPEHPK3PXP")
+        self.assertEqual(self.calls, [(["qrencode", "-t", "ANSIUTF8", self.calls[0][0][3]], 10)])
+        self.assertIn("JBSW Y3DP EHPK 3PXP", out.getvalue())   # la clave sale igual
+
+    def test_profile_says_systemd_did_not_answer(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with mock.patch.object(selfprofile.os, "geteuid", lambda: 0), contextlib.redirect_stdout(out):
+            self.assertEqual(selfprofile.run_cli(5, wait=False), 1)
+        self.assertEqual(self.calls, [(["systemctl", "is-active", "--quiet", "arx"], 15)])
+        self.assertIn("systemctl no respondió en 15 s", out.getvalue())
+
+    def test_the_witness_user_creation_fails_cleanly(self):
+        import contextlib
+        import io
+
+        from arx.modules import witness_server
+        out = io.StringIO()
+        with mock.patch.object(witness_server.sys, "platform", "linux"), \
+                mock.patch.object(witness_server.os, "geteuid", lambda: 0), contextlib.redirect_stdout(out):
+            self.assertEqual(witness_server.install("127.0.0.1:8443"), 1)
+        self.assertEqual(self.calls, [(["id", "-u", witness_server.USER], 30)])
+        self.assertIn("TimeoutExpired", out.getvalue())
 
 
 class EveryLaunchGoesThroughRuncmd(unittest.TestCase):

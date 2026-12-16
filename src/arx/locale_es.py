@@ -9562,6 +9562,10 @@ ES = {
         "el gate: {n} error(es) inesperado(s) apartado(s), la mayoría en {where}",
     "the DNS watch: {n} unexpected error(s) set aside, most in {where}":
         "el vigía del DNS: {n} error(es) inesperado(s) apartado(s), la mayoría en {where}",
+    "systemctl did not answer in {s} s: try again":
+        "systemctl no respondió en {s} s: vuelve a intentarlo",
+    "  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx":
+        "  nftables no respondió: quita a mano la tabla de Arx con  sudo nft delete table inet arx",
     # decisión 0.1.2: el lockdown del núcleo como propuesta al operador (bootlock)
     "active since this boot":
         "en marcha desde este arranque",

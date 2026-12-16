@@ -399,13 +399,21 @@ def last_report(gate: bool = False) -> tuple[str | None, str | None]:
         return None, None
 
 
+SYSTEMCTL_TIMEOUT_S = 15
+
+
 def run_cli(seconds: int, wait: bool = True, gate: bool = False) -> int:
     from arx.i18n import tr
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         print(tr("arx profile needs root (it reads Arx's state)"))
         return 2
     unit = "arx-gate" if gate else "arx"
-    active = runcmd.run(["systemctl", "is-active", "--quiet", unit], check=False, timeout=runcmd.FOREVER).returncode == 0
+    try:
+        active = runcmd.run(["systemctl", "is-active", "--quiet", unit], check=False,
+                            timeout=SYSTEMCTL_TIMEOUT_S).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        print(tr("systemctl did not answer in {s} s: try again", s=SYSTEMCTL_TIMEOUT_S))
+        return 1
     if not active:
         print(tr("the gate (arx-gate.service) is not running: there is nothing to profile") if gate else
               tr("the guard (arx.service) is not running: there is nothing to profile"))
