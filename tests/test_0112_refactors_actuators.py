@@ -103,5 +103,62 @@ class EachTool(unittest.TestCase):
             self.assertIsNone(response._revert_argv({"tool": tool}), tool)
 
 
+class TheProperties(unittest.TestCase):
+    """Lo que antes eran conjuntos sueltos por herramienta (R1b): las mismas herramientas, ahora en el registro."""
+
+    def by(self, prop):
+        return {t for t, a in response.REGISTRY.items() if getattr(a, prop)}
+
+    def test_each_property_names_the_same_tools(self):
+        self.assertEqual(self.by("persistent"), {"usermod", "confine", "ufw", "ufw_ip", "pkg_rollback"})
+        self.assertEqual(self.by("liftable"), {"nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net"})
+        self.assertEqual(self.by("self_expiring"), set(response._NFT_ELEMENT))
+        self.assertEqual(self.by("renewable"), set(response._NFT_ELEMENT) - {"nft_flood"})
+        self.assertEqual(self.by("never_lifts"), {"nft_c2", "nft_c2u", "nft_c2s"})
+        self.assertEqual({t: a.setup for t, a in response.REGISTRY.items() if a.setup},
+                         {"nft_net": "_nft_setup_net", "nft_scan": "_nft_setup_scan"})
+        self.assertEqual(response._PERSISTENT_TOOLS, frozenset(self.by("persistent")))
+        self.assertEqual(response._LIFTABLE_TOOLS, frozenset(self.by("liftable")))
+        for a in response.REGISTRY.values():
+            if a.setup:
+                self.assertTrue(callable(getattr(response, a.setup)), a.setup)
+
+    def test_where_an_intent_goes(self):
+        for tool in ("usermod", "confine", "ufw", "ufw_ip", "pkg_rollback"):
+            self.assertTrue(response.revert_tool_persists({"tool": tool}), tool)
+        for rv in ({"tool": "nft_ip"}, {"tool": "sigstop"}, {"tool": ["ufw"]}, {}, "ufw delete deny 22/tcp"):
+            self.assertFalse(response.revert_tool_persists(rv), rv)
+
+    def test_a_c2_cut_is_never_lifted_alone(self):
+        for tool in ("nft_c2", "nft_c2u", "nft_c2s"):
+            self.assertTrue(response._never_lift({"revert": {"tool": tool}}), tool)
+        self.assertFalse(response._never_lift({"revert": {"tool": "nft_ip"}}))
+        self.assertFalse(response._never_lift({"revert": {"tool": ["nft_c2"]}}))
+
+
+class AppliedThroughTheRegistry(unittest.TestCase):
+    def test_applied_goes_to_the_tool(self):
+        class Checked(FakeActuator):
+            def applied(self, b, rv, view=None):
+                return True, {**rv, "seen": True}
+        fake = Checked()
+        with mock.patch.object(response, "REGISTRY", MappingProxyType({**response.REGISTRY, "fake": fake})):
+            self.assertEqual(response._intent_applied({"revert": {"tool": "fake"}}), (True, {"tool": "fake", "seen": True}))
+        self.assertEqual(response._intent_applied({"revert": {"tool": "desconocida"}}), (None, {"tool": "desconocida"}))
+        self.assertEqual(response._intent_applied({"revert": "texto"}), (None, {}))
+
+    def test_an_invalid_nft_element_never_reached_the_kernel(self):
+        self.assertEqual(response._intent_applied({"revert": {"tool": "nft_ip", "ip": "x"}}),
+                         (False, {"tool": "nft_ip", "ip": "x"}))
+
+    def test_reapply_puts_the_validated_element_back(self):
+        seen = []
+        with mock.patch.object(response.runcmd, "run", lambda argv, **kw: seen.append(argv) or mock.Mock(returncode=0)):
+            response.REGISTRY["nft_scan"].reapply({"tool": "nft_scan", "ip": "203.0.113.7"}, " timeout 3600s")
+        self.assertEqual(seen, [["nft", "add", "element", "inet", "arx", "scan_block4", "{ 203.0.113.7 timeout 3600s }"]])
+        with self.assertRaises(ValueError):
+            response.REGISTRY["nft_ip"].reapply({"tool": "nft_ip", "ip": "fe80::1%x"}, "")
+
+
 if __name__ == "__main__":
     unittest.main()

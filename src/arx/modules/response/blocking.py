@@ -155,8 +155,7 @@ def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, de
             "expires_at": None if ttl_min is None else _base._iso(now + timedelta(minutes=ttl_min)),
             # 03-H5: hasta cuándo lo guarda el kernel por su cuenta (Arx lo renueva mientras siga vigente)
             **({"native_until": _base._iso(now + timedelta(minutes=_base.LONG_NATIVE_MIN))}
-               if ttl_min is None and intents._tool_of(revert) in nft._NFT_ELEMENT
-               and revert.get("tool") != "nft_flood" else {}),
+               if ttl_min is None and (act := actuators.of(revert)) is not None and act.renewable else {}),
         }
     )
 

@@ -12,7 +12,7 @@ import subprocess
 from arx import config, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _base, accounts_lock, actuators, blocking, confinement, freezer, nft
+from arx.modules.response import _base, actuators, blocking, confinement, nft
 
 
 # ── write-ahead (revisión 0.1.2, 03-H8) ──────────────────────────────────────────────────────────────────────────
@@ -64,8 +64,7 @@ def _own_birth() -> int | None:
 # Cada uno de los dos sistemas de ficheros guarda una reserva (`.reserve`, posix_fallocate: 256 KiB en /run, 1 MiB en
 # el disco de estado) que se suelta para escribir una intención cuando no cabe, y se repone en la vuelta siguiente.
 # Una intención nunca cuenta como bloqueo: lo que evita que dos procesos actúen a la vez es la reserva por huella
-# (revisión H, `_reserve_fp`).
-_PERSISTENT_TOOLS = frozenset({"usermod", "confine", "ufw", "ufw_ip", "pkg_rollback"})
+# (revisión H, `_reserve_fp`). Las herramientas que sobreviven a un reinicio llevan `persistent` en actuators.REGISTRY.
 
 
 def _tool_of(revert) -> str | None:
@@ -79,13 +78,19 @@ def _tool_of(revert) -> str | None:
 RESERVE_BYTES = {"run": 256 << 10, "disk": 1 << 20}
 
 
+def revert_tool_persists(revert) -> bool:
+    """¿Sobrevive a un reinicio lo que hace esta reversión? (su herramienta, `persistent` en actuators.REGISTRY)"""
+    act = actuators.of(revert)
+    return act is not None and act.persistent
+
+
 def _intent_dirs(revert=None) -> list:
     """Dónde va (o se busca) una intención: /run/arx/intents y, si sobrevive a un reinicio, el disco de estado."""
     out = []
     rd = config.run_dir()
     if rd is not None:
         out.append(rd / "intents")
-    if revert is None or _tool_of(revert) in _PERSISTENT_TOOLS or rd is None:
+    if revert is None or revert_tool_persists(revert) or rd is None:
         out.append(config.state_dir() / "intents")
     return out
 
@@ -201,7 +206,8 @@ def _load_intents() -> list[dict]:
 
 def _self_expiring(revert) -> bool:
     """¿Lo deshace el kernel solo? Un elemento de un set de nft de Arx (siempre lleva plazo: B104 y 03-H5)."""
-    return _tool_of(revert) in nft._NFT_ELEMENT
+    act = actuators.of(revert)
+    return act is not None and act.self_expiring
 
 
 _KEEP = object()
@@ -394,84 +400,8 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
     confinamiento por netlink y su drop-in o NFTSet=, cgroup.freeze, CPUQuota, ufw, la versión del paquete) en vez de
     adoptar a ciegas."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-    tool = _tool_of(rv)
-    if tool in nft._NFT_ELEMENT:
-        try:
-            name, element = nft._element_of(rv)
-        except ValueError:
-            return False, rv   # un elemento que no valida nunca llegó al kernel
-        if not (_base._is_linux_root() and nft._nft_available()):
-            return None, rv
-        return (view or nft._NftView()).state(name, element), rv   # revisión N7: sin saberlo, sin confirmar
-    if tool == "nft_exfil":   # revisión G: la regla, por su comentario (el handle no se sabía al anotar)
-        from arx.modules import exfil
-        path = str(rv.get("path") or "")
-        if not exfil._PATH_RE.match(path) or rv.get("tag") != exfil.tag_of(path):
-            return False, rv
-        if not _base._is_linux_root():
-            return None, rv
-        h = exfil.find_handle(rv["tag"])   # revisión N6: no está (False) y no se sabe (None) son distintos
-        if h is None:
-            return None, rv
-        return (True, {**rv, "handle": h}) if h is not False else (False, rv)
-    if tool == "usermod":
-        st = accounts_lock._shadow_state(str(rv.get("user") or ""))
-        if st is None:
-            return None, rv
-        if not st[0]:
-            return False, rv
-        return (None if rv.get("was_locked") else True), rv   # ya estaba cerrada antes: no se sabe quién
-    if tool == "sigstop":
-        if not _base._is_linux_root():
-            return None, rv
-        held = [p for p, h in blocking._held_alive(b) if h]
-        return (True, {**rv, "pids": held}) if held else (False, rv)
-    if tool == "confine":
-        if not _base._is_linux_root():
-            return None, rv
-        unknown = False
-        units, scopes = [], []
-        for u in rv.get("units") or []:
-            if not isinstance(u, dict):
-                continue
-            st = _cgroup_in_set(str(u.get("set")), str(u.get("path") or ""))
-            if st or _unit_pinned(str(u.get("unit"))):
-                units.append(u)
-            unknown |= st is None
-        for sc in rv.get("scopes") or []:
-            if not isinstance(sc, dict):
-                continue
-            st = _cgroup_in_set(str(sc.get("set")), str(sc.get("path") or ""))
-            if st:
-                scopes.append(sc)
-            unknown |= st is None
-        held = [p for p, h in blocking._held_alive({"revert": {"pids": rv.get("stopped") or [], "births": {}}}) if h]
-        frozen = [c for c in rv.get("frozen_cgroups") or [] if isinstance(c, str) and freezer._cgroup_frozen(c)]
-        if not (units or scopes or held or frozen):
-            return (None if unknown else False), rv   # revisión N7: netlink falló: sin confirmar, no «no está»
-        return True, {**rv, "units": units, "scopes": scopes, "stopped": held, "frozen_cgroups": frozen}
-    if tool == "ctr_freeze":
-        got = freezer._cgroup_frozen(str(rv.get("cgroup") or ""))
-        return got, rv
-    if tool == "cpuquota":
-        unit = str(rv.get("unit") or "")
-        if not actuators._UNIT_NAME_RE.match(unit) or not _base._is_linux_root():
-            return None, rv
-        try:
-            out = (runcmd.run(["systemctl", "show", "-p", "CPUQuotaPerSecUSec", "--value", unit],
-                                  capture_output=True, text=True, timeout=15).stdout or "").strip()
-        except (OSError, subprocess.TimeoutExpired):
-            return None, rv
-        return (out not in ("", "infinity")), rv
-    if tool in ("ufw", "ufw_ip"):
-        # una intención es siempre de 0.1.2 o posterior: su regla es la del comentario «arx», nunca una igual del
-        # administrador (revisión N1, vm_ufw T7: adoptarla haría que al vencer se borrara la del administrador)
-        rv = {**rv, "comment": actuators.UFW_COMMENT}
-        return actuators._ufw_has_rule(rv), rv
-    if tool == "pkg_rollback":
-        from arx.modules import vulns
-        return vulns.upgrade_applied(rv), rv
-    return None, rv
+    act = actuators.of(rv)
+    return act.applied(b, rv, view) if act is not None else (None, rv)
 
 
 def reconcile_intents(now=None) -> list[dict]:

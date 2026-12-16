@@ -267,9 +267,6 @@ def _nft_put(name: str, element: str, timeout_min: int | None):
                           capture_output=True, text=True, timeout=15)
 
 
-_LIFTABLE_TOOLS = ("nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net")
-
-
 def _untouchable_inside(rv: dict, min_seen: int = 1) -> tuple[str | None, str | None]:
     """(la IP intocable que toca este bloqueo, por qué) o (None, None)."""
     if rv.get("tool") == "nft_net":
@@ -293,7 +290,8 @@ def _never_lift(b: dict) -> bool:
     suspenso solo, y quien controlara la resolución de un nombre configurado (un repositorio de terceros, un webhook)
     sacaba del kernel su propio bloqueo permanente. Se avisa y decide una persona."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-    return rv.get("tool") in ("nft_c2", "nft_c2u", "nft_c2s") or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:") \
+    act = actuators.of(rv)
+    return (act is not None and act.never_lifts) or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:") \
         or b.get("decision") == "permanent"
 
 
@@ -309,7 +307,7 @@ def lift_untouchable(now=None) -> list[dict]:
     hits = []
     for b in blocks:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-        if rv.get("tool") not in _LIFTABLE_TOOLS:
+        if not ((act := actuators.of(rv)) is not None and act.liftable):
             continue
         ip, why = _untouchable_inside(rv, min_seen=2)
         if why:
@@ -358,7 +356,7 @@ def renew_native(now=None) -> int:
 
     def due(b: dict) -> bool:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-        if b.get("expires_at") is not None or intents._tool_of(rv) not in _NFT_ELEMENT or rv.get("tool") == "nft_flood" \
+        if b.get("expires_at") is not None or not ((act := actuators.of(rv)) is not None and act.renewable) \
                 or b.get("intent"):
             return False
         until = _base._parse_dt(b.get("native_until"))
@@ -669,9 +667,10 @@ def restore_kernel_blocks(now=None) -> dict | None:
     # reinicio no puede devolverle su canal al atacante
     active = []
     for b in blocks:
-        if intents._tool_of(b.get("revert")) not in _NFT_ELEMENT:
+        act = actuators.of(b.get("revert"))
+        if act is None or not act.self_expiring:
             continue
-        if b["revert"].get("tool") == "nft_flood":
+        if not act.renewable:
             # la marca de una inundación la gobierna el kernel: cae FLAG_MIN después de que PARE (su set es dinámico y
             # cada exceso la renueva), y el registro de Arx solo guarda un máximo. Que ya no esté significa que paró:
             # reponerla volvería a estrangular a quien ya no hace nada, con un aviso falso de firewall vaciado (B104)
@@ -713,10 +712,10 @@ def restore_kernel_blocks(now=None) -> dict | None:
     # y faltan elementos con tiempo por delante, no fue un reinicio
     flushed = _tracking["epoch"] != epoch or v.get("epoch") != _tracking["epoch"]
     v["epoch"] = _tracking["epoch"]
-    if any(b["revert"].get("tool") == "nft_net" for b, _exp in active):
-        _nft_setup_net()
-    if any(b["revert"].get("tool") == "nft_scan" for b, _exp in active):
-        _nft_setup_scan()
+    tools = {b["revert"].get("tool") for b, _exp in active}
+    for act in actuators.REGISTRY.values():   # en el orden del registro: la red, después el escaneo
+        if act.setup and act.tool in tools:
+            globals()[act.setup]()
     missing, restored = 0, 0
     view = _NftView()   # 04-M1: una lectura de la tabla para todos, no un `nft get` por bloqueo
     for b, exp in active:
@@ -742,8 +741,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
             timeout = _native_timeout(max(1, int((exp - now).total_seconds() // 60) + 1)) if exp else \
                 _native_timeout(None)
             try:
-                r = runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
-                                   capture_output=True, text=True, timeout=15)
+                r = actuators.of(b["revert"]).reapply(b["revert"], timeout)
             except (OSError, subprocess.TimeoutExpired):
                 continue
             restored += r.returncode == 0 and not expected

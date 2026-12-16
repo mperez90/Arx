@@ -344,8 +344,17 @@ def _run_revert(argv) -> str | None:
 # nunca. El registro es cerrado: se construye al importar, sin forma de añadirle nada después.
 
 class Actuator:
-    """Una herramienta de contención. Lo que no implementa devuelve lo mismo que la caída al final de la cadena: None."""
+    """Una herramienta de contención. Lo que no implementa devuelve lo mismo que la caída al final de la cadena: None,
+    o (None, rv) al comprobarla."""
     tool = ""
+    persistent = False      # sobrevive a un reinicio (una cuenta, un confinamiento con sus drop-ins, una regla de ufw,
+    #                         un paquete): su intención se anota también en el disco de estado, no solo en /run
+    liftable = False        # se levanta sola si resulta tocar un destino de Arx (lift_untouchable)
+    self_expiring = False   # un elemento de un set de nft: siempre lleva plazo y lo deshace el kernel (B104, 03-H5)
+    renewable = False       # su plazo largo en el kernel se renueva y se repone si falta (no la marca de una
+    #                         inundación, que gobierna el kernel)
+    never_lifts = False     # un corte de C2: nunca se levanta solo (_never_lift)
+    setup = None            # la preparación de nft que necesita antes de reponerse (el nombre de la función de nft)
 
     def argv(self, rv: dict) -> list[str] | None:
         """La orden que la deshace, validada (None si algo no encaja)."""
@@ -355,13 +364,21 @@ class Actuator:
         """La deshace y la describe; None si no se pudo (sigue en vigor)."""
         return None
 
+    def applied(self, b: dict, rv: dict, view=None) -> tuple[bool | None, dict]:
+        """¿Está hecho lo que anunciaba una intención? Ver intents._intent_applied."""
+        return None, rv
+
 
 class _NftElement(Actuator):
     """Un elemento de un set de la tabla inet arx (nft._NFT_ELEMENT: el set y el elemento salen de nft._element_of, la
     única función que los valida)."""
 
-    def __init__(self, tool: str):
-        self.tool = tool
+    self_expiring = True
+
+    def __init__(self, tool: str, liftable: bool = False, renewable: bool = True, never_lifts: bool = False,
+                 setup: str | None = None):
+        self.tool, self.liftable, self.renewable, self.never_lifts, self.setup = \
+            tool, liftable, renewable, never_lifts, setup
 
     def argv(self, rv):
         # 03-H13: el mismo elemento que se puso, de la misma función estricta (sin texto libre ni zona IPv6)
@@ -374,6 +391,21 @@ class _NftElement(Actuator):
     def revert(self, rv):
         return _run_revert(_revert_argv(rv))
 
+    def applied(self, b, rv, view=None):
+        try:
+            name, element = nft._element_of(rv)
+        except ValueError:
+            return False, rv   # un elemento que no valida nunca llegó al kernel
+        if not (_base._is_linux_root() and nft._nft_available()):
+            return None, rv
+        return (view or nft._NftView()).state(name, element), rv   # revisión N7: sin saberlo, sin confirmar
+
+    def reapply(self, rv: dict, timeout: str):
+        """Lo vuelve a poner en el kernel con ese plazo (`timeout`, de nft._native_timeout). ValueError si no valida."""
+        name, element = nft._element_of(rv)
+        return runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
+                          capture_output=True, text=True, timeout=15)
+
 
 class _CpuQuota(Actuator):
     tool = "cpuquota"
@@ -385,9 +417,27 @@ class _CpuQuota(Actuator):
     def revert(self, rv):
         return _run_revert(_revert_argv(rv))
 
+    def applied(self, b, rv, view=None):
+        unit = str(rv.get("unit") or "")
+        if not _UNIT_NAME_RE.match(unit) or not _base._is_linux_root():
+            return None, rv
+        try:
+            out = (runcmd.run(["systemctl", "show", "-p", "CPUQuotaPerSecUSec", "--value", unit],
+                              capture_output=True, text=True, timeout=15).stdout or "").strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None, rv
+        return (out not in ("", "infinity")), rv
+
 
 class _UfwRule(Actuator):
     """Las reglas de ufw de Arx: las de un puerto (ufw) y las de una IP de origen (ufw_ip)."""
+    persistent = True
+
+    def applied(self, b, rv, view=None):
+        # una intención es siempre de 0.1.2 o posterior: su regla es la del comentario «arx», nunca una igual del
+        # administrador (revisión N1, vm_ufw T7: adoptarla haría que al vencer se borrara la del administrador)
+        rv = {**rv, "comment": UFW_COMMENT}
+        return _ufw_has_rule(rv), rv
 
     def revert(self, rv):
         argv = _revert_argv(rv)
@@ -423,6 +473,7 @@ class _Ufw(_UfwRule):
 
 class _UfwIp(_UfwRule):
     tool = "ufw_ip"
+    liftable = True
 
     def argv(self, rv):
         try:
@@ -442,6 +493,18 @@ class _NftExfil(Actuator):
 
     def revert(self, rv):
         return _revert_exfil(rv)   # por su comentario, no por el handle (revisión G)
+
+    def applied(self, b, rv, view=None):   # revisión G: la regla, por su comentario (el handle no se sabía al anotar)
+        from arx.modules import exfil
+        path = str(rv.get("path") or "")
+        if not exfil._PATH_RE.match(path) or rv.get("tag") != exfil.tag_of(path):
+            return False, rv
+        if not _base._is_linux_root():
+            return None, rv
+        h = exfil.find_handle(rv["tag"])   # revisión N6: no está (False) y no se sabe (None) son distintos
+        if h is None:
+            return None, rv
+        return (True, {**rv, "handle": h}) if h is not False else (False, rv)
 
 
 class _Sigstop(Actuator):
@@ -469,12 +532,44 @@ class _Sigstop(Actuator):
             return f"{exe}: {gone}"
         return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe) + (f" · {gone}" if ended else "")
 
+    def applied(self, b, rv, view=None):
+        if not _base._is_linux_root():
+            return None, rv
+        held = [p for p, h in blocking._held_alive(b) if h]
+        return (True, {**rv, "pids": held}) if held else (False, rv)
+
 
 class _Confine(Actuator):
     tool = "confine"
+    persistent = True
 
     def revert(self, rv):
         return confinement._release_confinement(rv)
+
+    def applied(self, b, rv, view=None):
+        if not _base._is_linux_root():
+            return None, rv
+        unknown = False
+        units, scopes = [], []
+        for u in rv.get("units") or []:
+            if not isinstance(u, dict):
+                continue
+            st = intents._cgroup_in_set(str(u.get("set")), str(u.get("path") or ""))
+            if st or intents._unit_pinned(str(u.get("unit"))):
+                units.append(u)
+            unknown |= st is None
+        for sc in rv.get("scopes") or []:
+            if not isinstance(sc, dict):
+                continue
+            st = intents._cgroup_in_set(str(sc.get("set")), str(sc.get("path") or ""))
+            if st:
+                scopes.append(sc)
+            unknown |= st is None
+        held = [p for p, h in blocking._held_alive({"revert": {"pids": rv.get("stopped") or [], "births": {}}}) if h]
+        frozen = [c for c in rv.get("frozen_cgroups") or [] if isinstance(c, str) and freezer._cgroup_frozen(c)]
+        if not (units or scopes or held or frozen):
+            return (None if unknown else False), rv   # revisión N7: netlink falló: sin confirmar, no «no está»
+        return True, {**rv, "units": units, "scopes": scopes, "stopped": held, "frozen_cgroups": frozen}
 
 
 class _CtrFreeze(Actuator):
@@ -485,17 +580,35 @@ class _CtrFreeze(Actuator):
         return (tr("container {cid} thawed", cid=str(rv.get("cid") or "?")[:12])
                 if freezer._freeze_container(cg, False) else None)
 
+    def applied(self, b, rv, view=None):
+        got = freezer._cgroup_frozen(str(rv.get("cgroup") or ""))
+        return got, rv
+
 
 class _PkgRollback(Actuator):
     tool = "pkg_rollback"
+    persistent = True
 
     def revert(self, rv):   # C1: deshacer una actualización
         from arx.modules import vulns
         return vulns.rollback(rv)
 
+    def applied(self, b, rv, view=None):
+        from arx.modules import vulns
+        return vulns.upgrade_applied(rv), rv
+
 
 class _Usermod(Actuator):
     tool = "usermod"
+    persistent = True
+
+    def applied(self, b, rv, view=None):
+        st = accounts_lock._shadow_state(str(rv.get("user") or ""))
+        if st is None:
+            return None, rv
+        if not st[0]:
+            return False, rv
+        return (None if rv.get("was_locked") else True), rv   # ya estaba cerrada antes: no se sabe quién
 
     def revert(self, rv):
         import pwd
@@ -534,9 +647,17 @@ class _Usermod(Actuator):
 # los elementos de nft en el orden de nft._NFT_ELEMENT (la prueba de R1 lo comprueba)
 NFT_TOOLS = ("nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
              "nft_net", "nft_scan")
-REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t) for t in NFT_TOOLS), _Ufw(), _UfwIp(), _NftExfil(),
-                                                  _CpuQuota(), _Sigstop(), _Confine(), _CtrFreeze(), _PkgRollback(),
-                                                  _Usermod())})
+_NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True, "setup": "_nft_setup_scan"},
+              "nft_tarpit": {"liftable": True}, "nft_net": {"liftable": True, "setup": "_nft_setup_net"},
+              "nft_c2": {"liftable": True, "never_lifts": True}, "nft_c2u": {"never_lifts": True},
+              "nft_c2s": {"never_lifts": True},
+              # la marca de una inundación la gobierna el kernel: cae cuando PARA y Arx no la renueva ni la repone
+              "nft_flood": {"renewable": False}}
+REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t, **_NFT_PROPS.get(t, {})) for t in NFT_TOOLS), _Ufw(),
+                                                  _UfwIp(), _NftExfil(), _CpuQuota(), _Sigstop(), _Confine(),
+                                                  _CtrFreeze(), _PkgRollback(), _Usermod())})
+_PERSISTENT_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.persistent)
+_LIFTABLE_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.liftable)
 
 
 def of(revert) -> Actuator | None:
