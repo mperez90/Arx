@@ -115,7 +115,7 @@ v bash -c 'systemctl disable --now arx arx-gate arx-dnsearly arx-firewall agent 
   # -9: un proceso suspendido no muere con SIGTERM, y el de una corrida anterior entraría en la línea base
   pkill -9 -f "[a]gentpy"; pkill -9 -f "[k]worker"
   # uno a uno: con varios, apt aborta entero si uno no existe y no desinstala ninguno
-  for p in arx nginx nginx-common nginx-core evild; do apt-get -o DPkg::Lock::Timeout=300 purge -y -qq "$p" >/dev/null 2>&1; done
+  for p in arx nginx nginx-common nginx-core evild arxlab-obs; do apt-get -o DPkg::Lock::Timeout=300 purge -y -qq "$p" >/dev/null 2>&1; done
   rm -rf /etc/arx /var/lib/arx /opt/agent /root/.cache/.x /etc/systemd/system/agent.service /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service /etc/systemd/system.control \
     /etc/systemd/system/sidedoor.service /tmp/arxsrc /tmp/evil*
   nft delete table inet arx 2>/dev/null; systemctl daemon-reload
@@ -158,10 +158,15 @@ while True:
         except OSError:
             pass
     time.sleep(2)'
-printf '%s\n' "$OBS" | v tee /usr/local/lib/obs.py >/dev/null
+# el programa de los dos servicios, de un paquete (local), como un servicio normal: un script que ningún paquete
+# instaló, escrito hace unos minutos y ejecutado por un servicio, Arx lo para y lo deja sin red al reiniciarlo (B101)
+printf '%s\n' "$OBS" | v bash -c 'set -e; rm -rf /tmp/arxlab-obs; mkdir -p /tmp/arxlab-obs/DEBIAN /tmp/arxlab-obs/usr/lib/arxlab
+  cat > /tmp/arxlab-obs/usr/lib/arxlab/obs.py
+  printf "Package: arxlab-obs\nVersion: 1.0\nArchitecture: all\nMaintainer: x <x@x>\nDescription: x\n" > /tmp/arxlab-obs/DEBIAN/control
+  dpkg-deb -b /tmp/arxlab-obs /tmp/arxlab-obs.deb >/dev/null; dpkg -i /tmp/arxlab-obs.deb >/dev/null'
 v bash -c "echo $P3 > /etc/obs-ports; : > /etc/quiet-ports
-  printf '[Service]\nExecStart=/usr/bin/python3 /usr/local/lib/obs.py $A /etc/obs-ports\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/obs.service
-  printf '[Service]\nExecStart=/usr/bin/python3 /usr/local/lib/obs.py $A /etc/quiet-ports\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/quiet.service
+  printf '[Service]\nExecStart=/usr/bin/python3 /usr/lib/arxlab/obs.py $A /etc/obs-ports\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/obs.service
+  printf '[Service]\nExecStart=/usr/bin/python3 /usr/lib/arxlab/obs.py $A /etc/quiet-ports\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/quiet.service
   systemctl daemon-reload; systemctl enable --now obs quiet >/dev/null 2>&1; systemctl restart obs quiet"
 listen "$P3"; listen "$P4"; listen "$P5"
 v arx recon >/dev/null </dev/null
