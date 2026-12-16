@@ -63,7 +63,8 @@ console_part() { awk '/System is powering down/ { buf = "" } { buf = buf $0 "\n"
 console_span() { console_part "$1" | awk 'match($0, /^\[ *[0-9]+\.[0-9]+\]/) { ts = substr($0, RSTART + 1, RLENGTH - 2) + 0
     if (!t0) t0 = ts; t1 = ts } END { if (t0) printf "%.1f\n", t1 - t0; else print "no" }'; }
 console_trouble() { console_part "$1" | grep -aiE "failed (to )?(unmount|remount)|could not (unmount|remount)|\
-still around after SIGKILL|Sending SIGKILL to PID|Waiting for process|journal.*(failed|error)|timed out|target is busy" | head -3; }
+still around after SIGKILL|Sending SIGKILL to PID|Waiting for process|journal.*(failed|error)|timed out\. Killing|\
+State '[^']*' timed out|Job [^ ]+ timed out|operation timed out|target is busy" | head -3; }
 TIMES=()
 SPANS=()
 TROUBLE=()
@@ -349,7 +350,7 @@ check "D4b: a medias tras SHUTDOWN_STUCK_S, el guardián y el vigía vuelven; el
 # mientras el apagado no termina, nada se escribe en el disco: el aviso sale por la consola (y por los canales)
 STUCK_TEXT="more than 5 min without finishing; Arx is back on guard meanwhile"
 stuck() { grep -aq "$STUCK_TEXT" "$SERIAL_DIR/d4b.log"; }
-check "D4b: y queda el aviso alto de que el apagado no termina («$STUCK_TEXT»)" stuck
+check "D4b: y queda el aviso alto de que el apagado no termina («${STUCK_TEXT}»)" stuck
 vsh "rm -f /etc/systemd/system/arxlab-hold.service /etc/systemd/system/arxlab-halfway.service; systemctl daemon-reload"
 
 # D5: lo que contesta en el socket privado de systemd no es systemd: un servicio del lab que habla D-Bus y dice
