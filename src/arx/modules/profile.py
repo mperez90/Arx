@@ -551,8 +551,29 @@ def _cg_name(cg_id: int, names: dict[int, str]) -> str:
 
 class _Read(tuple):
     """Un elemento leído de un set: la tupla de siempre y, si vino por netlink, su clave en bruto (`raw`), con la que el
-    kernel lo borra. El número de un cgroup que ya no existe no se puede escribir para `nft`."""
+    kernel lo borra. El número de un cgroup que ya no existe no se puede escribir para `nft`. `age`: cuántos segundos
+    hace que el kernel lo anotó (su timeout menos lo que le queda), si se sabe."""
     raw: bytes | None = None
+    age: float | None = None
+
+
+_NFT_DURATION_RE = re.compile(r"(\d+)(ms|d|h|m|s)")
+_ELEMENT_TAIL_RE = re.compile(r"\s*timeout (\S+) expires (\S+)")
+
+
+def _nft_seconds(text: str) -> float | None:
+    """«1h», «59m17s361ms», «1d»… en segundos (lo que escribe `nft list set`); None si no lo es."""
+    parts = _NFT_DURATION_RE.findall(text or "")
+    if not parts or "".join(n + u for n, u in parts) != text:
+        return None
+    unit = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    return sum(int(n) * unit[u] for n, u in parts)
+
+
+def _age(timeout_s, expires_s) -> float | None:
+    if isinstance(timeout_s, (int, float)) and isinstance(expires_s, (int, float)) and 0 <= expires_s <= timeout_s:
+        return float(timeout_s - expires_s)
+    return None
 
 
 def _read(values: tuple, raw: bytes) -> _Read:
@@ -571,11 +592,19 @@ def _elements(set_name: str) -> list[tuple[str, str, str, int]]:
             for e in ([] if raw is nftnl.ABSENT else raw):
                 k = nftnl.egress_key(e["key"], v6)
                 if k:
-                    out.append(_read((_cg_name(k[0], names), k[1], k[2], k[3]), e["key"]))
+                    item = _read((_cg_name(k[0], names), k[1], k[2], k[3]), e["key"])
+                    t_ms, x_ms = e.get("timeout_ms"), e.get("expires_ms")
+                    item.age = _age(t_ms / 1000, x_ms / 1000) if isinstance(t_ms, int) and isinstance(x_ms, int) \
+                        else None
+                    out.append(item)
             return out
     out = []
-    for m in _ELEMENT_RE.finditer(_nft_out("list", "set", "inet", "arx", set_name)):
-        out.append((m.group(1) or m.group(2), m.group(3), m.group(4), int(m.group(5))))
+    text = _nft_out("list", "set", "inet", "arx", set_name)
+    for m in _ELEMENT_RE.finditer(text):
+        item = _Read((m.group(1) or m.group(2), m.group(3), m.group(4), int(m.group(5))))
+        if (tail := _ELEMENT_TAIL_RE.match(text, m.end())):
+            item.age = _age(_nft_seconds(tail.group(1)), _nft_seconds(tail.group(2)))
+        out.append(item)
     return out
 
 
@@ -820,6 +849,16 @@ def _new_subject(path: str, now: datetime, cfg: dict) -> dict | None:
         return None
     return {"unit": unit, "first_seen": _iso(now), "observe_until": _iso(now + span),
             "status": "observing", "dest": {}, "package": pkg, "version": version, "extensions": []}
+
+
+def _noted_at(item, s: dict, now: datetime) -> datetime:
+    """Al terminar la observación, lo que se lee cuenta desde que el kernel lo anotó (no desde esta lectura), y nunca
+    antes de que empezara la observación: así lo que el servicio hizo desde el principio no parece nuevo al final."""
+    age = getattr(item, "age", None)
+    if not isinstance(age, (int, float)) or age <= 0:
+        return now
+    start = _parse(s.get("first_seen")) or now
+    return max(start, now - timedelta(seconds=age))
 
 
 def _extension_reasons(s: dict, path: str, now: datetime, intel: list[str]) -> list[str]:
@@ -1438,13 +1477,18 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         with _sec("profile.read_events"):
             findings += _read_events(subjects, now, cfg)
         active = vaccines._active()
-        # lo aprendido (seen) es lo caro de leer: cada SEEN_EVERY_S, o ya si hay un servicio nuevo o hubo un corte
-        learn_now = bool(fresh) or _cadence.pop("seen_now", None) is not None
+        # lo aprendido (seen) es lo caro de leer: cada SEEN_EVERY_S, o ya si hay un servicio nuevo o hubo un corte; y
+        # cuando un servicio termina su observación en este barrido: lo que aprendió se lee antes de decidir su perfil
+        # (con una observación más corta que SEEN_EVERY_S, sin esto podía empezar a vigilar sin nada aprendido)
+        ending = {p for p, x in subjects.items()
+                  if x.get("status") == "observing" and (u := _parse(x.get("observe_until"))) and now >= u}
+        learn_now = bool(fresh) or bool(ending) or _cadence.pop("seen_now", None) is not None
         for fam in (("4", "6") if learn_now or _due("seen", SEEN_EVERY_S, now) else ()):
             _cadence["seen"] = now.timestamp()
             seen = _elements(f"seen{fam}")
             by_id = {i: p for p, x in subjects.items() for i in x.get("ids") or []}
-            for cg, proto, ip, port in seen:
+            for item in seen:
+                cg, proto, ip, port = item
                 # un servicio reiniciado sale como número: se atribuye por su historial de cgroups, como en
                 # `novel` y `denied` (HZ#97c-1 de Q: lo leído ya no vuelve en la lectura siguiente)
                 path = cg if cg in subjects else by_id.get(cg)
@@ -1453,7 +1497,8 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                     continue
                 key = f"{proto}|{_net_of(ip)}|{port}"
                 if s["status"] == "observing":
-                    d = s["dest"].setdefault(key, {"first": _iso(now), "n": 0})
+                    d = s["dest"].setdefault(key, {"first": _iso(_noted_at(item, s, now) if path in ending else now),
+                                                   "n": 0})
                     d["last"], d["n"] = _iso(now), d["n"] + 1
                     if vaccines._vaccine_for_ip(ip, active):
                         s.setdefault("intel", [])
