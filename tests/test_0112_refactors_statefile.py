@@ -96,9 +96,12 @@ class EveryFileIsRegistered(unittest.TestCase):
 # autoprotección…), las del estado y sus cerrojos, el registro encadenado, el perfilado y el vigía del DNS. (Las que
 # ponen dentro del directorio de estado rutas que en un servidor están en otro sitio, como /run/arx o un directorio
 # de unidades, no sirven aquí: lo que escriben ahí no es estado.)
-AUDITED = sorted({os.path.basename(p)[:-3] for pat in ("test_core_*.py", "test_0112_estado_*.py")
-                  for p in glob.glob(os.path.join(os.path.dirname(__file__), pat))}
-                 | {"test_0112_robustez_logchain", "test_030_logchain", "test_0091_selfprofile", "test_0112_dnsearly"})
+# (Solo las que están: con la suite pública sola, las que viven en el repositorio de pruebas privadas no.)
+_HERE = os.path.dirname(os.path.abspath(__file__))
+AUDITED = sorted(m for m in {os.path.basename(p)[:-3] for pat in ("test_core_*.py", "test_0112_estado_*.py")
+                             for p in glob.glob(os.path.join(_HERE, pat))}
+                 | {"test_0112_robustez_logchain", "test_030_logchain", "test_0091_selfprofile", "test_0112_dnsearly"}
+                 if os.path.exists(os.path.join(_HERE, m + ".py")))
 
 
 class WhatArxWritesIsRegistered(unittest.TestCase):
@@ -145,8 +148,9 @@ class WhatArxWritesIsRegistered(unittest.TestCase):
                 e = statefile.lookup(name, w)
                 if e is not None:
                     writers.setdefault(e, set()).update(mods)
+        # un directorio no cuenta: dentro escribe cada uno lo suyo (en .run, la capa de cualquiera; en vault, response)
         wrong = sorted(f"{e.where}:{e.name}: dueño {e.owner}, lo escriben {', '.join(sorted(mods))}"
-                       for e, mods in writers.items() if not {e.owner, *e.also} & mods)
+                       for e, mods in writers.items() if e.shape != "dir" and not {e.owner, *e.also} & mods)
         self.assertEqual(wrong, [])
 
 
