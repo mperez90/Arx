@@ -17,7 +17,7 @@ import signal
 import subprocess
 from datetime import datetime, timedelta, timezone
 
-from arx.i18n import tr
+from arx.i18n import N_, tr
 from arx.modules import procsig, response
 from arx.redact import printable
 
@@ -28,14 +28,14 @@ MIN_DAYS = 3
 # Lo que escribe cada propuesta y cómo se comprueba con `sshd -T`
 _SSH_FIXES = {
     "ssh-no-password": {"line": "PasswordAuthentication no", "key": "passwordauthentication", "value": "no",
-                           "bad": ("yes",), "title": tr("stop SSH accepting passwords, keys only")},
+                           "bad": ("yes",), "title": N_("stop SSH accepting passwords, keys only")},
     "ssh-root-key-only": {"line": "PermitRootLogin prohibit-password", "key": "permitrootlogin",
                                 "value": "without-password", "bad": ("yes",),
-                                "title": tr("root can only log in over SSH with a key")},
+                                "title": N_("root can only log in over SSH with a key")},
     # 0.1.2 · cobertura-kernel (H5, T1563.001): un agente reenviado a este servidor lo usa cualquiera que llegue a root
     # aquí; solo se propone si en días nadie reenvió el suyo (kcover.agent_forwarding_used)
     "ssh-no-agent-forwarding": {"line": "AllowAgentForwarding no", "key": "allowagentforwarding", "value": "no",
-                                "bad": ("yes",), "title": tr("no SSH agent forwarding into this server")},
+                                "bad": ("yes",), "title": N_("no SSH agent forwarding into this server")},
 }
 
 
@@ -101,11 +101,11 @@ def _ssh_proposals() -> list[dict]:
             from arx.modules import kcover
             if kcover.agent_forwarding_used():
                 continue
-            out.append({"id": pid, "kind": "posture", "title": fix["title"],
+            out.append({"id": pid, "kind": "posture", "title": tr(fix["title"]),
                         "why": tr("nobody forwarded an SSH agent here in days; a forwarded agent can be used by "
                                   "anyone who reaches root on this server to log into your other servers")})
             continue
-        out.append({"id": pid, "kind": "posture", "title": fix["title"],
+        out.append({"id": pid, "kind": "posture", "title": tr(fix["title"]),
                     "why": (tr("you have had {attacks} brute-force attack(s): with this they could "
                                "no longer work", attacks=attacks)
                             if attacks else tr("keeps a weak or stolen password from being enough "
@@ -247,7 +247,7 @@ def apply_ssh(pid: str) -> str:
     if not _reload_sshd():
         _write_dropin(current)
         return tr("could not reload sshd: it was left as it was")
-    response.record({"kind": "proposal_applied", "detail": fix["title"], "result": fix["line"]})
+    response.record({"kind": "proposal_applied", "detail": tr(fix["title"]), "result": fix["line"]})
     return (tr("done: {title}. Open sessions stay up. Test it from ANOTHER terminal before closing "
                "this one. Undo with:  arx proposals revert {pid}", title=fix['title'], pid=pid))
 
@@ -258,7 +258,7 @@ def revert_ssh(pid: str) -> str:
         return tr("proposal {pid} is not applied", pid=printable(pid))
     _write_dropin([_SSH_FIXES[p]["line"] for p in _applied() if p != pid])
     reloaded = _reload_sshd()
-    response.record({"kind": "proposal_reverted", "detail": fix["title"]})
+    response.record({"kind": "proposal_reverted", "detail": tr(fix["title"])})
     return tr("undone: {title}", title=fix['title']) + ("" if reloaded else tr(". Note: could not reload sshd, do it "
                                                                  "by hand"))
 

@@ -43,6 +43,12 @@ def set_lang(value: str | None) -> None:
     _lang = value
 
 
+def N_(text: str) -> str:
+    """Marca un texto de la interfaz que se traduce al USARLO (con `tr`), no al importar el módulo: el idioma es el del
+    momento en que se muestra (05-B R6). Para las tablas de nivel de módulo; la plantilla es siempre un literal."""
+    return text
+
+
 def tr(text: str, **values) -> str:
     if lang() == "es":
         from arx.locale_es import ES

@@ -22,14 +22,14 @@ import urllib.error
 import urllib.request
 
 from arx import __version__, config, notify, redact, throttle, totp
-from arx.i18n import tr
+from arx.i18n import N_, tr
 
 API = "https://api.telegram.org"
 POLL_S = 25
 MAX_FAILS = 5
 LOCKOUT_S = 900
 MAX_MUTE_H = 72
-HELP = (tr("Commands:\n/status · /findings · /pending · /report\n"
+HELP = (N_("Commands:\n/status · /findings · /pending · /report\n"
            "/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
            "/unlock <account> <code>\n/accept <id> <code>\n"
@@ -328,7 +328,7 @@ def _ask_model(text: str, cfg: dict) -> str:
     from arx import engine
     from arx.ai import chat
     if not engine.Engine(cfg).providers_in_order():
-        return tr("No model configured. ") + HELP
+        return tr("No model configured. ") + tr(HELP)
     # 0.1.0: el chat conoce el estado del servidor (en <telemetry>, como datos) y mira con herramientas de solo
     # lectura; tu texto va fuera del bloque. 0.1.2 (02-H1): gasta del mismo tope duro diario que todo lo demás
     try:
@@ -347,7 +347,7 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
 
     parts = text.strip().split()
     if not parts:
-        return HELP
+        return tr(HELP)
     if len(parts) == 1 and parts[0].isascii() and parts[0].isdigit() and len(parts[0]) == 6 \
             and (waiting := _awaiting(now)):
         return _confirm_with_code(waiting, parts[0], now)
@@ -355,7 +355,7 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
     cmd = _ALIASES.get(typed, typed)
     args = parts[1:]
     if cmd in ("/start", "/help"):
-        return HELP
+        return tr(HELP)
     if (no := _may("read")):
         return no
     if not cmd.startswith("/"):
@@ -408,7 +408,7 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
             return problem
         return confirm.run(args[0], via="telegram", by=_by(), now=now)[1]
     if cmd not in ("/authorize", "/unlock", "/accept", "/mode", "/pause"):
-        return tr("I don't know that command. ") + HELP
+        return tr("I don't know that command. ") + tr(HELP)
     if len(args) != 2:
         return tr("Usage: {cmd} <{v}> <6-digit code>",
                   cmd=typed, v=tr("account") if cmd == "/unlock" else "id")

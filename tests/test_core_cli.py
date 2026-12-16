@@ -50,8 +50,8 @@ class LanguageTests(unittest.TestCase):
         import ast
         for name, tree in self._modules():
             for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "tr":
-                    yield name, node
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("tr", "N_"):
+                    yield name, node   # N_: lo que se traduce al usarlo (05-B R6) también va al catálogo
 
     @staticmethod
     def _fields(text):
