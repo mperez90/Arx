@@ -292,6 +292,7 @@ class ServiceOrder(unittest.TestCase):
                 self.extra_fds = None
 
             serve = rec("keeper.serve")
+            start_follow = rec("keeper.start_follow")
             sync = rec("keeper.sync")
             poll = rec("keeper.poll", [])
             close = rec("keeper.close")
