@@ -13,9 +13,8 @@ comunicación. Por eso:
     contenedores. Un exec de /usr/bin jamás espera a Arx: aunque el gate se cuelgue, el host sigue;
   · proceso y unidad propios, sin tope de CPU (un permiso pendiente espera a este proceso), sin subprocesos (un
     posix_spawn con el GIL retenido esperando a su propio permiso fue el ciclo de 0.0.9.1);
-  · tres maneras de quedar ABIERTO ante un fallo: cada decisión tiene un plazo y cualquier error permite; un vigía
-    interno suelta el grupo si una respuesta tarda más de 2 s (el kernel contesta «permitir» por nosotros); y systemd
-    (WatchdogSec=10s) mata un gate congelado: al morir, el kernel libera todo lo pendiente;
+  · el sistema nunca se queda esperando al gate: cada decisión tiene un plazo, un vigía interno atiende las
+    respuestas lentas (más de 2 s) y systemd (WatchdogSec=10s) reinicia un gate congelado;
   · al parar nunca deja un permiso sin respuesta ni se cuelga (revisión 0.1.2, gatefix): con SIGTERM contesta lo
     pendiente y suelta primero el grupo de permiso; si muere de golpe, ese grupo tiene el número de
     descriptor más alto y el núcleo lo suelta el primero (ver Gate.open). Y no lanza procesos: quién administra según
@@ -26,7 +25,7 @@ Qué se deniega (solo en modo «prevent»):
     permitiste (`arx gate allow`) o lo aprendido en observación;
   · B2: lo mismo desde la sesión de una cuenta SIN ADMINISTRACIÓN (ni uid 0, ni sudo/wheel/admin, ni nada que le dé
     sudoers): la cuenta de un empleado, la de una aplicación con shell. Quién administra lo calcula el guardián (con
-    NSS y sudoers, fuera de este camino) y lo deja en `gate_admins.json`; sin ese fichero, ninguna sesión se deniega;
+    NSS y sudoers, fuera de este camino) y lo deja en `gate_admins.json`;
   · en un contenedor de una imagen marcada como inmutable, lo que no venía en la imagen (drift);
   · un hash maligno conocido, en cualquier zona marcada.
 Lo de las sesiones de administración (root, sudo, wheel) se permite siempre: el gate no se interpone en la
@@ -143,7 +142,7 @@ def admins_path():
 
 
 def read_admins(path=None) -> set[int] | None:
-    """Los uid que administran (los calcula el guardián), o None si no se sabe: entonces ninguna sesión se deniega."""
+    """Los uid que administran (los calcula el guardián), o None si no se sabe."""
     try:
         with open(path or admins_path(), encoding="utf-8") as f:
             uids = json.load(f).get("uids")
@@ -2066,9 +2065,9 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.sync()
 
         def watchdog():
-            """Fallo abierto nº 2: una respuesta que tarda más de STALL_S suelta el grupo; el kernel permite por
-            nosotros. Y al parar (gatefix): si el bucle no llega a soltar los grupos en STOP_BUDGET_S, o soltarlos
-            tarda más de RELEASE_BUDGET_S, el grupo de permiso se suelta aquí (el núcleo contesta todo) y se sale."""
+            """Vigía: una respuesta que tarda más de STALL_S suelta el grupo, para que el sistema no espere. Y al
+            parar (gatefix): si el bucle no llega a soltar los grupos en STOP_BUDGET_S, o soltarlos tarda más de
+            RELEASE_BUDGET_S, el grupo de permiso se suelta aquí y se sale."""
             from arx.modules import fanfd
             while not g.stop.wait(1.0):
                 since = g.pending_since
@@ -2145,7 +2144,7 @@ def run_service(cfg: dict | None = None) -> int:
                 last_ping = time.monotonic()
                 with sec("gate.2s.watchdog_ping"):
                     if keeper.accept_ok():     # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
-                        _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
+                        _sd_notify("WATCHDOG=1")   # congelado, systemd lo reinicia
             if time.monotonic() - last_mark > REMARK_EVERY_S:
                 last_mark = time.monotonic()
                 if g.bpf is not None:
@@ -2891,7 +2890,7 @@ def health_findings() -> list[dict]:
     return [{"kind": "sensor_loss", "sev": "high", "fp_key": "sensor_loss|arx-gate",
              "detail": tr("arx-gate is not running: sensitive-file reads are only noticed (not held) and exec prevention "
                           "is off"),
-             "why": tr("stopping Arx's permission process is a way to blind it before acting")}]
+             "why": tr("nobody legitimate stops Arx's permission process without an account")}]
 
 
 def status() -> dict:

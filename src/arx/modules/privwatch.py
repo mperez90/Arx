@@ -990,8 +990,8 @@ STOP_MARKED_MAX = 64
 
 
 def stop_marked(enforce=None, proc: str | None = None) -> list[dict]:
-    """Tercera ronda (S4): los hijos de una escalada más allá de INHERIT_MAX quedan marcados pero libres, y el escaneo
-    de sesiones no los ve (heredan el 0). El barrido los para (por pidfd, con su nacimiento), hasta STOP_MARKED_MAX por
+    """Tercera ronda (S4): los hijos de una escalada más allá de INHERIT_MAX quedan marcados (heredan el 0). El
+    barrido los para (por pidfd, con su nacimiento), hasta STOP_MARKED_MAX por
     pasada; una bomba de forks no inunda nada."""
     from arx.modules import procsig
     enforce = enforce if enforce is not None else _state.get("enforce_fn")
@@ -1358,7 +1358,7 @@ def justification(pid: int, proc: str | None = None) -> dict | None:
 
 
 def scan_sessions(admins, connector_ok: bool, proc: str | None = None) -> list[dict]:
-    """Lo que el aviso no ve: credenciales escritas en memoria (DirtyCred) no pasan por commit_creds. En las sesiones de
+    """Credenciales escritas en memoria (DirtyCred), sin pasar por commit_creds. En las sesiones de
     cuentas que NO administran (comprobado: lo desconocido no se juzga), cada hilo (S24: también los que no lideran) con
     un uid 0 que lo sabido de su proceso (la foto inicial, sus forks y sus avisos) no tiene, y que sigue así en el
     barrido siguiente (un aviso en vuelo no cuenta), es eso. Sin nada sabido de él, el paso a root se busca subiendo por

@@ -995,8 +995,8 @@ def check_fuse(c: dict) -> dict:
     mounts = [m for m in fusefence.untrusted_mounts() if fusefence.is_fuse(m)]
     if not conf and not mounts:
         return _check("fuse", OK, tr("no user may mount a FUSE filesystem that root can read"))
-    detail = tr("{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now); Arx does "
-                "not read or trust what they serve", conf=conf or tr("a FUSE mount option"), n=len(mounts))
+    detail = tr("{conf} lets any user mount a FUSE filesystem that root can enter ({n} such mount(s) now)",
+                conf=conf or tr("a FUSE mount option"), n=len(mounts))
     return _check("fuse", WARN, detail, tr("unless a user needs it, remove the line user_allow_other from {conf}",
                                            conf=conf or "/etc/fuse.conf"))
 
@@ -1013,7 +1013,7 @@ def check_dns_boot(c: dict) -> dict:
     juzga con ello las conexiones abiertas antes de que él arrancara."""
     from arx.modules import dnsearly
     if not _systemd():
-        return _check("dns_boot", WARN, tr("systemd is not available here: the DNS watch from boot cannot run"),
+        return _check("dns_boot", WARN, tr("the DNS watch from boot runs as a systemd service, and this host has no systemd"),
                       tr("run Arx as a systemd service:  arx service install"))
     service_on, watch_on = _dns_watch_units()
     if not service_on:
@@ -1037,7 +1037,7 @@ def check_dns_boot(c: dict) -> dict:
         return _check("dns_boot", FAIL, tr("the DNS watch has not written what it sees for {age}", age=age),
                       "journalctl -u arx-dnsearly -n 50")
     if not data["bound"]:
-        return _check("dns_boot", FAIL, tr("the DNS watch cannot listen (NFLOG group {g}: {error})", g=dnsearly.GROUP,
+        return _check("dns_boot", FAIL, tr("the DNS watch is not listening yet (NFLOG group {g}: {error})", g=dnsearly.GROUP,
                                            error=data["error"] or "?"),
                       tr("another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink"))
     if not data["rule"]:

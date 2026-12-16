@@ -9,7 +9,7 @@ hallazgos NUEVOS (no cada barrido) por los canales que el operador configuró en
   · Webhook: POST JSON {"source": "arx", "host", "text"} a la URL configurada
     (Slack/Discord/n8n/lo que sea detrás).
 
-Todo pasa por el redactor de secretos antes de salir. Falla-abierto: un canal caído nunca
+Todo pasa por el redactor de secretos antes de salir. Un canal caído nunca
 detiene la defensa. Transporte inyectable para test (sin red).
 """
 from __future__ import annotations

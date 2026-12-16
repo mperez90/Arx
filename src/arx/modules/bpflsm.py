@@ -1,7 +1,7 @@
 """Arx · bpflsm — el bloqueo previo dentro del núcleo (W5, eBPF-LSM, EXPERIMENTAL, 0.1.0)
 
 El gate de fanotify (gate.py) para ANTES de correr lo que un servicio intenta ejecutar desde un sitio escribible, pero
-cada decisión pasa por un proceso: con su plazo de 100 ms y sus tres maneras de quedar abierto. Este backend toma la
+cada decisión pasa por un proceso, con su plazo de 100 ms. Este backend toma la
 regla principal (un SERVICIO vigilado que ejecuta un fichero de un tmpfs: /dev/shm, /tmp en tmpfs, /run/user…) y la
 decide el propio núcleo, en el gancho LSM `bprm_check_security`, sin ida y vuelta: nada espera a Arx.
 

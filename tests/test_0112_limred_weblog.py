@@ -1,7 +1,7 @@
 """0.1.2 · lim-red, L2-3: un registro web que la cuenta web puede escribir ya no deja que un webshell bloquee a un
 visitante: el núcleo (fanotify) dice qué proceso escribió cada tramo; solo root o el propio servidor web (su programa de
 sistema, en el mismo cgroup que el que escucha en el puerto web) son de fiar. Lo demás: `web_log_forged` alto y ninguna
-línea de ese tramo bloquea. Con código en el mismo proceso del servidor (mod_php…), imposible de separar: el registro
+línea de ese tramo bloquea. Con código en el mismo proceso del servidor (mod_php…), el registro
 se trata como escribible por la web (60 min fijos, sin reincidencia ni red)."""
 import os
 import shutil

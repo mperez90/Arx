@@ -431,9 +431,8 @@ class N5_TheWitnessKeepsWhatItSaw(_Restart):
 
 
 class N1_EveryUnexplainedRestartOfTheGateIsTold(_Restart):
-    """Verificación S-N1: reiniciar el gate es el primer paso para hacerse pasar por el guardián (sin gate no hay bpf).
-    Con las mismas cuentas no avisaba nada. Un reinicio que no explica un arranque del guardián (el servidor, una
-    actualización del paquete) se avisa."""
+    """Verificación S-N1: con las mismas cuentas, un reinicio del gate no avisaba nada. Un reinicio que no explica un
+    arranque del guardián (el servidor, una actualización del paquete) se avisa."""
 
     def test_a_restart_while_the_guardian_runs(self):
         self.start()

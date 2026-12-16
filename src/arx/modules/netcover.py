@@ -10,7 +10,7 @@ NFLOG y un punto de entrada en el barrido.
     `ssh_out`, `ssh_lateral`, `container_risky`, `container_escape`, `ctr_runtime_socket`); lo demás se acepta con
     `arx accept`.
 
-Fallo abierto: sin NFLOG, sin `socket cgroupv2` o sin nftables, cada parte degrada por su cuenta y el resto sigue.
+Sin NFLOG, sin `socket cgroupv2` o sin nftables, cada parte degrada por su cuenta y el resto sigue.
 """
 from __future__ import annotations
 

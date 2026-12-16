@@ -229,7 +229,7 @@ when the keyring or the key is not the one of your version. `apt purge arx` and 
 when they carry the installer's header (the same header as the ones on the site).
 
 **Your system's packages, checked against what your distribution signed** (since 0.1.2). Arx no longer trusts dpkg's
-checksum lists or rpm's database on their own (root can rewrite them): it verifies each package against the
+checksum lists or rpm's database on their own: it verifies each package against the
 distribution's signed chain (InRelease → Packages → the `.deb`; for rpm, the signature over the installed header) with
 the repository keys it pinned when it was installed, and seals the result. A checksum list changed without a package
 transaction, or a package that is not what the distribution signed for its version, is a critical alert; a new key in
@@ -1720,7 +1720,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "Account … asked for N different names under domain in 5 min" (high: encoded names or TXT/NULL; medium: mostly NXDOMAIN) | Recorded it in that account's story. The local resolver and the mail server are watched too, only for encoded names (mail to x@<data>.evil.com makes the mail server resolve that domain); an encoded or TXT tunnel is never learned in silence | Find what runs as that account; a legitimate tool: `sudo arx accept <id>` |
 | "… talks to the public DNS resolver … over port 443/853" (medium, once a day) | Alerted: something that is not a browser or a packaged resolver hiding its DNS (curl or python3 count too; an interpreter is accepted together with its script) | Yours: `sudo arx accept <id>` |
 | "Service account … opened SSH connections to …" (high), or "account … opened SSH to N internal machines in 10 min" (medium) | Recorded it in that account's story | A deployment or backup of yours: `sudo arx accept <id>`. Otherwise treat that account as compromised |
-| "Intruder tool: /usr/bin/ssh … a reverse, SOCKS or device tunnel over SSH" (high; `ssh -N` alone: medium) | Alerted only: `autossh -NR` or `ssh -ND` from an account or a unit of yours is usually legitimate, so it is learned by account, unit and destination; with another signal in that account's story, the account is contained. An `ssh -R` from a person's account is never learned in silence. The forwards of the account's `~/.ssh/config` for that host count (`SessionType none` is `-N`), and so do a copy of ssh under another name, Dropbear's `dbclient`, ssh run through the ELF loader, and a retouched copy still called `ssh` with `-N` and a forward. Not recognised: a retouched copy that also changes its name | Yours: `sudo arx accept <id>` |
+| "Intruder tool: /usr/bin/ssh … a reverse, SOCKS or device tunnel over SSH" (high; `ssh -N` alone: medium) | Alerted only: `autossh -NR` or `ssh -ND` from an account or a unit of yours is usually legitimate, so it is learned by account, unit and destination; with another signal in that account's story, the account is contained. An `ssh -R` from a person's account is never learned in silence. The forwards of the account's `~/.ssh/config` for that host count (`SessionType none` is `-N`), and so do a copy of ssh under another name, Dropbear's `dbclient`, ssh run through the ELF loader, and a retouched copy still called `ssh` with `-N` and a forward. A retouched copy that also changes its name is recognised by the first bytes it sends | Yours: `sudo arx accept <id>` |
 | sing-box, xray, v2ray, trojan, mihomo… | As any intruder tool: suspended it (an administrator: alert only) | Yours: `sudo arx undo <id>` and `arx accept <id>` |
 | "Container … can reach the host: privileged, pidns:host, socket:docker.sock, mount:host-run…" (medium, once) | Nothing: how it was deployed is your decision. A program dropped inside such a container is critical (not when it runs from a volume, such as a CI runner's workspace, nor in a container you accepted) | Deployed like that on purpose: `sudo arx accept <id>`. It accepts the image repository without tag or digest, so it survives `helm upgrade`, Watchtower or `compose pull`; what a new image does in its first 15 minutes is learned |
 | "Inside container … someone ran nsenter/mount/docker…" (high) | Alerted | An escape attempt unless the image does it by design (`arx accept <id>`) |
@@ -1731,7 +1731,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "The web server rewrote an existing script" (medium), or "rewrote N scripts (an update from the panel?)" (low) | Alerted | An update: `sudo arx accept <id>`. Otherwise compare the page with your deployment |
 | "… called …php: a script the web server itself wrote N min ago" (critical when that script carries a webshell signature; high otherwise, also in an upload directory: a plugin just installed from the panel looks the same. A `.user.ini` or `.htaccess` only has a signature when `auto_prepend_file` points into the uploads, a temporary directory or outside the web root, or when a handler turns `.jpg`, `.png`, `.txt`… into PHP or CGI; Wordfence, NinjaFirewall, cPanel MultiPHP and WordPress permalinks do not) | Critical: moved the script to quarantine and blocked the caller (temporary) when the answer was 2xx and the kernel saw that address really connect to the web ports (conntrack: an established connection, two when the access log can be written by the web account, as with nginx on Debian, Ubuntu or RHEL after logrotate; a forged SYN is not enough). Never an own, internal, cloud-metadata or CDN address, nor a proxy the web server trusts (`set_real_ip_from`, `RemoteIPTrustedProxy`) or listed in `web.trusted_proxies` in the configuration. An address that brings a large share of the traffic is only mentioned. The same rules decide whether an HTTP brute force is blocked | Critical: treat the site as compromised and find how the script got there. High: check that script; a plugin of yours: `sudo arx accept <id>` |
 | "… got N 'not found' answers in a minute" (medium) or "sent attack requests (log4shell, sqli, traversal…)" (low) | Recorded it for that address | Nothing, unless something answered with success |
-| "… failed to start confined by Landlock: Arx removed the confinement" (high) | Put the service back as it was and started it, once, only with the kernel's own Landlock audit (Linux 6.15+) for that very process, within its first two minutes, and if it never ran fine confined. That proposal is not offered again. Never because of what the service prints: an intruder can print "Permission denied" and exit | Look for `Permission denied` in `journalctl -u <unit>` and propose it again later |
+| "… failed to start confined by Landlock: Arx removed the confinement" (high) | Put the service back as it was and started it, once, only with the kernel's own Landlock audit (Linux 6.15+) for that very process, within its first two minutes, and if it never ran fine confined. That proposal is not offered again. Never because of what the service prints | Look for `Permission denied` in `journalctl -u <unit>` and propose it again later |
 | "…, confined by Landlock, is failing (…), with nothing showing that Landlock caused it: the confinement stays" (high) | Nothing. Arx never removes a confinement by itself without proof that Landlock caused it: a failed start, a `Restart=` loop of quick exits, or a death by a signal can also be an intruder trying to get the confinement removed. A legitimate automatic restart after running fine is not an alert | If it really is Landlock: `sudo arx proposals revert landlock:<unit>` |
 | A new persistence place changed: `~/.ssh/rc` (also of system accounts with a shell, such as gitea or postgres), `/etc/ssh/sshrc`, a Python `.pth` or `sitecustomize.py` (also in virtualenvs and conda), a `logrotate` script, a NetworkManager/dhclient/dhcpcd/ppp hook or an ifupdown `up`/`post-up`, `pam_env` or `environment.d` (`LD_PRELOAD` is critical), a polkit rule in `/etc` (`Result.YES` is critical), the boot command line, BLS entries or grubenv (`init=`, `apparmor=0`, `systemd.debug_shell`, `security=` with another LSM… are critical), `/etc/fstab`, a gitconfig that runs something (`hooksPath`, `pager`, a `credential.helper` or `gpg.program` with its own path; included files are watched too) | As any changed critical file: alerted and asked for your decision. What `apt`, `dnf` or `pip` wrote, with the exact content their package recorded, is adopted silently; on upgrade, what was already there is adopted and listed once | `sudo arx authorize <id>` puts it back; `sudo arx accept <id>` if it was you |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it was not you, assume someone with root: work from another machine |
@@ -2634,7 +2634,7 @@ with the key on disk, the baits are rotated with a new key on their own); medium
 comes back, such as a nightly backup (exclude `canary.keys` from it, or `sudo arx canaries known-reader <program>`). A
 key on disk on a machine with a TPM is reported too.
 
-**Arx is Arx by its process, not by its name.** Any root process can call itself `arx`. What the command line does with
+**Arx is Arx by its process, not by its name.** What the command line does with
 the baits and their key (plant, list, check, echo, rotate) is done by the guard, whose process is the only one Arx
 trusts; the answer comes back sealed for that command. Without the guard running, the command does it itself and notes
 its process and a short window, which the guard honours only for what it reads late, from before it started. Outside
@@ -2949,21 +2949,18 @@ follower (failing twice within an hour is a `✗` and a high `sensor_down` notic
 ransomware and sensitive-file watchers, the outbound-cut watch and the gate's wake-up) report their own state in their
 lines of `arx doctor` and `arx status`, but the guard does not restart them.
 
-Since 0.1.2, Arx reads files someone else chose (a process's program, a script,
-what the AI operator asks for, the program a sudo rule names) in short-lived helper processes with a deadline, never in
-its own threads, resolving each path step by step without ever entering a user's FUSE mount (also through a symlink or
-a `/proc/<pid>/fd` link). A helper that does not answer in time is discarded, the mount it was in is no longer read,
-and it is said at once. Name resolution (DNS) for all of Arx's network traffic (the AI model, vaccines, the Arx
-network, telemetry, the witness) is done the same way, with a 10-second limit: a resolver that never answers
-only makes that call fail. The service also watches its own threads: one stuck for a minute in a filesystem wait raises
+Since 0.1.2, Arx reads files someone else chose (a process's program, a script, what the AI operator asks for, the
+program a sudo rule names) in short-lived helper processes with a deadline, never in its own threads, resolving each
+path step by step (also through a symlink or a `/proc/<pid>/fd` link). A helper that does not answer in time is
+discarded, and it is said at once. Name resolution (DNS) for all of Arx's network traffic (the AI model, vaccines, the
+Arx network, telemetry, the witness) is done the same way, with a 10-second limit: a resolver that never answers only
+makes that call fail. The service also watches its own threads: one stuck for a minute in a filesystem wait raises
 `sensor_hung` (high) with the thread, the wait, the path and the mount, told right away to the journal, to systemd and
 to the record. If a user's FUSE filesystem is holding it, Arx aborts that FUSE connection (the thread comes back; its
-owner can mount it again with `fusermount -u`) and never reads that mount again; root's own FUSE filesystems (lxcfs,
-ntfs-3g) are never aborted: Arx warns and stops reading them; a network filesystem that does not answer is no longer read either,
-and if the thread is still stuck after 15 minutes the guard restarts itself in order. A slow local disk is only
+owner can mount it again with `fusermount -u`); root's own FUSE filesystems (lxcfs, ntfs-3g) are never aborted: Arx
+warns; and if the thread is still stuck after 15 minutes the guard restarts itself in order. A slow local disk is only
 reported (medium): Arx keeps reading it. `arx doctor` has a `fuse` line: it warns when `user_allow_other` lets any user
-mount a FUSE filesystem that root can enter, and Arx never reads or trusts what such mounts serve (`fuse_user_mount`,
-medium).
+mount a FUSE filesystem that root can enter (`fuse_user_mount`, medium).
 
 It only reads, except what `--model` and `--send-test` do on purpose, and one thing: to check the
 isolation of Arx's helpers it creates a short-lived systemd scope in `arx-maintenance.slice` (it runs
@@ -3594,9 +3591,9 @@ It finds the system's ext2/3/4 file system (GPT, MBR or a bare partition; for LV
   except configuration files, which their owner changes, and files another package diverted.
 - **Persistence:** `/etc/ld.so.preload`, cron (system and each account), systemd units, `authorized_keys`, `rc.local`,
   profiles, udev rules, kernel modules, PAM modules and SUID/SGID files that no package installed.
-- **Your manifest:** whoever was root could rewrite the package database to match a trojan; the manifest you kept off
-  the server, they could not. It holds the sha256 of the system binaries, PAM, SSH and sudo settings, accounts, units
-  and cron, made on the healthy server and, when its root is ext4, read from the disk below the file system.
+- **Your manifest:** the reference is the manifest you kept off the server, not the package database. It holds the
+  sha256 of the system binaries, PAM, SSH and sudo settings, accounts, units and cron, made on the healthy server and,
+  when its root is ext4, read from the disk below the file system.
 
 Exit code: 0 nothing out of place, 1 something to look at, 2 the disk could not be read. Measured on clean Ubuntu 24.04,
 Debian 13 and Rocky 9: 30,000-65,000 package files checked in 8-17 s, nothing out of place; a changed package file, a

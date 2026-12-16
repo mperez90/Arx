@@ -971,8 +971,7 @@ def findings(known=None) -> list[dict]:
                         "detail": tr("the package manifest seal is not the one in the chained log (rewritten or "
                                      "deleted): Arx judges nothing with it and verifies every package again against "
                                      "the signature"),
-                        "why": tr("only root can rewrite Arx's state; it is how a replaced program would be made to "
-                                  "pass as the distribution's"),
+                        "why": tr("only root can rewrite Arx's state, and only Arx writes it"),
                         "target": {"file": str(_path())}, "fp_key": "pkg_seal_tampered"})
     pending_old = []
     for key, rec in (store.get("pkgs") or {}).items():

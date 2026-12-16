@@ -812,9 +812,8 @@ def self_identity_findings(env=None) -> list[dict]:
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's guardian was moved out of its cgroup (it is in {cg}, not {want})", cg=cg,
                                      want=want),
-                        "why": tr("moving it is how someone with root would get it out of systemd's reach and its limits. "
-                                  "Arx still guards; put it back with a restart:  sudo arx protect unlock, then  sudo "
-                                  "systemctl restart arx"),
+                        "why": tr("Arx's processes belong in its own unit. Arx still guards; put it back with a "
+                                  "restart:  sudo arx protect unlock, then  sudo systemctl restart arx"),
                         "fp_key": f"self_tamper|cgroup|{cg}"})
     else:
         _identity_seen.pop("cgroup", None)
@@ -3784,8 +3783,8 @@ def _holds_arx_package(proc: str, pid: str) -> bool:
 
 def package_transaction(proc: str = "/proc") -> bool:
     """¿Se está instalando, actualizando o quitando el paquete de Arx ahora? (un gestor de paquetes con «arx» en sus
-    argumentos, o con un paquete de Arx abierto). Quien sea root puede instalar otro paquete llamado arx: eso es una
-    actualización, y se juzga como tal."""
+    argumentos, o con un paquete de Arx abierto). Un paquete llamado arx que se instala es una actualización, y se
+    juzga como tal."""
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -4070,13 +4069,10 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("remove or unmount what keeps those secrets guarded in the kernel") if e.get("sig") == 250 \
                 else tr("write into the kernel maps that guard those secrets") if e.get("sig") == 249 \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
-            why = tr("reading them is how someone with root would make valid codes for an Arx account and loosen Arx "
-                     "with it; only Arx's gate reads them") if e.get("sig") == 253 else \
-                tr("taking that guard away (or registering itself in it) is how someone with root would get to read "
-                   "the accounts' code secrets; only Arx's gate and guardian touch it") if e.get("sig") in (249, 250) \
+            why = tr("only Arx's gate reads the secrets of the accounts' codes") if e.get("sig") == 253 else \
+                tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") in (251, 252) \
-                else tr("killing or tracing the guard is how an intruder blinds it; nobody legitimate does it without "
-                        "the word")
+                else tr("nobody legitimate kills or traces the guard without the word")
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
@@ -4108,8 +4104,8 @@ def findings(events: list[dict]) -> list[dict]:
                         tr("{file}: the account {by} made a change, and with it came others that account cannot make "
                            "({what}): self-protection does not take those", file=names.get(e.get("file"), "?"),
                            by=e.get("by"), what=what),
-                        "why": tr("writing Arx's files by hand is how someone with root would loosen it or give "
-                                  "themselves an account. If it was you, make it yours:  sudo arx protect adopt"),
+                        "why": tr("Arx's files change only through Arx. If it was you, make it yours:  sudo arx "
+                                  "protect adopt"),
                         "fp_key": f"self_tamper|state|{e.get('file')}|{what}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_state_key_lost":   # revisión de L3: la llave sellada al TPM ya no abre
             # R6: crítico salvo que alguien con cuenta lo preparara (arx protect reseal) antes de cambiar el arranque
@@ -4159,8 +4155,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("systemd names {pid} ({what}) as the main process of {unit}, and it is not Arx: the "
                                      "gate does not take it", pid=e.get("pid"), what=e.get("what") or "?",
                                      unit=e.get("unit") or "?"),
-                        "why": tr("telling systemd another main process (MAINPID=) is how someone with root would pass "
-                                  "for Arx before its gate. Find and stop that process"),
+                        "why": tr("only Arx tells systemd its main process. Find and stop that process"),
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
         elif a == "self_identity_ambiguous" and e.get("early"):   # verificación de 0c8abc4, punto 4
@@ -4168,9 +4163,8 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("the only process that passes for the main process of {unit} ({what}) was born "
                                      "before systemd started the unit: it is not taken as Arx", unit=e.get("unit") or "?",
                                      what=e.get("what") or "?"),
-                        "why": tr("a copy of Arx's program started just before a restart is how someone with root would "
-                                  "pass for Arx while the real one is not there yet (or its unit runs something else). "
-                                  "Find that process and stop it; look at:  systemctl cat {unit}", unit=e.get("unit") or "?"),
+                        "why": tr("only systemd starts Arx's program, from its own unit. Find that process and "
+                                  "stop it; look at:  systemctl cat {unit}", unit=e.get("unit") or "?"),
                         "target": {"pids": e.get("pids")},
                         "fp_key": f"self_tamper|early|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
         elif a == "self_totp_abandoned":   # verificación de c0dbcc0: la salida sin reiniciar
@@ -4197,8 +4191,7 @@ def findings(events: list[dict]) -> list[dict]:
                         if e.get("gone") else
                         tr("the file with the secrets of the accounts' codes ({path}) was replaced behind the gate's "
                            "back: the gate wrote it again from what it holds", path=str(_totp_path())),
-                        "why": tr("swapping it is how someone with root would slip in codes of their own; restoring "
-                                  "it from a backup does the same (backups do not carry those secrets)"),
+                        "why": tr("only the gate writes that file; backups do not carry those secrets"),
                         "fp_key": f"self_tamper|totp_replaced|{int(float(e.get('at') or 0)) // 600}"})
         elif a == "self_systemd_unreachable":   # verificación de 0c8abc4, punto 1
             out.append({"sev": "high", "kind": "self_tamper",
@@ -4211,9 +4204,9 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("more than one process passes for the main process of {unit} ({what}): none of "
                                      "them is taken as Arx", unit=e.get("unit") or "?", what=e.get("what") or "?"),
-                        "why": tr("a second copy of Arx's program started like systemd starts it is how someone with root "
-                                  "would pass for Arx. Arx protects all of them and gives none the guardian's rights "
-                                  "until only one is left; find the one that is not Arx's and stop it"),
+                        "why": tr("only systemd starts Arx's program, once. Arx protects all of them and gives "
+                                  "none the guardian's rights until only one is left; find the one that is not "
+                                  "Arx's and stop it"),
                         "target": {"pids": e.get("pids")},
                         "fp_key": f"self_tamper|ambiguous|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
         elif a == "self_foreign_spared":   # verificación final N3
@@ -4221,8 +4214,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("{n} process(es) that are not Arx run inside the cgroup of {unit} and were left "
                                      "alone because systemd runs them for the unit ({what})", n=e.get("n") or 0,
                                      unit=e.get("unit") or "?", what=e.get("what") or "?"),
-                        "why": tr("a command added to Arx's unit (ExecReload=, ExecStartPre=…) is how someone with root "
-                                  "would keep a process there. Look at:  systemctl cat {unit}", unit=e.get("unit") or "?"),
+                        "why": tr("Arx's unit runs only Arx. Look at:  systemctl cat {unit}", unit=e.get("unit") or "?"),
                         "fp_key": f"self_tamper|spared|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
         elif a == "self_unit_foreign":   # verificación final N3
             parts = list(e.get("dropins") or []) + list(e.get("execs") or [])
@@ -4246,28 +4238,28 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("a process of Arx ({unit}, pid {pid}) was moved out of its cgroup, to {cg}",
                                      unit=e.get("unit") or "?", pid=e.get("pid"), cg=e.get("cgroup") or "?"),
-                        "why": tr("moving it is how someone with root would get it out of systemd's reach and its "
-                                  "limits. Arx still protects it; a restart puts it back"),
+                        "why": tr("Arx's processes belong in its own unit. Arx still protects it; a restart puts "
+                                  "it back"),
                         "fp_key": f"self_tamper|moved|{e.get('pid')}|{e.get('cgroup')}"})
         elif a == "self_config_off_refused":
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's configuration says self-protection off, without the word: it stays on"),
-                        "why": tr("editing the configuration is how an intruder would switch it off; on purpose: "
-                                  "arx protect off (with your word)"),
+                        "why": tr("self-protection changes only with your word; on purpose: arx protect off (with "
+                                  "your word)"),
                         "fp_key": f"self_tamper|config_off|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_modules_config_refused":
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's configuration says the module guard «{m}», without the word: it stays as it "
                                      "was", m=e.get("want")),
-                        "why": tr("editing the configuration is how an intruder would open the kernel; on purpose: "
-                                  "arx protect modules guard … (with your word)"),
+                        "why": tr("the module guard changes only with your word; on purpose: arx protect modules "
+                                  "guard … (with your word)"),
                         "fp_key": f"self_tamper|modules_config|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_kcover_config_refused":   # 0.1.2 · cobertura-kernel
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's configuration says the kernel cover «{m}», without an Arx account: it stays "
                                      "as it was", m=e.get("want")),
-                        "why": tr("editing the configuration is how an intruder would stop the kernel from refusing "
-                                  "escalations; on purpose: open the window first (arx protect modules unlock)"),
+                        "why": tr("that setting changes only with your word; on purpose: open the window first "
+                                  "(arx protect modules unlock)"),
                         "fp_key": f"self_tamper|kcover_config|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_modules_unlock":
             out.append({"sev": "info", "kind": "self_unlocked",
@@ -4762,9 +4754,8 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
             return [{"sev": "crit", "kind": "self_tamper",
                      "detail": tr("{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian "
                                   "did not know that account from before the restart: refused", a=t.get("account") or "?"),
-                     "why": tr("only an account the guardian saw in the gate before the restart, with the same key or "
-                               "security key, can vouch for it; one written in after the restart is how someone with "
-                               "root would get Arx to stop. If none is left, restart the server"),
+                     "why": tr("only an account the guardian saw in the gate before the restart, with the same key "
+                               "or security key, can vouch for it. If none is left, restart the server"),
                      "fp_key": f"self_tamper|trust_refused|{st.get('started')}|{t.get('account')}"}]
     if _gate_seen.get("tainted") and not st.get("distrusted"):
         _tell_distrust(st)                         # el gate tiene que saberlo (también si root lo reinició otra vez)
@@ -4780,8 +4771,7 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("gate-seen.json, what Arx's guardian knows of its gate, is not what it sealed in its "
                                      "log: someone edited or removed it"),
-                        "why": tr("editing it is how someone with root would make a restarted guardian trust a gate it "
-                                  "no longer trusted. It does not: the guardian follows what it sealed in its log"),
+                        "why": tr("the guardian follows what it sealed in its log, not this file"),
                         "fp_key": f"self_tamper|gate_seen|{rec.get('seal')}"})
         sealed_tainted = rec is not None and rec.get("tainted") is True and rec.get("boot") == boot
         file_tainted = saved is not None and saved.get("tainted") and saved.get("boot") == boot
@@ -4845,8 +4835,8 @@ def _secrets_down_finding() -> dict:
                          path=str(_totp_path()),
                          state=tr("the kernel still refuses them to everyone (pinned)") if guarded else
                          tr("nothing guards them in the kernel now")),
-            "why": tr("stopping the gate is the first step to take those secrets (with them, valid codes for an Arx "
-                      "account). If nobody stopped it on purpose, start it and look at:  journalctl -u arx-gate"),
+            "why": tr("only the gate holds those secrets. If nobody stopped it on purpose, start it and look at:  "
+                      "journalctl -u arx-gate"),
             "fp_key": f"self_tamper|secrets_down|{int(time.time()) // 3600}"}
 
 
@@ -5044,8 +5034,8 @@ def _restart_finding(st: dict) -> dict:
     return {"sev": "crit", "kind": "self_tamper",
             "detail": tr("Arx's gate was restarted and came back with different Arx accounts than it held (it takes "
                          "them from /etc/arx when it starts)"),
-            "why": tr("restarting the gate after writing the accounts file by hand is how someone with root would "
-                      "give themselves an account. If you restarted it after recreating the accounts, this is that."),
+            "why": tr("the gate takes accounts only through Arx. If you restarted it after recreating the "
+                      "accounts, this is that."),
             "fp_key": f"self_tamper|gate_accounts|{st.get('accounts')}"}
 
 
@@ -5090,5 +5080,5 @@ def _keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     return [{"sev": "high", "kind": "self_tamper",
              "detail": tr("the systemd drop-in that stops `systemctl stop arx` was removed without the word: {v}",
                           v=tr("put back") if ok else tr("could not be put back")),
-             "why": tr("removing it is the first step to stop Arx"),
+             "why": tr("only a window opened with your word removes it (arx protect unlock)"),
              "fp_key": f"self_tamper|dropin|{int(time.time()) // 3600}"}]

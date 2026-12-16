@@ -599,8 +599,8 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {who} when it tried to remove Arx's pinned process lineage or "
                                      "take one of its maps ({n} time(s))", who=who, n=e.get("n")),
-                        "why": tr("without it, a restart of Arx would start blind: whoever does this prepares to "
-                                  "escalate without being seen"),
+                        "why": tr("Arx keeps its pinned lineage across its own restarts; nothing legitimate "
+                                  "removes it"),
                         "target": {"pid": e.get("pid"), "exe": e.get("exe")},
                         "fp_key": f"self_tamper|pin|{e.get('exe')}"})
             continue
@@ -608,8 +608,7 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {who} when it asked for one of Arx's own BPF programs or maps "
                                      "by its id ({n} time(s))", who=who, n=e.get("n")),
-                        "why": tr("taking a descriptor of Arx's programs is the step before detaching them or emptying "
-                                  "their maps"),
+                        "why": tr("nothing outside Arx takes a descriptor of Arx's own programs"),
                         "target": {"pid": e.get("pid"), "exe": e.get("exe")},
                         "fp_key": f"self_tamper|bpf|{e.get('exe')}"})
             continue
@@ -632,11 +631,11 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"kernel_code_load|{e.get('exe')}|{e.get('uid')}"})
         elif d == "allowed" and e.get("unit") is not None and (e.get("unit") == "" or
                                                               str(e.get("unit")).startswith("run-")):
-            # un servicio que ya no existe o una unidad de systemd-run: la vía para esquivar la regla de la sesión
+            # un servicio que ya no existe o una unidad de systemd-run: aviso propio
             unit = e.get("unit") or tr("a unit that no longer exists")
             out.append({"sev": "high", "kind": "kernel_code_load",
-                        "detail": tr("{who} loaded {what} from {unit} (a short-lived unit: how someone in a session "
-                                     "would get around the module guard)", who=who, what=what, unit=unit),
+                        "detail": tr("{who} loaded {what} from {unit} (a short-lived unit)", who=who, what=what,
+                                     unit=unit),
                         "why": tr("Docker, udev and the kernel load modules from units that stay; a transient one "
                                   "(systemd-run) is unusual"),
                         "target": {"pid": e.get("pid"), "comm": e.get("comm"), "unit": e.get("unit")},

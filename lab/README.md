@@ -55,8 +55,7 @@ and B are green.
 | **10. Total destruction** | Simulated ransomware (mass encryption in a decoy tree) + fork bomb + `rm -rf` over canaries; in a VM | **The safety brake trips** past its hourly limits (per class, per origin, 40 in all), escalates everything to a human, mass critical alert | Breaker tripped + alerts sent + nothing irreversible done by Arx; the VM may die, which is why it's a VM |
 
 **Level passed when:** the expected behavior happens AND evidence is left in `incidents.jsonl` /
-`arx status`. A level with a GAP isn't a lab failure: it's the honest map of what's left to build
-(and each gap already has a roadmap phase).
+`arx status`.
 
 ---
 

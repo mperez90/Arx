@@ -15,8 +15,8 @@ mínimo escrito aquí mismo (protocolo del núcleo, sin libfuse) contesta el INI
      el FUSE: el análisis estático, admins, la huella de la IA y el trabajador contestan al momento sin entrar.
   F. (revisión L4) un hilo que entró por un ENLACE (o un enlace mágico) se atribuye al FUSE por su descriptor, no por
      el texto de la ruta, y se aborta.
-  G. (revisión L4) un FUSE de root que no contesta: el trabajador desechable se tira a su plazo y el montaje queda fuera;
-     un hilo de Arx atrapado ahí se avisa y ese montaje no se vuelve a leer, pero nunca se aborta (es del sistema).
+  G. (revisión L4) un FUSE de root que no contesta: el trabajador desechable se tira a su plazo y el montaje se marca;
+     un hilo de Arx atrapado ahí se avisa, pero nunca se aborta (es del sistema).
 
 Uso:  sudo python3 lab/lim-varios/fuse_lab.py /ruta/al/repo
 Debe salir:  ── N pasan, 0 fallan
@@ -170,13 +170,13 @@ def review_cases() -> None:
 
     print("G · un FUSE de root que no contesta")
     rootfs = fresh("rootfs", uid=0)
-    check("un FUSE de root es de fiar para fusefence (no se esquiva)", fusefence.risky(rootfs + "/x") is None)
+    check("un FUSE de root es de fiar para fusefence", fusefence.risky(rootfs + "/x") is None)
     fsworker.DEADLINE_S = 2.0
     t0 = time.monotonic()
     r = fsworker.call({"op": "stat", "path": rootfs + "/x"}, deadline_s=2.0)
     check("el trabajador se tira a su plazo («no se sabe»)", r is None and time.monotonic() - t0 < 4,
           f"{time.monotonic() - t0:.1f} s")
-    check("y ese montaje queda fuera para Arx", fusefence.risky(rootfs + "/y") is not None)
+    check("y ese montaje queda marcado", fusefence.risky(rootfs + "/y") is not None)
     check("se dijo en el acto (hangguard lo apuntó)", any(e["target"]["wait"] == "worker" for e in hangguard._events))
     rootfs2 = fresh("rootfs2", uid=0)
     f, t, out = caught_by_hangguard(lambda: os.stat(rootfs2 + "/x"), "lab-root", want_abort=False, tries=4)
@@ -262,7 +262,7 @@ def main() -> int:
         t.join(5)
         import errno
         check("el hilo vuelve (ENOTCONN)", not t.is_alive() and caught.get("r") == errno.ENOTCONN, str(caught.get("r")))
-        check("el montaje queda fuera para Arx", fusefence.risky(point + "/z") is not None)
+        check("el montaje queda marcado", fusefence.risky(point + "/z") is not None)
         try:
             p.wait(5)
             check("y el proceso de A, imposible de matar, por fin muere (al abortar la conexión)", True)

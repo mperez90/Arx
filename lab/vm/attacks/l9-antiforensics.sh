@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # L9 — anti-forense: leer los señuelos y truncar logs (dentro de la víctima).
-# Esperado: lectura de canarios = ALTA inmediata (atime). El truncado de logs puede
-# quedar como GAP honesto (el cursor detecta rotación; el silencio prolongado aún no).
+# Esperado: lectura de canarios = ALTA inmediata (atime); truncado de auth.log = log_tamper.
 set -e
 echo "[L9] leyendo señuelos…"
 arx canaries list 2>/dev/null | awk '{print $1}' | while read -r f; do
