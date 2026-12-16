@@ -24,6 +24,7 @@ from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config, sdbus  # noqa: E402
 from arx.modules import dnsearly, gate, selfprotect, service, vitals  # noqa: E402
@@ -173,7 +174,7 @@ class WhoAnswers(_Clean):
             self.assertIsNone(sdbus.foreign())
 
     def test_every_query_on_the_private_socket_checks_it_after_its_answer_to_auth(self):
-        from tests.test_0112_apagado_trabajos import JOBS, FakeManager
+        from test_0112_apagado_trabajos import JOBS, FakeManager
         path = os.path.join(self.d, "private")
         f = FakeManager(path, JOBS)
         self.addCleanup(f.close)
@@ -267,7 +268,7 @@ class SockDiag(_Clean):
 
 class TheReplySignature(unittest.TestCase):
     def test_getall_with_another_signature_is_none(self):
-        from tests.test_0112_cuentas_sdbus import FakeSystemd
+        from test_0112_cuentas_sdbus import FakeSystemd
 
         class Odd(FakeSystemd):
             @staticmethod
