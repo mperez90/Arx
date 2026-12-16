@@ -102,6 +102,13 @@ class ShellBecomesItsCommand(unittest.TestCase):
         self.assertEqual((hit["shell"], hit["owner"]), ("dash", 2999))
         self.assertEqual(self._count(), [(1, ["dash"])])
 
+    def test_with_the_budget_of_this_second_spent_the_reader_is_not_asked(self):
+        self._proc(2999, 1, "/opt/x/client", sockets=(777,))
+        self.shell[0] = ("dash", 2999, 1001)
+        flowwatch._cmd_budget.update(t=time.monotonic(), n=flowwatch.CMD_CHECKS_TOTAL_S, by={})
+        self.assertIsNone(flowwatch.note_exec(3000, proc=self.root, now=NOW, socks=self._socks()))
+        self.assertEqual(self.calls, [])
+
     def test_the_question_is_about_what_was_queued_before_this_notice(self):
         seen = []
         with mock.patch.object(execfanwatch, "shell_exec",
@@ -169,8 +176,10 @@ class ExecNotices(unittest.TestCase):
         return fd
 
     def test_the_notice_says_which_program_whatever_proc_says_later(self):
-        execfanwatch._note_shell(self._fd("dash"), 4242)
-        execfanwatch._note_shell(self._fd("sleep"), 4243)
+        stat = {4242: (1, 500), 4243: (1, 501)}
+        with mock.patch.object(execfanwatch, "_stat", stat.get), mock.patch.object(execfanwatch, "_uid", lambda p: 0):
+            execfanwatch._note_shell(self._fd("dash"), 4242)
+            execfanwatch._note_shell(self._fd("sleep"), 4243)
         self.assertEqual(set(execfanwatch._shells), {4242})
         self.assertEqual(execfanwatch._shells[4242][1], "dash")
         execfanwatch._state.update(running=True, fd=-1)
@@ -180,6 +189,38 @@ class ExecNotices(unittest.TestCase):
             self.assertIsNone(execfanwatch.shell_exec(4242, start=78, wait=0))   # otro proceso con ese pid
         execfanwatch._state["running"] = False
         self.assertIsNone(execfanwatch.shell_exec(4242, wait=0))
+
+    def test_without_its_start_a_shell_is_not_noted_and_a_start_must_match(self):
+        with mock.patch.object(execfanwatch, "_stat", lambda pid: None):
+            execfanwatch._note_shell(self._fd("dash"), 4242)        # ya no estaba en /proc al leer su aviso
+        self.assertEqual(execfanwatch._shells, {})
+        execfanwatch._state.update(running=True, fd=-1)
+        with mock.patch.object(execfanwatch, "_shells", {4242: (time.monotonic(), "dash", None, 1, 0)}):
+            self.assertIsNone(execfanwatch.shell_exec(4242, start=78, wait=0))   # un registro sin inicio no casa
+        with mock.patch.object(execfanwatch, "_shells", {4242: (time.monotonic(), "dash", 78, 1, 0)}):
+            self.assertEqual(execfanwatch.shell_exec(4242, start=78, wait=0)[0], "dash")
+
+    def test_the_reader_wakes_whoever_waits_when_it_finishes_a_batch(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        self.addCleanup(os.close, r)
+        execfanwatch._state.update(running=True, fd=r, busy=True)
+        done = []
+
+        def reader():
+            time.sleep(0.05)
+            execfanwatch._state["busy"] = False
+            with execfanwatch._progress:
+                done.append(time.monotonic())
+                execfanwatch._progress.notify_all()
+        t = threading.Thread(target=reader)
+        t.start()
+        with mock.patch.object(execfanwatch, "PROGRESS_WAIT_S", 5.0):   # sin el aviso, esperaría 5 s
+            t0 = time.monotonic()
+            self.assertTrue(execfanwatch.caught_up(10.0))
+        t.join()
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertGreaterEqual(time.monotonic(), done[0])
 
     def test_it_waits_until_what_was_queued_has_been_read(self):
         r, w = os.pipe()

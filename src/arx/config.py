@@ -21,6 +21,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -804,6 +805,53 @@ def _notify_written(path: Path) -> None:
             obs(path)
         except Exception:  # noqa: BLE001 - observar nunca rompe una escritura
             pass
+
+
+_ORPHAN_TMP = re.compile(r"^\..+\.(\d+)\.[0-9a-f]{8}\.tmp$")
+
+
+def clean_orphan_temps(dirs=None) -> int:
+    """Borra los temporales de escritura (`.<fichero>.<pid>.<hex>.tmp`) cuyo proceso ya no vive: los deja una salida a
+    mitad de una escritura. Devuelve cuántos."""
+    n = 0
+    for d in dirs if dirs is not None else (state_dir(),):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            m = _ORPHAN_TMP.match(name)
+            if not m:
+                continue
+            pid = int(m.group(1))
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, 0)
+                continue                        # su proceso sigue: la escritura puede estar en curso
+            except ProcessLookupError:
+                pass
+            except OSError:
+                continue                        # existe (sin permiso para señalarlo): no es huérfano
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(d, name))
+                n += 1
+    return n
+
+
+def quiesce_writes(budget: float, stripes=None) -> None:
+    """Para salir con os._exit: toma (como mucho en `budget` segundos) los cerrojos de escritura de este proceso y el
+    del registro encadenado, y los deja tomados. Lo que se estaba escribiendo termina; lo nuevo espera a la salida."""
+    end = time.monotonic() + max(0.0, budget)
+    for lock in _WRITE_STRIPES if stripes is None else stripes:
+        left = end - time.monotonic()
+        if left <= 0 or not lock.acquire(timeout=left):
+            break
+    try:
+        cm = locked("logchain", timeout=max(0.05, end - time.monotonic()))
+        cm.__enter__()                          # se queda tomado: el proceso sale con él
+    except Exception:  # noqa: BLE001 - sin el cerrojo, se sale igual
+        pass
 
 
 def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:

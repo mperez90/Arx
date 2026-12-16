@@ -59,7 +59,6 @@ REQUEST_MAX = 1 << 20
 REQUEST_SMALL = 16384      # lo que vale para cualquiera (revisión de gatefix, condición 1)
 REQUEST_DEADLINE_S = 5.0     # lo que puede tardar en llegar una petición entera
 STALE_GUARD_S = 14 * 60
-SHUTDOWN_TARGETS = re.compile(r"\b(?:shutdown|reboot|poweroff|halt|kexec|final|soft-reboot)\.target\b")
 PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
              "unattended-upgrade", "packagekitd")
 
@@ -392,6 +391,7 @@ UNIT_CACHE_S = 2.0
 UNIT_STALE_S = 5.0
 UNIT_SOON_S = 0.25
 _UNITS = ("arx.service", "arx-gate.service")
+_dns_known: dict = {"gate": None}   # en el gate: si el vigía del DNS está instalado según su estado sellado
 _unit_cache: dict = {"on": False, "data": {}, "at": {}}
 _unit_wake = threading.Event()
 
@@ -569,6 +569,7 @@ def forget_identity() -> None:
     """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
     for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt):
         d.clear()
+    _dns_known["gate"] = None
 
 
 ACTIVE_SLACK_S = 0.5           # entre que systemd lanza el proceso principal y apunta la unidad «active» (medido: 0,2 ms)
@@ -1843,12 +1844,56 @@ class Keeper:
                 self.events.append({"at": time.time(), "action": "self_unit_foreign", "unit": unit,
                                     "dropins": dropins[:8], "execs": execs[:6]})
 
+    def _follow_shutdown(self) -> None:
+        """Tras un apagado aceptado: si se canceló (ya no hay trabajos de apagado y el gestor vuelve a estar en marcha),
+        systemd deja de tener poder sobre Arx, el gate vuelve a arrancar al guardián y al vigía del DNS (por el socket de
+        systemd, sin lanzar procesos) y lo avisa."""
+        if not self.shutdown:
+            return
+        try:
+            if not shutdown_cancelled():
+                return
+        except Exception:  # noqa: BLE001 - sin poder leerlo, el apagado sigue
+            return
+        self.shutdown = False
+        if self.sg is not None:
+            try:
+                self.sg.allow_systemd(self._guard_stale())
+            except OSError:
+                pass
+        from arx import sdbus
+        from arx.modules import dnsearly
+        units = ["arx.service"] + (["arx-dnsearly.service"] if dnsearly.installed() else [])
+        started = [u for u in units if sdbus.start_unit(u)]
+        self._event("shutdown_cancelled", started=started, units=units)
+
+    def _remember_dns_watch(self) -> None:
+        """El vigía del DNS, una vez instalado, queda en el estado sellado del gate: si luego faltan su unidad y lo que
+        selló Arx, sigue en la identidad, en el barrido y en los drop-ins, y el guardián lo avisa en alto. Solo lo
+        olvida una retirada de Arx con su permiso."""
+        from arx.modules import dnsearly
+        removing = (self.permits.get("remove") or {}).get("until", 0) > time.time()
+        seen = dnsearly.installed(ask=False)
+        had = bool(getattr(self, "dns_watch", False))
+        want = bool((had or seen) and not removing)
+        if want != had:
+            self.dns_watch = want
+            self._persist_auth()
+        _dns_known["gate"] = self.dns_watch
+
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
         from arx.modules import bpflsm
         from arx.modules.selfprofile import section
         if cfg is not None:
             self.cfg = cfg
+        with section("keeper.shutdown"):
+            self._follow_shutdown()
+        with section("keeper.dns_watch"):
+            try:
+                self._remember_dns_watch()
+            except Exception:  # noqa: BLE001 - recordarlo nunca tumba al gate
+                pass
         with section("keeper.arx_procs"):
             procs = arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
         with section("keeper.identity"):
@@ -2768,12 +2813,18 @@ class Keeper:
         elif op == "lock":
             reply = self._unlock_until(0.0, pid, "lock")
         elif op == "shutdown" and is_service(pid):
-            self.shutdown = True
-            if self.sg is not None:
-                self.sg.allow_systemd(True)
-            reply = {"ok": True}
+            # el apagado que dice el guardián, comprobado aquí (los trabajos de systemd, o PID 1 ya es systemd-shutdown):
+            # solo con un apagado de verdad gana systemd poder sobre Arx
+            if shutting_down() is True:
+                self.shutdown = True
+                if self.sg is not None:
+                    self.sg.allow_systemd(True)
+                reply = {"ok": True}
+            else:
+                reply = {"ok": False, "why": "not_shutting_down"}
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
+                     "dnsearly": bool(getattr(self, "dns_watch", False)),
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
                      "last_window": self.last_window, "word": word_print(self.word),
                      "accounts": _accounts_print(self.accts), "started": self.started,
@@ -2892,6 +2943,8 @@ class Keeper:
         raw = dict(d)
         verdict, d = tpmseal.state_open(GATE_SEAL, d) if d else ("empty", {})
         self.auth_seal = verdict
+        self.dns_watch = bool(isinstance(d, dict) and d.get("dnsearly"))   # el vigía del DNS, ya instalado
+        _dns_known["gate"] = self.dns_watch
         early = self.__dict__.setdefault("_early_events", [])   # aún no hay self.events (el arranque va por aquí)
         # cuarta revisión de L3 (A1): el TPM no contestó (ocupado, en autoprueba, el dispositivo no está): no es un
         # estado falsificado ni una llave perdida. Se vuelve a comprobar cada AUTH_RECHECK_S; mientras, lo remoto
@@ -3027,7 +3080,7 @@ class Keeper:
         try:
             from arx import tpmseal
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
-                d = {"governs": bool(self.accts.get("accounts")),
+                d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
                      **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
             d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
@@ -3554,6 +3607,7 @@ class Keeper:
         return {"ok": True, "until": until}
 
     def close(self) -> None:
+        _dns_known["gate"] = None
         if getattr(self, "_auth_nv", None) is not None:
             # parada en orden: otra época del contador, así una copia del estado de esta vida ya no vale al volver
             try:
@@ -3760,58 +3814,136 @@ STOP_RECHECK_S = 1.0
 STOP_RECHECK_MAX_S = 120.0
 
 
-def systemd_jobs(run=None) -> str | None:
-    """Los trabajos pendientes de systemd, una línea por trabajo como `systemctl list-jobs` («id unidad tipo»), o None
-    si no se pudieron leer. Como root, por su socket privado (sin lanzar ningún proceso: también desde un proceso de
-    Arx que no los lanza); si no, o si no contesta, con `systemctl`."""
+# Un apagado de verdad: un trabajo «start» de uno de estos destinos con su nombre exacto, junto con el de shutdown.target
+# (RefuseManualStart: solo llega por un apagado), o PID 1 ya es systemd-shutdown (un apagado forzado, sin trabajos)
+SHUTDOWN_UNITS = frozenset(f"{n}.target" for n in ("reboot", "poweroff", "halt", "kexec", "soft-reboot", "final"))
+JOBS_FRESH_S = 0.5      # dos preguntas en este plazo (una vuelta de quien decide) usan la misma lectura
+_jobs_seen: dict = {"at": float("-inf"), "jobs": None}
+
+
+def _parse_jobs(text: str) -> list[tuple[str, str]]:
+    """Las columnas de `systemctl list-jobs --no-legend` («id unidad tipo estado»): [(unidad, tipo)]."""
+    out = []
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 3 and f[0].isdigit():
+            out.append((f[1], f[2]))
+    return out
+
+
+def systemd_jobs(run=None) -> list[tuple[str, str]] | None:
+    """Los trabajos pendientes de systemd, [(unidad, tipo)], o None si no se pudieron leer. Como root, por su socket
+    privado (sin lanzar ningún proceso: también desde un proceso de Arx que no los lanza); si no, o si no contesta, con
+    `systemctl`. Dos preguntas seguidas (en JOBS_FRESH_S) usan la misma lectura."""
     if run is None:
+        now = time.monotonic()
+        if _jobs_seen["jobs"] is not None and 0 <= now - _jobs_seen["at"] < JOBS_FRESH_S:
+            return list(_jobs_seen["jobs"])
+        jobs = None
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             from arx import sdbus
             jobs = sdbus.list_jobs()
-            if jobs is not None:
-                return "".join(f"- {unit} {kind}\n" for unit, kind in jobs)
-        run = subprocess.run
+        if jobs is None:
+            jobs = _jobs_from_systemctl(subprocess.run)
+        if jobs is not None:
+            _jobs_seen.update(at=time.monotonic(), jobs=list(jobs))
+        return jobs
+    return _jobs_from_systemctl(run)
+
+
+def _jobs_from_systemctl(run) -> list[tuple[str, str]] | None:
     try:
         r = run(["systemctl", "list-jobs", "--no-legend", "--no-pager"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
-    return (r.stdout or "") if r.returncode == 0 else None
+    return _parse_jobs(r.stdout or "") if r.returncode == 0 else None
+
+
+def shutdown_in(jobs: list[tuple[str, str]]) -> bool:
+    """¿Esos trabajos son los de un apagado? Un start de shutdown.target y un start de reboot, poweroff, halt, kexec,
+    soft-reboot o final.target, con el nombre exacto."""
+    starts = {unit for unit, kind in jobs if kind == "start"}
+    return "shutdown.target" in starts and bool(starts & SHUTDOWN_UNITS)
+
+
+def pid1_shutting_down(proc: str = "/proc") -> bool:
+    """¿PID 1 es ya systemd-shutdown? (el final de un apagado, también uno forzado: no hay trabajos que leer)"""
+    try:
+        return os.path.basename(os.readlink(f"{proc}/1/exe")).startswith("systemd-shutdown")
+    except OSError:
+        return False
 
 
 def shutting_down(run=None) -> bool | None:
-    """¿Hay un apagado o un reinicio en curso? (los trabajos de systemd); None si no se pudieron leer."""
+    """¿Hay un apagado o un reinicio en curso? (PID 1 ya es systemd-shutdown, o los trabajos de systemd lo dicen); None
+    si los trabajos no se pudieron leer."""
+    if pid1_shutting_down():
+        return True
     jobs = systemd_jobs(run)
-    return None if jobs is None else bool(SHUTDOWN_TARGETS.search(jobs))
+    return None if jobs is None else shutdown_in(jobs)
 
 
-def stop_pending(jobs: str, unit: str) -> bool:
-    """¿Tiene systemd un trabajo de parada para `unit`? (lo que queda mientras espera a que pare tras el SIGTERM)"""
-    for line in jobs.splitlines():
-        f = line.split()
-        if len(f) >= 3 and f[1] == unit and f[2] == "stop":
-            return True
-    return False
+def shutdown_cancelled() -> bool:
+    """¿Un apagado que estaba en curso ya no lo está? Los trabajos se leen y no hay ninguno de apagado, y el gestor
+    vuelve a estar en marcha (SystemState running o degraded). Sin poder leer uno de los dos, no."""
+    if pid1_shutting_down():
+        return False
+    from arx import sdbus
+    jobs = sdbus.list_jobs()
+    if jobs is None or shutdown_in(jobs):
+        return False
+    return sdbus.system_state() in ("running", "degraded")
+
+
+def stop_pending(jobs: list[tuple[str, str]], unit: str) -> bool:
+    """¿Tiene systemd un trabajo que para `unit`? (stop, restart o try-restart: lo que queda mientras espera a que pare
+    tras el SIGTERM)"""
+    return any(u == unit and kind in ("stop", "restart", "try-restart") for u, kind in jobs)
 
 
 def own_unit(path: str = "/proc/self/cgroup") -> str | None:
-    """La unidad de systemd de este proceso (el final de su cgroup), o None."""
+    """La unidad de systemd de este proceso: el final de su cgroup (v2, o la jerarquía name=systemd de v1), o None."""
     try:
         with open(path, encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("0::"):
-                    last = line.strip()[3:].rstrip("/").rsplit("/", 1)[-1]
-                    return last if last.endswith(".service") else None
+            lines = f.read().splitlines()
     except OSError:
-        pass
+        return None
+    for prefix in ("0::", "1:name=systemd:"):
+        for line in lines:
+            rest = line[len(prefix):] if line.startswith(prefix) else None
+            if rest is None and prefix != "0::" and ":name=systemd:" in line:
+                rest = line.split(":name=systemd:", 1)[1]
+            if rest:
+                last = rest.strip().rstrip("/").rsplit("/", 1)[-1]
+                if last.endswith(".service"):
+                    return last
     return None
 
 
-def exit_now(code: int = 0) -> None:
-    """Sale ya, desde cualquier hilo, como una salida normal: lo registrado con atexit (lo que se guarda al parar) y la
-    salida volcada, con el código que se pide, sea cual sea el punto por el que vaya el hilo principal."""
+EXIT_BUDGET_S = 20.0    # lo más que tarda una salida aceptada (por debajo del TimeoutStopSec de 90 s del guardián)
+QUIESCE_S = 2.0         # tras lo de atexit, lo que se espera a que termine lo que se estaba escribiendo
+
+
+def exit_now(code: int = 0, budget: float = EXIT_BUDGET_S, first=None) -> None:
+    """Sale ya, desde cualquier hilo, como una salida normal: `first` (lo que el proceso hace justo antes), lo registrado
+    con atexit (lo que se guarda al parar), lo que se estuviera escribiendo terminado (config.quiesce_writes) y la salida
+    volcada, con el código que se pide, sea cual sea el punto por el que vaya el hilo principal. Todo, como mucho en
+    `budget` segundos."""
+    deadline = threading.Timer(max(0.1, budget), os._exit, (code,))
+    deadline.daemon = True
+    deadline.start()
+    if first is not None:
+        try:
+            first()
+        except Exception:  # noqa: BLE001
+            pass
     try:
         atexit._run_exitfuncs()
     except BaseException:  # noqa: BLE001 - lo que falle al guardar no deja el proceso sin salir
+        pass
+    try:
+        config.quiesce_writes(QUIESCE_S)
+    except BaseException:  # noqa: BLE001
         pass
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -3876,11 +4008,12 @@ class StopPolicy:
     mientras la parada esté pendiente: un apagado sale en cuanto sus trabajos se leen."""
 
     def __init__(self, cfg: dict | None, record=None, shutdown=None, live_settings: bool = False,
-                 unit: str | None = None, on_leave=None):
+                 unit: str | None = None, on_leave=None, exit_budget: float = EXIT_BUDGET_S):
         """`shutdown`: cómo saber si hay un apagado en curso (True, False o None si no se pudo saber; por defecto, los
         trabajos de systemd). `live_settings`: la protección puesta DESPUÉS de arrancar también cuenta (quitarla en el
         disco no la quita: solo la ventana de una cuenta). `unit`: la unidad de systemd del proceso (por defecto, la de
-        su cgroup). `on_leave(why)`: lo que el proceso quiere hacer justo antes de salir."""
+        su cgroup). `on_leave(why)`: lo que el proceso quiere hacer justo antes de salir. `exit_budget`: lo más que
+        tarda la salida (por debajo del TimeoutStopSec de su unidad)."""
         self.cfg = cfg or {}
         self.shutdown = shutdown
         self.live_settings = live_settings
@@ -3888,6 +4021,7 @@ class StopPolicy:
         self.record = record
         self.unit = unit
         self.on_leave = on_leave
+        self.exit_budget = exit_budget
         self.refused = 0
         self.why_refused: str | None = None
         self.undecided = False   # el último decide() no pudo leer los trabajos de systemd
@@ -4039,12 +4173,8 @@ class StopPolicy:
                 guardian_leave_secrets()
             except Exception:  # noqa: BLE001
                 pass
-            if self.on_leave is not None:
-                try:
-                    self.on_leave(why)
-                except Exception:  # noqa: BLE001
-                    pass
-            exit_now(0)
+            hook = self.on_leave
+            exit_now(0, self.exit_budget, first=(lambda: hook(why)) if hook is not None else None)
 
     def _loop(self) -> None:
         while not self._closed:
@@ -4237,6 +4367,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": why,
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
+        elif a == "shutdown_cancelled":   # 0.1.2 · apagado
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("a shutdown started and was cancelled while Arx was stopping: Arx started again "
+                                     "({units})", units=", ".join(e.get("started") or []) or "—"),
+                        "why": tr("a shutdown that is cancelled halfway is unusual: if it was not you, look at who "
+                                  "started it"),
+                        "fp_key": f"self_tamper|shutdown_cancelled|{int(float(e.get('at') or 0))}"})
         elif a == "self_unlock_refused":
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("a wrong authorization word to unlock Arx's self-protection (from {comm})",

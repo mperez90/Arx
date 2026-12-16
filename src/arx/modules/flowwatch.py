@@ -901,6 +901,8 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
             return None
         if base is not None and (prev is None or mono - prev > REEXEC_S):
             return None
+        if mono - _cmd_budget["t"] < 1.0 and _cmd_budget["n"] >= CMD_CHECKS_TOTAL_S:
+            return None   # el presupuesto de este segundo, gastado: ni se pregunta al lector
         shell = _shell_before(pid, proc, mono)
         if shell is None:
             return None

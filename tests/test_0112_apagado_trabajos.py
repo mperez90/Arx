@@ -1,5 +1,11 @@
-"""0.1.2 · apagado: los trabajos de systemd se leen por su socket privado (ListJobs), sin lanzar ningún proceso, también
-desde un proceso de Arx que no los lanza (el vigía del DNS). Si no contesta, `systemctl list-jobs`."""
+"""0.1.2 · apagado: Arx da por bueno solo un apagado de verdad, y vuelve si se cancela.
+
+  · los trabajos de systemd se leen por su socket privado (ListJobs), sin lanzar ningún proceso, y solo si al otro lado
+    está PID 1; si no contesta, `systemctl list-jobs`;
+  · un apagado es un start de shutdown.target con uno de reboot, poweroff, halt, kexec, soft-reboot o final.target, con
+    el nombre exacto, o PID 1 ya es systemd-shutdown;
+  · el gate lo comprueba por su cuenta; si el apagado se cancela, vuelve a arrancar al guardián y al vigía y lo avisa;
+  · que el vigía está instalado queda en el estado sellado del gate."""
 import os
 import shutil
 import socket
@@ -7,26 +13,30 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import sdbus  # noqa: E402
-from arx.modules import selfprotect  # noqa: E402
+from arx import config, sdbus  # noqa: E402
+from arx.modules import dnsearly, selfprotect  # noqa: E402
 
-JOBS = [(12, "poweroff.target", "start", "waiting", "/org/freedesktop/systemd1/job/12",
-         "/org/freedesktop/systemd1/unit/poweroff_2etarget"),
-        (7, "arx.service", "stop", "running", "/org/freedesktop/systemd1/job/7",
-         "/org/freedesktop/systemd1/unit/arx_2eservice")]
+
+def job(i, unit, kind):
+    return (i, unit, kind, "waiting", f"/org/freedesktop/systemd1/job/{i}", "/org/freedesktop/systemd1/unit/x")
+
+
+JOBS = [job(12, "poweroff.target", "start"), job(13, "shutdown.target", "start"), job(7, "arx.service", "stop")]
 
 
 class FakeManager:
-    """systemd de mentira: EXTERNAL, BEGIN y org.freedesktop.systemd1.Manager.ListJobs."""
+    """systemd de mentira: EXTERNAL, BEGIN y org.freedesktop.systemd1.Manager (ListJobs, StartUnit y el SystemState)."""
 
-    def __init__(self, path, jobs, error=None):
-        self.jobs, self.error, self.members = jobs, error, []
+    def __init__(self, path, jobs, error=None, state="running", reply_sig=None):
+        self.jobs, self.error, self.state, self.reply_sig = jobs, error, state, reply_sig
+        self.members, self.started = [], []
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(path)
         self.srv.listen(4)
@@ -61,22 +71,34 @@ class FakeManager:
             total = 16 + fields_len + ((-(16 + fields_len)) % 8) + body_len
             while len(rest) < total:
                 rest += c.recv(4096)
-            fields = dict(sdbus._Reader(rest, 12).read("a(yv)"))
-            self.members.append(fields.get(3))
-            h = sdbus._Writer()
-            body = sdbus._Writer()
+            r = sdbus._Reader(rest, 12)
+            fields = dict(r.read("a(yv)"))
+            r.align(8)
+            member = fields.get(3)
+            self.members.append(member)
+            h, body = sdbus._Writer(), sdbus._Writer()
             if self.error:
                 h.b += b"l" + bytes([3, 1, 1]) + struct.pack("<II", 0, 99)
                 h.write("a(yv)", [(4, ("s", self.error)), (5, ("u", serial))])
             else:
-                body.write("a(usssoo)", self.jobs)
+                if member == "ListJobs":
+                    sig = "a(usssoo)"
+                    body.write(sig, self.jobs)
+                elif member == "Get":
+                    sig = "v"
+                    body.write(sig, ("s", self.state))
+                else:                                   # StartUnit
+                    sig = "o"
+                    self.started.append(sdbus._Reader(rest, r.p).read("s"))
+                    body.write(sig, "/org/freedesktop/systemd1/job/99")
+                sig = self.reply_sig or sig
                 h.b += b"l" + bytes([2, 1, 1]) + struct.pack("<II", len(body.b), 99)
-                h.write("a(yv)", [(5, ("u", serial)), (8, ("g", "a(usssoo)"))])
+                h.write("a(yv)", [(5, ("u", serial)), (8, ("g", sig))])
             h.align(8)
             c.sendall(bytes(h.b) + bytes(body.b))
 
 
-class TheJobsFromItsSocket(unittest.TestCase):
+class _Socket(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
@@ -85,32 +107,106 @@ class TheJobsFromItsSocket(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def test_list_jobs_says_each_unit_and_what_is_pending(self):
-        fake = FakeManager(self.path, JOBS)
-        self.addCleanup(fake.close)
-        self.assertEqual(sdbus.list_jobs(self.path), [("poweroff.target", "start"), ("arx.service", "stop")])
-        self.assertEqual(fake.members, ["ListJobs"])
+    def fake(self, *a, **k):
+        f = FakeManager(self.path, *a, **k)
+        self.addCleanup(f.close)
+        return f
 
-    def test_an_error_or_nobody_listening_is_none(self):
-        fake = FakeManager(self.path, JOBS, error="org.freedesktop.DBus.Error.AccessDenied")
-        self.addCleanup(fake.close)
+
+class TheJobsFromItsSocket(_Socket):
+    def test_list_jobs_says_each_unit_and_what_is_pending(self):
+        f = self.fake(JOBS)
+        self.assertEqual(sdbus.list_jobs(self.path),
+                         [("poweroff.target", "start"), ("shutdown.target", "start"), ("arx.service", "stop")])
+        self.assertEqual(f.members, ["ListJobs"])
+
+    def test_an_error_nobody_listening_or_another_reply_is_none(self):
+        self.fake(JOBS, error="org.freedesktop.DBus.Error.AccessDenied")
         self.assertIsNone(sdbus.list_jobs(self.path))
         self.assertIsNone(sdbus.list_jobs(os.path.join(self.d, "nadie")))
 
+    def test_a_reply_with_another_signature_is_none(self):
+        self.fake(JOBS, reply_sig="as")
+        self.assertIsNone(sdbus.list_jobs(self.path))
+
+    def test_the_private_socket_only_counts_with_pid_1_on_the_other_side(self):
+        self.fake(JOBS)
+        with mock.patch.object(sdbus, "PRIVATE", self.path):
+            self.assertIsNone(sdbus.list_jobs(self.path))          # un socket puesto ahí por otro: nada
+            with mock.patch.object(sdbus, "_peer_pid", lambda s: 1):
+                self.assertEqual(len(sdbus.list_jobs(self.path)), 3)
+
+    def test_system_state_and_start_unit(self):
+        f = self.fake(JOBS, state="degraded")
+        self.assertEqual(sdbus.system_state(self.path), "degraded")
+        self.assertTrue(sdbus.start_unit("arx.service", path=self.path))
+        self.assertEqual(f.started, ["arx.service"])
+
+
+class OnlyARealShutdown(unittest.TestCase):
+    def test_exact_names_start_jobs_and_shutdown_target(self):
+        real = [("reboot.target", "start"), ("shutdown.target", "start"), ("arx.service", "stop")]
+        self.assertTrue(selfprotect.shutdown_in(real))
+        for unit in ("poweroff.target", "halt.target", "kexec.target", "soft-reboot.target", "final.target"):
+            self.assertTrue(selfprotect.shutdown_in([(unit, "start"), ("shutdown.target", "start")]), unit)
+
+    def test_a_unit_with_a_similar_name_is_not_a_shutdown(self):
+        for unit in ("reboot.target-x.service", "x@reboot.target.service", "media-usb-reboot.target.mount"):
+            self.assertFalse(selfprotect.shutdown_in([(unit, "start"), ("arx.service", "stop")]), unit)
+            self.assertFalse(selfprotect.shutdown_in([(unit, "start"), ("shutdown.target", "start")]), unit)
+
+    def test_without_shutdown_target_or_with_another_kind_of_job_neither(self):
+        self.assertFalse(selfprotect.shutdown_in([("reboot.target", "start"), ("arx.service", "stop")]))
+        self.assertFalse(selfprotect.shutdown_in([("reboot.target", "stop"), ("shutdown.target", "start")]))
+        self.assertFalse(selfprotect.shutdown_in([("shutdown.target", "start")]))
+
+    def test_systemctl_columns_are_read_the_same(self):
+        out = mock.Mock(stdout="12 reboot.target-x.service start waiting\n7 arx.service stop running\n", returncode=0)
+        self.assertIs(selfprotect.shutting_down(lambda *a, **k: out), False)
+        out = mock.Mock(stdout="12 reboot.target start waiting\n13 shutdown.target start waiting\n", returncode=0)
+        self.assertTrue(selfprotect.shutting_down(lambda *a, **k: out))
+
+    def test_pid_1_already_systemd_shutdown_is_a_shutdown(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "1"))
+        os.symlink("/usr/lib/systemd/systemd-shutdown", os.path.join(d, "1", "exe"))
+        self.assertTrue(selfprotect.pid1_shutting_down(d))
+        os.unlink(os.path.join(d, "1", "exe"))
+        os.symlink("/usr/lib/systemd/systemd", os.path.join(d, "1", "exe"))
+        self.assertFalse(selfprotect.pid1_shutting_down(d))
+        with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: True), \
+                mock.patch.object(selfprotect, "systemd_jobs", side_effect=AssertionError("no hace falta")):
+            self.assertTrue(selfprotect.shutting_down())
+
+    def test_the_dns_watch_decides_with_the_same_check(self):
+        with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False), \
+                mock.patch.object(selfprotect, "systemd_jobs",
+                                  lambda run=None: [("reboot.target-x.service", "start"), ("shutdown.target", "start")]):
+            self.assertIs(dnsearly.shutting_down(), False)
+
 
 class TheShutdownCheckUsesThem(unittest.TestCase):
+    def setUp(self):
+        for p in (mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False),
+                  mock.patch.dict(selfprotect._jobs_seen, {"at": float("-inf"), "jobs": None})):
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_as_root_no_process_is_launched(self):
+        reads = []
         with mock.patch.object(selfprotect.os, "geteuid", lambda: 0), \
-                mock.patch.object(sdbus, "list_jobs", lambda path=None: [("poweroff.target", "start"),
-                                                                         ("arx.service", "stop")]), \
+                mock.patch.object(sdbus, "list_jobs", lambda path=None: reads.append(1) or
+                                  [("poweroff.target", "start"), ("shutdown.target", "start"), ("arx.service", "stop")]), \
                 mock.patch.object(selfprotect.subprocess, "run", side_effect=AssertionError("sin procesos")):
             jobs = selfprotect.systemd_jobs()
             self.assertTrue(selfprotect.shutting_down())
+        self.assertEqual(len(reads), 1)                 # una sola lectura para las dos preguntas de la misma vuelta
         self.assertTrue(selfprotect.stop_pending(jobs, "arx.service"))
         self.assertFalse(selfprotect.stop_pending(jobs, "arx-gate.service"))
 
     def test_without_an_answer_from_the_socket_systemctl_says_it(self):
-        out = mock.Mock(stdout="9 reboot.target start waiting\n", returncode=0)
+        out = mock.Mock(stdout="9 reboot.target start waiting\n10 shutdown.target start waiting\n", returncode=0)
         with mock.patch.object(selfprotect.os, "geteuid", lambda: 0), \
                 mock.patch.object(sdbus, "list_jobs", lambda path=None: None), \
                 mock.patch.object(selfprotect.subprocess, "run", lambda *a, **k: out):
@@ -123,18 +219,146 @@ class TheShutdownCheckUsesThem(unittest.TestCase):
             self.assertIsNone(selfprotect.shutting_down())
 
 
-class TheDnsWatchSaysWhenItCannotTell(unittest.TestCase):
-    def test_its_check_is_yes_no_or_unknown(self):
-        from arx.modules import dnsearly
-        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: b"\x0fpoweroff.target\x00"):
-            self.assertTrue(dnsearly.shutting_down())
-        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: b"\x0barx.service\x00"):
-            self.assertIs(dnsearly.shutting_down(), False)
-        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: None):
-            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"shutdown": True}):
-                self.assertTrue(dnsearly.shutting_down())
-            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {}):
-                self.assertIsNone(dnsearly.shutting_down())     # nadie lo pudo decir: se vuelve a mirar
+class ACancelledShutdownBringsArxBack(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "s"),
+                                               "ARX_CONFIG_DIR": os.path.join(self.d, "c")}),
+                  mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False)):
+            p.start()
+            self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.d, "s"))
+        self.k = selfprotect.Keeper({"protect": {"enabled": True}})
+        self.addCleanup(selfprotect.forget_identity)
+        self.started = []
+
+    def follow(self, jobs, state):
+        with mock.patch.object(sdbus, "list_jobs", lambda path=None: jobs), \
+                mock.patch.object(sdbus, "system_state", lambda path=None: state), \
+                mock.patch.object(sdbus, "start_unit", lambda unit, mode="replace", path=None:
+                                  self.started.append(unit) or True), \
+                mock.patch.object(dnsearly, "installed", lambda ask=True: True):
+            self.k._follow_shutdown()
+
+    def test_cancelled_it_starts_the_guard_and_the_dns_watch_and_says_so(self):
+        self.k.shutdown = True
+        self.follow([("reboot.target", "start"), ("shutdown.target", "start")], "stopping")
+        self.assertTrue(self.k.shutdown)                # sigue el apagado: nada
+        self.assertEqual(self.started, [])
+        self.follow([], "running")
+        self.assertFalse(self.k.shutdown)
+        self.assertEqual(self.started, ["arx.service", "arx-dnsearly.service"])
+        f = selfprotect.findings([e for e in self.k.events if e["action"] == "shutdown_cancelled"])
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("high", "self_tamper")])
+        self.assertIn("se canceló", f[0]["detail"])
+
+    def test_without_reading_both_nothing_is_started(self):
+        self.k.shutdown = True
+        self.follow(None, "running")
+        self.follow([], None)
+        self.follow([], "stopping")
+        self.assertTrue(self.k.shutdown)
+        self.assertEqual(self.started, [])
+
+    def test_nothing_to_follow_without_an_accepted_shutdown(self):
+        self.follow([], "running")
+        self.assertEqual(self.started, [])
+
+
+class TheGateRemembersTheDnsWatch(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.unit = os.path.join(self.d, "arx-dnsearly.service")
+        for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "s"),
+                                               "ARX_CONFIG_DIR": os.path.join(self.d, "c")}),
+                  mock.patch.object(dnsearly, "UNIT_PATH", self.unit)):
+            p.start()
+            self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.d, "s"))
+        self.addCleanup(selfprotect.forget_identity)
+
+    def test_once_seen_it_stays_through_a_restart_until_arx_is_removed_with_its_permit(self):
+        k = selfprotect.Keeper({"protect": {"enabled": True}})
+        with open(self.unit, "w") as f:
+            f.write("[Unit]\n")
+        k._remember_dns_watch()
+        self.assertTrue(k.dns_watch)
+        os.unlink(self.unit)                             # la unidad y lo sellado, fuera
+        k2 = selfprotect.Keeper({"protect": {"enabled": True}})   # el gate vuelve: su estado lo recuerda
+        k2._remember_dns_watch()
+        self.assertTrue(dnsearly.installed())
+        self.assertIn("arx-dnsearly.service", selfprotect._identity_units())
+        out = dnsearly.findings()
+        self.assertEqual([(f["sev"], f["kind"]) for f in out], [("high", "self_tamper")])
+        k2.permits["remove"] = {"until": time.time() + 60}
+        k2._remember_dns_watch()
+        self.assertFalse(dnsearly.installed())
+
+    def test_outside_the_gate_it_asks_it(self):
+        selfprotect.forget_identity()
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"dnsearly": True}):
+            self.assertTrue(dnsearly.installed())
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):
+            self.assertFalse(dnsearly.installed())
+
+
+class WritesFinishBeforeLeaving(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def test_orphan_temps_of_dead_processes_go_and_live_ones_stay(self):
+        dead = 4194300                                   # un pid que no existe
+        for name in (f".findings.json.{dead}.0123abcd.tmp", f".findings.json.{os.getppid()}.0123abcd.tmp",
+                     "findings.json", ".findings.json.x.tmp"):
+            open(os.path.join(self.d, name), "w").close()
+        self.assertEqual(config.clean_orphan_temps([self.d]), 1)
+        self.assertEqual(sorted(os.listdir(self.d)), sorted([f".findings.json.{os.getppid()}.0123abcd.tmp",
+                                                             "findings.json", ".findings.json.x.tmp"]))
+
+    def test_leaving_waits_for_a_write_in_progress_and_holds_the_rest(self):
+        stripes = [threading.RLock() for _ in range(4)]   # los de la prueba (los de verdad se quedan tomados al salir)
+        started, finished = threading.Event(), threading.Event()
+
+        def writer():
+            with stripes[2]:
+                started.set()
+                time.sleep(0.3)
+                finished.set()
+        t = threading.Thread(target=writer)
+        t.start()
+        started.wait(5)
+        held = []
+        with mock.patch.object(config, "locked", lambda name, timeout=None: mock.MagicMock()):
+            q = threading.Thread(target=lambda: (config.quiesce_writes(5.0, stripes), held.append(finished.is_set())))
+            q.start()
+            q.join(10)
+        t.join(5)
+        self.assertEqual(held, [True])                  # esperó a que terminara la escritura en curso
+        self.assertFalse(stripes[2].acquire(timeout=0.05))   # y los cerrojos se quedan tomados hasta la salida
+
+    def test_quiesce_has_a_budget(self):
+        stripes = [threading.RLock()]
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def holder():
+            with stripes[0]:
+                release.wait(10)
+        t = threading.Thread(target=holder, daemon=True)
+        t.start()
+        time.sleep(0.05)
+        with mock.patch.object(config, "locked", lambda name, timeout=None: mock.MagicMock()):
+            t0 = time.monotonic()
+            q = threading.Thread(target=config.quiesce_writes, args=(0.3, stripes), daemon=True)
+            q.start()
+            q.join(5)
+        self.assertFalse(q.is_alive())
+        self.assertLess(time.monotonic() - t0, 3.0)
+        release.set()
+        t.join(5)
 
 
 if __name__ == "__main__":

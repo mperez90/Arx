@@ -2895,6 +2895,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
+        _quietly(config.clean_orphan_temps, 0)   # 0.1.2 · apagado: temporales de una salida a mitad de una escritura
         # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
         _quietly(response.load_net_memory, 0)
         _quietly(_netnew.load_memory, 0)
@@ -3039,7 +3040,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
         from arx.modules import selfprotect
         _protect_cfg[0] = cfg
-        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record).install()
+        from arx.modules import hangguard as _hangguard
+        _unit = "arx.service" if _hangguard.in_service() else None   # también con cgroup v1
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
@@ -3060,7 +3063,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
-            _quietly(lambda: selfprotect.StopPolicy({}).install(), None)
+            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit).install(), None)
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
     while True:

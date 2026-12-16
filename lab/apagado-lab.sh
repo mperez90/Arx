@@ -7,7 +7,9 @@
 #   · sin protección: cuánto tarda systemd en parar arx.service en cada apagado (de «Stopping» a «Stopped», en el diario
 #     del arranque anterior) y en cada `systemctl stop`;
 #   · con protección: lo mismo en cada apagado, sin un aviso de «alguien intentó parar Arx» por ninguno de ellos, y un
-#     SIGTERM que no es un apagado (systemctl kill) sigue negado y anotado.
+#     SIGTERM que no es un apagado (systemctl kill) sigue negado y anotado;
+#   · con protección: una unidad con un nombre casi de apagado que choca con arx.service no lo para (lo anota), y un
+#     reinicio de verdad cancelado al momento deja al guardián y al vigía otra vez en marcha, con su aviso.
 # Necesita una VM SIN Arx instalado (la crea si no existe): instala el .deb de esta rama.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -134,6 +136,45 @@ sleep 5
 check "systemctl kill -s TERM: el mismo proceso sigue (pid $P)" test "$(guard_pid)" = "$P"
 noted() { [ "$(refused_count)" -gt "${R1:-0}" ]; }
 check "y queda anotado" within 30 noted
+
+step "D · con protección: solo un apagado de verdad lo para, y uno cancelado lo vuelve a poner en marcha"
+gate_shutdown() { v python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.modules import selfprotect
+print(bool((selfprotect.ask_gate({'op': 'status'}) or {}).get('shutdown')))"; }
+# D1: una unidad con un nombre casi de apagado y Conflicts=arx.service
+P=$(guard_pid)
+R2=$(refused_count)
+vsh "printf '[Unit]\nConflicts=arx.service\n[Service]\nType=oneshot\nExecStart=/bin/sleep 600\n' \
+  > /etc/systemd/system/reboot.target-x.service; systemctl daemon-reload; systemctl start --no-block reboot.target-x.service"
+sleep 15
+check "reboot.target-x.service con Conflicts=arx.service: el guardián sigue (pid $P)" test "$(guard_pid)" = "$P"
+noted2() { [ "$(refused_count)" -gt "${R2:-0}" ]; }
+check "y lo anota" within 30 noted2
+check "el gate no da a systemd poder sobre Arx" test "$(gate_shutdown)" = "False"
+vsh "systemctl stop reboot.target-x.service; rm -f /etc/systemd/system/reboot.target-x.service; systemctl daemon-reload; \
+  systemctl cancel" >/dev/null 2>&1
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
+within 180 running || true
+within 60 v systemctl is-active -q arx || true
+sleep 20   # el guardián, ya en su bucle
+# D2: un reinicio de verdad que se cancela al momento. Lo lanza una unidad sin dependencias por defecto (sigue viva
+# aunque se paren las sesiones), que al acabar vuelve a arrancar lo que necesita el lab para entrar
+P=$(guard_pid)
+vsh "rm -f /run/arxlab-cancel.txt; systemd-run --unit=arxlab-cancel -p DefaultDependencies=no --collect sh -c '\
+  systemctl start --no-block reboot.target; sleep 1; systemctl cancel; sleep 40; \
+  { systemctl is-active arx; systemctl show -p MainPID --value arx; systemctl is-active arx-dnsearly; } \
+    > /run/arxlab-cancel.txt; \
+  systemctl start ssh.service ssh.socket sshd-vsock.socket lima-guestagent.service >/dev/null 2>&1; true'" \
+  >/dev/null 2>&1
+sleep 50
+within 180 vsh "test -s /run/arxlab-cancel.txt" || true
+CANCEL=$(vsh "cat /run/arxlab-cancel.txt 2>/dev/null" | tr '\n' ' ')
+echo "  tras el reinicio cancelado: arx, su pid y el vigía: $CANCEL (antes, pid $P)"
+back() { set -- $CANCEL; [ "${1:-}" = active ] && [ "${2:-0}" != 0 ] && [ "${3:-}" = active ]; }
+check "el guardián y el vigía, otra vez en marcha" back
+cancelled() { vsh "grep -q 'a shutdown started and was cancelled\|un apagado empezó y se canceló' /var/lib/arx/incidents.jsonl"; }
+check "y queda el aviso alto del apagado cancelado" within 120 cancelled
+check "el gate ya no da a systemd poder sobre Arx" test "$(gate_shutdown)" = "False"
 
 limactl stop "$VM" >/dev/null 2>&1
 echo

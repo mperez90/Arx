@@ -2442,6 +2442,8 @@ After=local-fs.target
 # Before logins and scheduled jobs: the kernel shield arms before anyone can get root its way (only ordering: if the
 # gate does not start, they start anyway).
 Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service
+# Before the guard: in a shutdown it stops after the guard, and if the shutdown is cancelled it starts the guard again.
+Before=arx.service
 
 [Service]
 Type=notify

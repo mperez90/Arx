@@ -85,6 +85,8 @@ READ_MAX = 65536
 READ_SLACK = 4096
 BEHIND_S = 1.0     # tras una espera entera al lector, lo que dura mirar lo apuntado sin esperar
 _shells: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, shell, inicio, padre, uid)
+_progress = threading.Condition()   # el lector avisa al acabar cada tanda (caught_up espera aquí)
+PROGRESS_WAIT_S = 0.02
 _command_re: list = [None]
 
 
@@ -458,7 +460,8 @@ def _fd_path(efd: int) -> str | None:
 
 def _note_shell(efd: int, pid: int) -> None:
     """Si lo que ejecuta este aviso es una shell o un intérprete, se apunta para su pid, con su padre y su inicio (el
-    proceso está a mitad de su exec: /proc aún lo tiene)."""
+    proceso está a mitad de su exec: /proc aún lo tiene). Sin su inicio no se apunta: es lo que lo distingue de otro
+    proceso que reciba luego el mismo pid."""
     exe = _fd_path(efd)
     if not exe:
         return
@@ -469,7 +472,9 @@ def _note_shell(efd: int, pid: int) -> None:
     if not _command_re[0].match(base):
         return
     st = _stat(pid)
-    rec = (time.monotonic(), base, st[1] if st else None, st[0] if st else None, _uid(pid))
+    if st is None:
+        return
+    rec = (time.monotonic(), base, st[1], st[0], _uid(pid))
     with _lock:
         _shells.pop(pid, None)
         _shells[pid] = rec
@@ -479,7 +484,7 @@ def _note_shell(efd: int, pid: int) -> None:
 
 def caught_up(timeout: float = 0.2, since: float | None = None) -> bool:
     """¿Ha leído y apuntado el lector todo lo que el núcleo encoló hasta ahora (o hasta `since`, en monotonic)? Espera
-    (sondeando la cola del grupo) hasta `timeout`. El aviso de un exec se encola al abrir el ejecutable, antes de que
+    hasta `timeout` (el lector avisa al acabar cada tanda; entre aviso y aviso se mira la cola del grupo). El aviso de un exec se encola al abrir el ejecutable, antes de que
     netlink diga que el exec terminó: quien atiende el de netlink, tras esto, ya tiene el de fanotify. Con `since`, basta
     una lectura que empezó después y vació la cola, aunque sigan llegando avisos."""
     import fcntl
@@ -499,9 +504,11 @@ def caught_up(timeout: float = 0.2, since: float | None = None) -> bool:
         # primero la cola y después el lector: vacía y el lector sin una tanda a medias = todo lo de antes, apuntado
         if struct.unpack("=i", bytes(buf))[0] == 0 and not _state.get("busy"):
             return True
-        if time.monotonic() >= end:
+        left = end - time.monotonic()
+        if left <= 0:
             return False
-        time.sleep(0.001)
+        with _progress:
+            _progress.wait(min(left, PROGRESS_WAIT_S))
 
 
 def _shell_rec(pid: int, start: int | None) -> tuple | None:
@@ -509,7 +516,7 @@ def _shell_rec(pid: int, start: int | None) -> tuple | None:
         rec = _shells.get(pid)
     if not rec or time.monotonic() - rec[0] > SHELL_TTL_S:
         return None
-    if start is not None and rec[2] is not None and rec[2] != start:
+    if start is not None and rec[2] != start:
         return None   # otro proceso con el mismo pid
     return rec
 
@@ -682,6 +689,8 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                     _state["drained_at"] = read_at
             finally:
                 _state["busy"] = False
+                with _progress:
+                    _progress.notify_all()
     finally:
         ready.set()
         _close(fd)  # también si una excepción inesperada mata al hilo

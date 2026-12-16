@@ -22,7 +22,9 @@ class Base(unittest.TestCase):
         self.left_from = []
         self.done = threading.Event()
 
-        def exit_now(code=0):
+        def exit_now(code=0, budget=None, first=None):
+            if first is not None:
+                first()
             self.left.append(code)
             self.left_from.append(threading.current_thread().name)
             self.done.set()
@@ -31,7 +33,8 @@ class Base(unittest.TestCase):
                   mock.patch.object(selfprotect, "guardian_leave_secrets", lambda: None),
                   mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None),
                   mock.patch.object(selfprotect, "STOP_RECHECK_S", 0.01),
-                  mock.patch.object(selfprotect.signal, "signal", lambda *a: None)):
+                  mock.patch.object(selfprotect.signal, "signal", lambda *a: None),
+                  mock.patch.dict(selfprotect._jobs_seen, {"at": float("-inf"), "jobs": None})):
             p.start()
             self.addCleanup(p.stop)
 
@@ -115,7 +118,7 @@ class ARefusedStopKeepsLooking(Base):
     def test_while_systemd_waits_for_the_stop_a_shutdown_seen_later_lets_it_go(self):
         pol = self.policy(record=self.recorded.append, unit="arx.service")
         down = [False, False, False, True]
-        pending = "7 arx.service stop running\n"
+        pending = [("arx.service", "stop")]
         with mock.patch.object(selfprotect, "shutting_down", lambda: down.pop(0) if len(down) > 1 else down[0]), \
                 mock.patch.object(selfprotect, "systemd_jobs", self.jobs(pending)):
             pol.on_term(15, None)
@@ -127,7 +130,7 @@ class ARefusedStopKeepsLooking(Base):
         pol = self.policy(record=self.recorded.append, unit="arx.service")
         checks = []
         with mock.patch.object(selfprotect, "shutting_down", lambda: checks.append(1) or False), \
-                mock.patch.object(selfprotect, "systemd_jobs", self.jobs("3 apt-daily.service start waiting\n")):
+                mock.patch.object(selfprotect, "systemd_jobs", self.jobs([("apt-daily.service", "start")])):
             pol.on_term(15, None)
             deadline = time.monotonic() + 5
             while len(checks) < 2 and time.monotonic() < deadline:
@@ -140,7 +143,7 @@ class ARefusedStopKeepsLooking(Base):
     def test_a_stop_that_is_not_a_shutdown_stays_refused(self):
         pol = self.policy(record=self.recorded.append, unit="arx.service")
         with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
-                mock.patch.object(selfprotect, "systemd_jobs", self.jobs("7 arx.service stop running\n")), \
+                mock.patch.object(selfprotect, "systemd_jobs", self.jobs([("arx.service", "stop")])), \
                 mock.patch.object(selfprotect, "STOP_RECHECK_MAX_S", 0.2):
             pol.on_term(15, None)
             time.sleep(0.5)
@@ -150,7 +153,7 @@ class ARefusedStopKeepsLooking(Base):
     def test_a_new_signal_while_looking_is_attended(self):
         pol = self.policy(record=self.recorded.append, unit="arx.service")
         with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
-                mock.patch.object(selfprotect, "systemd_jobs", self.jobs("7 arx.service stop running\n")):
+                mock.patch.object(selfprotect, "systemd_jobs", self.jobs([("arx.service", "stop")])):
             pol.on_term(15, None)
             time.sleep(0.05)
             pol.on_term(15, None)
@@ -161,11 +164,13 @@ class ARefusedStopKeepsLooking(Base):
 
 class Pieces(unittest.TestCase):
     def test_the_pending_stop_of_a_unit(self):
-        jobs = "12 poweroff.target start waiting\n7 arx.service stop running\n9 arx-gate.service stop waiting\n"
+        jobs = [("poweroff.target", "start"), ("arx.service", "stop"), ("arx-gate.service", "stop")]
         self.assertTrue(selfprotect.stop_pending(jobs, "arx.service"))
         self.assertTrue(selfprotect.stop_pending(jobs, "arx-gate.service"))
         self.assertFalse(selfprotect.stop_pending(jobs, "arx-dnsearly.service"))
-        self.assertFalse(selfprotect.stop_pending("7 arx.service start waiting\n", "arx.service"))
+        self.assertFalse(selfprotect.stop_pending([("arx.service", "start")], "arx.service"))
+        for kind in ("restart", "try-restart"):          # por una dependencia, también paran el proceso
+            self.assertTrue(selfprotect.stop_pending([("arx.service", kind)], "arx.service"))
 
     def test_its_own_unit_from_its_cgroup(self):
         import tempfile
@@ -178,16 +183,39 @@ class Pieces(unittest.TestCase):
         with open(p, "w") as f:
             f.write("0::/user.slice/user-1000.slice/session-3.scope\n")
         self.assertIsNone(selfprotect.own_unit(p))
+        with open(p, "w") as f:                        # cgroup v1: la jerarquía name=systemd
+            f.write("12:pids:/system.slice/arx.service\n1:name=systemd:/system.slice/arx.service\n0::/\n")
+        self.assertEqual(selfprotect.own_unit(p), "arx.service")
         self.assertIsNone(selfprotect.own_unit(os.path.join(d, "nope")))
 
     def test_leaving_saves_what_atexit_saves_flushes_and_exits_with_the_code(self):
         order = []
         with mock.patch.object(selfprotect.atexit, "_run_exitfuncs", lambda: order.append("atexit")), \
+                mock.patch.object(selfprotect.config, "quiesce_writes", lambda budget: order.append("quiesce")), \
                 mock.patch.object(selfprotect.sys, "stdout", mock.Mock(flush=lambda: order.append("flush"))), \
                 mock.patch.object(selfprotect.sys, "stderr", mock.Mock(flush=lambda: order.append("flush"))), \
                 mock.patch.object(selfprotect.os, "_exit", lambda code: order.append(("exit", code))):
-            selfprotect.exit_now(0)
-        self.assertEqual(order, ["atexit", "flush", "flush", ("exit", 0)])
+            selfprotect.exit_now(0, budget=30, first=lambda: order.append("first"))
+        self.assertEqual(order, ["first", "atexit", "quiesce", "flush", "flush", ("exit", 0)])
+
+    def test_a_save_that_hangs_does_not_keep_it_from_leaving_in_its_budget(self):
+        exits = []
+        gone = threading.Event()
+
+        def fake_exit(code):
+            exits.append(code)
+            gone.set()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with mock.patch.object(selfprotect.atexit, "_run_exitfuncs", lambda: release.wait(30)), \
+                mock.patch.object(selfprotect.config, "quiesce_writes", lambda budget: None), \
+                mock.patch.object(selfprotect.os, "_exit", fake_exit):
+            t = threading.Thread(target=selfprotect.exit_now, args=(0, 0.2), daemon=True)
+            t.start()
+            self.assertTrue(gone.wait(5))               # el plazo sale aunque lo de atexit siga esperando
+            self.assertEqual(exits[0], 0)
+            release.set()
+            t.join(5)
 
     def test_a_failure_while_saving_does_not_keep_it_from_leaving(self):
         codes = []
@@ -195,9 +223,10 @@ class Pieces(unittest.TestCase):
         def broken():
             raise RuntimeError("disco lleno")
         with mock.patch.object(selfprotect.atexit, "_run_exitfuncs", broken), \
+                mock.patch.object(selfprotect.config, "quiesce_writes", lambda budget: None), \
                 mock.patch.object(selfprotect.os, "_exit", lambda code: codes.append(code)):
-            selfprotect.exit_now(0)
-        self.assertEqual(codes, [0])
+            selfprotect.exit_now(0, budget=30)
+        self.assertEqual(codes[0], 0)
 
 
 if __name__ == "__main__":

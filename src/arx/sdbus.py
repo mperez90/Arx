@@ -269,11 +269,25 @@ def unit_path(unit: str) -> str:
 
 
 # ── lo que se pregunta ───────────────────────────────────────────────────────
+def _peer_pid(s: socket.socket) -> int | None:
+    """El pid del otro extremo (SO_PEERCRED, Linux); None donde no se puede saber."""
+    opt = getattr(socket, "SO_PEERCRED", None)
+    if opt is None:
+        return None
+    try:
+        return struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, opt, struct.calcsize("3i")))[0]
+    except (OSError, struct.error):
+        return None
+
+
 def _connect(path: str, deadline: float) -> socket.socket:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.settimeout(min(TIMEOUT_S, _left(deadline)))
         s.connect(path)
+        # el socket privado de systemd lo escucha PID 1: con otro al otro lado, lo que conteste no es systemd
+        if path == PRIVATE and _peer_pid(s) != 1:
+            raise Error("peer")
         s.sendall(b"\0AUTH EXTERNAL " + str(os.geteuid()).encode().hex().encode() + b"\r\n")
         line = b""
         while not line.endswith(b"\r\n"):
@@ -369,29 +383,30 @@ def show_many(units, props: tuple[str, ...], path: str = PRIVATE) -> dict | None
     return None
 
 
-def _jobs_once(path: str, deadline: float) -> list[tuple[str, str]]:
+MANAGER = ("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager")
+
+
+def _call_once(path: str, deadline: float, obj: str, iface: str, member: str, sig: str, args: list, reply: str):
     with _connect(path, deadline) as s:
         s.settimeout(min(TIMEOUT_S, _left(deadline)))
-        s.sendall(_message(1, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ListJobs", "", []))
+        s.sendall(_message(1, obj, iface, member, sig, args))
         while True:
             mtype, fields, body = _recv_message(s, deadline)
             if fields.get(5) != 1:
                 continue                    # una señal u otra cosa: no es nuestra respuesta
             if mtype == 3:
                 raise Error(str(fields.get(4) or "error"))
-            if mtype != 2:
+            if mtype != 2 or fields.get(8) != reply:
                 raise Error("reply")
-            got = _Reader(body).read("a(usssoo)")
-            return [(str(j[1]), str(j[2])) for j in got]
+            return _Reader(body).read(reply)
 
 
-def list_jobs(path: str = PRIVATE) -> list[tuple[str, str]] | None:
-    """Los trabajos pendientes de systemd, [(unidad, tipo)] (lo que dice `systemctl list-jobs`), sin lanzar ningún
-    proceso; None si no se pudo. Con los mismos reintentos y el mismo plazo total que `show_many`."""
+def _call(obj: str, iface: str, member: str, sig: str, args: list, reply: str, path: str = PRIVATE):
+    """Una llamada a systemd con el mismo plazo total y los mismos reintentos que `show_many`; None si no se pudo."""
     deadline = time.monotonic() + DEADLINE_S
     for _ in range(TRIES):
         try:
-            return _jobs_once(path, deadline)
+            return _call_once(path, deadline, obj, iface, member, sig, args, reply)
         except (TimeoutError, socket.timeout, Closed, ConnectionError):
             if time.monotonic() >= deadline:
                 return None
@@ -399,6 +414,27 @@ def list_jobs(path: str = PRIVATE) -> list[tuple[str, str]] | None:
         except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
             return None
     return None
+
+
+def list_jobs(path: str = PRIVATE) -> list[tuple[str, str]] | None:
+    """Los trabajos pendientes de systemd, [(unidad, tipo)] (lo que dice `systemctl list-jobs`), sin lanzar ningún
+    proceso; None si no se pudo."""
+    got = _call(*MANAGER, "ListJobs", "", [], "a(usssoo)", path=path)
+    if not isinstance(got, list):
+        return None
+    return [(str(j[1]), str(j[2])) for j in got if isinstance(j, tuple) and len(j) >= 3]
+
+
+def system_state(path: str = PRIVATE) -> str | None:
+    """El estado del gestor (SystemState: running, degraded, stopping…); None si no se pudo."""
+    got = _call(MANAGER[0], "org.freedesktop.DBus.Properties", "Get", "ss", [MANAGER[1], "SystemState"], "v",
+                path=path)
+    return got if isinstance(got, str) else None
+
+
+def start_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
+    """Arranca una unidad (StartUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
+    return isinstance(_call(*MANAGER, "StartUnit", "ss", [unit, mode], "o", path=path), str)
 
 
 def show(unit: str, props: tuple[str, ...], path: str = PRIVATE) -> dict | None:

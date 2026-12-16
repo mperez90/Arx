@@ -9539,6 +9539,10 @@ ES = {
     "without it the DNS watch does not start at the next boot; to put it back:  sudo arx service refresh-maintenance":
         "sin ella el vigía de DNS no arranca en el próximo arranque; para volver a ponerla:  sudo arx service "
         "refresh-maintenance",
+    "a shutdown started and was cancelled while Arx was stopping: Arx started again ({units})":
+        "un apagado empezó y se canceló mientras Arx se paraba: Arx volvió a arrancar ({units})",
+    "a shutdown that is cancelled halfway is unusual: if it was not you, look at who started it":
+        "un apagado que se cancela a medias no es lo normal: si no fuiste tú, mira quién lo empezó",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":

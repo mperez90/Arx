@@ -84,7 +84,7 @@ class StopPolicyTests(Base):
         left = []
         with mock.patch.object(pol, "decide", lambda: "shutdown"), \
                 mock.patch.object(selfprotect, "guardian_leave_secrets", lambda: None), \
-                mock.patch.object(selfprotect, "exit_now", lambda code=0: left.append(code)):
+                mock.patch.object(selfprotect, "exit_now", lambda code=0, budget=None, first=None: left.append(code)):
             pol.on_term(15, None)                       # sale (sin un SystemExit que alguien pudiera atrapar)
         self.assertEqual((left, pol.left), ([0], "shutdown"))
 
@@ -120,7 +120,7 @@ class StopPolicyTests(Base):
         self.assertTrue(selfprotect.package_transaction(proc))
 
     def test_shutdown_is_read_from_the_jobs_of_systemd(self):
-        out = mock.Mock(stdout="123 reboot.target start waiting\n", returncode=0)
+        out = mock.Mock(stdout="123 reboot.target start waiting\n124 shutdown.target start waiting\n", returncode=0)
         self.assertTrue(selfprotect.shutting_down(lambda *a, **k: out))
         self.assertIs(selfprotect.shutting_down(
             lambda *a, **k: mock.Mock(stdout="45 apt-daily.service start\n", returncode=0)), False)
@@ -338,11 +338,20 @@ class GateSocket(Base):
 
     def test_only_the_guard_can_say_shutdown(self):
         k = selfprotect.Keeper(self.cfg)
-        with mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [7] if unit == "arx.service" else []):
+        with mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [7] if unit == "arx.service" else []), \
+                mock.patch.object(selfprotect, "shutting_down", lambda: True):
             self.handle(k, {"op": "shutdown"}, peer=99)
             self.assertFalse(k.shutdown)
             self.handle(k, {"op": "shutdown"}, peer=7)
             self.assertTrue(k.shutdown)
+
+    def test_the_gate_checks_the_shutdown_itself(self):
+        k = selfprotect.Keeper(self.cfg)
+        with mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [7] if unit == "arx.service" else []):
+            for verdict in (False, None):
+                with mock.patch.object(selfprotect, "shutting_down", lambda v=verdict: v):
+                    self.handle(k, {"op": "shutdown"}, peer=7)     # el guardián lo dice; el gate no lo ve
+                self.assertFalse(k.shutdown)
 
     def test_a_kernel_denial_becomes_a_critical_finding(self):
         f = selfprotect.findings([{"action": "self_denied", "sender": 900, "comm": "kill", "exe": "/usr/bin/kill",
