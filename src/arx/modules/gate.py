@@ -2229,7 +2229,7 @@ def _barriers() -> None:
                  why=_seccomp_state["why"]), flush=True)
 
 
-def _forbid_processes() -> None:
+def _forbid_processes(label: str | None = None) -> None:
     """Revisión 0.1.2 (gatefix3): el gate NUNCA lanza un proceso. Un hijo suyo que abre un fichero que el gate
     retiene, o que se queda a medias mientras el gate muere, es como se colgaba; y cada proceso es superficie. Lo que
     necesita de fuera (quién administra según sudo, los discos de ZFS) se lo pasa el guardián; el dueño de un
@@ -2250,9 +2250,14 @@ def _forbid_processes() -> None:
         if where not in _refused_where and len(_refused_where) < 64:
             _refused_where.add(where)
             via = " ← ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in reversed(frames[-3:-1]))
-            print(tr("⚠ gate: {where} tried to run {what}; the gate never runs processes", where=where + (
-                f" ← {via}" if via else ""), what=what[:120]), flush=True)
-        raise PermissionError(errno.EPERM, "arx-gate never runs processes")
+            where = where + (f" ← {via}" if via else "")
+            # 0.1.2: el vigía del DNS (dnsearly) usa la misma red, con su nombre
+            print(tr("⚠ gate: {where} tried to run {what}; the gate never runs processes", where=where,
+                     what=what[:120]) if label is None else
+                  tr("⚠ {label}: {where} tried to run {what}; it never runs processes", label=label, where=where,
+                     what=what[:120]), flush=True)
+        raise PermissionError(errno.EPERM, "arx-gate never runs processes" if label is None
+                              else "this Arx process never runs processes")
 
     def execute_child(self, args, *a, **k):
         refuse(" ".join(map(str, args)) if isinstance(args, (list, tuple)) else str(args))

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Al quitar el snap no queda nada de Arx: su servicio, sus unidades, sus drop-ins y su tabla nft se van (como el prerm
+# del .deb). Quitar Arx pide el permiso de una cuenta (sudo arx authorize-upgrade) y, con la autoprotección puesta, la
+# ventana abierta con una cuenta (sudo arx protect unlock).
+[ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ] || exit 0
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+rc=0; $T "$SNAP/bin/arx" authorize-upgrade --check remove || rc=$?
+[ "$rc" = 3 ] && exit 1
+rc=0; "$SNAP/bin/arx" service uninstall >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 3 ]; then
+  echo "arx: self-protection is on. Open it with an account first:  sudo arx protect unlock" >&2
+  exit 1
+fi
+exit 0

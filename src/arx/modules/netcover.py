@@ -15,6 +15,7 @@ Sin NFLOG, sin `socket cgroupv2` o sin nftables, cada parte degrada por su cuent
 from __future__ import annotations
 
 import collections
+import errno
 import os
 import re
 import socket
@@ -104,7 +105,7 @@ def _ssh_old_rules(present: str) -> list[str]:
 
 def sshwire_rules_text(present: str, ih: bool = True) -> str:
     """Los sets, las dos cadenas de trozos y las reglas, si faltan (con `@ih`, o por cada desplazamiento TCP posible en
-    núcleos sin él: un atacante mueve el comienzo de los datos con opciones TCP)."""
+    núcleos sin él: las opciones TCP cambian dónde empiezan los datos)."""
     if f'"{SSH_PREFIX_R}"' in present and f'"{SSH_PREFIX_O}"' in present:
         return ""
     lines = _ssh_old_rules(present)
@@ -322,12 +323,19 @@ def _listen(sock: socket.socket) -> None:
                 weblog.drain()
         except Exception:  # noqa: BLE001
             pass
+        t_recv = time.time()
         try:
             data = sock.recv(1 << 16)
         except socket.timeout:
+            _state["drained_at"] = t_recv   # nada en la cola: todo lo de antes ya se leyó
             continue
         except OSError as e:
             _state["error"] = type(e).__name__
+            if e.errno == errno.ENOBUFS:   # el núcleo tiró mensajes: el tramo vigilado acaba donde se había leído todo
+                try:
+                    dnstunnel.coverage_break(_state.get("drained_at"))
+                except Exception:  # noqa: BLE001
+                    pass
             time.sleep(0.5)
             continue
         items = packets(data)
@@ -432,6 +440,9 @@ def install() -> dict:
     # 0.1.2 · lim-red (L2-5): el cliente SSH por el cable; sin `@ih` (núcleos antiguos), por desplazamiento TCP
     got["sshwire"] = _nft_text(sshwire_rules_text(_present() or "")) or \
         _nft_text(sshwire_rules_text(_present() or "", ih=False))
+    from arx.modules import dnsearly   # 0.1.2: la regla del vigía del DNS desde el arranque (si la tabla se rehízo)
+    got["dnsearly"] = _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=cg)) or \
+        (cg and _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=False)))
     got["cgroup"] = cg
     _state["cgroup"] = cg
     beacon._state["cgroup"] = cg
@@ -472,6 +483,13 @@ def _recheck_rules() -> None:
         install()
     elif _state["mode"] == "on" and _state["dns"]:
         _dns_quiet_sync()
+    if _state["mode"] == "on":   # 0.1.2: la regla del vigía del DNS, si él dice que falta (vuelve en este barrido)
+        from arx.modules import dnsearly
+        data = dnsearly.store()
+        if data and data["same_boot"] and data["bound"] and not data["rule"]:
+            cg = bool(_state["cgroup"])
+            _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=cg)) or \
+                (cg and _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=False)))
 
 
 # ── de un cgroup y una IP a quién ────────────────────────────────────────────
