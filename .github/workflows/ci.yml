@@ -74,7 +74,7 @@ jobs:
             cp -r /src /home/t/arx && chown -R t /home/t/arx
             echo "▸ suite como usuario normal con $($PY --version)"
             if ! su t -c "cd /home/t/arx && $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
-              grep -A30 -E "^(FAIL|ERROR):" /tmp/suite.log | head -400
+              grep -A30 -E "^(FAIL|ERROR):" /tmp/suite.log | head -400 || true   # sin FAIL/ERROR (restos en el temporal): la cola lo dice
               tail -25 /tmp/suite.log
               exit 1
             fi
