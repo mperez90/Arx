@@ -15,7 +15,6 @@ import glob
 import os
 import re
 import shutil
-import subprocess
 import time
 
 from arx import config, runcmd
@@ -81,13 +80,7 @@ def _good(value: str | None, want: str, op: str) -> bool | None:
 
 
 def _run(argv: list[str]) -> str | None:
-    if not shutil.which(argv[0]):
-        return None
-    try:
-        r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=CMD_TIMEOUT_S)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return r.stdout if r.returncode == 0 else None
+    return runcmd.output(argv, timeout=CMD_TIMEOUT_S, need_binary=True)
 
 
 def _item(id_: str, weight: int, ok, title: str, why: str, fix: str = "", proposal: str | None = None,

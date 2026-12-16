@@ -1518,8 +1518,11 @@ def install(listen: str | None = None, exec_start: str | None = None, console_ui
             if r.returncode != 0:
                 print(tr("could not create the {u} user: {e}", u=USER, e=r.stderr.strip()[:200]))
                 return 1
-    except (OSError, subprocess.TimeoutExpired) as e:
-        print(tr("could not create the {u} user: {e}", u=USER, e=type(e).__name__))
+    except subprocess.TimeoutExpired as e:
+        print(tr("could not create the {u} user: {cmd} did not answer in {s} s", u=USER, cmd=e.cmd[0], s=e.timeout))
+        return 1
+    except OSError as e:
+        print(tr("could not create the {u} user: {e}", u=USER, e=e))
         return 1
     with_creds = _write_creds()
     Path(UNIT).write_text(unit_text(exec_start or service._default_exec(), listen, with_creds, console_ui))

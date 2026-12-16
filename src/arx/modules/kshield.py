@@ -1614,7 +1614,7 @@ def _journal_elevation(pid: int, run=None) -> bool:
     """¿Dejó el journal constancia de una elevación con ese pid? (pkexec y doas ejecutan la orden en el mismo proceso y
     lo apuntan; sudo y su, con su pid)."""
     import subprocess
-    run = run or subprocess.run
+    run = run or runcmd.run
     for ident in ELEVATION_LOGGERS:
         try:
             r = run(["journalctl", "-q", "--no-pager", "-o", "cat", "-n", "1", f"_PID={pid}",

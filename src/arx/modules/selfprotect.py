@@ -3774,7 +3774,7 @@ def window_open() -> bool:
 PLANNED_STOP = "/run/arx/planned-stop"
 
 
-def shutting_down(run=subprocess.run) -> bool:
+def shutting_down(run=runcmd.run) -> bool:
     """¿Hay un apagado o un reinicio en curso? (los trabajos de systemd)"""
     try:
         r = run(["systemctl", "list-jobs", "--no-legend", "--no-pager"], capture_output=True, text=True, timeout=5)

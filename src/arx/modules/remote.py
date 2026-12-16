@@ -41,10 +41,15 @@ import subprocess
 import sys
 import time
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 
 ACCOUNT = "arx-admin"
+# plazos de lo que lanza `arx remote`: las órdenes de cuentas como la cuenta del testigo; visudo y sshd -t como al
+# actualizar la regla de sudo y al leer la configuración de sshd
+ACCOUNT_TOOL_TIMEOUT_S = 60
+VISUDO_TIMEOUT_S = 20
+SSHD_TEST_TIMEOUT_S = 15
 HOME = "/var/lib/arx-remote"
 AUTH_KEYS = f"{HOME}/.ssh/authorized_keys"
 SUDOERS = "/etc/sudoers.d/arx-remote"
@@ -231,7 +236,7 @@ def _arx_path() -> str:
 
 
 # ── dentro o fuera de la red ─────────────────────────────────────────────────
-def local_nets(cfg: dict | None, run=subprocess.run) -> list:
+def local_nets(cfg: dict | None, run=runcmd.run) -> list:
     """Las redes que cuentan como «dentro»: las privadas (y de VPN) de las interfaces del servidor y `remote.local_nets`.
     Una IP pública del propio servidor no convierte a internet en «dentro»."""
     nets = []
@@ -809,7 +814,7 @@ def sudoers_text(arx_path: str, d: dict | None = None) -> str:
     return text
 
 
-def _write_sudoers(d: dict, run=subprocess.run) -> bool:
+def _write_sudoers(d: dict, run=runcmd.run) -> bool:
     """Deja la regla de sudo al día con los equipos (solo si `arx remote init` ya la instaló). Lo que visudo no
     acepta no se instala: se queda la anterior."""
     if not os.path.exists(SUDOERS):
@@ -820,7 +825,8 @@ def _write_sudoers(d: dict, run=subprocess.run) -> bool:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o440)
         with os.fdopen(fd, "w") as f:
             f.write(text)
-        ok = shutil.which("visudo") is None or run(["visudo", "-cf", tmp], capture_output=True, timeout=20).returncode == 0
+        ok = shutil.which("visudo") is None or \
+            run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         ok = False
     finally:
@@ -852,7 +858,7 @@ def _write_root_file(path: str, text: str, mode: int) -> None:
     integrity.register_own(path, text)
 
 
-def init(cfg: dict, run=subprocess.run) -> tuple[bool, list[str]]:
+def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
     """Crea la cuenta, su sudoers, su bloque de sshd y el código de 6 dígitos si no hay. Idempotente."""
     from arx import totp
     from arx.modules import baseline, proposals, response
@@ -866,12 +872,22 @@ def init(cfg: dict, run=subprocess.run) -> tuple[bool, list[str]]:
     except KeyError:
         before = _open_identity_findings()
         response.note_own_write("useradd")
-        r = run(["useradd", "--system", "--home-dir", HOME, "--no-create-home", "--shell", "/bin/sh",
-                 "--comment", "Arx remote admin (forced commands only)", ACCOUNT], capture_output=True, text=True)
+        try:
+            r = run(["useradd", "--system", "--home-dir", HOME, "--no-create-home", "--shell", "/bin/sh",
+                     "--comment", "Arx remote admin (forced commands only)", ACCOUNT], capture_output=True, text=True,
+                    timeout=ACCOUNT_TOOL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return False, out + [tr("useradd did not answer in {s} s: {a} was not created; run arx remote init again",
+                                    s=ACCOUNT_TOOL_TIMEOUT_S, a=ACCOUNT)]
         if r.returncode != 0:
             return False, out + [tr("could not create {a}: {e}", a=ACCOUNT, e=(r.stderr or "").strip()[:200])]
         response.note_own_write("usermod")
-        run(["usermod", "-p", "*", ACCOUNT], capture_output=True, text=True)
+        try:
+            run(["usermod", "-p", "*", ACCOUNT], capture_output=True, text=True, timeout=ACCOUNT_TOOL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return False, out + [tr("usermod did not answer in {s} s: {a} was created but sshd may refuse its key; "
+                                    "run  sudo usermod -p '*' {a}  and then arx remote init again",
+                                    s=ACCOUNT_TOOL_TIMEOUT_S, a=ACCOUNT)]
         # la cuenta nueva es de Arx: a la base, salvo si esos ficheros ya tenían un cambio sin decidir (no se blanquea)
         for path in IDENTITY_FILES:
             if path not in before:
@@ -890,8 +906,13 @@ def init(cfg: dict, run=subprocess.run) -> tuple[bool, list[str]]:
     tmp = "/etc/sudoers.d/.arx-remote-check"
     with open(tmp, "w") as f:
         f.write(text)
-    ok = shutil.which("visudo") is None or run(["visudo", "-cf", tmp], capture_output=True).returncode == 0
-    os.unlink(tmp)
+    try:
+        ok = shutil.which("visudo") is None or \
+            run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False, out + [tr("visudo did not answer in {s} s: nothing installed", s=VISUDO_TIMEOUT_S)]
+    finally:
+        os.unlink(tmp)
     if not ok:
         return False, out + [tr("visudo rejected the sudoers rule: nothing installed")]
     _write_root_file(SUDOERS, text, 0o440)
@@ -903,11 +924,20 @@ def init(cfg: dict, run=subprocess.run) -> tuple[bool, list[str]]:
             with open(SSHD_DROPIN) as f:
                 prev = f.read()
         _write_root_file(SSHD_DROPIN, sshd_text(), 0o644)
-        if shutil.which("sshd") and run(["sshd", "-t"], capture_output=True).returncode != 0:
+        try:
+            rejected = bool(shutil.which("sshd")) and \
+                run(["sshd", "-t"], capture_output=True, timeout=SSHD_TEST_TIMEOUT_S).returncode != 0
+            hung = False
+        except subprocess.TimeoutExpired:
+            rejected = hung = True
+        if rejected:
             if prev is None:
                 os.unlink(SSHD_DROPIN)
             else:
                 _write_root_file(SSHD_DROPIN, prev, 0o644)
+            if hung:
+                return False, out + [tr("sshd -t did not answer in {s} s: the {a} block was left out; run arx remote "
+                                        "init again", s=SSHD_TEST_TIMEOUT_S, a=ACCOUNT)]
             out.append(tr("⚠ sshd -t rejected the {a} block: left out (the key options still restrict it)", a=ACCOUNT))
         else:
             proposals._reload_sshd()
@@ -934,11 +964,11 @@ def init(cfg: dict, run=subprocess.run) -> tuple[bool, list[str]]:
     return True, out
 
 
-def _sshd_allowed(run=subprocess.run) -> str | None:
+def _sshd_allowed(run=runcmd.run) -> str | None:
     if not shutil.which("sshd"):
         return None
     try:
-        r = run(["sshd", "-T"], capture_output=True, text=True, timeout=15)
+        r = run(["sshd", "-T"], capture_output=True, text=True, timeout=SSHD_TEST_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired):
         return None
     for line in (r.stdout or "").splitlines():
@@ -948,10 +978,11 @@ def _sshd_allowed(run=subprocess.run) -> str | None:
     return None
 
 
-def off(run=subprocess.run) -> list[str]:
-    """Quita el canal: llaves, sudoers, bloque de sshd y la cuenta. El registro de equipos se conserva."""
+def off(run=runcmd.run) -> tuple[bool, list[str]]:
+    """Quita el canal: llaves, sudoers, bloque de sshd y la cuenta. El registro de equipos se conserva. (False, …) si la
+    cuenta no se pudo quitar."""
     from arx.modules import integrity, proposals, response
-    out = []
+    out, ok = [], True
     for path in (AUTH_KEYS, SUDOERS, SSHD_DROPIN):
         if os.path.exists(path):
             integrity.retire_own(path)
@@ -964,15 +995,21 @@ def off(run=subprocess.run) -> list[str]:
         from arx.modules import baseline
         before = _open_identity_findings()
         response.note_own_write("userdel")
-        run(["userdel", ACCOUNT], capture_output=True, text=True)
-        for path in IDENTITY_FILES:
-            if path not in before:
-                baseline.accept("integrity", path)
-        out.append(tr("account {a} removed", a=ACCOUNT))
+        try:
+            run(["userdel", ACCOUNT], capture_output=True, text=True, timeout=ACCOUNT_TOOL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            ok = False
+            out.append(tr("userdel did not answer in {s} s: {a} is still there; remove it with  sudo userdel {a}",
+                          s=ACCOUNT_TOOL_TIMEOUT_S, a=ACCOUNT))
+        else:
+            for path in IDENTITY_FILES:
+                if path not in before:
+                    baseline.accept("integrity", path)
+            out.append(tr("account {a} removed", a=ACCOUNT))
     except KeyError:
         pass
     _record("remote_off", "info", tr("arx remote: turned off"))
-    return out
+    return ok, out
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
@@ -1109,6 +1146,7 @@ def run(args) -> int:
         print(("✓ " if ok else "⚠ ") + msg)
         return 0 if ok else 1
     if cmd == "off":
-        print("\n".join(off()) or tr("nothing to remove"))
-        return 0
+        ok, lines = off()
+        print("\n".join(lines) or tr("nothing to remove"))
+        return 0 if ok else 1
     return 1

@@ -17,7 +17,6 @@ import platform
 import re
 import shutil
 import socket
-import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -45,11 +44,7 @@ def sev_label(sev: str) -> str:
 # ── helpers de E/S robustos ──────────────────────────────────────────────────
 def _run(args: list[str], timeout: int = TIMEOUT) -> str | None:
     """Ejecuta un comando (sin shell). Devuelve stdout o None ante cualquier fallo."""
-    try:
-        r = runcmd.run(args, capture_output=True, text=True, errors="replace", timeout=timeout, via="maintenance")
-    except (FileNotFoundError, subprocess.TimeoutExpired, PermissionError, OSError):
-        return None
-    return r.stdout.strip() if r.returncode == 0 else None
+    return runcmd.output(args, timeout=timeout, via="maintenance", strip=True)
 
 
 def _read(path: str) -> str | None:

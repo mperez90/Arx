@@ -411,8 +411,11 @@ def run_cli(seconds: int, wait: bool = True, gate: bool = False) -> int:
     try:
         active = runcmd.run(["systemctl", "is-active", "--quiet", unit], check=False,
                             timeout=SYSTEMCTL_TIMEOUT_S).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
         print(tr("systemctl did not answer in {s} s: try again", s=SYSTEMCTL_TIMEOUT_S))
+        return 1
+    except OSError as e:
+        print(tr("could not run systemctl: {e}", e=e))
         return 1
     if not active:
         print(tr("the gate (arx-gate.service) is not running: there is nothing to profile") if gate else

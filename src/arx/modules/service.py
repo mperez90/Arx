@@ -1013,8 +1013,10 @@ def uninstall() -> int:
     if shutil.which("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
         try:
             runcmd.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False, timeout=30)
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
             print(tr("  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx"))
+        except OSError as e:
+            print(tr("  could not run nft ({e}): remove Arx's table by hand with  sudo nft delete table inet arx", e=e))
     from arx.modules import gate
     for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH):
         try:

@@ -28,7 +28,7 @@ import re
 import secrets
 import time
 
-from arx import __version__, config
+from arx import __version__, config, runcmd
 from arx.i18n import tr
 
 TTL_S = 15 * 60
@@ -392,7 +392,7 @@ def _notify(text: str) -> None:
 # ── lo que instala una transacción de paquetes en curso (para el guardián) ───
 def _package_version(path: str, run=None) -> str | None:
     import subprocess
-    run = run or subprocess.run
+    run = run or runcmd.run
     cmd = (["dpkg-deb", "-f", path, "Version"] if path.endswith(".deb") else
            ["rpm", "-qp", "--nosignature", "--nodigest", "--qf", "%{VERSION}-%{RELEASE}", path])
     try:

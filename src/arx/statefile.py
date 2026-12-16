@@ -2,15 +2,18 @@
 
 Cada fichero que Arx guarda está aquí una vez: quién lo escribe, su forma, dónde vive (estado o configuración) y cómo
 se trata (si se cambia solo dentro del cerrojo de estado, si deja copia .bak, si con el disco lleno tiene capa en /run,
-si su copia vuelve sola cuando está dañado). Las pruebas exigen que todo nombre que el código guarda bajo state_dir() o
-config_dir() esté registrado y que estas marcas digan lo mismo que config (BACKUP_NAMES, RUN_OVERLAY_*,
-NO_AUTO_RESTORE) y que el cerrojo de estado.
+si su copia vuelve sola cuando está dañado). Lo que config deja al lado de un fichero (la escritura atómica a medio
+hacer, la copia .bak, la copia apartada de uno dañado) no es una entrada: `covers()` lo reconoce por su forma (OUTSIDE,
+con el motivo). Las pruebas exigen que todo lo que el código de Arx escribe bajo state_dir() o config_dir() lo cubra el
+registro (por el código y mientras corren las pruebas) y que estas marcas digan lo mismo que config (BACKUP_NAMES,
+RUN_OVERLAY_*, NO_AUTO_RESTORE) y que el cerrojo de estado.
 
 Versión: hoy todos son la 1 (la forma que tienen), así que read() y write() son config.read_json y config.write_json y
 no se escribe nada más. Cuando un fichero cambie de forma, su entrada sube `version` y añade la función que pasa de la
 anterior a la siguiente (idempotente). La versión con la que se escribió no va dentro del fichero (hay ficheros lista o
 mapa, y una versión anterior de Arx lee los mismos ficheros tras una bajada): va en state-versions.json, con la firma
-del fichero al escribirlo. Si la firma no coincide (lo reescribió alguien que no sabe de versiones), se toma como la 1
+del fichero al escribirlo, bajo su propio cerrojo (VERSIONS_LOCK: no toma ningún otro dentro, así que no puede
+cruzarse con el de estado). Si la firma no coincide (lo reescribió alguien que no sabe de versiones), se toma como la 1
 y se pasa por todas las migraciones.
 """
 from __future__ import annotations
@@ -25,6 +28,7 @@ from typing import Any, Callable, Mapping
 from arx import config
 
 VERSIONS = "state-versions.json"
+VERSIONS_LOCK = "state-versions"
 SHAPES = ("json", "jsonl", "text", "bin", "dir", "lock")
 
 
@@ -40,6 +44,7 @@ class StateFile:
     auto_restore: bool = True       # dañado, vuelve su .bak solo (config.NO_AUTO_RESTORE)
     version: int = 1
     migrations: tuple[Callable[[Any], Any], ...] = ()   # de la versión i a la i+1, en orden
+    also: tuple[str, ...] = ()      # otros módulos que también lo escriben
 
     @property
     def family(self) -> bool:
@@ -97,13 +102,24 @@ def recorded_version(sf: StateFile, path: Path) -> int:
 
 
 def _record(sf: StateFile, path: Path) -> None:
-    st = config.read_json(_versions_path(), {}) or {}
-    st[str(path)] = {"v": sf.version, "sig": _sig(path)}
-    config.write_json(_versions_path(), st, soft=True)
+    """Anota versión y firma, releyendo dentro del cerrojo: dos escritores a la vez no se pisan la entrada. Si el
+    cerrojo no llega a tiempo, no se anota (la próxima lectura lo toma como la 1 y migra otra vez: las migraciones son
+    idempotentes)."""
+    try:
+        with config.locked(VERSIONS_LOCK):
+            st = config.read_json(_versions_path(), {}) or {}
+            st[str(path)] = {"v": sf.version, "sig": _sig(path)}
+            config.write_json(_versions_path(), st, soft=True)
+    except config.LockTimeout:
+        pass
 
 
 _ENTRIES = (
+    StateFile(".corrupt-event-{}.json", "config"),            # un fichero dañado que vio la CLI: lo recoge el guardián
+    StateFile(".reserve", "response", shape="bin"),           # el espacio de reserva para escribir con el disco lleno
     StateFile(".run", "config", shape="dir"),
+    StateFile(".{}.lock", "config", shape="lock"),            # los cerrojos de config.locked (state, accounts, …)
+    StateFile("act", "response", shape="dir"),                # los cerrojos por hallazgo, si no hay /run
     StateFile("accounts-summary.json", "config"),
     StateFile("actions.json", "actions"),
     StateFile("active_blocks.json", "response", locked=True, backup=True, run_overlay=True),
@@ -123,7 +139,7 @@ _ENTRIES = (
     StateFile("arx.service", "service", shape="text"),
     StateFile("audit-deferred.json", "pkgtx", run_overlay=True),
     StateFile("audit-held.json", "auditnl"),
-    StateFile("audit-tail.json", "doctor", run_overlay=True),
+    StateFile("audit-tail.json", "sensors", run_overlay=True),
     StateFile("authsvc-cursors.json", "authsvc", run_overlay=True),
     StateFile("authsvc-origins.json", "authsvc", run_overlay=True),
     StateFile("authsvc-pg.json", "authsvc", run_overlay=True),
@@ -144,7 +160,7 @@ _ENTRIES = (
     StateFile("daily_report.json", "guard", run_overlay=True),
     StateFile("decisions.json", "ai.decisions"),
     StateFile("deferred-alerts.json", "notify", run_overlay=True),
-    StateFile("dns_early.json", "service"),
+    StateFile("dns_early.json", "dnsearly"),
     StateFile("dns_seen.json", "dnstunnel"),
     StateFile("dnslong.json", "dnstunnel"),
     StateFile("exfil.json", "exfil", run_overlay=True),
@@ -155,19 +171,21 @@ _ENTRIES = (
     StateFile("fleet.json", "fleet"),
     StateFile("flow_openings.json", "flowwatch"),
     StateFile("forensics", "forensics", shape="dir"),
-    StateFile("gate-auth.json", "accounts"),
+    StateFile("gate-auth.json", "selfprotect"),
     StateFile("gate-seen.json", "selfprotect"),
     StateFile("gate-totp.json", "selfprotect"),
+    StateFile("gate-totp.json.locked-{}", "selfprotect"),     # el de un gate anterior cuyo guardián sigue en bpffs
     StateFile("gate-totp.key", "selfprotect", shape="bin"),
     StateFile("gate_admins.json", "gate"),
     StateFile("gate_cursor.json", "gate"),
     StateFile("gate_events.jsonl", "gate", shape="jsonl"),
     StateFile("gate_files.jsonl", "gate", shape="jsonl"),
     StateFile("gate_files_cursor.json", "filewatch", run_overlay=True),
-    StateFile("gate_state.json", "gate"),
+    StateFile("gate_state.json", "gate", also=("gate_cli",)),
     StateFile("guard_mode.json", "guard", run_overlay=True),
     StateFile("hardening.json", "hardening"),
     StateFile("human_cleared.json", "response"),
+    StateFile("incidents-{}.jsonl", "logchain", shape="jsonl"),   # los tramos ya rotados del registro encadenado
     StateFile("incidents.jsonl", "response", shape="jsonl"),
     StateFile("integrity_bursts.json", "burst", run_overlay=True),
     StateFile("intel.json", "intel", run_overlay=True),
@@ -211,9 +229,13 @@ _ENTRIES = (
     StateFile("pkgdebs", "aptchain", shape="dir"),
     StateFile("pkgdebs-dl", "pkgseal", shape="dir"),
     StateFile("pkgseal-keys.gpg", "pkgseal", shape="bin"),
-    StateFile("pkgseal.json", "provenance"),
+    StateFile("pkgseal.json", "pkgseal"),
     StateFile("profile-gate-last.json", "selfprofile", run_overlay=True),
+    StateFile("profile-gate-{}.txt", "selfprofile", shape="text"),
+    StateFile("profile-gate.request", "selfprofile"),
     StateFile("profile-last.json", "selfprofile", run_overlay=True),
+    StateFile("profile-{}.txt", "selfprofile", shape="text"),
+    StateFile("profile.request", "selfprofile"),
     StateFile("profile.seed", "profile", shape="bin"),
     StateFile("profiles", "profile", shape="dir"),
     StateFile("profiles.json", "profile", run_overlay=True),
@@ -230,14 +252,14 @@ _ENTRIES = (
     StateFile("review.json", "review"),
     StateFile("rootcheck.json", "rootcheck", run_overlay=True),
     StateFile("rpm-ops.json", "pkgtx", run_overlay=True),
-    StateFile("self.json", "guard"),
+    StateFile("self.json", "service"),
     StateFile("selfnet.json", "selfnet"),
     StateFile("sensor-window-authsvc.json", "authsvc"),
     StateFile("sensor-window-{}.json", "sensors", run_overlay=True),
     StateFile("sensor_cursors.json", "sensors", run_overlay=True),
     StateFile("snapshot-cache", "snapshot", shape="dir"),
     StateFile("ssh-peers.json", "response", run_overlay=True),
-    StateFile("sshd_accepted.json", "execwatch"),
+    StateFile("sshd_accepted.json", "profile"),
     StateFile("start-when-sealed.json", "service"),
     StateFile("tamper-journald.json", "tamper", run_overlay=True),
     StateFile("telegram.json", "telegram"),
@@ -279,3 +301,29 @@ def lookup(filename: str, where: str = "state") -> StateFile | None:
     if exact is not None:
         return exact
     return next((e for e in _ENTRIES if e.where == where and e.family and e.matches(filename)), None)
+
+
+# Lo que config deja al lado de un fichero de estado o de configuración y no es una entrada propia: su forma y el motivo
+OUTSIDE = (
+    ("{}.tmp", "la escritura atómica a medio hacer (config.write_json y las demás): existe hasta el rename"),
+    (".{}.bak.{}", "la copia .bak a medio hacer (config): existe hasta el rename"),
+    (".{}.rot.{}", "el tramo nuevo del registro encadenado al rotar (logchain): existe hasta el rename"),
+    (".{}.cmp.{}", "el tramo compactado del registro encadenado (logchain): existe hasta el rename"),
+    (".{}.old", "el fichero sustituido, apartado hasta que el núcleo suelta su inodo (selfprotect): luego se borra"),
+    ("{}.corrupt-{}", "la copia apartada de un fichero dañado (config.read_json): para mirarla, no se lee como estado"),
+)
+
+
+def outside(filename: str) -> str | None:
+    """El motivo si el nombre tiene la forma de algo de OUTSIDE; None si no."""
+    return next((why for pat, why in OUTSIDE if fnmatch.fnmatchcase(filename, pat.replace("{}", "*"))), None)
+
+
+def covers(filename: str, where: str = "state") -> bool:
+    """¿Lo cubre el registro? Su entrada, la copia `.bak` de una entrada con `backup`, o algo de OUTSIDE."""
+    if lookup(filename, where) is not None or outside(filename) is not None:
+        return True
+    if filename.endswith(".bak"):
+        e = lookup(filename[:-4], where)
+        return e is not None and e.backup
+    return False
