@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, sshsig  # noqa: E402
-from test_0112_cuentas_llaves import TestKey  # noqa: E402
+from _cuentas_fake import TestKey  # noqa: E402
 
 TEXT = "arx-auth-v1 host=h account=mperez perm=maintain action=protect-unlock nonce=ab exp=1"
 

@@ -40,12 +40,14 @@ merged. Expect questions; it is not distrust of you, it is what the people who r
 5. **Run the checks** before opening the pull request:
 
    ```bash
-   python3 -m unittest discover -s tests
+   python3 scripts/run_tests.py
    ruff check --select F,E9 src tests scripts/vaccine_tool.py
    ```
 
    CI runs them on Python 3.10, 3.12, 3.13 and 3.14. For contributors outside the project, CI waits
-   for a maintainer to approve the run.
+   for a maintainer to approve the run. Part of the suite, the regression tests that reproduce attacks
+   on Arx, lives in a private repository: you run the public suite, and CI runs both once the change is
+   on a branch of this repository (`scripts/run_tests.py` explains how).
 6. **Say whether you used an AI tool**, and for which parts. That is fine, as long as you reviewed
    every line yourself and can explain it.
 

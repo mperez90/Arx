@@ -11,14 +11,8 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import base64  # noqa: E402
 import contextlib  # noqa: E402
-import io  # noqa: E402
-import json  # noqa: E402
-import shutil  # noqa: E402
-import socket  # noqa: E402
 import sys  # noqa: E402
-import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -29,118 +23,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import accounts, config, totp  # noqa: E402
 from arx.modules import pause, selfprotect, telegram  # noqa: E402
 from arx.modules import upgrade_permit as up  # noqa: E402
-from test_0112_cuentas_llaves import TestKey  # noqa: E402
+from _cuentas_fake import AKEY, CLI, GATE, GUARD, KEY, LKEY, TestKey, _Gate, code_at  # noqa: E402,F401
 
-KEY = "una frase larga de verdad"
-AKEY = "frase larga de la administradora"
-LKEY = "frase larga del subadministrador"
-CLI, GUARD, GATE = 4242, 1111, 2222
-
-
-def code_at(secret, t):
-    return totp._code(base64.b32decode(secret), int(t // totp.STEP_S))
-
-
-class _Gate(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
-        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
-        os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
-        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
-        self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)
-        accounts.SCRYPT_N = 2 ** 10
-        self.now = time.time()
-        self.k = None
-        self.pid = CLI
-        self.records, self.sent, self.out = [], [], io.StringIO()
-        accounts._forget_gate()
-        self.addCleanup(accounts._forget_gate)      # lo que una prueba vio no lo hereda la siguiente (ni otro fichero)
-        for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
-                  mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text)),
-                  mock.patch.object(accounts, "_now", lambda: self.now),
-                  mock.patch.object(selfprotect, "ask_gate", self.ask),
-                  mock.patch.object(selfprotect, "_procs_of",
-                                    lambda unit, root=None: [GUARD] if unit == "arx.service" else [GATE]),
-                  mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": ""})):
-            p.start()
-            self.addCleanup(p.stop)
-        self.secrets = {}
-        ok, why, self.secrets["mperez"], self.seed = accounts.init_superadmin("mperez", "M", KEY)
-        self.assertTrue(ok, why)
-        self.assertIsNone(accounts.check_code("mperez", self.code("mperez")))
-        for name, role, perms, key in (("ana", "admin", [], AKEY), ("luis", "subadmin", ["read", "decide"], LKEY)):
-            ok, code = accounts.invite("mperez", name, name, role, perms)
-            self.assertTrue(ok, code)
-            ok, why, self.secrets[name], _seed = accounts.enroll(name, code, key)
-            self.assertTrue(ok, why)
-            self.assertIsNone(accounts.check_code(name, self.code(name)))
-        config.save_config({**config.load_config(), "protect": {"enabled": True}})
-
-    # ── el gate ──
-    def start(self):
-        """Arranca el gate: su foto es lo que hay en disco AHORA."""
-        self.k = selfprotect.Keeper(config.load_config())
-        return self.k
-
-    def ask(self, req, timeout=None, path=None):
-        if self.k is None:
-            return None
-        a, b = socket.socketpair()
-        try:
-            a.sendall((json.dumps(req) + "\n").encode())
-            with mock.patch.object(selfprotect, "_peer_pid", lambda c: self.pid):
-                self.k._handle(b)
-            data = b""
-            a.settimeout(5)
-            while not data.endswith(b"\n"):
-                data += a.recv(65536)
-            return json.loads(data.decode())
-        finally:
-            a.close()
-            b.close()
-
-    def events(self):
-        return [e["action"] for e in self.k.events]
-
-    def watch(self, after=0.0):
-        """Un repaso del gate, `after` segundos más tarde."""
-        self.k.watch_files(time.time() + after)
-
-    def tampered(self):
-        return [e for e in self.k.events if e["action"] == "self_state_tampered"]
-
-    # ── la persona ──
-    def code(self, name):
-        """El código que su app enseña ahora; cada llamada, 30 s después (un código vale una vez)."""
-        self.now += totp.STEP_S
-        return code_at(self.secrets[name], self.now)
-
-    def login(self, name, key, perm="decide", action="unblock 203.0.113.9", code=None, signer=None, creds=False):
-        def ask(prompt):
-            low = prompt.lower()
-            if "cuenta" in low:
-                return name
-            if "código" in low:
-                return code if code is not None else self.code(name)
-            if not hasattr(ask, "lines"):
-                text = self.out.getvalue().rsplit("printf %s '", 1)[1].split("'", 1)[0]
-                ask.lines = signer.sign(text).split("\n")
-            return ask.lines.pop(0) if ask.lines else ""
-        fn = accounts.authorize_creds if creds else accounts.authorize
-        with contextlib.redirect_stdout(self.out):
-            return fn(perm, action, ask=ask, ask_secret=lambda p: key)
-
-    def as_guardian(self):
-        return mock.patch.object(self, "pid", GUARD)
-
-    def by_hand(self, fn):
-        """Lo que haría root con un editor: tocar accounts.json sin pasar por ninguna cuenta."""
-        with mock.patch.dict(accounts._GATE, {"seen": False, "grant": None}), config.locked("accounts"):
-            d = accounts.load()
-            fn(d)
-            accounts._save(d)
 
 
 class RootWritesAnAccount(_Gate):
