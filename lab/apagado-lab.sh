@@ -293,7 +293,7 @@ check "y deja también este aviso alto" within 60 two
 # el apagado antes de desmontar nada; lo lanza una unidad sin dependencias por defecto y deja lo que ve en /var/lib.
 vsh "printf '[Unit]\nDescription=lab: no acaba de pararse\n[Service]\nExecStart=/bin/sleep infinity\nExecStop=/bin/sleep infinity\nTimeoutStopSec=infinity\n' \
   > /etc/systemd/system/arxlab-hold.service; \
-  printf '[Unit]\nDescription=lab: arrastra el apagado\nRequires=shutdown.target final.target\n[Service]\nType=oneshot\nExecStart=/bin/true\n' \
+  printf '[Unit]\nDescription=lab: arrastra el apagado\nDefaultDependencies=no\nRequires=shutdown.target final.target\n[Service]\nType=oneshot\nExecStart=/bin/true\n' \
   > /etc/systemd/system/arxlab-halfway.service; systemctl daemon-reload"
 halfway() {   # $1: etiqueta; $2: lo que lanza el apagado; $3: segundos hasta mirar
   local f="/var/lib/arxlab-$1.txt"
