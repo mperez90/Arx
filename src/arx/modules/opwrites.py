@@ -239,6 +239,20 @@ def open_mode(pid: int, key: tuple[int, int], proc: str = "/proc", calls: dict |
     return modes[0] if len(modes) == 1 else None
 
 
+def plainly_reading(pid: int, proc: str = "/proc", calls: dict | None = None) -> bool:
+    """El hilo principal está en una apertura solo para leer: no queda nada pendiente (lo que solo puede evitar que algo
+    cuente, nunca hacer que cuente), sin leer más."""
+    calls = _calls() if calls is None else calls
+    sc = _syscall(f"{proc}/{pid}/syscall")
+    if sc is None or sc[0] not in calls:
+        return False
+    kind, _dir_i, _path_i, flags_i = calls[sc[0]]
+    if kind != "open" or flags_i is None:
+        return False
+    flags = sc[1 + flags_i]
+    return (flags & O_ACCMODE) == 0 and not flags & O_TRUNC
+
+
 def _pidfd(pid: int) -> int | None:
     """Un pidfd del proceso (lo que se lea de /proc después es suyo si sigue ahí al terminar); -1 si este kernel no los
     tiene (el proceso sigue retenido por el kernel en la apertura); None si ya no existe."""
@@ -417,6 +431,8 @@ class Tracker:
             if len(self.not_session) >= 4096:
                 self.not_session = {}
             self.not_session[pid] = t0
+            return
+        if plainly_reading(pid, proc):
             return
         key = (st.st_dev, st.st_ino)
         pidfd = _pidfd(pid)

@@ -73,6 +73,7 @@ class _Tracked(unittest.TestCase):
         for obj, name, value in (
                 (opwrites, "open_mode", lambda pid, key, proc="/proc": self.modes.get(pid, "write")),
                 (opwrites, "_pidfd", lambda pid: -1),
+                (opwrites, "plainly_reading", lambda pid, proc="/proc": self.modes.get(pid, "write") == "read"),
                 (opwrites, "_lease", lambda fd, on: not (on and self.writer_open))):
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -365,6 +366,16 @@ class OpenMode(unittest.TestCase):
         open(other, "w").close()
         self.thread(4242, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o1, path="/opt/app/y.py")
         self.assertIsNone(self.mode())
+
+    def test_a_plain_read_is_told_from_the_first_thread_alone(self):
+        os.makedirs(os.path.join(self.proc, "4242"), exist_ok=True)
+        for flags, expect in ((0o0, True), (0o1, False), (0o1000, False), (0o2, False)):
+            with open(os.path.join(self.proc, "4242", "syscall"), "w") as f:
+                f.write(f"257 0xffffffffffffff9c 0x1000 {hex(flags)} 0x0 0x0 0x0 0x7ffd0000 0x7f000000\n")
+            self.assertEqual(opwrites.plainly_reading(4242, self.proc, calls=self.CALLS), expect, oct(flags))
+        with open(os.path.join(self.proc, "4242", "syscall"), "w") as f:
+            f.write("running\n")
+        self.assertFalse(opwrites.plainly_reading(4242, self.proc, calls=self.CALLS))
 
     def test_another_call_or_two_threads_opening_it_is_not_known(self):
         self.thread(4242, 0, 3, 0, 0)    # read(2)
