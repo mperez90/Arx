@@ -168,7 +168,9 @@ jobs:
             P=off; L=; [ -d /priv/tests ] && P=/priv && L=/privlogs/tests-el.log
             echo "▸ suite como usuario normal con $($PY --version)"
             if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
-              grep -A30 -E "^(FAIL|ERROR):" /tmp/suite.log | head -400
+              # lo publico, siempre: sus FAIL/ERROR si los hay y la cola del registro aunque no haya ninguno (sin el
+              # || true, pipefail cortaba aqui cuando grep no encontraba nada); lo privado no esta: va a /privlogs
+              grep -A30 -E "^(FAIL|ERROR):" /tmp/suite.log | head -400 || true
               tail -25 /tmp/suite.log
               exit 1
             fi

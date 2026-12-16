@@ -495,5 +495,39 @@ class TheSealedCiRun(unittest.TestCase):
         self.assertIn("env.STRESS_SEALED != 'true'", wf)                # field-out solo se sube si es público
 
 
+class TheTestElStep(unittest.TestCase):
+    """test-el corre la suite en un contenedor con set -euo pipefail: si falla, lo público se ve siempre (sus FAIL/ERROR
+    si los hay, y la cola del registro aunque no haya ninguno); lo privado va sellado a otro fichero."""
+
+    def failure_branch(self):
+        lines = read(os.path.join(ROOT, ".github", "workflows", "ci.yml")).splitlines()
+        i = next(n for n, line in enumerate(lines) if line.strip().startswith("if ! su t -c "))
+        j = next(n for n in range(i + 1, len(lines)) if lines[n].strip() == "fi")
+        return "\n".join(line.strip() for line in lines[i + 1:j])
+
+    @unittest.skipUnless(shutil.which("bash"), "hace falta bash")
+    def test_a_failed_suite_shows_its_public_tail_with_or_without_fail_lines(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        log = os.path.join(tmp, "suite.log")
+        body = self.failure_branch().replace("/tmp/suite.log", log)
+        filler = "".join(f"test_{n} (m.C.test_{n}) ... ok\n" for n in range(60))
+        cases = (
+            (filler + "Ran 60 tests\nOK\n✗ pruebas privadas: 3, 1 fallos\n▸ pública 60 + privada 3 = suite entera 63\n",
+             ["✗ pruebas privadas: 3, 1 fallos", "suite entera 63"]),
+            (filler + "Fatal Python error: Segmentation fault\n", ["Fatal Python error"]),
+            ("FAIL: test_x (m.C.test_x)\nTraceback\nAssertionError: 1 != 2\n" + filler + "FAILED (failures=1)\n",
+             ["FAIL: test_x (m.C.test_x)", "AssertionError: 1 != 2", "FAILED (failures=1)"]),
+        )
+        for text, wanted in cases:
+            with open(log, "w", encoding="utf-8") as f:
+                f.write(text)
+            r = subprocess.run(["bash", "-c", f"set -euo pipefail\nif true; then\n{body}\nfi\n"],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            for w in wanted:
+                self.assertIn(w, r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
