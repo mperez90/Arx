@@ -41,9 +41,16 @@ acode() {
   local w last; w=$(( $(date +%s) / 30 )); last=$(cat "$LASTWIN" 2>/dev/null); last=${last:-0}
   if [ "$w" -le "$last" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
   echo "$w" > "$LASTWIN"
-  vpy "import base64
+  # el secreto, como en lab/systemd/lib.sh: con release ya no está en secrets.json en cuanto lo tiene el gate; el lab lo
+  # toma del fichero de alta que deja `arx setup`
+  vpy "import base64, pathlib, re
 from arx import config, totp
-print(totp._code(base64.b32decode(config.load_secrets()['accounts_totp']['$ACCT']), $w))"
+s = (config.load_secrets().get('accounts_totp') or {}).get('$ACCT') or ''
+e = config.config_dir() / 'enroll-$ACCT.txt'
+if not s and e.exists():
+    m = re.search(r'secret=([A-Z2-7]+)', e.read_text())
+    s = m.group(1) if m else ''
+print(totp._code(base64.b32decode(s), $w))"
 }
 acct() { local c; c=$(acode); printf '%s\n%s\n' "$KEY" "$c" | limactl shell "$VM" sudo env ARX_ACCOUNT="$ACCT" arx "$@"; }
 boot_id() { v cat /proc/sys/kernel/random/boot_id; }
