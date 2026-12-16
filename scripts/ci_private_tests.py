@@ -17,12 +17,15 @@ cifran al final para la llave pública de la CI (.github/ci-log-key.asc) y se su
                  las pruebas del Worker; nunca pisa un fichero público (la misma ruta en los dos es un error).
   sealed --label L -- ORDEN…   la orden, con toda su salida a $ARX_PRIVATE_LOGS/<L>.log; al registro, una línea.
   seal           empaqueta $ARX_PRIVATE_LOGS y lo cifra para la llave de la CI en $RUNNER_TEMP/private-log.gpg
-                 (--key, --logs y --out para otra llave u otros sitios; lo usan las pruebas).
-  stress-env     para field-stress.yml: de dónde sale lab/stress-lab.sh y adónde van sus resultados.
+                 (--key, --logs y --out para otra llave u otros sitios; lo usan las pruebas). Se puede repetir
+                 mientras algo sigue escribiendo allí: es una instantánea, y lo que no se pueda leer se anota.
+  stress-env     para field-stress.yml: de dónde sale lab/stress-lab.sh y adónde va todo lo del lab de campo
+                 (con el stress privado, también lo de field-lab.sh y su registrador: a lo sellado).
 """
 from __future__ import annotations
 
 import filecmp
+import io
 import os
 import re
 import shutil
@@ -30,6 +33,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIR = "arx-pruebas"
@@ -197,6 +201,35 @@ def cmd_sealed(argv: list[str]) -> int:
     return rc
 
 
+def _snapshot(logs: str, bundle: str) -> None:
+    """Lo que hay ahora en logs, a un tar.gz: cada fichero, con lo que tenga al leerlo (puede seguir creciendo o
+    cambiar mientras tanto); lo que no se pueda leer (de otro usuario, borrado a medias) se anota en SIN-LEER.txt."""
+    def add(t: tarfile.TarFile, rel: str, data: bytes) -> None:
+        info = tarfile.TarInfo(rel)
+        info.size, info.mtime, info.mode = len(data), int(time.time()), 0o644
+        t.addfile(info, io.BytesIO(data))
+
+    unread = []
+    with tarfile.open(bundle, "w:gz") as t:
+        for d, dirs, files in os.walk(logs):
+            dirs.sort()
+            for name in sorted(files):
+                path = os.path.join(d, name)
+                rel = os.path.join("private-logs", os.path.relpath(path, logs))
+                if os.path.islink(path):
+                    unread.append(f"{rel}: enlace, no se sigue")
+                    continue
+                try:
+                    with open(path, "rb") as f:
+                        data = f.read()
+                except OSError as e:
+                    unread.append(f"{rel}: {e.strerror or e}")
+                    continue
+                add(t, rel, data)
+        if unread:
+            add(t, os.path.join("private-logs", "SIN-LEER.txt"), ("\n".join(unread) + "\n").encode())
+
+
 def cmd_seal(argv: list[str]) -> int:
     opts = {"--key": KEY, "--logs": os.environ.get("ARX_PRIVATE_LOGS", ""),
             "--out": os.path.join(_runner_temp(), "private-log.gpg")}
@@ -214,8 +247,7 @@ def cmd_seal(argv: list[str]) -> int:
         return 0
     with tempfile.TemporaryDirectory() as tmp:
         bundle = os.path.join(tmp, "private-logs.tar.gz")
-        with tarfile.open(bundle, "w:gz") as t:
-            t.add(logs, arcname="private-logs")
+        _snapshot(logs, bundle)
         r = subprocess.run(["gpg", "--batch", "--yes", "--quiet", "--trust-model", "always", "--no-tty",
                             "--homedir", tmp, "--recipient-file", opts["--key"], "--output", opts["--out"],
                             "--encrypt", bundle], capture_output=True, text=True)
@@ -228,16 +260,19 @@ def cmd_seal(argv: list[str]) -> int:
 
 
 def cmd_stress_env(argv: list[str]) -> int:
-    """STRESS: cómo lanzar lab/stress-lab.sh; STRESS_OUT: adónde van sus resultados (con lo privado, a los
-    registros sellados en vez de a field-out, que se sube tal cual)."""
+    """STRESS: cómo lanzar lab/stress-lab.sh; STRESS_OUT: adónde va todo lo del lab de campo (field-lab.sh, su
+    registrador de vuelo, el stress y el resumen); STRESS_SEALED: si eso va a lo sellado. Con el stress privado, a los
+    registros sellados en vez de a field-out, que se sube tal cual: lo que Arx registra durante el stress también
+    cuenta lo que el stress hace."""
     tree = os.environ.get("ARX_PRIVATE_TREE", "")
     lab = os.path.join(tree, "lab", "stress-lab.sh") if tree else ""
     if lab and os.path.exists(lab) and os.environ.get("ARX_PRIVATE_LOGS"):
         logs = os.environ["ARX_PRIVATE_LOGS"]
         here = os.path.abspath(__file__)
-        out = {"STRESS": f"python3 {here} sealed --label stress -- bash {lab}", "STRESS_OUT": f"{logs}/field-out"}
+        out = {"STRESS": f"python3 {here} sealed --label stress -- bash {lab}", "STRESS_OUT": f"{logs}/field-out",
+               "STRESS_SEALED": "true"}
     else:
-        out = {"STRESS": "bash lab/stress-lab.sh", "STRESS_OUT": "field-out"}
+        out = {"STRESS": "bash lab/stress-lab.sh", "STRESS_OUT": "field-out", "STRESS_SEALED": "false"}
     for k, v in out.items():
         print(f"{k}={v}")
     return 0

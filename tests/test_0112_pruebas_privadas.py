@@ -3,8 +3,9 @@
 scripts/run_tests.py monta, si hay pruebas privadas, un árbol con este repositorio (enlaces) y lo privado encima
 (copias), y corre la suite desde ahí: cada prueba ve las rutas, el sys.path y las fijaciones de siempre.
 scripts/split_private_tests.py pasa al privado lo que una lista clasifica como tal (ficheros enteros o clases de un
-fichero), sin dejar nada público que dependa de lo privado, y es idempotente. scripts/ci_private_tests.py pone lo
-privado encima del checkout desechable de la CI. Aquí todo con repositorios de juguete en un temporal.
+fichero), sin dejar nada público que dependa de lo privado, y es idempotente. scripts/ci_private_tests.py saca lo
+privado del espacio de trabajo de la CI, lo corre aparte con la salida sellada y cifra ese registro (los de la CI son
+públicos). Aquí todo con repositorios de juguete en un temporal.
 Corre con:  python3 scripts/run_tests.py
 """
 import os
@@ -453,6 +454,45 @@ class TheSealedCiRun(unittest.TestCase):
                            env={**self.env, "GITHUB_OUTPUT": gh})
         self.assertEqual(r.returncode, 0)
         self.assertIn("sealed=false", read(gh))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root lo lee todo")
+    def test_sealing_while_something_still_writes_keeps_what_it_can_read_and_names_the_rest(self):
+        put(self.logs, "tests.log", f"{MARK} uno\n")
+        put(self.logs, "field-out/stress/cpu.json", "{}\n")
+        ajeno = put(self.logs, "field-out/flight.log", "de otro usuario\n")
+        os.chmod(ajeno, 0)
+        self.addCleanup(os.chmod, ajeno, 0o600)
+        bundle = os.path.join(self.tmp, "b.tar.gz")
+        cp._snapshot(self.logs, bundle)
+        import tarfile as _tar
+        with _tar.open(bundle, "r:gz") as t:
+            names = set(t.getnames())
+            self.assertIn(MARK, t.extractfile("private-logs/tests.log").read().decode())
+            self.assertIn("private-logs/field-out/stress/cpu.json", names)
+            self.assertNotIn("private-logs/field-out/flight.log", names)
+            self.assertIn("field-out/flight.log", t.extractfile("private-logs/SIN-LEER.txt").read().decode())
+
+    def test_with_a_private_stress_everything_of_the_field_lab_goes_to_the_sealed_logs(self):
+        tree = os.path.join(self.tmp, "arbol")
+        put(tree, "lab/stress-lab.sh", "true\n")
+        script = os.path.join(ROOT, "scripts", "ci_private_tests.py")
+
+        def env_of(**extra):
+            e = {k: v for k, v in self.env.items() if k not in ("ARX_PRIVATE_TREE", "ARX_PRIVATE_LOGS")}
+            r = subprocess.run([sys.executable, script, "stress-env"], capture_output=True, text=True,
+                               env={**e, **extra})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return dict(line.split("=", 1) for line in r.stdout.splitlines())
+
+        sealed = env_of(ARX_PRIVATE_TREE=tree, ARX_PRIVATE_LOGS=self.logs)
+        self.assertEqual(sealed["STRESS_SEALED"], "true")
+        self.assertEqual(sealed["STRESS_OUT"], os.path.join(self.logs, "field-out"))
+        self.assertIn(" sealed --label stress -- bash ", sealed["STRESS"])
+        public = env_of()
+        self.assertEqual((public["STRESS_SEALED"], public["STRESS_OUT"]), ("false", "field-out"))
+        wf = read(os.path.join(ROOT, ".github", "workflows", "field-stress.yml"))
+        self.assertIn('OUT="$STRESS_OUT" PHASE=prepare', wf)           # field-lab.sh y su registrador, también
+        self.assertIn("env.STRESS_SEALED != 'true'", wf)                # field-out solo se sube si es público
 
 
 if __name__ == "__main__":
