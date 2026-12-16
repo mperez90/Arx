@@ -12,7 +12,7 @@ import time
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import procid, recon, vitals
-from arx.modules.response import _core, freezer
+from arx.modules.response import _base, _core, freezer, intents, nft
 
 
 # ── confinamiento (decisión E): el programa sigue, pero no sale a la red ──────
@@ -322,7 +322,7 @@ def _valid_allow(items) -> list:
     for item in items if isinstance(items, list) else []:
         try:
             proto, ip, port = item
-            ip = str(_core._strict_ip(ip))   # 03-H13: sin zona IPv6 (va a nft y a una línea ExecStartPre), canónica
+            ip = str(nft._strict_ip(ip))   # 03-H13: sin zona IPv6 (va a nft y a una línea ExecStartPre), canónica
             if proto in ("tcp", "udp") and isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536:
                 out.append((proto, ip, port))
         except (TypeError, ValueError):
@@ -347,7 +347,7 @@ def _ensure_allow_sets(level: int) -> bool:
         if f"set {name} " not in listing:
             cmds.append(["nft", "add", "set", "inet", "arx", name, "{", "typeof", "socket", "cgroupv2", "level",
                          str(level), ".", "meta", "l4proto", ".", addr, "daddr", ".", "th", "dport;", "}"])
-        if f"@{name}" not in _core._nft_chain(listing, "output"):
+        if f"@{name}" not in nft._nft_chain(listing, "output"):
             cmds.append(["nft", "insert", "rule", "inet", "arx", "output", "ct", "direction", "original", "socket",
                          "cgroupv2", "level", str(level), ".", "meta", "l4proto", ".", addr, "daddr", ".", "th",
                          "dport", f"@{name}", "accept"])
@@ -471,9 +471,9 @@ def release_all_confinements() -> int:
 def _nft_setup_confine() -> bool:
     """Sets y reglas del confinamiento. Aparte de _nft_setup: un kernel o un nft sin `socket
     cgroupv2` no debe dejar al host sin el resto de la contención."""
-    if not _core._nft_setup():
+    if not nft._nft_setup():
         return False
-    listing = _core._table_listing()
+    listing = nft._table_listing()
     if listing is None:
         return False
     cmds = []
@@ -481,18 +481,18 @@ def _nft_setup_confine() -> bool:
         if f"set {name} " not in listing:
             cmds.append(["nft", "add", "set", "inet", "arx", name,
                          "{", "typeof", "socket", "cgroupv2", "level", f"{level};", "}"])
-        if f"@{name}" not in _core._nft_chain(listing, "output"):
+        if f"@{name}" not in nft._nft_chain(listing, "output"):
             cmds += [["nft", "add", "rule", "inet", "arx", "output", "meta", "oifname", "!=", "lo",
                       "ct", "direction", "original", "socket", "cgroupv2", "level", str(level),
                       f"@{name}", "drop"],
                      ["nft", "add", "rule", "inet", "arx", "output", "ct", "direction", "original",
                       "socket", "cgroupv2", "level", str(level), f"@{name}", "meta", "l4proto",
                       "{", "tcp,", "udp", "}", "th", "dport", "53", "drop"]]
-    return _core._run_nft_cmds(cmds)
+    return nft._run_nft_cmds(cmds)
 
 
 def _can_confine() -> bool:
-    return (_core._is_linux_root() and _core._nft_available() and bool(shutil.which("busctl"))
+    return (_base._is_linux_root() and nft._nft_available() and bool(shutil.which("busctl"))
             and os.path.exists("/sys/fs/cgroup/cgroup.controllers") and _nft_setup_confine())
 
 
@@ -595,9 +595,9 @@ def _already_confined(pid: int, revert: dict) -> bool:
 
 def boot_restore() -> str:
     """Al arrancar, antes de que haya red: lo contenido vuelve al kernel (`arx service restore`)."""
-    if not (_core._is_linux_root() and _core._nft_available()):
+    if not (_base._is_linux_root() and nft._nft_available()):
         return tr("requires Linux + root with nftables")
-    if not _core._nft_setup():
+    if not nft._nft_setup():
         return tr("nftables present but the arx table could not be prepared")
     can_confine = _nft_setup_confine()  # el set debe existir cuando systemd arranque a los confinados
     try:   # 0.1.2: la regla del vigía del DNS (arx-dnsearly), antes de que arranque él y antes que la red
@@ -612,11 +612,11 @@ def boot_restore() -> str:
     except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
         vitals.swallowed("response.boot_restore", _err)
         pass
-    reset = _core.restore_kernel_blocks()
+    reset = nft.restore_kernel_blocks()
     confined = _restore_confinements() if can_confine else 0
     msg = tr("containment back in the kernel: {blocks} · confinements: {confined}",
              blocks=(reset or {}).get("detail") or tr("nothing was missing"), confined=confined)
-    _core.record({"kind": "boot_restore", "detail": msg})
+    _base.record({"kind": "boot_restore", "detail": msg})
     return msg
 
 
@@ -652,7 +652,7 @@ def _confine(exe: str, pids: list[int], finding: dict) -> tuple[str, dict | None
     """Confina lo que puede. Devuelve (estado, revert, pids que NO se pudieron confinar)."""
     revert = {"tool": "confine", "exe": exe, "units": [], "scopes": []}
     left = []
-    with _core._write_ahead(finding, {**_confine_plan(pids), "exe": exe}, None) as w:   # 03-H8: anotado antes
+    with intents._write_ahead(finding, {**_confine_plan(pids), "exe": exe}, None) as w:   # 03-H8: anotado antes
         if not w.ok:
             return w.refusal, None, []
         for pid in pids:
@@ -700,7 +700,7 @@ def _release_confinement(revert: dict) -> str:
     for pid in revert.get("stopped") or []:
         mine = exes.get(str(pid), exe)  # cada miembro de la familia, con su propio programa
         # anti reutilización de PID: solo si sigue siendo el mismo programa, y por pidfd
-        if isinstance(pid, int) and pid > 1 and isinstance(mine, str) and _core._signal(pid, signal.SIGCONT, exe=mine):
+        if isinstance(pid, int) and pid > 1 and isinstance(mine, str) and _base._signal(pid, signal.SIGCONT, exe=mine):
             done.append(f"pid {pid}")
     return tr("network restored to: {what}", what=", ".join(done) or "—")
 
@@ -742,7 +742,7 @@ def _extend_containment(blk: dict) -> int:
     revert = blk.get("revert") if isinstance(blk.get("revert"), dict) else {}
     exe, tool = revert.get("exe"), revert.get("tool")
     if tool not in ("sigstop", "confine") or not isinstance(exe, str) or revert.get("pid_only") \
-            or not _core._is_linux_root() or shared_exe(exe):
+            or not _base._is_linux_root() or shared_exe(exe):
         return 0
     from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
     if tool == "sigstop" and exe.startswith(baseline._SYSTEM_DIRS):
@@ -754,7 +754,7 @@ def _extend_containment(blk: dict) -> int:
         for pid in pids:
             if pid in (revert.get("pids") or []):
                 continue
-            if _core._signal(pid, signal.SIGSTOP, **_core._identity_of(exe, births, pid)):
+            if _base._signal(pid, signal.SIGSTOP, **_core._identity_of(exe, births, pid)):
                 new.append(pid)
         revert["pids"] = list(revert.get("pids") or []) + new
         if _core._births_json(births, new):  # su SIGCONT, por nacimiento
@@ -776,7 +776,7 @@ def _extend_containment(blk: dict) -> int:
                 new.append(pid)
                 continue
             # no se pudo confinar: suspendido hasta que decidas, nunca libre y con red
-            if not _core._signal(pid, signal.SIGSTOP, **_core._identity_of(exe, births, pid)):
+            if not _base._signal(pid, signal.SIGSTOP, **_core._identity_of(exe, births, pid)):
                 continue
             revert["stopped"] = list(revert.get("stopped") or []) + [pid]
             new.append(pid)
@@ -784,7 +784,7 @@ def _extend_containment(blk: dict) -> int:
         with config.locked():   # 03-H7
             _core._save_blocks([{**b, "revert": revert} if b.get("fp") == blk.get("fp") else b
                           for b in _core._load_blocks()])
-        _core.record({"kind": "containment_extended", "detail": blk.get("detail"), "result": new})
+        _base.record({"kind": "containment_extended", "detail": blk.get("detail"), "result": new})
     return len(new)
 
 
@@ -880,7 +880,7 @@ def _confine_unit(unit: str, cgroup: str, finding: dict) -> tuple[str, dict | No
     if is_ssh:   # lo que _confine_ssh_instances tocaría (sus drop-ins sobreviven a un reinicio)
         plan["templates"] = [{"template": t, "path": f"system.slice/system-{t}.slice", "set": _CONFINE_SETS[2],
                               "allow": entry["allow"]} for t in _ssh_templates()]
-    with _core._write_ahead(finding, plan, None) as w:   # 03-H8: anotado antes de los drop-ins y del set
+    with intents._write_ahead(finding, plan, None) as w:   # 03-H8: anotado antes de los drop-ins y del set
         if not w.ok:
             return w.refusal, None
         if is_ssh:

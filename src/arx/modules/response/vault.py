@@ -12,7 +12,7 @@ from arx import config
 from arx.i18n import tr
 from arx.modules import vitals
 from arx.redact import printable
-from arx.modules.response import _core, quarantine
+from arx.modules.response import _base, _core, quarantine
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -72,7 +72,7 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
                 continue
             finally:
                 os.close(fd)
-            manifest[path] = {"key": key, "sha256": digest.hexdigest(), **meta, "backed_at": _core._iso(_core._now()),
+            manifest[path] = {"key": key, "sha256": digest.hexdigest(), **meta, "backed_at": _base._iso(_base._now()),
                               **({"link_target": link} if link else {})}
             n += 1
     config.write_json(_vault_manifest_path(), manifest)
@@ -128,10 +128,10 @@ def _read_for_vault(path: str) -> tuple[bytes, os.stat_result, str | None] | Non
         return None
     fd, st, label, _link = src
     try:
-        if st.st_size > _core.VAULT_MEM_MAX:
+        if st.st_size > _base.VAULT_MEM_MAX:
             return None
-        data = safepath.read_fd(fd, _core.VAULT_MEM_MAX + 1)
-        return (data, st, label) if len(data) <= _core.VAULT_MEM_MAX else None
+        data = safepath.read_fd(fd, _base.VAULT_MEM_MAX + 1)
+        return (data, st, label) if len(data) <= _base.VAULT_MEM_MAX else None
     except OSError:
         return None
     finally:
@@ -181,7 +181,7 @@ def _vault_limits(cfg: dict | None = None) -> tuple[int, int]:
         except (TypeError, ValueError):
             n = default
         return min(max(n, lo), hi) << 20
-    return mb("quota_mb", _core.VAULT_QUOTA_MB, 64, 1 << 20), mb("max_file_mb", _core.VAULT_FILE_MAX_MB, 1, 1024)
+    return mb("quota_mb", _base.VAULT_QUOTA_MB, 64, 1 << 20), mb("max_file_mb", _base.VAULT_FILE_MAX_MB, 1, 1024)
 
 
 _usage: dict = {"t": None, "n": 0}
@@ -294,14 +294,14 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
                 done = safepath.replace_file(path, good, mode, owner=_restore_owner(path, meta),
                                              label=_restore_label(path, meta, mode))
         if done == "unsafe":
-            _core.record({"kind": "restore_refused", "detail": path,
+            _base.record({"kind": "restore_refused", "detail": path,
                     "result": tr("the path goes through a link someone else controls: not restored")})
             continue
         if done == "error":
-            _core.record({"kind": "restore_refused", "detail": path, "result": tr("could not be written: not restored")})
+            _base.record({"kind": "restore_refused", "detail": path, "result": tr("could not be written: not restored")})
             continue
         if done == "label":
-            _core.record({"kind": "restore_label", "sev": "high", "detail": path,
+            _base.record({"kind": "restore_label", "sev": "high", "detail": path,
                     "result": tr("restored, but its SELinux label could not be set: run  restorecon -v {path}",
                                  path=printable(path))})
         restored.append(path)

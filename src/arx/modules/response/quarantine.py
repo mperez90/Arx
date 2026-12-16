@@ -18,7 +18,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import procsig
 from arx.redact import printable
-from arx.modules.response import _core, confinement, vault
+from arx.modules.response import _base, _core, confinement, vault
 
 
 _ZEROS = bytes(1 << 20)
@@ -288,7 +288,7 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
 
 
 def _stamp(path: str) -> str:
-    return f"{_core._now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2)}-{os.path.basename(path)[:100]}"
+    return f"{_base._now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2)}-{os.path.basename(path)[:100]}"
 
 
 def _manifest_put(q, entry: dict) -> None:
@@ -302,7 +302,7 @@ def _keep_link(path: str, target: str, lst: os.stat_result, remove: bool, restor
     from arx.modules import safepath
     q = vault._vault_dir() / f"q-{_stamp(path)}"
     entry = {"quarantined_from": path, "link": target, "uid": lst.st_uid, "gid": lst.st_gid, "sha256": None,
-             "at": _core._iso(_core._now()), **({"bfp": bfp} if bfp else {})}
+             "at": _base._iso(_base._now()), **({"bfp": bfp} if bfp else {})}
     how = "copy"
     if remove and safepath.unlink(path, expect=(lst.st_dev, lst.st_ino)):
         how = "link"
@@ -346,12 +346,12 @@ def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
             os.unlink(q)
         except OSError:
             continue
-        manifest[q] = {**manifest[q], "hash_only": True, "rotated": _core._iso(_core._now()),
+        manifest[q] = {**manifest[q], "hash_only": True, "rotated": _base._iso(_base._now()),
                        "why": tr("rotated out of the vault to make room for something that had to be removed")}
         rotated.append(str(manifest[q].get("quarantined_from")))
     if rotated:
         config.write_json(vault._vault_manifest_path(), manifest)
-        _core.record({"kind": "vault_rotated", "sev": "high",
+        _base.record({"kind": "vault_rotated", "sev": "high",
                 "detail": tr("{n} evidence-only copies rotated out of the vault", n=len(rotated)),
                 "result": rotated[:20]})
     return len(rotated)
@@ -364,7 +364,7 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
     quota, cap = vault._vault_limits()
     stamp = _stamp(path)
     meta = {"quarantined_from": path, "mode": stat.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid,
-            "size": st.st_size, "at": _core._iso(_core._now()), **({"bfp": bfp} if bfp else {})}
+            "size": st.st_size, "at": _base._iso(_base._now()), **({"bfp": bfp} if bfp else {})}
     label = selinux.label_of(fd)  # la del fichero que se leyó, para devolverlo como era
     if label:
         meta["selinux"] = label
@@ -375,8 +375,8 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
     # webshell o un dropper. Ahora cuenta lo que ocupa (bloques); el hash, aparte y acotado.
     alloc = st.st_blocks * 512
     # lo pequeño de persistencia se copia siempre; lo demás deja libre la reserva (O-N1)
-    small = persistence and alloc <= _core.PERSIST_SMALL and st.st_size <= _core.PERSIST_SMALL
-    limit = quota if small else quota - quota // _core.VAULT_RESERVE_FRACTION
+    small = persistence and alloc <= _base.PERSIST_SMALL and st.st_size <= _base.PERSIST_SMALL
+    limit = quota if small else quota - quota // _base.VAULT_RESERVE_FRACTION
     why = None
     if no_copy and not small:
         why = tr("the copy limit of this containment was reached")
@@ -433,7 +433,7 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
     # se dice «en cuarentena»: queda como copia y se avisa
     if remove and not safepath.unlink(path, expect=(st.st_dev, st.st_ino)):
         meta["copy"], how = True, "copy"
-        _core.record({"kind": "quarantine_not_removed", "sev": "high", "detail": path,
+        _base.record({"kind": "quarantine_not_removed", "sev": "high", "detail": path,
                 "result": tr("a copy was kept, but the file could not be removed from its place (it changed, or the "
                              "path is not safe)")})
     manifest[str(q)] = meta
@@ -692,7 +692,7 @@ def reapply_overmounts() -> int:
                                                      st["gid"], st["size"], 0, 0, 0))):
             n += 1
             continue
-        _core.record({"kind": "evidence_overmount_lost", "sev": "high", "detail": dest,
+        _base.record({"kind": "evidence_overmount_lost", "sev": "high", "detail": dest,
                 "result": tr("what Arx had covered on a read-only filesystem is no longer covered and could not be "
                              "covered again ({why}): review it", why=tr("it is no longer the same file") if not same
                              else tr("the mount failed"))})
@@ -774,7 +774,7 @@ def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: 
         pass
     q = vault._vault_dir() / name
     _manifest_put(q, entry)
-    _core.record({"kind": "evidence_moved", "sev": "med", "detail": path,
+    _base.record({"kind": "evidence_moved", "sev": "med", "detail": path,
             "result": tr("it did not fit in the vault ({why}): moved without copying to {where} (same filesystem, no "
                          "extra disk), with no permissions and owned by root; arx restore {q} puts it back", why=why,
                          where=printable(where), q=os.path.basename(str(q)))})
@@ -825,7 +825,7 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
                 entry["renamed_to"] = hidden
                 entry["effect"] = _check_removed(path)
     elif remove:
-        _core.record({"kind": "evidence_not_neutralized", "sev": "high", "detail": path,
+        _base.record({"kind": "evidence_not_neutralized", "sev": "high", "detail": path,
                 "result": tr("it did not fit in the vault ({why}) and it is owned by root with other names (hard "
                              "links): not touched, review it", why=why)})
     if neutralized:
@@ -837,7 +837,7 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
     _manifest_put(q, entry)
     if neutralized and entry.get("renamed_to"):
         ok = entry.get("effect") in (None, "gone", "not-found")
-        _core.record({"kind": "evidence_neutralized", "sev": "high" if ok else "crit", "detail": path,
+        _base.record({"kind": "evidence_neutralized", "sev": "high" if ok else "crit", "detail": path,
                 "result": tr("it did not fit in the vault ({why}): renamed in place to {name}, a name its reader "
                              "ignores, with no permissions and owned by root; arx restore {q} puts it back",
                              why=why, name=os.path.basename(entry["renamed_to"]), q=os.path.basename(str(q)))
@@ -845,7 +845,7 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
                                     effect=str(entry.get("effect"))))})
         return Kept(str(q), "renamed")
     if neutralized:
-        _core.record({"kind": "evidence_neutralized", "sev": "high", "detail": path,
+        _base.record({"kind": "evidence_neutralized", "sev": "high", "detail": path,
                 "result": tr("it did not fit in the vault ({why}): that name was removed, and the file (it has other "
                              "names) was left with no permissions and owned by root; arx restore {q} puts it back",
                              why=why, q=os.path.basename(str(q))) if entry.get("unlinked") else
@@ -853,7 +853,7 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
                    "root, so its account can neither run nor read it; arx restore {q} gives them back",
                    why=why, q=os.path.basename(str(q)))})
         return Kept(str(q), "neutralized", unlinked=bool(entry.get("unlinked")))
-    _core.record({"kind": "evidence_hash_only", "sev": "high" if remove else "med", "detail": path,
+    _base.record({"kind": "evidence_hash_only", "sev": "high" if remove else "med", "detail": path,
             "result": tr("only its hash and metadata were kept ({why}); the file was not moved", why=why)})
     return None
 
@@ -961,7 +961,7 @@ def forget_quarantined(qid: str) -> str | None:
             pass
         config.write_json(vault._vault_manifest_path(), manifest)
     vault._usage["t"] = None
-    _core.record({"kind": "quarantine_forgotten", "sev": "med", "detail": meta.get("quarantined_from"), "result": qid})
+    _base.record({"kind": "quarantine_forgotten", "sev": "med", "detail": meta.get("quarantined_from"), "result": qid})
     return tr("{q} forgotten: it is no longer in the vault", q=qid)
 
 
@@ -1024,7 +1024,7 @@ def restore_quarantined(qid: str) -> str | None:
     if meta.get("bfp"):  # E5: lo devolviste tú; si el mismo fichero vuelve a aparecer, se avisa sin moverlo
         from arx.ai import decisions
         decisions.record_reverted(meta["bfp"], "restore", detail=dest)
-    _core.record({"kind": "quarantine_restored", "detail": dest, "result": done})
+    _base.record({"kind": "quarantine_restored", "detail": dest, "result": done})
     return done
 
 
@@ -1188,7 +1188,7 @@ def _kill_and_quarantine(finding: dict) -> str:
             parts.append(kept_text(q, exe))
         else:
             parts.append(tr("copy kept in quarantine: {q}", q=os.path.basename(q)))
-    killed = sum(_core._signal(pid, signal.SIGKILL, **_core._identity_of(exe, births, pid)) for pid in pids)
+    killed = sum(_base._signal(pid, signal.SIGKILL, **_core._identity_of(exe, births, pid)) for pid in pids)
     parts.insert(0, tr("{killed} process(es) terminated", killed=killed) if pids else tr("no process left alive"))
     return " · ".join(parts)
 

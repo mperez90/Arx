@@ -12,7 +12,7 @@ import time
 from arx import runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _core, confinement
+from arx.modules.response import _base, _core, confinement
 
 
 HOLD_STOP_S = 20   # lo que se espera a que systemd pare la zona antes de matarla
@@ -56,7 +56,7 @@ def _stop_hold_area() -> None:
             time.sleep(0.05)
         _drop_cell(cell)
     if ended:
-        _core.record({"kind": "hold_ended_orphan", "sev": "med", "detail": _HOLD_UNIT,
+        _base.record({"kind": "hold_ended_orphan", "sev": "med", "detail": _HOLD_UNIT,
                 "result": tr("{n} held process(es) with no block left (the state was lost or emptied): ended when "
                              "uninstalling, as stopping the holding area would have done", n=len(ended))})
     try:
@@ -70,7 +70,7 @@ def _stop_hold_area() -> None:
                 runcmd.run(argv, capture_output=True, timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        _core.record({"kind": "hold_area_stop_slow", "sev": "high", "detail": _HOLD_UNIT,
+        _base.record({"kind": "hold_area_stop_slow", "sev": "high", "detail": _HOLD_UNIT,
                 "result": tr("the holding area did not stop within {s} s: everything in it was ended with SIGKILL",
                              s=HOLD_STOP_S)})
     try:
@@ -111,7 +111,7 @@ _ORIGIN_RE = re.compile(r"[A-Za-z0-9@_.:\\-]{1,200}(?:/[A-Za-z0-9@_.:\\-]{1,200}
 def _can_freeze() -> bool:
     """Linux + root + systemd + cgroup v2 con congelador (cgroup.freeze llegó en Linux 5.2: con un 4.18 de cgroup v2 se
     creaba la zona para nada; tercera ronda, O-N5)."""
-    if not (_core._is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(shutil.which("busctl"))
+    if not (_base._is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(shutil.which("busctl"))
             and os.path.isdir("/run/systemd/system") and os.path.exists(f"{CGROUP_FS}/cgroup.controllers")):
         return False
     own = confinement._cgroup_of(os.getpid()) or "init.scope"
@@ -381,7 +381,7 @@ def _release_cells(revert: dict) -> set[int]:
             if not os.path.isdir(f"{CGROUP_FS}/{origin}"):
                 if proc.send(signal.SIGKILL):
                     ended.add(pid)
-                    _core.record({"kind": "hold_ended_origin_gone", "sev": "med", "detail": str(revert.get("exe") or pid),
+                    _base.record({"kind": "hold_ended_origin_gone", "sev": "med", "detail": str(revert.get("exe") or pid),
                             "result": tr("released, but its service or session ({origin}) no longer exists: ended "
                                          "instead of resuming it outside any unit", origin=origin)})
                 continue
