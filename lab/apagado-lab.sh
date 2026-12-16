@@ -158,23 +158,38 @@ within 180 running || true
 within 60 v systemctl is-active -q arx || true
 sleep 20   # el guardián, ya en su bucle
 # D2: un reinicio de verdad que se cancela al momento. Lo lanza una unidad sin dependencias por defecto (sigue viva
-# aunque se paren las sesiones), que al acabar vuelve a arrancar lo que necesita el lab para entrar
+# aunque se paren las sesiones) y deja lo que ve en /var/lib; el lab lo lee tras reiniciar la VM (el agente de Lima no
+# vuelve a conectar en ese mismo arranque)
 P=$(guard_pid)
-vsh "rm -f /run/arxlab-cancel.txt; systemd-run --unit=arxlab-cancel -p DefaultDependencies=no --collect sh -c '\
-  systemctl start --no-block reboot.target; sleep 1; systemctl cancel; sleep 40; \
-  { systemctl is-active arx; systemctl show -p MainPID --value arx; systemctl is-active arx-dnsearly; } \
-    > /run/arxlab-cancel.txt; \
-  systemctl start ssh.service ssh.socket sshd-vsock.socket lima-guestagent.service >/dev/null 2>&1; true'" \
-  >/dev/null 2>&1
-sleep 50
-within 180 vsh "test -s /run/arxlab-cancel.txt" || true
-CANCEL=$(vsh "cat /run/arxlab-cancel.txt 2>/dev/null" | tr '\n' ' ')
-echo "  tras el reinicio cancelado: arx, su pid y el vigía: $CANCEL (antes, pid $P)"
+limactl shell "$VM" sudo tee /var/lib/arxlab-cancel.sh >/dev/null <<'SH'
+#!/bin/sh
+systemctl start --no-block reboot.target
+sleep 1
+systemctl cancel
+sleep 60
+{
+  systemctl is-active arx
+  systemctl show -p MainPID --value arx
+  systemctl is-active arx-dnsearly
+  python3 -c 'import sys; sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+from arx.modules import selfprotect
+print(bool((selfprotect.ask_gate({"op": "status"}) or {}).get("shutdown")))'
+} > /var/lib/arxlab-cancel.txt
+sync
+SH
+vsh "chmod 755 /var/lib/arxlab-cancel.sh; rm -f /var/lib/arxlab-cancel.txt; \
+  systemd-run --unit=arxlab-cancel -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-cancel.sh" >/dev/null 2>&1
+sleep 75
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
+within 180 running || true
+CANCEL=$(vsh "cat /var/lib/arxlab-cancel.txt 2>/dev/null" | tr '\n' ' ')
+echo "  tras el reinicio cancelado: arx, su pid, el vigía y el permiso de systemd en el gate: $CANCEL (antes, pid $P)"
 back() { set -- $CANCEL; [ "${1:-}" = active ] && [ "${2:-0}" != 0 ] && [ "${3:-}" = active ]; }
 check "el guardián y el vigía, otra vez en marcha" back
 cancelled() { vsh "grep -q 'a shutdown started and was cancelled\|un apagado empezó y se canceló' /var/lib/arx/incidents.jsonl"; }
-check "y queda el aviso alto del apagado cancelado" within 120 cancelled
-check "el gate ya no da a systemd poder sobre Arx" test "$(gate_shutdown)" = "False"
+check "y queda el aviso alto del apagado cancelado" within 60 cancelled
+gate_off() { set -- $CANCEL; [ "${4:-}" = False ]; }
+check "el gate ya no da a systemd poder sobre Arx" gate_off
 
 limactl stop "$VM" >/dev/null 2>&1
 echo

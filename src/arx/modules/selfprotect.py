@@ -1865,7 +1865,7 @@ class Keeper:
         from arx.modules import dnsearly
         units = ["arx.service"] + (["arx-dnsearly.service"] if dnsearly.installed() else [])
         started = [u for u in units if sdbus.start_unit(u)]
-        self._event("shutdown_cancelled", started=started, units=units)
+        self._event("self_shutdown_cancelled", started=started, units=units)
 
     def _remember_dns_watch(self) -> None:
         """El vigía del DNS, una vez instalado, queda en el estado sellado del gate: si luego faltan su unidad y lo que
@@ -4367,7 +4367,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": why,
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
-        elif a == "shutdown_cancelled":   # 0.1.2 · apagado
+        elif a == "self_shutdown_cancelled":   # 0.1.2 · apagado
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("a shutdown started and was cancelled while Arx was stopping: Arx started again "
                                      "({units})", units=", ".join(e.get("started") or []) or "—"),

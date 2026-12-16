@@ -249,9 +249,16 @@ class ACancelledShutdownBringsArxBack(unittest.TestCase):
         self.follow([], "running")
         self.assertFalse(self.k.shutdown)
         self.assertEqual(self.started, ["arx.service", "arx-dnsearly.service"])
-        f = selfprotect.findings([e for e in self.k.events if e["action"] == "shutdown_cancelled"])
+        f = selfprotect.findings([e for e in self.k.events if e["action"] == "self_shutdown_cancelled"])
         self.assertEqual([(x["sev"], x["kind"]) for x in f], [("high", "self_tamper")])
         self.assertIn("se canceló", f[0]["detail"])
+
+    def test_the_guard_turns_the_gate_event_into_a_high_finding(self):
+        from arx.modules import gate
+        out = gate.findings([{"at": time.time(), "action": "self_shutdown_cancelled",
+                              "started": ["arx.service", "arx-dnsearly.service"]}])
+        self.assertEqual([(f["sev"], f["kind"]) for f in out], [("high", "self_tamper")])
+        self.assertIn("arx.service, arx-dnsearly.service", out[0]["detail"])
 
     def test_without_reading_both_nothing_is_started(self):
         self.k.shutdown = True
