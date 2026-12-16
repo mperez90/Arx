@@ -9543,6 +9543,16 @@ ES = {
         "un apagado empezó y se canceló mientras Arx se paraba: Arx volvió a arrancar ({units})",
     "a shutdown that is cancelled halfway is unusual: if it was not you, look at who started it":
         "un apagado que se cancela a medias no es lo normal: si no fuiste tú, mira quién lo empezó",
+    "a shutdown has been halfway for {m} min with the system still running: Arx is back on guard ({units})":
+        "un apagado lleva {m} min a medias con el sistema todavía en marcha: Arx vuelve a vigilar ({units})",
+    "a shutdown that never ends leaves the server running with its services stopped: if it was not you, look at who started it and which unit does not stop":
+        "un apagado que no acaba deja el servidor en marcha con sus servicios parados: si no fuiste tú, mira quién lo "
+        "empezó y qué unidad no se para",
+    "what answers on systemd's private socket (/run/systemd/private) is not systemd: Arx does not take its answers":
+        "lo que contesta en el socket privado de systemd (/run/systemd/private) no es systemd: Arx no da por buenas sus "
+        "respuestas",
+    "systemd's answers decide when Arx lets itself be stopped; nobody legitimate puts something else in its place":
+        "lo que contesta systemd decide cuándo se deja parar Arx; nadie legítimo pone otra cosa en su lugar",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":

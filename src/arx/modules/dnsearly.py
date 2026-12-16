@@ -41,6 +41,7 @@ RL_SET = "dnse_rl"
 RLQ_SET = "dnse_rlq"
 UNIT = "arx-dnsearly.service"
 EXIT_BUDGET_S = 7.0    # una salida aceptada, por debajo de su TimeoutStopSec (10 s)
+STOP_DEADLINE_S = 9.0  # del SIGTERM a haber salido, decidir incluido: por debajo de su TimeoutStopSec (10 s)
 UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"
 STORE = "dns_early.json"
 FORMAT = 1
@@ -633,7 +634,7 @@ def _close_quiet(s) -> None:
 
 # todo lo que usa el bucle, cargado antes de empezar: el código instalado puede cambiar bajo este proceso (una
 # actualización) y lo que se cargara después vendría de otra versión
-PRELOAD = ("fcntl", "termios", "arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch",
+PRELOAD = ("fcntl", "termios", "arx.sdbus", "arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch",
            "arx.modules.netcover", "arx.modules.dnstunnel", "arx.modules.selfnet", "arx.modules.flowwatch",
            "arx.modules.selfprotect", "arx.modules.upgrade_permit", "arx.modules.gate", "arx.modules.pkgdb",
            "arx.modules.fsworker", "arx.modules.safepath", "arx.modules.response")
@@ -684,10 +685,11 @@ def run_service(cfg: dict | None = None) -> int:
             w._drain_answers()
             w.close()
             w.persist(force=True)
-        except Exception:  # noqa: BLE001 - salir no depende de poder guardar
-            pass
+        except Exception as _err:  # noqa: BLE001 - salir no depende de poder guardar
+            vitals.swallowed("dnsearly.run_service.leaving", _err)
     policy = selfprotect.StopPolicy(cfg, record=refused, shutdown=shutting_down, live_settings=True,
-                                    unit=UNIT, on_leave=leaving, exit_budget=EXIT_BUDGET_S)
+                                    unit=UNIT, on_leave=leaving, exit_budget=EXIT_BUDGET_S,
+                                    stop_deadline=STOP_DEADLINE_S)
     policy.install()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     last_dog = float("-inf")
@@ -841,12 +843,17 @@ def sealed() -> bool:
         return False
 
 
+def present() -> bool:
+    """¿Está el vigía en este host según el disco? Su unidad, o lo que selló Arx al instalarlo."""
+    return os.path.exists(UNIT_PATH) or sealed()
+
+
 def installed(ask: bool = True) -> bool:
     """¿Hay vigía del DNS en este host? Su unidad, lo que selló Arx al instalarlo o el estado sellado del gate, que lo
     recuerda desde que lo vio instalado hasta una retirada de Arx con su permiso: mientras uno lo diga, sigue en la
     identidad, en el barrido y en los drop-ins de la autoprotección. En el gate se mira su memoria; fuera, con `ask`, se
     le pregunta."""
-    if os.path.exists(UNIT_PATH) or sealed():
+    if present():
         return True
     from arx.modules import selfprotect
     known = selfprotect._dns_known.get("gate")
@@ -864,7 +871,10 @@ def findings(now: float | None = None) -> list[dict]:
     now = time.time() if now is None else now
     if not installed():
         return []
+    from arx.modules import service
     if not os.path.exists(UNIT_PATH):
+        if not os.path.exists(service.UNIT_PATH):   # Arx ya no está instalado: nada que echar en falta
+            return []
         return [{"sev": "high", "kind": "self_tamper",
                  "detail": tr("the unit of Arx's DNS watch is missing ({path}): Arx installed it", path=UNIT_PATH),
                  "why": tr("without it the DNS watch does not start at the next boot; to put it back:  sudo arx service "

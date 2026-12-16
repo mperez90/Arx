@@ -2,8 +2,8 @@
 
   · los trabajos de systemd se leen por su socket privado (ListJobs), sin lanzar ningún proceso, y solo si al otro lado
     está PID 1; si no contesta, `systemctl list-jobs`;
-  · un apagado es un start de shutdown.target con uno de reboot, poweroff, halt, kexec, soft-reboot o final.target, con
-    el nombre exacto, o PID 1 ya es systemd-shutdown;
+  · un apagado es un start de shutdown.target con uno de reboot, poweroff, halt, kexec, soft-reboot o final.target y el
+    del servicio que lo acaba (systemd-reboot.service…), con el nombre exacto, o PID 1 ya es systemd-shutdown;
   · el gate lo comprueba por su cuenta; si el apagado se cancela, vuelve a arrancar al guardián y al vigía y lo avisa;
   · que el vigía está instalado queda en el estado sellado del gate."""
 import os
@@ -29,6 +29,23 @@ def job(i, unit, kind):
 
 
 JOBS = [job(12, "poweroff.target", "start"), job(13, "shutdown.target", "start"), job(7, "arx.service", "stop")]
+SVC = {"reboot.target": "systemd-reboot.service", "poweroff.target": "systemd-poweroff.service",
+       "halt.target": "systemd-halt.service", "kexec.target": "systemd-kexec.service",
+       "soft-reboot.target": "systemd-soft-reboot.service", "final.target": "systemd-reboot.service"}
+
+
+def real(target="reboot.target"):
+    """Los trabajos de un apagado de verdad hacia ese destino."""
+    return [(target, "start"), (SVC[target], "start"), ("shutdown.target", "start")]
+
+
+class _Clean(unittest.TestCase):
+    """Lo que es de todo el proceso (el reposo del disco del gate, lo que vio sdbus) empieza y acaba limpio."""
+
+    def setUp(self):
+        self.addCleanup(config._rest.update, on=False)
+        self.addCleanup(sdbus._bus.update, vfs=None, foreign=None)
+        sdbus._bus.update(vfs=None, foreign=None)
 
 
 class FakeManager:
@@ -98,8 +115,9 @@ class FakeManager:
             c.sendall(bytes(h.b) + bytes(body.b))
 
 
-class _Socket(unittest.TestCase):
+class _Socket(_Clean):
     def setUp(self):
+        super().setUp()
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         self.path = os.path.join(self.d, "private")
@@ -132,8 +150,10 @@ class TheJobsFromItsSocket(_Socket):
     def test_the_private_socket_only_counts_with_pid_1_on_the_other_side(self):
         self.fake(JOBS)
         with mock.patch.object(sdbus, "PRIVATE", self.path):
-            self.assertIsNone(sdbus.list_jobs(self.path))          # un socket puesto ahí por otro: nada
-            with mock.patch.object(sdbus, "_peer_pid", lambda s: 1):
+            self.assertIsNone(sdbus.list_jobs(self.path))          # otro proceso al otro lado: nada
+            self.assertEqual(sdbus.foreign()["why"], "peer_pid")
+            with mock.patch.object(sdbus, "_peer_pid", lambda s: 1), \
+                    mock.patch.object(sdbus, "_check_peer", lambda s, deadline=None: None):
                 self.assertEqual(len(sdbus.list_jobs(self.path)), 3)
 
     def test_system_state_and_start_unit(self):
@@ -145,10 +165,18 @@ class TheJobsFromItsSocket(_Socket):
 
 class OnlyARealShutdown(unittest.TestCase):
     def test_exact_names_start_jobs_and_shutdown_target(self):
-        real = [("reboot.target", "start"), ("shutdown.target", "start"), ("arx.service", "stop")]
-        self.assertTrue(selfprotect.shutdown_in(real))
+        self.assertTrue(selfprotect.shutdown_in(real() + [("arx.service", "stop")]))
         for unit in ("poweroff.target", "halt.target", "kexec.target", "soft-reboot.target", "final.target"):
-            self.assertTrue(selfprotect.shutdown_in([(unit, "start"), ("shutdown.target", "start")]), unit)
+            self.assertTrue(selfprotect.shutdown_in(real(unit)), unit)
+
+    def test_without_the_service_that_ends_it_it_is_not_a_shutdown(self):
+        """shutdown.target y final.target llegan también como dependencia de otra unidad: sin el trabajo del servicio
+        que lleva a PID 1 a systemd-shutdown, no es un apagado."""
+        self.assertFalse(selfprotect.shutdown_in([("final.target", "start"), ("shutdown.target", "start")]))
+        self.assertFalse(selfprotect.shutdown_in([("reboot.target", "start"), ("shutdown.target", "start"),
+                                                  ("systemd-reboot.service", "stop")]))
+        self.assertFalse(selfprotect.shutdown_in([("reboot.target", "start"), ("shutdown.target", "start"),
+                                                  ("systemd-rebootx.service", "start")]))
 
     def test_a_unit_with_a_similar_name_is_not_a_shutdown(self):
         for unit in ("reboot.target-x.service", "x@reboot.target.service", "media-usb-reboot.target.mount"):
@@ -163,7 +191,8 @@ class OnlyARealShutdown(unittest.TestCase):
     def test_systemctl_columns_are_read_the_same(self):
         out = mock.Mock(stdout="12 reboot.target-x.service start waiting\n7 arx.service stop running\n", returncode=0)
         self.assertIs(selfprotect.shutting_down(lambda *a, **k: out), False)
-        out = mock.Mock(stdout="12 reboot.target start waiting\n13 shutdown.target start waiting\n", returncode=0)
+        out = mock.Mock(stdout="12 reboot.target start waiting\n13 shutdown.target start waiting\n"
+                        "14 systemd-reboot.service start waiting\n", returncode=0)
         self.assertTrue(selfprotect.shutting_down(lambda *a, **k: out))
 
     def test_pid_1_already_systemd_shutdown_is_a_shutdown(self):
@@ -186,8 +215,9 @@ class OnlyARealShutdown(unittest.TestCase):
             self.assertIs(dnsearly.shutting_down(), False)
 
 
-class TheShutdownCheckUsesThem(unittest.TestCase):
+class TheShutdownCheckUsesThem(_Clean):
     def setUp(self):
+        super().setUp()
         for p in (mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False),
                   mock.patch.dict(selfprotect._jobs_seen, {"at": float("-inf"), "jobs": None})):
             p.start()
@@ -197,7 +227,7 @@ class TheShutdownCheckUsesThem(unittest.TestCase):
         reads = []
         with mock.patch.object(selfprotect.os, "geteuid", lambda: 0), \
                 mock.patch.object(sdbus, "list_jobs", lambda path=None: reads.append(1) or
-                                  [("poweroff.target", "start"), ("shutdown.target", "start"), ("arx.service", "stop")]), \
+                                  real("poweroff.target") + [("arx.service", "stop")]), \
                 mock.patch.object(selfprotect.subprocess, "run", side_effect=AssertionError("sin procesos")):
             jobs = selfprotect.systemd_jobs()
             self.assertTrue(selfprotect.shutting_down())
@@ -206,7 +236,8 @@ class TheShutdownCheckUsesThem(unittest.TestCase):
         self.assertFalse(selfprotect.stop_pending(jobs, "arx-gate.service"))
 
     def test_without_an_answer_from_the_socket_systemctl_says_it(self):
-        out = mock.Mock(stdout="9 reboot.target start waiting\n10 shutdown.target start waiting\n", returncode=0)
+        out = mock.Mock(stdout="9 reboot.target start waiting\n10 shutdown.target start waiting\n"
+                        "11 systemd-reboot.service start waiting\n", returncode=0)
         with mock.patch.object(selfprotect.os, "geteuid", lambda: 0), \
                 mock.patch.object(sdbus, "list_jobs", lambda path=None: None), \
                 mock.patch.object(selfprotect.subprocess, "run", lambda *a, **k: out):
@@ -219,13 +250,15 @@ class TheShutdownCheckUsesThem(unittest.TestCase):
             self.assertIsNone(selfprotect.shutting_down())
 
 
-class ACancelledShutdownBringsArxBack(unittest.TestCase):
+class ACancelledShutdownBringsArxBack(_Clean):
     def setUp(self):
+        super().setUp()
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "s"),
                                                "ARX_CONFIG_DIR": os.path.join(self.d, "c")}),
-                  mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False)):
+                  mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False),
+                  mock.patch.object(selfprotect, "SHUTDOWN_MARK", os.path.join(self.d, "shutdown-seen"))):
             p.start()
             self.addCleanup(p.stop)
         os.makedirs(os.path.join(self.d, "s"))
@@ -244,7 +277,7 @@ class ACancelledShutdownBringsArxBack(unittest.TestCase):
 
     def test_cancelled_it_starts_the_guard_and_the_dns_watch_and_says_so(self):
         self.k.shutdown = True
-        self.follow([("reboot.target", "start"), ("shutdown.target", "start")], "stopping")
+        self.follow(real(), "stopping")
         self.assertTrue(self.k.shutdown)                # sigue el apagado: nada
         self.assertEqual(self.started, [])
         self.follow([], "running")
@@ -326,14 +359,20 @@ class TheGateStaysToTheEnd(unittest.TestCase):
         self.assertEqual(g.stop_signal, _signal.SIGTERM)
 
 
-class TheGateRemembersTheDnsWatch(unittest.TestCase):
+class TheGateRemembersTheDnsWatch(_Clean):
     def setUp(self):
+        super().setUp()
+        from arx.modules import service
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         self.unit = os.path.join(self.d, "arx-dnsearly.service")
+        self.guard_unit = os.path.join(self.d, "arx.service")
+        open(self.guard_unit, "w").close()
         for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "s"),
                                                "ARX_CONFIG_DIR": os.path.join(self.d, "c")}),
-                  mock.patch.object(dnsearly, "UNIT_PATH", self.unit)):
+                  mock.patch.object(dnsearly, "UNIT_PATH", self.unit),
+                  mock.patch.object(service, "UNIT_PATH", self.guard_unit),
+                  mock.patch.object(selfprotect, "SHUTDOWN_MARK", os.path.join(self.d, "shutdown-seen"))):
             p.start()
             self.addCleanup(p.stop)
         os.makedirs(os.path.join(self.d, "s"))

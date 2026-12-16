@@ -978,6 +978,13 @@ def uninstall() -> int:
         pass
     # 0.1.2: el vigía del DNS se va con el guardián, mientras el gate (que dice si la ventana está abierta) sigue
     systemctl("disable", "--now", "arx-revive.timer", "arx", "arx-firewall", "arx-dnsearly", check=False)
+    # y el gate, todavía en marcha, deja de recordarlo (si no, una instalación posterior sin vigía lo echaría en falta)
+    try:
+        Path(DNSEARLY_UNIT_PATH).unlink()
+    except OSError:
+        pass
+    _seal_extra([DNSEARLY_UNIT_PATH], add=False)
+    selfprotect.ask_gate({"op": "forget_dns_watch"})
     # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta. Salvo
     # que lo lance una persona con un permiso de retirada en el gate (lab de systemd, 0.1.2): el permiso vive en su
     # memoria, y sin él el `apt remove` que viene después se negaba (fallo cerrado). Sigue hasta el paquete, cuyo

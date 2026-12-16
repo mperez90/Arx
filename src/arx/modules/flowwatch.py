@@ -30,6 +30,8 @@ import threading
 import time
 from array import array
 
+from arx.modules import vitals
+
 NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY = 4, 20
 NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
 NLMSG_ERROR, NLMSG_DONE = 2, 3
@@ -828,7 +830,8 @@ def _shell_before(pid: int, proc: str, since: float) -> tuple[str, int | None, i
     try:
         from arx.modules import execfanwatch
         return execfanwatch.shell_exec(pid, start=_start_ticks(pid, proc), since=since)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("flowwatch._shell_before", _err)
         return None
 
 
@@ -842,7 +845,8 @@ def _parent(pid: int, proc: str, known: int | None) -> int | None:
     try:
         from arx.modules import born
         return born.parent_of(pid)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("flowwatch._parent", _err)
         return None
 
 

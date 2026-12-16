@@ -83,9 +83,13 @@ class WhatArxInstalledStaysInstalled(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         self.unit = os.path.join(self.d, "arx-dnsearly.service")
+        from arx.modules import service
+        guard_unit = os.path.join(self.d, "arx.service")   # Arx instalado: solo entonces se echa en falta al vigía
+        open(guard_unit, "w").close()
         for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "state"),
                                                "ARX_CONFIG_DIR": os.path.join(self.d, "cfg")}),
-                  mock.patch.object(dnsearly, "UNIT_PATH", self.unit)):
+                  mock.patch.object(dnsearly, "UNIT_PATH", self.unit),
+                  mock.patch.object(service, "UNIT_PATH", guard_unit)):
             p.start()
             self.addCleanup(p.stop)
 

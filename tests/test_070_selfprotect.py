@@ -31,6 +31,10 @@ class Base(unittest.TestCase):
         self.addCleanup(p.stop)
         self.word = config.hash_word("buena")
         self.cfg = {"protect": {"enabled": True}, "auth_word": self.word}
+        p = mock.patch.object(selfprotect, "SHUTDOWN_MARK", os.path.join(self.d, "shutdown-seen"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(config._rest.update, on=False)   # el reposo del disco de un apagado es de todo el proceso
 
 
 class Programs(unittest.TestCase):
@@ -120,7 +124,8 @@ class StopPolicyTests(Base):
         self.assertTrue(selfprotect.package_transaction(proc))
 
     def test_shutdown_is_read_from_the_jobs_of_systemd(self):
-        out = mock.Mock(stdout="123 reboot.target start waiting\n124 shutdown.target start waiting\n", returncode=0)
+        out = mock.Mock(stdout="123 reboot.target start waiting\n124 shutdown.target start waiting\n"
+                        "125 systemd-reboot.service start waiting\n", returncode=0)
         self.assertTrue(selfprotect.shutting_down(lambda *a, **k: out))
         self.assertIs(selfprotect.shutting_down(
             lambda *a, **k: mock.Mock(stdout="45 apt-daily.service start\n", returncode=0)), False)

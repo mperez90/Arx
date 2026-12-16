@@ -413,6 +413,26 @@ _overlay: dict[str, tuple[bytes, tuple | None]] = {}
 _WRITE_STRIPES = tuple(threading.RLock() for _ in range(64))
 
 
+# 0.1.2 · apagado: el gate sigue vivo hasta el final de un apagado. Mientras se desmontan los sistemas de ficheros, lo
+# que escribiría en el disco espera en memoria (lo `soft`, en la capa de siempre; lo demás no se escribe y lo dice con
+# EROFS) y se escribe si el apagado se cancela o se queda a medias. /run no cuenta: se desmonta lo último.
+_rest = {"on": False}
+
+
+def disk_rest(on: bool) -> int:
+    """Pone o quita el reposo del disco de este proceso. Al quitarlo, escribe lo que esperaba; devuelve cuántos."""
+    _rest["on"] = bool(on)
+    return 0 if on else flush_overlays()
+
+
+def disk_resting() -> bool:
+    return _rest["on"]
+
+
+def _rests(path) -> bool:
+    return _rest["on"] and not str(path).startswith("/run/")
+
+
 def _write_lock(key: str) -> threading.RLock:
     return _WRITE_STRIPES[hash(key) % len(_WRITE_STRIPES)]
 
@@ -859,8 +879,9 @@ def quiesce_writes(budget: float, stripes=None) -> None:
     try:
         cm = locked("logchain", timeout=max(0.05, end - time.monotonic()))
         cm.__enter__()                          # se queda tomado: el proceso sale con él
-    except Exception:  # noqa: BLE001 - sin el cerrojo, se sale igual
-        pass
+    except Exception as _err:  # noqa: BLE001 - sin el cerrojo, se sale igual
+        from arx.modules import vitals
+        vitals.swallowed("config.quiesce_writes", _err)
 
 
 def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
@@ -874,6 +895,11 @@ def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
     except UnicodeEncodeError:  # ruta no UTF-8 de un atacante: se escapa (ida y vuelta exacta)
         raw = json.dumps(data).encode("ascii")
     key, digest = str(path), hashlib.sha256(raw).digest()
+    if _rests(path):
+        if not soft:
+            raise OSError(errno.EROFS, "disk at rest during a shutdown", key)
+        _remember_unwritten(key, raw, path)
+        return True, False
     prev = _last_written.get(key)
     if prev is not None and prev[0] == digest and prev[1] is not None and prev[1] == _file_sig(path):
         if _overlay:   # lo del disco vuelve a ser lo de ahora: lo que esperaba en memoria ya no vale

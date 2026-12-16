@@ -1815,10 +1815,27 @@ def _sd_notify(msg: str) -> None:
             _notify_sock[0] = None
 
 
+REST_EVENTS_MAX = 4096
+_rested: list = []   # lo que se anotaría mientras el disco reposa (un apagado): (ruta o None, entradas)
+
+
+def flush_rested() -> int:
+    """Lo anotado durante el reposo del disco, ya escrito (el apagado se canceló o se quedó a medias)."""
+    held, _rested[:] = list(_rested), []
+    for path, items in held:
+        _append_events(items, path)
+    return sum(len(items) for _path, items in held)
+
+
 def _append_events(items: list[dict], path=None) -> None:
     """Lo decidido, a gate_events.jsonl (el guardián lo lee por cursor y lo convierte en hallazgos), o las aperturas
-    sensibles a gate_files.jsonl. Fuera del camino de la respuesta: en el hilo que anota."""
+    sensibles a gate_files.jsonl. Fuera del camino de la respuesta: en el hilo que anota. Con el disco en reposo (un
+    apagado), espera en memoria (acotado)."""
     if not items:
+        return
+    if config.disk_resting():
+        if sum(len(x) for _p, x in _rested) < REST_EVENTS_MAX:
+            _rested.append((path, list(items)))
         return
     path = path or events_path()
     try:
@@ -1842,7 +1859,10 @@ def _proc_start() -> int | None:
 
 def _save_status(g: Gate) -> None:
     """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
-    no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s)."""
+    no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s). Con el disco en reposo (un
+    apagado), después."""
+    if config.disk_resting():
+        return
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
            bool(_seccomp_state.get("on")), len(_refused_where),
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
@@ -2003,6 +2023,7 @@ def _verifier_only(cfg: dict | None) -> int:
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
     keeper.serve()
+    keeper.start_follow()
     keeper.sync()
     _sd_notify("READY=1")
     print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
@@ -2073,6 +2094,7 @@ def run_service(cfg: dict | None = None) -> int:
                                                               "link_fd"))
             if isinstance(fd, int) and fd >= 0]
         keeper.serve()
+        keeper.start_follow()
         keeper.sync()
 
         def watchdog():
@@ -2101,7 +2123,7 @@ def run_service(cfg: dict | None = None) -> int:
                 while g.files:
                     reads.append(g.files.popleft())
                 _append_events(reads, files_path())
-                if any(e.get("action") == "avalanche" for e in items):
+                if any(e.get("action") == "avalanche" for e in items) and not config.disk_resting():
                     st = config.read_json(_state_path(), {}) or {}
                     st["avalanche"] = {"at": time.time(), "count": max(e.get("count", 0) for e in items)}
                     config.write_json(_state_path(), st)
@@ -2527,7 +2549,8 @@ ProtectKernelModules=true
 ProtectKernelLogs=true
 ProtectClock=true
 ProtectHostname=true
-RestrictAddressFamilies=AF_UNIX
+# AF_NETLINK, for sock_diag: who answers on systemd's private socket (the other end has to be one of PID 1's sockets)
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
