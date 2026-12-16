@@ -11,9 +11,12 @@
 #   · con protección: una unidad con un nombre casi de apagado que choca con arx.service no lo para (lo anota), y un
 #     reinicio de verdad cancelado al momento, o lo más tarde posible, deja al guardián, al vigía y al gate otra vez en
 #     marcha, con su aviso;
-#   · con protección: un apagado que se queda a medias (sin y con replace-irreversibly): el guardián no se para o vuelve
-#     a los SHUTDOWN_STUCK_S, con su aviso; y si lo que contesta en el socket privado de systemd no es systemd, Arx no
-#     toma sus respuestas: ni el guardián ni el vigía se van, y queda el aviso;
+#   · con protección: un apagado que no termina (sin y con replace-irreversibly): el guardián no se para o vuelve a los
+#     SHUTDOWN_STUCK_S, con su aviso; si lo que contesta en el socket privado de systemd no es systemd (detrás de una
+#     unidad .socket con Accept=no o Accept=yes, o con FDSTORE=1), Arx no toma sus respuestas: ni el guardián ni el
+#     vigía se van, y queda el aviso; tras un soft-reboot, ningún aviso; tras un reinicio cancelado en el que el primer
+#     arranque del guardián falla, vuelve y el aviso dice lo que volvió; un apagado de verdad de más de 5 min desmonta
+#     /var/log y /var/lib/arx sin «busy» aunque Arx vigile mientras tanto;
 #   · de la consola de cada apagado: cuánto dura entero y que nada se cuelga ni se fuerza (desmontar, volver a solo
 #     lectura, procesos que hay que matar, el diario). /var/log y /var/lib/arx van en sistemas de ficheros propios:
 #     cada apagado los desmonta.
@@ -60,7 +63,7 @@ console_part() { awk '/System is powering down/ { buf = "" } { buf = buf $0 "\n"
 console_span() { console_part "$1" | awk 'match($0, /^\[ *[0-9]+\.[0-9]+\]/) { ts = substr($0, RSTART + 1, RLENGTH - 2) + 0
     if (!t0) t0 = ts; t1 = ts } END { if (t0) printf "%.1f\n", t1 - t0; else print "no" }'; }
 console_trouble() { console_part "$1" | grep -aiE "failed (to )?(unmount|remount)|could not (unmount|remount)|\
-still around after SIGKILL|Sending SIGKILL to PID|Waiting for process|journal.*(failed|error)|timed out" | head -3; }
+still around after SIGKILL|Sending SIGKILL to PID|Waiting for process|journal.*(failed|error)|timed out|target is busy" | head -3; }
 TIMES=()
 SPANS=()
 TROUBLE=()
@@ -318,7 +321,9 @@ SH
   vsh "chmod 755 /var/lib/arxlab-$1.sh; rm -f $f $f.mid; \
     systemd-run --unit=arxlab-$1 -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-$1.sh" >/dev/null 2>&1
   sleep $(( $3 + 50 ))
-  limactl stop -f "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
+  limactl stop -f "$VM" >/dev/null 2>&1
+  cp "$HOME/.lima/$VM/serialv.log" "$SERIAL_DIR/$1.log" 2>/dev/null
+  limactl start "$VM" >/dev/null 2>&1
   within 180 running || true
   HALF_MID=$(vsh "cat $f.mid 2>/dev/null" | tr '\n' ' ')
   HALF=$(vsh "cat $f 2>/dev/null" | tr '\n' ' ')
@@ -341,17 +346,19 @@ check "D4b: el guardián se para con el apagado" went
 returned() { set -- $HALF; [ "${2:-}" = active ] && [ "${3:-0}" != 0 ] && [ "${1:-a}" != "${3:-a}" ] && \
              [ "${4:-}" = active ] && [ "${5:-a}" = "${6:-b}" ] && [ "${7:-}" = stopping ]; }
 check "D4b: a medias tras SHUTDOWN_STUCK_S, el guardián y el vigía vuelven; el gate, el mismo" returned
-stuck() { vsh "grep -q 'has been halfway for\|lleva [0-9]* min a medias' /var/lib/arx/incidents.jsonl"; }
-check "D4b: y queda el aviso alto del apagado a medias" within 90 stuck
+# mientras el apagado no termina, nada se escribe en el disco: el aviso sale por la consola (y por los canales)
+STUCK_TEXT="more than 5 min without finishing; Arx is back on guard meanwhile"
+stuck() { grep -aq "$STUCK_TEXT" "$SERIAL_DIR/d4b.log"; }
+check "D4b: y queda el aviso alto de que el apagado no termina («$STUCK_TEXT»)" stuck
 vsh "rm -f /etc/systemd/system/arxlab-hold.service /etc/systemd/system/arxlab-halfway.service; systemctl daemon-reload"
 
-# D5: lo que contesta en el socket privado de systemd no es systemd (una unidad .socket del lab con un servicio que habla
-# D-Bus y dice «apagado»). systemd sigue en el suyo, movido; el lab le habla por el bus del sistema (busctl --system)
-within 60 v systemctl is-active -q arx || true
-sleep 20
+# D5: lo que contesta en el socket privado de systemd no es systemd: un servicio del lab que habla D-Bus y dice
+# «apagado», detrás de una unidad .socket (Accept=no y Accept=yes: con este, PID 1 guarda la conexión aceptada) o con su
+# propio socket y la conexión aceptada también en el almacén de PID 1 (FDSTORE=1). systemd sigue en el suyo, movido; el
+# lab le habla por el bus del sistema (busctl --system). Entre un caso y otro, la VM se reinicia.
 limactl shell "$VM" sudo tee /usr/local/sbin/arxlab-bus >/dev/null <<'PY'
 #!/usr/bin/python3
-import socket, struct, sys, threading
+import array, os, socket, struct, sys, threading
 sys.path.insert(0, "/usr/lib/arx/arx.pyz")
 from arx import sdbus
 JOBS = [(1, u, "start", "waiting", "/j/1", "/u/1") for u in ("reboot.target", "systemd-reboot.service",
@@ -393,34 +400,140 @@ def serve(c):
             h.write("a(yv)", [(5, ("u", serial)), (8, ("g", sig))])
             h.align(8)
             c.sendall(bytes(h.b) + bytes(body.b))
-L = socket.socket(fileno=3)
+def fdstore(c):
+    addr = os.environ["NOTIFY_SOCKET"]
+    addr = "\0" + addr[1:] if addr.startswith("@") else addr
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as n:
+        n.sendmsg([b"FDSTORE=1"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [c.fileno()]))], 0, addr)
+mode = sys.argv[1]
+if mode == "conn":                       # Accept=yes: una conexión, la de esta instancia
+    serve(socket.socket(fileno=3))
+    sys.exit(0)
+if mode == "own":                        # su propio socket, y cada conexión también al almacén de PID 1
+    L = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    L.bind("/run/systemd/private")
+    L.listen(16)
+else:                                    # Accept=no: el socket en escucha que le pasa systemd
+    L = socket.socket(fileno=3)
 while True:
     c, _ = L.accept()
+    if mode == "own":
+        fdstore(c)
     threading.Thread(target=serve, args=(c,), daemon=True).start()
 PY
+v chmod 755 /usr/local/sbin/arxlab-bus
 rb() { v busctl --system "$@"; }
 mainpid() { rb get-property org.freedesktop.systemd1 "/org/freedesktop/systemd1/unit/$1" org.freedesktop.systemd1.Service MainPID | awk '{print $2}'; }
-vsh "chmod 755 /usr/local/sbin/arxlab-bus; \
-  printf '[Socket]\nListenStream=/run/systemd/private\nAccept=no\n' > /etc/systemd/system/arxlab-bus.socket; \
-  printf '[Service]\nExecStart=/usr/local/sbin/arxlab-bus\n' > /etc/systemd/system/arxlab-bus.service; \
-  printf '[Unit]\nConflicts=arx.service arx-dnsearly.service\n[Service]\nExecStart=/bin/sleep 600\n' \
-  > /etc/systemd/system/arxlab-conflict.service; systemctl daemon-reload; \
-  mv /run/systemd/private /run/systemd/private.real"
-R4=$(refused_count)
-rb call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss arxlab-bus.socket replace >/dev/null
-P5=$(mainpid arx_2eservice); W5=$(mainpid arx_2ddnsearly_2eservice)
-rb call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss arxlab-conflict.service replace >/dev/null
-sleep 110
-alive5() { v test -d "/proc/${P5:-0}" -a -d "/proc/${W5:-0}" -a "${P5:-0}" != 0 -a "${W5:-0}" != 0; }
-echo "  D5: el guardián (pid $P5) y el vigía (pid $W5), 110 s después: $(alive5 && echo siguen || echo no)"
-check "D5: con otro al otro lado del socket de systemd, el guardián y el vigía no se van" alive5
+bus_events() { vsh "grep -c '\"self_systemd_bus\"' /var/lib/arx/gate_events.jsonl 2>/dev/null || true" | tail -1; }
+d5() {   # $1: no | yes | fdstore
+  local start units
+  within 60 v systemctl is-active -q arx || true
+  sleep 20
+  case "$1" in
+    no) units="printf '[Socket]\nListenStream=/run/systemd/private\nAccept=no\n' > /etc/systemd/system/arxlab-bus.socket; \
+          printf '[Service]\nExecStart=/usr/local/sbin/arxlab-bus listen\n' > /etc/systemd/system/arxlab-bus.service"
+        start=arxlab-bus.socket ;;
+    yes) units="printf '[Socket]\nListenStream=/run/systemd/private\nAccept=yes\n' > /etc/systemd/system/arxlab-bus.socket; \
+          printf '[Service]\nExecStart=/usr/local/sbin/arxlab-bus conn\n' > /etc/systemd/system/arxlab-bus@.service"
+        start=arxlab-bus.socket ;;
+    fdstore) units="printf '[Service]\nExecStart=/usr/local/sbin/arxlab-bus own\nNotifyAccess=all\nFileDescriptorStoreMax=256\n' \
+          > /etc/systemd/system/arxlab-bus.service"
+        start=arxlab-bus.service ;;
+  esac
+  vsh "$units; printf '[Unit]\nConflicts=arx.service arx-dnsearly.service\n[Service]\nExecStart=/bin/sleep 600\n' \
+    > /etc/systemd/system/arxlab-conflict.service; systemctl daemon-reload"
+  P5=$(mainpid arx_2eservice); W5=$(mainpid arx_2ddnsearly_2eservice); E5=$(bus_events)
+  v mv /run/systemd/private /run/systemd/private.real
+  rb call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss "$start" replace >/dev/null
+  sleep 3
+  rb call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss arxlab-conflict.service replace >/dev/null
+  sleep 110
+  alive5() { v test -d "/proc/${P5:-0}" -a -d "/proc/${W5:-0}" -a "${P5:-0}" != 0 -a "${W5:-0}" != 0; }
+  echo "  D5 ($1): el guardián (pid $P5) y el vigía (pid $W5), 110 s después: $(alive5 && echo siguen || echo no)"
+  check "D5 ($1): con otro al otro lado del socket de systemd, el guardián y el vigía no se van" alive5
+  said5() { [ "$(bus_events)" -gt "${E5:-0}" ]; }
+  check "D5 ($1): el gate lo ve y lo avisa" within 60 said5
+  vsh "grep '\"self_systemd_bus\"' /var/lib/arx/gate_events.jsonl | tail -1 | cut -c1-160" | sed 's/^/    /'
+  rb call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StopUnit ss arxlab-conflict.service replace >/dev/null 2>&1
+  rb call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StopUnit ss "$start" replace >/dev/null 2>&1
+  vsh "rm -f /run/systemd/private; mv /run/systemd/private.real /run/systemd/private; \
+    rm -f /etc/systemd/system/arxlab-bus.* /etc/systemd/system/arxlab-bus@.service /etc/systemd/system/arxlab-conflict.service; \
+    systemctl daemon-reload"
+  limactl stop -f "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
+  within 180 running || true
+}
+d5 no
+d5 yes
+d5 fdstore
 bus_said() { vsh "grep -q 'is not systemd\|no es systemd' /var/lib/arx/incidents.jsonl"; }
-check "D5: y queda el aviso alto" within 90 bus_said
-rb call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StopUnit ss arxlab-conflict.service replace >/dev/null 2>&1
-rb call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StopUnit ss arxlab-bus.socket replace >/dev/null 2>&1
-vsh "rm -f /run/systemd/private; mv /run/systemd/private.real /run/systemd/private; \
-  rm -f /etc/systemd/system/arxlab-bus.* /etc/systemd/system/arxlab-conflict.service /usr/local/sbin/arxlab-bus; \
-  systemctl daemon-reload"
+check "D5: y queda el aviso alto en el registro" within 120 bus_said
+
+# D6: un soft-reboot conserva /run (y la marca del apagado que seguía el gate): tras él, ni un aviso de un apagado
+# cancelado o que no termina, ni la marca, y Arx en marcha
+false_alerts() { vsh "grep -c 'was cancelled\|se canceló\|more than 5 min\|más de 5 min' /var/lib/arx/incidents.jsonl 2>/dev/null || true" | tail -1; }
+within 60 v systemctl is-active -q arx || true
+sleep 20
+F6=$(false_alerts)
+v systemctl --no-block soft-reboot >/dev/null 2>&1
+sleep 30
+within 240 running || true
+within 60 v systemctl is-active -q arx || true
+sleep 60
+check "D6: tras un soft-reboot, Arx en marcha" v systemctl is-active -q arx arx-gate
+check "D6: sin la marca del apagado" v test ! -e /run/arx/shutdown-seen
+check "D6: y sin ningún aviso de un apagado cancelado o sin terminar (${F6:-0} → $(false_alerts))" \
+  test "$(false_alerts)" = "${F6:-0}"
+
+# D7: un reinicio cancelado en el que el primer arranque del guardián falla (una vez, por una dependencia del lab: así
+# no lo rearranca su Restart=): el gate lo vuelve a intentar con una espera que crece, y el aviso dice lo que volvió
+vsh "mkdir -p /etc/systemd/system/arx.service.d; rm -f /run/arxlab-once; \
+  printf '[Service]\nType=oneshot\nExecStart=/bin/sh -c \"test -e /run/arxlab-once || { touch /run/arxlab-once; exit 1; }\"\n' \
+  > /etc/systemd/system/arxlab-dep.service; \
+  printf '[Unit]\nRequires=arxlab-dep.service\nAfter=arxlab-dep.service\n' \
+  > /etc/systemd/system/arx.service.d/99-arxlab-once.conf; systemctl daemon-reload"
+B7=$(vsh "grep -c 'Arx is back (\|Arx ha vuelto (' /var/lib/arx/incidents.jsonl 2>/dev/null || true" | tail -1)
+limactl shell "$VM" sudo tee /var/lib/arxlab-once.sh >/dev/null <<'SH'
+#!/bin/sh
+systemctl start --no-block reboot.target
+sleep 1
+systemctl cancel
+sleep 60
+{ systemctl is-active arx; test -e /run/arxlab-once && echo fallo-una-vez || echo sin-fallo; } > /var/lib/arxlab-once.txt
+sync
+SH
+vsh "chmod 755 /var/lib/arxlab-once.sh; rm -f /var/lib/arxlab-once.txt; \
+  systemd-run --unit=arxlab-once -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-once.sh" >/dev/null 2>&1
+sleep 75
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
+within 180 running || true
+ONCE=$(vsh "cat /var/lib/arxlab-once.txt 2>/dev/null" | tr '\n' ' ')
+vsh "rm -f /etc/systemd/system/arx.service.d/99-arxlab-once.conf /etc/systemd/system/arxlab-dep.service; systemctl daemon-reload"
+echo "  D7: tras cancelar (arx, el primer arranque): $ONCE"
+once_ok() { set -- $ONCE; [ "${1:-}" = active ] && [ "${2:-}" = fallo-una-vez ]; }
+check "D7: el primer arranque falla y el gate lo vuelve a arrancar" once_ok
+back7() { [ "$(vsh "grep -c 'Arx is back (arx.service\|Arx ha vuelto (arx.service' /var/lib/arx/incidents.jsonl" | tail -1)" -gt "${B7:-0}" ]; }
+check "D7: el aviso dice lo que volvió" within 90 back7
+
+# D8: un apagado de verdad que tarda más de 5 min (una unidad tarda 400 s en pararse): a los 5 min el gate avisa y
+# arranca al guardián, que vigila sin retener lo que se va a desmontar: /var/log y /var/lib/arx se desmontan sin «busy»
+within 60 v systemctl is-active -q arx || true
+sleep 20
+vsh "printf '[Unit]\nDescription=lab: tarda 400 s en pararse\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\nExecStop=/bin/sleep 400\nTimeoutStopSec=600\n' \
+  > /etc/systemd/system/arxlab-slow.service; systemctl daemon-reload; systemctl start arxlab-slow.service"
+v systemctl --no-block poweroff >/dev/null 2>&1
+stopped() { limactl list --format '{{.Status}}' "$VM" | grep -q Stopped; }
+within 900 stopped || limactl stop -f "$VM" >/dev/null 2>&1
+cp "$HOME/.lima/$VM/serialv.log" "$SERIAL_DIR/d8.log" 2>/dev/null
+SPAN8=$(console_span "$SERIAL_DIR/d8.log"); TROUBLE8=$(console_trouble "$SERIAL_DIR/d8.log")
+echo "  D8: el apagado entero, ${SPAN8} s; en la consola: ${TROUBLE8:-nada colgado ni forzado}"
+check "D8: a los 5 min, el aviso de que el apagado no termina" grep -aq "$STUCK_TEXT" "$SERIAL_DIR/d8.log"
+d8_unmounted() { console_part "$SERIAL_DIR/d8.log" | grep -aq "Unmounted var-log.mount" && \
+                 console_part "$SERIAL_DIR/d8.log" | grep -aq "Unmounted var-lib-arx.mount"; }
+check "D8: /var/log y /var/lib/arx, desmontados" d8_unmounted
+check "D8: sin «busy» ni nada forzado en la consola" test -z "$TROUBLE8"
+limactl start "$VM" >/dev/null 2>&1
+within 180 running || true
+vsh "systemctl disable --now arxlab-slow.service >/dev/null 2>&1; rm -f /etc/systemd/system/arxlab-slow.service; systemctl daemon-reload"
 
 limactl stop "$VM" >/dev/null 2>&1
 echo

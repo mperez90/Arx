@@ -14,10 +14,12 @@ Devuelve las propiedades con los mismos nombres que `systemctl show`, como texto
 números como número, las listas de rutas separadas por espacios y las órdenes Exec* como `{ path=… ; argv[]=… }`.
 Si algo falla (otro init, sin permiso, un systemd que contesta otra cosa), None: quien llama usa `systemctl show`.
 
-Quién contesta: en el socket privado, el propio systemd. Tras conectar, el extremo del otro lado (su inodo, por
-sock_diag) tiene que estar entre los descriptores de PID 1; quien no puede leerlos (el vigía del DNS) compara la
-identidad del socket del otro lado con la que el gate comprobó y publicó en BUS_SEEN. Si no cuadra, la consulta no
-vale (None) y queda anotado (`foreign`) para el aviso.
+Quién contesta: en el socket privado, el propio systemd. En cada conexión nueva, tras la autenticación, el extremo del
+otro lado (su inodo, por sock_diag) tiene que estar entre los descriptores de PID 1 y en los de ningún otro proceso, y
+haber entrado por el único socket en escucha de PID 1 que se llama /run/systemd/private. Quien no puede leer los
+descriptores de PID 1 (el vigía del DNS) compara la identidad del socket del otro lado con la que el gate comprobó y
+publicó en BUS_SEEN. Si no cuadra, la consulta no vale (None) y queda anotado (`foreign`) para el aviso. Comprobada,
+la conexión se queda abierta para las consultas siguientes de este proceso (una sola, de una en una).
 
 Verificación de 0c8abc4: lo que contesta el otro lado nunca cuelga a quien pregunta (en el gate, el hilo de la caché).
 Una consulta tiene un plazo TOTAL (DEADLINE_S, con sus reintentos), no uno por lectura: un par que manda señales sin
@@ -27,9 +29,11 @@ elementos de cero bytes, un bucle sin fin), nada se lee fuera del mensaje y el a
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import struct
+import threading
 import time
 
 PRIVATE = "/run/systemd/private"
@@ -56,6 +60,10 @@ class Closed(Error):
 
 class Foreign(Error):
     """Al otro lado del socket privado no está systemd."""
+
+
+class Refused(Error):
+    """systemd contestó con un error (la conexión sigue bien)."""
 
 
 # ── el formato ───────────────────────────────────────────────────────────────
@@ -293,9 +301,12 @@ def _peer_pid(s: socket.socket) -> int | None:
 BUS_SEEN = "/run/arx/systemd-bus"   # la identidad del socket privado que el gate comprobó (la lee el vigía del DNS)
 NETLINK_SOCK_DIAG = 4
 SOCK_DIAG_BY_FAMILY = 20
-NLM_F_REQUEST = 1
-UDIAG_SHOW_VFS, UDIAG_SHOW_PEER = 0x02, 0x04
-UNIX_DIAG_VFS, UNIX_DIAG_PEER = 1, 2
+NLM_F_REQUEST, NLM_F_DUMP = 1, 0x300
+NLMSG_ERROR, NLMSG_DONE = 2, 3
+UDIAG_SHOW_NAME, UDIAG_SHOW_VFS, UDIAG_SHOW_PEER = 0x01, 0x02, 0x04
+UNIX_DIAG_NAME, UNIX_DIAG_VFS, UNIX_DIAG_PEER = 0, 1, 2
+TCP_LISTEN = 10
+DUMP_MAX = 1 << 20                # lo más que se lee de un volcado de sock_diag
 DIAG_TIMEOUT_S = 0.5
 FOREIGN_KEEP_S = 600.0            # lo que cuenta un «no es systemd» para quien decide si puede preguntar de otro modo
 _bus: dict = {"vfs": None, "foreign": None}
@@ -366,6 +377,121 @@ def _pid1_holds(ino: int, proc: str = "/proc") -> bool | None:
             return None
         except OSError:
             continue                    # cerrado entre medias
+    return False
+
+
+def _attrs(data: bytes, off: int, end: int) -> dict[int, bytes]:
+    out = {}
+    while off + 4 <= end:
+        alen, atype = struct.unpack_from("=HH", data, off)
+        if alen < 4 or off + alen > end:
+            break
+        out[atype] = data[off + 4:off + alen]
+        off += (alen + 3) & ~3
+    return out
+
+
+def _listeners(timeout: float = DIAG_TIMEOUT_S) -> list[tuple[int, str, tuple[int, int] | None]] | None:
+    """(inodo, nombre, (inodo, dispositivo) de su fichero) de cada socket unix en escucha de esta red, por sock_diag en
+    volcado; None si no se pudo leer entero."""
+    fam = getattr(socket, "AF_NETLINK", None)
+    if fam is None:
+        return None
+    req = struct.pack("=BBHIII2I", socket.AF_UNIX, 0, 0, 1 << TCP_LISTEN, 0, UDIAG_SHOW_NAME | UDIAG_SHOW_VFS,
+                      0xFFFFFFFF, 0xFFFFFFFF)
+    out, got, end = [], 0, time.monotonic() + max(0.01, timeout)
+    try:
+        with socket.socket(fam, socket.SOCK_DGRAM, NETLINK_SOCK_DIAG) as nl:
+            nl.send(struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 2, 0) + req)
+            while True:
+                nl.settimeout(max(0.01, end - time.monotonic()))
+                data = nl.recv(65536)
+                got += len(data)
+                if not data or got > DUMP_MAX:
+                    return None
+                off = 0
+                while off + 16 <= len(data):
+                    size, kind = struct.unpack_from("=IH", data, off)
+                    if size < 16 or off + size > len(data):
+                        return None
+                    if kind == NLMSG_DONE:
+                        return out
+                    if kind == NLMSG_ERROR:
+                        return None
+                    if kind == SOCK_DIAG_BY_FAMILY and size >= 32:
+                        ino = struct.unpack_from("=I", data, off + 20)[0]
+                        attrs = _attrs(data, off + 32, off + size)
+                        raw = attrs.get(UNIX_DIAG_NAME, b"")
+                        name = raw.split(b"\0", 1)[0].decode("utf-8", "replace") if raw[:1] != b"\0" else ""
+                        vraw = attrs.get(UNIX_DIAG_VFS)
+                        vfs = struct.unpack("=II", vraw[:8]) if vraw and len(vraw) >= 8 else None
+                        out.append((ino, name, vfs))
+                    off += (size + 3) & ~3
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def _pid1_sockets(proc: str = "/proc") -> set[int] | None:
+    """Los inodos de los sockets que PID 1 tiene abiertos; None si no se pueden leer."""
+    out = set()
+    try:
+        names = os.listdir(f"{proc}/1/fd")
+    except OSError:
+        return None
+    for name in names:
+        try:
+            target = os.readlink(f"{proc}/1/fd/{name}")
+        except PermissionError:
+            return None
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]") and target[8:-1].isdigit():
+            out.add(int(target[8:-1]))
+    return out
+
+
+def _unique_listener(vfs: tuple[int, int], proc: str = "/proc", timeout: float = DIAG_TIMEOUT_S) -> bool | None:
+    """¿Hay un único socket en escucha llamado PRIVATE entre los de PID 1, y es por el que entró la conexión (su
+    fichero, `vfs`)? Un nombre así lo conserva el de systemd aunque lo muevan: otro con ese nombre da dos. None si no se
+    pudo saber."""
+    found = _listeners(timeout)
+    mine = _pid1_sockets(proc)
+    if found is None or mine is None:
+        return None
+    named = [v for ino, name, v in found if name == PRIVATE and ino in mine]
+    if not named:
+        return None
+    return len(named) == 1 and named[0] == vfs
+
+
+def _held_elsewhere(ino: int, proc: str = "/proc") -> bool | None:
+    """¿Tiene ese socket algún proceso además de PID 1? (quien contestara en lugar de systemd tendría que tener la
+    conexión para leerla y escribirla). None si algún proceso no se deja leer."""
+    want = f"socket:[{ino}]"
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit() and p != "1"]
+    except OSError:
+        return None
+    for pid in pids:
+        try:
+            dfd = os.open(f"{proc}/{pid}/fd", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except PermissionError:
+            return None
+        except OSError:
+            continue                    # terminó entre medias
+        try:
+            for name in os.listdir(dfd):
+                try:
+                    if os.readlink(name, dir_fd=dfd) == want:
+                        return True
+                except PermissionError:
+                    return None
+                except OSError:
+                    continue
+        except OSError:
+            continue
+        finally:
+            os.close(dfd)
     return False
 
 
@@ -441,9 +567,19 @@ def verified() -> tuple[int, int] | None:
     return _bus["vfs"]
 
 
+def path_identity(path: str | None = None) -> tuple[int, int] | None:
+    """(inodo, dispositivo con la codificación del núcleo, la de sock_diag) del fichero que hay ahora en PRIVATE."""
+    try:
+        st = os.stat(path or PRIVATE)
+    except OSError:
+        return None
+    return st.st_ino, (os.major(st.st_dev) << 20) | os.minor(st.st_dev)
+
+
 def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/proc") -> None:
-    """Que quien contesta en el socket privado sea systemd: el extremo del otro lado es de PID 1 (o, sin poder leer
-    sus descriptores, el socket es el que el gate comprobó). Si no se puede saber, Error; si no lo es, Foreign."""
+    """Que quien contesta en el socket privado sea systemd. Con permiso sobre PID 1: el extremo del otro lado es suyo y
+    de nadie más, y entró por su único socket en escucha llamado PRIVATE (eso se mira de nuevo solo si cambió la
+    identidad). Sin él: el socket es el que el gate comprobó. Si no se puede saber, Error; si no lo es, Foreign."""
     deadline = time.monotonic() + DEADLINE_S if deadline is None else deadline
     peer = _peer_inode(s, _left(deadline))
     if peer is None:
@@ -453,8 +589,20 @@ def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/p
         raise _foreign("not_pid1", peer=peer)
     vfs = _vfs_of(peer, _left(deadline))
     if held:
-        if vfs is not None:
-            _bus["vfs"] = vfs
+        if vfs is None:
+            raise Error("diag")
+        if vfs != _bus["vfs"]:
+            unique = _unique_listener(vfs, proc, _left(deadline))
+            if unique is None:
+                raise Error("unverified")
+            if not unique:
+                raise _foreign("listener", peer=peer)
+        other = _held_elsewhere(peer, proc)
+        if other is None:
+            raise Error("unverified")
+        if other:
+            raise _foreign("held_elsewhere", peer=peer)
+        _bus["vfs"] = vfs
         return
     want = published()
     if want is None or vfs is None:
@@ -494,6 +642,63 @@ def _connect(path: str, deadline: float) -> socket.socket:
     return s
 
 
+_live: dict = {"s": None, "serial": 0, "pid": None, "path": None}
+_live_lock = threading.Lock()
+
+
+def _drop_live() -> None:
+    s, _live["s"] = _live["s"], None
+    if s is not None:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def forget_connection() -> None:
+    """Cierra la conexión comprobada (la siguiente consulta abre otra y la vuelve a comprobar)."""
+    with _live_lock:
+        _drop_live()
+
+
+@contextlib.contextmanager
+def _session(path: str, deadline: float):
+    """(socket, siguiente número de serie) para una consulta. En PRIVATE, la conexión ya comprobada de este proceso (o
+    una nueva, que se comprueba); cualquier fallo que no sea un error de systemd la cierra. En otra ruta, una conexión
+    para esta consulta."""
+    if path != PRIVATE:
+        with _connect(path, deadline) as s:
+            n = [0]
+
+            def nxt() -> int:
+                n[0] += 1
+                return n[0]
+            yield s, nxt
+        return
+    if not _live_lock.acquire(timeout=_left(deadline)):
+        raise TimeoutError("busy")
+    try:
+        if _live["s"] is not None and _live["pid"] != os.getpid():
+            _live["s"] = None           # heredada de un fork: no es de este proceso
+        if _live["s"] is not None and _live["path"] != path:
+            _drop_live()
+        if _live["s"] is None:
+            _live.update(s=_connect(path, deadline), serial=0, pid=os.getpid(), path=path)
+
+        def nxt() -> int:
+            _live["serial"] = (_live["serial"] % 0xFFFFFFF0) + 1
+            return _live["serial"]
+        try:
+            yield _live["s"], nxt
+        except Refused:
+            raise
+        except BaseException:
+            _drop_live()
+            raise
+    finally:
+        _live_lock.release()
+
+
 def _get_all(s: socket.socket, serial: int, path: str, iface: str, deadline: float) -> dict:
     s.settimeout(min(TIMEOUT_S, _left(deadline)))
     s.sendall(_message(serial, path, "org.freedesktop.DBus.Properties", "GetAll", "s", [iface]))
@@ -502,7 +707,7 @@ def _get_all(s: socket.socket, serial: int, path: str, iface: str, deadline: flo
         if fields.get(5) != serial:
             continue                    # una señal u otra cosa: no es nuestra respuesta
         if mtype == 3:
-            raise Error(str(fields.get(4) or "error"))
+            raise Refused(str(fields.get(4) or "error"))
         if mtype != 2 or fields.get(8) != "a{sv}":
             raise Error("reply")
         got = _Reader(body).read("a{sv}")
@@ -534,17 +739,14 @@ def _text(name: str, v) -> str:
 
 def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadline: float) -> dict:
     out = {}
-    with _connect(path, deadline) as s:
-        serial = 0
+    with _session(path, deadline) as (s, nxt):
         for unit in units:
             obj = unit_path(unit)
-            serial += 1
-            got = _get_all(s, serial, obj, "org.freedesktop.systemd1.Unit", deadline)
+            got = _get_all(s, nxt(), obj, "org.freedesktop.systemd1.Unit", deadline)
             if any(p not in got for p in props):
-                serial += 1
                 try:
-                    got = {**_get_all(s, serial, obj, "org.freedesktop.systemd1.Service", deadline), **got}
-                except Error:
+                    got = {**_get_all(s, nxt(), obj, "org.freedesktop.systemd1.Service", deadline), **got}
+                except Refused:
                     pass
             out[unit] = {p: _text(p, got[p]) for p in props if p in got}
     return out
@@ -571,15 +773,16 @@ MANAGER = ("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager")
 
 
 def _call_once(path: str, deadline: float, obj: str, iface: str, member: str, sig: str, args: list, reply: str):
-    with _connect(path, deadline) as s:
+    with _session(path, deadline) as (s, nxt):
+        serial = nxt()
         s.settimeout(min(TIMEOUT_S, _left(deadline)))
-        s.sendall(_message(1, obj, iface, member, sig, args))
+        s.sendall(_message(serial, obj, iface, member, sig, args))
         while True:
             mtype, fields, body = _recv_message(s, deadline)
-            if fields.get(5) != 1:
+            if fields.get(5) != serial:
                 continue                    # una señal u otra cosa: no es nuestra respuesta
             if mtype == 3:
-                raise Error(str(fields.get(4) or "error"))
+                raise Refused(str(fields.get(4) or "error"))
             if mtype != 2 or fields.get(8) != reply:
                 raise Error("reply")
             return _Reader(body).read(reply)
@@ -600,13 +803,16 @@ def _call(obj: str, iface: str, member: str, sig: str, args: list, reply: str, p
     return None
 
 
-def list_jobs(path: str = PRIVATE) -> list[tuple[str, str]] | None:
-    """Los trabajos pendientes de systemd, [(unidad, tipo)] (lo que dice `systemctl list-jobs`), sin lanzar ningún
-    proceso; None si no se pudo."""
+def list_jobs(path: str = PRIVATE, ids: bool = False) -> list[tuple] | None:
+    """Los trabajos pendientes de systemd, [(unidad, tipo)] (lo que dice `systemctl list-jobs`), o con `ids`
+    [(id, unidad, tipo)], sin lanzar ningún proceso; None si no se pudo."""
     got = _call(*MANAGER, "ListJobs", "", [], "a(usssoo)", path=path)
     if not isinstance(got, list):
         return None
-    return [(str(j[1]), str(j[2])) for j in got if isinstance(j, tuple) and len(j) >= 3]
+    rows = [j for j in got if isinstance(j, tuple) and len(j) >= 3]
+    if ids:
+        return [(int(j[0]), str(j[1]), str(j[2])) for j in rows]
+    return [(str(j[1]), str(j[2])) for j in rows]
 
 
 def system_state(path: str = PRIVATE) -> str | None:

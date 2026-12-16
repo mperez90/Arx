@@ -810,7 +810,7 @@ def _keep_backup(path: Path) -> None:
             os.unlink(tmp)
 
 
-def write_json(path: Path, data, soft: bool = False) -> bool:
+def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False) -> bool:
     """Escritura atómica: temporal 0600 en el mismo dir → fsync → rename → fsync del directorio. Si el contenido es el
     que este proceso dejó y el fichero no ha cambiado desde entonces (otro proceso, la CLI, pudo tocarlo), no se
     escribe. Los ficheros críticos (BACKUP_NAMES) guardan antes la versión anterior como `.bak`.
@@ -819,10 +819,11 @@ def write_json(path: Path, data, soft: bool = False) -> bool:
     `soft=True` en el servicio: entonces devuelve False y `data` queda en memoria (read_json la devuelve) hasta que una
     escritura salga bien o el fichero cambie. `soft` es para lo que puede esperar: memoria de lo ya visto, contadores
     que se rehacen, cachés. Lo que protege (un código de un solo uso, un offset que evita repetir una orden, un permiso
-    que se gasta) nunca es `soft`: si no se guarda, quien llama no debe seguir."""
+    que se gasta) nunca es `soft`: si no se guarda, quien llama no debe seguir. `despite_rest`: también con el disco
+    en reposo (lo poco que no puede esperar: el contador de un código de un solo uso)."""
     path = Path(path)
     with _write_lock(str(path)):
-        ok, wrote = _write_json_locked(path, data, soft)
+        ok, wrote = _write_json_locked(path, data, soft, despite_rest)
     if wrote:
         _notify_written(path)
     return ok
@@ -884,7 +885,7 @@ def quiesce_writes(budget: float, stripes=None) -> None:
         vitals.swallowed("config.quiesce_writes", _err)
 
 
-def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
+def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
     """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
@@ -895,7 +896,7 @@ def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
     except UnicodeEncodeError:  # ruta no UTF-8 de un atacante: se escapa (ida y vuelta exacta)
         raw = json.dumps(data).encode("ascii")
     key, digest = str(path), hashlib.sha256(raw).digest()
-    if _rests(path):
+    if _rests(path) and not despite_rest:
         if not soft:
             raise OSError(errno.EROFS, "disk at rest during a shutdown", key)
         _remember_unwritten(key, raw, path)

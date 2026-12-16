@@ -650,6 +650,19 @@ def _preload() -> None:
     tr("on")
 
 
+PENDING_EVERY_S = 5.0   # arrancado con un apagado sin terminar: cada cuánto se mira si sigue
+
+
+def _shutdown_pending() -> bool:
+    """¿El gestor está apagándose (SystemState «stopping»)?"""
+    from arx import sdbus
+    try:
+        return sdbus.system_state() == "stopping"
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como siempre
+        vitals.swallowed("dnsearly._shutdown_pending", _err)
+        return False
+
+
 def run_service(cfg: dict | None = None) -> int:
     """`arx service dns-watch` (lo lanza arx-dnsearly.service)."""
     if not sys.platform.startswith("linux"):
@@ -664,6 +677,12 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("⚠ DNS watch: the kernel barrier against new processes is not in place ({why})",
                  why=gate._seccomp_state["why"]), flush=True)
     w = Watch()
+    # 0.1.2 · apagado: arrancado con un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): escucha sin
+    # escribir su estado en el disco, que se va a desmontar; si el apagado se cancela, vuelve a guardarlo
+    pending = _shutdown_pending()
+    if pending:
+        config.disk_rest(True)
+    last_pending = time.monotonic()
     # la vuelta del hilo principal y lo que hace el hilo que decide la parada (anotar una parada negada, la salida), de
     # uno en uno; el mismo hilo puede volver a tomarlo (sin hilo que decida, el manejador corre dentro de una vuelta)
     stepping = threading.RLock()
@@ -704,6 +723,11 @@ def run_service(cfg: dict | None = None) -> int:
         while True:
             with stepping:
                 w.step()
+            if pending and time.monotonic() - last_pending >= PENDING_EVERY_S:
+                last_pending = time.monotonic()
+                if not _shutdown_pending():
+                    pending = False
+                    config.disk_rest(False)
             if time.monotonic() - last_dog >= WATCHDOG_EVERY_S:
                 last_dog = time.monotonic()
                 gate._sd_notify("WATCHDOG=1")

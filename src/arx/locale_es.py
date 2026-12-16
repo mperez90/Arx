@@ -9539,15 +9539,21 @@ ES = {
     "without it the DNS watch does not start at the next boot; to put it back:  sudo arx service refresh-maintenance":
         "sin ella el vigía de DNS no arranca en el próximo arranque; para volver a ponerla:  sudo arx service "
         "refresh-maintenance",
-    "a shutdown started and was cancelled while Arx was stopping: Arx started again ({units})":
-        "un apagado empezó y se canceló mientras Arx se paraba: Arx volvió a arrancar ({units})",
+    "a shutdown started and was cancelled: Arx is back ({units})":
+        "un apagado empezó y se canceló: Arx ha vuelto ({units})",
+    "a shutdown was cancelled and part of Arx is not back: {missing}":
+        "un apagado se canceló y parte de Arx no ha vuelto: {missing}",
+    "Arx tried to start it again for 5 min; to start it by hand:  sudo systemctl start {units}":
+        "Arx intentó arrancarlo durante 5 min; para arrancarlo a mano:  sudo systemctl start {units}",
     "a shutdown that is cancelled halfway is unusual: if it was not you, look at who started it":
         "un apagado que se cancela a medias no es lo normal: si no fuiste tú, mira quién lo empezó",
-    "a shutdown has been halfway for {m} min with the system still running: Arx is back on guard ({units})":
-        "un apagado lleva {m} min a medias con el sistema todavía en marcha: Arx vuelve a vigilar ({units})",
-    "a shutdown that never ends leaves the server running with its services stopped: if it was not you, look at who started it and which unit does not stop":
-        "un apagado que no acaba deja el servidor en marcha con sus servicios parados: si no fuiste tú, mira quién lo "
-        "empezó y qué unidad no se para",
+    "a shutdown has been going on for more than 5 min without finishing; Arx is back on guard meanwhile":
+        "un apagado lleva más de 5 min sin terminar; Arx vuelve a vigilar mientras tanto",
+    "a shutdown has been going on for more than 5 min without finishing":
+        "un apagado lleva más de 5 min sin terminar",
+    "while a shutdown is pending, the services it stopped stay stopped: if it was not you, look at who started it and which unit has not stopped yet":
+        "mientras un apagado no termina, lo que ya paró sigue parado: si no fuiste tú, mira quién lo empezó y qué unidad "
+        "no se ha parado todavía",
     "what answers on systemd's private socket (/run/systemd/private) is not systemd: Arx does not take its answers":
         "lo que contesta en el socket privado de systemd (/run/systemd/private) no es systemd: Arx no da por buenas sus "
         "respuestas",

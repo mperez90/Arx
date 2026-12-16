@@ -228,7 +228,7 @@ class TheShutdownCheckUsesThem(_Clean):
     def test_as_root_no_process_is_launched(self):
         reads = []
         with mock.patch.object(selfprotect.os, "geteuid", lambda: 0), \
-                mock.patch.object(sdbus, "list_jobs", lambda path=None: reads.append(1) or
+                mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: reads.append(1) or
                                   real("poweroff.target") + [("arx.service", "stop")]), \
                 mock.patch.object(selfprotect.subprocess, "run", side_effect=AssertionError("sin procesos")):
             jobs = selfprotect.systemd_jobs()
@@ -241,13 +241,13 @@ class TheShutdownCheckUsesThem(_Clean):
         out = mock.Mock(stdout="9 reboot.target start waiting\n10 shutdown.target start waiting\n"
                         "11 systemd-reboot.service start waiting\n", returncode=0)
         with mock.patch.object(selfprotect.os, "geteuid", lambda: 0), \
-                mock.patch.object(sdbus, "list_jobs", lambda path=None: None), \
+                mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: None), \
                 mock.patch.object(selfprotect.subprocess, "run", lambda *a, **k: out):
             self.assertTrue(selfprotect.shutting_down())
 
     def test_neither_is_not_a_no(self):
         with mock.patch.object(selfprotect.os, "geteuid", lambda: 0), \
-                mock.patch.object(sdbus, "list_jobs", lambda path=None: None), \
+                mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: None), \
                 mock.patch.object(selfprotect.subprocess, "run", side_effect=PermissionError("nunca lanza procesos")):
             self.assertIsNone(selfprotect.shutting_down())
 
@@ -267,15 +267,21 @@ class ACancelledShutdownBringsArxBack(_Clean):
         self.k = selfprotect.Keeper({"protect": {"enabled": True}})
         self.addCleanup(selfprotect.forget_identity)
         self.started = []
+        self.now = 1000.0
 
-    def follow(self, jobs, state):
-        with mock.patch.object(sdbus, "list_jobs", lambda path=None: jobs), \
+    def follow(self, jobs, state, units=None):
+        self.now += 1.0
+        listed = None if jobs is None else [(i, u, k) for i, (u, k) in enumerate(jobs, 1)]
+        with mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: None if jobs is None else
+                               (listed if ids else jobs)), \
                 mock.patch.object(sdbus, "system_state", lambda path=None: state), \
                 mock.patch.object(sdbus, "start_unit", lambda unit, mode="replace", path=None:
                                   self.started.append(unit) or True), \
+                mock.patch.object(selfprotect, "_unit_state", lambda u: (units or {}).get(u, "inactive")), \
+                mock.patch.object(selfprotect, "_unit_procs", lambda u: False), \
                 mock.patch.object(dnsearly, "installed", lambda ask=True: True), \
                 mock.patch.object(selfprotect, "REVIVE_TIMER", os.path.join(self.d, "sin-temporizador")):
-            self.k._follow_shutdown()
+            self.k._follow_shutdown(self.now)
 
     def test_cancelled_it_starts_the_guard_and_the_dns_watch_and_says_so(self):
         self.k.shutdown = True
@@ -285,9 +291,13 @@ class ACancelledShutdownBringsArxBack(_Clean):
         self.follow([], "running")
         self.assertFalse(self.k.shutdown)
         self.assertEqual(self.started, ["arx.service", "arx-dnsearly.service"])
+        self.assertEqual([e for e in self.k.events if e["action"] == "self_shutdown_cancelled"], [])   # aún no han vuelto
+        self.now += selfprotect.RETURN_FIRST_S
+        self.follow([], "running", units={"arx.service": "active", "arx-dnsearly.service": "active"})
         f = selfprotect.findings([e for e in self.k.events if e["action"] == "self_shutdown_cancelled"])
         self.assertEqual([(x["sev"], x["kind"]) for x in f], [("high", "self_tamper")])
         self.assertIn("se canceló", f[0]["detail"])
+        self.assertIn("arx.service, arx-dnsearly.service", f[0]["detail"])   # lo que de verdad volvió
 
     def test_the_guard_turns_the_gate_event_into_a_high_finding(self):
         from arx.modules import gate
