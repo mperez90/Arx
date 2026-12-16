@@ -81,9 +81,12 @@ class StopPolicyTests(Base):
         with mock.patch.object(pol, "decide", lambda: None):
             pol.on_term(15, None)
         self.assertEqual([(g["kind"], g["sev"]) for g in got], [("self_tamper", "high")])
-        with mock.patch.object(pol, "decide", lambda: "shutdown"):
-            with self.assertRaises(SystemExit):
-                pol.on_term(15, None)
+        left = []
+        with mock.patch.object(pol, "decide", lambda: "shutdown"), \
+                mock.patch.object(selfprotect, "guardian_leave_secrets", lambda: None), \
+                mock.patch.object(selfprotect, "exit_now", lambda code=0: left.append(code)):
+            pol.on_term(15, None)                       # sale (sin un SystemExit que alguien pudiera atrapar)
+        self.assertEqual((left, pol.left), ([0], "shutdown"))
 
     def test_who_is_updating_arx(self):
         proc = os.path.join(self.d, "proc")
@@ -117,9 +120,16 @@ class StopPolicyTests(Base):
         self.assertTrue(selfprotect.package_transaction(proc))
 
     def test_shutdown_is_read_from_the_jobs_of_systemd(self):
-        out = mock.Mock(stdout="123 reboot.target start waiting\n")
+        out = mock.Mock(stdout="123 reboot.target start waiting\n", returncode=0)
         self.assertTrue(selfprotect.shutting_down(lambda *a, **k: out))
-        self.assertFalse(selfprotect.shutting_down(lambda *a, **k: mock.Mock(stdout="45 apt-daily.service start\n")))
+        self.assertIs(selfprotect.shutting_down(
+            lambda *a, **k: mock.Mock(stdout="45 apt-daily.service start\n", returncode=0)), False)
+        # sin poder leerlos no es un «no»: quien decide vuelve a mirar
+        self.assertIsNone(selfprotect.shutting_down(lambda *a, **k: mock.Mock(stdout="", returncode=1)))
+
+        def gone(*a, **k):
+            raise OSError("no systemctl")
+        self.assertIsNone(selfprotect.shutting_down(gone))
 
 
 class DropIn(Base):

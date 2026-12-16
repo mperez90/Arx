@@ -369,6 +369,38 @@ def show_many(units, props: tuple[str, ...], path: str = PRIVATE) -> dict | None
     return None
 
 
+def _jobs_once(path: str, deadline: float) -> list[tuple[str, str]]:
+    with _connect(path, deadline) as s:
+        s.settimeout(min(TIMEOUT_S, _left(deadline)))
+        s.sendall(_message(1, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ListJobs", "", []))
+        while True:
+            mtype, fields, body = _recv_message(s, deadline)
+            if fields.get(5) != 1:
+                continue                    # una señal u otra cosa: no es nuestra respuesta
+            if mtype == 3:
+                raise Error(str(fields.get(4) or "error"))
+            if mtype != 2:
+                raise Error("reply")
+            got = _Reader(body).read("a(usssoo)")
+            return [(str(j[1]), str(j[2])) for j in got]
+
+
+def list_jobs(path: str = PRIVATE) -> list[tuple[str, str]] | None:
+    """Los trabajos pendientes de systemd, [(unidad, tipo)] (lo que dice `systemctl list-jobs`), sin lanzar ningún
+    proceso; None si no se pudo. Con los mismos reintentos y el mismo plazo total que `show_many`."""
+    deadline = time.monotonic() + DEADLINE_S
+    for _ in range(TRIES):
+        try:
+            return _jobs_once(path, deadline)
+        except (TimeoutError, socket.timeout, Closed, ConnectionError):
+            if time.monotonic() >= deadline:
+                return None
+            continue
+        except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
+            return None
+    return None
+
+
 def show(unit: str, props: tuple[str, ...], path: str = PRIVATE) -> dict | None:
     """{propiedad: texto} de esas propiedades de la unidad, sin lanzar ningún proceso; None si no se pudo."""
     got = show_many((unit,), props, path)
