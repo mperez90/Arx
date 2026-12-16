@@ -1681,11 +1681,18 @@ sudo systemctl restart miapp             # se ejecuta, y Arx no lo para
 sudo arx protect lock                    # cierra la ventana al terminar (o deja que caduque)
 ```
 
-- Lo que escribes **desde la sesión que abrió la ventana, mientras está abierta**, cuenta como tuyo. El servicio que
-  lo ejecuta sigue en marcha, y el registro de incidentes apunta quién lo escribió y cuándo (`script_authorized`).
-- Quién escribió cada fichero lo dice el núcleo: el inicio de sesión y la sesión del proceso que lo escribió. Quién
-  abrió la ventana, y desde qué sesión, lo guarda el gate de Arx. Las dos cosas tienen que coincidir al escribirlo.
-- Un fichero escrito desde otra sesión, con la ventana ya cerrada, o cambiado después por otro se para como siempre.
+- Lo que escribes **desde la sesión que abrió la ventana, mientras está abierta**, en las carpetas donde tus servicios
+  tienen sus scripts, cuenta como tuyo: la carpeta de cada programa y script que una unidad tuya nombra en sus líneas
+  `Exec…`, su `WorkingDirectory`, y `/usr/local/bin` y `/usr/local/sbin`. El servicio que lo ejecuta sigue en marcha, y
+  el registro de incidentes apunta quién lo escribió y cuándo (`script_authorized`).
+- Quién escribió cada fichero lo dice el núcleo, en el momento de abrirlo: con la ventana abierta, el gate de Arx
+  retiene un instante cada apertura en esas carpetas y lee el inicio de sesión y la sesión del proceso que abre el
+  fichero para escribir. Cuando ese proceso lo cierra, el gate guarda el fichero y su contenido. Quién abrió la ventana,
+  y desde qué sesión, también lo guarda el gate. Las dos cosas tienen que coincidir.
+- Copiar a un temporal y renombrarlo encima (`rsync`, `sed -i`, `install`) cuenta igual: el fichero renombrado es el
+  que escribió tu sesión.
+- Cuando el servicio ejecuta el script, Arx comprueba que es el mismo fichero, con el mismo contenido. Un fichero
+  escrito desde otra sesión, con la ventana ya cerrada, o cambiado después por otro se para como siempre.
 - Si Arx paró tu despliegue, el aviso lo dice en una línea: `sudo arx accept <id>` con tu cuenta le devuelve el
   servicio, y desde entonces ese servicio puede ejecutar scripts así.
 

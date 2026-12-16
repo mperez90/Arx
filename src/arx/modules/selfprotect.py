@@ -1409,8 +1409,10 @@ class Keeper:
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
         # B101: las últimas ventanas abiertas por una cuenta, con la sesión (loginuid, sessionid) que las abrió y cuándo
-        # estuvieron abiertas: lo escrito desde esa sesión en ese tiempo es de esa cuenta (opwrites)
+        # estuvieron abiertas: lo que esa sesión escribe en ese tiempo es de esa cuenta (opwrites, en el gate)
         self.windows: list[dict] = []
+        self.on_window = None     # el gate, al abrirse o cerrarse una ventana y antes de contestar (Tracker.sync)
+        self.authored = None      # el gate: lo confirmado de un inodo (opwrites.Tracker.lookup)
         self.last_window = 0.0                 # cuándo se cerró (o se cierra) la última ventana
         self.shutdown = False
         self.watch_path = watch_path
@@ -2715,6 +2717,11 @@ class Keeper:
         if op in ("authorize", "code") and self.accts.get("accounts"):
             with self.heavy:                      # scrypt, fuera del cerrojo del estado y de pocos en pocos
                 reply = self._authorize(req, pid, code_only=op == "code")
+        elif op == "authored" and is_service(pid):
+            # B101: el guardián pregunta por un inodo (fuera del cerrojo del estado: puede esperar a que el gate lea su
+            # cola hasta el cierre de ese fichero)
+            lookup = getattr(self, "authored", None)
+            reply = {"ok": True, "authored": lookup(req.get("dev"), req.get("ino")) if lookup else None}
         else:
             with self.state_lock:
                 reply = self._dispatch(op, req, pid)
@@ -2796,7 +2803,6 @@ class Keeper:
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
-                     "windows": [dict(w) for w in self.windows if w["until"] > time.time() - WINDOWS_TELL_S],
                      "last_window": self.last_window, "word": word_print(self.word),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "trusted": getattr(self, "trusted", None),
@@ -3572,6 +3578,11 @@ class Keeper:
         if ident:
             self.windows = (self.windows + [{"account": account, "loginuid": ident[0], "ses": ident[1], "since": now,
                                              "until": until}])[-WINDOWS_KEPT:]
+        if (hook := getattr(self, "on_window", None)) is not None:
+            try:
+                hook()   # el gate marca (o deja de marcar) antes de que la ventana se dé por abierta (o cerrada)
+            except Exception as _err:  # noqa: BLE001 - la ventana se abre igual
+                vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
         if self.sg is not None:
             self.sg.unlock(time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0)
         if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
@@ -3583,7 +3594,7 @@ class Keeper:
         with self.lock:
             self.events.append({"at": time.time(), "action": f"self_{what}", "peer": pid, "until": until,
                                 **({"account": account} if account else {})})
-        return {"ok": True, "until": until}
+        return {"ok": True, "until": until, "session": bool(ident)}
 
     def close(self) -> None:
         if getattr(self, "_auth_nv", None) is not None:
@@ -3681,25 +3692,22 @@ def _peer_pid(c: socket.socket) -> int | None:
 
 
 WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con su sesión
-WINDOWS_TELL_S = 20 * 60   # y las que se cuentan al preguntar: las abiertas hace menos que esto (lo «recién escrito»)
 
 
 def _session_of(pid) -> tuple[int, int] | None:
-    """(loginuid, sessionid) de un proceso, del kernel; None si no viene de un inicio de sesión (lo mismo que
-    opwrites.identity, aquí sin importar nada: el gate no carga módulos nuevos mientras corre)."""
+    """(loginuid, sessionid) de quien pide la ventana, del kernel (opwrites.audit_ids), comprobado con un pidfd: lo
+    leído es de ese proceso. None si no viene de un inicio de sesión."""
     if not isinstance(pid, int) or pid <= 0:
         return None
-    out = []
-    for name in ("loginuid", "sessionid"):
-        try:
-            with open(f"/proc/{pid}/{name}", "rb") as f:
-                v = int(f.read(32).strip() or b"-1")
-        except (OSError, ValueError):
-            return None
-        if v < 0 or v == 4294967295:
-            return None
-        out.append(v)
-    return out[0], out[1]
+    from arx.modules import opwrites
+    pidfd = opwrites._pidfd(pid)
+    if pidfd is None:
+        return None
+    try:
+        ident = opwrites.audit_ids(pid)
+    finally:
+        alive = opwrites._still_there(pidfd)
+    return ident if alive else None
 
 
 def _comm(pid) -> str | None:
@@ -4625,8 +4633,9 @@ def run(args) -> int:
             return 1
         print(tr("✓ Open for {m} min: you can stop or restart Arx now (systemctl stop|restart arx). It closes by "
                  "itself; to close it now:  arx protect lock", m=minutes))
-        print(tr("  What you write from this session while it is open counts as yours: a service that runs a script "
-                 "you deploy now is not stopped."))
+        if r.get("session"):
+            print(tr("  The scripts you write from this session while it is open, where your services keep theirs, "
+                     "count as yours: a service that runs them is not stopped."))
         return 0
     cfg.setdefault("protect", {})["enabled"] = False
     config.save_config(cfg)

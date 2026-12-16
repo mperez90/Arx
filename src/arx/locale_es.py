@@ -9566,10 +9566,10 @@ ES = {
         "systemctl no respondió en {s} s: vuelve a intentarlo",
     "  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx":
         "  nftables no respondió: quita a mano la tabla de Arx con  sudo nft delete table inet arx",
-    "  What you write from this session while it is open counts as yours: a service that runs a script you deploy "
-    "now is not stopped.":
-        "  Lo que escribas desde esta sesión mientras está abierta cuenta como tuyo: un servicio que ejecute un script "
-        "que despliegues ahora no se para.",
+    "  The scripts you write from this session while it is open, where your services keep theirs, count as yours: a "
+    "service that runs them is not stopped.":
+        "  Los scripts que escribas desde esta sesión mientras está abierta, donde tus servicios tienen los suyos, "
+        "cuentan como tuyos: un servicio que los ejecute no se para.",
     "if it is your deployment: arx accept, with your account; to deploy without stopping the service, open Arx's "
     "window first (arx protect unlock) and write it from that session":
         "si es tu despliegue: arx accept, con tu cuenta; para desplegar sin parar el servicio, abre antes la ventana de "

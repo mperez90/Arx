@@ -672,6 +672,8 @@ class Gate:
         self.files: collections.deque = collections.deque(maxlen=4096)
         self.file_marks: list[str] = []
         self.file_failed: list[str] = []
+        self.sensitive: set[tuple[int, int]] = set()   # (dispositivo, inodo) de cada fichero sensible marcado
+        self.authorship = None    # B101 (opwrites.Tracker): quién escribe los scripts de los servicios con una ventana
         self.root = ""
         self.avalanched = 0.0          # cuándo se volvió a observar por una avalancha (0: no)
         self.rewalk_due = False
@@ -805,13 +807,18 @@ class Gate:
         """Los ficheros sensibles (shadow, sudoers, llaves): quién los abre, con la apertura retenida lo justo para
         leer su identidad. Un fichero reescrito (passwd) es otro inodo: se vuelve a marcar en cada repaso."""
         from arx.modules import filewatch
-        marked, failed = [], []
+        marked, failed, keys = [], [], set()
         for path in filewatch.sensitive_files():
             if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, path.encode()) == 0:
                 marked.append(path)
+                try:
+                    st = os.stat(path)
+                    keys.add((st.st_dev, st.st_ino))
+                except OSError:
+                    pass
             else:
                 failed.append(f"{path}: {os.strerror(ctypes.get_errno())}")
-        self.file_marks, self.file_failed = marked, failed
+        self.file_marks, self.file_failed, self.sensitive = marked, failed, keys
         return len(marked)
 
     def mark_canaries(self) -> int:
@@ -1260,12 +1267,25 @@ class Gate:
                                     FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d.encode())
 
     def handle_file(self, efd: int, pid: int) -> None:
-        """Una apertura sensible: identidad y permitir, siempre. Nunca se deniega una lectura."""
+        """Una apertura sensible, o una en las carpetas de los scripts de los servicios con una ventana de cuenta
+        abierta (B101, opwrites): identidad y permitir, siempre. Nunca se deniega una apertura."""
         self.pending_since = time.monotonic()
         rec = None
         try:
-            path = _fd_path(efd)
-            if pid != os.getpid():
+            sensitive, path = True, None
+            tracker = self.authorship
+            if tracker is not None:
+                if tracker.active():
+                    try:
+                        tracker.on_open(efd, pid)
+                    except Exception as _err:  # noqa: BLE001 - anotar nunca retiene ni deniega la apertura
+                        vitals.swallowed("gate.Gate.handle_file", _err)
+                # con las carpetas de los scripts marcadas (o recién desmarcadas), solo lo sensible se anota
+                st = os.fstat(efd)
+                sensitive = (st.st_dev, st.st_ino) in self.sensitive or (path := _fd_path(efd)) in self.file_marks
+            if path is None and sensitive:
+                path = _fd_path(efd)
+            if sensitive and pid != os.getpid():
                 rec = file_identity(pid, self.root)
             if rec is not None:
                 rec.update(file=path, at=time.time())
@@ -1278,6 +1298,16 @@ class Gate:
         if rec is not None:
             self.files.append(rec)
             self.written.set()
+
+    def _script_closed(self, efd: int, pid: int) -> None:
+        """B101: un script de servicio cerrado tras escribir (una notificación: nadie espera respuesta)."""
+        if self.authorship is None:
+            return
+        try:
+            self.authorship.on_close(efd, pid)
+        except Exception as _err:  # noqa: BLE001 - un evento raro no para el gate
+            vitals.swallowed("gate.Gate._script_closed", _err)
+            self.counts["errors"] += 1
 
     def _is_canary(self, efd: int) -> bool:
         try:
@@ -1512,6 +1542,8 @@ class Gate:
                 if efd < 0:
                     if mask & FAN_Q_OVERFLOW:
                         self.counts["overflow"] += 1
+                        if self.authorship is not None:
+                            self.authorship.clear()   # B101: lo que no se vio no se sabe
                     continue
                 try:
                     if pid == self.pid:
@@ -1524,10 +1556,16 @@ class Gate:
                         self.handle_canary(efd, pid)
                     elif mask & FAN_OPEN_PERM:
                         self.handle_file(efd, pid)
+                    elif mask & FAN_CLOSE_WRITE:
+                        self._script_closed(efd, pid)   # B101: nadie espera respuesta
                     else:
                         self._respond(efd, True)   # cualquier otra cosa: permitir (nunca dejar a nadie esperando)
                 finally:
                     os.close(efd)
+        if self.authorship is not None and self.authorship.candidates:
+            # B101: lo cerrado se confirma cuando la cola está leída hasta después de cerrarse
+            if not select.select([self.fd], [], [], 0)[0]:
+                self.authorship.drained()
         if self.bait_fd >= 0 and self.bait_fd in r:
             try:
                 data = os.read(self.bait_fd, 64 * 1024)
@@ -2072,6 +2110,14 @@ def run_service(cfg: dict | None = None) -> int:
             fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
                                                               "link_fd"))
             if isinstance(fd, int) and fd >= 0]
+        # B101: quién escribe los scripts de los servicios con una ventana de cuenta abierta (lo marca la autoprotección
+        # al abrirse la ventana, antes de contestar); una lease de lectura que alguien rompa no avisa con SIGIO
+        from arx.modules import opwrites
+        signal.signal(signal.SIGIO, signal.SIG_IGN)
+        g.authorship = opwrites.Tracker(g.fd, g.libc, g.pid)
+        g.authorship.keeper = keeper
+        keeper.on_window = g.authorship.sync
+        keeper.authored = g.authorship.lookup
         keeper.serve()
         keeper.sync()
 
@@ -2147,6 +2193,8 @@ def run_service(cfg: dict | None = None) -> int:
                     g.brake_poll()                    # rc9: soltar lo reanudado, renovar lo frenado
                 with sec("gate.2s.keeper_sync"):
                     keeper.sync()
+                with sec("gate.2s.authorship"):
+                    g.authorship.sync()           # B101: una ventana que caducó deja de marcar
                 with sec("gate.2s.keeper_poll"):
                     got = keeper.poll()
                 if got:
@@ -2515,7 +2563,7 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL CAP_LEASE
 # Revisión B3 (L3): sin volcados de memoria (el estado del gate y los secretos que maneja)
 LimitCORE=0
 

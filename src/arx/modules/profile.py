@@ -1972,11 +1972,24 @@ def _caps_findings(now_mono: float | None = None) -> list[dict]:
     return out
 
 
+_authorized_noted: dict[tuple, float] = {}   # (unidad, dev, ino, ventana) → cuándo se anotó
+
+
 def _note_authorized_script(ev: dict) -> None:
     """B101: un servicio ejecuta un script recién escrito que escribió una persona de Arx con la ventana de su cuenta
-    abierta, desde la sesión que la abrió (opwrites): no se para; queda en el registro quién y cuándo."""
-    from arx.modules import response
+    abierta, desde la sesión que la abrió (opwrites): no se para; queda en el registro quién y cuándo, una vez por
+    servicio, inodo y ventana."""
+    from arx.modules import opwrites, response
     a = ev["script_authorized"]
+    now = time.time()
+    key = (ev.get("unit"), a.get("dev"), a.get("ino"), a.get("since"))
+    if key in _authorized_noted:
+        return
+    for k in [k for k, t in _authorized_noted.items() if not 0 <= now - t <= opwrites.KEEP_S]:
+        _authorized_noted.pop(k, None)
+    if len(_authorized_noted) >= 4096:
+        _authorized_noted.clear()
+    _authorized_noted[key] = now
     response.record({"kind": "script_authorized", "sev": "info",
                      "detail": tr("{unit} ran {script}, written {s} s before by the account {account} with Arx's window "
                                   "open, from the session that opened it: allowed", unit=ev["unit"].rsplit("/", 1)[-1],

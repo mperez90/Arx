@@ -1667,12 +1667,18 @@ sudo systemctl restart myapp             # it runs, and Arx does not stop it
 sudo arx protect lock                    # close the window when you are done (or let it expire)
 ```
 
-- What you write **from the session that opened the window, while it is open**, counts as yours. The service that
-  runs it keeps running, and the incident log records who wrote it and when (`script_authorized`).
-- Who wrote each file comes from the kernel: the login and the session of the process that wrote it. Who opened the
-  window, and from which session, is held by Arx's gate. Both have to match at the moment of writing.
-- A file written from another session, after the window closed, or changed afterwards by anyone else is stopped as
-  usual.
+- What you write **from the session that opened the window, while it is open**, in the directories where your
+  services keep their scripts, counts as yours: the directory of each program and script that a unit of yours names
+  in its `Exec…` lines, its `WorkingDirectory`, and `/usr/local/bin` and `/usr/local/sbin`. The service that runs it
+  keeps running, and the incident log records who wrote it and when (`script_authorized`).
+- Who wrote each file comes from the kernel, at the moment of opening it: while the window is open, Arx's gate holds
+  every opening in those directories for an instant and reads the login and the session of the process that opens
+  the file for writing. When that process closes the file, the gate keeps the file and its content. Who opened the
+  window, and from which session, is held by the gate too. Both have to match.
+- Copying to a temporary file and renaming it into place (`rsync`, `sed -i`, `install`) counts the same: the renamed
+  file is the one your session wrote.
+- When the service runs the script, Arx checks that it is the same file, with the same content. A file written from
+  another session, after the window closed, or changed afterwards by anyone else is stopped as usual.
 - If Arx stopped your deployment, the alert says so in one line: `sudo arx accept <id>` with your account gives the
   service back, and from then on that service may run scripts that way.
 

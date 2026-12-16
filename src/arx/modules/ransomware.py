@@ -33,7 +33,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import fanfd, opwrites, vitals
+from arx.modules import fanfd
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x1, 0x2
 FAN_CLOSE_WRITE = 0x00000008
@@ -1673,11 +1673,6 @@ class Watch:
         finally:
             os.close(efd)
         _state["events"] += 1
-        if mask & FAN_CLOSE_WRITE and pid != os.getpid():
-            try:   # B101: lo que escribe un operador con la ventana de su cuenta abierta (opwrites)
-                opwrites.note_write(pid, path)
-            except Exception as _err:  # noqa: BLE001 - nunca para el vigía
-                vitals.swallowed("ransomware.Watch.handle", _err)
         if not under(path, self.roots):
             if mask & FAN_CLOSE_WRITE and pid != os.getpid() and under_system(path):
                 try:

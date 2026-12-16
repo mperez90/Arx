@@ -1,151 +1,557 @@
-"""Arx · opwrites: los ficheros que escribió un operador con la ventana de su cuenta abierta (revisión 0.1.2, B101).
+"""Arx · opwrites: lo que escribe una persona de Arx con la ventana de su cuenta abierta (revisión 0.1.2, B101).
 
 Un servicio que ejecuta un script escrito hace unos minutos que ningún paquete instaló se para y se queda sin red
 (execwatch.fresh_unowned_script). Lo que despliega una persona de Arx no se para si lo escribió con la ventana de su
 cuenta abierta (`arx protect unlock`, o la que abre el permiso de quitar Arx) y desde la misma sesión que la abrió.
 
-Quién escribió cada fichero lo dice el kernel: el vigía de escrituras (ransomware.py, fanotify FAN_CLOSE_WRITE sobre los
-sistemas de ficheros que vigila) pasa aquí el pid de quien lo cerró tras escribir, y de ese proceso se leen su loginuid y
-su sesión de auditoría (/proc/<pid>/loginuid y /sessionid: los pone el kernel al iniciar la sesión y no los cambia un
-proceso sin privilegios). Si el proceso ya terminó cuando llega el aviso (un `cp` vive milisegundos), cuenta la sesión de
-su exec, que el vigía de exec (execfanwatch) apuntó de su cgroup al empezar. Se anota lo último que escribió una sesión
-en cada fichero; lo que escriba después cualquier otro proceso (un servicio, o alguien cuyo origen no se puede leer) lo
-borra.
+Quién lo escribió lo dice el kernel, en el momento de abrirlo. Mientras hay una ventana de cuenta abierta, el gate
+(arx-gate) recibe un evento de permiso (FAN_OPEN_PERM) por cada apertura en las carpetas de los scripts de los servicios
+(las de sus programas y scripts en ExecStart y su WorkingDirectory, y /usr/local/bin y /usr/local/sbin). Con el proceso
+retenido en esa apertura, lee su loginuid y su sesión de auditoría (/proc/<pid>/loginuid y /sessionid, con un pidfd
+que asegura que siguen siendo de ese proceso) y la apertura que está pidiendo (/proc/<pid>/syscall y la ruta que nombra:
+para escribir y en ese mismo inodo). Si es la sesión que abrió la ventana, ese inodo queda pendiente de su cierre y se
+marca para ver cualquier otro cierre tras escribir en él.
 
-Cuando un servicio va a ejecutar un script recién escrito, se pregunta al gate por las ventanas de cuenta recientes:
-cuenta como de esa cuenta si la escritura fue desde la sesión que abrió una ventana y mientras estaba abierta, y si el
-fichero no cambió después (su fecha de modificación). Una ventana ya caducada, otra sesión o sin ventana: se para como
-siempre.
+El cierre tras escribir (FAN_CLOSE_WRITE) de ese mismo proceso lo confirma si nadie más lo tiene abierto para escribir
+(una lease de lectura del kernel, que solo se concede así) y nadie más lo cerró tras escribir entretanto: se guarda su
+contenido (sha256 y tamaño) por (dispositivo, inodo), una vez leída la cola de eventos hasta ese momento. Un temporal
+renombrado encima (rsync, `sed -i`, un `install`) conserva el inodo y su contenido: cuenta igual. Otro inodo no.
+
+Cuando un servicio va a ejecutar un script recién escrito, el guardián pregunta al gate por ese inodo y lee el contenido
+que hay ahora: cuenta como de esa cuenta si es el mismo inodo, con el mismo contenido. Sin ventana, otra sesión, una
+ventana ya cerrada, otro contenido u otro inodo: se para como siempre.
 """
 from __future__ import annotations
 
+import collections
+import errno
+import fcntl
+import hashlib
 import os
+import re
+import stat as statmod
 import threading
 import time
 
-KEEP_S = 900 + 60       # lo escrito cuenta lo que dura «recién escrito» (execwatch.FRESH_SCRIPT_S) y un margen
-MAX = 4096
-MTIME_SLACK_S = 2.0     # la fecha de modificación de lo escrito puede ir un poco por delante del aviso del kernel
-SINCE_SLACK_S = 1.0     # el reloj de la ventana (el gate) y el del aviso (el guardián) son el mismo; un margen mínimo
-IDENT_TTL_S = 2.0       # quién es cada pid, en caché: los demonios escriben a menudo y desde el mismo proceso
+KEEP_S = 900 + 60       # lo confirmado cuenta lo que dura «recién escrito» (execwatch.FRESH_SCRIPT_S) y un margen
+AUTHORED_MAX = 1024
+PENDING_MAX = 256
+HASH_MAX_BYTES = 8 * 1024 * 1024   # un script; lo que pase de aquí no es un script que lea un intérprete
+OPEN_BUDGET_S = 0.05    # lo que puede retener el gate una apertura para anotarla; pasado, se permite sin anotarla
+CANDIDATE_WAIT_S = 0.5  # una pregunta por un inodo recién cerrado espera a que el gate haya leído su cola hasta ahí
+VERDICT_TTL_S = 2.0     # el guardián recuerda la respuesta por inodo y estado (dev, ino, tamaño, mtime, ctime)
+DIRS_EVERY_S = 120      # las carpetas de los scripts de los servicios se releen como mucho cada tanto
+DIRS_MAX = 256
 UNSET = 4294967295      # loginuid y sessionid sin asignar (un proceso que no viene de un inicio de sesión)
 
-_lock = threading.Lock()
-_writes: dict[str, dict] = {}            # ruta → {"at", "loginuid", "ses"}: lo último, si lo escribió una sesión
-_idents: dict[int, tuple] = {}           # pid → (cuándo, (loginuid, sesión) o None)
+FAN_MARK_ADD, FAN_MARK_REMOVE, FAN_MARK_ONLYDIR = 0x1, 0x2, 0x8
+FAN_OPEN_PERM, FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD = 0x00010000, 0x00000008, 0x08000000
+DIR_MASK = FAN_OPEN_PERM | FAN_EVENT_ON_CHILD
+F_SETLEASE = getattr(fcntl, "F_SETLEASE", 1024)
+O_ACCMODE, O_TRUNC = 0o3, 0o1000
+
+# ── las carpetas de los scripts de los servicios ─────────────────────────────
+UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system")
+ALWAYS_DIRS = ("/usr/local/bin", "/usr/local/sbin")
+_EXEC_LINE = re.compile(r"^[ \t]*(Exec[A-Za-z]+|WorkingDirectory)[ \t]*=[ \t]*(.+?)[ \t]*$", re.M)
+# lo de los paquetes y del sistema (lo instala un gestor de paquetes: nunca es «recién escrito sin dueño»), lo
+# escribible (/tmp y compañía: un script ahí se trata siempre aparte) y lo de Arx y de systemd
+_SYSTEM_TOPS = ("/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib32", "/usr/lib64", "/usr/libx32", "/usr/libexec",
+                "/usr/share", "/usr/include", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/proc",
+                "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/log", "/var/cache", "/var/spool", "/etc/systemd",
+                "/usr/local/lib/systemd", "/etc/arx", "/var/lib/arx", "/snap", "/nix")
+# carpetas con mucho movimiento propio: ninguna lleva los scripts de un servicio en su primer nivel
+_BUSY = frozenset({"/", "/etc", "/usr", "/usr/local", "/var", "/var/lib", "/home", "/mnt", "/media", "/srv", "/opt"})
+_dirs_cache: list = [0.0, []]
 
 
-_GONE = object()   # el proceso ya no está en /proc (terminó antes de leer el aviso)
+def _system_path(d: str) -> bool:
+    return d in _BUSY or any(d == t or d.startswith(t + "/") for t in _SYSTEM_TOPS)
 
 
-def _proc_id(pid: int, name: str, proc: str = "/proc"):
-    try:
-        with open(f"{proc}/{int(pid)}/{name}", "rb") as f:
-            v = int(f.read(32).strip() or b"-1")
-    except FileNotFoundError:
-        return _GONE
-    except (OSError, ValueError):
-        return None
-    return None if v < 0 or v == UNSET else v
+def _unit_texts(roots=UNIT_DIRS, limit: int = 4096):
+    n = 0
+    for root in roots:
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(root, name)
+            files = []
+            if name.endswith(".service"):
+                files = [path]
+            elif name.endswith(".service.d"):
+                try:
+                    files = [os.path.join(path, c) for c in sorted(os.listdir(path)) if c.endswith(".conf")]
+                except OSError:
+                    files = []
+            for f in files:
+                n += 1
+                if n > limit:
+                    return
+                try:
+                    with open(f, encoding="utf-8", errors="replace") as fh:
+                        yield fh.read(65536)
+                except OSError:
+                    continue
 
 
-def _read_identity(pid: int, proc: str = "/proc"):
-    """(loginuid, sesión) del proceso; None si no viene de un inicio de sesión (o no se pudo leer); _GONE si ya
-    terminó."""
-    lu = _proc_id(pid, "loginuid", proc)
-    ses = _proc_id(pid, "sessionid", proc) if lu is not _GONE else _GONE
-    if lu is _GONE or ses is _GONE:
-        return _GONE
-    return (lu, ses) if lu is not None and ses is not None else None
+def script_dirs(now: float | None = None, roots=UNIT_DIRS, always=ALWAYS_DIRS) -> list[str]:
+    """Las carpetas donde viven los scripts de los servicios del administrador: la de cada ruta absoluta de sus líneas
+    Exec* y su WorkingDirectory (unidades de /etc, /run y /usr/local), y /usr/local/bin y /usr/local/sbin. Sin las del
+    sistema ni las de paquetes."""
+    now = time.monotonic() if now is None else now
+    if roots is UNIT_DIRS and _dirs_cache[0] and 0 <= now - _dirs_cache[0] < DIRS_EVERY_S:
+        return list(_dirs_cache[1])
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(d: str) -> None:
+        try:
+            real = os.path.realpath(d)
+        except (OSError, ValueError):
+            return
+        if real in seen or len(found) >= DIRS_MAX or _system_path(real) or not os.path.isdir(real):
+            return
+        seen.add(real)
+        found.append(real)
+
+    for d in always:
+        add(d)
+    for text in _unit_texts(roots):
+        for m in _EXEC_LINE.finditer(text):
+            for tok in m.group(2).split():
+                tok = tok.strip("'\"").lstrip("@-:+!|")
+                if not tok.startswith("/") or "%" in tok or "$" in tok:
+                    continue
+                tok = os.path.normpath(tok)
+                add(tok if m.group(1) == "WorkingDirectory" or os.path.isdir(tok) else os.path.dirname(tok))
+    if roots is UNIT_DIRS:
+        _dirs_cache[:] = [now, list(found)]
+    return found
 
 
-def identity(pid: int, proc: str = "/proc") -> tuple[int, int] | None:
-    """(loginuid, sesión) de un proceso, del kernel; None si no viene de un inicio de sesión o ya no se puede leer."""
-    ident = _read_identity(pid, proc)
-    return None if ident is _GONE else ident
-
-
-def _identity_cached(pid: int, now: float, proc: str) -> tuple[int, int] | None:
-    hit = _idents.get(pid)
-    if hit and 0 <= now - hit[0] < IDENT_TTL_S:
-        return hit[1]
-    ident = _read_identity(pid, proc)
-    if ident is _GONE:   # terminó: la sesión de su exec, si el vigía de exec la vio (un `cp` vive milisegundos)
-        ident = _exec_session(pid)
-    if len(_idents) > MAX:
-        _idents.clear()
-    _idents[pid] = (now, ident)
-    return ident
-
-
-def _exec_session(pid: int) -> tuple[int, int] | None:
-    try:
-        from arx.modules import execfanwatch
-        return execfanwatch.session_of(pid)
-    except Exception as _err:  # noqa: BLE001
-        from arx.modules import vitals
-        vitals.swallowed("opwrites._exec_session", _err)
-        return None
-
-
-def note_write(pid: int, path: str, now: float | None = None, proc: str = "/proc") -> None:
-    """Alguien cerró `path` tras escribirlo (FAN_CLOSE_WRITE)."""
-    if pid == os.getpid():
-        return
-    now = time.time() if now is None else now
-    ident = _identity_cached(pid, now, proc)
-    with _lock:
-        if ident is not None:
-            _writes.pop(path, None)   # al final: lo más viejo es lo primero que se poda
-            _writes[path] = {"at": now, "loginuid": ident[0], "ses": ident[1]}
-            if len(_writes) > MAX:
-                for k in list(_writes)[:MAX // 4]:
-                    _writes.pop(k, None)
-        elif path in _writes:
-            _writes.pop(path, None)   # escrito después por otro (o sin saber por quién): ya no cuenta
-
-
-def _windows() -> list[dict]:
-    """Las ventanas de cuenta recientes y la sesión que abrió cada una, según el gate (sin gate, ninguna)."""
-    try:
-        from arx.modules import selfprotect
-        st = selfprotect.ask_gate({"op": "status"}) or {}
-    except Exception as _err:  # noqa: BLE001
-        from arx.modules import vitals
-        vitals.swallowed("opwrites._windows", _err)
-        return []
+# ── quién abre, y para qué ───────────────────────────────────────────────────
+def audit_ids(pid: int, proc: str = "/proc") -> tuple[int, int] | None:
+    """(loginuid, sesión de auditoría) de un proceso, del kernel; None si no viene de un inicio de sesión (sin asignar,
+    4294967295, o negativo) o no se puede leer."""
     out = []
-    for w in st.get("windows") or []:
-        if isinstance(w, dict) and isinstance(w.get("account"), str) and w["account"] \
-                and all(isinstance(w.get(k), int) for k in ("loginuid", "ses")) \
-                and all(isinstance(w.get(k), (int, float)) for k in ("since", "until")):
-            out.append(w)
-    return out
+    for name in ("loginuid", "sessionid"):
+        try:
+            with open(f"{proc}/{int(pid)}/{name}", "rb") as f:
+                v = int(f.read(32).strip() or b"-1")
+        except (OSError, ValueError):
+            return None
+        if v < 0 or v >= UNSET:
+            return None
+        out.append(v)
+    return out[0], out[1]
 
 
-def authorized(path: str, now: float | None = None, root: str = "") -> dict | None:
-    """Si lo último que se escribió en `path` lo escribió una sesión de Arx con la ventana de su cuenta abierta (la
-    sesión que la abrió, mientras estaba abierta), y desde entonces no cambió: {at, account, loginuid, ses}."""
-    now = time.time() if now is None else now
-    with _lock:
-        rec = _writes.get(path)
-        rec = dict(rec) if rec else None
-    if rec is None or not 0 <= now - rec["at"] <= KEEP_S:
-        return None
+# nr → (tipo, índice del dirfd o None, índice de la ruta, índice de los flags o None) de las llamadas que abren por ruta
+_OPEN_CALLS = {
+    "x86_64": {2: ("open", None, 0, 1), 257: ("open", 0, 1, 2), 85: ("creat", None, 0, None)},
+    "aarch64": {56: ("open", 0, 1, 2)},
+    "riscv64": {56: ("open", 0, 1, 2)},
+}
+AT_FDCWD_U32 = 0xFFFFFF9C
+
+
+def _calls() -> dict:
+    return _OPEN_CALLS.get(os.uname().machine, {})
+
+
+def _syscall(path: str) -> list[int] | None:
     try:
-        st = os.stat(f"{root}{path}")
+        with open(path, "rb") as f:
+            parts = f.read(512).split()
     except OSError:
         return None
-    if st.st_mtime > rec["at"] + MTIME_SLACK_S:
+    if len(parts) < 7:
+        return None   # «running» o fuera de una llamada
+    try:
+        return [int(parts[0])] + [int(p, 16) for p in parts[1:7]]
+    except ValueError:
         return None
-    for w in _windows():
-        if (w["loginuid"], w["ses"]) == (rec["loginuid"], rec["ses"]) \
-                and w["since"] - SINCE_SLACK_S <= rec["at"] <= w["until"]:
-            return {**rec, "account": w["account"]}
+
+
+def _mem_string(pid: int, tid: int, addr: int, proc: str) -> str | None:
+    try:
+        fd = os.open(f"{proc}/{pid}/task/{tid}/mem", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        data = os.pread(fd, 4096, addr)
+    except (OSError, OverflowError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    end = data.find(b"\0")
+    if end <= 0:
+        return None
+    return os.fsdecode(data[:end])
+
+
+def _resolves_to(pid: int, dirfd: int | None, name: str, key: tuple[int, int], proc: str) -> bool:
+    d32 = None if dirfd is None else dirfd & 0xFFFFFFFF   # el kernel lee el dirfd como int
+    if name.startswith("/"):
+        target = f"{proc}/{pid}/root{name}"
+    elif d32 is None or d32 == AT_FDCWD_U32:
+        target = f"{proc}/{pid}/cwd/{name}"
+    elif d32 < 1 << 31:
+        target = f"{proc}/{pid}/fd/{d32}/{name}"
+    else:
+        return False
+    try:
+        st = os.stat(target)
+    except (OSError, ValueError):
+        return False
+    return (st.st_dev, st.st_ino) == key
+
+
+def open_mode(pid: int, key: tuple[int, int], proc: str = "/proc", calls: dict | None = None) -> str | None:
+    """«write» si el proceso, retenido en esta apertura, está pidiendo abrir ese inodo para escribir (o truncarlo);
+    «read» si lo pide solo para leer; None si no se puede saber con exactitud (ningún hilo, o más de uno, abriendo ese
+    mismo inodo, o una llamada que no nombra una ruta)."""
+    calls = _calls() if calls is None else calls
+    if not calls:
+        return None
+    try:
+        tids = os.listdir(f"{proc}/{pid}/task")
+    except OSError:
+        return None
+    if len(tids) > 64:
+        return None
+    modes = []
+    for tid in tids:
+        sc = _syscall(f"{proc}/{pid}/task/{tid}/syscall")
+        if sc is None or sc[0] not in calls:
+            continue
+        kind, dir_i, path_i, flags_i = calls[sc[0]]
+        name = _mem_string(pid, int(tid), sc[1 + path_i], proc)
+        if not name or not _resolves_to(pid, sc[1 + dir_i] if dir_i is not None else None, name, key, proc):
+            continue
+        flags = sc[1 + flags_i] if flags_i is not None else 0
+        modes.append("write" if kind == "creat" or (flags & O_ACCMODE) in (1, 2) or flags & O_TRUNC else "read")
+    return modes[0] if len(modes) == 1 else None
+
+
+def _pidfd(pid: int) -> int | None:
+    """Un pidfd del proceso (lo que se lea de /proc después es suyo si sigue ahí al terminar); -1 si este kernel no los
+    tiene (el proceso sigue retenido por el kernel en la apertura); None si ya no existe."""
+    opener = getattr(os, "pidfd_open", None)
+    if opener is None:
+        return -1
+    try:
+        return opener(pid)
+    except OSError as e:
+        return -1 if e.errno in (errno.ENOSYS, errno.EPERM) else None
+
+
+def _still_there(pidfd: int) -> bool:
+    if pidfd < 0:
+        return True
+    import signal
+    try:
+        signal.pidfd_send_signal(pidfd, 0)
+        return True
+    except (OSError, AttributeError):
+        return False
+    finally:
+        os.close(pidfd)
+
+
+def _lease(fd: int, on: bool) -> bool:
+    """Una lease de lectura sobre el fichero (o quitarla). El kernel solo la concede si nadie lo tiene abierto para
+    escribir; mientras está puesta, quien lo abra para escribir espera a que se quite."""
+    try:
+        fcntl.fcntl(fd, F_SETLEASE, fcntl.F_RDLCK if on else fcntl.F_UNLCK)
+        return True
+    except OSError:
+        return False
+
+
+def _snapshot(efd: int, size: int) -> tuple[str, int] | None:
+    """(sha256, tamaño) del contenido, leído del descriptor del evento con una lease de lectura puesta: nadie lo tiene
+    abierto para escribir mientras se lee. None si no se concede o no se puede leer entero."""
+    if size > HASH_MAX_BYTES or not _lease(efd, True):
+        return None
+    try:
+        h, off = hashlib.sha256(), 0
+        while True:
+            chunk = os.pread(efd, 1 << 20, off)
+            if not chunk:
+                break
+            h.update(chunk)
+            off += len(chunk)
+            if off > HASH_MAX_BYTES:
+                return None
+        return h.hexdigest(), off
+    except OSError:
+        return None
+    finally:
+        _lease(efd, False)
+
+
+class Tracker:
+    """En el gate: quién escribe en las carpetas de los scripts de los servicios mientras hay una ventana de cuenta
+    abierta. Lo llama el bucle del gate (las aperturas, con el proceso retenido, y los cierres tras escribir) y la
+    autoprotección (al abrirse o cerrarse una ventana, y al preguntar el guardián por un inodo)."""
+
+    def __init__(self, fd: int, libc, own_pid: int | None = None):
+        self.fd, self.libc = fd, libc
+        self.own_pid = os.getpid() if own_pid is None else own_pid
+        self.keeper = None
+        self.lock = threading.Lock()
+        self.marked: list[str] = []                       # carpetas marcadas (mientras hay una ventana abierta)
+        self.pending: dict[tuple[int, int, int], dict] = {}   # (pid, dev, ino) → quién lo abrió para escribir
+        self.inode_fds: dict[tuple[int, int], int] = {}   # (dev, ino) marcado en su cierre → descriptor para quitarlo
+        self.candidates: dict[tuple[int, int], dict] = {}   # cerrado y leído; falta leer la cola hasta ese momento
+        self.authored: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → lo confirmado
+        self.counts = collections.Counter()
+
+    # las ventanas, de la autoprotección (mismo proceso)
+    def windows(self, now: float) -> list[dict]:
+        ws = list(getattr(self.keeper, "windows", None) or []) if self.keeper is not None else []
+        return [w for w in ws if isinstance(w, dict) and w.get("since", 0) <= now < w.get("until", 0)]
+
+    def _window_of(self, ident, now: float) -> dict | None:
+        return next((w for w in self.windows(now) if (w.get("loginuid"), w.get("ses")) == tuple(ident)), None)
+
+    def active(self) -> bool:
+        return bool(self.marked or self.inode_fds)
+
+    # marcas
+    def sync(self, now: float | None = None) -> None:
+        """Con una ventana de cuenta abierta, las carpetas marcadas; sin ninguna, sin marcas y sin nada pendiente. Y lo
+        confirmado caduca a los KEEP_S."""
+        now = time.time() if now is None else now
+        open_now = bool(self.windows(now))
+        dirs = script_dirs() if open_now else []   # fuera del cerrojo: lee las unidades
+        with self.lock:
+            if open_now:
+                for d in dirs:
+                    if d not in self.marked and self.libc.fanotify_mark(
+                            self.fd, FAN_MARK_ADD | FAN_MARK_ONLYDIR, DIR_MASK, -100, d.encode()) == 0:
+                        self.marked.append(d)
+            else:
+                for d in self.marked:
+                    self.libc.fanotify_mark(self.fd, FAN_MARK_REMOVE | FAN_MARK_ONLYDIR, DIR_MASK, -100, d.encode())
+                self.marked = []
+                for pk in list(self.pending):
+                    self._drop_pending(pk)
+            for key in [k for k, r in self.authored.items() if not 0 <= now - r["at"] <= KEEP_S]:
+                self.authored.pop(key, None)
+
+    def _mark_inode(self, efd: int, key: tuple[int, int]) -> bool:
+        if key in self.inode_fds:
+            return True
+        try:
+            fd2 = os.dup(efd)
+        except OSError:
+            return False
+        if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_CLOSE_WRITE, fd2, None) != 0:
+            os.close(fd2)
+            return False
+        self.inode_fds[key] = fd2
+        return True
+
+    def _unmark_inode(self, key: tuple[int, int]) -> None:
+        if any(k[1:] == key for k in self.pending) or key in self.candidates:
+            return
+        fd2 = self.inode_fds.pop(key, None)
+        if fd2 is not None:
+            self.libc.fanotify_mark(self.fd, FAN_MARK_REMOVE, FAN_CLOSE_WRITE, fd2, None)
+            os.close(fd2)
+
+    def _drop_pending(self, pk: tuple[int, int, int]) -> None:
+        self.pending.pop(pk, None)
+        self._unmark_inode(pk[1:])
+
+    def _taint(self, key: tuple[int, int]) -> None:
+        """Otro proceso cerró ese inodo tras escribir: nada de lo pendiente ni de lo confirmado en él cuenta."""
+        for pk in [k for k in self.pending if k[1:] == key]:
+            self.pending.pop(pk, None)
+        self.candidates.pop(key, None)
+        self.authored.pop(key, None)
+        self._unmark_inode(key)
+        self.counts["tainted"] += 1
+
+    def clear(self) -> None:
+        """La cola de eventos se desbordó: lo que no se vio no se sabe. Nada pendiente ni confirmado."""
+        with self.lock:
+            self.pending.clear()
+            self.candidates.clear()
+            self.authored.clear()
+            for key in list(self.inode_fds):
+                self._unmark_inode(key)
+            self.counts["cleared"] += 1
+
+    # eventos (el bucle del gate)
+    def on_open(self, efd: int, pid: int, now: float | None = None, proc: str = "/proc") -> None:
+        """Una apertura en una carpeta marcada, con el proceso retenido. Quien llama contesta «permitir» siempre."""
+        t0 = time.monotonic()
+        now = time.time() if now is None else now
+        if pid == self.own_pid:
+            return
+        st = os.fstat(efd)
+        if not statmod.S_ISREG(st.st_mode):
+            return
+        ident = audit_ids(pid, proc)
+        if ident is None or self._window_of(ident, now) is None:
+            return
+        key = (st.st_dev, st.st_ino)
+        pidfd = _pidfd(pid)
+        if pidfd is None:
+            return
+        mode, again = None, None
+        try:
+            again = audit_ids(pid, proc)
+            if time.monotonic() - t0 <= OPEN_BUDGET_S:
+                mode = open_mode(pid, key, proc)
+        finally:
+            alive = _still_there(pidfd)
+        win = self._window_of(ident, now)
+        if not alive or again != ident or mode != "write" or win is None or time.monotonic() - t0 > OPEN_BUDGET_S:
+            return
+        with self.lock:
+            pk = (pid, *key)
+            if pk in self.pending:   # el mismo proceso lo abre dos veces para escribir: no se sabe cuál cierra cuándo
+                self.pending[pk]["contested"] = True
+                return
+            if len(self.pending) >= PENDING_MAX or not self._mark_inode(efd, key):
+                self.counts["pending_skipped"] += 1
+                return
+            self.pending[pk] = {"account": win["account"], "loginuid": ident[0], "ses": ident[1],
+                                "since": win["since"], "opened": now, "contested": False}
+            self.counts["pending"] += 1
+
+    def on_close(self, efd: int, pid: int, now: float | None = None) -> None:
+        """Un cierre tras escribir de un inodo marcado."""
+        now = time.time() if now is None else now
+        with self.lock:
+            if not self.inode_fds:
+                return
+            try:
+                st = os.fstat(efd)
+            except OSError:
+                return
+            key = (st.st_dev, st.st_ino)
+            if key not in self.inode_fds:
+                return
+            p = self.pending.pop((pid, *key), None)
+            if p is None:
+                self._taint(key)
+                return
+            win = self._window_of((p["loginuid"], p["ses"]), now)
+            snap = None
+            if not p["contested"] and win is not None:
+                snap = _snapshot(efd, st.st_size)
+            if snap is None:
+                self.counts["not_confirmed"] += 1
+                self._unmark_inode(key)
+                return
+            self.candidates[key] = {"account": win["account"], "loginuid": p["loginuid"], "ses": p["ses"],
+                                    "since": p["since"], "at": now, "sha256": snap[0], "size": snap[1],
+                                    "t": time.monotonic()}
+
+    def drained(self) -> None:
+        """La cola de eventos se leyó hasta vaciarla después de cerrarse lo candidato: todo cierre anterior ya se
+        vio."""
+        with self.lock:
+            for key, rec in list(self.candidates.items()):
+                self.candidates.pop(key, None)
+                rec.pop("t", None)
+                self.authored.pop(key, None)
+                self.authored[key] = rec
+                while len(self.authored) > AUTHORED_MAX:
+                    self.authored.popitem(last=False)
+                self.counts["authored"] += 1
+                self._unmark_inode(key)
+
+    # la pregunta del guardián (hilo de la autoprotección)
+    def lookup(self, dev, ino, now: float | None = None) -> dict | None:
+        if not isinstance(dev, int) or not isinstance(ino, int):
+            return None
+        key = (dev, ino)
+        deadline = time.monotonic() + CANDIDATE_WAIT_S
+        while key in self.candidates and time.monotonic() < deadline:
+            time.sleep(0.005)
+        now = time.time() if now is None else now
+        with self.lock:
+            rec = self.authored.get(key)
+            if rec is None or not 0 <= now - rec["at"] <= KEEP_S:
+                return None
+            return dict(rec)
+
+    def status(self) -> dict:
+        with self.lock:
+            return {"dirs": len(self.marked), "pending": len(self.pending), "authored": len(self.authored),
+                    **dict(self.counts)}
+
+
+# ── en el guardián ───────────────────────────────────────────────────────────
+_vlock = threading.Lock()
+_verdicts: dict[tuple, tuple[float, dict | None]] = {}
+
+
+def _ask(dev: int, ino: int) -> dict | None:
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "authored", "dev": dev, "ino": ino}) or {}
+    except Exception as _err:  # noqa: BLE001
+        from arx.modules import vitals
+        vitals.swallowed("opwrites._ask", _err)
+        return None
+    rec = r.get("authored")
+    if isinstance(rec, dict) and isinstance(rec.get("account"), str) and rec["account"] \
+            and isinstance(rec.get("sha256"), str) and isinstance(rec.get("size"), int) \
+            and all(isinstance(rec.get(k), int) for k in ("loginuid", "ses")) \
+            and all(isinstance(rec.get(k), (int, float)) for k in ("since", "at")):
+        return rec
     return None
 
 
+def _content(path: str) -> dict | None:
+    from arx.modules import fsworker
+    h = fsworker.file_hash(path, limit=HASH_MAX_BYTES)
+    if not h or h.get("too_big") or not isinstance(h.get("st"), dict):
+        return None
+    return h
+
+
+def authorized(path: str, root: str = "", now: float | None = None) -> dict | None:
+    """Si el fichero que hay en `path` (visto desde `root`) es el inodo que escribió una sesión de Arx con la ventana de
+    su cuenta abierta, con el mismo contenido que dejó al cerrarlo: {account, loginuid, ses, since, at, dev, ino}."""
+    now = time.time() if now is None else now
+    try:
+        st = os.stat(f"{root}{path}")
+    except (OSError, ValueError):
+        return None
+    if not statmod.S_ISREG(st.st_mode):
+        return None
+    vkey = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    with _vlock:
+        hit = _verdicts.get(vkey)
+    if hit and 0 <= now - hit[0] < VERDICT_TTL_S:
+        return dict(hit[1]) if hit[1] else None
+    verdict = None
+    rec = _ask(st.st_dev, st.st_ino)
+    if rec is not None and rec["size"] == st.st_size:
+        h = _content(f"{root}{path}")
+        if h and (h["st"].get("dev"), h["st"].get("ino")) == (st.st_dev, st.st_ino) \
+                and h.get("hex") == rec["sha256"] and h.get("size") == rec["size"]:
+            verdict = {k: rec[k] for k in ("account", "loginuid", "ses", "since", "at")}
+            verdict.update(dev=st.st_dev, ino=st.st_ino)
+    with _vlock:
+        if len(_verdicts) > 1024:
+            _verdicts.clear()
+        _verdicts[vkey] = (now, verdict)
+    return dict(verdict) if verdict else None
+
+
 def clear() -> None:
-    with _lock:
-        _writes.clear()
-        _idents.clear()
+    with _vlock:
+        _verdicts.clear()
+
