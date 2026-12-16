@@ -1005,7 +1005,7 @@ def check_fuse(c: dict) -> dict:
 def _dns_watch_units() -> tuple[bool, bool]:
     """(¿está instalado el servicio 24/7?, ¿y el vigía del DNS desde el arranque?)"""
     from arx.modules import dnsearly, service
-    return os.path.exists(service.UNIT_PATH), os.path.exists(dnsearly.UNIT_PATH)
+    return os.path.exists(service.UNIT_PATH), dnsearly.installed()
 
 
 def check_dns_boot(c: dict) -> dict:
@@ -1021,6 +1021,9 @@ def check_dns_boot(c: dict) -> dict:
     if not watch_on:
         return _check("dns_boot", WARN, tr("the DNS watch from boot is not installed"),
                       "sudo arx service refresh-maintenance")
+    if dnsearly.sealed() and not os.path.exists(dnsearly.UNIT_PATH):
+        return _check("dns_boot", FAIL, tr("the unit of Arx's DNS watch is missing ({path}): Arx installed it",
+                                           path=dnsearly.UNIT_PATH), "sudo arx service refresh-maintenance")
     state = _show(dnsearly.UNIT, "ActiveState")
     if state is None:
         return _check("dns_boot", WARN, tr("could not ask systemd about {unit}", unit=dnsearly.UNIT),

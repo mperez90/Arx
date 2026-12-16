@@ -895,11 +895,34 @@ def before() -> tuple[float, frozenset] | None:
 _told: dict = {"refused": None}
 
 
+def sealed() -> bool:
+    """¿Lo instaló Arx? Su unidad está en lo que Arx selló de sí mismo (self.json), que solo cambia Arx al instalarlo
+    (arx service install, la actualización del paquete) o al quitarlo."""
+    from arx import config
+    try:
+        return UNIT_PATH in (config.read_json(config.state_dir() / "self.json", {}) or {})
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def installed() -> bool:
+    """¿Hay vigía del DNS en este host? Su unidad, o que Arx lo instalara (aunque luego falte el fichero): mientras lo
+    diga lo sellado, sigue en la identidad, en el barrido y en los drop-ins de la autoprotección."""
+    return os.path.exists(UNIT_PATH) or sealed()
+
+
 def findings(now: float | None = None) -> list[dict]:
-    """Para el guardián: alguien intentó parar el vigía sin una cuenta, o el vigía instalado no se mueve."""
+    """Para el guardián: alguien intentó parar el vigía sin una cuenta, el vigía instalado no se mueve, o falta su
+    unidad."""
     now = time.time() if now is None else now
-    if not os.path.exists(UNIT_PATH):
+    if not installed():
         return []
+    if not os.path.exists(UNIT_PATH):
+        return [{"sev": "high", "kind": "self_tamper",
+                 "detail": tr("the unit of Arx's DNS watch is missing ({path}): Arx installed it", path=UNIT_PATH),
+                 "why": tr("without it the DNS watch does not start at the next boot; to put it back:  sudo arx service "
+                           "refresh-maintenance"),
+                 "fp_key": f"self_tamper|dnsearly|unit|{int(now) // 3600}"}]
     data = store()
     out = []
     refused = data["refused"] if data and data["same_boot"] else 0

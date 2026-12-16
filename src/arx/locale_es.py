@@ -9534,6 +9534,11 @@ ES = {
         "sigue con el código de antes de la actualización ({age})",
     "it moves to the new code by itself when the guard watches DNS (at most in 15 min):  systemctl status arx":
         "pasa al código nuevo él solo cuando el guardián mira el DNS (como mucho en 15 min):  systemctl status arx",
+    "the unit of Arx's DNS watch is missing ({path}): Arx installed it":
+        "falta la unidad del vigía de DNS de Arx ({path}): Arx la había instalado",
+    "without it the DNS watch does not start at the next boot; to put it back:  sudo arx service refresh-maintenance":
+        "sin ella el vigía de DNS no arranca en el próximo arranque; para volver a ponerla:  sudo arx service "
+        "refresh-maintenance",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":

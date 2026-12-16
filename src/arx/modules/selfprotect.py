@@ -399,7 +399,7 @@ _unit_wake = threading.Event()
 def _identity_units() -> tuple[str, ...]:
     """Las unidades de Arx cuya identidad se sigue: el guardián, el gate y, si está instalado, el vigía del DNS."""
     from arx.modules import dnsearly
-    return (*_UNITS, dnsearly.UNIT) if os.path.exists(dnsearly.UNIT_PATH) else _UNITS
+    return (*_UNITS, dnsearly.UNIT) if dnsearly.installed() else _UNITS
 
 
 def _gate_props() -> tuple[str, ...]:
@@ -4082,10 +4082,10 @@ def dropins() -> dict[str, str]:
 
 
 def _dropins_wanted() -> dict[str, str]:
-    """Los drop-ins que tocan: el del guardián siempre; el del vigía del DNS, si su unidad está instalada."""
+    """Los drop-ins que tocan: el del guardián siempre; el del vigía del DNS, si Arx lo instaló (dnsearly.installed)."""
     from arx.modules import dnsearly
     out = {DROPIN: DROPIN_TEXT}
-    if os.path.exists(dnsearly.UNIT_PATH):
+    if dnsearly.installed():
         out[DROPIN_DNS] = DROPIN_DNS_TEXT
     return out
 
