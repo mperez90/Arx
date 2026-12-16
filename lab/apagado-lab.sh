@@ -29,12 +29,13 @@ within() { local end=$((SECONDS + $1)); shift; while [ $SECONDS -lt $end ]; do "
 running() { vsh "systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'"; }
 guard_pid() { v systemctl show -p MainPID --value arx; }
 
-# lo que tardó la parada de arx.service en el arranque anterior, según su diario: «s», o «no» si no llegó a pararse
+# lo que tardó la ÚLTIMA parada de arx.service en el arranque anterior (la del apagado), según su diario: «s», o «no»
+# si no llegó a pararse limpia
 stop_time() {
   vsh "journalctl -b -1 -u arx.service -o short-monotonic --no-pager 2>/dev/null" | awk '
     match($0, /^\[ *[0-9]+\.[0-9]+\]/) { ts = substr($0, RSTART + 1, RLENGTH - 2) + 0 }
-    /Stopping arx\.service/ && !t0 { t0 = ts }
-    /arx\.service: State .*timed out|arx\.service: Killing|arx\.service: Failed with result/ { bad = 1 }
+    /Stopping arx\.service/ { t0 = ts; t1 = 0; bad = 0 }
+    t0 && /arx\.service: State .*timed out|arx\.service: Killing|arx\.service: Failed with result/ { bad = 1 }
     /Stopped arx\.service|arx\.service: Deactivated successfully/ && t0 && !t1 { t1 = ts }
     END { if (!t0 || !t1 || bad) print "no"; else printf "%.1f\n", t1 - t0 }'
 }
