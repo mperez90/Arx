@@ -1,7 +1,6 @@
 """Arx · canaryops — 0.1.2 · canarios (verificación final de la pista, X1): Arx no se reconoce por su nombre.
 
-Un proceso root puede llamarse «arx» (prctl, un enlace) y correr bajo python: reconocer así a Arx dejaba invisible a quien
-leyera la llave de los cebos o los cebos mismos. Ahora:
+Arx se reconoce por su proceso, no por su nombre ni por su intérprete:
 
   · Lo propio es solo el pid del guardián. Lo que la CLI hace con los cebos y su llave (plantar, listar, comprobar, el
     eco, rotar) lo hace el guardián: la CLI deja la petición en canary-ops.json con una llave X25519 efímera y espera el

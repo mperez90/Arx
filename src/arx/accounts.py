@@ -884,7 +884,7 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup", languag
     if require_key_if_new and fresh and "require_key" not in (cfg.get("accounts") or {}):
         cfg["accounts"] = {**(cfg.get("accounts") or {}), "require_key": True}
     config.save_config(cfg)
-    if was_lost:   # recrear el superadmin tras perder accounts.json: root puede, pero nunca en silencio
+    if was_lost:   # recrear el superadmin tras perder accounts.json: siempre con aviso crítico
         _record("accounts_recreated", "crit", tr("the Arx accounts file was lost or emptied and {name} was created as "
                                                   "the new superadmin (by {by})", name=name, by=by), account=name)
         _notify(tr("🚨 Arx: the accounts file was lost or emptied and {name} was created as the new superadmin. If it "

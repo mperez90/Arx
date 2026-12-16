@@ -10,8 +10,8 @@ cgroupfs, que es lo que guarda el set).
 cómo Arx define cada set (cada campo de una clave concatenada ocupa un múltiplo de 4 bytes). Quien llama vuelve a `nft` si
 esto devuelve None (sin permiso, sin netlink, un kernel que no contesta como se espera): nada depende de que funcione.
 
-Límite: no lee los sets con INTERVALOS y claves concatenadas (`ok4/6`): su representación (pipapo) cambia entre versiones del
-kernel; esos siguen por `nft`.
+Los sets con INTERVALOS y claves concatenadas (`ok4/6`) se leen con `nft`: su representación (pipapo) cambia entre
+versiones del kernel.
 """
 from __future__ import annotations
 

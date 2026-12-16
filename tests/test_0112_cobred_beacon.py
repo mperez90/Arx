@@ -348,7 +348,7 @@ class Findings(unittest.TestCase):
             feed(("fwd", "172.17.0.5", ip, 443), minutes)
         found, _l, _w = beacon.analyze(False, now=NOW, force=True)
         self.assertFalse(any(f["target"].get("rotating") for f in found))
-        # y un latido de contenedor nunca es «una IP que nadie resolvió» (su DNS no se ve): no sale alto
+        # y un latido de contenedor nunca es «una IP que nadie resolvió» (su DNS va por FORWARD): no sale alto
         r = beacon.tests({"m": list(range(0, 300, 5)), "c": [1] * 60, "b": [500.0] * 10}, int(NOW // 60))
         f = beacon._finding(False, set(), {}, NOW, ("fwd", "172.17.0.6", C2, 443), "image:acme/api", "x", None, C2,
                             443, r)

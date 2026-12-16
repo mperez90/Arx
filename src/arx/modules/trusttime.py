@@ -115,9 +115,7 @@ def findings() -> list[dict]:
         return []
     d = config.read_json(_path(), {})
     return [{"sev": "high", "kind": "clock_behind", "item": "clock",
-             "detail": tr("the system clock is {h} h behind a signed time Arx already saw ({src}): expired keys or "
-                          "revocations would look valid again", h=int(behind // 3600),
+             "detail": tr("the system clock is {h} h behind a signed time Arx already saw ({src})", h=int(behind // 3600),
                           src=str((d or {}).get("src") or "?")),
-             "why": tr("turning the clock back is how an expired signing key is made to work; Arx judges expiry with "
-                       "the signed time, not this clock"),
+             "why": tr("Arx judges expiry with the signed time, not this clock"),
              "target": {"behind_s": int(behind)}, "fp_key": "clock_behind"}]

@@ -114,8 +114,8 @@ directly: dpkg on Debian and Ubuntu, `rpmdb.sqlite` on the RHEL family, with the
 of the enabled repositories.
 
 An update isn't trusted on its signature alone. Arx scores the package in layers: signed repository, files intact, a
-fresh copy from the repository compared file by file (a root intruder can forge the package database, not the
-mirror), known-malicious databases, its install scripts run in a sandbox, and reproducible builds where the
+fresh copy from the repository compared file by file (the mirror is the reference, not the local package
+database), known-malicious databases, its install scripts run in a sandbox, and reproducible builds where the
 distribution publishes them. Below the minimum, the service is confined.
 
 Per service, Arx learns through the kernel which programs it starts, the domains it looks up, where it connects, the

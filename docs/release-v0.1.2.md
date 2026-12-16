@@ -552,12 +552,12 @@ every Arx.
 - **A guard thread stuck in the kernel is freed.** Not even SIGKILL frees a process waiting on a FUSE daemon that read
   its request. Arx now watches its own threads: one stuck for a minute in a file system wait is reported with where it
   is stuck (`sensor_hung`); if a user's FUSE file system holds it, Arx aborts that FUSE connection (the thread comes
-  back; the owner can mount it again) and never reads that mount again; any other wait that can end and does not leads
-  to an orderly restart of the guard.
-- **A user's FUSE file system is neither read nor trusted.** With `user_allow_other`, any user can mount a FUSE file
-  system that root also enters, and its daemon chooses what root sees and can make it wait forever. Arx no longer
-  reads, hashes or trusts anything such a mount serves (it decides from the mount table, without asking the daemon),
-  alerts when one appears, and `arx doctor` points at the setting.
+  back; the owner can mount it again); any other wait that can end and does not leads to an orderly restart of the
+  guard.
+- **A user's FUSE file system can no longer hold or fool Arx.** With `user_allow_other`, any user can mount a FUSE
+  file system that root also enters, and its daemon chooses what root sees and can make it wait forever. Arx now
+  recognises such a mount from the mount table, without asking its daemon, alerts when one appears, and `arx doctor`
+  points at the setting.
 - **A broken detector is an alert, not a line in the journal**: three failures in the last six sweeps is a high
   `detector_failed`, and three failed sweeps in a row go straight to your alert channels; a failure in one part of the
   sweep no longer skips the others, and what could not be looked at is not taken as gone. `arx doctor` has a `vitals`

@@ -611,7 +611,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         who, label, user, pid = (owner or (lambda fl: _who(fl, cgroup_path, image_of)))(f)
         if who.startswith("unit:") or _ssh_client(pid):
             continue
-        # en un contenedor con su red, su DNS no se ve (sale por FORWARD): «nadie la resolvió» no vale ahí
+        # en un contenedor con su red, su DNS va por FORWARD: «nadie la resolvió» se mide en el host
         literal = not f.get("netns") and beacon._resolved(f["dst"]) is False and _dns_saw_opening(f.get("c"), now)
         r = {**r, "group": "flow", "ip": f["dst"], "literal": literal,
              "shown": f"{f['dst']} ({'QUIC' if key[0] == 'udp' else 'TCP'}, "

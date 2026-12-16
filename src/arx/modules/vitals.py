@@ -201,7 +201,7 @@ def _apply(label: str, name: str, error: BaseException | None) -> None:
     _queue({"sev": "high", "kind": "detector_failed", "item": name,
             "detail": tr("{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it "
                          "works again", name=name, n=n, m=runs, error=err),
-            "why": tr("a broken detector leaves a blind spot while the guard keeps reporting that it sweeps"),
+            "why": tr("a detector that keeps failing is reported, never left silent"),
             "target": {"detector": name, "error": err},
             "fp_key": f"detector_failed|{name}|{_episode(since)}"})
 
@@ -321,7 +321,7 @@ def check_sensors(now: float | None = None) -> None:
                     "detail": tr("the {name} sensor failed twice within an hour ({error}): until it holds, what it "
                                  "sees live is only seen at each sweep, or not at all", name=s["label"],
                                  error=s["error"]),
-                    "why": tr("a sensor that dies or hangs in silence is a blind spot an attacker can cause"),
+                    "why": tr("a sensor that dies or hangs is reported, never left silent"),
                     "target": {"sensor": name, "error": s["error"]},
                     "fp_key": f"sensor_down|{name}|{_episode(s['down_since'])}"})
 
@@ -391,8 +391,7 @@ def check_disk(path=None, now: float | None = None) -> None:
         _queue({"sev": "med", "kind": "disk_low", "item": str(path),
                 "detail": tr("little room left where Arx keeps its state ({path}): {free} MB free", path=path,
                              free=int((free or 0) >> 20)),
-                "why": tr("with the disk full Arx can no longer note what it does or sees; filling the disk is a "
-                          "way to blind it"),
+                "why": tr("with the disk full Arx can no longer note what it does or sees: free space there"),
                 "target": {"path": str(path), "free": free, "inodes_free": ifree},
                 "fp_key": f"disk_low|{path}|{_episode(now)}"})
     if new_full:
@@ -401,8 +400,7 @@ def check_disk(path=None, now: float | None = None) -> None:
                 "detail": tr("Arx could not write its state ({code} on {file}): it keeps watching and acting, keeps "
                              "the newest incidents in memory and writes them when there is room again",
                              code=code, file=u.get("path")),
-                "why": tr("with the disk full Arx can no longer note what it does or sees; filling the disk is a "
-                          "way to blind it"),
+                "why": tr("with the disk full Arx can no longer note what it does or sees: free space there"),
                 "target": {"path": str(path), "file": u.get("path"), "errno": code, "free": free,
                            "files": sorted(u.get("paths") or {})[:20]},
                 "fp_key": f"disk_full|{path}|{_episode(episode)}"})
@@ -431,8 +429,7 @@ def check_log_retention() -> None:
         _queue({"sev": "med", "kind": "log_flooded", "item": files,
                 "detail": tr("the incident log retention had to remove {files} although it was less than {d} days "
                              "old: something is filling the log fast", files=files, d=logchain.RETENTION_EARLY_DAYS),
-                "why": tr("filling the incident log is a way to push the evidence of an attack out of this server; "
-                          "what already reached the witness or an export is safe"),
+                "why": tr("what already reached the witness or an export is kept outside this server"),
                 "target": {"files": ev.get("files")}, "fp_key": f"log_flooded|{files}"})
     _check_foreign_logs()
 

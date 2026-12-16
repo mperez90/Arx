@@ -232,15 +232,14 @@ doctor` (la línea `repo_keys`) avisa si el llavero o la llave no son los de tu 
 arx` quitan estos ficheros si llevan la cabecera del instalador (la misma que los del sitio).
 
 **Los paquetes de tu sistema, comprobados contra lo que firmó tu distribución** (desde 0.1.2). Arx ya no se fía solo
-de las listas de sumas de dpkg ni de la base de rpm (root las reescribe): comprueba cada paquete contra la cadena
-firmada de la distribución (InRelease → Packages → el `.deb`; en rpm, la firma de la cabecera instalada) con las
-llaves de los repositorios que fijó al instalarse, y sella el resultado. Una lista de sumas cambiada sin transacción
-de paquetes, o un paquete que no es lo que la distribución firmó para su versión, es un aviso crítico; una llave nueva
-en los llaveros de apt (o importada a mano en rpm) que no trajo ningún paquete verificado, y las fuentes que aceptan
-paquetes sin firma, se avisan. Para verificar lo instalado antes de Arx puede bajar sus `.deb` de tu espejo (hasta 256
-MiB al día). `arx doctor` → `packages`. Si está dada de alta una llave de publicación del mantenedor, Arx solo instala
-sobre sí una versión firmada con esa llave de hardware (si no, hace falta el permiso de una cuenta, como para volver
-atrás).
+de las listas de sumas de dpkg ni de la base de rpm: comprueba cada paquete contra la cadena firmada de la
+distribución (InRelease → Packages → el `.deb`; en rpm, la firma de la cabecera instalada) con las llaves de los
+repositorios que fijó al instalarse, y sella el resultado. Una lista de sumas cambiada sin transacción de paquetes, o un
+paquete que no es lo que la distribución firmó para su versión, es un aviso crítico; una llave nueva en los llaveros de
+apt (o importada a mano en rpm) que no trajo ningún paquete verificado, y las fuentes que aceptan paquetes sin firma, se
+avisan. Para verificar lo instalado antes de Arx puede bajar sus `.deb` de tu espejo (hasta 256 MiB al día).
+`arx doctor` → `packages`. Si está dada de alta una llave de publicación del mantenedor, Arx solo instala sobre sí una
+versión firmada con esa llave de hardware (si no, hace falta el permiso de una cuenta, como para volver atrás).
 
 **Un `arx.repo` de antes de 0.1.2** (el del sitio, que toma la llave del sitio: `gpgkey=https://…`)
 sigue fiándose de la llave que sirva el sitio, y no pasa a la llave nueva de forma fiable: en nuestras pruebas dnf se
@@ -1735,7 +1734,7 @@ resumen:
 | «La cuenta … preguntó por N nombres distintos bajo dominio en 5 min» (alto: nombres codificados o TXT/NULL; medio: casi todo NXDOMAIN) | Lo apuntó en la historia de esa cuenta. También se vigilan el resolutor local y el correo, solo por nombres codificados (un correo a x@<datos>.evil.com hace que el servidor de correo resuelva ese dominio); un túnel codificado o por TXT nunca se aprende en silencio | Busca qué corre con esa cuenta; una herramienta legítima: `sudo arx accept <id>` |
 | «… habla con el resolutor DNS público … por el puerto 443/853» (medio, una vez al día) | Avisó: algo que no es un navegador ni un resolutor de un paquete esconde su DNS (curl o python3 también cuentan; un intérprete se acepta junto con su script) | Si es tuyo: `sudo arx accept <id>` |
 | «La cuenta de servicio … abrió conexiones SSH a …» (alto), o «la cuenta … abrió SSH a N máquinas internas en 10 min» (medio) | Lo apuntó en la historia de esa cuenta | Un despliegue o una copia tuya: `sudo arx accept <id>`. Si no, trata esa cuenta como comprometida |
-| «Herramienta de intruso: /usr/bin/ssh … un túnel inverso, SOCKS o de dispositivo por SSH» (alto; `ssh -N` solo: medio) | Solo avisó: `autossh -NR` o `ssh -ND` de una cuenta o una unidad tuya suelen ser legítimos, así que se aprende por cuenta, unidad y destino; con otra señal en la historia de esa cuenta, la cuenta se contiene. Un `ssh -R` desde una cuenta de persona nunca se aprende en silencio. Cuentan los reenvíos del `~/.ssh/config` de la cuenta para ese host (`SessionType none` es `-N`), y también una copia de ssh con otro nombre, el `dbclient` de Dropbear, ssh lanzado a través del cargador ELF y una copia retocada que se sigue llamando `ssh` con `-N` y un reenvío. No se reconoce una copia retocada que además cambia de nombre | Si es tuyo: `sudo arx accept <id>` |
+| «Herramienta de intruso: /usr/bin/ssh … un túnel inverso, SOCKS o de dispositivo por SSH» (alto; `ssh -N` solo: medio) | Solo avisó: `autossh -NR` o `ssh -ND` de una cuenta o una unidad tuya suelen ser legítimos, así que se aprende por cuenta, unidad y destino; con otra señal en la historia de esa cuenta, la cuenta se contiene. Un `ssh -R` desde una cuenta de persona nunca se aprende en silencio. Cuentan los reenvíos del `~/.ssh/config` de la cuenta para ese host (`SessionType none` es `-N`), y también una copia de ssh con otro nombre, el `dbclient` de Dropbear, ssh lanzado a través del cargador ELF y una copia retocada que se sigue llamando `ssh` con `-N` y un reenvío. Una copia retocada que además cambia de nombre se reconoce por los primeros bytes que manda | Si es tuyo: `sudo arx accept <id>` |
 | sing-box, xray, v2ray, trojan, mihomo… | Como cualquier herramienta de intruso: la suspendió (un administrador: solo aviso) | Si es tuya: `sudo arx undo <id>` y `arx accept <id>` |
 | «El contenedor … puede llegar al host: privileged, pidns:host, socket:docker.sock, mount:host-run…» (medio, una vez) | Nada: cómo se despliega es decisión tuya. Un programa soltado dentro de un contenedor así es crítico (no si corre desde un volumen, como el workspace de un runner de CI, ni en un contenedor que aceptaste) | Desplegado así a propósito: `sudo arx accept <id>`. Acepta el repositorio de la imagen sin tag ni digest, así que sobrevive a `helm upgrade`, Watchtower o `compose pull`; lo que hace una imagen nueva en sus primeros 15 minutos se aprende |
 | «Dentro del contenedor … alguien ejecutó nsenter/mount/docker…» (alto) | Avisó | Un intento de huida, salvo que la imagen lo haga por diseño (`arx accept <id>`) |
@@ -1746,7 +1745,7 @@ resumen:
 | «El servidor web reescribió un script que ya existía» (medio), o «reescribió N scripts (¿una actualización desde el panel?)» (leve) | Avisó | Una actualización: `sudo arx accept <id>`. Si no, compara la página con tu despliegue |
 | «… llamó a …php: un script que escribió el propio servidor web hace N min» (crítico si ese script lleva firma de webshell; si no, alto, también en un directorio de subidas: un plugin recién instalado desde el panel se ve igual. Un `.user.ini` o `.htaccess` solo tiene firma si `auto_prepend_file` apunta a las subidas, a un temporal o fuera de la raíz web, o si un manejador convierte `.jpg`, `.png`, `.txt`… en PHP o CGI; Wordfence, NinjaFirewall, cPanel MultiPHP y los enlaces permanentes de WordPress no) | Crítico: movió el script a la cuarentena y bloqueó a quien lo llamaba (temporal) si la respuesta fue 2xx y el núcleo vio a esa dirección conectarse de verdad a los puertos web (conntrack: una conexión establecida; dos si el registro lo puede escribir la cuenta web, como nginx en Debian, Ubuntu o RHEL tras logrotate; un SYN falsificado no basta). Nunca una dirección propia, interna, de metadatos de la nube o de una CDN, ni un proxy de confianza del servidor web (`set_real_ip_from`, `RemoteIPTrustedProxy`) o listado en `web.trusted_proxies` de la configuración. Una dirección que trae buena parte del tráfico solo se menciona. Las mismas reglas deciden si se bloquea una fuerza bruta HTTP | Crítico: trata el sitio como comprometido y busca cómo llegó ese script. Alto: revisa ese script; un plugin tuyo: `sudo arx accept <id>` |
 | «… recibió N respuestas "no encontrado" en un minuto» (medio) o «envió peticiones de ataque (log4shell, sqli, traversal…)» (leve) | Lo apuntó para esa dirección | Nada, salvo que algo contestara con éxito |
-| «… no arrancó confinado por Landlock: Arx quitó el confinamiento» (alto) | Dejó el servicio como estaba y lo arrancó, una vez, solo con la auditoría de Landlock del propio núcleo (Linux 6.15+) para ese mismo proceso, en sus dos primeros minutos, y si nunca funcionó bien confinado. Esa propuesta no se vuelve a ofrecer. Nunca por lo que imprime el servicio: un intruso puede imprimir «Permission denied» y salir | Busca `Permission denied` en `journalctl -u <unidad>` y vuelve a proponerlo más adelante |
+| «… no arrancó confinado por Landlock: Arx quitó el confinamiento» (alto) | Dejó el servicio como estaba y lo arrancó, una vez, solo con la auditoría de Landlock del propio núcleo (Linux 6.15+) para ese mismo proceso, en sus dos primeros minutos, y si nunca funcionó bien confinado. Esa propuesta no se vuelve a ofrecer. Nunca por lo que imprime el servicio | Busca `Permission denied` en `journalctl -u <unidad>` y vuelve a proponerlo más adelante |
 | «…, confinado por Landlock, está fallando (…), sin nada que muestre que lo causa Landlock: el confinamiento se queda» (alto) | Nada. Arx nunca quita un confinamiento por su cuenta sin pruebas de que lo causó Landlock: un arranque fallido, un bucle de `Restart=` de salidas rápidas o morir por una señal también pueden ser un intruso que quiere que se quite el confinamiento. Un reinicio automático legítimo tras funcionar bien no avisa | Si de verdad es Landlock: `sudo arx proposals revert landlock:<unidad>` |
 | Cambió un sitio de persistencia nuevo: `~/.ssh/rc` (también de cuentas de sistema con shell, como gitea o postgres), `/etc/ssh/sshrc`, un `.pth` o `sitecustomize.py` de Python (también en virtualenv y conda), un script de `logrotate`, un gancho de NetworkManager/dhclient/dhcpcd/ppp o un `up`/`post-up` de ifupdown, `pam_env` o `environment.d` (`LD_PRELOAD` es crítico), una regla de polkit en `/etc` (`Result.YES` es crítico), la línea de arranque del kernel, las entradas BLS o grubenv (`init=`, `apparmor=0`, `systemd.debug_shell`, `security=` con otro LSM… son críticos), `/etc/fstab`, un gitconfig que ejecuta algo (`hooksPath`, `pager`, un `credential.helper` o `gpg.program` con ruta propia; lo que incluye también se vigila) | Como cualquier fichero crítico: avisó y pidió tu decisión. Lo que escribieron `apt`, `dnf` o `pip` con el contenido exacto que registró su paquete se adopta en silencio; al actualizar, lo que ya había se adopta y se lista una vez | `sudo arx authorize <id>` lo devuelve a como estaba; `sudo arx accept <id>` si fuiste tú |
 | Arx se detuvo, o cambiaron su unidad o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien tiene root: trabaja desde otra máquina |
@@ -2666,7 +2665,7 @@ lo hace (y, con la llave en disco, los cebos se rotan solos con llave nueva); me
 mismo, como un respaldo nocturno (excluye de él `canary.keys`, o `sudo arx canaries known-reader <programa>`). También se
 avisa de una llave en disco en una máquina con TPM.
 
-**Arx es Arx por su proceso, no por su nombre.** Cualquier proceso root puede llamarse `arx`. Lo que la línea de órdenes
+**Arx es Arx por su proceso, no por su nombre.** Lo que la línea de órdenes
 hace con los cebos y su llave (plantar, listar, comprobar, el eco, rotar) lo hace el guardián, el único proceso del que
 Arx se fía; la respuesta vuelve sellada para esa orden. Sin el guardián en marcha, la orden lo hace ella y apunta su
 proceso y una ventana corta, que el guardián solo acepta para lo que lee con retraso, de antes de arrancar. Fuera de eso,
@@ -2991,21 +2990,18 @@ registro de SSH (fallar dos veces en una hora es `✗` y un aviso alto `sensor_d
 auditd, los vigías de ransomware y de ficheros sensibles, el de conexiones cortadas y el despertar del gate) dicen su
 estado en sus propias líneas de `arx doctor` y `arx status`, pero el guardián no los relanza.
 
-Desde 0.1.2, Arx lee lo que eligió otro (el programa de un proceso,
-un guion, lo que pide el operador IA, el programa que nombra una regla de sudo) en procesos auxiliares de un rato y con
-plazo, nunca en sus hilos, resolviendo cada ruta tramo a tramo sin entrar nunca en el FUSE de un usuario (tampoco por un
-enlace simbólico ni por un enlace de `/proc/<pid>/fd`). Un auxiliar que no contesta a tiempo se tira, el montaje en el
-que estaba ya no se lee y se dice en el acto. La resolución de nombres (DNS) de toda la red de Arx (el modelo de
-IA, las vacunas, la red de Arx, la telemetría, el testigo) se hace igual, con un plazo de 10 s: un resolutor que no
-contesta solo hace fallar esa llamada. Además el servicio vigila sus propios hilos: uno atascado un minuto en
-una espera de sistema de ficheros da `sensor_hung` (alto) con el hilo, la espera, la ruta y el montaje, dicho en el acto
-al diario, a systemd y al registro. Si lo retiene el FUSE de un usuario, Arx aborta esa conexión FUSE (el hilo vuelve;
-su dueño puede volver a montarlo con `fusermount -u`) y no vuelve a leer ese montaje; los FUSE del propio root (lxcfs,
-ntfs-3g) nunca se abortan: Arx avisa y deja de leerlos; un sistema de ficheros de red que no contesta tampoco se vuelve a leer,
-y si el hilo sigue atascado a los 15 minutos el guardián se reinicia de forma ordenada. Un disco local lento solo se
-avisa (medio): Arx lo sigue leyendo. `arx doctor` tiene una línea `fuse`: avisa cuando `user_allow_other` deja a
-cualquier usuario montar un FUSE en el que root puede entrar, y Arx nunca lee ni se fía de lo que sirven esos montajes
-(`fuse_user_mount`, medio).
+Desde 0.1.2, Arx lee lo que eligió otro (el programa de un proceso, un guion, lo que pide el operador IA, el programa
+que nombra una regla de sudo) en procesos auxiliares de un rato y con plazo, nunca en sus hilos, resolviendo cada ruta
+tramo a tramo (también por un enlace simbólico o por un enlace de `/proc/<pid>/fd`). Un auxiliar que no contesta a
+tiempo se tira y se dice en el acto. La resolución de nombres (DNS) de toda la red de Arx (el modelo de IA, las vacunas,
+la red de Arx, la telemetría, el testigo) se hace igual, con un plazo de 10 s: un resolutor que no contesta solo hace
+fallar esa llamada. Además el servicio vigila sus propios hilos: uno atascado un minuto en una espera de sistema de
+ficheros da `sensor_hung` (alto) con el hilo, la espera, la ruta y el montaje, dicho en el acto al diario, a systemd y
+al registro. Si lo retiene el FUSE de un usuario, Arx aborta esa conexión FUSE (el hilo vuelve; su dueño puede volver a
+montarlo con `fusermount -u`); los FUSE del propio root (lxcfs, ntfs-3g) nunca se abortan: Arx avisa; y si el hilo sigue
+atascado a los 15 minutos el guardián se reinicia de forma ordenada. Un disco local lento solo se avisa (medio): Arx lo
+sigue leyendo. `arx doctor` tiene una línea `fuse`: avisa cuando `user_allow_other` deja a cualquier usuario montar un
+FUSE en el que root puede entrar (`fuse_user_mount`, medio).
 
 Solo lee, salvo lo que hacen a propósito `--model` y `--send-test`, y una cosa: para comprobar el
 aislamiento de los auxiliares de Arx crea un scope breve de systemd en `arx-maintenance.slice` (ejecuta
@@ -3653,10 +3649,9 @@ Encuentra el sistema de ficheros ext2/3/4 del sistema (GPT, MBR o una partición
 - **Persistencia:** `/etc/ld.so.preload`, cron (del sistema y de cada cuenta), unidades de systemd, `authorized_keys`,
   `rc.local`, perfiles, reglas de udev, módulos del núcleo, módulos PAM y ficheros SUID/SGID que no instaló ningún
   paquete.
-- **Tu manifiesto:** quien fue root pudo reescribir la base de paquetes para que cuadre con un troyano; el manifiesto que
-  guardaste fuera del servidor, no. Lleva el sha256 de los binarios del sistema, PAM, la configuración de SSH y sudo,
-  las cuentas, las unidades y cron, hecho en el servidor sano y, si su raíz es ext4, leído del disco por debajo del
-  sistema de ficheros.
+- **Tu manifiesto:** la referencia es el manifiesto que guardaste fuera del servidor, no la base de paquetes. Lleva el
+  sha256 de los binarios del sistema, PAM, la configuración de SSH y sudo, las cuentas, las unidades y cron, hecho en el
+  servidor sano y, si su raíz es ext4, leído del disco por debajo del sistema de ficheros.
 
 Código de salida: 0 nada fuera de sitio, 1 algo que mirar, 2 no se pudo leer el disco. Medido en Ubuntu 24.04, Debian 13
 y Rocky 9 limpios: de 30.000 a 65.000 ficheros de paquete comprobados en 8-17 s, nada fuera de sitio; un fichero de

@@ -576,7 +576,7 @@ class T6_ArxSealsWithTheTpmItself(unittest.TestCase):
         wire = b"".join(self.fake.wire)
         self.assertNotIn(b"arx-bus-test\x00", wire)              # lo sellado va cifrado al crearlo y al abrirlo
         self.assertNotIn(secret, wire)
-        # nunca una llave persistente (root podría poner ahí una importada): la primaria se crea cada vez
+        # nunca una llave persistente: la primaria se crea cada vez
         cmds = self.fake.wire[0::2]
         ccs = [struct.unpack(">I", c[6:10])[0] for c in cmds]
         self.assertEqual(ccs.count(T.CC_CREATE_PRIMARY), 3)     # la prueba de available(), sellar y abrir
