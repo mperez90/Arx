@@ -265,12 +265,19 @@ def check_file_watch(c: dict) -> dict:
 def check_vitals(c: dict) -> dict:
     """Sensores muertos o relanzados, detectores que fallan, barridos fallidos y disco: lo que antes solo se veía en el
     journal, si alguien lo miraba."""
-    from arx.modules import guard, vitals
+    from arx.modules import gate, guard, vitals
     w = guard.watch_status()
     v = w.get("vitals") if isinstance(w, dict) else None
     if not v:
         return _check("vitals", WARN, tr("the guard has not reported its health yet"), _not_reported_fix())
     bad, warn = vitals.problems(v)
+    try:   # 05-B R7: lo que el gate apartó sin decir nada (lo guarda en su estado)
+        gate_silenced = gate.status().get("silenced")
+    except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
+        gate_silenced = None
+    note = vitals.silenced_note(v, gate_silenced)
+    if note:
+        warn = warn + [note] if (bad or warn) else warn
     net = _net_watch_problems(w)
     if net and not bad:
         return _check("vitals", FAIL, " · ".join(net + warn),
@@ -286,7 +293,9 @@ def check_vitals(c: dict) -> dict:
     if warn:
         return _check("vitals", WARN, " · ".join(warn),
                       tr("usually passing; if it repeats:  journalctl -u arx -n 100"))
-    return _check("vitals", OK, vitals.summary(v))
+    ok = vitals.summary(v)
+    gate_note = vitals.silenced_note(None, gate_silenced)
+    return _check("vitals", OK, ok + (f" · {gate_note}" if gate_note else ""))
 
 
 # ── 4c. DNS y conexiones nuevas en vivo (NFLOG) — verificación G-N1 ──────────

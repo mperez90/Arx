@@ -54,7 +54,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config, obstime
 from arx.i18n import tr
-from arx.modules import admins, procid, procsig, recon, selfnet
+from arx.modules import admins, procid, procsig, recon, selfnet, vitals
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
@@ -409,7 +409,8 @@ def protected_daemon(exe, pid=None) -> str | None:
     """El nombre del demonio protegido si este proceso (o este ejecutable) lo es DE VERDAD; None si no (03-H1)."""
     try:
         return procid.protected(str(exe or "") or None, pid)
-    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se protege por un nombre
+    except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no se protege por un nombre
+        vitals.swallowed("response.protected_daemon", _err)
         return None
 
 
@@ -435,7 +436,8 @@ def protected_program(exe, pids=()) -> str | None:
     try:
         return (procid.protected(exe or None, None, interpreters=True) if exe else None) or \
             (procid.protected(exe or None, pid) if pid else None)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.protected_program", _err)
         return None
 
 
@@ -760,7 +762,8 @@ def _origin_proven(user: str, origin: str, finding: dict) -> bool:
     try:
         c = selfnet.canon(origin)
         return bool(c) and has_live_session(user, c)
-    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se bloquea (la cuenta se contiene igual)
+    except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no se bloquea (la cuenta se contiene igual)
+        vitals.swallowed("response._origin_proven", _err)
         return False
 
 
@@ -997,7 +1000,8 @@ def _save_findings(st: dict) -> None:
     if _unknown_pending["v"]:   # solo si se cargó alguno sin huella probada (sin candado de más en lo normal)
         try:
             link_unknown_pendings(st)   # revisión L4 (punto 9 de L4-4): al reaparecer el hallazgo, se enlaza
-        except Exception:  # noqa: BLE001 - enlazar nunca impide guardar
+        except Exception as _err:  # noqa: BLE001 - enlazar nunca impide guardar
+            vitals.swallowed("response._save_findings", _err)
             pass
 
 
@@ -1206,7 +1210,8 @@ def _verified_sshd(pid: int, exe: str | None = None) -> bool:
     """¿Es el sshd del sistema (03-H1)? `exe`: el que vio quien listó el socket, por si el proceso ya no se puede leer."""
     try:
         return procid.protected(exe, pid, verify_package=False) in ("sshd", "sshd-session")
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._verified_sshd", _err)
         return False
 
 
@@ -1474,7 +1479,8 @@ def _reverted_by_you(finding: dict) -> dict | None:
     from arx.ai import fingerprint as bfp
     try:
         return decisions.still_reverted(bfp.of(finding), finding.get("sev"))
-    except Exception:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+    except Exception as _err:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+        vitals.swallowed("response._reverted_by_you", _err)
         return None
 
 
@@ -1486,7 +1492,8 @@ def _learned_exception(finding: dict) -> dict | None:
         return None
     try:
         return decisions.learned(bfp.of(finding), finding.get("sev"))
-    except Exception:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+    except Exception as _err:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+        vitals.swallowed("response._learned_exception", _err)
         return None
 
 
@@ -1494,7 +1501,8 @@ def _bfp(finding: dict) -> str | None:
     from arx.ai import fingerprint as bfp
     try:
         return bfp.of(finding)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._bfp", _err)
         return None
 
 
@@ -1512,7 +1520,8 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
             decisions.record_reverted(h, by, detail=b.get("detail"), kind=b.get("kind"), sev=b.get("sev"))
             try:  # lo que el operador propuso o hizo contra este comportamiento era un falso positivo
                 corpus.label_by_behavior(h, "fp", by=by)
-            except Exception:  # noqa: BLE001
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("response._note_reverted", _err)
                 pass
 
 
@@ -1862,7 +1871,8 @@ class _write_ahead:
                 w.commit(rv)
             elif applied is False:
                 _drop_intent(w.token)
-        except Exception:  # noqa: BLE001 - comprobar nunca tapa la excepción de la acción
+        except Exception as _err:  # noqa: BLE001 - comprobar nunca tapa la excepción de la acción
+            vitals.swallowed("response._write_ahead.__exit__", _err)
             pass
         return False
 
@@ -1882,7 +1892,8 @@ def hot_stop_intent(pid: int, birth: int | None, exe: str | None, why: str) -> s
     try:
         return _write_intent({"kind": "hot_stop", "sev": "high", "detail": f"{why}: pid {pid} ({exe})",
                               "fp_key": f"hot_stop|{pid}|{birth}"}, rv, DEFAULT_TTL_MIN, None, None)
-    except Exception:  # noqa: BLE001 - anotar nunca impide parar
+    except Exception as _err:  # noqa: BLE001 - anotar nunca impide parar
+        vitals.swallowed("response.hot_stop_intent", _err)
         return None
 
 
@@ -1935,7 +1946,8 @@ def _obs_for(dt) -> dict | None:
     t = dt.timestamp() if isinstance(dt, datetime) else float(dt)
     try:
         return obstime.mark_at(t)
-    except Exception:  # noqa: BLE001 - sin tiempo observado, la pared de siempre
+    except Exception as _err:  # noqa: BLE001 - sin tiempo observado, la pared de siempre
+        vitals.swallowed("response._obs_for", _err)
         return None
 
 
@@ -2036,7 +2048,8 @@ def _known_origins() -> set:
         for item in (b.get("sets") or {}).get("login_users") or []:
             origin = str(item).rpartition("@")[2]
             out.add(selfnet.canon(origin) or origin)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._known_origins", _err)
         pass
     for ip in (config.read_json(config.state_dir() / "ssh-peers.json", {}) or {}).keys():
         out.add(selfnet.canon(ip) or ip)
@@ -2069,7 +2082,8 @@ def _legit_source(ip: str) -> bool:
     try:
         from arx.modules import vaccines
         ips, nets = vaccines._legit_sources()
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._legit_source", _err)
         return False
     c = selfnet.canon(ip)
     if c is None:
@@ -2244,7 +2258,8 @@ def note_inbound_peers(now: float | None = None) -> int:
                      if str(p.get("proto") or "").startswith("tcp")
                      and str(p.get("local") or "").rsplit(":", 1)[-1].isdigit()}
         conns = recon.collect_connections()
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.note_inbound_peers", _err)
         return 0
     n = 0
     seen = set()
@@ -2261,7 +2276,8 @@ def note_inbound_peers(now: float | None = None) -> int:
             n += 1
     try:
         note_public_conntrack(now)   # revisión #11: lo publicado por Docker y lo UDP
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.note_inbound_peers", _err)
         pass
     for key in [k for k, e in _inbound.items() if now - float(e.get("last") or 0) > INBOUND_KEEP_S]:
         _inbound.pop(key, None)
@@ -2382,7 +2398,8 @@ def _baseline_origins() -> set[str]:
         if (b.get("meta") or {}).get("sealed"):
             for item in (b.get("sets") or {}).get("login_users") or []:
                 out.add(str(item).rpartition("@")[2])
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._baseline_origins", _err)
         pass
     return out
 
@@ -2565,7 +2582,8 @@ def _packaged(exe: str) -> bool:
     try:
         from arx.modules import provenance
         return provenance.package_of(exe) is not None
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._packaged", _err)
         return True
 
 
@@ -3617,7 +3635,8 @@ def _sealed_files() -> set[str] | None:
     from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
     try:
         files = (baseline.load() or {}).get("integrity_files")
-    except Exception:  # noqa: BLE001 - sin base legible no se decide nada con ella
+    except Exception as _err:  # noqa: BLE001 - sin base legible no se decide nada con ella
+        vitals.swallowed("response._sealed_files", _err)
         return None
     return set(files) if isinstance(files, dict) else None
 
@@ -5778,7 +5797,8 @@ def _actor_sources(pids) -> set[str]:
         if isinstance(p, int) and not isinstance(p, bool) and p > 1:
             try:
                 out |= {selfnet.canon(a) or a for a in containers.addresses(p)}
-            except Exception:  # noqa: BLE001
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("response._actor_sources", _err)
                 continue
     return out
 
@@ -5857,13 +5877,15 @@ def attack_since(uid: int | None, ip: str = "", port: int = 0) -> float | None:
                 found.append(datetime.fromisoformat(str(sig.get("at"))).timestamp())
             except ValueError:
                 continue
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.attack_since", _err)
         pass
     try:
         from arx.modules import netnew
         if isinstance(uid, int) and ip and port and (t := netnew.first_seen(uid, ip, port)) is not None:
             found.append(t)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.attack_since", _err)
         pass
     return min(found) if found else None
 
@@ -5876,7 +5898,8 @@ def flow_of_actor(ip: str, port: int, pids) -> bool:
         return False
     try:
         flows = recon.connection_owners()
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.flow_of_actor", _err)
         return False
     return any(f.get("state") in ("ESTABLISHED", "SYN_SENT") and f.get("remote_port") == port
                and selfnet.canon(f.get("remote_ip")) == c
@@ -5888,7 +5911,8 @@ def _unit_name(pid) -> str | None:
     try:
         from arx.modules import provenance
         u = provenance.unit_of(pid)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._unit_name", _err)
         return None
     return u[1] if u else None
 
@@ -6557,7 +6581,8 @@ def unlock_account(user: str) -> str | None:
     try:
         from arx.modules import intrusion
         intrusion.human_cleared(user)
-    except Exception:  # noqa: BLE001 - el desbloqueo ya está hecho; esto solo evita que vuelva por lo mismo
+    except Exception as _err:  # noqa: BLE001 - el desbloqueo ya está hecho; esto solo evita que vuelva por lo mismo
+        vitals.swallowed("response.unlock_account", _err)
         pass
     record({"kind": "identity_unlocked", "detail": tr("account '{user}' unlocked by human decision",
                                                       user=user),
@@ -7756,7 +7781,8 @@ def reconcile_intents(now=None) -> list[dict]:
         if hot:
             try:
                 _hold_pending(nb)
-            except Exception:  # noqa: BLE001 - el registro ya está; el pendiente se puede pedir a mano
+            except Exception as _err:  # noqa: BLE001 - el registro ya está; el pendiente se puede pedir a mano
+                vitals.swallowed("response.reconcile_intents", _err)
                 pass
         out.append({"what": "adopted" if applied else "unconfirmed", "block": nb})
     for e in out:
@@ -7976,7 +8002,8 @@ def restore_kernel_blocks(now=None) -> dict | None:
     if _clock_noted[0] is None or time.monotonic() - _clock_noted[0] > 10:
         try:
             note_clock()
-        except Exception:  # noqa: BLE001 - reponer no depende de esto
+        except Exception as _err:  # noqa: BLE001 - reponer no depende de esto
+            vitals.swallowed("response.restore_kernel_blocks", _err)
             pass
     now = now or _now()
     ensure_permanent(now)
@@ -7985,7 +8012,8 @@ def restore_kernel_blocks(now=None) -> dict | None:
     try:
         selfnet.destinations()   # 03-H2: los destinos de Arx, resueltos al arrancar y cada hora (en segundo plano)
         lift_untouchable(now)    # revisión S8: lo que se bloqueó antes de saber que Arx lo necesita
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.restore_kernel_blocks", _err)
         pass
     # 03-H8: lo que aún es una intención no se repone (si la acción falla, quedaría en el kernel sin registro): la
     # decide quien la anotó o, si murió, reconcile_intents
@@ -8884,7 +8912,8 @@ def release_all_confinements() -> int:
                 # escribiendo a mano en cgroup.freeze, y parar la zona lo mata). Vuelve a su cgroup y sigue
                 try:
                     _apply_revert(revert)
-                except Exception:  # noqa: BLE001 - una reversión que falla no puede dejar a medias la desinstalación
+                except Exception as _err:  # noqa: BLE001 - una reversión que falla no puede dejar a medias la desinstalación
+                    vitals.swallowed("response.release_all_confinements", _err)
                     pass
                 n += 1
             else:
@@ -9061,7 +9090,8 @@ def _nft_setup_scan() -> bool:
     if cmds:   # revisión #11: los puertos públicos en el set ya, no en el barrido siguiente (el set nace vacío)
         try:
             sync_public_ports(config.load_config())
-        except Exception:  # noqa: BLE001 - sin los puertos, el corte sigue siendo solo de lo nuevo
+        except Exception as _err:  # noqa: BLE001 - sin los puertos, el corte sigue siendo solo de lo nuevo
+            vitals.swallowed("response._nft_setup_scan", _err)
             pass
     return True
 
@@ -9224,12 +9254,14 @@ def boot_restore() -> str:
     try:   # 0.1.2: la regla del vigía del DNS (arx-dnsearly), antes de que arranque él y antes que la red
         from arx.modules import dnsearly
         dnsearly.ensure_rules()
-    except Exception:  # noqa: BLE001 - el arranque nunca se para por esto
+    except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
+        vitals.swallowed("response.boot_restore", _err)
         pass
     try:   # rc10: «solo módulos firmados» antes de que arranquen los servicios (se pierde en cada reinicio)
         from arx.modules import modguard
         modguard.apply_signed(config.load_config())
-    except Exception:  # noqa: BLE001 - el arranque nunca se para por esto
+    except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
+        vitals.swallowed("response.boot_restore", _err)
         pass
     reset = restore_kernel_blocks()
     confined = _restore_confinements() if can_confine else 0
@@ -9329,7 +9361,8 @@ def _brake_thaw(pids) -> None:
     try:
         from arx.modules import kbrake
         kbrake.request_thaw(list(pids or []))
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._brake_thaw", _err)
         pass
 
 
@@ -9863,7 +9896,8 @@ def _hold_mark(pids) -> int | None:
     try:
         from arx.modules import selfprotect
         r = selfprotect.ask_gate({"op": "hold_mark", "pids": list(pids)[:4096]}, timeout=1.0) or {}
-    except Exception:  # noqa: BLE001 - sin gate: lo de siempre
+    except Exception as _err:  # noqa: BLE001 - sin gate: lo de siempre
+        vitals.swallowed("response._hold_mark", _err)
         return None
     return r.get("id") if r.get("ok") and isinstance(r.get("id"), int) else None
 
@@ -9887,7 +9921,8 @@ def _hold_unmark(mark: int) -> None:
     try:
         from arx.modules import selfprotect
         selfprotect.ask_gate({"op": "hold_clear", "id": mark}, timeout=1.0)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._hold_unmark", _err)
         pass
 
 
@@ -10980,7 +11015,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                     from arx.modules import intel
                     if not syn_only(finding):   # revisión D2: lo que solo tiene SYN es falsificable: no sale
                         intel.queue_report(finding)
-                except Exception:  # noqa: BLE001
+                except Exception as _err:  # noqa: BLE001
+                    vitals.swallowed("response._handle", _err)
                     pass
                 # lo que el vigilante ya congeló no gasta el freno: en una cadena de ataque, el cupo
                 # queda para lo que aún necesita decisión (B48, prueba real F2). Tampoco lo que ya estaba bloqueado
@@ -11029,7 +11065,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             from arx.ai import fingerprint as bfp
             beh = bfp.behavior_of(finding)
             inc["bfp"], inc["bfp_parts"] = beh["fp"], beh["parts"]
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("response._handle", _err)
             pass
         if (ev := explain.evidence_of(finding)):
             inc["evidence"] = ev

@@ -28,7 +28,7 @@ import subprocess
 import threading
 import time
 
-from arx.modules import born, kexec, privwatch, procring, procsig, statsig
+from arx.modules import born, kexec, privwatch, procring, procsig, statsig, vitals
 
 NETLINK_CONNECTOR = 11
 CN_IDX_PROC = CN_VAL_PROC = 1
@@ -132,7 +132,8 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
         return None
     try:   # 0.1.2 · lim-red (L2-12): de aquí nacen sus hijos (el linaje lo hereda cada fork en born)
         born.mark_box(pid, str(box.get("id") or ""))
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("execwatch.container_exec", _err)
         pass
     try:
         exe = os.readlink(f"{proc_root}/{pid}/exe").removesuffix(" (deleted)")
@@ -162,7 +163,8 @@ def _escape_check(pid: int) -> None:
     from arx.modules import ctrescape
     try:
         ctrescape.on_exec(pid)
-    except Exception:  # noqa: BLE001 - el hilo de netlink no se para por esto
+    except Exception as _err:  # noqa: BLE001 - el hilo de netlink no se para por esto
+        vitals.swallowed("execwatch._escape_check", _err)
         pass
 
 
@@ -171,7 +173,8 @@ def _command_check(pid: int) -> None:
     try:
         from arx.modules import flowwatch
         flowwatch.note_exec(pid)
-    except Exception:  # noqa: BLE001 - el hilo de netlink no se para por esto
+    except Exception as _err:  # noqa: BLE001 - el hilo de netlink no se para por esto
+        vitals.swallowed("execwatch._command_check", _err)
         pass
 
 
@@ -231,7 +234,8 @@ def _observe(what: int, pid: int) -> None:
             kexec.observe_exec(pid)   # 0.1.2 (H7, H8): `touch -d`, `systemctl stop` en ráfaga (un readlink por exec)
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
-    except Exception:
+    except Exception as _err:
+        vitals.swallowed("execwatch._observe", _err)
         pass
 
 
@@ -925,7 +929,8 @@ def fresh_unowned_script(path: str, root: str = "") -> int | None:
     try:
         if pkgdb.owner(path):
             return None
-    except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, no se acusa
+    except Exception as _err:  # noqa: BLE001 - sin respuesta del gestor de paquetes, no se acusa
+        vitals.swallowed("execwatch.fresh_unowned_script", _err)
         return None
     return int(age)
 
@@ -951,7 +956,8 @@ def descendants(pid: int) -> list[int]:
                 par = e.get("parent")
                 if par is not None and tgid in alive and tgid not in children.get(par, ()):
                     children.setdefault(par, []).append(tgid)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("execwatch.descendants", _err)
         pass
     out, todo = [], [pid]
     while todo:
@@ -999,7 +1005,8 @@ def _hot_intent(pid: int, birth, exe: str):
     try:
         from arx.modules import response
         return response.hot_stop_intent(pid, birth, exe, "exec")
-    except Exception:  # noqa: BLE001 - anotar nunca impide parar
+    except Exception as _err:  # noqa: BLE001 - anotar nunca impide parar
+        vitals.swallowed("execwatch._hot_intent", _err)
         return None
 
 
@@ -1008,7 +1015,8 @@ def _drop_hot(tok) -> None:
         try:
             from arx.modules import response
             response._drop_intent(tok)
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("execwatch._drop_hot", _err)
             pass
 
 
@@ -1046,7 +1054,8 @@ def _freeze(ev: dict) -> bool:
         if scope:
             ev["scope"] = scope
             ev["scope_frozen"] = response._freeze_cgroup(scope["path"], True)
-    except Exception:
+    except Exception as _err:
+        vitals.swallowed("execwatch._freeze", _err)
         pass
     return True
 
@@ -1061,7 +1070,8 @@ def _hot_handle(ev: dict, why: str) -> None:
         response.handle(finding, enforce=True)
         ev["handled_hot"] = True
         intrusion.note_now([finding])   # la cadena del actor: lo congelado en caliente no sale en el barrido
-    except Exception:
+    except Exception as _err:
+        vitals.swallowed("execwatch._hot_handle", _err)
         pass  # si esto falla, el barrido de siempre sigue cubriendo el registro
 
 
@@ -1200,7 +1210,8 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
     elif not ev.get("partial") and _state.get("wake") and urgent_exec(ev):
         try:
             _state["wake"]("exec")
-        except Exception:  # noqa: BLE001 - adelantar el barrido es un extra: nunca tumba al lector
+        except Exception as _err:  # noqa: BLE001 - adelantar el barrido es un extra: nunca tumba al lector
+            vitals.swallowed("execwatch.handle_pid", _err)
             pass
     _events.append(ev)
     for other in extra:  # forense de un proceso ya muerto: sin contención retroactiva, como el principal
@@ -1222,7 +1233,8 @@ def retry_pending(pending: collections.deque, root: str, enforce, now: float | N
             if handle_pid(pid, root, enforce, None, wait=False, late=True) is PENDING \
                     and now - since < ASYNC_WAIT_STEPS * ASYNC_WAIT_S:
                 pending.append((pid, since))
-        except Exception:
+        except Exception as _err:
+            vitals.swallowed("execwatch.retry_pending", _err)
             continue
 
 
@@ -1278,7 +1290,8 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
             continue
         try:
             born.feed(data)   # nacimientos y salidas: la vista cruzada de procesos escondidos (rootcheck)
-        except Exception:
+        except Exception as _err:
+            vitals.swallowed("execwatch._listen", _err)
             pass
         # 0.1.2 · cobertura-kernel (H1, H5): cambios de credenciales y ptrace, del mismo datagrama (nunca lanza), solo
         # si privwatch no tiene su propio lector (lo normal: no espera detrás de los exec)
@@ -1295,7 +1308,8 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
                 if got is None or got is PENDING:
                     container_exec(pid)  # W2: no es (aún) de un servicio; ¿es drift en un contenedor?
                     _escape_check(pid)  # 0.1.2 · cobertura-red (06-H3): herramientas de escape o ya fuera
-            except Exception:
+            except Exception as _err:
+                vitals.swallowed("execwatch._listen", _err)
                 continue
             _command_check(pid)   # 0.1.2 · lim-red (revisión, punto 8): ¿una orden que acaba de llegar?
         if pending and time.monotonic() - retried >= ASYNC_WAIT_S:
@@ -1303,7 +1317,8 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
             retried = time.monotonic()
     try:
         sock.close()
-    except Exception:  # noqa: BLE001 - cerrar lo que ya no se usa nunca falla hacia fuera
+    except Exception as _err:  # noqa: BLE001 - cerrar lo que ya no se usa nunca falla hacia fuera
+        vitals.swallowed("execwatch._listen", _err)
         pass
 
 
@@ -1346,7 +1361,8 @@ def start(enforce) -> str:
         return "scan"
     try:  # la lista de sshd, ya leída: nunca un `sshd -T` entre un exec y su congelación
         sshd_allowed(refresh=True)
-    except Exception:
+    except Exception as _err:
+        vitals.swallowed("execwatch.start", _err)
         pass
     privwatch.start()   # 0.1.2 (H1): desde aquí se ve nacer (y cambiar de cuenta) a cada proceso
     privwatch.start_reader(enforce)
@@ -1390,7 +1406,8 @@ def drain() -> list[dict]:
     """Lo ocurrido desde el barrido anterior. De paso, la lista de sshd se renueva aquí, fuera del camino caliente."""
     try:
         sshd_allowed()
-    except Exception:
+    except Exception as _err:
+        vitals.swallowed("execwatch.drain", _err)
         pass
     out = []
     while _events:
