@@ -31,14 +31,13 @@ import os
 import re
 import secrets
 import ssl
-import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import config, consensus
+from arx import config, consensus, runcmd
 from arx.i18n import tr
 from arx.modules import isolate, logchain, outscan
 from arx.redact import printable
@@ -1243,7 +1242,7 @@ def ensure_cert(base: Path | None = None) -> str:
     if not cert.exists() or not key.exists():
         cert.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(cert.parent, 0o700)
-        r = subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        r = runcmd.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                             "-nodes", "-days", "3650", "-subj", "/CN=arx-witness", "-keyout", str(key),
                             "-out", str(cert)], capture_output=True, text=True, timeout=60)
         if r.returncode != 0 or not cert.exists():
@@ -1511,9 +1510,9 @@ def install(listen: str | None = None, exec_start: str | None = None, console_ui
         return 1
     host, port = parse_listen(listen)
     listen = f"{host}:{port}"
-    if subprocess.run(["id", "-u", USER], capture_output=True).returncode != 0:
-        r = subprocess.run(["useradd", "--system", "--no-create-home", "--home-dir", STATE, "--shell",
-                            "/usr/sbin/nologin", USER], capture_output=True, text=True)
+    if runcmd.run(["id", "-u", USER], capture_output=True, timeout=runcmd.FOREVER).returncode != 0:
+        r = runcmd.run(["useradd", "--system", "--no-create-home", "--home-dir", STATE, "--shell",
+                            "/usr/sbin/nologin", USER], capture_output=True, text=True, timeout=runcmd.FOREVER)
         if r.returncode != 0:
             print(tr("could not create the {u} user: {e}", u=USER, e=r.stderr.strip()[:200]))
             return 1
@@ -1522,7 +1521,7 @@ def install(listen: str | None = None, exec_start: str | None = None, console_ui
     os.chmod(UNIT, 0o644)
     for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "arx-witness.service"],
                 ["systemctl", "restart", "arx-witness.service"]):   # restart: de testigo a consola, sin parar a mano
-        subprocess.run(cmd, capture_output=True, timeout=60)
+        runcmd.run(cmd, capture_output=True, timeout=60)
     _accept_own_port(port)
     cert, _key = tls_paths(Path(STATE))
     for _ in range(60):          # el servicio crea su certificado al arrancar

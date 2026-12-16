@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import time
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 
 SYSCTL_DROPIN = "/etc/sysctl.d/90-arx-hardening.conf"
@@ -84,7 +84,7 @@ def _run(argv: list[str]) -> str | None:
     if not shutil.which(argv[0]):
         return None
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=CMD_TIMEOUT_S)
+        r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=CMD_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None

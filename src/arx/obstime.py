@@ -37,7 +37,7 @@ import secrets
 import threading
 import time
 
-from arx import config
+from arx import config, runcmd
 
 STATE = "obstime.json"
 PERSIST_EVERY_S = 300.0      # lo que se puede perder de tiempo observado si se va la luz (va a favor: plazos más largos)
@@ -195,7 +195,7 @@ def _adjtimex() -> bool | None:
 def _timedatectl() -> bool | None:
     import subprocess
     try:
-        r = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True,
+        r = runcmd.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True,
                            text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return None

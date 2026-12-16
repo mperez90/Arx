@@ -17,9 +17,11 @@ import os
 import re
 import socket
 import struct
-import subprocess
+import subprocess  # noqa: F401 - las pruebas sustituyen subprocess.run a través de este módulo
 import threading
 import time
+
+from arx import runcmd
 
 NETLINK_NETFILTER = 12
 NFNL_SUBSYS_ULOG = 4
@@ -456,7 +458,7 @@ def _nft(*argv: str, text: str | None = None):
     from arx.modules import response  # perezoso, como en _epoch
 
     def run():
-        return subprocess.run(["nft", *argv], input=text, capture_output=True, text=True, timeout=15)
+        return runcmd.run(["nft", *argv], input=text, capture_output=True, text=True, timeout=15)
     # Solo la cadena de DNS: no saca ningún bloqueo del kernel, y la reposición no tiene que volver a preguntar (M5.3).
     # Solo si añade algo: vaciar una cadena ya vacía no sube la generación, y un +1 ajeno entre medias pasaría por
     # nuestro (RV de Q a 6692652)

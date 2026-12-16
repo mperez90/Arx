@@ -33,7 +33,7 @@ import struct
 import subprocess
 import time
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
 
@@ -87,7 +87,7 @@ def _signed(path: str) -> bool | None:
             with gzip.open(path) as f:
                 return f.read().endswith(SIG_MAGIC)
         if path.endswith(".ko.zst") and shutil.which("zstd"):
-            r = subprocess.run(["zstd", "-dcq", path], capture_output=True, timeout=30)
+            r = runcmd.run(["zstd", "-dcq", path], capture_output=True, timeout=30)
             return r.returncode == 0 and r.stdout.endswith(SIG_MAGIC)
     except (OSError, lzma.LZMAError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -98,7 +98,7 @@ def _signer(path: str) -> str | None:
     if not shutil.which("modinfo"):
         return None
     try:
-        r = subprocess.run(["modinfo", "-F", "signer", path], capture_output=True, text=True, timeout=15)
+        r = runcmd.run(["modinfo", "-F", "signer", path], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return (r.stdout or "").strip() or None if r.returncode == 0 else None

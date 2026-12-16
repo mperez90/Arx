@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 
 PID = "boot:lockdown-integrity"
@@ -74,7 +74,7 @@ def _read(path: str, limit: int = 65536) -> str | None:
 def _cmd(argv: list[str]) -> tuple[int, str]:
     """(código, salida) de un programa del sistema con plazo; (-1, "") si no se pudo lanzar o no acabó."""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=CMD_TIMEOUT_S)
+        r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=CMD_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired):
         return -1, ""
     return r.returncode, (r.stdout or "") + (r.stderr or "")
@@ -140,7 +140,7 @@ def _unit_active(unit: str) -> bool:
     if not shutil.which("systemctl"):
         return False
     try:
-        return subprocess.run(["systemctl", "is-active", "--quiet", unit], capture_output=True, timeout=5).returncode == 0
+        return runcmd.run(["systemctl", "is-active", "--quiet", unit], capture_output=True, timeout=5).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 

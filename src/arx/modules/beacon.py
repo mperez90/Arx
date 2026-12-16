@@ -48,6 +48,7 @@ import threading
 import time
 from array import array
 
+from arx import runcmd
 from arx.modules import nftnl
 
 SETS_OUT = ("beacon4", "beacon6")
@@ -915,7 +916,7 @@ def watch_keys(keys: list[tuple], run=None) -> int:
         lines.append(f"add element inet arx {SETS_WATCH[fam == 6]} {{ {int(uid)} . {dst} . {int(port)} }}")
     if not lines:
         return 0
-    run = run or (lambda text: subprocess.run(["nft", "-f", "-"], input=text, capture_output=True, text=True,
+    run = run or (lambda text: runcmd.run(["nft", "-f", "-"], input=text, capture_output=True, text=True,
                                               timeout=15))
     try:
         r = run("\n".join(lines) + "\n")

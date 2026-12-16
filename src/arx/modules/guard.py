@@ -34,7 +34,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, engine, notify, redact, telemetry
+from arx import config, engine, notify, redact, runcmd, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
@@ -1334,7 +1334,7 @@ def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
         return None
     _sudo_runs.append(now)
     try:
-        r = subprocess.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5,
+        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5,
                            env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1478,7 +1478,7 @@ def _vulns_tick() -> list[dict]:
                     argv = [exe, "vulns", "update"]
                     launch, _scope = maintenance._scope_launch(argv, "/", None) if maintenance._in_arx_service() \
                         else (argv, None)
-                    subprocess.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600)
+                    runcmd.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600)
                 except Exception as _err:  # noqa: BLE001 - mañana otra vez
                     vitals.swallowed("guard._vulns_tick.go", _err)
                     pass

@@ -34,7 +34,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 
 WINDOW_S = 24 * 3600
@@ -1183,7 +1183,7 @@ def _drop_jobs(user: str) -> list[str]:
     if os.path.exists(os.path.join(LINGER_DIR, user)):
         try:
             import subprocess
-            if subprocess.run(["loginctl", "disable-linger", user], capture_output=True, timeout=15).returncode == 0:
+            if runcmd.run(["loginctl", "disable-linger", user], capture_output=True, timeout=15).returncode == 0:
                 out.append(tr("its user services no longer run without a session (linger off)"))
         except (OSError, subprocess.SubprocessError):
             pass
@@ -1346,7 +1346,7 @@ def _journal_history(days: int) -> list[tuple[float, str, str]]:
     from arx.modules import sensors
     sshd = sensors.sshd_exes_filter()
     try:
-        r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--since=-{int(days)}d",
+        r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--since=-{int(days)}d",
                             "--output-fields=MESSAGE,_COMM,_EXE",
                             *sensors._SSHD_COMM_ALL, "+", "_COMM=sudo", "+", "_COMM=su"],
                            capture_output=True, text=True, errors="replace", timeout=120)

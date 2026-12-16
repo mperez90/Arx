@@ -16,6 +16,8 @@ import subprocess
 import threading
 import time
 
+from arx import runcmd
+
 SLICE = "arx-maintenance.slice"
 CGROUP = "/proc/self/cgroup"
 CGROUP_ROOT = "/sys/fs/cgroup"
@@ -152,7 +154,7 @@ class MaintenanceProcess:
         if self._scope_stopped:
             return True
         try:
-            result = subprocess.run(
+            result = runcmd.run(
                 ["systemctl", "stop", self._scope], capture_output=True,
                 text=True, timeout=STOP_TIMEOUT_S, check=False)
             stopped = getattr(result, "returncode", 1) == 0
@@ -332,7 +334,7 @@ def _scope_not_created(stderr) -> bool:
 def stop_all() -> list[str]:
     """Detiene scopes internos que hubieran sobrevivido a una versión anterior o a un fallo."""
     try:
-        result = subprocess.run(
+        result = runcmd.run(
             ["systemctl", "list-units", "--type=scope", "--all", "--plain", "--no-legend"],
             capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired):
@@ -345,7 +347,7 @@ def stop_all() -> list[str]:
                 names.append(fields[0])
     for name in names:
         try:
-            subprocess.run(["systemctl", "stop", name], capture_output=True,
+            runcmd.run(["systemctl", "stop", name], capture_output=True,
                            text=True, timeout=10, check=False)
         except (OSError, subprocess.TimeoutExpired):
             pass

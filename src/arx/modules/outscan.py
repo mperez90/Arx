@@ -24,6 +24,8 @@ import socket
 import subprocess
 import time
 
+from arx import runcmd
+
 PROC = "/proc"
 DNAT_EVERY_S = 600
 SCAN_TIMEOUT_S = 1.0
@@ -98,7 +100,7 @@ def _dnat_now(now: float) -> set[int]:
     ports: set[int] = set()
     if shutil.which("nft"):
         try:
-            r = subprocess.run(["nft", "list", "ruleset"], capture_output=True, text=True, timeout=10)
+            r = runcmd.run(["nft", "list", "ruleset"], capture_output=True, text=True, timeout=10)
             if r.returncode == 0:
                 ports = dnat_ports(r.stdout)
         except (OSError, subprocess.TimeoutExpired):

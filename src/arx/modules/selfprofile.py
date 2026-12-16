@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-from arx import config
+from arx import config, runcmd
 
 SAMPLE_HZ = 50
 MAX_SECONDS = 3600
@@ -206,7 +206,7 @@ def _charged(cur: list[str], prev: list[str] | None) -> list[str] | None:
     return prev
 
 
-_WRAPPERS = {"subprocess.py", "maintenance.py"}  # quien lanza de verdad está por encima de estos
+_WRAPPERS = {"subprocess.py", "maintenance.py", "runcmd.py"}  # quien lanza de verdad está por encima de estos
 
 
 def _caller(depth: int = 2) -> str:
@@ -405,7 +405,7 @@ def run_cli(seconds: int, wait: bool = True, gate: bool = False) -> int:
         print(tr("arx profile needs root (it reads Arx's state)"))
         return 2
     unit = "arx-gate" if gate else "arx"
-    active = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
+    active = runcmd.run(["systemctl", "is-active", "--quiet", unit], check=False, timeout=runcmd.FOREVER).returncode == 0
     if not active:
         print(tr("the gate (arx-gate.service) is not running: there is nothing to profile") if gate else
               tr("the guard (arx.service) is not running: there is nothing to profile"))

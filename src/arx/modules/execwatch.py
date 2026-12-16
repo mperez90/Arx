@@ -28,6 +28,7 @@ import subprocess
 import threading
 import time
 
+from arx import runcmd
 from arx.modules import born, kexec, privwatch, procring, procsig, statsig, vitals
 
 NETLINK_CONNECTOR = 11
@@ -571,7 +572,7 @@ def sshd_allowed(refresh: bool = False, hot: bool = False) -> set[str]:
     paths = {"/usr/sbin/unix_chkpwd", "/sbin/unix_chkpwd"}
     sshd = shutil.which("sshd") or "/usr/sbin/sshd"
     try:
-        r = subprocess.run([sshd, "-T"], capture_output=True, text=True, timeout=10)
+        r = runcmd.run([sshd, "-T"], capture_output=True, text=True, timeout=10)
         out, sure = r.stdout, r.returncode == 0 and bool(r.stdout.strip())
     except (OSError, subprocess.TimeoutExpired):
         out, sure = "", False

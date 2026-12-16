@@ -36,7 +36,7 @@ import time
 import urllib.request
 import zipfile
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 
 OSV = "https://osv-vulnerabilities.storage.googleapis.com"
@@ -430,10 +430,9 @@ def to_compare(entries, kind: str, by: str = "source") -> list[tuple[str, str, s
 def candidates(kind: str, names: list[str], run=None) -> dict[str, str]:
     """{binario: la versión que instalaría el gestor de paquetes ahora} (una sola llamada). OSV publica el aviso antes
     de que llegue a los espejos (lab C1, Rocky 9: un kernel «arreglado en» una versión que dnf aún no tenía)."""
-    import subprocess
 
     from arx.modules import pkgver
-    run = run or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=300,
+    run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=300,
                                               env={**os.environ, "LC_ALL": "C"}).stdout)
     names = sorted({n for n in names if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_:-]{0,127}", n or "")})[:500]
     if not names:
@@ -466,8 +465,7 @@ def candidates(kind: str, names: list[str], run=None) -> dict[str, str]:
 def pending_security(kind: str, run=None) -> list[dict]:
     """Lo que tu gestor de paquetes ya tiene esperando en el repositorio de SEGURIDAD de tu distribución, aunque el
     aviso aún no se haya publicado (lab C1, Ubuntu 24.04: libexpat1 en noble-security un día antes de su USN)."""
-    import subprocess
-    run = run or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=300,
+    run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=300,
                                               env={**os.environ, "LC_ALL": "C"}).stdout)
     out = []
     try:
@@ -724,10 +722,10 @@ def upgrade(target: dict, run=None, wait_s: float = 30.0, guard=None) -> tuple[s
     import contextlib
     import subprocess
 
-    from arx.modules import maintenance, pkgdb
-    run = run or (lambda argv: maintenance.run(argv, capture_output=True, text=True, timeout=1800,
+    from arx.modules import pkgdb
+    run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=1800,
                                                env={**os.environ, "DEBIAN_FRONTEND": "noninteractive",
-                                                    "NEEDRESTART_MODE": "a", "LC_ALL": "C"}))
+                                                    "NEEDRESTART_MODE": "a", "LC_ALL": "C"}, via="maintenance"))
     src, binary = str(target.get("pkg") or ""), str(target.get("binary") or "")
     if not target.get("installable") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", src):
         return tr("no installable fix in your repositories yet: nothing to do"), None
@@ -777,7 +775,7 @@ def upgrade_applied(revert: dict) -> bool | None:
         return None
     if revert.get("kind") != "rpm":
         try:
-            audit = subprocess.run(["dpkg", "--audit"], capture_output=True, text=True, timeout=60).stdout or ""
+            audit = runcmd.run(["dpkg", "--audit"], capture_output=True, text=True, timeout=60).stdout or ""
         except (OSError, subprocess.TimeoutExpired):
             audit = ""
         if audit.strip():
@@ -793,10 +791,9 @@ def upgrade_applied(revert: dict) -> bool | None:
 
 
 def rollback(revert: dict, run=None) -> str:
-    from arx.modules import maintenance
-    run = run or (lambda argv: maintenance.run(argv, capture_output=True, text=True, timeout=1800,
+    run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=1800,
                                                env={**os.environ, "DEBIAN_FRONTEND": "noninteractive",
-                                                    "LC_ALL": "C"}))
+                                                    "LC_ALL": "C"}, via="maintenance"))
     vers = {n: v for n, v in (revert.get("versions") or {}).items()
             if v and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", n) and re.fullmatch(r"[0-9A-Za-z.+~:_-]+", v)}
     if not vers:

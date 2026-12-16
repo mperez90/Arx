@@ -29,7 +29,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from arx import config, redact
+from arx import config, redact, runcmd
 from arx.i18n import tr
 from arx.modules import nftnl, recon, statsig, vitals
 
@@ -79,7 +79,7 @@ def audit_status() -> str | None:
     if not _is_root():
         return None
     try:
-        r = subprocess.run(["auditctl", "-s"], capture_output=True, text=True, timeout=10,
+        r = runcmd.run(["auditctl", "-s"], capture_output=True, text=True, timeout=10,
                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -371,7 +371,7 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     for arch in sorted({_audit_arch(), "b32"}):
         for rule in kcover.retired_rules(arch):
             if _rule_present(rule, current):
-                subprocess.run(["auditctl", "-d", *rule[1:]], capture_output=True, text=True, timeout=10)
+                runcmd.run(["auditctl", "-d", *rule[1:]], capture_output=True, text=True, timeout=10)
     for rule in wanted:
         ident = " ".join(rule)
         if _rule_present(rule, current):
@@ -380,7 +380,7 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
             continue
         if ident in bad and mono - bad[ident][0] < UNLOADABLE_RETRY_S:
             continue
-        r = subprocess.run(["auditctl", *rule], capture_output=True, text=True, timeout=10)
+        r = runcmd.run(["auditctl", *rule], capture_output=True, text=True, timeout=10)
         if r.returncode == 0:
             readded += ident in loaded
             loaded_now += 1
@@ -907,7 +907,7 @@ def _named(line: str, ev: list[str]) -> str:
 def _audit_text_raw(events: list[list[str]]) -> list[str]:
     if shutil.which("ausearch"):
         try:
-            r = subprocess.run(["ausearch", "--format", "text"], input="".join(l + "\n" for ev in events for l in ev),
+            r = runcmd.run(["ausearch", "--format", "text"], input="".join(l + "\n" for ev in events for l in ev),
                                capture_output=True, text=True, timeout=15)
             out = [l.strip() for l in r.stdout.splitlines() if l.strip()]
             if r.returncode == 0 and len(out) == len(events):
@@ -2512,7 +2512,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     fresh = config.state_dir() / "journal-sshd.fresh"  # sshd aún no había escrito nada
     try:
         if not cursor.exists() and not fresh.exists():  # arrancar al final: sin re-emitir la historia
-            r = subprocess.run([*base, "-n", "1", "--show-cursor", *match],
+            r = runcmd.run([*base, "-n", "1", "--show-cursor", *match],
                                capture_output=True, text=True, errors="replace", timeout=15)
             if r.returncode != 0 and (r.stderr or "").strip():
                 return None
@@ -2521,7 +2521,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
             with os.fdopen(fd, "w") as f:
                 f.write(m.group(1) if m else "")
             return []
-        r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--cursor-file={cursor}", *match],
+        r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--cursor-file={cursor}", *match],
                            capture_output=True, text=True, errors="replace", timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -2938,7 +2938,7 @@ def _scan_from_nft() -> dict[str, set[int]] | None:
         if not shutil.which("nft"):  # el kernel no contesta y no hay con qué preguntarle
             continue
         try:
-            r = subprocess.run(["nft", "list", "set", "inet", "arx", setname],
+            r = runcmd.run(["nft", "list", "set", "inet", "arx", setname],
                                capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             continue

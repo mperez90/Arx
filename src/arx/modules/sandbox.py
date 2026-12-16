@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 
+from arx import runcmd
 from arx.i18n import N_, tr
 from arx.modules import statsig
 from arx.redact import printable
@@ -422,7 +423,7 @@ def analyze_isolated(data: bytes, cpu_s: int = ISOLATED_CPU_S, mem_mb: int = ISO
     root = os.path.dirname(os.path.dirname(os.path.abspath(arx.__file__)))   # el directorio o el .pyz de arx
     env = {k: v for k, v in os.environ.items() if k in ("ARX_LANG", "ARX_CONFIG_DIR", "ARX_STATE_DIR", "LANG")}
     try:
-        r = subprocess.run([sys.executable, "-I", "-c", _CHILD, root, str(int(cpu_s)), str(int(mem_mb))],
+        r = runcmd.run([sys.executable, "-I", "-c", _CHILD, root, str(int(cpu_s)), str(int(mem_mb))],
                            input=data, capture_output=True, timeout=timeout_s, env=env, cwd="/", check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {"ok": False, "verdict": "unknown", "why": tr("the isolated analysis did not finish")}

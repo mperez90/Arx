@@ -24,6 +24,7 @@ import subprocess
 import threading
 import time
 
+from arx import runcmd
 from arx.modules import dnswatch
 
 GROUP = 9
@@ -355,7 +356,7 @@ def _nft_text(text: str) -> bool:
         return True
 
     def run():
-        return subprocess.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=15)
+        return runcmd.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=15)
     try:
         return response.own_change(run).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -398,7 +399,7 @@ def _dns_quiet_sync(force: bool = False) -> None:
 
 def _present() -> str | None:
     try:
-        r = subprocess.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
+        r = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
                            timeout=15)   # con handles: hay reglas de antes que quitar (imds)
     except (OSError, subprocess.TimeoutExpired):
         return None

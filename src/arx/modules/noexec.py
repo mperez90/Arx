@@ -16,6 +16,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from arx import runcmd
 from arx.i18n import tr
 
 ZONES = ("/tmp", "/var/tmp", "/dev/shm")
@@ -37,7 +38,7 @@ def dropin_text(unit: str) -> str:
 
 def _systemctl(*args: str, timeout: int = 20) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=timeout)
+        return runcmd.run(["systemctl", *args], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
 

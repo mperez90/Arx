@@ -32,6 +32,7 @@ import struct
 import subprocess
 import time
 
+from arx import runcmd
 from arx.i18n import tr
 
 # ── el cortafuegos del host ──────────────────────────────────────────────────
@@ -218,7 +219,7 @@ def _list_ruleset() -> dict | None:
     if not shutil.which("nft"):
         return None
     try:
-        r = subprocess.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True, timeout=LIST_TIMEOUT_S,
+        r = runcmd.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True, timeout=LIST_TIMEOUT_S,
                            env={**os.environ, "LC_ALL": "C"})
         return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
     except (OSError, subprocess.TimeoutExpired, ValueError):

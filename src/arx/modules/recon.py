@@ -23,8 +23,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from arx import runcmd
 from arx.i18n import tr
-from arx.modules import maintenance, pkgdb, sweepcache
+from arx.modules import pkgdb, sweepcache
 
 TIMEOUT = 8  # segundos por comando; los colectores lentos lo suben explícitamente
 
@@ -45,7 +46,7 @@ def sev_label(sev: str) -> str:
 def _run(args: list[str], timeout: int = TIMEOUT) -> str | None:
     """Ejecuta un comando (sin shell). Devuelve stdout o None ante cualquier fallo."""
     try:
-        r = maintenance.run(args, capture_output=True, text=True, errors="replace", timeout=timeout)
+        r = runcmd.run(args, capture_output=True, text=True, errors="replace", timeout=timeout, via="maintenance")
     except (FileNotFoundError, subprocess.TimeoutExpired, PermissionError, OSError):
         return None
     return r.stdout.strip() if r.returncode == 0 else None

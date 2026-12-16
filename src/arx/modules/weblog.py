@@ -27,6 +27,8 @@ import re
 import threading
 import time
 
+from arx import runcmd
+
 WEB_SERVERS = re.compile(r"^(?:nginx|openresty|angie|freenginx|apache2|httpd|httpd-worker|httpd-event|lighttpd|caddy|"
                          r"lshttpd|litespeed|openlitespeed|h2o|traefik|envoy|haproxy)$")
 SYSTEM_DIRS = ("/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/", "/usr/local/sbin/", "/usr/local/bin/",
@@ -198,8 +200,7 @@ def _unit_main(cgroup: str | None, show=None, now: float | None = None) -> int |
         if show is not None:
             pid = show(unit)
         else:
-            import subprocess
-            r = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", unit], capture_output=True,
+            r = runcmd.run(["systemctl", "show", "-p", "MainPID", "--value", unit], capture_output=True,
                                text=True, timeout=5)
             pid = int(r.stdout.strip() or 0) or None if r.returncode == 0 else None
     except Exception:  # noqa: BLE001 - sin systemd: no se sabe

@@ -56,7 +56,7 @@ import sys
 import threading
 import time
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import procid, statsig, vitals
 
@@ -2257,7 +2257,7 @@ def _forbid_processes(label: str | None = None) -> None:
 
     def refuse(what: str):
         frames = [f for f in traceback.extract_stack()[:-2]
-                  if os.path.basename(f.filename) not in ("subprocess.py", "os.py", "gate.py")]
+                  if os.path.basename(f.filename) not in ("subprocess.py", "os.py", "gate.py", "runcmd.py")]
         where = f"{os.path.basename(frames[-1].filename)}:{frames[-1].lineno}" if frames else "?"
         if where not in _refused_where and len(_refused_where) < 64:
             _refused_where.add(where)
@@ -2556,7 +2556,7 @@ def _main_exec() -> str | None:
 
 def systemctl(*args: str) -> bool:
     try:
-        return subprocess.run(["systemctl", *args], capture_output=True, timeout=60).returncode == 0
+        return runcmd.run(["systemctl", *args], capture_output=True, timeout=60).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
