@@ -8,6 +8,7 @@ os.environ["ARX_LANG"] = "es"
 import base64  # noqa: E402
 import gzip  # noqa: E402
 import io  # noqa: E402
+import random  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -19,6 +20,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import attack, ransomware, response  # noqa: E402
 from _system_fake import system_binaries  # noqa: E402
+
+
+def cipher(n):
+    """Bytes al azar como los de un cifrador, sin que su principio coincida por casualidad con la firma de un formato:
+    con os.urandom a secas, más o menos una vez de cada 50 000 empezaban por «BM» o por 1f 8b, contaban como un fichero
+    de otro formato y no como destruido, y la prueba fallaba sin que nada estuviera mal."""
+    sigs = [s for v in ransomware.EXT_MAGIC.values() for s in v if isinstance(s, tuple)]
+    while True:
+        data = os.urandom(n)
+        if not (ransomware.known_format(data) or b"%PDF" in data[:ransomware.HEAD_BYTES]
+                or any(data[off:off + len(sig)] == sig for off, sig in sigs)):
+            return data
+
 
 TEXT = ("Informe trimestral de ventas. Clientes, importes y notas del equipo comercial. " * 80).encode()
 
@@ -63,11 +77,11 @@ class Content(Base):
         self.assertLess(ransomware.entropy(TEXT[:4096]), 5.0)
         self.assertTrue(ransomware.known_format(gzip.compress(os.urandom(2000))))
         self.assertTrue(ransomware.known_format(b"PK\x03\x04" + os.urandom(100)))
-        self.assertFalse(ransomware.known_format(os.urandom(100) if os.urandom(1) != b"\x1f" else b"x" * 100))
+        self.assertFalse(ransomware.known_format(random.Random(7).randbytes(100)))   # denso, sin firma: siempre igual
 
     def test_looks_encrypted(self):
         enc, gz, txt, small = (Path(self.tmp) / n for n in ("e", "g", "t", "s"))
-        enc.write_bytes(os.urandom(8192))
+        enc.write_bytes(cipher(8192))
         gz.write_bytes(gzip.compress(os.urandom(8192)))   # denso, pero con su cabecera: no es cifrado
         txt.write_bytes(TEXT)
         small.write_bytes(os.urandom(100))
@@ -93,7 +107,7 @@ class Content(Base):
     def test_encrypt_and_rename_away(self):
         paths = [str(self.data / f"d{i}" / f"f{i}.wncry") for i in range(10)]   # ya no están: se renombraron
         enc = Path(self.tmp) / "one.wncry"
-        enc.write_bytes(os.urandom(4096))
+        enc.write_bytes(cipher(4096))
         j = ransomware.judge(paths + [str(enc)])
         self.assertTrue(ransomware.verdict(j))
 
@@ -418,11 +432,11 @@ class DestroyedFormat(Base):
         for name, data in ok.items():
             self.assertIs(ransomware.destroyed(self.write(name, data)), False, name)
         for name in ("h.pdf", "i.docx", "j.jpg", "k.png", "l.mp4", "m.xlsx"):
-            self.assertIs(ransomware.destroyed(self.write(name, os.urandom(256))), True, name)
+            self.assertIs(ransomware.destroyed(self.write(name, cipher(256))), True, name)
         self.assertIsNone(ransomware.destroyed(self.write("n.txt", os.urandom(256))))     # sin firma que prometer
         self.assertIsNone(ransomware.destroyed(self.write("o.pdf", b"")))                 # vacío: no prueba nada
         # solo la cabecera cifrada (BlackCat «head only», Kyber por tamaño): el resto intacto no lo salva
-        self.assertIs(ransomware.destroyed(self.write("p.pdf", os.urandom(64) + b"%PDF" * 0 + b"A" * 4096)), True)
+        self.assertIs(ransomware.destroyed(self.write("p.pdf", cipher(64) + b"%PDF" * 0 + b"A" * 4096)), True)
         dot = bytearray(b"PK\x03\x04\x14\x00\x06\x00word/document.xml texto del contrato " * 40)
         for i in range(0, len(dot), 32):                   # a saltos de 16 bytes (BlackCat «dot pattern», LockFile)
             dot[i:i + 16] = os.urandom(16)
@@ -437,7 +451,7 @@ class DestroyedFormat(Base):
             self.assertIsNone(ransomware.destroyed(self.write(name, data)), name)
         # cifrado y renombrado antes de que nadie mire: la extensión de dentro es la que promete el formato
         for name in ("w.jpg.lockd", "x.pdf.id-1A2B.[rescate@correo].locked", "y.docx.encrypted"):
-            self.assertIs(ransomware.destroyed(self.write(name, os.urandom(512))), True, name)
+            self.assertIs(ransomware.destroyed(self.write(name, cipher(512))), True, name)
         self.assertIs(ransomware.destroyed(self.write("z.jpg.lockd", b"\xff\xd8\xff\xe0" + b"x" * 64)), False)
         self.assertIsNone(ransomware.destroyed(self.write("v1.2.3.tar", os.urandom(512))))   # versiones, no formatos
         for name in ("copia.tar.gz.gpg", "fotos.zip.age", "volcado.sql.gz.aes"):      # cifrado a propósito: no
@@ -453,9 +467,9 @@ class DestroyedFormat(Base):
             for i in range(5):   # guardados buenos: nunca
                 w.note(NO_PID_A, self.write(f"ok/doc{i}.docx", b"PK\x03\x04" + os.urandom(512)), proc=lambda pid: info)
             self.assertEqual(flagged, [])
-            w.note(NO_PID_A, self.write("x/a.pdf", os.urandom(512)), proc=lambda pid: info)
+            w.note(NO_PID_A, self.write("x/a.pdf", cipher(512)), proc=lambda pid: info)
             self.assertEqual(flagged, [])                                   # uno solo, sin cebo: aún no
-            w.note(NO_PID_A, self.write("x/b.jpg", os.urandom(512)), proc=lambda pid: info)
+            w.note(NO_PID_A, self.write("x/b.jpg", cipher(512)), proc=lambda pid: info)
         self.assertEqual(len(flagged), 1)
         self.assertEqual(flagged[0][1]["destroyed"], 2)
         self.assertEqual(frozen, [])
@@ -471,7 +485,7 @@ class DestroyedFormat(Base):
                 w.note(NO_PID_C, self.write(f"backup/data/{i:02x}/{os.urandom(16).hex()}", os.urandom(4096)),
                        proc=lambda pid: {"pid": pid})
             self.assertEqual(flagged, [])
-            w.note(NO_PID_C, self.write("docs/factura-7.pdf.locked", os.urandom(4096)), proc=lambda pid: {"pid": pid})
+            w.note(NO_PID_C, self.write("docs/factura-7.pdf.locked", cipher(4096)), proc=lambda pid: {"pid": pid})
         self.assertEqual(len(flagged), 1)
         self.assertTrue(flagged[0]["canary"])
         self.assertTrue(ransomware.canary_touched(NO_PID_C))
@@ -483,7 +497,7 @@ class DestroyedFormat(Base):
         ransomware.bait(NO_PID_B)
         self.addCleanup(ransomware._baited.clear)
         with mock.patch.object(w, "analyze", lambda pid, inf, paths, judged=None: flagged.append(judged)):
-            w.note(NO_PID_B, self.write("y/a.xlsx", os.urandom(512)), proc=lambda pid: {"pid": pid})
+            w.note(NO_PID_B, self.write("y/a.xlsx", cipher(512)), proc=lambda pid: {"pid": pid})
         self.assertEqual(len(flagged), 1)
         self.assertTrue(flagged[0]["canary"])
 
@@ -516,8 +530,8 @@ class DestroyedFormat(Base):
             try:
                 with mock.patch.object(ransomware, "_signal", lambda pid, sig: sigs.append((pid, sig)) or True), \
                         mock.patch.object(w, "analyze", analyze):
-                    w.note(4242, self.write(f"e{frozen}/a.pdf", os.urandom(512)), proc=lambda pid: dict(info))
-                    w.note(4242, self.write(f"e{frozen}/b.jpg", os.urandom(512)), proc=lambda pid: dict(info))
+                    w.note(4242, self.write(f"e{frozen}/a.pdf", cipher(512)), proc=lambda pid: dict(info))
+                    w.note(4242, self.write(f"e{frozen}/b.jpg", cipher(512)), proc=lambda pid: dict(info))
             finally:
                 for p in patches:
                     p.stop()
