@@ -106,6 +106,14 @@ class WhatArxInstalledStaysInstalled(unittest.TestCase):
         self.assertEqual([(f["sev"], f["kind"]) for f in out], [("high", "self_tamper")])
         self.assertIn(self.unit, out[0]["detail"])
 
+    def test_looking_does_not_create_the_state_directory(self):
+        gone = os.path.join(self.d, "nadie", "state")
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": gone}), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):
+            self.assertFalse(dnsearly.sealed())
+            self.assertFalse(dnsearly.installed())
+        self.assertFalse(os.path.exists(gone))
+
     def test_never_installed_is_not_there(self):
         self.assertFalse(dnsearly.installed())
         self.assertNotIn("arx-dnsearly.service", selfprotect._identity_units())

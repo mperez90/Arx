@@ -88,6 +88,15 @@ def secrets_path() -> Path:
     return config_dir() / "secrets.json"
 
 
+def existing_state_dir() -> Path | None:
+    """El directorio de estado si ya existe, sin crearlo (para quien solo mira algo de él)."""
+    env = os.environ.get("ARX_STATE_DIR")
+    for p in ([Path(env)] if env else [Path("/var/lib/arx"), Path.home() / ".arx" / "state"]):
+        if p.is_dir():
+            return p
+    return None
+
+
 def state_dir() -> Path:
     """Estado operativo (inventario, baseline, incidentes). Separado de la config.
 

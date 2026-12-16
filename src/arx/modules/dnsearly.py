@@ -832,8 +832,11 @@ def sealed() -> bool:
     """¿Lo instaló Arx? Su unidad está en lo que Arx selló de sí mismo (self.json), que solo cambia Arx al instalarlo
     (arx service install, la actualización del paquete) o al quitarlo."""
     from arx import config
+    d = config.existing_state_dir()   # solo se mira: sin crear el directorio de estado
+    if d is None:
+        return False
     try:
-        return UNIT_PATH in (config.read_json(config.state_dir() / "self.json", {}) or {})
+        return UNIT_PATH in (config.read_json(d / "self.json", {}) or {})
     except (OSError, ValueError, TypeError):
         return False
 
