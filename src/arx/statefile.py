@@ -1,0 +1,281 @@
+"""Arx · statefile: el registro de los ficheros de estado y de configuración de Arx, con versión (revisión 0.1.2, 05-B R2).
+
+Cada fichero que Arx guarda está aquí una vez: quién lo escribe, su forma, dónde vive (estado o configuración) y cómo
+se trata (si se cambia solo dentro del cerrojo de estado, si deja copia .bak, si con el disco lleno tiene capa en /run,
+si su copia vuelve sola cuando está dañado). Las pruebas exigen que todo nombre que el código guarda bajo state_dir() o
+config_dir() esté registrado y que estas marcas digan lo mismo que config (BACKUP_NAMES, RUN_OVERLAY_*,
+NO_AUTO_RESTORE) y que el cerrojo de estado.
+
+Versión: hoy todos son la 1 (la forma que tienen), así que read() y write() son config.read_json y config.write_json y
+no se escribe nada más. Cuando un fichero cambie de forma, su entrada sube `version` y añade la función que pasa de la
+anterior a la siguiente (idempotente). La versión con la que se escribió no va dentro del fichero (hay ficheros lista o
+mapa, y una versión anterior de Arx lee los mismos ficheros tras una bajada): va en state-versions.json, con la firma
+del fichero al escribirlo. Si la firma no coincide (lo reescribió alguien que no sabe de versiones), se toma como la 1
+y se pasa por todas las migraciones.
+"""
+from __future__ import annotations
+
+import fnmatch
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
+
+from arx import config
+
+VERSIONS = "state-versions.json"
+SHAPES = ("json", "jsonl", "text", "bin", "dir", "lock")
+
+
+@dataclass(frozen=True)
+class StateFile:
+    name: str                       # el nombre; en una familia, «{}» donde va lo variable (sensor-window-{}.json)
+    owner: str                      # el módulo que lo escribe
+    shape: str = "json"             # json | jsonl | text | bin | dir | lock
+    where: str = "state"            # state (config.state_dir) | config (config.config_dir)
+    locked: bool = False            # se cambia solo dentro de config.locked("state"), releyendo dentro
+    backup: bool = False            # cada escritura deja la anterior como .bak (config.BACKUP_NAMES)
+    run_overlay: bool = False       # con el disco lleno, su capa en /run (config.RUN_OVERLAY_NAMES/PREFIXES)
+    auto_restore: bool = True       # dañado, vuelve su .bak solo (config.NO_AUTO_RESTORE)
+    version: int = 1
+    migrations: tuple[Callable[[Any], Any], ...] = ()   # de la versión i a la i+1, en orden
+
+    @property
+    def family(self) -> bool:
+        return "{}" in self.name
+
+    def matches(self, filename: str) -> bool:
+        return fnmatch.fnmatchcase(filename, self.name.replace("{}", "*")) if self.family else filename == self.name
+
+    def path(self, part: str | None = None) -> Path:
+        """La ruta; en una familia, `part` es lo que va en «{}»."""
+        base = config.config_dir() if self.where == "config" else config.state_dir()
+        if self.family:
+            if part is None:
+                raise ValueError(f"{self.name}: a family needs its part")
+            return base / self.name.replace("{}", part)
+        return base / self.name
+
+    def read(self, default=None, part: str | None = None):
+        """config.read_json (con lo que eso hace con un fichero dañado), y si su versión es anterior, migrado."""
+        path = self.path(part)
+        data = config.read_json(path, default)
+        if self.version <= 1:
+            return data
+        for step in self.migrations[recorded_version(self, path) - 1:self.version - 1]:
+            data = step(data)
+        return data
+
+    def write(self, data, soft: bool = False, part: str | None = None) -> bool:
+        """config.write_json (atómica, 0600); con versión > 1, anota con qué versión y qué firma quedó."""
+        path = self.path(part)
+        ok = config.write_json(path, data, soft=soft)
+        if ok and self.version > 1:
+            _record(self, path)
+        return ok
+
+
+def _sig(path: Path) -> list | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+def _versions_path() -> Path:
+    return config.state_dir() / VERSIONS
+
+
+def recorded_version(sf: StateFile, path: Path) -> int:
+    """La versión con la que se escribió ESE fichero: la anotada si la firma coincide; si no, la 1."""
+    entry = (config.read_json(_versions_path(), {}) or {}).get(str(path))
+    if isinstance(entry, dict) and entry.get("sig") == _sig(path) and isinstance(entry.get("v"), int):
+        return max(1, min(entry["v"], sf.version))
+    return 1
+
+
+def _record(sf: StateFile, path: Path) -> None:
+    st = config.read_json(_versions_path(), {}) or {}
+    st[str(path)] = {"v": sf.version, "sig": _sig(path)}
+    config.write_json(_versions_path(), st, soft=True)
+
+
+_ENTRIES = (
+    StateFile(".run", "config", shape="dir"),
+    StateFile("accounts-summary.json", "config"),
+    StateFile("actions.json", "actions"),
+    StateFile("active_blocks.json", "response", locked=True, backup=True, run_overlay=True),
+    StateFile("ai_actions.json", "ai.autonomy"),
+    StateFile("ai_budget_notice.json", "engine"),
+    StateFile("ai_health.json", "ai.health"),
+    StateFile("ai_health_notice.json", "guard", run_overlay=True),
+    StateFile("ai_hunt.json", "ai.hunter"),
+    StateFile("ai_notices.json", "guard", run_overlay=True),
+    StateFile("ai_pending.json", "ai.pendings"),
+    StateFile("ai_pending.run.lock", "ai.pendings", shape="lock"),
+    StateFile("ai_shadow.json", "ai.autonomy"),
+    StateFile("ai_usage.json", "ai.usage", run_overlay=True),
+    StateFile("ai_verdicts.json", "ai.operator"),
+    StateFile("arx-bpf-ids.json", "selfprotect"),
+    StateFile("arx-maintenance.slice", "service", shape="text"),
+    StateFile("arx.service", "service", shape="text"),
+    StateFile("audit-deferred.json", "pkgtx", run_overlay=True),
+    StateFile("audit-held.json", "auditnl"),
+    StateFile("audit-tail.json", "doctor", run_overlay=True),
+    StateFile("authsvc-cursors.json", "authsvc", run_overlay=True),
+    StateFile("authsvc-origins.json", "authsvc", run_overlay=True),
+    StateFile("authsvc-pg.json", "authsvc", run_overlay=True),
+    StateFile("baseline.json", "baseline", backup=True),
+    StateFile("beacon-obs.json", "beacon"),
+    StateFile("block-decisions.json", "response", run_overlay=True),
+    StateFile("blocks-permanent.json", "response"),
+    StateFile("canaries.json", "canaries", run_overlay=True),
+    StateFile("canary-ops.json", "canaryops"),
+    StateFile("canary.keys", "canaryecho", shape="bin"),
+    StateFile("canary_echo.json", "canaryecho"),
+    StateFile("cfg-writers.json", "sensors", run_overlay=True),
+    StateFile("confirm.json", "confirm"),
+    StateFile("confirm_told.json", "confirm"),
+    StateFile("console-relay.json", "console.relay"),
+    StateFile("corpus", "ai.corpus", shape="dir"),
+    StateFile("crowdsec.json", "crowdsec", run_overlay=True),
+    StateFile("daily_report.json", "guard", run_overlay=True),
+    StateFile("decisions.json", "ai.decisions"),
+    StateFile("deferred-alerts.json", "notify", run_overlay=True),
+    StateFile("dns_early.json", "service"),
+    StateFile("dns_seen.json", "dnstunnel"),
+    StateFile("dnslong.json", "dnstunnel"),
+    StateFile("exfil.json", "exfil", run_overlay=True),
+    StateFile("export.json", "export.runner", run_overlay=True),
+    StateFile("export_prom.json", "export.prom", run_overlay=True),
+    StateFile("extanchor.json", "extanchor"),
+    StateFile("findings.json", "response", locked=True, backup=True, run_overlay=True),
+    StateFile("fleet.json", "fleet"),
+    StateFile("flow_openings.json", "flowwatch"),
+    StateFile("forensics", "forensics", shape="dir"),
+    StateFile("gate-auth.json", "accounts"),
+    StateFile("gate-seen.json", "selfprotect"),
+    StateFile("gate-totp.json", "selfprotect"),
+    StateFile("gate-totp.key", "selfprotect", shape="bin"),
+    StateFile("gate_admins.json", "gate"),
+    StateFile("gate_cursor.json", "gate"),
+    StateFile("gate_events.jsonl", "gate", shape="jsonl"),
+    StateFile("gate_files.jsonl", "gate", shape="jsonl"),
+    StateFile("gate_files_cursor.json", "filewatch", run_overlay=True),
+    StateFile("gate_state.json", "gate"),
+    StateFile("guard_mode.json", "guard", run_overlay=True),
+    StateFile("hardening.json", "hardening"),
+    StateFile("human_cleared.json", "response"),
+    StateFile("incidents.jsonl", "response", shape="jsonl"),
+    StateFile("integrity_bursts.json", "burst", run_overlay=True),
+    StateFile("intel.json", "intel", run_overlay=True),
+    StateFile("intents", "response", shape="dir"),
+    StateFile("intrusions.json", "intrusion"),
+    StateFile("journal-sshd.cursor", "sensors", shape="text"),
+    StateFile("journal-sshd.fresh", "sensors", shape="text"),
+    StateFile("kbrake-acked.json", "kbrake"),
+    StateFile("kbrake-frozen.json", "kbrake"),
+    StateFile("kbrake-thaw.json", "kbrake"),
+    StateFile("kcover-fcaps.json", "selfprotect"),
+    StateFile("kcover.json", "kcover"),
+    StateFile("kshield-runtimes.json", "selfprotect"),
+    StateFile("landlock.json", "landlock"),
+    StateFile("learn-auto.json", "baseline", run_overlay=True),
+    StateFile("license.json", "license"),
+    StateFile("llm_locks.json", "response"),
+    StateFile("llm_usage.json", "guard", run_overlay=True),
+    StateFile("logchain-certs.jsonl", "logchain", shape="jsonl"),
+    StateFile("logchain-keysteps.json", "logchain"),
+    StateFile("logchain.json", "logchain"),
+    StateFile("logchain.key", "logchain", shape="bin"),
+    StateFile("logchain.sign", "logchain", shape="bin"),
+    StateFile("maintainers.pinned", "selfprotect", shape="bin"),
+    StateFile("maturation-hwm.json", "baseline", run_overlay=True),
+    StateFile("mode.json", "telegram"),
+    StateFile("modguard.json", "modguard"),
+    StateFile("net_strikes.json", "response", locked=True, run_overlay=True),
+    StateFile("netmemory.json", "response"),
+    StateFile("netnew.json", "netnew"),
+    StateFile("network_peer.json", "peers"),
+    StateFile("node.key", "consensus", shape="bin"),
+    StateFile("node.x25519", "peers", shape="bin"),
+    StateFile("notify_mute.json", "notify"),
+    StateFile("notify_status.json", "notify", run_overlay=True),
+    StateFile("obstime.json", "obstime"),
+    StateFile("own-artifacts.json", "integrity"),
+    StateFile("own-identity-writes.json", "response", run_overlay=True),
+    StateFile("pause.json", "pause"),
+    StateFile("pending_tier2.json", "response", locked=True, run_overlay=True),
+    StateFile("pkgdebs", "aptchain", shape="dir"),
+    StateFile("pkgdebs-dl", "pkgseal", shape="dir"),
+    StateFile("pkgseal-keys.gpg", "pkgseal", shape="bin"),
+    StateFile("pkgseal.json", "provenance"),
+    StateFile("profile-gate-last.json", "selfprofile", run_overlay=True),
+    StateFile("profile-last.json", "selfprofile", run_overlay=True),
+    StateFile("profile.seed", "profile", shape="bin"),
+    StateFile("profiles", "profile", shape="dir"),
+    StateFile("profiles.json", "profile", run_overlay=True),
+    StateFile("ransom-canaries.json", "ransomcanary"),
+    StateFile("ransomware-touched.json", "ransomware", run_overlay=True),
+    StateFile("recon-{}.json", "recon"),
+    StateFile("recovery", "recovery", shape="dir"),
+    StateFile("recovery-mnt", "recovery", shape="dir"),
+    StateFile("recovery.json", "recovery"),
+    StateFile("release-statements", "relsig", shape="dir"),
+    StateFile("remote-queue.json", "remote"),
+    StateFile("retro.json", "intrusion"),
+    StateFile("review-applied.json", "review"),
+    StateFile("review.json", "review"),
+    StateFile("rootcheck.json", "rootcheck", run_overlay=True),
+    StateFile("rpm-ops.json", "pkgtx", run_overlay=True),
+    StateFile("self.json", "guard"),
+    StateFile("selfnet.json", "selfnet"),
+    StateFile("sensor-window-authsvc.json", "authsvc"),
+    StateFile("sensor-window-{}.json", "sensors", run_overlay=True),
+    StateFile("sensor_cursors.json", "sensors", run_overlay=True),
+    StateFile("snapshot-cache", "snapshot", shape="dir"),
+    StateFile("ssh-peers.json", "response", run_overlay=True),
+    StateFile("sshd_accepted.json", "execwatch"),
+    StateFile("start-when-sealed.json", "service"),
+    StateFile("tamper-journald.json", "tamper", run_overlay=True),
+    StateFile("telegram.json", "telegram"),
+    StateFile("telemetry.json", "telemetry", run_overlay=True),
+    StateFile("tier1_actions-{}.json", "response", locked=True, run_overlay=True),
+    StateFile("tier1_actions.json", "response", locked=True, run_overlay=True),
+    StateFile("tpm-auth.key", "tpmseal", shape="bin"),
+    StateFile("triage.json", "triage"),
+    StateFile("trust.json", "trust", run_overlay=True),
+    StateFile("trusttime.json", "trusttime"),
+    StateFile("upgrade-permit.json", "upgrade_permit"),
+    StateFile("vaccine-rules.json", "vaccines"),
+    StateFile("vaccines.json", "vaccines"),
+    StateFile("vault", "response", shape="dir"),
+    StateFile("verdict_stats.json", "metrics", run_overlay=True),
+    StateFile("vulns", "vulns", shape="dir"),
+    StateFile("watch.json", "guard", run_overlay=True),
+    StateFile("webroots.json", "webroots", run_overlay=True),
+    StateFile("witness", "witness_server", shape="dir"),
+    StateFile("witness.key", "witness", shape="bin"),
+    StateFile("witness_pause.json", "witness"),
+    StateFile("witness_state.json", "witness", run_overlay=True),
+    StateFile("{}.tpmkey", "tpmseal", shape="bin"),
+    StateFile("accounts.json", "accounts", where="config", backup=True, auto_restore=False),
+    StateFile("enroll-{}.txt", "setup", shape="text", where="config"),
+    StateFile("config.json", "config", where="config", backup=True),
+    StateFile("remote.json", "remote", where="config"),
+    StateFile("secrets.json", "config", where="config"),
+    StateFile("sigma", "sigma", where="config", shape="dir"),
+    StateFile("yara", "yara", where="config", shape="dir"),
+    StateFile(VERSIONS, "statefile"),
+)
+REGISTRY: Mapping[str, StateFile] = MappingProxyType({f"{e.where}:{e.name}": e for e in _ENTRIES})
+
+
+def lookup(filename: str, where: str = "state") -> StateFile | None:
+    """La entrada de un nombre de fichero (exacta o de una familia), o None."""
+    exact = REGISTRY.get(f"{where}:{filename}")
+    if exact is not None:
+        return exact
+    return next((e for e in _ENTRIES if e.where == where and e.family and e.matches(filename)), None)
