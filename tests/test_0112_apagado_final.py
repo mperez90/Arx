@@ -226,8 +226,27 @@ class WhoAnswers(_Clean):
             self.assertIsNone(selfprotect.systemd_jobs())
 
 
+class WhoseDescriptor(_Clean):
+    def test_whose_descriptor_it_is(self):
+        proc = os.path.join(self.d, "proc")
+        os.makedirs(os.path.join(proc, "1", "fd"))
+        os.symlink("socket:[4242]", os.path.join(proc, "1", "fd", "7"))
+        os.symlink("/dev/null", os.path.join(proc, "1", "fd", "0"))
+        self.assertTrue(sdbus._pid1_holds(4242, proc))
+        self.assertFalse(sdbus._pid1_holds(4243, proc))
+        self.assertIsNone(sdbus._pid1_holds(4242, os.path.join(self.d, "nada")))
+
+
 @unittest.skipUnless(LINUX and hasattr(socket, "AF_NETLINK"), "sock_diag: Linux")
 class SockDiag(_Clean):
+    def setUp(self):
+        super().setUp()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        if sdbus._peer_inode(a) is None:   # un contenedor sin sock_diag de unix: aquí no se puede medir
+            self.skipTest("sock_diag (unix) no disponible aquí")
+
     def test_the_other_end_and_the_file_it_came_through(self):
         path = os.path.join(self.d, "s")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -244,15 +263,6 @@ class SockDiag(_Clean):
         st = os.stat(path)
         self.assertEqual(sdbus._vfs_of(peer)[0], st.st_ino)    # el extremo aceptado lleva el fichero del que escucha
         self.assertEqual(sdbus._vfs_of(peer), sdbus._vfs_of(os.fstat(srv.fileno()).st_ino))
-
-    def test_whose_descriptor_it_is(self):
-        proc = os.path.join(self.d, "proc")
-        os.makedirs(os.path.join(proc, "1", "fd"))
-        os.symlink("socket:[4242]", os.path.join(proc, "1", "fd", "7"))
-        os.symlink("/dev/null", os.path.join(proc, "1", "fd", "0"))
-        self.assertTrue(sdbus._pid1_holds(4242, proc))
-        self.assertFalse(sdbus._pid1_holds(4243, proc))
-        self.assertIsNone(sdbus._pid1_holds(4242, os.path.join(self.d, "nada")))
 
 
 class TheReplySignature(unittest.TestCase):
