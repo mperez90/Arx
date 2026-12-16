@@ -384,6 +384,21 @@ class OpenMode(unittest.TestCase):
         self.thread(4243, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o0)
         self.assertIsNone(self.mode())
 
+    def test_an_opener_not_yet_asleep_is_waited_for_a_few_milliseconds(self):
+        self.thread(4242, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o1)
+        real, seen = opwrites._syscall, []
+
+        def first_running(path):
+            seen.append(path)
+            return opwrites.RUNNING if len(seen) == 1 else real(path)
+        with mock.patch.object(opwrites, "_syscall", first_running):
+            self.assertEqual(self.mode(), "write")
+        self.assertGreaterEqual(len(seen), 2)
+        with mock.patch.object(opwrites, "_syscall", lambda path: opwrites.RUNNING):
+            t = time.monotonic()
+            self.assertIsNone(self.mode())        # nunca dormido: no se sabe, y no se espera más de unos ms
+            self.assertLess(time.monotonic() - t, 0.5)
+
     def test_a_thread_that_is_not_the_first_one_counts(self):
         self.thread(4242, 7, 0, 0, 0)    # poll(2)
         self.thread(4250, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o1)

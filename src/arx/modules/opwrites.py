@@ -164,14 +164,20 @@ def _calls() -> dict:
     return _OPEN_CALLS.get(os.uname().machine, {})
 
 
-def _syscall(path: str) -> list[int] | None:
+RUNNING = "running"
+SETTLE_S = 0.004        # = gate.INTENT_SETTLE_S: quien abre aún no duerme en la espera del permiso (otro núcleo)
+
+
+def _syscall(path: str):
+    """[nr, a0…a5] de la llamada en la que duerme el hilo; RUNNING si no duerme en una (aún, o ya no); None si no se
+    puede leer."""
     try:
         with open(path, "rb") as f:
             parts = f.read(512).split()
     except OSError:
         return None
     if len(parts) < 7:
-        return None   # «running» o fuera de una llamada
+        return RUNNING
     try:
         return [int(parts[0])] + [int(p, 16) for p in parts[1:7]]
     except ValueError:
@@ -212,22 +218,36 @@ def _resolves_to(pid: int, dirfd: int | None, name: str, key: tuple[int, int], p
     return (st.st_dev, st.st_ino) == key
 
 
-def open_mode(pid: int, key: tuple[int, int], proc: str = "/proc", calls: dict | None = None) -> str | None:
+def open_mode(pid: int, key: tuple[int, int], proc: str = "/proc", calls: dict | None = None,
+              settle_s: float = SETTLE_S) -> str | None:
     """«write» si el proceso, retenido en esta apertura, está pidiendo abrir ese inodo para escribir (o truncarlo);
     «read» si lo pide solo para leer; None si no se puede saber con exactitud (ningún hilo, o más de uno, abriendo ese
     mismo inodo, o una llamada que no nombra una ruta)."""
     calls = _calls() if calls is None else calls
     if not calls:
         return None
+    deadline = time.monotonic() + settle_s
+    while True:
+        modes, running = _open_modes(pid, key, proc, calls)
+        if modes or not running or time.monotonic() >= deadline:
+            return modes[0] if modes is not None and len(modes) == 1 else None
+        time.sleep(0.0002)
+
+
+def _open_modes(pid: int, key: tuple[int, int], proc: str, calls: dict) -> tuple[list[str] | None, bool]:
+    """(los modos de los hilos que abren ese inodo, ¿algún hilo aún no duerme en su llamada?)."""
     try:
         tids = os.listdir(f"{proc}/{pid}/task")
     except OSError:
-        return None
+        return None, False
     if len(tids) > 64:
-        return None
-    modes = []
+        return None, False
+    modes, running = [], False
     for tid in tids:
         sc = _syscall(f"{proc}/{pid}/task/{tid}/syscall")
+        if sc is RUNNING:
+            running = True
+            continue
         if sc is None or sc[0] not in calls:
             continue
         kind, dir_i, path_i, flags_i = calls[sc[0]]
@@ -236,7 +256,7 @@ def open_mode(pid: int, key: tuple[int, int], proc: str = "/proc", calls: dict |
             continue
         flags = sc[1 + flags_i] if flags_i is not None else 0
         modes.append("write" if kind == "creat" or (flags & O_ACCMODE) in (1, 2) or flags & O_TRUNC else "read")
-    return modes[0] if len(modes) == 1 else None
+    return modes, running
 
 
 def plainly_reading(pid: int, proc: str = "/proc", calls: dict | None = None) -> bool:
@@ -244,7 +264,7 @@ def plainly_reading(pid: int, proc: str = "/proc", calls: dict | None = None) ->
     cuente, nunca hacer que cuente), sin leer más."""
     calls = _calls() if calls is None else calls
     sc = _syscall(f"{proc}/{pid}/syscall")
-    if sc is None or sc[0] not in calls:
+    if not isinstance(sc, list) or sc[0] not in calls:
         return False
     kind, _dir_i, _path_i, flags_i = calls[sc[0]]
     if kind != "open" or flags_i is None:
