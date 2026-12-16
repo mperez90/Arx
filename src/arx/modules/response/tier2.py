@@ -6,7 +6,7 @@ import json
 import os
 import time
 
-from arx import config, obstime
+from arx import config, obstime, statefile
 from arx.i18n import tr
 from arx.modules.response import _base, accounts_lock, actuators, blocking, findings_store, identity, intents, policy, quarantine, tier1, vault
 
@@ -74,8 +74,11 @@ def _execute_tier2(finding: dict) -> str:
 
 
 # ── cola de acciones Tier 2 pendientes de autorización humana ─────────────────
+PENDING_FILE = statefile.lookup("pending_tier2.json")   # 05-B R2b: por su entrada del registro
+
+
 def _pending_path():
-    return config.state_dir() / "pending_tier2.json"
+    return PENDING_FILE.path()
 
 
 _migrated: dict = {"sig": None, "data": None}   # lo migrado, por la firma del fichero de pendientes
@@ -85,7 +88,7 @@ _unknown_pending = {"v": False}   # ¿hay pendientes antiguos sin huella probada
 
 
 def _load_pending() -> list[dict]:
-    pend = config.read_json(_pending_path(), [])
+    pend = PENDING_FILE.read([])
     if isinstance(pend, list) and any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
         _unknown_pending["v"] = True
     if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp")
@@ -248,7 +251,7 @@ def link_unknown_pendings(st: dict) -> int:
     estado (reentrante: quien guarda los hallazgos suele tenerlo ya)."""
     linked = 0
     with config.locked():
-        pend = config.read_json(_pending_path(), [])
+        pend = PENDING_FILE.read([])
         if not isinstance(pend, list) or not any(isinstance(p, dict) and p.get("fp_unknown") for p in pend):
             _unknown_pending["v"] = False
             return 0
@@ -292,7 +295,7 @@ def _legacy_fp_from_log(p: dict, log: list[dict]) -> str | None:
 
 def _save_pending(pend: list[dict]) -> None:
     with config.locked():   # 03-H7
-        config.write_json(_pending_path(), pend, soft=True)
+        PENDING_FILE.write(pend, soft=True)
 
 
 def pending_id_for(fp: str, pend: list[dict], prefix: str = "") -> str:

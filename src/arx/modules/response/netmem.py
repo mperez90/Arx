@@ -5,15 +5,20 @@ import ipaddress
 import subprocess
 import time
 
-from arx import config, runcmd
+from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import recon, selfnet, vitals
 from arx.modules.response import _base, blocking, intents, nft, policy, tier1
 
 
 # ── reincidencia de orígenes de red y redes que atacan desde varias direcciones ──────────────────────────────────
+# 05-B R2b: por su entrada del registro
+STRIKES_FILE = statefile.lookup("net_strikes.json")
+NETMEM_FILE = statefile.lookup("netmemory.json")
+
+
 def _strikes_path():
-    return config.state_dir() / "net_strikes.json"
+    return STRIKES_FILE.path()
 
 
 def _net_key(ip: str) -> str | None:
@@ -35,7 +40,7 @@ def repeat_ttl(ip: str, now=None) -> int:
     """El plazo del próximo bloqueo de esta IP: cuantas más veces la bloqueó Arx en los últimos 30 días, más largo
     (1 h, 6 h, 24 h, 7 días)."""
     t = (now or _base._now()).timestamp()
-    e = _fresh((config.read_json(_strikes_path(), {}) or {}).get("ip"), t, _base.REPEAT_MEMORY_S).get(str(ip)) or {}
+    e = _fresh((STRIKES_FILE.read({}) or {}).get("ip"), t, _base.REPEAT_MEMORY_S).get(str(ip)) or {}
     return _base.REPEAT_TTL_MIN[min(int(e.get("n") or 0), len(_base.REPEAT_TTL_MIN) - 1)]
 
 
@@ -43,7 +48,7 @@ def slow_ttl(ip: str, now=None) -> int:
     """El plazo de un origen LENTO: empieza un peldaño más arriba que la escalera normal (6 h, 24 h, 7 días), porque a
     quien vuelve cada hora un bloqueo de 60 min no le hace nada, y cada vuelta tiene que costarle más que la anterior."""
     t = (now or _base._now()).timestamp()
-    e = _fresh((config.read_json(_strikes_path(), {}) or {}).get("ip"), t, _base.REPEAT_MEMORY_S).get(str(ip)) or {}
+    e = _fresh((STRIKES_FILE.read({}) or {}).get("ip"), t, _base.REPEAT_MEMORY_S).get(str(ip)) or {}
     return _base.REPEAT_TTL_MIN[min(int(e.get("n") or 0) + 1, len(_base.REPEAT_TTL_MIN) - 1)]
 
 
@@ -51,13 +56,13 @@ def _strike(ip: str, now) -> dict:
     """Anota un bloqueo más de esta IP; devuelve el estado podado ({"ip": …, "net": …})."""
     t = now.timestamp()
     with config.locked():   # 03-H7
-        st = config.read_json(_strikes_path(), {}) or {}
+        st = STRIKES_FILE.read({}) or {}
         ips = _fresh(st.get("ip"), t, _base.REPEAT_MEMORY_S)
         e = ips.pop(str(ip), None) or {"n": 0}
         ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t,   # al final: lo más antiguo es lo que se poda
                         **({"lo": m} if (m := blocking._obs_for(t)) else {})}
         st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, _base.REPEAT_MEMORY_S)}
-        config.write_json(_strikes_path(), st, soft=True)
+        STRIKES_FILE.write(st, soft=True)
     return st
 
 
@@ -326,7 +331,7 @@ _net_memory = {"saved": 0.0}
 
 
 def _net_memory_path():
-    return config.state_dir() / "netmemory.json"
+    return NETMEM_FILE.path()
 
 
 def save_net_memory(now: float | None = None, force: bool = True) -> bool:
@@ -337,8 +342,7 @@ def save_net_memory(now: float | None = None, force: bool = True) -> bool:
                      reverse=True)[:INBOUND_MAX]
     public = {str(p): dict(sorted(nets.items(), key=lambda kv: -float(kv[1]))[:PUBLIC_NETS_MAX])
               for p, nets in list(_public.items())[:PUBLIC_PORTS_MAX]}
-    ok = config.write_json(_net_memory_path(), {"v": 1, "at": now, "inbound": dict(inbound), "public": public},
-                           soft=True)
+    ok = NETMEM_FILE.write({"v": 1, "at": now, "inbound": dict(inbound), "public": public}, soft=True)
     _net_memory["saved"] = now
     return bool(ok) if ok is not None else True
 
@@ -346,7 +350,7 @@ def save_net_memory(now: float | None = None, force: bool = True) -> bool:
 def load_net_memory(now: float | None = None) -> int:
     """Recarga lo guardado (validado). Devuelve cuántas entradas se cargaron."""
     now = time.time() if now is None else now
-    data = config.read_json(_net_memory_path(), {}) or {}
+    data = NETMEM_FILE.read({}) or {}
     if not isinstance(data, dict):
         return 0
     n = 0
@@ -480,11 +484,11 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
             return tr("its network {net} could not be blocked ({v})", net=net, v=r.stderr.strip()[:48])
         w.commit(now=now)
     with config.locked():   # 03-H7: lo de ahora, no lo que se leyó antes del bloqueo
-        cur = config.read_json(_strikes_path(), {}) or {}
+        cur = STRIKES_FILE.read({}) or {}
         nets = cur.setdefault("net", {})
         nets[net] = {"n": int((nets.get(net) or e).get("n") or 0) + 1, "last": t,
                      **({"lo": m} if (m := blocking._obs_for(t)) else {})}
-        config.write_json(_strikes_path(), cur, soft=True)
+        STRIKES_FILE.write(cur, soft=True)
     _base.record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": net, "ttl_min": ttl})
     return tr("its whole network {net} blocked too: {n} addresses in 24 h ({d})", net=net, n=len(members),
               d=_span_text(ttl))

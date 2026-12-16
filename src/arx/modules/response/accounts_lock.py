@@ -11,7 +11,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 
-from arx import config, runcmd
+from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import admins, procsig, selfnet, vitals
 from arx.redact import printable
@@ -562,13 +562,18 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True,
     return status
 
 
+# 05-B R2b: por su entrada del registro
+LLM_LOCKS_FILE = statefile.lookup("llm_locks.json")
+CLEARED_FILE = statefile.lookup("human_cleared.json")
+
+
 def _llm_locks_path():
-    return config.state_dir() / "llm_locks.json"
+    return LLM_LOCKS_FILE.path()
 
 
 def _recent_llm_locks(now: datetime) -> list[str]:
     cutoff = now - timedelta(hours=1)
-    return [t for t in config.read_json(_llm_locks_path(), []) if (_base._parse_dt(t) or cutoff) > cutoff]
+    return [t for t in LLM_LOCKS_FILE.read([]) if (_base._parse_dt(t) or cutoff) > cutoff]
 
 
 # `accept()` de un acceso borra el hallazgo; que una persona lo aceptó queda aquí (como `human_cleared` de `unlock`) para que,
@@ -578,11 +583,11 @@ CLEARED_MAX = 500
 
 
 def _cleared_path():
-    return config.state_dir() / "human_cleared.json"
+    return CLEARED_FILE.path()
 
 
 def _read_cleared() -> dict:
-    data = config.read_json(_cleared_path(), {})
+    data = CLEARED_FILE.read({})
     return data if isinstance(data, dict) else {}
 
 
@@ -595,7 +600,7 @@ def _mark_cleared(fp: str, now=None) -> None:
         marks[fp] = _base._iso(now)
         if len(marks) > CLEARED_MAX:
             marks = dict(sorted(marks.items(), key=lambda kv: kv[1])[-CLEARED_MAX:])
-        config.write_json(_cleared_path(), marks)
+        CLEARED_FILE.write(marks)
 
 
 def _was_cleared(fp: str) -> bool:
@@ -663,7 +668,7 @@ def apply_verdicts(pairs: list[tuple[dict, dict]], verdicts: list[dict], enforce
                 rep["summary"] += tr("\n  To block its origin and close that session:  arx authorize {v}",
                                      v=tier2.pending_id_of(v["id"]))
             if rep["locked"]:
-                config.write_json(_llm_locks_path(), _recent_llm_locks(now) + [_base._iso(now)])
+                LLM_LOCKS_FILE.write(_recent_llm_locks(now) + [_base._iso(now)])
                 tier2._save_pending([p for p in tier2._load_pending() if not tier2.pending_is(p, v["id"])])
                 if v["id"] in st:
                     st[v["id"]]["status"] = tr("locked by model verdict → your call: arx unlock "

@@ -121,7 +121,8 @@ class StrictByDefault(Base):
                 if not isinstance(fn, ast.FunctionDef):
                     continue
                 for c in ast.walk(fn):
-                    if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "write_json" \
+                    # write: la de una entrada del registro de estado (arx.statefile, 05-B R2b), que es write_json
+                    if isinstance(c, ast.Call) and getattr(c.func, "attr", "") in ("write_json", "write") \
                             and any(k.arg == "soft" for k in c.keywords):
                         rel = os.path.relpath(path, src)
                         if rel.startswith(os.path.join("modules", "response") + os.sep):

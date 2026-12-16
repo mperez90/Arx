@@ -248,6 +248,23 @@ LOADS = {"_load_blocks": "blocks", "_load_pending": "pending", "load_findings": 
          "_read_findings": "findings", "_action_entries": "actions"}
 PATHS = {"_blocks_path": "blocks", "_pending_path": "pending", "_findings_path": "findings",
          "_strikes_path": "strikes", "_actions_path": "actions"}
+# 05-B R2b: los mismos ficheros por su entrada del registro (arx.statefile): `X.read()` y `X.write()`, por su nombre
+# o por la función que la elige
+HANDLES = {"BLOCKS_FILE": "blocks", "PENDING_FILE": "pending", "FINDINGS_FILE": "findings", "STRIKES_FILE": "strikes",
+           "ACTIONS_FILE": "actions", "ACTIONS_OF_FILE": "actions"}
+HANDLE_FUNCS = {"_actions_file": "actions"}
+
+
+def _handle_kind(call, method):
+    """El fichero vigilado de `<entrada>.read(…)` / `<entrada>.write(…)`, o None."""
+    f = call.func
+    if not (isinstance(f, ast.Attribute) and f.attr == method):
+        return None
+    v = f.value
+    if isinstance(v, ast.Call):
+        return HANDLE_FUNCS.get(_name(v))
+    name = v.id if isinstance(v, ast.Name) else v.attr if isinstance(v, ast.Attribute) else None
+    return HANDLES.get(name)
 
 
 def _name(call):
@@ -304,6 +321,8 @@ def unlocked_state_writes(root: str) -> list[str]:
             n = _name(call)
             if n in table and not (n in local and isinstance(call.func, ast.Name)):
                 return table[n]
+            if (h := _handle_kind(call, "write" if writes else "read")) is not None:
+                return h
             if n in (("write_json", "write_json_or_run") if writes else ("read_json",)) and call.args:
                 arg = call.args[0]
                 if isinstance(arg, ast.Call):
@@ -371,9 +390,21 @@ class Structural(unittest.TestCase):
                 def por_variable(x):
                     p = response._blocks_path()
                     config.write_json(p, [x])
+                def por_el_registro(x):
+                    blocks = response.BLOCKS_FILE.read([])
+                    with config.locked():
+                        response.BLOCKS_FILE.write(blocks + [x], soft=True)
+                def por_el_registro_bien(x):
+                    with config.locked():
+                        blocks = response.BLOCKS_FILE.read([])
+                        response.BLOCKS_FILE.write(blocks + [x], soft=True)
+                def acciones_sin_cerrojo(x, budget):
+                    response._actions_file(budget).write([x], part=budget or None)
             """))
         got = unlocked_state_writes(d)
-        self.assertEqual(len(got), 2, got)
+        self.assertEqual(len(got), 4, got)
+        self.assertTrue(any("por_el_registro:" in g and "sin releer" in g for g in got), got)
+        self.assertTrue(any("acciones_sin_cerrojo" in g and "sin cerrojo" in g for g in got), got)
         self.assertTrue(any("leer_soltar_escribir" in g and "released" in g for g in got))
         self.assertTrue(any("por_variable" in g and "sin cerrojo" in g for g in got))
 

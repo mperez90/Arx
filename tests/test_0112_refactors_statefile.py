@@ -168,6 +168,65 @@ class TheMarksSayWhatConfigDoes(unittest.TestCase):
         self.assertEqual({e.name for e in statefile.REGISTRY.values() if e.locked}, expected)
 
 
+class ResponseFilesGoThroughTheRegistry(unittest.TestCase):
+    """05-B R2b: los ficheros de respuesta se leen y se escriben por su entrada del registro."""
+    HANDLES = {"BLOCKS_FILE": "active_blocks.json", "PERMANENT_FILE": "blocks-permanent.json",
+               "ACTIONS_FILE": "tier1_actions.json", "ACTIONS_OF_FILE": "tier1_actions-{}.json",
+               "FINDINGS_FILE": "findings.json", "PENDING_FILE": "pending_tier2.json",
+               "STRIKES_FILE": "net_strikes.json", "NETMEM_FILE": "netmemory.json",
+               "LLM_LOCKS_FILE": "llm_locks.json", "CLEARED_FILE": "human_cleared.json",
+               "OWN_WRITES_FILE": "own-identity-writes.json"}
+    PATH_FUNCS = ("_blocks_path", "_permanent_path", "_actions_path", "_findings_path", "_pending_path",
+                  "_strikes_path", "_net_memory_path", "_llm_locks_path", "_cleared_path")
+
+    def test_each_handle_is_its_registry_entry(self):
+        from arx.modules import response
+        for handle, name in self.HANDLES.items():
+            self.assertIs(getattr(response, handle), statefile.REGISTRY[f"state:{name}"], handle)
+            self.assertEqual(getattr(response, handle).owner, "response", handle)
+
+    def test_no_direct_json_access_to_those_files_is_left(self):
+        pkg = os.path.join(SRC, "modules", "response")
+        left = []
+        for path in sorted(glob.glob(os.path.join(pkg, "*.py"))):
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and getattr(node.func, "attr", "") in ("read_json", "write_json") \
+                        and node.args:
+                    arg = node.args[0]
+                    name = getattr(arg.func, "attr", getattr(arg.func, "id", "")) if isinstance(arg, ast.Call) else ""
+                    if name in self.PATH_FUNCS or (isinstance(arg, ast.BinOp) and "OWN_WRITES" in ast.unparse(arg)):
+                        left.append(f"{os.path.basename(path)}:{node.lineno}")
+        self.assertEqual(left, [])
+
+    def test_same_files_as_before(self):
+        from unittest import mock
+
+        from arx.modules import response
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        written = []
+        real = statefile.StateFile.write
+
+        def spy(sf, data, soft=False, part=None):
+            written.append(sf.name)
+            return real(sf, data, soft=soft, part=part)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(tmp, "state"),
+                                          "ARX_CONFIG_DIR": os.path.join(tmp, "cfg")}), \
+                mock.patch.object(statefile.StateFile, "write", spy):
+            response._save_blocks([{"fp": "x", "revert": {"tool": "nft_ip", "ip": "203.0.113.7"}}])
+            response._save_pending([])
+            response._save_findings({"a": {"kind": "listen_ports"}})
+            self.assertEqual(config.read_json(response._blocks_path(), None)[0]["fp"], "x")
+            self.assertEqual(response._load_blocks(), config.read_json(response._blocks_path(), None))
+            self.assertEqual(stat.S_IMODE(os.stat(response._blocks_path()).st_mode), 0o600)
+            self.assertEqual(response._actions_path(""), config.state_dir() / "tier1_actions.json")
+            self.assertEqual(response._actions_path("proc"), config.state_dir() / "tier1_actions-proc.json")
+            self.assertFalse((config.state_dir() / statefile.VERSIONS).exists())   # todo es la versión 1
+        self.assertEqual(written, ["active_blocks.json", "pending_tier2.json", "findings.json"])
+
+
 class ReadAndWrite(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

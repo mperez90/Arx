@@ -114,7 +114,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
     plan = policy.classify(finding)
     if plan.get("recheck_tx"):   # esperar a que cierre la transacción, como mucho media hora (un cerrojo retenido)
         try:
-            since = float((config.read_json(findings_store._findings_path(), {}).get(policy.fingerprint(finding)) or {}).get("recheck_tx") or 0)
+            since = float((findings_store.FINDINGS_FILE.read({}).get(policy.fingerprint(finding)) or {}).get("recheck_tx") or 0)
         except (TypeError, ValueError):
             since = 0.0
         if since and now.timestamp() - since > policy.TX_WAIT_MAX_S:

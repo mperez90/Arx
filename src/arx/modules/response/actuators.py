@@ -9,7 +9,7 @@ import subprocess
 import time
 from types import MappingProxyType
 
-from arx import config, runcmd
+from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, accounts_lock, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
@@ -671,6 +671,7 @@ def of(revert) -> Actuator | None:
 # escritura propia se anota antes (quién: el pid de Arx que lanza la herramienta, o que escribe él mismo) y el lector de
 # auditd la reconoce por su ppid/pid, su programa y su hora. Nadie fuera de Arx puede tener a Arx de padre.
 OWN_WRITES = "own-identity-writes.json"
+OWN_WRITES_FILE = statefile.lookup(OWN_WRITES)   # 05-B R2b: por su entrada del registro
 OWN_WRITES_TTL_S = 900
 OWN_WRITE_WINDOW_S = 120
 
@@ -679,13 +680,12 @@ def note_own_write(tool: str, self_write: bool = False, at: float | None = None)
     """Antes de que Arx escriba un fichero de identidad: `tool` lanzado por este proceso (o, con `self_write`, este
     mismo proceso escribiendo)."""
     at = time.time() if at is None else at
-    path = config.state_dir() / OWN_WRITES
     with config.locked("own-writes"):
-        items = config.read_json(path, [])
+        items = OWN_WRITES_FILE.read([])
         items = [e for e in items if isinstance(e, dict) and at - float(e.get("at") or 0) < OWN_WRITES_TTL_S] \
             if isinstance(items, list) else []
         items.append({("pid" if self_write else "ppid"): os.getpid(), "tool": os.path.basename(tool), "at": at})
-        config.write_json(path, items[-64:], soft=True)
+        OWN_WRITES_FILE.write(items[-64:], soft=True)
 
 
 def own_write(pid, ppid, exe, at) -> bool:
@@ -694,7 +694,7 @@ def own_write(pid, ppid, exe, at) -> bool:
         pid, ppid, at = int(pid), int(ppid), float(at)
     except (TypeError, ValueError):
         return False
-    items = config.read_json(config.state_dir() / OWN_WRITES, [])
+    items = OWN_WRITES_FILE.read([])
     base = os.path.basename(str(exe or ""))
     for e in items if isinstance(items, list) else []:
         if not isinstance(e, dict) or e.get("tool") != base:
