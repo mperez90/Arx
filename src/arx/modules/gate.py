@@ -1530,13 +1530,17 @@ class Gate:
                 if f >= 0 and f in r:
                     with selfprofile.section(f"gate.wake.{name}"):
                         pass
+        drained_at = None
         if self.fd in r:
+            read_at = time.monotonic()
             try:
                 data = os.read(self.fd, 64 * 1024)
             except OSError as e:
                 if e.errno in (errno.EAGAIN, errno.EINTR):
                     return
                 raise
+            if len(data) < 60 * 1024:   # no llenó el búfer: la cola quedó vacía en esa lectura
+                drained_at = read_at
             for mask, efd, pid in parse(data):
                 if efd < 0:
                     if mask & FAN_Q_OVERFLOW:
@@ -1562,9 +1566,12 @@ class Gate:
                 finally:
                     os.close(efd)
         if self.authorship is not None and self.authorship.candidates:
-            # B101: lo cerrado se confirma cuando la cola está leída hasta después de cerrarse
+            # B101: lo cerrado se confirma cuando la cola está leída hasta después de cerrarse (vacía ahora, o vaciada
+            # por una lectura posterior a ese cierre)
             if not select.select([self.fd], [], [], 0)[0]:
                 self.authorship.drained()
+            elif drained_at is not None:
+                self.authorship.drained(before=drained_at)
         if self.bait_fd >= 0 and self.bait_fd in r:
             try:
                 data = os.read(self.bait_fd, 64 * 1024)

@@ -157,6 +157,15 @@ class TheGateSeesWhoWrites(_Tracked):
         self.t.drained()
         self.assertIsNone(self.authored())
 
+    def test_with_a_busy_queue_it_counts_after_a_later_read_empties_it(self):
+        self.opens(OPERATOR)
+        self.closes(OPERATOR)
+        t = self.t.candidates[next(iter(self.t.candidates))]["t"]
+        self.t.drained(before=t)          # la lectura en curso empezó antes del cierre: aún no
+        self.assertIsNone(self.authored())
+        self.t.drained(before=t + 0.001)  # una lectura posterior la vació
+        self.assertEqual(self.authored()["account"], "ana")
+
     def test_a_write_closed_right_after_is_seen_before_it_counts(self):
         self.opens(OPERATOR)
         self.closes(OPERATOR)

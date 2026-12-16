@@ -473,11 +473,13 @@ class Tracker:
                                     "since": p["since"], "at": now, "sha256": snap[0], "size": snap[1],
                                     "t": time.monotonic()}
 
-    def drained(self) -> None:
+    def drained(self, before: float | None = None) -> None:
         """La cola de eventos se leyó hasta vaciarla después de cerrarse lo candidato: todo cierre anterior ya se
-        vio."""
+        vio. Con `before`, solo lo candidato desde antes de esa lectura (monotonic)."""
         with self.lock:
             for key, rec in list(self.candidates.items()):
+                if before is not None and rec["t"] >= before:
+                    continue
                 self.candidates.pop(key, None)
                 rec.pop("t", None)
                 self.authored.pop(key, None)
