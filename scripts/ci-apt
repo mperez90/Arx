@@ -41,13 +41,17 @@ if [ -d /etc/apt ] && ! grep -qs "snapshot $id" /etc/apt/apt.conf.d/80-arx-ci-sn
     [ -f "\$_f" ] || continue
     sed -i -E -e "s#https?://(deb|security)\\.debian\\.org/debian-security/?#http://snapshot.debian.org/archive/debian-security/\$_snap/#g" \\
       -e "s#https?://deb\\.debian\\.org/debian/?#http://snapshot.debian.org/archive/debian/\$_snap/#g" "\$_f"
+    # los Release de Debian caducan a los pocos días (Valid-Until) y los de un snapshot no se vuelven a firmar: sin esa
+    # comprobación solo en estas fuentes; las demás (el repositorio de Arx de los casos del lab) la siguen haciendo
+    sed -i -E -e '/^URIs: http:\/\/snapshot\.debian\.org\//a Check-Valid-Until: no' \\
+      -e 's#^(deb(-src)?) (http://snapshot\.debian\.org/)#\\1 [check-valid-until=no] \\3#' "\$_f"
     if [ -f /etc/arx-ci/ca.crt ]; then
       sed -i -E "s#https?://(archive|security)\\.ubuntu\\.com/ubuntu/?#https://snapshot.ubuntu.com/ubuntu/\$_snap/#g" "\$_f"
     elif grep -qE '://(archive|security)\\.ubuntu\\.com/' "\$_f"; then
       echo "ci-apt: no CA store at /etc/arx-ci/ca.crt (scripts/ci-apt docker-args): Ubuntu keeps the live archive" >&2
     fi
   done
-  printf '%s\n' "// scripts/ci-apt: snapshot \$_snap" 'Acquire::Check-Valid-Until "false";' 'Acquire::Retries "5";' \\
+  printf '%s\n' "// scripts/ci-apt: snapshot \$_snap" 'Acquire::Retries "5";' \\
     > /etc/apt/apt.conf.d/80-arx-ci-snapshot
   if [ -f /etc/arx-ci/ca.crt ]; then
     echo 'Acquire::https::snapshot.ubuntu.com::CaInfo "/etc/arx-ci/ca.crt";' >> /etc/apt/apt.conf.d/80-arx-ci-snapshot

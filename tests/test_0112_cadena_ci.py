@@ -271,6 +271,10 @@ class Pinning(unittest.TestCase):
             with open(os.path.join(d, "etc/apt/sources.list.d/debian.sources"), "w") as f:
                 f.write("Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\n\n"
                         "Types: deb\nURIs: http://deb.debian.org/debian-security\nSuites: trixie-security\n")
+            with open(os.path.join(d, "etc/apt/sources.list.d/old.list"), "w") as f:
+                f.write("deb http://deb.debian.org/debian bullseye main\n")
+            with open(os.path.join(d, "etc/apt/sources.list.d/arx.sources"), "w") as f:
+                f.write("Types: deb\nURIs: http://host.docker.internal/arx\nSuites: stable\n")
             open(os.path.join(d, "etc/arx-ci/ca.crt"), "w").close()
             st = os.path.join(d, "var/lib/dpkg/status")
             open(st, "w").close()
@@ -286,10 +290,15 @@ class Pinning(unittest.TestCase):
                          f"deb https://snapshot.ubuntu.com/ubuntu/{snap}/ jammy main\n"
                          f"deb https://snapshot.ubuntu.com/ubuntu/{snap}/ jammy-security main\n")
         deb = read(os.path.join(d, "etc/apt/sources.list.d/debian.sources"))
-        self.assertIn(f"URIs: http://snapshot.debian.org/archive/debian/{snap}/\n", deb)
-        self.assertIn(f"URIs: http://snapshot.debian.org/archive/debian-security/{snap}/\n", deb)
+        self.assertIn(f"URIs: http://snapshot.debian.org/archive/debian/{snap}/\nCheck-Valid-Until: no\n", deb)
+        self.assertIn(f"URIs: http://snapshot.debian.org/archive/debian-security/{snap}/\nCheck-Valid-Until: no\n", deb)
+        self.assertEqual(read(os.path.join(d, "etc/apt/sources.list.d/old.list")),
+                         f"deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/{snap}/ bullseye main\n")
+        # la caducidad de los Release se sigue comprobando en todo lo demás (el repositorio de Arx de los casos)
+        self.assertEqual(read(os.path.join(d, "etc/apt/sources.list.d/arx.sources")),
+                         "Types: deb\nURIs: http://host.docker.internal/arx\nSuites: stable\n")
         conf = read(os.path.join(d, "etc/apt/apt.conf.d/80-arx-ci-snapshot"))
-        self.assertIn('Acquire::Check-Valid-Until "false";', conf)
+        self.assertNotIn("Valid-Until", conf)
         self.assertIn("Acquire::https::snapshot.ubuntu.com::CaInfo", conf)
         # una segunda vez (la imagen del lab de la cadena, guardada con curl y con dpkg ya tocado): nada
         os.utime(os.path.join(d, "var/lib/dpkg/status"), None)
