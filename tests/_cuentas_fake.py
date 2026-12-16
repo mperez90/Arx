@@ -1,0 +1,205 @@
+"""Ayuda de las pruebas de las cuentas (0.1.2): cuentas de prueba con su clave y su código, una llave ed25519 de prueba
+que firma como `ssh-keygen -Y sign` (TestKey), un Base con el estado aislado (_Accounts) y otro con un gate de verdad
+(un `Keeper`) al que se habla como por su socket (_Gate). Sin pruebas propias: las heredan las clases que las tienen.
+"""
+import base64
+import contextlib
+import hashlib
+import io
+import json
+import os
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
+from arx import accounts, config, ed25519, sshsig, totp  # noqa: E402
+from arx.modules import selfprotect  # noqa: E402
+
+KEY = "una frase larga de verdad"
+MKEY = "otra frase distinta y larga"
+AKEY = "frase larga de la administradora"
+LKEY = "frase larga del subadministrador"
+T0 = 1_800_000_000.0
+SK = "sk-ssh-ed25519@openssh.com"
+CLI, GUARD, GATE = 4242, 1111, 2222
+
+
+def code_for(secret, t=None):
+    t = time.time() if t is None else t
+    return totp._code(base64.b32decode(secret), int(t // totp.STEP_S))
+
+
+def code_at(secret, t):
+    return totp._code(base64.b32decode(secret), int(t // totp.STEP_S))
+
+
+def _s(b: bytes) -> bytes:
+    return struct.pack(">I", len(b)) + b
+
+
+class TestKey:
+    """Una llave ed25519 de prueba (de fichero o «FIDO2») que firma como `ssh-keygen -Y sign`. El formato de las firmas
+    lo valida tests/test_0112_cuentas_firmas.py contra OpenSSH."""
+
+    def __init__(self, tag: str, hardware: bool = False):
+        self.secret = hashlib.sha256(f"arx test key {tag}, not a secret".encode()).digest()
+        self.type = SK if hardware else "ssh-ed25519"
+        self.blob = _s(self.type.encode()) + _s(ed25519.public_key(self.secret)) + (_s(b"ssh:") if hardware else b"")
+        self.line = f"{self.type} {base64.b64encode(self.blob).decode()} {tag}"
+        self.hardware, self.counter = hardware, 0
+
+    def sign(self, text, namespace: str = "arx", flags: int = sshsig.FLAG_UP) -> str:
+        message = text if isinstance(text, bytes) else text.encode()
+        data = sshsig.signed_data(namespace, "sha512", message)
+        if self.hardware:
+            self.counter += 1
+            tail = bytes([flags]) + struct.pack(">I", self.counter)
+            raw = ed25519.sign(self.secret, hashlib.sha256(b"ssh:").digest() + tail + hashlib.sha256(data).digest())
+            sig_blob = _s(self.type.encode()) + _s(raw) + tail
+        else:
+            sig_blob = _s(self.type.encode()) + _s(ed25519.sign(self.secret, data))
+        full = (sshsig.MAGIC + struct.pack(">I", 1) + _s(self.blob) + _s(namespace.encode()) + _s(b"")
+                + _s(b"sha512") + _s(sig_blob))
+        b64 = base64.b64encode(full).decode()
+        return "\n".join([sshsig.BEGIN, *(b64[i:i + 70] for i in range(0, len(b64), 70)), sshsig.END])
+
+
+class _Accounts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
+        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        prev = accounts.SCRYPT_N
+        accounts.SCRYPT_N = 2 ** 10   # rápido en las pruebas
+        self.addCleanup(setattr, accounts, "SCRYPT_N", prev)
+        self.records, self.sent = [], []
+        for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
+                  mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def superadmin(self, name="mperez"):
+        ok, why, secret, seed = accounts.init_superadmin(name, "Mauricio Pérez", KEY)
+        self.assertTrue(ok, why)
+        self.assertIsNone(accounts.check_code(name, code_for(secret, T0 - 3600), T0 - 3600))
+        return secret, seed
+
+    def member(self, actor, name, role, perms=()):
+        ok, code = accounts.invite(actor, name, name, role, list(perms))
+        self.assertTrue(ok, code)
+        ok, why, secret, seed = accounts.enroll(name, code, MKEY)
+        self.assertTrue(ok, why)
+        self.assertIsNone(accounts.check_code(name, code_for(secret, T0 - 3600), T0 - 3600))
+        return secret, seed
+
+
+class _Gate(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
+        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)
+        accounts.SCRYPT_N = 2 ** 10
+        self.now = time.time()
+        self.k = None
+        self.pid = CLI
+        self.records, self.sent, self.out = [], [], io.StringIO()
+        accounts._forget_gate()
+        self.addCleanup(accounts._forget_gate)      # lo que una prueba vio no lo hereda la siguiente (ni otro fichero)
+        for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
+                  mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text)),
+                  mock.patch.object(accounts, "_now", lambda: self.now),
+                  mock.patch.object(selfprotect, "ask_gate", self.ask),
+                  mock.patch.object(selfprotect, "_procs_of",
+                                    lambda unit, root=None: [GUARD] if unit == "arx.service" else [GATE]),
+                  mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": ""})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.secrets = {}
+        ok, why, self.secrets["mperez"], self.seed = accounts.init_superadmin("mperez", "M", KEY)
+        self.assertTrue(ok, why)
+        self.assertIsNone(accounts.check_code("mperez", self.code("mperez")))
+        for name, role, perms, key in (("ana", "admin", [], AKEY), ("luis", "subadmin", ["read", "decide"], LKEY)):
+            ok, code = accounts.invite("mperez", name, name, role, perms)
+            self.assertTrue(ok, code)
+            ok, why, self.secrets[name], _seed = accounts.enroll(name, code, key)
+            self.assertTrue(ok, why)
+            self.assertIsNone(accounts.check_code(name, self.code(name)))
+        config.save_config({**config.load_config(), "protect": {"enabled": True}})
+
+    # ── el gate ──
+    def start(self):
+        """Arranca el gate: su foto es lo que hay en disco AHORA."""
+        self.k = selfprotect.Keeper(config.load_config())
+        return self.k
+
+    def ask(self, req, timeout=None, path=None):
+        if self.k is None:
+            return None
+        a, b = socket.socketpair()
+        try:
+            a.sendall((json.dumps(req) + "\n").encode())
+            with mock.patch.object(selfprotect, "_peer_pid", lambda c: self.pid):
+                self.k._handle(b)
+            data = b""
+            a.settimeout(5)
+            while not data.endswith(b"\n"):
+                data += a.recv(65536)
+            return json.loads(data.decode())
+        finally:
+            a.close()
+            b.close()
+
+    def events(self):
+        return [e["action"] for e in self.k.events]
+
+    def watch(self, after=0.0):
+        """Un repaso del gate, `after` segundos más tarde."""
+        self.k.watch_files(time.time() + after)
+
+    def tampered(self):
+        return [e for e in self.k.events if e["action"] == "self_state_tampered"]
+
+    # ── la persona ──
+    def code(self, name):
+        """El código que su app enseña ahora; cada llamada, 30 s después (un código vale una vez)."""
+        self.now += totp.STEP_S
+        return code_at(self.secrets[name], self.now)
+
+    def login(self, name, key, perm="decide", action="unblock 203.0.113.9", code=None, signer=None, creds=False):
+        def ask(prompt):
+            low = prompt.lower()
+            if "cuenta" in low:
+                return name
+            if "código" in low:
+                return code if code is not None else self.code(name)
+            if not hasattr(ask, "lines"):
+                text = self.out.getvalue().rsplit("printf %s '", 1)[1].split("'", 1)[0]
+                ask.lines = signer.sign(text).split("\n")
+            return ask.lines.pop(0) if ask.lines else ""
+        fn = accounts.authorize_creds if creds else accounts.authorize
+        with contextlib.redirect_stdout(self.out):
+            return fn(perm, action, ask=ask, ask_secret=lambda p: key)
+
+    def as_guardian(self):
+        return mock.patch.object(self, "pid", GUARD)
+
+    def by_hand(self, fn):
+        """Un cambio de accounts.json hecho a mano, sin pasar por ninguna cuenta."""
+        with mock.patch.dict(accounts._GATE, {"seen": False, "grant": None}), config.locked("accounts"):
+            d = accounts.load()
+            fn(d)
+            accounts._save(d)

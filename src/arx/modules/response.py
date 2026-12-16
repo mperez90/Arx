@@ -52,9 +52,9 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, obstime
-from arx.i18n import tr
-from arx.modules import admins, procid, procsig, recon, selfnet
+from arx import config, kinds, obstime
+from arx.i18n import N_, tr
+from arx.modules import admins, procid, procsig, recon, selfnet, vitals
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
@@ -82,11 +82,11 @@ SLOW_TTL_MIN = 360
 # su bloqueo, quedaban como Tier 2 pendiente SIN bloqueo; 29 pendientes, inacción). Quien vuelve se bloquea otra vez y
 # más tiempo, sin preguntar: 1 h, 6 h, 24 h, 7 días. Techo de 7 días: una IP cambia de manos. Se cuenta por IP (la
 # huella de un aviso de fuerza bruta cambia con el número de fallos), y se olvida a los 30 días sin volver.
-NET_ORIGIN_KINDS = frozenset({"port_scan", "auth_bruteforce", "intel_ip", "credential_guessed"})
+NET_ORIGIN_KINDS = kinds.tagged("net_origin")
 # Solo escala (y suma para bloquear su red) lo que exige una conexión completa o viene de una vacuna validada: la fuerza
 # bruta y la contraseña adivinada (sshd las escribe tras el saludo TCP). Un escaneo se cuenta por SYN sueltos, que
 # cualquiera puede mandar con la IP de otro: se vuelve a bloquear, siempre 60 min (revisión de seguridad de rc8).
-ESCALATE_KINDS = frozenset({"auth_bruteforce", "intel_ip", "credential_guessed"})
+ESCALATE_KINDS = kinds.tagged("escalate")
 REPEAT_TTL_MIN = (60, 360, 1440, 10080)
 REPEAT_MEMORY_S = 30 * 24 * 3600
 # Una red que ataca desde varias direcciones a la vez (la del bot de B83: cuatro direcciones de una /24;
@@ -119,273 +119,14 @@ VAULT_RESERVE_FRACTION = 8   # una octava parte de la cuota, para lo pequeño
 MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde venga
 CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
 PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
-BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net", "flood": "net",
-               "credential_guessed": "net",
-               "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
-               "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "attack_tool": "proc",
-               "webshell_file": "svc",
-               "container_drift": "proc", "ransomware": "proc", "exfiltration": "svc",
-               "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
+BRAKE_CLASS = {k: s.brake for k, s in kinds.FINDING_KINDS.items() if s.brake}   # la clase de cada tipo: arx.kinds
 CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
 MAX_LLM_LOCKS_PER_HOUR = 2     # freno propio: el modelo puede estar siendo manipulado
 
-# kind → (tier, acción de remediación, reversible, por qué ese nivel)
-_PLAN: dict[str, tuple[int, str, bool, str]] = {
-    # W5 (0.1.0): el gate ya lo paró antes de que corriera; lo que queda es avisarte y mirar quién lo intentó
-    "gate_denied": (0, tr("already stopped before it ran: alert"), True,
-                    tr("the gate denied the exec; the service that tried deserves a look (arx explain)")),
-    "gate_would_deny": (0, tr("log (the gate is observing)"), True,
-                        tr("in prevent mode this would have been denied; if it is legitimate: arx gate allow")),
-    "gate_avalanche": (0, tr("log and alert"), True,
-                       tr("too many denials in a minute: the gate went back to observing so it breaks nothing")),
-    "integrity": (2, tr("revert the critical file to a known good copy"), True,
-                  tr("altering credentials or system files is sensitive → needs your word")),
-    "listen_ports": (1, tr("block the port in the firewall (temporary, auto-expires)"), True,
-                     tr("blocking a port is reversible and contains new exposure")),
-    "executables": (1, tr("suspend the process (SIGSTOP) for analysis"), True,
-                    tr("suspending is reversible (SIGCONT); it does not destroy evidence")),
-    "processes": (1, tr("suspend the process (SIGSTOP) for analysis"), True,
-                  tr("suspending is reversible (SIGCONT); it does not destroy evidence")),
-    "login_users": (2, tr("lock all access for the account and close its sessions (it does not "
-                          "unlock on its own)"), False,
-                    tr("a new connected account may be a legitimate admin → needs your word or the "
-                       "model confirming it as a threat; a closed session cannot be recovered, and "
-                       "root and system accounts are never touched")),
-    # M4: la clave de siempre desde un origen nuevo. Se registra y se resume; no se bloquea nada ni se pregunta al modelo.
-    "login_known": (0, tr("log and watch (a key the sealed authorized_keys already trusts)"), True,
-                    tr("an administrator's own key from another place is normal; the key is what matters")),
-    "suid_new": (2, tr("remove its SUID bit (chmod u-s); the file stays as evidence"), True,
-                 tr("a new SUID gives root to whoever runs it, but it may come from a package → "
-                    "needs your word")),
-    # W9: SELinux o AppArmor dejaron de defender. Volver a enforcing lo decides tú (pudo ser quien depura una denegación)
-    "mac_weakened": (0, tr("log and alert"), True,
-                     tr("put it back:  setenforce 1  ·  semanage permissive -d <domain>  ·  aa-enforce <profile>; "
-                        "if it was you, accept it:  arx accept")),
-    "kernel_module_new": (0, tr("log and alert"), True,
-                          tr("a module inside the kernel cannot be contained from user space; an unsigned one means "
-                             "reinstalling the server")),
-    "kernel_module_hidden": (0, tr("log and alert"), True,
-                             tr("a hidden kernel module means the kernel is compromised: reinstall the server")),
-    **{k: (0, tr("log and alert"), True,
-           tr("the kernel or the system's own tools are lying: nothing inside this server can be trusted to clean it; "
-              "isolate it and reinstall it from a trusted image"))
-       for k in ("rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_port")},
-    # rc10 (4d): el proceso escondido, a un scope propio sin red y congelado por el cgroup (el congelador no pasa por
-    # el kill() que un rootkit engancha); la señal va por pidfd y su nacimiento. El servidor sigue sin ser de fiar.
-    "rootkit_process": (1, tr("move the hidden process to its own scope, cut its network and freeze it (the cgroup "
-                              "freezer does not go through the kill() a rootkit hooks)"), True,
-                        tr("a hidden process is unequivocal; freezing it is reversible, and the kernel still has to be "
-                           "treated as compromised (reinstall from a trusted image)")),
-    "sgid_new": (2, tr("remove its SGID bit (chmod g-s); the file stays as evidence"), True,
-                 tr("it may come from a package → needs your word")),
-    "file_caps_new": (2, tr("remove its capabilities (setcap -r); the file stays as evidence"), True,
-                      tr("it may come from a package (ping, mtr) → needs your word")),
-    "uid0_account": (2, tr("lock that account (password and SSH key); root is not affected"), True,
-                     tr("it may be legitimate → needs your word; if it is, accept it with arx "
-                        "accept")),
-    "outbound_sweep": (0, tr("log and alert; the account's story decides the containment"), True,
-                       tr("a scan from an account is one step: with a login from an unknown place or anything run from "
-                          "a writable place, it is an intrusion and the account is contained")),
-    "canary_tampered": (0, tr("log and alert; Arx puts a new bait in place"), True,
-                        tr("nobody is stopped for a bait someone altered: it may be a trap for another user")),
-    "canary": (1, tr("raise the alert level and capture the context of the canary access"), True,
-               tr("a touched canary is a strong sign of an intruder; raising and capturing is "
-                  "reversible")),
-    # 0.1.2 · canarios (idea A): el eco externo de un cebo. Nada se bloquea solo: la IP de quien lo usó pudo ser la del
-    # administrador probando el cebo desde su portátil (doctrina: nunca dejarlo fuera); la historia propone el bloqueo
-    "canary_echo": (0, tr("log and alert outside the host, with the bait's story"), True,
-                    tr("credentials taken from this server were used elsewhere: change the real ones of that account; "
-                       "blocking the address is your call (it may be yours testing the bait)")),
-    "canary_echo_hijack": (0, tr("log and alert"), True,
-                           tr("only this server's state knows the bait's secret: the state left this server")),
-    # revisión de la pista: los avisos de que el eco no puede funcionar, y la lectura ajena de su llave o su registro
-    "canary_echo_stale": (0, tr("log and alert"), True,
-                          tr("without a fresh signed channel, a use of a bait would not reach this server")),
-    "canary_echo_key": (0, tr("log and alert"), True,
-                        tr("without its key, a bait's echo cannot be opened: plant new ones with a new key")),
-    "canary_echo_flooded": (0, tr("log and alert outside the host, with the bait's story"), True,
-                            tr("the bait is in use: someone flooded the relay after its first uses")),
-    "canary_key_read": (0, tr("log and alert; with the key on disk, rotate the echo baits with a new key"), True,
-                        tr("whoever read it knows which files are baits")),
-    "intel_ip": (1, tr("block the IP in the firewall (temporary, auto-expires)"), True,
-                 tr("it comes from a vaccine validated on this host: blocking it is reversible")),
-    # B1: con --enforce el núcleo ya la frena en el instante; aquí se registra (arx unblock) y se asegura
-    "flood": (1, tr("throttle that source in the kernel (it keeps getting in, slowly; auto-expires)"), True,
-              tr("throttling one source keeps everyone else served and cuts nobody off")),
-    "port_scan": (1, tr("block the source IP in the firewall (temporary, auto-expires)"), True,
-                  tr("cutting reconnaissance is reversible and touches nothing local")),
-    "credential_guessed": (1, tr("block the source IP in the firewall (temporary, auto-expires) and tell you"), True,
-                           tr("the password worked after a burst of failures: change it; the block buys time")),
-    "service_login_new": (0, tr("log and alert"), True,
-                          tr("a new place for a known account can be travel or a stolen password: you know which")),
-    "auth_bruteforce": (1, tr("block the source IP in the firewall (temporary, auto-expires)"), True,
-                        tr("stops the brute force without touching the attacked account (that is "
-                           "Tier 2)")),
-    "cryptominer": (1, tr("suspend the miner and keep a copy of its program as evidence (auto-expires)"), True,
-                    tr("suspending stops the mining at once and is reversible; the copy keeps the evidence")),
-    "attack_tool": (1, tr("suspend the tool and keep a copy of its program as evidence"), True,
-                    tr("suspending stops it at once and is reversible; the copy keeps the evidence")),
-    "webshell_file": (1, tr("move the script to quarantine: the web can no longer run it (arx restore puts it "
-                            "back)"), True,
-                      tr("moving a file is reversible and stops the webshell from being called at once")),
-    "ptrace_attach": (1, tr("suspend the process that attached (auto-expires)"), True,
-                      tr("suspending is reversible and stops the memory reading at once")),
-    "fileless_exec": (1, tr("suspend the process and keep a copy of what it runs as evidence (auto-expires)"), True,
-                      tr("suspending is reversible; the copy preserves the evidence even if it only exists in memory")),
-    "container_drift": (1, tr("keep a copy as evidence and stop it: the process, or the whole container if it is "
-                              "critical (auto-expires)"), True,
-                        tr("freezing a container is like docker pause: reversible, nothing is deleted")),
-    "reverse_shell": (1, tr("block the C2 channel in nftables and suspend the owning process "
-                            "(auto-expires)"), True,
-                      tr("both actions undo themselves on expiry: no evidence destroyed, no flow "
-                         "lost")),
-    # A4: el cortafuegos del host y los sysctl del núcleo. Ponerlos como estaban lo decides tú (pudo ser quien depura)
-    "firewall_weakened": (0, tr("log and alert"), True,
-                          tr("put the rules back (iptables-restore / nft -f / ufw enable / firewall-cmd --reload); "
-                             "if it was you, it stays as a record")),
-    "sysctl_weakened": (0, tr("log and alert"), True,
-                        tr("put it back with the sysctl -w the alert shows; if it was you, accept it:  arx accept")),
-    "log_tamper": (0, tr("log and alert: someone is wiping traces"), True,
-                   tr("wiping logs is a sign of an intruder INSIDE: observe and escalate, do not "
-                      "act blindly")),
-    "gauge": (0, tr("log and watch the trend"), True, tr("weak signal; observe first")),
-    "egress_profile": (0, tr("cut in the kernel at its first packet; the service keeps running"), True,
-                       tr("outside the behavior Arx observed for it; if it is legitimate, accept it")),
-    "exfiltration": (1, tr("limit its outbound traffic for an hour (it keeps working, slowly) and alert"), True,
-                     tr("data leaving at that rate is what a breach looks like; a limit buys time without breaking "
-                        "the service")),
-    "sigma": (0, tr("log and alert"), True,
-              tr("a rule you imported: it can only warn, never make Arx act on its own")),
-    "ransomware": (1, tr("freeze the process that is encrypting, what it launched and its scope, and cut its network"),
-                   True, tr("every second it runs is more data lost; freezing keeps it intact for you to decide")),
-    "unexpected_exec": (1, tr("isolate that process: no network, and suspended if there are signs of harm"), True,
-                        tr("a program its service never started: the service keeps running")),
-    "self_unlocked": (0, tr("log"), True, tr("you opened Arx's self-protection with your word")),
-    # 0.1.2 · cobertura-kernel (anexo 06: H1, H5, H7, H8, H11, T1554)
-    "uid_elevation": (1, tr("freeze the process that became root, what it launched and its scope, and cut its network "
-                            "(it does not expire: you decide)"), True,
-                      tr("becoming root with no reason the system gives is an exploit; freezing keeps it intact")),
-    "gid_elevation": (1, tr("freeze the process that took the group, what it launched and its scope, and cut its "
-                            "network (it does not expire: you decide)"), True,
-                      tr("taking shadow, disk or docker without newgrp or a set-gid program is an exploit")),
-    "memory_access": (1, tr("suspend the process that opened the memory (ended instead, if it left its victim "
-                            "stopped)"), True,
-                      tr("suspending stops the reading at once; a stopped sshd would lock everyone out")),
-    "agent_hijack": (1, tr("suspend the process that used another person's SSH agent"), True,
-                     tr("suspending stops it from signing with keys that are not its own")),
-    "disk_wipe": (1, tr("freeze the process that opened a mounted disk for writing and cut its network"), True,
-                  tr("every second it runs is more of the filesystem gone")),
-    "data_destruction": (1, tr("freeze the process that is destroying files, what it launched and its scope"), True,
-                         tr("every second it runs is more data lost; freezing keeps it intact for you to decide")),
-    "service_stop": (0, tr("log and alert"), True,
-                     tr("stopping services can be maintenance: the alert says from where; what follows decides")),
-    "timestomp": (0, tr("log and alert"), True, tr("a forged date proves nothing alone; it adds to the story")),
-    "hidden_mount": (0, tr("log and alert"), True,
-                     tr("unmount it after keeping the evidence (umount <mount point>); a mount that hides processes "
-                        "means someone with root is hiding something")),
-    "system_binary_modified": (0, tr("log and alert"), True,
-                               tr("reinstall the package from your distribution and treat the server as compromised: "
-                                  "Arx does not replace system binaries on its own")),
-    "bpf_load": (0, tr("log and alert (the kernel already refused it if it came from a session without "
-                       "administration)"), True, tr("what the program does (its helpers) is checked at once")),
-    "io_uring_use": (0, tr("log and alert"), True,
-                     tr("a database or a program of yours may use io_uring: if it is yours, arx accept")),
-    # C1: una vulnerabilidad conocida. Con el arreglo ya en tu repositorio, actualizar (con tu palabra: cambia un
-    # paquete del sistema); si no, saberlo
-    "vuln_known": (0, tr("log and alert (no installable fix yet)"), True,
-                   tr("without a fix in your repositories, what helps is knowing it and limiting who reaches it")),
-    "vuln_fixable": (2, tr("update the package from your distribution's repository, check the service and go back "
-                           "if it fails"), True,
-                     tr("updating changes a system package: your word")),
-    "self_tamper": (0, tr("log and alert outside the host"), True,
-                    tr("someone changed Arx itself: it may be an attempt to blind it")),
-    "sensor_loss": (1, tr("limit the CPU of the flood's source (reversible, expires by itself); never a system "
-                          "service"), True,
-                    tr("slowing the flood's source lets every sensor see everything again")),
-    "saturation": (0, tr("log and alert"), True, tr("saturation alone can be legitimate: who causes it decides")),
-    "audit_blind": (0, tr("log and alert: Arx's audit rules are put back by itself"), True,
-                    tr("without them Arx loses authorship, canaries and denied reads")),
-    "injected_library": (1, tr("confine the service: no outbound network, it keeps running (until you decide)"), True,
-                         tr("a library injected into a service: cutting its network stops it from calling home")),
-    "sensitive_read": (1, tr("confine the service: no outbound network, it keeps running (until you decide)"), True,
-                       tr("whatever it read cannot leave: the service keeps running")),
-    "dns_new": (0, tr("log and alert"), True,
-                tr("a domain this service never used: its connection is cut by the behavior profile")),
-    "update_check": (0, tr("log and alert"), True,
-                     tr("an update many services load: checked first, cut only with an untrusted verdict")),
-    "untrusted_update": (1, tr("confine the service: no outbound network, it keeps running (until you decide)"),
-                         True, tr("a signed update below the minimum trust: cutting its network stops a backdoor "
-                                  "from calling home without stopping the service")),
-    "profile_extended": (0, tr("log and alert"), True, tr("Arx keeps observing while it has doubts")),
-    "profile_doc": (0, tr("log and alert"), True, tr("the model compared what it did with its documentation")),
-    "log_injection": (0, tr("log and alert: nothing in those lines is acted upon"), True,
-                      tr("fake log lines are an attempt to steer the defense: you decide")),
-    "own_mark_foreign": (0, tr("log and alert"), True,
-                         tr("a process outside Arx sets Arx's own socket mark: it gains nothing, but it tried")),
-    # 0.1.2 · lim-red (L2-3): alguien que no es el servidor web escribió en su registro de acceso
-    "web_log_forged": (0, tr("log and alert: nothing in those lines is acted upon"), True,
-                       tr("fake log lines are an attempt to steer the defense: you decide")),
-    "firewall_reset": (0, tr("log and alert: active containment was already put back"), True,
-                       tr("it may be a legitimate reboot: your call")),
-    "protected_modified": (0, tr("log and alert: it stays protected"), True,
-                           tr("a protected daemon whose binary differs from its package: you decide")),
-    "protected_unusual": (0, tr("log and alert: it stays protected"), True,
-                          tr("something unusual in a protected root daemon: you decide")),
-    "block_decisions": (0, tr("remind you: they stay blocked until you decide"), True,
-                        tr("an attacker's server cut for a week would be back after it: you decide when it ends")),
-}
-# 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2, H3, H4, H6, H10, H12): lo nuevo solo actúa donde es inequívoco o con
-# --enforce; lo demás es una señal en la historia de su cuenta (intrusion.py), que es quien decide contener.
-_PLAN.update({
-    "imds_access": (0, tr("log and alert; the account's story decides the containment"), True,
-                    tr("asking for the machine's cloud credentials is one step: with a web shell or a reverse shell in "
-                       "the same story, it is an intrusion and the account is contained")),
-    "imds_v1": (0, tr("log and alert"), True, tr("a setting of the cloud instance: only its owner can change it")),
-    "beacon": (0, tr("log and alert; the account's story decides the containment"), True,
-               tr("a regular call home is a weak signal on its own (agents do it too): never contained alone")),
-    "c2_command": (0, tr("log and alert; the account's story decides the containment"), True,
-                   tr("a command that arrives and a shell right after: a remote management agent does it too, so the "
-                      "account's story decides")),
-    "dns_tunnel": (0, tr("log and alert; the account's story decides the containment"), True,
-                   tr("a DNS tunnel cannot be cut without cutting DNS: the account's story decides")),
-    "dns_over_https": (0, tr("log and alert"), True, tr("hidden DNS is a weak signal on its own")),
-    "ssh_lateral": (0, tr("log and alert; the account's story decides the containment"), True,
-                    tr("an SSH jump is one step: with an unknown login or a dropped program, the account is contained")),
-    "container_risky": (0, tr("log and alert"), True,
-                        tr("how a container was deployed is the owner's decision: Arx says what it allows")),
-    "container_breakout_tool": (0, tr("log and alert"), True,
-                                tr("one escape tool is a step: the escape itself freezes the container")),
-    "container_escape": (1, tr("keep a copy as evidence and freeze the whole container (like docker pause); in "
-                               "Kubernetes, cut its network and suspend the process (auto-expires)"), True,
-                         tr("a process already outside its container acts on the host: freezing is reversible")),
-    "ctr_runtime_socket": (0, tr("log and alert"), True,
-                           tr("some tools talk to the runtime by design: if it is not one of yours, stop that "
-                              "container")),
-    "webshell_invoked": (1, tr("move the script to quarantine and block the address that calls it (temporary, "
-                               "auto-expires)"), True,
-                         tr("a web shell in use is unequivocal; both actions are reversible (arx restore, arx "
-                            "unblock)")),
-    "web_script_modified": (2, tr("move the script to quarantine, if you confirm (that page of the site stops working "
-                                  "until it is restored or replaced)"), True,
-                            tr("code injected into an existing page: taking it out also takes the page down, so it "
-                               "is your call")),
-    "web_scan": (0, tr("log and alert"), True, tr("a scan of the site is noise until something answers it")),
-    "web_attack": (0, tr("log"), True, tr("attack attempts are recorded for that address's story")),
-    "landlock_reverted": (0, tr("log and alert"), True,
-                          tr("the confinement was removed so the service runs: propose it again later")),
-})
-BRAKE_CLASS.update({"container_escape": "proc", "webshell_invoked": "svc"})
-# 0.1.2 (L4-7, L4-8): montajes FUSE de usuario e hilos atascados
-_PLAN.update({
-    "fuse_user_mount": (0, tr("log and alert"), True,
-                        tr("an account's FUSE filesystem that root can enter may answer anything, or never answer")),
-    "sensor_hung": (0, tr("log and alert"), True,
-                    tr("Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again")),
-    # decisión 0.1.2: con lockdown=integrity aprobado, lo que no cargaría tras reiniciar
-    "boot_module_unsigned": (0, tr("log and alert"), True,
-                             tr("signing the module or undoing the proposal before rebooting is your call")),
-})
+# El plan por tipo (tier, acción, reversible, por qué) y las demás tablas por kind viven en arx.kinds (revisión
+# 0.1.2, 05-B R3); aquí, con los nombres de siempre.
+_PLAN: dict[str, kinds.Plan] = {k: s.plan for k, s in kinds.FINDING_KINDS.items() if s.plan}
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego). Revisión 0.1.2, 03-H1:
 # estos NOMBRES solo dicen qué se protegería; que un proceso lo sea lo dice su identidad (procid.protected: el PID 1, o
@@ -409,7 +150,8 @@ def protected_daemon(exe, pid=None) -> str | None:
     """El nombre del demonio protegido si este proceso (o este ejecutable) lo es DE VERDAD; None si no (03-H1)."""
     try:
         return procid.protected(str(exe or "") or None, pid)
-    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se protege por un nombre
+    except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no se protege por un nombre
+        vitals.swallowed("response.protected_daemon", _err)
         return None
 
 
@@ -435,7 +177,8 @@ def protected_program(exe, pids=()) -> str | None:
     try:
         return (procid.protected(exe or None, None, interpreters=True) if exe else None) or \
             (procid.protected(exe or None, pid) if pid else None)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.protected_program", _err)
         return None
 
 
@@ -735,9 +478,9 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
             p = _session_plan(reason)
             return {**p, "why": p["why"] + unproven}
     tier, action, reversible, why = _PLAN.get(
-        finding.get("kind", ""), (0, tr("log and watch"), True, tr("weak signal; observe first"))
+        finding.get("kind", ""), (0, N_("log and watch"), True, N_("weak signal; observe first"))
     )
-    return {"tier": tier, "action": action, "reversible": reversible, "why": why + unproven}
+    return {"tier": tier, "action": tr(action), "reversible": reversible, "why": tr(why) + unproven}
 
 
 def _vouched_origin(origin: str, finding: dict) -> bool:
@@ -760,7 +503,8 @@ def _origin_proven(user: str, origin: str, finding: dict) -> bool:
     try:
         c = selfnet.canon(origin)
         return bool(c) and has_live_session(user, c)
-    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se bloquea (la cuenta se contiene igual)
+    except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no se bloquea (la cuenta se contiene igual)
+        vitals.swallowed("response._origin_proven", _err)
         return False
 
 
@@ -997,7 +741,8 @@ def _save_findings(st: dict) -> None:
     if _unknown_pending["v"]:   # solo si se cargó alguno sin huella probada (sin candado de más en lo normal)
         try:
             link_unknown_pendings(st)   # revisión L4 (punto 9 de L4-4): al reaparecer el hallazgo, se enlaza
-        except Exception:  # noqa: BLE001 - enlazar nunca impide guardar
+        except Exception as _err:  # noqa: BLE001 - enlazar nunca impide guardar
+            vitals.swallowed("response._save_findings", _err)
             pass
 
 
@@ -1214,7 +959,8 @@ def _verified_sshd(pid: int, exe: str | None = None) -> bool:
     """¿Es el sshd del sistema (03-H1)? `exe`: el que vio quien listó el socket, por si el proceso ya no se puede leer."""
     try:
         return procid.protected(exe, pid, verify_package=False) in ("sshd", "sshd-session")
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._verified_sshd", _err)
         return False
 
 
@@ -1482,7 +1228,8 @@ def _reverted_by_you(finding: dict) -> dict | None:
     from arx.ai import fingerprint as bfp
     try:
         return decisions.still_reverted(bfp.of(finding), finding.get("sev"))
-    except Exception:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+    except Exception as _err:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+        vitals.swallowed("response._reverted_by_you", _err)
         return None
 
 
@@ -1494,7 +1241,8 @@ def _learned_exception(finding: dict) -> dict | None:
         return None
     try:
         return decisions.learned(bfp.of(finding), finding.get("sev"))
-    except Exception:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+    except Exception as _err:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+        vitals.swallowed("response._learned_exception", _err)
         return None
 
 
@@ -1502,7 +1250,8 @@ def _bfp(finding: dict) -> str | None:
     from arx.ai import fingerprint as bfp
     try:
         return bfp.of(finding)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._bfp", _err)
         return None
 
 
@@ -1520,7 +1269,8 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
             decisions.record_reverted(h, by, detail=b.get("detail"), kind=b.get("kind"), sev=b.get("sev"))
             try:  # lo que el operador propuso o hizo contra este comportamiento era un falso positivo
                 corpus.label_by_behavior(h, "fp", by=by)
-            except Exception:  # noqa: BLE001
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("response._note_reverted", _err)
                 pass
 
 
@@ -1530,8 +1280,7 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
 # de daño no se reanuda solo: queda retenido hasta que una persona decida (`arx undo` lo suelta; `arx authorize`, lo
 # termina y guarda su programa). Un proceso parado no gasta nada, y mientras exista, el `pgrep` de su persistencia lo
 # da por vivo y no lanza otro.
-_HOLD_KINDS = {"fileless_exec", "cryptominer", "ptrace_attach", "reverse_shell", "attack_tool",
-               "memory_access", "agent_hijack"}   # 0.1.2 · cobertura-kernel
+_HOLD_KINDS = set(kinds.tagged("hold"))
 _STRONG_HARM = ("static analysis flagged it", "its file was deleted while it runs",
                 "started by a network service (webshell pattern)", "comes from a session the baseline does not know")
 # Lo que es daño SIN mirar lo normal de este servidor (rc7, minuto cero): «una sesión que la base no conoce» depende de
@@ -1542,10 +1291,8 @@ _UNIVERSAL_HARM = _STRONG_HARM[:3]
 # (un puerto, un ejecutable o un destino nuevos sin daño) sigue esperando a `--enforce`.
 # 0.1.2 · cobertura-kernel (revisión 0.1.2, anexo 06): lo que se contiene, solo cuando es crítico (lo alto es una
 # sesión de administración o algo que espera a tu palabra)
-KERNEL_COVER_CONTAIN = frozenset({"uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe",
-                                  "data_destruction"})
-UNEQUIVOCAL_KINDS = frozenset({"auth_bruteforce", "port_scan", "credential_guessed", "flood", "intel_ip",
-                               "webshell_file", "ransomware", "c2_contact", "rootkit_process"})
+KERNEL_COVER_CONTAIN = kinds.tagged("kernel_cover")
+UNEQUIVOCAL_KINDS = kinds.tagged("unequivocal")
 
 
 def unequivocal(finding: dict) -> bool:
@@ -1870,7 +1617,8 @@ class _write_ahead:
                 w.commit(rv)
             elif applied is False:
                 _drop_intent(w.token)
-        except Exception:  # noqa: BLE001 - comprobar nunca tapa la excepción de la acción
+        except Exception as _err:  # noqa: BLE001 - comprobar nunca tapa la excepción de la acción
+            vitals.swallowed("response._write_ahead.__exit__", _err)
             pass
         return False
 
@@ -1890,7 +1638,8 @@ def hot_stop_intent(pid: int, birth: int | None, exe: str | None, why: str) -> s
     try:
         return _write_intent({"kind": "hot_stop", "sev": "high", "detail": f"{why}: pid {pid} ({exe})",
                               "fp_key": f"hot_stop|{pid}|{birth}"}, rv, DEFAULT_TTL_MIN, None, None)
-    except Exception:  # noqa: BLE001 - anotar nunca impide parar
+    except Exception as _err:  # noqa: BLE001 - anotar nunca impide parar
+        vitals.swallowed("response.hot_stop_intent", _err)
         return None
 
 
@@ -1943,7 +1692,8 @@ def _obs_for(dt) -> dict | None:
     t = dt.timestamp() if isinstance(dt, datetime) else float(dt)
     try:
         return obstime.mark_at(t)
-    except Exception:  # noqa: BLE001 - sin tiempo observado, la pared de siempre
+    except Exception as _err:  # noqa: BLE001 - sin tiempo observado, la pared de siempre
+        vitals.swallowed("response._obs_for", _err)
         return None
 
 
@@ -2044,7 +1794,8 @@ def _known_origins() -> set:
         for item in (b.get("sets") or {}).get("login_users") or []:
             origin = str(item).rpartition("@")[2]
             out.add(selfnet.canon(origin) or origin)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._known_origins", _err)
         pass
     for ip in (config.read_json(config.state_dir() / "ssh-peers.json", {}) or {}).keys():
         out.add(selfnet.canon(ip) or ip)
@@ -2077,7 +1828,8 @@ def _legit_source(ip: str) -> bool:
     try:
         from arx.modules import vaccines
         ips, nets = vaccines._legit_sources()
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._legit_source", _err)
         return False
     c = selfnet.canon(ip)
     if c is None:
@@ -2252,7 +2004,8 @@ def note_inbound_peers(now: float | None = None) -> int:
                      if str(p.get("proto") or "").startswith("tcp")
                      and str(p.get("local") or "").rsplit(":", 1)[-1].isdigit()}
         conns = recon.collect_connections()
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.note_inbound_peers", _err)
         return 0
     n = 0
     seen = set()
@@ -2269,7 +2022,8 @@ def note_inbound_peers(now: float | None = None) -> int:
             n += 1
     try:
         note_public_conntrack(now)   # revisión #11: lo publicado por Docker y lo UDP
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.note_inbound_peers", _err)
         pass
     for key in [k for k, e in _inbound.items() if now - float(e.get("last") or 0) > INBOUND_KEEP_S]:
         _inbound.pop(key, None)
@@ -2390,7 +2144,8 @@ def _baseline_origins() -> set[str]:
         if (b.get("meta") or {}).get("sealed"):
             for item in (b.get("sets") or {}).get("login_users") or []:
                 out.add(str(item).rpartition("@")[2])
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._baseline_origins", _err)
         pass
     return out
 
@@ -2573,7 +2328,8 @@ def _packaged(exe: str) -> bool:
     try:
         from arx.modules import provenance
         return provenance.package_of(exe) is not None
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._packaged", _err)
         return True
 
 
@@ -3625,7 +3381,8 @@ def _sealed_files() -> set[str] | None:
     from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
     try:
         files = (baseline.load() or {}).get("integrity_files")
-    except Exception:  # noqa: BLE001 - sin base legible no se decide nada con ella
+    except Exception as _err:  # noqa: BLE001 - sin base legible no se decide nada con ella
+        vitals.swallowed("response._sealed_files", _err)
         return None
     return set(files) if isinstance(files, dict) else None
 
@@ -5786,7 +5543,8 @@ def _actor_sources(pids) -> set[str]:
         if isinstance(p, int) and not isinstance(p, bool) and p > 1:
             try:
                 out |= {selfnet.canon(a) or a for a in containers.addresses(p)}
-            except Exception:  # noqa: BLE001
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("response._actor_sources", _err)
                 continue
     return out
 
@@ -5865,13 +5623,15 @@ def attack_since(uid: int | None, ip: str = "", port: int = 0) -> float | None:
                 found.append(datetime.fromisoformat(str(sig.get("at"))).timestamp())
             except ValueError:
                 continue
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.attack_since", _err)
         pass
     try:
         from arx.modules import netnew
         if isinstance(uid, int) and ip and port and (t := netnew.first_seen(uid, ip, port)) is not None:
             found.append(t)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.attack_since", _err)
         pass
     return min(found) if found else None
 
@@ -5884,7 +5644,8 @@ def flow_of_actor(ip: str, port: int, pids) -> bool:
         return False
     try:
         flows = recon.connection_owners()
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.flow_of_actor", _err)
         return False
     return any(f.get("state") in ("ESTABLISHED", "SYN_SENT") and f.get("remote_port") == port
                and selfnet.canon(f.get("remote_ip")) == c
@@ -5896,7 +5657,8 @@ def _unit_name(pid) -> str | None:
     try:
         from arx.modules import provenance
         u = provenance.unit_of(pid)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._unit_name", _err)
         return None
     return u[1] if u else None
 
@@ -6565,7 +6327,8 @@ def unlock_account(user: str) -> str | None:
     try:
         from arx.modules import intrusion
         intrusion.human_cleared(user)
-    except Exception:  # noqa: BLE001 - el desbloqueo ya está hecho; esto solo evita que vuelva por lo mismo
+    except Exception as _err:  # noqa: BLE001 - el desbloqueo ya está hecho; esto solo evita que vuelva por lo mismo
+        vitals.swallowed("response.unlock_account", _err)
         pass
     record({"kind": "identity_unlocked", "detail": tr("account '{user}' unlocked by human decision",
                                                       user=user),
@@ -7764,7 +7527,8 @@ def reconcile_intents(now=None) -> list[dict]:
         if hot:
             try:
                 _hold_pending(nb)
-            except Exception:  # noqa: BLE001 - el registro ya está; el pendiente se puede pedir a mano
+            except Exception as _err:  # noqa: BLE001 - el registro ya está; el pendiente se puede pedir a mano
+                vitals.swallowed("response.reconcile_intents", _err)
                 pass
         out.append({"what": "adopted" if applied else "unconfirmed", "block": nb})
     for e in out:
@@ -7984,7 +7748,8 @@ def restore_kernel_blocks(now=None) -> dict | None:
     if _clock_noted[0] is None or time.monotonic() - _clock_noted[0] > 10:
         try:
             note_clock()
-        except Exception:  # noqa: BLE001 - reponer no depende de esto
+        except Exception as _err:  # noqa: BLE001 - reponer no depende de esto
+            vitals.swallowed("response.restore_kernel_blocks", _err)
             pass
     now = now or _now()
     ensure_permanent(now)
@@ -7993,7 +7758,8 @@ def restore_kernel_blocks(now=None) -> dict | None:
     try:
         selfnet.destinations()   # 03-H2: los destinos de Arx, resueltos al arrancar y cada hora (en segundo plano)
         lift_untouchable(now)    # revisión S8: lo que se bloqueó antes de saber que Arx lo necesita
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.restore_kernel_blocks", _err)
         pass
     # 03-H8: lo que aún es una intención no se repone (si la acción falla, quedaría en el kernel sin registro): la
     # decide quien la anotó o, si murió, reconcile_intents
@@ -8892,7 +8658,8 @@ def release_all_confinements() -> int:
                 # escribiendo a mano en cgroup.freeze, y parar la zona lo mata). Vuelve a su cgroup y sigue
                 try:
                     _apply_revert(revert)
-                except Exception:  # noqa: BLE001 - una reversión que falla no puede dejar a medias la desinstalación
+                except Exception as _err:  # noqa: BLE001 - una reversión que falla no puede dejar a medias la desinstalación
+                    vitals.swallowed("response.release_all_confinements", _err)
                     pass
                 n += 1
             else:
@@ -9069,7 +8836,8 @@ def _nft_setup_scan() -> bool:
     if cmds:   # revisión #11: los puertos públicos en el set ya, no en el barrido siguiente (el set nace vacío)
         try:
             sync_public_ports(config.load_config())
-        except Exception:  # noqa: BLE001 - sin los puertos, el corte sigue siendo solo de lo nuevo
+        except Exception as _err:  # noqa: BLE001 - sin los puertos, el corte sigue siendo solo de lo nuevo
+            vitals.swallowed("response._nft_setup_scan", _err)
             pass
     return True
 
@@ -9232,12 +9000,14 @@ def boot_restore() -> str:
     try:   # 0.1.2: la regla del vigía del DNS (arx-dnsearly), antes de que arranque él y antes que la red
         from arx.modules import dnsearly
         dnsearly.ensure_rules()
-    except Exception:  # noqa: BLE001 - el arranque nunca se para por esto
+    except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
+        vitals.swallowed("response.boot_restore", _err)
         pass
     try:   # rc10: «solo módulos firmados» antes de que arranquen los servicios (se pierde en cada reinicio)
         from arx.modules import modguard
         modguard.apply_signed(config.load_config())
-    except Exception:  # noqa: BLE001 - el arranque nunca se para por esto
+    except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
+        vitals.swallowed("response.boot_restore", _err)
         pass
     reset = restore_kernel_blocks()
     confined = _restore_confinements() if can_confine else 0
@@ -9337,7 +9107,8 @@ def _brake_thaw(pids) -> None:
     try:
         from arx.modules import kbrake
         kbrake.request_thaw(list(pids or []))
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._brake_thaw", _err)
         pass
 
 
@@ -9871,7 +9642,8 @@ def _hold_mark(pids) -> int | None:
     try:
         from arx.modules import selfprotect
         r = selfprotect.ask_gate({"op": "hold_mark", "pids": list(pids)[:4096]}, timeout=1.0) or {}
-    except Exception:  # noqa: BLE001 - sin gate: lo de siempre
+    except Exception as _err:  # noqa: BLE001 - sin gate: lo de siempre
+        vitals.swallowed("response._hold_mark", _err)
         return None
     return r.get("id") if r.get("ok") and isinstance(r.get("id"), int) else None
 
@@ -9895,7 +9667,8 @@ def _hold_unmark(mark: int) -> None:
     try:
         from arx.modules import selfprotect
         selfprotect.ask_gate({"op": "hold_clear", "id": mark}, timeout=1.0)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._hold_unmark", _err)
         pass
 
 
@@ -10672,15 +10445,10 @@ def state_scope(f: dict) -> str | None:
     """Qué barrido ve este hallazgo de estado: "files" (integridad, en el completo), "suid" (cuando se miran los SUID),
     "uid0" (cuentas) o "ports" (puertos en escucha, en cada barrido); None si no es de estado. Vale para un hallazgo y para su entrada guardada (mismos kind e item)."""
     kind = f.get("kind")
-    if kind == "uid0_account":
-        return "uid0"
-    if kind == "listen_ports":  # piloto E (d13, observe): el mismo puerto reabierto un día después no volvía a avisar
-        return "ports"
-    if kind == "sysctl_weakened":  # ATT&CK A5: ASLR apagado otra vez tras restaurarlo no avisaba
-        return "sysctl"
-    if kind in ("suid_new", "sgid_new", "file_caps_new") or kind == "integrity" and f.get("item") == "suid_set":
+    if kind == "integrity" and f.get("item") == "suid_set":
         return "suid"
-    return "files" if kind == "integrity" else None
+    spec = kinds.FINDING_KINDS.get(kind) if isinstance(kind, str) else None   # el barrido de cada tipo: arx.kinds
+    return spec.scope if spec else None
 
 
 def settle_state(present: set, scopes: set, now=None) -> int:
@@ -10988,7 +10756,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                     from arx.modules import intel
                     if not syn_only(finding):   # revisión D2: lo que solo tiene SYN es falsificable: no sale
                         intel.queue_report(finding)
-                except Exception:  # noqa: BLE001
+                except Exception as _err:  # noqa: BLE001
+                    vitals.swallowed("response._handle", _err)
                     pass
                 # lo que el vigilante ya congeló no gasta el freno: en una cadena de ataque, el cupo
                 # queda para lo que aún necesita decisión (B48, prueba real F2). Tampoco lo que ya estaba bloqueado
@@ -11037,7 +10806,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             from arx.ai import fingerprint as bfp
             beh = bfp.behavior_of(finding)
             inc["bfp"], inc["bfp_parts"] = beh["fp"], beh["parts"]
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("response._handle", _err)
             pass
         if (ev := explain.evidence_of(finding)):
             inc["evidence"] = ev

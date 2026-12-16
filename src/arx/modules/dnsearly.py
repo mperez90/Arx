@@ -31,6 +31,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import vitals
 
 GROUP = 10
 PREFIX = "arxdnse:"        # las respuestas que llegan
@@ -566,7 +567,8 @@ class Watch:
                 "boot_s": round(self.boot_s, 3) if self.boot_s is not None else None,
                 "resolved": {ip: [dom, round(t, 3)] for ip, (dom, t) in self.resolved.items()
                              if now - t <= dnstunnel.RESOLVED_TTL_S},
-                "refused": self.refused, "refused_at": self.refused_at, "restart": self.restart}
+                "refused": self.refused, "refused_at": self.refused_at, "restart": self.restart,
+                "silenced": vitals.silenced_status(5)}   # 05-B R7: lo que este proceso apartó sin decir nada
 
     def persist(self, force: bool = False) -> bool:
         now = self.now()
@@ -781,7 +783,8 @@ def parse(raw: dict, boot: str | None = None, now: float | None = None) -> dict 
             "answers": raw.get("answers") if isinstance(raw.get("answers"), int) else 0,
             "restart": raw.get("restart"), "pid": raw.get("pid"), "code": raw.get("code"),
             "new_code_since": raw.get("new_code_since") if isinstance(raw.get("new_code_since"), (int, float))
-            else None}
+            else None,
+            "silenced": raw.get("silenced") if isinstance(raw.get("silenced"), dict) else None}
 
 
 def live(data: dict | None, now: float | None = None) -> bool:

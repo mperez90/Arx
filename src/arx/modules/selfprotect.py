@@ -37,6 +37,7 @@ from pathlib import Path
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import vitals
 
 DROPIN = "/etc/systemd/system/arx.service.d/50-arx-protect.conf"
 DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refused. To lift it:  arx protect off\n"
@@ -431,7 +432,8 @@ def _units_loop() -> None:
         last = time.monotonic()
         try:
             _refresh_units()
-        except Exception:  # noqa: BLE001 - la caché se queda con lo último (y caduca); nunca tumba al gate
+        except Exception as _err:  # noqa: BLE001 - la caché se queda con lo último (y caduca); nunca tumba al gate
+            vitals.swallowed("selfprotect._units_loop", _err)
             pass
 
 
@@ -485,7 +487,8 @@ def start_unit_cache() -> None:
     _unit_cache["on"] = True
     try:
         _refresh_units()
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.start_unit_cache", _err)
         pass
     threading.Thread(target=_units_loop, name="arx-gate-units", daemon=True).start()
 
@@ -1151,7 +1154,8 @@ def _tpm():
         return None
     try:
         return tpmseal if tpmseal.available() else None
-    except Exception:  # noqa: BLE001 - sin TPM usable, sin sellar
+    except Exception as _err:  # noqa: BLE001 - sin TPM usable, sin sellar
+        vitals.swallowed("selfprotect._tpm", _err)
         return None
 
 
@@ -1194,7 +1198,8 @@ def totp_data_key(create: bool = False) -> bytes | None:
             return None
         try:
             key = tpm.unseal(TOTP_KEY_NAME, blob)
-        except Exception:  # noqa: BLE001 - otra máquina u otro TPM: sin llave (el fichero no abre)
+        except Exception as _err:  # noqa: BLE001 - otra máquina u otro TPM: sin llave (el fichero no abre)
+            vitals.swallowed("selfprotect.totp_data_key", _err)
             return None
         return key if len(key) == 32 else None
     if not create:
@@ -1202,7 +1207,8 @@ def totp_data_key(create: bool = False) -> bytes | None:
     key = os.urandom(32)
     try:
         sealed = tpm.seal(TOTP_KEY_NAME, key)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.totp_data_key", _err)
         return None
     if tpm.sealed_kind(sealed) != "tpm2":
         return None
@@ -1456,7 +1462,8 @@ class Keeper:
         if self.sec is not None and self.totp_inode is not None:
             try:
                 self.sec.set_files({self.totp_inode})
-            except Exception:  # noqa: BLE001 - el núcleo suma; el fichero ya es 0600
+            except Exception as _err:  # noqa: BLE001 - el núcleo suma; el fichero ya es 0600
+                vitals.swallowed("selfprotect.Keeper._sync_totp", _err)
                 pass
 
     def _write_totp(self, held: dict) -> bool:
@@ -1502,7 +1509,8 @@ class Keeper:
             try:
                 self.sec.set_files({ino})
                 dropped = True
-            except Exception:  # noqa: BLE001 - si el núcleo aún lo lista, el de antes se queda aparte
+            except Exception as _err:  # noqa: BLE001 - si el núcleo aún lo lista, el de antes se queda aparte
+                vitals.swallowed("selfprotect.Keeper._write_totp", _err)
                 pass
         if kept and dropped:
             with contextlib.suppress(OSError):
@@ -1657,7 +1665,8 @@ class Keeper:
         try:
             if package_transaction():
                 return "package"
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._exit_reason", _err)
             pass
         return None
 
@@ -1853,7 +1862,8 @@ class Keeper:
         try:
             if not shutdown_cancelled():
                 return
-        except Exception:  # noqa: BLE001 - sin poder leerlo, el apagado sigue
+        except Exception as _err:  # noqa: BLE001 - sin poder leerlo, el apagado sigue
+            vitals.swallowed("selfprotect.Keeper._follow_shutdown", _err)
             return
         self.shutdown = False
         if self.sg is not None:
@@ -1892,8 +1902,8 @@ class Keeper:
         with section("keeper.dns_watch"):
             try:
                 self._remember_dns_watch()
-            except Exception:  # noqa: BLE001 - recordarlo nunca tumba al gate
-                pass
+            except Exception as _err:  # noqa: BLE001 - recordarlo nunca tumba al gate
+                vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.arx_procs"):
             procs = arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
         with section("keeper.identity"):
@@ -1902,7 +1912,8 @@ class Keeper:
                 self._sweep_foreign(procs)
                 if settings(self.cfg)["enabled"]:
                     self._audit_units()
-            except Exception:  # noqa: BLE001 - mirar la identidad nunca tumba al gate
+            except Exception as _err:  # noqa: BLE001 - mirar la identidad nunca tumba al gate
+                vitals.swallowed("selfprotect.Keeper.sync", _err)
                 pass
         with section("keeper.binds"):
             self._sync_binds()
@@ -1915,11 +1926,13 @@ class Keeper:
                 self.watch_files()
                 self.watch_auth_file()
                 self._sync_totp()
-            except Exception:  # noqa: BLE001 - vigilar ficheros nunca tumba al gate
+            except Exception as _err:  # noqa: BLE001 - vigilar ficheros nunca tumba al gate
+                vitals.swallowed("selfprotect.Keeper.sync", _err)
                 pass
         try:
             self._recheck_auth()   # cuarta revisión de L3 (A1); fuera del cerrojo: _persist_auth lo toma
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper.sync", _err)
             pass
         with section("keeper.kcover"):
             from arx.modules import kguard
@@ -2146,7 +2159,8 @@ class Keeper:
         fichero y el núcleo tiene que negárselo. Va en el estado («escudo N/N verificado») y en el latido del testigo."""
         try:
             v = kc.verify()
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._shield_verify", _err)
             return
         prev = getattr(self, "shield_verified", None) or {}
         canary = prev.get("canary")
@@ -2188,13 +2202,15 @@ class Keeper:
         try:
             v = kshield.valuable_settings(config.load_config())
             kc.set_valuable(v["trees"], v["budget"], v["window_s"])
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._valuable_sync", _err)
             pass
 
     def _valuable_tick(self, kc) -> None:
         try:
             got = kc.valuable_attempts()
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
             return
         if got:
             with self.lock:
@@ -2211,7 +2227,8 @@ class Keeper:
         from arx.modules import kshield
         try:   # sin journalctl aquí (el gate no lanza procesos: gatefix); el journal lo mira el guardián
             found = kshield.unexplained_root(journal=lambda pid: False)
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._classify_root", _err)
             return
         if found:
             with self.lock:
@@ -2475,7 +2492,8 @@ class Keeper:
                     if mseq != mg.last_seq:
                         mg.last_seq = mseq
                         loads = mg.loads()
-            except Exception:  # noqa: BLE001 - este hilo nunca tumba el gate
+            except Exception as _err:  # noqa: BLE001 - este hilo nunca tumba el gate
+                vitals.swallowed("selfprotect.Keeper._kc_loop", _err)
                 continue
             unknown = {e.get("loginuid") for e in got + loads if e.get("class") == "unknown"} - {None}
             if unknown and getattr(self, "accounts", None) is not None:
@@ -2558,7 +2576,8 @@ class Keeper:
                 if self.extra_fds is not None:
                     try:
                         fds += list(self.extra_fds() or [])
-                    except Exception:  # noqa: BLE001
+                    except Exception as _err:  # noqa: BLE001
+                        vitals.swallowed("selfprotect.Keeper._sync_modules", _err)
                         pass
             with section("modules.ids"):
                 self.mg.protect_ids(fds)
@@ -2703,7 +2722,8 @@ class Keeper:
         try:
             c.settimeout(20)
             self._handle(c)
-        except Exception:  # noqa: BLE001 - un cliente roto no tumba al gate
+        except Exception as _err:  # noqa: BLE001 - un cliente roto no tumba al gate
+            vitals.swallowed("selfprotect.Keeper._serve_one", _err)
             pass
         finally:
             c.close()
@@ -2772,7 +2792,8 @@ class Keeper:
                 self._handover = {"path": str(req.get("path") or ""), "ids": req.get("ids") or {}}
                 try:
                     self._establish_secrets()
-                except Exception:  # noqa: BLE001
+                except Exception as _err:  # noqa: BLE001
+                    vitals.swallowed("selfprotect.Keeper._dispatch", _err)
                     pass
                 return {"ok": self.sec is not None and not self.totp_wait, "state": self.sec_state}
         elif op == "distrust" and is_service(pid):
@@ -3599,7 +3620,8 @@ class Keeper:
         if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
             try:
                 self.word = (config.load_config() or {}).get("auth_word") or self.word
-            except Exception:  # noqa: BLE001
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
                 pass
         with self.lock:
             self.events.append({"at": time.time(), "action": f"self_{what}", "peer": pid, "until": until,
@@ -3615,7 +3637,8 @@ class Keeper:
                 self._auth_nv += 1
                 self._persist_auth()
                 tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
-            except Exception:  # noqa: BLE001 - pararse nunca falla por esto
+            except Exception as _err:  # noqa: BLE001 - pararse nunca falla por esto
+                vitals.swallowed("selfprotect.Keeper.close", _err)
                 pass
         if self.kc is not None:
             kc, self.kc = self.kc, None
@@ -3725,7 +3748,8 @@ def _reseal_prepared(now: float | None = None) -> bool:
     try:
         from arx.modules import logchain, response
         recs = logchain.records(response._incidents_path(), ("gate_reseal_prepared",), 8 * 1024 * 1024)
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect._reseal_prepared", _err)
         return False
     from datetime import datetime
     now = time.time() if now is None else now
@@ -3935,8 +3959,8 @@ def exit_now(code: int = 0, budget: float = EXIT_BUDGET_S, first=None) -> None:
     if first is not None:
         try:
             first()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.exit_now", _err)
     try:
         atexit._run_exitfuncs()
     except BaseException:  # noqa: BLE001 - lo que falle al guardar no deja el proceso sin salir
@@ -3948,8 +3972,8 @@ def exit_now(code: int = 0, budget: float = EXIT_BUDGET_S, first=None) -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.exit_now", _err)
     os._exit(code)
 
 
@@ -4101,7 +4125,8 @@ class StopPolicy:
         out = {self.word}
         try:
             out.add(word_print((config.load_config() or {}).get("auth_word")))
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.StopPolicy._words", _err)
             pass
         return out
 
@@ -4139,7 +4164,8 @@ class StopPolicy:
                                           "systemctl stop or kill): Arx keeps guarding"),
                              "why": tr("stopping the guard is what an intruder does first; to stop it on purpose: "
                                        "arx protect unlock (with an account)")})
-            except Exception:  # noqa: BLE001
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("selfprotect.StopPolicy._refused_note", _err)
                 pass
 
     def _watch(self, recorded: bool) -> bool:
@@ -4171,8 +4197,8 @@ class StopPolicy:
             self.left = why
             try:     # verificación de 0c8abc4: una salida aceptada deja su registro en el conjunto de los secretos
                 guardian_leave_secrets()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("selfprotect.StopPolicy.leave", _err)
             hook = self.on_leave
             exit_now(0, self.exit_budget, first=(lambda: hook(why)) if hook is not None else None)
 
@@ -4184,7 +4210,8 @@ class StopPolicy:
                 return
             try:
                 self.handle()
-            except Exception:  # noqa: BLE001 - un fallo al decidir no se lleva el hilo: se sigue mirando
+            except Exception as _err:  # noqa: BLE001 - un fallo al decidir no se lleva el hilo: se sigue mirando
+                vitals.swallowed("selfprotect.StopPolicy._loop", _err)
                 with contextlib.suppress(Exception):
                     self._watch(recorded=False)
 
@@ -4956,7 +4983,8 @@ def _save_seen() -> None:
         response.record({"kind": "self_gate_seen", "sev": "info",
                          "detail": tr("what Arx's guardian knows of its gate (gate-seen.json), sealed"),
                          "seal": _seen_seal(d), "tainted": d["tainted"], "boot": d["boot"], "started": d["started"]})
-    except Exception:  # noqa: BLE001 - el sello suma; el estado ya está
+    except Exception as _err:  # noqa: BLE001 - el sello suma; el estado ya está
+        vitals.swallowed("selfprotect._save_seen", _err)
         pass
 
 
@@ -5266,7 +5294,8 @@ def start_secrets_relay() -> None:
                 if st.get("totp_wait") and st.get("started"):
                     _try_handover(st)          # los avisos, del barrido (secrets_handover)
                 _refresh_seen(st)
-            except Exception:  # noqa: BLE001 - nunca tumba al guardián
+            except Exception as _err:  # noqa: BLE001 - nunca tumba al guardián
+                vitals.swallowed("selfprotect.start_secrets_relay.loop", _err)
                 pass
     t = threading.Thread(target=loop, name="arx-secrets-relay", daemon=True)
     _relay["thread"] = t
@@ -5357,7 +5386,8 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         extra = []
     try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?
         extra += self_identity_findings()
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.keep_dropin", _err)
         pass
     return extra + _keep_dropin(cfg_at_start)
 

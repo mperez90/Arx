@@ -40,7 +40,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from arx import config
-from arx.i18n import tr
+from arx.i18n import N_, tr
 from arx.modules import maintenance, pkgdb
 
 TRUST_MIN = 0.98
@@ -57,17 +57,17 @@ VERSION_RE = re.compile(r"^[A-Za-z0-9.+~:_^-]{1,100}$")   # rpm: «3.9.25-16.el9
 # Lo que un script de instalación legítimo no hace y uno malicioso sí: suspende la prueba. Barrido sobre
 # los 722 paquetes de un Ubuntu 24.04: ninguno legítimo lo hace.
 _SCRIPT_RULES = [
-    (re.compile(r"authorized_keys"), tr("touches SSH authorized keys")),
+    (re.compile(r"authorized_keys"), N_("touches SSH authorized keys")),
     (re.compile(r"\b(?:useradd|usermod)\b[^\n]{0,80}-o\b[^\n]{0,80}-u\s*0\b|-u\s*0\b[^\n]{0,80}-o\b"),
-     tr("creates a second root account")),
-    (re.compile(r"\b(?:curl|wget)\b[^\n]{0,200}https?://\d{1,3}(?:\.\d{1,3}){3}"), tr("downloads from a bare IP")),
-    (re.compile(r"\bLD_PRELOAD\b|/etc/ld\.so\.preload"), tr("injects a library into every program")),
+     N_("creates a second root account")),
+    (re.compile(r"\b(?:curl|wget)\b[^\n]{0,200}https?://\d{1,3}(?:\.\d{1,3}){3}"), N_("downloads from a bare IP")),
+    (re.compile(r"\bLD_PRELOAD\b|/etc/ld\.so\.preload"), N_("injects a library into every program")),
 ]
 # Lo que hacen paquetes legítimos (fuse3, mtr-tiny, cron, mdadm en el mismo barrido): contexto para el
 # modelo, nunca un suspenso por sí solo
 _SCRIPT_CONTEXT = [
-    (re.compile(r"\bchmod\s+[0-7]?[4-7][0-7]{3}\b|\bchmod\s+[ug]?\+s\b"), tr("sets a SUID/SGID bit")),
-    (re.compile(r"\bcrontab\b|/etc/cron\.d/"), tr("installs a scheduled task")),
+    (re.compile(r"\bchmod\s+[0-7]?[4-7][0-7]{3}\b|\bchmod\s+[ug]?\+s\b"), N_("sets a SUID/SGID bit")),
+    (re.compile(r"\bcrontab\b|/etc/cron\.d/"), N_("installs a scheduled task")),
 ]
 # Penalizaciones: decididas por el código, nunca por el modelo
 _UNKNOWN_REQUIRED = 0.03  # una prueba obligatoria sin hacer deja por debajo de 0,98, siempre
@@ -475,8 +475,8 @@ def check_install_scripts(f: dict) -> dict:
                 rep = sandbox.analyze(path)
                 if rep.get("verdict") in ("malicious", "suspicious"):
                     found.append(f"{kind}: {', '.join(h['rule'] for h in rep.get('hits', [])[:2])}")
-                found += [f"{kind}: {why}" for rx, why in _SCRIPT_RULES if rx.search(text)]
-                context += [f"{kind}: {why}" for rx, why in _SCRIPT_CONTEXT if rx.search(text)]
+                found += [f"{kind}: {tr(why)}" for rx, why in _SCRIPT_RULES if rx.search(text)]
+                context += [f"{kind}: {tr(why)}" for rx, why in _SCRIPT_CONTEXT if rx.search(text)]
     for name in ({f["package"], f["package"].partition(":")[0], f"{f['package'].partition(':')[0]}:{f['arch']}"}
                  if pkgdb.backend() != "rpm" else ()):
         for kind in ("preinst", "postinst", "prerm", "postrm", "config"):
@@ -490,8 +490,8 @@ def check_install_scripts(f: dict) -> dict:
                 text = open(path, encoding="utf-8", errors="replace").read(512 * 1024)
             except OSError:
                 continue
-            found += [f"{kind}: {why}" for rx, why in _SCRIPT_RULES if rx.search(text)]
-            context += [f"{kind}: {why}" for rx, why in _SCRIPT_CONTEXT if rx.search(text)]
+            found += [f"{kind}: {tr(why)}" for rx, why in _SCRIPT_RULES if rx.search(text)]
+            context += [f"{kind}: {tr(why)}" for rx, why in _SCRIPT_CONTEXT if rx.search(text)]
     if found:
         return _check("install_scripts", "fail", "; ".join(sorted(set(found))[:3]), required=True)
     detail = tr("its install scripts do nothing suspicious")

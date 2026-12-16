@@ -20,12 +20,8 @@ from arx.ai import autonomy, corpus, dossier, fingerprint, operator, privacy, to
 from arx.ai import verdict as ver  # noqa: E402
 from arx.modules import response  # noqa: E402
 
-
-def final(verdict="threat", confidence=90, action="contain", evidence=(), summary="pasa algo", reason="porque",
-          next_step="nada"):
-    return {"next": "final", "tool": "none", "args": {k: None for k in tools.ARGS_SCHEMA["required"]},
-            "verdict": verdict, "confidence": confidence, "action": action, "evidence_used": list(evidence),
-            "summary": summary, "reason": reason, "next_step": next_step}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _operator_fake import FakeEng, _Op, final  # noqa: E402,F401
 
 
 # 0.1.2 (02-H3): la reverse shell con la regla de Arx que la detectó (target.rule, F10): un hecho que PRUEBA; la IP
@@ -37,46 +33,6 @@ def tool(name, **args):
     a = {k: None for k in tools.ARGS_SCHEMA["required"]}
     a.update(args)
     return {**final(), "next": "tool", "tool": name, "args": a}
-
-
-class FakeEng:
-    def __init__(self, script):
-        self.script, self.calls, self.last = list(script), [], {}
-
-    def providers_in_order(self):
-        return ["anthropic"]
-
-    def ask_json(self, messages, system, schema, name="result", max_tokens=None):
-        self.calls.append(messages)
-        self.last = {"provider": "anthropic", "model": "fake-1"}
-        step = self.script.pop(0)
-        return (step(messages) if callable(step) else step), "anthropic", "native"
-
-
-class _Op(unittest.TestCase):
-    CFG = {"ai": {}}
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
-        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
-        for p in (mock.patch.object(fingerprint, "content_hash", lambda path=None, pids=(): "h1"),
-                  mock.patch.object(response, "protected_reason", lambda f, cfg=None: None),
-                  mock.patch.object(response, "has_live_session", lambda u, o="": False)):
-            p.start()
-            self.addCleanup(p.stop)
-
-    def incident(self, kind="reverse_shell", sev="crit", detail="shell → 203.0.113.5:4444", **target):
-        t = target or {"exe": "/usr/bin/python3", "ip": "203.0.113.5", "port": 4444, "pids": [4242]}
-        f = {"kind": kind, "sev": sev, "detail": detail, "target": t, "fp_key": f"{kind}|x"}
-        o = {"fp": "f" * 40, "tier": 1, "status": "canal cortado", "new": True}
-        return {"lead": (f, o), "members": [(f, o)], "title": detail, "sev": sev}
-
-    def judge(self, script, cfg=None, **kw):
-        eng = FakeEng(script)
-        j = operator.judge(self.incident(**kw), {"sets": {}}, cfg or self.CFG, eng_factory=lambda role: eng)
-        return j, eng
 
 
 class Investigation(_Op):

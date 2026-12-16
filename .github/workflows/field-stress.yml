@@ -41,51 +41,106 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
-      LAB: sudo -E env DEB=dist/arx_all.deb OUT=field-out LEARN_GAP_S=120 ENFORCE=${{ matrix.mode == 'enforce' && '1' || '' }}
-      ST: sudo -E env OUT=field-out DUR=600
+      LAB: sudo -E env DEB=dist/arx_all.deb LEARN_GAP_S=120 ENFORCE=${{ matrix.mode == 'enforce' && '1' || '' }}
+      ST: sudo -E env DUR=600
+      ARX_PRIVATE_TESTS_KEY_SET: ${{ secrets.ARX_PRIVATE_TESTS_KEY != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # lab/stress-lab.sh puede vivir en el repositorio privado de pruebas (ver ci.yml): entonces corre desde una copia
+      # del checkout fuera del espacio de trabajo, con su salida sellada, y TODO lo del lab de campo (field-lab.sh, su
+      # registrador de vuelo, resultados, diario) va a los registros cifrados: field-out no se usa y no se sube
+      - name: Private tests (own push and workflow_dispatch only)
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && env.ARX_PRIVATE_TESTS_KEY_SET == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ vars.ARX_PRIVATE_TESTS_REPO || format('{0}/Arx-pruebas', github.repository_owner) }}
+          ssh-key: ${{ secrets.ARX_PRIVATE_TESTS_KEY }}
+          path: arx-pruebas
+          persist-credentials: false
+      - name: Private tests out of the workspace, if any
+        run: |
+          python3 scripts/ci_private_tests.py prepare
+          if [ -f "$GITHUB_ENV" ] && grep -q '^ARX_PRIVATE_TESTS=' "$GITHUB_ENV"; then
+            set -a; . <(grep -E '^ARX_PRIVATE_(TESTS|LOGS)=' "$GITHUB_ENV"); set +a
+            python3 scripts/ci_private_tests.py tree "$RUNNER_TEMP/arx-tree"
+            export ARX_PRIVATE_TREE="$RUNNER_TEMP/arx-tree"
+          fi
+          python3 scripts/ci_private_tests.py stress-env >> "$GITHUB_ENV"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: stress-deb
           path: dist
       - name: Install, learn and seal (containers running)
-        run: $LAB PHASE=prepare bash lab/field-lab.sh
+        run: $LAB OUT="$STRESS_OUT" PHASE=prepare bash lab/field-lab.sh
       - name: Start guarding
-        run: $LAB PHASE=guard bash lab/field-lab.sh
+        run: $LAB OUT="$STRESS_OUT" PHASE=guard bash lab/field-lab.sh
       - name: Pressure baseline (none)
-        run: $ST KIND=baseline bash lab/stress-lab.sh
+        run: $ST OUT="$STRESS_OUT" KIND=baseline $STRESS
       - &save
-        if: always()
+        if: always() && env.STRESS_SEALED != 'true'
         name: Save so far
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stress-${{ matrix.os }}-${{ matrix.mode }}
           path: field-out
           overwrite: true
+      - &seal
+        if: always() && env.ARX_PRIVATE_LOGS != ''
+        name: Seal so far
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$ARX_PRIVATE_LOGS" 2>/dev/null || true
+          python3 scripts/ci_private_tests.py seal
+      - &save-sealed
+        if: always() && env.ARX_PRIVATE_LOGS != ''
+        name: Save so far, encrypted for the CI key
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: private-log-stress-${{ matrix.os }}-${{ matrix.mode }}
+          path: ${{ runner.temp }}/private-log.gpg
+          overwrite: true
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Pressure cpu (containers)
-        run: $ST KIND=cpu bash lab/stress-lab.sh
+        run: $ST OUT="$STRESS_OUT" KIND=cpu $STRESS
       - *save
+      - *seal
+      - *save-sealed
       - name: Pressure exec storm
-        run: $ST KIND=exec bash lab/stress-lab.sh
+        run: $ST OUT="$STRESS_OUT" KIND=exec $STRESS
       - *save
+      - *seal
+      - *save-sealed
       - name: Pressure pids
-        run: $ST KIND=pids bash lab/stress-lab.sh
+        run: $ST OUT="$STRESS_OUT" KIND=pids $STRESS
       - *save
+      - *seal
+      - *save-sealed
       - name: Pressure io (containers)
-        run: $ST KIND=io bash lab/stress-lab.sh
+        run: $ST OUT="$STRESS_OUT" KIND=io $STRESS
       - *save
+      - *seal
+      - *save-sealed
       - name: Pressure mem
-        run: $ST KIND=mem bash lab/stress-lab.sh
+        run: $ST OUT="$STRESS_OUT" KIND=mem $STRESS
       - *save
+      - *seal
+      - *save-sealed
       - name: Pressure all at once
-        run: $ST KIND=all bash lab/stress-lab.sh
+        run: $ST OUT="$STRESS_OUT" KIND=all $STRESS
       - name: Summary
         if: always()
         run: |
-          sudo journalctl -u arx --no-pager > field-out/journal.txt 2>&1 || true
-          sudo journalctl -k --no-pager -o short-monotonic > field-out/kernel.txt 2>&1 || true
-          sudo cp /var/lib/arx/incidents.jsonl field-out/ 2>/dev/null || true
-          sudo chown -R "$(id -u):$(id -g)" field-out
-          python3 lab/field/stress_summary.py field-out | tee -a "$GITHUB_STEP_SUMMARY"
+          # con el stress privado, también esto (diario, núcleo, incidentes y el resumen) va con lo sellado
+          D="${STRESS_OUT:-field-out}"; sudo mkdir -p "$D"
+          sudo journalctl -u arx --no-pager | sudo tee "$D/journal.txt" >/dev/null 2>&1 || true
+          sudo journalctl -k --no-pager -o short-monotonic | sudo tee "$D/kernel.txt" >/dev/null 2>&1 || true
+          sudo cp /var/lib/arx/incidents.jsonl "$D/" 2>/dev/null || true
+          sudo chown -R "$(id -u):$(id -g)" "$D"
+          if [ "${STRESS_SEALED:-false}" != true ]; then
+            python3 lab/field/stress_summary.py "$D" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            python3 scripts/ci_private_tests.py sealed --label "resumen del stress" -- python3 lab/field/stress_summary.py "$D"
+          fi
       - *save
+      - *seal
+      - *save-sealed

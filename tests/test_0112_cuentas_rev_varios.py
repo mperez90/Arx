@@ -22,10 +22,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config, sshsig, totp  # noqa: E402
 from arx.modules import pause, remote, selfprotect  # noqa: E402
-from test_0112_cuentas_bajas import _Base as _Local  # noqa: E402
-from test_0112_cuentas_bajas import code_for  # noqa: E402
-from test_0112_cuentas_gate import KEY, _Gate  # noqa: E402
-from test_0112_cuentas_llaves import TestKey  # noqa: E402
+from _cuentas_fake import _Accounts as _Local  # noqa: E402
+from _cuentas_fake import code_for  # noqa: E402
+from _cuentas_fake import KEY, _Gate  # noqa: E402
+from _cuentas_fake import TestKey  # noqa: E402
 
 T0 = 1_800_000_000.0
 

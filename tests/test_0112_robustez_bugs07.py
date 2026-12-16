@@ -1,5 +1,5 @@
-"""0.1.2 · robustez · bugs del núcleo del anexo 07: #2 (caché de licencia sin firma), #3 (el asistente pierde secretos),
-#6 (--json con códigos ANSI), #9 (--word-stdin lee la clave), #10 (copytruncate como log_tamper; systemctl sin plazo).
+"""0.1.2 · robustez · bugs del núcleo del anexo 07: #2 (caché de licencia), #3 (el asistente pierde secretos),
+#6 (--json con códigos ANSI), #9 (--word-stdin lee la clave), #10 (registros rotados; systemctl sin plazo).
 Corre con:  python -m unittest discover -s tests
 """
 import os

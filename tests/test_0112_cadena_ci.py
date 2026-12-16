@@ -242,6 +242,8 @@ class Pinning(unittest.TestCase):
     def test_the_labs_that_gate_the_release_use_pinned_images(self):
         """S-H12: lab, el job que es puerta de la release, corre contenedores: por digest, como los demás."""
         for rel in ("lab/lib.sh", "lab/docker-lab.sh", "lab/containers-lab.sh", "lab/stress-lab.sh"):
+            if not os.path.exists(os.path.join(ROOT, rel)):
+                continue        # vive en el repositorio privado de pruebas: lo mira la ejecución que las incluye
             text = read(rel)
             self.assertNotRegex(text, r"(?m)docker run[^\n]*\b(ubuntu|debian|alpine|nginx):[\w.-]+\s", rel)
         self.assertRegex(read("lab/systemd/Dockerfile"), r"(?m)^FROM ubuntu:22\.04@sha256:[0-9a-f]{64}$")

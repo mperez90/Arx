@@ -1,7 +1,6 @@
 """C2: la revisión de seguridad con TU modelo. El modelo lee hechos cotejados por Arx y propone solo del catálogo de
 AQUÍ; el código valida con tolerancia cero (un riesgo sin un hecho comprobado detrás, o una propuesta fuera del
-catálogo, se descarta); aplicar y deshacer piden la palabra, comprueban y se deshacen solos si algo falla; y el dueño
-de una carpeta no puede usar a Arx para cambiar el modo de un fichero ajeno con un enlace."""
+catálogo, se descarta); aplicar y deshacer piden la palabra, comprueban y se deshacen solos si algo falla."""
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -166,6 +165,8 @@ class Leaks(Tmp):
         self.assertNotIn(f"key-perms:{pub}", ids)
         self.assertFalse(any("link_key" in i or "id_ecdsa" in i for i in ids))
 
+
+class LeaksLinks(Tmp):
     def test_a_key_is_read_without_following_links(self):
         target = self.key("real", 0o644)
         link = os.path.join(self.d, "link")
@@ -174,13 +175,15 @@ class Leaks(Tmp):
         self.assertFalse(review._is_private_key(link))
 
 
-class KeyPerms(Tmp):
+class _KeyPermsBase(Tmp):
     def setUp(self):
         super().setUp()
         self.k = self.key(mode=0o644)
         self.pid = f"key-perms:{self.k}"
         self.patch(review, "catalog", lambda *a, **k: {self.pid: {"kind": "key-perms", "title": "t"}})
 
+
+class KeyPerms(_KeyPermsBase):
     def test_apply_and_undo(self):
         ok, msg = review.apply(self.pid)
         self.assertTrue(ok, msg)
@@ -193,6 +196,26 @@ class KeyPerms(Tmp):
         self.assertEqual(kinds[-2:], ["review_applied", "review_undone"])
         self.assertFalse(review.undo(self.pid)[0])   # ya deshecho: nada que deshacer
 
+    def test_undo_touches_only_the_same_file(self):
+        """Linux reutiliza el inodo liberado: el número solo no basta (CI, Python 3.12); el ctime tras el cambio sí."""
+        self.assertTrue(review.apply(self.pid)[0])
+        time.sleep(0.05)   # más que el grano del reloj de los ctime (un jiffy)
+        os.unlink(self.k)
+        with open(self.k, "wb") as f:   # otro fichero con el mismo nombre (otro inodo)
+            f.write(KEY)
+        os.chmod(self.k, 0o600)
+        review.undo(self.pid)
+        self.assertEqual(stat.S_IMODE(os.stat(self.k).st_mode), 0o600)
+
+    def test_what_does_not_apply_here_now_is_refused(self):
+        ok, msg = review.apply("upgrade:kernel")
+        self.assertFalse(ok)
+        self.assertIn("upgrade:kernel", msg)
+
+
+class KeyPermsLinks(_KeyPermsBase):
+    """El dueño de una carpeta no puede usar a Arx para cambiar el modo de un fichero ajeno con un enlace."""
+
     def test_undo_never_follows_a_link_put_in_the_key_place(self):
         """El dueño de ~/.ssh cambia la llave por un enlace a /etc/shadow: deshacer no le pone el modo antiguo."""
         victim = os.path.join(self.d, "shadow")
@@ -204,17 +227,6 @@ class KeyPerms(Tmp):
         os.symlink(victim, self.k)
         review.undo(self.pid)
         self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o600)
-
-    def test_undo_touches_only_the_same_file(self):
-        """Linux reutiliza el inodo liberado: el número solo no basta (CI, Python 3.12); el ctime tras el cambio sí."""
-        self.assertTrue(review.apply(self.pid)[0])
-        time.sleep(0.05)   # más que el grano del reloj de los ctime (un jiffy)
-        os.unlink(self.k)
-        with open(self.k, "wb") as f:   # otro fichero con el mismo nombre (otro inodo)
-            f.write(KEY)
-        os.chmod(self.k, 0o600)
-        review.undo(self.pid)
-        self.assertEqual(stat.S_IMODE(os.stat(self.k).st_mode), 0o600)
 
     def test_a_hard_link_to_another_file_is_never_touched(self):
         """Con fs.protected_hardlinks=0, un enlace duro a un fichero ajeno: ese fichero tiene dos nombres."""
@@ -242,11 +254,6 @@ class KeyPerms(Tmp):
         ok, _ = review.apply(self.pid)
         self.assertFalse(ok)
         self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o644)
-
-    def test_what_does_not_apply_here_now_is_refused(self):
-        ok, msg = review.apply("upgrade:kernel")
-        self.assertFalse(ok)
-        self.assertIn("upgrade:kernel", msg)
 
 
 class UnitHarden(Tmp):
