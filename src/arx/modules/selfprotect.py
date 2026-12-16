@@ -39,6 +39,13 @@ from arx.i18n import tr
 DROPIN = "/etc/systemd/system/arx.service.d/50-arx-protect.conf"
 DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refused. To lift it:  arx protect off\n"
                "[Unit]\nRefuseManualStop=yes\n")
+# 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly.service) se protege igual que el guardián
+DROPIN_DNS = "/etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf"
+DROPIN_DNS_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx-dnsearly` is refused. To lift it:  arx protect "
+                   "off\n[Unit]\nRefuseManualStop=yes\n")
+# las unidades de Arx que el núcleo protege y su papel (el vigía del DNS, como el guardián: systemd le manda SIGTERM y
+# él decide; lo demás, solo en un apagado)
+PROTECTED_UNITS = (("arx.service", 1), ("arx-gate.service", 2), ("arx-dnsearly.service", 3))   # bpflsm.ROLE_*
 SOCK_DIR = "/run/arx"
 SOCK = "/run/arx/gate.sock"
 CGROUP = "/sys/fs/cgroup/system.slice"
@@ -316,7 +323,8 @@ _forged: dict = {}             # unidad → el pid que systemd da y no es Arx (N
 _ambiguous: dict = {}          # unidad → los candidatos, cuando hay más de uno (verificación final N1)
 _unresolved: dict = {}         # unidad → cuándo se miró sin encontrar a nadie (para no recorrer /proc en cada pregunta)
 _doubt: dict = {}              # unidad → por qué hay duda: "many" (dos o más) o "early" (uno nacido antes del lanzamiento)
-_ROLE_ARGS = {"arx.service": ("guard",), "arx-gate.service": ("gate", "run")}
+_ROLE_ARGS = {"arx.service": ("guard",), "arx-gate.service": ("gate", "run"),
+              "arx-dnsearly.service": ("service", "dns-watch")}   # 0.1.2: el vigía del DNS
 MAIN_RECHECK_S = 10.0          # cada cuánto, con el MainPID ya aceptado, se mira si systemd dice otro
 UNRESOLVED_RECHECK_S = 1.5     # sin nadie (unidad parada, o rearrancando), cada cuánto se vuelve a buscar
 LINEAGE_DEPTH = 16
@@ -386,6 +394,12 @@ _unit_cache: dict = {"on": False, "data": {}, "at": {}}
 _unit_wake = threading.Event()
 
 
+def _identity_units() -> tuple[str, ...]:
+    """Las unidades de Arx cuya identidad se sigue: el guardián, el gate y, si está instalado, el vigía del DNS."""
+    from arx.modules import dnsearly
+    return (*_UNITS, dnsearly.UNIT) if os.path.exists(dnsearly.UNIT_PATH) else _UNITS
+
+
 def _gate_props() -> tuple[str, ...]:
     return ("MainPID", "ControlPID", "ActiveState", "Type", "InactiveExitTimestampMonotonic",
             "ActiveEnterTimestampMonotonic", "StateChangeTimestampMonotonic", "DropInPaths", "InvocationID",
@@ -394,11 +408,12 @@ def _gate_props() -> tuple[str, ...]:
 
 def _refresh_units() -> None:
     from arx import sdbus
-    got = sdbus.show_many(_UNITS, _gate_props())
+    units = _identity_units()
+    got = sdbus.show_many(units, _gate_props())
     if got is None:
         return
     now = time.monotonic()
-    for unit in _UNITS:
+    for unit in units:
         if isinstance(got.get(unit), dict):
             _unit_cache["data"][unit] = got[unit]
             _unit_cache["at"][unit] = now
@@ -429,7 +444,7 @@ def unit_cache_stale(now: float | None = None) -> list[str]:
     if not _unit_cache["on"]:
         return []
     now = time.monotonic() if now is None else now
-    return [u for u in _UNITS if now - _unit_cache["at"].get(u, -1e18) > UNIT_STALE_S]
+    return [u for u in _identity_units() if now - _unit_cache["at"].get(u, -1e18) > UNIT_STALE_S]
 
 
 _memory = {"locked": None, "why": None}
@@ -813,7 +828,7 @@ def _cgfiles_key(root: str) -> tuple | None:
     """Qué cgroup es cada unidad (su inodo, que cambia si systemd la recrea); None si alguna tiene cgroups dentro o no
     se sabe: entonces se recorre siempre (uno de dentro recreado tendría ficheros nuevos con la misma cuenta)."""
     key = []
-    for unit in ("arx.service", "arx-gate.service"):
+    for unit, _role in PROTECTED_UNITS:
         d = os.path.join(root, unit)
         try:
             ino = os.stat(d).st_ino
@@ -842,7 +857,7 @@ def arx_cgfiles(root: str = CGROUP, now: float | None = None) -> dict[int, int]:
 def _arx_cgfiles(root: str) -> dict[int, int]:
     from arx.modules import bpflsm
     out: dict[int, int] = {}
-    for unit, role in (("arx.service", bpflsm.ROLE_GUARD), ("arx-gate.service", bpflsm.ROLE_GATE)):
+    for unit, role in PROTECTED_UNITS:
         for dirpath, _dirs, files in os.walk(os.path.join(root, unit)):
             try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
                 out[os.stat(dirpath).st_ino] = role
@@ -864,15 +879,17 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
 
 def arx_procs(root: str = CGROUP) -> dict[int, int]:
     """{tgid: rol} de los procesos de Arx: el guardián (rol 1), el gate (rol 2) y lo que lanzan (ROLE_CHILD: protegidos
-    como objetivo, sin poder actuar sobre el guardián ni el gate; verificación N4)."""
+    como objetivo, sin poder actuar sobre el guardián ni el gate; verificación N4). 0.1.2: el vigía del DNS (rol 3) y lo
+    que descienda de él (no lanza procesos), con su rol: protegido como objetivo y, como actor, uno de fuera."""
     from arx.modules import bpflsm
     out: dict[int, int] = {}
-    for unit, role in (("arx.service", bpflsm.ROLE_GUARD), ("arx-gate.service", bpflsm.ROLE_GATE)):
+    for unit, role in PROTECTED_UNITS:
+        child = bpflsm.ROLE_WATCH if role == bpflsm.ROLE_WATCH else bpflsm.ROLE_CHILD
         for i, p in enumerate(_procs_of(unit, root)):
-            out.setdefault(p, role if i == 0 else bpflsm.ROLE_CHILD)
+            out.setdefault(p, role if i == 0 else child)
         for cand in _ambiguous.get(unit) or []:    # verificación final N1: con dudas, todos protegidos y ninguno servicio
             for p in _lineage(cand):
-                out.setdefault(p, bpflsm.ROLE_CHILD)
+                out.setdefault(p, child)
     return out
 
 
@@ -993,7 +1010,7 @@ def _own_stop_post(value: str) -> bool:
 def unit_foreign(unit: str) -> tuple[list[str], list[str]]:
     """(drop-ins, órdenes Exec*) de una unidad de Arx que Arx no puso (verificación final N3)."""
     sh = _systemd_show(unit, ("DropInPaths",) + UNIT_EXEC_PROPS)
-    own = (DROPIN,) if unit == "arx.service" else ()
+    own = {"arx.service": (DROPIN,), "arx-dnsearly.service": (DROPIN_DNS,)}.get(unit, ())
     # solo los de la unidad o de un prefijo de ella (arx.service.d, arx-.service.d): los de todo servicio (service.d,
     # p. ej. el 10-timeout-abort.conf de Fedora) no son contra Arx; si meten una orden Exec*, se ve abajo igual
     dropins = [d for d in (sh.get("DropInPaths") or "").split()
@@ -1700,7 +1717,10 @@ class Keeper:
         for pid, role in procs.items():
             if role == bpflsm.ROLE_CHILD:
                 continue
-            unit = "arx.service" if role == bpflsm.ROLE_GUARD else "arx-gate.service"
+            unit = {bpflsm.ROLE_GUARD: "arx.service", bpflsm.ROLE_GATE: "arx-gate.service",
+                    bpflsm.ROLE_WATCH: "arx-dnsearly.service"}.get(role)
+            if unit is None:
+                continue
             cg, want = _proc_cgroup(pid), _unit_cgroup(unit)
             key = ("moved", pid, cg)
             if cg is not None and cg != want and key not in told:
@@ -1716,7 +1736,7 @@ class Keeper:
             return
         if unit_cache_stale():       # verificación de c0dbcc0 (baja): sin noticias de systemd, no se barre nada
             return
-        for unit in ("arx.service", "arx-gate.service"):
+        for unit in _identity_units():
             main = _main_pid(unit)
             if main is None or unit in _ambiguous:
                 continue
@@ -1801,14 +1821,14 @@ class Keeper:
                                     "pids": new[:20], "n": len(new), "what": what})
 
     def _audit_units(self, now: float | None = None) -> None:
-        """Cada UNIT_CHECK_S: drop-ins y órdenes Exec* de arx.service y arx-gate.service que Arx no puso (verificación
-        final N3). Un aviso por cada cosa distinta que aparece."""
+        """Cada UNIT_CHECK_S: drop-ins y órdenes Exec* de arx.service, arx-gate.service y arx-dnsearly.service que Arx
+        no puso (verificación final N3). Un aviso por cada cosa distinta que aparece."""
         now = time.monotonic() if now is None else now
         if now - self.__dict__.get("_units_at", -1e9) < UNIT_CHECK_S:
             return
         self._units_at = now
         told = self.__dict__.setdefault("_units_told", {})
-        for unit in ("arx.service", "arx-gate.service"):
+        for unit in _identity_units():
             dropins, execs = unit_foreign(unit)
             sig = (tuple(dropins), tuple(execs))
             if not dropins and not execs:
@@ -3790,8 +3810,13 @@ class StopPolicy:
     palabra (el gate la comprueba con la de SU arranque y solo adopta una nueva tras abrir con la anterior). Si no, se
     anota, se avisa y se sigue."""
 
-    def __init__(self, cfg: dict | None, record=None):
+    def __init__(self, cfg: dict | None, record=None, shutdown=None, live_settings: bool = False):
+        """`shutdown`: cómo saber si hay un apagado en curso (por defecto, los trabajos de systemd con `systemctl`; el
+        vigía del DNS, que no lanza procesos, pregunta por el socket de systemd). `live_settings`: la protección puesta
+        DESPUÉS de arrancar también cuenta (quitarla en el disco no la quita: solo la ventana de una cuenta)."""
         self.cfg = cfg or {}
+        self.shutdown = shutdown
+        self.live_settings = live_settings
         self.word = word_print((self.cfg or {}).get("auth_word"))
         self.record = record
         self.refused = 0
@@ -3800,9 +3825,15 @@ class StopPolicy:
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
         self.why_refused = None
-        if not settings(self.cfg)["enabled"]:
+        enabled = settings(self.cfg)["enabled"]
+        if not enabled and self.live_settings:
+            try:
+                enabled = settings(config.load_config())["enabled"]
+            except Exception:  # noqa: BLE001
+                enabled = False
+        if not enabled:
             return "off"
-        if shutting_down():
+        if (self.shutdown or shutting_down)():
             ask_gate({"op": "shutdown"})
             return "shutdown"
         if os.path.exists(PLANNED_STOP) and package_transaction():
@@ -3868,6 +3899,7 @@ class StopPolicy:
                 guardian_leave_secrets()
             except Exception:  # noqa: BLE001
                 pass
+            self.left = why   # por qué se fue (el vigía del DNS lo dice en su diario)
             raise SystemExit(0)
         self.refused += 1
         if self.record and self.why_refused:   # una bajada de versión sin permiso: ya se apuntó y se avisó
@@ -3887,25 +3919,43 @@ class StopPolicy:
 
 
 # ── el drop-in de systemd ────────────────────────────────────────────────────
+def dropins() -> dict[str, str]:
+    """{ruta: texto} de los drop-ins de la autoprotección."""
+    return {DROPIN: DROPIN_TEXT, DROPIN_DNS: DROPIN_DNS_TEXT}
+
+
+def _dropins_wanted() -> dict[str, str]:
+    """Los drop-ins que tocan: el del guardián siempre; el del vigía del DNS, si su unidad está instalada."""
+    from arx.modules import dnsearly
+    out = {DROPIN: DROPIN_TEXT}
+    if os.path.exists(dnsearly.UNIT_PATH):
+        out[DROPIN_DNS] = DROPIN_DNS_TEXT
+    return out
+
+
 def write_dropin() -> bool:
     try:
-        os.makedirs(os.path.dirname(DROPIN), mode=0o755, exist_ok=True)
         from arx.modules import safepath
-        if safepath.replace_file(DROPIN, DROPIN_TEXT.encode(), 0o644) != "ok":
-            return False
+        for path, text in _dropins_wanted().items():
+            os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+            if safepath.replace_file(path, text.encode(), 0o644) != "ok":
+                return False
     except OSError:
         return False
     return _daemon_reload()
 
 
 def remove_dropin() -> bool:
-    try:
-        os.unlink(DROPIN)
-    except FileNotFoundError:
-        return True   # no estaba: nada que recargar
-    except OSError:
-        return False
-    return _daemon_reload()
+    removed, ok = False, True
+    for path in dropins():
+        try:
+            os.unlink(path)
+            removed = True
+        except FileNotFoundError:
+            continue   # no estaba
+        except OSError:
+            ok = False
+    return (_daemon_reload() if removed else True) and ok
 
 
 def _daemon_reload() -> bool:
@@ -5019,7 +5069,7 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
 
 
 def _keep_dropin(cfg_at_start: dict | None) -> list[dict]:
-    if not settings(cfg_at_start)["enabled"] or os.path.exists(DROPIN):
+    if not settings(cfg_at_start)["enabled"] or all(os.path.exists(p) for p in _dropins_wanted()):
         return []
     st = ask_gate({"op": "status"}) or {}
     if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():

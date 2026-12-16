@@ -363,7 +363,7 @@ class Uninstall(Base):
         # /proc, no por el cgroup; N4: los hijos con su propio rol)
         mains = {"arx.service": 100, "arx-gate.service": 200}
         ppid = {100: 1, 101: 100, 200: 1}
-        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: mains[unit]), \
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: mains.get(unit)), \
                 mock.patch.object(selfprotect, "_children", lambda pid: [c for c, p in ppid.items() if p == pid]):
             self.assertEqual(selfprotect.arx_procs(root), {100: 1, 101: bpflsm.ROLE_CHILD, 200: 2})
 

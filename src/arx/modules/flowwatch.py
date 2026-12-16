@@ -79,9 +79,8 @@ def bytecode(lo: int, hi: int) -> bytes:
 
 
 def bytecode_not(ports) -> bytes:
-    """Revisión #8: el filtro por NEGACIÓN de los puertos en escucha (con el rango efímero, un implante que hace bind a
-    un puerto bajo, el 20000, no se volcaba): un socket cuyo puerto local es uno en escucha es de entrada y se rechaza;
-    todo lo demás, de salida, pasa. El núcleo (inet_diag_bc_audit) solo admite «yes» hacia la prueba siguiente y «no»
+    """Revisión #8: el filtro por NEGACIÓN de los puertos en escucha: un socket cuyo puerto local es uno en escucha es
+    de entrada y se rechaza; todo lo demás, de salida, pasa, sea cual sea su puerto local. El núcleo (inet_diag_bc_audit) solo admite «yes» hacia la prueba siguiente y «no»
     hacia una prueba de esa cadena, al final (acepta) o 4 bytes más allá (rechaza). Por puerto p, dos pruebas: ≥p (si
     no, al bloque siguiente) y ≥p+1 (si no, es p: rechazo); para 65535, ≤65534 (tras ≥65535, nunca: rechazo)."""
     ports = sorted({int(p) for p in ports if 0 < int(p) < 65536})[:256]
@@ -95,9 +94,9 @@ def bytecode_not(ports) -> bytes:
     return out
 
 
-def _request(family: int, ports: tuple[int, int] | None = None, not_ports=None) -> bytes:
-    req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 1 << (INET_DIAG_INFO - 1), 0, 1 << TCP_ESTABLISHED) + \
-        b"\0" * 48
+def _request(family: int, ports: tuple[int, int] | None = None, not_ports=None, states: int | None = None) -> bytes:
+    states = 1 << TCP_ESTABLISHED if states is None else states
+    req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 1 << (INET_DIAG_INFO - 1), 0, states) + b"\0" * 48
     bc = bytecode_not(not_ports) if not_ports else (bytecode(*ports) if ports else b"")
     if bc:
         req += struct.pack("=HH", 4 + len(bc), INET_DIAG_REQ_BYTECODE) + bc
@@ -145,9 +144,11 @@ def parse_dump(data: bytes) -> tuple[list[dict], bool]:
         fam, state, _t, _r, sport, dport, src, dst, _if, cookie, _e, _rq, _wq, uid, inode = _MSG.unpack_from(body)
         if fam not in (socket.AF_INET, socket.AF_INET6):
             continue
+        # la cookie como número (única en el host mientras el socket vive): así se guarda entre reinicios de Arx y se
+        # compara con la que vio el vigía del DNS desde el arranque
         sock = {"family": fam, "state": state, "sport": struct.unpack("!H", sport)[0],
                 "dport": struct.unpack("!H", dport)[0], "src": _addr(fam, src), "dst": _addr(fam, dst),
-                "cookie": cookie, "uid": uid, "inode": inode, "mark": None}
+                "cookie": int.from_bytes(cookie, "little"), "uid": uid, "inode": inode, "mark": None}
         a = _MSG.size
         while a + 4 <= len(body):
             alen, atype = struct.unpack_from("=HH", body, a)
@@ -181,10 +182,12 @@ def listen_ports_here() -> set[int]:
     return out
 
 
-def dump_tcp(timeout: float = 3.0, outbound_only: bool = False, sport: int | None = None) -> list[dict] | None:
+def dump_tcp(timeout: float = 3.0, outbound_only: bool = False, sport: int | None = None,
+             states: int | None = None) -> list[dict] | None:
     """Los sockets TCP establecidos del espacio de red de este hilo, con su tcp_info. None si no se puede.
     `outbound_only`: los que no tienen como puerto local uno en escucha (filtro en el núcleo); `sport`: solo ese puerto
-    local (la búsqueda de un socket concreto: revisión #13, sin volcarlo todo)."""
+    local (la búsqueda de un socket concreto: revisión #13, sin volcarlo todo); `states`: la máscara de estados TCP
+    (por defecto, los establecidos)."""
     try:
         s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
     except (OSError, AttributeError):
@@ -194,7 +197,7 @@ def dump_tcp(timeout: float = 3.0, outbound_only: bool = False, sport: int | Non
         s.settimeout(timeout)
         listen = listen_ports_here() if outbound_only and sport is None else None
         for fam in (socket.AF_INET, socket.AF_INET6):
-            s.send(_request(fam, (sport, sport) if sport else None, not_ports=listen))
+            s.send(_request(fam, (sport, sport) if sport else None, not_ports=listen, states=states))
             while True:
                 data = s.recv(1 << 17)
                 if not data:
@@ -286,7 +289,7 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                 # su último muestreo (o tras el arranque del host: antes no había conexión). None: no se sabe
                 opened = _opened_before_restart(cookie)
                 conns[cookie] = [segs, nbytes, opened[1] if opened else now,
-                                 opened[0] if opened else _opened_after_floor()]
+                                 opened[0] if opened else _opened_after_floor(cookie, netns)]
                 continue
             if segs is None or prev[0] is None or segs < prev[0]:
                 prev[0], prev[1] = segs, nbytes
@@ -367,14 +370,25 @@ def _opened_before_restart(cookie):
     return _restart["cookies"].get(cookie) if isinstance(cookie, int) else None
 
 
-def _opened_after_floor():
+def _opened_after_floor(cookie=None, netns=None):
     """Lo más temprano en que pudo abrirse una conexión que este muestreo trae por primera vez: el muestreo anterior;
-    en el primero tras arrancar Arx, el último muestreo del Arx de antes (o el arranque del host)."""
+    en el primero tras arrancar Arx, el último muestreo del Arx de antes (o el arranque del host). 0.1.2: una conexión
+    del host que no existía cuando el vigía del DNS empezó a escuchar en este arranque (antes de la red) se abrió
+    después de ese momento."""
     last = _state.get("last_round")
     if last is not None:
         return last
     _load_restart()
-    return _restart["floor"]
+    floor = _restart["floor"]
+    if isinstance(cookie, int) and not netns:
+        try:
+            from arx.modules import dnsearly
+            early = dnsearly.before()
+        except Exception:  # noqa: BLE001
+            early = None
+        if early and cookie not in early[1]:
+            floor = early[0] if floor is None else max(floor, early[0])
+    return floor
 
 
 def _persist_openings(now: float) -> None:
@@ -405,9 +419,8 @@ def _dns_saw_opening(cookies, now: float | None = None) -> bool:
         return False
     with _lock:
         win = {c: ((v[3] if len(v) > 3 else None), v[2]) for f in _flows.values() for c, v in (f.get("c") or {}).items()}
-    floor = _opened_after_floor()
     for c in cookies:
-        after, first = win.get(c, (floor, now))
+        after, first = win[c] if c in win else (_opened_after_floor(c), now)
         if after is not None and dnstunnel.watched(after, first, now):
             return True
     return False
@@ -736,9 +749,8 @@ def status() -> dict:
 
 
 # ── Punto 8 de la revisión: la orden y su llegada ─────────────────────────────
-# Un implante con intervalos normales (ni ritmo ni persistencia que lo delaten: se conecta cuando quiere, por HTTPS) se
-# delata por lo que hace con lo que recibe: le llega una orden y, al momento, un descendiente del dueño del socket
-# ejecuta una shell o un intérprete. Del exec (el conector de procesos) a su llegada: los antecesores del proceso nuevo,
+# Arx mira también qué pasa con lo que llega por una conexión de salida, tenga el ritmo que tenga: le llega una orden
+# y, al momento, un descendiente del dueño del socket ejecuta una shell o un intérprete. Del exec (el conector de procesos) a su llegada: los antecesores del proceso nuevo,
 # sus sockets de salida y, de cada uno, cuánto hace que recibió datos (tcpi_last_data_recv). Lo recibido hace menos de
 # CMD_RECV_MS es una orden que llegó. Una vez no es nada (pip descarga y
 # ejecuta setup.py); CMD_MIN veces hacia el mismo destino, y además una IP que nadie resolvió, una conexión que dura o un
@@ -785,10 +797,44 @@ def _socket_inodes(pid: int, proc: str) -> list[int]:
     return out
 
 
+def _note_arrivals(socks, owners: dict, base: str, now: float, proc: str) -> dict | None:
+    """De un volcado, los sockets de los antecesores que acaban de recibir algo: se anotan. El primero, o None."""
+    from arx.modules import selfnet
+    hit = None
+    for s in socks:
+        owner = owners.get(s.get("inode"))
+        recv = s.get("last_data_recv")
+        if owner is None or recv is None or recv > CMD_RECV_MS:
+            continue
+        if s.get("mark") == selfnet.OWN_MARK or _skip(s["dst"], s["dport"]):
+            continue
+        try:
+            owner_exe = os.readlink(f"{proc}/{owner}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+        key = (s["uid"], owner_exe, s["dst"], s["dport"])
+        unit = _unit_name(owner, proc)
+        with _lock:
+            known_entry = key in _cmd
+        foreign = None if known_entry else _foreign_program(owner, owner_exe, proc)
+        with _lock:
+            e = _cmd.pop(key, None) or {"n": 0, "first": now, "shells": [], "cookies": [], "unit": unit,
+                                        "unpackaged": foreign}
+            e.update(n=e["n"] + 1, last=now, pid=owner)
+            if base not in e["shells"] and len(e["shells"]) < 4:
+                e["shells"].append(base)
+            if s.get("cookie") not in e["cookies"] and len(e["cookies"]) < 8:
+                e["cookies"].append(s.get("cookie"))
+            _cmd[key] = e
+            while len(_cmd) > CMD_KEYS_MAX:
+                _cmd.popitem(last=False)
+        hit = hit or {"owner": owner, "exe": owner_exe, "dst": s["dst"], "port": s["dport"], "shell": base}
+    return hit
+
+
 def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=None) -> dict | None:
     """Del hilo de exec: si `pid` es una shell o un intérprete y a un antecesor suyo acaba de llegarle algo por un socket
     de salida, se anota (sin juzgar: lo juzga el barrido). Acotado por segundo."""
-    from arx.modules import selfnet
     try:
         base = os.path.basename(os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)"))
     except OSError:
@@ -822,41 +868,21 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
             owners.setdefault(ino, cur)
     if not owners:
         return None
+    reused = False
     if socks is None:
         # el volcado tiene que ser de DESPUÉS de este exec (si no, una orden que llegó después del volcado anterior no
         # se vería): solo se reutiliza dentro de una tanda de avisos (50 ms)
         if mono - _cmd_socks["at"] > CMD_DUMP_REUSE_S or _cmd_socks["socks"] is None:
             _cmd_socks.update(at=mono, socks=dump_tcp(outbound_only=True) or [])
+        else:
+            reused = True
         socks = _cmd_socks["socks"]
-    hit = None
-    for s in socks:
-        owner = owners.get(s.get("inode"))
-        recv = s.get("last_data_recv")
-        if owner is None or recv is None or recv > CMD_RECV_MS:
-            continue
-        if s.get("mark") == selfnet.OWN_MARK or _skip(s["dst"], s["dport"]):
-            continue
-        try:
-            owner_exe = os.readlink(f"{proc}/{owner}/exe").removesuffix(" (deleted)")
-        except OSError:
-            continue
-        key = (s["uid"], owner_exe, s["dst"], s["dport"])
-        unit = _unit_name(owner, proc)
-        with _lock:
-            known_entry = key in _cmd
-        foreign = None if known_entry else _foreign_program(owner, owner_exe, proc)
-        with _lock:
-            e = _cmd.pop(key, None) or {"n": 0, "first": now, "shells": [], "cookies": [], "unit": unit,
-                                        "unpackaged": foreign}
-            e.update(n=e["n"] + 1, last=now, pid=owner)
-            if base not in e["shells"] and len(e["shells"]) < 4:
-                e["shells"].append(base)
-            if s.get("cookie") not in e["cookies"] and len(e["cookies"]) < 8:
-                e["cookies"].append(s.get("cookie"))
-            _cmd[key] = e
-            while len(_cmd) > CMD_KEYS_MAX:
-                _cmd.popitem(last=False)
-        hit = hit or {"owner": owner, "exe": owner_exe, "dst": s["dst"], "port": s["dport"], "shell": base}
+    hit = _note_arrivals(socks, owners, base, now, proc)
+    if hit is None and reused:
+        # el volcado de la tanda se hizo para otro exec de esos mismos milisegundos: lo que le llegó a ESTE pudo llegar
+        # justo después. Sin nada en él, se vuelve a mirar el núcleo una vez
+        _cmd_socks.update(at=time.monotonic(), socks=dump_tcp(outbound_only=True) or [])
+        hit = _note_arrivals(_cmd_socks["socks"], owners, base, now, proc)
     return hit
 
 

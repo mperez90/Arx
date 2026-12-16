@@ -23,12 +23,14 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
+BOOT = NOW.timestamp() - 100000.0
 IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
        "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
        "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
-       "tpm"]                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
+       "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
+       "dns_boot"]                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
 
 
 def _isolate():
@@ -48,8 +50,8 @@ class Host(unittest.TestCase):
     def setUp(self):
         self.d = _isolate()
         from arx import config, i18n
-        from arx.modules import (baseline, canaries, doctor, fusefence, guard, hardening, mac, response, selinux,
-                                 sensors, service)
+        from arx.modules import (baseline, canaries, dnsearly, doctor, fusefence, guard, hardening, mac, response,
+                                 selinux, sensors, service)
         self.doc, self.config, self.guard, self.service = doctor, config, guard, service
         self.selinux_mode, self.aa = ["disabled"], [None]  # ni el SELinux ni el AppArmor del host que corre las pruebas
         i18n.set_lang("en")  # los textos se comprueban en inglés; la traducción la cubre la prueba del catálogo
@@ -67,6 +69,7 @@ class Host(unittest.TestCase):
             "systemctl is-active arx-revive.timer": (0, "active\n"),
             "timedatectl show -p NTPSynchronized --value": (0, "yes\n"),
             "nft list tables": (0, "table inet arx\ntable inet filter\n"),
+            "systemctl show arx-dnsearly.service -p ActiveState": (0, "ActiveState=active\n"),
             "nft list sets": (0, "table inet arx {\n\tset block_ipv4 {\n\t}\n\tset ok4 {\n\t}\n\tset watched2 {\n\t}\n}\n"
                                  "table inet filter {\n\tset blackhole {\n\t}\n}\n"),
         }
@@ -100,6 +103,12 @@ class Host(unittest.TestCase):
         self.which = {"auditctl": "/usr/sbin/auditctl"}
         self.findings: list = []
         self.hardening = {"score": 91, "max": 100, "todo": [], "checked": 24}
+        self.dns_units = [True, True]
+        self.dns = {"same_boot": True, "at": NOW.timestamp() - 3, "listening": True, "bound": True, "rule": True,
+                    "error": None, "spans": [(BOOT + 4.0, NOW.timestamp() - 3)], "resolved": {}, "before_at": BOOT + 4.5,
+                    "before": frozenset(), "net_up": False, "boot_s": 4.4, "refused": 0, "refused_at": None,
+                    "started": BOOT + 3.9,
+                    "answers": 812, "restart": None, "pid": 400, "code": "x"}
         config.save_config({"providers": {"openai": "gpt-test"}, "fallback_order": ["openai"],
                             "notify": {"webhook_url": "https://hooks.example/x"}, "telemetry": {"consent": "no"},
                             "witness": {"targets": [{"url": "https://w.example:8445", "pin": "ab" * 32,
@@ -126,7 +135,10 @@ class Host(unittest.TestCase):
                 (mac, "permissive_domains", lambda ptype="targeted": set()),
                 (hardening, "score", lambda items=None: dict(self.hardening)),
                 # L4-7: ni la configuración de FUSE ni los montajes del host que corre las pruebas
-                (fusefence, "conf_allows_other", lambda paths=None: None), (fusefence, "untrusted_mounts", lambda: ())]:
+                (fusefence, "conf_allows_other", lambda paths=None: None), (fusefence, "untrusted_mounts", lambda: ()),
+                # 0.1.2: el vigía del DNS desde el arranque, instalado y escuchando desde antes de la red
+                (doctor, "_dns_watch_units", lambda: tuple(self.dns_units)),
+                (dnsearly, "store", lambda force=False: self.dns)]:
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -332,6 +344,51 @@ class WatcherTests(Host):
     def test_an_unknown_mode_is_not_taken_for_ok(self):
         self.watch["sensitive_files"] = {"mode": "something-new"}
         self.assertEqual(self.check("file_watch")["status"], "warn")
+
+
+class DnsBootTests(Host):
+    """0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)."""
+
+    def test_listening_from_before_the_network_is_ok_and_says_since_when(self):
+        c = self.check("dns_boot")
+        self.assertEqual(c["status"], "ok", c)
+        self.assertIn("812 DNS answer(s)", c["detail"])
+        self.assertIn("since 4 s after boot", c["detail"])
+
+    def test_not_installed_yet_points_to_the_refresh(self):
+        self.dns_units[1] = False
+        c = self.check("dns_boot")
+        self.assertEqual((c["status"], c["fix"]), ("warn", "sudo arx service refresh-maintenance"))
+
+    def test_a_stopped_unit_is_a_failure(self):
+        self.answers["systemctl show arx-dnsearly.service -p ActiveState"] = (0, "ActiveState=inactive\n")
+        c = self.check("dns_boot")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("inactive", c["detail"])
+
+    def test_what_it_wrote_must_be_fresh_and_of_this_boot(self):
+        self.dns["at"] = NOW.timestamp() + 0.4             # escrito mientras doctor miraba: es de ahora
+        self.assertEqual(self.check("dns_boot")["status"], "ok")
+        self.dns["at"] = NOW.timestamp() - 600
+        self.assertEqual(self.check("dns_boot")["status"], "fail")
+        self.dns.update(at=NOW.timestamp() - 2, same_boot=False)
+        self.assertEqual(self.check("dns_boot")["status"], "fail")
+
+    def test_without_its_group_or_its_rule_it_does_not_listen(self):
+        self.dns.update(bound=False, error="OSError: busy")
+        c = self.check("dns_boot")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("NFLOG group 10", c["detail"])
+        self.dns.update(bound=True, rule=False)
+        c = self.check("dns_boot")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("inet arx", c["detail"])
+
+    def test_started_after_the_network_is_a_warning_until_the_next_boot(self):
+        self.dns["net_up"] = True
+        c = self.check("dns_boot")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("next boot", c["fix"])
 
 
 class AuditdTests(Host):

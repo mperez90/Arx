@@ -825,6 +825,7 @@ sudo arx service uninstall
 |---|---|
 | `arx.service` | el guardián (`arx guard`), endurecido, reiniciado si falla |
 | `arx-firewall.service` | repone la contención de Arx en el kernel al principio del arranque |
+| `arx-dnsearly.service` | escucha las respuestas DNS que recibe este host desde el arranque, antes de que haya red, para el guardián |
 | `arx-down.service` | informa del estado real de reinicio de Arx cuando falla |
 | `arx-revive.timer` | cada 15 minutos, vuelve a arrancar Arx si quedó caído tras un fallo |
 | `arx-maintenance.slice` | aquí corren las comprobaciones con apt y dpkg, fuera de la memoria del guardián |
@@ -858,8 +859,8 @@ Si alguien para Arx, o edita su unidad o sus ficheros, te avisa por tus canales 
 `systemctl restart`, por ejemplo tras una actualización de Python con needrestart, queda como aviso
 medio y no se envía.
 
-El resto de acciones de `service` (`restore`, `stopped`, `down`, `refresh-maintenance`) las ejecutan
-systemd y el paquete. No hace falta ejecutarlas a mano.
+El resto de acciones de `service` (`restore`, `dns-watch`, `stopped`, `down`, `refresh-maintenance`) las
+ejecutan systemd y el paquete. No hace falta ejecutarlas a mano.
 
 ---
 

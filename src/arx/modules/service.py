@@ -431,6 +431,8 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     systemctl("daemon-reload", check=False)
     systemctl("enable", "arx-firewall", check=False)
     systemctl("enable", "--now", "arx-revive.timer", check=False)
+    # 0.1.2: las respuestas DNS desde el arranque, en su proceso propio (antes que la red y que el guardián)
+    _install_dnsearly(exec_start or _default_exec())
     # W5/W8: el proceso de permisos (identidad de quien abre shadow/sudoers/llaves; bloqueo previo si lo activas).
     # Va antes que el guardián: así el guardián nunca abre un grupo de permiso propio.
     systemctl("enable", "--now", "arx-gate", check=False)
@@ -506,6 +508,15 @@ def _install_gate(exec_start: str, start: bool = True) -> bool:
         return False
 
 
+def _install_dnsearly(exec_start: str) -> bool:
+    """0.1.2: escribe (y sella) arx-dnsearly.service, pone su regla y lo arranca. Un fallo aquí nunca impide lo demás."""
+    try:
+        from arx.modules import dnsearly
+        return dnsearly.install_unit(exec_start, start=True)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def refresh_maintenance() -> int:
     """Una actualización instala el slice sin rearrancar ni resellar units que no escribió."""
     if not (_systemd_available() and _is_root()):
@@ -519,6 +530,12 @@ def refresh_maintenance() -> int:
     _refresh_own_units(sealed)
     config.write_json(config.state_dir() / "self.json", sealed)
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
+    from arx.modules import dnsearly
+    if not os.path.exists(dnsearly.UNIT_PATH):   # 0.1.2: el vigía del DNS desde el arranque llega con la actualización
+        m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
+        if m:
+            _install_dnsearly(isolated(m.group(1)))
+    # si ya estaba, sigue: con el código nuevo se reinicia él solo cuando el guardián mira el DNS (sin un tramo a ciegas)
     from arx.modules import selfprotect
     if selfprotect.settings(config.load_config())["enabled"]:   # B4: el preinst lo quitó para parar; vuelve
         selfprotect.write_dropin()
@@ -572,10 +589,11 @@ def _refresh_own_units(sealed: dict) -> list[str]:
                  path=UNIT_PATH))
         return []
     exec_start, enforce = isolated(m.group(1)), bool(m.group(2))
-    from arx.modules import gate
+    from arx.modules import dnsearly, gate
     wanted = {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
               DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(),
-              REVIVE_TIMER_PATH: revive_timer_text(), gate.UNIT_PATH: gate.unit_text(exec_start)}
+              REVIVE_TIMER_PATH: revive_timer_text(), gate.UNIT_PATH: gate.unit_text(exec_start),
+              dnsearly.UNIT_PATH: dnsearly.unit_text(exec_start)}
     done = []
     for path, text in wanted.items():
         now = _sha(path)
@@ -616,7 +634,8 @@ def clear_upgrade_mark(env=None) -> bool:
 def _units() -> tuple:
     return (UNIT_PATH, EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, REVIVE_TIMER_PATH,
             MAINTENANCE_SLICE_PATH)
-DROPIN_DIRS = tuple(f"{p}.d" for p in _units())
+DNSEARLY_UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"   # = dnsearly.UNIT_PATH (sellada aparte, como el gate)
+DROPIN_DIRS = tuple(f"{p}.d" for p in (*_units(), DNSEARLY_UNIT_PATH))
 
 
 def _sha(path: str) -> str | None:
@@ -905,11 +924,12 @@ def _own_dropin(path: str) -> bool:
     """B4: el drop-in de la autoprotección es de Arx si dice exactamente lo que escribe Arx (solo niega la parada
     manual); con cualquier otra cosa dentro, es de otro."""
     from arx.modules import selfprotect
-    if path != selfprotect.DROPIN:
+    own = selfprotect.dropins()
+    if path not in own:
         return False
     try:
         with open(path, encoding="utf-8") as f:
-            return f.read() == selfprotect.DROPIN_TEXT
+            return f.read() == own[path]
     except OSError:
         return False
 
@@ -934,8 +954,9 @@ def _gate_holds_removal() -> bool:
 def uninstall() -> int:
     if not (_systemd_available() and _is_root()):
         print(tr("Requires Linux + root with systemd. On the server:"))
-        print(f"  sudo systemctl disable --now arx arx-gate arx-firewall arx-revive.timer && sudo rm -f "
-              f"{' '.join(_units())} /etc/systemd/system/arx-gate.service && sudo systemctl daemon-reload")
+        print(f"  sudo systemctl disable --now arx arx-gate arx-dnsearly arx-firewall arx-revive.timer && sudo rm -f "
+              f"{' '.join(_units())} /etc/systemd/system/arx-gate.service {DNSEARLY_UNIT_PATH} && "
+              f"sudo systemctl daemon-reload")
         return 0
     from arx.modules import selfprotect
     if selfprotect.settings(config.load_config())["enabled"] and not selfprotect.window_open():
@@ -955,7 +976,8 @@ def uninstall() -> int:
         Path(PLANNED_STOP).touch()
     except OSError:
         pass
-    systemctl("disable", "--now", "arx-revive.timer", "arx", "arx-firewall", check=False)
+    # 0.1.2: el vigía del DNS se va con el guardián, mientras el gate (que dice si la ventana está abierta) sigue
+    systemctl("disable", "--now", "arx-revive.timer", "arx", "arx-firewall", "arx-dnsearly", check=False)
     # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta. Salvo
     # que lo lance una persona con un permiso de retirada en el gate (lab de systemd, 0.1.2): el permiso vive en su
     # memoria, y sin él el `apt remove` que viene después se negaba (fallo cerrado). Sigue hasta el paquete, cuyo
@@ -991,12 +1013,21 @@ def uninstall() -> int:
     if shutil.which("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
         subprocess.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False)
     from arx.modules import gate
-    for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,))):
+    for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH):
         try:
             Path(unit).unlink()
         except OSError:
             pass
-    _seal_extra([gate.UNIT_PATH], add=False)
+    _seal_extra([gate.UNIT_PATH, DNSEARLY_UNIT_PATH], add=False)
+    for d in DROPIN_DIRS:   # sin sus drop-ins, sus directorios vacíos tampoco quedan
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    try:   # lo que vio el vigía del DNS es de esta instalación: una posterior empieza de cero
+        (config.state_dir() / "dns_early.json").unlink()
+    except OSError:
+        pass
     from arx.modules import sensors
     sensors.remove_audit_rules_file()  # las reglas cargadas se quedan hasta que auditd se reinicie: no estorban
     systemctl("daemon-reload", check=False)
@@ -1028,4 +1059,7 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
         return uninstall()
     if action == "refresh-maintenance":
         return refresh_maintenance()
+    if action == "dns-watch":
+        from arx.modules import dnsearly
+        return dnsearly.run_service()
     return status()

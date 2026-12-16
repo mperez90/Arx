@@ -656,6 +656,7 @@ SECRET_MARK = 253          # 253 = abrir el fichero de los secretos TOTP del gat
 ARXFILE_MARK = 251         # 251 = abrir un fichero que solo lee Arx (el valor de autorización del TPM; L3, M1)
 MAX_SECRETS = 8
 ROLE_GUARD, ROLE_GATE = 1, 2
+ROLE_WATCH = 3   # 0.1.2: el vigía del DNS: protegido como el guardián, sin poder sobre los demás procesos de Arx
 # Verificación N4: lo que lanzan el guardián y el gate se protege igual (nadie de fuera lo mata ni lo traza), pero
 # como actor solo puede con otros hijos: un nft cambiado o un ld.so.preload no traza al gate ni le manda señales.
 ROLE_CHILD = 4
@@ -699,6 +700,7 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "outsider"),
         ldx_w(5, 0, 0),
+        ("jeq_imm", 5, ROLE_WATCH, "outsider"),  # el vigía del DNS: sobre otros de Arx, como uno de fuera
         ("jne_imm", 5, ROLE_CHILD, "allow"),    # el guardián o el gate
         ldx_w(4, 10, -8),
         ("jeq_imm", 4, ROLE_CHILD, "allow"),    # un hijo, sobre otro hijo (timeout, una tubería)
@@ -970,6 +972,7 @@ def arxfile_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) 
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "record"),
         ldx_w(5, 0, 0),
+        ("jeq_imm", 5, ROLE_WATCH, "record"),  # el vigía del DNS, como un hijo: no
         ("jne_imm", 5, ROLE_CHILD, "allow"),   # el guardián o el gate
         "record",
         mov_imm(7, ARXFILE_MARK),
@@ -1114,6 +1117,7 @@ def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, de
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "exe" if exe_check else "own"),
         ldx_w(5, 0, 0),
+        ("jeq_imm", 5, ROLE_WATCH, "exe" if exe_check else "own"),   # el vigía del DNS no lanza nada: como un hijo
         ("jne_imm", 5, ROLE_CHILD, "allow"),   # lo lanzó el guardián o el gate
     ]
     if exe_check:

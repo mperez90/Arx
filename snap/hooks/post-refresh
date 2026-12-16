@@ -1,0 +1,7 @@
+#!/bin/sh
+# Tras actualizar el snap: si el servicio de Arx está instalado, sus unidades se ponen al día (como el postinst del
+# .deb): las que falten (el vigía del DNS desde el arranque, el gate) se crean y se arrancan.
+if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
+  "$SNAP/bin/arx" service refresh-maintenance >/dev/null 2>&1 || true
+fi
+exit 0

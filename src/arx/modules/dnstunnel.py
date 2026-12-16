@@ -27,8 +27,8 @@ Revisión 0.1.2 (S8, O11): las exenciones van por etiqueta exacta y sin datos de
 (respuestas), no uno común que cualquiera agota con ruido.
 
 DNS sobre HTTPS / TLS: una conexión al 443 o al 853 de un resolutor público conocido desde un programa que no es un
-navegador ni un resolutor de un paquete (un implante, pero también curl o python3 con un script) es medio; se aprende
-mientras la base madura y se avisa una vez al día.
+navegador ni un resolutor de un paquete (curl o python3 con un script, por ejemplo) es medio; se aprende mientras la
+base madura y se avisa una vez al día.
 """
 from __future__ import annotations
 
@@ -62,6 +62,8 @@ NX_SHARE = 0.5
 PAIRS_MAX = 512         # (cuenta, dominio) en una ventana
 NAMES_MAX = 2000        # subdominios distintos que se cuentan por par (más ya no cambia nada)
 PENDING_MAX = 4096      # consultas esperando su respuesta
+ASKED_MAX = 8192        # consultas de este host que esperan su respuesta (las que se adoptan como «resuelto»)
+ASKED_TTL_S = 30.0
 RESOLVED_MAX = 8192     # IP → (dominio, cuándo) de las respuestas
 RESOLVED_TTL_S = 24 * 3600
 TELL_EVERY_S = 6 * 3600
@@ -85,10 +87,10 @@ EXEMPT_ZONES = ("spamhaus.org", "spamhaus.net", "spamcop.net", "sorbs.net", "bar
                 "nether.net", "kempt.net", "megarbl.net", "konstant.no", "justspam.org", "inps.de", "v4bl.org",
                 "abuse.ro", "unsubscore.com", "drmx.org", "woody.ch", "zapbl.net", "suomispam.net",
                 "realtimeblacklist.com", "dnsrbl.org", "trendmicro.com", "bitdefender.net")
-# zonas que no salen del sitio: el servidor que contesta es el propio clúster o la red interna, no el de un atacante
+# zonas que no salen del sitio: el servidor que contesta es el propio clúster o la red interna
 LOCAL_ZONES = (".local", ".localdomain", ".internal", ".lan", ".home.arpa", ".svc", ".consul", ".cluster.local")
 # 0.1.2 · lim-red (revisión #9): zonas de proveedores que contesta SIEMPRE el proveedor (sin delegar subzonas a
-# clientes): una consulta bajo ellas nunca llega a un servidor de un atacante, así que no puede ser un túnel. Los sufijos
+# clientes): una consulta bajo ellas solo llega a los servidores del proveedor, así que no es un túnel. Los sufijos
 # internos de nube que añade la búsqueda de resolv.conf (Azure: <26 aleatorios>.<región>.internal.cloudapp.net) y los
 # cubos y distribuciones con nombre aleatorio. Nunca DNS dinámico (algunos delegan subzonas con NS propios)
 PROVIDER_ZONES = ("internal.cloudapp.net", "reddog.microsoft.com", "oraclevcn.com", "cloudfront.net", "r2.dev",
@@ -152,6 +154,9 @@ _long: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (u
 _uidlong: "collections.OrderedDict[int, dict]" = collections.OrderedDict()   # uid → etiquetas aleatorias de 24 h
 _pairs: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → estadística de la ventana
 _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  # (id, nombre) → (uid, dominio, cuándo)
+# (servidor, puerto de este host, id, nombre) → cuándo: una respuesta solo cuenta como «resuelto» si contesta a una
+# consulta que salió de este host (la misma conversación con el mismo servidor)
+_asked: "collections.OrderedDict[tuple, float]" = collections.OrderedDict()
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
 _state = {"queries": 0, "responses": 0, "listening": False, "since": None, "told": {}, "told_doh": {}}
 _doh_nets: list = []
@@ -225,6 +230,49 @@ def query_of(packet: bytes) -> tuple[int, str, int] | None:
     return struct.unpack_from("!H", dns, 0)[0], name, struct.unpack_from("!H", dns, off)[0]
 
 
+def _addresses(packet: bytes) -> tuple[str, str] | None:
+    """(origen, destino) de un paquete IPv4/IPv6."""
+    try:
+        v = packet[0] >> 4
+        if v == 4 and len(packet) >= 20:
+            return socket.inet_ntop(socket.AF_INET, packet[12:16]), socket.inet_ntop(socket.AF_INET, packet[16:20])
+        if v == 6 and len(packet) >= 40:
+            return socket.inet_ntop(socket.AF_INET6, packet[8:24]), socket.inet_ntop(socket.AF_INET6, packet[24:40])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def exchange_of(packet: bytes, answer: bool) -> tuple | None:
+    """Lo que empareja una consulta con su respuesta: (servidor, puerto de este host, id, nombre)."""
+    u, ends = _udp(packet), _addresses(packet)
+    if not u or not ends:
+        return None
+    if answer:
+        r = response_of(packet)
+        return (ends[0], u[1], r[0], r[1]) if r else None
+    q = query_of(packet)
+    return (ends[1], u[0], q[0], q[1]) if q else None
+
+
+def note_asked(packet: bytes, now: float, asked: "collections.OrderedDict[tuple, float]") -> None:
+    """Una consulta que sale de este host: su respuesta, cuando llegue, se podrá adoptar."""
+    key = exchange_of(packet, answer=False)
+    if key is None:
+        return
+    asked.pop(key, None)
+    asked[key] = now
+    while len(asked) > ASKED_MAX:
+        asked.popitem(last=False)
+
+
+def was_asked(packet: bytes, now: float, asked: "collections.OrderedDict[tuple, float]") -> bool:
+    """¿Contesta esta respuesta a una consulta que salió de este host hace poco? (se consume)"""
+    key = exchange_of(packet, answer=True)
+    at = asked.pop(key, None) if key is not None else None
+    return at is not None and 0 <= now - at <= ASKED_TTL_S
+
+
 def response_of(packet: bytes) -> tuple[int, str, int, list[str]] | None:
     """(id, nombre, rcode, [IP de las respuestas A/AAAA]) de una respuesta DNS."""
     u = _udp(packet)
@@ -279,7 +327,7 @@ def _reverse_ok(name: str) -> bool:
 
 
 def exempt(name: str) -> bool:
-    """Lo que tiene la forma de un túnel sin serlo y no puede llegar a un servidor de un atacante: listas negras y
+    """Lo que tiene la forma de un túnel sin serlo y solo llega a los servidores de su dueño: listas negras y
     reputación conocidas (contesta su dueño), zonas locales y búsquedas inversas bien formadas. Revisión 0.1.2 (S8): el
     prefijo de una IP al revés ya no exime por sí solo, solo bajo una zona de listas negras conocida."""
     if "." not in name or name == "localhost" or name == "cluster.local" or name.endswith(LOCAL_ZONES):
@@ -392,6 +440,7 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
     qid, name, qtype = q
     bare = strip_search(name)
     with _lock:
+        note_asked(packet, now, _asked)
         _state["queries"] += 1
         if exempt(bare):
             return q
@@ -437,8 +486,8 @@ def _bloom_idx(text: str, nbits: int = LONG_BLOOM_BITS) -> list[int]:
 
 
 # 0.1.2 · lim-red (revisión #9): cada filtro de Bloom tiene dos generaciones (la actual y la anterior) y se renueva cada
-# LONG_GEN_S o en cuanto la mitad de sus bits está puesta: un filtro saturado diría «ya visto» a todo (y un atacante
-# podría saturarlo con nombres baratos antes del túnel). Renovar antes de tiempo solo puede hacer contar DE MÁS.
+# LONG_GEN_S o en cuanto la mitad de sus bits está puesta, para que siga distinguiendo lo nuevo de lo ya visto.
+# Renovar antes de tiempo solo puede hacer contar DE MÁS.
 LONG_GEN_S = 12 * 3600
 UID_LONG_MAX, UID_BLOOM_BITS, UID_SAVE_MAX, UID_TOP_MAX = 64, 32768, 16, 16
 
@@ -781,6 +830,9 @@ def note_response(packet: bytes, now: float | None = None) -> tuple | None:
                 p["answered"] += 1
                 if rcode == 3:
                     p["nx"] += 1
+        if not was_asked(packet, now, _asked):   # nadie de este host lo preguntó: no se adopta
+            _state["unasked"] = _state.get("unasked", 0) + 1
+            return r
         dom = dnswatch.registrable(name)
         for ip in ips[:8]:
             _resolved.pop(ip, None)
@@ -796,7 +848,18 @@ def domain_of(ip: str, now: float | None = None) -> str | None:
     now = time.time() if now is None else now
     with _lock:
         hit = _resolved.get(ip)
-    return hit[0] if hit and now - hit[1] <= RESOLVED_TTL_S else None
+    if hit and now - hit[1] <= RESOLVED_TTL_S:
+        return hit[0]
+    return _early(lambda e: e.domain_of(ip, now), None)   # lo que vio el vigía del DNS desde el arranque
+
+
+def _early(fn, default):
+    """Lo que dice el vigía del DNS desde el arranque (dnsearly, otro proceso): nunca tumba a quien pregunta."""
+    try:
+        from arx.modules import dnsearly
+        return fn(dnsearly)
+    except Exception:  # noqa: BLE001
+        return default
 
 
 # Lo que se vio del DNS sobrevive a un reinicio de Arx (revisión de flakes5, punto 1): las respuestas de las últimas 24 h
@@ -887,30 +950,62 @@ def listening_since() -> float | None:
     return _state.get("since") if _state["listening"] else None
 
 
+def coverage_break(ok_until: float | None, now: float | None = None) -> None:
+    """El núcleo tiró mensajes del grupo: el tramo de ahora acaba donde se había leído todo (`ok_until`) y sigue otro
+    desde `now`. Sin saber hasta dónde, el tramo de ahora no cuenta."""
+    if not _state["listening"]:
+        return
+    now = time.time() if now is None else now
+    with _lock:
+        if _coverage:
+            a, _b = _coverage[-1]
+            if ok_until is None or ok_until < a:
+                _coverage.pop()
+            else:
+                _coverage[-1][1] = min(_coverage[-1][1], ok_until)
+        _coverage.append([now, now])
+
+
+def covers(spans, start: float, end: float) -> bool:
+    """¿Cubren los tramos (unidos donde se solapan) todo [start, end]?"""
+    merged: list[list[float]] = []
+    for a, b in sorted((float(a), float(b)) for a, b in spans if a <= b):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return any(a <= start and end <= b for a, b in merged)
+
+
 def watched(start: float | None, end: float, now: float | None = None) -> bool:
-    """¿Se miraban las respuestas DNS durante todo [start, end]? (Un tramo que lo cubra entero; el de ahora llega hasta
-    `now` si se sigue mirando.) Con `start` None (no se sabe desde cuándo), no."""
-    if start is None or start > end or not _state["listening"] and not _coverage:
+    """¿Se miraban las respuestas DNS durante todo [start, end]? Los tramos de este proceso (el de ahora llega hasta
+    `now` si se sigue mirando) y los del vigía del DNS desde el arranque (dnsearly), unidos. Con `start` None (no se
+    sabe desde cuándo), no."""
+    if start is None or start > end:
         return False
     now = time.time() if now is None else now
     with _lock:
         spans = [(a, (now if i == len(_coverage) - 1 and _state["listening"] else b))
                  for i, (a, b) in enumerate(_coverage)]
-    return any(a <= start and end <= b for a, b in spans)
+    spans += _early(lambda e: e.spans(now), [])
+    return bool(spans) and covers(spans, start, end)
 
 
 def resolved(ip: str, now: float | None = None) -> bool | None:
     """¿Salió esa IP de una respuesta DNS en 24 h? None si no se miran las respuestas (no se sabe). La IP en su forma
     única: un socket de doble pila (.NET, Java) habla con `::ffff:a.b.c.d`, y la respuesta DNS dio `a.b.c.d` (antes no
-    casaban y un agente de CI resuelto de verdad salía como «una dirección que nadie resolvió»)."""
-    if not _state["listening"]:
+    casaban y un agente de CI resuelto de verdad salía como «una dirección que nadie resolvió»). 0.1.2: también lo
+    que vio el vigía del DNS desde el arranque (dnsearly), que escucha aunque este proceso no lo haga."""
+    now = time.time() if now is None else now
+    if not _state["listening"] and not _early(lambda e: e.live(e.store(), now), False):
         return None
     from arx.modules import selfnet
     ip = selfnet.canon(ip) or str(ip)
-    now = time.time() if now is None else now
     with _lock:
         hit = _resolved.get(ip)
-    return bool(hit) and now - hit[1] <= RESOLVED_TTL_S
+    if hit and now - hit[1] <= RESOLVED_TTL_S:
+        return True
+    return _early(lambda e: e.resolved_at(ip, now), None) is not None   # lo que vio el vigía del DNS (dnsearly)
 
 
 def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict], list[str]]:
@@ -1090,7 +1185,7 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
     r = [t for _c, _h, t in rules if PREFIX_R in t]
     ok = (len(q) == 2 and all(f"@{RL_SET} " in t and f"@{QUIET_SET}" in t for t in q)
           and len(m) == 2 and all(f"@{QUIET_SET}" in t and f"@{RLQ_SET} " in t for t in m)
-          and len(r) == 2 and all((f"@{RLR_SET} " in t) == bool(cgroup_key) for t in r))
+          and len(r) == 2 and all((f"@{RLR_SET} " in t) == bool(cgroup_key) and "ct direction reply" in t for t in r))
     lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
     if f"set {QUIET_SET} " not in present:
         lines.append(f"add set inet arx {QUIET_SET} {{ type uid; }}")
@@ -1112,8 +1207,9 @@ def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> s
             lines.append(f"add rule inet arx output {match} meta skuid @{QUIET_SET} "
                          f"update @{RLQ_SET} {{ meta skuid limit rate {RATE_QUIET} }} "
                          f"log prefix \"{PREFIX_M}\" group {group}")
-        for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):
-            lines.append(f"add rule inet arx input {match} {lim_r} log prefix \"{PREFIX_R}\" group {group}")
+        for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):   # la respuesta a una consulta de aquí
+            lines.append(f"add rule inet arx input ct state established ct direction reply {match} {lim_r} "
+                         f"log prefix \"{PREFIX_R}\" group {group}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 

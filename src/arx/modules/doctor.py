@@ -1001,13 +1001,69 @@ def check_fuse(c: dict) -> dict:
                                            conf=conf or "/etc/fuse.conf"))
 
 
+# ── 0.1.2: el DNS desde el arranque (arx-dnsearly) ───────────────────────────
+def _dns_watch_units() -> tuple[bool, bool]:
+    """(¿está instalado el servicio 24/7?, ¿y el vigía del DNS desde el arranque?)"""
+    from arx.modules import dnsearly, service
+    return os.path.exists(service.UNIT_PATH), os.path.exists(dnsearly.UNIT_PATH)
+
+
+def check_dns_boot(c: dict) -> dict:
+    """El vigía del DNS (arx-dnsearly.service): escucha las respuestas DNS desde antes de que haya red y el guardián
+    juzga con ello las conexiones abiertas antes de que él arrancara."""
+    from arx.modules import dnsearly
+    if not _systemd():
+        return _check("dns_boot", WARN, tr("the DNS watch from boot runs as a systemd service, and this host has no systemd"),
+                      tr("run Arx as a systemd service:  arx service install"))
+    service_on, watch_on = _dns_watch_units()
+    if not service_on:
+        return _check("dns_boot", WARN, tr("the 24/7 service is not installed"), "sudo arx service install")
+    if not watch_on:
+        return _check("dns_boot", WARN, tr("the DNS watch from boot is not installed"),
+                      "sudo arx service refresh-maintenance")
+    state = _show(dnsearly.UNIT, "ActiveState")
+    if state is None:
+        return _check("dns_boot", WARN, tr("could not ask systemd about {unit}", unit=dnsearly.UNIT),
+                      f"systemctl status {dnsearly.UNIT}")
+    if state.get("ActiveState") != "active":
+        return _check("dns_boot", FAIL, tr("{unit} is {state}", unit=dnsearly.UNIT,
+                                           state=state.get("ActiveState") or tr("unknown")),
+                      tr("sudo systemctl start arx-dnsearly  ·  if it does not stay up:  journalctl -u arx-dnsearly -n 50"))
+    data = dnsearly.store(force=True)
+    now = c["now"].timestamp()
+    if not data or not data["same_boot"] or data["at"] is None \
+            or not -dnsearly.FUTURE_S <= now - data["at"] <= dnsearly.LIVE_S:   # escrito mientras se mira: es de ahora
+        age = tr("this boot") if not data or data["at"] is None else _human_age(now - data["at"])
+        return _check("dns_boot", FAIL, tr("the DNS watch has not written what it sees for {age}", age=age),
+                      "journalctl -u arx-dnsearly -n 50")
+    if not data["bound"]:
+        return _check("dns_boot", FAIL, tr("the DNS watch is not listening yet (NFLOG group {g}: {error})", g=dnsearly.GROUP,
+                                           error=data["error"] or "?"),
+                      tr("another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink"))
+    if not data["rule"]:
+        return _check("dns_boot", FAIL, tr("the rule of the DNS watch is not in the inet arx table"),
+                      tr("the guard puts it back within a minute; if it does not:  journalctl -u arx -n 50"))
+    parts = [tr("listening"), tr("{n} DNS answer(s) since it started", n=data["answers"])]
+    if data.get("boot_s") is not None:   # medido con el reloj del núcleo (el de pared se corrige al arrancar)
+        parts.append(tr("since {age} after boot", age=_human_age(data["boot_s"])))
+    if data.get("new_code_since"):
+        return _check("dns_boot", WARN, " · ".join(parts + [tr("it still runs the code from before the update ({age})",
+                                                              age=_human_age(now - data["new_code_since"]))]),
+                      tr("it moves to the new code by itself when the guard watches DNS (at most in 15 min):  "
+                         "systemctl status arx"))
+    if data["net_up"]:
+        return _check("dns_boot", WARN, " · ".join(parts + [tr("it started when this boot already had network")]),
+                      tr("from the next boot on it starts before the network"))
+    return _check("dns_boot", OK, " · ".join(parts))
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm))
+          ("tpm", check_tpm), ("dns_boot", check_dns_boot))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

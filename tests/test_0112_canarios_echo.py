@@ -13,6 +13,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -966,14 +967,21 @@ class Final(Base):
         ops, t = self.ops, time.time()
         ops._add_window(4242, t - 100, None, guard=True)   # el guardián anterior: latió por última vez a t - 60 y murió
         ops._beat_window(4242, t - 60)
-        with mock.patch.object(ops, "BEAT_S", 0.2):
+        beaten = threading.Event()
+        real_beat = ops._beat_window
+
+        def beat(pid, at):
+            real_beat(pid, at)
+            beaten.set()
+        with mock.patch.object(ops, "BEAT_S", 0.2), mock.patch.object(ops, "_beat_window", beat):
             stop = ops.serve(lambda op, a: (0, []), _stop_for_tests=True)
             self.addCleanup(stop)
             w = [x for x in ops._read()["windows"] if x["pid"] == 4242][0]
             self.assertEqual(w["to"], t - 60)
             self.assertTrue(ops.own(4242, t - 70))
             self.assertFalse(ops.own(4242, t - 30))          # su pid, ya muerto, en manos de otro: no es de Arx
-            time.sleep(1.0)
+            # el latido lo da su hilo: se espera a que lo dé (no un tiempo fijo, que con la máquina cargada no basta)
+            self.assertTrue(beaten.wait(30))
             me = [x for x in ops._read()["windows"] if x["pid"] == os.getpid() and x.get("guard")][0]
             self.assertGreater(me["beat"], me["from"])       # el de ahora late
 

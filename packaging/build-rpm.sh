@@ -255,11 +255,14 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
     exit 1
   fi
   if [ "\$rc" != 0 ]; then
-    systemctl disable --now arx arx-gate arx-firewall 2>/dev/null || true
+    systemctl disable --now arx arx-dnsearly arx-gate arx-firewall 2>/dev/null || true
     rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \\
       /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \\
       /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \\
-      /etc/systemd/system/arx-gate.service /etc/audit/rules.d/50-arx.rules
+      /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \\
+      /etc/audit/rules.d/50-arx.rules
+    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d 2>/dev/null || true
+    rm -f /var/lib/arx/dns_early.json
     systemctl daemon-reload 2>/dev/null || true
   fi
 fi
