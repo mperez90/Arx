@@ -1,8 +1,8 @@
 """La cadena por cuenta (intrusion.py): cuando las señales deterministas dicen «intrusión», Arx contiene en el acto.
 
-Señuelo HTV-FS01, 8 de diciembre: un bot entró por SSH con contraseña en `test` desde 77.239.124.217, dejó su programa
+En pruebas, 8 de diciembre: un bot entró por SSH con contraseña en `test`, dejó su programa
 en /var/tmp/.update-logs/Update y persistencia en el crontab de `test`. Arx vio cada paso, pero por separado, y lo serio
-esperaba a una persona que no estaba: el bot corrió 19 h. Aquí, con esas mismas señales, la cuenta se bloquea, su
+esperaba a una persona que no estaba y el bot siguió. Aquí, con esas mismas señales, la cuenta se bloquea, su
 persistencia se quita y queda el incidente con cómo deshacerlo; nunca root, y con más exigencia para quien administra.
 """
 import os

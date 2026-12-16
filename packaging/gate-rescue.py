@@ -37,9 +37,6 @@ El gate nuevo ya sale limpio; el viejo hay que pararlo desde fuera:
          despertado: nunca a otro proceso que herede el número. Ni pid 1, ni hilos del núcleo, ni este proceso ni sus
          padres (dpkg, apt).
 
-Durante la ventana de la actualización, lo que el gate viejo estaba decidiendo se permite (A contesta «permitir»; en B,
-el núcleo lo permite al soltar el grupo): es la misma regla de fallo abierto del gate.
-
 Lo hecho va a la salida de errores (dpkg/rpm lo muestran) y, si existe /var/lib/arx, a /var/lib/arx/gate-upgrade.jsonl
 (de quien se mató, solo su nombre de proceso, pid y cgroup).
 Sale 0 con el gate parado (o sin gate que parar) y 1 si no pudo; quien lo llama entonces hace `systemctl stop`.

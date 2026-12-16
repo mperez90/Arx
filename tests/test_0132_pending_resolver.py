@@ -1,6 +1,6 @@
 """rc13 · ai.pendings: la IA resuelve lo que lleva horas esperando a una persona, dentro de reglas que pone el código.
 
-Señuelo HTV-FS01, 12-dic: cuatro cambios de configuración (sudoers.d, authorized_keys y una unidad de systemd del
+Servidor de pruebas, 12-dic: cuatro cambios de configuración (sudoers.d, authorized_keys y una unidad de systemd del
 recolector de supervisión y del cortafuegos de salida) llevaban desde el 10-dic pendientes, vistos ~880 veces, y nadie los
 miraba. Mauricio pidió que la IA los analice a fondo y decida sin dañar el servidor (salvo para salvarlo de un ataque
 grave), y que avise con qué estaba pendiente, qué analizó, qué opciones había, qué decidió y qué cambia, con la opción

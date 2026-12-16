@@ -40,6 +40,13 @@ fi
 # la llave para rpm: sin subclaves revocadas (rpm 4.16 no importa una llave con una revocada, S-H5)
 "$PY" "$ROOT/packaging/pgp.py" rpm-key "$KEYRING_ASC" "$TOP/stage/RPM-GPG-KEY-arx"
 install -m 0644 "$ROOT/packaging/retired-keys.txt" "$TOP/stage/retired-fingerprints"
+install -m 0644 "$ROOT/packaging/maintainers.allowed" "$TOP/stage/maintainers"   # L3-4 (relsig)
+# revisión A5: la rotación firmada, si las llaves cambiaron (vacía si no: rpm necesita el fichero en %files)
+if [ -f "$ROOT/packaging/maintainers.allowed.sig" ]; then
+  install -m 0644 "$ROOT/packaging/maintainers.allowed.sig" "$TOP/stage/maintainers.sig"
+else
+  : > "$TOP/stage/maintainers.sig"
+fi
 gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
@@ -84,6 +91,8 @@ install -D -m 0755 $TOP/stage/arx %{buildroot}/usr/bin/arx
 install -D -m 0644 $TOP/stage/arx.1.gz %{buildroot}/usr/share/man/man1/arx.1.gz
 install -D -m 0644 $TOP/stage/RPM-GPG-KEY-arx %{buildroot}/usr/lib/arx/keys/RPM-GPG-KEY-arx
 install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys/retired-fingerprints
+install -D -m 0644 $TOP/stage/maintainers %{buildroot}/usr/lib/arx/keys/maintainers
+install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/maintainers.sig
 
 %files
 /usr/lib/arx/arx.pyz
@@ -91,6 +100,8 @@ install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys
 /usr/share/man/man1/arx.1.gz
 /usr/lib/arx/keys/RPM-GPG-KEY-arx
 /usr/lib/arx/keys/retired-fingerprints
+/usr/lib/arx/keys/maintainers
+/usr/lib/arx/keys/maintainers.sig
 %dir /usr/lib/arx
 %dir /usr/lib/arx/keys
 
@@ -112,7 +123,7 @@ if [ "\$1" -ge 2 ]; then
   # (a una variable primero: dentro de "\$(…)" el sh de bash 3.2 partía las llaves por la coma)
   CMP=\$(rpm --eval "%%{lua: print(rpm.vercmp('$RPMVER-$RELEASE', '\$OLD'))}" 2>/dev/null) || CMP=""
   if [ -n "\$OLD" ] && [ "\$CMP" = "1" ]; then NEWER=1; fi
-  # gatefix: ¿desde una versión anterior a 0.1.2? (su arx-gate puede colgarse al pararlo: ver más abajo)
+  # gatefix: ¿desde una versión anterior a 0.1.2? (su arx-gate se para con el auxiliar: ver más abajo)
   C2=\$(rpm --eval "%%{lua: print(rpm.vercmp('\$OLD', '0.1.2'))}" 2>/dev/null) || C2=""
   if [ -n "\$OLD" ] && [ "\$C2" = "-1" ]; then OLDGATE=1; fi
 fi
@@ -131,8 +142,8 @@ fi
 MARK=/run/arx/package-upgrade-active
 if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/arx.service ]; }; then
   # 0.1.2 (gatefix): un arx-gate anterior a 0.1.2 podía quedarse colgado al pararlo (D en fsnotify_destroy_group) si
-  # alguien esperaba su respuesta a una apertura: desde esas versiones lo para packaging/gate-rescue.py (en base64), y
-  # si el auxiliar falla, como siempre (el preinst del .deb hace lo mismo)
+  # alguien esperaba su respuesta a una apertura: desde esas versiones lo para packaging/gate-rescue.py (en base64), como
+  # el preinst del .deb
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
      && \$TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
@@ -238,7 +249,7 @@ if [ "\$1" -eq 0 ]; then
   [ "\$rc" = 3 ] && exit 1
 fi
 if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
-  rc=0; /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
+  rc=0; ARX_PKG_SCRIPT=1 /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
   if [ "\$rc" = 3 ]; then
     echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
     exit 1

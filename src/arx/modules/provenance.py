@@ -9,9 +9,7 @@ Se decide por pruebas, no por la ruta. Un proceso queda *verificado* solo si se 
 Lo verificado solo avisa. Lo demás se contiene: lo que da señales de daño se suspende, y lo que no,
 se confina sin red saliente para que siga funcionando (decisión E, en response).
 
-Límite honesto: la prueba es la base de datos de dpkg. Un intruso que ya es root puede falsificarla,
-y también puede parar a Arx. Un paquete malicioso dentro de un repositorio firmado pasa esta prueba:
-eso es trabajo del perfil de comportamiento, no de la procedencia.
+Lo que hace un paquete firmado lo juzga el perfil de comportamiento, no la procedencia.
 """
 from __future__ import annotations
 
@@ -23,6 +21,7 @@ import stat as stat_mod
 import subprocess
 import time
 
+from arx import config
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, statsig, sweepcache
 
@@ -186,16 +185,19 @@ def verify_package(pkg: str, root: str | None = None) -> tuple[list[str], list[s
         return rpmtrust.verify_package(pkg, root="" if not root or root == "/" else root.rstrip("/"))
     root = root or PKG_ROOT
     try:
-        with open(next(s for s in _md5sums_files(pkg) if os.path.isfile(s)), encoding="utf-8", errors="replace") as f:
+        sums = next(s for s in _md5sums_files(pkg) if os.path.isfile(s))
+        if (root in ("/", PKG_ROOT)) and _sealed_manifest(pkg, sums) is False:
+            return None   # 0.1.2 (L3-1): un manifiesto que no es el sellado no prueba nada
+        with open(sums, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
     except (StopIteration, OSError):
         return None
+    from arx.modules import aptchain
+    parsed = aptchain.parse_md5sums("\n".join(lines))   # revisión A2: el único lector, estricto
+    if not parsed:
+        return None
     changed, missing, checked = [], [], 0
-    for line in lines:
-        digest, sep, rel = line.partition("  ")
-        if not (sep and _MD5_RE.match(digest) and rel and not rel.startswith("/")
-                and ".." not in rel.split("/")):
-            return None
+    for rel, digest in parsed.items():
         path = os.path.join(root, rel)
         if not os.path.lexists(path):
             missing.append("/" + rel)
@@ -237,7 +239,7 @@ def intact(path: str, pkg: str) -> bool | None:
     key = (path, pkg)
     rpm = pkgdb.backend() == "rpm"
     sums = (pkgdb.generation(),) if rpm else tuple(_file_signature(f) for f in _md5sums_files(pkg))
-    signature = (_file_signature(path), sums)
+    signature = (_file_signature(path), sums, _seal_generation())
     hit = _intact_cache.get(key)
     if hit and hit[1] == signature and signature[0] is not None and 0 <= time.monotonic() - hit[0] < INTACT_TTL_S:
         return hit[2]
@@ -249,10 +251,33 @@ def intact(path: str, pkg: str) -> bool | None:
     return value
 
 
+def _sealed_manifest(pkg: str, sums_path: str | None) -> bool | None:
+    """0.1.2 · lim-confianza (L3-1): ¿el `.md5sums` es el que Arx selló y verificó contra la firma? (pkgseal)"""
+    try:
+        from arx.modules import pkgseal
+        return pkgseal.manifest_ok(pkg, sums_path)
+    except Exception:  # noqa: BLE001 - sin sello legible, como antes
+        return None
+
+
+def _seal_generation():
+    try:
+        return os.stat(config.state_dir() / "pkgseal.json").st_mtime_ns
+    except (OSError, ValueError):
+        return None
+
+
 def conffile_intact(path: str, pkg: str) -> bool | None:
     """Revisión O5: ¿un fichero de configuración (conffile) es el que trajo el paquete? md5sums no los lista: dpkg guarda
-    su resumen en su estado (`dpkg-query -W -f='${Conffiles}'`). None si no es un conffile de ese paquete."""
+    su resumen en su estado (`dpkg-query -W -f='${Conffiles}'`). None si no es un conffile de ese paquete.
+    0.1.2 (L3-1): ese estado lo escribe root; solo vale si sus Conffiles son los que Arx selló."""
     import subprocess
+    try:
+        from arx.modules import pkgseal
+        if pkgseal.conffiles_ok(pkg) is False:
+            return None
+    except Exception:  # noqa: BLE001
+        pass
     try:
         r = subprocess.run(["dpkg-query", "-W", "-f=${Conffiles}\n", pkg], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
@@ -274,15 +299,20 @@ def _intact_uncached(path: str, pkg: str) -> bool | None:
         return rpmtrust.intact(path, pkg, _variants)
     wanted = {p.lstrip("/") for p in _variants(path)}
     for s in _md5sums_files(pkg):
+        if os.path.isfile(s) and _sealed_manifest(pkg, s) is False:
+            return None   # 0.1.2 (L3-1): reescrito o fabricado: con él no se prueba nada
         try:
             with open(s, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    digest, _, rel = line.rstrip("\n").partition("  ")
-                    if rel in wanted:
-                        current = _md5_file(path)
-                        return None if current is None else current == digest
+                from arx.modules import aptchain
+                parsed = aptchain.parse_md5sums(f.read())   # revisión A2: el único lector, estricto
         except OSError:
             continue
+        if parsed is None:
+            return None
+        for rel in wanted:
+            if rel in parsed:
+                current = _md5_file(path)
+                return None if current is None else current == parsed[rel]
     return None
 
 
@@ -325,6 +355,24 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust
         return _cached(("origin", pkg, installed_only), lambda: rpmtrust.signed_origin(pkg, installed_only))
+
+    # 0.1.2 · lim-confianza (L3-1): que la versión instalada exista en un índice firmado no prueba que lo instalado sea
+    # ESE paquete (un .deb fabricado con su nombre y su versión pasaba). Lo verificado contra la firma manda.
+    try:
+        from arx.modules import pkgseal
+        sealed = pkgseal.origin(pkg)
+    except Exception:  # noqa: BLE001
+        sealed = None
+    if sealed == "signed":
+        return True, tr("verified against the distribution's signature")
+    if sealed == "launchpad":   # Ubuntu de antes de Arx que ningún índice firmado conserva: Canonical por TLS
+        return True, tr("verified against the checksum Launchpad (Canonical) publishes over TLS")
+    if sealed == "mismatch":
+        return False, tr("what is installed is not what the distribution signed for that version")
+    if sealed == "local" and installed_only:
+        return False, tr("the installed version is not served by a signed repository")
+    # «local» sin installed_only: que el índice ya no liste la versión instalada (salió una más nueva) no la hace suelta
+    # (B43); lo decide la tabla de apt como siempre (lo vio el laboratorio de CI con un openssh-server sin actualizar)
 
     def look():
         out = _q(["apt-cache", "policy", pkg.partition(":")[0]], strict=True)

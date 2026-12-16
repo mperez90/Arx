@@ -10,8 +10,7 @@ que un lector lineal lo vea como entradas vacías) y datos en línea. Solo lectu
 dispositivo con E/S normal (no O_DIRECT): los metadatos de ext4 viven en la caché del propio dispositivo, así que se
 ve lo último aunque aún no esté en el disco.
 
-Lo que no hace: meta_bg (se dice no soportado), directorios cifrados (se saltan) y el resto de datos en línea que no
-cabe en el inodo (la lista sale corta: nunca acusa de más).
+Lo que no reconoce se dice (meta_bg: no soportado), y nunca acusa de más.
 """
 from __future__ import annotations
 

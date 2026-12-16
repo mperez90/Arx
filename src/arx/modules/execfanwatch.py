@@ -8,13 +8,11 @@ El modo de permiso (`FAN_OPEN_EXEC_PERM`, PERMISSION = True) retenía cada exec 
 así no se perdía ni el más breve. En ubuntu-24.04 x64 (núcleo 7.0 azure) dejaba el host sin comunicación: 5 de 7
 arranques del guardián con el grupo, 0 de 4 sin él, 1 de 3 contestando al instante sin leer nada (field-diag
 46790517308). Un agente de seguridad no puede colgar un host: la notificación es el modo por defecto y el permiso
-queda solo para pruebas. El precio: de un proceso que termina antes de que se lea su aviso se conserva el ejecutable
-si `/proc` aún responde, y si no, nada (como antes de B59). No lee contenido, no calcula hashes, no consulta perfiles
+queda solo para pruebas. No lee contenido, no calcula hashes, no consulta perfiles
 ni ejecuta ningún auxiliar en ese camino.
 
 Sin `FAN_UNLIMITED_QUEUE`: el desbordamiento y toda pérdida quedan contados. Si el lector se bloquea,
-el watchdog cierra el grupo: el kernel libera entonces todos los permisos pendientes (fail-open) y la
-cobertura queda explícitamente degradada.
+el watchdog cierra el grupo y la cobertura queda explícitamente degradada (se avisa).
 """
 from __future__ import annotations
 

@@ -67,9 +67,17 @@ def _default_exec() -> str:
     """ExecStart según cómo se invoca Arx ahora (binario en PATH, .pyz, o módulo)."""
     argv0 = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
     if argv0.endswith(".pyz"):
-        # el mismo intérprete con el que corre ahora: en EL9 `python3` es 3.9 y Arx corre con python3.11 (W9)
-        return f"{sys.executable or '/usr/bin/env python3'} {argv0}"
+        # el mismo intérprete con el que corre ahora: en EL9 `python3` es 3.9 y Arx corre con python3.11 (W9). Con -I
+        # (verificación de c0dbcc0): ni PYTHON* del entorno ni el site del usuario; con -S (de e8f946b), tampoco los .pth
+        # ni sitecustomize del sistema. Arx solo usa la biblioteca estándar (el arsenal, si está, solo añade órdenes
+        # a la CLI, que no corre con -S)
+        return f"{sys.executable or '/usr/bin/python3'} -I -S {argv0}"
     return shutil.which("arx") or f"{sys.executable} -m arx.cli"
+
+
+# Verificación de c0dbcc0 (media): lo que meterían código en Arx desde el entorno que systemd pasa a sus servicios
+UNSET_ENV = ("LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GLIBC_TUNABLES PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE "
+             "PYTHONINSPECT PYTHONEXECUTABLE PYTHONPLATLIBDIR PYTHONBREAKPOINT PYTHONWARNINGS")
 
 
 def unit_text(exec_start: str, enforce: bool = False) -> str:
@@ -85,6 +93,8 @@ OnFailure=arx-down.service
 [Service]
 Type=simple
 ExecStart={exec_start} guard{' --enforce' if enforce else ''}
+# Nothing from the manager's environment loads code into Arx (systemctl set-environment LD_PRELOAD=…, PYTHONPATH=…).
+UnsetEnvironment={UNSET_ENV}
 # A guard that stops sweeping (hung, or frozen with SIGSTOP) stops telling systemd; after 15 min systemd restarts it
 # (OnFailure records it). The external witness (arx witness) notices within 3 minutes.
 WatchdogSec=15min
@@ -128,6 +138,10 @@ ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux -/sys/module/module/parameters/si
 ReadWritePaths=-/proc/sys/net/ipv4
 RestrictSUIDSGID=true
 LockPersonality=true
+# Revisión B3 (L3): sin volcados de memoria (las llaves del registro y del sello público viven en ella). Sin
+# PR_SET_DUMPABLE 0: dejaba /proc/<pid>/exe de Arx solo para quien tiene CAP_SYS_PTRACE y, en un contenedor, la CLI ya
+# no reconocía al gate (lo vio el laboratorio de CI); leer su memoria ya lo niega el programa ptrace del LSM
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target
@@ -402,6 +416,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         (config.state_dir() / "arx-maintenance.slice").write_text(maintenance_slice_text())
         _manual_instructions(dest)
         return 0
+    _say_tpm_users()
     Path(UNIT_PATH).write_text(text)
     Path(EARLY_UNIT_PATH).write_text(early_unit_text(exec_start or _default_exec()))
     Path(DOWN_UNIT_PATH).write_text(down_unit_text(exec_start or _default_exec()))
@@ -444,6 +459,27 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         return 0
     print(tr("Unit written, but systemctl failed. Check:  systemctl status arx"))
     return 1
+
+
+def _say_tpm_users() -> None:
+    """Tercera revisión de L3 (T1): al instalar, qué otros usuarios del TPM hay aquí. El gate deja el TPM a Arx y a los
+    conocidos (systemd, crypttab, tpm2-abrmd…); del resto avisa (o, con protect.tpm_strict, lo niega)."""
+    try:
+        from arx.modules import tpmusers
+        if not any(os.path.exists(d) for d in tpmusers.DEVICES):
+            return
+        users = tpmusers.detect()
+    except Exception:  # noqa: BLE001 - informar nunca impide instalar
+        return
+    if not users:
+        return
+    known = sorted({u["detail"] for u in users if u.get("excepted")})
+    other = sorted({u["detail"] for u in users if not u.get("excepted")})
+    if known:
+        print(tr("ℹ TPM: Arx leaves it to these users of this server too: {names}", names=", ".join(known)[:300]))
+    if other:
+        print(tr("ℹ TPM: these also use it; Arx will warn when they open it (protect.tpm_strict would deny them): "
+                 "{names}", names=", ".join(other)[:300]))
 
 
 def _persist_audit_rules() -> None:
@@ -490,7 +526,7 @@ def refresh_maintenance() -> int:
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
         m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
         if m:
-            _install_gate(m.group(1))
+            _install_gate(isolated(m.group(1)))
     else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo
         try:
             subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
@@ -503,6 +539,18 @@ def refresh_maintenance() -> int:
         # Un refresco opcional no puede retener dpkg para siempre si D-Bus/systemd no responde.
         return 1
     return 0
+
+
+def isolated(exec_start: str) -> str:
+    """El ExecStart de un zipapp con el intérprete aislado y sin site (-I -S): las instalaciones de antes lo reciben al
+    actualizar (verificación de c0dbcc0 y de e8f946b). `/usr/bin/env python3 /usr/lib/arx/arx.pyz` → `… python3 -I -S …`."""
+    parts = exec_start.split()
+    if not parts or not parts[-1].endswith(".pyz"):
+        return exec_start
+    if not any(os.path.basename(p).startswith("python") for p in parts[:-1]):
+        return exec_start
+    flags = [f for f in ("-I", "-S") if f not in parts]
+    return " ".join(parts[:-1] + flags + [parts[-1]]) if flags else exec_start
 
 
 # B91: el ExecStart de una instalación por paquete es «/usr/bin/env python3 /usr/lib/arx/arx.pyz» (con espacios); con
@@ -523,7 +571,7 @@ def _refresh_own_units(sealed: dict) -> list[str]:
         print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)",
                  path=UNIT_PATH))
         return []
-    exec_start, enforce = m.group(1), bool(m.group(2))
+    exec_start, enforce = isolated(m.group(1)), bool(m.group(2))
     from arx.modules import gate
     wanted = {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
               DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(),
@@ -869,6 +917,20 @@ def _own_dropin(path: str) -> bool:
 UNINSTALL_PROTECTED = 3
 
 
+def _in_package_script() -> bool:
+    """¿Lo lanza el script del paquete? dpkg exporta DPKG_MAINTSCRIPT_NAME; el scriptlet rpm pone ARX_PKG_SCRIPT."""
+    return bool(os.environ.get("DPKG_MAINTSCRIPT_NAME") or os.environ.get("ARX_PKG_SCRIPT"))
+
+
+def _gate_holds_removal() -> bool:
+    try:
+        from arx.modules import upgrade_permit
+        ruled, p = upgrade_permit._gate_permit("remove", None)
+        return bool(ruled and p)
+    except Exception:  # noqa: BLE001 - sin poder preguntarlo, se para como siempre
+        return False
+
+
 def uninstall() -> int:
     if not (_systemd_available() and _is_root()):
         print(tr("Requires Linux + root with systemd. On the server:"))
@@ -894,13 +956,21 @@ def uninstall() -> int:
     except OSError:
         pass
     systemctl("disable", "--now", "arx-revive.timer", "arx", "arx-firewall", check=False)
-    # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta
-    systemctl("disable", "--now", "arx-gate", check=False)
-    try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
-        from arx.modules import kshield
-        kshield.PinStore(create=False).clear()
-    except Exception:  # noqa: BLE001
-        pass
+    # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta. Salvo
+    # que lo lance una persona con un permiso de retirada en el gate (lab de systemd, 0.1.2): el permiso vive en su
+    # memoria, y sin él el `apt remove` que viene después se negaba (fallo cerrado). Sigue hasta el paquete, cuyo
+    # prerm comprueba el permiso y lo para
+    keep_gate = _gate_holds_removal() and not _in_package_script()
+    if keep_gate:
+        print(tr("arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo "
+                 "apt remove arx  (or dnf remove arx)"))
+    else:
+        systemctl("disable", "--now", "arx-gate", check=False)
+        try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
+            from arx.modules import kshield
+            kshield.PinStore(create=False).clear()
+        except Exception:  # noqa: BLE001
+            pass
     maintenance.stop_all()
     try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
         from arx.modules import ransomcanary
@@ -921,7 +991,7 @@ def uninstall() -> int:
     if shutil.which("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
         subprocess.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False)
     from arx.modules import gate
-    for unit in (*_units(), gate.UNIT_PATH):
+    for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,))):
         try:
             Path(unit).unlink()
         except OSError:

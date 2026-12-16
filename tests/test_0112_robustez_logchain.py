@@ -24,6 +24,20 @@ from arx.modules import logchain, logcursor, response  # noqa: E402
 T0 = 1_780_000_000.0   # 2026-05-28
 
 
+
+# 0.1.2 · lim-confianza (L3-7): estas pruebas son de la retención por BORRADO (lo de antes de 0.1.2, que sigue con
+# log_keep_compact_mb 0); la compactación, que es lo que hace Arx por defecto, tiene las suyas en
+# test_0112_lim_confianza_retencion.
+_by_deletion = mock.patch.object(logchain, "COMPACT_KEEP_BYTES", 0)
+
+
+def setUpModule():
+    _by_deletion.start()
+
+
+def tearDownModule():
+    _by_deletion.stop()
+
 class Base(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
@@ -44,8 +58,10 @@ class Base(unittest.TestCase):
         self.addCleanup(logchain._queue.clear)
 
     def rows(self, path=None):
+        # 0.1.2 · lim-confianza (L3-2): los cierres de época del sello público (`log_epoch`) son líneas de la cadena que
+        # no son de estas pruebas (aparecen cuando el reloj de la prueba salta más de una hora)
         with open(path or self.log, "rb") as f:
-            return [json.loads(x) for x in f.read().splitlines()]
+            return [r for r in (json.loads(x) for x in f.read().splitlines()) if r.get("kind") != "log_epoch"]
 
     def add(self, detail, now=T0, **kw):
         return logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": detail, **kw}, now=now)
@@ -204,14 +220,14 @@ class QueueOrder(_QueueOrderBase):
 
 
 class QueueFlood(_QueueOrderBase):
-    def test_r2_a_block_that_expires_every_sweep_never_pushes_out_the_real_attack(self):
+    def test_r2_a_block_that_expires_every_sweep_never_pushes_out_the_serious_incident(self):
         """Revisión R2 (poc6): con el disco lleno, un bloqueo vencido que no se puede quitar de active_blocks.json
         vencía otra vez en cada barrido; 300 barridos dejaban 256 `block_expired` y echaban el `reverse_shell` crítico."""
         config.write_json(response._blocks_path(), [{"fp": "abc", "detail": "1.2.3.4 blocked",
                                                      "expires_at": "2026-01-01T00:00:00+00:00",
                                                      "revert": {"type": "ip", "ip": "1.2.3.4"}}])
         with FullDisk(self.state, free=0):
-            response.record({"kind": "reverse_shell", "sev": "crit", "detail": "ataque real"})
+            response.record({"kind": "reverse_shell", "sev": "crit", "detail": "incidente grave"})
             for _ in range(300):
                 response.expire_blocks()
         kinds = [i["entry"]["kind"] for i in logchain._queue]
@@ -318,6 +334,13 @@ class Rotation(_RotationBase):
     def test_the_month_sets_aside_only_a_log_that_weighs_something(self):
         later = T0 + 40 * 86400
         self.add("pequeño", now=T0)
+        # 0.1.2 · lim-confianza (L3-2): la primera escritura del mes siguiente cierra la época con su certificado
+        # (`log_epoch`); se cierra aquí, y el umbral cuenta esa línea, para que la prueba siga midiendo lo mismo
+        size0 = os.path.getsize(self.log)
+        logchain.tick(T0 + logchain.EPOCH_S + 1, self.log)
+        pt = mock.patch.object(logchain, "ROTATE_MIN_BYTES", 1000 + os.path.getsize(self.log) - size0)
+        pt.start()
+        self.addCleanup(pt.stop)
         for i in range(3):      # otro mes, pero el fichero aún pesa menos que ROTATE_MIN_BYTES
             self.add(f"otro mes {i}", now=later + i)
         self.assertEqual(logchain.rotated_files(self.log), [])

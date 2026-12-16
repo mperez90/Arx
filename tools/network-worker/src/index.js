@@ -2,7 +2,8 @@
 // de quien llama, y la hora de llegada) y lo guarda en D1, de donde el NAS lo exporta paginado. No sortea, no cuenta y
 // no firma nada: la autoridad es el NAS. Sin dependencias; nada de cabeceras ni de `cf` va a ningún registro.
 
-import { HEX64, HttpError, b64decode, b64encode, hex, isObj, openEnvelope, readBody, sha256, utf8 } from "./envelope.js";
+import { HEX64, HttpError, b64decode, b64encode, hex, isObj, openEnvelope, readBody, sha256, unsealWith, utf8 }
+  from "./envelope.js";
 import { prefixHash } from "./prefix.js";
 import { canaryHit, canaryLabel, dnsEcho, exportEchoes, myTickets, postTickets, purgeCanaries,
   register as canaryRegister, zonesOf } from "./canary.js";
@@ -25,7 +26,8 @@ const ATTEST_B64 = /^[A-Za-z0-9+/]{4,11996}={0,2}$/;
 // Topes por prefijo y día (una red no da de alta un enjambre de llaves ni llena D1) y globales por día (vars)
 // 0.1.2 (02-H12, OWASP API4): también los votos, por prefijo y día; un voto exige además un latido previo del jurado
 const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100 };
-const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300 };
+const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300, MAX_ANCHORS_DAY: 5000,
+  MAX_ANCHORS_DAY_EST: 5000, MAX_ANCHORS_DAY_FIRST: 5000 };
 const TABLES = {
   nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq",
   reports: "case_id, node, payload, sig, rx_at, asn, country, prefix_h, seq",
@@ -87,8 +89,8 @@ function bad(error) {
   return new HttpError(400, { error });
 }
 
-// El binding `ratelimit` (60 por minuto y prefijo, por ubicación de Cloudflare: aproximado). Si el binding falla, deja
-// pasar: los topes diarios de D1 siguen ahí, y un limitador roto no debe tumbar la red.
+// El binding `ratelimit` (60 por minuto y prefijo). Un limitador roto no debe tumbar la red: los topes diarios de D1
+// siguen ahí.
 async function allowed(env, prefixH) {
   if (!env.RL) return true;
   try {
@@ -291,6 +293,39 @@ function b64json(s) {
   return JSON.parse(utf8(b64decode(s)));
 }
 
+// 0.1.2 · lim-confianza (L3-3): el relevo ya no se fía de lo que el NAS publique por tener su llave de sobre. Antes de
+// usar los paneles para admitir votos comprueba lo mismo que comprueba cada Arx que los recibe: la delegación de la
+// MAESTRA para la llave de la autoridad (en vigor, de esta red, no revocada en la última lista de la maestra que tenga
+// el relevo), la firma de esa llave sobre el índice y el sha256 de la página contra el que firma el índice. Lo que no
+// cuadra deja el caso sin panel (nadie vota): cerrado.
+const DELEGATION_MAX_S = 30 * DAY;
+
+function isoSeconds(s) {
+  const t = typeof s === "string" ? Date.parse(s) : NaN;
+  return Number.isFinite(t) ? Math.floor(t / 1000) : null;
+}
+
+async function revokedNetworkKeys(env) {
+  if (!HEX64.test(env.MASTER_PUBKEY || "")) return new Set();
+  const row = await env.DB.prepare("SELECT body FROM published WHERE name = 'network-revocations.json'").first();
+  if (!row) return new Set();
+  const r = await unsealWith(JSON.parse(row.body), env.MASTER_PUBKEY);
+  return new Set(r && r.kind === "revocations" && Array.isArray(r.network_revoked) ? r.network_revoked : []);
+}
+
+// La llave de la autoridad que vale ahora para firmar índices, o null. Sin MASTER_PUBKEY configurada, la del sobre
+// (NAS_PUBKEY), como antes; con ella, solo la que la maestra delega ahora.
+async function authorityKey(env, outer, now) {
+  if (!HEX64.test(env.MASTER_PUBKEY || "")) return HEX64.test(env.NAS_PUBKEY || "") ? env.NAS_PUBKEY : null;
+  const d = await unsealWith(outer && outer.delegation, env.MASTER_PUBKEY);
+  if (!d || d.kind !== "network-delegation" || d.net !== env.NET || !HEX64.test(d.network_key || "")) return null;
+  const start = isoSeconds(d.not_before);
+  const end = isoSeconds(d.not_after);
+  if (start === null || end === null || end - start > DELEGATION_MAX_S || now < start || now > end) return null;
+  if ((await revokedNetworkKeys(env)).has(d.network_key)) return null;
+  return d.network_key;
+}
+
 // Los jurados del panel de un caso, según lo publicado por la autoridad (el índice firmado dice cuántos cubos hay; la
 // página del cubo del case_id lo lleva). null si no hay panel publicado para él. `fresh`: sin la memoria del aislado.
 async function panelOf(env, caseId, now, fresh = false) {
@@ -301,12 +336,17 @@ async function panelOf(env, caseId, now, fresh = false) {
   let nodes = null;
   try {
     const idx = await env.DB.prepare("SELECT body FROM published WHERE name = 'network-panels.json'").first();
-    const buckets = idx ? b64json(JSON.parse(idx.body).panels.payload).buckets : null;
-    if (Number.isSafeInteger(buckets) && buckets >= 1 && buckets <= 256) {
+    const outer = idx ? JSON.parse(idx.body) : null;
+    const key = outer ? await authorityKey(env, outer, now) : null;
+    const index = key ? await unsealWith(outer.panels, key) : null;
+    const buckets = index && index.kind === "network-panels" && index.net === env.NET ? index.buckets : null;
+    if (Number.isSafeInteger(buckets) && buckets >= 1 && buckets <= 256 && Array.isArray(index.pages) &&
+        index.pages.length === buckets) {
       const b = parseInt(caseId.slice(0, 8), 16) % buckets;
-      const page = await env.DB.prepare("SELECT body FROM published WHERE name = ?1")
+      const page = await env.DB.prepare("SELECT body, sha256 FROM published WHERE name = ?1")
         .bind(`network-panels-${b + 1}.json`).first();
-      const entry = page ? (JSON.parse(page.body).panels || []).find((p) => p && p.case_id === caseId) : null;
+      const okPage = page && hex(await sha256(new TextEncoder().encode(page.body))) === index.pages[b];
+      const entry = okPage ? (JSON.parse(page.body).panels || []).find((p) => p && p.case_id === caseId) : null;
       if (entry && Array.isArray(entry.panel)) nodes = new Set(entry.panel.map((m) => m && m.node));
     }
   } catch {
@@ -314,6 +354,38 @@ async function panelOf(env, caseId, now, fresh = false) {
   }
   memo.set(caseId, { at: now, nodes });
   return nodes;
+}
+
+// ── POST /network/v1/revocations (solo la maestra) · L3-3 ───────────────────
+// La segunda vía de las revocaciones, independiente del NAS: la maestra (el Mac de Mauricio) publica aquí su lista
+// firmada; los Arx la bajan de aquí además de recibirla dentro de los paquetes del NAS, y se quedan con la de serial más
+// alto. Un NAS comprometido ya no puede retenerla. El sobre lo firma la maestra (solo MASTER_PUBKEY, comprobado antes
+// de la firma) y lleva dentro la lista sellada por ella misma, que es lo que se sirve tal cual.
+async function revocations({ env, now, e }) {
+  const o = e.obj;
+  const r = await unsealWith(o.revocations, env.MASTER_PUBKEY);
+  if (!r || r.kind !== "revocations" || !Number.isSafeInteger(r.serial)) throw bad("revocations");
+  const issued = isoSeconds(r.issued);
+  if (issued === null || issued > now + 300) throw bad("issued");
+  for (const f of ["decoy_revoked", "network_revoked", "revoked"]) {
+    if (r[f] !== undefined && (!Array.isArray(r[f]) || r[f].length > 20000)) throw bad(f);
+  }
+  const body = JSON.stringify(o.revocations);
+  if (body.length > MAX_PUBLISHED) throw new HttpError(413, { error: "too large" });
+  const digest = hex(await sha256(new TextEncoder().encode(body)));
+  const res = await env.DB.prepare(
+    "INSERT INTO published (name, body, sha256, at, rx_at) VALUES ('network-revocations.json', ?1, ?2, ?3, ?4) " +
+    "ON CONFLICT(name) DO UPDATE SET body = excluded.body, sha256 = excluded.sha256, at = excluded.at, " +
+    "rx_at = excluded.rx_at WHERE excluded.at > published.at",
+  ).bind(body, digest, r.serial, now).run();
+  if (!res.meta.changes) {
+    const cur = await env.DB.prepare("SELECT at FROM published WHERE name = 'network-revocations.json'").first();
+    if (cur && cur.at === r.serial) return json(200, { ok: true, dup: true, serial: r.serial });
+    throw new HttpError(409, { error: "stale" });   // un serial más viejo no pisa el vigente
+  }
+  memoFor(env).delete("network-revocations.json");
+  panelMemo.delete(env.DB);
+  return json(200, { ok: true, serial: r.serial });
 }
 
 async function vote({ env, now, e, a }) {
@@ -399,9 +471,11 @@ async function exportRows({ env, e }) {
 // (sin firmar: el índice firma el sha256 de cada una). Nombre estricto: sin ceros a la izquierda ni nada más.
 // 0.1.2 · canarios: el canal de los ecos (`canary.json`, índice firmado, y `canary-<k>.json`, sus páginas)
 const INDEXES = new Set(["network.json", "network-panels.json", "network-pool.json", "canary.json"]);
+const MASTER_FILES = new Set(["network-revocations.json"]);   // L3-3: solo los sube la maestra (otra ruta)
 const PAGE = /^(?:network-(?:panels|pool)|canary)-(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json$/;
 const PAGE_TTL_S = 7 * DAY; // la autoridad resube cada pocas horas lo que sigue citando: lo que pasa de 7 días, sobra
 const isPublished = (name) => typeof name === "string" && (INDEXES.has(name) || PAGE.test(name));
+const isServed = (name) => isPublished(name) || MASTER_FILES.has(name);
 const MAX_PUBLISHED = 1_900_000; // bytes; una fila de D1 admite 2 000 000
 // El cuerpo HTTP en el peor caso: JSON escapado dentro del payload (hasta ×2) y en base64 (×4/3) ≈ 5,1 MB
 const MAX_PUBLISH_BODY = 6 * 1024 * 1024;
@@ -475,6 +549,88 @@ async function stats(env, now) {
   return json(200, body, headers);
 }
 
+// ── POST /network/v1/anchor y GET /network/v1/anchor/<cadena> (0.1.2 · lim-confianza, L3-2) ─────────────────
+// El ancla externa del registro de incidentes de cada Arx, desde el primer minuto. «genesis»: la pública con la que
+// empieza el sello público de una cadena (pk0), la primera vez que llega y nunca más otra (409 si otra pk0 para la
+// misma cadena). «checkpoint»: (seq, cabeza) de esa cadena, solo del nodo que la registró y solo hacia delante. El
+// Worker no firma nada: lo que vale es la hora a la que llegó (rx_at) y que no se puede reescribir desde el servidor.
+const CHAIN = /^[0-9a-f]{32}$/;
+const ANCHOR_CHAINS_PER_DAY = { node: 10, prefix: 40 };
+const ANCHOR_ESTABLISHED_DAYS = 7;   // revisión M6: un nodo con historia tiene su propio cupo diario de génesis
+const ANCHOR_POINT_GAP_S = 600;
+const ANCHOR_POINTS_SHOWN = 500;
+const ANCHOR_POINTS_TTL_S = 400 * DAY;
+
+async function anchor({ env, now, e, a }) {
+  const o = e.obj;
+  if (!CHAIN.test(o.chain || "") || !Number.isSafeInteger(o.seq) || o.seq < 0 || !HEX64.test(o.head || "") ||
+      !["genesis", "checkpoint"].includes(o.kind)) throw bad("payload");
+  if (o.kind === "genesis") {
+    if (!HEX64.test(o.pk || "")) throw bad("payload");
+    const cur = await env.DB.prepare("SELECT node, pk0, seq0, head0, rx_at FROM anchor_chains WHERE chain = ?1")
+      .bind(o.chain).first();
+    if (cur) {
+      if (cur.pk0 === o.pk && cur.node === e.node && cur.seq0 === o.seq && cur.head0 === o.head) {
+        return json(200, { ok: true, dup: true, rx_at: cur.rx_at });
+      }
+      throw new HttpError(409, { error: "conflict" });   // primero que escribe, gana
+    }
+    const born = await env.DB.prepare("SELECT born_at FROM nodes WHERE node = ?1").bind(e.node).first();
+    const prior = await env.DB.prepare("SELECT 1 AS x FROM anchor_chains WHERE node = ?1 LIMIT 1").bind(e.node).first();
+    // revisión de L3 (R10): tres cupos. Con historia (7 días); la PRIMERA cadena de un nodo (una instalación nueva: que
+    // una avalancha de re-registros no le quite el sitio); y el resto (re-registros de nodos sin historia)
+    const est = born && born.born_at <= now - ANCHOR_ESTABLISHED_DAYS * DAY ? 1 : (prior ? 0 : 2);
+    const cap = globalCap(env, est === 1 ? "MAX_ANCHORS_DAY_EST" : est === 2 ? "MAX_ANCHORS_DAY_FIRST" : "MAX_ANCHORS_DAY");
+    const r = await env.DB.prepare(
+      "INSERT INTO anchor_chains (chain, node, pk0, seq0, head0, rx_at, prefix_h, est) " +
+      "SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?9 WHERE " +
+      `(SELECT COUNT(*) FROM anchor_chains WHERE node = ?2 AND rx_at > ?6 - ${DAY}) < ${ANCHOR_CHAINS_PER_DAY.node} ` +
+      `AND (SELECT COUNT(*) FROM anchor_chains WHERE prefix_h IS ?7 AND rx_at > ?6 - ${DAY}) < ` +
+      `${ANCHOR_CHAINS_PER_DAY.prefix} ` +
+      `AND (SELECT COUNT(*) FROM anchor_chains WHERE est = ?9 AND rx_at > ?6 - ${DAY}) < ?8 ` +
+      "ON CONFLICT(chain) DO NOTHING",
+    ).bind(o.chain, e.node, o.pk, o.seq, o.head, now, a.prefix_h, cap, est).run();
+    if (!r.meta.changes) {
+      const again = await env.DB.prepare("SELECT 1 AS x FROM anchor_chains WHERE chain = ?1").bind(o.chain).first();
+      throw again ? new HttpError(409, { error: "conflict" }) : quota("anchor");
+    }
+    return json(200, { ok: true, rx_at: now });
+  }
+  const owner = await env.DB.prepare("SELECT node, seq0 FROM anchor_chains WHERE chain = ?1").bind(o.chain).first();
+  if (!owner) throw new HttpError(404, { error: "chain" });
+  if (owner.node !== e.node) throw new HttpError(403, { error: "forbidden" });
+  const last = await env.DB.prepare("SELECT seq, rx_at FROM anchor_points WHERE chain = ?1 ORDER BY seq DESC LIMIT 1")
+    .bind(o.chain).first();
+  if (o.seq < owner.seq0 || (last && o.seq <= last.seq)) throw new HttpError(409, { error: "stale" });
+  if (last && now - last.rx_at < ANCHOR_POINT_GAP_S) throw new HttpError(429, { error: "too soon" });
+  const r = await env.DB.prepare(
+    "INSERT INTO anchor_points (chain, seq, head, rx_at) SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS " +
+    "(SELECT 1 FROM anchor_points WHERE chain = ?1 AND seq >= ?2) ON CONFLICT(chain, seq) DO NOTHING",
+  ).bind(o.chain, o.seq, o.head, now).run();
+  if (!r.meta.changes) throw new HttpError(409, { error: "stale" });
+  return json(200, { ok: true, rx_at: now });
+}
+
+const ANCHOR_GET = /^\/network\/v1\/anchor\/([0-9a-f]{32})$/;
+const ANCHOR_NODE = /^\/network\/v1\/anchor\/node\/([0-9a-f]{64})$/;
+
+async function anchorGet(env, chain) {
+  const c = await env.DB.prepare("SELECT chain, node, pk0, seq0, head0, rx_at FROM anchor_chains WHERE chain = ?1")
+    .bind(chain).first();
+  if (!c) return json(404, { error: "not found" });
+  const pts = await env.DB.prepare(
+    `SELECT seq, head, rx_at FROM anchor_points WHERE chain = ?1 ORDER BY seq DESC LIMIT ${ANCHOR_POINTS_SHOWN}`,
+  ).bind(chain).all();
+  return json(200, { ...c, points: (pts.results || []).reverse() }, { "cache-control": "public, max-age=60" });
+}
+
+async function anchorNode(env, node) {
+  const rows = await env.DB.prepare(
+    "SELECT chain, pk0, seq0, head0, rx_at FROM anchor_chains WHERE node = ?1 ORDER BY rx_at LIMIT 200",
+  ).bind(node).all();
+  return json(200, { node, chains: rows.results || [] }, { "cache-control": "public, max-age=60" });
+}
+
 // ── cron diario ──────────────────────────────────────────────────────────────
 export async function purge(env, now) {
   const floors = Object.keys(TABLES).map((t) => env.DB.prepare(
@@ -490,6 +646,13 @@ export async function purge(env, now) {
     env.DB.prepare("DELETE FROM published WHERE at < ?1 AND (name GLOB 'network-panels-[1-9]*.json' " +
       "OR name GLOB 'network-pool-[1-9]*.json')").bind(now - PAGE_TTL_S),
   ]);
+  try {
+    // L3-2: los puntos de control viejos se van (las cadenas, su pk0 y su hora, se quedan siempre). En su lote: sin la
+    // migración 0003 la tabla no existe, y eso no rompe la purga de lo demás
+    await env.DB.batch([env.DB.prepare("DELETE FROM anchor_points WHERE rx_at < ?1").bind(now - ANCHOR_POINTS_TTL_S)]);
+  } catch (_e) {
+    // sin la migración 0003 todavía: nada que purgar
+  }
   await purgeCanaries(env, now, PAGE_TTL_S); // 0.1.2 · canarios: en su lote (sin la migración 0003, no rompe esta)
 }
 
@@ -502,6 +665,8 @@ const ROUTES = {
   "/network/v1/vote": { ctx: "arx-vote-v1", fn: vote, signer: "juror" },
   "/network/v1/export": { ctx: "arx-req-v1", fn: exportRows, req: true, nas: true },
   "/network/v1/publish": { ctx: "arx-publish-v1", fn: publish, max: MAX_PUBLISH_BODY, nas: true },
+  "/network/v1/anchor": { ctx: "arx-anchor-v1", fn: anchor },
+  "/network/v1/revocations": { ctx: "arx-revocations-v1", fn: revocations, master: true },
 };
 const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 
@@ -554,8 +719,14 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
     }
     if (path === "/reports" || path.startsWith("/reports/")) return json(410, { error: "gone: update Arx" });
     if (path === "/network/v1/stats" && request.method === "GET") return await stats(env, now);
+    if (request.method === "GET") {
+      const an = ANCHOR_GET.exec(path);
+      if (an) return await anchorGet(env, an[1]);
+      const nn = ANCHOR_NODE.exec(path);
+      if (nn) return await anchorNode(env, nn[1]);
+    }
     const pub = VACCINES.exec(path);
-    if (pub && request.method === "GET" && isPublished(pub[1])) {
+    if (pub && request.method === "GET" && isServed(pub[1])) {
       const res = await served(env, pub[1], now);
       // 0.1.2 · canarios (H11): con el índice del eco, la IP desde la que lo pide cada host (la de salida de ESE
       // momento: un escáner propio desde una IP dinámica nueva ya no sale como «de fuera»). Sin caché compartida.
@@ -573,7 +744,8 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
     if (!(await allowed(env, a.prefix_h))) throw new HttpError(429, { error: "rate" });
     const body = await readBody(request, route.max || MAX_BODY);
     // solo el NAS: con NAS_PUBKEY vacía o no válida no entra nadie
-    const only = route.nas ? (HEX64.test(env.NAS_PUBKEY || "") ? env.NAS_PUBKEY : "-") : null;
+    const only = route.nas ? (HEX64.test(env.NAS_PUBKEY || "") ? env.NAS_PUBKEY : "-")
+      : route.master ? (HEX64.test(env.MASTER_PUBKEY || "") ? env.MASTER_PUBKEY : "-") : null;
     const e = await openEnvelope(body, env, route.ctx, now, route.signer || "node", only);
     if (route.req && e.obj.path !== path) throw bad("path"); // una petición firmada para /case no vale en /export
     return await route.fn({ env, now, e, a });

@@ -14,7 +14,7 @@ resuelven sabiendo el carácter anterior (parte del estado) y el siguiente (el q
 posesivas (`a{2,5}+`), con la misma idea: solo se puede parar antes si lo siguiente no es de su clase. Los bytes se
 agrupan en clases equivalentes para que las tablas sean pequeñas, y el texto se traduce a clases en C (`bytes.translate`).
 
-Límites honestos. Un DFA puede tener muchos estados (`.{0,1}a.{14}` sobre texto con muchas «a» recorre miles). Como RE2,
+Coste. Un DFA puede tener muchos estados (`.{0,1}a.{14}` sobre texto con muchas «a» recorre miles). Como RE2,
 la caché tiene un tope; al llenarse se vacía y se sigue, y si se vacía demasiadas veces sin avanzar, o se agota el tiempo
 dado, la respuesta es None: «no se sabe», nunca «no casa». Sin referencias hacia atrás ni aserciones (no son regulares:
 las vacunas ya las rechazan), ni IGNORECASE, MULTILINE o LOCALE (las vacunas no admiten opciones): Unsupported.

@@ -190,6 +190,15 @@ def mp():
     import multiprocessing as m
     p = m.get_context("spawn").Process(target=print); p.start(); p.join(); return p.exitcode
 out["multiprocessing"] = blocked(mp)
+# gatefix5: ni engancharse a otro proceso ni leer o escribir su memoria (sin el filtro: ESRCH / 0)
+calls = gate.SECCOMP_ABIS[gate._seccomp_state["abi"]][2]
+lc = ctypes.CDLL(None, use_errno=True); lc.syscall.restype = ctypes.c_long
+def eperm(rc):
+    return rc == -1 and ctypes.get_errno() == 1
+out["ptrace"] = eperm(lc.syscall(calls["ptrace"], 3, os.getpid(), 0, 0))            # PTRACE_PEEKUSER
+out["process_vm_readv"] = eperm(lc.syscall(calls["process_vm_readv"], os.getpid(), None, 0, None, 0, 0))
+out["process_vm_writev"] = eperm(lc.syscall(calls["process_vm_writev"], os.getpid(), None, 0, None, 0, 0))
+out["log_flag"] = gate._seccomp_state["log"]
 # lo que el gate sí usa: datagramas a un socket unix (sd_notify) y el bus del sistema (D-Bus)
 a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
 a.send(b"WATCHDOG=1"); out["sd_notify"] = b.recv(64) == b"WATCHDOG=1"
@@ -233,12 +242,44 @@ class SeccompProgram(unittest.TestCase):
     def test_programs_jump_only_forward_and_end_in_returns(self):
         import struct as st
         from arx.modules import gate
-        for machine in ("x86_64", "aarch64"):
-            prog = gate.seccomp_program(machine)
+        for abi in ("x86_64", "aarch64", "i386", "arm"):
+            prog = gate.seccomp_program(abi)
             ins = [st.unpack_from("=HBBI", prog, i) for i in range(0, len(prog), 8)]
             for i, (code, jt, jf, _k) in enumerate(ins):
                 if code & 0x07 == 0x05:   # BPF_JMP
                     self.assertLess(i + 1 + max(jt, jf), len(ins))
             self.assertEqual(ins[-1][0], 0x06)
             self.assertIn((0x06, 0, 0, 0x00050000 | 38), ins)     # ENOSYS de Linux para clone3
+            self.assertEqual(ins[1][3], gate.SECCOMP_ABIS[abi][0])  # la ABI, lo primero
+            denied = {k for code, _jt, _jf, k in ins if code == 0x15}
+            for call in ("execve", "ptrace", "process_vm_readv", "process_vm_writev"):
+                self.assertIn(gate.SECCOMP_ABIS[abi][2][call], denied, (abi, call))
         self.assertIsNone(gate.seccomp_program("mips"))
+
+    def test_the_abi_is_the_interpreters_not_the_kernels(self):
+        """gatefix5: un Python de 32 bits sobre un núcleo de 64 llama con los números de su ABI; con el filtro de la
+        otra, todo daría EPERM. Por su cabecera ELF, contrastada con sys.maxsize y el núcleo; si no casa, ninguna."""
+        import struct as st
+        from arx.modules import gate
+        d = tempfile.mkdtemp(dir=_TMP)
+
+        def elf(bits, machine):
+            p = os.path.join(d, f"py{bits}-{machine}")
+            with open(p, "wb") as f:
+                # e_ident (16), e_type (2), e_machine (2)
+                f.write(b"\x7fELF" + bytes([1 if bits == 32 else 2, 1]) + b"\0" * 10 + st.pack("<HH", 2, machine))
+            return p
+        big, small = 2 ** 63 - 1, 2 ** 31 - 1
+        cases = [((64, 62), big, "x86_64", "x86_64"), ((64, 183), big, "aarch64", "aarch64"),
+                 ((32, 3), small, "x86_64", "i386"), ((32, 3), small, "i686", "i386"),
+                 ((32, 40), small, "aarch64", "arm"), ((32, 40), small, "armv7l", "arm"),
+                 ((32, 62), small, "x86_64", None),            # x32: no se conoce
+                 ((64, 62), small, "x86_64", None),            # ELF y sys.maxsize no casan
+                 ((64, 183), big, "x86_64", None),             # un aarch64 sobre un núcleo x86_64 (qemu-user)
+                 ((64, 8), big, "mips64", None)]
+        for (bits, machine), maxsize, kernel, want in cases:
+            abi, why = gate.interpreter_abi(elf(bits, machine), maxsize=maxsize, machine=kernel)
+            self.assertEqual(abi, want, (bits, machine, kernel, why))
+            if want is None:
+                self.assertTrue(why)
+        self.assertEqual(gate.interpreter_abi(os.path.join(d, "nada"))[0], None)

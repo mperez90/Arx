@@ -43,6 +43,7 @@ or reboot the machine.
 | **Maintenance memory** (Lima) | Real APT/dpkg helpers start in a sibling slice; a controlled 640 MiB helper is OOM-killed without killing Arx | `ARX_LIMA_VICTIM=arx-deb13 bash lab/maintenance-lab.sh` |
 | **Gate restarts** (Lima) | 20 restarts of arx-gate while `sudo` and `cat /etc/shadow` keep opening files the gate holds, and 5 off→on cycles: none hangs. The kernel order it relies on: `sudo python3 lab/fanotify-order.py` | `bash lab/gate-restart-lab.sh` · `ARX_LIMA_VICTIM=cobk-d13` |
 | **Gate upgrade from 0.1.1.1** (Lima) | The v0.1.1.1 release package upgraded to this tree's while files the old gate holds keep being opened: the preinst stops the old gate cleanly, nothing is left waiting | `bash lab/gate-upgrade-lab.sh` · `ARX_LIMA_VICTIM=cobk-d13` |
+| **Going back to 0.1.1.1** (Lima) | One VM with the bpf LSM: this tree as 0.1.2rc90 with the authenticator secrets held by the gate; the account's downgrade permit puts them back into `secrets.json` (0600); a real `apt install` of the published 0.1.1.1 package, and the account's code works there | `bash lab/totp-downgrade-lab.sh` |
 | **Exports and buttons** (Lima) | rsyslog over UDP, TCP and TLS, a signed HTTPS webhook, SMTP with TLS, a fake Telegram with buttons, node_exporter; a receiver restart loses nothing | `bash lab/export-lab.sh` |
 | **Wazuh and CrowdSec** (CI) | Arx's rules in a real Wazuh manager (`wazuh-logtest`); a real CrowdSec as bouncer and watcher | `python3 lab/wazuh/check.py` · `python3 lab/crowdsec/check.py` |
 | **Ransomware false positives** | What a server does every day with its data, with the baits in place: backups, copies, archives. No process stopped, no alert | `ARX_HOST="-F cfg server" bash lab/ransom-fp-lab.sh` |
@@ -50,11 +51,11 @@ or reboot the machine.
 | **Chaos** (Lima) | Arx in `--enforce` under each fault (auditd down, dpkg locked, model and webhook down, clock jump, disk full): the service stays up, no traceback, `arx status` answers | `bash lab/chaos-lab.sh` |
 | **Field** (CI) | A self-hoster's Docker server: install, learn and seal with containers running, then hours of ordinary activity with zero false alerts; the same inside an unprivileged LXD container | `bash lab/field-lab.sh` · `bash lab/field-lxc.sh` |
 | **Costs at rest** (Lima) | Idle CPU, maintenance scopes and journal lines; CPU per thread and a cProfile of the sweep; memory over hours; event latency | `bash lab/idle-budget-lab.sh` · `bash lab/cpu-profile-lab.sh` · `bash lab/soak-memory.sh` · `bash lab/m5-latency-lab.sh` · `bash lab/observe-latency-lab.sh` · `bash lab/seen-ports-lab.sh` · `bash lab/scope-loglevel-lab.sh` |
-| **0.1.2 limits** (CI) | A DNS resolver that never answers never holds a thread of Arx; what only shows inside Arx's own systemd unit | `sudo python3 lab/lim-varios/dns_lab.py <repo>` · `sudo python3 lab/lim-varios/unit_lab.py <repo>` |
+| **Resolver and unit** (CI) | A DNS resolver that never answers never holds a thread of Arx; what only shows inside Arx's own systemd unit | `sudo python3 lab/lim-varios/dns_lab.py <repo>` · `sudo python3 lab/lim-varios/unit_lab.py <repo>` |
 | **execcaps** | Every citation of `execcaps_data.EVIDENCE` is still in the program's own documentation | `python3 lab/execcaps/verify.py` |
 
 ## Running
 
 Each lab says at its top what it needs (Docker, a Lima VM by name, root on a disposable server) and how to run it.
-The CI runs the chain lab, Wazuh and CrowdSec on every push; the systemd lab and the 0.1.2 limits on every tag and on
+The CI runs the chain lab, Wazuh and CrowdSec on every push; the systemd lab and the resolver and unit labs on every tag and on
 `feat/` and `release/` branches; the field labs on their own branches (`lab/**`, `stress/**`).

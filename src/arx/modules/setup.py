@@ -224,10 +224,15 @@ def _superadmin_step(cfg: dict):
         key = accounts_cli._new_key(name)
     if not key:
         return False
-    ok, why, secret, seed = accounts.init_superadmin(name, display, key, by="setup")
+    # decisión 17 de 0.1.2: en una instalación nueva lo crítico pide una llave (accounts.require_key); las respuestas
+    # desatendidas pueden dejarlo apagado de entrada con "require_key": false
+    ok, why, secret, seed = accounts.init_superadmin(name, display, key, by="setup", require_key_if_new=(
+        (_ANSWERS or {}).get("require_key") is not False))
     if not ok:
         print("   ⚠ " + why)
         return False
+    if accounts.require_key():
+        print("   " + accounts.first_key_text(name))
     from arx.modules import selfprotect
     if (warn := selfprotect.adopt_accounts(_MIGRATION_WORD)):   # migración con el gate en marcha
         print("   " + warn)
@@ -399,9 +404,13 @@ def _run() -> int:
         notify_cfg["telegram_interactive"] = interactive
         from arx import accounts as _acc
         if interactive and _acc.exist():   # rc14: el chat actúa como una cuenta, con SUS códigos
-            print(tr("   The chat acts as the account {a}: the codes are the ones of its authenticator, and it can do "
-                     "only what that account may (change it with  arx account channel telegram <account>).",
-                     a=_acc.channel_account("telegram")))
+            # 0.1.2 (decisión a): una cuenta propia del chat, y lo que afloja es una petición que se confirma aparte
+            print(tr("   The chat acts as its own subadmin account ({a}): its codes, and only what it may. What loosens "
+                     "(unlock, accept, observe, pause, mute) is a request you confirm from somewhere else (sudo arx "
+                     "confirm <id>); to make the chat's code enough:  sudo arx config set channels.loosen code",
+                     a=_acc.channel_account("telegram") or tr("nobody yet: arx account channel telegram <account>")))
+            from arx.modules import confirm as _confirm
+            _confirm.mark_told()   # ya se le dijo: el aviso de la actualización no se repite
         # si perdiste el móvil (o el autenticador), «n» aquí te da una clave nueva: la anterior deja de valer
         renew = interactive and not _acc.exist() and bool(store.get("telegram_totp")) and _ask(
             tr("   Keep the key already in your authenticator app? (n = a new one, if you lost it) (y/n)"),
@@ -478,8 +487,11 @@ def _run() -> int:
     if accounts.load()["accounts"]:   # rc14 (B3): con superadmin, la palabra deja de existir y queda la marca
         cfg.pop("auth_word", None)
         auth = None
-        cfg["accounts_since"] = cfg.get("accounts_since") or (config.load_config() or {}).get("accounts_since") \
+        disk = config.load_config() or {}
+        cfg["accounts_since"] = cfg.get("accounts_since") or disk.get("accounts_since") \
             or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if isinstance(disk.get("accounts"), dict):   # lo que el alta del superadmin dejó (accounts.require_key)
+            cfg["accounts"] = {**(cfg.get("accounts") or {}), **disk["accounts"]}
     cfg.update(
         {
             "telemetry": telemetry.decide(join, cfg.get("telemetry")),

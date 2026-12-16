@@ -7,7 +7,7 @@ name: repo-refresh
 # se firma y publica otra vez. Cada versión nueva ya renueva el plazo. La firma usa el secreto del environment
 # github-pages (revisor obligatorio, 05-A2).
 # Si nadie la aprueba, `apt update` sale con 100 («Release file … is expired») y los clientes se quedan en la versión
-# que tienen: falla cerrado y se ve. Los dos plazos se deciden aquí (decisión de Mauricio: 30/14 o 60/30).
+# que tienen: falla cerrado y se ve. Plazos (decisión 0.1.2): 60 días de validez, se renueva con menos de 30.
 # S-H7: solo se vuelve a firmar la MAYOR etiqueta estable, que tiene que seguir siendo «latest» y no puede ser menor que
 # la versión publicada; el nombre del job que se aprueba lleva la versión.
 
@@ -25,8 +25,8 @@ permissions:
   contents: read
 
 env:
-  VALID_DAYS: "30"            # ARX_REPO_VALID_DAYS de build-repos.sh
-  REFRESH_BELOW_DAYS: "14"
+  VALID_DAYS: "60"            # ARX_REPO_VALID_DAYS de build-repos.sh (el mismo valor por defecto)
+  REFRESH_BELOW_DAYS: "30"
 
 jobs:
   due:

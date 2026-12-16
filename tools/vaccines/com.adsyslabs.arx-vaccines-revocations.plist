@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 0.1.2 · lim-confianza (L3-3) · Vuelve a firmar y publica por las dos vías (NAS y relevo) la lista de revocaciones de
+     la maestra cada 3 días (StartInterval: si el Mac dormía, launchd lo lanza al despertar). Se instala en
+     ~/Library/LaunchAgents con la ruta de refresh-revocations.sh en lugar de @SCRIPT@. macOS pedirá «Permitir» para
+     leer la llave maestra del Llavero. La lista caduca a los 14 días: con el Mac apagado hasta 11 días no pasa nada. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.adsyslabs.arx-vaccines-revocations</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>@SCRIPT@</string></array>
+  <key>StartInterval</key><integer>259200</integer>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>/tmp/arx-vaccines-revocations.out</string>
+  <key>StandardErrorPath</key><string>/tmp/arx-vaccines-revocations.err</string>
+</dict>
+</plist>

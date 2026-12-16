@@ -39,11 +39,49 @@ acode() {
   if [ "$w" -le "$last" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
   echo "$w" > "$LASTWIN"
   vpy "import base64
-from arx import config, totp
-print(totp._code(base64.b32decode(config.load_secrets()['accounts_totp']['$ACCT']), $w))"
+from arx import totp
+$(lab_secret_py "$ACCT")
+print(totp._code(base64.b32decode(secret), $w))"
+}
+# 0.1.2 (revisión de L3): el secreto TOTP de una cuenta ya no está en secrets.json en cuanto el gate lo tiene (y con la
+# autoprotección, solo el gate puede leer su fichero). El lab lo toma como lo haría la persona: del fichero de alta que
+# deja `arx setup` (el superadmin) o del que el propio lab guardó al dar de alta a un subadmin (/root/lab-totp-<cuenta>)
+lab_secret_py() {
+  cat <<PY
+import pathlib, re
+from arx import config
+_n = '$1'
+secret = (config.load_secrets().get('accounts_totp') or {}).get(_n) or ''
+_p = pathlib.Path('/root/lab-totp-' + _n)
+if not secret and _p.exists():
+    secret = _p.read_text().strip()
+_e = config.config_dir() / ('enroll-' + _n + '.txt')
+if not secret and _e.exists():
+    _m = re.search(r'secret=([A-Z2-7]+)', _e.read_text())
+    secret = _m.group(1) if _m else ''
+PY
 }
 # Lo que pide una cuenta: su nombre (ARX_ACCOUNT), su clave y su código por stdin, como cualquier script sin terminal.
-acct() { local c; c=$(acode); printf '%s\n%s\n' "$KEY" "$c" | docker exec -i -e ARX_ACCOUNT="$ACCT" "$VIC" arx "$@" 2>/dev/null; }
+acct() {
+  local c out; c=$(acode)
+  out=$(printf '%s\n%s\n' "$KEY" "$c" | docker exec -i -e ARX_ACCOUNT="$ACCT" "$VIC" arx "$@" 2>/dev/null)
+  printf '%s\n' "$out"
+  # 0.1.2 (relevo de cuentas): «el gate no contesta» salió en la CI en sitios distintos y sin rastro; si vuelve, lo que
+  # hace falta para entenderlo
+  case "$out" in *"gate is not answering"*) gate_diag >&2 ;; esac
+}
+gate_diag() {
+  echo "  · diagnóstico del gate ($(date -u +%T)):"
+  docker exec "$VIC" bash -c 'systemctl show -p ActiveState,SubState,MainPID,NRestarts,ExecMainStartTimestampMonotonic arx-gate arx | tr "\n" " "; echo
+    g=$(systemctl show -p MainPID --value arx-gate); echo "hilos del gate: $(ls /proc/$g/task 2>/dev/null | wc -l) · tareas: $(cat /sys/fs/cgroup/system.slice/arx-gate.service/pids.current 2>/dev/null)/$(cat /sys/fs/cgroup/system.slice/arx-gate.service/pids.max 2>/dev/null)"
+    for t in /proc/$g/task/*; do echo "  $(cat $t/comm 2>/dev/null) $(cut -d" " -f3 $t/stat 2>/dev/null) $(cat $t/wchan 2>/dev/null)"; done | sort | uniq -c | head -20
+    python3 -c "import sys, time; sys.path.insert(0, \"/usr/lib/arx/arx.pyz\"); from arx.modules import selfprotect as s
+t = time.time(); r = s.ask_gate({\"op\": \"status\"}, timeout=10); print(\"status:\", bool(r), r and bool(r.get(\"accounts\")), round(time.time() - t, 2), \"s\")
+s.forget_identity(); u = \"arx-gate.service\"; m = s._systemd_main(u)
+print(\"identidad del gate vista por un cliente: MainPID\", m, \"comienzo\", m and s._stat(m) and s._stat(m)[1] / s._clk_tck(), \"tiempos\", s._unit_times(u), \"candidatos\", s._candidates(u), \"main\", s._main_pid(u), \"forged\", s._forged.get(u), \"duda\", s._ambiguous.get(u))"
+    ls -la /run/arx/ 2>&1 | head -5
+    journalctl -u arx-gate --no-pager -o short-monotonic -n 25' 2>&1 | sed 's/^/    /' | cut -c1-220
+}
 word() { acct "$@"; }   # los labs de antes de rc14 lo llamaban así
 
 reaches() { a nc -z -w 3 victim "$1" 2>/dev/null; }
@@ -109,7 +147,7 @@ check "el paquete instala arx" v arx --version
 # Sin proveedores LLM. rc14: desatendido, desde un fichero de respuestas 0600 con el superadmin; su autenticador y sus
 # palabras quedan en un fichero 0600 que la persona recoge y borra (aquí lo lee el lab para calcular los códigos).
 docker exec -i "$VIC" bash -c "umask 077; cat > /root/answers.json" <<JSON
-{"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "baseline_days": 1, "tier": "core",
+{"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "require_key": false, "baseline_days": 1, "tier": "core",
  "min_sev": "high", "ip_response": "block"}
 JSON
 v arx setup --answers /root/answers.json >/dev/null 2>&1

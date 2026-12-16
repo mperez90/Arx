@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { aeadEncrypt, chacha20, hkdf, poly1305, sealTo, x25519, BASE } from "../src/sealbox.js";
-import { canaryLabel, clientOf, derive, powOk, tidOf, validZone, zonesOf, LIMITS } from "../src/canary.js";
+import { canaryLabel, canonical, clientOf, derive, powOk, tidOf, validZone, zonesOf, LIMITS } from "../src/canary.js";
 import { b64decode, hex, unhex } from "../src/envelope.js";
 import { handle, purge } from "../src/index.js";
 import { NOW, bodies, keypair, makeEnv, post, seal } from "./lib/helpers.mjs";
@@ -101,6 +101,31 @@ test("el disparo responde lo mismo exista o no el token, y solo guarda el del ca
   for (const leak of ["203.0.113.9", "aws-cli", T0.token, T0.r]) assert.ok(!dump.includes(leak), leak);
   // lo que se publica va por pubid, nunca por el tid que sabe calcular quien tiene el fichero
   assert.ok(!JSON.stringify(rows(e, "SELECT * FROM canary_hits")).includes(T0.tid));
+});
+
+// Abre un sobre de sealTo con el secreto de la caja (lo que hace el dueño en Python): descifra y comprueba la etiqueta.
+async function openSealed(boxSecret, blob, aad) {
+  const ephPub = blob.subarray(0, 32);
+  const boxPub = x25519(boxSecret, BASE);
+  const key = await hkdf(x25519(boxSecret, ephPub), new Uint8Array([...ephPub, ...boxPub]),
+    new Uint8Array([...new TextEncoder().encode("arx-seal-to-v1|"), ...aad]));
+  const body = blob.subarray(32);
+  const plain = chacha20(key, 1, new Uint8Array(12), body.subarray(0, body.length - 16));
+  assert.equal(hex(aeadEncrypt(key, new Uint8Array(12), plain, aad)), hex(body), "la etiqueta del sobre");
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+test("decisión 0.1.2 · la IP de quien usa el cebo se guarda sellada: solo la caja de su canario la abre", async () => {
+  const e = env();
+  await registerT(e);
+  await hit(e, `${T0.token}.${ZONE}`, { ip: "203.0.113.44" }, NOW + 1);
+  const [row] = rows(e, "SELECT * FROM canary_hits");
+  assert.ok(!JSON.stringify(row).includes("203.0.113.44"), "en D1, nada en claro");
+  const aad = canonical({ ctx: "arx-canary-echo-v2", net: "lab", pubid: row.pubid, hid: row.hid });
+  const plain = await openSealed(h(T0.box_secret), b64decode(row.sealed), aad);
+  assert.equal(plain.ip, "203.0.113.44");
+  assert.equal(plain.pubid, T0.pubid);
+  await assert.rejects(openSealed(h(T1.box_secret), b64decode(row.sealed), aad), "otra caja no lo abre");
 });
 
 test("respuestas verosímiles por tipo de cebo", async () => {

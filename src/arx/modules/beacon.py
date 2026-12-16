@@ -263,39 +263,19 @@ def periodicity(minutes: list[int]) -> tuple[float, int] | None:
     """(coherencia, periodo en minutos) de los latidos: la parte de los intervalos que caen a ±JITTER de 1, 2 o 3
     periodos (y al menos SINGLE_MIN de ellos en uno exacto). Es la autocorrelación con tolerancia de jitter en el
     retardo del periodo, sin recorrer todos los retardos. None si hay menos de MIN_BEATS latidos o el periodo es de
-    1 min (eso lo mide `count_rv`)."""
-    if len(minutes) < MIN_BEATS:
-        return None
-    deltas = sorted(b - a for a, b in zip(minutes, minutes[1:]))
-    period = int(round(_pct(deltas, 0.5)))
-    if period < 2:
-        return None
-    coherent = single = 0
-    for d in deltas:
-        for k in (1, 2, 3):
-            if abs(d - k * period) <= max(1.0, JITTER * k * period):
-                coherent += 1
-                single += k == 1
-                break
-    if coherent == 0 or single / coherent < SINGLE_MIN:
-        return 0.0, period
-    return coherent / len(deltas), period
+    1 min (eso lo mide `count_rv`). 0.1.2 · lim-confianza (L3-3): la definición vive en arx.beaconstats, la misma con la
+    que la autoridad y cada receptor recalculan la evidencia de un jurado."""
+    from arx import beaconstats
+    return beaconstats.periodicity(minutes, MIN_BEATS, JITTER, SINGLE_MIN)
 
 
 def dispersion(minutes: list[int]) -> tuple[float, float, int] | None:
     """Revisión S11: (MAD/mediana, asimetría de Bowley, mediana en minutos) de los intervalos, como RITA. Un latido con
     un jitter del 50 % (intervalos repartidos entre 0,5 y 1,5 periodos) da 0,25 y casi 0; lo humano o lo aleatorio
-    (intervalos exponenciales) da ~0,7. None con menos de MIN_BEATS latidos o una mediana de menos de 2 min."""
-    if len(minutes) < MIN_BEATS:
-        return None
-    deltas = sorted(b - a for a, b in zip(minutes, minutes[1:]))
-    med = _pct(deltas, 0.5)
-    if med < 2:
-        return None
-    mad = _pct(sorted(abs(d - med) for d in deltas), 0.5)
-    q1, q3 = _pct(deltas, 0.25), _pct(deltas, 0.75)
-    skew = 0.0 if q3 == q1 else (q3 + q1 - 2 * med) / (q3 - q1)
-    return mad / med, skew, int(round(med))
+    (intervalos exponenciales) da ~0,7. None con menos de MIN_BEATS latidos o una mediana de menos de 2 min.
+    0.1.2 · lim-confianza (L3-3): en arx.beaconstats."""
+    from arx import beaconstats
+    return beaconstats.dispersion(minutes, MIN_BEATS)
 
 
 # 0.1.2 · lim-red (L2-1): el jitter alto. Con intervalos uniformes en [P(1−j), P(1+j)], el pico del periodograma en 1/P
@@ -581,7 +561,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         if key in consumed:
             continue
         who = names[key][0]
-        # ronda 3 (O8, S11): ni IP de CDN ni contenedores (su DNS sale por FORWARD y no se ve: todo parecería «sin DNS»)
+        # ronda 3 (O8, S11): ni IP de CDN ni contenedores (su DNS sale por FORWARD: todo parecería «sin DNS»)
         if who.startswith("unit:") or key[-2] in own or _resolved(key[-2]) is not False or cdn.is_cdn(key[-2]) or \
                 _boxed(key, who) or len(by_dest.get((key[-2], key[-1]), ())) >= SHARED_PRINCIPALS:
             continue
@@ -738,12 +718,86 @@ def seen_here(ip: str, port: int, period: int, tolerance: float = 0.25, known=No
             continue
         if _item(who, ip, port) in known:
             return "accepted", None
-        found = found or {"period": int(r["period"]), "beats": int(r["beats"]),
-                          "coherence": None if r["coherence"] is None else round(float(r["coherence"]), 3),
-                          "madm": r.get("madm")}
+        if found is None:
+            found = evidence_of(list(s["m"]))
     if found and found["beats"] >= MIN_BEATS:
         return "seen", found
     return None, None
+
+
+# ── la evidencia de un jurado, comprobable (0.1.2 · lim-confianza, L3-3) ─────
+OBS_KEEP = 6                 # compromisos guardados (uno por latido de red, cada 3 h: 18 h)
+OBS_MAX_LEAVES = 128
+
+
+def evidence_of(minutes_abs: list[int]) -> dict | None:
+    """La evidencia de `beacon_here` de una serie: los últimos latidos como desplazamientos y lo que se calcula de ellos
+    (beaconstats.recompute): la autoridad y cada receptor la recalculan, así que no se puede declarar otra cosa."""
+    from arx import beaconstats
+    m = [int(x) for x in minutes_abs[-beaconstats.MINUTES_MAX:]]
+    if len(m) < MIN_BEATS:
+        return None
+    t0 = m[0]
+    rel = [x - t0 for x in m]
+    got = beaconstats.recompute(rel)
+    if got is None:
+        return None
+    return {"period": got["period"], "beats": len(rel), "coherence": got["coherence"], "madm": got["madm"],
+            "minutes": rel, "t0": t0}
+
+
+def _obs_path():
+    from arx import config
+    return config.state_dir() / "beacon-obs.json"
+
+
+def obs_commit(secret: bytes, at: int) -> str | None:
+    """La raíz del compromiso de este latido de red: las series periódicas que ve el host ahora, cada una en una hoja
+    con sal (beaconstats). Se guarda lo necesario para abrir una hoja después. None si no hay ninguna."""
+    from arx import beaconstats, config
+    with _lock:
+        cand = [(k[-2], int(k[-1]), list(s["m"])) for k, s in _series.items()
+                if len(s["m"]) >= MIN_BEATS and isinstance(k[-2], str)]
+    cand.sort(key=lambda c: -len(c[2]))
+    entries = []
+    for ip, port, m in cand[:OBS_MAX_LEAVES]:
+        m = m[-beaconstats.MINUTES_MAX:]
+        entries.append([ip, port, m[0], [x - m[0] for x in m]])
+    if not entries:
+        return None
+    entries.sort(key=lambda e: (e[0], e[1], e[2]))
+    salt = beaconstats.obs_salt(secret, at)
+    root = beaconstats.merkle_root([beaconstats.obs_leaf(salt, *e) for e in entries]).hex()
+    keep = config.read_json(_obs_path(), {})
+    commits = [c for c in (keep.get("commits") if isinstance(keep, dict) else None) or [] if isinstance(c, dict)]
+    commits = (commits + [{"at": int(at), "root": root, "entries": entries}])[-OBS_KEEP:]
+    config.write_json(_obs_path(), {"commits": commits})
+    return root
+
+
+def obs_opening(ip: str, port: int, before: int, secret: bytes) -> dict | None:
+    """La apertura de la hoja de ese IP:puerto en el último compromiso hecho antes de `before` (el `at` del informe
+    del caso): la serie que este host YA veía y comprometió entonces. None si no la hay."""
+    from arx import beaconstats, config
+    keep = config.read_json(_obs_path(), {})
+    for c in reversed((keep.get("commits") if isinstance(keep, dict) else None) or []):
+        if not isinstance(c, dict) or int(c.get("at") or 0) > int(before):
+            continue
+        entries = [e for e in c.get("entries") or [] if isinstance(e, list) and len(e) == 4]
+        for i, e in enumerate(entries):
+            if e[0] == ip and int(e[1]) == int(port) and len(e[3]) >= MIN_BEATS:
+                salt = beaconstats.obs_salt(secret, int(c["at"]))
+                leaves = [beaconstats.obs_leaf(salt, *x) for x in entries]
+                if beaconstats.merkle_root(leaves).hex() != c.get("root"):
+                    return None   # lo guardado no es lo comprometido: no se abre nada
+                got = beaconstats.recompute(e[3])
+                if got is None:
+                    return None
+                return {"period": got["period"], "beats": len(e[3]), "coherence": got["coherence"],
+                        "madm": got["madm"], "minutes": list(e[3]), "t0": int(e[2]),
+                        "obs": {"at": int(c["at"]), "salt": salt, "i": i, "n": len(entries),
+                                "proof": beaconstats.merkle_proof(leaves, i)}}
+    return None
 
 
 # ── las reglas ───────────────────────────────────────────────────────────────
@@ -889,7 +943,7 @@ def report_entry(finding: dict) -> dict | None:
         return None
     if not (t.get("literal_ip") or t.get("reputation")):
         return None
-    # revisión 0.1.2 (O8): las DNS de un contenedor con su red no se ven (salen por FORWARD), así que todo destino suyo
+    # revisión 0.1.2 (O8): las DNS de un contenedor con su red salen por FORWARD, así que todo destino suyo
     # parecería «sin DNS»: tres hosts con la misma imagen popular llevarían a la red una IP legítima. No se informa.
     if t.get("container") or str(t.get("principal") or "").startswith(("image:", "container:")) or t.get("src"):
         return None
@@ -1053,9 +1107,16 @@ def review(s: dict, ident: dict, panel: dict, body: dict, post, now: float, judg
         verdict = "confirm" if llm == "confirm" else "insufficient"
     else:
         verdict = "insufficient"
+    evidence = stats[0] if "beacon_here" in signals and stats else None
+    if evidence is not None:
+        # L3-3: la serie que este host ya había comprometido antes del informe, si la hay (la autoridad solo cuenta un
+        # beacon_here cuya serie estaba comprometida antes de existir el caso)
+        b = body.get("beacon") or {}
+        opened = obs_opening(ip, int(b.get("port") or 0), int(body["at"]), ident["secret"])
+        if opened and jury.beacon_evidence_ok(opened, int(b.get("period") or 0) or None):
+            evidence = opened
     vote = jury.vote_body(s["net"], panel["case_id"], panel["round"], panel["pool_root"], panel["target"],
-                          ident["node"], verdict, sorted(signals), [], llm, int(now),
-                          evidence=stats[0] if "beacon_here" in signals and stats else None)
+                          ident["node"], verdict, sorted(signals), [], llm, int(now), evidence=evidence)
     if jury.vote_problem(vote, s["net"], panel["case_id"], panel["round"], panel["pool_root"], panel["target"],
                          ident["node"], "beacon"):
         return None

@@ -1,4 +1,4 @@
-"""rc12 · B100 (señuelo HTV-FS01, 11-dic): la decisión de una persona manda, también 24 h después.
+"""rc12 · B100 (servidor de pruebas, 11-dic): la decisión de una persona manda, también 24 h después.
 
 El 10-dic a las 15:25 UTC la oficina simulada abrió por Samba un cebo de ransomware para escribir (B91, un falso
 positivo del montaje): Arx contuvo la cuenta `contabilidad`. A las 15:39 llegó otro cebo del mismo proceso, que quedó

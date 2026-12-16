@@ -9,6 +9,10 @@ of that network:
 - the authority (the NAS) exports everything, paginated, and does the rest: eligibility, the draw, the count and the
   publication;
 - it **does not** draw juries, count votes or sign anything. It holds no signing key.
+- 0.1.2 (L3-3): before it lets a vote in, it checks the published panels as every Arx does: the master's delegation for
+  the authority key (in force, for this `NET`, not revoked in the master's latest list it holds), that key's signature on
+  `network-panels.json` and the page's sha256 against the index. Anything that does not add up leaves the case without a
+  panel (`403 not on the panel`). Without `MASTER_PUBKEY` it checks only the index signature with `NAS_PUBKEY`.
 
 It is plain JavaScript (ES modules), with no dependencies and no build step. It is **not** part of the Arx package.
 
@@ -35,6 +39,10 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 | `POST /network/v1/vote` | `arx-vote-v1` | Stores a signed vote if the case exists, the juror sent a heartbeat in the last 2 days (otherwise `403 unknown node` / `403 stale node`) and is on that case's panel as the authority published it in `network-panels*.json` (otherwise `403 not on the panel`). One per (case, juror); at most 50 per juror and 100 per caller prefix per day, spent only by panel members. |
 | `POST /network/v1/export` | `arx-req-v1` | Only for `NAS_PUBKEY`: rows with `seq` above a cursor, per table, up to 500 each, without sample blobs. |
 | `POST /network/v1/publish` | `arx-publish-v1` | Only for `NAS_PUBKEY` (checked before the signature): stores `network.json`, `network-panels.json` or `network-pool.json` (signed indexes), or a page `network-panels-<k>.json` / `network-pool-<k>.json` with `k` in 1–256 and no leading zeros (each ≤ 1.9 MB, `sha256` checked, valid JSON). An older signed `at` than the stored one → 409, so a replayed envelope cannot roll a file back. |
+| `POST /network/v1/anchor` | `arx-anchor-v1` | 0.1.2 (L3-2): the external anchor of each Arx's incident log. `kind: "genesis"` stores the public key the log's public seal starts with (`pk`, with `chain`, `seq`, `head`) the first time and never another one for that chain (`409 conflict`); at most 10 new chains per node, 40 per prefix and `MAX_ANCHORS_DAY` (5000) a day. `kind: "checkpoint"` stores `(seq, head)`: only from the node that registered the chain (`403`), only forwards (`409 stale`), at most one per 10 minutes (`429`). The Worker's arrival time is what counts. |
+| `GET /network/v1/anchor/<chain>` | – | That chain's genesis (`node`, `pk0`, `seq0`, `head0`, `rx_at`) and its last 500 checkpoints, or 404. No credentials (only hashes and a pseudonymous key). |
+| `GET /network/v1/anchor/node/<key>` | – | The chains a node registered (a log that started over shows up as a second chain). |
+| `POST /network/v1/revocations` | `arx-revocations-v1` | 0.1.2 (L3-3): only for `MASTER_PUBKEY` (checked before the signature): the master key's whole signed revocation list (`revocations`, sealed by the master itself), stored as `network-revocations.json` if its `serial` is higher (an older one → `409 stale`; `issued` in the future → 400). The second path of revocations, independent of the NAS. |
 | `GET /vaccines/<name>` | – | One of those files (indexes and pages), byte for byte as published (`Cache-Control: public, max-age=60`), or 404. Receivers verify the signature inside (a page through the sha256 its signed index carries); the Worker does not interpret it. |
 | `GET /network/v1/stats` | – | Public counts, no identities: `online_3h`, `online_24h`, `nodes`, `reports_24h` (cached 60 s). |
 | `/reports/*` | – | `410 {"error": "gone: update Arx"}` (the endpoint of earlier releases). |
@@ -76,13 +84,12 @@ their previous `COUNT(*)` queries while the database lacks migration `0005_canar
 after 7 days, expired canaries (day granularity), expired counters and picked-up tickets after 7 days. Sealing costs
 ~2-3 ms of CPU per echo.
 
-## Limits
+## Quotas
 
 Keys cost nothing to make, so per-key limits alone do not stop a flood. On top of them, by caller prefix (see below):
 
 - the `ratelimit` binding: 60 `POST`s per minute per prefix, checked before the body is read or any signature is
-  verified (approximate: it counts per Cloudflare location; if the binding fails, requests go through and the daily
-  limits still apply);
+  verified;
 - per prefix and day: 20 new nodes, 40 reports, 30 samples, 100 votes (0.1.2; migration `0002_votes_prefix.sql`
   adds the column and its index);
 - for the whole network and day (`vars`): `MAX_NEW_NODES_DAY` (500), `MAX_REPORTS_DAY` (2000), `MAX_SAMPLES_DAY`
@@ -97,7 +104,7 @@ heartbeats when new nodes are full.
 - The prefix is pseudonymous: HMAC-SHA256, with a secret only the Worker has (`PREFIX_KEY`), of the /16 (IPv4) or
   /32 (IPv6). A plain or salted hash would not do: a /16 is small enough to enumerate.
 - Observability and logs are off. No headers, IP addresses or `request.cf` data are logged anywhere.
-- A daily cron deletes samples after 72 h, reports and votes after 30 days, nodes without a heartbeat for 90 days, and pages whose signed `at` is older than 7 days (the authority republishes every page it still references every few hours; indexes are never purged).
+- A daily cron deletes samples after 72 h, reports and votes after 30 days, nodes without a heartbeat for 90 days, anchor checkpoints after 400 days (never a chain's genesis), and pages whose signed `at` is older than 7 days (the authority republishes every page it still references every few hours; indexes are never purged).
 - With `NET = "lab"` (staging only), the `X-Arx-Lab-Attrs: asn,country,ip` header replaces `request.cf`, so lab VMs
   from one provider can simulate a diverse network. In production the header is ignored.
 
@@ -135,7 +142,9 @@ ones), plus the new routes, `CANARY_ZONES`, `CANARY_POW_BITS`, `CANARY_TICKET_JW
 the daily purge of the canary tables runs in its own batch) and a canary request is answered the same; nothing is
 stored until it is applied.
 
-From 0.1.1.1 to 0.1.2 the migration is `0002_votes_prefix.sql` (the per-prefix vote limit). If the new Worker goes
+From 0.1.1.1 to 0.1.2 the migrations are `0002_votes_prefix.sql` (the per-prefix vote limit) and `0003_anchors.sql`
+(the external anchor of the incident logs: until it is applied, `POST /network/v1/anchor` fails and Arx keeps retrying
+with a growing wait; nothing else depends on it). If the new Worker goes
 out before it, votes still go in with the per-juror limit only, as in 0.1.1.1, until the migration is applied; nothing
 else depends on it.
 

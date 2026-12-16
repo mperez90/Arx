@@ -168,7 +168,7 @@ def related(incidents: list[dict], inc: dict) -> list[dict]:
 
 
 _LIFECYCLE = ("accepted", "authorized", "identity_contained", "identity_refused", "session_closed",
-              "own_artifact_adopted", "package_update_adopted", "restored")
+              "own_artifact_adopted", "package_update_adopted", "proposal_change_adopted", "restored")
 
 
 def history(incidents: list[dict], inc: dict) -> list[dict]:

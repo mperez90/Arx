@@ -115,7 +115,7 @@ class ConsiderLimits(_Isolated):
         self.participate()
         net = {**_c2_block(), "kind": "auth_bruteforce", "revert": {"tool": "nft_net", "net": "185.220.101.0/24"}}
         self.assertFalse(peers.consider(net, "operator"))
-        self.assertFalse(peers.consider(_c2_block("10.20.0.15"), "operator"))
+        self.assertFalse(peers.consider(_c2_block("10.0.0.15"), "operator"))
 
 
 class SetupNetworkQuestion(_Isolated):

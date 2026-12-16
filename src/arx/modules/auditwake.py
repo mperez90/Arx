@@ -29,7 +29,7 @@ URGENT = (b'key="arx_privbit"', b'key="arx_ptrace"', b'key="arx_denied"')
 # Arx se adelanta (si no, esperaría al sondeo de 5 min; antes era un `auditctl -l` cada minuto)
 _RULE_GONE = re.compile(rb'type=CONFIG_CHANGE[^\n]*op="?remove_rule"?[^\n]*key="arx_')
 # `auditctl -e 0` apaga la auditoría en el núcleo sin parar auditd ni borrar reglas: el núcleo aún lo anota (lo hace antes
-# de apagarse), «op=set audit_enabled=0 old=1». A4 (ATT&CK T1562.012 en Hetzner): no se veía.
+# de apagarse), «op=set audit_enabled=0 old=1». A4 (ATT&CK T1562.012): no se veía.
 _AUDIT_OFF = re.compile(rb'type=CONFIG_CHANGE[^\n]*op="?set"? audit_enabled=0\b')
 COALESCE_S = 0.5
 READ_MAX = 1 << 20

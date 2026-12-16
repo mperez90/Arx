@@ -1,0 +1,19 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: Test
+Label: Test
+Suite: stable
+Date: Thu, 01 Jan 2026 00:00:00 UTC
+SHA256:
+ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 main/binary-amd64/Packages
+- -dash line   
+trailing spaces   
+-----BEGIN PGP SIGNATURE-----
+
+iJEEARYKADkWIQTu66xxjyHRldIsLgwfP9RLsvW6eQUCaX6XgBsUgAAAAAAEAA5t
+YW51MiwyLjUrMS4xMiwwLDMACgkQHz/US7L1unkmjQD/ZV5g5uAVmI8vIE6qYs7s
+PJSL1V6/q1cs5+3FGRcp+nMA/02vEdR9fkIllgJPLelUUdStRCi7exAM6MowiEgK
+zDAD
+=MQui
+-----END PGP SIGNATURE-----

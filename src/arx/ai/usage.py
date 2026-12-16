@@ -145,45 +145,66 @@ def record(prov: str, model: str, inp: int, out: int, role: str | None = None, c
     res = getattr(_local, "res", None)
     if res is not None:
         res["state"] = "record_failed"   # si la escritura no sale, la entrada se queda y se cuenta por su estimación
-    with _lock:
-        if _mem["day"] != _mem_key(now):   # otro día, u otro estado (otro ARX_STATE_DIR): cuenta nueva
-            _mem.update(day=_mem_key(now), calls=0, tokens=0, usd=0.0, inflight=0)
-        _mem["calls"] += 1
-        _mem["tokens"] += int(inp) + int(out)
-        _mem["usd"] += usd or 0.0
+    counted = []
+
+    def count_in_memory() -> None:
+        if counted:
+            return
+        counted.append(1)
+        with _lock:
+            if _mem["day"] != _mem_key(now):   # otro día, u otro estado (otro ARX_STATE_DIR): cuenta nueva
+                _mem.update(day=_mem_key(now), calls=0, tokens=0, usd=0.0, inflight=0)
+            _mem["calls"] += 1
+            _mem["tokens"] += int(inp) + int(out)
+            _mem["usd"] += usd or 0.0
     # L4-2: el cerrojo de la cuenta, nunca dentro de `_lock` (la reserva toma `_lock` dentro del cerrojo: el orden es
-    # siempre cerrojo → `_lock`, o dos hilos se esperarían el uno al otro)
-    with config.locked("ai_usage"):   # 02-H1: el guardián y la CLI (`arx ai chat`) gastan de la misma cuenta
-        data = config.read_json(_path(), {}) or {}
-        days = data.setdefault("days", {})
-        if res is not None:   # L4-2: lo real sustituye a lo reservado, en la misma escritura
-            data["inflight"] = [e for e in data.get("inflight") or []
-                                if not (isinstance(e, dict) and e.get("id") == res["id"])]
-        d = days.setdefault(today, _blank_day())
-        d["calls"] += 1
-        d["in"] += int(inp)
-        d["out"] += int(out)
-        if usd is None:
-            d["priced"] = False  # algún modelo sin precio: el dinero de hoy es un mínimo
-        else:
-            d["usd"] = round(d["usd"] + usd, 6)
-        m = d["by_model"].setdefault(f"{prov}/{model}", {"calls": 0, "in": 0, "out": 0, "role": role})
-        m["calls"] += 1
-        m["in"] += int(inp)
-        m["out"] += int(out)
-        if cached:
-            m["cached"] = int(m.get("cached") or 0) + int(cached)
-        if usd is not None:
-            m["usd"] = round(float(m.get("usd") or 0) + usd, 6)
-        if role:   # 02-H1: por papel, para ver qué se come el tope (`arx ai spend`)
-            r = d.setdefault("by_role", {}).setdefault(str(role)[:16], {"calls": 0, "tokens": 0})
-            r["calls"] += 1
-            r["tokens"] += int(inp) + int(out)
-        for old in sorted(days)[:-KEEP_DAYS]:
-            days.pop(old, None)
-        _write(data)
+    # siempre cerrojo → `_lock`, o dos hilos se esperarían el uno al otro). La cuenta en memoria sube DENTRO del cerrojo,
+    # con la escritura que quita la entrada en vuelo: subida antes, una reserva de otro hilo que entrara entre medias
+    # contaba la llamada dos veces (la memoria y la entrada aún en vuelo) y el tope negaba una que cabía (CI, 3.10:
+    # con tope 10 salían 9). Si el cerrojo o la escritura fallan, cuenta igual (por arriba: falla cerrado).
+    try:
+        with config.locked("ai_usage"):   # 02-H1: el guardián y la CLI (`arx ai chat`) gastan de la misma cuenta
+            try:
+                _record_in_file(prov, model, inp, out, role, cached, usd, today, res)
+            finally:
+                count_in_memory()
+    finally:
+        count_in_memory()
     if res is not None:
         res["state"] = "recorded"
+
+
+def _record_in_file(prov: str, model: str, inp: int, out: int, role: str | None, cached: int, usd: float | None,
+                    today: str, res: dict | None) -> None:
+    """Lo apuntado de una llamada que contestó, en la cuenta compartida (con el cerrojo ya tomado)."""
+    data = config.read_json(_path(), {}) or {}
+    days = data.setdefault("days", {})
+    if res is not None:   # L4-2: lo real sustituye a lo reservado, en la misma escritura
+        data["inflight"] = [e for e in data.get("inflight") or []
+                            if not (isinstance(e, dict) and e.get("id") == res["id"])]
+    d = days.setdefault(today, _blank_day())
+    d["calls"] += 1
+    d["in"] += int(inp)
+    d["out"] += int(out)
+    if usd is None:
+        d["priced"] = False  # algún modelo sin precio: el dinero de hoy es un mínimo
+    else:
+        d["usd"] = round(d["usd"] + usd, 6)
+    m = d["by_model"].setdefault(f"{prov}/{model}", {"calls": 0, "in": 0, "out": 0, "role": role})
+    m["calls"] += 1
+    m["in"] += int(inp)
+    m["out"] += int(out)
+    if cached:
+        m["cached"] = int(m.get("cached") or 0) + int(cached)
+    if usd is not None:
+        m["usd"] = round(float(m.get("usd") or 0) + usd, 6)
+    if role:   # 02-H1: por papel, para ver qué se come el tope (`arx ai spend`)
+        r = d.setdefault("by_role", {}).setdefault(str(role)[:16], {"calls": 0, "tokens": 0})
+        r["calls"] += 1
+        r["tokens"] += int(inp) + int(out)
+    for old in sorted(days)[:-KEEP_DAYS]:
+        days.pop(old, None)
+    _write(data)
 
 
 def note_reuse(now: float | None = None) -> None:

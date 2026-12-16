@@ -141,16 +141,47 @@ def upkeep(run=subprocess.run, record=None, rpm_key: str = RPM_KEY, retired_path
     want = wanted(rpm_key)
     if not want:
         return []
+    # 0.1.2 · lim-confianza (L3-4): rpm 4.x no mira la caducidad (y una firma con fecha falsificada pasaría igual): en
+    # su base solo quedan las subclaves vivas a la hora de CONFIANZA (trusttime: nunca antes de lo firmado ya visto)
+    from arx.modules import trusttime
+    pg = _pgp()
+    now_t = trusttime.now()
+    try:
+        alive_blob = pg.strip_dead(pg.read_keyring(rpm_key), now_t)
+        import dataclasses
+        expired = any(not sk.alive(now_t) for k in want.values() for sk in k.subkeys)
+        want = {fpr: dataclasses.replace(k, subkeys=[sk for sk in k.subkeys if sk.alive(now_t)])
+                for fpr, k in want.items()}
+    except (OSError, pg.PGPError, ValueError, IndexError):
+        alive_blob = None   # ninguna subclave viva: no se toca nada (dnf fallará con la llave de siempre: se dice)
+        if record is not None:
+            record({"kind": "repo_keys", "sev": "high",
+                    "detail": tr("Arx's repository key has no signing subkey valid at the trusted time: updates of Arx "
+                                 "through dnf will fail until a package with a new key arrives")})
+        return []
     erase, reimport = plan(want, imported(run), retired(retired_path))
     done = []
     for nvr, fpr in erase:
         if _erase(nvr, fpr, run):
             done.append(tr("removed {fpr}", fpr=fpr[-16:]))
     if reimport:
+        import tempfile
+        alive_path, tmp = rpm_key, None
+        if expired:   # sin las caducadas: un fichero aparte (el del paquete no se toca)
+            fd, tmp = tempfile.mkstemp(prefix="arx-repokey-", suffix=".asc")
+            with os.fdopen(fd, "w", encoding="ascii") as fh:
+                fh.write(pg.armor(alive_blob))
+            alive_path = tmp
         try:
-            ok = run(["rpmkeys", "--import", rpm_key], capture_output=True, text=True, timeout=60).returncode == 0
+            ok = run(["rpmkeys", "--import", alive_path], capture_output=True, text=True, timeout=60).returncode == 0
         except (OSError, subprocess.SubprocessError):
             ok = False
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
         done.append(tr("imported {path}", path=rpm_key) if ok else tr("could not import {path}", path=rpm_key))
     if done:
         cleared = clear_dnf_caches(caches)

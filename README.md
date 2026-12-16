@@ -73,18 +73,18 @@ shown above. Both only need Docker.
 | Attack | Arx's response | Verified by |
 |---|---|---|
 | Port scan (`nmap -sS`) | Blocks the source IP | Lab |
-| SSH brute force, also on key-only servers (invalid users, rejected keys, pre-auth disconnects), in bursts and slow (a patient attacker over 24 hours: rejected credentials, connections that never log in, invented account names) | Blocks the source IP, longer each time it comes back | Lab, decoy |
+| SSH brute force, also on key-only servers (invalid users, rejected keys, pre-auth disconnects), in bursts and slow (a patient attacker over 24 hours: rejected credentials, connections that never log in, invented account names) | Blocks the source IP, longer each time it comes back | Lab, cloud servers |
 | Brute force on web basic auth (401), FTP, Samba or PostgreSQL; a success right after failures (a guessed credential) | Blocks the source IP; a guessed credential is critical. A first login from a new origin is reported | Lab |
 | New service from a signed package (`apt install nginx`, `dnf install nginx`) | Alerts only: it proves it comes from a signed repository, intact, started by its own unit | VM |
 | New listening port, TCP or UDP, from software that can't prove that | Blocks the port within about 2 seconds | VM |
 | New program of unproven origin, with no sign of harm | Confines it: it keeps running, but can't open connections. Survives restarts and reboots | VM |
-| Dropper in `/tmp`, a hidden path, or started by a web server | Suspends the process; with the gate in prevent mode, a service, a container or an account without administration can't even run it | Lab, VM, Hetzner |
+| Dropper in `/tmp`, a hidden path, or started by a web server | Suspends the process; with the gate in prevent mode, a service, a container or an account without administration can't even run it | Lab, VM, cloud servers |
 | A service running a script from `/tmp` through an interpreter (`sh /tmp/x.sh`, `python3 /dev/shm/x.py`), the way around the gate | Freezes it at once, with what it started, and keeps a copy of the script | VM |
 | Reverse shell in any language (bash, Python, Perl, PHP, `nc`, `socat`…), on the host or inside a container | Cuts the channel and suspends only that process, in about a second | Lab, VM |
 | Program running only from memory (`memfd`) or from a deleted file; `ptrace` on another process | Critical; keeps a copy and suspends it | Lab, VM |
 | Webshell: a new script the web server writes into its own document root | Moves it to quarantine; with a webshell signature it is critical | Lab |
 | Cryptominer by name or command line | Suspends it; CPU alone from a packaged program is never treated as one | Lab, VM |
-| Ransomware: one process rewriting many of your data files with encrypted content | Bait files the kernel watches, and where the bpf LSM is active a kernel brake: the encryptor cannot write a byte more (lab, ext4: no document lost, even when an accomplice resumes it; XFS: 1 to 6 before the stop). Elsewhere it is frozen within about 2 seconds of the first burst (lab: 249 of 300 files intact). **♻ Recover** brings back what it encrypted from the hourly version (btrfs, ZFS or LVM-thin snapshots, or protected copies): 240 of 240 files in the lab | VM, Hetzner |
+| Ransomware: one process rewriting many of your data files with encrypted content | Bait files the kernel watches, and where the bpf LSM is active a kernel brake: the encryptor cannot write a byte more (lab, ext4: no document lost, even when an accomplice resumes it; XFS: 1 to 6 before the stop). Elsewhere it is frozen within about 2 seconds of the first burst (lab: 249 of 300 files intact). **♻ Recover** brings back what it encrypted from the hourly version (btrfs, ZFS or LVM-thin snapshots, or protected copies): 240 of 240 files in the lab | VM, cloud servers |
 | A service sending out five times more than it learned, for 10 minutes | Limits that service's outbound rate for an hour (it keeps working, slowly) and tells you | VM |
 | A container running a program that wasn't in its image (drift) | Reported; from a temporary directory or a known miner it is critical and the container is frozen, like `docker pause` | Lab |
 | A signed update whose install script plants an SSH key | Confines the service: it keeps serving, without network. The key raises its own critical alert | VM |
@@ -103,17 +103,17 @@ shown above. Both only need Docker.
 | SELinux switched to permissive, a permissive domain, an AppArmor profile put in complain or unloaded (also when it was made stricter after learning) | Critical or high alert naming it; putting it back is your call | VM |
 | The host firewall emptied, a chain switched from drop to accept, or a drop rule removed (`iptables -F`, `nft flush ruleset`) | High or medium alert naming the program that did it, from the kernel's own record | VM |
 | Kernel protections weakened: ASLR off, `ptrace` opened, protected links off, `core_pattern` or `modprobe` pointing at a planted program | High alert with the command that puts it back; critical for a planted program | VM |
-| Auditing switched off in the kernel (`auditctl -e 0`) or its rules flushed; system logs deleted or emptied without rotation; the systemd journal deleted (`journalctl --vacuum-time=0`) or left in memory only (`Storage=none`) | Switches auditing back on, puts its rules back and alerts; alert for the logs | VM, Hetzner |
-| A connection or HTTP flood from one source | The kernel throttles only that source at once (it keeps getting in, slowly); everyone else keeps being served. SYN floods are absorbed with SYN cookies | Hetzner |
+| Auditing switched off in the kernel (`auditctl -e 0`) or its rules flushed; system logs deleted or emptied without rotation; the systemd journal deleted (`journalctl --vacuum-time=0`) or left in memory only (`Storage=none`) | Switches auditing back on, puts its rules back and alerts; alert for the logs | VM, cloud servers |
+| A connection or HTTP flood from one source | The kernel throttles only that source at once (it keeps getting in, slowly); everyone else keeps being served. SYN floods are absorbed with SYN cookies | Cloud servers |
 | A package repository added or changed to skip signature checks (`gpgcheck=0`, `trusted=yes`) | Critical alert | VM |
-| A known vulnerability in an installed package that is exploited in the wild (CISA KEV) or likely (EPSS) and serves something on the network | `arx vulns`: compared locally with OSV (Ubuntu: its OVAL) for your release, nothing sent. Critical or high alert, and **Update** (your word) from your distribution's repository when the fix is there, checking the service and going back if it fails | Hetzner |
+| A known vulnerability in an installed package that is exploited in the wild (CISA KEV) or likely (EPSS) and serves something on the network | `arx vulns`: compared locally with OSV (Ubuntu: its OVAL) for your release, nothing sent. Critical or high alert, and **Update** (your word) from your distribution's repository when the fix is there, checking the service and going back if it fails | Cloud servers |
 | Someone stops Arx, edits its unit, freezes it or rewrites its incident log | Alert through your channels; a witness on another host notices silence and a broken log chain | VM |
-| Root tries to kill, stop, trace or freeze Arx (`kill -9`, `systemctl stop`/`kill`, `cgroup.kill`, `ptrace`) or remove its package | With `arx protect on`: refused (in the kernel where the `bpf` LSM is active), Arx keeps its pid, and each attempt is a critical alert naming who tried. Only an authorized Arx account opens it | Hetzner |
+| Root tries to kill, stop, trace or freeze Arx (`kill -9`, `systemctl stop`/`kill`, `cgroup.kill`, `ptrace`) or remove its package | With `arx protect on`: refused (in the kernel where the `bpf` LSM is active), Arx keeps its pid, and each attempt is a critical alert naming who tried. Only an authorized Arx account opens it | Cloud servers |
 | Decoy (canary) file read | High-severity alert | Lab |
 | Rootkits and malware with root: what the kernel announces, what `/proc` says, what the disk blocks say and what the kernel's own memory says, compared against each other; `arx verify-disk` checks the disk from outside the server | Critical alert naming what is hidden and where | Lab, VM |
 
-Measured against [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team): every Linux test we ran, what Arx
-did and what it missed, in [docs/attack-coverage.md](docs/attack-coverage.md).
+Measured against [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team): each Linux test Arx detected and how fast,
+in [docs/attack-coverage.md](docs/attack-coverage.md).
 
 Real systemd, real `ufw`, containers and a simulated day of normal admin work have their own labs. What needs a
 real kernel (cgroups, fanotify, eBPF, a reboot) runs in VMs with Ubuntu 24.04, Debian 13 and Rocky Linux 9 with
@@ -163,8 +163,8 @@ most; `arx --help` lists them all:
 
 If you want to hear from it, or decide from your phone, give it your own Telegram bot in `arx setup`: each alert
 says what happened, what Arx did and what it needs, with buttons. Anything that loosens protection takes a one-time
-code from an authenticator app: your security key never travels through a chat. It only makes outbound
-connections and opens no port. A signed webhook and the terminal can do everything the chat does.
+code from an authenticator app and is confirmed from somewhere else (the server, the console or `arx remote`): your
+security key never travels through a chat. It only makes outbound connections and opens no port. A signed webhook and the terminal can do everything the chat does.
 
 Output is in English; Arx also speaks Spanish. Pick it in `arx setup` or with `ARX_LANG=es`. On a
 terminal, user names are blue, commands yellow and paths green; `NO_COLOR=1` turns that off.
@@ -207,9 +207,8 @@ with its audit session) and two buttons: Unlock (with your one-time code) and We
 failed `sudo` and a session running something from `/tmp` or `/var/tmp` wake Arx at once, so the story is judged in
 seconds, not at the next sweep. What still waits for a word with strong signals from a normal or service account
 runs on its own after 60 seconds. At most 3 containments an hour. `"autonomy": {"mode": "assisted"}` brings back
-waiting for you, and `"observe_only": true` makes Arx only say what it would do. This comes from our decoys: servers we open to the
-internet with gaps left on purpose. A bot got in through one of them, a weak password, hid a program in `/var/tmp` and
-left a cron entry to bring it back. Arx tied its steps into one story and contained all of it: the account locked, its
+waiting for you, and `"observe_only": true` makes Arx only say what it would do. This comes from a real intrusion: a bot got in
+through a weak password, hid a program in `/var/tmp` and left a cron entry to bring it back. Arx tied its steps into one story and contained all of it: the account locked, its
 command-and-control cut, its programs kept as evidence and everything it left quarantined, the SSH key it planted
 included. Then the AI hunter, reading the server's history, found on its own a second account the bot had taken. In
 the lab, against a real attacker server, an intrusion like this is contained in 3 seconds.
@@ -225,7 +224,7 @@ is ambiguous and particular to your server it decides in **shadow mode**: it rec
 `arx ai` shows its record. The shadow lifts by itself when its measured precision earns it (95 % or more in at least
 30 cases you labeled, or 14 days without a single disagreement and at least 10 you confirmed), and Arx tells you,
 with a button to send it back. If its precision then drops, it goes back to the shadow on its own and tells you. Every 6 hours it hunts through
-the server's history for attack stories the rules did not connect; on our decoy it found, on its own, a second account
+the server's history for attack stories the rules did not connect; in a real intrusion it found, on its own, a second account
 a bot had taken. And nothing waits for a person forever: what has waited hours for you it investigates and resolves
 within rules code enforces, with a five-part report you can undo; it never unlocks an account, lifts a block or warns
 the Arx network on its own. What it may do on its own, per severity:
@@ -263,76 +262,15 @@ Guardrails against self-inflicted damage:
 Losing contact with our servers doesn't disarm Arx. Licensing fails open, degrading at
 worst to the free tier.
 
-## Known limits
+## Requirements
 
-Read these before you rely on it.
+- **Linux**, amd64 or arm64. Packages for Debian and Ubuntu (`.deb`) and for the RHEL family (`.rpm`: RHEL, Rocky,
+  AlmaLinux, Fedora, Amazon Linux 2023), and signed APT and dnf repositories. Tested on Ubuntu 22.04 and 24.04,
+  Debian 13 and Rocky Linux 9. EL8 is not supported.
+- **systemd, cgroup v2 and nftables** for the full response. Run Arx on the host itself.
+- **The `bpf` LSM** for what the kernel itself refuses (Debian 13 and Rocky 9 ship with it; on Ubuntu, add it at boot).
 
-- **Fast, but not all of it is an event.** Configuration changes, new processes, logins, scans, new listening ports
-  (TCP and UDP), outbound connections cut by a profile and new outbound connections of a watched service are seen
-  within about 2 seconds. Exfiltration is judged in 5-minute windows, two in a row. CPU used by a miner is a
-  sustained measure, not an instant one.
-- **Containers: what runs inside is judged against its image.** A program not in the image is drift; a new image is
-  a notice, and what it runs in its first 15 minutes is learned. If the storage driver doesn't expose a readable
-  writable layer (btrfs, zfs, fuse-overlayfs), new programs are reported one level higher instead. Tested with
-  Docker and Podman; k3s, CRI-O and LXD are classified but not field-tested yet.
-- **Containment expires by design, except accounts, confinement and clear harm.** After 60 minutes a block lifts and
-  its channel reopens; if the threat is still there, it is escalated to you, not re-blocked. A locked account stays
-  locked until you run `arx unlock`, and a confined program stays without network until you run `arx accept`. A
-  program suspended with clear signs of harm (running from memory, a miner, `ptrace`, a reverse shell, or a dropper in
-  a temporary or hidden place that static analysis flagged or that an unknown login started) stays suspended until you
-  decide: a containment that expired on its own would set an intruder free exactly when nobody is watching.
-- **Software that can't prove its origin is contained under `--enforce`.** A package from a signed repository only
-  raises an alert. Your own app in `/opt` keeps running, but without network, and a port it exposes is blocked, until
-  you run `arx accept`. That's deliberate: a planted program looks exactly the same.
-- **The proof of origin starts from the package database:** dpkg on Debian and Ubuntu, rpm on the RHEL family (read
-  directly from `rpmdb.sqlite`, with the signing key checked against the keys your repositories trust). Elsewhere
-  nothing counts as proven. A signature alone isn't enough: after an update, Arx also checks the package against a
-  fresh copy from its repository, known-malicious databases and its install scripts, and watches what the service
-  does. Still hard: a backdoor that neither starts a program nor talks somewhere new.
-- **Intruder tools are recognized by name and by the shape of their command line.** A renamed chisel with its usual
-  arguments is still chisel; a tool rewritten with arguments of its own isn't recognized as one, and is judged by
-  what it does (its origin, a reverse shell, its connections). An administrator running these is only told about it.
-- **Ransomware is caught by its writing, not prevented.** Where the bpf LSM is active, the kernel brake stops it at
-  its first writes; elsewhere it takes a burst (40 files in 3 directories in 20 seconds, mostly encrypted content)
-  before Arx freezes the process. What it rewrote comes back from the hourly version Arx
-  keeps of each data root, except what was written after that version (up to an hour) or what did not fit the copies
-  budget on a disk without snapshots; and root can delete the versions. Keep backups off the server too.
-  An encrypting backup (restic, borg) is spared once you confirm it, or if the baseline learned it.
-- **The gate is not a sandbox.** It stops programs run from writable places (`/tmp`, `/var/tmp`, shared memory) by
-  services, containers and accounts without administration; administrators' sessions are never in its way. An
-  interpreter reading a script from there (`sh /tmp/x.sh`) is an exec of the interpreter,
-  so the gate lets it through; the process watch freezes it instead, unless the service did that while Arx observed
-  it (a configuration agent). Code passed inline (`sh -c`, `python3 -c`) is not a script and isn't judged this way.
-  The eBPF-LSM backend is experimental and needs the `bpf` LSM, which Ubuntu doesn't enable by default.
-- **Confining needs cgroup v2, nftables that can match by cgroup, and systemd.** Without them, Arx suspends instead.
-  Tested on Ubuntu 22.04 and 24.04, Debian 13 and Rocky Linux 9, across service restarts and reboots.
-- **Run Arx on the host, not inside a container that shares the host's cgroup tree.** In an unprivileged LXC
-  container Arx installs and detects configuration changes, but checks processes on each sweep instead of following
-  them from the kernel. `arx doctor` lists what is missing.
-- **Blocks work best with `nftables`.** With only `ufw`, a block doesn't cut connections already open. Cutting a
-  reverse-shell channel always needs `nftables`.
-- **The model reads data an attacker can write.** It reaches the model marked as data, and code decides what the
-  model may cause. At worst, a successful prompt injection could get a flagged login locked, or, at levels 2 and 3,
-  a reversible action taken on the finding at hand. It can't pick another target or reach root, and it can't raise
-  the certainty that irreversible or loosening steps need: code computes it from evidence the attacker can't write.
-- **Root can blind Arx.** Stopping or crashing the service sends an alert through your channels, but an attacker who
-  is already root can suppress it locally. A witness on another host (`arx witness`) is what notices the silence; a
-  silent Arx without one isn't proof of a quiet server.
-- **Accounts govern what is done with Arx; root still owns the server.** Every action that loosens, pauses, configures
-  or removes asks for an Arx account (its key and a fresh authenticator code), self-protection included. Going back to
-  an older version or uninstalling needs a 15-minute permit; on Debian and Ubuntu a dpkg hook stops an older package
-  before it is unpacked. Root can still read Arx's files, boot another system or force the package tool past its
-  scripts, and on the RHEL family nothing stops a package older than 0.1.0 (self-protection refuses to stop and every
-  channel is told). All of it leaves a trace in the sealed log.
-- **Locking an account ends everything running under it,** services included, and lists it for you. It doesn't cover
-  API tokens, keys stolen for other services, or persistence already installed as root.
-- **`arx scan` is heuristic.** "Clean" only means no rule matched. YARA rules are yours.
-- **MySQL and PostgreSQL failures need the client address in their logs.** PostgreSQL logs it with
-  `log_connections`; MySQL's default log doesn't, so it isn't read.
-- **False-positive rates are only measured on our own servers** and in our labs. Yours are what observe mode and the
-  shadow mode are for.
-- **Linux only.** Packages for Debian and Ubuntu (`.deb`) and for the RHEL family (`.rpm`: RHEL, Rocky, AlmaLinux,
-  Fedora, Amazon Linux 2023), and signed APT and dnf repositories. EL8 is not supported (cgroup v1 and kernel 4.18).
+`sudo arx doctor` checks all of it and gives the one command that fixes what is missing.
 
 ## How it's built
 

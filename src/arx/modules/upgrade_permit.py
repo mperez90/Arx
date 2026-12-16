@@ -16,8 +16,7 @@ Lo comprueban:
     permiso para esa versión, también si el paquete es anterior a 0.1.0 y no sabe nada de permisos.
 
 Cada uso de un permiso se apunta en el registro sellado y se avisa por todos los canales, con la cuenta que lo dio.
-Límite honesto: root tiene la última palabra sobre su servidor (puede leer la llave, arrancar otro sistema o forzar
-dpkg sin scripts). Esto hace que el camino normal pida una cuenta y que lo demás deje rastro y aviso.
+Esto hace que el camino normal pida una cuenta y que lo demás deje rastro y aviso.
 """
 from __future__ import annotations
 
@@ -40,7 +39,7 @@ _PARTS = re.compile(r"^(\d+(?:\.\d+)*)(?:(a|b|rc)(\d+))?")
 
 # ── versiones ────────────────────────────────────────────────────────────────
 def valid_version(v: str) -> bool:
-    return bool(_VER.match(str(v or "")))
+    return bool(_VER.fullmatch(str(v or "")))   # fullmatch: «$» dejaba pasar un \n final (07-#5)
 
 
 def version_key(v: str) -> tuple:
@@ -109,20 +108,53 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
     if what == "downgrade" and not (to and valid_version(to)):
         return False, tr("say the exact version:  --to 0.1.0rc13")
     if what == "downgrade" and not is_downgrade(to):
-        return False, tr("{to} is not older than this Arx ({v}): upgrading needs no permit", to=to, v=__version__)
-    name, key, code = creds
+        from arx import relsig
+        if not relsig.enforced():   # L3-5: con llave de mantenedor, una versión mayor SIN su firma también pide permiso
+            return False, tr("{to} is not older than this Arx ({v}): upgrading needs no permit", to=to, v=__version__)
+    name = creds[0]
+    for_gate = dict(getattr(creds, "gate", None) or {"account": creds[0], "key": creds[1], "code": creds[2]})
     cfg = cfg if cfg is not None else config.load_config()
-    p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name}
-    p["mac"] = _mac(p)
-    config.write_json(_path(), p)
+    extra = ""
+    if for_gate.get("grant"):
+        # 0.1.2 (01-H3): el permiso lo guarda el gate en su memoria, con el pase que él mismo dio a esa cuenta. Ya no
+        # es un fichero firmado con un HMAC cuya llave está en secrets.json (root lo falsificaba)
+        back = what == "downgrade" and selfprotect.totp_back_for(to)
+        r = selfprotect.ask_gate({"op": "permit", "grant": for_gate["grant"], "what": what,
+                                  "to": to if what == "downgrade" else None,
+                                  **({"pw": creds[1]} if back and len(creds) > 1 and creds[1] else {})},
+                                 timeout=15) or {}
+        if not r.get("ok"):
+            return False, tr("the gate did not take the permit ({why}): nothing was allowed", why=r.get("why") or "?")
+        if what == "remove":
+            extra = tr(" The self-protection window is open too.")
+        if isinstance(r.get("rehash"), dict):
+            # la clave de esta cuenta, con el coste que esa versión lee (la propone el gate; se guarda como cualquier
+            # migración de coste)
+            from arx import accounts
+            accounts._store_rehash(name, r["rehash"])
+            extra += tr(" Your account's key is stored so that version can check it.")
+        if isinstance(r.get("totp"), dict) and r["totp"]:
+            # verificación de 0c8abc4: esa versión lee los secretos de los códigos de secrets.json; el gate los devolvió
+            # por su socket a esta orden (la de la cuenta que firmó la bajada). Se escriben ahora, justo antes de bajar
+            n = restore_totp(r["totp"])
+            extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
+                        "version.", n=n)
+    else:
+        p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name}
+        p["mac"] = _mac(p)
+        config.write_json(_path(), p)
+        if what == "downgrade" and selfprotect.totp_back_for(to):
+            # sin gate que conteste: si su fichero se deja leer (sin guarda del núcleo), los secretos vuelven igual
+            n = restore_totp(selfprotect.load_totp())
+            if n:
+                extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
+                            "version.", n=n)
     detail = (tr("{by} allowed removing Arx for 15 min", by=name) if what == "remove" else
               tr("{by} allowed going back to Arx {to} for 15 min", by=name, to=to))
     _record("upgrade_permit", "high", detail, by=name, what=what, to=to)
     _notify("⚠ Arx: " + detail + ". " + tr("If it wasn't you, someone has that account's key and code."))
-    extra = ""
-    if what == "remove" and selfprotect.settings(cfg)["enabled"]:   # quitarlo pasa por parar el servicio
-        r = selfprotect.ask_gate({"op": "unlock", "account": name, "key": key, "code": code,
-                                  "minutes": TTL_S // 60}, timeout=15) or {}
+    if not for_gate.get("grant") and what == "remove" and selfprotect.settings(cfg)["enabled"]:
+        r = selfprotect.ask_gate({"op": "unlock", **for_gate, "minutes": TTL_S // 60}, timeout=15) or {}
         extra = (tr(" The self-protection window is open too.") if r.get("ok") else
                  tr(" ⚠ The gate did not open the self-protection window ({why}): open it too with  sudo arx protect "
                     "unlock", why=r.get("why") or "?"))
@@ -131,11 +163,52 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
                                                 tr(" Now install that version with your package manager."))
 
 
+def restore_totp(held: dict) -> int:
+    """Escribe en secrets.json (0600, atómico) los secretos TOTP que devolvió el gate para una bajada de versión. Lo
+    que ya está para una cuenta (un alta aún sin adoptar) se queda; devuelve cuántos se escribieron."""
+    good = {str(k): str(v) for k, v in (held or {}).items()
+            if isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[A-Z2-7]{16,128}=*", v)}
+    if not good:
+        return 0
+    sec = config.load_secrets()
+    box = dict(sec.get("accounts_totp") or {}) if isinstance(sec.get("accounts_totp"), dict) else {}
+    n = 0
+    for name, secret in good.items():
+        if not box.get(name):
+            box[name] = secret
+            n += 1
+    sec["accounts_totp"] = box
+    config.save_secrets(sec)
+    return n
+
+
 # ── comprobar (los scripts del paquete y el guardián) ────────────────────────
+def _gate_permit(what: str, to: str | None) -> tuple[bool, dict | None]:
+    """(¿manda el gate?, su permiso vigente para eso). Manda si contesta y tiene cuentas en su foto: entonces la
+    verdad de «este servidor se gobierna con cuentas» es suya, no de /etc/arx (revisión 0.1.2, 01-H3: borrando
+    accounts.json y la marca `accounts_since`, quitar Arx no pedía nada)."""
+    from arx.modules import selfprotect
+    r = selfprotect.ask_gate({"op": "permit_check", "what": what, "to": to})
+    if not r or not r.get("accounts"):
+        return False, None
+    return True, r.get("permit") if isinstance(r.get("permit"), dict) else None
+
+
+def governed() -> bool:
+    """¿Hay cuentas, según el disco o según el gate?"""
+    from arx import accounts
+    return accounts.governed()
+
+
 def permitted(what: str, to: str | None = None, now: float | None = None) -> dict | None:
     """El permiso vigente para eso exactamente, o None. Sin cuentas no hacen falta permisos (lo de siempre): {}."""
     from arx import accounts
     now = time.time() if now is None else now
+    ruled, p = _gate_permit(what, to)
+    if ruled:       # 01-H3: donde el gate conoce cuentas, él dice si hay permiso (aunque en disco ya no haya cuentas)
+        return p
+    if accounts.gate_was_ruling() or accounts.governs_mark():
+        return None   # revisión S4: el gate mandaba y calla (lo pararon): sin él no hay permiso, se borre lo que se borre
     if not accounts.exist():
         return {}
     p = _file_permit(now)
@@ -146,8 +219,26 @@ def permitted(what: str, to: str | None = None, now: float | None = None) -> dic
     return None
 
 
+def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
+    """0.1.2 · lim-confianza (L3-4, L3-5): ¿el paquete de Arx que se va a instalar es uno que firmó el mantenedor (su
+    declaración de publicación, relsig)? (True, «») si lo es o si este Arx aún no trae ninguna llave de mantenedor (lo
+    de antes); (False, por qué) si no. Se decide aquí, en local y sin preguntar a nadie: ralentizar Arx o el gate no
+    cambia la respuesta."""
+    from arx import relsig
+    if not relsig.enforced():
+        return True, ""
+    if not path:
+        return False, "no package file to check"
+    st = relsig.embedded(path) if path.endswith(".deb") else None
+    if st is None:
+        st = relsig.statement_for(version or "")
+    if st is None:
+        return False, "no release statement for that version"
+    return relsig.verify_package(path, st[0], st[1], version=version)
+
+
 def check(what: str, to: str | None = None, now: float | None = None,
-          background: bool = False) -> tuple[bool, str]:
+          background: bool = False, path: str | None = None) -> tuple[bool, str]:
     """Para los scripts del paquete. «upgrade» a una versión menor cuenta como bajar de versión. Con cuentas, lo que no
     se entiende (una versión vacía o rara) se niega: falla cerrado (revisión rc14, pista D).
 
@@ -158,19 +249,67 @@ def check(what: str, to: str | None = None, now: float | None = None,
     from arx import accounts
     try:
         if what == "upgrade":
-            if (not to or not valid_version(to)) and accounts.exist():
+            if (not to or not valid_version(to)) and accounts.governed():
                 _record("upgrade_refused", "high", tr("package: a version Arx cannot read ({to}): refused",
                                                       to=str(to)[:60]), what=what)
                 return False, tr("arx: the package version cannot be read ({to}): refused", to=str(to)[:60])
-            if not to or not valid_version(to) or not is_downgrade(to):
+            if not to or not valid_version(to):
                 return True, ""
+            if not is_downgrade(to):
+                # L3-5: una versión mayor ya no pasa por serlo: tiene que ser una que firmó el mantenedor. Si no, es
+                # como bajar de versión (una cuenta la permite, para esa versión exacta); sin cuentas, pasa con aviso
+                ok, why = genuine(path, to)
+                if ok:
+                    return True, ""
+                detail = tr("an Arx package {to} that the maintainer did not sign is being installed ({why})",
+                            to=to, why=why)
+                _record("upgrade_unsigned", "crit", detail, what="upgrade", to=to)
+                _say("🚨 Arx: " + detail + ".", background)
+                if not accounts.governed():
+                    return _root_permit(to, now, background)
+                return _check("downgrade", to, now, background, unsigned=True)
             what = "downgrade"
         return _check(what, to, now, background)
     except Exception as e:  # noqa: BLE001 - un fallo de Arx aquí niega (3), no deja pasar
         return False, tr("arx: the permit could not be checked ({name}): refused", name=type(e).__name__)
 
 
-def _check(what: str, to: str | None, now: float | None, background: bool = False) -> tuple[bool, str]:
+def _root_permit(to: str, now: float | None, background: bool) -> tuple[bool, str]:
+    """Revisión M5: sin cuentas, una versión mayor que el mantenedor no firmó ya no pasa con un aviso (unattended-upgrades
+    la instalaría sola desde un GitHub comprometido): hace falta que root la permita a mano, esa versión, 15 min."""
+    now = time.time() if now is None else now
+    p = _file_permit(now)
+    if p and p.get("what") == "upgrade_unsigned" and p.get("to") and same_version(p["to"], to):
+        if not p.get("used_at"):
+            used = tr("an Arx {to} that the maintainer did not sign is being installed with the permit root gave",
+                      to=to)
+            _record("upgrade_permit_used", "high", used, what="upgrade_unsigned", to=to, by=p.get("by"))
+            _say("⚠ Arx: " + used + ".", background)
+            try:
+                config.write_json(_path(), {**p, "used_at": now})
+            except OSError:
+                pass
+        return True, ""
+    detail = tr("someone tried to install an Arx {to} that the maintainer did not sign, without a permit", to=to)
+    _record("upgrade_refused", "high", detail, what="upgrade_unsigned", to=to)
+    return False, tr("arx: {d}. If you really want it, as root (15 min):  sudo arx authorize-upgrade --to {to}",
+                     d=detail, to=to)
+
+
+def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
+    """Sin cuentas: root permite instalar ESA versión no firmada (revisión M5)."""
+    now = time.time() if now is None else now
+    p = {"what": "upgrade_unsigned", "to": to, "until": now + TTL_S, "by": "root"}
+    p["mac"] = _mac(p)
+    config.write_json(_path(), p)
+    detail = tr("root allowed installing Arx {to}, which the maintainer did not sign, for 15 min", to=to)
+    _record("upgrade_permit", "high", detail, by="root", what="upgrade_unsigned", to=to)
+    _notify("⚠ Arx: " + detail + ".")
+    return True, detail
+
+
+def _check(what: str, to: str | None, now: float | None, background: bool = False,
+           unsigned: bool = False) -> tuple[bool, str]:
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
     p = permitted(what, to, now)
@@ -181,14 +320,20 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
             _record("upgrade_permit_used", "high", used, what=what, to=to, by=p.get("by"))
             _say("⚠ Arx: " + used + ".", background)
             try:   # el prerm, el preinst, el gancho de dpkg y el guardián lo comprueban: un aviso, no cuatro
-                config.write_json(_path(), {**p, "used_at": time.time() if now is None else now})
+                if not p.get("gate"):          # el del gate ya lo apunta él
+                    config.write_json(_path(), {**p, "used_at": time.time() if now is None else now})
             except OSError:
                 pass
         return True, ""
     detail = (tr("someone tried to remove Arx without a permit") if what == "remove" else
-              tr("someone tried to take Arx back to {to} without a permit", to=to))
+              tr("someone tried to install an Arx {to} that the maintainer did not sign, without a permit", to=to)
+              if unsigned else tr("someone tried to take Arx back to {to} without a permit", to=to))
     _record("upgrade_refused", "high", detail, what=what, to=to)
     _say("🚨 Arx: " + detail + ".", background)
+    from arx import accounts
+    if accounts.gate_silent():
+        return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it "
+                         "({cmd}) and ask for the permit again", d=detail, cmd=accounts.gate_fix())
     how = "--remove" if what == "remove" else f"--to {to}"
     return False, tr("arx: {d}. An account with «configure» allows it for 15 min:  sudo arx authorize-upgrade {how}",
                      d=detail, how=how)
@@ -261,7 +406,13 @@ def _package_version(path: str, run=None) -> str | None:
 MAX_PACKAGES = 64
 
 
-def transaction_targets(proc: str = "/proc", run=None, strict: bool = False) -> list[str]:
+def transaction_packages(proc: str = "/proc", run=None, strict: bool = False) -> list[tuple[str, str]]:
+    """L3-5: como transaction_targets, con la ruta de cada paquete: [(ruta, versión)] (ruta None si no se sabe)."""
+    return [(None, x) if isinstance(x, str) else tuple(x)
+            for x in transaction_targets(proc, run, strict, with_paths=True)]
+
+
+def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, with_paths: bool = False) -> list:
     """Las versiones de Arx que instalan los gestores de paquetes que corren ahora (de sus argumentos y de los
     paquetes que tienen abiertos), leídas del paquete y no de su nombre. `strict` (el guardián): un paquete de Arx que
     no se puede leer, o más de MAX_PACKAGES, es un error (falla cerrado; antes se miraban solo los 8 primeros)."""
@@ -283,7 +434,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False) -> 
             continue
         cwd = None
         for a in argv[1:]:
-            if selfprotect._PKG_FILE.match(os.path.basename(a)):
+            if selfprotect._PKG_FILE.fullmatch(os.path.basename(a)):
                 if not a.startswith("/"):
                     try:
                         cwd = cwd or os.readlink(f"{proc}/{p}/cwd")
@@ -300,7 +451,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False) -> 
                 t = os.readlink(f"{proc}/{p}/fd/{fd}")
             except OSError:
                 continue
-            if t.startswith("/") and selfprotect._PKG_FILE.match(os.path.basename(t)):
+            if t.startswith("/") and selfprotect._PKG_FILE.fullmatch(os.path.basename(t)):
                 paths.add(t)
     if strict and len(paths) > MAX_PACKAGES:
         raise ValueError("too many packages")
@@ -308,7 +459,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False) -> 
     for path in sorted(paths)[:MAX_PACKAGES]:
         v = _package_version(path, run)
         if v:
-            out.append(v)
+            out.append((path, v) if with_paths else v)
         elif strict:
             raise ValueError("unreadable package")
     return out

@@ -35,7 +35,12 @@ def reset(test):
     for m in (flowwatch._per_uid, flowwatch._overflow, flowwatch._cg_of):
         m.clear()
     flowwatch._foreign_marks.clear()
-    flowwatch._state.update(analyzed=0.0, told={}, told_marks={}, told_over={})
+    # Arx ya muestreaba (un muestreo en t=0) y miraba el DNS desde entonces: lo que se abre en la prueba se abrió con el
+    # DNS a la vista (las que prueban una conexión de antes de mirarlo lo cambian)
+    flowwatch._state.update(analyzed=0.0, told={}, told_marks={}, told_over={}, last_round=0.0)
+    flowwatch._restart.update(loaded=False, cookies={}, floor=None, saved=0.0)
+    dnstunnel._coverage.clear()
+    dnstunnel._persist.update(at=0.0, loaded=False)
     d = tempfile.mkdtemp()
     test.addCleanup(shutil.rmtree, d, True)
     env = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
@@ -47,10 +52,14 @@ def reset(test):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        dnstunnel._state["listening"] = False
+        dnstunnel.set_listening(False)
         dnstunnel._resolved.clear()
+        dnstunnel._coverage.clear()
+        dnstunnel._persist.update(at=0.0, loaded=False)
+        flowwatch._state.pop("last_round", None)
+        flowwatch._restart.update(loaded=False, cookies={}, floor=None, saved=0.0)
     test.addCleanup(restore)
-    dnstunnel._state["listening"] = True   # se ve el DNS: lo no resuelto es una IP sin DNS
+    dnstunnel.set_listening(True, now=0.0)   # se ve el DNS (desde siempre): lo no resuelto es una IP sin DNS
 
 
 def jittered(period: float, jitter: float, hours: float, rng: random.Random) -> list[int]:
@@ -459,6 +468,111 @@ class CommandArrival(unittest.TestCase):
             self.assertEqual([f["sev"] for f in found], ["med"])
 
 
+class CommandArrivalAndTheDnsThatWasSeen(CommandArrival):
+    """«Una dirección que nadie resolvió por DNS» se afirma con lo que Arx vio mientras la conexión se abría, y con la IP
+    en su forma única (un socket de doble pila habla con ::ffff:…). Lab de contenedores en la CI: el Runner.Worker del
+    runner de GitHub salía alto."""
+
+    RUNNER = "20.85.130.105"
+
+    def _commands_from(self, dst):
+        self._proc(2999, 1, "/home/runner/actions-runner/bin/Runner.Worker", sockets=(777,))
+        for i in range(2):
+            self._proc(3000 + i, 2999, "/usr/bin/python3.14")
+            flowwatch._cmd_budget.update(t=0.0, n=0, by={})
+            flowwatch.note_exec(3000 + i, proc=self.root, now=NOW + i * 60, socks=self._sock(300, dst))
+
+    def test_a_dual_stack_socket_is_compared_with_what_dns_answered(self):
+        dnstunnel._resolved[self.RUNNER] = ("broker.actions.githubusercontent.com", time.time())
+        self.assertIs(dnstunnel.resolved("::ffff:" + self.RUNNER), True)
+        self._commands_from("::ffff:" + self.RUNNER)
+        self.assertEqual(flowwatch.command_findings(False, (), NOW + 300)[0], [])   # de un paquete, resuelto: nada
+
+    def _arx_starts(self, dns_since, boot=NOW - 86400, boot_id="arranque-1"):
+        """Un Arx que arranca: lo de memoria, fuera; lo guardado en el estado, ahí sigue (como tras un reinicio)."""
+        dnstunnel.set_listening(False, now=dns_since - 1)
+        dnstunnel._coverage.clear()
+        dnstunnel._persist.update(at=0.0, loaded=False)
+        flowwatch._flows.clear()
+        flowwatch._per_uid.clear()
+        flowwatch._state["last_round"] = None
+        flowwatch._restart.update(loaded=False, cookies={}, floor=None, saved=0.0)
+        p = mock.patch.object(flowwatch, "_boot", lambda: (boot_id, boot))
+        p.start()
+        self.addCleanup(p.stop)
+        dnstunnel.set_listening(True, now=dns_since)
+
+    def _conn(self, dst=None, cookie=9):
+        return dict(self._sock(300, dst or self.RUNNER)[0], cookie=cookie, data_segs_out=5, bytes_acked=500)
+
+    def _judge(self, dst=None):
+        with mock.patch.object(flowwatch, "_foreign_program", lambda pid, exe, proc="/proc": True):   # el runner
+            self._commands_from(dst or self.RUNNER)
+            found, learn = flowwatch.command_findings(True, (), NOW + 300)   # base aún madurando
+        return [(f["sev"], f["target"]["literal"]) for f in found], learn
+
+    def test_the_runner_of_the_ci_lab_is_medium_and_never_learned(self):
+        """Arx recién instalado (el lab de la CI), con la conexión del runner ya abierta."""
+        self._arx_starts(dns_since=NOW - 30)
+        flowwatch.note([self._conn()], NOW - 20, listening=set())   # la conexión ya estaba en el primer muestreo
+        found, learn = self._judge()
+        self.assertEqual(found, [("med", False)])
+        self.assertEqual(learn, [])   # de ningún paquete: medio y a la vista, nunca aprendido en silencio
+
+    def test_a_connection_opened_while_arx_watched_dns_is_still_high(self):
+        # lo de siempre, sin aflojar: abierta con el DNS a la vista y sin respuesta que la nombre → alto
+        self._arx_starts(dns_since=NOW - 600)
+        flowwatch.note([], NOW - 120, listening=set())   # un muestreo sin ella: se abrió después
+        flowwatch.note([self._conn(C2)], NOW - 60, listening=set())
+        self._commands()
+        found, _ = flowwatch.command_findings(True, (), NOW + 300)
+        self.assertEqual([(f["sev"], f["target"]["literal"]) for f in found], [("high", True)])
+
+    def test_after_a_restart_of_arx_what_the_previous_one_watched_is_still_judged(self):
+        """Revisión de flakes5 (1): un implante que abrió su conexión mientras el Arx de antes miraba el DNS no queda
+        de juzgar por reiniciar (o actualizar) Arx: lo visto y los tramos vigilados se guardan."""
+        self._arx_starts(dns_since=NOW - 7200)
+        flowwatch.note([], NOW - 3060, listening=set())
+        flowwatch.note([self._conn(C2)], NOW - 3000, listening=set())   # abierta con el DNS a la vista
+        flowwatch._persist_openings(NOW - 3000)
+        dnstunnel.heartbeat(NOW - 100)
+        dnstunnel.persist(NOW - 100, force=True)
+        self._arx_starts(dns_since=NOW - 30)                             # reinicio de Arx, mismo arranque del host
+        flowwatch.note([self._conn(C2)], NOW - 20, listening=set())
+        self._commands()
+        found, _ = flowwatch.command_findings(True, (), NOW + 300)
+        self.assertEqual([(f["sev"], f["target"]["literal"]) for f in found], [("high", True)])
+
+    def test_each_connection_is_judged_by_what_was_watched_while_it_opened(self):
+        self._arx_starts(dns_since=NOW - 7200)
+        flowwatch.note([], NOW - 200, listening=set())                  # el último muestreo del Arx de antes
+        flowwatch._persist_openings(NOW - 200)
+        dnstunnel.heartbeat(NOW - 100)
+        dnstunnel.persist(NOW - 100, force=True)
+        self._arx_starts(dns_since=NOW - 30)                             # el Arx de ahora, desde NOW-30
+        flowwatch.note([self._conn(C2)], NOW - 20, listening=set())     # abierta entre NOW-200 y NOW-20
+        self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))
+        flowwatch.note([self._conn(C2), self._conn(C2, cookie=10)], NOW + 40, listening=set())
+        self.assertTrue(flowwatch._dns_saw_opening([10], NOW + 300))   # lo abierto después, sí
+
+    def test_one_connection_from_before_does_not_hide_the_ones_opened_after(self):
+        """Revisión de flakes5 (2): basta una conexión abierta con el DNS a la vista (any, no all)."""
+        self._arx_starts(dns_since=NOW - 30)
+        flowwatch.note([self._conn(C2, cookie=9)], NOW - 20, listening=set())   # de antes de mirar
+        flowwatch.note([self._conn(C2, cookie=9), self._conn(C2, cookie=10)], NOW + 40, listening=set())
+        found = flowwatch._dns_saw_opening([9, 10], NOW + 300)
+        self.assertTrue(found)
+        self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))
+
+    def test_after_a_reboot_only_this_boot_counts(self):
+        self._arx_starts(dns_since=NOW - 7200, boot_id="arranque-1")
+        flowwatch.note([self._conn(C2)], NOW - 3000, listening=set())
+        flowwatch._persist_openings(NOW - 3000)
+        self._arx_starts(dns_since=NOW - 30, boot=NOW - 60, boot_id="arranque-2")   # el host reinició
+        flowwatch.note([self._conn(C2)], NOW - 20, listening=set())    # la misma cookie es otra conexión
+        self.assertFalse(flowwatch._dns_saw_opening([9], NOW + 300))
+
+
 class CommandArrivalRound2(CommandArrival):
     """Revisión (ronda 2): agentes de gestión de verdad (conexión que dura, destino con DNS) no dan alto; se aprenden
     por (unidad, programa, destino) mientras madura la base; la IP virtual de Azure es de la plataforma; el tope es
@@ -466,7 +580,7 @@ class CommandArrivalRound2(CommandArrival):
 
     def _lasting(self):
         flowwatch._flows[("tcp", 1001, C2)] = {"uid": 1001, "dst": C2, "port": 443, "first": NOW - 7200,
-                                               "seen": NOW, "c": {9: [5, 500, NOW - 7200]}, "m": array("I"),
+                                               "seen": NOW, "c": {9: [5, 500, NOW - 7200, 0.0]}, "m": array("I"),
                                                "b": array("f")}
 
     def test_a_lasting_connection_to_a_resolved_name_is_medium_not_high(self):

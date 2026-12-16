@@ -622,7 +622,7 @@ def _own_services() -> set[str]:
             if p in sealed and p.endswith(".service") and os.path.basename(p).startswith("arx")}
 
 
-# M03 (señuelo HTV-FS01): 24 h de un servidor tranquilo aprenden rangos estrechísimos (load1 [0,0-0,1], memoria
+# M03 (servidor de pruebas): 24 h de un servidor tranquilo aprenden rangos estrechísimos (load1 [0,0-0,1], memoria
 # [12,9-13,7] %, disco [8,6-8,9] %) y cualquier variación normal salía como anomalía. Además de la mitad del rango
 # aprendido, un margen mínimo absoluto (y relativo para las conexiones) que una variación normal no alcanza.
 GAUGE_MIN_MARGIN = {"load1": 1.0, "mem_used_pct": 15.0, "disk_used_pct": 5.0, "conn_count": 20.0}
@@ -874,7 +874,7 @@ def accept(key: str, item: str) -> bool:
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
-                   "service_logins", "kernel_exempt", "suid_pairs", "root_unexplained", *COB_RED_SETS) and b:
+                   "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained", *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False

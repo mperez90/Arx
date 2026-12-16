@@ -58,7 +58,7 @@ from arx.modules import admins, procid, procsig, recon, selfnet
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
-# B104 (señuelo HTV-FS01, 2026-12-13): el plazo nativo de nftables se contaba desde el `nft add` y el de Arx desde el
+# B104 (en pruebas, 2026-12-13): el plazo nativo de nftables se contaba desde el `nft add` y el de Arx desde el
 # `register_block` de después: el kernel soltaba el elemento unos segundos ANTES que Arx, y un barrido que caía en ese
 # hueco lo daba por borrado («el firewall se vació», alto, falso), lo reponía 1 min y Arx lo expiraba a continuación.
 # Quien levanta cada bloqueo a su hora es Arx (expire_blocks); el plazo del kernel es la red de seguridad por si Arx
@@ -74,11 +74,11 @@ KERNEL_GRACE_S = 120
 # hasta Linux 6.12). Para Arx sigue sin plazo: lo levanta una persona.
 LONG_NATIVE_MIN = 7 * 24 * 60
 RENEW_AFTER_MIN = 24 * 60      # se renueva cuando ha pasado un día: siempre quedan ≥ 6 días por delante
-# B105 (señuelo HTV-FS01, 2026-12-13): tres atacantes probaban 2-3 contraseñas por conexión cada 45-90 min durante un
+# B105 (en pruebas, 2026-12-13): tres atacantes probaban 2-3 contraseñas por conexión cada 45-90 min durante un
 # día entero y nunca llegaron a 6 fallos en 10 min. A quien ataca despacio, un bloqueo de 60 min no le hace nada: vuelve
 # a los 88 y ni lo nota. El primer bloqueo de un origen lento dura SLOW_TTL_MIN; después, la escalera de reincidencia.
 SLOW_TTL_MIN = 360
-# Reincidencia de un origen de red (señuelo HTV-FS01, 2026-12-10: 176.53.159.197 y .198 volvían cada 2 h y, al caducar
+# Reincidencia de un origen de red (servidor de pruebas, 2026-12-10: dos IP vecinas volvían cada 2 h y, al caducar
 # su bloqueo, quedaban como Tier 2 pendiente SIN bloqueo; 29 pendientes, inacción). Quien vuelve se bloquea otra vez y
 # más tiempo, sin preguntar: 1 h, 6 h, 24 h, 7 días. Techo de 7 días: una IP cambia de manos. Se cuenta por IP (la
 # huella de un aviso de fuerza bruta cambia con el número de fallos), y se olvida a los 30 días sin volver.
@@ -89,8 +89,8 @@ NET_ORIGIN_KINDS = frozenset({"port_scan", "auth_bruteforce", "intel_ip", "crede
 ESCALATE_KINDS = frozenset({"auth_bruteforce", "intel_ip", "credential_guessed"})
 REPEAT_TTL_MIN = (60, 360, 1440, 10080)
 REPEAT_MEMORY_S = 30 * 24 * 3600
-# Una red que ataca desde varias direcciones a la vez (la del bot de B83: 77.239.124.75, .77, .217, .220; o
-# 176.53.159.197 y .198): con NET_AGG_MIN direcciones distintas bloqueadas en 24 h, se bloquea su /24 (/64 en IPv6),
+# Una red que ataca desde varias direcciones a la vez (la del bot de B83: cuatro direcciones de una /24;
+# o dos vecinas que vuelven): con NET_AGG_MIN direcciones distintas bloqueadas en 24 h, se bloquea su /24 (/64 en IPv6),
 # 24 h la primera vez y 7 días después. Nunca una red con una dirección del host, del operador, fuera de límites o desde
 # la que alguien entró con éxito y la base lo conoce; nunca una red privada.
 NET_AGG_MIN = 3
@@ -382,6 +382,9 @@ _PLAN.update({
                         tr("an account's FUSE filesystem that root can enter may answer anything, or never answer")),
     "sensor_hung": (0, tr("log and alert; the filesystem that left Arx waiting is no longer read"), True,
                     tr("Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again")),
+    # decisión 0.1.2: con lockdown=integrity aprobado, lo que no cargaría tras reiniciar
+    "boot_module_unsigned": (0, tr("log and alert"), True,
+                             tr("signing the module or undoing the proposal before rebooting is your call")),
 })
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego). Revisión 0.1.2, 03-H1:
@@ -1513,9 +1516,9 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
                 pass
 
 
-# Señuelo HTV-FS01 (8 de diciembre, ataque real): un bot entró por SSH con una contraseña débil, dejó su programa en
+# En pruebas (8 de diciembre, ataque real): un bot entró por SSH con una contraseña débil, dejó su programa en
 # /var/tmp/.update-logs y persistencia en cron. Arx lo suspendió a los 38 s; a los 60 min la suspensión caducó, Arx
-# escaló a «decide tú» y, sin nadie que decidiera, el bot volvió a correr 19 h. Lo que se suspende con señales claras
+# escaló a «decide tú» y, sin nadie que decidiera, el bot volvió a correr. Lo que se suspende con señales claras
 # de daño no se reanuda solo: queda retenido hasta que una persona decida (`arx undo` lo suelta; `arx authorize`, lo
 # termina y guarda su programa). Un proceso parado no gasta nada, y mientras exista, el `pgrep` de su persistencia lo
 # da por vivo y no lanza otro.
@@ -1639,6 +1642,16 @@ def _own_birth() -> int | None:
 # Una intención nunca cuenta como bloqueo: lo que evita que dos procesos actúen a la vez es la reserva por huella
 # (revisión H, `_reserve_fp`).
 _PERSISTENT_TOOLS = frozenset({"usermod", "confine", "ufw", "ufw_ip", "pkg_rollback"})
+
+
+def _tool_of(revert) -> str | None:
+    """La herramienta de una reversión, solo si es un nombre (texto). Revisión 0.1.2, 05-B P2: las tablas por herramienta
+    (_NFT_ELEMENT, _PERSISTENT_TOOLS) son diccionarios y conjuntos; con un valor que no es texto en el registro (una
+    lista, un objeto) la consulta lanzaba TypeError y cortaba el bucle que la hacía: en expire_blocks, los bloqueos ya
+    retirados del registro que venían detrás se quedaban sin deshacer. Ahora es una herramienta desconocida, como
+    cualquier otro nombre que Arx no conoce."""
+    tool = revert.get("tool") if isinstance(revert, dict) else None
+    return tool if isinstance(tool, str) else None
 RESERVE_BYTES = {"run": 256 << 10, "disk": 1 << 20}
 
 
@@ -1648,7 +1661,7 @@ def _intent_dirs(revert=None) -> list:
     rd = config.run_dir()
     if rd is not None:
         out.append(rd / "intents")
-    if revert is None or (isinstance(revert, dict) and revert.get("tool") in _PERSISTENT_TOOLS) or rd is None:
+    if revert is None or _tool_of(revert) in _PERSISTENT_TOOLS or rd is None:
         out.append(config.state_dir() / "intents")
     return out
 
@@ -1764,7 +1777,7 @@ def _load_intents() -> list[dict]:
 
 def _self_expiring(revert) -> bool:
     """¿Lo deshace el kernel solo? Un elemento de un set de nft de Arx (siempre lleva plazo: B104 y 03-H5)."""
-    return isinstance(revert, dict) and revert.get("tool") in _NFT_ELEMENT
+    return _tool_of(revert) in _NFT_ELEMENT
 
 
 _KEEP = object()
@@ -1956,7 +1969,7 @@ def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, de
             "expires_at": None if ttl_min is None else _iso(now + timedelta(minutes=ttl_min)),
             # 03-H5: hasta cuándo lo guarda el kernel por su cuenta (Arx lo renueva mientras siga vigente)
             **({"native_until": _iso(now + timedelta(minutes=LONG_NATIVE_MIN))}
-               if ttl_min is None and isinstance(revert, dict) and revert.get("tool") in _NFT_ELEMENT
+               if ttl_min is None and _tool_of(revert) in _NFT_ELEMENT
                and revert.get("tool") != "nft_flood" else {}),
         }
     )
@@ -2481,7 +2494,7 @@ def _revert_argv(revert) -> list[str] | None:
         if isinstance(port, int) and 0 < port < 65536 and proto in ("tcp", "udp"):
             return ["ufw", "delete", "deny", f"{port}/{proto}"]
         return None
-    if isinstance(revert, dict) and revert.get("tool") in _NFT_ELEMENT:
+    if _tool_of(revert) in _NFT_ELEMENT:
         # 03-H13: el mismo elemento que se puso, de la misma función estricta (sin texto libre ni zona IPv6)
         try:
             name, element = _element_of(revert)
@@ -2743,7 +2756,7 @@ def _apply_revert(revert) -> str | None:
 
 
 # Lo que Arx escribe en los ficheros de identidad al contener o al deshacer (usermod, restaurar /etc/shadow del vault)
-# también lo ve auditd: salía como cuatro «auditd · identity» altos tras cada cuenta contenida (lab B2, Hetzner). Cada
+# también lo ve auditd: salía como cuatro «auditd · identity» altos tras cada cuenta contenida (lab B2). Cada
 # escritura propia se anota antes (quién: el pid de Arx que lanza la herramienta, o que escribe él mismo) y el lector de
 # auditd la reconoce por su ppid/pid, su programa y su hora. Nadie fuera de Arx puede tener a Arx de padre.
 OWN_WRITES = "own-identity-writes.json"
@@ -3135,8 +3148,8 @@ _C2_USER = re.compile(r"\b(?:on|en) ([a-z_][a-z0-9_.-]{0,31}\$?): [0-9a-fA-F.:\[
 
 def upgrade_blocks(now=None) -> dict:
     """Lo que una versión anterior dejó registrado con otras reglas, a las de ahora (una vez por arranque):
-    · el C2 de una intrusión confirmada que rc5/rc6 cortaron 7 días pasa a sin plazo, esperando tu decisión (señuelo
-      HTV-FS01: 195.24.237.240 caducaba el 17-dic y el bot volvería a llamar);
+    · el C2 de una intrusión confirmada que rc5/rc6 cortaron 7 días pasa a sin plazo, esperando tu decisión (en
+      pruebas: el corte de su C2 caducaba el 17-dic y el bot volvería a llamar);
     · el origen de una intrusión cuya cuenta sigue bloqueada, igual;
     · los Tier 2 pendientes de orígenes de red («reapareció tras caducar el bloqueo») se retiran: ahora quien vuelve se
       bloquea solo y más tiempo, así que esperar tu palabra ya no tiene sentido.
@@ -5446,7 +5459,7 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     except KeyError:
         return False, tr("account '{user}' no longer exists: nothing to lock", user=user)
     # Una cuenta de sistema sin shell de entrada no se bloquea (nadie entra con ella y bloquearla tumbaría su servicio).
-    # Con shell y contraseña SÍ es una puerta (señuelo HTV-FS01: `backup`, uid 34, /bin/bash, contraseña adivinada
+    # Con shell y contraseña SÍ es una puerta (servidor de pruebas: `backup`, uid 34, /bin/bash, contraseña adivinada
     # desde dentro): se cierra su contraseña y, si tiene llaves, también la cuenta; sus servicios y su cron siguen.
     system = 0 < uid < 1000
     if user == "root" or (uid == 0 and not allow_uid0) or (system and not _login_shell(user)):
@@ -7307,7 +7320,7 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
 def _element_of(r) -> tuple[str, str]:
     """03-H13: (set, elemento) de una reversión de nft, de la ÚNICA función que lo valida: la usan la reversión
     (`_revert_argv`), la reposición, la renovación y el levantamiento. ValueError si algo no encaja."""
-    fn = _NFT_ELEMENT.get(r.get("tool")) if isinstance(r, dict) else None
+    fn = _NFT_ELEMENT.get(_tool_of(r))
     if fn is None:
         raise ValueError("tool")
     return fn(r)
@@ -7478,7 +7491,7 @@ def renew_native(now=None) -> int:
 
     def due(b: dict) -> bool:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-        if b.get("expires_at") is not None or rv.get("tool") not in _NFT_ELEMENT or rv.get("tool") == "nft_flood" \
+        if b.get("expires_at") is not None or _tool_of(rv) not in _NFT_ELEMENT or rv.get("tool") == "nft_flood" \
                 or b.get("intent"):
             return False
         until = _parse_dt(b.get("native_until"))
@@ -7623,7 +7636,7 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
     confinamiento por netlink y su drop-in o NFTSet=, cgroup.freeze, CPUQuota, ufw, la versión del paquete) en vez de
     adoptar a ciegas."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-    tool = rv.get("tool")
+    tool = _tool_of(rv)
     if tool in _NFT_ELEMENT:
         try:
             name, element = _element_of(rv)
@@ -7701,16 +7714,6 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
         from arx.modules import vulns
         return vulns.upgrade_applied(rv), rv
     return None, rv
-
-
-def _cgroup_frozen(path: str) -> bool | None:
-    if not _CGROUP_PATH_RE.match(path) or ".." in path:
-        return None
-    try:
-        with open(f"/sys/fs/cgroup/{path}/cgroup.freeze", encoding="ascii") as f:
-            return f.read().strip() == "1"
-    except OSError:
-        return False
 
 
 def reconcile_intents(now=None) -> list[dict]:
@@ -7993,7 +7996,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
     # reinicio no puede devolverle su canal al atacante
     active = []
     for b in blocks:
-        if not (isinstance(b.get("revert"), dict) and b["revert"].get("tool") in _NFT_ELEMENT):
+        if _tool_of(b.get("revert")) not in _NFT_ELEMENT:
             continue
         if b["revert"].get("tool") == "nft_flood":
             # la marca de una inundación la gobierna el kernel: cae FLAG_MIN después de que PARE (su set es dinámico y
@@ -9554,7 +9557,17 @@ def _ours_frozen_path(path: str) -> bool:
         return False
 
 
+_CGROUP_REL_RE = re.compile(r"[A-Za-z0-9@_.:/\\-]{1,512}")
+
+
 def _cgroup_frozen(path: str) -> bool:
+    """¿Está congelado este cgroup (su cgroup.freeze dice 1)? Revisión 0.1.2, 05-B P1: había dos definiciones con este
+    nombre; valía la segunda (la última que se carga), sin comprobar la ruta, y la primera, con la comprobación, no la
+    usaba nadie. Queda una sola: solo rutas relativas al árbol de cgroups (las mismas que aceptan `_freeze_container` y
+    `_freeze_cgroup`), nunca un segmento «..»; lo que no es una ruta así no está congelado por Arx (False), igual que
+    una ruta que no existe o no se puede leer."""
+    if not isinstance(path, str) or not _CGROUP_REL_RE.fullmatch(path) or ".." in path.split("/"):
+        return False
     try:
         with open(f"{CGROUP_FS}/{path}/cgroup.freeze", encoding="ascii") as f:
             return f.read().strip() == "1"
@@ -10886,8 +10899,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 and (entry.get("blocked_before") or repeat_ttl((finding.get("target") or {})["ip"], now) > DEFAULT_TTL_MIN) \
                 and not breaker_tripped(now, finding.get("sev"), finding):
             # Quien vuelve (con la misma huella tras caducar su bloqueo, o con otra: la de la fuerza bruta cambia con
-            # el número de fallos) se bloquea otra vez y más tiempo, sin preguntar: es el mismo ataque (señuelo
-            # HTV-FS01, 2026-12-10). Antes quedaba como Tier 2 pendiente y sin bloqueo.
+            # el número de fallos) se bloquea otra vez y más tiempo, sin preguntar: es el mismo ataque (servidor
+            # de pruebas, 2026-12-10). Antes quedaba como Tier 2 pendiente y sin bloqueo.
             ttl = repeat_ttl((finding.get("target") or {})["ip"], now) if finding.get("kind") in ESCALATE_KINDS \
                 else DEFAULT_TTL_MIN
             with config.released():   # 04-M2
@@ -10909,7 +10922,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                             "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {status}"
         elif tier == 1 and entry.get("blocked_before") and enforce and _hold_worthy(finding, {"tool": "sigstop"}) \
                 and not breaker_tripped(now, finding.get("sev"), finding):
-            # Volvió tras caducar su bloqueo y sigue con señales claras de daño (señuelo HTV-FS01: el bot corrió 19 h
+            # Volvió tras caducar su bloqueo y sigue con señales claras de daño (en pruebas, el bot siguió
             # así). Con la retención no hay bucle de bloquear y soltar: se suspende otra vez y queda retenido hasta que
             # decidas; la decisión de terminarlo queda pendiente. También lo que se escapó con una versión anterior.
             pid = _add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",

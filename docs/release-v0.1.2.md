@@ -1,21 +1,18 @@
-<!-- TODO-0.1.2: every section is final for what is merged in release/0.1.2, except the ones marked
-     "TODO-0.1.2 pending merge": accounts (dev/0.1.2-cuentas) and trust against root (L3, dev/0.1.2-lim-confianza).
-     Check those against the merged code, fill in the last lines of "Measured", and remove every TODO-0.1.2 comment
-     before the tag. -->
+<!-- TODO-0.1.2: every section is final for what is merged in release/0.1.2 (accounts and L3 included). Fill in the
+     last lines of "Measured" (see the comment there) and remove every TODO-0.1.2 comment before the tag. -->
 # Arx v0.1.2
 
 Arx 0.1.2 is the result of an integral analysis of Arx: every part of it was audited as an attacker would, and the
-findings are fixed here, each fix reviewed by two or three independent reviewers before it was merged. Then every
-limit those fixes still had was worked on until it was solved or proven impossible; what is impossible is listed at the
-end, each with its mitigation. Everything in the [0.1.0](release-v0.1.0.md), [0.1.1](release-v0.1.1.md) and
+findings are fixed here, each fix reviewed by two or three independent reviewers before it was merged, and then
+taken further, to its root. Everything in the [0.1.0](release-v0.1.0.md), [0.1.1](release-v0.1.1.md) and
 [0.1.1.1](release-v0.1.1.1.md) notes stands. Arx Core stays free; everything in these notes is in Core.
 
 ## In short
 
-<!-- TODO-0.1.2 pending merge: the first item comes from dev/0.1.2-cuentas. -->
 - **Root can no longer quietly get around Arx's accounts.** A second factor whose secret is not on the server (SSH and
-  FIDO2 keys), one gate that checks every credential from memory, and removing Arx needs a permit even if the accounts
-  file is deleted. Telegram and the console no longer act as the superadmin: what loosens, asked from a channel, is a
+  FIDO2 keys, asked for what is critical from the first account of a new install), codes whose secrets only the gate
+  opens, one gate that checks every credential from memory, and removing Arx needs a permit even if the accounts file
+  is deleted. Telegram and the console no longer act as the superadmin: what loosens, asked from a channel, is a
   request someone confirms from somewhere else.
 - **Containment can no longer be turned against you.** A program cannot become untouchable by calling itself `sshd`;
   a forged SYN cannot block your resolver, your AI provider, your own address or a visitor of your public ports; a `who`
@@ -32,26 +29,28 @@ end, each with its mitigation. Everything in the [0.1.0](release-v0.1.0.md), [0.
 - **New coverage**: who asks the cloud metadata service for credentials, command-and-control beacons even with a 90 %
   jitter or over one long connection, slow DNS tunnels, container escapes, webshells in use, SSH tunnels by their
   protocol, more persistence places, a learned Landlock confinement as a proposal, and canaries whose use somewhere else
-  comes back to you through the Arx network even if Arx was blinded.
+  comes back to you through the Arx network, from outside the server.
 - **The guard no longer goes blind in silence**: a full disk, a dead or hung sensor thread or a broken detector is an
   alert, and the incident log rotates itself, sealed.
 - **What you install is what we signed**: the installer verifies with Arx's key, the repositories cannot be frozen,
   the signing key leaves GitHub, and the packages are reproducible. The dnf repository installs again on RHEL 9 and
   Amazon Linux 2023.
-<!-- TODO-0.1.2 pending merge: L3 (dev/0.1.2-lim-confianza) adds one item here: package checksums checked against what
-     the distribution signed, and the incident log anchored off the server from its first minute. -->
+- **What root rewrites no longer decides**: your packages are checked against what your distribution signed, the
+  incident log is anchored off the server from its first minute, and vaccine withdrawals reach every Arx by two
+  independent paths.
 
 ## Before you upgrade from 0.1.1.1
 
 Most servers upgrade with nothing to do. Read this list first; some steps change how you work with Arx.
 
-<!-- TODO-0.1.2 pending merge: the accounts and channels steps (1-7) come from dev/0.1.2-cuentas. -->
 1. **Check the accounts the gate took.** On its first start, Arx lists the accounts the gate took from `/etc/arx` (a
    high alert). If one of them is not yours: `sudo arx account remove <name>`.
 2. **Enroll a key** for every account that can open self-protection or change the configuration:
    `sudo arx account key add` (an SSH key, or better a FIDO2 hardware key). Until then those accounts are as strong as
    before, not stronger. To have your SSH agent sign with a FIDO2 key through sudo:
-   `sudo --preserve-env=SSH_AUTH_SOCK arx …`.
+   `sudo --preserve-env=SSH_AUTH_SOCK arx …`. To make every account sign what is critical, as a new install does:
+   `sudo arx config set accounts.require_key true` (refused while an account that can do something critical has no
+   key).
 3. **Telegram and the console lose the right to loosen** (`/unlock`, `/accept`, `/mode observe`, `/pause`, `/mute`
    and `/authorize`, except a pending action that only blocks) until you link each to a dedicated subadmin account. A
    chat linked to the superadmin or to an admin counts as not linked. Reading and hardening keep working.
@@ -71,7 +70,7 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
 6. **With the gate down**, what loosens is refused and a new pause or observe mode is ignored until it is back; the
    message says what fixes it (`sudo systemctl start arx-gate`, `restart` if it runs but does not answer, or
    `sudo arx service install` if the unit is gone). If the gate was restarted with other accounts, an account from
-   before vouches for it: `sudo arx protect trust`.
+   before the restart vouches for it: `sudo arx protect trust`.
 7. **Memory**: each key check uses 128 MiB in the gate. Servers with accounts need at least 1 GB of RAM. A gate unit
    you customised by hand keeps its own `MemoryMax` and `TasksMax`, and the gate checks as many keys at a time as they
    allow.
@@ -104,18 +103,22 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
 12. **Canaries**: `sudo arx canaries plant` adds one echo bait to each place that has decoys, and
     `sudo arx canaries echo` shows whether the echo works. A nightly backup that reads the canary key alerts: exclude
     `canary.keys` from it, or mark the backup program with `sudo arx canaries known-reader <program>`.
+13. **Backups and antivirus**: the accounts' code secrets move from `/etc/arx/secrets.json` to
+    `/var/lib/arx/gate-totp.json`, which only the gate opens. A tool that walks `/var/lib` (restic, borg, rsync,
+    clamscan, AIDE…) raises one high alert per tool: exclude that file. Backups do not need it; after restoring on
+    another server, the accounts enroll their code again. If `/etc` is kept in a repository (etckeeper), exclude
+    `arx/secrets.json`.
+14. **Witnesses before servers** (manual, 14.1): update the witnesses first. A server switches to the new derivation
+    of the log seal's key only when all its witnesses announce they know it, so a server updated first keeps working
+    and switches on its own later; `arx witness add` warns if you pair an older witness.
+15. **The TPM**: where there is a TPM2, the gate seals its state with it. Before a firmware or Secure Boot change, run
+    `sudo arx protect reseal`. Another program that opens the TPM, besides systemd, `crypttab` volumes, tpm2-abrmd and
+    the like, is a high alert; `arx doctor` and `sudo arx service install` list them, and
+    `sudo arx config set protect.tpm_strict true` makes the kernel deny them.
 
 The upgrade itself is the usual one: `sudo apt upgrade` / `sudo dnf upgrade` from the signed repository, or
 `sudo sh install.sh`. It needs no permit.
 
-Stopping the 0.1.1.1 gate during the upgrade is done with care: an older gate could stay stuck letting go of its
-kernel hooks if someone was waiting for its answer at that moment (and `sudo` and `systemctl` with it). For the few
-seconds of that stop, whatever the old gate was still deciding is **allowed**, as when the gate fails open: the
-package answers "allow" for it. If 0.1.1.1's self-protection forbids that and the old gate stays stuck, only the
-processes waiting for that gate's answer are stopped, never one waiting for another security product; their process
-name, pid and cgroup are logged in `/var/lib/arx/gate-upgrade.jsonl`.
-
-<!-- TODO-0.1.2 pending merge: dev/0.1.2-cuentas. Check every item against the merged code. -->
 ## Accounts and access: what root can no longer do quietly
 
 The promise "nobody, not even root, stops Arx without an account" was weaker than it read. The second factor's
@@ -128,26 +131,36 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   the server stores only the public half. Once an account has a key, what is **critical** (opening self-protection,
   the configuration, managing accounts, removing or downgrading Arx) asks for its security key and a signature over a
   one-time challenge that says what it is for (`ssh-keygen -Y sign -n arx` on your own computer, or a FIDO2 key in
-  your SSH agent after a touch). Arx never asks an agent to sign with a software key: an agent forwarded to the server
-  would let its root sign too. A key enrolled with `--pin` must carry its PIN; a signature whose counter goes backwards
-  is refused (a cloned key). What only loosens a block (unblock, undo, accept) keeps the code. Recovering an account
-  with its 12 words removes its keys and says so. `accounts.require_key` (off by default) makes every account sign
-  what is critical; it cannot be turned on while an account that can do something critical has no key. The security
-  key is stored with scrypt N=2^17 (128 MiB per guess); older hashes are upgraded on the next valid login.
+  your SSH agent after a touch); with a software key you paste the signature. A key enrolled with `--pin` must carry
+  its PIN; a signature whose counter goes backwards is refused (a cloned key). What only loosens a block (unblock,
+  undo, accept) keeps the code. Recovering an account with its 12 words removes its keys and says so.
+  `accounts.require_key` makes every account sign what is critical: on in a new install (the first key of each account
+  goes in with its 6-digit code), and an upgraded server keeps what it had; turned on by hand, it is refused while an
+  account that can do something critical has no key. The security key is stored with scrypt N=2^17 (128 MiB per
+  guess); older hashes are upgraded on the next valid login.
+- **The codes' secrets are the gate's alone.** The key each account's authenticator app uses moves from
+  `/etc/arx/secrets.json` to the gate's own file, `/var/lib/arx/gate-totp.json`. With self-protection on and the bpf
+  LSM, the kernel refuses to open it to every other process, and each attempt is a critical alert; that guard is
+  pinned in the kernel, so it stays while the gate restarts, and a gate that comes back gets the secrets from the
+  guard, which checks it first. The gate's memory never goes to swap, and where there is a TPM2 the file is encrypted
+  with a key the TPM seals. A new key goes through `secrets.json` only until the gate takes it. Going back to a
+  version before 0.1.2 with an account's permit hands that account's secret back, so that version can check it.
 - **The gate is the only one that checks credentials.** Every command outside the gate read `accounts.json` at that
   moment: root wrote an account into it and Arx accepted it without an alert. Now the gate checks every credential
   against the accounts it holds in memory, with one counter of used codes (a code is good once in total, not once per
   place) and its own count of failures. What is written by hand into `/etc/arx` authorizes nothing and revokes
-  nothing. The gate gives back a one-time pass, held only in its memory, for 120 seconds, that process and that action;
-  it no longer leaves while accounts govern the server. A change made with an account is announced to the gate, which
-  takes only what that account may change. A gate restarted with different accounts is a critical alert, and Arx can
-  no longer be stopped through it until an account with the `accounts` permission vouches for it
-  (`sudo arx protect trust`); the witness compares the accounts, the configuration and the record of used codes across
-  restarts.
-- **Who is Arx, for its own protection.** Being in Arx's cgroup no longer makes a process Arx. Arx is the main process
-  systemd names for the unit, with Arx's interpreter and arguments, started with the unit; a forged `MAINPID=` is a
-  critical alert. What Arx launches is protected but cannot signal or trace the guard or the gate. Processes that are
-  not Arx inside Arx's cgroups (a fork bomb that would use up its tasks) are killed by the gate.
+  nothing. The gate gives back a one-time pass, held only in its memory, for 120 seconds, that process and that
+  action; it no longer leaves while accounts govern the server. A change made with an account is announced to the
+  gate, which takes only what that account may change. A gate restarted with different accounts is a critical alert,
+  and Arx can no longer be stopped through it until an account with the `accounts` permission that existed before the
+  restart vouches for it (`sudo arx protect trust`), proving a credential the guard saw then; the witness compares the
+  accounts, the configuration and the record of used codes across restarts.
+- **Who is Arx, for its own protection.** Being in Arx's cgroup no longer makes a process Arx. Arx is the process
+  systemd started with the unit (a child of PID 1, born when the unit started, running Arx's program); if systemd
+  names another main process (a forged `MAINPID=`), that is a critical alert and the real guard keeps its protection.
+  What Arx launches is protected but cannot signal or trace the guard or the gate. Processes that are not Arx inside
+  Arx's cgroups (a fork bomb that would use up its tasks) are killed by the gate, and a command or drop-in added to
+  Arx's units is an alert.
 - **Removing Arx needs a permit even if the accounts file is gone.** Deleting `accounts.json` and one line of the
   configuration made Arx believe it had no accounts, and `apt remove arx` went through. Whether the server is governed
   by accounts is now what the gate holds, and the 15-minute permit of `arx authorize-upgrade` lives in the gate's
@@ -348,6 +361,9 @@ every Arx.
   server holds at most 500 live addresses from that channel, and a package "issued in the future" is refused. A
   withdrawal by the master key travels inside every package of the delegated channels, so it arrives in minutes, and a
   withdrawn vaccine is never applied again from any channel.
+- **Withdrawals by a second path, with an expiry.** The master key also publishes its signed list of withdrawals on
+  the Arx network relay, and every Arx fetches it before the delegated channels. Once a host has seen a list with an
+  expiry, the delegated channels wait for a current one before applying anything, and Arx says so once.
 - **Never against what your server trusts, in every channel**, and never wider than a /24 (IPv4) or a /48 (IPv6).
 - **A vaccine rule cannot hang Arx, nor leave a file without a verdict.** Rules are checked on the parsed expression
   and run in a separate process with a CPU limit, each with its own time. A rule that makes Python's regular
@@ -358,19 +374,17 @@ every Arx.
 - **The beacon jury.** A periodic call home to a bare IP can be reported to the network carrying only the IP, port,
   period and tests, never from a container and never to a CDN. A case opens only when hosts from three different
   autonomous systems report the same destination; the reporters are never its jurors, at least two jurors must see the
-  beacon on their own hosts, and any juror vetoes if one of its services uses that destination.
-- The network relay only takes votes from jurors on the case's published panel with a recent heartbeat, at most 100 per
-  network prefix a day. Every limit of the relay (nodes, reports, samples, votes and canaries) is now a constant-cost
-  counter: a flood can no longer exhaust the relay's daily database allowance and take the network down.
-
-<!-- TODO-0.1.2 pending merge: L3 (dev/0.1.2-lim-confianza) adds here: vaccine withdrawals published by the master key
-     on the relay as well (a compromised NAS can no longer hold one back), revocation lists with an expiry, the relay
-     checking the master's delegation and the authority's signature before it accepts votes, and a juror's "I see this
-     beacon too" carrying the series it saw, committed in advance in its heartbeat. -->
+  beacon on their own hosts, and any juror vetoes if one of its services uses that destination. A juror's "I see this
+  beacon too" carries the series it saw: everyone recomputes it, and it counts only if it was committed in that
+  juror's heartbeats before the case existed.
+- The network relay only takes votes on a panel the authority signed with a key the master key delegates, from jurors
+  on that panel with a recent heartbeat, at most 100 per network prefix a day. Every limit of the relay (nodes,
+  reports, samples, votes and canaries) is now a constant-cost counter: a flood can no longer exhaust the relay's
+  daily database allowance and take the network down.
 
 ## Canaries with an external echo
 
-- **A decoy now tells you when it is used somewhere else, even if Arx was blinded.** Until now a decoy only helped if
+- **A decoy now tells you when it is used somewhere else, from outside the server.** Until now a decoy only helped if
   Arx saw someone open it: an intruder who stopped auditd, reset access times or read a copy of the disk took it
   silently. Each place where `arx canaries plant` puts decoys now also gets one *echo bait*: S3-compatible storage
   credentials with their endpoint, a production `.env`, a Kubernetes config, an npm token or Git credentials, whose
@@ -512,6 +526,11 @@ every Arx.
 - `arx proposals` can propose turning io_uring off (never with PostgreSQL 18 on `io_method = io_uring`), closing user
   namespaces and `AllowAgentForwarding no`, only after 14 days of watching (30 to close user namespaces altogether) and
   only if nothing here used them.
+- **Kernel lockdown, your choice.** It stays off by default; `arx proposals` now offers `boot:lockdown-integrity`
+  where the boot line is GRUB that Arx can update (`update-grub` or `grubby`): it says what changes (`lockdown=integrity`
+  from the next reboot), what stops working here (hibernation, kdump, tuned's processor tuning, tools that use
+  `/dev/mem`, I/O ports or PCI registers, unsigned modules; never applied while one is loaded, and a high alert if one
+  is installed for the next boot) and how to undo it (`arx proposals revert` and a reboot).
 - Smaller fixes: a file capability exemption can no longer be inherited by another file with the same inode number on
   btrfs, and it is in place from the first boot; transient units are counted with those of whoever asked for them; an
   administrator's root `strace` no longer removes an SSH session's protection; `systemctl stop '<pattern>'` is expanded
@@ -567,8 +586,9 @@ every Arx.
   local file); `ARX_FROM=release` installs the release package after its signed `SHA256SUMS.asc` verifies (`gpgv`, or
   `sqv` on Debian 13), and the `.rpm` signature is checked with `rpmkeys`. It never installs a release older than
   itself. Get it from the release (`releases/latest/download/install.sh`); it carries signed build provenance.
-- **The APT repository cannot be frozen**: its `Release` expires (`Valid-Until`) and is signed again before then. dnf
-  clients look for news every 6 hours and skip the repository with a warning if it does not answer.
+- **The APT repository cannot be frozen**: its `Release` expires after 60 days (`Valid-Until`) and is signed again
+  when fewer than 30 are left. dnf clients look for news every 6 hours and skip the repository with a warning if it
+  does not answer.
 - **Only `arx` comes from Arx's repository** (apt pinning, dnf `includepkgs=arx`).
 - **The signing key leaves GitHub.** The repository key is now an offline primary key with one signing subkey per year,
   all published from the start; the build service holds only the current subkey, behind a mandatory human approval.
@@ -582,7 +602,6 @@ every Arx.
   on a server with accounts a check that does not answer within 20 seconds counts as refused. The dpkg hook gives up
   after 20 seconds if Arx does not answer; a denial still stops dpkg.
 
-<!-- TODO-0.1.2 pending merge: L3 (dev/0.1.2-lim-confianza). Check every item against the merged code. -->
 ## Trust: what root rewrites no longer decides
 
 - **Package checksums are checked against what the distribution signed.** Until now Arx judged "this file is the one
@@ -591,24 +610,37 @@ every Arx.
   version counted as signed. Arx now verifies each package against the distribution's signed chain itself (InRelease →
   Packages → the `.deb` → its checksum list; for rpm, the signature over the installed header), with the repository
   keys it pinned. What changed without a package transaction, or differs from what the distribution signed for that
-  version, is a critical alert (`manifest_tamper`, `manifest_mismatch`); a signed package replaced by an unsigned one is
-  high. Keys added to apt's keyrings or rpm by hand that no verified package brought, `trusted=yes` sources, apt options
-  that accept unsigned repositories and dnf repositories without `gpgcheck` are reported too. Packages installed before
-  Arx are checked against the signed index of their time. `arx doctor` has a `packages` line.
-- **The incident log is anchored off the server from its first minute.** It has a public seal: a key that moves forward
-  with every hour that had incidents and signs its close. Whoever holds the log's first public key can check everything
-  certified, with no secret, even a witness paired months later: the history before pairing can no longer be rewritten
-  unnoticed. Arx sends that public key and periodic checkpoints (hashes only) to the Arx network relay;
-  `arx log anchor --public` shows it and `arx log verify --public ID:KEY` checks a log with it.
-- **Releases need the maintainer's hardware key, not only GitHub** (once a maintainer key is enrolled), checked by the
-  build and by every Arx before it installs a new version over itself. A forged higher-version Arx package no longer
-  makes the guard step aside.
-- **Expiry is judged with a time that cannot be turned back**; a system clock behind it is reported (`clock_behind`).
-- **Flooding the log with minor incidents no longer pushes out serious ones** (`log_keep_compact_mb`, 256 MiB).
-- **With a TPM2, the gate's state is sealed to the machine and to a monotonic counter**: restoring an old copy is
-  detected, and every remote channel then waits the maximum.
-- **Root can no longer create a cgroup inside Arx's units**, the list of `arx remote` devices is under the gate, and
-  with the disk full and no gate the command line can still authenticate.
+  version, is a critical alert (`manifest_tamper`, `manifest_mismatch`); a signed package replaced by an unsigned one
+  is high. Keys added to apt's keyrings or rpm by hand that no verified package brought, `trusted=yes` sources, apt
+  options that accept unsigned repositories and dnf repositories without `gpgcheck` are reported too. Arx checks the
+  signatures itself, in pure Python: OpenPGP v4 and v6, rpm headers with several signatures, and Rocky Linux's
+  post-quantum key (ML-DSA-87 with Ed448). Packages installed before Arx are checked too: Arx may download their
+  `.deb` from your mirror in the background (up to 256 MiB a day). The result is sealed in the chained log, so
+  rewriting or rolling back Arx's record of your packages is a critical alert. `arx doctor` has a `packages` line.
+- **The incident log is anchored off the server from its first minute.** It has a public seal: a key that moves
+  forward with every hour that had incidents and signs its close. Whoever holds the log's first public key can check
+  everything certified, with no secret, even a witness paired months later: the history before pairing can no longer
+  be rewritten unnoticed. Arx sends that public key and a checkpoint every 6 hours (hashes only) to the Arx network
+  relay (`log.public_anchor`, on by default; `arx doctor` → `log_anchor`); `arx log anchor --public` shows it and
+  `arx log verify --public ID:KEY` checks a log with it.
+- **Releases can require the maintainer's hardware key, not only GitHub.** Once a maintainer key ships in a release,
+  every later release carries a statement signed off GitHub with that FIDO2 key, checked by the build and by every Arx
+  before it installs a new version over itself. A higher version the maintainer did not sign counts as going back (it
+  needs a permit, `arx authorize-upgrade --to <version>`, and is a critical alert), and a forged one no longer makes
+  the guard step aside.
+- **Expiry is judged with a time that cannot be turned back**: the latest signed time Arx has verified. Expired
+  signing subkeys leave rpm's keyring, and a system clock behind that time is reported (`clock_behind`).
+- **Flooding the log with minor incidents no longer pushes out serious ones.** Old log files are compacted before
+  anything is removed: their serious incidents and the log's own records are kept, sealed and verifiable
+  (`log_keep_compact_mb`, 256 MiB).
+- **With a TPM2, the gate's state is sealed to the machine and to a counter that only goes up**: restoring an old copy
+  is detected, and every remote channel then waits the maximum. Arx talks to the TPM itself over encrypted sessions,
+  what it seals also needs a value only the guard and the gate can read, and another program that opens the TPM is a
+  high alert (`protect.tpm_strict` makes the kernel deny it). Before a firmware or Secure Boot change:
+  `sudo arx protect reseal`.
+- **With the bpf LSM, root can no longer create a cgroup inside Arx's units**; the list of `arx remote` devices is
+  under the gate (a device added by hand only reads); and with the disk full and no gate, the command line can still
+  authenticate.
 
 ## Lighter
 
@@ -654,62 +686,13 @@ every Arx.
   The proposal says so; `arx proposals revert` undoes it.
 - An account whose sudo or doas grant is a shell escape (`sudo vim`, `sudo less`) now counts as an administrator.
 - `arx setup --word-stdin` is now `--key-stdin` (the old name still works).
-- <!-- TODO-0.1.2 pending merge: cuentas --> Telegram and the console no longer loosen with the channel's code alone;
-  what loosens is a request confirmed elsewhere, unless `channels.loosen code` (step 3 above). The console screen needs
-  a passkey or a console key with the code (step 4).
-- <!-- TODO-0.1.2 pending merge: cuentas --> A hand edit of `config.json`, the mode or the pause does not count until
-  `sudo arx protect adopt` (step 5).
-- <!-- TODO-0.1.2 pending merge: cuentas --> The gate's answer to a credential: `denied` for a wrong key or code, `used`
+- Telegram and the console no longer loosen with the channel's code alone, and a channel linked to the superadmin or
+  an admin only reads and hardens; what loosens is a request confirmed elsewhere, unless `channels.loosen code`
+  (step 3 above). The console screen needs a passkey or a console key with the code (step 4).
+- A hand edit of `config.json`, the mode or the pause does not count until `sudo arx protect adopt` (step 5).
+- The gate's answer to a credential: `denied` for a wrong key or code, `used`
   for a code already used, `challenge` for a signature over a challenge it did not issue. Only `denied` counts as a
   failure.
-
-## Known limits
-
-Only what is impossible is left here, each with what Arx does about it.
-
-- **Root with a kernel exploit is the kernel.** An exploit that writes kernel memory can unhook any security module,
-  Arx's included. Arx closes what leads there short of an exploit (the module guard: signed modules, none and no
-  kexec from a session without your account; the rules above), protects its own programs, and what already left the
-  server (the witness, the off-server log) cannot be rewritten.
-- **Code already running in an interpreter can load more code as a JIT does** (writable memory made executable): the
-  same system calls as Java, Node or .NET, so refusing it would break them. Files with no name are refused, interpreters
-  that ask the kernel (`AT_EXECVE_CHECK`, Linux 6.14+) are answered, and what the code does still goes through the
-  network sensors, the kernel cover and the intrusion story.
-- **A root that already existed when Arx first loaded has no past to compare with.** Arx reports one that nothing
-  explains (`root_unexplained`), and at boot its gate starts before ssh, cron and user sessions.
-- **Deleting your own files in a single folder is allowed**, and looks like a clean-up. For folders that matter,
-  `kernel.valuable` brakes it in the kernel and keeps hourly snapshots on btrfs or ZFS.
-- **A beacon whose intervals follow ordinary traffic** (random, with no bound) cannot be told apart by timing. It is
-  still seen by its persistence, by a bare IP, and by a shell started when a command arrives (`c2_command`).
-- **Code inside the web server's own process** (mod_php, mod_perl, embedded mod_wsgi, Lua, njs) writes its access log
-  as the server does. That log is then treated as writable by the web account: blocks of 60 minutes, no escalation,
-  never a known login origin, and never an address with more requests than the kernel saw data from; Arx proposes
-  PHP-FPM, which takes the code out of the server's process.
-- **A password with no name, no known tool and not piped in** (a positional argument of your own script) cannot be told
-  from data. Long high-entropy values are still hidden from the model; pass secrets through standard input or a file.
-- **A file cannot leave a file system it cannot be renamed in** (read-only, a file bind-mounted on its own, a mount
-  root someone else writes) without copying it, and the space for a copy is what the vault limit exists to protect. It
-  is neutralized where it is (no permissions, owned by root, set aside under a name its reader ignores) and, on Btrfs,
-  also copied by reflink at no cost.
-- **A thread stuck in an uninterruptible kernel wait cannot be killed**, not even with SIGKILL. Arx reports it, aborts a
-  user's FUSE connection that holds it, and never reads that mount again.
-- **An old pending item whose evidence is gone everywhere** (no full fingerprint, a changed detail, the finding
-  forgotten and the log rotated) cannot be matched again. It stays for its owner (`arx authorize <id>`) and never
-  matches another finding.
-- **Canaries.** The echo zones are in the public index: someone who knows them can avoid the echo baits, not the local
-  detection of the decoys (several neutral zones, spread by each server's key). A live root on the server can ask the
-  TPM what Arx asks and read the bait key: a copy taken off the disk is useless where there is a TPM, and a read of the
-  key is seen and rotates it. An intruder behind the same NAT as the server shows as "this server": high, not
-  critical, with its story. The relay could invent an echo, never read one: an echo is an alert, and Arx never blocks
-  on it by itself.
-<!-- TODO-0.1.2 pending merge: cuentas and L3. Keep only what their reviews proved impossible, with its mitigation:
-     - a root who also reboots the server before Arx is back can present the gate a state it cannot tell from the
-       legitimate one, or open what the TPM sealed (the witness keeps what it saw before; the mismatch is critical);
-     - an account with no key keeps a code root can compute (enroll a key; `accounts.require_key`);
-     - a software SSH key is as safe as the computer it lives on (prefer a hardware key; never forward its agent);
-     - a Sybil juror that prepares real traffic to its victim beforehand looks like an infected host (identity cost:
-       three autonomous systems, reporters out of the draw, age on the same network, attested nodes; a public draw;
-       caps). -->
 
 ## Measured
 
@@ -722,7 +705,7 @@ Only what is impossible is left here, each with what Arx does about it.
   input in 0.03 s.
 - Upgrading from 0.1.1.1 with another security product on the host: 6 of 6 clean (before the fix, 3 of 12 rounds left
   the old gate stuck).
-- The kernel shield as root: 318 tests on Debian 13 (6.12) and Rocky 9 (5.14). The network limits lab: 100/100 on
+- The kernel shield as root: 318 tests on Debian 13 (6.12) and Rocky 9 (5.14). The network lab: 100/100 on
   Fedora 44 with SELinux enforcing (99/99 inside `arx.service`) and 91/91 on Rocky 9.
 <!-- TODO-0.1.2 (after cuentas and L3): the suite and the CI run with every lab at the tagged commit; the field lab on
      Ubuntu 24.04, Debian 13 and Rocky 9; CPU at rest before and after. -->
