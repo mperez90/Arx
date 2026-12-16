@@ -172,7 +172,7 @@ jobs:
               tail -25 /tmp/suite.log
               exit 1
             fi
-            grep -E "^(Ran |OK)" /tmp/suite.log
+            grep -E "^(Ran |OK|✓ pruebas privadas: |✗ pruebas privadas: |▸ pública |✗ pública )" /tmp/suite.log
             echo "▸ el .rpm"
             cd /home/t/arx && bash packaging/build-rpm.sh >/dev/null
             dnf -y -q install dist/arx.noarch.rpm >/dev/null
