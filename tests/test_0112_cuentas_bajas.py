@@ -9,63 +9,24 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import base64  # noqa: E402
-import shutil  # noqa: E402
 import sys  # noqa: E402
-import tempfile  # noqa: E402
-import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import accounts, config, throttle, totp  # noqa: E402
+from _cuentas_fake import _Accounts as _Base, code_for  # noqa: E402,F401
 
 KEY = "una frase larga de verdad"
 MKEY = "otra frase distinta y larga"
 T0 = 1_800_000_000.0
 
 
-def code_for(secret, t=None):
-    t = time.time() if t is None else t
-    return totp._code(base64.b32decode(secret), int(t // totp.STEP_S))
-
-
 def bad_code(secret, t):
     """Un código de 6 dígitos que NO vale en ese momento (ni en los pasos vecinos)."""
     good = {totp._code(base64.b32decode(secret), int(t // totp.STEP_S) + d) for d in (-1, 0, 1)}
     return next(c for c in ("000000", "111111", "222222", "333333") if c not in good)
-
-
-class _Base(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
-        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
-        os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
-        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
-        prev = accounts.SCRYPT_N
-        accounts.SCRYPT_N = 2 ** 10   # rápido en las pruebas
-        self.addCleanup(setattr, accounts, "SCRYPT_N", prev)
-        self.records, self.sent = [], []
-        for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
-                  mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text))):
-            p.start()
-            self.addCleanup(p.stop)
-
-    def superadmin(self, name="mperez"):
-        ok, why, secret, seed = accounts.init_superadmin(name, "Mauricio Pérez", KEY)
-        self.assertTrue(ok, why)
-        self.assertIsNone(accounts.check_code(name, code_for(secret, T0 - 3600), T0 - 3600))
-        return secret, seed
-
-    def member(self, actor, name, role, perms=()):
-        ok, code = accounts.invite(actor, name, name, role, list(perms))
-        self.assertTrue(ok, code)
-        ok, why, secret, seed = accounts.enroll(name, code, MKEY)
-        self.assertTrue(ok, why)
-        self.assertIsNone(accounts.check_code(name, code_for(secret, T0 - 3600), T0 - 3600))
-        return secret, seed
 
 
 # ── 07-#5 ────────────────────────────────────────────────────────────────────
