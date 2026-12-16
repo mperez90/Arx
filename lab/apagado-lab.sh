@@ -103,13 +103,15 @@ check "arx.service, parado en ≤ $STOP_MAX_S s en cada apagado" all_fast
 step "A2 · sin protección: $STOPS veces systemctl stop (a veces con el guardián arrancando)"
 TIMES=()
 for i in $(seq "$STOPS"); do
-  within 60 v systemctl is-active -q arx || true
+  # cada parada, con el guardián en marcha (reset-failed: tantos arranques seguidos no los frena StartLimitBurst)
+  v systemctl reset-failed arx >/dev/null 2>&1; v systemctl start arx
+  within 60 v systemctl is-active -q arx || { TIMES+=("no"); continue; }
   sleep $((RANDOM % 15))
   s=$(v python3 -c 'import subprocess, time; t = time.monotonic(); r = subprocess.run(["systemctl", "stop", "arx"])
 print("%.1f" % (time.monotonic() - t) if r.returncode == 0 else "no")')
   TIMES+=("${s:-no}")
-  v systemctl start arx
 done
+v systemctl reset-failed arx >/dev/null 2>&1; v systemctl start arx
 echo "  systemctl stop: ${TIMES[*]}"
 check "cada systemctl stop, en ≤ $STOP_MAX_S s" all_fast
 
