@@ -59,7 +59,8 @@ def safety() -> None:
         sys.exit("hace falta root")
     if sh("systemctl is-active --quiet arx.service").returncode == 0:
         sys.exit("ABORTO: arx.service está activo y este lab borra su tabla de nftables")
-    if sh("pgrep -f '[a]rx guard'").returncode == 0:   # sin casar con la propia «sh -c» que lo pregunta
+    # «[a]»: con /bin/sh = dash, el sh que lanza pgrep lleva «arx guard» en su línea de órdenes y pgrep lo encontraba
+    if sh("pgrep -f '[a]rx guard'").returncode == 0:
         sys.exit("ABORTO: hay un «arx guard» corriendo")
     for path in glob.glob("/proc/[0-9]*/cgroup"):
         try:

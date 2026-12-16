@@ -25,7 +25,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import __version__, config, redact
+from arx import __version__, config, redact, runcmd
 from arx.i18n import tr
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -47,7 +47,7 @@ AUDIT_KEYS = ("arx_ident", "arx_denied", "arx_cfg")   # arx_canary solo si hay s
 def _run(argv: list[str], timeout: float = 8) -> tuple[int, str] | None:
     """(código, salida) de una orden del sistema, en inglés y sin shell. None si no se pudo ejecutar."""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, errors="replace",
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=timeout, errors="replace",
                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None

@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, provenance
 
@@ -48,7 +48,7 @@ def systemctl(*args: str, timeout: float | None = None, **kw) -> subprocess.Comp
     verb = next((a for a in args if not a.startswith("-")), "")
     t = timeout if timeout is not None else SYSTEMCTL_TIMEOUT_S.get(verb, SYSTEMCTL_DEFAULT_TIMEOUT_S)
     try:
-        return subprocess.run(["systemctl", *args], timeout=t, **kw)
+        return runcmd.run(["systemctl", *args], timeout=t, **kw)
     except subprocess.TimeoutExpired as e:
         empty = "" if kw.get("text") or kw.get("universal_newlines") else b""
         return subprocess.CompletedProcess(e.cmd, 124, stdout=empty, stderr=empty)
@@ -282,7 +282,7 @@ def auto_timer_scheduled() -> bool | None:
     if not _systemd_available():
         return None
     try:
-        out = subprocess.run(["systemctl", "show", "arx-learn.timer", "-p", "ActiveState",
+        out = runcmd.run(["systemctl", "show", "arx-learn.timer", "-p", "ActiveState",
                               "-p", "NextElapseUSecRealtime", "-p", "NextElapseUSecMonotonic"],
                              capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -312,8 +312,8 @@ def _refresh_auto_timer() -> bool:
     Path(AUTO_TIMER_PATH).write_text(tmr)
     _seal_extra([AUTO_TIMER_PATH], add=True)
     try:
-        subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
-        subprocess.run(["systemctl", "restart", "arx-learn.timer"], check=False, timeout=20)
+        runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
+        runcmd.run(["systemctl", "restart", "arx-learn.timer"], check=False, timeout=20)
     except subprocess.TimeoutExpired:
         pass
     return True
@@ -369,7 +369,7 @@ def start_if_pending() -> str:
     if not (_systemd_available() and _is_root()):
         return "none"
     try:
-        ok = subprocess.run(["systemctl", "enable", "--now", "arx"], check=False, timeout=90).returncode == 0
+        ok = runcmd.run(["systemctl", "enable", "--now", "arx"], check=False, timeout=90).returncode == 0
     except subprocess.TimeoutExpired:
         ok = False
     if ok:
@@ -385,7 +385,7 @@ def guarding() -> bool:
     if not _systemd_available():
         return False
     try:
-        r = subprocess.run(["systemctl", "is-active", "arx"], check=False, capture_output=True, text=True,
+        r = runcmd.run(["systemctl", "is-active", "arx"], check=False, capture_output=True, text=True,
                            timeout=20)
     except subprocess.TimeoutExpired:
         return False
@@ -501,8 +501,8 @@ def _install_gate(exec_start: str, start: bool = True) -> bool:
         if not gate.install_unit(exec_start):
             return False
         if start:
-            subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
-            subprocess.run(["systemctl", "enable", "--now", "arx-gate"], check=False, timeout=60)
+            runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
+            runcmd.run(["systemctl", "enable", "--now", "arx-gate"], check=False, timeout=60)
         return True
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -546,12 +546,12 @@ def refresh_maintenance() -> int:
             _install_gate(isolated(m.group(1)))
     else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo
         try:
-            subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
-            subprocess.run(["systemctl", "restart", "arx-gate"], check=False, timeout=60)
+            runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
+            runcmd.run(["systemctl", "restart", "arx-gate"], check=False, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             pass
     try:
-        subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
+        runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
     except subprocess.TimeoutExpired:
         # Un refresco opcional no puede retener dpkg para siempre si D-Bus/systemd no responde.
         return 1
@@ -693,8 +693,8 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         changed = [*verified[0], *verified[1]]
     else:
         try:
-            result = maintenance.run(["dpkg", "--verify", "arx"], capture_output=True,
-                                     text=True, timeout=30)
+            result = runcmd.run(["dpkg", "--verify", "arx"], capture_output=True,
+                                     text=True, timeout=30, via="maintenance")
             out, rc = result.stdout or "", result.returncode
         except maintenance.SlotBusy:
             return findings  # otro auxiliar ocupaba la ranura: la prueba se repite en la próxima vuelta
@@ -768,7 +768,7 @@ def _restart_status() -> dict:
     unknown = {"restart_state": "unknown", "active_state": None, "sub_state": None,
                "result": None, "restarts": None}
     try:
-        r = subprocess.run(["systemctl", "show", "arx.service", "--no-pager",
+        r = runcmd.run(["systemctl", "show", "arx.service", "--no-pager",
                             "--property=ActiveState,SubState,Result,NRestarts,Restart"],
                            capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
@@ -834,7 +834,7 @@ def down(notify_send=None) -> int:
 def _restart_job() -> bool:
     """¿La parada en curso es parte de un `systemctl restart` (el trabajo de arx.service es de tipo restart)?"""
     try:
-        out = subprocess.run(["systemctl", "list-jobs", "--no-legend", "--plain", "arx.service"],
+        out = runcmd.run(["systemctl", "list-jobs", "--no-legend", "--plain", "arx.service"],
                              capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -905,7 +905,7 @@ def stopped(env=None, notify_send=None) -> int:
         _final_beat("restart")
         return 0
     try:
-        state = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=5).stdout.strip()
+        state = runcmd.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=5).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         state = ""
     why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
@@ -1018,7 +1018,12 @@ def uninstall() -> int:
     if released:
         print(tr("  {n} confined service(s) or program(s) got their network back.", n=released))
     if shutil.which("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
-        subprocess.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False)
+        try:
+            runcmd.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False, timeout=30)
+        except subprocess.TimeoutExpired:
+            print(tr("  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx"))
+        except OSError as e:
+            print(tr("  could not run nft ({e}): remove Arx's table by hand with  sudo nft delete table inet arx", e=e))
     from arx.modules import gate
     for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH):
         try:

@@ -37,7 +37,7 @@ import stat
 import subprocess
 import time
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 
 EVERY_S = 3600
@@ -78,7 +78,7 @@ def _save(d: dict) -> None:
 
 def _run(argv: list[str], timeout: int = CMD_TIMEOUT_S) -> tuple[int, str]:
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except (OSError, subprocess.TimeoutExpired) as e:
         return 127, type(e).__name__

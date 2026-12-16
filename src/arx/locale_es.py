@@ -9581,6 +9581,34 @@ ES = {
         "el gate: {n} error(es) inesperado(s) apartado(s), la mayoría en {where}",
     "the DNS watch: {n} unexpected error(s) set aside, most in {where}":
         "el vigía del DNS: {n} error(es) inesperado(s) apartado(s), la mayoría en {where}",
+    "systemctl did not answer in {s} s: try again":
+        "systemctl no respondió en {s} s: vuelve a intentarlo",
+    "  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx":
+        "  nftables no respondió: quita a mano la tabla de Arx con  sudo nft delete table inet arx",
+    "{n} block(s) could not be checked or put back in the kernel: an error inside Arx (counted in arx doctor)":
+        "{n} bloqueo(s) no se pudieron comprobar ni reponer en el kernel: un error dentro de Arx (contado en arx doctor)",
+    "the others were put back; the next sweep tries these again":
+        "los demás se repusieron; el siguiente barrido vuelve a intentar estos",
+    "could not be checked (an error inside Arx, counted in arx doctor)":
+        "no se pudo comprobar (un error dentro de Arx, contado en arx doctor)",
+    "  could not run nft ({e}): remove Arx's table by hand with  sudo nft delete table inet arx":
+        "  no se pudo ejecutar nft ({e}): quita a mano la tabla de Arx con  sudo nft delete table inet arx",
+    "could not run systemctl: {e}":
+        "no se pudo ejecutar systemctl: {e}",
+    "could not create the {u} user: {cmd} did not answer in {s} s":
+        "no se pudo crear el usuario {u}: {cmd} no respondió en {s} s",
+    "useradd did not answer in {s} s: {a} was not created; run arx remote init again":
+        "useradd no respondió en {s} s: {a} no se creó; vuelve a ejecutar arx remote init",
+    "usermod did not answer in {s} s: {a} was created but sshd may refuse its key; run  sudo usermod -p '*' {a}  and "
+    "then arx remote init again":
+        "usermod no respondió en {s} s: {a} se creó, pero sshd puede rechazar su llave; ejecuta  sudo usermod -p '*' {a}"
+        "  y después otra vez arx remote init",
+    "visudo did not answer in {s} s: nothing installed":
+        "visudo no respondió en {s} s: no se ha instalado nada",
+    "sshd -t did not answer in {s} s: the {a} block was left out; run arx remote init again":
+        "sshd -t no respondió en {s} s: el bloque de {a} se ha quitado; vuelve a ejecutar arx remote init",
+    "userdel did not answer in {s} s: {a} is still there; remove it with  sudo userdel {a}":
+        "userdel no respondió en {s} s: {a} sigue ahí; quítala con  sudo userdel {a}",
     # decisión 0.1.2: el lockdown del núcleo como propuesta al operador (bootlock)
     "active since this boot":
         "en marcha desde este arranque",

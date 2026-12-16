@@ -15,7 +15,12 @@ VM=${ARX_LIMA_VICTIM:-$([ -n "$LXC" ] && echo arx-lxc || echo arx-victim)}
 case "$VM" in arx-victim) P1=9000; P2=9001; P3=9002; P4=9003; P5=9004 ;;
   arx-lxc) P1=9200; P2=9201; P3=9202; P4=9203; P5=9204 ;; *) P1=9100; P2=9101; P3=9102; P4=9103; P5=9104 ;; esac
 ATT=arx-attacker
-WORD=palabra-del-lab
+# 0.1.2: el superadmin del lab lo crea `arx setup --answers` (desatendido, como gate-restart-lab y totp-gate-lab), con su
+# clave y su autenticador; lo que pide una cuenta se autoriza con esa clave y un código nuevo, calculado de su alta
+ACCT=labadmin
+KEY="una clave larga del laboratorio"
+LASTWIN=$(mktemp)
+trap 'rm -f "$LASTWIN"' EXIT
 FAILED=0
 
 step() { echo; echo "══ $1 ══"; }
@@ -67,6 +72,25 @@ growing() { local h1 h2; h1=$(hits "$1"); sleep 6; h2=$(hits "$1"); [ "$h2" -gt 
 reaches() { a sh -c "nc -w 3 $V $1 < /dev/null 2>/dev/null" | grep -q hola; }
 http_ok() { [ "$(a curl -s -m 4 -o /dev/null -w '%{http_code}' "http://$V:$1/")" = "200" ]; }
 incident() { v grep -q "$1" /var/lib/arx/incidents.jsonl 2>/dev/null; }
+# un código NUEVO de la cuenta del lab: cada código vale una vez, así que si ya se usó el de esta ventana de 30 s se
+# espera a la siguiente. El secreto, de donde lo deja Arx para la persona: secrets.json mientras el gate no lo guarda, y
+# el fichero de alta de `arx setup` (/etc/arx/enroll-<cuenta>.txt)
+acode() {
+  local w last; w=$(( $(date +%s) / 30 )); last=$(cat "$LASTWIN" 2>/dev/null); last=${last:-0}
+  if [ "$w" -le "$last" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
+  echo "$w" > "$LASTWIN"
+  v python3 -c "import base64, re, sys
+sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx import config, totp
+s = (config.load_secrets().get('accounts_totp') or {}).get('$ACCT') or ''
+e = config.config_dir() / 'enroll-$ACCT.txt'
+if not s and e.exists():
+    m = re.search(r'secret=([A-Z2-7]+)', e.read_text())
+    s = m.group(1) if m else ''
+print(totp._code(base64.b32decode(s), $w))" </dev/null | tr -d '\r'
+}
+# `arx …` autorizado por la cuenta del lab (su clave y el código por la entrada, como cualquier script sin terminal)
+acct() { local c; c=$(acode); printf '%s\n%s\n' "$KEY" "$c" | v env ARX_ACCOUNT="$ACCT" arx "$@"; }
 no_brake() { v python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
 from arx import config
 from arx.modules import response as r
@@ -87,7 +111,7 @@ while True:
 
 step "víctima limpia e instalación del paquete construido aquí"
 # `[a]`, `[k]`: sin corchetes, pkill mataba a esta misma limpieza, cuya línea contiene esas palabras
-v bash -c 'systemctl disable --now arx arx-firewall agent sidedoor evild obs quiet systemd-time-wait-sync 2>/dev/null; rm -rf /etc/systemd/system/agent.service.d /etc/systemd/system/obs.service* /etc/systemd/system/quiet.service*; rm -f /etc/systemd/system/*.service.d/90-arx-profile.conf; pkill -9 -f "[a]rx.pyz"
+v bash -c 'systemctl disable --now arx arx-gate arx-dnsearly arx-firewall agent sidedoor evild obs quiet systemd-time-wait-sync 2>/dev/null; rm -rf /etc/systemd/system/agent.service.d /etc/systemd/system/obs.service* /etc/systemd/system/quiet.service*; rm -f /etc/systemd/system/*.service.d/90-arx-profile.conf; pkill -9 -f "[a]rx.pyz"
   # -9: un proceso suspendido no muere con SIGTERM, y el de una corrida anterior entraría en la línea base
   pkill -9 -f "[a]gentpy"; pkill -9 -f "[k]worker"
   # uno a uno: con varios, apt aborta entero si uno no existe y no desinstala ninguno
@@ -113,9 +137,13 @@ check "lo instalado es lo que se acaba de construir" same_build
 check "estado limpio: sin incidentes de una corrida anterior" v test ! -e /var/lib/arx/incidents.jsonl
 check "socat instalado (lo usan los escenarios D)" v test -x /usr/bin/socat
 check "el paquete instala arx" v arx --version
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" \
-  | v arx setup >/dev/null 2>&1
+printf '%s\n' "{\"lang\": \"en\", \"admin_name\": \"$ACCT\", \"admin_key\": \"$KEY\", \"require_key\": false, \
+\"baseline_days\": 1, \"tier\": \"core\", \"min_sev\": \"high\", \"ip_response\": \"block\"}" \
+  | v bash -c 'umask 077; cat > /root/answers.json'
+v arx setup --answers /root/answers.json >/dev/null 2>&1 </dev/null
+v rm -f /root/answers.json
 check "arx setup deja la configuración" v test -s /etc/arx/config.json
+check "y el superadmin del lab, con su alta en un fichero 0600" v sh -c "test \"\$(stat -c %a /etc/arx/enroll-$ACCT.txt)\" = 600"
 v bash -c 'install -d -m 755 /opt/agent && cp "$(readlink -f /usr/bin/python3)" /opt/agent/agentpy && chmod 755 /opt/agent/agentpy'
 OBS='import socket, sys, time
 target, ports_file = sys.argv[1], sys.argv[2]
@@ -136,10 +164,11 @@ v bash -c "echo $P3 > /etc/obs-ports; : > /etc/quiet-ports
   printf '[Service]\nExecStart=/usr/bin/python3 /usr/local/lib/obs.py $A /etc/quiet-ports\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/quiet.service
   systemctl daemon-reload; systemctl enable --now obs quiet >/dev/null 2>&1; systemctl restart obs quiet"
 listen "$P3"; listen "$P4"; listen "$P5"
-v bash -c 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null'
+v arx recon >/dev/null </dev/null
+acct learn >/dev/null; acct learn >/dev/null; acct learn --seal >/dev/null
 # observación acortada solo para el lab (opción sin documentar): unos minutos en vez de semanas
 v python3 -c "import json; p = '/etc/arx/config.json'; c = json.load(open(p)); c.update(profile_observe_days=0.003, profile_jitter_days=0); json.dump(c, open(p, 'w'))"
-v arx service install --enforce >/dev/null 2>&1
+acct service install --enforce >/dev/null 2>&1
 check "el servicio queda en guardia con --enforce" v systemctl is-active -q arx
 check "y la contención se repone al arrancar, antes de la red" v systemctl is-enabled -q arx-firewall
 
@@ -249,7 +278,7 @@ step "aceptar devuelve la red"
 fp=$(v python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
 from arx.modules import response as r
 print(next(fp for fp, e in r.load_findings().items() if e.get('item') == '/opt/agent/agentpy'))")
-v arx accept "$fp" | sed 's/^/  /'
+acct accept "$fp" | sed 's/^/  /'
 if wait_for 30 growing $P1; then pass "el programa aceptado vuelve a salir"; else fail "el programa aceptado vuelve a salir"; fi
 
 step "observación: lo aprendido sigue; lo nuevo se corta desde el primer paquete y se avisa"
@@ -277,7 +306,7 @@ check "y tras reiniciar, lo aprendido sigue" growing "$P3"
 fp=$(v python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
 from arx.modules import response as r
 print(next(fp for fp, e in r.load_findings().items() if e.get('kind') == 'egress_profile' and e.get('item', '').endswith('|$P4')))")
-v arx accept "$fp" | sed 's/^/  /'
+acct accept "$fp" | sed 's/^/  /'
 check "aceptar devuelve ese destino al momento" wait_for 20 growing "$P4"
 v systemctl stop obs quiet
 

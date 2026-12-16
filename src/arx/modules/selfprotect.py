@@ -35,7 +35,7 @@ import threading
 import time
 from pathlib import Path
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import vitals
 
@@ -508,7 +508,7 @@ def _systemd_show(unit: str, props: tuple[str, ...]) -> dict:
     if not _may_run_systemctl():
         return {}
     try:
-        r = subprocess.run(["systemctl", "show", "-p", ",".join(props), unit], capture_output=True, text=True,
+        r = runcmd.run(["systemctl", "show", "-p", ",".join(props), unit], capture_output=True, text=True,
                            timeout=5, env=_quiet_env())
     except (OSError, subprocess.TimeoutExpired):
         return {}
@@ -4049,14 +4049,14 @@ def systemd_jobs(run=None) -> list[tuple[str, str]] | None:
             from arx import sdbus
             jobs = sdbus.list_jobs()
         if jobs is None and _may_run_systemctl():
-            jobs = _jobs_from_systemctl(subprocess.run)
+            jobs = _jobs_from_systemctl()
         if jobs is not None:
             _jobs_seen.update(at=time.monotonic(), jobs=list(jobs))
         return jobs
     return _jobs_from_systemctl(run)
 
 
-def _jobs_from_systemctl(run) -> list[tuple[str, str]] | None:
+def _jobs_from_systemctl(run=runcmd.run) -> list[tuple[str, str]] | None:
     try:
         r = run(["systemctl", "list-jobs", "--no-legend", "--no-pager"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -4541,7 +4541,7 @@ def remove_dropin() -> bool:
 
 def _daemon_reload() -> bool:
     try:
-        return subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60).returncode == 0
+        return runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -5119,8 +5119,8 @@ def run(args) -> int:
         cfg.setdefault("protect", {})["enabled"] = True
         config.save_config(cfg)
         # el guardián instala su política de SIGTERM al arrancar: se reinicia ANTES de que el drop-in lo impida
-        subprocess.run(["systemctl", "try-restart", "arx.service"], capture_output=True, timeout=120)
-        subprocess.run(["systemctl", "try-restart", "arx-gate.service"], capture_output=True, timeout=120)
+        runcmd.run(["systemctl", "try-restart", "arx.service"], capture_output=True, timeout=120)
+        runcmd.run(["systemctl", "try-restart", "arx-gate.service"], capture_output=True, timeout=120)
         ok = write_dropin()
         print(tr("✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an "
                  "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.")

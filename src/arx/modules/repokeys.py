@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import time
 
+from arx import runcmd
 from arx.i18n import tr
 
 PKG_KEYS = "/usr/lib/arx/keys"
@@ -59,7 +60,7 @@ def wanted(path: str = RPM_KEY) -> dict:
         return {}
 
 
-def imported(run=subprocess.run) -> list[tuple[str, object]]:
+def imported(run=runcmd.run) -> list[tuple[str, object]]:
     """[(nombre del paquete gpg-pubkey, llave)] de la base de rpm: la descripción guarda la llave armada importada."""
     pg = _pgp()
     try:
@@ -133,7 +134,7 @@ def clear_dnf_caches(roots=DNF_CACHES) -> list[str]:
     return gone
 
 
-def upkeep(run=subprocess.run, record=None, rpm_key: str = RPM_KEY, retired_path: str = RETIRED,
+def upkeep(run=runcmd.run, record=None, rpm_key: str = RPM_KEY, retired_path: str = RETIRED,
            caches=DNF_CACHES, which=shutil.which) -> list[str]:
     """Pone la base de rpm de acuerdo con las llaves que trae el paquete. Devuelve lo que hizo."""
     if not os.path.isfile(rpm_key) or not which("rpm"):
@@ -223,7 +224,7 @@ def _remote_gpgkey(repofile: str) -> bool:
         return False
 
 
-def status(run=subprocess.run, apt_keyring: str = APT_KEYRING, apt_pkg: str = APT_PKG_KEYRING,
+def status(run=runcmd.run, apt_keyring: str = APT_KEYRING, apt_pkg: str = APT_PKG_KEYRING,
            dnf_keyfile: str = DNF_KEYFILE, rpm_key: str = RPM_KEY,
            dnf_repofile: str = DNF_REPOFILE) -> tuple[str, str, str]:
     """(«ok»|«warn», detalle, arreglo). Sin repositorio configurado, ok."""

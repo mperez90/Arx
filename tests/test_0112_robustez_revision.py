@@ -121,9 +121,13 @@ class StrictByDefault(Base):
                 if not isinstance(fn, ast.FunctionDef):
                     continue
                 for c in ast.walk(fn):
-                    if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "write_json" \
+                    # write: la de una entrada del registro de estado (arx.statefile, 05-B R2b), que es write_json
+                    if isinstance(c, ast.Call) and getattr(c.func, "attr", "") in ("write_json", "write") \
                             and any(k.arg == "soft" for k in c.keywords):
-                        soft.add(f"{os.path.relpath(path, src)}:{fn.name}")
+                        rel = os.path.relpath(path, src)
+                        if rel.startswith(os.path.join("modules", "response") + os.sep):
+                            rel = "modules/response.py"   # 05-B R4: el paquete response cuenta como el módulo de antes
+                        soft.add(f"{rel}:{fn.name}")
         self.assertEqual(soft, SOFT_CALLS)
 
 
@@ -742,6 +746,9 @@ SOFT_CALLS = {
     # 0.1.2 · flakes5 (revisión de L2): lo visto del DNS, sus tramos vigilados y cuándo se abrió cada conexión,
     # para el reinicio de Arx (sin disco, sigue lo de memoria)
     "modules/dnstunnel.py:persist", "modules/flowwatch.py:_persist_openings",
+    # 0.1.2 · refactors (05-B R2): el registro del estado pasa el soft de quien llama, y la nota de versiones es soft
+    # (sin disco, sigue en memoria; perderla solo hace volver a pasar por migraciones idempotentes)
+    "statefile.py:write", "statefile.py:_record",
 }
 
 

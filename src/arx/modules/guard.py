@@ -34,7 +34,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, engine, notify, redact, telemetry
+from arx import config, engine, notify, redact, runcmd, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
@@ -659,7 +659,9 @@ def _detector_name(fn) -> str:
     name = getattr(f, "__name__", "") or type(f).__name__
     code = getattr(f, "__code__", None)
     if name != "<lambda>" or code is None:
-        mod = str(getattr(f, "__module__", "") or "").rsplit(".", 1)[-1]
+        mod = str(getattr(f, "__module__", "") or "")
+        # 05-B R4: response es un paquete; sus detectores se siguen llamando «response.…» (el nombre va en la huella)
+        mod = "response" if mod.startswith("arx.modules.response.") else mod.rsplit(".", 1)[-1]
         return f"{mod}.{name}" if mod and mod not in ("guard", "builtins") else name
     names = list(code.co_names)
     if not names:
@@ -1334,7 +1336,7 @@ def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
         return None
     _sudo_runs.append(now)
     try:
-        r = subprocess.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5,
+        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5,
                            env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1478,7 +1480,7 @@ def _vulns_tick() -> list[dict]:
                     argv = [exe, "vulns", "update"]
                     launch, _scope = maintenance._scope_launch(argv, "/", None) if maintenance._in_arx_service() \
                         else (argv, None)
-                    subprocess.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600)
+                    runcmd.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600)
                 except Exception as _err:  # noqa: BLE001 - mañana otra vez
                     vitals.swallowed("guard._vulns_tick.go", _err)
                     pass

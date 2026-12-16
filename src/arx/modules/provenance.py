@@ -21,7 +21,7 @@ import stat as stat_mod
 import subprocess
 import time
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, statsig, sweepcache
 
@@ -120,8 +120,8 @@ def _q(argv: list[str], timeout: int = 10, strict: bool = False, ok: tuple = (0,
 
     Con `strict`, un código fuera de `ok` o la falta de respuesta lanzan NoAnswer en vez de devolver None."""
     try:
-        r = maintenance.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+        r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
+                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
     except (maintenance.MaintenanceUnavailable, subprocess.TimeoutExpired) as e:
         if strict:
             raise NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e
@@ -279,7 +279,7 @@ def conffile_intact(path: str, pkg: str) -> bool | None:
     except Exception:  # noqa: BLE001
         pass
     try:
-        r = subprocess.run(["dpkg-query", "-W", "-f=${Conffiles}\n", pkg], capture_output=True, text=True, timeout=10)
+        r = runcmd.run(["dpkg-query", "-W", "-f=${Conffiles}\n", pkg], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
     wanted = set(_variants(path))

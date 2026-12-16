@@ -37,6 +37,8 @@ import subprocess
 import sys
 import time
 
+from arx import runcmd
+
 DROPIN = "90-arx-landlock.conf"
 LAUNCHER = "arx-landlock.py"
 UNITS_DIR = "/etc/systemd/system"
@@ -299,7 +301,7 @@ BROAD = frozenset({"/", "/dev", "/proc", "/sys", "/etc", "/usr", "/boot", "/var"
 
 def _show(unit: str, props: tuple[str, ...]) -> dict[str, str]:
     try:
-        r = subprocess.run(["systemctl", "show", unit, *(f"--property={p}" for p in props)], capture_output=True,
+        r = runcmd.run(["systemctl", "show", unit, *(f"--property={p}" for p in props)], capture_output=True,
                            text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return {}
@@ -312,7 +314,7 @@ def exec_start(unit: str) -> tuple[str, str] | None:
     """(prefijos, el ExecStart crudo) de la unidad, tal como lo escribió su autor (comillas y especificadores incluidos),
     o None si no se puede envolver: varios ExecStart, el prefijo «@» (otro argv[0]) o nada."""
     try:
-        r = subprocess.run(["systemctl", "cat", unit], capture_output=True, text=True, timeout=15)
+        r = runcmd.run(["systemctl", "cat", unit], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
@@ -447,7 +449,7 @@ def _nginx_writes(exe: str, run=None) -> set[str]:
     if os.path.basename(exe or "") not in ("nginx", "openresty"):
         return set()
     out = {d for d in ("/var/lib/nginx", "/var/cache/nginx", "/run/nginx", "/var/log/nginx") if os.path.isdir(d)}
-    run = run or (lambda: subprocess.run([exe, "-T"], capture_output=True, text=True, timeout=15))
+    run = run or (lambda: runcmd.run([exe, "-T"], capture_output=True, text=True, timeout=15))
     try:
         r = run()
         text = (r.stdout or "") + (r.stderr or "")
@@ -464,7 +466,7 @@ def _nginx_pidfiles(exe: str, run=None) -> set[str]:
     """Los `pid` de la configuración efectiva de nginx (nginx -T, de root)."""
     if os.path.basename(exe) not in ("nginx", "openresty", "angie"):
         return set()
-    run = run or (lambda: subprocess.run([exe, "-T"], capture_output=True, text=True, timeout=20))
+    run = run or (lambda: runcmd.run([exe, "-T"], capture_output=True, text=True, timeout=20))
     try:
         text = run().stdout or ""
     except (OSError, subprocess.TimeoutExpired):
@@ -921,7 +923,7 @@ MEMFD_FILTER = "91-arx-memfd.conf"
 
 def _systemd_version() -> int:
     try:
-        r = subprocess.run(["systemctl", "--version"], capture_output=True, text=True, timeout=10)
+        r = runcmd.run(["systemctl", "--version"], capture_output=True, text=True, timeout=10)
         return int((r.stdout.split() or ["0", "0"])[1])
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
         return 0
@@ -1280,7 +1282,7 @@ def _load_marks() -> dict:
 
 def _journal(args: list[str]) -> str:
     try:
-        r = subprocess.run(["journalctl", "--no-pager", "-o", "cat", *args], capture_output=True, text=True,
+        r = runcmd.run(["journalctl", "--no-pager", "-o", "cat", *args], capture_output=True, text=True,
                            timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -1358,7 +1360,7 @@ def _attacker_like(body: str) -> bool:
 def _journal_json(args: list[str]) -> list[dict]:
     import json
     try:
-        r = subprocess.run(["journalctl", "--no-pager", "-o", "json", *args], capture_output=True, text=True,
+        r = runcmd.run(["journalctl", "--no-pager", "-o", "json", *args], capture_output=True, text=True,
                            timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -1406,7 +1408,7 @@ def _auditctl(args: list[str], run=None) -> bool:
     if run is None:
         if not shutil.which("auditctl"):
             return False
-        run = lambda a: subprocess.run(["auditctl", *a], capture_output=True, text=True, timeout=15)  # noqa: E731
+        run = lambda a: runcmd.run(["auditctl", *a], capture_output=True, text=True, timeout=15)  # noqa: E731
     try:
         r = run(args)
     except (OSError, subprocess.TimeoutExpired):
@@ -1980,7 +1982,7 @@ def package_exec_start(unit: str, text: str | None = None) -> tuple[str, str] | 
     """El ExecStart de la unidad SIN el drop-in de Arx (el del paquete, y lo que haya añadido el administrador)."""
     if text is None:
         try:
-            r = subprocess.run(["systemctl", "cat", unit], capture_output=True, text=True, timeout=15)
+            r = runcmd.run(["systemctl", "cat", unit], capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return None
         if r.returncode != 0:

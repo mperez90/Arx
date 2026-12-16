@@ -1,0 +1,1014 @@
+"""Arx · response · actuators: las acciones y su reversión: suspender, apartar, contener, estrangular, deshacer (revisión 0.1.2, 05-B R4)."""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+from types import MappingProxyType
+
+from arx import config, runcmd, statefile
+from arx.i18n import tr
+from arx.modules import procsig, vitals
+from arx.modules.response import _base, accounts_lock, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
+
+
+def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
+    """W3: suspende al que se enganchó. NUNCA pasa por la cuarentena: su ejecutable existe en disco (gdb, o el binario
+    del atacante) y quarantine_file lo movería; aquí solo se para el proceso, con su identidad comprobada."""
+    pid, exe = target.get("pid"), str(target.get("exe") or "")
+    base = exe.rsplit("/", 1)[-1]
+    if not isinstance(pid, int) or pid <= 1 or _is_own_process(pid) or policy.protected_daemon(exe, pid):
+        return tr("critical process ({base}): observed only", base=base or "?"), None
+    birth = procsig.birth_of(pid)   # con su nacimiento: retenerlo después (03-H10) es a ESE proceso
+    revert = {"tool": "sigstop", "exe": exe, "pids": [pid], "pid_only": True,
+              **({"births": {str(pid): birth}} if birth is not None else {})}
+    with intents._write_ahead(finding, revert) as w:   # 03-H8: anotado antes de pararlo
+        if not w.ok:
+            return w.refusal, None
+        freezer._prepare_hold(finding)
+        if not _base._signal(pid, signal.SIGSTOP, exe=exe, **({"birth": birth} if birth is not None else {})):
+            return tr("could not suspend (race or permissions)"), None
+        # Revisión de la fase 1: si la víctima quedó parada por el rastreo (estado «t»), suspender al rastreador la deja
+        # parada toda la hora (sshd sin aceptar a nadie). Solo terminar al rastreador la suelta: el núcleo lo
+        # desengancha. Antes, la copia de su programa como evidencia.
+        victim = target.get("victim_pid")
+        if isinstance(victim, int) and victim > 1 and _proc_state(victim) == "t":
+            q = quarantine.quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
+            if _base._signal(pid, signal.SIGKILL, exe=exe):
+                evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else \
+                    tr("no copy could be kept")
+                return tr("the process that attached was ended so that {victim} resumes (it had it stopped)",
+                          victim=str(target.get("victim_exe") or victim)) + f" · {evidence}", None
+        held = freezer._hold(finding, revert)
+        w.commit(revert)
+    return policy._suspended_text(finding, revert, 1) + held, revert
+
+
+def _keep_script(path: str, pid=None, root_hint: str | None = None) -> str:
+    """Copia de evidencia (sin moverlo: lo ve quien investiga) del script que leyó un intérprete. La ruta la eligió el
+    atacante: se abre UNA vez, sin seguir un enlace en el último tramo, vista desde la raíz de ese proceso (su espacio
+    de montajes, si vive), y se copia de ese mismo descriptor: cambiarla por un enlace a /etc/shadow entre la
+    comprobación y la copia no sirve (revisión de la fase 7). Primero sin abrir de verdad (O_PATH): abrir un dispositivo
+    ya tiene efecto (el esclavo de un pty sin O_NOCTTY pasaría a ser el terminal de control de Arx).
+
+    Revisión de la pista 0.1.2: dentro de un contenedor, un enlace ABSOLUTO del camino (`/tmp/x → /etc`) se seguía
+    hasta el / del HOST (se copiaba su /etc al vault). Ahora se resuelve con openat2 y RESOLVE_IN_ROOT sobre la raíz del
+    proceso (como la ve él); sin openat2, no se sigue ningún enlace."""
+    from arx.modules import safepath
+    root = f"/proc/{pid}/root" if isinstance(pid, int) and pid > 1 and quarantine._is_dir_safe(f"/proc/{pid}/root") else None
+    if root is None and isinstance(pid, int) and root_hint != "host":
+        # Tercera ronda (S-7): el proceso ya terminó y, al detectarlo, no veía el mismo sistema de ficheros que el host
+        # (o no se supo): su ruta en el host puede ser otro fichero. Se dice, no se copia lo del host
+        return tr("its root is unknown (the process already ended outside the host's view): no copy")
+    got = safepath.open_in_root(root, path) if root else safepath.open_regular(path)
+    if got is None:
+        gone = not os.path.lexists(f"{root}{path}" if root else path)
+        return tr("the script is already gone: no copy") if gone else tr("not a regular file: no copy")
+    fd, _st = got
+    try:
+        q = quarantine.quarantine_file(path, fd=fd, remove=False)   # ese mismo descriptor (03-H4)
+    finally:
+        os.close(fd)
+    return tr("copy of the script kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
+
+
+def _proc_state(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return ""
+
+
+def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
+    """W3: primero la evidencia (lo que corre desde memoria solo existe en /proc/<pid>/exe), después suspender. Ningún
+    fichero del sistema se borra: la ruta de un memfd no existe y la de un ejecutable borrado tampoco."""
+    exe = str(target.get("exe") or "")
+    pids = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and not _is_own_process(p)]
+    if not pids:
+        return tr("the process is no longer alive: nothing to suspend"), None
+    q = None
+    for pid in pids:
+        # 0.1.2 · lim-kernel (L1-1): si lo negó el núcleo antes de correr, el programa nunca llegó a /proc/<pid>/exe (ahí
+        # está el intérprete que lo intentó): la evidencia es el fichero anónimo que aún tiene abierto
+        payload = _memory_payload(pid) if target.get("via") == "kernel" and target.get("how") in ("memexec", "memmap") \
+            else None
+        if payload:
+            q = quarantine.quarantine_file(f"/memfd:{target.get('memory_name') or 'payload'}", source=payload, remove=False)
+            if q:
+                break
+        q = quarantine.quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
+        if q:
+            break
+    births = dict(target.get("births") or {})
+    for p in pids:   # sin el nacimiento del sensor, el de ahora: retenerlo o soltarlo después es a ESE proceso
+        if str(p) not in births and (b := procsig.birth_of(p)) is not None:
+            births[str(p)] = b
+    evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
+    candidates = [p for p in pids if str(p) in births]
+    planned = {"tool": "sigstop", "exe": exe, "pids": candidates, "pid_only": True,
+               "births": {k: v for k, v in births.items() if int(k) in candidates}}
+    with intents._write_ahead(finding, planned) as w:   # 03-H8: anotado antes de pararlos (los candidatos)
+        if not w.ok:
+            return w.refusal + f" · {evidence}", None
+        freezer._prepare_hold(finding)
+        stopped = [p for p in candidates if _base._signal(p, signal.SIGSTOP, birth=births[str(p)])]
+        if not stopped:
+            return tr("could not suspend (race or permissions)") + f" · {evidence}", None
+        revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
+                  "births": {k: v for k, v in births.items() if int(k) in stopped}}
+        held = freezer._hold(finding, revert)   # 03-H10: retenido de verdad, en el congelador del cgroup
+        w.commit(revert)
+    return policy._suspended_text(finding, revert, len(stopped)) + held + f" · {evidence}", revert
+
+
+def _memory_payload(pid: int) -> str | None:
+    """El descriptor de un fichero anónimo (memfd, o un fichero ya borrado de un tmpfs) que ese proceso tiene abierto:
+    `/proc/<pid>/fd/N`, para guardarlo como evidencia (lo lee safepath por su inodo, sin seguir nada más)."""
+    try:
+        fds = sorted(int(n) for n in os.listdir(f"/proc/{pid}/fd") if n.isdigit())[:1024]
+    except OSError:
+        return None
+    for n in fds:
+        try:
+            link = os.readlink(f"/proc/{pid}/fd/{n}")
+        except OSError:
+            continue
+        if link.startswith("/memfd:") or (link.endswith(" (deleted)") and
+                                          link.startswith(("/dev/shm/", "/tmp/", "/run/", "/var/tmp/"))):
+            return f"/proc/{pid}/fd/{n}"
+    return None
+
+
+def _is_own_process(pid) -> bool:
+    """¿Es el propio Arx (o algo que lanzó dentro de su servicio o de su slice de mantenimiento)?"""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    from arx.modules import containers
+    cg, own = confinement._cgroup_of(pid) or "", containers.own_root()
+    if own and cg.startswith(own + "/"):
+        cg = cg[len(own) + 1:]
+    return bool(_base._OWN_CGROUP_RE.match(cg))
+
+
+_LEGACY_REVERT = re.compile(r"^ufw delete deny (\d{1,5})/(tcp|udp)$")
+
+
+_UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.(?:scope|service|slice)$")
+THROTTLE_QUOTA = "20%"   # lo que le queda al origen de una inundación: lento, pero sigue funcionando
+THROTTLE_TTL_MIN = 30
+
+
+def _revert_argv(revert) -> list[str] | None:
+    """Comando de reversión validado. Solo formas conocidas: nunca se ejecuta texto libre."""
+    if isinstance(revert, str):  # formato antiguo (texto): solo si encaja exactamente
+        m = _LEGACY_REVERT.match(revert)
+        return ["ufw", "delete", "deny", f"{m.group(1)}/{m.group(2)}"] if m else None
+    act = of(revert)
+    return act.argv(revert) if act is not None else None
+
+
+def _pids_for_exe(exe: str, births: dict | None = None) -> list[int]:
+    """PIDs cuyo ejecutable REAL (readlink de /proc/<pid>/exe) es `exe`.
+
+    Jamás se empareja por nombre de proceso: dos binarios distintos pueden llamarse
+    igual y el nombre lo pone el propio programa.
+
+    Con `births`, se rellena con el nacimiento de cada uno leído EN LA MISMA pasada (antes y después de su ejecutable, y han de
+    coincidir): quien señala luego a un intérprete (python, sh, nc: otro proceso igual puede heredar el número) lo hace por
+    (nacimiento + ejecutable), no por el ejecutable a secas. Sin nacimiento legible, no está en la lista.
+    """
+    out = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            before = procsig.birth_of(pid) if births is not None else None
+            # un dropper que se borra a sí mismo sigue vivo con exe "ruta (deleted)"; uno cuyo hilo principal terminó
+            # (pthread_exit) se ve por sus hilos vivos (procsig.exe_of)
+            if procsig.exe_of(pid) != exe:
+                continue
+            if confinement._in_container(pid):
+                continue  # W2: la misma ruta dentro de un contenedor es OTRO fichero; un hallazgo del host no lo toca
+            if births is not None:
+                if before is None or procsig.birth_of(pid) != before:
+                    continue  # no se pudo leer, o el número cambió de dueño a mitad de la lectura
+                births[pid] = before
+            out.append(pid)
+        except OSError:
+            continue  # murió entre listado y lectura, o sin permiso
+    return out
+
+
+def _strong_harm(finding: dict) -> bool:
+    strong = {tr(x) for x in policy._STRONG_HARM} | set(policy._STRONG_HARM)
+    return any(str(h) in strong for h in finding.get("harm") or [])
+
+
+def _packaged(exe: str) -> bool:
+    """¿Lo trae un paquete instalado? (Ante la duda, sí: no suspender lo que podría ser del sistema.)"""
+    try:
+        from arx.modules import provenance
+        return provenance.package_of(exe) is not None
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._packaged", _err)
+        return True
+
+
+def _given_pids(target: dict, exe: str, births: dict) -> list[int] | None:
+    """03-H12: los procesos concretos que trae el hallazgo (`pids`/`pid`, con su nacimiento si lo trae), los que
+    siguen siendo ESE programa; None si el hallazgo no trae ninguno. `births` se rellena con lo que se sabe."""
+    raw = [p for p in (target.get("pids") or []) if isinstance(p, int) and not isinstance(p, bool) and p > 1]
+    if isinstance(target.get("pid"), int) and not isinstance(target.get("pid"), bool) and target["pid"] > 1 \
+            and target["pid"] not in raw:
+        raw.append(target["pid"])
+    if not raw:
+        return None
+    known = target.get("births") if isinstance(target.get("births"), dict) else {}
+    out = []
+    for pid in raw:
+        b = known.get(str(pid))
+        if not isinstance(b, int) and pid == target.get("pid") and isinstance(target.get("start"), int):
+            b = target["start"]
+        if not isinstance(b, int):   # sin nacimiento: el de ahora, si sigue siendo ese programa
+            b = procsig.birth_of(pid)
+            if b is None or procsig.exe_of(pid) != exe:
+                continue
+        births[pid] = b
+        out.append(pid)
+    return out
+
+
+def _identity_of(exe: str, births: dict, pid: int) -> dict:
+    """Lo que se sabe de un proceso enumerado por ejecutable: el ejecutable y, si se leyó, su nacimiento."""
+    return {"exe": exe, **({"birth": births[pid]} if births.get(pid) is not None else {})}
+
+
+def _births_json(births: dict, pids) -> dict:
+    return {str(pid): births[pid] for pid in pids if births.get(pid) is not None}
+
+
+_GONE_RE = re.compile(r"No such file or directory|does not exist|non-existent|Could not find", re.I)
+
+
+UFW_COMMENT = "arx"
+
+
+def _revert_exfil(revert: dict) -> str | None:
+    """Revisión G: el límite de exfiltración se quita por su comentario (validado: el de ESE servicio), no por un
+    handle guardado (que falta si se adoptó tras morir Arx, y cambia si la cadena se rehace). Si la regla ya no está,
+    está deshecho."""
+    from arx.modules import exfil
+    path = str(revert.get("path") or "")
+    h = None
+    if exfil._PATH_RE.match(path) and revert.get("tag") == exfil.tag_of(path):
+        h = exfil.find_handle(revert["tag"])
+        if h is None:
+            return None   # revisión N6: no se pudo leer la cadena: sigue en vigor y se reintenta
+        if h is False:
+            return tr("the limit was no longer in the kernel")
+    elif isinstance(revert.get("handle"), int) and revert["handle"] > 0:
+        h = revert["handle"]   # una versión anterior sin comentario: el handle que guardó
+    if h is None:
+        return None
+    argv = ["nft", "delete", "rule", "inet", "arx", exfil.CHAIN, "handle", str(int(h))]
+    try:
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0 and not _GONE_RE.search(r.stderr or ""):
+        return None
+    return " ".join(argv)
+
+
+def _ufw_has_rule(rv: dict) -> bool | None:
+    """¿Está la regla de ufw de esta reversión? (`ufw status`; None si no se puede preguntar)."""
+    if not shutil.which("ufw"):
+        return None
+    try:
+        out = runcmd.run(["ufw", "status"], capture_output=True, text=True, timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    mine = rv.get("comment") is not None   # revisión N1: un registro nuevo solo cuenta su regla, la del comentario «arx»
+
+    def ours(ln: str) -> bool:
+        return not mine or re.search(rf"#\s*{re.escape(UFW_COMMENT)}\s*$", ln) is not None
+    if rv.get("tool") == "ufw_ip":
+        try:
+            ip = str(nft._strict_ip(rv.get("ip")))
+        except ValueError:
+            return False
+        return any("DENY" in ln and re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) and ours(ln)
+                   for ln in out.splitlines())
+    port, proto = rv.get("port"), rv.get("proto")
+    return any("DENY" in ln and ln.split()[0] == f"{port}/{proto}" and ours(ln) for ln in out.splitlines() if ln.split())
+
+
+def _apply_revert(revert) -> str | None:
+    """Ejecuta una reversión y la describe. Solo formas conocidas: nunca texto libre. None si NO se pudo deshacer:
+    sigue en vigor y se dice (antes se daba por levantado aunque la orden fallara, y el registro y el núcleo
+    dejaban de coincidir). Lo que ya no estaba (caducó, un flush) cuenta como deshecho."""
+    if isinstance(revert, str):  # formato antiguo (texto)
+        return _run_revert(_revert_argv(revert))
+    act = of(revert)
+    return act.revert(revert) if act is not None else None
+
+
+def _run_revert(argv) -> str | None:
+    """La orden de una reversión: lo que ya no estaba cuenta como deshecho; si la herramienta no responde o falla, sigue
+    en vigor (None)."""
+    if not argv:
+        return None
+    try:
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None   # la herramienta no responde: sigue en vigor
+    if getattr(r, "returncode", 0) != 0 and not _GONE_RE.search(getattr(r, "stderr", "") or ""):
+        return None
+    return " ".join(argv)
+
+
+# ── Revisión 0.1.2, 05-B R1: el registro de herramientas ─────────────────────────────────────────────────────────────
+# Cada herramienta de contención es una clase: cómo se escribe la orden que la deshace (argv) y cómo se deshace
+# (revert). La clave `tool` es la que queda guardada en el estado (active_blocks.json, las intenciones): no se renombra
+# nunca. El registro es cerrado: se construye al importar, sin forma de añadirle nada después.
+
+class Actuator:
+    """Una herramienta de contención. Lo que no implementa devuelve lo mismo que la caída al final de la cadena: None,
+    o (None, rv) al comprobarla."""
+    tool = ""
+    persistent = False      # sobrevive a un reinicio (una cuenta, un confinamiento con sus drop-ins, una regla de ufw,
+    #                         un paquete): su intención se anota también en el disco de estado, no solo en /run
+    liftable = False        # se levanta sola si resulta tocar un destino de Arx (lift_untouchable)
+    self_expiring = False   # un elemento de un set de nft: siempre lleva plazo y lo deshace el kernel (B104, 03-H5)
+    renewable = False       # su plazo largo en el kernel se renueva y se repone si falta (no la marca de una
+    #                         inundación, que gobierna el kernel)
+    never_lifts = False     # un corte de C2: nunca se levanta solo (_never_lift)
+
+    @property
+    def setup(self):
+        """La preparación de nft que necesita antes de reponerse (nft.SETUPS), o None."""
+        return nft.SETUPS.get(self.tool)
+
+    def argv(self, rv: dict) -> list[str] | None:
+        """La orden que la deshace, validada (None si algo no encaja)."""
+        return None
+
+    def revert(self, rv: dict) -> str | None:
+        """La deshace y la describe; None si no se pudo (sigue en vigor)."""
+        return None
+
+    def applied(self, b: dict, rv: dict, view=None) -> tuple[bool | None, dict]:
+        """¿Está hecho lo que anunciaba una intención? Ver intents._intent_applied."""
+        return None, rv
+
+
+class _NftElement(Actuator):
+    """Un elemento de un set de la tabla inet arx (nft._NFT_ELEMENT: el set y el elemento salen de nft._element_of, la
+    única función que los valida)."""
+
+    self_expiring = True
+
+    def __init__(self, tool: str, liftable: bool = False, renewable: bool = True, never_lifts: bool = False):
+        self.tool, self.liftable, self.renewable, self.never_lifts = tool, liftable, renewable, never_lifts
+
+    def argv(self, rv):
+        # 03-H13: el mismo elemento que se puso, de la misma función estricta (sin texto libre ni zona IPv6)
+        try:
+            name, element = nft._element_of(rv)
+        except ValueError:
+            return None
+        return ["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"]
+
+    def revert(self, rv):
+        return _run_revert(_revert_argv(rv))
+
+    def applied(self, b, rv, view=None):
+        try:
+            name, element = nft._element_of(rv)
+        except ValueError:
+            return False, rv   # un elemento que no valida nunca llegó al kernel
+        if not (_base._is_linux_root() and nft._nft_available()):
+            return None, rv
+        return (view or nft._NftView()).state(name, element), rv   # revisión N7: sin saberlo, sin confirmar
+
+    def reapply(self, rv: dict, timeout: str):
+        """Lo vuelve a poner en el kernel con ese plazo (`timeout`, de nft._native_timeout). ValueError si no valida."""
+        name, element = nft._element_of(rv)
+        return runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
+                          capture_output=True, text=True, timeout=15)
+
+
+class _CpuQuota(Actuator):
+    tool = "cpuquota"
+
+    def argv(self, rv):
+        unit = str(rv.get("unit") or "")
+        return ["systemctl", "set-property", "--runtime", unit, "CPUQuota="] if _UNIT_NAME_RE.match(unit) else None
+
+    def revert(self, rv):
+        return _run_revert(_revert_argv(rv))
+
+    def applied(self, b, rv, view=None):
+        unit = str(rv.get("unit") or "")
+        if not _UNIT_NAME_RE.match(unit) or not _base._is_linux_root():
+            return None, rv
+        try:
+            out = (runcmd.run(["systemctl", "show", "-p", "CPUQuotaPerSecUSec", "--value", unit],
+                              capture_output=True, text=True, timeout=15).stdout or "").strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None, rv
+        return (out not in ("", "infinity")), rv
+
+
+class _UfwRule(Actuator):
+    """Las reglas de ufw de Arx: las de un puerto (ufw) y las de una IP de origen (ufw_ip)."""
+    persistent = True
+
+    def applied(self, b, rv, view=None):
+        # una intención es siempre de 0.1.2 o posterior: su regla es la del comentario «arx», nunca una igual del
+        # administrador (revisión N1, vm_ufw T7: adoptarla haría que al vencer se borrara la del administrador)
+        rv = {**rv, "comment": UFW_COMMENT}
+        return _ufw_has_rule(rv), rv
+
+    def revert(self, rv):
+        argv = _revert_argv(rv)
+        if not argv:
+            return None
+        # revisión 7d y N1: las reglas de Arx llevan el comentario «arx». Un registro nuevo (que lo dice) se quita SOLO
+        # con el comentario: sin él, `ufw delete` quitaría también la regla igual del administrador. Uno de una versión
+        # anterior (sin comentario) se quita como se puso. ufw sale con 0 y «Could not delete non-existent rule» si no
+        # estaba: eso es «ya no está», no «quitada».
+        if rv.get("comment") is not None:
+            if rv.get("comment") != UFW_COMMENT:
+                return None
+            argv = argv + ["comment", UFW_COMMENT]
+        try:
+            r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        said = (getattr(r, "stdout", "") or "") + (getattr(r, "stderr", "") or "")
+        if accounts_lock._UFW_GONE.search(said) or _GONE_RE.search(said):
+            return tr("the ufw rule was no longer there")
+        return " ".join(argv) if getattr(r, "returncode", 1) == 0 else None
+
+
+class _Ufw(_UfwRule):
+    tool = "ufw"
+
+    def argv(self, rv):
+        port, proto = rv.get("port"), rv.get("proto")
+        if isinstance(port, int) and 0 < port < 65536 and proto in ("tcp", "udp"):
+            return ["ufw", "delete", "deny", f"{port}/{proto}"]
+        return None
+
+
+class _UfwIp(_UfwRule):
+    tool = "ufw_ip"
+    liftable = True
+
+    def argv(self, rv):
+        try:
+            ip = nft._ip_of(rv)
+        except ValueError:
+            return None
+        return ["ufw", "delete", "deny", "from", str(ip)]
+
+
+class _NftExfil(Actuator):
+    tool = "nft_exfil"
+
+    def argv(self, rv):
+        h = rv.get("handle")
+        return ["nft", "delete", "rule", "inet", "arx", "exfil", "handle", str(h)] \
+            if isinstance(h, int) and h > 0 else None
+
+    def revert(self, rv):
+        return _revert_exfil(rv)   # por su comentario, no por el handle (revisión G)
+
+    def applied(self, b, rv, view=None):   # revisión G: la regla, por su comentario (el handle no se sabía al anotar)
+        from arx.modules import exfil
+        path = str(rv.get("path") or "")
+        if not exfil._PATH_RE.match(path) or rv.get("tag") != exfil.tag_of(path):
+            return False, rv
+        if not _base._is_linux_root():
+            return None, rv
+        h = exfil.find_handle(rv["tag"])   # revisión N6: no está (False) y no se sabe (None) son distintos
+        if h is None:
+            return None, rv
+        return (True, {**rv, "handle": h}) if h is not False else (False, rv)
+
+
+class _Sigstop(Actuator):
+    tool = "sigstop"
+
+    def revert(self, rv):
+        pids, exe = rv.get("pids"), rv.get("exe")
+        if not (isinstance(exe, str) and exe.startswith("/") and isinstance(pids, list)
+                and all(isinstance(p, int) and p > 1 for p in pids)):
+            return None
+        births = rv.get("births") if isinstance(rv.get("births"), dict) else {}
+        confinement._brake_thaw(pids)   # primero fuera del freno del núcleo (lo confirma el gate), después SIGCONT
+        # 03-H10: fuera del congelador y de vuelta a su cgroup de origen (o terminado, si ese ya no existe)
+        ended = freezer._release_cells(rv) if rv.get("frozen") else set()
+        done = 0
+        for pid in pids:
+            if pid in ended:
+                continue
+            start = births.get(str(pid))
+            # con nacimiento, el mismo proceso aunque haya cambiado de programa (B52); sin él (anti reutilización de
+            # PID), solo si sigue siendo el mismo binario. Y por pidfd: lo que muera entre medias no recibe nada
+            done += _base._signal(pid, signal.SIGCONT, **({"birth": start} if isinstance(start, int) else {"exe": exe}))
+        gone = tr("{n} ended: their service or session no longer exists", n=len(ended))
+        if ended and all(p in ended for p in pids):   # verificación final (N4): la causa, no «SIGCONT a 0»
+            return f"{exe}: {gone}"
+        return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe) + (f" · {gone}" if ended else "")
+
+    def applied(self, b, rv, view=None):
+        if not _base._is_linux_root():
+            return None, rv
+        held = [p for p, h in blocking._held_alive(b) if h]
+        return (True, {**rv, "pids": held}) if held else (False, rv)
+
+
+class _Confine(Actuator):
+    tool = "confine"
+    persistent = True
+
+    def revert(self, rv):
+        return confinement._release_confinement(rv)
+
+    def applied(self, b, rv, view=None):
+        if not _base._is_linux_root():
+            return None, rv
+        unknown = False
+        units, scopes = [], []
+        for u in rv.get("units") or []:
+            if not isinstance(u, dict):
+                continue
+            st = intents._cgroup_in_set(str(u.get("set")), str(u.get("path") or ""))
+            if st or intents._unit_pinned(str(u.get("unit"))):
+                units.append(u)
+            unknown |= st is None
+        for sc in rv.get("scopes") or []:
+            if not isinstance(sc, dict):
+                continue
+            st = intents._cgroup_in_set(str(sc.get("set")), str(sc.get("path") or ""))
+            if st:
+                scopes.append(sc)
+            unknown |= st is None
+        held = [p for p, h in blocking._held_alive({"revert": {"pids": rv.get("stopped") or [], "births": {}}}) if h]
+        frozen = [c for c in rv.get("frozen_cgroups") or [] if isinstance(c, str) and freezer._cgroup_frozen(c)]
+        if not (units or scopes or held or frozen):
+            return (None if unknown else False), rv   # revisión N7: netlink falló: sin confirmar, no «no está»
+        return True, {**rv, "units": units, "scopes": scopes, "stopped": held, "frozen_cgroups": frozen}
+
+
+class _CtrFreeze(Actuator):
+    tool = "ctr_freeze"
+
+    def revert(self, rv):
+        cg = str(rv.get("cgroup") or "")
+        return (tr("container {cid} thawed", cid=str(rv.get("cid") or "?")[:12])
+                if freezer._freeze_container(cg, False) else None)
+
+    def applied(self, b, rv, view=None):
+        got = freezer._cgroup_frozen(str(rv.get("cgroup") or ""))
+        return got, rv
+
+
+class _PkgRollback(Actuator):
+    tool = "pkg_rollback"
+    persistent = True
+
+    def revert(self, rv):   # C1: deshacer una actualización
+        from arx.modules import vulns
+        return vulns.rollback(rv)
+
+    def applied(self, b, rv, view=None):
+        from arx.modules import vulns
+        return vulns.upgrade_applied(rv), rv
+
+
+class _Usermod(Actuator):
+    tool = "usermod"
+    persistent = True
+
+    def applied(self, b, rv, view=None):
+        st = accounts_lock._shadow_state(str(rv.get("user") or ""))
+        if st is None:
+            return None, rv
+        if not st[0]:
+            return False, rv
+        return (None if rv.get("was_locked") else True), rv   # ya estaba cerrada antes: no se sabe quién
+
+    def revert(self, rv):
+        import pwd
+
+        user, uid = rv.get("user"), rv.get("uid")
+        expire = str(rv.get("expire") or "")
+        if not (isinstance(user, str) and _base._USERNAME_RE.fullmatch(user) and isinstance(uid, int)
+                and (expire == "" or expire.isdigit())):
+            return None
+        try:
+            # anti recreación de cuenta: solo se desbloquea si sigue siendo el mismo uid
+            if pwd.getpwnam(user).pw_uid != uid:
+                return tr("account '{user}' was recreated with another uid: not unlocked",
+                          user=user)
+        except KeyError:
+            return tr("account '{user}' no longer exists: nothing to unlock", user=user)
+        # se restaura el estado PREVIO: una cuenta que el admin ya tenía bloqueada sigue así
+        argv = ["usermod", "-e", expire, user]
+        if not rv.get("was_locked"):
+            argv.insert(1, "-U")
+        try:
+            note_own_write(shutil.which("usermod") or "usermod")
+            r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return tr("could not restore account '{user}': usermod did not respond", user=user)
+        if r.returncode != 0:
+            return tr("could not restore account '{user}' ({v})",
+                      user=user, v=r.stderr.strip()[:60])
+        if rv.get("samba") and not accounts_lock._samba_enable(user):
+            return tr("account '{user}' restored, but its Samba access could not be enabled again: smbpasswd -e "
+                      "{user}", user=user)
+        return tr("{argv} (previous account state restored)", argv=' '.join(argv)) + \
+            (tr(" · Samba access enabled again") if rv.get("samba") else "")
+
+
+# los elementos de nft en el orden de nft._NFT_ELEMENT (la prueba de R1 lo comprueba)
+NFT_TOOLS = ("nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
+             "nft_net", "nft_scan")
+_NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True},
+              "nft_tarpit": {"liftable": True}, "nft_net": {"liftable": True},
+              "nft_c2": {"liftable": True, "never_lifts": True}, "nft_c2u": {"never_lifts": True},
+              "nft_c2s": {"never_lifts": True},
+              # la marca de una inundación la gobierna el kernel: cae cuando PARA y Arx no la renueva ni la repone
+              "nft_flood": {"renewable": False}}
+REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t, **_NFT_PROPS.get(t, {})) for t in NFT_TOOLS), _Ufw(),
+                                                  _UfwIp(), _NftExfil(), _CpuQuota(), _Sigstop(), _Confine(),
+                                                  _CtrFreeze(), _PkgRollback(), _Usermod())})
+_PERSISTENT_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.persistent)
+_LIFTABLE_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.liftable)
+
+
+def of(revert) -> Actuator | None:
+    """La herramienta de una reversión: solo si es un registro con `tool` de texto y Arx la conoce (05-B P2)."""
+    tool = intents._tool_of(revert)
+    return REGISTRY.get(tool) if tool is not None else None
+
+
+# Lo que Arx escribe en los ficheros de identidad al contener o al deshacer (usermod, restaurar /etc/shadow del vault)
+# también lo ve auditd: salía como cuatro «auditd · identity» altos tras cada cuenta contenida (lab B2). Cada
+# escritura propia se anota antes (quién: el pid de Arx que lanza la herramienta, o que escribe él mismo) y el lector de
+# auditd la reconoce por su ppid/pid, su programa y su hora. Nadie fuera de Arx puede tener a Arx de padre.
+OWN_WRITES = "own-identity-writes.json"
+OWN_WRITES_FILE = statefile.lookup(OWN_WRITES)   # 05-B R2b: por su entrada del registro
+OWN_WRITES_TTL_S = 900
+OWN_WRITE_WINDOW_S = 120
+
+
+def note_own_write(tool: str, self_write: bool = False, at: float | None = None) -> None:
+    """Antes de que Arx escriba un fichero de identidad: `tool` lanzado por este proceso (o, con `self_write`, este
+    mismo proceso escribiendo)."""
+    at = time.time() if at is None else at
+    path = OWN_WRITES_FILE.path()
+    with config.locked("own-writes"):
+        items = OWN_WRITES_FILE.read([], path=path)
+        items = [e for e in items if isinstance(e, dict) and at - float(e.get("at") or 0) < OWN_WRITES_TTL_S] \
+            if isinstance(items, list) else []
+        items.append({("pid" if self_write else "ppid"): os.getpid(), "tool": os.path.basename(tool), "at": at})
+        OWN_WRITES_FILE.write(items[-64:], soft=True, path=path)
+
+
+def own_write(pid, ppid, exe, at) -> bool:
+    """¿Es este evento de auditd una escritura que Arx anotó como suya?"""
+    try:
+        pid, ppid, at = int(pid), int(ppid), float(at)
+    except (TypeError, ValueError):
+        return False
+    items = OWN_WRITES_FILE.read([])
+    base = os.path.basename(str(exe or ""))
+    for e in items if isinstance(items, list) else []:
+        if not isinstance(e, dict) or e.get("tool") != base:
+            continue
+        try:
+            t = float(e.get("at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not t - 5 <= at <= t + OWN_WRITE_WINDOW_S:
+            continue
+        if ("pid" in e and e["pid"] == pid) or ("ppid" in e and e["ppid"] == ppid):
+            return True
+    return False
+
+
+def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
+    """W3: el script sale de la raíz web a la cuarentena (se recupera con `arx restore`). Solo un fichero normal con
+    extensión de script, dentro de la raíz web que lo declaró y sin enlaces en medio."""
+    from arx.modules import webroots
+    path, root = str(target.get("path") or ""), str(target.get("root") or "")
+    if not (path.startswith("/") and root.startswith("/") and path.startswith(root.rstrip("/") + "/")
+            and ".." not in path.split("/") and webroots.SCRIPT_EXT.search(path)
+            and os.path.realpath(path) == path and root in webroots.roots()):
+        return tr("invalid path: nothing moved"), None
+    # El servidor web puede escribir en esos directorios: entre comprobar y borrar podría cambiar uno por un enlace y
+    # hacer que root borrase fuera de la raíz. 03-H4: lo que se copia es un fichero regular de dentro de la raíz (O_PATH
+    # + fstat; openat2 con RESOLVE_BENEATH donde existe) y lo que sale de su sitio es ESE inodo, sin enlaces de usuario
+    # por el camino. Si no cabe en el vault, se neutraliza en su sitio (el servidor web ya no lo puede leer).
+    from arx.modules import safepath
+    got = safepath.open_regular(path, beneath=root.rstrip("/"))
+    if got is None:
+        return (tr("the file is no longer there") if not os.path.lexists(path)
+                else tr("invalid path: nothing moved")), None
+    fd, _st = got
+    try:
+        q = quarantine.quarantine_file(path, fd=fd, remove=True, restorable=True, bfp=target.get("bfp"))
+    finally:
+        os.close(fd)
+    if not q:
+        return tr("could not move it to quarantine"), None
+    if getattr(q, "how", "moved") == "copy":
+        return tr("copy kept in quarantine: {q}", q=os.path.basename(q)), None
+    blocking._note_action(finding={"kind": "webshell_file", "target": target})  # el freno cuenta también lo que se mueve
+    if getattr(q, "how", "moved") in ("neutralized", "renamed"):
+        return quarantine.kept_text(q, path), None
+    return tr("script moved to quarantine: {q} (arx restore puts it back)", q=os.path.basename(q)), None
+
+
+def _contain_webshell_invoked(target: dict, finding: dict, cfg: dict | None,
+                              ttl_min: int | None) -> tuple[str, dict | None]:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H10): el script recién escrito que alguien llama, a la cuarentena; y quien
+    lo llama, bloqueado como una IP de fuerza bruta (temporal). Una IP propia o interna nunca llega aquí (webrce)."""
+    status, revert = _quarantine_webshell({**target, "bfp": blocking._bfp(finding)})
+    ip = str(target.get("ip") or "")
+    cfg = cfg if cfg is not None else config.load_config()   # sin cfg, también cuentan los out_of_bounds (S14)
+    web_log = bool(target.get("web_log"))
+    if ip and not policy.protected_reason({"kind": "intel_ip", "target": {"ip": ip, **({"web_log": True} if web_log else {})}},
+                                   cfg):
+        if web_log and ip in netmem._known_origins():
+            status += " · " + tr("the caller is not blocked: someone this server knows logs in from that address, "
+                                 "and the line comes from a log the web account can write")
+            return status, revert
+        blocked, _r = tier1._execute_tier1({**finding, "kind": "intel_ip", "target": {"ip": ip}}, cfg,
+                                     _base.DEFAULT_TTL_MIN if web_log else ttl_min)
+        status += " · " + blocked
+    return status, revert
+
+
+def _isolate_container(pid: int, finding: dict) -> list[str]:
+    """W2: corta la red del contenedor de `pid` (sus IP propias, en las dos direcciones, por FORWARD): para lo que el
+    kubelet mataría si se congela. Nada si comparte la red del host. Devuelve las IP aisladas."""
+    from arx.modules import containers
+    ips = []
+    if not (_base._is_linux_root() and nft._nft_available() and nft._nft_setup()):
+        return ips
+    for ip in containers.addresses(pid):
+        try:
+            ip = str(nft._strict_ip(ip))   # 03-H13: la forma canónica (es la que se registra y se quita)
+        except ValueError:
+            continue
+        with intents._write_ahead(finding, {"tool": "nft_ctr_iso", "ip": ip}) as w:   # 03-H8
+            try:
+                r = nft._nft_add({"tool": "nft_ctr_iso", "ip": ip}, nft._native_timeout(_base.DEFAULT_TTL_MIN))
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if r.returncode == 0:
+                w.commit()
+                ips.append(ip)
+    return ips
+
+
+def _contain_ended_drift(exe: str, box: dict, target: dict, finding: dict,
+                         q: str | None = None) -> tuple[str, dict | None]:
+    """Lo vio el hilo de exec y ya terminó (un dropper de un instante): no hay proceso que parar, pero su programa sigue
+    en la capa escribible (evidencia, leída sin seguir enlaces) y un crítico congela igual su contenedor."""
+    from arx.modules import containers
+    fd = None if q else containers.open_in_layer(target.get("upper"), exe)
+    if fd is not None:
+        try:
+            q = quarantine.quarantine_file(exe, fd=fd, remove=False)
+        finally:
+            os.close(fd)
+    evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
+    cg = str(box.get("cgroup") or "")
+    if finding.get("sev") == "crit" and box.get("runtime") in ("docker", "podman", "nerdctl") and cg \
+            and _freeze_whole(finding, cg, box):
+        revert = {"tool": "ctr_freeze", "cgroup": cg, "cid": str(box.get("id"))[:64]}
+        return tr("container {cid} frozen whole (like docker pause): automatic thaw on expiry ({m} min)",
+                  cid=str(box.get("id"))[:12], m=_base.DEFAULT_TTL_MIN) + f" · {evidence}", revert
+    return tr("the process had already ended: nothing to suspend") + f" · {evidence}", None
+
+
+def _freeze_whole(finding: dict, cg: str, box: dict) -> bool:
+    """Congela el contenedor entero con su intención anotada antes (03-H8); True si quedó congelado y registrado."""
+    revert = {"tool": "ctr_freeze", "cgroup": cg, "cid": str(box.get("id"))[:64]}
+    with intents._write_ahead(finding, revert) as w:
+        if not w.ok or not freezer._freeze_container(cg, True):
+            return False
+        w.commit()
+    return True
+
+
+def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | None]:
+    """W2: primero la evidencia (copia de /proc/<pid>/exe, sin borrar nada), después parar. Crítico en Docker, Podman o
+    nerdctl: el contenedor entero se congela (reversible, y un SIGCONT de dentro no lo deshace). En Kubernetes no: el
+    kubelet mataría el contenedor congelado y con él la evidencia; allí se suspende el proceso."""
+    if finding.get("sev") in ("info", "low"):
+        return tr("logged only"), None
+    exe = str(target.get("exe") or "")
+    box = target.get("container") if isinstance(target.get("container"), dict) else {}
+    pids = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and not _is_own_process(p)]
+    from arx.modules import containers
+    if not pids:
+        return _contain_ended_drift(exe, box, target, finding)
+    q = next((q for p in pids if (q := quarantine.quarantine_file(exe, source=f"/proc/{p}/exe", remove=False))), None)
+    evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
+    live = containers.of_process(pids[0]) or {}
+    if finding.get("sev") == "crit" and box.get("runtime") in ("docker", "podman", "nerdctl") \
+            and live.get("cgroup") == box.get("cgroup") and _freeze_whole(finding, str(box.get("cgroup")), box):
+        revert = {"tool": "ctr_freeze", "cgroup": box["cgroup"], "cid": str(box.get("id"))[:64]}
+        return tr("container {cid} frozen whole (like docker pause): automatic thaw on expiry ({m} min)",
+                  cid=str(box.get("id"))[:12], m=_base.DEFAULT_TTL_MIN) + f" · {evidence}", revert
+    # crítico donde no se congela (Kubernetes, CRI-O, containerd): además de parar el proceso, el contenedor sin red
+    isolated = _isolate_container(pids[0], finding) if finding.get("sev") == "crit" and live else []
+    net = tr("container network cut ({ips})", ips=", ".join(isolated)) if isolated else ""
+    with intents._write_ahead(finding, {"tool": "sigstop", "exe": exe, "pids": pids, "pid_only": True}) as w:   # 03-H8
+        stopped = [p for p in pids if _base._signal(p, signal.SIGSTOP, exe=exe)] if w.ok else []
+        if not stopped and not live and box.get("cgroup"):
+            # terminó entre el barrido y la respuesta (un dropper de 2 s; lab de contenedores en la CI, intermitente):
+            # su contenedor sigue siendo lo que se contiene, como cuando lo ve el hilo de exec (por su ruta, que lleva
+            # su id)
+            return _contain_ended_drift(exe, box, target, finding, q=q)
+        if not stopped:
+            why = tr("could not suspend (race or permissions)") if w.ok else w.refusal
+            return " · ".join(x for x in (why, net, evidence) if x), None
+        revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True}
+        w.commit(revert)
+    return " · ".join(x for x in (tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)",
+                                     n=len(stopped), m=_base.DEFAULT_TTL_MIN), net, evidence) if x), revert
+
+
+def _contained_pids(fp: str) -> set:
+    pids = set()
+    for b in blocking._load_blocks():
+        revert = b.get("revert") if b.get("fp") == fp and isinstance(b.get("revert"), dict) else {}
+        pids |= set(revert.get("stopped") or []) | {sc.get("pid") for sc in revert.get("scopes") or []}
+    return pids
+
+
+def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
+    """Un proceso concreto (pid + inicio + ejecutable): a un scope sin red y, con señales de daño, congelado.
+    Nunca «todos los de ese programa»: /bin/sh es de todos."""
+    from arx.modules import execwatch  # perezoso
+    pid, start, exe = target.get("pid"), target.get("start"), str(target.get("exe") or "")
+    if not (isinstance(pid, int) and pid > 1 and pid != os.getpid() and isinstance(start, int) and exe.startswith("/")):
+        return tr("invalid process: nothing contained"), None
+    transitioned = False
+    if not execwatch.same_process(pid, exe, start):
+        # transición exec (bash -c 'sleep 60' hace exec en el mismo pid): mismo (pid, inicio) =
+        # mismo proceso con otro programa; se contiene lo que corre ahora (B52, prueba real F2)
+        current = execwatch.exe_now_if_same_birth(pid, start)
+        if not current:
+            return tr("the process is no longer alive: nothing to suspend"), None
+        exe, transitioned = current, True
+    if _is_own_process(pid):  # no una subcadena: una unidad de usuario «arx.service» no es Arx
+        return tr("critical process ({base})", base="arx"), None
+    stopped = bool(target.get("stopped"))
+    family = [m for m in target.get("family") or [] if isinstance(m, dict) and isinstance(m.get("pid"), int)
+              and execwatch.same_process(m["pid"], str(m.get("exe") or ""), m.get("start"))]
+    given = target.get("scope") if isinstance(target.get("scope"), dict) else None
+    # 03-H8: lo que se va a hacer, anotado antes (su scope, la suspensión de él y de su familia y el congelador)
+    sc_path = given.get("path") if given else confinement._confine_root() + f"arxconfine-{pid}.scope"
+    plan = {"tool": "confine", "exe": exe, "pid_only": True, "units": [],
+            "scopes": [{"scope": f"arxconfine-{pid}.scope", "path": sc_path,
+                        "set": confinement._CONFINE_SETS.get(str(sc_path).count("/") + 1), "pid": pid}],
+            "stopped": [pid] + [m["pid"] for m in family], "stopped_exes": {str(m["pid"]): m["exe"] for m in family},
+            "frozen_cgroups": [sc_path]}
+    with intents._write_ahead(finding, plan, None) as w:
+        if not w.ok:
+            return w.refusal, None
+        if finding.get("harm") and not stopped:
+            stopped = _base._signal(pid, signal.SIGSTOP, birth=start)  # (pid, nacimiento): el mismo proceso, aunque haya hecho exec
+            family += execwatch.freeze_family(pid)  # lo que ya lanzó, también
+        if given and confinement._CGROUP_PATH_RE.match(str(given.get("path", ""))) and confinement._cgroup_of(pid) == given.get("path"):
+            scope = {k: given[k] for k in ("scope", "path", "set", "pid") if k in given}  # ya lo hizo el vigilante
+            frozen = bool(target.get("scope_frozen")) or (stopped and freezer._freeze_cgroup(scope["path"], True))
+        else:
+            scope = confinement._adopt_into_scope(pid, [m["pid"] for m in family]) if confinement._can_confine() else None
+            frozen = bool(scope and stopped and freezer._freeze_cgroup(scope["path"], True))  # ni un SIGCONT ajeno lo despierta
+        if not scope and not stopped:  # lo que no se puede aislar se congela: nunca libre y con red
+            if not _base._signal(pid, signal.SIGSTOP, birth=start):
+                return tr("could not suspend (race or permissions)"), None
+            stopped = True
+        revert = {"tool": "confine", "exe": exe, "pid_only": True, "units": [], "scopes": [scope] if scope else [],
+                  "stopped": ([pid] + [m["pid"] for m in family]) if stopped else [],
+                  "stopped_exes": {str(m["pid"]): m["exe"] for m in family},
+                  "frozen_cgroups": [scope["path"]] if frozen else []}
+        w.commit(revert)
+    parts = [tr("pid {pid} ({exe}) without network", pid=pid, exe=exe)] if scope else []
+    if stopped:
+        parts.append(tr("pid {pid} suspended", pid=pid))
+    if transitioned:
+        parts.append(tr("it had already re-exec'd as {exe}: the transition did not save it", exe=exe))
+    return " · ".join(parts) + tr(" · it does not expire, you decide"), revert
+
+
+def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
+    """Laboratorio de saturación: una tormenta de exec de un usuario sin privilegios hacía perder eventos a Arx. Al
+    origen (todo el slice de un usuario sin privilegios, un contenedor, un ámbito transitorio; nunca un servicio del
+    sistema, root ni un administrador) se le deja THROTTLE_QUOTA de CPU con systemd (--runtime: no sobrevive a un
+    reinicio) durante THROTTLE_TTL_MIN; Arx vuelve a ver. Con su propio cupo por hora (OWN_BUDGET)."""
+    from arx.modules import pressure
+    if not cgroup:
+        return tr("no source of the flood could be identified: observed only"), None
+    cgroup = pressure.unit_of(cgroup)  # el slice entero de un usuario: otra sesión suya no lo esquiva
+    unit = cgroup.rsplit("/", 1)[-1]
+    if not pressure.throttleable(cgroup):
+        if cgroup.startswith("user.slice/"):
+            return tr("the flood comes from an administrator or root ({unit}): never slowed down automatically, "
+                      "review it", unit=unit), None
+        return tr("the flood comes from a system service ({unit}): never slowed down automatically, review it",
+                  unit=unit), None
+    if not _UNIT_NAME_RE.match(unit):
+        return tr("the source of the flood is not a unit Arx can limit: observed only"), None
+    try:
+        with open(f"/sys/fs/cgroup/{cgroup}/cpu.max") as f:
+            if not f.read().startswith("max"):  # ya tenía un límite propio (un contenedor con --cpus): no se pisa
+                return tr("{unit} already has its own CPU limit: not touched", unit=unit), None
+    except OSError:
+        pass  # sin controlador de CPU aún en ese subárbol: systemd lo activa
+    revert = {"tool": "cpuquota", "unit": unit, "cgroup": cgroup}
+    with intents._write_ahead(finding, revert, THROTTLE_TTL_MIN) as w:   # 03-H8: anotado antes de limitarlo
+        if not w.ok:
+            return w.refusal, None
+        r = runcmd.run(["systemctl", "set-property", "--runtime", unit, f"CPUQuota={THROTTLE_QUOTA}"],
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return tr("could not limit {unit} ({v})", unit=unit, v=r.stderr.strip()[:60]), None
+        w.commit()
+    return tr("{unit} limited to {q} of one core for {m} min (reversible: arx unblock)", unit=unit, q=THROTTLE_QUOTA,
+              m=THROTTLE_TTL_MIN), revert
+
+
+SYNCOOKIES = "/proc/sys/net/ipv4/tcp_syncookies"
+
+
+def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str, dict | None]:
+    """B1. Una fuente que inunda: el núcleo ya la frena (se asegura y se registra, para `arx unblock`); una inundación
+    HTTP con forma de tal y confirmada por el núcleo, al tarpit; SYN con las cookies apagadas, se encienden."""
+    from arx.modules import flood
+    what, ip = target.get("what"), str(target.get("ip") or "")
+    if what in ("rate", "concurrent") and ip:
+        try:
+            ip = str(nft._strict_ip(ip))
+        except ValueError:
+            return tr("invalid IP ({ip}): not throttled", ip=ip), None
+        base = "flood_r" if what == "rate" else "flood_c"
+        revert = {"tool": "nft_flood", "ip": ip, "set": base}
+        with intents._write_ahead(finding, revert) as w:   # 03-H8
+            r = nft._nft_add(revert, f" timeout {flood.FLAG_MIN}m")
+            if r.returncode != 0:
+                return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
+            w.commit()
+        return tr("IP {ip} throttled in the kernel: a few new connections per second, the rest of the server "
+                  "untouched (auto-expires; arx unblock {ip} lifts it now)", ip=ip), revert
+    if what == "http" and ip and target.get("shaped") and not target.get("unverified"):
+        try:
+            ip = str(nft._strict_ip(ip))
+        except ValueError:
+            return tr("invalid IP ({ip}): not throttled", ip=ip), None
+        if not nft._nft_setup():
+            return tr("nftables present but the arx table could not be prepared"), None
+        revert = {"tool": "nft_tarpit", "ip": ip}
+        with intents._write_ahead(finding, revert) as w:   # 03-H8
+            r = nft._nft_add(revert, nft._native_timeout(_base.DEFAULT_TTL_MIN))
+            if r.returncode != 0:
+                return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
+            w.commit()
+        return tr("IP {ip} THROTTLED in nftables (per-IP rate limit ~2 conn/s and ~50 pkt/s; auto-expires in "
+                  "{DEFAULT_TTL_MIN} min)", ip=ip, DEFAULT_TTL_MIN=_base.DEFAULT_TTL_MIN), revert
+    if what == "syn" and target.get("syncookies") == 0:
+        # Revisión 0.1.2, 03-H15: la unidad monta /proc/sys de solo lectura (ReadOnlyPaths=, lo que haría
+        # ProtectKernelTunables=) y esto fallaba siempre. Desde 0.1.2 la unidad deja escribir ESTE fichero y nada más
+        # de /proc/sys (ReadWritePaths= anidado, como sig_enforce); con una unidad anterior, o si el núcleo lo niega, se
+        # dice como propuesta, con la orden.
+        try:
+            with open(SYNCOOKIES, "w") as f:
+                f.write("1\n")
+        except OSError as e:
+            return tr("could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and "
+                      "net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)", e=type(e).__name__), None
+        return tr("SYN cookies turned on (net.ipv4.tcp_syncookies=1); to turn them off again:  sysctl -w "
+                  "net.ipv4.tcp_syncookies=0"), None
+    return tr("log and alert"), None
