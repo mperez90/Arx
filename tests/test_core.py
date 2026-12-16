@@ -4259,7 +4259,7 @@ class ExecFanWatchTests(unittest.TestCase):
         self.assertEqual(len(self.x._snapshots), 2)
         self.assertEqual(self.x._state["dropped"], 3)
 
-    def test_a_failed_permission_response_closes_the_whole_group_fail_open(self):
+    def test_a_failed_permission_response_closes_the_whole_group(self):
         with mock.patch.object(self.x.os, "write", return_value=0), \
                 mock.patch.object(self.x, "_close") as close:
             self.assertFalse(self.x._respond(10, 7))
@@ -4428,7 +4428,7 @@ class ExecFanWatchTests(unittest.TestCase):
         rows = self.x.discover_mounts(text)
         self.assertEqual([r[1] for r in rows], ["/", "/dev/shm", "/mnt/space here"])
 
-    def test_a_stalled_reader_closes_the_group_and_degrades_fail_open(self):
+    def test_a_stalled_reader_closes_the_group_and_degrades(self):
         self.x._state["last_progress"] = 1.0
         with mock.patch.object(self.x.time, "monotonic", return_value=20.0), \
                 mock.patch.object(self.x, "_close") as close:

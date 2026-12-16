@@ -141,7 +141,7 @@ def upkeep(run=subprocess.run, record=None, rpm_key: str = RPM_KEY, retired_path
     want = wanted(rpm_key)
     if not want:
         return []
-    # 0.1.2 · lim-confianza (L3-4): rpm 4.x no mira la caducidad (y una firma con fecha falsificada pasaría igual): en
+    # 0.1.2 · lim-confianza (L3-4): rpm 4.x no mira la caducidad: en
     # su base solo quedan las subclaves vivas a la hora de CONFIANZA (trusttime: nunca antes de lo firmado ya visto)
     from arx.modules import trusttime
     pg = _pgp()

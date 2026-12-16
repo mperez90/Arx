@@ -1,8 +1,8 @@
 """Arx · openpgp: comprobar firmas OpenPGP en Python puro (0.1.2 · lim-confianza, L3-1 y L3-4).
 
 Hasta 0.1.1.1 Arx leía la estructura de las llaves (pgpkeys) y dejaba la criptografía a gpgv, sqv, apt, dnf y rpm.
-Para juzgar lo que root puede reescribir (los manifiestos de dpkg, la base de rpm, los llaveros de apt) eso no basta:
-esos binarios y sus llaveros son de root. Aquí se comprueba en proceso, con la biblioteca estándar, contra las llaves
+Para juzgar los manifiestos de dpkg, la base de rpm y los llaveros de apt, Arx no se apoya en los binarios ni en los
+llaveros del propio sistema: aquí se comprueba en proceso, con la biblioteca estándar, contra las llaves
 que Arx fijó (sus huellas, selladas), y nada más:
 
   · firmas v4 (RFC 4880 §5.2.4, RFC 9580 §5.2.4): RSA PKCS#1 v1.5 (1, 3), EdDSA «legacy» con Ed25519 (22) y Ed25519

@@ -18,7 +18,7 @@ revisión de la pista: DevelopDocs/coord/revisiones/0.1.2-canarios-revision.md).
   · Nunca un falso crítico por el propio host; un escáner es crítico salvo que su origen esté en tu lista de confianza
     (H16); nunca se reescribe un fichero real ni se planta donde una herramienta lo cargue sola, ni en una raíz web (H17).
 
-Fail-open: sin red, sin zona o sin canal, los señuelos locales siguen igual. Del host solo salen el r y la caja de cada
+Sin red, sin zona o sin canal, los señuelos locales siguen igual. Del host solo salen el r y la caja de cada
 canario al registrarlo; nada del host.
 """
 from __future__ import annotations
@@ -1749,8 +1749,8 @@ def _echo_finding(pubid: str, origin: str, net, hs: list[dict], rec: dict) -> di
             _LOCAL_TEXT[e["what"]]().format(when=_when(float(e.get("at") or 0)))
             + (tr(" by {who}", who=_printable(e["by"], 80)) if e.get("by") else "") for e in reads[-3:])))
     else:
-        story.append(tr("no access to it was seen here: Arx may have been blinded, or the file left in a copy of the "
-                        "disk or a backup"))
+        story.append(tr("no access to it was seen here: the file may have left in a copy of the disk or a backup; "
+                        "check Arx's log (arx log verify)"))
     story.append(tr("used {n} time(s) from {where} between {first} and {last} UTC, with {client}{ua}", n=len(hs),
                     where=where, first=_when(first["at"]), last=_when(last["at"]), client=client, ua=ua))
     ip = last.get("ip")
@@ -1769,9 +1769,8 @@ def _echo_finding(pubid: str, origin: str, net, hs: list[dict], rec: dict) -> di
             sev = "low"   # R3: ya avisado como lectura local (con quién la hizo): no otra alerta por lo mismo
             story.append(tr("it came from this server itself, right after a read seen here: the local alert says who"))
         else:
-            story.append(tr("it came from this server itself and no read was seen here: an intruder already inside "
-                            "with Arx blinded, or a tool of yours that copied the file; check who runs secret scanners "
-                            "or backups here"))
+            story.append(tr("it came from this server itself and no read was seen here: an intruder already inside, "
+                            "or a tool of yours that copied the file; check who runs secret scanners or backups here"))
         detail = tr("canary used from this server: {path}", path=path)
     elif origin == "trusted":
         story.append(tr("it came from a source you marked as yours (arx canaries trust): a scanner of your backups or "

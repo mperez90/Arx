@@ -294,8 +294,8 @@ def check(counters: dict[str, int], now: float | None = None) -> list[dict]:
             findings.append({
                 "sev": "high", "kind": "sensor_loss", "fp_key": f"sensor_loss|{int(_state['loss_ep'])}|{source or '-'}",
                 "detail": detail,
-                "why": tr("in normal use no sensor loses a single event; a flood that makes them overflow is how Arx "
-                          "would be blinded"),
+                "why": tr("in normal use no sensor loses a single event; slowing the flood's source lets them see "
+                          "everything again"),
                 "target": {"cgroup": source, "consumers": [cg for cg, _ in cpu], "lost": real,
                            "exec_rates": {u: round(r, 1) for u, r in rates[:TOP]}}})
     if _episode("sat", _state["hot"] >= SUSTAIN_SWEEPS, now):

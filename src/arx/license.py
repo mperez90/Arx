@@ -5,9 +5,8 @@ propia llave del cliente. Doctrina **FALLAR ABIERTO**: si no se puede validar (r
 DNS envenenado, Polar fuera), Arx NO desarma la defensa — degrada a Core (gratis) solo
 tras el periodo de gracia, y de inmediato SOLO ante un `revoked` explícito del servidor.
 
-La caché de validación se firma con HMAC (secreto local por-máquina). Nota honesta: el
-Core es source-available, así que esto frena manipulación casual, no al dueño-root; la
-licencia es honestidad/conveniencia, no DRM.
+La caché de validación se firma con HMAC (secreto local por-máquina). La licencia es
+conveniencia, no DRM.
 """
 from __future__ import annotations
 

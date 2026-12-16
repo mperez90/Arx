@@ -7,7 +7,7 @@ donde estés. Bot propio de cada cliente, por long-polling: el agente solo hace 
   · Lo que actúa sobre el servidor exige un código TOTP de un solo uso. La palabra de autorización
     jamás viaja por el chat, y quien robe la cuenta de Telegram no puede hacer nada con ella.
   · Tras 5 códigos fallidos se deja de aceptarlos durante 15 minutos, y se avisa.
-  · Falla-abierto: si Telegram cae, la defensa local no se entera.
+  · Si Telegram cae, la defensa local sigue igual.
 
 Lo que se recibe no se interpreta salvo como estos comandos: nunca llega a un actuador por otro
 camino. El texto libre va al modelo, que no tiene actuadores.

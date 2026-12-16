@@ -2927,7 +2927,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("⚠ Baseline from an earlier version: executables are not watched until you "
                  "re-learn.\n  (arx learn several times and then arx learn --seal)"))
 
-    # best-effort: refresca la caché; nunca bloquea el arranque (fallar-abierto). Con el disco lleno escribir la caché
+    # best-effort: refresca la caché; nunca bloquea el arranque. Con el disco lleno escribir la caché
     # lanza (escritura estricta, 0.1.2): el arranque sigue, sin un bucle de reinicios
     _quietly(lic.validate, None)
     _quietly(_publish_console_tier, False)
@@ -3193,7 +3193,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                     fleet.report(fresh)
                     reported.update((f.get("kind"), f.get("detail")) for f in fresh)
             except Exception:
-                pass  # la consola nunca bloquea la defensa local (falla-abierto)
+                pass  # la consola nunca bloquea la defensa local
         if once:
             break
         _note_sweep_cost(_cpu_now() - cpu0, woken)

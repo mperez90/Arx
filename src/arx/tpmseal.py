@@ -148,9 +148,8 @@ def unseal(name: str, blob: bytes) -> bytes:
 # Antes, systemd-creds del PATH (otro programa, buscado donde dijera el entorno, y un formato que cualquier unidad con
 # LoadCredentialEncrypted= puede pedirle a systemd que abra). Ahora Arx habla con el TPM por /dev/tpmrm0:
 #   · una llave primaria de almacenamiento ECC P-256 creada CADA VEZ de la jerarquía del propietario (la misma plantilla
-#     da la misma llave mientras no se borre el TPM). Nunca un manejador persistente: root podría poner en 0x81000001
-#     una llave importada cuya parte privada conoce, y con ella descifrar lo sellado debajo. Su nombre va en el sobre:
-#     otra llave (el TPM borrado, otra máquina) no lo abre;
+#     da la misma llave mientras no se borre el TPM), nunca un manejador persistente. Su nombre va en el sobre: otra
+#     llave (el TPM borrado, otra máquina) no lo abre;
 #   · un objeto «sealed data» (keyedhash, sin userWithAuth: solo lo abre su política) con PolicyPCR sobre los PCR
 #     pedidos (7 por omisión: Secure Boot y sus llaves) en el banco SHA-256 (SHA-1 si es el único);
 #   · sesiones SALADAS con la llave primaria (ECDH P-256 + KDFe) y cifrado de parámetros XOR (KDFa sobre la llave de la

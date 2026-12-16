@@ -273,7 +273,7 @@ class PersistentFlows(unittest.TestCase):
         found, _l = flowwatch.analyze(False, now=NOW, force=True,
                                       owner=lambda f: ("image:docker.io/evil", "container image evil", None, None))
         self.assertEqual(len(found), 1, found)
-        self.assertEqual(found[0]["sev"], "med")        # su DNS no se ve: nunca «IP sin DNS» por eso
+        self.assertEqual(found[0]["sev"], "med")        # su DNS va por FORWARD: nunca «IP sin DNS» por eso
         self.assertIn("container", found[0]["detail"])
 
     def test_the_container_namespaces_to_sample(self):

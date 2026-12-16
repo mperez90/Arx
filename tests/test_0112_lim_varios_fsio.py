@@ -6,7 +6,7 @@ trabajador desechable con plazo (fsworker), nunca en un hilo de Arx.
   funciones que solo leen /proc o la configuración del sistema (cada una con su porqué).
 - safe_open resuelve tramo a tramo: un enlace simbólico o un enlace mágico de /proc hacia un FUSE que no es de fiar no
   se cruza (con el montaje sustituido; el lab lo hace con un FUSE de verdad).
-- El trabajador que no contesta se tira, el montaje en el que dijo que entraba (por su mnt_id) queda fuera para Arx,
+- El trabajador que no contesta se tira, el montaje en el que dijo que entraba (por su mnt_id) se marca,
   se dice en el acto y los demás hilos no esperan detrás.
 """
 import ast

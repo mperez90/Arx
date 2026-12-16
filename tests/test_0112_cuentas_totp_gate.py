@@ -243,8 +243,8 @@ class V0c8_BackupToolsAreHighNotCritical(_Isolated):
     def test_anything_else_is_critical_with_its_own_reason(self):
         f = selfprotect.findings([self.ev("cat", "/usr/bin/cat")])[0]
         self.assertEqual(f["sev"], "crit")
-        self.assertIn("códigos válidos", f["why"])
-        self.assertNotIn("matar o trazar", f["why"].lower())
+        self.assertIn("secretos de los códigos", f["why"])
+        self.assertNotIn("traza al guardián", f["why"].lower())
 
     def test_the_name_only_counts_for_the_secrets(self):
         f = selfprotect.findings([self.ev("rsync", "/usr/bin/rsync", sig=15)])[0]
