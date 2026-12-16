@@ -302,10 +302,13 @@ jobs:
           arx --version
           arx service status   # must not crash
 
+      # el índice de apt, el del snapshot fijado con los digests (scripts/ci-apt)
       - name: Verify on Ubuntu 22.04 (python 3.10) and 24.04, without systemd
         run: |
+          export APT_PIN="$(scripts/ci-apt prelude)"
           for img in ubuntu2204 ubuntu2404; do
-            docker run --rm -v "$PWD":/src "$(scripts/ci-image $img)" bash -c '
+            docker run --rm -v "$PWD":/src -e APT_PIN $(scripts/ci-apt docker-args) "$(scripts/ci-image $img)" bash -c '
+              sh -c "$APT_PIN" || exit 1
               apt-get update -qq && apt-get install -y -qq python3 >/dev/null
               cd /src && (dpkg -i dist/arx_all.deb || apt-get install -f -y)
               arx --version && arx service status && arx status'

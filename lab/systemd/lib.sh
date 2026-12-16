@@ -114,14 +114,20 @@ scan_clean() { v nft flush set inet arx scan4 2>/dev/null || true; }
 
 lab_up() {
 step "contenedores"
-docker build -q -t arx-lab-systemd lab/systemd >/dev/null || exit 1
+# el índice de apt, el del snapshot fijado con los digests (scripts/ci-apt), en la imagen y en el atacante
+read -r -a APT_BUILD <<< "$(scripts/ci-apt build-args)"
+read -r -a APT_ARGS <<< "$(scripts/ci-apt docker-args)"
+APT_PIN=$(scripts/ci-apt prelude); export APT_PIN
+docker build -q "${APT_BUILD[@]}" --build-arg APT_PIN -t arx-lab-systemd lab/systemd >/dev/null || exit 1
 docker network create "$NET" >/dev/null
 docker run -d --rm --name "$VIC" --privileged --cgroupns=host --pids-limit 4000 --memory 3g \
   --network "$NET" --network-alias victim \
   -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
   -v "$PWD":/src:ro arx-lab-systemd >/dev/null
-docker run -d --rm --name "$ATT" --network "$NET" --network-alias attacker -v "$PWD":/src:ro ubuntu:22.04 bash -c '
+docker run -d --rm --name "$ATT" --network "$NET" --network-alias attacker "${APT_ARGS[@]}" -e APT_PIN \
+  -v "$PWD":/src:ro "$(scripts/ci-image ubuntu2204)" bash -c '
   export DEBIAN_FRONTEND=noninteractive
+  sh -c "$APT_PIN" >>/tmp/setup.log 2>&1
   apt-get -o Acquire::Retries=5 update -qq >>/tmp/setup.log 2>&1
   apt-get -o Acquire::Retries=5 install -y -qq nmap netcat-openbsd sshpass curl procps python3 >>/tmp/setup.log 2>&1
   mkfifo /tmp/c2in
