@@ -92,7 +92,7 @@ vsh "DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -qq update >/d
      cd /build && packaging/build-deb.sh 2>&1 | tail -1 && \
      DEBIAN_FRONTEND=noninteractive apt-get -qq install -y ./dist/arx_all.deb >/dev/null 2>&1"
 check "el paquete instala arx (configurado)" vsh "arx --version && dpkg-query -W -f='\${Status}' arx | grep -q 'install ok installed'"
-printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high"}\n' \
+printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "require_key": false, "baseline_days": 1, "tier": "core", "min_sev": "high"}\n' \
   "$ACCT" "$KEY" | limactl shell "$VM" sudo sh -c 'umask 077; cat > /root/answers.json'
 v arx setup --answers /root/answers.json >/dev/null 2>&1
 v rm -f /root/answers.json
