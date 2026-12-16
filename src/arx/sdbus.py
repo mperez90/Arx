@@ -664,9 +664,11 @@ def forget_connection() -> None:
 @contextlib.contextmanager
 def _session(path: str, deadline: float):
     """(socket, siguiente número de serie) para una consulta. En PRIVATE, la conexión ya comprobada de este proceso (o
-    una nueva, que se comprueba); cualquier fallo que no sea un error de systemd la cierra. En otra ruta, una conexión
-    para esta consulta."""
-    if path != PRIVATE:
+    una nueva, que se comprueba); cualquier fallo que no sea un error de systemd la cierra. Si otro hilo la está usando,
+    o en otra ruta, una conexión para esta consulta."""
+    if path != PRIVATE or not _live_lock.acquire(blocking=False):
+        # otra ruta, o la conexión de este proceso ocupada por otro hilo (quien decide una parada no espera a nadie):
+        # una conexión para esta consulta, comprobada igual
         with _connect(path, deadline) as s:
             n = [0]
 
@@ -675,8 +677,6 @@ def _session(path: str, deadline: float):
                 return n[0]
             yield s, nxt
         return
-    if not _live_lock.acquire(timeout=_left(deadline)):
-        raise TimeoutError("busy")
     try:
         if _live["s"] is not None and _live["pid"] != os.getpid():
             _live["s"] = None           # heredada de un fork: no es de este proceso

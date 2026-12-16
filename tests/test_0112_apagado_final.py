@@ -309,6 +309,22 @@ class ItKeepsItsCheckedConnection(_Clean):
         sdbus.show("arx.service", ("ActiveState",), path=self.path)
         self.assertEqual(len(self.checked), 2)
 
+    def test_while_another_thread_uses_it_a_query_does_not_wait(self):
+        """Quien decide una parada no espera a una consulta lenta de otro hilo: abre su propia conexión, comprobada."""
+        sdbus.show("arx.service", ("ActiveState",), path=self.path)
+        with sdbus._live_lock:
+            t0 = time.monotonic()
+            got = []
+            th = threading.Thread(target=lambda: got.append(sdbus.show("arx.service", ("ActiveState",),
+                                                                       path=self.path)))
+            th.start()
+            th.join(5)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(got, [{"ActiveState": "active"}])
+        self.assertEqual(len(self.checked), 2)              # la suya, también comprobada
+        sdbus.show("arx.service", ("ActiveState",), path=self.path)
+        self.assertEqual(len(self.checked), 2)              # y la de siempre sigue ahí
+
     def test_after_a_fork_the_child_does_not_use_it(self):
         sdbus.show("arx.service", ("ActiveState",), path=self.path)
         with mock.patch.object(sdbus.os, "getpid", lambda: -1):
@@ -453,6 +469,23 @@ class _Gate(_Clean):
 
     def events(self, action):
         return [e for e in self.k.events if e["action"] == action]
+
+    def shutdown_op(self, pid=7, down=True, units=None):
+        """El guardián (pid 7) o el vigía le dicen al gate que hay un apagado; el gate lo ve según `down`."""
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.sendall(b'{"op": "shutdown"}\n')
+        states = units or {}
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid), \
+                mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [7] if unit == "arx.service" else []), \
+                mock.patch.object(selfprotect, "shutting_down", lambda: down), \
+                mock.patch.object(selfprotect, "_unit_state", lambda u: states.get(u, "inactive")), \
+                mock.patch.object(selfprotect, "_unit_procs", lambda u: states.get(u) == "deactivating"), \
+                mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False:
+                                  [(i, u, k) for i, (u, k) in enumerate(REAL, 1)] if ids else REAL):
+            self.k._handle(b)
+        return json.loads(a.recv(65536).decode())
 
     def begin(self, at, ids=None):
         listed = [((ids or {}).get(u, i), u, k) for i, (u, k) in enumerate(REAL, 1)]
@@ -609,6 +642,47 @@ class TheReturnAfterACancel(_Gate):
         self.assertIn("parte de Arx no ha vuelto: arx.service", f[0]["detail"])
         self.assertEqual(self.events("self_shutdown_cancelled"), [])
 
+    def test_cancelled_while_the_guard_decides_it_still_comes_back(self):
+        """Cancelado entre lo que vio el guardián y lo que ve el gate: el guardián sale igual (systemd ya lo está
+        parando) y el gate lo devuelve."""
+        leaving = {"arx.service": "deactivating", "arx-dnsearly.service": "active"}
+        reply = self.shutdown_op(down=False, units=leaving)
+        self.assertEqual(reply, {"ok": False, "why": "not_shutting_down"})
+        self.assertFalse(self.k.shutdown)
+        self.assertFalse(config.disk_resting())
+        self.assertEqual(self.k.returning["wanted"], ["arx.service"])
+        self.assertEqual(self.started, [])                   # no en el hilo que contesta
+        pol = selfprotect.StopPolicy({"protect": {"enabled": True}})
+        with mock.patch.object(selfprotect, "shutting_down", lambda: True), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: reply if req.get("op") == "shutdown" else {}):
+            self.assertEqual(pol.decide(), "shutdown")
+        now = time.monotonic()
+        self.follow([], "running", now, units=leaving)
+        self.assertEqual(self.started, [])                   # aún saliendo: se espera
+        self.follow([], "running", now + selfprotect.RETURN_FIRST_S, units={"arx-dnsearly.service": "active"})
+        self.assertEqual(self.started, ["arx.service"])
+        self.follow([], "running", now + 60, units={"arx.service": "active", "arx-dnsearly.service": "active"})
+        self.assertEqual(self.events("self_shutdown_cancelled")[0]["started"], ["arx.service"])
+        self.assertIsNone(self.k.returning)
+
+    def test_while_a_shutdown_is_on_nothing_is_started(self):
+        """Devolviendo, nada se arranca mientras haya un apagado o no se pueda saber."""
+        reply = self.shutdown_op(down=None, units={"arx.service": "deactivating", "arx-dnsearly.service": "active"})
+        self.assertEqual(reply, {"ok": False, "why": "unknown"})
+        now = time.monotonic()
+        down = {"arx-dnsearly.service": "active"}
+        self.follow(REAL, "stopping", now, units=down)
+        self.follow(None, "running", now + 10, units=down)
+        self.follow([("shutdown.target", "start")], "stopping", now + 20, units=down)
+        self.assertEqual(self.started, [])
+        self.follow([], "running", now + 40, units=down)
+        self.assertEqual(self.started, ["arx.service"])
+
+    def test_the_guard_told_of_a_shutdown_the_gate_follows_returns_nothing_now(self):
+        reply = self.shutdown_op(down=True, units={"arx.service": "deactivating"})
+        self.assertEqual(reply, {"ok": True})
+        self.assertIsNone(self.k.returning)
+
     def test_with_nothing_to_bring_back_nothing_is_said(self):
         self.cancel(units={"arx.service": "active", "arx-dnsearly.service": "active"})
         self.follow([], "running", 400.0, units={"arx.service": "active", "arx-dnsearly.service": "active"})
@@ -681,19 +755,6 @@ class AShutdownHalfwayForTooLong(_Gate):
         with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: True):
             self.follow(REAL, "stopping", 100.0 + 10 * selfprotect.SHUTDOWN_STUCK_S)
         self.assertEqual(self.started, [])
-
-    def shutdown_op(self, pid=7):
-        a, b = socket.socketpair()
-        self.addCleanup(a.close)
-        self.addCleanup(b.close)
-        a.sendall(b'{"op": "shutdown"}\n')
-        with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid), \
-                mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [7] if unit == "arx.service" else []), \
-                mock.patch.object(selfprotect, "shutting_down", lambda: True), \
-                mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False:
-                                  [(i, u, k) for i, (u, k) in enumerate(REAL, 1)] if ids else REAL):
-            self.k._handle(b)
-        return json.loads(a.recv(65536).decode())
 
     def test_once_given_up_as_stuck_it_no_longer_stops_the_guard_nor_the_dns_watch(self):
         self.begin(100.0)

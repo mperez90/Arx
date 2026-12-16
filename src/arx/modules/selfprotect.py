@@ -2005,20 +2005,22 @@ class Keeper:
         except OSError:
             pass
 
-    def _begin_return(self, now: float) -> None:
+    def _begin_return(self, now: float, at_once: bool = True) -> None:
         """Tras una cancelación: lo de return_units() que no está en marcha se devuelve (ver _follow_return). Si todo
-        estaba en marcha, nada que hacer ni que decir."""
+        estaba en marcha, nada que hacer ni que decir. Sin `at_once`, desde la siguiente vuelta del hilo que lo sigue."""
         wanted = [u for u in return_units() if not unit_alive(u)]
         if not wanted:
             self.returning = None
             return
         self.returning = {"since": now, "next": now, "delay": RETURN_FIRST_S, "wanted": wanted}
-        self._follow_return(now)
+        if at_once:
+            self._follow_return(now)
 
     def _follow_return(self, now: float) -> None:
         """Devolviendo: lo que aún no está en marcha se arranca, con una espera que crece (RETURN_FIRST_S, el doble cada
-        vez, hasta RETURN_STEP_MAX_S) durante RETURN_MAX_S. Lo que aún salía (deactivating) se espera. Al final, un aviso
-        con lo que de verdad volvió, y en alto con lo que falte."""
+        vez, hasta RETURN_STEP_MAX_S) durante RETURN_MAX_S. Lo que aún salía (deactivating) se espera, y nada se arranca
+        mientras haya un apagado (o no se pueda saber): Arx nunca se cruza en uno. Al final, un aviso con lo que de verdad
+        volvió, y en alto con lo que falte."""
         r = self.returning
         if r is None or now < r["next"]:
             return
@@ -2032,7 +2034,9 @@ class Keeper:
             self._event("self_shutdown_return_missing", started=[u for u in r["wanted"] if u not in pending],
                         missing=pending)
             return
-        self._start_units([u for u in pending if _unit_state(u) != "deactivating"], "replace")
+        ready = [u for u in pending if _unit_state(u) != "deactivating"]
+        if ready and shutdown_cancelled():          # ningún apagado en curso, comprobado
+            self._start_units(ready, "replace")
         r["next"] = now + r["delay"]
         r["delay"] = min(r["delay"] * 2, RETURN_STEP_MAX_S)
 
@@ -3083,18 +3087,23 @@ class Keeper:
         elif op == "shutdown" and is_service(pid):
             # el apagado que dice el guardián, comprobado aquí (los trabajos de systemd, o PID 1 ya es systemd-shutdown):
             # solo con un apagado de verdad gana systemd poder sobre Arx; con uno que ya lleva SHUTDOWN_STUCK_S (esos
-            # mismos trabajos), no
+            # mismos trabajos), no. Si aquí ya no se ve (se canceló mientras el guardián lo decidía), el guardián sale
+            # igual (systemd lo está parando) y el gate lo devuelve en cuanto ya no hay apagado (ver _follow_return)
             with self.shutdown_lock:
-                if self._still_stuck():
+                stuck = self._still_stuck()
+                down = None if stuck else shutting_down()
+                if stuck:
                     reply = {"ok": False, "why": "stuck"}
-                elif shutting_down() is True:
+                elif down is True:
                     self._shutdown_begins()
                     self.shutdown_power = True
                     if self.sg is not None:
                         self.sg.allow_systemd(True)
                     reply = {"ok": True}
                 else:
-                    reply = {"ok": False, "why": "not_shutting_down"}
+                    if not self.shutdown and self.returning is None:
+                        self._begin_return(time.monotonic(), at_once=False)
+                    reply = {"ok": False, "why": "unknown" if down is None else "not_shutting_down"}
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
                      "stuck": self._still_stuck(),
