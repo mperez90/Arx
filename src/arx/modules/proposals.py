@@ -17,6 +17,7 @@ import signal
 import subprocess
 from datetime import datetime, timedelta, timezone
 
+from arx import runcmd
 from arx.i18n import N_, tr
 from arx.modules import procsig, response
 from arx.redact import printable
@@ -44,7 +45,7 @@ def _sshd_effective() -> dict[str, str] | None:
     if not shutil.which("sshd"):
         return None
     try:
-        r = subprocess.run(["sshd", "-T"], capture_output=True, text=True, errors="replace", timeout=15)
+        r = runcmd.run(["sshd", "-T"], capture_output=True, text=True, errors="replace", timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
@@ -176,7 +177,7 @@ def _reload_sshd() -> bool:
     for argv in (["systemctl", "reload", "ssh"], ["systemctl", "reload", "sshd"]):
         if shutil.which(argv[0]):
             try:
-                if subprocess.run(argv, capture_output=True, timeout=15).returncode == 0:
+                if runcmd.run(argv, capture_output=True, timeout=15).returncode == 0:
                     return True
             except (OSError, subprocess.TimeoutExpired):
                 pass

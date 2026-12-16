@@ -29,6 +29,7 @@ import threading
 import time
 from collections import OrderedDict
 
+from arx import runcmd
 from arx.modules import dnswatch
 
 GROUP = 8
@@ -505,7 +506,7 @@ def seed_from_kernel(listing: dict | None = None, now: float | None = None) -> i
         data = listing
         if data is None:
             try:
-                r = subprocess.run(["nft", "-j", "list", "set", "inet", "arx", sset], capture_output=True, text=True,
+                r = runcmd.run(["nft", "-j", "list", "set", "inet", "arx", sset], capture_output=True, text=True,
                                    timeout=10)
                 data = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
             except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -589,7 +590,7 @@ def install() -> bool:
     if not response._nft_setup():
         return False
     try:
-        present = subprocess.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
+        present = runcmd.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
                                  timeout=15).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -598,7 +599,7 @@ def install() -> bool:
         return True
 
     def run():
-        return subprocess.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=15)
+        return runcmd.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=15)
     try:
         return response.own_change(run).returncode == 0
     except (OSError, subprocess.TimeoutExpired):

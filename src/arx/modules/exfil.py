@@ -23,7 +23,7 @@ import subprocess
 import time
 from datetime import datetime
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 
 CHAIN = "exfil"
@@ -52,7 +52,7 @@ def _nft(text: str):
     from arx.modules import response
 
     def run():
-        return subprocess.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=15)
+        return runcmd.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=15)
     return response.own_change(run)
 
 
@@ -129,7 +129,7 @@ def read_counters() -> dict[str, int] | None:
     if got is not None:   # por netlink, sin lanzar nft
         return {name: b for name, (b, _p) in got.items() if name.startswith("tx_")}
     try:
-        r = subprocess.run(["nft", "-j", "list", "counters", "table", "inet", "arx"], capture_output=True, text=True,
+        r = runcmd.run(["nft", "-j", "list", "counters", "table", "inet", "arx"], capture_output=True, text=True,
                            timeout=15)
         data = json.loads(r.stdout or "{}")
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -221,7 +221,7 @@ def sweep(now: float | None = None) -> list[dict]:
              or any(counter_name(p) not in counters for p in inos))
     if stale:
         try:
-            present = subprocess.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
+            present = runcmd.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
                                      timeout=15).stdout
         except (OSError, subprocess.TimeoutExpired):
             return []
@@ -253,7 +253,7 @@ def limit_rules() -> dict[str, int] | None:
     """{comentario: handle} de las reglas de límite de Arx en la cadena de exfiltración; {} si la cadena (o la tabla)
     no existe; None si no se pudo leer (revisión N6: «no está» y «no se sabe» son cosas distintas)."""
     try:
-        r = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", CHAIN], capture_output=True, text=True,
+        r = runcmd.run(["nft", "-a", "list", "chain", "inet", "arx", CHAIN], capture_output=True, text=True,
                            timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -289,7 +289,7 @@ def limit(path: str) -> tuple[str, dict | None]:
     if getattr(r, "returncode", 1) != 0:
         return tr("nft could not limit {unit}", unit=path.rsplit("/", 1)[-1]), None
     try:
-        listing = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", CHAIN], capture_output=True, text=True,
+        listing = runcmd.run(["nft", "-a", "list", "chain", "inet", "arx", CHAIN], capture_output=True, text=True,
                                  timeout=15).stdout
     except (OSError, subprocess.TimeoutExpired):
         listing = ""

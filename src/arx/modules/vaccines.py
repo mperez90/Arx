@@ -32,7 +32,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from arx import __version__, config, consensus
+from arx import __version__, config, consensus, runcmd
 from arx.i18n import tr
 from arx.modules import recon, response, sandbox, sensors, statsig
 from arx.redact import printable
@@ -331,7 +331,7 @@ def match_rules(patterns: list[str], texts: list[bytes], cpu_s: float = RULES_CP
         return _match_watched(patterns, texts, cpu_s, re_s, dfa_s, run)
     head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
     try:
-        r = subprocess.run(_child_argv(cpu_s, re_s, dfa_s), input=head + b"\n" + b"".join(texts), capture_output=True,
+        r = runcmd.run(_child_argv(cpu_s, re_s, dfa_s), input=head + b"\n" + b"".join(texts), capture_output=True,
                            timeout=cpu_s * 5 + 10, cwd="/", env={}, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None

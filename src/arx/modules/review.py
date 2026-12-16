@@ -26,7 +26,7 @@ import stat
 import subprocess
 import time
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 
 UNIT_HARDEN = ("ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectKernelLogs=yes",
@@ -82,7 +82,7 @@ def _state_path():
 
 
 def _run(argv: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+    return runcmd.run(argv, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
 
 
 # ── fugas que se ven desde el servidor ───────────────────────────────────────

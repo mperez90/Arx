@@ -38,6 +38,8 @@ import subprocess
 import threading
 import time
 
+from arx import runcmd
+
 ADMIN_GROUPS = ("sudo", "wheel", "admin")
 PAM_SU = ("/etc/pam.d/su", "/etc/pam.d/su-l")
 DOAS_CONF = ("/etc/doas.conf", "/usr/local/etc/doas.conf")
@@ -494,7 +496,7 @@ def _by_sudo(name: str) -> bool | None:
     if not shutil.which("sudo"):
         return False
     try:
-        r = subprocess.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=SUDO_TIMEOUT_S,
+        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=SUDO_TIMEOUT_S,
                            env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None

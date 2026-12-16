@@ -61,6 +61,7 @@ import stat
 import struct
 import time
 
+from arx import runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
 
@@ -1062,7 +1063,7 @@ def snapshot_tree(tree: str, run=None, stamp: str | None = None, mountinfo: str 
     copiar (un subvolumen de btrfs, un dataset de ZFS), y las de Arx más viejas que las SNAP_KEEP últimas, fuera.
     {ok, how, name | why}. Un ext4 o un XFS no tienen instantáneas: se dice."""
     import subprocess
-    run = run or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=120))
+    run = run or (lambda cmd: runcmd.run(cmd, capture_output=True, text=True, timeout=120))
     stamp = stamp or time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     m = _mount_of(tree, mountinfo)
     if m is None:
@@ -1613,7 +1614,7 @@ def _journal_elevation(pid: int, run=None) -> bool:
     """¿Dejó el journal constancia de una elevación con ese pid? (pkexec y doas ejecutan la orden en el mismo proceso y
     lo apuntan; sudo y su, con su pid)."""
     import subprocess
-    run = run or subprocess.run
+    run = run or runcmd.run
     for ident in ELEVATION_LOGGERS:
         try:
             r = run(["journalctl", "-q", "--no-pager", "-o", "cat", "-n", "1", f"_PID={pid}",

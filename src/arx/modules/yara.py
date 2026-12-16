@@ -21,7 +21,7 @@ import shutil
 import struct
 import subprocess
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 
 MAX_RULES_BYTES = 2 * 1024 * 1024
@@ -481,7 +481,7 @@ def _system_yara(path: str) -> list[dict] | None:
     hits = []
     for f in fs:
         try:
-            r = subprocess.run([exe, "--no-warnings", f, path], capture_output=True, text=True,
+            r = runcmd.run([exe, "--no-warnings", f, path], capture_output=True, text=True,
                                timeout=YARA_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired):
             return None

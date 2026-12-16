@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-from arx import config
+from arx import config, runcmd
 
 SAMPLE_HZ = 50
 MAX_SECONDS = 3600
@@ -206,7 +206,7 @@ def _charged(cur: list[str], prev: list[str] | None) -> list[str] | None:
     return prev
 
 
-_WRAPPERS = {"subprocess.py", "maintenance.py"}  # quien lanza de verdad está por encima de estos
+_WRAPPERS = {"subprocess.py", "maintenance.py", "runcmd.py"}  # quien lanza de verdad está por encima de estos
 
 
 def _caller(depth: int = 2) -> str:
@@ -399,13 +399,24 @@ def last_report(gate: bool = False) -> tuple[str | None, str | None]:
         return None, None
 
 
+SYSTEMCTL_TIMEOUT_S = 15
+
+
 def run_cli(seconds: int, wait: bool = True, gate: bool = False) -> int:
     from arx.i18n import tr
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         print(tr("arx profile needs root (it reads Arx's state)"))
         return 2
     unit = "arx-gate" if gate else "arx"
-    active = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
+    try:
+        active = runcmd.run(["systemctl", "is-active", "--quiet", unit], check=False,
+                            timeout=SYSTEMCTL_TIMEOUT_S).returncode == 0
+    except subprocess.TimeoutExpired:
+        print(tr("systemctl did not answer in {s} s: try again", s=SYSTEMCTL_TIMEOUT_S))
+        return 1
+    except OSError as e:
+        print(tr("could not run systemctl: {e}", e=e))
+        return 1
     if not active:
         print(tr("the gate (arx-gate.service) is not running: there is nothing to profile") if gate else
               tr("the guard (arx.service) is not running: there is nothing to profile"))

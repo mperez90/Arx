@@ -56,7 +56,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, redact
+from arx import config, redact, runcmd
 from arx.ai import dossier as dos
 from arx.ai import privacy as priv
 from arx.ai import GUESTS_RULE, tools, usage
@@ -293,7 +293,7 @@ def options_for(c: dict, now: datetime | None = None) -> tuple[list[dict], list[
 
 # ── autoría verificada (para aceptar un cambio) ──────────────────────────────
 def session_login(auid: str, ses: str, before: float | None = None, logdir: str = AUDIT_DIR,
-                  run=subprocess.run) -> dict | None:
+                  run=runcmd.run) -> dict | None:
     """El acceso que abrió la sesión de auditoría `ses` de `auid`: {exe, acct, addr, terminal, at}, o None.
 
     Sale del registro de auditd (lo escribe el núcleo): el USER_START con éxito de esa sesión, el último antes de

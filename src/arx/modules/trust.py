@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import N_, tr
 from arx.modules import maintenance, pkgdb
 
@@ -88,8 +88,8 @@ def _cache_path():
 
 def _run(argv: list[str], timeout: int = 30) -> tuple[int, str]:
     try:
-        r = maintenance.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+        r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
+                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
     except maintenance.MaintenanceUnavailable as e:  # sin respuesta no es un resultado: nada se cachea
         raise maintenance.NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e
     except (OSError, subprocess.TimeoutExpired):
@@ -425,8 +425,8 @@ def _cached_deb(f: dict) -> str | None:
 
 def _run_in(cwd: str, argv: list[str], timeout: int = 180) -> tuple[int, str]:
     try:
-        r = maintenance.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+        r = runcmd.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout,
+                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
     except maintenance.MaintenanceUnavailable as e:
         raise maintenance.NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e
     except (OSError, subprocess.TimeoutExpired):

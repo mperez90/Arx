@@ -39,7 +39,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config
+from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import nftnl, pkgdb, statsig, sweepcache
 from arx.modules.maintenance import NoAnswer
@@ -209,14 +209,14 @@ def _nft(*args: str) -> bool:
     if args and args[0] in _NFT_WRITES:
         sweepcache.forget(("nft",))  # lo leído antes de este cambio ya no vale
     try:
-        return subprocess.run(["nft", *args], capture_output=True, text=True, timeout=15).returncode == 0
+        return runcmd.run(["nft", *args], capture_output=True, text=True, timeout=15).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
 
 def _nft_raw(*args: str) -> str | None:
     try:
-        r = subprocess.run(["nft", *args], capture_output=True, text=True, timeout=15)
+        r = runcmd.run(["nft", *args], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -356,7 +356,7 @@ def _egress_push_rules(output: str, new: list) -> bool:
 def _nft_script(text: str) -> bool:
     sweepcache.forget(("nft",))
     try:
-        return subprocess.run(["nft", "-f", "-"], input=text, capture_output=True, text=True,
+        return runcmd.run(["nft", "-f", "-"], input=text, capture_output=True, text=True,
                               timeout=15).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -1582,7 +1582,7 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                      and not _EXEC_FREE.match(s["unit"]) and not _OBSERVE_ONLY.match(s["unit"])})
         _save(st)
     if pinned:
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+        runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
     if housekeeping:
         _cleanup_dead()
     return findings
@@ -2346,7 +2346,7 @@ def release_all() -> int:
             _unpin(s["unit"])
             n += 1
     if n:
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+        runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
     return n
 
 

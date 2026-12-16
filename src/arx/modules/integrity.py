@@ -23,7 +23,7 @@ import stat
 import subprocess
 import time
 
-from arx import config, redact
+from arx import config, redact, runcmd
 from arx.i18n import tr
 from arx.modules import cfgsem
 from arx.modules import statsig
@@ -169,7 +169,7 @@ def _sshd_T() -> str | None:
     if not exe:
         return None
     try:
-        r = subprocess.run([exe, "-T"], capture_output=True, text=True, errors="replace", timeout=10)
+        r = runcmd.run([exe, "-T"], capture_output=True, text=True, errors="replace", timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 and r.stdout.strip() else None

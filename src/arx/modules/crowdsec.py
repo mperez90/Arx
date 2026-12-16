@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from arx import __version__, config
+from arx import __version__, config, runcmd
 from arx.i18n import tr
 
 SECRET = "crowdsec_bouncer_key"
@@ -139,7 +139,7 @@ def _nft(script: str) -> bool:
     from arx.modules import response
 
     def run():
-        return subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=60)
+        return runcmd.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=60)
     try:
         r = response.own_change(run)
     except (OSError, subprocess.TimeoutExpired):
@@ -153,7 +153,7 @@ def ensure_sets() -> bool:
     if not response._nft_setup():
         return False
     try:
-        rules = subprocess.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
+        rules = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
                                timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False

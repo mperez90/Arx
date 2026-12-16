@@ -41,6 +41,7 @@ import struct
 import threading
 import time
 
+from arx import runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
 
@@ -1666,7 +1667,7 @@ def _zfs_devices() -> list[str]:
     devs = []
     if shutil.which("zpool"):
         try:
-            r = subprocess.run(["zpool", "status", "-P", "-L"], capture_output=True, text=True, timeout=5)
+            r = runcmd.run(["zpool", "status", "-P", "-L"], capture_output=True, text=True, timeout=5)
             devs = re.findall(r"^\s+(/dev/\S+)", r.stdout, re.M)
         except (OSError, subprocess.TimeoutExpired):
             devs = []
