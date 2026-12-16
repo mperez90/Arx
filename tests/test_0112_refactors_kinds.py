@@ -126,21 +126,9 @@ class EveryKindIsCatalogued(unittest.TestCase):
             self.assertEqual(sorted(k for k in table if not kinds.known(k)), [], name)
 
     def test_every_automatic_kind_has_its_executor(self):
-        """Todo tipo de tier 1 tiene su rama en _execute_tier1."""
-        tree = _response_tree()
-        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_execute_tier1")
-        branched = set()
-        for node in ast.walk(fn):
-            if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "kind":
-                for c in node.comparators:
-                    if isinstance(c, ast.Constant):
-                        branched.add(c.value)
-                    elif isinstance(c, (ast.Tuple, ast.Set, ast.List)):
-                        branched |= {e.value for e in c.elts if isinstance(e, ast.Constant)}
-                    elif isinstance(c, (ast.Name, ast.Attribute)):   # KERNEL_COVER_CONTAIN o policy.KERNEL_COVER_CONTAIN
-                        branched |= set(getattr(response, c.id if isinstance(c, ast.Name) else c.attr))
+        """Todo tipo de tier 1 tiene su respondedor en RESPONDERS (05-B R1c), y nada más lo tiene."""
         tier1 = {k for k, s in kinds.FINDING_KINDS.items() if s.plan and s.plan.tier == 1}
-        self.assertEqual(tier1 - branched, set())
+        self.assertEqual(set(response.RESPONDERS), tier1)
 
 
 if __name__ == "__main__":

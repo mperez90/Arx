@@ -160,5 +160,46 @@ class AppliedThroughTheRegistry(unittest.TestCase):
             response.REGISTRY["nft_ip"].reapply({"tool": "nft_ip", "ip": "fe80::1%x"}, "")
 
 
+class TheResponders(unittest.TestCase):
+    """_execute_tier1 despacha por RESPONDERS (R1c): un respondedor por tipo de tier 1."""
+
+    def test_closed_and_one_per_automatic_kind(self):
+        from arx import kinds
+        self.assertIsInstance(response.RESPONDERS, MappingProxyType)
+        self.assertEqual(set(response.RESPONDERS),
+                         {k for k, s in kinds.FINDING_KINDS.items() if s.plan and s.plan.tier == 1})
+        for kind in response.KERNEL_COVER_CONTAIN:
+            self.assertIs(response.RESPONDERS[kind], response._respond_kernel_cover)
+
+    def test_dispatch(self):
+        seen = []
+
+        def fake(finding, target, cfg, ttl_min):
+            seen.append((finding["kind"], target, cfg, ttl_min))
+            return "hecho", {"tool": "fake"}
+        with mock.patch.object(response, "RESPONDERS", MappingProxyType({"canary": fake})), \
+                mock.patch.object(response, "_is_linux_root", lambda: True):
+            self.assertEqual(response._execute_tier1({"kind": "canary", "target": {"x": 1}}, {"c": 1}, 5),
+                             ("hecho", {"tool": "fake"}))
+            self.assertEqual(response._execute_tier1({"kind": "canary"}), ("hecho", {"tool": "fake"}))
+            self.assertEqual(response._execute_tier1({"kind": "port_scan", "target": {"ip": "203.0.113.7"}}),
+                             response._proposal())
+        self.assertEqual(seen, [("canary", {"x": 1}, {"c": 1}, 5), ("canary", {}, None, response.DEFAULT_TTL_MIN)])
+
+    def test_outside_linux_root_nothing_runs(self):
+        with mock.patch.object(response, "_is_linux_root", lambda: False), \
+                mock.patch.object(response, "RESPONDERS", MappingProxyType({})):
+            status, revert = response._execute_tier1({"kind": "port_scan", "target": {"ip": "203.0.113.7"}})
+        self.assertIsNone(revert)
+        self.assertIn("Linux", status)
+
+    def test_without_what_it_needs_it_is_a_proposal(self):
+        with mock.patch.object(response, "_is_linux_root", lambda: True):
+            for f in ({"kind": "listen_ports", "target": {}}, {"kind": "port_scan", "target": {}},
+                      {"kind": "reverse_shell", "target": {"port": 4444}}, {"kind": "rootkit_process", "target": {}},
+                      {"kind": "no_such_kind"}):
+                self.assertEqual(response._execute_tier1(f), response._proposal(), f)
+
+
 if __name__ == "__main__":
     unittest.main()
