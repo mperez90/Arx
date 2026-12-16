@@ -87,7 +87,7 @@ def _account_ok(perm: str, action: str) -> str | None:
     crítico (§6): con cuentas, una con ese permiso; sin ellas, como siempre. Devuelve quién (la cuenta, o «root» sin
     cuentas), o None."""
     from arx import accounts
-    if not accounts.exist():
+    if not accounts.governed():   # 0.1.2 (01-H3): el disco o, si lo borraron, la foto del gate
         return "root"
     return accounts.authorize(perm, action)
 
@@ -155,7 +155,7 @@ def cmd_service(args: argparse.Namespace) -> int:
     if args.saction == "uninstall":
         from arx import accounts
         from arx.modules import upgrade_permit
-        if accounts.exist() and not upgrade_permit.permitted("remove") \
+        if accounts.governed() and not upgrade_permit.permitted("remove") \
                 and not _account_ok("configure", "service uninstall"):
             return 1
     if args.saction == "install" and os.path.exists("/etc/systemd/system/arx.service") \
@@ -236,22 +236,39 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
         return 1
     if args.check:
         import sys
-        ok, msg = up.check(args.check, args.to, background=True)   # S-H3: decide antes de avisar
+        ok, msg = up.check(args.check, args.to, background=True,   # S-H3: decide antes de avisar
+                           path=getattr(args, "file", None))       # L3-5: y si es el que firmó el mantenedor
         if msg:
             print(msg, file=sys.stderr)
         return 0 if ok else 3   # 3 = negado: lo único que hace abortar al paquete (un Arx roto no bloquea quitarlo)
     if bool(args.remove) == bool(args.to):
         print(tr("Say what to allow:  --to <older version>  or  --remove"))
         return 1
-    if not accounts.exist():
+    if not accounts.governed():
+        if args.to and up.valid_version(args.to) and not up.is_downgrade(args.to):
+            # revisión M5: una versión mayor que el mantenedor no firmó se niega por defecto también sin cuentas
+            ok, msg = up.issue_root_unsigned(args.to)
+            print(msg)
+            return 0 if ok else 1
         print(tr("Without Arx accounts no permit is needed (create the superadmin:  sudo arx account init <name>)."))
         return 0
-    creds = accounts.authorize_creds("configure", "authorize-upgrade")
+    # verificación S5/C7: quien firma ve si permite quitar Arx o a qué versión volver, y el gate lo compara
+    creds = accounts.authorize_creds("configure", "authorize-upgrade --remove" if args.remove
+                                     else f"authorize-upgrade --to {args.to}")
     if creds is None:
         return 1
     ok, msg = up.issue("remove" if args.remove else "downgrade", args.to, creds)
     print(msg if ok else "⚠ " + msg)
     return 0 if ok else 1
+
+
+def cmd_confirm(args: argparse.Namespace) -> int:
+    """0.1.2 (01-M2): lo que se pidió desde un canal (Telegram, la consola) y afloja se confirma aquí, con una cuenta."""
+    from arx.modules import confirm
+    if not _is_root():
+        print(tr("This needs root:  sudo arx confirm …"))
+        return 1
+    return confirm.run_cli(args.id, discard=bool(args.discard))
 
 
 def cmd_resume(_args: argparse.Namespace) -> int:
@@ -402,7 +419,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("  " + pl)
     from arx import accounts as _accounts
     if (aw := _accounts.warning(cfg)):
-        print("  " + aw)
+        print("\n".join("  " + line for line in aw.splitlines()))   # 0.1.2 (O16): cada aviso con su sangría
     watch = guard.watch_status()
     if watch:
         process = watch.get("process") or {}
@@ -1025,12 +1042,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_pause.add_argument("duration", nargs="?", help=tr("30m, 90m, 2h… (without it: is Arx paused?)"))
     p_pause.add_argument("--reason", default="", help=tr("what you are doing (it goes in the alert and the sealed log)"))
     sub.add_parser("resume", help=tr("end the maintenance pause now"))
+    p_conf = sub.add_parser("confirm", help=tr("confirm (with an account) what was asked from Telegram or the console "
+                                               "and loosens; without an id, what is waiting"))
+    p_conf.add_argument("id", nargs="?", help=tr("the id of the request"))
+    p_conf.add_argument("--discard", action="store_true", help=tr("discard it instead (asks for nothing)"))
     p_aup = sub.add_parser("authorize-upgrade", help=tr("allow going back to an older Arx or removing it, for 15 min "
                                                         "(an account with «configure»; upgrading needs nothing)"))
     p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to"))
     p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
     p_aup.add_argument("--check", choices=["upgrade", "remove"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
+    p_aup.add_argument("--file", default=None, help=argparse.SUPPRESS)   # L3-5: el paquete que se va a instalar
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
     witness_cli.register(sub)
     from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo
@@ -1250,7 +1272,7 @@ def main(argv: list[str] | None = None) -> int:
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
                 "console": cmd_console, "config": cmd_config, "remote": cmd_remote,
-                "account": cmd_account, "pause": cmd_pause, "resume": cmd_resume,
+                "account": cmd_account, "pause": cmd_pause, "resume": cmd_resume, "confirm": cmd_confirm,
                 "authorize-upgrade": cmd_authorize_upgrade}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.

@@ -541,8 +541,12 @@ class Protection(unittest.TestCase):
             open(os.path.join(root, unit, "cgroup.kill"), "w").close()
             with open(os.path.join(root, unit, "cgroup.stat"), "w") as f:
                 f.write("nr_descendants 0\n")
-        # su propio papel: protegido como el guardián, sin poder sobre los demás procesos de Arx
-        self.assertEqual(selfprotect.arx_procs(root), {100: 1, 200: 2, 300: 3})
+        # su propio papel: protegido como el guardián, sin poder sobre los demás procesos de Arx. Quién es: el MainPID
+        # de systemd y lo que desciende de él (no el cgroup), como el guardián y el gate
+        mains = {"arx.service": 100, "arx-gate.service": 200, "arx-dnsearly.service": 300}
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: mains.get(unit)), \
+                mock.patch.object(selfprotect, "_children", lambda pid: []):
+            self.assertEqual(selfprotect.arx_procs(root), {100: 1, 200: 2, 300: 3})
         roles = selfprotect._arx_cgfiles(root)
         ino = os.stat(os.path.join(root, "arx-dnsearly.service", "cgroup.kill")).st_ino
         self.assertEqual(roles[ino], 3)
@@ -622,7 +626,7 @@ class Unit(unittest.TestCase):
             sealed = {old: service._sha(old)}
             done = service._refresh_own_units(sealed)
         self.assertIn(old, done)
-        self.assertEqual(open(old).read(), dnsearly.unit_text(exe))
+        self.assertEqual(open(old).read(), dnsearly.unit_text(service.isolated(exe)))   # -I -S, como las demás
 
     def test_install_writes_seals_puts_its_rule_and_starts_it(self):
         d = _isolate(self)

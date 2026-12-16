@@ -31,7 +31,14 @@ TIMEOUT = 8  # segundos por comando; los colectores lentos lo suben explícitame
 # ── severidad ────────────────────────────────────────────────────────────────
 SEV_ORDER = {"crit": 0, "high": 1, "med": 2, "low": 3, "info": 4}
 SEV_COLOR = {"crit": "91;1", "high": "91", "med": "93", "low": "90", "info": "90"}
-SEV_LABEL = {"crit": tr("CRITICAL"), "high": "ALTO", "med": "MEDIO", "low": "BAJO", "info": "INFO"}
+
+
+def sev_label(sev: str) -> str:
+    """La etiqueta de una gravedad en el informe, en el idioma de la salida. Revisión 0.1.2, 05-B P3: antes era una
+    tabla de módulo donde solo «CRITICAL» pasaba por tr (y al importar); las demás estaban fijas en español y salían así
+    también en inglés. Se traduce al escribir."""
+    labels = {"crit": tr("CRITICAL"), "high": tr("HIGH"), "med": tr("MEDIUM"), "low": tr("LOW"), "info": tr("INFO")}
+    return labels.get(sev, str(sev))
 
 
 # ── helpers de E/S robustos ──────────────────────────────────────────────────
@@ -1279,7 +1286,7 @@ def render_console(inv: dict, findings: list[dict], plan: list[tuple[str, str]])
     print(tr("\n▸ Attack surface: {n} findings ({n2} high priority)",
              n=len(findings), n2=len(highs)))
     for x in findings:
-        print(f"  {_c(SEV_LABEL[x['sev']].ljust(8), x['sev'])} [{x['area']}] {x['detail']}")
+        print(f"  {_c(sev_label(x['sev']).ljust(8), x['sev'])} [{x['area']}] {x['detail']}")
         print(f"           ↳ {x['why']}")
     if not findings:
         print(tr("  (no deterministic findings; the engine will do the fine review)"))

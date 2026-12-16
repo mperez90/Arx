@@ -1,10 +1,25 @@
-"""Arx · console.auth — quién entra en la pantalla de la consola (W10, 0.1.0).
+"""Arx · console.auth — quién entra en la pantalla de la consola (W10, 0.1.0; revisión 0.1.2, 01-M3 y 01-L6).
 
-  · Un código TOTP propio de la consola (lo crea `arx console init` y se muestra una vez), con antirreplay: un
-    código usado no vale otra vez. 5 fallos seguidos → nadie entra en 15 minutos.
-  · Al entrar, una cookie de dispositivo: 32 bytes aleatorios; en disco solo su sha256. Caduca a las 12 h sin uso
-    y a los 7 días siempre. `arx console sessions` las lista y las revoca.
+Hasta la 0.1.1 se entraba con UN código TOTP de 6 dígitos y un bloqueo único (5 fallos, 15 minutos para todos):
+expuesta detrás de un proxy, ~40 % al año de acertar el código, y cinco códigos malos cada cuarto de hora dejaban fuera
+al operador. Ahora:
+
+  · Dos formas de entrar, las dos con dos factores, y ninguna con solo el código:
+      – una PASSKEY (WebAuthn, con verificación de usuario: el PIN o la huella del autenticador). Aquí solo queda la
+        mitad pública; la firma va atada a este origen y a un desafío de un solo uso;
+      – la CLAVE de la consola (scrypt) + el código TOTP, para donde no hay passkeys (un navegador viejo, entrar por
+        http://127.0.0.1, que WebAuthn no admite).
+    Se dan de alta en el host de la consola: `arx console passkey` (un código de alta de un solo uso, 15 min) y
+    `arx console password`.
+  · Los fallos cuentan por DIRECCIÓN, con retroceso exponencial (arx.throttle): quien prueba desde su IP no deja fuera
+    a nadie más. La forma adivinable (clave + código) tiene además un tope global de 100 fallos en 30 días (NIST SP
+    800-63B §5.2.2); al llegar se cierra ESA forma, se avisa, y con una passkey se sigue entrando: una firma no se
+    adivina.
+  · Al entrar, una cookie de dispositivo: 32 bytes aleatorios; en disco solo su sha256. Caduca a las 12 h sin uso y a
+    los 7 días siempre; detrás de un proxy con TLS (expuesta), a las 24 h siempre. `arx console sessions` las lista y
+    las revoca.
   · Cada sesión tiene su token CSRF: todo POST lo lleva en una cabecera (además de SameSite=Strict y el Origin).
+  · Sin sesión, la pantalla no dice cuánto bloqueo queda ni a quién (01-L6): solo qué formas de entrar hay.
 Todo en el directorio de la consola, 0600, a nombre de su usuario.
 """
 from __future__ import annotations
@@ -12,7 +27,9 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import os
+import re
 import secrets
 import threading
 import time
@@ -23,16 +40,41 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 
-from arx import config, totp
+from arx import config, throttle, totp, webauthn
 
 COOKIE = "arx_console"
 IDLE_S = 12 * 3600
 ABSOLUTE_S = 7 * 86400
-MAX_FAILS = 5
-LOCKOUT_S = 15 * 60
+ABSOLUTE_TLS_S = 24 * 3600     # 01-M3: expuesta detrás de TLS, una sesión no vive más de un día
 MAX_SESSIONS = 20
+CHALLENGE_TTL_S = 120
+MAX_CHALLENGES = 1024          # 0.1.2 (C2): con un tope por dirección, una sola no vacía la tabla
+CHALLENGES_PER_IP = 3
+BEGINS_PER_MINUTE = 10
+ENROLL_TTL_S = 15 * 60
+ENROLL_FAILS_PER_IP = 5
+ENROLL_FAILS_MAX = 200
+MAX_PASSKEYS = 8
+MAX_IPS = 512
+PW_MIN, PW_MAX = 12, 128
 
 _lock = threading.Lock()
+_SCRYPT = threading.BoundedSemaphore(1)   # 0.1.2 (C3): el scrypt sin autenticar, de uno en uno y fuera del cerrojo
+_CODE = re.compile(r"[0-9]{6}")
+
+
+def ip_key(ip) -> str:
+    """La dirección con la que se cuentan los fallos: una IPv6 por su /64 (quien tiene una tiene billones), una IPv4
+    entera. Revisión 0.1.2 (S12)."""
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return str(ip)[:45]
+    if a.version == 6:
+        if a.ipv4_mapped:
+            return str(a.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{a}/64", strict=False))
+    return str(a)
 
 
 def _hash(token: str) -> str:
@@ -40,9 +82,15 @@ def _hash(token: str) -> str:
 
 
 class Auth:
-    def __init__(self, base: Path, now_fn=None):
+    def __init__(self, base: Path, now_fn=None, behind_tls: bool = False):
         self.base = base
         self.now = now_fn or time.time
+        self.behind_tls = behind_tls
+        self._challenges: dict[str, dict] = {}     # desafíos vivos: solo en la memoria del proceso de la pantalla
+        # 0.1.2: el último código usado y los fallos, también en memoria. Si el disco no acepta nada (lleno), el mismo
+        # código no vale dos veces y quien prueba sigue esperando: lo que impide repetir o adivinar falla cerrado
+        self._mem: dict = {"counter": -1, "ip": {}, "pw": {}, "brake": 0.0}
+        self._begins: dict[str, list] = {}
 
     @contextlib.contextmanager
     def _locked(self):
@@ -71,49 +119,119 @@ class Auth:
     def _save(self, d: dict) -> None:
         config.write_json(self._path(), d)
 
-    def _secret(self) -> str:
+    def _conf(self) -> dict:
         c = config.read_json(self.base / "console.json", {}) or {}
-        return str(c.get("totp") or "")
+        return c if isinstance(c, dict) else {}
 
-    def locked_for(self) -> int:
-        """Segundos que quedan de bloqueo (0 si se puede probar)."""
-        left = float(self._load().get("locked_until") or 0) - self.now()
-        return int(left) + 1 if left > 0 else 0
+    def _save_conf(self, c: dict) -> None:
+        config.write_json(self.base / "console.json", c)
+        with contextlib.suppress(OSError):
+            os.chmod(self.base / "console.json", 0o600)
 
-    # entrar
-    def login(self, code: str, agent: str = "") -> tuple[str, str] | str:
-        """(token de la cookie, token CSRF) si el código vale; si no, por qué no: «bad code», «locked» (ya bloqueado)
-        o «lockout» (este intento empezó el bloqueo)."""
-        with self._locked():
-            d = self._load()
-            now = self.now()
-            if now < float(d.get("locked_until") or 0):
-                return "locked"
-            secret = self._secret()
-            counter = totp.counter_for(str(code or "").strip(), secret, now) if secret else None
-            if counter is None or counter <= int(d.get("last_counter", -1)):
-                d["fails"] = int(d.get("fails") or 0) + 1
-                started = d["fails"] >= MAX_FAILS
-                if started:
-                    d["locked_until"], d["fails"] = now + LOCKOUT_S, 0
-                    d["lockouts"] = int(d.get("lockouts") or 0) + 1
-                self._save(d)
-                return "lockout" if started else "bad code"
-            d["last_counter"], d["fails"] = counter, 0
-            token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
-            sessions = d["sessions"]
-            for k in [k for k, v in sessions.items() if not self._alive(v, now)]:
-                sessions.pop(k, None)
-            while len(sessions) >= MAX_SESSIONS:
-                sessions.pop(min(sessions, key=lambda k: sessions[k].get("last", 0)))
-            sid = secrets.token_hex(4)
-            sessions[_hash(token)] = {"sid": sid, "created": now, "last": now, "csrf": csrf,
-                                      "agent": str(agent or "")[:120]}
+    def _secret(self) -> str:
+        return str(self._conf().get("totp") or "")
+
+    def passkeys(self) -> list[dict]:
+        return [k for k in self._conf().get("passkeys") or [] if isinstance(k, dict) and k.get("id") and k.get("public")]
+
+    def methods(self) -> dict:
+        """Qué formas de entrar están dadas de alta (lo único que la pantalla dice sin sesión)."""
+        c = self._conf()
+        return {"passkey": bool(self.passkeys()), "password": bool(isinstance(c.get("password"), dict) and c.get("totp"))}
+
+    # ── fallos: por dirección, con retroceso; la clave, además, con tope global ──
+    @staticmethod
+    def _ip_entry(d: dict, ip: str) -> dict:
+        box = d.setdefault("throttle", {}).setdefault("ip", {})
+        e = box.get(ip)
+        if not isinstance(e, dict):
+            if len(box) >= MAX_IPS:          # acotado: se olvida la dirección cuya espera acabó hace más
+                box.pop(min(box, key=lambda k: float((box[k] or {}).get("until") or 0)), None)
+            e = box[ip] = {}
+        return e
+
+    def wait_for(self, ip: str) -> int:
+        """Segundos que esa dirección tiene que esperar (0: puede probar). Lo suyo, no lo de los demás."""
+        d = self._load()
+        e = ((d.get("throttle") or {}).get("ip") or {}).get(ip_key(ip))
+        block = throttle.blocked(e, self.now()) if isinstance(e, dict) else None
+        return block[1] if block else 0
+
+    def password_closed(self) -> bool:
+        e = (self._load().get("throttle") or {}).get("pw")
+        return isinstance(e, dict) and throttle.recent(e, self.now()) >= throttle.WINDOW_MAX
+
+    def _fail(self, d: dict, ip: str, now: float, password: bool, local: bool = False) -> str:
+        """Apunta el fallo. Devuelve «closed_now» si con este la clave llega a su tope (para avisar UNA vez); si no,
+        «bad». `local`: por el túnel SSH (127.0.0.1, sin proxy delante): no cuenta para el tope global (S12)."""
+        throttle.fail(self._ip_entry(d, ip), now)
+        out = "bad"
+        password = password and not local
+        if password:
+            pw = d.setdefault("throttle", {}).setdefault("pw", {})
+            throttle.fail(pw, now)
+            pw.update(streak=0, until=0)        # de la entrada global solo cuenta el tope de 30 días: la espera es por IP
+            if throttle.recent(pw, now) >= throttle.WINDOW_MAX:
+                # revisión S12: llegado el tope, se FRENA (un intento cada 15 min desde fuera), no se cierra del todo
+                d["throttle"]["brake"] = now + throttle.CAP_S
+                self._mem["brake"] = now + throttle.CAP_S
+        if self._save_quiet(d):                 # en disco: manda el disco
+            self._mem["ip"].pop(ip, None)
+            if password:
+                self._mem["pw"].clear()
+                if throttle.recent(pw, now) == throttle.WINDOW_MAX:
+                    out = "closed_now"
+            return out
+        mem = self._mem["ip"]                   # el disco no lo aceptó: se recuerda aquí y la espera sigue
+        if ip not in mem and len(mem) >= MAX_IPS:
+            mem.pop(next(iter(mem)))
+        throttle.fail(mem.setdefault(ip, {}), now)
+        if password:
+            throttle.fail(self._mem["pw"], now)
+            self._mem["pw"].update(streak=0, until=0)
+            if max(throttle.recent(pw, now), throttle.recent(self._mem["pw"], now)) == throttle.WINDOW_MAX:
+                out = "closed_now"
+        return out
+
+    def _save_quiet(self, d: dict) -> bool:
+        try:
             self._save(d)
-            return token, csrf
+            return True
+        except OSError:
+            return False
+
+    def _gate(self, d: dict, ip: str, now: float, password: bool, local: bool = False) -> str | None:
+        if throttle.blocked(((d.get("throttle") or {}).get("ip") or {}).get(ip), now) \
+                or throttle.blocked(self._mem["ip"].get(ip), now):
+            return "wait"
+        if password and not local and max(throttle.recent((d.get("throttle") or {}).get("pw"), now),
+                                          throttle.recent(self._mem["pw"], now)) >= throttle.WINDOW_MAX \
+                and now < max(float((d.get("throttle") or {}).get("brake") or 0), self._mem["brake"]):
+            return "closed"
+        return None
+
+    # ── sesiones ──
+    def _open(self, d: dict, ip: str, agent: str, now: float, how: str, tls: bool = False) -> tuple[str, str] | str:
+        e = ((d.get("throttle") or {}).get("ip") or {}).get(ip)
+        if isinstance(e, dict):
+            throttle.ok(e)
+        self._mem["ip"].pop(ip, None)
+        token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
+        sessions = d["sessions"]
+        for k in [k for k, v in sessions.items() if not self._alive(v, now)]:
+            sessions.pop(k, None)
+        while len(sessions) >= MAX_SESSIONS:
+            sessions.pop(min(sessions, key=lambda k: sessions[k].get("last", 0)))
+        sessions[_hash(token)] = {"sid": secrets.token_hex(4), "created": now, "last": now, "csrf": csrf,
+                                  "agent": str(agent or "")[:120], "how": how, "ip": str(ip)[:45],
+                                  "tls": bool(tls or self.behind_tls)}
+        if not self._save_quiet(d):   # ni el código gastado ni la sesión quedaron apuntados: no se entra
+            return "store"
+        return token, csrf
 
     def _alive(self, s: dict, now: float) -> bool:
-        return now - float(s.get("last") or 0) < IDLE_S and now - float(s.get("created") or 0) < ABSOLUTE_S
+        absolute = ABSOLUTE_TLS_S if (self.behind_tls or s.get("tls")) else ABSOLUTE_S
+        return now - float(s.get("last") or 0) < IDLE_S and now - float(s.get("created") or 0) < absolute
 
     def session(self, token: str | None, touch: bool = True) -> dict | None:
         """La sesión de esa cookie, si vive."""
@@ -131,7 +249,8 @@ class Auth:
             return dict(s)
 
     def csrf_ok(self, sess: dict, given: str | None) -> bool:
-        return bool(given) and hmac.compare_digest(str(sess.get("csrf") or ""), str(given))
+        return isinstance(given, str) and given.isascii() and bool(given) \
+            and hmac.compare_digest(str(sess.get("csrf") or ""), given)
 
     def logout(self, token: str | None) -> None:
         if not token:
@@ -141,10 +260,267 @@ class Auth:
             if d["sessions"].pop(_hash(token), None) is not None:
                 self._save(d)
 
+    # ── entrar con la clave y el código ──
+    def login_password(self, password: str, code: str, ip: str = "local", agent: str = "", local: bool = False,
+                       tls: bool = False) -> tuple[str, str] | str:
+        """(cookie, CSRF) si la clave de la consola Y el código valen; si no: «bad» (lo que sea que falló), «wait» (esa
+        dirección está en espera), «closed» (demasiados fallos en 30 días: desde fuera, un intento cada 15 min), «store»
+        (no se pudo apuntar) o «setup» (esta consola aún no tiene clave).
+
+        Revisión 0.1.2 (C1, C3): primero la forma (un código que no son 6 dígitos ASCII es un fallo y no cuesta
+        scrypt), después el código (barato) y solo si vale la clave: scrypt, fuera del cerrojo de la consola y de uno en
+        uno. Antes se calculaba scrypt (128 MiB, ~0,3 s) para cualquier intento y con el cerrojo tomado: congelaba
+        también a quien ya estaba dentro."""
+        from arx import accounts
+        ip = ip_key(ip)
+        code = code if isinstance(code, str) else ""
+        password = password if isinstance(password, str) else ""
+        with self._locked():
+            d, c, now = self._load(), self._conf(), self.now()
+            if not (isinstance(c.get("password"), dict) and c.get("totp")):
+                return "setup"
+            gate = self._gate(d, ip, now, True, local)
+            if gate:
+                return gate
+            if not _CODE.fullmatch(code.strip()) or not 1 <= len(password) <= PW_MAX:
+                return self._fail(d, ip, now, True, local)
+            counter = totp.counter_for(code.strip(), str(c.get("totp")), now)
+            if counter is None or counter <= max(int(d.get("last_counter", -1)), self._mem["counter"]):
+                return self._fail(d, ip, now, True, local)
+            stored = c.get("password")
+        if not _SCRYPT.acquire(timeout=15):
+            return "wait"
+        try:
+            ok_pw = accounts.verify_pw(password, stored)
+        except Exception:  # noqa: BLE001 - lo que no se pudo comprobar es un fallo
+            ok_pw = False
+        finally:
+            _SCRYPT.release()
+        with self._locked():
+            d, now = self._load(), self.now()
+            # el código solo se gasta si la clave también vale: un código bueno con una clave mala no deja fuera al dueño
+            if not ok_pw or counter <= max(int(d.get("last_counter", -1)), self._mem["counter"]):
+                return self._fail(d, ip, now, True, local)
+            d["last_counter"] = counter
+            self._mem["counter"] = counter      # gastado en este proceso, se pueda apuntar en disco o no
+            return self._open(d, ip, agent, now, "password", tls)
+
+    # ── entrar con una passkey ──
+    def _challenge(self, kind: str, ip: str, extra: dict | None = None) -> bytes | None:
+        """Un desafío de un solo uso para esa dirección. Revisión 0.1.2 (C2): cada dirección tiene como mucho
+        CHALLENGES_PER_IP vivos y, al pedir uno más, se desaloja el más viejo DE ELLA (antes, 64 en total: una sola
+        dirección vaciaba la tabla en 25 ms y el fallo de la persona legítima se le apuntaba a ella)."""
+        now = self.now()
+        for k in [k for k, v in self._challenges.items() if v["exp"] <= now]:
+            self._challenges.pop(k, None)
+        mine = sorted((v["exp"], k) for k, v in self._challenges.items() if v["ip"] == ip)
+        for _exp, k in mine[:max(0, len(mine) - CHALLENGES_PER_IP + 1)]:
+            self._challenges.pop(k, None)
+        if len(self._challenges) >= MAX_CHALLENGES:
+            return None     # verificación S-N8: llena, se espera; desalojar a otros dejaba sin passkeys a la consola
+        raw = secrets.token_bytes(32)
+        self._challenges[webauthn.b64u(raw)] = {"kind": kind, "ip": ip, "exp": now + CHALLENGE_TTL_S, **(extra or {})}
+        return raw
+
+    def _begin_allowed(self, ip: str, now: float) -> bool:
+        """Como mucho BEGINS_PER_MINUTE desafíos por dirección y minuto."""
+        recent = [t for t in self._begins.get(ip, []) if now - t < 60]
+        if len(recent) >= BEGINS_PER_MINUTE:
+            self._begins[ip] = recent
+            return False
+        self._begins[ip] = recent + [now]
+        if len(self._begins) > MAX_IPS:
+            self._begins.pop(next(iter(self._begins)))
+        return True
+
+    def _take(self, client_data_b64, kind: str, ip: str) -> tuple[bytes, dict] | None:
+        """El desafío que firma esa respuesta, si es de los nuestros, de esa dirección, de ese tipo y sigue vivo. Se
+        gasta aquí: valga o no la firma, no vale otra vez."""
+        import json
+        try:
+            c = json.loads(webauthn.unb64u(client_data_b64).decode("utf-8"))
+            key = c.get("challenge") if isinstance(c, dict) else None
+        except (webauthn.Bad, ValueError, UnicodeDecodeError, TypeError):
+            return None
+        st = self._challenges.pop(key, None) if isinstance(key, str) else None
+        if not st or st["kind"] != kind or st["ip"] != ip or st["exp"] <= self.now():
+            return None
+        return webauthn.unb64u(key), st
+
+    def begin(self, ip: str, rp_id: str) -> dict | str:
+        """Las opciones de `navigator.credentials.get()` para esa dirección, o «wait» / «setup» / «other_name» (hay
+        passkeys, pero de otro nombre: se abrió la consola por otro)."""
+        ip = ip_key(ip)
+        with self._locked():
+            d, now = self._load(), self.now()
+            gate = self._gate(d, ip, now, False)
+            if gate:
+                return gate
+            mine = [k for k in self.passkeys() if k.get("rp") == rp_id]
+            if not mine:
+                return "other_name" if self.passkeys() else "setup"
+            if not self._begin_allowed(ip, now):
+                return "wait"
+            raw = self._challenge("get", ip)
+            if raw is None:
+                return "wait"
+            return {"challenge": webauthn.b64u(raw), "rpId": rp_id, "timeout": CHALLENGE_TTL_S * 1000,
+                    "userVerification": "required", "allow": [k["id"] for k in mine]}
+
+    def passkey_names(self) -> list[str]:
+        return sorted({str(k.get("rp")) for k in self.passkeys()})
+
+    def login_passkey(self, body: dict, ip: str, agent: str, origins, rp_id: str, tls: bool = False) -> tuple[str, str] | str:
+        ip = ip_key(ip)
+        with self._locked():
+            d, c, now = self._load(), self._conf(), self.now()
+            gate = self._gate(d, ip, now, False)
+            if gate:
+                return gate
+            got = self._take(body.get("clientDataJSON"), "get", ip)
+            if got is None:
+                return "challenge"      # C2: uno caducado, desalojado o que no dimos no es un fallo de quien lo trae
+            cred = next((k for k in self.passkeys() if k.get("id") == body.get("id") and k.get("rp") == rp_id), None)
+            try:
+                if cred is None:
+                    raise webauthn.Bad("credential")
+                out = webauthn.verify_assertion(cred, webauthn.unb64u(body.get("clientDataJSON")),
+                                                webauthn.unb64u(body.get("authenticatorData")),
+                                                webauthn.unb64u(body.get("signature")), got[0], origins, rp_id)
+            except webauthn.Bad as e:
+                self._fail(d, ip, now, False)
+                return "cloned" if str(e) == "cloned" else "bad"
+            for k in c.get("passkeys") or []:
+                if isinstance(k, dict) and k.get("id") == cred["id"]:
+                    k["sign_count"], k["used"] = out["sign_count"], now
+            try:   # el contador de la llave (lo que delata una copia) tiene que quedar apuntado
+                self._save_conf(c)
+            except OSError:
+                return "store"
+            return self._open(d, ip, agent, now, "passkey", tls)
+
+    # ── dar de alta: la clave (en la terminal) y una passkey (con un código de alta de un solo uso) ──
+    def set_password(self, password: str) -> str | None:
+        """Guarda la clave de la consola (scrypt). Devuelve por qué no, o None."""
+        from arx import accounts
+        pw = str(password or "")
+        if not PW_MIN <= len(pw) <= PW_MAX or len(set(pw.lower())) < 4:
+            return "weak"
+        with self._locked():
+            c = self._conf()
+            c["password"] = accounts.hash_pw(pw)
+            self._save_conf(c)
+            d = self._load()
+            (d.get("throttle") or {}).pop("pw", None)      # clave nueva: el tope de fallos empieza de cero
+            (d.get("throttle") or {}).pop("brake", None)
+            self._mem.update(pw={}, brake=0.0)
+            self._save(d)
+        return None
+
+    def enroll_code(self) -> str:
+        """Un código de alta de un solo uso (15 min) para dar de alta UNA passkey desde el navegador. Lo crea
+        `arx console passkey` en el host de la consola; aquí solo queda su hash."""
+        code = "-".join(secrets.token_hex(2).upper() for _ in range(4))
+        with self._locked():
+            c = self._conf()
+            c["enroll"] = {"hash": _hash(code.replace("-", "")), "until": self.now() + ENROLL_TTL_S, "fails": 0}
+            self._save_conf(c)
+        return code
+
+    def _enroll_ok(self, c: dict, code, ip: str = "") -> bool:
+        e = c.get("enroll")
+        typed = str(code or "").replace("-", "").replace(" ", "").upper()
+        if not isinstance(e, dict):
+            return False
+        by = e.get("fails_by") if isinstance(e.get("fails_by"), dict) else {}
+        return bool(self.now() < float(e.get("until") or 0) and int(e.get("fails") or 0) < ENROLL_FAILS_MAX
+                    and int(by.get(ip) or 0) < ENROLL_FAILS_PER_IP
+                    and hmac.compare_digest(str(e.get("hash") or ""), _hash(typed)))
+
+    def _enroll_fail(self, c: dict, d: dict, ip: str, now: float) -> str:
+        if isinstance(c.get("enroll"), dict):
+            # verificación S-N8: cinco por dirección (antes, cinco desde cualquiera y el código moría para todos); el
+            # código tiene 64 bits, así que el tope total solo acota
+            e = c["enroll"]
+            e["fails"] = int(e.get("fails") or 0) + 1
+            by = e.get("fails_by") if isinstance(e.get("fails_by"), dict) else {}
+            by[ip] = int(by.get(ip) or 0) + 1
+            if len(by) > MAX_IPS:
+                by.pop(next(iter(by)))
+            e["fails_by"] = by
+            self._save_conf(c)
+        self._fail(d, ip, now, False)
+        return "bad"
+
+    def enroll_begin(self, code, ip: str, rp_id: str) -> dict | str:
+        """Las opciones de `navigator.credentials.create()`, si el código de alta vale."""
+        ip = ip_key(ip)
+        with self._locked():
+            d, c, now = self._load(), self._conf(), self.now()
+            gate = self._gate(d, ip, now, False)
+            if gate:
+                return gate
+            if not self._enroll_ok(c, code, ip):
+                return self._enroll_fail(c, d, ip, now)
+            if len(self.passkeys()) >= MAX_PASSKEYS:
+                return "full"
+            raw = self._challenge("create", ip)
+            if raw is None:
+                return "wait"
+            return {"challenge": webauthn.b64u(raw), "rp": {"id": rp_id, "name": "Arx console"},
+                    "user": {"id": webauthn.b64u(hashlib.sha256(b"arx-console|" + rp_id.encode()).digest()[:16]),
+                             "name": "arx-console", "displayName": "Arx console"},
+                    "pubKeyCredParams": [{"type": "public-key", "alg": -8}, {"type": "public-key", "alg": -7}],
+                    "timeout": CHALLENGE_TTL_S * 1000, "attestation": "none",
+                    "authenticatorSelection": {"userVerification": "required", "residentKey": "preferred"},
+                    "exclude": [k["id"] for k in self.passkeys() if k.get("rp") == rp_id]}
+
+    def enroll_finish(self, code, body: dict, ip: str, agent: str, origins, rp_id: str,
+                      tls: bool = False) -> tuple[str, str] | str:
+        """Guarda la passkey (su mitad pública), gasta el código de alta y abre sesión."""
+        ip = ip_key(ip)
+        with self._locked():
+            d, c, now = self._load(), self._conf(), self.now()
+            gate = self._gate(d, ip, now, False)
+            if gate:
+                return gate
+            if not self._enroll_ok(c, code, ip):
+                return self._enroll_fail(c, d, ip, now)
+            got = self._take(body.get("clientDataJSON"), "create", ip)
+            if got is None:
+                return "challenge"      # C2: ni cuenta como fallo ni gasta el código de alta
+            try:
+                cred = webauthn.verify_registration(webauthn.unb64u(body.get("clientDataJSON")),
+                                                    webauthn.unb64u(body.get("attestationObject")), got[0], origins, rp_id)
+            except webauthn.Bad:
+                return self._enroll_fail(c, d, ip, now)
+            keys = [k for k in c.get("passkeys") or [] if isinstance(k, dict) and k.get("id") != cred["id"]]
+            if len(keys) >= MAX_PASSKEYS:
+                return "full"
+            label = " ".join(str(body.get("label") or "").split())[:40]
+            keys.append({"id": cred["id"], "alg": cred["alg"], "public": cred["public"], "sign_count": cred["sign_count"],
+                         "rp": rp_id, "label": label, "added": now})
+            c["passkeys"] = keys
+            c.pop("enroll", None)                       # un código de alta, una passkey
+            self._save_conf(c)
+            return self._open(d, ip, agent, now, "passkey", tls)
+
+    def remove_passkey(self, index: int) -> bool:
+        with self._locked():
+            c = self._conf()
+            keys = [k for k in c.get("passkeys") or [] if isinstance(k, dict)]
+            if not 0 <= index < len(keys):
+                return False
+            keys.pop(index)
+            c["passkeys"] = keys
+            self._save_conf(c)
+            return True
+
     # administrar (CLI)
     def list_sessions(self) -> list[dict]:
         now = self.now()
-        return [{"sid": v.get("sid"), "created": v.get("created"), "last": v.get("last"), "agent": v.get("agent")}
+        return [{"sid": v.get("sid"), "created": v.get("created"), "last": v.get("last"), "agent": v.get("agent"),
+                 "how": v.get("how")}
                 for v in self._load()["sessions"].values() if self._alive(v, now)]
 
     def revoke(self, sid: str | None = None) -> int:

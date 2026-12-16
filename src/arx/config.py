@@ -1205,3 +1205,4 @@ def redact(key: str | None) -> str:
     if not key:
         return "—"
     return f"{'•' * 8}{key[-4:]}" if len(key) > 4 else "•" * len(key)
+

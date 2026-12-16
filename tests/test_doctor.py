@@ -28,7 +28,9 @@ IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "ma
        "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
-       "dns_boot"]  # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
+       "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
+       "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
+       "dns_boot"]                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
 
 
 def _isolate():

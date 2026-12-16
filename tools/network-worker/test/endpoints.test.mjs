@@ -184,7 +184,7 @@ test("vote: si el caso existe y el jurado latió; único por (caso, jurado); ≤
   assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM votes").get().n, 0);
   assert.equal((await post(env, "/network/v1/beat", bodies.beat(juror), juror, { ip: "198.18.9.9" })).status, 200);
   const cases = [caseId, ...Array.from({ length: 50 }, (_, i) => i.toString(16).padStart(64, "0"))];
-  publishPanels(env, Object.fromEntries(cases.map((c) => [c, [juror.pub]])));   // 0.1.2: solo vota el panel
+  await publishPanels(env, Object.fromEntries(cases.map((c) => [c, [juror.pub]])));   // 0.1.2: solo vota el panel
   assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId), juror)).body, { ok: true });
   assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId, NOW + 1), juror)).body,
     { ok: true, dup: true });
@@ -212,7 +212,7 @@ test("vote: el Worker nuevo con la base aún sin la migración 0002 sigue acepta
     const juror = await keypair();
     assert.equal((await post(env, "/network/v1/beat", bodies.beat(juror), juror, { ip: "198.18.9.9" })).status, 200);
     const cases = [caseId, ...Array.from({ length: 50 }, (_, i) => i.toString(16).padStart(64, "0"))];
-    publishPanels(env, Object.fromEntries(cases.map((c) => [c, [juror.pub]])));
+    await publishPanels(env, Object.fromEntries(cases.map((c) => [c, [juror.pub]])));
     assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId), juror)).body, { ok: true });
     assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId, NOW + 1), juror)).body,
       { ok: true, dup: true });

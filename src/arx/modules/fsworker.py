@@ -37,8 +37,8 @@ INPROC = False         # solo las pruebas: la misma lógica en el propio proceso
 # Revisión 0.1.2 (gatefix5): arx-gate no crea procesos (gate._forbid_processes y su filtro seccomp). Allí el trabajador
 # es un HILO del gate con el mismo plazo y los mismos latidos (forbid_processes): quien pregunta nunca espera más que el
 # plazo y el montaje que no contestó queda fuera para Arx, como con un proceso; como mucho MAX_STUCK hilos esperando a
-# la vez (TasksMax=16 en la unidad). El hilo no entra en ningún FUSE (fusefence.worker_thread) y las esperas de NFS,
-# CIFS o 9p ceden a SIGKILL: el gate siempre puede salir.
+# la vez (los hilos cuentan en el TasksMax de la unidad). El hilo no entra en ningún FUSE (fusefence.worker_thread) y
+# las esperas de NFS, CIFS o 9p ceden a SIGKILL: el gate siempre puede salir.
 NO_PROCESSES = False
 MAX_STUCK = 2
 _tl = threading.local()   # en modo hilo: lo que el hilo trabajador va diciendo (montaje, latido) a quien espera
