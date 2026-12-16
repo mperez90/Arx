@@ -204,13 +204,22 @@ class PutAndPlanFromTheSamePlace(Isolated):
 
     def test_every_put_goes_through_element_of(self):
         import ast
-        with open(os.path.join(os.path.dirname(__file__), "..", "src", "arx", "modules", "response.py"),
-                  encoding="utf-8") as fh:
-            src = fh.read()
-        tree = ast.parse(src)
+        import glob
+        pkg = os.path.join(os.path.dirname(__file__), "..", "src", "arx", "modules", "response")
+        paths = sorted(glob.glob(os.path.join(pkg, "*.py")))   # 05-B R4: response es un paquete
+        self.assertTrue(paths)
+        bad = []
+        for path in paths:
+            with open(path, encoding="utf-8") as fh:
+                bad += self._puts_outside(ast.parse(fh.read()), os.path.basename(path))
+        self.assertEqual(bad, [])
+
+    @staticmethod
+    def _puts_outside(tree, name):
+        import ast
         bad = []
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_nft_put":
+            if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == "_nft_put":
                 fn = next((f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
                            and f.lineno <= node.lineno <= f.end_lineno and f.name in ("_nft_put_rv", "upgrade_blocks")),
                           None)
@@ -224,7 +233,7 @@ class PutAndPlanFromTheSamePlace(Isolated):
                 if fn is not None and fn.name not in ("_nft_add", "_nft_put", "restore_kernel_blocks") \
                         and not fn.name.startswith(("_confine", "_pin", "_restore_conf", "_nft_cgroup")):
                     bad.append((fn.name, node.lineno))
-        self.assertEqual(bad, [])
+        return [(name, b) for b in bad]
 
     def test_the_plan_of_a_confinement_leaves_out_what_another_block_confines(self):
         from arx.modules import provenance

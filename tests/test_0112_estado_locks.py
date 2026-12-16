@@ -278,7 +278,7 @@ def unlocked_state_writes(root: str) -> list[str]:
     for path in sorted(pathlib.Path(root).rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         own = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
-        local = {k for k in PATHS if k in own and path.name != "response.py"}   # otra ruta con el mismo nombre
+        local = {k for k in PATHS if k in own and "response" not in path.parts}   # otra ruta con el mismo nombre
         parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
         # rutas guardadas en una variable de la función (`p = response._blocks_path()`)
         var_kind: dict[tuple, str] = {}

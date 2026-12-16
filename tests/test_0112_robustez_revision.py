@@ -123,7 +123,10 @@ class StrictByDefault(Base):
                 for c in ast.walk(fn):
                     if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "write_json" \
                             and any(k.arg == "soft" for k in c.keywords):
-                        soft.add(f"{os.path.relpath(path, src)}:{fn.name}")
+                        rel = os.path.relpath(path, src)
+                        if rel.startswith(os.path.join("modules", "response") + os.sep):
+                            rel = "modules/response.py"   # 05-B R4: el paquete response cuenta como el módulo de antes
+                        soft.add(f"{rel}:{fn.name}")
         self.assertEqual(soft, SOFT_CALLS)
 
 
